@@ -1,0 +1,205 @@
+import AppKit
+import Foundation
+
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    private var mainWindowController: MainWindowController?
+    private static var allowNativeFinderUntil: Date = .distantPast
+
+    static func temporarilyAllowNativeFinder(seconds: TimeInterval = 5.0) {
+        allowNativeFinderUntil = Date().addingTimeInterval(seconds)
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        setupMainMenu()
+        let controller = MainWindowController()
+        self.mainWindowController = controller
+        controller.showWindow(nil)
+        NSApp.activate(ignoringOtherApps: true)
+
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self,
+            selector: #selector(anotherAppDidActivate(_:)),
+            name: NSWorkspace.didActivateApplicationNotification,
+            object: nil
+        )
+    }
+
+    deinit {
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        true
+    }
+
+    /// Handles folders/files opened via macOS NSFileViewer (e.g., Chrome "Show in Finder", `open .`).
+    /// Never hijacks macOS Trash: forwards Trash directly to native Finder.
+    func application(_ application: NSApplication, open urls: [URL]) {
+        guard let first = urls.first else { return }
+        let trashPath = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".Trash").standardizedFileURL.path
+        if first.standardizedFileURL.path == trashPath || first.path.contains("/.Trashes") {
+            Self.temporarilyAllowNativeFinder()
+            let finderURL = URL(fileURLWithPath: "/System/Library/CoreServices/Finder.app")
+            NSWorkspace.shared.open(urls, withApplicationAt: finderURL, configuration: NSWorkspace.OpenConfiguration(), completionHandler: nil)
+            return
+        }
+
+        if mainWindowController == nil {
+            let controller = MainWindowController()
+            self.mainWindowController = controller
+            controller.showWindow(nil)
+        }
+        mainWindowController?.window?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+
+        var isDir: ObjCBool = false
+        let targetDir: URL
+        if FileManager.default.fileExists(atPath: first.path, isDirectory: &isDir), isDir.boolValue {
+            targetDir = first
+        } else {
+            targetDir = first.deletingLastPathComponent()
+        }
+        mainWindowController?.quadGridVC.activePane.navigate(to: targetDir)
+        mainWindowController?.quadGridVC.activePane.focusTable()
+    }
+
+    @objc private func anotherAppDidActivate(_ note: Notification) {
+        guard AppSettings.shared.autoSwitchFromFinder,
+              Date() > Self.allowNativeFinderUntil,
+              let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+              app.bundleIdentifier == "com.apple.finder" else {
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+            guard AppSettings.shared.autoSwitchFromFinder, Date() > Self.allowNativeFinderUntil else { return }
+            self?.mainWindowController?.window?.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        }
+    }
+
+    private func setupMainMenu() {
+        let mainMenu = NSMenu()
+
+        // App Menu
+        let appMenuItem = NSMenuItem()
+        let appMenu = NSMenu()
+        appMenu.addItem(withTitle: "关于 Finder X", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: "设置...", action: #selector(menuOpenSettings), keyEquivalent: ",")
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: "隐藏 Finder X", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        let hideOthers = appMenu.addItem(withTitle: "隐藏其他", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
+        hideOthers.keyEquivalentModifierMask = [.command, .option]
+        appMenu.addItem(withTitle: "全部显示", action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: "退出 Finder X", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenuItem.submenu = appMenu
+        mainMenu.addItem(appMenuItem)
+
+        // File Menu
+        let fileMenuItem = NSMenuItem()
+        let fileMenu = NSMenu(title: "文件")
+        fileMenu.addItem(withTitle: "新建文件夹", action: #selector(menuNewFolder), keyEquivalent: "n")
+        fileMenu.addItem(withTitle: "新建文本文档 (.txt)", action: #selector(menuNewTextFile), keyEquivalent: "")
+        fileMenu.addItem(.separator())
+        let spotlightItem = fileMenu.addItem(withTitle: "聚焦搜索...", action: #selector(menuSpotlightSearch), keyEquivalent: "f")
+        spotlightItem.keyEquivalentModifierMask = [.command, .shift]
+        fileMenu.addItem(withTitle: "刷新当前分区", action: #selector(menuRefresh), keyEquivalent: "r")
+        fileMenu.addItem(withTitle: "在终端中打开", action: #selector(menuOpenTerminal), keyEquivalent: "t")
+        fileMenu.addItem(withTitle: "在编辑器打开", action: #selector(menuOpenEditor), keyEquivalent: "e")
+        fileMenu.addItem(.separator())
+        fileMenu.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        fileMenuItem.submenu = fileMenu
+        mainMenu.addItem(fileMenuItem)
+
+        // Edit Menu
+        let editMenuItem = NSMenuItem()
+        let editMenu = NSMenu(title: "编辑")
+        editMenu.addItem(withTitle: "剪切", action: #selector(menuCut), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "复制", action: #selector(menuCopy), keyEquivalent: "c")
+        let copyPathItem = editMenu.addItem(withTitle: "复制路径 (Copy Path)", action: #selector(menuCopyPath), keyEquivalent: "c")
+        copyPathItem.keyEquivalentModifierMask = [.command, .option]
+        editMenu.addItem(withTitle: "粘贴", action: #selector(menuPaste), keyEquivalent: "v")
+        editMenu.addItem(.separator())
+        editMenu.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editMenuItem.submenu = editMenu
+        mainMenu.addItem(editMenuItem)
+
+        // View Menu
+        let viewMenuItem = NSMenuItem()
+        let viewMenu = NSMenu(title: "显示")
+        viewMenu.addItem(withTitle: "显示/隐藏侧边栏", action: #selector(menuToggleSidebar), keyEquivalent: "s")
+        viewMenu.addItem(withTitle: "重置均分四分区", action: #selector(menuEqualSplit), keyEquivalent: "0")
+        let hiddenItem = viewMenu.addItem(withTitle: "显示/隐藏隐藏文件", action: #selector(menuToggleHidden), keyEquivalent: ".")
+        hiddenItem.keyEquivalentModifierMask = [.command, .shift]
+        viewMenuItem.submenu = viewMenu
+        mainMenu.addItem(viewMenuItem)
+
+        // Go Menu
+        let goMenuItem = NSMenuItem()
+        let goMenu = NSMenu(title: "前往")
+        goMenu.addItem(withTitle: "后退", action: #selector(menuGoBack), keyEquivalent: "[")
+        goMenu.addItem(withTitle: "前进", action: #selector(menuGoForward), keyEquivalent: "]")
+        goMenu.addItem(withTitle: "上级目录", action: #selector(menuGoUp), keyEquivalent: String(UnicodeScalar(NSUpArrowFunctionKey)!))
+        goMenu.addItem(withTitle: "编辑路径栏", action: #selector(menuEditPath), keyEquivalent: "l")
+        goMenuItem.submenu = goMenu
+        mainMenu.addItem(goMenuItem)
+
+        NSApp.mainMenu = mainMenu
+    }
+
+    private var activePane: FilePaneViewController? {
+        mainWindowController?.quadGridVC.activePane
+    }
+
+    @objc private func menuOpenSettings() {
+        SettingsWindowController.shared.showSettings()
+    }
+
+    @objc private func menuNewFolder() {
+        guard let pane = activePane else { return }
+        pane.createNewItem(template: .folder, in: pane.currentDirectory)
+    }
+
+    @objc private func menuNewTextFile() {
+        guard let pane = activePane else { return }
+        pane.createNewItem(template: .plainText, in: pane.currentDirectory)
+    }
+
+    @objc private func menuSpotlightSearch() {
+        mainWindowController?.openSpotlightSearchAction()
+    }
+
+    @objc private func menuRefresh() { activePane?.refreshDirectory() }
+    @objc private func menuOpenTerminal() { mainWindowController?.openTerminalAction() }
+    @objc private func menuOpenEditor() { mainWindowController?.openEditorAction() }
+
+    @objc private func menuCut() {
+        guard let pane = activePane else { return }
+        let items = pane.selectedFileItems()
+        if !items.isEmpty { pane.cutItems(items) }
+    }
+
+    @objc private func menuCopy() {
+        guard let pane = activePane else { return }
+        let items = pane.selectedFileItems()
+        if !items.isEmpty { pane.copyItems(items) }
+    }
+
+    @objc private func menuCopyPath() {
+        mainWindowController?.copyPathAction()
+    }
+
+    @objc private func menuPaste() {
+        guard let pane = activePane else { return }
+        pane.pasteIntoDirectory(pane.currentDirectory)
+    }
+
+    @objc private func menuToggleSidebar() { mainWindowController?.toggleSidebarAction() }
+    @objc private func menuEqualSplit() { mainWindowController?.equalSplitAction() }
+    @objc private func menuToggleHidden() { activePane?.toggleHiddenFiles() }
+    @objc private func menuGoBack() { activePane?.goBack() }
+    @objc private func menuGoForward() { activePane?.goForward() }
+    @objc private func menuGoUp() { activePane?.goUp() }
+    @objc private func menuEditPath() { activePane?.beginEditingPathBar() }
+}

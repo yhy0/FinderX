@@ -1,0 +1,413 @@
+import AppKit
+import Foundation
+
+extension Notification.Name {
+    static let appSettingsDidChange = Notification.Name("FinderX.appSettingsDidChange")
+}
+
+enum EnterKeyAction: String, CaseIterable {
+    case rename
+    case open
+
+    var title: String {
+        switch self {
+        case .rename: return L("重命名", "Rename")
+        case .open: return L("打开", "Open")
+        }
+    }
+}
+
+enum BackspaceKeyAction: String, CaseIterable {
+    case moveToTrash
+    case goUp
+    case none
+
+    var title: String {
+        switch self {
+        case .moveToTrash: return L("删除（移到废纸篓）", "Delete (Move to Trash)")
+        case .goUp: return L("返回上级目录", "Go to Parent Folder")
+        case .none: return L("无操作", "Do Nothing")
+        }
+    }
+}
+
+enum AppBackgroundMaterial: String, CaseIterable {
+    case liquidGlass
+    case frostedGlass
+    case solid
+
+    var title: String {
+        switch self {
+        case .liquidGlass:
+            if #available(macOS 26.0, *) {
+                return L("原生液态玻璃 (Liquid Glass)", "Liquid Glass (macOS 26+)")
+            } else {
+                return L("液态玻璃（当前系统自动降级为毛玻璃）", "Liquid Glass (Auto Frosted on this macOS)")
+            }
+        case .frostedGlass:
+            return L("经典毛玻璃 (Frosted Glass)", "Classic Frosted Glass")
+        case .solid:
+            return L("纯色背景 (Solid)", "Solid Background")
+        }
+    }
+}
+
+enum AppFontWeight: String, CaseIterable {
+    case light
+    case regular
+    case medium
+    case semibold
+    case bold
+
+    var title: String {
+        switch self {
+        case .light: return L("细体 (Light)", "Light")
+        case .regular: return L("常规 (Regular)", "Regular")
+        case .medium: return L("中等 (Medium)", "Medium")
+        case .semibold: return L("半粗 (Semibold)", "Semibold")
+        case .bold: return L("粗体 (Bold)", "Bold")
+        }
+    }
+
+    var nsWeight: NSFont.Weight {
+        switch self {
+        case .light: return .light
+        case .regular: return .regular
+        case .medium: return .medium
+        case .semibold: return .semibold
+        case .bold: return .bold
+        }
+    }
+
+    var fontManagerWeight: Int {
+        switch self {
+        case .light: return 3
+        case .regular: return 5
+        case .medium: return 6
+        case .semibold: return 8
+        case .bold: return 9
+        }
+    }
+}
+
+final class AppSettings {
+    static let shared = AppSettings()
+    static let bundleIdentifier = "com.local.FinderX"
+    static let availableFontSizes: [CGFloat] = [11, 12, 13, 14, 15, 16, 18, 20]
+
+    static let knownTerminalPaths: [String] = [
+        "/Applications/Warp.app",
+        "/Applications/iTerm.app",
+        "/Applications/Ghostty.app",
+        "/Applications/WezTerm.app",
+        "/Applications/Alacritty.app",
+        "/Applications/kitty.app",
+        "/Applications/Hyper.app",
+        "/System/Applications/Utilities/Terminal.app"
+    ]
+
+    static let knownEditorPaths: [String] = [
+        "/Applications/Visual Studio Code.app",
+        "/Applications/Cursor.app",
+        "/Applications/Antigravity.app",
+        "/Applications/Zed.app",
+        "/Applications/Windsurf.app",
+        "/Applications/Trae.app",
+        "/Applications/Sublime Text.app",
+        "/Applications/Xcode.app",
+        "/Applications/IntelliJ IDEA.app",
+        "/Applications/PyCharm.app",
+        "/Applications/WebStorm.app",
+        "/Applications/GoLand.app",
+        "/System/Applications/TextEdit.app"
+    ]
+
+    private let defaults = UserDefaults.standard
+
+    private enum Keys {
+        static let enterKeyAction = "FinderX.enterKeyAction"
+        static let backspaceKeyAction = "FinderX.backspaceKeyAction"
+        static let confirmBeforeTrash = "FinderX.confirmBeforeTrash"
+        static let calculateFolderSizes = "FinderX.calculateFolderSizes"
+        static let autoSwitchFromFinder = "FinderX.autoSwitchFromFinder"
+        static let showHiddenFilesGlobal = "FinderX.showHiddenFilesGlobal"
+        static let fontFamilyName = "FinderX.fontFamilyName"
+        static let fontSize = "FinderX.fontSize"
+        static let fontWeight = "FinderX.fontWeight"
+        static let terminalAppPath = "FinderX.terminalAppPath"
+        static let editorAppPath = "FinderX.editorAppPath"
+        static let language = "FinderX.language"
+        static let backgroundMaterial = "FinderX.backgroundMaterial"
+        static let glassTranslucency = "FinderX.glassTranslucency"
+    }
+
+    private init() {
+        let defaultTerminal = Self.firstExistingPath(Self.knownTerminalPaths) ?? "/System/Applications/Utilities/Terminal.app"
+        let defaultEditor = Self.firstExistingPath(Self.knownEditorPaths) ?? "/System/Applications/TextEdit.app"
+        let defaultMaterial: AppBackgroundMaterial
+        if #available(macOS 26.0, *) {
+            defaultMaterial = .liquidGlass
+        } else {
+            defaultMaterial = .frostedGlass
+        }
+
+        defaults.register(defaults: [
+            Keys.enterKeyAction: EnterKeyAction.rename.rawValue,
+            Keys.backspaceKeyAction: BackspaceKeyAction.moveToTrash.rawValue,
+            Keys.confirmBeforeTrash: true,
+            Keys.calculateFolderSizes: false,
+            Keys.autoSwitchFromFinder: false,
+            Keys.showHiddenFilesGlobal: true,
+            Keys.fontFamilyName: "",
+            Keys.fontSize: 13.0,
+            Keys.fontWeight: AppFontWeight.regular.rawValue,
+            Keys.terminalAppPath: defaultTerminal,
+            Keys.editorAppPath: defaultEditor,
+            Keys.language: AppLanguage.zhHans.rawValue,
+            Keys.backgroundMaterial: defaultMaterial.rawValue,
+            Keys.glassTranslucency: 0.55
+        ])
+    }
+
+    static func firstExistingPath(_ candidates: [String]) -> String? {
+        candidates.first { FileManager.default.fileExists(atPath: $0) }
+    }
+
+    static func installedApps(from candidates: [String], ensuring currentPath: String) -> [String] {
+        var result = candidates.filter { FileManager.default.fileExists(atPath: $0) }
+        if !currentPath.isEmpty && FileManager.default.fileExists(atPath: currentPath) && !result.contains(currentPath) {
+            result.insert(currentPath, at: 0)
+        }
+        return result
+    }
+
+    var enterKeyAction: EnterKeyAction {
+        get { EnterKeyAction(rawValue: defaults.string(forKey: Keys.enterKeyAction) ?? "") ?? .rename }
+        set {
+            defaults.set(newValue.rawValue, forKey: Keys.enterKeyAction)
+            notifyChanged()
+        }
+    }
+
+    var backspaceKeyAction: BackspaceKeyAction {
+        get { BackspaceKeyAction(rawValue: defaults.string(forKey: Keys.backspaceKeyAction) ?? "") ?? .moveToTrash }
+        set {
+            defaults.set(newValue.rawValue, forKey: Keys.backspaceKeyAction)
+            notifyChanged()
+        }
+    }
+
+    var confirmBeforeTrash: Bool {
+        get { defaults.bool(forKey: Keys.confirmBeforeTrash) }
+        set {
+            defaults.set(newValue, forKey: Keys.confirmBeforeTrash)
+            notifyChanged()
+        }
+    }
+
+    var calculateFolderSizes: Bool {
+        get { defaults.bool(forKey: Keys.calculateFolderSizes) }
+        set {
+            defaults.set(newValue, forKey: Keys.calculateFolderSizes)
+            notifyChanged()
+        }
+    }
+
+    var autoSwitchFromFinder: Bool {
+        get { defaults.bool(forKey: Keys.autoSwitchFromFinder) }
+        set {
+            defaults.set(newValue, forKey: Keys.autoSwitchFromFinder)
+            notifyChanged()
+        }
+    }
+
+    var showHiddenFilesGlobal: Bool {
+        get { defaults.bool(forKey: Keys.showHiddenFilesGlobal) }
+        set {
+            defaults.set(newValue, forKey: Keys.showHiddenFilesGlobal)
+            notifyChanged()
+        }
+    }
+
+    var terminalAppPath: String {
+        get { defaults.string(forKey: Keys.terminalAppPath) ?? "/System/Applications/Utilities/Terminal.app" }
+        set {
+            defaults.set(newValue, forKey: Keys.terminalAppPath)
+            notifyChanged()
+        }
+    }
+
+    var editorAppPath: String {
+        get { defaults.string(forKey: Keys.editorAppPath) ?? "/System/Applications/TextEdit.app" }
+        set {
+            defaults.set(newValue, forKey: Keys.editorAppPath)
+            notifyChanged()
+        }
+    }
+
+    var language: AppLanguage {
+        get { AppLanguage(rawValue: defaults.string(forKey: Keys.language) ?? "") ?? .zhHans }
+        set {
+            defaults.set(newValue.rawValue, forKey: Keys.language)
+            notifyChanged()
+        }
+    }
+
+    var backgroundMaterial: AppBackgroundMaterial {
+        get { AppBackgroundMaterial(rawValue: defaults.string(forKey: Keys.backgroundMaterial) ?? "") ?? .liquidGlass }
+        set {
+            defaults.set(newValue.rawValue, forKey: Keys.backgroundMaterial)
+            notifyChanged()
+        }
+    }
+
+    /// 0.0 (more solid / higher contrast) ... 1.0 (more transparent / glassy)
+    var glassTranslucency: CGFloat {
+        get {
+            let val = CGFloat(defaults.double(forKey: Keys.glassTranslucency))
+            return max(0.0, min(1.0, val))
+        }
+        set {
+            defaults.set(Double(max(0.0, min(1.0, newValue))), forKey: Keys.glassTranslucency)
+            notifyChanged()
+        }
+    }
+
+    var fontFamilyName: String {
+        get { defaults.string(forKey: Keys.fontFamilyName) ?? "" }
+        set {
+            defaults.set(newValue, forKey: Keys.fontFamilyName)
+            notifyChanged()
+        }
+    }
+
+    var fontSize: CGFloat {
+        get {
+            let val = CGFloat(defaults.double(forKey: Keys.fontSize))
+            return max(10, min(22, val > 0 ? val : 13))
+        }
+        set {
+            defaults.set(Double(max(10, min(22, newValue))), forKey: Keys.fontSize)
+            notifyChanged()
+        }
+    }
+
+    var fontWeight: AppFontWeight {
+        get { AppFontWeight(rawValue: defaults.string(forKey: Keys.fontWeight) ?? "") ?? .regular }
+        set {
+            defaults.set(newValue.rawValue, forKey: Keys.fontWeight)
+            notifyChanged()
+        }
+    }
+
+    var listRowHeight: CGFloat {
+        max(22, ceil(fontSize + 10))
+    }
+
+    func resetFontToDefault() {
+        defaults.set("", forKey: Keys.fontFamilyName)
+        defaults.set(13.0, forKey: Keys.fontSize)
+        defaults.set(AppFontWeight.regular.rawValue, forKey: Keys.fontWeight)
+        notifyChanged()
+    }
+
+    func listFont(sizeDelta: CGFloat = 0, monospacedDigits: Bool = false) -> NSFont {
+        let targetSize = max(10, fontSize + sizeDelta)
+        let weight = fontWeight
+
+        if fontFamilyName.isEmpty {
+            if monospacedDigits {
+                return NSFont.monospacedDigitSystemFont(ofSize: targetSize, weight: weight.nsWeight)
+            }
+            return NSFont.systemFont(ofSize: targetSize, weight: weight.nsWeight)
+        }
+
+        let traits: NSFontTraitMask = (weight == .bold || weight == .semibold) ? .boldFontMask : []
+        if let fmFont = NSFontManager.shared.font(
+            withFamily: fontFamilyName,
+            traits: traits,
+            weight: weight.fontManagerWeight,
+            size: targetSize
+        ) {
+            return fmFont
+        }
+
+        let desc = NSFontDescriptor(fontAttributes: [
+            .family: fontFamilyName,
+            .traits: [NSFontDescriptor.TraitKey.weight: weight.nsWeight]
+        ])
+        if let descFont = NSFont(descriptor: desc, size: targetSize) {
+            return descFont
+        }
+
+        return NSFont.systemFont(ofSize: targetSize, weight: weight.nsWeight)
+    }
+
+    private func notifyChanged() {
+        NotificationCenter.default.post(name: .appSettingsDidChange, object: nil)
+    }
+
+    // MARK: - Default File Viewer (NSFileViewer) Integration
+
+    func isDefaultFileViewer() -> Bool {
+        let output = runDefaults(arguments: ["read", "-g", "NSFileViewer"])
+        return output?.trimmingCharacters(in: .whitespacesAndNewlines) == Self.bundleIdentifier
+    }
+
+    func setAsDefaultFileViewer(_ enabled: Bool) {
+        if enabled {
+            _ = runDefaults(arguments: ["write", "-g", "NSFileViewer", "-string", Self.bundleIdentifier])
+            _ = runDefaults(arguments: [
+                "write", "com.apple.LaunchServices/com.apple.launchservices.secure",
+                "LSHandlers", "-array-add",
+                "{LSHandlerContentType=public.folder;LSHandlerRoleAll=\(Self.bundleIdentifier);}"
+            ])
+        } else {
+            _ = runDefaults(arguments: ["delete", "-g", "NSFileViewer"])
+        }
+        notifyChanged()
+    }
+
+    @discardableResult
+    private func runDefaults(arguments: [String]) -> String? {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/defaults")
+        proc.arguments = arguments
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = Pipe()
+        do {
+            try proc.run()
+            proc.waitUntilExit()
+            guard proc.terminationStatus == 0 else { return nil }
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            return String(data: data, encoding: .utf8)
+        } catch {
+            return nil
+        }
+    }
+
+    // MARK: - Full Disk Access Check
+
+    func hasFullDiskAccess() -> Bool {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let probePaths = [
+            "\(home)/Library/Application Support/com.apple.TCC/TCC.db",
+            "/Library/Application Support/com.apple.TCC/TCC.db",
+            "\(home)/Library/Safari/Bookmarks.plist",
+            "\(home)/Library/Mail"
+        ]
+        for path in probePaths {
+            if FileManager.default.isReadableFile(atPath: path) {
+                return true
+            }
+        }
+        return false
+    }
+
+    func openFullDiskAccessSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+}
