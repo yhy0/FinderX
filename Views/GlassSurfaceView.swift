@@ -2,8 +2,8 @@ import AppKit
 import Foundation
 
 /// Shared glass surface component used by both the left sidebar and all 4 file panes.
-/// Supports macOS 26+ native Liquid Glass (NSGlassEffectView), macOS 13+ Frosted Glass (NSVisualEffectView),
-/// and Solid background, plus live translucency/tint intensity adjustment.
+/// Uses runtime lookup for macOS 26+ NSGlassEffectView so it compiles cleanly on macOS 15 SDKs (GitHub Actions)
+/// while still rendering native Liquid Glass on macOS 26+ and falling back to NSVisualEffectView on macOS 13-15.
 final class GlassSurfaceView: NSView {
     private var effectView: NSView?
     private let tintOverlay = NSView()
@@ -40,10 +40,15 @@ final class GlassSurfaceView: NSView {
 
         switch material {
         case .liquidGlass:
-            if #available(macOS 26.0, *) {
-                let glass = NSGlassEffectView()
-                glass.cornerRadius = currentCornerRadius
-                glass.style = clarity > 0.65 ? .clear : .regular
+            if #available(macOS 26.0, *),
+               let glassClass = NSClassFromString("NSGlassEffectView") as? NSView.Type {
+                let glass = glassClass.init(frame: .zero)
+                if glass.responds(to: NSSelectorFromString("setCornerRadius:")) {
+                    glass.setValue(NSNumber(value: Double(currentCornerRadius)), forKey: "cornerRadius")
+                }
+                if glass.responds(to: NSSelectorFromString("setStyle:")) {
+                    glass.setValue(NSNumber(value: clarity > 0.65 ? 1 : 0), forKey: "style")
+                }
                 effectView = glass
             } else {
                 effectView = makeFrostedView()
