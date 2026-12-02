@@ -15,6 +15,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Run regression tests
         run: swift test
@@ -65,23 +67,61 @@ jobs:
           TAG: ${{ steps.meta.outputs.tag }}
           NOTES: ${{ runner.temp }}/FinderX-release-notes.md
         run: |
-          gh api "repos/$GITHUB_REPOSITORY/releases/generate-notes" \
-            -f "tag_name=$TAG" --jq .body > "$NOTES"
           python3 - <<'PY'
           import hashlib
           import json
           import os
+          import subprocess
           from pathlib import Path
 
           tag = os.environ["TAG"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+
+          tags_out = subprocess.check_output(
+              ["git", "tag", "--list", "v*", "--sort=-version:refname"],
+              text=True,
+          ).splitlines()
+          prev_tag = next((t for t in tags_out if t != tag), None)
+          rev_range = f"{prev_tag}..{tag}" if prev_tag else tag
+
+          raw_log = subprocess.check_output(
+              ["git", "log", "--no-merges", "--format=%h%x1f%s%x1f%b%x1e", rev_range],
+              text=True,
+          )
+          lines = [f"## 更新内容 ({tag})"]
+          entries = [e.strip() for e in raw_log.split("\x1e") if e.strip()]
+          if entries:
+              lines.append("")
+              for entry in entries:
+                  parts = entry.split("\x1f")
+                  short_sha = parts[0].strip()
+                  subject = parts[1].strip() if len(parts) > 1 else ""
+                  body = parts[2].strip() if len(parts) > 2 else ""
+                  lines.append(f"- {subject} (`{short_sha}`)")
+                  for b_line in body.splitlines():
+                      stripped = b_line.strip()
+                      if stripped.startswith("- "):
+                          lines.append(f"  {stripped}")
+          else:
+              lines.append("")
+              lines.append("- 常规维护与构建更新")
+
+          if prev_tag:
+              lines.append("")
+              lines.append(f"**Full Changelog**: https://github.com/{repo}/compare/{prev_tag}...{tag}")
+
+          notes_text = "\n".join(lines) + "\n"
+          notes_path = Path(os.environ["NOTES"])
+          notes_path.write_text(notes_text, encoding="utf-8")
+
           dist = Path("dist")
           assets = []
           for filename in sorted(dist.glob(f"Finder-X-{tag}-macOS-universal.*")):
               with filename.open("rb") as file:
                   digest = "sha256:" + hashlib.file_digest(file, "sha256").hexdigest()
               assets.append({"name": filename.name, "digest": digest})
-          manifest = {"tag_name": tag, "body": Path(os.environ["NOTES"]).read_text(), "assets": assets}
-          (dist / "FinderX-update.json").write_text(json.dumps(manifest, ensure_ascii=False))
+          manifest = {"tag_name": tag, "body": notes_text, "assets": assets}
+          (dist / "FinderX-update.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
           PY
 
       - name: Create GitHub Release

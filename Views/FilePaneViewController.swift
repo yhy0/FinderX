@@ -429,8 +429,8 @@ final class FilePaneViewController: NSViewController,
         outlineView.target = self
         outlineView.doubleAction = #selector(handleDoubleClick)
         outlineView.registerForDraggedTypes([.fileURL])
-        outlineView.setDraggingSourceOperationMask([.move, .copy], forLocal: true)
-        outlineView.setDraggingSourceOperationMask([.copy, .move], forLocal: false)
+        outlineView.setDraggingSourceOperationMask([.move, .copy, .link, .generic], forLocal: true)
+        outlineView.setDraggingSourceOperationMask([.copy, .move, .link, .generic], forLocal: false)
 
         outlineView.onActivate = { [weak self] in
             guard let self = self else { return }
@@ -1366,9 +1366,11 @@ final class FilePaneViewController: NSViewController,
 
     func outlineView(_ outlineView: NSOutlineView, child index: Int, ofItem item: Any?) -> Any {
         guard let node = item as? FileNode else {
+            guard index >= 0 && index < rootNodes.count else { return NSNull() }
             return rootNodes[index]
         }
-        return node.children![index]
+        guard let children = node.children, index >= 0 && index < children.count else { return NSNull() }
+        return children[index]
     }
 
     func outlineView(_ outlineView: NSOutlineView, isItemExpandable item: Any) -> Bool {
@@ -1383,10 +1385,19 @@ final class FilePaneViewController: NSViewController,
         setSort(column: col, ascending: desc.ascending)
     }
 
-    // Drag & Drop Source
+    // Drag & Drop Source (Full Cross-App Compatibility: SSH clients, Terminals, Browsers, Finder)
     func outlineView(_ outlineView: NSOutlineView, pasteboardWriterForItem item: Any) -> NSPasteboardWriting? {
         guard let node = item as? FileNode else { return nil }
-        return node.item.url as NSURL
+        return node.item.url.standardizedFileURL as NSURL
+    }
+
+    func outlineView(_ outlineView: NSOutlineView, draggingSession session: NSDraggingSession, willBeginAt screenPoint: NSPoint, forItems draggedItems: [Any]) {
+        let paths = draggedItems.compactMap { ($0 as? FileNode)?.item.url.standardizedFileURL.path }
+        guard !paths.isEmpty else { return }
+        let legacyFilenamesType = NSPasteboard.PasteboardType("NSFilenamesPboardType")
+        session.draggingPasteboard.addTypes([legacyFilenamesType, .string], owner: nil)
+        session.draggingPasteboard.setPropertyList(paths, forType: legacyFilenamesType)
+        session.draggingPasteboard.setString(paths.joined(separator: "\n"), forType: .string)
     }
 
     // Drag & Drop Destination
