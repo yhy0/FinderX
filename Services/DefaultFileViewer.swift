@@ -19,12 +19,12 @@ enum LegacyFolderHandlers {
 
     static func clean(bundleID: String, domain: String = Self.domain) throws {
         let response = try defaults(["export", domain, "-"])
-        guard response.status == 0 else { throw preferenceError() }
-        let plist = try PropertyListSerialization.propertyList(from: response.data, format: nil)
-        guard let dictionary = plist as? [String: Any], let rawHandlers = dictionary["LSHandlers"] else { return }
-        guard let handlers = rawHandlers as? [[String: Any]] else { throw preferenceError() }
-        let cleaned = removing(bundleID, from: handlers)
-        if NSArray(array: cleaned) == NSArray(array: handlers) { return }
+        guard response.status == 0, !response.data.isEmpty else { return }
+        guard let plist = try? PropertyListSerialization.propertyList(from: response.data, format: nil),
+              let dictionary = plist as? [String: Any],
+              let rawHandlers = dictionary["LSHandlers"] as? [[String: Any]] else { return }
+        let cleaned = removing(bundleID, from: rawHandlers)
+        if NSArray(array: cleaned) == NSArray(array: rawHandlers) { return }
         let xml = try PropertyListSerialization.data(fromPropertyList: cleaned, format: .xml, options: 0)
         try write(["write", domain, "LSHandlers", String(decoding: xml, as: UTF8.self)])
     }
@@ -59,7 +59,20 @@ enum DefaultFileViewer {
     private static let previousHandlerKey = "FinderX.PreviousFolderHandler"
 
     static var isEnabled: Bool {
-        sameBundleID(currentHandler) || sameBundleID(legacyHandler)
+        sameBundleID(legacyHandler)
+    }
+
+    static var activeViewerDisplayName: String {
+        guard let bundleID = legacyHandler, !bundleID.isEmpty else {
+            return L("访达（系统默认）", "Finder (System Default)")
+        }
+        if sameBundleID(bundleID) {
+            return "Finder X"
+        }
+        if let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
+            return FileManager.default.displayName(atPath: appURL.path)
+        }
+        return bundleID
     }
 
     static func setEnabled(_ enabled: Bool) async throws {
@@ -70,19 +83,32 @@ enum DefaultFileViewer {
         if enabled {
             if !sameBundleID(currentHandler) {
                 defaults.set(currentHandler, forKey: previousHandlerKey)
-                try await workspace.setDefaultApplication(at: Bundle.main.bundleURL, toOpen: .folder)
+                let appURL = Bundle.main.bundleURL
+                if FileManager.default.fileExists(atPath: appURL.path) {
+                    try? await workspace.setDefaultApplication(at: appURL, toOpen: .folder)
+                }
+            }
+            if !sameBundleID(currentHandler) {
+                try? LegacyFolderHandlers.write([
+                    "write", LegacyFolderHandlers.domain, "LSHandlers", "-array-add",
+                    "{LSHandlerContentType=\"public.folder\";LSHandlerRoleAll=\"\(bundleID)\";}"
+                ])
             }
             try LegacyFolderHandlers.write(["write", "-g", "NSFileViewer", "-string", bundleID])
         } else {
             if sameBundleID(currentHandler) {
                 let previous = defaults.string(forKey: previousHandlerKey)
                     .flatMap(workspace.urlForApplication(withBundleIdentifier:))
+                    .flatMap { FileManager.default.fileExists(atPath: $0.path) ? $0 : nil }
                 let finder = URL(fileURLWithPath: "/System/Library/CoreServices/Finder.app", isDirectory: true)
-                try await workspace.setDefaultApplication(at: previous ?? finder, toOpen: .folder)
+                let target = previous ?? finder
+                if (try? await workspace.setDefaultApplication(at: target, toOpen: .folder)) == nil, target != finder {
+                    try? await workspace.setDefaultApplication(at: finder, toOpen: .folder)
+                }
             }
-            try LegacyFolderHandlers.clean(bundleID: bundleID)
+            try? LegacyFolderHandlers.clean(bundleID: bundleID)
             if sameBundleID(legacyHandler) {
-                try LegacyFolderHandlers.write(["delete", "-g", "NSFileViewer"])
+                try? LegacyFolderHandlers.write(["delete", "-g", "NSFileViewer"])
             }
             defaults.removeObject(forKey: previousHandlerKey)
         }

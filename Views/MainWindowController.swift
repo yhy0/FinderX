@@ -32,9 +32,24 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         static let settings = NSToolbarItem.Identifier("settings")
     }
 
+    private static let frameAutosaveName = "FinderXMainWindow"
+
+    private static func adaptiveInitialFrame() -> NSRect {
+        guard let visible = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame else {
+            return NSRect(x: 0, y: 0, width: 1360, height: 860)
+        }
+        let width = floor(max(1120, min(visible.width - 48, visible.width * 0.84)))
+        let height = floor(max(720, min(visible.height - 40, visible.height * 0.86)))
+        let x = floor(visible.origin.x + (visible.width - width) / 2)
+        let y = floor(visible.origin.y + (visible.height - height) / 2)
+        return NSRect(x: x, y: y, width: width, height: height)
+    }
+
     init() {
+        let hasSavedFrame = UserDefaults.standard.string(forKey: "NSWindow Frame \(Self.frameAutosaveName)") != nil
+        let initialRect = Self.adaptiveInitialFrame()
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 1360, height: 860),
+            contentRect: initialRect,
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
@@ -45,8 +60,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         window.backgroundColor = .clear
         window.minSize = NSSize(width: 840, height: 520)
         window.toolbarStyle = .unified
-        window.center()
-        window.setFrameAutosaveName("FinderXMainWindow")
+        if !hasSavedFrame {
+            window.setFrame(initialRect, display: false)
+        }
+        window.setFrameAutosaveName(Self.frameAutosaveName)
 
         super.init(window: window)
         window.delegate = self
@@ -465,7 +482,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
     @objc private func sortColumnToolbarAction(_ sender: NSMenuItem) {
         guard let col = sender.representedObject as? FileSortColumn else { return }
         let pane = quadGridVC.activePane
-        let asc = (pane.sortColumn == col) ? !pane.sortAscending : true
+        let defaultAsc = (col != .dateModified && col != .size)
+        let asc = (pane.sortColumn == col) ? !pane.sortAscending : defaultAsc
         pane.setSort(column: col, ascending: asc)
     }
 
