@@ -6,12 +6,16 @@ private final class SidebarTableView: NSTableView {
 
     override func draggingExited(_ sender: NSDraggingInfo?) {
         onDraggingEnded?()
-        super.draggingExited(sender)
+        if NSTableView.instancesRespond(to: #selector(NSDraggingDestination.draggingExited(_:))) {
+            super.draggingExited(sender)
+        }
     }
 
     override func draggingEnded(_ sender: NSDraggingInfo) {
         onDraggingEnded?()
-        super.draggingEnded(sender)
+        if NSTableView.instancesRespond(to: #selector(NSDraggingDestination.draggingEnded(_:))) {
+            super.draggingEnded(sender)
+        }
     }
 }
 
