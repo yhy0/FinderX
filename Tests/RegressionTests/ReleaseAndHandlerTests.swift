@@ -44,4 +44,129 @@ final class ReleaseAndHandlerTests: XCTestCase {
             original[2], original[3], original[4]
         ])
     }
+
+    @MainActor
+    func testTakeoverRestoresThePreviousFolderAndRevealAppsAfterRetry() async throws {
+        let fixture = ViewerFixture(folder: "com.apple.finder", reveal: "com.example.OtherViewer")
+        defer { fixture.removePreferences() }
+        fixture.folder.acceptsChanges = false
+
+        do {
+            try await fixture.viewer.setEnabled(true)
+            XCTFail("The folder handler did not change")
+        } catch {
+            XCTAssertTrue(fixture.viewer.status.isRevealEnabled)
+            XCTAssertEqual(fixture.viewer.status.folder, "com.apple.finder")
+            XCTAssertEqual(fixture.viewer.status.reveal, fixture.bundleID)
+        }
+
+        fixture.folder.acceptsChanges = true
+        try await fixture.viewer.setEnabled(true)
+        XCTAssertTrue(fixture.viewer.status.isRevealEnabled)
+        XCTAssertEqual(fixture.viewer.status.folder, fixture.bundleID)
+
+        try await fixture.viewer.setEnabled(false)
+        XCTAssertEqual(fixture.viewer.status.folder, "com.apple.finder")
+        XCTAssertEqual(fixture.viewer.status.reveal, "com.example.OtherViewer")
+    }
+
+    @MainActor
+    func testMacOSFolderRejectionLeavesFileRevealEnabledAndCanBeRestored() async throws {
+        let fixture = ViewerFixture(folder: "com.apple.finder", reveal: "com.example.OtherViewer")
+        defer { fixture.removePreferences() }
+        fixture.folder.writeError = NSError(domain: NSCocoaErrorDomain, code: NSFileReadUnknownError, userInfo: [
+            NSUnderlyingErrorKey: NSError(domain: NSOSStatusErrorDomain, code: -50)
+        ])
+
+        try await fixture.viewer.setEnabled(true)
+        XCTAssertTrue(fixture.viewer.status.isRevealEnabled)
+        XCTAssertTrue(fixture.viewer.status.folderChangeRejected)
+        XCTAssertEqual(fixture.viewer.status.folder, "com.apple.finder")
+
+        try await fixture.viewer.setEnabled(false)
+        XCTAssertFalse(fixture.viewer.status.folderChangeRejected)
+        XCTAssertEqual(fixture.viewer.status.reveal, "com.example.OtherViewer")
+    }
+
+    @MainActor
+    func testFolderCancellationIsReportedAsAnError() async throws {
+        let fixture = ViewerFixture(folder: "com.apple.finder", reveal: nil)
+        defer { fixture.removePreferences() }
+        fixture.folder.writeError = CocoaError(.userCancelled)
+
+        do {
+            try await fixture.viewer.setEnabled(true)
+            XCTFail("A cancelled change should be reported")
+        } catch {
+            XCTAssertTrue(fixture.viewer.status.isRevealEnabled)
+            XCTAssertFalse(fixture.viewer.status.folderChangeRejected)
+        }
+    }
+
+    @MainActor
+    func testRestoreKeepsChangesMadeByAnotherAppAndRemovesFormerlyUnsetRevealOverride() async throws {
+        let fixture = ViewerFixture(folder: "com.apple.finder", reveal: nil)
+        defer { fixture.removePreferences() }
+        try await fixture.viewer.setEnabled(true)
+
+        fixture.folder.value = "com.example.NewFolderHandler"
+        try await fixture.viewer.setEnabled(false)
+
+        XCTAssertEqual(fixture.viewer.status.folder, "com.example.NewFolderHandler")
+        XCTAssertNil(fixture.viewer.status.reveal)
+    }
+
+    @MainActor
+    func testFailedRestoreKeepsOriginalAssociationForRetry() async throws {
+        let fixture = ViewerFixture(folder: "com.example.OriginalFolderHandler", reveal: nil)
+        defer { fixture.removePreferences() }
+        try await fixture.viewer.setEnabled(true)
+        fixture.folder.acceptsChanges = false
+
+        do {
+            try await fixture.viewer.setEnabled(false)
+            XCTFail("The folder handler did not restore")
+        } catch {
+            XCTAssertEqual(fixture.viewer.status.folder, fixture.bundleID)
+            XCTAssertNil(fixture.viewer.status.reveal)
+        }
+
+        fixture.folder.acceptsChanges = true
+        try await fixture.viewer.setEnabled(false)
+        XCTAssertEqual(fixture.viewer.status.folder, "com.example.OriginalFolderHandler")
+    }
+}
+
+@MainActor
+private final class ViewerFixture {
+    final class Handler {
+        var value: String?
+        var acceptsChanges = true
+        var writeError: Error?
+
+        init(_ value: String?) { self.value = value }
+
+        func association(key: String) -> DefaultFileViewer.Association {
+            DefaultFileViewer.Association(previousKey: key, read: { self.value }, write: { value in
+                if let writeError = self.writeError { throw writeError }
+                if self.acceptsChanges { self.value = value }
+            })
+        }
+    }
+
+    let bundleID = "com.example.FinderX"
+    let folder: Handler
+    let viewer: DefaultFileViewer
+    private let suiteName = "FinderXTests.Viewer.\(UUID())"
+    private let defaults: UserDefaults
+
+    init(folder: String?, reveal: String?) {
+        self.folder = Handler(folder)
+        defaults = UserDefaults(suiteName: suiteName)!
+        viewer = DefaultFileViewer(bundleID: bundleID, defaults: defaults,
+                                   folder: self.folder.association(key: "PreviousFolder"),
+                                   reveal: Handler(reveal).association(key: "PreviousReveal"))
+    }
+
+    func removePreferences() { defaults.removePersistentDomain(forName: suiteName) }
 }

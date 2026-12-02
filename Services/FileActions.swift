@@ -2,6 +2,8 @@ import AppKit
 
 @MainActor
 enum FileActions {
+    static let finderURL = URL(fileURLWithPath: "/System/Library/CoreServices/Finder.app", isDirectory: true)
+
     static func open(_ items: [FileItem], navigate: (URL) -> Void) {
         for item in items {
             if item.isNavigableFolder { navigate(item.url) }
@@ -22,9 +24,35 @@ enum FileActions {
     }
 
     static func revealInFinder(_ urls: [URL]) {
-        guard !urls.isEmpty else { return }
-        AppDelegate.temporarilyAllowNativeFinder()
-        NSWorkspace.shared.activateFileViewerSelecting(urls)
+        let files = urls.filter(\.isFileURL)
+        guard !files.isEmpty else { return }
+        let items = NSAppleEventDescriptor.list()
+        for (index, url) in files.enumerated() {
+            items.insert(NSAppleEventDescriptor(fileURL: url), at: index + 1)
+        }
+        let event = NSAppleEventDescriptor(eventClass: AEEventClass(kAEMiscStandards),
+                                           eventID: AEEventID(kAEMakeObjectsVisible),
+                                           targetDescriptor: NSAppleEventDescriptor(bundleIdentifier: "com.apple.finder"),
+                                           returnID: AEReturnID(kAutoGenerateReturnID),
+                                           transactionID: AETransactionID(kAnyTransactionID))
+        event.setParam(items, forKeyword: AEKeyword(keyDirectObject))
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.appleEvent = event
+        NSWorkspace.shared.openApplication(at: finderURL, configuration: configuration, completionHandler: nil)
+    }
+
+    static func openInFinder(_ urls: [URL]) {
+        NSWorkspace.shared.open(urls, withApplicationAt: finderURL,
+                                configuration: NSWorkspace.OpenConfiguration(), completionHandler: nil)
+    }
+
+    static func openFinderTrash() {
+        let script = NSAppleScript(source: "tell application \"Finder\" to open trash\ntell application \"Finder\" to activate")
+        var error: NSDictionary?
+        if script?.executeAndReturnError(&error) == nil || error != nil {
+            let trashURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".Trash")
+            openInFinder([trashURL])
+        }
     }
 
     static func openTerminal(for selectedFolder: FileItem?, fallback: URL) {

@@ -159,7 +159,6 @@ final class AppSettings {
         static let backspaceKeyAction = "FinderX.backspaceKeyAction"
         static let confirmBeforeTrash = "FinderX.confirmBeforeTrash"
         static let calculateFolderSizes = "FinderX.calculateFolderSizes"
-        static let autoSwitchFromFinder = "FinderX.autoSwitchFromFinder"
         static let openExternalPathsInSinglePane = "FinderX.openExternalPathsInSinglePane"
         static let hasCompletedOnboarding = "FinderX.hasCompletedOnboarding"
         static let showHiddenFilesGlobal = "FinderX.showHiddenFilesGlobal"
@@ -189,7 +188,6 @@ final class AppSettings {
             Keys.backspaceKeyAction: BackspaceKeyAction.moveToTrash.rawValue,
             Keys.confirmBeforeTrash: true,
             Keys.calculateFolderSizes: false,
-            Keys.autoSwitchFromFinder: false,
             Keys.openExternalPathsInSinglePane: true,
             Keys.hasCompletedOnboarding: false,
             Keys.showHiddenFilesGlobal: true,
@@ -245,14 +243,6 @@ final class AppSettings {
         get { defaults.bool(forKey: Keys.calculateFolderSizes) }
         set {
             defaults.set(newValue, forKey: Keys.calculateFolderSizes)
-            notifyChanged()
-        }
-    }
-
-    var autoSwitchFromFinder: Bool {
-        get { defaults.bool(forKey: Keys.autoSwitchFromFinder) }
-        set {
-            defaults.set(newValue, forKey: Keys.autoSwitchFromFinder)
             notifyChanged()
         }
     }
@@ -404,8 +394,6 @@ final class AppSettings {
     private func notifyChanged() {
         NotificationCenter.default.post(name: .appSettingsDidChange, object: nil)
     }
-
-    // MARK: - Default File Viewer (NSFileViewer) Integration
 
     // MARK: - Full Disk Access Check
 

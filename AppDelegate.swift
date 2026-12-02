@@ -5,17 +5,12 @@ import Foundation
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var mainWindowController: MainWindowController?
     private var singlePaneWindows: [SinglePaneWindowController] = []
-    private static var allowNativeFinderUntil: Date = .distantPast
-
-    static func temporarilyAllowNativeFinder(seconds: TimeInterval = 5.0) {
-        allowNativeFinderUntil = Date().addingTimeInterval(seconds)
-    }
 
     func applicationWillFinishLaunching(_ notification: Notification) {
+        applyAppearance()
         let appleEventManager = NSAppleEventManager.shared()
         let revealSelector = #selector(handleRevealAppleEvent(_:withReplyEvent:))
-        // Primary macOS "Reveal / Show in Finder" event sent by NSWorkspace.activateFileViewerSelecting(_:),
-        // NSWorkspace.selectFile(_:inFileViewerRootedAtPath:), and `open -R`: 'misc' / 'mvis' (kAEMakeObjectsVisible)
+        // Explicit Reveal Apple Events carry the selection intent. NSFileViewer can also use Open Documents.
         appleEventManager.setEventHandler(
             self,
             andSelector: revealSelector,
@@ -39,34 +34,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        applyAppearance()
         NotificationCenter.default.addObserver(
             self, selector: #selector(applyAppearance), name: .appSettingsDidChange, object: nil
         )
-        let controller = MainWindowController()
-        self.mainWindowController = controller
-        setupMainMenu()
-        controller.showWindow(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        if mainWindowController == nil { setupMainMenu() }
         AppUpdater.shared.start()
+    }
 
+    func applicationOpenUntitledFile(_ sender: NSApplication) -> Bool {
+        showMainWorkspace()
         if !AppSettings.shared.hasCompletedOnboarding {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+            DispatchQueue.main.async {
                 OnboardingWindowController.shared.present()
             }
         }
+        return true
+    }
 
-        NSWorkspace.shared.notificationCenter.addObserver(
-            self,
-            selector: #selector(anotherAppDidActivate(_:)),
-            name: NSWorkspace.didActivateApplicationNotification,
-            object: nil
-        )
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if flag { return true }
+        _ = applicationOpenUntitledFile(sender)
+        return false
     }
 
     deinit {
         NotificationCenter.default.removeObserver(self)
-        NSWorkspace.shared.notificationCenter.removeObserver(self)
     }
 
     @objc private func applyAppearance() {
@@ -92,7 +84,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let direct = event.paramDescriptor(forKeyword: AEKeyword(keyDirectObject)) else { return }
         let urls = Self.extractFileURLs(from: direct)
         guard !urls.isEmpty else { return }
-        openExternalURLs(urls, revealSelection: true)
+        openExternalURLs(urls, as: .reveal)
     }
 
     private static func extractFileURLs(from descriptor: NSAppleEventDescriptor) -> [URL] {
@@ -119,8 +111,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private static func extractSingleFileURL(from descriptor: NSAppleEventDescriptor) -> URL? {
-        if let coerced = descriptor.coerce(toDescriptorType: typeFileURL),
-           let url = URL(dataRepresentation: coerced.data, relativeTo: nil) {
+        if let url = descriptor.coerce(toDescriptorType: typeFileURL)?.fileURLValue, url.isFileURL {
             return url.standardizedFileURL
         }
         if let str = descriptor.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines), !str.isEmpty {
@@ -134,37 +125,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return nil
     }
 
-    /// Handles folders/files opened via macOS NSFileViewer (e.g., Chrome "Show in Finder", `open .`).
-    /// Never hijacks macOS Trash: forwards Trash directly to native Finder.
     func application(_ application: NSApplication, open urls: [URL]) {
-        openExternalURLs(urls, revealSelection: false)
+        // Launch Services and NSFileViewer both deliver Open Documents. Browse directories and reveal files.
+        openExternalURLs(urls, as: .open)
     }
 
-    private func openExternalURLs(_ urls: [URL], revealSelection: Bool) {
-        guard !urls.isEmpty else { return }
-        let trashPath = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".Trash").standardizedFileURL.path
-        if let first = urls.first,
-           first.standardizedFileURL.path == trashPath || first.path.contains("/.Trashes") {
-            Self.temporarilyAllowNativeFinder()
-            let finderURL = URL(fileURLWithPath: "/System/Library/CoreServices/Finder.app")
-            NSWorkspace.shared.open(urls, withApplicationAt: finderURL, configuration: NSWorkspace.OpenConfiguration(), completionHandler: nil)
-            return
-        }
+    private enum ExternalOpenIntent {
+        case open, reveal
+    }
 
-        // Group incoming URLs by target directory so revealing multiple files in the same folder
-        // opens a single dedicated window with all of them selected.
+    private func openExternalURLs(_ urls: [URL], as intent: ExternalOpenIntent) {
         var groupedDirectories: [URL] = []
         var selectionsByDir: [URL: [URL]] = [:]
+        var trashURLs: [URL] = []
+        let homeTrash = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".Trash").standardizedFileURL.path
 
-        for rawURL in urls {
+        for rawURL in urls where rawURL.isFileURL {
             let url = rawURL.standardizedFileURL
+            if url.path == homeTrash || url.path.hasPrefix(homeTrash + "/") || url.pathComponents.contains(".Trashes") {
+                trashURLs.append(url)
+                continue
+            }
             var isDir: ObjCBool = false
             let exists = FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir)
-            let isPackage = NSWorkspace.shared.isFilePackage(atPath: url.path)
 
             let targetDir: URL
             let itemToSelect: URL?
-            if !revealSelection && exists && isDir.boolValue && !isPackage {
+            if intent == .open && exists && isDir.boolValue && !NSWorkspace.shared.isFilePackage(atPath: url.path) {
                 targetDir = url
                 itemToSelect = nil
             } else {
@@ -187,6 +174,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
+        if !trashURLs.isEmpty {
+            if intent == .reveal {
+                FileActions.revealInFinder(trashURLs)
+            } else {
+                FileActions.openInFinder(trashURLs)
+            }
+        }
+        guard !groupedDirectories.isEmpty else { return }
         if AppSettings.shared.openExternalPathsInSinglePane {
             for dir in groupedDirectories {
                 openSinglePaneWindow(directory: dir, selecting: selectionsByDir[dir] ?? [])
@@ -198,9 +193,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func openInMainWorkspace(directory: URL, selecting selection: [URL]) {
+        let pane = mainWorkspace().quadGridVC.activePane
+        pane.navigate(to: directory, selecting: selection)
         showMainWorkspace()
-        mainWindowController?.quadGridVC.activePane.navigate(to: directory, selecting: selection)
-        mainWindowController?.quadGridVC.activePane.focusTable()
+        pane.focusTable()
     }
 
     private func openSinglePaneWindow(directory: URL, selecting selection: [URL]) {
@@ -227,119 +223,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         controller.pane.focusTable()
     }
 
+    private func mainWorkspace() -> MainWindowController {
+        if let mainWindowController { return mainWindowController }
+        let controller = MainWindowController()
+        mainWindowController = controller
+        setupMainMenu()
+        return controller
+    }
+
     private func showMainWorkspace() {
-        if mainWindowController == nil {
-            let controller = MainWindowController()
-            self.mainWindowController = controller
-            controller.showWindow(nil)
-        }
-        mainWindowController?.window?.makeKeyAndOrderFront(nil)
+        let controller = mainWorkspace()
+        controller.showWindow(nil)
+        controller.window?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
-    }
-
-    private enum FinderHandoffResult {
-        case none
-        case trash
-        case location(directory: URL, selection: [URL])
-    }
-
-    /// Captures and closes Finder's frontmost folder window (if any) so apps that still reveal
-    /// paths in native Finder seamlessly hand off the exact directory and selected item(s) to Finder X.
-    private static func captureAndCloseFrontFinderWindow() -> FinderHandoffResult {
-        let source = """
-        tell application "Finder"
-            if (count of Finder windows) = 0 then return ""
-            set w to front Finder window
-            set t to target of w
-            try
-                if class of t is trash-object then return "TRASH"
-            end try
-            set dirPath to ""
-            try
-                set dirPath to POSIX path of (t as alias)
-            end try
-            if dirPath is "" then return ""
-            if dirPath contains "/.Trash" or dirPath contains "/.Trashes" then return "TRASH"
-            set selPaths to ""
-            try
-                set selItems to selection
-                repeat with s in selItems
-                    try
-                        set p to POSIX path of (s as alias)
-                        if selPaths is "" then
-                            set selPaths to p
-                        else
-                            set selPaths to selPaths & linefeed & p
-                        end if
-                    end try
-                end repeat
-            end try
-            try
-                close w
-            end try
-            return "DIR:" & dirPath & linefeed & selPaths
-        end tell
-        """
-        var error: NSDictionary?
-        guard let script = NSAppleScript(source: source),
-              let raw = script.executeAndReturnError(&error).stringValue,
-              error == nil,
-              !raw.isEmpty else {
-            return .none
-        }
-        if raw == "TRASH" {
-            return .trash
-        }
-        let lines = raw.components(separatedBy: .newlines).filter { !$0.isEmpty }
-        guard let firstLine = lines.first, firstLine.hasPrefix("DIR:") else {
-            return .none
-        }
-        let dirPath = String(firstLine.dropFirst(4))
-        guard !dirPath.isEmpty else { return .none }
-        let directory = URL(fileURLWithPath: dirPath).standardizedFileURL
-        let selection = lines.dropFirst().map { URL(fileURLWithPath: $0).standardizedFileURL }
-        return .location(directory: directory, selection: selection)
-    }
-
-    @objc private func anotherAppDidActivate(_ note: Notification) {
-        guard AppSettings.shared.autoSwitchFromFinder,
-              Date() > Self.allowNativeFinderUntil,
-              let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
-              app.bundleIdentifier == "com.apple.finder" else {
-            return
-        }
-        handleFinderActivation(finderApp: app, attempt: 0)
-    }
-
-    private func handleFinderActivation(finderApp: NSRunningApplication, attempt: Int) {
-        let delay: TimeInterval = (attempt == 0) ? 0.03 : 0.09
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-            guard let self,
-                  AppSettings.shared.autoSwitchFromFinder,
-                  Date() > Self.allowNativeFinderUntil else { return }
-
-            switch Self.captureAndCloseFrontFinderWindow() {
-            case .trash:
-                // Never hijack Trash — let native Finder stay in front.
-                return
-            case .location(let directory, let selection):
-                finderApp.hide()
-                if AppSettings.shared.openExternalPathsInSinglePane {
-                    self.openSinglePaneWindow(directory: directory, selecting: selection)
-                } else {
-                    self.openInMainWorkspace(directory: directory, selecting: selection)
-                }
-                NSApp.activate(ignoringOtherApps: true)
-            case .none:
-                if attempt == 0 {
-                    self.handleFinderActivation(finderApp: finderApp, attempt: 1)
-                    return
-                }
-                let targetWindow = NSApp.keyWindow ?? self.mainWindowController?.window ?? self.singlePaneWindows.last?.window
-                targetWindow?.makeKeyAndOrderFront(nil)
-                NSApp.activate(ignoringOtherApps: true)
-            }
-        }
     }
 
     private func setupMainMenu() {
