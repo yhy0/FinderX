@@ -5,11 +5,15 @@ final class DirectoryWatcher {
     private var fileDescriptor: CInt = -1
     private var source: DispatchSourceFileSystemObject?
     private let queue = DispatchQueue(label: "com.quadfinder.dirwatcher", qos: .utility)
+    private let queueKey = DispatchSpecificKey<Bool>()
+    private let debounce: TimeInterval
     private var pendingDebounce: DispatchWorkItem?
     private let onChange: () -> Void
 
-    init(url: URL, onChange: @escaping () -> Void) {
+    init(url: URL, debounce: TimeInterval = 0.25, onChange: @escaping () -> Void) {
+        self.debounce = debounce
         self.onChange = onChange
+        queue.setSpecific(key: queueKey, value: true)
         startWatching(url: url)
     }
 
@@ -36,7 +40,7 @@ final class DirectoryWatcher {
                 }
             }
             self.pendingDebounce = work
-            self.queue.asyncAfter(deadline: .now() + 0.25, execute: work)
+            self.queue.asyncAfter(deadline: .now() + self.debounce, execute: work)
         }
 
         src.setCancelHandler { [fd = fileDescriptor] in
@@ -50,6 +54,14 @@ final class DirectoryWatcher {
     }
 
     func stop() {
+        if DispatchQueue.getSpecific(key: queueKey) == true {
+            cancelSource()
+        } else {
+            queue.sync { cancelSource() }
+        }
+    }
+
+    private func cancelSource() {
         pendingDebounce?.cancel()
         pendingDebounce = nil
         source?.cancel()

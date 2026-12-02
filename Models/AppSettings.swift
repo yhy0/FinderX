@@ -52,6 +52,36 @@ enum AppBackgroundMaterial: String, CaseIterable {
     }
 }
 
+enum AppAppearance: String, CaseIterable {
+    case system
+    case light
+    case dark
+
+    var title: String {
+        switch self {
+        case .system: return L("跟随系统", "Follow System")
+        case .light: return L("浅色", "Light")
+        case .dark: return L("深色", "Dark")
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .system: return "circle.lefthalf.filled"
+        case .light: return "sun.max"
+        case .dark: return "moon"
+        }
+    }
+
+    var appearanceName: NSAppearance.Name? {
+        switch self {
+        case .system: return nil
+        case .light: return .aqua
+        case .dark: return .darkAqua
+        }
+    }
+}
+
 enum AppFontWeight: String, CaseIterable {
     case light
     case regular
@@ -137,6 +167,7 @@ final class AppSettings {
         static let terminalAppPath = "FinderX.terminalAppPath"
         static let editorAppPath = "FinderX.editorAppPath"
         static let language = "FinderX.language"
+        static let appearance = "FinderX.appearance"
         static let backgroundMaterial = "FinderX.backgroundMaterial"
         static let glassTranslucency = "FinderX.glassTranslucency"
     }
@@ -164,6 +195,7 @@ final class AppSettings {
             Keys.terminalAppPath: defaultTerminal,
             Keys.editorAppPath: defaultEditor,
             Keys.language: AppLanguage.zhHans.rawValue,
+            Keys.appearance: AppAppearance.system.rawValue,
             Keys.backgroundMaterial: defaultMaterial.rawValue,
             Keys.glassTranslucency: 0.55
         ])
@@ -249,6 +281,15 @@ final class AppSettings {
         get { AppLanguage(rawValue: defaults.string(forKey: Keys.language) ?? "") ?? .zhHans }
         set {
             defaults.set(newValue.rawValue, forKey: Keys.language)
+            notifyChanged()
+        }
+    }
+
+    var appearance: AppAppearance {
+        get { AppAppearance(rawValue: defaults.string(forKey: Keys.appearance) ?? "") ?? .system }
+        set {
+            guard appearance != newValue else { return }
+            defaults.set(newValue.rawValue, forKey: Keys.appearance)
             notifyChanged()
         }
     }
@@ -348,44 +389,6 @@ final class AppSettings {
     }
 
     // MARK: - Default File Viewer (NSFileViewer) Integration
-
-    func isDefaultFileViewer() -> Bool {
-        let output = runDefaults(arguments: ["read", "-g", "NSFileViewer"])
-        return output?.trimmingCharacters(in: .whitespacesAndNewlines) == Self.bundleIdentifier
-    }
-
-    func setAsDefaultFileViewer(_ enabled: Bool) {
-        if enabled {
-            _ = runDefaults(arguments: ["write", "-g", "NSFileViewer", "-string", Self.bundleIdentifier])
-            _ = runDefaults(arguments: [
-                "write", "com.apple.LaunchServices/com.apple.launchservices.secure",
-                "LSHandlers", "-array-add",
-                "{LSHandlerContentType=public.folder;LSHandlerRoleAll=\(Self.bundleIdentifier);}"
-            ])
-        } else {
-            _ = runDefaults(arguments: ["delete", "-g", "NSFileViewer"])
-        }
-        notifyChanged()
-    }
-
-    @discardableResult
-    private func runDefaults(arguments: [String]) -> String? {
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/defaults")
-        proc.arguments = arguments
-        let pipe = Pipe()
-        proc.standardOutput = pipe
-        proc.standardError = Pipe()
-        do {
-            try proc.run()
-            proc.waitUntilExit()
-            guard proc.terminationStatus == 0 else { return nil }
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            return String(data: data, encoding: .utf8)
-        } catch {
-            return nil
-        }
-    }
 
     // MARK: - Full Disk Access Check
 

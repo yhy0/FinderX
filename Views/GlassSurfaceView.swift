@@ -1,18 +1,17 @@
 import AppKit
 import Foundation
 
-/// Shared glass surface component used by both the left sidebar and all 4 file panes.
+/// Continuous backdrop behind the workspace and window toolbar.
 /// Uses runtime lookup for macOS 26+ NSGlassEffectView so it compiles cleanly on macOS 15 SDKs (GitHub Actions)
 /// while still rendering native Liquid Glass on macOS 26+ and falling back to NSVisualEffectView on macOS 13-15.
 final class GlassSurfaceView: NSView {
     private var effectView: NSView?
     private let tintOverlay = NSView()
-    private var currentCornerRadius: CGFloat
-    private let isSidebar: Bool
+    private var fullScreen = false
+    private var appliedMaterial: AppBackgroundMaterial?
+    private var appliedClarity: CGFloat?
 
-    init(cornerRadius: CGFloat = 0, isSidebar: Bool = false) {
-        self.currentCornerRadius = cornerRadius
-        self.isSidebar = isSidebar
+    init() {
         super.init(frame: .zero)
         wantsLayer = true
         tintOverlay.wantsLayer = true
@@ -34,35 +33,56 @@ final class GlassSurfaceView: NSView {
     func applyCurrentSettings() {
         let material = AppSettings.shared.backgroundMaterial
         let clarity = AppSettings.shared.glassTranslucency
+        guard material != appliedMaterial || clarity != appliedClarity else { return }
+        if material != appliedMaterial {
+            installEffect(for: material)
+        }
+        appliedMaterial = material
+        appliedClarity = clarity
+        updateBackdrop()
+    }
 
+    func setFullScreen(_ fullScreen: Bool) {
+        guard self.fullScreen != fullScreen else { return }
+        self.fullScreen = fullScreen
+        updateBackdrop()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateBackdrop()
+    }
+
+    static func makeNativeEffect(
+        cornerRadius: CGFloat, content: NSView? = nil, usesClearStyle: Bool = false
+    ) -> NSView? {
+        guard #available(macOS 26, *),
+              let glassClass = NSClassFromString("NSGlassEffectView") as? NSView.Type else { return nil }
+        let glass = glassClass.init(frame: .zero)
+        if glass.responds(to: NSSelectorFromString("setCornerRadius:")) {
+            glass.setValue(NSNumber(value: Double(cornerRadius)), forKey: "cornerRadius")
+        }
+        if usesClearStyle, glass.responds(to: NSSelectorFromString("setStyle:")) {
+            glass.setValue(NSNumber(value: 1), forKey: "style")
+        }
+        if let content {
+            guard glass.responds(to: NSSelectorFromString("setContentView:")) else { return nil }
+            glass.setValue(content, forKey: "contentView")
+        }
+        return glass
+    }
+
+    private func installEffect(for material: AppBackgroundMaterial) {
         effectView?.removeFromSuperview()
         effectView = nil
 
         switch material {
         case .liquidGlass:
-            if #available(macOS 26.0, *),
-               let glassClass = NSClassFromString("NSGlassEffectView") as? NSView.Type {
-                let glass = glassClass.init(frame: .zero)
-                if glass.responds(to: NSSelectorFromString("setCornerRadius:")) {
-                    glass.setValue(NSNumber(value: Double(currentCornerRadius)), forKey: "cornerRadius")
-                }
-                if glass.responds(to: NSSelectorFromString("setStyle:")) {
-                    glass.setValue(NSNumber(value: clarity > 0.65 ? 1 : 0), forKey: "style")
-                }
-                effectView = glass
-            } else {
-                effectView = makeFrostedView()
-            }
-            let veilAlpha = max(0.0, min(0.75, (1.0 - clarity) * 0.72))
-            tintOverlay.layer?.backgroundColor = NSColor.windowBackgroundColor.withAlphaComponent(veilAlpha).cgColor
-
+            effectView = Self.makeNativeEffect(cornerRadius: 0) ?? NSVisualEffectView()
         case .frostedGlass:
-            effectView = makeFrostedView()
-            let veilAlpha = max(0.0, min(0.75, (1.0 - clarity) * 0.70))
-            tintOverlay.layer?.backgroundColor = NSColor.windowBackgroundColor.withAlphaComponent(veilAlpha).cgColor
-
+            effectView = NSVisualEffectView()
         case .solid:
-            tintOverlay.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
+            break
         }
 
         if let ev = effectView {
@@ -77,11 +97,25 @@ final class GlassSurfaceView: NSView {
         }
     }
 
-    private func makeFrostedView() -> NSVisualEffectView {
-        let vfx = NSVisualEffectView()
-        vfx.material = isSidebar ? .sidebar : .hudWindow
-        vfx.blendingMode = .behindWindow
-        vfx.state = .followsWindowActiveState
-        return vfx
+    private func updateBackdrop() {
+        guard let material = appliedMaterial, let clarity = appliedClarity else { return }
+        if let frosted = effectView as? NSVisualEffectView {
+            frosted.material = fullScreen ? .windowBackground : .underWindowBackground
+            frosted.blendingMode = fullScreen ? .withinWindow : .behindWindow
+            frosted.state = .followsWindowActiveState
+        } else if let glass = effectView, glass.responds(to: NSSelectorFromString("setStyle:")) {
+            glass.setValue(NSNumber(value: clarity > 0.65 ? 1 : 0), forKey: "style")
+        }
+        let opacity: CGFloat
+        if material == .solid {
+            opacity = 1
+        } else if fullScreen {
+            opacity = 0.84 + (1 - clarity) * 0.14
+        } else {
+            opacity = 0.52 + (1 - clarity) * 0.43
+        }
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            tintOverlay.layer?.backgroundColor = NSColor.textBackgroundColor.withAlphaComponent(opacity).cgColor
+        }
     }
 }

@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 
+@MainActor
 protocol ContextMenuActionHandler: AnyObject {
     var currentDirectory: URL { get }
     var sortColumn: FileSortColumn { get }
@@ -16,16 +17,20 @@ protocol ContextMenuActionHandler: AnyObject {
     func pasteIntoDirectory(_ directory: URL)
     func createNewItem(template: NewFileTemplate, in directory: URL)
     func renameItem(_ item: FileItem)
-    func compressItems(_ items: [FileItem])
+    func compressItems(_ items: [FileItem], immediately: Bool)
+    func extractItems(_ items: [FileItem])
     func moveToTrashItems(_ items: [FileItem])
     func deletePermanentlyItems(_ items: [FileItem])
     func toggleFinderTag(_ tagName: String, on items: [FileItem])
-    func showProperties(for url: URL)
+    func showProperties(for urls: [URL])
+    func editFinderTags(on items: [FileItem])
+    func shareItems(_ items: [FileItem])
     func refreshDirectory()
     func setSort(column: FileSortColumn, ascending: Bool)
     func toggleHiddenFiles()
 }
 
+@MainActor
 final class ContextMenuBuilder {
     static func buildMenu(for items: [FileItem], handler: ContextMenuActionHandler) -> NSMenu {
         let menu = NSMenu()
@@ -33,6 +38,7 @@ final class ContextMenuBuilder {
 
         let target = MenuActionProxy(handler: handler, items: items)
         menu.representedProxy = target
+        target.menu = menu
 
         if items.isEmpty {
             buildBackgroundMenu(menu: menu, target: target, handler: handler)
@@ -148,12 +154,56 @@ final class ContextMenuBuilder {
         pasteItem.isEnabled = pastePayload != nil
         menu.addItem(pasteItem)
 
+        menu.addItem(makeItem(
+            title: items.count > 1 ? L("压缩 \(items.count) 项…", "Compress \(items.count) Items…") : L("压缩…", "Compress…"),
+            symbol: "doc.zipper",
+            action: #selector(MenuActionProxy.compressAction),
+            target: target
+        ))
+        if ArchiveSettings.load(.compress).flags.includes(.showQuickCompress) {
+            menu.addItem(makeItem(
+                title: L("快速压缩", "Quick Compress"),
+                symbol: "bolt",
+                action: #selector(MenuActionProxy.quickCompressAction),
+                target: target
+            ))
+        }
+        let archives = items.filter { !$0.isDirectory && ArchiveFormat.fileExtension(for: $0.url) != nil }
+        if !archives.isEmpty {
+            let title = archives.count == 1 ? L("解压…", "Extract…") : L("解压 \(archives.count) 个归档…", "Extract \(archives.count) Archives…")
+            let item = makeItem(
+                title: title, symbol: "shippingbox",
+                action: #selector(MenuActionProxy.extractAction(_:)), target: target
+            )
+            item.representedObject = archives
+            menu.addItem(item)
+        }
+
         menu.addItem(.separator())
 
-        // Native Finder Tags submenu
-        let tagParent = makeItem(title: "标签", symbol: "tag", action: nil, target: nil)
-        let tagMenu = NSMenu()
+        let info = makeItem(
+            title: L("显示简介", "Get Info"), symbol: "info.circle",
+            action: #selector(MenuActionProxy.propertiesAction(_:)), target: target, keyEquivalent: "i"
+        )
+        info.representedObject = items.map(\.url)
+        menu.addItem(info)
+        menu.addItem(makeItem(
+            title: L("共享…", "Share…"), symbol: "square.and.arrow.up",
+            action: #selector(MenuActionProxy.shareAction), target: target
+        ))
+
+        menu.addItem(.separator())
         let allTags = FinderTagStore.allTags()
+        target.quickTags = FinderTagStore.standardTags.map { color in
+            allTags.first { $0.colorIndex == color.colorIndex } ?? color
+        }
+        menu.addItem(makeTagPalette(target: target))
+        menu.addItem(makeItem(
+            title: L("标签…", "Tags…"), symbol: "tag",
+            action: #selector(MenuActionProxy.editTagsAction), target: target
+        ))
+
+        let tagMenu = NSMenu()
         for tag in allTags {
             let tagItem = NSMenuItem(title: tag.name, action: #selector(MenuActionProxy.toggleTagAction(_:)), keyEquivalent: "")
             tagItem.target = target
@@ -164,8 +214,10 @@ final class ContextMenuBuilder {
             tagItem.state = hasAll ? .on : (hasSome ? .mixed : .off)
             tagMenu.addItem(tagItem)
         }
+        let tagParent = makeItem(title: L("已有标签", "Existing Tags"), symbol: "tag", action: nil, target: nil)
         tagParent.submenu = tagMenu
         menu.addItem(tagParent)
+        menu.addItem(.separator())
 
         // New File / Folder submenu
         menu.addItem(buildNewSubmenuItem(target: target, destination: handler.currentDirectory))
@@ -198,7 +250,7 @@ final class ContextMenuBuilder {
 
         menu.addItem(.separator())
 
-        // Rename / Compress / Delete
+        // Rename and deletion
         if single != nil {
             menu.addItem(makeItem(
                 title: "重命名 (F2)",
@@ -207,13 +259,6 @@ final class ContextMenuBuilder {
                 target: target
             ))
         }
-
-        menu.addItem(makeItem(
-            title: items.count > 1 ? "压缩 \(items.count) 项为 ZIP" : "压缩为 ZIP",
-            symbol: "doc.zipper",
-            action: #selector(MenuActionProxy.compressAction),
-            target: target
-        ))
 
         menu.addItem(makeItem(
             title: "移到废纸篓",
@@ -229,18 +274,23 @@ final class ContextMenuBuilder {
             target: target
         ))
 
-        menu.addItem(.separator())
+    }
 
-        // Properties
-        let propURL = single?.url ?? handler.currentDirectory
-        let propItem = makeItem(
-            title: "属性",
-            symbol: "info.circle",
-            action: #selector(MenuActionProxy.propertiesAction(_:)),
-            target: target
-        )
-        propItem.representedObject = propURL
-        menu.addItem(propItem)
+    private static func makeTagPalette(target: MenuActionProxy) -> NSMenuItem {
+        let item = NSMenuItem()
+        let palette = NSView(frame: NSRect(x: 0, y: 0, width: 236, height: 30))
+        for (index, tag) in target.quickTags.enumerated() {
+            let button = NSButton(image: tag.dotImage(size: 18), target: target, action: #selector(MenuActionProxy.quickTagAction(_:)))
+            button.frame = NSRect(x: 12 + index * 30, y: 1, width: 28, height: 28)
+            button.bezelStyle = .inline
+            button.isBordered = false
+            button.tag = index
+            button.toolTip = tag.name
+            button.setAccessibilityLabel(tag.name)
+            palette.addSubview(button)
+        }
+        item.view = palette
+        return item
     }
 
     private static func buildBackgroundMenu(
@@ -349,12 +399,12 @@ final class ContextMenuBuilder {
         menu.addItem(.separator())
 
         let propItem = makeItem(
-            title: "属性",
+            title: L("显示简介", "Get Info"),
             symbol: "info.circle",
             action: #selector(MenuActionProxy.propertiesAction(_:)),
             target: target
         )
-        propItem.representedObject = handler.currentDirectory
+        propItem.representedObject = [handler.currentDirectory]
         menu.addItem(propItem)
     }
 
@@ -395,9 +445,12 @@ final class ContextMenuBuilder {
     }
 }
 
+@MainActor
 private final class MenuActionProxy: NSObject {
     weak var handler: ContextMenuActionHandler?
     let items: [FileItem]
+    weak var menu: NSMenu?
+    var quickTags: [FinderTag] = []
 
     init(handler: ContextMenuActionHandler, items: [FileItem]) {
         self.handler = handler
@@ -420,6 +473,18 @@ private final class MenuActionProxy: NSObject {
         guard let pair = sender.representedObject as? (NewFileTemplate, URL) else { return }
         handler?.createNewItem(template: pair.0, in: pair.1)
     }
+    @objc func shareAction() { handler?.shareItems(items) }
+
+    @objc func editTagsAction() { handler?.editFinderTags(on: items) }
+
+    @objc func quickTagAction(_ sender: NSButton) {
+        guard quickTags.indices.contains(sender.tag), let handler else { return }
+        let name = quickTags[sender.tag].name
+        let selected = items
+        menu?.cancelTracking()
+        DispatchQueue.main.async { handler.toggleFinderTag(name, on: selected) }
+    }
+
     @objc func toggleTagAction(_ sender: NSMenuItem) {
         guard let tagName = sender.representedObject as? String else { return }
         handler?.toggleFinderTag(tagName, on: items)
@@ -446,7 +511,7 @@ private final class MenuActionProxy: NSObject {
         FileOperations.openInEditor(urls: [dir])
     }
     @objc func revealInFinderAction() {
-        NSWorkspace.shared.activateFileViewerSelecting(items.map { $0.url })
+        FileActions.revealInFinder(items.map(\.url))
     }
     @objc func revealCurrentDirInFinderAction() {
         guard let dir = handler?.currentDirectory else { return }
@@ -456,12 +521,17 @@ private final class MenuActionProxy: NSObject {
         guard let item = items.first else { return }
         handler?.renameItem(item)
     }
-    @objc func compressAction() { handler?.compressItems(items) }
+    @objc func compressAction() { handler?.compressItems(items, immediately: false) }
+    @objc func quickCompressAction() { handler?.compressItems(items, immediately: true) }
+    @objc func extractAction(_ sender: NSMenuItem) {
+        guard let archives = sender.representedObject as? [FileItem] else { return }
+        handler?.extractItems(archives)
+    }
     @objc func trashAction() { handler?.moveToTrashItems(items) }
     @objc func deletePermanentlyAction() { handler?.deletePermanentlyItems(items) }
     @objc func propertiesAction(_ sender: NSMenuItem) {
-        guard let url = sender.representedObject as? URL else { return }
-        handler?.showProperties(for: url)
+        guard let urls = sender.representedObject as? [URL] else { return }
+        handler?.showProperties(for: urls)
     }
     @objc func refreshAction() { handler?.refreshDirectory() }
     @objc func sortColumnAction(_ sender: NSMenuItem) {

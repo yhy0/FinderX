@@ -102,11 +102,14 @@ final class BreadcrumbBarView: NSView, NSTextFieldDelegate {
     }
 
     private func updateActiveAppearance() {
-        if isActivePane {
-            emptySpaceButton.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.28).cgColor
-        } else {
-            emptySpaceButton.layer?.backgroundColor = NSColor.quaternaryLabelColor.withAlphaComponent(0.18).cgColor
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            emptySpaceButton.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(isActivePane ? 0.08 : 0.05).cgColor
         }
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateActiveAppearance()
     }
 
     func update(url: URL) {
@@ -188,14 +191,14 @@ final class BreadcrumbBarView: NSView, NSTextFieldDelegate {
             $0.removeFromSuperview()
         }
 
-        let activePrimaryColor: NSColor = isActivePane ? .white : .labelColor
-        let activeSecondaryColor: NSColor = isActivePane ? NSColor.white.withAlphaComponent(0.82) : .secondaryLabelColor
-        let chevronColor: NSColor = isActivePane ? NSColor.white.withAlphaComponent(0.75) : .tertiaryLabelColor
+        let primaryColor: NSColor = .labelColor
+        let secondaryColor: NSColor = .secondaryLabelColor
+        let chevronColor: NSColor = .tertiaryLabelColor
 
         if let vTitle = virtualTitle {
             let label = NSTextField(labelWithString: vTitle)
             label.font = .systemFont(ofSize: 12, weight: .medium)
-            label.textColor = activePrimaryColor
+            label.textColor = primaryColor
             stackView.addArrangedSubview(label)
             return
         }
@@ -218,7 +221,7 @@ final class BreadcrumbBarView: NSView, NSTextFieldDelegate {
             button.isBordered = false
             button.bezelStyle = .inline
             button.font = .systemFont(ofSize: 12, weight: isLast ? .medium : .regular)
-            button.contentTintColor = isLast ? activePrimaryColor : activeSecondaryColor
+            button.contentTintColor = isLast ? primaryColor : secondaryColor
             button.toolTip = item.url.path
             button.representedObject = item.url
             button.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
