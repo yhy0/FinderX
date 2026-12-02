@@ -27,7 +27,7 @@ final class OnboardingWindowController: NSWindowController, NSWindowDelegate {
     private let fdaIcon = NSImageView()
     private let fdaLabel = NSTextField(labelWithString: "")
     private let defaultViewerSwitch = NSSwitch()
-    private let autoSwitchFinderSwitch = NSSwitch()
+    private let defaultViewerStatusLabel = NSTextField(wrappingLabelWithString: "")
     private let singlePaneSwitch = NSSwitch()
     private var updatingDefaultViewer = false
 
@@ -150,32 +150,20 @@ final class OnboardingWindowController: NSWindowController, NSWindowDelegate {
         root.addArrangedSubview(fdaCard)
         fdaCard.widthAnchor.constraint(equalTo: root.widthAnchor, constant: -48).isActive = true
 
-        // Card 2: Default File Viewer & Auto-Switch
+        // Card 2: Default File Viewer
         defaultViewerSwitch.target = self
         defaultViewerSwitch.action = #selector(defaultViewerToggled)
 
-        autoSwitchFinderSwitch.target = self
-        autoSwitchFinderSwitch.action = #selector(autoSwitchToggled)
-
-        let takeoverNote = NSTextField(wrappingLabelWithString: L(
-            "提示：开启后部分已运行的 App 需重启才生效；接管原生访达窗口时系统会弹一次「自动化」授权，点允许即可。",
-            "Tip: Already-running apps may need a restart; macOS will ask once for Automation permission to hand off Finder windows."
-        ))
-        takeoverNote.font = .systemFont(ofSize: 11)
-        takeoverNote.textColor = .tertiaryLabelColor
+        defaultViewerStatusLabel.font = .systemFont(ofSize: 11)
+        defaultViewerStatusLabel.textColor = .secondaryLabelColor
 
         let takeoverCard = makeCard(rows: [
             makeSwitchRow(
-                title: L("设为系统默认文件浏览器 (NSFileViewer)", "Set as Default File Viewer (NSFileViewer)"),
-                subtitle: L("终端 open . 或其他 App「在访达中显示」时直接拉起 Finder X", "Opens Finder X for open . and Show in Finder"),
+                title: L("让 Finder X 处理「在访达中显示」", "Use Finder X for Show in Finder"),
+                subtitle: L("部分已运行的 App 需重启", "Some running apps may need a restart"),
                 toggle: defaultViewerSwitch
             ),
-            makeSwitchRow(
-                title: L("激活访达时自动切回 Finder X", "Auto-Switch from Native Finder"),
-                subtitle: L("自动接管原生访达定位到的目录与选中文件（废纸篓除外）", "Hands off revealed Finder windows automatically (except Trash)"),
-                toggle: autoSwitchFinderSwitch
-            ),
-            takeoverNote
+            defaultViewerStatusLabel
         ])
         root.addArrangedSubview(takeoverCard)
         takeoverCard.widthAnchor.constraint(equalTo: root.widthAnchor, constant: -48).isActive = true
@@ -291,8 +279,9 @@ final class OnboardingWindowController: NSWindowController, NSWindowDelegate {
             ? L("完全磁盘访问权限（已授权）", "Full Disk Access (Granted)")
             : L("完全磁盘访问权限（未授权）", "Full Disk Access (Not Granted)")
 
-        defaultViewerSwitch.state = DefaultFileViewer.isEnabled ? .on : .off
-        autoSwitchFinderSwitch.state = AppSettings.shared.autoSwitchFromFinder ? .on : .off
+        let viewerStatus = DefaultFileViewer.shared.status
+        defaultViewerSwitch.state = viewerStatus.isRevealEnabled ? .on : .off
+        defaultViewerStatusLabel.stringValue = viewerStatus.description
         singlePaneSwitch.state = AppSettings.shared.openExternalPathsInSinglePane ? .on : .off
     }
 
@@ -311,12 +300,16 @@ final class OnboardingWindowController: NSWindowController, NSWindowDelegate {
                 defaultViewerSwitch.isEnabled = true
                 syncState()
             }
-            try? await DefaultFileViewer.setEnabled(enabled)
+            do {
+                try await DefaultFileViewer.shared.setEnabled(enabled)
+            } catch {
+                guard let window, window.isVisible else { return }
+                let alert = NSAlert()
+                alert.messageText = L("默认文件管理器设置未完成", "Couldn’t finish changing the default file manager")
+                alert.informativeText = error.localizedDescription
+                alert.beginSheetModal(for: window, completionHandler: nil)
+            }
         }
-    }
-
-    @objc private func autoSwitchToggled() {
-        AppSettings.shared.autoSwitchFromFinder = (autoSwitchFinderSwitch.state == .on)
     }
 
     @objc private func singlePaneToggled() {

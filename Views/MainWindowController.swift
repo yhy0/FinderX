@@ -121,15 +121,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         }
 
         sidebarVC.onOpenTrash = {
-            AppDelegate.temporarilyAllowNativeFinder()
-            let script = NSAppleScript(source: "tell application \"Finder\" to open trash\ntell application \"Finder\" to activate")
-            var err: NSDictionary?
-            script?.executeAndReturnError(&err)
-            if err != nil {
-                let trashURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".Trash")
-                let finderURL = URL(fileURLWithPath: "/System/Library/CoreServices/Finder.app")
-                NSWorkspace.shared.open([trashURL], withApplicationAt: finderURL, configuration: NSWorkspace.OpenConfiguration(), completionHandler: nil)
-            }
+            FileActions.openFinderTrash()
         }
 
         sidebarVC.onWillEjectVolume = { [weak self] volumeURL in

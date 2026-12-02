@@ -107,7 +107,7 @@ cat > "$APP_BUNDLE/Contents/Info.plist" << EOF
     <key>NSSupportsAutomaticGraphicsSwitching</key>
     <true/>
     <key>NSAppleEventsUsageDescription</key>
-    <string>Finder X 需要自动化权限，以便在接管外部路径定位和打开系统废纸篓时与原生访达协作。</string>
+    <string>Finder X 需要自动化权限，以便打开原生访达中的废纸篓。</string>
 ${ICON_PLIST_ENTRY}
     <key>CFBundleDocumentTypes</key>
     <array>

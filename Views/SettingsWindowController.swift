@@ -58,8 +58,7 @@ final class SettingsWindowController: NSWindowController {
 
     // Takeover & Permissions
     private let defaultViewerSwitch = NSSwitch()
-    private let defaultViewerStatusLabel = NSTextField(labelWithString: "")
-    private let autoSwitchFinderSwitch = NSSwitch()
+    private let defaultViewerStatusLabel = NSTextField(wrappingLabelWithString: "")
     private let singlePaneExternalSwitch = NSSwitch()
     private var changingFolderHandler = false
     private let fdaStatusIcon = NSImageView()
@@ -313,31 +312,32 @@ final class SettingsWindowController: NSWindowController {
         defaultViewerSwitch.target = self
         defaultViewerSwitch.action = #selector(defaultViewerChanged)
 
-        autoSwitchFinderSwitch.target = self
-        autoSwitchFinderSwitch.action = #selector(autoSwitchFinderChanged)
-
         singlePaneExternalSwitch.target = self
         singlePaneExternalSwitch.action = #selector(singlePaneExternalChanged)
 
         let onboardingButton = NSButton(title: L("打开新手引导…", "Open Setup Guide…"), target: self, action: #selector(openOnboardingAction))
         onboardingButton.bezelStyle = .rounded
 
-        let restoreButton = NSButton(title: L("一键恢复系统默认", "Restore Defaults"), target: self, action: #selector(restoreFinderDefaults))
+        let restoreButton = NSButton(title: L("恢复", "Restore"), target: self, action: #selector(restoreFinderDefaults))
         restoreButton.bezelStyle = .rounded
 
         defaultViewerStatusLabel.font = .systemFont(ofSize: 11)
         defaultViewerStatusLabel.textColor = .secondaryLabelColor
-        let defaultViewerControl = NSStackView(views: [defaultViewerStatusLabel, defaultViewerSwitch])
-        defaultViewerControl.orientation = .horizontal
-        defaultViewerControl.alignment = .centerY
-        defaultViewerControl.spacing = 10
+        let defaultViewerRow = makeRow(title: L("让 Finder X 处理「在访达中显示」", "Use Finder X for Show in Finder"),
+                                       subtitle: L("部分已运行的 App 需重启", "Some running apps may need a restart"),
+                                       control: defaultViewerSwitch)
+        let defaultViewerControls = NSStackView(views: [defaultViewerRow, defaultViewerStatusLabel])
+        defaultViewerControls.orientation = .vertical
+        defaultViewerControls.alignment = .leading
+        defaultViewerControls.spacing = 8
+        defaultViewerRow.widthAnchor.constraint(equalTo: defaultViewerControls.widthAnchor).isActive = true
+        defaultViewerStatusLabel.widthAnchor.constraint(lessThanOrEqualTo: defaultViewerControls.widthAnchor).isActive = true
 
         let takeoverCard = makeCard(rows: [
-            makeRow(title: L("设为系统默认文件浏览器 (NSFileViewer)", "Set as Default File Viewer (NSFileViewer)"), subtitle: L("修改系统默认“在访达中显示”处理应用；已运行的外部 App 需重启后直接生效", "Replaces system Show in Finder viewer; restart running apps to take effect"), control: defaultViewerControl),
-            makeRow(title: L("激活访达时自动切回 Finder X", "Auto-Switch from Finder"), subtitle: L("点击 Dock 原生访达或外部 App 拉起访达时自动接管（废纸篓除外）", "Hands off Finder activations to Finder X except Trash"), control: autoSwitchFinderSwitch),
+            defaultViewerControls,
             makeRow(title: L("外部路径使用独立单分区窗口", "Open External Paths in Single-Pane Window"), subtitle: L("从其他 App 定位文件/目录时弹出独立单分区窗口并高亮目标，不覆盖主窗口布局", "Reveals external paths in a single-pane window without changing main panes"), control: singlePaneExternalSwitch),
-            makeRow(title: L("首次使用引导", "Setup Guide"), subtitle: L("快速检查完全磁盘访问权限、默认接管与窗口定位配置", "Review permissions, Finder handoff, and external reveal settings"), control: onboardingButton),
-            makeRow(title: L("恢复原生访达", "Restore Native Finder"), subtitle: L("随时可撤回所有接管设置，不影响系统稳定性", "Revert all takeover settings safely"), control: restoreButton)
+            makeRow(title: L("首次使用引导", "Setup Guide"), subtitle: L("检查权限、默认文件管理器与外部窗口设置", "Review permissions, default file manager, and external window settings"), control: onboardingButton),
+            makeRow(title: L("恢复之前的默认应用", "Restore Previous Default Apps"), subtitle: nil, control: restoreButton)
         ])
         system.addArrangedSubview(takeoverCard)
         takeoverCard.widthAnchor.constraint(equalTo: system.widthAnchor, constant: -44).isActive = true
@@ -600,10 +600,9 @@ final class SettingsWindowController: NSWindowController {
         }
         confirmTrashSwitch.state = s.confirmBeforeTrash ? .on : .off
         calcSizeSwitch.state = s.calculateFolderSizes ? .on : .off
-        defaultViewerSwitch.state = DefaultFileViewer.isEnabled ? .on : .off
-        let activeViewer = DefaultFileViewer.activeViewerDisplayName
-        defaultViewerStatusLabel.stringValue = L("当前：\(activeViewer)", "Current: \(activeViewer)")
-        autoSwitchFinderSwitch.state = s.autoSwitchFromFinder ? .on : .off
+        let viewerStatus = DefaultFileViewer.shared.status
+        defaultViewerSwitch.state = viewerStatus.isRevealEnabled ? .on : .off
+        defaultViewerStatusLabel.stringValue = viewerStatus.description
         singlePaneExternalSwitch.state = s.openExternalPathsInSinglePane ? .on : .off
         refreshFDAStatus()
     }
@@ -746,11 +745,7 @@ final class SettingsWindowController: NSWindowController {
     }
 
     @objc private func defaultViewerChanged() {
-        changeFolderHandler(enabled: defaultViewerSwitch.state == .on, stopAutoSwitch: false)
-    }
-
-    @objc private func autoSwitchFinderChanged() {
-        AppSettings.shared.autoSwitchFromFinder = (autoSwitchFinderSwitch.state == .on)
+        changeDefaultViewer(enabled: defaultViewerSwitch.state == .on)
     }
 
     @objc private func singlePaneExternalChanged() {
@@ -762,10 +757,10 @@ final class SettingsWindowController: NSWindowController {
     }
 
     @objc private func restoreFinderDefaults() {
-        changeFolderHandler(enabled: false, stopAutoSwitch: true)
+        changeDefaultViewer(enabled: false)
     }
 
-    private func changeFolderHandler(enabled: Bool, stopAutoSwitch: Bool) {
+    private func changeDefaultViewer(enabled: Bool) {
         guard !changingFolderHandler else { return }
         changingFolderHandler = true
         defaultViewerSwitch.isEnabled = false
@@ -776,11 +771,10 @@ final class SettingsWindowController: NSWindowController {
                 syncFromSettings()
             }
             do {
-                try await DefaultFileViewer.setEnabled(enabled)
-                if stopAutoSwitch { AppSettings.shared.autoSwitchFromFinder = false }
+                try await DefaultFileViewer.shared.setEnabled(enabled)
             } catch {
                 let alert = NSAlert()
-                alert.messageText = L("文件夹处理器设置未完成", "Couldn’t finish changing the folder handler")
+                alert.messageText = L("默认文件管理器设置未完成", "Couldn’t finish changing the default file manager")
                 alert.informativeText = error.localizedDescription
                 if let window { alert.beginSheetModal(for: window, completionHandler: nil) }
                 else { alert.runModal() }
