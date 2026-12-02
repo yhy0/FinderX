@@ -115,6 +115,19 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
             }
         }
 
+        sidebarVC.onWillEjectVolume = { [weak self] volumeURL in
+            guard let self else { return }
+            let volPath = volumeURL.standardizedFileURL.path
+            let prefix = volPath.hasSuffix("/") ? volPath : volPath + "/"
+            let home = FileManager.default.homeDirectoryForCurrentUser
+            for pane in self.quadGridVC.visiblePanes {
+                let cur = pane.currentDirectory.standardizedFileURL.path
+                if cur == volPath || cur.hasPrefix(prefix) {
+                    pane.navigate(to: home)
+                }
+            }
+        }
+
         quadGridVC.onActivePaneChanged = { [weak self] pane in
             self?.syncToolbarWithActivePane(pane)
         }
