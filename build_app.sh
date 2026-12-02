@@ -7,7 +7,9 @@ DISPLAY_NAME="Finder X"
 APP_BUNDLE="$PROJECT_DIR/$DISPLAY_NAME.app"
 SDK_PATH="$(xcrun --show-sdk-path)"
 ARCH="$(uname -m)"
-APP_VERSION="${APP_VERSION:-1.2.0}"
+LOCAL_TAG="$(git -C "$PROJECT_DIR" describe --tags --abbrev=0 --match 'v[0-9]*' 2>/dev/null || true)"
+APP_VERSION="${APP_VERSION:-${LOCAL_TAG#v}}"
+APP_VERSION="${APP_VERSION:-0.0.0}"
 UNIVERSAL="${UNIVERSAL:-0}"
 ICON_SRC="$PROJECT_DIR/Resources/AppIcon.png"
 
@@ -16,6 +18,7 @@ cd "$PROJECT_DIR"
 rm -rf "$APP_BUNDLE"
 mkdir -p "$APP_BUNDLE/Contents/MacOS"
 mkdir -p "$APP_BUNDLE/Contents/Resources"
+cp -R "$PROJECT_DIR/Resources/CodeHighlight" "$APP_BUNDLE/Contents/Resources/"
 
 SWIFT_FILES=()
 while IFS= read -r file; do
@@ -32,6 +35,7 @@ compile_arch() {
         -sdk "$SDK_PATH" \
         -framework AppKit \
         -framework QuickLookUI \
+        -framework JavaScriptCore \
         -framework UniformTypeIdentifiers \
         -o "$output_bin" \
         "${SWIFT_FILES[@]}"
@@ -122,7 +126,8 @@ ${ICON_PLIST_ENTRY}
 </plist>
 EOF
 
-codesign --force --deep --sign - "$APP_BUNDLE" 2>/dev/null || true
+codesign --force --sign - "$APP_BUNDLE"
+codesign --verify --strict "$APP_BUNDLE"
 
 echo "Done! App bundle created at: $APP_BUNDLE"
 echo "You can double-click 'Finder X.app' or drag it into /Applications."

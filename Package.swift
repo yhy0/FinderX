@@ -15,17 +15,21 @@ let package = Package(
             path: ".",
             exclude: [
                 "build_app.sh",
+                "DEVELOPMENT.md",
                 "README.md",
                 "LICENSE",
-                "Resources",
+                "Resources/AppIcon.png",
                 "Tests",
                 "Finder X.app"
             ],
+            resources: [.copy("Resources/CodeHighlight")],
             linkerSettings: [
                 .linkedFramework("AppKit"),
                 .linkedFramework("QuickLookUI"),
+                .linkedFramework("JavaScriptCore"),
                 .linkedFramework("UniformTypeIdentifiers")
             ]
-        )
+        ),
+        .testTarget(name: "FinderXTests", dependencies: ["FinderX"], path: "Tests/RegressionTests")
     ]
 )

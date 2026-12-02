@@ -10,17 +10,21 @@ permissions:
 
 jobs:
   build-and-release:
-    runs-on: macos-15
+    runs-on: macos-26
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Run regression tests
+        run: swift test
 
       - name: Extract version from tag
         id: meta
         run: |
           TAG="${GITHUB_REF_NAME}"
           VERSION="${TAG#v}"
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 
@@ -55,12 +59,38 @@ jobs:
           (cd dist && shasum -a 256 "${ZIP_NAME}" "${DMG_NAME}" > SHA256SUMS.txt)
           ls -lh dist/
 
+      - name: Generate release notes and updater manifest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          NOTES: ${{ runner.temp }}/FinderX-release-notes.md
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/releases/generate-notes" \
+            -f "tag_name=$TAG" --jq .body > "$NOTES"
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+
+          tag = os.environ["TAG"]
+          dist = Path("dist")
+          assets = []
+          for filename in sorted(dist.glob(f"Finder-X-{tag}-macOS-universal.*")):
+              with filename.open("rb") as file:
+                  digest = "sha256:" + hashlib.file_digest(file, "sha256").hexdigest()
+              assets.append({"name": filename.name, "digest": digest})
+          manifest = {"tag_name": tag, "body": Path(os.environ["NOTES"]).read_text(), "assets": assets}
+          (dist / "FinderX-update.json").write_text(json.dumps(manifest, ensure_ascii=False))
+          PY
+
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.meta.outputs.tag }}
+          NOTES: ${{ runner.temp }}/FinderX-release-notes.md
         run: |
           gh release create "${TAG}" \
             dist/* \
             --title "Finder X ${TAG}" \
-            --generate-notes
+            --notes-file "$NOTES"

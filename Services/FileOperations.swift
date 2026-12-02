@@ -109,11 +109,11 @@ enum FileOperations {
 
     static func rename(url: URL, to newName: String) throws -> URL {
         let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !trimmed.contains("/") else {
+        guard !trimmed.isEmpty, trimmed != ".", trimmed != "..", !trimmed.contains("/"), !trimmed.contains("\0") else {
             throw NSError(domain: "FinderX", code: 2, userInfo: [NSLocalizedDescriptionKey: "无效的文件名"])
         }
         let destination = url.deletingLastPathComponent().appendingPathComponent(trimmed)
-        if destination.standardizedFileURL == url.standardizedFileURL {
+        if destination.standardizedFileURL.path == url.standardizedFileURL.path {
             return url
         }
         try fm.moveItem(at: url, to: destination)
@@ -217,45 +217,6 @@ enum FileOperations {
             try fm.removeItem(at: url)
         }
         affectedDirs.forEach { notifyChange(in: $0) }
-    }
-
-    static func compressToZip(urls: [URL], in directory: URL, completion: @escaping (Result<URL, Error>) -> Void) {
-        guard !urls.isEmpty else { return }
-        let baseName = urls.count == 1 ? urls[0].deletingPathExtension().lastPathComponent : "归档"
-        let zipURL = uniqueURL(in: directory, baseName: baseName, ext: "zip")
-
-        DispatchQueue.global(qos: .userInitiated).async {
-            do {
-                if urls.count == 1 {
-                    let process = Process()
-                    process.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
-                    process.arguments = ["-c", "-k", "--sequesterRsrc", "--keepParent", urls[0].path, zipURL.path]
-                    try process.run()
-                    process.waitUntilExit()
-                    if process.terminationStatus != 0 {
-                        throw NSError(domain: "FinderX", code: Int(process.terminationStatus), userInfo: [NSLocalizedDescriptionKey: "压缩失败"])
-                    }
-                } else {
-                    let process = Process()
-                    process.executableURL = URL(fileURLWithPath: "/usr/bin/zip")
-                    process.currentDirectoryURL = directory
-                    process.arguments = ["-r", "-q", zipURL.path] + urls.map { $0.lastPathComponent }
-                    try process.run()
-                    process.waitUntilExit()
-                    if process.terminationStatus != 0 {
-                        throw NSError(domain: "FinderX", code: Int(process.terminationStatus), userInfo: [NSLocalizedDescriptionKey: "压缩失败"])
-                    }
-                }
-                DispatchQueue.main.async {
-                    notifyChange(in: directory)
-                    completion(.success(zipURL))
-                }
-            } catch {
-                DispatchQueue.main.async {
-                    completion(.failure(error))
-                }
-            }
-        }
     }
 
     static func copyPathsToPasteboard(_ urls: [URL], namesOnly: Bool = false) {

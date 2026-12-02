@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 
+@MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var mainWindowController: MainWindowController?
     private static var allowNativeFinderUntil: Date = .distantPast
@@ -10,11 +11,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        setupMainMenu()
+        applyAppearance()
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(applyAppearance), name: .appSettingsDidChange, object: nil
+        )
         let controller = MainWindowController()
         self.mainWindowController = controller
+        setupMainMenu()
         controller.showWindow(nil)
         NSApp.activate(ignoringOtherApps: true)
+        AppUpdater.shared.start()
 
         NSWorkspace.shared.notificationCenter.addObserver(
             self,
@@ -25,7 +31,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     deinit {
+        NotificationCenter.default.removeObserver(self)
         NSWorkspace.shared.notificationCenter.removeObserver(self)
+    }
+
+    @objc private func applyAppearance() {
+        let name = AppSettings.shared.appearance.appearanceName
+        guard NSApp.appearance?.name != name else { return }
+        NSApp.appearance = name.flatMap { NSAppearance(named: $0) }
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        AppUpdater.shared.checkIfDue()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        AppUpdater.shared.shutdown()
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -83,7 +104,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // App Menu
         let appMenuItem = NSMenuItem()
         let appMenu = NSMenu()
-        appMenu.addItem(withTitle: "关于 Finder X", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        appMenu.addItem(withTitle: L("关于 Finder X", "About Finder X"), action: #selector(menuAbout), keyEquivalent: "")
+        appMenu.addItem(withTitle: L("检查更新…", "Check for Updates…"), action: #selector(menuCheckUpdates), keyEquivalent: "")
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "设置...", action: #selector(menuOpenSettings), keyEquivalent: ",")
         appMenu.addItem(.separator())
@@ -104,6 +126,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         fileMenu.addItem(.separator())
         let spotlightItem = fileMenu.addItem(withTitle: "聚焦搜索...", action: #selector(menuSpotlightSearch), keyEquivalent: "f")
         spotlightItem.keyEquivalentModifierMask = [.command, .shift]
+        fileMenu.addItem(withTitle: L("显示简介", "Get Info"), action: #selector(FileOutlineView.showInformation(_:)), keyEquivalent: "i")
         fileMenu.addItem(withTitle: "刷新当前分区", action: #selector(menuRefresh), keyEquivalent: "r")
         fileMenu.addItem(withTitle: "在终端中打开", action: #selector(menuOpenTerminal), keyEquivalent: "t")
         fileMenu.addItem(withTitle: "在编辑器打开", action: #selector(menuOpenEditor), keyEquivalent: "e")
@@ -115,11 +138,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Edit Menu
         let editMenuItem = NSMenuItem()
         let editMenu = NSMenu(title: "编辑")
-        editMenu.addItem(withTitle: "剪切", action: #selector(menuCut), keyEquivalent: "x")
-        editMenu.addItem(withTitle: "复制", action: #selector(menuCopy), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "复制", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
         let copyPathItem = editMenu.addItem(withTitle: "复制路径 (Copy Path)", action: #selector(menuCopyPath), keyEquivalent: "c")
         copyPathItem.keyEquivalentModifierMask = [.command, .option]
-        editMenu.addItem(withTitle: "粘贴", action: #selector(menuPaste), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
         editMenu.addItem(.separator())
         editMenu.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         editMenuItem.submenu = editMenu
@@ -129,7 +152,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let viewMenuItem = NSMenuItem()
         let viewMenu = NSMenu(title: "显示")
         viewMenu.addItem(withTitle: "显示/隐藏侧边栏", action: #selector(menuToggleSidebar), keyEquivalent: "s")
-        viewMenu.addItem(withTitle: "重置均分四分区", action: #selector(menuEqualSplit), keyEquivalent: "0")
+        if let mainWindowController {
+            let layoutItem = NSMenuItem(title: L("工作区布局", "Workspace Layout"), action: nil, keyEquivalent: "")
+            layoutItem.submenu = mainWindowController.makeWorkspaceLayoutMenu()
+            viewMenu.addItem(layoutItem)
+        }
+        viewMenu.addItem(withTitle: L("均分当前布局", "Equalize Current Layout"), action: #selector(menuEqualSplit), keyEquivalent: "0")
         let hiddenItem = viewMenu.addItem(withTitle: "显示/隐藏隐藏文件", action: #selector(menuToggleHidden), keyEquivalent: ".")
         hiddenItem.keyEquivalentModifierMask = [.command, .shift]
         viewMenuItem.submenu = viewMenu
@@ -174,28 +202,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func menuOpenTerminal() { mainWindowController?.openTerminalAction() }
     @objc private func menuOpenEditor() { mainWindowController?.openEditorAction() }
 
-    @objc private func menuCut() {
-        guard let pane = activePane else { return }
-        let items = pane.selectedFileItems()
-        if !items.isEmpty { pane.cutItems(items) }
-    }
-
-    @objc private func menuCopy() {
-        guard let pane = activePane else { return }
-        let items = pane.selectedFileItems()
-        if !items.isEmpty { pane.copyItems(items) }
-    }
-
     @objc private func menuCopyPath() {
         mainWindowController?.copyPathAction()
     }
 
-    @objc private func menuPaste() {
-        guard let pane = activePane else { return }
-        pane.pasteIntoDirectory(pane.currentDirectory)
-    }
-
     @objc private func menuToggleSidebar() { mainWindowController?.toggleSidebarAction() }
+    @objc private func menuAbout() { SettingsWindowController.shared.showAbout() }
+    @objc private func menuCheckUpdates() { SettingsWindowController.shared.showAbout(checkForUpdates: true) }
+
     @objc private func menuEqualSplit() { mainWindowController?.equalSplitAction() }
     @objc private func menuToggleHidden() { activePane?.toggleHiddenFiles() }
     @objc private func menuGoBack() { activePane?.goBack() }

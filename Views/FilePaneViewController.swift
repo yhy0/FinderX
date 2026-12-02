@@ -1,10 +1,10 @@
 import AppKit
 import Foundation
-import QuickLookUI
 
 final class FileNode: NSObject {
     let item: FileItem
     var children: [FileNode]?
+    var childrenError: Error?
 
     init(item: FileItem) {
         self.item = item
@@ -13,12 +13,70 @@ final class FileNode: NSObject {
 
 final class FileOutlineView: NSOutlineView {
     var onActivate: (() -> Void)?
+    var onDoubleClickEmpty: (() -> Void)?
     var contextMenuProvider: ((_ clickedRow: Int) -> NSMenu?)?
     var keyDownHandler: ((_ event: NSEvent) -> Bool)?
 
+    enum FileCommand { case cut, copy, paste, information }
+    var onFileCommand: ((FileCommand) -> Void)?
+
+    @objc func cut(_ sender: Any?) { onFileCommand?(.cut) }
+    @objc func copy(_ sender: Any?) { onFileCommand?(.copy) }
+    @objc func paste(_ sender: Any?) { onFileCommand?(.paste) }
+    @objc func showInformation(_ sender: Any?) { onFileCommand?(.information) }
+
     override func mouseDown(with event: NSEvent) {
         onActivate?()
+        let point = convert(event.locationInWindow, from: nil)
+        if event.clickCount == 2, row(at: point) < 0 {
+            onDoubleClickEmpty?()
+            return
+        }
         super.mouseDown(with: event)
+    }
+
+    override func drawBackground(inClipRect clipRect: NSRect) {
+        super.drawBackground(inClipRect: clipRect)
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let isLiquidGlass = AppSettings.shared.backgroundMaterial == .liquidGlass
+        let zebraColor: NSColor = isDark
+            ? NSColor.white.withAlphaComponent(isLiquidGlass ? 0.052 : 0.042)
+            : NSColor.black.withAlphaComponent(isLiquidGlass ? 0.038 : 0.046)
+        let horizontalInset: CGFloat = 8
+        let verticalInset: CGFloat = 1
+        let cornerRadius: CGFloat = 6
+
+        let step = rowHeight + intercellSpacing.height
+        guard step > 0 else { return }
+
+        let existingRows = numberOfRows
+        let firstRow = max(0, Int(floor(clipRect.minY / step)))
+        let lastRow = max(firstRow, Int(ceil(clipRect.maxY / step)))
+
+        for row in firstRow...lastRow {
+            let rowRect: NSRect
+            if row < existingRows {
+                if selectedRowIndexes.contains(row) { continue }
+                rowRect = rect(ofRow: row)
+            } else {
+                let y = CGFloat(row) * step
+                rowRect = NSRect(x: 0, y: y, width: bounds.width, height: rowHeight)
+            }
+            guard rowRect.intersects(clipRect) else { continue }
+
+            let pillRect = rowRect.insetBy(dx: horizontalInset, dy: verticalInset)
+            guard pillRect.width > 0, pillRect.height > 0 else { continue }
+
+            if row < existingRows,
+               let node = item(atRow: row) as? FileNode,
+               let tagColor = FinderTagStore.primaryColor(for: node.item.tagNames) {
+                tagColor.withAlphaComponent(isDark ? 0.14 : 0.10).setFill()
+                NSBezierPath(roundedRect: pillRect, xRadius: cornerRadius, yRadius: cornerRadius).fill()
+            } else if !row.isMultiple(of: 2) {
+                zebraColor.setFill()
+                NSBezierPath(roundedRect: pillRect, xRadius: cornerRadius, yRadius: cornerRadius).fill()
+            }
+        }
     }
 
     override func rightMouseDown(with event: NSEvent) {
@@ -28,6 +86,7 @@ final class FileOutlineView: NSOutlineView {
 
     override func menu(for event: NSEvent) -> NSMenu? {
         onActivate?()
+        window?.makeFirstResponder(self)
         let point = convert(event.locationInWindow, from: nil)
         let row = self.row(at: point)
         if row >= 0 {
@@ -48,13 +107,23 @@ final class FileOutlineView: NSOutlineView {
     }
 }
 
+private final class PaneFocusBorder: NSView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let frame = bounds.insetBy(dx: 0.75, dy: 0.75)
+        let outline = NSBezierPath(roundedRect: frame, xRadius: 6, yRadius: 6)
+        outline.lineWidth = 1.5
+        NSColor.controlAccentColor.setStroke()
+        outline.stroke()
+    }
+}
+
 final class FilePaneViewController: NSViewController,
                                     NSOutlineViewDataSource,
                                     NSOutlineViewDelegate,
                                     NSSearchFieldDelegate,
-                                    ContextMenuActionHandler,
-                                    QLPreviewPanelDataSource,
-                                    QLPreviewPanelDelegate {
+                                    ContextMenuActionHandler {
 
     enum PaneMode: Equatable {
         case directory(URL)
@@ -84,25 +153,36 @@ final class FilePaneViewController: NSViewController,
     private var allItems: [FileItem] = []
     private var rootNodes: [FileNode] = []
     private var filterText: String = ""
+    private var filterClickMonitor: Any?
 
     private var backHistory: [URL] = []
     private var forwardHistory: [URL] = []
-    private var directoryWatcher: DirectoryWatcher?
+    private var directoryObservation: (url: URL, token: UUID)?
+    private var directoryError: Error?
+    private var isLoadingDirectory = false
+    private var pendingSelection: [URL]?
+    private var pendingExpansion: [URL] = []
     private var virtualQuery: NSMetadataQuery?
-    private var quickLookURLs: [URL] = []
     private var statusToastTimer: Timer?
+    private var renameEditor: (item: FileItem, field: NSTextField, ancestors: [URL])?
+    private var refreshAfterEditing = false
+    private var sharingPicker: NSSharingServicePicker?
+    private var archiveSheet: ArchiveOperationSheet?
 
     var canGoBack: Bool { !backHistory.isEmpty }
     var canGoForward: Bool { !forwardHistory.isEmpty }
 
     var isActivePane: Bool = false {
-        didSet { updateActiveAppearance() }
+        didSet {
+            guard oldValue != isActivePane else { return }
+            if !isActivePane { hideFilterField() }
+            updateActiveAppearance()
+        }
     }
 
     // UI Components
-    private let containerBox = NSView()
-    private let glassBackground = GlassSurfaceView(cornerRadius: 10, isSidebar: false)
-    private let navBar = NSView()
+    private let navBar = NSBox()
+    private let focusBorder = PaneFocusBorder()
     private let backButton = NSButton()
     private let forwardButton = NSButton()
     private let breadcrumbBar = BreadcrumbBarView()
@@ -118,6 +198,7 @@ final class FilePaneViewController: NSViewController,
     private let statusBar = NSView()
     private let hiddenToggleButton = NSButton()
     private let statusLabel = NSTextField(labelWithString: "")
+    private let chooseFolderButton = NSButton()
 
     init(paneIndex: Int, initialURL: URL) {
         self.paneIndex = paneIndex
@@ -145,8 +226,11 @@ final class FilePaneViewController: NSViewController,
     }
 
     deinit {
-        directoryWatcher?.stop()
+        if let observation = directoryObservation {
+            Task { @MainActor in DirectoryContents.shared.removeObserver(observation.token, from: observation.url) }
+        }
         stopVirtualQuery()
+        if let filterClickMonitor { NSEvent.removeMonitor(filterClickMonitor) }
         statusToastTimer?.invalidate()
         NotificationCenter.default.removeObserver(self)
     }
@@ -154,31 +238,11 @@ final class FilePaneViewController: NSViewController,
     // MARK: - UI Setup
 
     private func setupLayout() {
-        containerBox.wantsLayer = true
-        containerBox.layer?.cornerRadius = 10
-        containerBox.layer?.masksToBounds = true
-        containerBox.layer?.borderWidth = 1.5
-        containerBox.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(containerBox)
-
-        glassBackground.translatesAutoresizingMaskIntoConstraints = false
-        containerBox.addSubview(glassBackground)
-        NSLayoutConstraint.activate([
-            glassBackground.topAnchor.constraint(equalTo: containerBox.topAnchor),
-            glassBackground.bottomAnchor.constraint(equalTo: containerBox.bottomAnchor),
-            glassBackground.leadingAnchor.constraint(equalTo: containerBox.leadingAnchor),
-            glassBackground.trailingAnchor.constraint(equalTo: containerBox.trailingAnchor)
-        ])
-
-        NSLayoutConstraint.activate([
-            containerBox.topAnchor.constraint(equalTo: view.topAnchor, constant: 1),
-            containerBox.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -1),
-            containerBox.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 1),
-            containerBox.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -1)
-        ])
-
-        navBar.wantsLayer = true
+        navBar.boxType = .custom
+        navBar.borderWidth = 0
         navBar.translatesAutoresizingMaskIntoConstraints = false
+        focusBorder.translatesAutoresizingMaskIntoConstraints = false
+        focusBorder.setAccessibilityElement(false)
         configureIconButton(backButton, symbol: "chevron.left", tooltip: "后退 (⌘[)", action: #selector(goBack))
         configureIconButton(forwardButton, symbol: "chevron.right", tooltip: "前进 (⌘])", action: #selector(goForward))
         configureIconButton(filterToggleButton, symbol: "magnifyingglass", tooltip: "过滤当前目录 (⌘F)", action: #selector(toggleFilterField))
@@ -196,7 +260,7 @@ final class FilePaneViewController: NSViewController,
         filterField.translatesAutoresizingMaskIntoConstraints = false
         filterField.controlSize = .small
         filterField.font = .systemFont(ofSize: 11)
-        filterField.placeholderString = "过滤..."
+        filterField.placeholderString = L("筛选文件名", "Filter by Name")
         filterField.delegate = self
         filterField.isHidden = true
 
@@ -228,24 +292,39 @@ final class FilePaneViewController: NSViewController,
         statusLabel.textColor = .secondaryLabelColor
         statusLabel.alignment = .right
         statusLabel.lineBreakMode = .byTruncatingMiddle
-        statusLabel.translatesAutoresizingMaskIntoConstraints = false
+        statusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        chooseFolderButton.title = L("选择文件夹…", "Choose Folder…")
+        chooseFolderButton.bezelStyle = .rounded
+        chooseFolderButton.controlSize = .mini
+        chooseFolderButton.target = self
+        chooseFolderButton.action = #selector(chooseDirectory)
+        chooseFolderButton.isHidden = true
+        let statusContent = NSStackView(views: [statusLabel, chooseFolderButton])
+        statusContent.alignment = .centerY
+        statusContent.translatesAutoresizingMaskIntoConstraints = false
 
         statusBar.addSubview(hiddenToggleButton)
-        statusBar.addSubview(statusLabel)
+        statusBar.addSubview(statusContent)
 
-        containerBox.addSubview(navBar)
-        containerBox.addSubview(navSeparator)
-        containerBox.addSubview(scrollView)
-        containerBox.addSubview(statusSeparator)
-        containerBox.addSubview(statusBar)
+        view.addSubview(navBar)
+        view.addSubview(navSeparator)
+        view.addSubview(scrollView)
+        view.addSubview(statusSeparator)
+        view.addSubview(statusBar)
+        view.addSubview(focusBorder)
 
         NSLayoutConstraint.activate([
-            navBar.topAnchor.constraint(equalTo: containerBox.topAnchor),
-            navBar.leadingAnchor.constraint(equalTo: containerBox.leadingAnchor),
-            navBar.trailingAnchor.constraint(equalTo: containerBox.trailingAnchor),
-            navBar.heightAnchor.constraint(equalToConstant: 30),
+            navBar.topAnchor.constraint(equalTo: view.topAnchor),
+            navBar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            navBar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            navBar.heightAnchor.constraint(equalToConstant: 32),
 
-            backButton.leadingAnchor.constraint(equalTo: navBar.leadingAnchor, constant: 6),
+            focusBorder.topAnchor.constraint(equalTo: view.topAnchor),
+            focusBorder.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            focusBorder.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            focusBorder.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+
+            backButton.leadingAnchor.constraint(equalTo: navBar.leadingAnchor, constant: 9),
             backButton.centerYAnchor.constraint(equalTo: navBar.centerYAnchor),
             backButton.widthAnchor.constraint(equalToConstant: 20),
 
@@ -261,9 +340,9 @@ final class FilePaneViewController: NSViewController,
             filterToggleButton.centerYAnchor.constraint(equalTo: navBar.centerYAnchor),
             filterToggleButton.widthAnchor.constraint(equalToConstant: 20),
 
-            filterField.trailingAnchor.constraint(equalTo: filterToggleButton.leadingAnchor, constant: -4),
+            filterField.leadingAnchor.constraint(equalTo: breadcrumbBar.leadingAnchor),
+            filterField.trailingAnchor.constraint(equalTo: breadcrumbBar.trailingAnchor),
             filterField.centerYAnchor.constraint(equalTo: navBar.centerYAnchor),
-            filterField.widthAnchor.constraint(equalToConstant: 120),
 
             breadcrumbBar.leadingAnchor.constraint(equalTo: forwardButton.trailingAnchor, constant: 6),
             breadcrumbBar.trailingAnchor.constraint(equalTo: filterToggleButton.leadingAnchor, constant: -6),
@@ -271,32 +350,32 @@ final class FilePaneViewController: NSViewController,
             breadcrumbBar.bottomAnchor.constraint(equalTo: navBar.bottomAnchor, constant: -2),
 
             navSeparator.topAnchor.constraint(equalTo: navBar.bottomAnchor),
-            navSeparator.leadingAnchor.constraint(equalTo: containerBox.leadingAnchor),
-            navSeparator.trailingAnchor.constraint(equalTo: containerBox.trailingAnchor),
+            navSeparator.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            navSeparator.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             navSeparator.heightAnchor.constraint(equalToConstant: 1),
 
             scrollView.topAnchor.constraint(equalTo: navSeparator.bottomAnchor),
-            scrollView.leadingAnchor.constraint(equalTo: containerBox.leadingAnchor),
-            scrollView.trailingAnchor.constraint(equalTo: containerBox.trailingAnchor),
+            scrollView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            scrollView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             scrollView.bottomAnchor.constraint(equalTo: statusSeparator.topAnchor),
 
-            statusSeparator.leadingAnchor.constraint(equalTo: containerBox.leadingAnchor),
-            statusSeparator.trailingAnchor.constraint(equalTo: containerBox.trailingAnchor),
+            statusSeparator.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            statusSeparator.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             statusSeparator.bottomAnchor.constraint(equalTo: statusBar.topAnchor),
             statusSeparator.heightAnchor.constraint(equalToConstant: 1),
 
-            statusBar.leadingAnchor.constraint(equalTo: containerBox.leadingAnchor),
-            statusBar.trailingAnchor.constraint(equalTo: containerBox.trailingAnchor),
-            statusBar.bottomAnchor.constraint(equalTo: containerBox.bottomAnchor),
+            statusBar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            statusBar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            statusBar.bottomAnchor.constraint(equalTo: view.bottomAnchor),
             statusBar.heightAnchor.constraint(equalToConstant: 24),
 
             hiddenToggleButton.leadingAnchor.constraint(equalTo: statusBar.leadingAnchor, constant: 8),
             hiddenToggleButton.centerYAnchor.constraint(equalTo: statusBar.centerYAnchor),
             hiddenToggleButton.widthAnchor.constraint(equalToConstant: 20),
 
-            statusLabel.leadingAnchor.constraint(equalTo: hiddenToggleButton.trailingAnchor, constant: 8),
-            statusLabel.trailingAnchor.constraint(equalTo: statusBar.trailingAnchor, constant: -10),
-            statusLabel.centerYAnchor.constraint(equalTo: statusBar.centerYAnchor)
+            statusContent.leadingAnchor.constraint(equalTo: hiddenToggleButton.trailingAnchor, constant: 8),
+            statusContent.trailingAnchor.constraint(equalTo: statusBar.trailingAnchor, constant: -10),
+            statusContent.centerYAnchor.constraint(equalTo: statusBar.centerYAnchor)
         ])
 
         updateActiveAppearance()
@@ -338,6 +417,7 @@ final class FilePaneViewController: NSViewController,
         outlineView.indentationPerLevel = 14
         outlineView.style = .plain
         outlineView.backgroundColor = .clear
+        outlineView.cornerView = NSView()
         outlineView.usesAlternatingRowBackgroundColors = false
         outlineView.allowsMultipleSelection = true
         outlineView.allowsColumnReordering = false
@@ -366,6 +446,23 @@ final class FilePaneViewController: NSViewController,
         outlineView.keyDownHandler = { [weak self] event in
             self?.handleKeyDown(event) ?? false
         }
+        outlineView.onDoubleClickEmpty = { [weak self] in
+            guard let self, case .directory = self.paneMode else { return }
+            self.goUp()
+            self.focusTable()
+        }
+        outlineView.onFileCommand = { [weak self] command in
+            guard let self else { return }
+            let selected = self.selectedFileItems()
+            switch command {
+            case .cut:
+                if !selected.isEmpty { self.cutItems(selected) }
+            case .copy:
+                if !selected.isEmpty { self.copyItems(selected) }
+            case .paste: self.pasteIntoDirectory(self.currentDirectory)
+            case .information: self.showProperties(for: selected.isEmpty ? [self.currentDirectory] : selected.map(\.url))
+            }
+        }
     }
 
     private func setupNotifications() {
@@ -377,20 +474,16 @@ final class FilePaneViewController: NSViewController,
         )
         NotificationCenter.default.addObserver(
             self,
-            selector: #selector(externalDirectoryDidChange(_:)),
-            name: .directoryContentsDidChange,
-            object: nil
-        )
-        NotificationCenter.default.addObserver(
-            self,
             selector: #selector(settingsDidChange),
             name: .appSettingsDidChange,
             object: nil
         )
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(filterWindowDidResignKey(_:)), name: NSWindow.didResignKeyNotification, object: nil
+        )
     }
 
     @objc private func settingsDidChange() {
-        glassBackground.applyCurrentSettings()
         outlineView.rowHeight = AppSettings.shared.listRowHeight
         for col in outlineView.tableColumns {
             if let sortCol = FileSortColumn(rawValue: col.identifier.rawValue) {
@@ -398,31 +491,20 @@ final class FilePaneViewController: NSViewController,
             }
         }
         breadcrumbBar.refreshLocalization()
+        filterField.placeholderString = L("筛选文件名", "Filter by Name")
+        updateFilterButton()
         updateStatusBar()
         outlineView.reloadData()
+        outlineView.needsDisplay = true
     }
 
     private func updateActiveAppearance() {
-        guard let boxLayer = containerBox.layer, let navLayer = navBar.layer else { return }
-        if isActivePane {
-            boxLayer.borderColor = NSColor.controlAccentColor.cgColor
-            boxLayer.borderWidth = 2.0
-            navLayer.backgroundColor = NSColor.controlAccentColor.cgColor
-            let tint = NSColor.white
-            backButton.contentTintColor = tint
-            forwardButton.contentTintColor = tint
-            filterToggleButton.contentTintColor = tint
-            moreButton.contentTintColor = tint
-        } else {
-            boxLayer.borderColor = NSColor.separatorColor.cgColor
-            boxLayer.borderWidth = 1.0
-            navLayer.backgroundColor = NSColor.clear.cgColor
-            let tint = NSColor.secondaryLabelColor
-            backButton.contentTintColor = tint
-            forwardButton.contentTintColor = tint
-            filterToggleButton.contentTintColor = tint
-            moreButton.contentTintColor = tint
-        }
+        navBar.fillColor = isActivePane ? NSColor.controlAccentColor.withAlphaComponent(0.10) : .clear
+        focusBorder.isHidden = !isActivePane
+        let opacity: CGFloat = isActivePane ? 1.0 : 0.80
+        navBar.alphaValue = opacity
+        scrollView.alphaValue = opacity
+        statusBar.alphaValue = opacity
         breadcrumbBar.setActive(isActivePane)
     }
 
@@ -442,8 +524,9 @@ final class FilePaneViewController: NSViewController,
     }
 
     func showRecents() {
+        hideFilterField()
         stopVirtualQuery()
-        directoryWatcher?.stop()
+        stopWatching()
         paneMode = .recents
         breadcrumbBar.updateVirtual(title: "最近使用")
         statusLabel.stringValue = "正在加载最近使用的文件..."
@@ -461,8 +544,9 @@ final class FilePaneViewController: NSViewController,
     }
 
     func showFinderTag(_ tag: FinderTag) {
+        hideFilterField()
         stopVirtualQuery()
-        directoryWatcher?.stop()
+        stopWatching()
         paneMode = .tag(tag.name)
         breadcrumbBar.updateVirtual(title: "标签：\(tag.name)")
         statusLabel.stringValue = "正在加载标签「\(tag.name)」的文件..."
@@ -523,11 +607,6 @@ final class FilePaneViewController: NSViewController,
     private func loadDirectory(_ url: URL, pushHistory: Bool) {
         stopVirtualQuery()
         let target = url.standardizedFileURL
-        var isDir: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: target.path, isDirectory: &isDir), isDir.boolValue else {
-            return
-        }
-
         if pushHistory && target != currentDirectory {
             backHistory.append(currentDirectory)
             forwardHistory.removeAll()
@@ -537,60 +616,114 @@ final class FilePaneViewController: NSViewController,
         paneMode = .directory(target)
         filterText = ""
         filterField.stringValue = ""
-        filterField.isHidden = true
+        hideFilterField()
+        updateFilterButton()
 
         breadcrumbBar.update(url: target)
         updateNavButtons()
+        stopWatching()
+        directoryError = nil
+        isLoadingDirectory = true
+        allItems = []
+        applyFilterAndSort(preserveSelection: false)
         startWatching(url: target)
-        reloadFilesFromDisk()
         onDirectoryChanged?(self, target)
     }
 
     private func startWatching(url: URL) {
-        directoryWatcher?.stop()
-        directoryWatcher = DirectoryWatcher(url: url) { [weak self] in
-            self?.reloadFilesFromDisk(preserveSelection: true)
+        let token = DirectoryContents.shared.observe(url) { [weak self] snapshot in
+            guard let self, self.paneMode == .directory(url) else { return }
+            self.applyDirectorySnapshot(snapshot)
         }
+        directoryObservation = (url, token)
     }
 
-    private func fetchItems(in directory: URL) -> [FileItem] {
-        let options: FileManager.DirectoryEnumerationOptions = showHiddenFiles ? [] : [.skipsHiddenFiles]
-        let urls = (try? FileManager.default.contentsOfDirectory(
-            at: directory,
-            includingPropertiesForKeys: Array(FileItem.resourceKeys),
-            options: options
-        )) ?? []
-        return urls.compactMap { FileItem(url: $0) }
+    private func stopWatching() {
+        if let observation = directoryObservation {
+            DirectoryContents.shared.removeObserver(observation.token, from: observation.url)
+            directoryObservation = nil
+        }
+        pendingSelection = nil
+        pendingExpansion = []
+        directoryError = nil
+        isLoadingDirectory = false
+        chooseFolderButton.isHidden = true
+        statusToastTimer?.invalidate()
+        statusToastTimer = nil
     }
 
-    private func reloadFilesFromDisk(preserveSelection: Bool = false) {
-        guard case .directory(let dir) = paneMode else {
+    private func reloadFilesFromDisk(selecting urls: [URL]? = nil, expanding ancestors: [URL] = []) {
+        guard case .directory(let directory) = paneMode else {
             applyFilterAndSort()
             return
         }
-        let previouslySelectedURLs = preserveSelection ? Set(selectedFileItems().map { $0.url }) : []
-
-        self.allItems = fetchItems(in: dir)
-        applyFilterAndSort()
-
-        if preserveSelection && !previouslySelectedURLs.isEmpty {
-            selectURLs(Array(previouslySelectedURLs))
+        if let urls { pendingSelection = urls }
+        if !ancestors.isEmpty { pendingExpansion = ancestors }
+        if renameEditor != nil {
+            refreshAfterEditing = true
+            return
         }
-        updateStatusBar()
+        DirectoryContents.shared.refresh(directory)
     }
 
-    private func applyFilterAndSort() {
-        let filtered: [FileItem]
-        if filterText.isEmpty {
-            filtered = allItems
-        } else {
-            let needle = filterText.lowercased()
-            filtered = allItems.filter { $0.name.lowercased().contains(needle) }
+    private func applyDirectorySnapshot(_ snapshot: DirectoryContents.Snapshot) {
+        if renameEditor != nil {
+            refreshAfterEditing = true
+            return
+        }
+        isLoadingDirectory = false
+        switch snapshot {
+        case .success(let items):
+            directoryError = nil
+            allItems = items
+        case .failure(let error):
+            directoryError = error
+            allItems = []
+        }
+        chooseFolderButton.isHidden = directoryError == nil
+        let selection = pendingSelection
+        let expansion = pendingExpansion
+        pendingSelection = nil
+        pendingExpansion = []
+        applyFilterAndSort(selecting: selection, expanding: expansion)
+    }
+
+    private func applyFilterAndSort(preserveSelection: Bool = true, selecting selection: [URL]? = nil, expanding expansion: [URL] = []) {
+        let selected = selection ?? (preserveSelection ? selectedFileItems().map(\.url) : [])
+        let expanded: [URL] = preserveSelection ? (0..<outlineView.numberOfRows).compactMap { row in
+            guard let node = outlineView.item(atRow: row) as? FileNode,
+                  outlineView.isItemExpanded(node) else { return nil }
+            return node.item.url
+        } : []
+        let filter = filterText.lowercased()
+        let filtered = allItems.filter {
+            (showHiddenFiles || !$0.isHidden) && (filter.isEmpty || $0.name.lowercased().contains(filter))
         }
         let sorted = FileItem.sort(filtered, by: sortColumn, ascending: sortAscending, foldersFirst: true)
         rootNodes = sorted.map { FileNode(item: $0) }
         outlineView.reloadData()
+        for folder in expanded + expansion {
+            if let node = (0..<outlineView.numberOfRows).lazy
+                .compactMap({ self.outlineView.item(atRow: $0) as? FileNode })
+                .first(where: { $0.item.url == folder }) {
+                outlineView.expandItem(node)
+            }
+        }
+        selectURLs(selected, scroll: selection != nil)
         updateStatusBar()
+    }
+
+    @objc private func chooseDirectory() {
+        guard let window = view.window, window.attachedSheet == nil else { return }
+        let picker = NSOpenPanel()
+        picker.canChooseFiles = false
+        picker.canChooseDirectories = true
+        picker.directoryURL = currentDirectory.deletingLastPathComponent()
+        picker.beginSheetModal(for: window) { [weak self] response in
+            guard response == .OK, let url = picker.url else { return }
+            self?.navigate(to: url)
+            self?.focusTable()
+        }
     }
 
     private func updateNavButtons() {
@@ -599,9 +732,26 @@ final class FilePaneViewController: NSViewController,
     }
 
     private func updateStatusBar() {
-        statusToastTimer?.invalidate()
-        statusToastTimer = nil
+        let iconName = showHiddenFiles ? "eye" : "eye.slash"
+        hiddenToggleButton.image = NSImage(systemSymbolName: iconName, accessibilityDescription: "隐藏文件")
+        hiddenToggleButton.contentTintColor = showHiddenFiles ? .controlAccentColor : .secondaryLabelColor
+        if let directoryError {
+            statusToastTimer?.invalidate()
+            statusToastTimer = nil
+            statusLabel.stringValue = L("无法读取此文件夹 · \(directoryError.localizedDescription)",
+                                        "Can’t read this folder · \(directoryError.localizedDescription)")
+            statusLabel.toolTip = directoryError.localizedDescription
+            statusLabel.textColor = .systemRed
+            return
+        }
+        statusLabel.toolTip = nil
+        if isLoadingDirectory {
+            statusLabel.stringValue = L("正在读取文件夹…", "Reading folder…")
+            statusLabel.textColor = .secondaryLabelColor
+            return
+        }
 
+        guard statusToastTimer == nil else { return }
         let selected = selectedFileItems()
         let total = rootNodes.count
         let freeSpace = FileOperations.availableDiskSpaceString(for: currentDirectory)
@@ -609,15 +759,12 @@ final class FilePaneViewController: NSViewController,
         if selected.isEmpty {
             statusLabel.stringValue = "\(total) 个项目，\(freeSpace)"
         } else {
-            let selectedSize = selected.compactMap { $0.fileSize }.reduce(0, +)
+            let selectedSize = selected.compactMap { $0.fileSize ?? FolderSizeCalculator.shared.cachedSize(for: $0.url) }.reduce(0, +)
             let sizePart = selectedSize > 0 ? " " + ByteCountFormatter.string(fromByteCount: selectedSize, countStyle: .file) : ""
             statusLabel.stringValue = "选择了 \(selected.count) 项\(sizePart) (共 \(total) 项)，\(freeSpace)"
         }
         statusLabel.textColor = .secondaryLabelColor
 
-        let iconName = showHiddenFiles ? "eye" : "eye.slash"
-        hiddenToggleButton.image = NSImage(systemSymbolName: iconName, accessibilityDescription: "隐藏文件")
-        hiddenToggleButton.contentTintColor = showHiddenFiles ? .controlAccentColor : .secondaryLabelColor
     }
 
     private func showStatusToast(_ message: String) {
@@ -625,6 +772,7 @@ final class FilePaneViewController: NSViewController,
         statusLabel.stringValue = message
         statusLabel.textColor = .controlAccentColor
         statusToastTimer = Timer.scheduledTimer(withTimeInterval: 2.2, repeats: false) { [weak self] _ in
+            self?.statusToastTimer = nil
             self?.updateStatusBar()
         }
     }
@@ -661,15 +809,60 @@ final class FilePaneViewController: NSViewController,
 
     @objc func toggleFilterField() {
         onActivate?(self)
-        filterField.isHidden.toggle()
-        if !filterField.isHidden {
-            view.window?.makeFirstResponder(filterField)
-        } else {
-            filterField.stringValue = ""
-            filterText = ""
-            applyFilterAndSort()
+        guard filterField.isHidden else {
+            cancelFilter()
+            return
+        }
+
+        breadcrumbBar.isHidden = true
+        filterField.isHidden = false
+        view.window?.makeFirstResponder(filterField)
+        filterClickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] event in
+            guard let self else { return event }
+            if event.window === self.view.window,
+               [self.filterField, self.filterToggleButton].contains(where: {
+                   $0.bounds.contains($0.convert(event.locationInWindow, from: nil))
+               }) {
+                return event
+            }
+            self.hideFilterField()
+            return event
+        }
+    }
+
+    @objc private func filterWindowDidResignKey(_ notification: Notification) {
+        if notification.object as? NSWindow === view.window { hideFilterField() }
+    }
+
+    private func hideFilterField() {
+        guard !filterField.isHidden else { return }
+        if let filterClickMonitor {
+            NSEvent.removeMonitor(filterClickMonitor)
+            self.filterClickMonitor = nil
+        }
+        if let editor = filterField.currentEditor(), view.window?.firstResponder === editor {
             focusTable()
         }
+        filterField.isHidden = true
+        breadcrumbBar.isHidden = false
+        updateFilterButton()
+    }
+
+    private func cancelFilter() {
+        hideFilterField()
+        filterField.stringValue = ""
+        if !filterText.isEmpty {
+            filterText = ""
+            applyFilterAndSort()
+        }
+        updateFilterButton()
+    }
+
+    private func updateFilterButton() {
+        filterToggleButton.contentTintColor = filterText.isEmpty ? .secondaryLabelColor : .controlAccentColor
+        filterToggleButton.toolTip = filterText.isEmpty
+            ? L("筛选当前工作区 (⌘F)", "Filter Current Workspace (⌘F)")
+            : L("已筛选：\(filterText)", "Filtered by: \(filterText)")
     }
 
     @objc private func showMoreMenu(_ sender: NSButton) {
@@ -695,20 +888,14 @@ final class FilePaneViewController: NSViewController,
     }
 
     @objc private func clipboardChanged() {
+        guard renameEditor == nil else { return }
         outlineView.reloadData()
-    }
-
-    @objc private func externalDirectoryDidChange(_ note: Notification) {
-        guard let changedDir = note.object as? URL else { return }
-        if case .directory(let dir) = paneMode, changedDir.standardizedFileURL == dir {
-            reloadFilesFromDisk(preserveSelection: true)
-        }
     }
 
     // MARK: - Keyboard Shortcuts
 
     private func handleKeyDown(_ event: NSEvent) -> Bool {
-        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let flags = event.modifierFlags.intersection([.command, .option, .shift, .control])
         let keyCode = event.keyCode
         let chars = event.charactersIgnoringModifiers?.lowercased() ?? ""
 
@@ -792,17 +979,6 @@ final class FilePaneViewController: NSViewController,
         }
         if flags == .command {
             switch chars {
-            case "x":
-                let items = selectedFileItems()
-                if !items.isEmpty { cutItems(items) }
-                return true
-            case "c":
-                let items = selectedFileItems()
-                if !items.isEmpty { copyItems(items) }
-                return true
-            case "v":
-                pasteIntoDirectory(currentDirectory)
-                return true
             case "r":
                 refreshDirectory()
                 return true
@@ -829,18 +1005,7 @@ final class FilePaneViewController: NSViewController,
     // MARK: - ContextMenuActionHandler
 
     func openItems(_ items: [FileItem]) {
-        guard !items.isEmpty else { return }
-        if items.count == 1 && items[0].isNavigableFolder {
-            navigate(to: items[0].url)
-            return
-        }
-        for item in items {
-            if item.isNavigableFolder {
-                navigate(to: item.url)
-            } else {
-                NSWorkspace.shared.open(item.url)
-            }
-        }
+        FileActions.open(items, navigate: navigate(to:))
     }
 
     func openItem(_ item: FileItem, withApplication appURL: URL) {
@@ -849,17 +1014,7 @@ final class FilePaneViewController: NSViewController,
     }
 
     func quickLookItems(_ items: [FileItem]) {
-        guard !items.isEmpty else { return }
-        quickLookURLs = items.map { $0.url }
-        guard let panel = QLPreviewPanel.shared() else { return }
-        if panel.isVisible {
-            panel.orderOut(nil)
-        } else {
-            panel.dataSource = self
-            panel.delegate = self
-            panel.reloadData()
-            panel.makeKeyAndOrderFront(nil)
-        }
+        FilePreviewController.shared.toggle(items.map(\.url), relativeTo: view.window)
     }
 
     func cutItems(_ items: [FileItem]) {
@@ -873,21 +1028,14 @@ final class FilePaneViewController: NSViewController,
     }
 
     func copyPaths(_ urls: [URL], namesOnly: Bool) {
-        FileOperations.copyPathsToPasteboard(urls, namesOnly: namesOnly)
-        if urls.count == 1 {
-            let label = namesOnly ? urls[0].lastPathComponent : urls[0].path
-            showStatusToast("已复制：\(label)")
-        } else {
-            showStatusToast("已复制 \(urls.count) 个\(namesOnly ? "文件名" : "路径")")
-        }
+        if let message = FileActions.copyPaths(urls, namesOnly: namesOnly) { showStatusToast(message) }
     }
 
     func pasteIntoDirectory(_ directory: URL) {
         do {
             let created = try FileOperations.paste(into: directory)
             if directory.standardizedFileURL == currentDirectory && !created.isEmpty {
-                reloadFilesFromDisk()
-                selectURLs(created)
+                reloadFilesFromDisk(selecting: created)
             }
         } catch {
             showErrorAlert(title: "粘贴失败", error: error)
@@ -911,8 +1059,7 @@ final class FilePaneViewController: NSViewController,
             do {
                 let created = try FileOperations.createItem(template: template, in: directory, customName: input.stringValue)
                 if directory.standardizedFileURL == currentDirectory {
-                    reloadFilesFromDisk()
-                    selectURLs([created])
+                    reloadFilesFromDisk(selecting: [created])
                 }
             } catch {
                 showErrorAlert(title: "创建失败", error: error)
@@ -921,37 +1068,113 @@ final class FilePaneViewController: NSViewController,
     }
 
     func renameItem(_ item: FileItem) {
-        let alert = NSAlert()
-        alert.messageText = "重命名"
-        alert.informativeText = "输入新的名称："
-        alert.addButton(withTitle: "确定")
-        alert.addButton(withTitle: "取消")
+        guard renameEditor == nil,
+              let row = (0..<outlineView.numberOfRows).first(where: {
+                  (outlineView.item(atRow: $0) as? FileNode)?.item.url == item.url
+              }),
+              let nameColumn = outlineView.outlineTableColumn else { return }
 
-        let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 300, height: 24))
-        input.stringValue = item.name
-        alert.accessoryView = input
-        alert.window.initialFirstResponder = input
+        outlineView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+        outlineView.scrollRowToVisible(row)
+        let column = outlineView.column(withIdentifier: nameColumn.identifier)
+        guard column >= 0,
+              let cell = outlineView.view(atColumn: column, row: row, makeIfNecessary: true) as? NSTableCellView,
+              let field = cell.textField else { return }
 
-        if alert.runModal() == .alertFirstButtonReturn {
-            do {
-                let newURL = try FileOperations.rename(url: item.url, to: input.stringValue)
-                reloadFilesFromDisk()
-                selectURLs([newURL])
-            } catch {
-                showErrorAlert(title: "重命名失败", error: error)
-            }
+        let filename = item.url.lastPathComponent
+        var ancestors: [URL] = []
+        var current = outlineView.item(atRow: row)
+        while let node = current, let parent = outlineView.parent(forItem: node) as? FileNode {
+            ancestors.insert(parent.item.url, at: 0)
+            current = parent
+        }
+        renameEditor = (item, field, ancestors)
+        field.stringValue = filename
+        field.delegate = self
+        field.isEditable = true
+        field.isSelectable = true
+        field.isBordered = true
+        field.drawsBackground = true
+        field.backgroundColor = .textBackgroundColor
+        field.selectText(nil)
+        if let editor = field.currentEditor() as? NSTextView {
+            let stem = item.isDirectory ? filename : (filename as NSString).deletingPathExtension
+            editor.setSelectedRange(NSRange(location: 0, length: (stem as NSString).length))
         }
     }
 
-    func compressItems(_ items: [FileItem]) {
-        FileOperations.compressToZip(urls: items.map { $0.url }, in: currentDirectory) { [weak self] result in
-            switch result {
-            case .success(let zipURL):
-                self?.reloadFilesFromDisk()
-                self?.selectURLs([zipURL])
-            case .failure(let error):
-                self?.showErrorAlert(title: "压缩失败", error: error)
+    func controlTextDidEndEditing(_ notification: Notification) {
+        guard let field = notification.object as? NSTextField, renameEditor?.field === field else { return }
+        let movement = notification.userInfo?[NSText.movementUserInfoKey] as? Int
+        finishRename(commit: movement == NSTextMovement.return.rawValue, focusList: false)
+    }
+
+    private func finishRename(commit: Bool, focusList: Bool) {
+        guard let state = renameEditor else { return }
+        let field = state.field
+        let proposed = field.currentEditor()?.string ?? field.stringValue
+        let refresh = refreshAfterEditing
+        renameEditor = nil
+        refreshAfterEditing = false
+        field.delegate = nil
+        if focusList { focusTable() }
+        field.isEditable = false
+        field.isSelectable = false
+        field.isBordered = false
+        field.drawsBackground = false
+        field.stringValue = state.item.name
+        guard commit, proposed != state.item.url.lastPathComponent else {
+            if refresh { reloadFilesFromDisk() }
+            return
+        }
+        do {
+            let renamed = try FileOperations.rename(url: state.item.url, to: proposed)
+            if case .directory = paneMode {
+                reloadFilesFromDisk(selecting: [renamed], expanding: state.ancestors)
+            } else {
+                refreshDirectory()
             }
+        } catch {
+            if refresh { reloadFilesFromDisk() }
+            showErrorAlert(title: L("重命名失败", "Couldn’t Rename"), error: error)
+        }
+    }
+
+    func compressItems(_ items: [FileItem], immediately: Bool) {
+        presentArchiveSheet(for: .compress, items: items, immediately: immediately)
+    }
+
+    func extractItems(_ items: [FileItem]) {
+        presentArchiveSheet(for: .extract, items: items)
+    }
+
+    private func presentArchiveSheet(for action: ArchiveAction, items: [FileItem], immediately: Bool = false) {
+        guard let first = items.first, let window = view.window,
+              window.attachedSheet == nil, archiveSheet == nil else { return }
+        let sourceParent = first.url.deletingLastPathComponent()
+        let sameParent = items.allSatisfy { $0.url.deletingLastPathComponent() == sourceParent }
+        let directory = sameParent && paneMode != .directory(currentDirectory) ? sourceParent : currentDirectory
+        let sheet = ArchiveOperationSheet(action: action, items: items, directory: directory)
+        archiveSheet = sheet
+        sheet.begin(in: window, immediately: immediately) { [weak self] request, urls in
+            guard let self, let first = urls.first else { return }
+            let flags = request.settings.flags
+            if flags.includes(.trashSource) {
+                self.moveToTrashItems(items)
+            }
+            if request.action == .extract && flags.includes(.openResult) {
+                self.navigate(to: urls.count == 1 ? first : request.directory)
+                if urls.count > 1 { self.reloadFilesFromDisk(selecting: urls) }
+                self.focusTable()
+            } else if request.action == .compress, flags.includes(.selectResult),
+                      self.paneMode == .directory(request.directory.standardizedFileURL) {
+                self.reloadFilesFromDisk(selecting: urls)
+            }
+            let name = urls.count == 1 ? first.lastPathComponent : L("\(urls.count) 个结果", "\(urls.count) results")
+            self.showStatusToast(request.action == .compress ? L("已创建 \(name)", "Created \(name)")
+                                                            : L("已解压到 \(name)", "Extracted to \(name)"))
+        } didClose: { [weak self] in
+            self?.archiveSheet = nil
         }
     }
 
@@ -1001,21 +1224,43 @@ final class FilePaneViewController: NSViewController,
     func toggleFinderTag(_ tagName: String, on items: [FileItem]) {
         do {
             try FinderTagStore.toggleTag(tagName, on: items.map { $0.url })
-            reloadFilesFromDisk(preserveSelection: true)
+            reloadFilesFromDisk()
             showStatusToast("已更新访达标签「\(tagName)」")
         } catch {
             showErrorAlert(title: "更新标签失败", error: error)
         }
     }
 
-    func showProperties(for url: URL) {
-        PropertiesPanel.show(for: url, relativeTo: view.window)
+    func showProperties(for urls: [URL]) {
+        PropertiesPanel.show(for: urls, relativeTo: view.window)
+    }
+
+    func shareItems(_ items: [FileItem]) {
+        guard !items.isEmpty else { return }
+        let picker = NSSharingServicePicker(items: items.map(\.url))
+        sharingPicker = picker
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.outlineView.window != nil else { return }
+            let list = self.outlineView
+            let row = list.selectedRow
+            let visible = list.visibleRect
+            let y = row < 0 ? visible.midY : list.rect(ofRow: row).midY
+            let anchor = NSRect(x: visible.minX + min(160, visible.width / 2), y: y, width: 1, height: 1)
+            picker.show(relativeTo: anchor, of: list, preferredEdge: .maxY)
+        }
+    }
+
+    func editFinderTags(on items: [FileItem]) {
+        guard let window = view.window, window.attachedSheet == nil else { return }
+        FinderTagEditor.present(for: items.map(\.url), in: window) { [weak self] error in
+            if let error { self?.showErrorAlert(title: L("更新标签失败", "Couldn’t Update Tags"), error: error) }
+        }
     }
 
     func refreshDirectory() {
         switch paneMode {
         case .directory:
-            reloadFilesFromDisk(preserveSelection: true)
+            reloadFilesFromDisk()
         case .recents:
             showRecents()
         case .tag(let name):
@@ -1032,16 +1277,16 @@ final class FilePaneViewController: NSViewController,
 
     func toggleHiddenFiles() {
         showHiddenFiles.toggle()
-        reloadFilesFromDisk(preserveSelection: true)
+        reloadFilesFromDisk()
     }
 
     func setShowHiddenFiles(_ show: Bool) {
         guard showHiddenFiles != show else { return }
         showHiddenFiles = show
-        reloadFilesFromDisk(preserveSelection: true)
+        reloadFilesFromDisk()
     }
 
-    private func selectURLs(_ urls: [URL]) {
+    private func selectURLs(_ urls: [URL], scroll: Bool) {
         let set = Set(urls.map { $0.standardizedFileURL })
         var indices = IndexSet()
         for row in 0..<outlineView.numberOfRows {
@@ -1052,7 +1297,7 @@ final class FilePaneViewController: NSViewController,
         }
         if !indices.isEmpty {
             outlineView.selectRowIndexes(indices, byExtendingSelection: false)
-            if let first = indices.first {
+            if scroll, let first = indices.first {
                 outlineView.scrollRowToVisible(first)
             }
         }
@@ -1069,8 +1314,35 @@ final class FilePaneViewController: NSViewController,
     // MARK: - NSSearchFieldDelegate
 
     func controlTextDidChange(_ obj: Notification) {
+        guard obj.object as? NSSearchField === filterField else { return }
         filterText = filterField.stringValue
+        updateFilterButton()
         applyFilterAndSort()
+    }
+
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        if renameEditor?.field === control {
+            switch commandSelector {
+            case #selector(NSResponder.cancelOperation(_:)):
+                finishRename(commit: false, focusList: true)
+            case #selector(NSResponder.insertNewline(_:)):
+                finishRename(commit: true, focusList: true)
+            default:
+                return false
+            }
+            return true
+        }
+
+        guard control === filterField else { return false }
+        switch commandSelector {
+        case #selector(NSResponder.cancelOperation(_:)):
+            cancelFilter()
+        case #selector(NSResponder.insertNewline(_:)):
+            hideFilterField()
+        default:
+            return false
+        }
+        return true
     }
 
     // MARK: - NSOutlineViewDataSource
@@ -1080,8 +1352,14 @@ final class FilePaneViewController: NSViewController,
             return rootNodes.count
         }
         if node.children == nil && node.item.isNavigableFolder {
-            let childItems = FileItem.sort(fetchItems(in: node.item.url), by: sortColumn, ascending: sortAscending, foldersFirst: true)
-            node.children = childItems.map { FileNode(item: $0) }
+            do {
+                let items = try DirectoryReader.items(at: node.item.url).filter { showHiddenFiles || !$0.isHidden }
+                let children = FileItem.sort(items, by: sortColumn, ascending: sortAscending, foldersFirst: true)
+                node.children = children.map { FileNode(item: $0) }
+            } catch {
+                node.children = []
+                node.childrenError = error
+            }
         }
         return node.children?.count ?? 0
     }
@@ -1140,10 +1418,9 @@ final class FilePaneViewController: NSViewController,
         do {
             let moved = try FileOperations.transfer(urls: urls, to: destination, copy: isCopy)
             if destination.standardizedFileURL == currentDirectory {
-                reloadFilesFromDisk()
-                selectURLs(moved)
+                reloadFilesFromDisk(selecting: moved)
             } else {
-                reloadFilesFromDisk(preserveSelection: true)
+                reloadFilesFromDisk()
             }
             return true
         } catch {
@@ -1156,6 +1433,12 @@ final class FilePaneViewController: NSViewController,
 
     func outlineViewSelectionDidChange(_ notification: Notification) {
         updateStatusBar()
+    }
+
+    func outlineViewItemDidExpand(_ notification: Notification) {
+        if let node = notification.userInfo?["NSObject"] as? FileNode, let error = node.childrenError {
+            showStatusToast(error.localizedDescription)
+        }
     }
 
     func outlineView(_ outlineView: NSOutlineView, viewFor tableColumn: NSTableColumn?, item: Any) -> NSView? {
@@ -1183,7 +1466,7 @@ final class FilePaneViewController: NSViewController,
                 let tagStack = NSStackView()
                 tagStack.identifier = NSUserInterfaceItemIdentifier("TagDotStack")
                 tagStack.orientation = .horizontal
-                tagStack.spacing = 3
+                tagStack.spacing = -3
                 tagStack.translatesAutoresizingMaskIntoConstraints = false
                 v.addSubview(iv)
                 v.addSubview(tf)
@@ -1191,21 +1474,25 @@ final class FilePaneViewController: NSViewController,
                 v.imageView = iv
                 v.textField = tf
                 NSLayoutConstraint.activate([
-                    iv.leadingAnchor.constraint(equalTo: v.leadingAnchor, constant: 2),
+                    iv.leadingAnchor.constraint(equalTo: v.leadingAnchor, constant: 6),
                     iv.centerYAnchor.constraint(equalTo: v.centerYAnchor),
                     iv.widthAnchor.constraint(equalToConstant: 16),
                     iv.heightAnchor.constraint(equalToConstant: 16),
                     tf.leadingAnchor.constraint(equalTo: iv.trailingAnchor, constant: 6),
                     tf.centerYAnchor.constraint(equalTo: v.centerYAnchor),
                     tagStack.leadingAnchor.constraint(greaterThanOrEqualTo: tf.trailingAnchor, constant: 6),
-                    tagStack.trailingAnchor.constraint(equalTo: v.trailingAnchor, constant: -4),
+                    tagStack.trailingAnchor.constraint(equalTo: v.trailingAnchor, constant: -8),
                     tagStack.centerYAnchor.constraint(equalTo: v.centerYAnchor)
                 ])
                 tf.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
                 tagStack.setContentHuggingPriority(.required, for: .horizontal)
                 return v
             }()
-            cell.imageView?.image = fileItem.icon
+            if fileItem.isNavigableFolder, let primaryTagColor = FinderTagStore.primaryColor(for: fileItem.tagNames) {
+                cell.imageView?.image = FinderTagStore.tintedFolderIcon(color: primaryTagColor)
+            } else {
+                cell.imageView?.image = fileItem.icon
+            }
             cell.textField?.font = AppSettings.shared.listFont()
             cell.textField?.stringValue = fileItem.name
             cell.alphaValue = alpha
@@ -1215,15 +1502,21 @@ final class FilePaneViewController: NSViewController,
                     tagStack.removeArrangedSubview($0)
                     $0.removeFromSuperview()
                 }
+                let isDark = outlineView.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+                let ringColor = isDark
+                    ? NSColor.black.withAlphaComponent(0.45)
+                    : NSColor.white.withAlphaComponent(0.85)
                 for tagName in fileItem.tagNames.prefix(3) {
                     if let color = FinderTagStore.color(forTagName: tagName) {
                         let dot = NSView()
                         dot.wantsLayer = true
                         dot.layer?.backgroundColor = color.cgColor
-                        dot.layer?.cornerRadius = 4
+                        dot.layer?.cornerRadius = 5.5
+                        dot.layer?.borderWidth = 1.0
+                        dot.layer?.borderColor = ringColor.cgColor
                         dot.translatesAutoresizingMaskIntoConstraints = false
-                        dot.widthAnchor.constraint(equalToConstant: 8).isActive = true
-                        dot.heightAnchor.constraint(equalToConstant: 8).isActive = true
+                        dot.widthAnchor.constraint(equalToConstant: 11).isActive = true
+                        dot.heightAnchor.constraint(equalToConstant: 11).isActive = true
                         dot.toolTip = tagName
                         tagStack.addArrangedSubview(dot)
                     }
@@ -1256,11 +1549,13 @@ final class FilePaneViewController: NSViewController,
             case .dateModified:
                 cell.textField?.stringValue = FileItem.formattedDate(fileItem.modificationDate)
             case .size:
-                if fileItem.isNavigableFolder && AppSettings.shared.calculateFolderSizes {
+                let shouldCalculateDirectorySize = (fileItem.isNavigableFolder && AppSettings.shared.calculateFolderSizes)
+                    || (fileItem.isDirectory && fileItem.isPackage)
+                if shouldCalculateDirectorySize {
                     if let cached = FolderSizeCalculator.shared.cachedSize(for: fileItem.url) {
                         cell.textField?.stringValue = FileItem.formattedSize(cached)
                     } else {
-                        cell.textField?.stringValue = "计算中..."
+                        cell.textField?.stringValue = L("计算中…", "Calculating…")
                         let targetURL = fileItem.url
                         FolderSizeCalculator.shared.calculateSize(for: targetURL) { [weak self] url, _ in
                             guard let self = self else { return }
@@ -1287,29 +1582,5 @@ final class FilePaneViewController: NSViewController,
             cell.alphaValue = alpha
             return cell
         }
-    }
-
-    // MARK: - QuickLook
-
-    override func acceptsPreviewPanelControl(_ panel: QLPreviewPanel!) -> Bool {
-        true
-    }
-
-    override func beginPreviewPanelControl(_ panel: QLPreviewPanel!) {
-        panel.dataSource = self
-        panel.delegate = self
-    }
-
-    override func endPreviewPanelControl(_ panel: QLPreviewPanel!) {
-        panel.dataSource = nil
-        panel.delegate = nil
-    }
-
-    func numberOfPreviewItems(in panel: QLPreviewPanel!) -> Int {
-        quickLookURLs.count
-    }
-
-    func previewPanel(_ panel: QLPreviewPanel!, previewItemAt index: Int) -> QLPreviewItem! {
-        quickLookURLs[index] as NSURL
     }
 }

@@ -51,6 +51,8 @@ enum FinderTagStore {
         FinderTag(name: "灰色", colorIndex: 1)
     ]
 
+    static let catalogChanged = Notification.Name("FinderX.TagCatalogChanged")
+    private static let customTagsKey = "FinderX.KnownCustomTags"
     private static var cachedTags: [FinderTag]?
 
     static func allTags(forceReload: Bool = false) -> [FinderTag] {
@@ -58,7 +60,11 @@ enum FinderTagStore {
             return cached
         }
         let loaded = loadSystemFinderTags()
-        let result = loaded.isEmpty ? standardTags : loaded
+        let systemTags = loaded.isEmpty ? standardTags : loaded
+        let systemNames = Set(systemTags.map(\.name))
+        let custom = (UserDefaults.standard.stringArray(forKey: customTagsKey) ?? [])
+            .filter { !systemNames.contains($0) }.map { FinderTag(name: $0, colorIndex: 0) }
+        let result = systemTags + custom
         cachedTags = result
         return result
     }
@@ -79,8 +85,59 @@ enum FinderTagStore {
         }
     }
 
+    static func primaryColor(for tagNames: [String]) -> NSColor? {
+        for name in tagNames {
+            if let c = color(forTagName: name) {
+                return c
+            }
+        }
+        return nil
+    }
+
+    private static var tintedFolderCache: [String: NSImage] = [:]
+
+    /// Renders a native-style tinted folder icon matching macOS colored tag folders.
+    static func tintedFolderIcon(color: NSColor, size: CGFloat = 16) -> NSImage {
+        let key = "\(color.description)_\(Int(size))"
+        if let cached = tintedFolderCache[key] {
+            return cached
+        }
+        let img = NSImage(size: NSSize(width: size, height: size), flipped: false) { rect in
+            let config = NSImage.SymbolConfiguration(pointSize: size * 0.88, weight: .regular)
+            if let symbol = NSImage(systemSymbolName: "folder.fill", accessibilityDescription: nil)?
+                .withSymbolConfiguration(config) {
+                let s = symbol.size
+                let drawRect = NSRect(
+                    x: (rect.width - s.width) / 2,
+                    y: (rect.height - s.height) / 2,
+                    width: s.width,
+                    height: s.height
+                )
+                // Draw base tinted folder
+                let tinted = NSImage(size: s, flipped: false) { symRect in
+                    symbol.draw(in: symRect)
+                    color.setFill()
+                    symRect.fill(using: .sourceAtop)
+                    // Subtle top highlight for native macOS depth
+                    if let grad = NSGradient(
+                        starting: NSColor.white.withAlphaComponent(0.28),
+                        ending: NSColor.black.withAlphaComponent(0.10)
+                    ) {
+                        NSGraphicsContext.current?.compositingOperation = .sourceAtop
+                        grad.draw(in: symRect, angle: -90)
+                    }
+                    return true
+                }
+                tinted.draw(in: drawRect)
+            }
+            return true
+        }
+        tintedFolderCache[key] = img
+        return img
+    }
+
     static func tags(for url: URL) -> [String] {
-        (try? url.resourceValues(forKeys: [.tagNamesKey]).tagNames) ?? []
+        (try? URL(fileURLWithPath: url.path).resourceValues(forKeys: [.tagNamesKey]).tagNames) ?? []
     }
 
     static func toggleTag(_ tagName: String, on urls: [URL]) throws {
@@ -94,9 +151,29 @@ enum FinderTagStore {
             } else if !current.contains(tagName) {
                 current.append(tagName)
             }
-            try (url as NSURL).setResourceValue(current, forKey: .tagNamesKey)
-            FileOperations.notifyChange(in: url.deletingLastPathComponent())
+            try setTags(current, on: url)
         }
+    }
+
+    static func applyEdits(added: [String], removed: Set<String>, to urls: [URL]) throws {
+        for url in urls {
+            var tags = tags(for: url).filter { !removed.contains($0) }
+            tags.append(contentsOf: added.filter { !tags.contains($0) })
+            try setTags(tags, on: url)
+        }
+        let known = Set(allTags().map(\.name))
+        let newTags = added.filter { !known.contains($0) }
+        guard !newTags.isEmpty else { return }
+        let previous = UserDefaults.standard.stringArray(forKey: customTagsKey) ?? []
+        UserDefaults.standard.set(previous + newTags, forKey: customTagsKey)
+        cachedTags = nil
+        NotificationCenter.default.post(name: catalogChanged, object: nil)
+    }
+
+    private static func setTags(_ tags: [String], on url: URL) throws {
+        let cleanURL = URL(fileURLWithPath: url.path)
+        try (cleanURL as NSURL).setResourceValue(tags, forKey: .tagNamesKey)
+        FileOperations.notifyChange(in: url.deletingLastPathComponent())
     }
 
     private static func loadSystemFinderTags() -> [FinderTag] {

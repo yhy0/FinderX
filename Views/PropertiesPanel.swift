@@ -4,14 +4,30 @@ import Foundation
 final class PropertiesPanel {
     private static var activePanels: [NSWindow] = []
 
-    static func show(for url: URL, relativeTo parentWindow: NSWindow?) {
+    static func show(for urls: [URL], relativeTo parentWindow: NSWindow?) {
+        guard let url = urls.first else { return }
+        guard urls.count > 1 else {
+            show(for: url, relativeTo: parentWindow)
+            return
+        }
+        let alert = NSAlert()
+        alert.messageText = L("\(urls.count) 个项目的简介", "Info for \(urls.count) Items")
+        let folders = urls.filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }.count
+        let files = urls.count - folders
+        alert.informativeText = L("\(files) 个文件，\(folders) 个文件夹", "\(files) files, \(folders) folders")
+        alert.addButton(withTitle: L("完成", "Done"))
+        if let parentWindow, parentWindow.attachedSheet == nil { alert.beginSheetModal(for: parentWindow) }
+        else { alert.runModal() }
+    }
+
+    private static func show(for url: URL, relativeTo parentWindow: NSWindow?) {
         let panel = NSPanel(
             contentRect: NSRect(x: 0, y: 0, width: 380, height: 340),
             styleMask: [.titled, .closable, .utilityWindow],
             backing: .buffered,
             defer: false
         )
-        panel.title = "属性 - \(url.lastPathComponent)"
+        panel.title = L("\(url.lastPathComponent) 简介", "\(url.lastPathComponent) Info")
         panel.isReleasedWhenClosed = false
         panel.level = .floating
 
@@ -63,7 +79,9 @@ final class PropertiesPanel {
         let permNum = (attrs?[.posixPermissions] as? NSNumber)?.intValue
         let permStr = permNum.map { String(format: "%03o", $0) } ?? "--"
 
+        let tagNames = FinderTagStore.tags(for: url)
         let rows: [(String, String)] = [
+            (L("标签", "Tags"), tagNames.isEmpty ? "—" : tagNames.joined(separator: ", ")),
             ("位置：", url.deletingLastPathComponent().path),
             ("完整路径：", url.path),
             ("大小：", sizeStr),

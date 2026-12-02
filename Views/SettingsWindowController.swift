@@ -2,10 +2,33 @@ import AppKit
 import Foundation
 import UniformTypeIdentifiers
 
+private final class SettingsPageView: NSView {
+    override var isFlipped: Bool { true }
+}
+
+private final class SettingsCardView: NSView {
+    override func updateLayer() {
+        super.updateLayer()
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.backgroundColor = NSColor.controlBackgroundColor.withAlphaComponent(0.65).cgColor
+            layer?.borderColor = NSColor.separatorColor.cgColor
+        }
+    }
+
+    override var wantsUpdateLayer: Bool { true }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+    }
+}
+
 final class SettingsWindowController: NSWindowController {
     static let shared = SettingsWindowController()
+    private let tabs = NSTabViewController()
 
     // Appearance (Material, Glass Translucency & Language)
+    private let appearancePopup = NSPopUpButton()
     private let materialPopup = NSPopUpButton()
     private let translucencySlider = NSSlider(value: 0.55, minValue: 0.0, maxValue: 1.0, target: nil, action: nil)
     private let translucencyValueLabel = NSTextField(labelWithString: "55%")
@@ -30,15 +53,19 @@ final class SettingsWindowController: NSWindowController {
     private let fontPreviewLabel = NSTextField(labelWithString: "Finder X 字体预览 · Documents · 2026/12/02 · 128 MB")
     private var fontFamilies: [String] = []
 
+    private lazy var compressionOptions = ArchiveOptionsView(action: .compress, settings: ArchiveSettings.load(.compress), isPreferences: true)
+    private lazy var extractionOptions = ArchiveOptionsView(action: .extract, settings: ArchiveSettings.load(.extract))
+
     // Takeover & Permissions
     private let defaultViewerSwitch = NSSwitch()
     private let autoSwitchFinderSwitch = NSSwitch()
+    private var changingFolderHandler = false
     private let fdaStatusIcon = NSImageView()
     private let fdaStatusLabel = NSTextField(labelWithString: "")
 
     private init() {
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 640, height: 700),
+            contentRect: NSRect(x: 0, y: 0, width: 640, height: 560),
             styleMask: [.titled, .closable, .resizable],
             backing: .buffered,
             defer: false
@@ -51,10 +78,17 @@ final class SettingsWindowController: NSWindowController {
         super.init(window: window)
         setupUI()
         syncFromSettings()
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(syncAppearance), name: .appSettingsDidChange, object: nil
+        )
     }
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
     }
 
     func showSettings() {
@@ -65,24 +99,36 @@ final class SettingsWindowController: NSWindowController {
         NSApp.activate(ignoringOtherApps: true)
     }
 
+    func showAbout(checkForUpdates: Bool = false) {
+        tabs.selectedTabViewItemIndex = tabs.tabViewItems.count - 1
+        showSettings()
+        if checkForUpdates { AppUpdater.shared.check() }
+    }
+
     private func setupUI() {
-        guard let contentView = window?.contentView else { return }
+        guard let window else { return }
+        tabs.tabStyle = .toolbar
+        tabs.transitionOptions = []
 
-        let scroll = NSScrollView()
-        scroll.hasVerticalScroller = true
-        scroll.drawsBackground = false
-        scroll.borderType = .noBorder
-        scroll.translatesAutoresizingMaskIntoConstraints = false
-
-        let mainStack = NSStackView()
-        mainStack.orientation = .vertical
-        mainStack.alignment = .leading
-        mainStack.spacing = 18
-        mainStack.edgeInsets = NSEdgeInsets(top: 20, left: 22, bottom: 22, right: 22)
-        mainStack.translatesAutoresizingMaskIntoConstraints = false
+        let appearance = makeSettingsTab(in: tabs, title: L("外观", "Appearance"), symbol: "paintbrush")
+        let behavior = makeSettingsTab(in: tabs, title: L("操作", "Behavior"), symbol: "slider.horizontal.3")
+        let launcher = makeSettingsTab(in: tabs, title: L("快捷启动", "Quick Launch"), symbol: "terminal")
+        let compression = makeSettingsTab(in: tabs, title: L("压缩", "Compression"), symbol: "doc.zipper")
+        let extraction = makeSettingsTab(in: tabs, title: L("解压", "Extraction"), symbol: "shippingbox")
+        let system = makeSettingsTab(in: tabs, title: L("系统", "System"), symbol: "gear")
+        let about = makeSettingsTab(in: tabs, title: L("关于", "About"), symbol: "info.circle")
+        let aboutCard = makeCard(rows: [AboutSettingsView()])
+        about.addArrangedSubview(aboutCard)
+        aboutCard.widthAnchor.constraint(equalTo: about.widthAnchor, constant: -44).isActive = true
 
         // 1. 外观、玻璃材质与语言
-        mainStack.addArrangedSubview(makeSectionHeader(L("外观与玻璃材质", "Appearance & Glass")))
+        appearance.addArrangedSubview(makeSectionHeader(L("外观与玻璃材质", "Appearance & Glass")))
+
+        for mode in AppAppearance.allCases {
+            appearancePopup.addItem(withTitle: mode.title)
+        }
+        appearancePopup.target = self
+        appearancePopup.action = #selector(appearanceChanged)
 
         for mat in AppBackgroundMaterial.allCases {
             materialPopup.addItem(withTitle: mat.title)
@@ -112,27 +158,28 @@ final class SettingsWindowController: NSWindowController {
         languagePopup.action = #selector(languageChanged)
 
         let appearanceCard = makeCard(rows: [
+            makeRow(title: L("界面外观", "Appearance"), subtitle: nil, control: appearancePopup),
             makeRow(
-                title: L("窗口与侧边栏材质", "Window & Sidebar Material"),
+                title: L("工作区材质", "Workspace Material"),
                 subtitle: L("macOS 26+ 支持原生液态玻璃，旧版 macOS 自动兼容毛玻璃", "Liquid Glass on macOS 26+, Classic Frosted Glass on macOS 13–15"),
                 control: materialPopup
             ),
             makeRow(
                 title: L("玻璃通透程度", "Glass Translucency"),
-                subtitle: L("拖动实时调节侧边栏与四分区的通透度与对比度", "Adjust translucency and readability veil live"),
+                subtitle: L("调节四个工作区的玻璃通透度", "Adjust glass translucency in all four panes"),
                 control: sliderStack
             ),
             makeRow(
                 title: L("界面语言 (Language)", "Interface Language"),
-                subtitle: L("也可点击顶部工具栏地球图标一键切换中英文", "Also toggleable from the top toolbar globe button"),
+                subtitle: L("也可用顶部工具栏的语言按钮切换中英文", "You can also switch languages from the toolbar"),
                 control: languagePopup
             )
         ])
-        mainStack.addArrangedSubview(appearanceCard)
-        appearanceCard.widthAnchor.constraint(equalTo: mainStack.widthAnchor, constant: -44).isActive = true
+        appearance.addArrangedSubview(appearanceCard)
+        appearanceCard.widthAnchor.constraint(equalTo: appearance.widthAnchor, constant: -44).isActive = true
 
         // 2. 快捷启动（终端 & 编辑器）
-        mainStack.addArrangedSubview(makeSectionHeader(L("快捷启动", "Quick Launch")))
+        launcher.addArrangedSubview(makeSectionHeader(L("快捷启动", "Quick Launch")))
 
         terminalPopup.target = self
         terminalPopup.action = #selector(terminalAppChanged)
@@ -162,11 +209,11 @@ final class SettingsWindowController: NSWindowController {
             makeRow(title: L("在终端打开", "Open in Terminal"), subtitle: L("快捷键 ⌘T，或点击顶部终端按钮", "Shortcut ⌘T or toolbar button"), control: terminalRight),
             makeRow(title: L("在编辑器打开", "Open in Editor"), subtitle: L("快捷键 ⌘E，或点击顶部编辑器按钮", "Shortcut ⌘E or toolbar button"), control: editorRight)
         ])
-        mainStack.addArrangedSubview(launchCard)
-        launchCard.widthAnchor.constraint(equalTo: mainStack.widthAnchor, constant: -44).isActive = true
+        launcher.addArrangedSubview(launchCard)
+        launchCard.widthAnchor.constraint(equalTo: launcher.widthAnchor, constant: -44).isActive = true
 
         // 3. 字体
-        mainStack.addArrangedSubview(makeSectionHeader(L("字体", "Typography")))
+        appearance.addArrangedSubview(makeSectionHeader(L("字体", "Typography")))
 
         fontFamilies = NSFontManager.shared.availableFontFamilies.sorted {
             $0.localizedStandardCompare($1) == .orderedAscending
@@ -203,16 +250,16 @@ final class SettingsWindowController: NSWindowController {
         previewRow.spacing = 10
 
         let fontCard = makeCard(rows: [
-            makeRow(title: L("系统字体", "Font Family"), subtitle: L("从已安装的 macOS 系统字体中选择", "Choose from installed macOS fonts"), control: fontFamilyPopup),
-            makeRow(title: L("字体大小", "Font Size"), subtitle: L("实时调整文件列表与侧边栏字号及行高", "Adjusts list & sidebar font size and row height"), control: fontSizePopup),
+            makeRow(title: L("文件列表字体", "File List Font"), subtitle: L("从已安装的 macOS 字体中选择", "Choose from installed macOS fonts"), control: fontFamilyPopup),
+            makeRow(title: L("字体大小", "Font Size"), subtitle: L("实时调整文件列表字号及行高", "Adjusts the file list font size and row height"), control: fontSizePopup),
             makeRow(title: L("字重", "Font Weight"), subtitle: L("细体 / 常规 / 中等 / 半粗 / 粗体", "Light / Regular / Medium / Semibold / Bold"), control: fontWeightPopup),
             previewRow
         ])
-        mainStack.addArrangedSubview(fontCard)
-        fontCard.widthAnchor.constraint(equalTo: mainStack.widthAnchor, constant: -44).isActive = true
+        appearance.addArrangedSubview(fontCard)
+        fontCard.widthAnchor.constraint(equalTo: appearance.widthAnchor, constant: -44).isActive = true
 
         // 4. 使用习惯
-        mainStack.addArrangedSubview(makeSectionHeader(L("使用习惯", "Behavior")))
+        behavior.addArrangedSubview(makeSectionHeader(L("使用习惯", "Behavior")))
 
         for action in EnterKeyAction.allCases {
             enterPopup.addItem(withTitle: action.title)
@@ -234,11 +281,11 @@ final class SettingsWindowController: NSWindowController {
             makeRow(title: L("按下 Backspace", "Press Backspace"), subtitle: L("删除默认移到废纸篓，不会直接彻底抹除", "Moves to Trash safely"), control: backspacePopup),
             makeRow(title: L("删除前弹窗确认", "Confirm Before Trash"), subtitle: L("执行移到废纸篓前先弹出确认提示", "Show confirmation dialog before trashing"), control: confirmTrashSwitch)
         ])
-        mainStack.addArrangedSubview(habitCard)
-        habitCard.widthAnchor.constraint(equalTo: mainStack.widthAnchor, constant: -44).isActive = true
+        behavior.addArrangedSubview(habitCard)
+        habitCard.widthAnchor.constraint(equalTo: behavior.widthAnchor, constant: -44).isActive = true
 
         // 5. 显示与计算
-        mainStack.addArrangedSubview(makeSectionHeader(L("显示与计算", "Display & Calculation")))
+        behavior.addArrangedSubview(makeSectionHeader(L("显示与计算", "Display & Calculation")))
 
         calcSizeSwitch.target = self
         calcSizeSwitch.action = #selector(calcSizeChanged)
@@ -255,11 +302,11 @@ final class SettingsWindowController: NSWindowController {
         let displayCard = makeCard(rows: [
             makeRow(title: L("计算所有大小", "Calculate All Sizes"), subtitle: L("后台异步计算并显示文件夹大小", "Compute folder sizes asynchronously"), control: sizeRightStack)
         ])
-        mainStack.addArrangedSubview(displayCard)
-        displayCard.widthAnchor.constraint(equalTo: mainStack.widthAnchor, constant: -44).isActive = true
+        behavior.addArrangedSubview(displayCard)
+        displayCard.widthAnchor.constraint(equalTo: behavior.widthAnchor, constant: -44).isActive = true
 
         // 6. 接管原生访达
-        mainStack.addArrangedSubview(makeSectionHeader(L("接管原生访达", "Default File Manager")))
+        system.addArrangedSubview(makeSectionHeader(L("接管原生访达", "Default File Manager")))
 
         defaultViewerSwitch.target = self
         defaultViewerSwitch.action = #selector(defaultViewerChanged)
@@ -275,11 +322,11 @@ final class SettingsWindowController: NSWindowController {
             makeRow(title: L("激活访达时自动切回 Finder X", "Auto-Switch from Finder"), subtitle: L("点击 Dock 原生访达时自动切到 Finder X（废纸篓除外）", "Switches to Finder X except for native Trash"), control: autoSwitchFinderSwitch),
             makeRow(title: L("恢复原生访达", "Restore Native Finder"), subtitle: L("随时可撤回所有接管设置，不影响系统稳定性", "Revert all takeover settings safely"), control: restoreButton)
         ])
-        mainStack.addArrangedSubview(takeoverCard)
-        takeoverCard.widthAnchor.constraint(equalTo: mainStack.widthAnchor, constant: -44).isActive = true
+        system.addArrangedSubview(takeoverCard)
+        takeoverCard.widthAnchor.constraint(equalTo: system.widthAnchor, constant: -44).isActive = true
 
         // 7. 权限
-        mainStack.addArrangedSubview(makeSectionHeader(L("权限", "Permissions")))
+        system.addArrangedSubview(makeSectionHeader(L("权限", "Permissions")))
 
         fdaStatusIcon.translatesAutoresizingMaskIntoConstraints = false
         fdaStatusIcon.widthAnchor.constraint(equalToConstant: 18).isActive = true
@@ -321,20 +368,68 @@ final class SettingsWindowController: NSWindowController {
         fdaDesc.widthAnchor.constraint(equalTo: fdaContent.widthAnchor).isActive = true
 
         let permCard = makeCard(rows: [fdaContent])
-        mainStack.addArrangedSubview(permCard)
-        permCard.widthAnchor.constraint(equalTo: mainStack.widthAnchor, constant: -44).isActive = true
+        system.addArrangedSubview(permCard)
+        permCard.widthAnchor.constraint(equalTo: system.widthAnchor, constant: -44).isActive = true
 
-        scroll.documentView = mainStack
-        contentView.addSubview(scroll)
+        addArchiveOptions(compressionOptions, action: .compress, to: compression)
+        addArchiveOptions(extractionOptions, action: .extract, to: extraction)
+        window.contentViewController = tabs
+    }
 
+    private func makeSettingsTab(in tabs: NSTabViewController, title: String, symbol: String) -> NSStackView {
+        let page = NSViewController()
+        let scroll = NSScrollView()
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.drawsBackground = false
+        scroll.borderType = .noBorder
+        let document = SettingsPageView()
+        document.translatesAutoresizingMaskIntoConstraints = false
+        scroll.documentView = document
+
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 18
+        stack.edgeInsets = NSEdgeInsets(top: 20, left: 22, bottom: 22, right: 22)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        document.addSubview(stack)
         NSLayoutConstraint.activate([
-            scroll.topAnchor.constraint(equalTo: contentView.topAnchor),
-            scroll.bottomAnchor.constraint(equalTo: contentView.bottomAnchor),
-            scroll.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
-            scroll.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
-
-            mainStack.widthAnchor.constraint(equalTo: scroll.widthAnchor)
+            document.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor),
+            stack.topAnchor.constraint(equalTo: document.topAnchor),
+            stack.bottomAnchor.constraint(equalTo: document.bottomAnchor),
+            stack.leadingAnchor.constraint(equalTo: document.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: document.trailingAnchor)
         ])
+
+        page.view = scroll
+        let tab = NSTabViewItem(viewController: page)
+        tab.label = title
+        tab.image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)
+        tabs.addTabViewItem(tab)
+        return stack
+    }
+
+    private func addArchiveOptions(_ options: ArchiveOptionsView, action: ArchiveAction, to page: NSStackView) {
+        options.onChange = { $0.save(for: action) }
+        let title = action == .compress ? L("压缩默认值", "Compression Defaults") : L("解压默认值", "Extraction Defaults")
+        page.addArrangedSubview(makeSectionHeader(title))
+        let restore = NSButton(title: L("恢复默认值", "Restore Defaults"), target: self, action: #selector(resetArchiveOptions(_:)))
+        restore.bezelStyle = .rounded
+        restore.tag = action == .compress ? 0 : 1
+        restore.setContentHuggingPriority(.required, for: .horizontal)
+        let actions = NSStackView(views: [NSView(), restore])
+        let card = makeCard(rows: [options, actions])
+        page.addArrangedSubview(card)
+        card.widthAnchor.constraint(equalTo: page.widthAnchor, constant: -44).isActive = true
+    }
+
+    @objc private func resetArchiveOptions(_ sender: NSButton) {
+        let action: ArchiveAction = sender.tag == 0 ? .compress : .extract
+        let settings = ArchiveSettings.defaults(for: action)
+        settings.save(for: action)
+        if action == .compress { compressionOptions.settings = settings }
+        else { extractionOptions.settings = settings }
     }
 
     private func populateAppPopup(_ popup: NSPopUpButton, options: [String], selectedPath: String) {
@@ -361,12 +456,10 @@ final class SettingsWindowController: NSWindowController {
     }
 
     private func makeCard(rows: [NSView]) -> NSView {
-        let box = NSView()
+        let box = SettingsCardView()
         box.wantsLayer = true
         box.layer?.cornerRadius = 10
-        box.layer?.backgroundColor = NSColor.controlBackgroundColor.withAlphaComponent(0.65).cgColor
         box.layer?.borderWidth = 1
-        box.layer?.borderColor = NSColor.separatorColor.cgColor
         box.translatesAutoresizingMaskIntoConstraints = false
 
         let stack = NSStackView()
@@ -437,8 +530,11 @@ final class SettingsWindowController: NSWindowController {
 
     private func syncFromSettings() {
         let s = AppSettings.shared
+        compressionOptions.settings = ArchiveSettings.load(.compress)
+        extractionOptions.settings = ArchiveSettings.load(.extract)
 
         // Appearance
+        syncAppearance()
         if let matIdx = AppBackgroundMaterial.allCases.firstIndex(of: s.backgroundMaterial) {
             materialPopup.selectItem(at: matIdx)
         }
@@ -487,7 +583,7 @@ final class SettingsWindowController: NSWindowController {
         }
         confirmTrashSwitch.state = s.confirmBeforeTrash ? .on : .off
         calcSizeSwitch.state = s.calculateFolderSizes ? .on : .off
-        defaultViewerSwitch.state = s.isDefaultFileViewer() ? .on : .off
+        defaultViewerSwitch.state = DefaultFileViewer.isEnabled ? .on : .off
         autoSwitchFinderSwitch.state = s.autoSwitchFromFinder ? .on : .off
         refreshFDAStatus()
     }
@@ -497,6 +593,18 @@ final class SettingsWindowController: NSWindowController {
     }
 
     // MARK: - Actions
+
+    @objc private func syncAppearance() {
+        if let index = AppAppearance.allCases.firstIndex(of: AppSettings.shared.appearance) {
+            appearancePopup.selectItem(at: index)
+        }
+    }
+
+    @objc private func appearanceChanged() {
+        let index = appearancePopup.indexOfSelectedItem
+        guard AppAppearance.allCases.indices.contains(index) else { return }
+        AppSettings.shared.appearance = AppAppearance.allCases[index]
+    }
 
     @objc private func materialChanged() {
         let idx = materialPopup.indexOfSelectedItem
@@ -618,14 +726,7 @@ final class SettingsWindowController: NSWindowController {
     }
 
     @objc private func defaultViewerChanged() {
-        let enabled = (defaultViewerSwitch.state == .on)
-        AppSettings.shared.setAsDefaultFileViewer(enabled)
-        let alert = NSAlert()
-        alert.messageText = enabled ? L("已设为系统默认文件浏览器", "Set as Default File Viewer") : L("已取消默认文件浏览器设置", "Default File Viewer Disabled")
-        alert.informativeText = enabled
-            ? L("建议将 Finder X.app 放入 /Applications 目录。之后在其他软件点击“在访达中显示”或终端执行 open . 时，会自动用 Finder X 打开。", "Move Finder X.app to /Applications for best results.")
-            : L("已恢复系统默认行为。", "System default restored.")
-        alert.runModal()
+        changeFolderHandler(enabled: defaultViewerSwitch.state == .on, stopAutoSwitch: false)
     }
 
     @objc private func autoSwitchFinderChanged() {
@@ -633,13 +734,30 @@ final class SettingsWindowController: NSWindowController {
     }
 
     @objc private func restoreFinderDefaults() {
-        AppSettings.shared.setAsDefaultFileViewer(false)
-        AppSettings.shared.autoSwitchFromFinder = false
-        syncFromSettings()
-        let alert = NSAlert()
-        alert.messageText = L("已恢复系统默认访达设置", "Native Finder Defaults Restored")
-        alert.informativeText = L("已清除 NSFileViewer 默认接管配置并关闭自动切换。", "Cleared NSFileViewer and disabled auto-switching.")
-        alert.runModal()
+        changeFolderHandler(enabled: false, stopAutoSwitch: true)
+    }
+
+    private func changeFolderHandler(enabled: Bool, stopAutoSwitch: Bool) {
+        guard !changingFolderHandler else { return }
+        changingFolderHandler = true
+        defaultViewerSwitch.isEnabled = false
+        Task {
+            defer {
+                changingFolderHandler = false
+                defaultViewerSwitch.isEnabled = true
+                syncFromSettings()
+            }
+            do {
+                try await DefaultFileViewer.setEnabled(enabled)
+                if stopAutoSwitch { AppSettings.shared.autoSwitchFromFinder = false }
+            } catch {
+                let alert = NSAlert()
+                alert.messageText = L("文件夹处理器设置未完成", "Couldn’t finish changing the folder handler")
+                alert.informativeText = error.localizedDescription
+                if let window { alert.beginSheetModal(for: window, completionHandler: nil) }
+                else { alert.runModal() }
+            }
+        }
     }
 
     @objc private func openFDASettings() {

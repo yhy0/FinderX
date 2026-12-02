@@ -1,6 +1,20 @@
 import AppKit
 import Foundation
 
+private final class SidebarTableView: NSTableView {
+    var onDraggingEnded: (() -> Void)?
+
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+        onDraggingEnded?()
+        super.draggingExited(sender)
+    }
+
+    override func draggingEnded(_ sender: NSDraggingInfo) {
+        onDraggingEnded?()
+        super.draggingEnded(sender)
+    }
+}
+
 final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTableViewDelegate {
     var onSelectURL: ((URL) -> Void)?
     var onSelectRecents: (() -> Void)?
@@ -9,7 +23,11 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
     var onOpenTrash: (() -> Void)?
 
     private static let customBookmarksKey = "FinderX.CustomSidebarBookmarks"
+    private static let favoriteOrderKey = "FinderX.SidebarFavoriteOrder"
+    private static let hiddenFavoritesKey = "FinderX.HiddenFinderFavorites"
     private static let collapsedSectionsKey = "FinderX.CollapsedSidebarSections"
+    private static let favoriteRowPasteboardType = NSPasteboard.PasteboardType("com.local.FinderX.sidebarFavoriteRow")
+    private static let hoverTransferDelay: TimeInterval = 1.0
 
     private enum SectionID: String {
         case favorites = "favorites"
@@ -30,18 +48,24 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
         case recents
         case airDrop
         case trash
-        case location(title: String, url: URL, isCustom: Bool, symbolFallback: String?)
+        case location(title: String, url: URL, isFavorite: Bool, isCustom: Bool, symbolFallback: String?, usesItemIcon: Bool = false)
         case tag(FinderTag)
     }
 
     private var collapsedSections: Set<String> = []
     private var rows: [Row] = []
-    private let glassView = GlassSurfaceView(cornerRadius: 0, isSidebar: true)
+    private var displayedLanguage = AppSettings.shared.language
+    private var sharedFileListWatcher: DirectoryWatcher?
+    private var lastFinderFavoritesSignature: String?
+    private var hoverDropRow: Int?
+    private var hoverDropStartedAt: Date?
+    private var hoverDropArmed = false
+    private var hoverDropTimer: Timer?
     private let scrollView = NSScrollView()
-    private let tableView = NSTableView()
+    private let tableView = SidebarTableView()
 
     override func loadView() {
-        self.view = glassView
+        self.view = NSView()
     }
 
     override func viewDidLoad() {
@@ -51,20 +75,52 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
         }
         setupTable()
         reloadLocations()
+        startWatchingFinderFavorites()
 
         let nc = NSWorkspace.shared.notificationCenter
         nc.addObserver(self, selector: #selector(volumesChanged), name: NSWorkspace.didMountNotification, object: nil)
         nc.addObserver(self, selector: #selector(volumesChanged), name: NSWorkspace.didUnmountNotification, object: nil)
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(tagCatalogChanged), name: FinderTagStore.catalogChanged, object: nil
+        )
         NotificationCenter.default.addObserver(self, selector: #selector(settingsDidChange), name: .appSettingsDidChange, object: nil)
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(applicationDidBecomeActive), name: NSApplication.didBecomeActiveNotification, object: nil
+        )
     }
 
     deinit {
+        hoverDropTimer?.invalidate()
+        sharedFileListWatcher?.stop()
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         NotificationCenter.default.removeObserver(self)
     }
 
+    private func startWatchingFinderFavorites() {
+        let dir = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/com.apple.sharedfilelist")
+        guard FileManager.default.fileExists(atPath: dir.path) else { return }
+        sharedFileListWatcher = DirectoryWatcher(url: dir, debounce: 0.3) { [weak self] in
+            self?.syncFinderFavoritesIfNeeded()
+        }
+    }
+
+    @objc private func applicationDidBecomeActive() {
+        syncFinderFavoritesIfNeeded()
+    }
+
+    private func syncFinderFavoritesIfNeeded() {
+        let signature = finderFavoritesFileSignature()
+        guard signature != lastFinderFavoritesSignature else { return }
+        reloadLocations()
+    }
+
+    @objc private func tagCatalogChanged() { reloadLocations() }
+
     @objc private func settingsDidChange() {
-        glassView.applyCurrentSettings()
+        let language = AppSettings.shared.language
+        guard language != displayedLanguage else { return }
+        displayedLanguage = language
         reloadLocations()
     }
 
@@ -75,12 +131,18 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
         tableView.headerView = nil
         tableView.style = .sourceList
         tableView.backgroundColor = .clear
-        tableView.rowHeight = 26
+        tableView.rowHeight = 28
+        tableView.intercellSpacing = NSSize(width: 0, height: 1)
+        tableView.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
         tableView.dataSource = self
         tableView.delegate = self
         tableView.target = self
         tableView.action = #selector(rowClicked)
-        tableView.registerForDraggedTypes([.fileURL])
+        tableView.registerForDraggedTypes([Self.favoriteRowPasteboardType, .fileURL])
+        tableView.setDraggingSourceOperationMask(.move, forLocal: true)
+        tableView.onDraggingEnded = { [weak self] in
+            self?.clearHoverDropState()
+        }
 
         let menu = NSMenu()
         menu.delegate = self
@@ -94,9 +156,9 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
 
         view.addSubview(scrollView)
         NSLayoutConstraint.activate([
-            scrollView.topAnchor.constraint(equalTo: view.topAnchor, constant: 4),
-            scrollView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            scrollView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            scrollView.topAnchor.constraint(equalTo: view.topAnchor, constant: 6),
+            scrollView.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 3),
+            scrollView.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -6),
             scrollView.bottomAnchor.constraint(equalTo: view.bottomAnchor)
         ])
     }
@@ -115,7 +177,7 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
         reloadLocations()
     }
 
-    // MARK: - Mirror Native macOS Finder Sidebar (Collapsible Sections)
+    // MARK: - Mirror Native macOS Finder Sidebar (Collapsible Sections + Custom Order)
 
     func reloadLocations() {
         let fm = FileManager.default
@@ -126,43 +188,19 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
         // Top section: Recents
         items.append(.recents)
 
-        // 1. 个人收藏 (Collapsible)
+        // 1. 个人收藏 (Collapsible, synced with native Finder + draggable order)
         let favCollapsed = collapsedSections.contains(SectionID.favorites.rawValue)
         items.append(.header(.favorites, isCollapsed: favCollapsed))
+        lastFinderFavoritesSignature = finderFavoritesFileSignature()
         if !favCollapsed {
-            let finderFavorites = loadFinderFavoriteURLs()
-            var addedFavPaths = Set<String>()
-
-            if !finderFavorites.isEmpty {
-                for url in finderFavorites {
-                    let std = url.standardizedFileURL
-                    guard fm.fileExists(atPath: std.path), !addedFavPaths.contains(std.path) else { continue }
-                    addedFavPaths.insert(std.path)
-                    items.append(.location(title: displayName(for: std), url: std, isCustom: false, symbolFallback: nil))
-                }
-            } else {
-                let defaults: [(String, URL, String?)] = [
-                    ("应用程序", URL(fileURLWithPath: "/Applications"), "app.badge"),
-                    ("桌面", home.appendingPathComponent("Desktop"), "menubar.dock.rectangle"),
-                    ("文稿", home.appendingPathComponent("Documents"), "doc"),
-                    ("Downloads", home.appendingPathComponent("Downloads"), "arrow.down.circle"),
-                    ("影片", home.appendingPathComponent("Movies"), "film"),
-                    ("音乐", home.appendingPathComponent("Music"), "music.note"),
-                    ("图片", home.appendingPathComponent("Pictures"), "photo")
-                ]
-                for (title, url, sym) in defaults where fm.fileExists(atPath: url.path) {
-                    let std = url.standardizedFileURL
-                    addedFavPaths.insert(std.path)
-                    items.append(.location(title: title, url: std, isCustom: false, symbolFallback: sym))
-                }
-            }
-
-            let customPaths = UserDefaults.standard.stringArray(forKey: Self.customBookmarksKey) ?? []
-            for path in customPaths {
-                let url = URL(fileURLWithPath: path).standardizedFileURL
-                guard fm.fileExists(atPath: url.path), !addedFavPaths.contains(url.path) else { continue }
-                addedFavPaths.insert(url.path)
-                items.append(.location(title: displayName(for: url), url: url, isCustom: true, symbolFallback: nil))
+            for fav in resolvedFavoriteEntries() {
+                items.append(.location(
+                    title: fav.title,
+                    url: fav.url,
+                    isFavorite: true,
+                    isCustom: fav.isCustom,
+                    symbolFallback: fav.symbolFallback
+                ))
             }
         }
 
@@ -175,7 +213,7 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
             let icloudURL = home.appendingPathComponent("Library/Mobile Documents/com~apple~CloudDocs").standardizedFileURL
             if fm.fileExists(atPath: icloudURL.path) {
                 addedLocationPaths.insert(icloudURL.path)
-                items.append(.location(title: "iCloud 云盘", url: icloudURL, isCustom: false, symbolFallback: "icloud"))
+                items.append(.location(title: "iCloud 云盘", url: icloudURL, isFavorite: false, isCustom: false, symbolFallback: "icloud"))
             }
 
             let cloudStorageDir = home.appendingPathComponent("Library/CloudStorage")
@@ -195,16 +233,16 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
                     } else {
                         cleanName = rawName
                     }
-                    items.append(.location(title: cleanName, url: std, isCustom: false, symbolFallback: nil))
+                    items.append(.location(title: cleanName, url: std, isFavorite: false, isCustom: false, symbolFallback: nil, usesItemIcon: true))
                 }
             }
 
             let homeStd = home.standardizedFileURL
             addedLocationPaths.insert(homeStd.path)
-            items.append(.location(title: homeStd.lastPathComponent, url: homeStd, isCustom: false, symbolFallback: "house"))
+            items.append(.location(title: homeStd.lastPathComponent, url: homeStd, isFavorite: false, isCustom: false, symbolFallback: "house"))
 
             addedLocationPaths.insert("/")
-            items.append(.location(title: "Macintosh HD", url: URL(fileURLWithPath: "/"), isCustom: false, symbolFallback: "internaldrive"))
+            items.append(.location(title: "Macintosh HD", url: URL(fileURLWithPath: "/"), isFavorite: false, isCustom: false, symbolFallback: "internaldrive", usesItemIcon: true))
 
             if let mounted = fm.mountedVolumeURLs(includingResourceValuesForKeys: [.volumeNameKey], options: [.skipHiddenVolumes]) {
                 for vol in mounted {
@@ -212,7 +250,7 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
                     guard !addedLocationPaths.contains(std.path) else { continue }
                     addedLocationPaths.insert(std.path)
                     let name = (try? std.resourceValues(forKeys: [.volumeNameKey]).volumeName) ?? std.lastPathComponent
-                    items.append(.location(title: name, url: std, isCustom: false, symbolFallback: "externaldrive"))
+                    items.append(.location(title: name, url: std, isFavorite: false, isCustom: false, symbolFallback: "externaldrive", usesItemIcon: true))
                 }
             }
 
@@ -236,17 +274,133 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
         tableView.reloadData()
     }
 
-    private func loadFinderFavoriteURLs() -> [URL] {
-        let home = FileManager.default.homeDirectoryForCurrentUser
-        let baseDir = home.appendingPathComponent("Library/Application Support/com.apple.sharedfilelist")
-        let candidates = [
-            "com.apple.LSSharedFileList.FavoriteItems.sfl4",
-            "com.apple.LSSharedFileList.FavoriteItems.sfl3",
-            "com.apple.LSSharedFileList.FavoriteItems.sfl2"
-        ]
+    private struct FavoriteEntry {
+        let title: String
+        let url: URL
+        let isCustom: Bool
+        let symbolFallback: String?
+    }
 
-        for filename in candidates {
-            let fileURL = baseDir.appendingPathComponent(filename)
+    private func resolvedFavoriteEntries() -> [FavoriteEntry] {
+        let fm = FileManager.default
+        let home = fm.homeDirectoryForCurrentUser
+        let hidden = Set(UserDefaults.standard.stringArray(forKey: Self.hiddenFavoritesKey) ?? [])
+        let customPaths = UserDefaults.standard.stringArray(forKey: Self.customBookmarksKey) ?? []
+        let savedOrder = UserDefaults.standard.stringArray(forKey: Self.favoriteOrderKey) ?? []
+
+        var entriesByPath: [String: FavoriteEntry] = [:]
+        var naturalOrder: [String] = []
+
+        let finderFavorites = loadFinderFavoriteURLs()
+        if !finderFavorites.isEmpty {
+            for url in finderFavorites {
+                let std = url.standardizedFileURL
+                guard fm.fileExists(atPath: std.path),
+                      !hidden.contains(std.path),
+                      entriesByPath[std.path] == nil else { continue }
+                entriesByPath[std.path] = FavoriteEntry(
+                    title: displayName(for: std),
+                    url: std,
+                    isCustom: false,
+                    symbolFallback: nil
+                )
+                naturalOrder.append(std.path)
+            }
+        } else {
+            let defaults: [(String, URL, String?)] = [
+                ("应用程序", URL(fileURLWithPath: "/Applications"), "app.badge"),
+                ("桌面", home.appendingPathComponent("Desktop"), "menubar.dock.rectangle"),
+                ("文稿", home.appendingPathComponent("Documents"), "doc"),
+                ("Downloads", home.appendingPathComponent("Downloads"), "arrow.down.circle"),
+                ("影片", home.appendingPathComponent("Movies"), "film"),
+                ("音乐", home.appendingPathComponent("Music"), "music.note"),
+                ("图片", home.appendingPathComponent("Pictures"), "photo")
+            ]
+            for (title, url, sym) in defaults {
+                let std = url.standardizedFileURL
+                guard fm.fileExists(atPath: std.path),
+                      !hidden.contains(std.path),
+                      entriesByPath[std.path] == nil else { continue }
+                entriesByPath[std.path] = FavoriteEntry(
+                    title: title,
+                    url: std,
+                    isCustom: false,
+                    symbolFallback: sym
+                )
+                naturalOrder.append(std.path)
+            }
+        }
+
+        for path in customPaths {
+            let url = URL(fileURLWithPath: path).standardizedFileURL
+            guard fm.fileExists(atPath: url.path),
+                  entriesByPath[url.path] == nil else { continue }
+            entriesByPath[url.path] = FavoriteEntry(
+                title: displayName(for: url),
+                url: url,
+                isCustom: true,
+                symbolFallback: nil
+            )
+            naturalOrder.append(url.path)
+        }
+
+        guard !savedOrder.isEmpty else {
+            return naturalOrder.compactMap { entriesByPath[$0] }
+        }
+
+        var ordered: [FavoriteEntry] = []
+        var used = Set<String>()
+        for path in savedOrder {
+            if let entry = entriesByPath[path], !used.contains(path) {
+                ordered.append(entry)
+                used.insert(path)
+            }
+        }
+        // Automatically append any newly added native Finder favorites not yet in savedOrder
+        for path in naturalOrder where !used.contains(path) {
+            if let entry = entriesByPath[path] {
+                ordered.append(entry)
+                used.insert(path)
+            }
+        }
+        return ordered
+    }
+
+    private func finderFavoriteCandidateFiles() -> [URL] {
+        let baseDir = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/com.apple.sharedfilelist")
+        let prefix = "com.apple.LSSharedFileList.FavoriteItems.sfl"
+        if let contents = try? FileManager.default.contentsOfDirectory(
+            at: baseDir,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) {
+            let matches = contents.filter { $0.lastPathComponent.hasPrefix(prefix) }
+            if !matches.isEmpty {
+                return matches.sorted { lhs, rhs in
+                    let d1 = (try? lhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                    let d2 = (try? rhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                    if d1 != d2 { return d1 > d2 }
+                    return lhs.lastPathComponent > rhs.lastPathComponent
+                }
+            }
+        }
+        return ["sfl4", "sfl3", "sfl2"].map { baseDir.appendingPathComponent("com.apple.LSSharedFileList.FavoriteItems.\($0)") }
+    }
+
+    private func finderFavoritesFileSignature() -> String? {
+        for fileURL in finderFavoriteCandidateFiles() {
+            if let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path) {
+                let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+                let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+                return "\(fileURL.lastPathComponent)|\(mtime)|\(size)"
+            }
+        }
+        return nil
+    }
+
+    private func loadFinderFavoriteURLs() -> [URL] {
+        for fileURL in finderFavoriteCandidateFiles() {
             guard let data = try? Data(contentsOf: fileURL) else { continue }
             guard let unarchiver = try? NSKeyedUnarchiver(forReadingFrom: data) else { continue }
             unarchiver.requiresSecureCoding = false
@@ -305,6 +459,23 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
         return std.lastPathComponent
     }
 
+    private func favoriteRowBounds() -> (start: Int, end: Int)? {
+        guard let headerIdx = rows.firstIndex(where: {
+            if case .header(.favorites, let collapsed) = $0 { return !collapsed }
+            return false
+        }) else { return nil }
+        let start = headerIdx + 1
+        var end = start
+        while end < rows.count {
+            if case .location(_, _, true, _, _, _) = rows[end] {
+                end += 1
+            } else {
+                break
+            }
+        }
+        return (start, end)
+    }
+
     @objc private func rowClicked() {
         let row = tableView.clickedRow >= 0 ? tableView.clickedRow : tableView.selectedRow
         guard row >= 0 && row < rows.count else { return }
@@ -317,7 +488,7 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
             onOpenAirDrop?()
         case .trash:
             onOpenTrash?()
-        case .location(_, let url, _, _):
+        case .location(_, let url, _, _, _, _):
             onSelectURL?(url)
         case .tag(let tag):
             onSelectTag?(tag)
@@ -330,41 +501,262 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
         }
     }
 
-    // MARK: - Drag folder onto Sidebar to pin bookmark
+    // MARK: - Drag to Reorder Favorites, Pin Folder, or Move/Copy into Sidebar Location
+
+    private func clearHoverDropState() {
+        hoverDropTimer?.invalidate()
+        hoverDropTimer = nil
+        if let oldRow = hoverDropRow, let rowView = tableView.rowView(atRow: oldRow, makeIfNecessary: false) {
+            rowView.layer?.backgroundColor = nil
+        }
+        hoverDropRow = nil
+        hoverDropStartedAt = nil
+        hoverDropArmed = false
+    }
+
+    private func armHoverDropHighlight(for row: Int) {
+        guard hoverDropRow == row else { return }
+        hoverDropArmed = true
+        if let rowView = tableView.rowView(atRow: row, makeIfNecessary: false) {
+            rowView.wantsLayer = true
+            rowView.layer?.cornerRadius = 6
+            rowView.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.28).cgColor
+        }
+    }
+
+    private func trackHoverRow(_ row: Int, immediate: Bool) {
+        if hoverDropRow != row {
+            clearHoverDropState()
+            hoverDropRow = row
+            hoverDropStartedAt = Date()
+            if immediate {
+                armHoverDropHighlight(for: row)
+            } else {
+                hoverDropTimer = Timer.scheduledTimer(withTimeInterval: Self.hoverTransferDelay, repeats: false) { [weak self] _ in
+                    self?.armHoverDropHighlight(for: row)
+                }
+            }
+        } else if !hoverDropArmed, let started = hoverDropStartedAt,
+                  Date().timeIntervalSince(started) >= Self.hoverTransferDelay {
+            armHoverDropHighlight(for: row)
+        }
+    }
+
+    func tableView(_ tableView: NSTableView, pasteboardWriterForRow row: Int) -> NSPasteboardWriting? {
+        guard row >= 0 && row < rows.count,
+              case .location(_, let url, true, _, _, _) = rows[row] else {
+            return nil
+        }
+        let item = NSPasteboardItem()
+        item.setString(url.standardizedFileURL.path, forType: Self.favoriteRowPasteboardType)
+        return item
+    }
 
     func tableView(_ tableView: NSTableView, validateDrop info: NSDraggingInfo, proposedRow row: Int, proposedDropOperation dropOperation: NSTableView.DropOperation) -> NSDragOperation {
+        if info.draggingPasteboard.types?.contains(Self.favoriteRowPasteboardType) == true {
+            clearHoverDropState()
+            guard let bounds = favoriteRowBounds() else { return [] }
+            let clamped = min(max(row, bounds.start), bounds.end)
+            tableView.setDropRow(clamped, dropOperation: .above)
+            return .move
+        }
+
         let options: [NSPasteboard.ReadingOptionKey: Any] = [.urlReadingFileURLsOnly: true]
         guard let urls = info.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: options) as? [URL],
-              urls.contains(where: { isDirectory($0) }) else {
+              !urls.isEmpty else {
+            clearHoverDropState()
             return []
         }
+
+        let isCopy = NSEvent.modifierFlags.contains(.option)
+        let hasPinnableFolder = urls.allSatisfy { isNavigableFolder($0) }
+
+        if dropOperation == .on, row >= 0, row < rows.count {
+            switch rows[row] {
+            case .trash:
+                trackHoverRow(row, immediate: true)
+                return .move
+            case .location(_, _, let isFavorite, _, _, _):
+                // Non-folder items (e.g. .app, files) or Locations rows immediately arm drop-to-move/copy.
+                // Folders hovering on a Favorite row arm drop-to-move/copy after 1s hover.
+                let immediate = !isFavorite || !hasPinnableFolder
+                trackHoverRow(row, immediate: immediate)
+                if hoverDropArmed || immediate {
+                    return isCopy ? .copy : .move
+                }
+                return .link
+            default:
+                break
+            }
+        }
+
+        clearHoverDropState()
+        guard hasPinnableFolder, let bounds = favoriteRowBounds() else {
+            return []
+        }
+        let clamped = min(max(row, bounds.start), bounds.end)
+        tableView.setDropRow(clamped, dropOperation: .above)
         return .link
     }
 
     func tableView(_ tableView: NSTableView, acceptDrop info: NSDraggingInfo, row: Int, dropOperation: NSTableView.DropOperation) -> Bool {
+        let wasHoverArmed = hoverDropArmed && hoverDropRow == row
+        clearHoverDropState()
+
+        if info.draggingPasteboard.types?.contains(Self.favoriteRowPasteboardType) == true,
+           let draggedPath = info.draggingPasteboard.string(forType: Self.favoriteRowPasteboardType),
+           let bounds = favoriteRowBounds() {
+            var currentPaths = resolvedFavoriteEntries().map { $0.url.standardizedFileURL.path }
+            guard let sourceIdx = currentPaths.firstIndex(of: draggedPath) else { return false }
+            var targetIdx = min(max(row - bounds.start, 0), currentPaths.count)
+            currentPaths.remove(at: sourceIdx)
+            if targetIdx > sourceIdx { targetIdx -= 1 }
+            currentPaths.insert(draggedPath, at: targetIdx)
+            UserDefaults.standard.set(currentPaths, forKey: Self.favoriteOrderKey)
+            reloadLocations()
+            return true
+        }
+
         let options: [NSPasteboard.ReadingOptionKey: Any] = [.urlReadingFileURLsOnly: true]
-        guard let urls = info.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: options) as? [URL] else {
+        guard let urls = info.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: options) as? [URL],
+              !urls.isEmpty else {
             return false
         }
+
+        let isCopy = NSEvent.modifierFlags.contains(.option)
+        let hasPinnableFolder = urls.allSatisfy { isNavigableFolder($0) }
+
+        if dropOperation == .on, row >= 0, row < rows.count {
+            switch rows[row] {
+            case .trash:
+                confirmMoveToTrash(urls)
+                return true
+            case .location(_, let destURL, let isFavorite, _, _, _):
+                if wasHoverArmed || !isFavorite || !hasPinnableFolder {
+                    confirmTransfer(urls: urls, to: destURL, copy: isCopy)
+                    return true
+                }
+            default:
+                break
+            }
+        }
+
+        let dirPaths = urls.filter { isNavigableFolder($0) }.map { $0.standardizedFileURL.path }
+        guard !dirPaths.isEmpty else { return false }
+
         var custom = UserDefaults.standard.stringArray(forKey: Self.customBookmarksKey) ?? []
+        var hidden = Set(UserDefaults.standard.stringArray(forKey: Self.hiddenFavoritesKey) ?? [])
+        var currentOrder = resolvedFavoriteEntries().map { $0.url.standardizedFileURL.path }
+        let insertBase = favoriteRowBounds().map { min(max(row - $0.start, 0), currentOrder.count) } ?? currentOrder.count
+
         var changed = false
-        for url in urls where isDirectory(url) {
-            let path = url.standardizedFileURL.path
-            if !custom.contains(path) {
+        var offset = 0
+        for path in dirPaths {
+            if hidden.remove(path) != nil {
+                changed = true
+            }
+            if !custom.contains(path) && !currentOrder.contains(path) {
                 custom.append(path)
                 changed = true
             }
+            if let existingIdx = currentOrder.firstIndex(of: path) {
+                currentOrder.remove(at: existingIdx)
+                let adjusted = min(insertBase + offset, currentOrder.count)
+                currentOrder.insert(path, at: adjusted)
+                changed = true
+            } else {
+                currentOrder.insert(path, at: min(insertBase + offset, currentOrder.count))
+                changed = true
+            }
+            offset += 1
         }
+
         if changed {
             UserDefaults.standard.set(custom, forKey: Self.customBookmarksKey)
+            UserDefaults.standard.set(Array(hidden), forKey: Self.hiddenFavoritesKey)
+            UserDefaults.standard.set(currentOrder, forKey: Self.favoriteOrderKey)
             reloadLocations()
         }
         return changed
     }
 
-    private func isDirectory(_ url: URL) -> Bool {
-        var isDir: ObjCBool = false
-        return FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) && isDir.boolValue
+    private func confirmTransfer(urls: [URL], to destination: URL, copy: Bool) {
+        let alert = NSAlert()
+        alert.icon = NSApp.applicationIconImage
+        alert.messageText = copy
+            ? L("您想要复制项目到此处吗？", "Do you want to copy the items here?")
+            : L("您想要移动项目到此处吗？", "Do you want to move the items here?")
+        alert.informativeText = destination.path
+        alert.addButton(withTitle: L("好的", "OK"))
+        alert.addButton(withTitle: L("取消", "Cancel"))
+
+        let performTransfer: (NSApplication.ModalResponse) -> Void = { [weak self] response in
+            guard response == .alertFirstButtonReturn else { return }
+            do {
+                _ = try FileOperations.transfer(urls: urls, to: destination, copy: copy)
+            } catch {
+                let errAlert = NSAlert()
+                errAlert.alertStyle = .warning
+                errAlert.icon = NSApp.applicationIconImage
+                errAlert.messageText = copy ? L("复制失败", "Copy Failed") : L("移动失败", "Move Failed")
+                errAlert.informativeText = error.localizedDescription
+                if let window = self?.view.window {
+                    errAlert.beginSheetModal(for: window, completionHandler: nil)
+                } else {
+                    errAlert.runModal()
+                }
+            }
+        }
+
+        if let window = view.window {
+            alert.beginSheetModal(for: window, completionHandler: performTransfer)
+        } else {
+            performTransfer(alert.runModal())
+        }
+    }
+
+    private func confirmMoveToTrash(_ urls: [URL]) {
+        let performTrash = { [weak self] in
+            do {
+                try FileOperations.moveToTrash(urls: urls)
+            } catch {
+                let errAlert = NSAlert()
+                errAlert.alertStyle = .warning
+                errAlert.icon = NSApp.applicationIconImage
+                errAlert.messageText = L("移到废纸篓失败", "Couldn’t Move to Trash")
+                errAlert.informativeText = error.localizedDescription
+                if let window = self?.view.window {
+                    errAlert.beginSheetModal(for: window, completionHandler: nil)
+                } else {
+                    errAlert.runModal()
+                }
+            }
+        }
+
+        guard AppSettings.shared.confirmBeforeTrash else {
+            performTrash()
+            return
+        }
+        let alert = NSAlert()
+        alert.icon = NSApp.applicationIconImage
+        alert.messageText = urls.count == 1
+            ? L("确定要将“\(urls[0].lastPathComponent)”移到废纸篓吗？", "Move “\(urls[0].lastPathComponent)” to Trash?")
+            : L("确定要将这 \(urls.count) 个项目移到废纸篓吗？", "Move \(urls.count) items to Trash?")
+        alert.informativeText = L("文件将移入系统废纸篓，可在废纸篓中还原。", "You can restore moved items from the Trash.")
+        alert.addButton(withTitle: L("好的", "OK"))
+        alert.addButton(withTitle: L("取消", "Cancel"))
+        if let window = view.window {
+            alert.beginSheetModal(for: window) { response in
+                if response == .alertFirstButtonReturn { performTrash() }
+            }
+        } else if alert.runModal() == .alertFirstButtonReturn {
+            performTrash()
+        }
+    }
+
+    private func isNavigableFolder(_ url: URL) -> Bool {
+        let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey])
+        return (values?.isDirectory == true) && (values?.isPackage != true)
     }
 
     // MARK: - NSTableViewDataSource & Delegate
@@ -384,8 +776,8 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
     }
 
     func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
-        if case .header = rows[row] { return 24 }
-        return max(26, AppSettings.shared.listRowHeight + 2)
+        if case .header = rows[row] { return 30 }
+        return tableView.rowHeight
     }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
@@ -406,9 +798,9 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
                 btn.translatesAutoresizingMaskIntoConstraints = false
                 v.addSubview(btn)
                 NSLayoutConstraint.activate([
-                    btn.leadingAnchor.constraint(equalTo: v.leadingAnchor, constant: 4),
-                    btn.trailingAnchor.constraint(equalTo: v.trailingAnchor, constant: -6),
-                    btn.centerYAnchor.constraint(equalTo: v.centerYAnchor)
+                    btn.leadingAnchor.constraint(equalTo: v.leadingAnchor, constant: 10),
+                    btn.trailingAnchor.constraint(equalTo: v.trailingAnchor, constant: -8),
+                    btn.bottomAnchor.constraint(equalTo: v.bottomAnchor, constant: -3)
                 ])
                 return v
             }()
@@ -433,15 +825,15 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
         case .airDrop:
             let cell = makeStandardCell(in: tableView)
             cell.textField?.stringValue = L("隔空投送", "AirDrop")
-            cell.imageView?.image = NSImage(systemSymbolName: "dot.radiowaves.left.and.right", accessibilityDescription: "AirDrop")
-            cell.imageView?.contentTintColor = .secondaryLabelColor
+            cell.imageView?.image = NSImage(systemSymbolName: "airplay.audio", accessibilityDescription: "AirDrop")
+            cell.imageView?.contentTintColor = .controlAccentColor
             return cell
 
         case .trash:
             let cell = makeStandardCell(in: tableView)
             cell.textField?.stringValue = L("废纸篓", "Trash")
-            cell.imageView?.image = NSImage(systemSymbolName: "trash", accessibilityDescription: "Trash")
-            cell.imageView?.contentTintColor = .secondaryLabelColor
+            cell.imageView?.image = NSImage(named: NSImage.trashEmptyName)
+            cell.imageView?.contentTintColor = nil
             return cell
 
         case .tag(let tag):
@@ -451,58 +843,58 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
             cell.imageView?.contentTintColor = nil
             return cell
 
-        case .location(let title, let url, _, let symbolFallback):
+        case .location(let title, let url, _, _, let symbolFallback, let usesItemIcon):
             let cell = makeStandardCell(in: tableView)
             cell.textField?.stringValue = title
-            let (icon, tint) = resolveSidebarIcon(for: url, title: title, symbolFallback: symbolFallback)
-            cell.imageView?.image = icon
-            cell.imageView?.contentTintColor = tint
+            let applicationFolder = ["/Applications", "/System/Applications"].contains(url.path)
+            if applicationFolder, let store = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.AppStore") {
+                cell.imageView?.image = NSWorkspace.shared.icon(forFile: store.path)
+                cell.imageView?.contentTintColor = nil
+            } else if usesItemIcon, let icon = locationIcon(for: url) {
+                cell.imageView?.image = icon
+                cell.imageView?.contentTintColor = nil
+            } else {
+                let symbol = symbolFallback ?? sidebarSymbol(for: url)
+                cell.imageView?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)
+                cell.imageView?.contentTintColor = .controlAccentColor
+            }
             return cell
         }
     }
 
-    private func resolveSidebarIcon(for url: URL, title: String, symbolFallback: String?) -> (NSImage?, NSColor?) {
-        let lowerTitle = title.lowercased()
-        let home = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL
-
+    private func locationIcon(for url: URL) -> NSImage? {
+        let workspace = NSWorkspace.shared
         if url.path.contains("/Library/CloudStorage/") {
-            let appCandidates: [(String, [String])] = [
-                ("google", ["/Applications/Google Drive.app", "\(home.path)/Applications/Google Drive.app"]),
-                ("onedrive", ["/Applications/OneDrive.app"]),
-                ("dropbox", ["/Applications/Dropbox.app"]),
-                ("box", ["/Applications/Box.app"])
+            let provider = url.lastPathComponent.lowercased()
+            let applications = [
+                ("googledrive", "com.google.drivefs"), ("dropbox", "com.getdropbox.dropbox"),
+                ("onedrive", "com.microsoft.OneDrive"), ("box", "com.box.desktop")
             ]
-            for (needle, paths) in appCandidates where lowerTitle.contains(needle) {
-                for appPath in paths where FileManager.default.fileExists(atPath: appPath) {
-                    let img = NSWorkspace.shared.icon(forFile: appPath)
-                    img.size = NSSize(width: 18, height: 18)
-                    return (img, nil)
-                }
+            if let bundleID = applications.first(where: { provider.hasPrefix($0.0) })?.1,
+               let app = workspace.urlForApplication(withBundleIdentifier: bundleID) {
+                return workspace.icon(forFile: app.path)
             }
         }
 
-        if let sym = symbolFallback, (
-            title == "iCloud 云盘" ||
-            title == "废纸篓" ||
-            title == "Macintosh HD" ||
-            url.standardizedFileURL == home
-        ) {
-            return (NSImage(systemSymbolName: sym, accessibilityDescription: title), .secondaryLabelColor)
+        if FileManager.default.fileExists(atPath: url.path) {
+            return workspace.icon(forFile: url.path)
         }
+        return nil
+    }
 
-        if let sym = symbolFallback {
-            return (NSImage(systemSymbolName: sym, accessibilityDescription: title), .controlAccentColor)
+    private func sidebarSymbol(for url: URL) -> String {
+        let homePath = FileManager.default.homeDirectoryForCurrentUser.path
+        switch url.path {
+        case "/Applications", "/System/Applications": return "app.badge"
+        case homePath: return "house"
+        case "\(homePath)/Desktop": return "menubar.dock.rectangle"
+        case "\(homePath)/Documents": return "doc"
+        case "\(homePath)/Downloads": return "arrow.down.circle"
+        case "\(homePath)/Movies": return "film"
+        case "\(homePath)/Music": return "music.note"
+        case "\(homePath)/Pictures": return "photo"
+        default: return url.path.hasPrefix("\(homePath)/Library/CloudStorage/") ? "cloud" : "folder"
         }
-
-        if let vals = try? url.resourceValues(forKeys: [.effectiveIconKey]),
-           let effIcon = vals.effectiveIcon as? NSImage {
-            effIcon.size = NSSize(width: 18, height: 18)
-            return (effIcon, nil)
-        }
-
-        let icon = NSWorkspace.shared.icon(forFile: url.path)
-        icon.size = NSSize(width: 18, height: 18)
-        return (icon, nil)
     }
 
     private func makeStandardCell(in tableView: NSTableView) -> NSTableCellView {
@@ -511,9 +903,11 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
             let v = NSTableCellView()
             v.identifier = id
             let iv = NSImageView()
+            iv.imageScaling = .scaleProportionallyUpOrDown
+            iv.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 15, weight: .regular)
             iv.translatesAutoresizingMaskIntoConstraints = false
             let tf = NSTextField(labelWithString: "")
-            tf.font = AppSettings.shared.listFont()
+            tf.font = .systemFont(ofSize: NSFont.systemFontSize)
             tf.lineBreakMode = .byTruncatingTail
             tf.translatesAutoresizingMaskIntoConstraints = false
             v.addSubview(iv)
@@ -521,17 +915,16 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
             v.imageView = iv
             v.textField = tf
             NSLayoutConstraint.activate([
-                iv.leadingAnchor.constraint(equalTo: v.leadingAnchor, constant: 4),
+                iv.leadingAnchor.constraint(equalTo: v.leadingAnchor, constant: 1),
                 iv.centerYAnchor.constraint(equalTo: v.centerYAnchor),
-                iv.widthAnchor.constraint(equalToConstant: 18),
+                iv.widthAnchor.constraint(equalToConstant: 19),
                 iv.heightAnchor.constraint(equalToConstant: 18),
-                tf.leadingAnchor.constraint(equalTo: iv.trailingAnchor, constant: 6),
-                tf.trailingAnchor.constraint(equalTo: v.trailingAnchor, constant: -4),
+                tf.leadingAnchor.constraint(equalTo: iv.trailingAnchor, constant: 8),
+                tf.trailingAnchor.constraint(equalTo: v.trailingAnchor, constant: -8),
                 tf.centerYAnchor.constraint(equalTo: v.centerYAnchor)
             ])
             return v
         }()
-        cell.textField?.font = AppSettings.shared.listFont()
         return cell
     }
 }
@@ -540,37 +933,61 @@ extension SidebarViewController: NSMenuDelegate {
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
         let clicked = tableView.clickedRow
-        guard clicked >= 0 && clicked < rows.count,
-              case .location(_, let url, let isCustom, _) = rows[clicked] else {
+        guard clicked >= 0 && clicked < rows.count else { return }
+
+        if case .header(.favorites, _) = rows[clicked] {
+            let syncItem = NSMenuItem(
+                title: L("同步原生访达收藏与顺序", "Sync Native Finder Favorites & Order"),
+                action: #selector(contextResetFinderFavorites),
+                keyEquivalent: ""
+            )
+            syncItem.target = self
+            menu.addItem(syncItem)
             return
         }
 
-        let openItem = NSMenuItem(title: "在当前分区打开", action: #selector(contextOpen(_:)), keyEquivalent: "")
+        guard case .location(_, let url, let isFavorite, _, _, _) = rows[clicked] else {
+            return
+        }
+
+        let openItem = NSMenuItem(title: L("在当前分区打开", "Open in Active Workspace"), action: #selector(contextOpen(_:)), keyEquivalent: "")
         openItem.target = self
         openItem.representedObject = url
         menu.addItem(openItem)
 
-        let copyPathItem = NSMenuItem(title: "复制路径 (Copy Path)", action: #selector(contextCopyPath(_:)), keyEquivalent: "")
+        let copyPathItem = NSMenuItem(title: L("复制路径 (Copy Path)", "Copy Path"), action: #selector(contextCopyPath(_:)), keyEquivalent: "")
         copyPathItem.target = self
         copyPathItem.representedObject = url
         menu.addItem(copyPathItem)
 
-        let termItem = NSMenuItem(title: "在终端中打开", action: #selector(contextOpenTerminal(_:)), keyEquivalent: "")
+        let termItem = NSMenuItem(title: L("在终端中打开", "Open in Terminal"), action: #selector(contextOpenTerminal(_:)), keyEquivalent: "")
         termItem.target = self
         termItem.representedObject = url
         menu.addItem(termItem)
 
-        let finderItem = NSMenuItem(title: "在访达中显示", action: #selector(contextRevealFinder(_:)), keyEquivalent: "")
+        let finderItem = NSMenuItem(title: L("在访达中显示", "Reveal in Finder"), action: #selector(contextRevealFinder(_:)), keyEquivalent: "")
         finderItem.target = self
         finderItem.representedObject = url
         menu.addItem(finderItem)
 
-        if isCustom {
+        if isFavorite {
             menu.addItem(.separator())
-            let removeItem = NSMenuItem(title: "从个人收藏中移除", action: #selector(contextRemoveBookmark(_:)), keyEquivalent: "")
+            let removeItem = NSMenuItem(
+                title: L("从个人收藏中移除", "Remove from Favorites"),
+                action: #selector(contextRemoveFavorite(_:)),
+                keyEquivalent: ""
+            )
             removeItem.target = self
             removeItem.representedObject = url
             menu.addItem(removeItem)
+
+            let syncItem = NSMenuItem(
+                title: L("恢复原生访达收藏与顺序", "Reset to Native Finder Favorites"),
+                action: #selector(contextResetFinderFavorites),
+                keyEquivalent: ""
+            )
+            syncItem.target = self
+            menu.addItem(syncItem)
         }
     }
 
@@ -594,11 +1011,33 @@ extension SidebarViewController: NSMenuDelegate {
         NSWorkspace.shared.open(url)
     }
 
-    @objc private func contextRemoveBookmark(_ sender: NSMenuItem) {
+    @objc private func contextRemoveFavorite(_ sender: NSMenuItem) {
         guard let url = sender.representedObject as? URL else { return }
+        let path = url.standardizedFileURL.path
+
         var custom = UserDefaults.standard.stringArray(forKey: Self.customBookmarksKey) ?? []
-        custom.removeAll { $0 == url.standardizedFileURL.path }
+        let wasCustom = custom.contains(path)
+        custom.removeAll { $0 == path }
         UserDefaults.standard.set(custom, forKey: Self.customBookmarksKey)
+
+        if !wasCustom {
+            var hidden = UserDefaults.standard.stringArray(forKey: Self.hiddenFavoritesKey) ?? []
+            if !hidden.contains(path) {
+                hidden.append(path)
+                UserDefaults.standard.set(hidden, forKey: Self.hiddenFavoritesKey)
+            }
+        }
+
+        if var order = UserDefaults.standard.stringArray(forKey: Self.favoriteOrderKey) {
+            order.removeAll { $0 == path }
+            UserDefaults.standard.set(order, forKey: Self.favoriteOrderKey)
+        }
+        reloadLocations()
+    }
+
+    @objc private func contextResetFinderFavorites() {
+        UserDefaults.standard.removeObject(forKey: Self.favoriteOrderKey)
+        UserDefaults.standard.removeObject(forKey: Self.hiddenFavoritesKey)
         reloadLocations()
     }
 }
