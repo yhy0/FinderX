@@ -146,8 +146,8 @@ final class FilePaneViewController: NSViewController,
 
     private(set) var paneMode: PaneMode
     private(set) var currentDirectory: URL
-    private(set) var sortColumn: FileSortColumn = .name
-    private(set) var sortAscending: Bool = true
+    private(set) var sortColumn: FileSortColumn = .dateModified
+    private(set) var sortAscending: Bool = false
     private(set) var showHiddenFiles: Bool = AppSettings.shared.showHiddenFilesGlobal
 
     private var allItems: [FileItem] = []
@@ -171,6 +171,13 @@ final class FilePaneViewController: NSViewController,
 
     var canGoBack: Bool { !backHistory.isEmpty }
     var canGoForward: Bool { !forwardHistory.isEmpty }
+
+    var showsFocusBorder: Bool = true {
+        didSet {
+            guard oldValue != showsFocusBorder else { return }
+            updateActiveAppearance()
+        }
+    }
 
     var isActivePane: Bool = false {
         didSet {
@@ -200,11 +207,14 @@ final class FilePaneViewController: NSViewController,
     private let statusLabel = NSTextField(labelWithString: "")
     private let chooseFolderButton = NSButton()
 
-    init(paneIndex: Int, initialURL: URL) {
+    private let initialSelection: [URL]
+
+    init(paneIndex: Int, initialURL: URL, initialSelection: [URL] = []) {
         self.paneIndex = paneIndex
         let std = initialURL.standardizedFileURL
         self.currentDirectory = std
         self.paneMode = .directory(std)
+        self.initialSelection = initialSelection.map(\.standardizedFileURL)
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -222,7 +232,10 @@ final class FilePaneViewController: NSViewController,
         setupLayout()
         setupOutlineView()
         setupNotifications()
-        loadDirectory(currentDirectory, pushHistory: false)
+        if Self.containsHiddenURL(initialSelection) {
+            showHiddenFiles = true
+        }
+        loadDirectory(currentDirectory, pushHistory: false, selecting: initialSelection)
     }
 
     deinit {
@@ -408,12 +421,14 @@ final class FilePaneViewController: NSViewController,
             col.width = width
             col.minWidth = minWidth
             col.resizingMask = colType == .name ? [.autoresizingMask, .userResizingMask] : .userResizingMask
-            col.sortDescriptorPrototype = NSSortDescriptor(key: colType.rawValue, ascending: true)
+            let defaultAscending = (colType != .dateModified && colType != .size)
+            col.sortDescriptorPrototype = NSSortDescriptor(key: colType.rawValue, ascending: defaultAscending)
             outlineView.addTableColumn(col)
             if colType == .name { nameColumn = col }
         }
 
         outlineView.outlineTableColumn = nameColumn
+        outlineView.sortDescriptors = [NSSortDescriptor(key: sortColumn.rawValue, ascending: sortAscending)]
         outlineView.indentationPerLevel = 14
         outlineView.style = .plain
         outlineView.backgroundColor = .clear
@@ -498,9 +513,16 @@ final class FilePaneViewController: NSViewController,
         outlineView.needsDisplay = true
     }
 
+    private static func containsHiddenURL(_ urls: [URL]) -> Bool {
+        urls.contains { url in
+            if url.lastPathComponent.hasPrefix(".") { return true }
+            return (try? url.resourceValues(forKeys: [.isHiddenKey]).isHidden) == true
+        }
+    }
+
     private func updateActiveAppearance() {
-        navBar.fillColor = isActivePane ? NSColor.controlAccentColor.withAlphaComponent(0.10) : .clear
-        focusBorder.isHidden = !isActivePane
+        navBar.fillColor = (isActivePane && showsFocusBorder) ? NSColor.controlAccentColor.withAlphaComponent(0.10) : .clear
+        focusBorder.isHidden = !isActivePane || !showsFocusBorder
         let opacity: CGFloat = isActivePane ? 1.0 : 0.80
         navBar.alphaValue = opacity
         scrollView.alphaValue = opacity
@@ -515,12 +537,24 @@ final class FilePaneViewController: NSViewController,
     // MARK: - Navigation & Virtual Spotlight Views (Recents / Finder Tags)
 
     func navigate(to url: URL) {
+        navigate(to: url, selecting: [])
+    }
+
+    func navigate(to url: URL, selecting selection: [URL]) {
         let target = url.standardizedFileURL
+        let normalizedSelection = selection.map(\.standardizedFileURL)
+        if !normalizedSelection.isEmpty, Self.containsHiddenURL(normalizedSelection) {
+            showHiddenFiles = true
+        }
         if case .directory(let cur) = paneMode, cur == target {
-            refreshDirectory()
+            if normalizedSelection.isEmpty {
+                refreshDirectory()
+            } else {
+                reloadFilesFromDisk(selecting: normalizedSelection)
+            }
             return
         }
-        loadDirectory(target, pushHistory: true)
+        loadDirectory(target, pushHistory: true, selecting: normalizedSelection)
     }
 
     func showRecents() {
@@ -604,7 +638,7 @@ final class FilePaneViewController: NSViewController,
         applyFilterAndSort()
     }
 
-    private func loadDirectory(_ url: URL, pushHistory: Bool) {
+    private func loadDirectory(_ url: URL, pushHistory: Bool, selecting selection: [URL] = []) {
         stopVirtualQuery()
         let target = url.standardizedFileURL
         if pushHistory && target != currentDirectory {
@@ -622,6 +656,9 @@ final class FilePaneViewController: NSViewController,
         breadcrumbBar.update(url: target)
         updateNavButtons()
         stopWatching()
+        if !selection.isEmpty {
+            pendingSelection = selection
+        }
         directoryError = nil
         isLoadingDirectory = true
         allItems = []
@@ -1272,6 +1309,11 @@ final class FilePaneViewController: NSViewController,
     func setSort(column: FileSortColumn, ascending: Bool) {
         sortColumn = column
         sortAscending = ascending
+        let desired = NSSortDescriptor(key: column.rawValue, ascending: ascending)
+        if outlineView.sortDescriptors.first != desired {
+            outlineView.sortDescriptors = [desired]
+            return
+        }
         applyFilterAndSort()
     }
 

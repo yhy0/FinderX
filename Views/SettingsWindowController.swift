@@ -58,7 +58,9 @@ final class SettingsWindowController: NSWindowController {
 
     // Takeover & Permissions
     private let defaultViewerSwitch = NSSwitch()
+    private let defaultViewerStatusLabel = NSTextField(labelWithString: "")
     private let autoSwitchFinderSwitch = NSSwitch()
+    private let singlePaneExternalSwitch = NSSwitch()
     private var changingFolderHandler = false
     private let fdaStatusIcon = NSImageView()
     private let fdaStatusLabel = NSTextField(labelWithString: "")
@@ -314,12 +316,27 @@ final class SettingsWindowController: NSWindowController {
         autoSwitchFinderSwitch.target = self
         autoSwitchFinderSwitch.action = #selector(autoSwitchFinderChanged)
 
+        singlePaneExternalSwitch.target = self
+        singlePaneExternalSwitch.action = #selector(singlePaneExternalChanged)
+
+        let onboardingButton = NSButton(title: L("打开新手引导…", "Open Setup Guide…"), target: self, action: #selector(openOnboardingAction))
+        onboardingButton.bezelStyle = .rounded
+
         let restoreButton = NSButton(title: L("一键恢复系统默认", "Restore Defaults"), target: self, action: #selector(restoreFinderDefaults))
         restoreButton.bezelStyle = .rounded
 
+        defaultViewerStatusLabel.font = .systemFont(ofSize: 11)
+        defaultViewerStatusLabel.textColor = .secondaryLabelColor
+        let defaultViewerControl = NSStackView(views: [defaultViewerStatusLabel, defaultViewerSwitch])
+        defaultViewerControl.orientation = .horizontal
+        defaultViewerControl.alignment = .centerY
+        defaultViewerControl.spacing = 10
+
         let takeoverCard = makeCard(rows: [
-            makeRow(title: L("设为系统默认文件浏览器 (NSFileViewer)", "Set as Default File Viewer (NSFileViewer)"), subtitle: L("浏览器“在访达中显示”或终端 open . 时自动拉起 Finder X", "Opens Finder X for Show in Finder / open ."), control: defaultViewerSwitch),
-            makeRow(title: L("激活访达时自动切回 Finder X", "Auto-Switch from Finder"), subtitle: L("点击 Dock 原生访达时自动切到 Finder X（废纸篓除外）", "Switches to Finder X except for native Trash"), control: autoSwitchFinderSwitch),
+            makeRow(title: L("设为系统默认文件浏览器 (NSFileViewer)", "Set as Default File Viewer (NSFileViewer)"), subtitle: L("修改系统默认“在访达中显示”处理应用；已运行的外部 App 需重启后直接生效", "Replaces system Show in Finder viewer; restart running apps to take effect"), control: defaultViewerControl),
+            makeRow(title: L("激活访达时自动切回 Finder X", "Auto-Switch from Finder"), subtitle: L("点击 Dock 原生访达或外部 App 拉起访达时自动接管（废纸篓除外）", "Hands off Finder activations to Finder X except Trash"), control: autoSwitchFinderSwitch),
+            makeRow(title: L("外部路径使用独立单分区窗口", "Open External Paths in Single-Pane Window"), subtitle: L("从其他 App 定位文件/目录时弹出独立单分区窗口并高亮目标，不覆盖主窗口布局", "Reveals external paths in a single-pane window without changing main panes"), control: singlePaneExternalSwitch),
+            makeRow(title: L("首次使用引导", "Setup Guide"), subtitle: L("快速检查完全磁盘访问权限、默认接管与窗口定位配置", "Review permissions, Finder handoff, and external reveal settings"), control: onboardingButton),
             makeRow(title: L("恢复原生访达", "Restore Native Finder"), subtitle: L("随时可撤回所有接管设置，不影响系统稳定性", "Revert all takeover settings safely"), control: restoreButton)
         ])
         system.addArrangedSubview(takeoverCard)
@@ -584,7 +601,10 @@ final class SettingsWindowController: NSWindowController {
         confirmTrashSwitch.state = s.confirmBeforeTrash ? .on : .off
         calcSizeSwitch.state = s.calculateFolderSizes ? .on : .off
         defaultViewerSwitch.state = DefaultFileViewer.isEnabled ? .on : .off
+        let activeViewer = DefaultFileViewer.activeViewerDisplayName
+        defaultViewerStatusLabel.stringValue = L("当前：\(activeViewer)", "Current: \(activeViewer)")
         autoSwitchFinderSwitch.state = s.autoSwitchFromFinder ? .on : .off
+        singlePaneExternalSwitch.state = s.openExternalPathsInSinglePane ? .on : .off
         refreshFDAStatus()
     }
 
@@ -731,6 +751,14 @@ final class SettingsWindowController: NSWindowController {
 
     @objc private func autoSwitchFinderChanged() {
         AppSettings.shared.autoSwitchFromFinder = (autoSwitchFinderSwitch.state == .on)
+    }
+
+    @objc private func singlePaneExternalChanged() {
+        AppSettings.shared.openExternalPathsInSinglePane = (singlePaneExternalSwitch.state == .on)
+    }
+
+    @objc private func openOnboardingAction() {
+        OnboardingWindowController.shared.present()
     }
 
     @objc private func restoreFinderDefaults() {

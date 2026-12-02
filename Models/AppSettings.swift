@@ -160,6 +160,8 @@ final class AppSettings {
         static let confirmBeforeTrash = "FinderX.confirmBeforeTrash"
         static let calculateFolderSizes = "FinderX.calculateFolderSizes"
         static let autoSwitchFromFinder = "FinderX.autoSwitchFromFinder"
+        static let openExternalPathsInSinglePane = "FinderX.openExternalPathsInSinglePane"
+        static let hasCompletedOnboarding = "FinderX.hasCompletedOnboarding"
         static let showHiddenFilesGlobal = "FinderX.showHiddenFilesGlobal"
         static let fontFamilyName = "FinderX.fontFamilyName"
         static let fontSize = "FinderX.fontSize"
@@ -188,6 +190,8 @@ final class AppSettings {
             Keys.confirmBeforeTrash: true,
             Keys.calculateFolderSizes: false,
             Keys.autoSwitchFromFinder: false,
+            Keys.openExternalPathsInSinglePane: true,
+            Keys.hasCompletedOnboarding: false,
             Keys.showHiddenFilesGlobal: true,
             Keys.fontFamilyName: "",
             Keys.fontSize: 13.0,
@@ -251,6 +255,19 @@ final class AppSettings {
             defaults.set(newValue, forKey: Keys.autoSwitchFromFinder)
             notifyChanged()
         }
+    }
+
+    var openExternalPathsInSinglePane: Bool {
+        get { defaults.bool(forKey: Keys.openExternalPathsInSinglePane) }
+        set {
+            defaults.set(newValue, forKey: Keys.openExternalPathsInSinglePane)
+            notifyChanged()
+        }
+    }
+
+    var hasCompletedOnboarding: Bool {
+        get { defaults.bool(forKey: Keys.hasCompletedOnboarding) }
+        set { defaults.set(newValue, forKey: Keys.hasCompletedOnboarding) }
     }
 
     var showHiddenFilesGlobal: Bool {
