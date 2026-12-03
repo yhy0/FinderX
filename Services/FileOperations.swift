@@ -337,6 +337,7 @@ enum FileOperations {
     }
 
     static func notifyChange(in directory: URL) {
+        FolderSizeCalculator.shared.invalidate(containing: directory)
         NotificationCenter.default.post(name: .directoryContentsDidChange, object: directory.standardizedFileURL)
     }
 }
