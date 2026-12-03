@@ -26,6 +26,7 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
     var onOpenAirDrop: (() -> Void)?
     var onOpenTrash: (() -> Void)?
     var onWillEjectVolume: ((URL) -> Void)?
+    var onTransfer: ((FileTransferRequest) -> Void)?
 
     private static let customBookmarksKey = "FinderX.CustomSidebarBookmarks"
     private static let favoriteOrderKey = "FinderX.SidebarFavoriteOrder"
@@ -634,7 +635,6 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
             return []
         }
 
-        let isCopy = NSEvent.modifierFlags.contains(.option)
         let hasPinnableFolder = urls.allSatisfy { isNavigableFolder($0) }
 
         if dropOperation == .on, row >= 0, row < rows.count {
@@ -648,7 +648,7 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
                 let immediate = !isFavorite || !hasPinnableFolder
                 trackHoverRow(row, immediate: immediate)
                 if hoverDropArmed || immediate {
-                    return isCopy ? .copy : .move
+                    return fileDropOperation(info)
                 }
                 return .link
             default:
@@ -689,7 +689,6 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
             return false
         }
 
-        let isCopy = NSEvent.modifierFlags.contains(.option)
         let hasPinnableFolder = urls.allSatisfy { isNavigableFolder($0) }
 
         if dropOperation == .on, row >= 0, row < rows.count {
@@ -699,7 +698,9 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
                 return true
             case .location(_, let destURL, let isFavorite, _, _, _, _):
                 if wasHoverArmed || !isFavorite || !hasPinnableFolder {
-                    confirmTransfer(urls: urls, to: destURL, copy: isCopy)
+                    let operation = fileDropOperation(info)
+                    guard !operation.isEmpty else { return false }
+                    confirmTransfer(FileTransferRequest(urls: urls, destination: destURL, copy: operation == .copy))
                     return true
                 }
             default:
@@ -746,32 +747,19 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
         return changed
     }
 
-    private func confirmTransfer(urls: [URL], to destination: URL, copy: Bool) {
+    private func confirmTransfer(_ request: FileTransferRequest) {
         let alert = NSAlert()
         alert.icon = NSApp.applicationIconImage
-        alert.messageText = copy
+        alert.messageText = request.copy
             ? L("您想要复制项目到此处吗？", "Do you want to copy the items here?")
             : L("您想要移动项目到此处吗？", "Do you want to move the items here?")
-        alert.informativeText = destination.path
+        alert.informativeText = request.destination.path
         alert.addButton(withTitle: L("好的", "OK"))
         alert.addButton(withTitle: L("取消", "Cancel"))
 
         let performTransfer: (NSApplication.ModalResponse) -> Void = { [weak self] response in
             guard response == .alertFirstButtonReturn else { return }
-            do {
-                _ = try FileOperations.transfer(urls: urls, to: destination, copy: copy)
-            } catch {
-                let errAlert = NSAlert()
-                errAlert.alertStyle = .warning
-                errAlert.icon = NSApp.applicationIconImage
-                errAlert.messageText = copy ? L("复制失败", "Copy Failed") : L("移动失败", "Move Failed")
-                errAlert.informativeText = error.localizedDescription
-                if let window = self?.view.window {
-                    errAlert.beginSheetModal(for: window, completionHandler: nil)
-                } else {
-                    errAlert.runModal()
-                }
-            }
+            self?.onTransfer?(request)
         }
 
         if let window = view.window {

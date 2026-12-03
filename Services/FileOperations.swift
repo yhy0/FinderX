@@ -82,8 +82,24 @@ struct FileTransferFailure: LocalizedError {
     }
 }
 
+struct FileTransferRequest {
+    let urls: [URL]
+    let destination: URL
+    let copy: Bool
+    fileprivate var cut: (clipboard: FileClipboard, changeCount: Int)?
+
+    init(urls: [URL], destination: URL, copy: Bool) {
+        self.urls = urls
+        self.destination = destination
+        self.copy = copy
+    }
+}
+
 enum FileOperations {
     static let fm = FileManager.default
+    private static let transferQueue = DispatchQueue(label: "com.FinderX.file-transfer", qos: .userInitiated)
+    @MainActor private static var transferCount = 0
+    @MainActor private static var onTransfersFinished: (() -> Void)?
 
     static func uniqueURL(in directory: URL, baseName: String, ext: String?) -> URL {
         func makeURL(suffix: String) -> URL {
@@ -154,25 +170,76 @@ enum FileOperations {
         return destination
     }
 
-    static func paste(into destinationDirectory: URL, clipboard: FileClipboard = .shared) throws -> [URL] {
-        guard let payload = clipboard.pasteboardPayload() else { return [] }
-        do {
-            let created = try transfer(urls: payload.urls, to: destinationDirectory, copy: payload.mode == .copy)
-            if payload.mode == .cut { clipboard.clearCutState() }
-            return created
-        } catch let failure as FileTransferFailure {
-            if payload.mode == .cut { clipboard.retainCutItems(failure.pendingSources) }
-            throw failure
+    @MainActor
+    static func pasteRequest(into destination: URL, clipboard: FileClipboard) -> FileTransferRequest? {
+        guard let payload = clipboard.pasteboardPayload() else { return nil }
+        var request = FileTransferRequest(urls: payload.urls, destination: destination, copy: payload.mode == .copy)
+        if payload.mode == .cut {
+            request.cut = (clipboard, payload.changeCount)
         }
+        return request
     }
 
-    static func transfer(urls: [URL], to destinationDirectory: URL, copy: Bool) throws -> [URL] {
+    @MainActor
+    @discardableResult
+    static func runTransfer(
+        _ request: FileTransferRequest,
+        onProgress: @escaping @MainActor (Int) -> Void,
+        completion: @escaping @MainActor (Result<[URL], Error>) -> Void
+    ) -> Bool {
+        let cut = request.cut
+        if let cut, !cut.clipboard.beginCutTransfer(changeCount: cut.changeCount) { return false }
+        let (urls, destination, copy) = (request.urls, request.destination, request.copy)
+        transferCount += 1
+        transferQueue.async {
+            DispatchQueue.main.async { onProgress(0) }
+            var lastUpdate = ProcessInfo.processInfo.systemUptime
+            let result = Result {
+                try transfer(urls: urls, to: destination, copy: copy) { processed in
+                    let now = ProcessInfo.processInfo.systemUptime
+                    guard now - lastUpdate >= 0.1 else { return }
+                    lastUpdate = now
+                    DispatchQueue.main.async { onProgress(processed) }
+                }
+            }
+            DispatchQueue.main.async {
+                if let cut {
+                    let remaining: [URL]
+                    switch result {
+                    case .success: remaining = []
+                    case .failure(let error): remaining = (error as? FileTransferFailure)?.pendingSources ?? urls
+                    }
+                    cut.clipboard.finishCutTransfer(changeCount: cut.changeCount, keeping: remaining)
+                }
+                completion(result)
+                transferCount -= 1
+                if transferCount == 0 {
+                    let callback = onTransfersFinished
+                    onTransfersFinished = nil
+                    callback?()
+                }
+            }
+        }
+        return true
+    }
+
+    @MainActor
+    static func waitForTransfers(_ completion: @escaping () -> Void) -> Bool {
+        guard transferCount > 0 else { return false }
+        onTransfersFinished = completion
+        return true
+    }
+
+    static func transfer(
+        urls: [URL], to destinationDirectory: URL, copy: Bool, onProgress: ((Int) -> Void)? = nil
+    ) throws -> [URL] {
         let stdDestDir = destinationDirectory.standardizedFileURL
         var affectedDirectories: Set<URL> = [stdDestDir]
         var completed: [(source: URL, destination: URL)] = []
         defer { affectedDirectories.forEach { notifyChange(in: $0) } }
 
-        for source in urls {
+        for (index, source) in urls.enumerated() {
+            defer { onProgress?(index + 1) }
             let stdSource = source.standardizedFileURL
             let sourceDirectory = stdSource.deletingLastPathComponent()
             if stdDestDir.path == stdSource.path || stdDestDir.path.hasPrefix(stdSource.path + "/") {

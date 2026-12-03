@@ -129,6 +129,7 @@ final class QuadGridViewController: NSViewController {
         let urls = defaultInitialURLs()
         for idx in 0..<4 {
             let pane = FilePaneViewController(paneIndex: idx, initialURL: urls[idx])
+            pane.setUpdatesPaused(idx >= layout.rawValue)
             pane.onActivate = { [weak self] activated in
                 self?.setActivePane(index: activated.paneIndex, focus: false)
             }
@@ -191,6 +192,9 @@ final class QuadGridViewController: NSViewController {
     private func updateVisiblePanes() {
         panes[3].view.isHidden = layout != .four
         bottomRowSplit.isHidden = layout == .two
+        for pane in panes {
+            pane.setUpdatesPaused(pane.paneIndex >= layout.rawValue)
+        }
         bottomRowSplit.adjustSubviews()
         verticalSplit.adjustSubviews()
     }

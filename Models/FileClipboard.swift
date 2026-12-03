@@ -7,6 +7,7 @@ extension Notification.Name {
 }
 
 /// Manages Windows-style Cut / Copy / Paste state, synchronized with macOS system NSPasteboard.
+@MainActor
 final class FileClipboard {
     static let shared = FileClipboard(pasteboard: .general)
 
@@ -17,6 +18,7 @@ final class FileClipboard {
 
     private(set) var cutURLs: Set<URL> = []
     private var cutPasteboardChangeCount: Int = -1
+    private var transferringCuts: Set<Int> = []
     private let pasteboard: NSPasteboard
 
     init(pasteboard: NSPasteboard) {
@@ -39,15 +41,26 @@ final class FileClipboard {
         NotificationCenter.default.post(name: .fileClipboardDidChange, object: nil)
     }
 
-    func retainCutItems(_ urls: [URL]) {
-        guard pasteboard.changeCount == cutPasteboardChangeCount else { return }
+    func beginCutTransfer(changeCount: Int) -> Bool {
+        guard changeCount == cutPasteboardChangeCount, changeCount == pasteboard.changeCount,
+              !cutURLs.isEmpty else { return false }
+        return transferringCuts.insert(changeCount).inserted
+    }
+
+    func finishCutTransfer(changeCount: Int, keeping urls: [URL]) {
+        guard transferringCuts.remove(changeCount) != nil,
+              changeCount == cutPasteboardChangeCount, changeCount == pasteboard.changeCount else { return }
+        if urls.isEmpty {
+            clearCutState()
+            return
+        }
         let remaining = Set(urls.map { $0.standardizedFileURL })
         guard remaining != cutURLs else { return }
         cutURLs = remaining
         NotificationCenter.default.post(name: .fileClipboardDidChange, object: nil)
     }
 
-    func clearCutState() {
+    private func clearCutState() {
         guard !cutURLs.isEmpty else { return }
         cutURLs.removeAll()
         cutPasteboardChangeCount = -1
@@ -65,18 +78,19 @@ final class FileClipboard {
     }
 
     /// Reads file URLs from system NSPasteboard and indicates whether they are Cut or Copy.
-    func pasteboardPayload() -> (urls: [URL], mode: Mode)? {
+    func pasteboardPayload() -> (urls: [URL], mode: Mode, changeCount: Int)? {
+        let changeCount = pasteboard.changeCount
         let options: [NSPasteboard.ReadingOptionKey: Any] = [.urlReadingFileURLsOnly: true]
         guard let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: options) as? [URL],
-              !urls.isEmpty else {
+              !urls.isEmpty, pasteboard.changeCount == changeCount else {
             return nil
         }
 
-        guard !cutURLs.isEmpty, pasteboard.changeCount == cutPasteboardChangeCount else {
-            return (urls, .copy)
+        guard !cutURLs.isEmpty, changeCount == cutPasteboardChangeCount else {
+            return (urls, .copy, changeCount)
         }
         let pending = urls.filter { cutURLs.contains($0.standardizedFileURL) }
-        return pending.isEmpty ? nil : (pending, .cut)
+        return pending.isEmpty ? nil : (pending, .cut, changeCount)
     }
 
     private func writeToPasteboard(urls: [URL]) {

@@ -434,6 +434,18 @@ final class SpotlightSearchPanel: NSPanel,
         }
     }
 
+    static func textPredicate(keyword: String, searchName: Bool, searchContents: Bool) -> NSPredicate? {
+        var predicates: [NSPredicate] = []
+        if searchName {
+            predicates.append(NSPredicate(format: "kMDItemFSName CONTAINS[cd] %@", keyword))
+        }
+        if searchContents {
+            predicates.append(NSPredicate(format: "kMDItemTextContent CONTAINS[cd] %@", keyword))
+        }
+        // NSMetadataQuery rejects a compound OR with only one condition.
+        return predicates.count > 1 ? NSCompoundPredicate(orPredicateWithSubpredicates: predicates) : predicates.first
+    }
+
     private func runSearch() {
         stopQuery()
         let keyword = searchField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -442,23 +454,14 @@ final class SpotlightSearchPanel: NSPanel,
             return
         }
 
-        let searchName = (nameCheck.state == .on)
-        let searchContent = (contentCheck.state == .on)
-        guard searchName || searchContent else {
+        guard let textPredicate = Self.textPredicate(
+            keyword: keyword, searchName: nameCheck.state == .on, searchContents: contentCheck.state == .on
+        ) else {
             showResults([], emptyMessage: L("请至少勾选「名称」或「内容」", "Select Name or Contents to search"))
             return
         }
 
         let query = NSMetadataQuery()
-        var subpredicates: [NSPredicate] = []
-        if searchName {
-            subpredicates.append(NSPredicate(format: "kMDItemFSName CONTAINS[cd] %@", keyword))
-        }
-        if searchContent {
-            subpredicates.append(NSPredicate(format: "kMDItemTextContent CONTAINS[cd] %@", keyword))
-        }
-
-        let textPredicate = NSCompoundPredicate(orPredicateWithSubpredicates: subpredicates)
 
         let kindFilter = KindFilter(rawValue: kindPopup.indexOfSelectedItem) ?? .all
         if let kindFmt = kindFilter.predicateFormat {
