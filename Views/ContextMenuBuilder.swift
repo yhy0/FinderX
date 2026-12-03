@@ -4,9 +4,6 @@ import Foundation
 @MainActor
 protocol ContextMenuActionHandler: AnyObject {
     var currentDirectory: URL { get }
-    var sortColumn: FileSortColumn { get }
-    var sortAscending: Bool { get }
-    var showHiddenFiles: Bool { get }
 
     func openItems(_ items: [FileItem])
     func openItem(_ item: FileItem, withApplication appURL: URL)
@@ -25,6 +22,13 @@ protocol ContextMenuActionHandler: AnyObject {
     func showProperties(for urls: [URL])
     func editFinderTags(on items: [FileItem])
     func shareItems(_ items: [FileItem])
+}
+
+@MainActor
+protocol WorkspaceContextMenuActionHandler: ContextMenuActionHandler {
+    var sortColumn: FileSortColumn { get }
+    var sortAscending: Bool { get }
+    var showHiddenFiles: Bool { get }
     func refreshDirectory()
     func setSort(column: FileSortColumn, ascending: Bool)
     func toggleHiddenFiles()
@@ -32,11 +36,13 @@ protocol ContextMenuActionHandler: AnyObject {
 
 @MainActor
 final class ContextMenuBuilder {
-    static func buildMenu(for items: [FileItem], handler: ContextMenuActionHandler) -> NSMenu {
+    static func buildMenu(
+        for items: [FileItem], handler: ContextMenuActionHandler, openInFinderX: (() -> Void)? = nil
+    ) -> NSMenu {
         let menu = NSMenu()
         menu.autoenablesItems = false
 
-        let target = MenuActionProxy(handler: handler, items: items)
+        let target = MenuActionProxy(handler: handler, items: items, openInFinderX: openInFinderX)
         menu.representedProxy = target
         target.menu = menu
 
@@ -242,7 +248,7 @@ final class ContextMenuBuilder {
         ))
 
         menu.addItem(makeItem(
-            title: "在访达中显示",
+            title: target.openInFinderX == nil ? "在访达中显示" : L("在 Finder X 中定位", "Reveal in Finder X"),
             symbol: "magnifyingglass.circle",
             action: #selector(MenuActionProxy.revealInFinderAction),
             target: target
@@ -328,6 +334,49 @@ final class ContextMenuBuilder {
             modifiers: [.command, .option]
         ))
 
+        if let workspace = handler as? WorkspaceContextMenuActionHandler {
+            addWorkspaceOptions(to: menu, target: target, handler: workspace)
+        }
+
+        let termItem = makeItem(
+            title: "在终端中打开当前目录",
+            symbol: "terminal",
+            action: #selector(MenuActionProxy.openTerminalAction(_:)),
+            target: target
+        )
+        termItem.representedObject = handler.currentDirectory
+        menu.addItem(termItem)
+
+        menu.addItem(makeItem(
+            title: "在编辑器中打开当前目录",
+            symbol: "square.and.pencil",
+            action: #selector(MenuActionProxy.openEditorCurrentDirAction),
+            target: target,
+            keyEquivalent: "e"
+        ))
+
+        menu.addItem(makeItem(
+            title: target.openInFinderX == nil ? "在访达中打开" : L("在 Finder X 中打开", "Open in Finder X"),
+            symbol: "magnifyingglass.circle",
+            action: #selector(MenuActionProxy.revealCurrentDirInFinderAction),
+            target: target
+        ))
+
+        menu.addItem(.separator())
+
+        let propItem = makeItem(
+            title: L("显示简介", "Get Info"),
+            symbol: "info.circle",
+            action: #selector(MenuActionProxy.propertiesAction(_:)),
+            target: target
+        )
+        propItem.representedObject = [handler.currentDirectory]
+        menu.addItem(propItem)
+    }
+
+    private static func addWorkspaceOptions(
+        to menu: NSMenu, target: MenuActionProxy, handler: WorkspaceContextMenuActionHandler
+    ) {
         menu.addItem(makeItem(
             title: "刷新",
             symbol: "arrow.clockwise",
@@ -371,41 +420,6 @@ final class ContextMenuBuilder {
         menu.addItem(hiddenItem)
 
         menu.addItem(.separator())
-
-        let termItem = makeItem(
-            title: "在终端中打开当前目录",
-            symbol: "terminal",
-            action: #selector(MenuActionProxy.openTerminalAction(_:)),
-            target: target
-        )
-        termItem.representedObject = handler.currentDirectory
-        menu.addItem(termItem)
-
-        menu.addItem(makeItem(
-            title: "在编辑器中打开当前目录",
-            symbol: "square.and.pencil",
-            action: #selector(MenuActionProxy.openEditorCurrentDirAction),
-            target: target,
-            keyEquivalent: "e"
-        ))
-
-        menu.addItem(makeItem(
-            title: "在访达中打开",
-            symbol: "magnifyingglass.circle",
-            action: #selector(MenuActionProxy.revealCurrentDirInFinderAction),
-            target: target
-        ))
-
-        menu.addItem(.separator())
-
-        let propItem = makeItem(
-            title: L("显示简介", "Get Info"),
-            symbol: "info.circle",
-            action: #selector(MenuActionProxy.propertiesAction(_:)),
-            target: target
-        )
-        propItem.representedObject = [handler.currentDirectory]
-        menu.addItem(propItem)
     }
 
     private static func buildNewSubmenuItem(target: MenuActionProxy, destination: URL) -> NSMenuItem {
@@ -449,12 +463,14 @@ final class ContextMenuBuilder {
 private final class MenuActionProxy: NSObject {
     weak var handler: ContextMenuActionHandler?
     let items: [FileItem]
+    let openInFinderX: (() -> Void)?
     weak var menu: NSMenu?
     var quickTags: [FinderTag] = []
 
-    init(handler: ContextMenuActionHandler, items: [FileItem]) {
+    init(handler: ContextMenuActionHandler, items: [FileItem], openInFinderX: (() -> Void)?) {
         self.handler = handler
         self.items = items
+        self.openInFinderX = openInFinderX
     }
 
     @objc func openAction() { handler?.openItems(items) }
@@ -511,9 +527,14 @@ private final class MenuActionProxy: NSObject {
         FileOperations.openInEditor(urls: [dir])
     }
     @objc func revealInFinderAction() {
-        FileActions.revealInFinder(items.map(\.url))
+        if let openInFinderX { openInFinderX() }
+        else { FileActions.revealInFinder(items.map(\.url)) }
     }
     @objc func revealCurrentDirInFinderAction() {
+        if let openInFinderX {
+            openInFinderX()
+            return
+        }
         guard let dir = handler?.currentDirectory else { return }
         NSWorkspace.shared.open(dir)
     }
@@ -533,20 +554,22 @@ private final class MenuActionProxy: NSObject {
         guard let urls = sender.representedObject as? [URL] else { return }
         handler?.showProperties(for: urls)
     }
-    @objc func refreshAction() { handler?.refreshDirectory() }
+    private var workspace: WorkspaceContextMenuActionHandler? { handler as? WorkspaceContextMenuActionHandler }
+
+    @objc func refreshAction() { workspace?.refreshDirectory() }
     @objc func sortColumnAction(_ sender: NSMenuItem) {
-        guard let col = sender.representedObject as? FileSortColumn, let h = handler else { return }
+        guard let col = sender.representedObject as? FileSortColumn, let h = workspace else { return }
         h.setSort(column: col, ascending: h.sortAscending)
     }
     @objc func sortAscAction() {
-        guard let h = handler else { return }
+        guard let h = workspace else { return }
         h.setSort(column: h.sortColumn, ascending: true)
     }
     @objc func sortDescAction() {
-        guard let h = handler else { return }
+        guard let h = workspace else { return }
         h.setSort(column: h.sortColumn, ascending: false)
     }
-    @objc func toggleHiddenAction() { handler?.toggleHiddenFiles() }
+    @objc func toggleHiddenAction() { workspace?.toggleHiddenFiles() }
 }
 
 private var proxyAssocKey: UInt8 = 0

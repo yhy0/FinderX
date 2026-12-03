@@ -38,6 +38,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self, selector: #selector(applyAppearance), name: .appSettingsDidChange, object: nil
         )
         if mainWindowController == nil { setupMainMenu() }
+        FinderRightClickMenu.shared.openPane = { [weak self] directory, selection in
+            self?.openFinderMenuPane(directory: directory, selecting: selection)
+        }
+        FinderRightClickMenu.shared.refresh()
         AppUpdater.shared.start()
     }
 
@@ -68,15 +72,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
+        FinderRightClickMenu.shared.refresh()
         AppUpdater.shared.checkIfDue()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        FinderRightClickMenu.shared.stop()
         AppUpdater.shared.shutdown()
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        true
+        !AppSettings.shared.replacesFinderContextMenu
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -199,18 +205,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.activate(ignoringOtherApps: true)
     }
 
-    private func openInMainWorkspace(directory: URL, selecting selection: [URL]) {
+    private func openFinderMenuPane(directory: URL, selecting selection: [URL]) -> FilePaneViewController {
+        let pane = AppSettings.shared.openExternalPathsInSinglePane
+            ? openSinglePaneWindow(directory: directory, selecting: selection)
+            : openInMainWorkspace(directory: directory, selecting: selection)
+        NSApp.activate(ignoringOtherApps: true)
+        return pane
+    }
+
+    @discardableResult
+    private func openInMainWorkspace(directory: URL, selecting selection: [URL]) -> FilePaneViewController {
         let pane = mainWorkspace().quadGridVC.activePane
         pane.navigate(to: directory, selecting: selection)
         showMainWorkspace()
         pane.focusTable()
+        return pane
     }
 
-    private func openSinglePaneWindow(directory: URL, selecting selection: [URL]) {
+    @discardableResult
+    private func openSinglePaneWindow(directory: URL, selecting selection: [URL]) -> FilePaneViewController {
         let stdDir = directory.standardizedFileURL
         if let existing = singlePaneWindows.first(where: { $0.pane.currentDirectory.standardizedFileURL == stdDir }) {
             existing.reveal(directory: stdDir, selecting: selection)
-            return
+            return existing.pane
         }
 
         let controller = SinglePaneWindowController(
@@ -228,6 +245,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         controller.showWindow(nil)
         controller.window?.makeKeyAndOrderFront(nil)
         controller.pane.focusTable()
+        return controller.pane
     }
 
     private func mainWorkspace() -> MainWindowController {
