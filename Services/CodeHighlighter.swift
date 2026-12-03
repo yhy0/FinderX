@@ -18,7 +18,7 @@ enum CodeLanguage: String {
         case "cc", "cpp", "cxx", "hpp": self = .cpp
         case "rs": self = .rust
         case "go": self = .go
-        case "xml", "html", "plist": self = .xml
+        case "xml", "html", "htm", "xhtml", "plist": self = .xml
         case "css": self = .css
         case "md", "markdown": self = .markdown
         case "sql": self = .sql
@@ -87,20 +87,59 @@ struct CodeToken {
 final class CodeHighlighter {
     static let shared = CodeHighlighter()
     private let queue = DispatchQueue(label: "com.local.FinderX.code-highlighter", qos: .userInitiated)
-    private lazy var engine: JSValue? = {
+    private let bundle = {
         #if SWIFT_PACKAGE
-        let bundle = Bundle.module
+        Bundle.module
         #else
-        let bundle = Bundle.main
+        Bundle.main
         #endif
-        guard let scriptURL = bundle.url(forResource: "highlight.min", withExtension: "js", subdirectory: "CodeHighlight"),
-              let script = try? String(contentsOf: scriptURL, encoding: .utf8),
-              let context = JSContext() else { return nil }
-
-        // Only the bundled syntax rules are evaluated. The file is passed as an argument.
-        context.evaluateScript(script, withSourceURL: scriptURL)
-        return context.objectForKeyedSubscript("hljs")
     }()
+    private lazy var context = JSContext()
+    private lazy var engine = loadLibrary("highlight.min", directory: "CodeHighlight", symbol: "hljs")
+    private lazy var markdown = loadLibrary("markdown-it.min", directory: "Markdown", symbol: "markdownit")
+
+    private func loadLibrary(_ name: String, directory: String, symbol: String) -> JSValue? {
+        guard let url = bundle.url(forResource: name, withExtension: "js", subdirectory: directory),
+              let script = try? String(contentsOf: url, encoding: .utf8), let context
+        else { return nil }
+        context.evaluateScript(script, withSourceURL: url)
+        let value = context.objectForKeyedSubscript(symbol)
+        return value?.isUndefined == false ? value : nil
+    }
+
+    private lazy var renderMarkdown: JSValue? = {
+        guard let markdown, let context else { return nil }
+        let factory = context.evaluateScript("""
+            (function (markdownit, highlighter) {
+                const parser = markdownit({
+                    html: false,
+                    highlight: function (source, language) {
+                        if (highlighter && language && highlighter.getLanguage(language)) {
+                            return highlighter.highlight(source, { language: language, ignoreIllegals: true }).value;
+                        }
+                        return "";
+                    }
+                });
+                const renderImage = parser.renderer.rules.image;
+                parser.renderer.rules.image = function (tokens, index, options, env, renderer) {
+                    const token = tokens[index];
+                    const localImage = env.readImage(token.attrGet("src") || "");
+                    if (localImage) token.attrSet("src", localImage);
+                    return renderImage(tokens, index, options, env, renderer);
+                };
+                return function (source, readImage) { return parser.render(source, { readImage: readImage }); };
+            })
+            """)
+        return factory?.call(withArguments: [markdown, engine as Any? ?? NSNull()])
+    }()
+
+    func markdownHTML(for text: String, readImage: @escaping @convention(block) (String) -> String?) -> String? {
+        queue.sync {
+            // Only bundled code is evaluated. Document content enters as a string argument.
+            guard let value = renderMarkdown?.call(withArguments: [text, readImage]), value.isString else { return nil }
+            return value.toString()
+        }
+    }
 
     func tokens(for document: CodeDocument) -> [CodeToken] {
         queue.sync {

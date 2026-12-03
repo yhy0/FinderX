@@ -20,14 +20,16 @@ let package = Package(
                 "LICENSE",
                 "Resources/AppIcon.png",
                 "Tests",
+                "Extensions",
                 "Finder X.app"
             ],
-            resources: [.copy("Resources/CodeHighlight")],
+            resources: [.copy("Resources/CodeHighlight"), .copy("Resources/Markdown")],
             linkerSettings: [
                 .linkedFramework("AppKit"),
                 .linkedFramework("QuickLookUI"),
                 .linkedFramework("JavaScriptCore"),
-                .linkedFramework("UniformTypeIdentifiers")
+                .linkedFramework("UniformTypeIdentifiers"),
+                .linkedFramework("WebKit")
             ]
         ),
         .testTarget(name: "FinderXTests", dependencies: ["FinderX"], path: "Tests/RegressionTests")

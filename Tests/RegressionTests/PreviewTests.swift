@@ -13,6 +13,78 @@ final class PreviewTests: XCTestCase {
         XCTAssertFalse(PreviewSelection([code]).shouldClose(previous: PreviewSelection([code]), isVisible: false))
     }
 
+    func testHTMLUsesPageAndSourcePreviewOnlyForASingleFile() {
+        let html = URL(fileURLWithPath: "/fixtures/page.HTML")
+        let htm = URL(fileURLWithPath: "/fixtures/page.htm")
+        let xhtml = URL(fileURLWithPath: "/fixtures/page.xhtml")
+        let folder = URL(fileURLWithPath: "/fixtures/folder.html", isDirectory: true)
+
+        for file in [html, htm, xhtml] {
+            XCTAssertEqual(PreviewSelection([file]).renderedDocument?.file, file)
+            XCTAssertEqual(PreviewSelection([file]).codeLanguage, .xml)
+        }
+
+        XCTAssertNil(PreviewSelection([folder]).renderedDocument?.file)
+        XCTAssertNil(PreviewSelection([html, htm]).renderedDocument?.file)
+        XCTAssertNil(PreviewSelection([URL(fileURLWithPath: "/fixtures/config.xml")]).renderedDocument?.file)
+    }
+
+    func testMarkdownUsesRenderedPreviewAndKeepsItsSourceLanguage() {
+        for extensionName in ["md", "MARKDOWN"] {
+            let file = URL(fileURLWithPath: "/fixtures/readme.\(extensionName)")
+            XCTAssertEqual(PreviewSelection([file]).renderedDocument?.format, .markdown)
+            XCTAssertEqual(PreviewSelection([file]).codeLanguage, .markdown)
+            XCTAssertNil(PreviewSelection([file, file]).renderedDocument)
+        }
+    }
+
+    func testMarkdownRendersTablesAndHighlightsCodeWithoutRawHTML() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".md")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let fixture = """
+            # 内容
+
+            | 项目 | 数量 |
+            | --- | ---: |
+            | 文件 | 2 |
+
+            ```swift
+            let value = 2
+            ```
+
+            ![示例](images/sample.png)
+
+            <script>alert(1)</script>
+
+            [invalid](javascript:alert(1))
+            """
+        try Data(fixture.utf8).write(to: url)
+        let page = try XCTUnwrap(MarkdownPreview.page(for: url))
+        XCTAssertTrue(page.contains("<h1>内容</h1>"))
+        XCTAssertTrue(page.contains("<table>"))
+        XCTAssertTrue(page.contains("<span class=\"hljs-keyword\">let</span>"))
+        XCTAssertTrue(page.contains("src=\"images/sample.png\""))
+        XCTAssertTrue(page.contains("&lt;script&gt;alert(1)&lt;/script&gt;"))
+        XCTAssertFalse(page.contains("href=\"javascript:"))
+    }
+
+    func testMarkdownEmbedsImagesFromTheDocumentDirectory() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let documents = root.appendingPathComponent("notes", isDirectory: true)
+        try FileManager.default.createDirectory(at: documents, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let document = documents.appendingPathComponent("README.md")
+        let image = Data("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1\" height=\"1\"/>".utf8)
+        try image.write(to: documents.appendingPathComponent("local.svg"))
+        try image.write(to: root.appendingPathComponent("outside.svg"))
+        try Data("![local](local.svg)\n![outside](../outside.svg)".utf8).write(to: document)
+
+        let page = try XCTUnwrap(MarkdownPreview.page(for: document))
+        let embedded = "src=\"data:image/svg+xml;base64,\(image.base64EncodedString())\""
+        XCTAssertEqual(page.components(separatedBy: embedded).count - 1, 1)
+        XCTAssertTrue(page.contains("img-src data:"))
+    }
+
     func testHighlightUsesPackagedGrammarAndPreservesUnicodeAndEscapedText() {
         let source = "let greeting = \"👋 <&>'\"\n// comment"
         let document = CodeDocument(language: .swift, text: source)

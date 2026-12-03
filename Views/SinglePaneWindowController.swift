@@ -80,23 +80,14 @@ final class SinglePaneWindowController: NSWindowController, NSWindowDelegate, NS
         static let spotlightSearch = NSToolbarItem.Identifier("singleSpotlightSearch")
     }
 
-    private static func adaptiveInitialFrame(cascadeIndex: Int) -> NSRect {
-        guard let visible = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame else {
-            return NSRect(x: 0, y: 0, width: 1020, height: 680)
-        }
-        let width = floor(max(880, min(1280, visible.width * 0.62)))
-        let height = floor(max(580, min(880, visible.height * 0.70)))
-        let offset = CGFloat(cascadeIndex % 6) * 26
-        let x = floor(visible.origin.x + (visible.width - width) / 2 + offset)
-        let y = floor(visible.origin.y + (visible.height - height) / 2 - offset)
-        return NSRect(x: x, y: y, width: width, height: height)
-    }
-
     init(directory: URL, selecting selection: [URL] = [], cascadeIndex: Int = 0) {
         let stdDir = directory.standardizedFileURL
         self.contentVC = SinglePaneContentViewController(directory: stdDir, selecting: selection)
 
-        let initialRect = Self.adaptiveInitialFrame(cascadeIndex: cascadeIndex)
+        let initialRect = FileWindowSizing.initialFrame(
+            in: FileWindowSizing.launchScreenFrame, layout: .singlePane,
+            rowHeight: AppSettings.shared.listRowHeight, cascadeIndex: cascadeIndex
+        )
         let window = NSWindow(
             contentRect: initialRect,
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
@@ -109,13 +100,13 @@ final class SinglePaneWindowController: NSWindowController, NSWindowDelegate, NS
         window.backgroundColor = .clear
         window.minSize = NSSize(width: 640, height: 420)
         window.toolbarStyle = .unified
-        window.setFrame(initialRect, display: false)
 
         super.init(window: window)
         window.delegate = self
         setupSplitView()
         setupToolbar()
         syncToolbarWithPane()
+        FileWindowSizing.applyInitialFrame(initialRect, to: window)
     }
 
     required init?(coder: NSCoder) {
@@ -132,7 +123,7 @@ final class SinglePaneWindowController: NSWindowController, NSWindowDelegate, NS
     private func setupSplitView() {
         let sidebarItem = NSSplitViewItem(sidebarWithViewController: sidebarVC)
         sidebarItem.minimumThickness = 188
-        sidebarItem.maximumThickness = 260
+        sidebarItem.maximumThickness = FileWindowSizing.maximumSidebarWidth
         sidebarItem.canCollapse = true
 
         let mainItem = NSSplitViewItem(viewController: contentVC)

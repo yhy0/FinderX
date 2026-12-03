@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleExecutable</key>
+    <string>FinderXQuickLookPreview</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.local.FinderX.QuickLookPreview</string>
+    <key>CFBundleName</key>
+    <string>Finder X Code Preview</string>
+    <key>CFBundleDisplayName</key>
+    <string>Finder X Code Preview</string>
+    <key>CFBundlePackageType</key>
+    <string>XPC!</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.0.0</string>
+    <key>CFBundleVersion</key>
+    <string>0.0.0</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>13.0</string>
+    <key>NSExtension</key>
+    <dict>
+        <key>NSExtensionPointIdentifier</key>
+        <string>com.apple.quicklook.preview</string>
+        <key>NSExtensionPrincipalClass</key>
+        <string>FinderXQuickLookPreview.PreviewViewController</string>
+        <key>NSExtensionAttributes</key>
+        <dict>
+            <key>QLIsDataBasedPreview</key>
+            <false/>
+            <key>QLSupportedContentTypes</key>
+            <array>
+                <string>public.swift-source</string>
+                <string>public.python-script</string>
+                <string>com.netscape.javascript-source</string>
+                <string>com.adobe.jsx</string>
+                <string>public.tsx</string>
+                <string>public.shell-script</string>
+                <string>public.c-source</string>
+                <string>public.c-header</string>
+                <string>public.c-plus-plus-source</string>
+                <string>public.c-plus-plus-header</string>
+                <string>public.css</string>
+                <string>org.go.source</string>
+                <string>org.rust-lang.rust</string>
+            </array>
+        </dict>
+    </dict>
+</dict>
+</plist>
