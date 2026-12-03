@@ -8,7 +8,7 @@ extension Notification.Name {
 
 /// Manages Windows-style Cut / Copy / Paste state, synchronized with macOS system NSPasteboard.
 final class FileClipboard {
-    static let shared = FileClipboard()
+    static let shared = FileClipboard(pasteboard: .general)
 
     enum Mode {
         case copy
@@ -17,8 +17,11 @@ final class FileClipboard {
 
     private(set) var cutURLs: Set<URL> = []
     private var cutPasteboardChangeCount: Int = -1
+    private let pasteboard: NSPasteboard
 
-    private init() {}
+    init(pasteboard: NSPasteboard) {
+        self.pasteboard = pasteboard
+    }
 
     func copy(urls: [URL]) {
         guard !urls.isEmpty else { return }
@@ -32,7 +35,15 @@ final class FileClipboard {
         guard !urls.isEmpty else { return }
         writeToPasteboard(urls: urls)
         cutURLs = Set(urls.map { $0.standardizedFileURL })
-        cutPasteboardChangeCount = NSPasteboard.general.changeCount
+        cutPasteboardChangeCount = pasteboard.changeCount
+        NotificationCenter.default.post(name: .fileClipboardDidChange, object: nil)
+    }
+
+    func retainCutItems(_ urls: [URL]) {
+        guard pasteboard.changeCount == cutPasteboardChangeCount else { return }
+        let remaining = Set(urls.map { $0.standardizedFileURL })
+        guard remaining != cutURLs else { return }
+        cutURLs = remaining
         NotificationCenter.default.post(name: .fileClipboardDidChange, object: nil)
     }
 
@@ -45,7 +56,7 @@ final class FileClipboard {
 
     func isCut(_ url: URL) -> Bool {
         guard !cutURLs.isEmpty else { return false }
-        if NSPasteboard.general.changeCount != cutPasteboardChangeCount {
+        if pasteboard.changeCount != cutPasteboardChangeCount {
             cutURLs.removeAll()
             cutPasteboardChangeCount = -1
             return false
@@ -55,20 +66,21 @@ final class FileClipboard {
 
     /// Reads file URLs from system NSPasteboard and indicates whether they are Cut or Copy.
     func pasteboardPayload() -> (urls: [URL], mode: Mode)? {
-        let pb = NSPasteboard.general
         let options: [NSPasteboard.ReadingOptionKey: Any] = [.urlReadingFileURLsOnly: true]
-        guard let urls = pb.readObjects(forClasses: [NSURL.self], options: options) as? [URL],
+        guard let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: options) as? [URL],
               !urls.isEmpty else {
             return nil
         }
 
-        let isCutMode = !cutURLs.isEmpty && pb.changeCount == cutPasteboardChangeCount
-        return (urls, isCutMode ? .cut : .copy)
+        guard !cutURLs.isEmpty, pasteboard.changeCount == cutPasteboardChangeCount else {
+            return (urls, .copy)
+        }
+        let pending = urls.filter { cutURLs.contains($0.standardizedFileURL) }
+        return pending.isEmpty ? nil : (pending, .cut)
     }
 
     private func writeToPasteboard(urls: [URL]) {
-        let pb = NSPasteboard.general
-        pb.clearContents()
-        pb.writeObjects(urls as [NSURL])
+        pasteboard.clearContents()
+        pasteboard.writeObjects(urls as [NSURL])
     }
 }

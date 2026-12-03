@@ -1071,12 +1071,17 @@ final class FilePaneViewController: NSViewController,
     func pasteIntoDirectory(_ directory: URL) {
         do {
             let created = try FileOperations.paste(into: directory)
-            if directory.standardizedFileURL == currentDirectory && !created.isEmpty {
-                reloadFilesFromDisk(selecting: created)
-            }
+            refreshAfterTransfer(created, in: directory)
         } catch {
-            showErrorAlert(title: "粘贴失败", error: error)
+            refreshAfterTransfer((error as? FileTransferFailure)?.completedURLs ?? [], in: directory)
+            showErrorAlert(title: L("粘贴失败", "Paste Failed"), error: error)
         }
+    }
+
+    private func refreshAfterTransfer(_ urls: [URL], in directory: URL) {
+        guard !urls.isEmpty else { return }
+        let selection = directory.standardizedFileURL.path == currentDirectory.path ? urls : nil
+        reloadFilesFromDisk(selecting: selection)
     }
 
     func createNewItem(template: NewFileTemplate, in directory: URL) {
@@ -1092,14 +1097,15 @@ final class FilePaneViewController: NSViewController,
         alert.accessoryView = input
         alert.window.initialFirstResponder = input
 
-        if alert.runModal() == .alertFirstButtonReturn {
+        while alert.runModal() == .alertFirstButtonReturn {
             do {
                 let created = try FileOperations.createItem(template: template, in: directory, customName: input.stringValue)
                 if directory.standardizedFileURL == currentDirectory {
                     reloadFilesFromDisk(selecting: [created])
                 }
+                return
             } catch {
-                showErrorAlert(title: "创建失败", error: error)
+                alert.informativeText = error.localizedDescription
             }
         }
     }
@@ -1469,15 +1475,12 @@ final class FilePaneViewController: NSViewController,
 
         let isCopy = NSEvent.modifierFlags.contains(.option)
         do {
-            let moved = try FileOperations.transfer(urls: urls, to: destination, copy: isCopy)
-            if destination.standardizedFileURL == currentDirectory {
-                reloadFilesFromDisk(selecting: moved)
-            } else {
-                reloadFilesFromDisk()
-            }
+            let transferred = try FileOperations.transfer(urls: urls, to: destination, copy: isCopy)
+            refreshAfterTransfer(transferred, in: destination)
             return true
         } catch {
-            showErrorAlert(title: isCopy ? "复制失败" : "移动失败", error: error)
+            refreshAfterTransfer((error as? FileTransferFailure)?.completedURLs ?? [], in: destination)
+            showErrorAlert(title: isCopy ? L("复制失败", "Copy Failed") : L("移动失败", "Move Failed"), error: error)
             return false
         }
     }
