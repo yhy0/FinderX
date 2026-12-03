@@ -59,6 +59,29 @@ enum NewFileTemplate: CaseIterable {
     }
 }
 
+struct FileTransferFailure: LocalizedError {
+    let completedURLs: [URL]
+    let pendingSources: [URL]
+    let failedSource: URL
+    let destination: URL
+    let copy: Bool
+    let cause: Error
+
+    var errorDescription: String? {
+        let name = failedSource.lastPathComponent
+        let details = L("处理“\(name)”时失败。", "Couldn’t transfer “\(name)”.")
+        guard !completedURLs.isEmpty else {
+            return "\(details)\n\(cause.localizedDescription)"
+        }
+        let count = completedURLs.count
+        let path = destination.path
+        let progress = copy
+            ? L("已复制 \(count) 项到 \(path)。", "Copied \(count) item(s) to \(path).")
+            : L("已移动 \(count) 项到 \(path)。", "Moved \(count) item(s) to \(path).")
+        return "\(progress)\n\(details)\n\(cause.localizedDescription)"
+    }
+}
+
 enum FileOperations {
     static let fm = FileManager.default
 
@@ -85,34 +108,44 @@ enum FileOperations {
     @discardableResult
     static func createItem(template: NewFileTemplate, in directory: URL, customName: String? = nil) throws -> URL {
         let targetURL: URL
-        if let customName = customName?.trimmingCharacters(in: .whitespacesAndNewlines), !customName.isEmpty {
-            targetURL = directory.appendingPathComponent(customName)
+        if let customName {
+            targetURL = directory.appendingPathComponent(try validatedName(customName))
         } else {
             targetURL = uniqueURL(in: directory, baseName: template.defaultBaseName, ext: template.fileExtension)
         }
 
-        if template == .folder {
-            try fm.createDirectory(at: targetURL, withIntermediateDirectories: false, attributes: nil)
-        } else {
-            let data = template.defaultContent.data(using: .utf8) ?? Data()
-            let created = fm.createFile(atPath: targetURL.path, contents: data, attributes: nil)
-            if !created {
-                throw NSError(domain: "FinderX", code: 1, userInfo: [NSLocalizedDescriptionKey: "无法创建文件：\(targetURL.lastPathComponent)"])
+        do {
+            if template == .folder {
+                try fm.createDirectory(at: targetURL, withIntermediateDirectories: false)
+            } else {
+                try Data(template.defaultContent.utf8).write(to: targetURL, options: .withoutOverwriting)
             }
-            if template == .shellScript {
-                try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: targetURL.path)
-            }
+        } catch let error as CocoaError where error.code == .fileWriteFileExists {
+            let name = targetURL.lastPathComponent
+            throw CocoaError(.fileWriteFileExists, userInfo: [
+                NSURLErrorKey: targetURL,
+                NSLocalizedDescriptionKey: L("“\(name)”已存在，请换个名称。", "“\(name)” already exists. Choose a different name.")
+            ])
+        }
+        if template == .shellScript {
+            try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: targetURL.path)
         }
         notifyChange(in: directory)
         return targetURL
     }
 
-    static func rename(url: URL, to newName: String) throws -> URL {
-        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+    private static func validatedName(_ name: String) throws -> String {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed != ".", trimmed != "..", !trimmed.contains("/"), !trimmed.contains("\0") else {
-            throw NSError(domain: "FinderX", code: 2, userInfo: [NSLocalizedDescriptionKey: "无效的文件名"])
+            throw NSError(domain: "FinderX", code: 2, userInfo: [
+                NSLocalizedDescriptionKey: L("请输入单个文件名。", "Enter a single file name.")
+            ])
         }
-        let destination = url.deletingLastPathComponent().appendingPathComponent(trimmed)
+        return trimmed
+    }
+
+    static func rename(url: URL, to newName: String) throws -> URL {
+        let destination = url.deletingLastPathComponent().appendingPathComponent(try validatedName(newName))
         if destination.standardizedFileURL.path == url.standardizedFileURL.path {
             return url
         }
@@ -121,60 +154,31 @@ enum FileOperations {
         return destination
     }
 
-    static func paste(into destinationDirectory: URL) throws -> [URL] {
-        guard let payload = FileClipboard.shared.pasteboardPayload() else { return [] }
-        var createdURLs: [URL] = []
-
-        for source in payload.urls {
-            let stdSource = source.standardizedFileURL
-            let stdDestDir = destinationDirectory.standardizedFileURL
-
-            if stdDestDir.path == stdSource.path || stdDestDir.path.hasPrefix(stdSource.path + "/") {
-                continue
-            }
-
-            let isSameDir = stdSource.deletingLastPathComponent().standardizedFileURL == stdDestDir
-            if payload.mode == .cut && isSameDir {
-                continue
-            }
-
-            let destURL: URL
-            let rawDest = destinationDirectory.appendingPathComponent(source.lastPathComponent)
-            if fm.fileExists(atPath: rawDest.path) {
-                let ext = source.pathExtension
-                let base = ext.isEmpty ? source.lastPathComponent : source.deletingPathExtension().lastPathComponent
-                destURL = uniqueURL(in: destinationDirectory, baseName: base, ext: ext.isEmpty ? nil : ext)
-            } else {
-                destURL = rawDest
-            }
-
-            switch payload.mode {
-            case .copy:
-                try fm.copyItem(at: source, to: destURL)
-            case .cut:
-                try fm.moveItem(at: source, to: destURL)
-                notifyChange(in: source.deletingLastPathComponent())
-            }
-            createdURLs.append(destURL)
+    static func paste(into destinationDirectory: URL, clipboard: FileClipboard = .shared) throws -> [URL] {
+        guard let payload = clipboard.pasteboardPayload() else { return [] }
+        do {
+            let created = try transfer(urls: payload.urls, to: destinationDirectory, copy: payload.mode == .copy)
+            if payload.mode == .cut { clipboard.clearCutState() }
+            return created
+        } catch let failure as FileTransferFailure {
+            if payload.mode == .cut { clipboard.retainCutItems(failure.pendingSources) }
+            throw failure
         }
-
-        if payload.mode == .cut {
-            FileClipboard.shared.clearCutState()
-        }
-        notifyChange(in: destinationDirectory)
-        return createdURLs
     }
 
     static func transfer(urls: [URL], to destinationDirectory: URL, copy: Bool) throws -> [URL] {
-        var result: [URL] = []
         let stdDestDir = destinationDirectory.standardizedFileURL
+        var affectedDirectories: Set<URL> = [stdDestDir]
+        var completed: [(source: URL, destination: URL)] = []
+        defer { affectedDirectories.forEach { notifyChange(in: $0) } }
 
         for source in urls {
             let stdSource = source.standardizedFileURL
+            let sourceDirectory = stdSource.deletingLastPathComponent()
             if stdDestDir.path == stdSource.path || stdDestDir.path.hasPrefix(stdSource.path + "/") {
                 continue
             }
-            if !copy && stdSource.deletingLastPathComponent().standardizedFileURL == stdDestDir {
+            if !copy && sourceDirectory.path == stdDestDir.path {
                 continue
             }
 
@@ -188,17 +192,25 @@ enum FileOperations {
                 destURL = rawDest
             }
 
-            if copy {
-                try fm.copyItem(at: source, to: destURL)
-            } else {
-                try fm.moveItem(at: source, to: destURL)
-                notifyChange(in: source.deletingLastPathComponent())
+            do {
+                if copy {
+                    try fm.copyItem(at: source, to: destURL)
+                } else {
+                    affectedDirectories.insert(sourceDirectory)
+                    try fm.moveItem(at: source, to: destURL)
+                }
+                completed.append((stdSource, destURL))
+            } catch {
+                let completedSources = Set(completed.map(\.source))
+                throw FileTransferFailure(
+                    completedURLs: completed.map(\.destination),
+                    pendingSources: urls.filter { !completedSources.contains($0.standardizedFileURL) },
+                    failedSource: source, destination: destinationDirectory, copy: copy, cause: error
+                )
             }
-            result.append(destURL)
         }
 
-        notifyChange(in: destinationDirectory)
-        return result
+        return completed.map(\.destination)
     }
 
     static func moveToTrash(urls: [URL]) throws {
