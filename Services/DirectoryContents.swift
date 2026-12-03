@@ -90,6 +90,7 @@ final class DirectoryContents {
         entry.watcher?.stop()
         entry.watcher = DirectoryWatcher(url: url, debounce: 0) { [weak self] in
             guard let self, self.entries[url.path]?.id == id else { return }
+            FolderSizeCalculator.shared.invalidate(containing: url)
             self.refresh(url)
         }
     }

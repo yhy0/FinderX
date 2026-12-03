@@ -671,6 +671,9 @@ final class FilePaneViewController: NSViewController,
     private func loadDirectory(_ url: URL, pushHistory: Bool, selecting selection: [URL] = []) {
         stopVirtualQuery()
         let target = url.standardizedFileURL
+        if case .directory(let previous) = paneMode, previous.path != target.path {
+            FolderSizeCalculator.shared.invalidate(containing: previous)
+        }
         if pushHistory && target != currentDirectory {
             backHistory.append(currentDirectory)
             forwardHistory.removeAll()
@@ -860,7 +863,9 @@ final class FilePaneViewController: NSViewController,
         if selected.isEmpty {
             statusLabel.stringValue = "\(total) 个项目，\(freeSpace)"
         } else {
-            let selectedSize = selected.compactMap { $0.fileSize ?? FolderSizeCalculator.shared.cachedSize(for: $0.url) }.reduce(0, +)
+            let selectedSize = selected.compactMap { item in
+                item.fileSize ?? FolderSizeCalculator.shared.cachedSize(for: item.url, modifiedAt: item.modificationDate)
+            }.reduce(0, +)
             let sizePart = selectedSize > 0 ? " " + ByteCountFormatter.string(fromByteCount: selectedSize, countStyle: .file) : ""
             statusLabel.stringValue = "选择了 \(selected.count) 项\(sizePart) (共 \(total) 项)，\(freeSpace)"
         }
@@ -1399,7 +1404,8 @@ final class FilePaneViewController: NSViewController,
     func refreshDirectory() {
         guard !updatesPaused else { return }
         switch paneMode {
-        case .directory:
+        case .directory(let directory):
+            FolderSizeCalculator.shared.invalidate(containing: directory, includingDescendants: true)
             reloadFilesFromDisk()
         case .recents:
             showRecents()
@@ -1699,23 +1705,18 @@ final class FilePaneViewController: NSViewController,
                 let shouldCalculateDirectorySize = (fileItem.isNavigableFolder && AppSettings.shared.calculateFolderSizes)
                     || (fileItem.isDirectory && fileItem.isPackage)
                 if shouldCalculateDirectorySize {
-                    if let cached = FolderSizeCalculator.shared.cachedSize(for: fileItem.url) {
+                    let sizes = FolderSizeCalculator.shared
+                    if let cached = sizes.cachedSize(for: fileItem.url, modifiedAt: fileItem.modificationDate) {
                         cell.textField?.stringValue = FileItem.formattedSize(cached)
                     } else {
                         cell.textField?.stringValue = L("计算中…", "Calculating…")
-                        let targetURL = fileItem.url
-                        FolderSizeCalculator.shared.calculateSize(for: targetURL) { [weak self] url, _ in
-                            guard let self = self else { return }
-                            for r in 0..<self.outlineView.numberOfRows {
-                                if let n = self.outlineView.item(atRow: r) as? FileNode,
-                                   n.item.url.standardizedFileURL == url {
-                                    let sizeColIdx = self.outlineView.column(withIdentifier: NSUserInterfaceItemIdentifier(FileSortColumn.size.rawValue))
-                                    if sizeColIdx >= 0 {
-                                        self.outlineView.reloadData(forRowIndexes: IndexSet(integer: r), columnIndexes: IndexSet(integer: sizeColIdx))
-                                    }
-                                    break
-                                }
-                            }
+                        sizes.calculateSize(for: fileItem.url, modifiedAt: fileItem.modificationDate) { [weak self, weak node] _, _ in
+                            guard let self, let node, !self.updatesPaused else { return }
+                            let row = self.outlineView.row(forItem: node)
+                            let column = self.outlineView.column(withIdentifier: NSUserInterfaceItemIdentifier(FileSortColumn.size.rawValue))
+                            guard row >= 0, column >= 0 else { return }
+                            self.outlineView.reloadData(forRowIndexes: IndexSet(integer: row), columnIndexes: IndexSet(integer: column))
+                            if self.outlineView.selectedRowIndexes.contains(row) { self.updateStatusBar() }
                         }
                     }
                 } else {
