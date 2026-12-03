@@ -47,7 +47,11 @@ macOS 会用代码签名的指定要求识别更新前后的应用。临时签�
 
 ## 空格预览和回归测试
 
-文件分区和聚焦搜索共同使用 `FilePreviewController`。单个受支持的 UTF-8 源文件在只读 AppKit 文本视图中高亮。预览读取的上限是 256 KiB。超限、二进制、其他类型和多选交给系统 Quick Look。
+文件分区和聚焦搜索共同使用 `FilePreviewController`。单个受支持的 UTF-8 源文件在只读 AppKit 文本视图中高亮，源码读取上限为 256 KiB。其他类型和多选交给系统 Quick Look。单个 HTML 文件默认在 WebKit 显示网页，也可切换到源码或在默认浏览器中打开。网页预览允许读取同目录中的资源，并关闭页面脚本和远程内容加载。
+
+`markdown-it` 15.0.3 随应用和扩展打包。Markdown 默认显示离线排版结果，支持表格、本地图片和高亮代码块。原始 HTML 按文本显示，网页视图使用与 HTML 预览相同的脚本和远程内容限制。
+
+`build_app.sh` 将 Finder X Code Preview 和 Finder X Markdown Preview 签名并嵌入应用包。源码扩展复用应用的 AppKit 文本视图；Markdown 扩展把排版好的 HTML 交给系统 Quick Look 显示。两个扩展都按声明的内容类型处理文件。验证时在原生访达选中文件并按空格。系统会在声明了相同类型的多个扩展间选择提供者。
 
 内置代码高亮资源来自 [@highlightjs/cdn-assets 11.11.1](https://www.npmjs.com/package/@highlightjs/cdn-assets/v/11.11.1)。JavaScriptCore 执行打包的规则，源文件作为文本传入。资源和 BSD-3-Clause 许可证随应用分发，运行时从本地读取。
 

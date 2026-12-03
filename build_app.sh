@@ -12,22 +12,43 @@ APP_VERSION="${APP_VERSION:-${LOCAL_TAG#v}}"
 APP_VERSION="${APP_VERSION:-0.0.0}"
 UNIVERSAL="${UNIVERSAL:-0}"
 ICON_SRC="$PROJECT_DIR/Resources/AppIcon.png"
+QL_NAME="FinderXQuickLookPreview"
+QL_SOURCE="$PROJECT_DIR/Extensions/QuickLookPreview"
+QL_BUNDLE="$APP_BUNDLE/Contents/PlugIns/$QL_NAME.appex"
+MD_NAME="FinderXMarkdownPreview"
+MD_SOURCE="$PROJECT_DIR/Extensions/MarkdownQuickLook"
+MD_BUNDLE="$APP_BUNDLE/Contents/PlugIns/$MD_NAME.appex"
 
 cd "$PROJECT_DIR"
 
 rm -rf "$APP_BUNDLE"
 mkdir -p "$APP_BUNDLE/Contents/MacOS"
 mkdir -p "$APP_BUNDLE/Contents/Resources"
-cp -R "$PROJECT_DIR/Resources/CodeHighlight" "$APP_BUNDLE/Contents/Resources/"
+cp -R "$PROJECT_DIR/Resources/CodeHighlight" "$PROJECT_DIR/Resources/Markdown" "$APP_BUNDLE/Contents/Resources/"
+
+prepare_extension() {
+    local bundle="$1"
+    local source="$2"
+    mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
+    cp -R "$PROJECT_DIR/Resources/CodeHighlight" "$bundle/Contents/Resources/"
+    cp "$source/Info.plist" "$bundle/Contents/Info.plist"
+    /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $APP_VERSION" "$bundle/Contents/Info.plist"
+    /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $APP_VERSION" "$bundle/Contents/Info.plist"
+}
+
+prepare_extension "$QL_BUNDLE" "$QL_SOURCE"
+prepare_extension "$MD_BUNDLE" "$MD_SOURCE"
+cp -R "$PROJECT_DIR/Resources/Markdown" "$MD_BUNDLE/Contents/Resources/"
 
 SWIFT_FILES=()
 while IFS= read -r file; do
     SWIFT_FILES+=("$file")
-done < <(find "$PROJECT_DIR" -maxdepth 3 -name "*.swift" -not -path "*/.build/*" -not -path "*/Tests/*" -not -name "Package.swift" | sort)
+done < <(find "$PROJECT_DIR" -maxdepth 3 -name "*.swift" -not -path "*/.build/*" -not -path "*/Tests/*" -not -path "$PROJECT_DIR/Extensions/*" -not -name "Package.swift" | sort)
 
 compile_arch() {
     local target_arch="$1"
     local output_bin="$2"
+    shift 2
     swiftc \
         -O \
         -swift-version 5 \
@@ -38,20 +59,42 @@ compile_arch() {
         -framework JavaScriptCore \
         -framework UniformTypeIdentifiers \
         -o "$output_bin" \
-        "${SWIFT_FILES[@]}"
+        "$@"
 }
+
+compile_binary() {
+    local output_bin="$1"
+    shift
+    if [[ "$UNIVERSAL" == "1" ]]; then
+        local name="${output_bin##*/}"
+        compile_arch arm64 "$TMP_DIR/$name-arm64" "$@"
+        compile_arch x86_64 "$TMP_DIR/$name-x86_64" "$@"
+        lipo -create "$TMP_DIR/$name-arm64" "$TMP_DIR/$name-x86_64" -output "$output_bin"
+    else
+        compile_arch "$ARCH" "$output_bin" "$@"
+    fi
+}
+
+EXTENSION_ARGS=(
+    -parse-as-library
+    -application-extension
+    -Xlinker -e -Xlinker _NSExtensionMain
+    "$PROJECT_DIR/Services/CodeHighlighter.swift"
+)
 
 if [[ "$UNIVERSAL" == "1" ]]; then
     echo "Building $DISPLAY_NAME v${APP_VERSION} (universal arm64 + x86_64)..."
     TMP_DIR="$(mktemp -d)"
-    compile_arch "arm64" "$TMP_DIR/${EXEC_NAME}-arm64"
-    compile_arch "x86_64" "$TMP_DIR/${EXEC_NAME}-x86_64"
-    lipo -create "$TMP_DIR/${EXEC_NAME}-arm64" "$TMP_DIR/${EXEC_NAME}-x86_64" -output "$APP_BUNDLE/Contents/MacOS/$EXEC_NAME"
-    rm -rf "$TMP_DIR"
+    trap 'rm -rf "$TMP_DIR"' EXIT
 else
     echo "Building $DISPLAY_NAME v${APP_VERSION} (native $ARCH release)..."
-    compile_arch "$ARCH" "$APP_BUNDLE/Contents/MacOS/$EXEC_NAME"
 fi
+
+compile_binary "$APP_BUNDLE/Contents/MacOS/$EXEC_NAME" -framework WebKit "${SWIFT_FILES[@]}"
+compile_binary "$QL_BUNDLE/Contents/MacOS/$QL_NAME" -module-name "$QL_NAME" "${EXTENSION_ARGS[@]}" \
+    "$PROJECT_DIR/Views/CodePreviewText.swift" "$QL_SOURCE/PreviewViewController.swift"
+compile_binary "$MD_BUNDLE/Contents/MacOS/$MD_NAME" -module-name "$MD_NAME" "${EXTENSION_ARGS[@]}" \
+    "$PROJECT_DIR/Services/MarkdownPreview.swift" "$MD_SOURCE/PreviewProvider.swift"
 
 # Generate multi-resolution macOS .icns from Resources/AppIcon.png if present
 ICON_PLIST_ENTRY=""
@@ -128,8 +171,10 @@ ${ICON_PLIST_ENTRY}
 </plist>
 EOF
 
+codesign --force --sign - --entitlements "$QL_SOURCE/Preview.entitlements" "$QL_BUNDLE"
+codesign --force --sign - --entitlements "$QL_SOURCE/Preview.entitlements" "$MD_BUNDLE"
 codesign --force --sign - "$APP_BUNDLE"
-codesign --verify --strict "$APP_BUNDLE"
+codesign --verify --deep --strict "$APP_BUNDLE"
 
 echo "Done! App bundle created at: $APP_BUNDLE"
 echo "You can double-click 'Finder X.app' or drag it into /Applications."
