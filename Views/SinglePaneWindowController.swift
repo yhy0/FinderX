@@ -170,6 +170,9 @@ final class SinglePaneWindowController: NSWindowController, NSWindowDelegate, NS
         sidebarVC.onOpenTrash = {
             FileActions.openFinderTrash()
         }
+        sidebarVC.onTransfer = { [weak self] request in
+            self?.pane.startTransfer(request)
+        }
 
         sidebarVC.onWillEjectVolume = { [weak self] volumeURL in
             guard let self else { return }

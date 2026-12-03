@@ -4,7 +4,7 @@ import Foundation
 final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NSMenuDelegate {
     private let rootSplitVC = NSSplitViewController()
     private let sidebarVC = SidebarViewController()
-    let quadGridVC = QuadGridViewController()
+    let quadGridVC: QuadGridViewController
     private lazy var spotlightPanel = SpotlightSearchPanel()
 
     private let navSegmented = NSSegmentedControl()
@@ -33,21 +33,30 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
     }
 
     private static let frameAutosaveName = "FinderXMainWindow"
+    private static let maximumSidebarWidth: CGFloat = 260
 
-    private static func adaptiveInitialFrame() -> NSRect {
-        guard let visible = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame else {
-            return NSRect(x: 0, y: 0, width: 1360, height: 860)
-        }
-        let width = floor(max(1120, min(visible.width - 48, visible.width * 0.84)))
-        let height = floor(max(720, min(visible.height - 40, visible.height * 0.86)))
-        let x = floor(visible.origin.x + (visible.width - width) / 2)
-        let y = floor(visible.origin.y + (visible.height - height) / 2)
+    static func initialFrame(in visible: NSRect, layout: WorkspaceLayout, rowHeight: CGFloat) -> NSRect {
+        let usable = visible.insetBy(dx: min(24, visible.width * 0.04), dy: min(20, visible.height * 0.04))
+        let preferredWidth = maximumSidebarWidth + 2 * FilePaneViewController.preferredListWidth + 2
+        let paneRows: CGFloat = layout == .two ? 1 : 2
+        // Allow ten rows per pane plus the window toolbar and the pane controls.
+        let preferredHeight = 56 + paneRows * (80 + 10 * (rowHeight + 2))
+
+        let width = floor(min(usable.width, 1680, max(preferredWidth, usable.width * 0.90)))
+        let height = floor(min(usable.height, paneRows == 1 ? 840 : 1040,
+                               max(preferredHeight, usable.height * (paneRows == 1 ? 0.74 : 0.88))))
+        let x = floor(usable.midX - width / 2)
+        let y = floor(usable.midY - height / 2)
         return NSRect(x: x, y: y, width: width, height: height)
     }
 
     init() {
-        let hasSavedFrame = UserDefaults.standard.string(forKey: "NSWindow Frame \(Self.frameAutosaveName)") != nil
-        let initialRect = Self.adaptiveInitialFrame()
+        let grid = QuadGridViewController()
+        self.quadGridVC = grid
+        let mouse = NSEvent.mouseLocation
+        let screen = NSScreen.screens.first { $0.frame.contains(mouse) } ?? NSScreen.main
+        let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let initialRect = Self.initialFrame(in: visible, layout: grid.layout, rowHeight: AppSettings.shared.listRowHeight)
         let window = NSWindow(
             contentRect: initialRect,
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
@@ -60,15 +69,20 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         window.backgroundColor = .clear
         window.minSize = NSSize(width: 840, height: 520)
         window.toolbarStyle = .unified
-        if !hasSavedFrame {
-            window.setFrame(initialRect, display: false)
-        }
-        window.setFrameAutosaveName(Self.frameAutosaveName)
-
         super.init(window: window)
         window.delegate = self
         setupSplitView()
         setupToolbar()
+        // AppKit can shrink the window while installing its split view and toolbar.
+        let minimumSize = NSSize(width: min(window.minSize.width, initialRect.width),
+                                 height: min(window.minSize.height, initialRect.height))
+        if minimumSize != window.minSize {
+            window.minSize = minimumSize
+        }
+        if !window.setFrameUsingName(Self.frameAutosaveName) {
+            window.setFrame(initialRect, display: false)
+        }
+        window.setFrameAutosaveName(Self.frameAutosaveName)
         NotificationCenter.default.addObserver(
             self, selector: #selector(updatePreferenceToolbarItems), name: .appSettingsDidChange, object: nil
         )
@@ -85,7 +99,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
     private func setupSplitView() {
         let sidebarItem = NSSplitViewItem(sidebarWithViewController: sidebarVC)
         sidebarItem.minimumThickness = 188
-        sidebarItem.maximumThickness = 260
+        sidebarItem.maximumThickness = Self.maximumSidebarWidth
         sidebarItem.canCollapse = true
 
         let gridItem = NSSplitViewItem(viewController: quadGridVC)
@@ -122,6 +136,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
 
         sidebarVC.onOpenTrash = {
             FileActions.openFinderTrash()
+        }
+        sidebarVC.onTransfer = { [weak self] request in
+            self?.quadGridVC.activePane.startTransfer(request)
         }
 
         sidebarVC.onWillEjectVolume = { [weak self] volumeURL in
@@ -571,7 +588,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
             if isDir {
                 pane.navigate(to: url)
             } else {
-                pane.navigate(to: url.deletingLastPathComponent())
+                pane.navigate(to: url.deletingLastPathComponent(), selecting: [url])
             }
             pane.focusTable()
         }

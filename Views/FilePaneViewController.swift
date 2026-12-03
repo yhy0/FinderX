@@ -1,13 +1,25 @@
 import AppKit
 import Foundation
 
+@MainActor
+func fileDropOperation(_ info: NSDraggingInfo) -> NSDragOperation {
+    let allowed = info.draggingSourceOperationMask
+    // External sources receive the final drag operation before a queued transfer completes.
+    if info.draggingSource != nil, !NSEvent.modifierFlags.contains(.option), allowed.contains(.move) {
+        return .move
+    }
+    return allowed.contains(.copy) ? .copy : []
+}
+
 final class FileNode: NSObject {
     let item: FileItem
+    let lowercaseName: String
     var children: [FileNode]?
     var childrenError: Error?
 
     init(item: FileItem) {
         self.item = item
+        lowercaseName = item.name.lowercased()
     }
 }
 
@@ -139,6 +151,19 @@ final class FilePaneViewController: NSViewController,
         }
     }
 
+    private static let columns: [(type: FileSortColumn, width: CGFloat, minimumWidth: CGFloat)] = [
+        (.name, 220, 120),
+        (.dateModified, 125, 90),
+        (.size, 75, 55),
+        (.kind, 95, 65)
+    ]
+    private static let tableSpacing = NSSize(width: 6, height: 2)
+
+    static var preferredListWidth: CGFloat {
+        columns.reduce(0) { $0 + $1.width + tableSpacing.width }
+            + NSScroller.scrollerWidth(for: .regular, scrollerStyle: NSScroller.preferredScrollerStyle)
+    }
+
     let paneIndex: Int
     var onActivate: ((FilePaneViewController) -> Void)?
     var onDirectoryChanged: ((FilePaneViewController, URL) -> Void)?
@@ -148,9 +173,14 @@ final class FilePaneViewController: NSViewController,
     private(set) var currentDirectory: URL
     private(set) var sortColumn: FileSortColumn = .dateModified
     private(set) var sortAscending: Bool = false
-    private(set) var showHiddenFiles: Bool = AppSettings.shared.showHiddenFilesGlobal
+    private(set) var showHiddenFiles: Bool = AppSettings.shared.showHiddenFilesGlobal {
+        didSet { if oldValue != showHiddenFiles { sortedNodes = nil } }
+    }
 
-    private var allItems: [FileItem] = []
+    private var allItems: [FileItem] = [] {
+        didSet { sortedNodes = nil }
+    }
+    private var sortedNodes: [FileNode]?
     private var rootNodes: [FileNode] = []
     private var filterText: String = ""
     private var filterClickMonitor: Any?
@@ -158,12 +188,14 @@ final class FilePaneViewController: NSViewController,
     private var backHistory: [URL] = []
     private var forwardHistory: [URL] = []
     private var directoryObservation: (url: URL, token: UUID)?
+    private var updatesPaused = false
     private var directoryError: Error?
     private var isLoadingDirectory = false
     private var pendingSelection: [URL]?
     private var pendingExpansion: [URL] = []
     private var virtualQuery: NSMetadataQuery?
     private var statusToastTimer: Timer?
+    private var transferActivities: [(id: UUID, message: String)] = []
     private var renameEditor: (item: FileItem, field: NSTextField, ancestors: [URL])?
     private var refreshAfterEditing = false
     private var sharingPicker: NSSharingServicePicker?
@@ -407,15 +439,8 @@ final class FilePaneViewController: NSViewController,
     }
 
     private func setupOutlineView() {
-        let columns: [(FileSortColumn, CGFloat, CGFloat)] = [
-            (.name, 220, 120),
-            (.dateModified, 125, 90),
-            (.size, 75, 55),
-            (.kind, 95, 65)
-        ]
-
         var nameColumn: NSTableColumn?
-        for (colType, width, minWidth) in columns {
+        for (colType, width, minWidth) in Self.columns {
             let col = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(colType.rawValue))
             col.title = colType.title
             col.width = width
@@ -437,7 +462,7 @@ final class FilePaneViewController: NSViewController,
         outlineView.allowsMultipleSelection = true
         outlineView.allowsColumnReordering = false
         outlineView.rowHeight = AppSettings.shared.listRowHeight
-        outlineView.intercellSpacing = NSSize(width: 6, height: 2)
+        outlineView.intercellSpacing = Self.tableSpacing
         outlineView.columnAutoresizingStyle = .firstColumnOnlyAutoresizingStyle
         outlineView.dataSource = self
         outlineView.delegate = self
@@ -550,6 +575,10 @@ final class FilePaneViewController: NSViewController,
             if normalizedSelection.isEmpty {
                 refreshDirectory()
             } else {
+                let filter = filterText.lowercased()
+                if !filter.isEmpty, normalizedSelection.contains(where: { !$0.lastPathComponent.lowercased().contains(filter) }) {
+                    clearFilterField()
+                }
                 reloadFilesFromDisk(selecting: normalizedSelection)
             }
             return
@@ -594,6 +623,7 @@ final class FilePaneViewController: NSViewController,
     }
 
     private func startVirtualQuery(_ query: NSMetadataQuery) {
+        guard !updatesPaused else { return }
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(virtualQueryDidFinish(_:)),
@@ -648,10 +678,7 @@ final class FilePaneViewController: NSViewController,
 
         currentDirectory = target
         paneMode = .directory(target)
-        filterText = ""
-        filterField.stringValue = ""
-        hideFilterField()
-        updateFilterButton()
+        clearFilterField()
 
         breadcrumbBar.update(url: target)
         updateNavButtons()
@@ -668,6 +695,7 @@ final class FilePaneViewController: NSViewController,
     }
 
     private func startWatching(url: URL) {
+        guard !updatesPaused else { return }
         let token = DirectoryContents.shared.observe(url) { [weak self] snapshot in
             guard let self, self.paneMode == .directory(url) else { return }
             self.applyDirectorySnapshot(snapshot)
@@ -675,11 +703,30 @@ final class FilePaneViewController: NSViewController,
         directoryObservation = (url, token)
     }
 
-    private func stopWatching() {
+    private func removeDirectoryObservation() {
         if let observation = directoryObservation {
             DirectoryContents.shared.removeObserver(observation.token, from: observation.url)
             directoryObservation = nil
         }
+    }
+
+    func setUpdatesPaused(_ paused: Bool) {
+        guard updatesPaused != paused else { return }
+        updatesPaused = paused
+        guard isViewLoaded else { return }
+        if paused {
+            hideFilterField()
+            removeDirectoryObservation()
+            stopVirtualQuery()
+        } else if case .directory(let url) = paneMode {
+            startWatching(url: url)
+        } else {
+            refreshDirectory()
+        }
+    }
+
+    private func stopWatching() {
+        removeDirectoryObservation()
         pendingSelection = nil
         pendingExpansion = []
         directoryError = nil
@@ -696,6 +743,7 @@ final class FilePaneViewController: NSViewController,
         }
         if let urls { pendingSelection = urls }
         if !ancestors.isEmpty { pendingExpansion = ancestors }
+        guard !updatesPaused else { return }
         if renameEditor != nil {
             refreshAfterEditing = true
             return
@@ -726,18 +774,28 @@ final class FilePaneViewController: NSViewController,
     }
 
     private func applyFilterAndSort(preserveSelection: Bool = true, selecting selection: [URL]? = nil, expanding expansion: [URL] = []) {
+        let sorted: [FileNode]
+        if let sortedNodes {
+            sorted = sortedNodes
+        } else {
+            let items = showHiddenFiles ? allItems : allItems.filter { !$0.isHidden }
+            sorted = FileItem.sort(items, by: sortColumn, ascending: sortAscending).map(FileNode.init(item:))
+            sortedNodes = sorted
+        }
+        let filter = filterText.lowercased()
+        let visible = filter.isEmpty ? sorted : sorted.filter { $0.lowercaseName.contains(filter) }
+        if preserveSelection, selection == nil, expansion.isEmpty,
+           visible.elementsEqual(rootNodes, by: { $0 === $1 }) {
+            updateStatusBar()
+            return
+        }
         let selected = selection ?? (preserveSelection ? selectedFileItems().map(\.url) : [])
         let expanded: [URL] = preserveSelection ? (0..<outlineView.numberOfRows).compactMap { row in
             guard let node = outlineView.item(atRow: row) as? FileNode,
                   outlineView.isItemExpanded(node) else { return nil }
             return node.item.url
         } : []
-        let filter = filterText.lowercased()
-        let filtered = allItems.filter {
-            (showHiddenFiles || !$0.isHidden) && (filter.isEmpty || $0.name.lowercased().contains(filter))
-        }
-        let sorted = FileItem.sort(filtered, by: sortColumn, ascending: sortAscending, foldersFirst: true)
-        rootNodes = sorted.map { FileNode(item: $0) }
+        rootNodes = visible
         outlineView.reloadData()
         for folder in expanded + expansion {
             if let node = (0..<outlineView.numberOfRows).lazy
@@ -772,6 +830,12 @@ final class FilePaneViewController: NSViewController,
         let iconName = showHiddenFiles ? "eye" : "eye.slash"
         hiddenToggleButton.image = NSImage(systemSymbolName: iconName, accessibilityDescription: "隐藏文件")
         hiddenToggleButton.contentTintColor = showHiddenFiles ? .controlAccentColor : .secondaryLabelColor
+        if let activity = transferActivities.first {
+            statusLabel.stringValue = activity.message
+            statusLabel.toolTip = activity.message
+            statusLabel.textColor = .controlAccentColor
+            return
+        }
         if let directoryError {
             statusToastTimer?.invalidate()
             statusToastTimer = nil
@@ -805,8 +869,13 @@ final class FilePaneViewController: NSViewController,
     }
 
     private func showStatusToast(_ message: String) {
+        guard transferActivities.isEmpty else {
+            updateStatusBar()
+            return
+        }
         statusToastTimer?.invalidate()
         statusLabel.stringValue = message
+        statusLabel.toolTip = nil
         statusLabel.textColor = .controlAccentColor
         statusToastTimer = Timer.scheduledTimer(withTimeInterval: 2.2, repeats: false) { [weak self] _ in
             self?.statusToastTimer = nil
@@ -885,14 +954,17 @@ final class FilePaneViewController: NSViewController,
         updateFilterButton()
     }
 
-    private func cancelFilter() {
-        hideFilterField()
+    private func clearFilterField() {
+        filterText = ""
         filterField.stringValue = ""
-        if !filterText.isEmpty {
-            filterText = ""
-            applyFilterAndSort()
-        }
+        hideFilterField()
         updateFilterButton()
+    }
+
+    private func cancelFilter() {
+        let hadFilter = !filterText.isEmpty
+        clearFilterField()
+        if hadFilter { applyFilterAndSort() }
     }
 
     private func updateFilterButton() {
@@ -925,8 +997,13 @@ final class FilePaneViewController: NSViewController,
     }
 
     @objc private func clipboardChanged() {
-        guard renameEditor == nil else { return }
-        outlineView.reloadData()
+        guard renameEditor == nil, !updatesPaused else { return }
+        let visible = outlineView.rows(in: outlineView.visibleRect)
+        guard visible.location != NSNotFound, visible.length > 0 else { return }
+        outlineView.reloadData(
+            forRowIndexes: IndexSet(integersIn: visible.location..<(visible.location + visible.length)),
+            columnIndexes: IndexSet(integersIn: 0..<outlineView.numberOfColumns)
+        )
     }
 
     // MARK: - Keyboard Shortcuts
@@ -1069,19 +1146,57 @@ final class FilePaneViewController: NSViewController,
     }
 
     func pasteIntoDirectory(_ directory: URL) {
-        do {
-            let created = try FileOperations.paste(into: directory)
-            refreshAfterTransfer(created, in: directory)
-        } catch {
-            refreshAfterTransfer((error as? FileTransferFailure)?.completedURLs ?? [], in: directory)
-            showErrorAlert(title: L("粘贴失败", "Paste Failed"), error: error)
+        guard let request = FileOperations.pasteRequest(into: directory, clipboard: .shared) else { return }
+        startTransfer(request, errorTitle: L("粘贴失败", "Paste Failed"))
+    }
+
+    @discardableResult
+    func startTransfer(_ request: FileTransferRequest, errorTitle: String? = nil) -> Bool {
+        let id = UUID()
+        let count = request.urls.count
+        let copy = request.copy
+        let destination = request.destination
+        let started = FileOperations.runTransfer(request, onProgress: { [weak self] processed in
+            guard let self, let index = self.transferActivities.firstIndex(where: { $0.id == id }) else { return }
+            self.transferActivities[index].message = copy
+                ? L("正在复制 \(processed)/\(count) 项…", "Copying \(processed)/\(count) items…")
+                : L("正在移动 \(processed)/\(count) 项…", "Moving \(processed)/\(count) items…")
+            self.updateStatusBar()
+        }, completion: { result in
+            self.transferActivities.removeAll { $0.id == id }
+            self.updateStatusBar()
+            switch result {
+            case .success(let urls):
+                self.refreshAfterTransfer(urls, in: destination)
+                if !urls.isEmpty {
+                    self.showStatusToast(copy
+                        ? L("已复制 \(urls.count) 项", "Copied \(urls.count) item(s)")
+                        : L("已移动 \(urls.count) 项", "Moved \(urls.count) item(s)"))
+                }
+            case .failure(let error):
+                self.refreshAfterTransfer((error as? FileTransferFailure)?.completedURLs ?? [], in: destination)
+                let title = errorTitle ?? (copy ? L("复制失败", "Copy Failed") : L("移动失败", "Move Failed"))
+                self.showErrorAlert(title: title, error: error)
+            }
+        })
+        if started {
+            statusToastTimer?.invalidate()
+            statusToastTimer = nil
+            transferActivities.append((id, copy ? L("等待复制…", "Copy queued…") : L("等待移动…", "Move queued…")))
+            updateStatusBar()
         }
+        return started
     }
 
     private func refreshAfterTransfer(_ urls: [URL], in directory: URL) {
         guard !urls.isEmpty else { return }
-        let selection = directory.standardizedFileURL.path == currentDirectory.path ? urls : nil
-        reloadFilesFromDisk(selecting: selection)
+        let path = directory.standardizedFileURL.path
+        let currentPath = currentDirectory.path
+        if path == currentPath {
+            reloadFilesFromDisk(selecting: urls)
+        } else if path.hasPrefix(currentPath.hasSuffix("/") ? currentPath : currentPath + "/") {
+            reloadFilesFromDisk()
+        }
     }
 
     func createNewItem(template: NewFileTemplate, in directory: URL) {
@@ -1301,6 +1416,7 @@ final class FilePaneViewController: NSViewController,
     }
 
     func refreshDirectory() {
+        guard !updatesPaused else { return }
         switch paneMode {
         case .directory:
             reloadFilesFromDisk()
@@ -1313,6 +1429,7 @@ final class FilePaneViewController: NSViewController,
     }
 
     func setSort(column: FileSortColumn, ascending: Bool) {
+        if sortColumn != column || sortAscending != ascending { sortedNodes = nil }
         sortColumn = column
         sortAscending = ascending
         let desired = NSSortDescriptor(key: column.rawValue, ascending: ascending)
@@ -1335,6 +1452,7 @@ final class FilePaneViewController: NSViewController,
     }
 
     private func selectURLs(_ urls: [URL], scroll: Bool) {
+        guard !urls.isEmpty else { return }
         let set = Set(urls.map { $0.standardizedFileURL })
         var indices = IndexSet()
         for row in 0..<outlineView.numberOfRows {
@@ -1450,13 +1568,12 @@ final class FilePaneViewController: NSViewController,
 
     // Drag & Drop Destination
     func outlineView(_ outlineView: NSOutlineView, validateDrop info: NSDraggingInfo, proposedItem item: Any?, proposedChildIndex index: Int) -> NSDragOperation {
-        let isOptionHeld = NSEvent.modifierFlags.contains(.option)
         if let node = item as? FileNode, node.item.isNavigableFolder {
             outlineView.setDropItem(node, dropChildIndex: NSOutlineViewDropOnItemIndex)
-            return isOptionHeld ? .copy : .move
+        } else {
+            outlineView.setDropItem(nil, dropChildIndex: NSOutlineViewDropOnItemIndex)
         }
-        outlineView.setDropItem(nil, dropChildIndex: NSOutlineViewDropOnItemIndex)
-        return isOptionHeld ? .copy : .move
+        return fileDropOperation(info)
     }
 
     func outlineView(_ outlineView: NSOutlineView, acceptDrop info: NSDraggingInfo, item: Any?, childIndex index: Int) -> Bool {
@@ -1473,16 +1590,9 @@ final class FilePaneViewController: NSViewController,
             destination = currentDirectory
         }
 
-        let isCopy = NSEvent.modifierFlags.contains(.option)
-        do {
-            let transferred = try FileOperations.transfer(urls: urls, to: destination, copy: isCopy)
-            refreshAfterTransfer(transferred, in: destination)
-            return true
-        } catch {
-            refreshAfterTransfer((error as? FileTransferFailure)?.completedURLs ?? [], in: destination)
-            showErrorAlert(title: isCopy ? L("复制失败", "Copy Failed") : L("移动失败", "Move Failed"), error: error)
-            return false
-        }
+        let operation = fileDropOperation(info)
+        guard !operation.isEmpty else { return false }
+        return startTransfer(FileTransferRequest(urls: urls, destination: destination, copy: operation == .copy))
     }
 
     // MARK: - NSOutlineViewDelegate

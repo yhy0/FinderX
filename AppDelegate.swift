@@ -79,6 +79,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         true
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        let willWait = FileOperations.waitForTransfers {
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return willWait ? .terminateLater : .terminateNow
+    }
+
     /// Handles macOS "Show/Reveal in Finder" AppleEvents ('misc'/'mvis', 'misc'/'slct', 'fndr'/'fvis').
     @objc private func handleRevealAppleEvent(_ event: NSAppleEventDescriptor, withReplyEvent replyEvent: NSAppleEventDescriptor) {
         guard let direct = event.paramDescriptor(forKeyword: AEKeyword(keyDirectObject)) else { return }
