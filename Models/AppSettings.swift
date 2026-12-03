@@ -160,6 +160,7 @@ final class AppSettings {
         static let confirmBeforeTrash = "FinderX.confirmBeforeTrash"
         static let calculateFolderSizes = "FinderX.calculateFolderSizes"
         static let openExternalPathsInSinglePane = "FinderX.openExternalPathsInSinglePane"
+        static let replacesFinderContextMenu = "FinderX.replacesFinderContextMenu"
         static let hasCompletedOnboarding = "FinderX.hasCompletedOnboarding"
         static let showHiddenFilesGlobal = "FinderX.showHiddenFilesGlobal"
         static let fontFamilyName = "FinderX.fontFamilyName"
@@ -251,6 +252,14 @@ final class AppSettings {
         get { defaults.bool(forKey: Keys.openExternalPathsInSinglePane) }
         set {
             defaults.set(newValue, forKey: Keys.openExternalPathsInSinglePane)
+            notifyChanged()
+        }
+    }
+
+    var replacesFinderContextMenu: Bool {
+        get { defaults.bool(forKey: Keys.replacesFinderContextMenu) }
+        set {
+            defaults.set(newValue, forKey: Keys.replacesFinderContextMenu)
             notifyChanged()
         }
     }

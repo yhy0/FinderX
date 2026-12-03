@@ -135,7 +135,7 @@ final class FilePaneViewController: NSViewController,
                                     NSOutlineViewDataSource,
                                     NSOutlineViewDelegate,
                                     NSSearchFieldDelegate,
-                                    ContextMenuActionHandler {
+                                    WorkspaceContextMenuActionHandler {
 
     enum PaneMode: Equatable {
         case directory(URL)
@@ -1200,28 +1200,9 @@ final class FilePaneViewController: NSViewController,
     }
 
     func createNewItem(template: NewFileTemplate, in directory: URL) {
-        let alert = NSAlert()
-        alert.messageText = "新建\(template.menuTitle)"
-        alert.informativeText = "请输入名称："
-        alert.addButton(withTitle: "创建")
-        alert.addButton(withTitle: "取消")
-
-        let defaultURL = FileOperations.uniqueURL(in: directory, baseName: template.defaultBaseName, ext: template.fileExtension)
-        let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
-        input.stringValue = defaultURL.lastPathComponent
-        alert.accessoryView = input
-        alert.window.initialFirstResponder = input
-
-        while alert.runModal() == .alertFirstButtonReturn {
-            do {
-                let created = try FileOperations.createItem(template: template, in: directory, customName: input.stringValue)
-                if directory.standardizedFileURL == currentDirectory {
-                    reloadFilesFromDisk(selecting: [created])
-                }
-                return
-            } catch {
-                alert.informativeText = error.localizedDescription
-            }
+        if let created = FileActions.promptToCreateItem(template: template, in: directory),
+           directory.standardizedFileURL == currentDirectory {
+            reloadFilesFromDisk(selecting: [created])
         }
     }
 

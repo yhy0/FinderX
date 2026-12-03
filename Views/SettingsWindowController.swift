@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import Foundation
 import UniformTypeIdentifiers
 
@@ -60,6 +61,9 @@ final class SettingsWindowController: NSWindowController {
     private let defaultViewerSwitch = NSSwitch()
     private let defaultViewerStatusLabel = NSTextField(wrappingLabelWithString: "")
     private let singlePaneExternalSwitch = NSSwitch()
+    private let finderRightClickSwitch = NSSwitch()
+    private let finderRightClickStatus = NSTextField(wrappingLabelWithString: "")
+    private let finderRightClickPermission = NSButton()
     private var changingFolderHandler = false
     private let fdaStatusIcon = NSImageView()
     private let fdaStatusLabel = NSTextField(labelWithString: "")
@@ -81,6 +85,9 @@ final class SettingsWindowController: NSWindowController {
         syncFromSettings()
         NotificationCenter.default.addObserver(
             self, selector: #selector(syncAppearance), name: .appSettingsDidChange, object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(updateFinderRightClickStatus), name: FinderRightClickMenu.statusDidChange, object: nil
         )
     }
 
@@ -315,6 +322,25 @@ final class SettingsWindowController: NSWindowController {
         singlePaneExternalSwitch.target = self
         singlePaneExternalSwitch.action = #selector(singlePaneExternalChanged)
 
+        finderRightClickSwitch.target = self
+        finderRightClickSwitch.action = #selector(finderRightClickChanged)
+        finderRightClickPermission.target = self
+        finderRightClickPermission.action = #selector(requestFinderRightClickPermission)
+        finderRightClickPermission.bezelStyle = .rounded
+        finderRightClickStatus.font = .systemFont(ofSize: 11)
+        finderRightClickStatus.textColor = .secondaryLabelColor
+        let rightClickRow = makeRow(
+            title: L("使用 Finder X 的访达右键菜单", "Use Finder X’s Menu in Finder"),
+            subtitle: L("Finder X 运行时生效。按住 ⌘ 右键打开原菜单。", "Works while Finder X is running. ⌘-right-click opens the original menu."),
+            control: finderRightClickSwitch
+        )
+        let rightClickControls = NSStackView(views: [rightClickRow, finderRightClickStatus, finderRightClickPermission])
+        rightClickControls.orientation = .vertical
+        rightClickControls.alignment = .leading
+        rightClickControls.spacing = 8
+        rightClickRow.widthAnchor.constraint(equalTo: rightClickControls.widthAnchor).isActive = true
+        finderRightClickStatus.widthAnchor.constraint(lessThanOrEqualTo: rightClickControls.widthAnchor).isActive = true
+
         let onboardingButton = NSButton(title: L("打开新手引导…", "Open Setup Guide…"), target: self, action: #selector(openOnboardingAction))
         onboardingButton.bezelStyle = .rounded
 
@@ -335,6 +361,7 @@ final class SettingsWindowController: NSWindowController {
 
         let takeoverCard = makeCard(rows: [
             defaultViewerControls,
+            rightClickControls,
             makeRow(title: L("外部路径使用独立单分区窗口", "Open External Paths in Single-Pane Window"), subtitle: L("从其他 App 定位文件/目录时弹出独立单分区窗口并高亮目标，不覆盖主窗口布局", "Reveals external paths in a single-pane window without changing main panes"), control: singlePaneExternalSwitch),
             makeRow(title: L("首次使用引导", "Setup Guide"), subtitle: L("检查权限、默认文件管理器与外部窗口设置", "Review permissions, default file manager, and external window settings"), control: onboardingButton),
             makeRow(title: L("恢复之前的默认应用", "Restore Previous Default Apps"), subtitle: nil, control: restoreButton)
@@ -604,6 +631,7 @@ final class SettingsWindowController: NSWindowController {
         defaultViewerSwitch.state = viewerStatus.isRevealEnabled ? .on : .off
         defaultViewerStatusLabel.stringValue = viewerStatus.description
         singlePaneExternalSwitch.state = s.openExternalPathsInSinglePane ? .on : .off
+        updateFinderRightClickStatus()
         refreshFDAStatus()
     }
 
@@ -750,6 +778,41 @@ final class SettingsWindowController: NSWindowController {
 
     @objc private func singlePaneExternalChanged() {
         AppSettings.shared.openExternalPathsInSinglePane = (singlePaneExternalSwitch.state == .on)
+    }
+
+    @objc private func finderRightClickChanged() {
+        let enabled = finderRightClickSwitch.state == .on
+        AppSettings.shared.replacesFinderContextMenu = enabled
+        FinderRightClickMenu.shared.refresh(requestAccessibility: enabled)
+    }
+
+    @objc private func updateFinderRightClickStatus() {
+        let enabled = AppSettings.shared.replacesFinderContextMenu
+        finderRightClickSwitch.state = enabled ? .on : .off
+        finderRightClickStatus.isHidden = !enabled
+        finderRightClickPermission.isHidden = true
+        guard enabled else { return }
+        if !AXIsProcessTrusted() {
+            finderRightClickStatus.stringValue = L("开启右键菜单需要辅助功能权限。", "Accessibility access is required to show the menu.")
+            finderRightClickPermission.title = L("打开辅助功能设置", "Open Accessibility Settings")
+            finderRightClickPermission.isHidden = false
+        } else if !FinderRightClickMenu.shared.isRunning {
+            finderRightClickStatus.stringValue = L("右键监听未启动。", "The right-click listener is unavailable.")
+        } else if !FinderRightClickMenu.shared.canReadFinderWindow {
+            finderRightClickStatus.stringValue = L("已启用。允许访达自动化后，也能识别隐藏路径栏的文件夹。", "Enabled. Finder automation also lets Finder X recognize folders with the path bar hidden.")
+            finderRightClickPermission.title = L("授权访达自动化", "Allow Finder Automation")
+            finderRightClickPermission.isHidden = false
+        } else {
+            finderRightClickStatus.stringValue = L("已启用", "Enabled")
+        }
+    }
+
+    @objc private func requestFinderRightClickPermission() {
+        if AXIsProcessTrusted() {
+            FinderRightClickMenu.shared.requestFinderAutomation()
+        } else if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
     }
 
     @objc private func openOnboardingAction() {
