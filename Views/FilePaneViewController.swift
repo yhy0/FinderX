@@ -195,7 +195,7 @@ final class FilePaneViewController: NSViewController,
     private var pendingExpansion: [URL] = []
     private var virtualQuery: NSMetadataQuery?
     private var statusToastTimer: Timer?
-    private var transferActivities: [(id: UUID, message: String)] = []
+    private var batchRenameSheet: BatchRenameSheet?
     private var renameEditor: (item: FileItem, field: NSTextField, ancestors: [URL])?
     private var refreshAfterEditing = false
     private var sharingPicker: NSSharingServicePicker?
@@ -833,12 +833,6 @@ final class FilePaneViewController: NSViewController,
         let iconName = showHiddenFiles ? "eye" : "eye.slash"
         hiddenToggleButton.image = NSImage(systemSymbolName: iconName, accessibilityDescription: "隐藏文件")
         hiddenToggleButton.contentTintColor = showHiddenFiles ? .controlAccentColor : .secondaryLabelColor
-        if let activity = transferActivities.first {
-            statusLabel.stringValue = activity.message
-            statusLabel.toolTip = activity.message
-            statusLabel.textColor = .controlAccentColor
-            return
-        }
         if let directoryError {
             statusToastTimer?.invalidate()
             statusToastTimer = nil
@@ -874,10 +868,6 @@ final class FilePaneViewController: NSViewController,
     }
 
     private func showStatusToast(_ message: String) {
-        guard transferActivities.isEmpty else {
-            updateStatusBar()
-            return
-        }
         statusToastTimer?.invalidate()
         statusLabel.stringValue = message
         statusLabel.toolTip = nil
@@ -1034,7 +1024,7 @@ final class FilePaneViewController: NSViewController,
             if !items.isEmpty {
                 switch AppSettings.shared.enterKeyAction {
                 case .rename:
-                    if let first = items.first { renameItem(first) }
+                    renameSelection(items)
                 case .open:
                     openItems(items)
                 }
@@ -1042,8 +1032,9 @@ final class FilePaneViewController: NSViewController,
             }
         }
         if keyCode == 120 && flags.isEmpty {
-            if let first = selectedFileItems().first {
-                renameItem(first)
+            let items = selectedFileItems()
+            if !items.isEmpty {
+                renameSelection(items)
                 return true
             }
         }
@@ -1152,44 +1143,37 @@ final class FilePaneViewController: NSViewController,
 
     func pasteIntoDirectory(_ directory: URL) {
         guard let request = FileOperations.pasteRequest(into: directory, clipboard: .shared) else { return }
-        startTransfer(request, errorTitle: L("粘贴失败", "Paste Failed"))
+        startTransfer(request)
     }
 
     @discardableResult
-    func startTransfer(_ request: FileTransferRequest, errorTitle: String? = nil) -> Bool {
-        let id = UUID()
-        let count = request.urls.count
-        let copy = request.copy
+    func startTransfer(_ request: FileTransferRequest) -> Bool {
+        let center = TransferWindowController.shared
+        let row = TransferWindowController.Row(request: request)
         let destination = request.destination
-        let started = FileOperations.runTransfer(request, onProgress: { [weak self] processed in
-            guard let self, let index = self.transferActivities.firstIndex(where: { $0.id == id }) else { return }
-            self.transferActivities[index].message = copy
-                ? L("正在复制 \(processed)/\(count) 项…", "Copying \(processed)/\(count) items…")
-                : L("正在移动 \(processed)/\(count) 项…", "Moving \(processed)/\(count) items…")
-            self.updateStatusBar()
-        }, completion: { result in
-            self.transferActivities.removeAll { $0.id == id }
-            self.updateStatusBar()
+        let started = FileOperations.runTransfer(request, control: row.control, resolveConflict: {
+            center.resolve($0, for: row)
+        }, onProgress: { progress in
+            row.update(progress)
+        }, completion: { [weak self] result in
+            center.complete(row, result: result)
+            let report: FileTransferReport
             switch result {
-            case .success(let urls):
-                self.refreshAfterTransfer(urls, in: destination)
-                if !urls.isEmpty {
-                    self.showStatusToast(copy
-                        ? L("已复制 \(urls.count) 项", "Copied \(urls.count) item(s)")
-                        : L("已移动 \(urls.count) 项", "Moved \(urls.count) item(s)"))
-                }
+            case .success(let completed):
+                report = completed
             case .failure(let error):
-                self.refreshAfterTransfer((error as? FileTransferFailure)?.completedURLs ?? [], in: destination)
-                let title = errorTitle ?? (copy ? L("复制失败", "Copy Failed") : L("移动失败", "Move Failed"))
-                self.showErrorAlert(title: title, error: error)
+                report = (error as? FileTransferFailure)?.report ?? FileTransferReport()
+            }
+            FileUndoHistory.shared.record(.move, changes: report.moves)
+            self?.refreshAfterTransfer(report.destinations, in: destination)
+            if case .success = result, !report.destinations.isEmpty {
+                let count = report.destinations.count
+                self?.showStatusToast(request.copy
+                    ? L("已复制 \(count) 项", "Copied \(count) item(s)")
+                    : L("已移动 \(count) 项", "Moved \(count) item(s)"))
             }
         })
-        if started {
-            statusToastTimer?.invalidate()
-            statusToastTimer = nil
-            transferActivities.append((id, copy ? L("等待复制…", "Copy queued…") : L("等待移动…", "Move queued…")))
-            updateStatusBar()
-        }
+        if started { center.add(row) }
         return started
     }
 
@@ -1198,7 +1182,8 @@ final class FilePaneViewController: NSViewController,
         let path = directory.standardizedFileURL.path
         let currentPath = currentDirectory.path
         if path == currentPath {
-            reloadFilesFromDisk(selecting: urls)
+            let displayedURLs = urls.map { currentDirectory.appendingPathComponent($0.lastPathComponent) }
+            reloadFilesFromDisk(selecting: displayedURLs)
         } else if path.hasPrefix(currentPath.hasSuffix("/") ? currentPath : currentPath + "/") {
             reloadFilesFromDisk()
         }
@@ -1208,6 +1193,32 @@ final class FilePaneViewController: NSViewController,
         if let created = FileActions.promptToCreateItem(template: template, in: directory),
            directory.standardizedFileURL == currentDirectory {
             reloadFilesFromDisk(selecting: [created])
+        }
+    }
+
+    private func renameSelection(_ items: [FileItem]) {
+        if items.count == 1, let item = items.first {
+            renameItem(item)
+        } else {
+            batchRenameItems(items)
+        }
+    }
+
+    func batchRenameItems(_ items: [FileItem]) {
+        guard items.count > 1, batchRenameSheet == nil, let window = view.window, window.attachedSheet == nil else { return }
+        let sheet = BatchRenameSheet(items: items)
+        batchRenameSheet = sheet
+        sheet.present(for: window) { [weak self] renamed in
+            guard let self else { return }
+            self.batchRenameSheet = nil
+            if !renamed.isEmpty {
+                if case .directory = self.paneMode {
+                    self.reloadFilesFromDisk(selecting: renamed)
+                } else {
+                    self.refreshDirectory()
+                }
+            }
+            self.focusTable()
         }
     }
 
@@ -1273,6 +1284,11 @@ final class FilePaneViewController: NSViewController,
         }
         do {
             let renamed = try FileOperations.rename(url: state.item.url, to: proposed)
+            if renamed.path != state.item.url.path, let identity = try? FileIdentity(renamed) {
+                FileUndoHistory.shared.record(.rename, changes: [
+                    FileChange(original: state.item.url, current: renamed, identity: identity)
+                ])
+            }
             if case .directory = paneMode {
                 reloadFilesFromDisk(selecting: [renamed], expanding: state.ancestors)
             } else {
