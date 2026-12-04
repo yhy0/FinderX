@@ -41,7 +41,13 @@ xcrun vtool -show-build "Finder X.app/Contents/MacOS/FinderX"
 
 macOS 会用代码签名的指定要求识别更新前后的应用。临时签名的指定要求绑定构建哈希。替换临时签名包后，即使安装路径和 Bundle ID 相同，也可能需要重新授权。
 
-当前发布使用临时签名，Bundle ID 固定为 `com.local.FinderX`。遇到无法读取的工作目录时，分区显示系统返回的错误，并提供原生文件夹选择器。用 `codesign -d -r - "Finder X.app"` 可以对照各版的指定要求。
+本地构建默认使用临时签名，Bundle ID 固定为 `com.local.FinderX`。遇到无法读取的工作目录时，分区显示系统返回的错误，并提供原生文件夹选择器。用 `codesign -d -r - "Finder X.app"` 可以对照各版的指定要求。
+
+发布工作流在配置以下 GitHub Actions 机密和变量后使用 Developer ID 签名，提交应用和 DMG 公证，并在生成 ZIP、校验和及更新清单之前装订票据。未配置时保留临时签名构建。只配置其中一部分时，工作流会提示缺少的项。
+
+- 机密 `APPLE_DEVELOPER_ID_CERTIFICATE_P12`（Developer ID Application 证书及私钥的 Base64 编码 P12）、`APPLE_DEVELOPER_ID_CERTIFICATE_PASSWORD`、`APPLE_NOTARY_ID`、`APPLE_NOTARY_APP_PASSWORD`。
+- 变量 `APPLE_DEVELOPER_ID_APPLICATION`（完整签名身份）和 `APPLE_TEAM_ID`。
+- 本地签名可用 `SIGNING_IDENTITY="Developer ID Application: …" bash build_app.sh`，再用 Apple 的 `notarytool` 提交公证。
 
 「系统」设置可以分别更改「在访达中显示」与普通文件夹打开的系统关联。Finder X 安装到应用程序目录后，可在访达选中文件或文件夹，再通过「服务 → 在 Finder X 中打开」进入工作区。这个入口同样适用于 macOS 拒绝更改文件夹关联的机器。
 
