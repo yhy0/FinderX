@@ -71,29 +71,8 @@ final class ContextMenuBuilder {
         ))
 
         // Open With submenu
-        if let single = single, !single.isNavigableFolder {
-            let openWithItem = makeItem(title: "打开方式", symbol: "app.badge", action: nil, target: nil)
-            let subMenu = NSMenu()
-            let appURLs = NSWorkspace.shared.urlsForApplications(toOpen: single.url)
-            let uniqueApps = Array(NSOrderedSet(array: appURLs)) as? [URL] ?? appURLs
-            if uniqueApps.isEmpty {
-                let empty = NSMenuItem(title: "无可用应用", action: nil, keyEquivalent: "")
-                empty.isEnabled = false
-                subMenu.addItem(empty)
-            } else {
-                for appURL in uniqueApps.prefix(12) {
-                    let appName = appURL.deletingPathExtension().lastPathComponent
-                    let appMenuItem = NSMenuItem(title: appName, action: #selector(MenuActionProxy.openWithAppAction(_:)), keyEquivalent: "")
-                    appMenuItem.target = target
-                    appMenuItem.representedObject = appURL
-                    let icon = NSWorkspace.shared.icon(forFile: appURL.path)
-                    icon.size = NSSize(width: 16, height: 16)
-                    appMenuItem.image = icon
-                    subMenu.addItem(appMenuItem)
-                }
-            }
-            openWithItem.submenu = subMenu
-            menu.addItem(openWithItem)
+        if let single {
+            menu.addItem(buildOpenWithItem(for: single.url, target: target))
         }
 
         // Quick Look
@@ -420,6 +399,46 @@ final class ContextMenuBuilder {
         menu.addItem(hiddenItem)
 
         menu.addItem(.separator())
+    }
+
+    private static func buildOpenWithItem(for fileURL: URL, target: MenuActionProxy) -> NSMenuItem {
+        let parent = makeItem(title: L("打开方式", "Open With"), symbol: "app.badge", action: nil, target: nil)
+        let submenu = NSMenu()
+        parent.submenu = submenu
+
+        let workspace = NSWorkspace.shared
+        let defaultApp = workspace.urlForApplication(toOpen: fileURL)
+        var seenPaths = Set<String>()
+        let candidates = [defaultApp].compactMap { $0 } + workspace.urlsForApplications(toOpen: fileURL)
+        let applications = candidates.filter { seenPaths.insert($0.standardizedFileURL.path).inserted }
+        if applications.isEmpty {
+            let empty = NSMenuItem(title: L("无可用应用", "No Available Apps"), action: nil, keyEquivalent: "")
+            empty.isEnabled = false
+            submenu.addItem(empty)
+        }
+
+        let visibilitySetter = NSSelectorFromString("setPreferredImageVisibility:")
+        for appURL in applications {
+            let isDefault = appURL == defaultApp
+            let appName = FileManager.default.displayName(atPath: appURL.path)
+            let title = isDefault ? appName + L("（默认）", " (Default)") : appName
+            let item = NSMenuItem(title: title, action: #selector(MenuActionProxy.openWithAppAction(_:)), keyEquivalent: "")
+            item.target = target
+            item.representedObject = appURL
+            let icon = workspace.icon(forFile: appURL.path)
+            icon.size = NSSize(width: 16, height: 16)
+            icon.isTemplate = false
+            item.image = icon
+            // Use the public macOS 27 setter at runtime so older SDKs can still build the menu.
+            if item.responds(to: visibilitySetter) {
+                item.setValue(NSNumber(value: 1), forKey: "preferredImageVisibility") // .visible
+            }
+            submenu.addItem(item)
+            if isDefault, applications.count > 1 {
+                submenu.addItem(.separator())
+            }
+        }
+        return parent
     }
 
     private static func buildNewSubmenuItem(target: MenuActionProxy, destination: URL) -> NSMenuItem {
