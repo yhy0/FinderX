@@ -14,6 +14,7 @@ protocol ContextMenuActionHandler: AnyObject {
     func pasteIntoDirectory(_ directory: URL)
     func createNewItem(template: NewFileTemplate, in directory: URL)
     func renameItem(_ item: FileItem)
+    func batchRenameItems(_ items: [FileItem])
     func compressItems(_ items: [FileItem], immediately: Bool)
     func extractItems(_ items: [FileItem])
     func moveToTrashItems(_ items: [FileItem])
@@ -241,6 +242,15 @@ final class ContextMenuBuilder {
                 title: "重命名 (F2)",
                 symbol: "pencil",
                 action: #selector(MenuActionProxy.renameAction),
+                target: target
+            ))
+        }
+
+        if items.count > 1 {
+            menu.addItem(makeItem(
+                title: L("批量重命名…", "Batch Rename…"),
+                symbol: "pencil.line",
+                action: #selector(MenuActionProxy.batchRenameAction),
                 target: target
             ))
         }
@@ -557,6 +567,8 @@ private final class MenuActionProxy: NSObject {
         guard let dir = handler?.currentDirectory else { return }
         NSWorkspace.shared.open(dir)
     }
+    @objc func batchRenameAction() { handler?.batchRenameItems(items) }
+
     @objc func renameAction() {
         guard let item = items.first else { return }
         handler?.renameItem(item)

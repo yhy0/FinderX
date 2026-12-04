@@ -60,7 +60,9 @@ enum NewFileTemplate: CaseIterable {
 }
 
 struct FileTransferFailure: LocalizedError {
-    let completedURLs: [URL]
+    let report: FileTransferReport
+    var completedURLs: [URL] { report.destinations }
+    var isCancelled: Bool { (cause as? CocoaError)?.code == .userCancelled }
     let pendingSources: [URL]
     let failedSource: URL
     let destination: URL
@@ -150,8 +152,8 @@ enum FileOperations {
         return targetURL
     }
 
-    private static func validatedName(_ name: String) throws -> String {
-        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+    static func validatedName(_ name: String, trim: Bool = true) throws -> String {
+        let trimmed = trim ? name.trimmingCharacters(in: .whitespacesAndNewlines) : name
         guard !trimmed.isEmpty, trimmed != ".", trimmed != "..", !trimmed.contains("/"), !trimmed.contains("\0") else {
             throw NSError(domain: "FinderX", code: 2, userInfo: [
                 NSLocalizedDescriptionKey: L("请输入单个文件名。", "Enter a single file name.")
@@ -162,11 +164,9 @@ enum FileOperations {
 
     static func rename(url: URL, to newName: String) throws -> URL {
         let destination = url.deletingLastPathComponent().appendingPathComponent(try validatedName(newName))
-        if destination.standardizedFileURL.path == url.standardizedFileURL.path {
-            return url
-        }
-        try fm.moveItem(at: url, to: destination)
-        notifyChange(in: url.deletingLastPathComponent())
+        if destination.path.utf8.elementsEqual(url.path.utf8) { return url }
+        let change = FileChange(original: destination, current: url, identity: try FileIdentity(url))
+        _ = try BatchRenamePlan.relocate([change])
         return destination
     }
 
@@ -184,33 +184,46 @@ enum FileOperations {
     @discardableResult
     static func runTransfer(
         _ request: FileTransferRequest,
-        onProgress: @escaping @MainActor (Int) -> Void,
-        completion: @escaping @MainActor (Result<[URL], Error>) -> Void
+        control: FileOperationCancellation = FileOperationCancellation(),
+        resolveConflict: @escaping (FileConflict) -> FileConflictChoice = { _ in .keepBoth },
+        onProgress: @escaping @MainActor (FileTransferProgress) -> Void,
+        completion: @escaping @MainActor (Result<FileTransferReport, Error>) -> Void
     ) -> Bool {
         let cut = request.cut
         if let cut, !cut.clipboard.beginCutTransfer(changeCount: cut.changeCount) { return false }
-        let (urls, destination, copy) = (request.urls, request.destination, request.copy)
+        performMutation({
+            var lastUpdate = -Double.infinity
+            var lastFile: String?
+            return try FileTransfer.perform(request, control: control, resolveConflict: resolveConflict) { progress in
+                let now = ProcessInfo.processInfo.systemUptime
+                guard lastFile != progress.currentFile || now - lastUpdate >= 0.1 else { return }
+                lastUpdate = now
+                lastFile = progress.currentFile
+                DispatchQueue.main.async { onProgress(progress) }
+            }
+        }, completion: { result in
+            if let cut {
+                let remaining: [URL]
+                switch result {
+                case .success(let report): remaining = report.skipped
+                case .failure(let error): remaining = (error as? FileTransferFailure)?.pendingSources ?? request.urls
+                }
+                cut.clipboard.finishCutTransfer(changeCount: cut.changeCount, keeping: remaining)
+            }
+            completion(result)
+        })
+        return true
+    }
+
+    @MainActor
+    static func performMutation<Value>(
+        _ action: @escaping () throws -> Value,
+        completion: @escaping @MainActor (Result<Value, Error>) -> Void
+    ) {
         transferCount += 1
         transferQueue.async {
-            DispatchQueue.main.async { onProgress(0) }
-            var lastUpdate = ProcessInfo.processInfo.systemUptime
-            let result = Result {
-                try transfer(urls: urls, to: destination, copy: copy) { processed in
-                    let now = ProcessInfo.processInfo.systemUptime
-                    guard now - lastUpdate >= 0.1 else { return }
-                    lastUpdate = now
-                    DispatchQueue.main.async { onProgress(processed) }
-                }
-            }
+            let result = Result(catching: action)
             DispatchQueue.main.async {
-                if let cut {
-                    let remaining: [URL]
-                    switch result {
-                    case .success: remaining = []
-                    case .failure(let error): remaining = (error as? FileTransferFailure)?.pendingSources ?? urls
-                    }
-                    cut.clipboard.finishCutTransfer(changeCount: cut.changeCount, keeping: remaining)
-                }
                 completion(result)
                 transferCount -= 1
                 if transferCount == 0 {
@@ -220,7 +233,6 @@ enum FileOperations {
                 }
             }
         }
-        return true
     }
 
     @MainActor
@@ -233,51 +245,10 @@ enum FileOperations {
     static func transfer(
         urls: [URL], to destinationDirectory: URL, copy: Bool, onProgress: ((Int) -> Void)? = nil
     ) throws -> [URL] {
-        let stdDestDir = destinationDirectory.standardizedFileURL
-        var affectedDirectories: Set<URL> = [stdDestDir]
-        var completed: [(source: URL, destination: URL)] = []
-        defer { affectedDirectories.forEach { notifyChange(in: $0) } }
-
-        for (index, source) in urls.enumerated() {
-            defer { onProgress?(index + 1) }
-            let stdSource = source.standardizedFileURL
-            let sourceDirectory = stdSource.deletingLastPathComponent()
-            if stdDestDir.path == stdSource.path || stdDestDir.path.hasPrefix(stdSource.path + "/") {
-                continue
-            }
-            if !copy && sourceDirectory.path == stdDestDir.path {
-                continue
-            }
-
-            let rawDest = destinationDirectory.appendingPathComponent(source.lastPathComponent)
-            let destURL: URL
-            if fm.fileExists(atPath: rawDest.path) {
-                let ext = source.pathExtension
-                let base = ext.isEmpty ? source.lastPathComponent : source.deletingPathExtension().lastPathComponent
-                destURL = uniqueURL(in: destinationDirectory, baseName: base, ext: ext.isEmpty ? nil : ext)
-            } else {
-                destURL = rawDest
-            }
-
-            do {
-                if copy {
-                    try fm.copyItem(at: source, to: destURL)
-                } else {
-                    affectedDirectories.insert(sourceDirectory)
-                    try fm.moveItem(at: source, to: destURL)
-                }
-                completed.append((stdSource, destURL))
-            } catch {
-                let completedSources = Set(completed.map(\.source))
-                throw FileTransferFailure(
-                    completedURLs: completed.map(\.destination),
-                    pendingSources: urls.filter { !completedSources.contains($0.standardizedFileURL) },
-                    failedSource: source, destination: destinationDirectory, copy: copy, cause: error
-                )
-            }
-        }
-
-        return completed.map(\.destination)
+        try FileTransfer.perform(FileTransferRequest(urls: urls, destination: destinationDirectory, copy: copy),
+                                 control: FileOperationCancellation(), resolveConflict: { _ in .keepBoth }) {
+            onProgress?($0.processed)
+        }.destinations
     }
 
     static func moveToTrash(urls: [URL]) throws {

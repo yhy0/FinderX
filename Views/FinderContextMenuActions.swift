@@ -58,13 +58,22 @@ final class FinderContextMenuActions: ContextMenuActionHandler {
             alert.window.initialFirstResponder = field
             while alert.runModal() == .alertFirstButtonReturn {
                 do {
-                    _ = try FileOperations.rename(url: item.url, to: field.stringValue)
+                    let renamed = try FileOperations.rename(url: item.url, to: field.stringValue)
+                    if renamed.path != item.url.path, let identity = try? FileIdentity(renamed) {
+                        FileUndoHistory.shared.record(.rename, changes: [
+                            FileChange(original: item.url, current: renamed, identity: identity)
+                        ])
+                    }
                     return
                 } catch {
                     alert.informativeText = error.localizedDescription
                 }
             }
         }
+    }
+
+    func batchRenameItems(_ items: [FileItem]) {
+        withPane(selecting: items.map(\.url)) { $0.batchRenameItems(items) }
     }
 
     func compressItems(_ items: [FileItem], immediately: Bool) {

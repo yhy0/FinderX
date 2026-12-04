@@ -2,7 +2,7 @@ import AppKit
 import Foundation
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     private var mainWindowController: MainWindowController?
     private var singlePaneWindows: [SinglePaneWindowController] = []
 
@@ -307,6 +307,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         editMenu.addItem(withTitle: "复制", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
         let copyPathItem = editMenu.addItem(withTitle: "复制路径 (Copy Path)", action: #selector(menuCopyPath), keyEquivalent: "c")
         copyPathItem.keyEquivalentModifierMask = [.command, .option]
+        let transfers = fileMenu.addItem(withTitle: L("文件传输…", "File Transfers…"), action: #selector(menuFileTransfers), keyEquivalent: "")
+        transfers.target = self
         editMenu.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
         editMenu.addItem(.separator())
         editMenu.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
@@ -314,6 +316,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         mainMenu.addItem(editMenuItem)
 
         // View Menu
+        let undo = editMenu.addItem(withTitle: L("撤销", "Undo"), action: #selector(menuUndo), keyEquivalent: "z")
+        undo.target = self
+        editMenu.addItem(.separator())
         let viewMenuItem = NSMenuItem()
         let viewMenu = NSMenu(title: "显示")
         viewMenu.addItem(withTitle: "显示/隐藏侧边栏", action: #selector(menuToggleSidebar), keyEquivalent: "s")
@@ -366,6 +371,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func menuNewTextFile() {
         guard let pane = activePane else { return }
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem.action == #selector(menuUndo) {
+            if let editor = NSApp.keyWindow?.firstResponder as? NSTextView {
+                menuItem.title = L("撤销", "Undo")
+                return editor.undoManager?.canUndo == true
+            }
+            let title = FileUndoHistory.shared.actionTitle
+            menuItem.title = title ?? L("撤销", "Undo")
+            return title != nil
+        }
+        return true
+    }
+
+    @objc private func menuUndo() {
+        let window = NSApp.keyWindow
+        if let editor = window?.firstResponder as? NSTextView {
+            editor.undoManager?.undo()
+        } else {
+            FileUndoHistory.shared.undo(in: window)
+        }
+    }
+
+    @objc private func menuFileTransfers() {
+        TransferWindowController.shared.showWindow(nil)
+    }
+
         pane.createNewItem(template: .plainText, in: pane.currentDirectory)
     }
 

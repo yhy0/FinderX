@@ -115,7 +115,7 @@ final class FileOperationsTests: XCTestCase {
         let retry = try XCTUnwrap(FileOperations.pasteRequest(into: destination, clipboard: clipboard))
         let retryFinished = expectation(description: "Pending cut completes")
         XCTAssertTrue(FileOperations.runTransfer(retry, onProgress: { _ in }) { result in
-            XCTAssertEqual(try? result.get().map(\.lastPathComponent), ["second.txt", "last.txt"])
+            XCTAssertEqual(try? result.get().destinations.map(\.lastPathComponent), ["second.txt", "last.txt"])
             retryFinished.fulfill()
         })
         await fulfillment(of: [retryFinished], timeout: 4)
@@ -142,7 +142,7 @@ final class FileOperationsTests: XCTestCase {
         let completed = expectation(description: "Move completes")
         let idle = expectation(description: "Background transfers finish")
         XCTAssertTrue(FileOperations.runTransfer(request, onProgress: { _ in }) { result in
-            XCTAssertEqual(try? result.get().map(\.lastPathComponent), ["first.txt"])
+            XCTAssertEqual(try? result.get().destinations.map(\.lastPathComponent), ["first.txt"])
             completed.fulfill()
         })
         XCTAssertTrue(FileOperations.waitForTransfers { idle.fulfill() })
