@@ -22,6 +22,45 @@ final class FinderContextMenuTests: XCTestCase {
     }
 
     @MainActor
+    func testOpenWithMenuShowsApplicationIconsForFilesAndFolders() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("source.txt")
+        try Data("content".utf8).write(to: url)
+        let handler = FinderContextMenuActions(directory: directory) { _, _ in nil }
+
+        for targetURL in [url, directory] {
+            let item = try XCTUnwrap(FileItem(url: targetURL))
+            let workspace = NSWorkspace.shared
+            let defaultApp = try XCTUnwrap(workspace.urlForApplication(toOpen: targetURL))
+            let candidates = [defaultApp] + workspace.urlsForApplications(toOpen: targetURL)
+            let expectedPaths = Set(candidates.map { $0.standardizedFileURL.path })
+
+            let menu = ContextMenuBuilder.buildMenu(for: [item], handler: handler)
+            let submenu = try XCTUnwrap(menu.items.first { $0.title == L("打开方式", "Open With") }?.submenu)
+            let applicationItems = submenu.items.filter { !$0.isSeparatorItem }
+            let applicationPaths = try applicationItems.map {
+                try XCTUnwrap($0.representedObject as? URL).standardizedFileURL.path
+            }
+
+            XCTAssertEqual(applicationPaths.first, defaultApp.standardizedFileURL.path)
+            XCTAssertTrue(applicationItems.first?.title.hasSuffix(L("（默认）", " (Default)")) == true)
+            XCTAssertEqual(submenu.items.filter(\.isSeparatorItem).count, expectedPaths.count > 1 ? 1 : 0)
+            XCTAssertEqual(applicationPaths.count, expectedPaths.count)
+            XCTAssertEqual(Set(applicationPaths), expectedPaths)
+            for applicationItem in applicationItems {
+                let image = try XCTUnwrap(applicationItem.image)
+                XCTAssertTrue(image.isValid)
+                XCTAssertFalse(image.isTemplate)
+                if #available(macOS 27, *) {
+                    XCTAssertEqual(applicationItem.value(forKey: "preferredImageVisibility") as? NSNumber, 1)
+                }
+            }
+        }
+    }
+
+    @MainActor
     func testFinderBackgroundMenuHasFolderActionsWithoutWorkspaceControls() {
         let handler = FinderContextMenuActions(directory: FileManager.default.temporaryDirectory) { _, _ in nil }
         let menu = ContextMenuBuilder.buildMenu(for: [], handler: handler, openInFinderX: {})
