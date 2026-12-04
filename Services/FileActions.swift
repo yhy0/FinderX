@@ -1,8 +1,27 @@
 import AppKit
+import Carbon
 
 @MainActor
 enum FileActions {
     static let finderURL = URL(fileURLWithPath: "/System/Library/CoreServices/Finder.app", isDirectory: true)
+
+    private static let finderInfoScript = NSAppleScript(source: """
+    on showInfo(targets)
+        with timeout of 5 seconds
+            tell application id "com.apple.finder"
+                repeat with target in targets
+                    set {itemPath, linkName} to contents of target
+                    set targetItem to POSIX file itemPath as alias
+                    if linkName is not "" then
+                        set targetItem to item linkName of folder targetItem
+                    end if
+                    open information window of targetItem
+                end repeat
+                activate
+            end tell
+        end timeout
+    end showInfo
+    """)
 
     static func open(_ items: [FileItem], navigate: (URL) -> Void) {
         for item in items {
@@ -44,6 +63,51 @@ enum FileActions {
     static func openInFinder(_ urls: [URL]) {
         NSWorkspace.shared.open(urls, withApplicationAt: finderURL,
                                 configuration: NSWorkspace.OpenConfiguration(), completionHandler: nil)
+    }
+
+    static func showInfoInFinder(_ urls: [URL], relativeTo window: NSWindow? = nil) {
+        let files = urls.filter(\.isFileURL)
+        guard !files.isEmpty else { return }
+
+        let targets = NSAppleEventDescriptor.list()
+        for (index, url) in files.enumerated() {
+            let isLink = (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true
+            // Coercing a symlink to an AppleScript alias follows it. Ask Finder for the named entry in its parent.
+            let path = isLink ? url.deletingLastPathComponent().path : url.path
+            let linkName = isLink ? url.lastPathComponent.replacingOccurrences(of: ":", with: "/") : ""
+            let target = NSAppleEventDescriptor.list()
+            target.insert(NSAppleEventDescriptor(string: path), at: 1)
+            target.insert(NSAppleEventDescriptor(string: linkName), at: 2)
+            targets.insert(target, at: index + 1)
+        }
+        let arguments = NSAppleEventDescriptor.list()
+        arguments.insert(targets, at: 1)
+        let event = NSAppleEventDescriptor(eventClass: AEEventClass(kASAppleScriptSuite),
+                                           eventID: AEEventID(kASSubroutineEvent),
+                                           targetDescriptor: nil,
+                                           returnID: AEReturnID(kAutoGenerateReturnID),
+                                           transactionID: AETransactionID(kAnyTransactionID))
+        event.setParam(NSAppleEventDescriptor(string: "showinfo"), forKeyword: AEKeyword(keyASSubroutineName))
+        event.setParam(arguments, forKeyword: AEKeyword(keyDirectObject))
+
+        var scriptError: NSDictionary?
+        if finderInfoScript?.executeAppleEvent(event, error: &scriptError) != nil, scriptError == nil { return }
+
+        let alert = NSAlert()
+        alert.messageText = L("无法打开访达简介", "Couldn’t Open Finder Get Info")
+        if scriptError?[NSAppleScript.errorNumber] as? Int == Int(errAEEventNotPermitted) {
+            alert.informativeText = L("请在系统设置的「隐私与安全性 → 自动化」中允许 Finder X 控制访达。",
+                                      "Allow Finder X to control Finder under Privacy & Security → Automation in System Settings.")
+        } else if let message = scriptError?[NSAppleScript.errorMessage] as? String {
+            alert.informativeText = message
+        }
+        alert.addButton(withTitle: L("好", "OK"))
+        if let window, window.attachedSheet == nil {
+            alert.beginSheetModal(for: window)
+        } else {
+            NSApp.activate(ignoringOtherApps: true)
+            alert.runModal()
+        }
     }
 
     static func openFinderTrash() {

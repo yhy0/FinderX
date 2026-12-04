@@ -150,7 +150,7 @@ cat > "$APP_BUNDLE/Contents/Info.plist" << EOF
     <key>NSSupportsAutomaticGraphicsSwitching</key>
     <true/>
     <key>NSAppleEventsUsageDescription</key>
-    <string>Finder X 需要访达自动化权限来打开废纸篓，并在使用自定义右键菜单时识别当前文件夹。</string>
+    <string>Finder X 需要访达自动化权限来显示原生简介、打开废纸篓，并在使用自定义右键菜单时识别当前文件夹。</string>
 ${ICON_PLIST_ENTRY}
     <key>CFBundleDocumentTypes</key>
     <array>

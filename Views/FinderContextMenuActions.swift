@@ -93,8 +93,7 @@ final class FinderContextMenuActions: ContextMenuActionHandler {
 
     func showProperties(for urls: [URL]) {
         DispatchQueue.main.async {
-            NSApp.activate(ignoringOtherApps: true)
-            PropertiesPanel.show(for: urls, relativeTo: nil)
+            FileActions.showInfoInFinder(urls)
         }
     }
 
