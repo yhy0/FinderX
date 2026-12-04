@@ -121,6 +121,25 @@ final class FileWorkflowTests: XCTestCase {
         }
     }
 
+    func testDirectoryScanFindsNestedNamesWithoutSpotlightAndSignalsMoreResults() throws {
+        try withDirectories { source, _ in
+            let folder = source.appendingPathComponent("Nested", isDirectory: true)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+            for name in ["Café.md", "Cafe.txt", "unrelated.txt"] {
+                try Data().write(to: folder.appendingPathComponent(name))
+            }
+            let first = DirectoryNameSearch.scan(in: source, keyword: "cafe", types: [], limit: 1,
+                                                 control: FileOperationCancellation())
+            XCTAssertEqual(first.matches.count, 1)
+            XCTAssertTrue(first.hasMore)
+            let full = DirectoryNameSearch.scan(in: source, keyword: "cafe", types: [], limit: 10,
+                                                control: FileOperationCancellation())
+            XCTAssertEqual(Set(full.matches.map(\.lastPathComponent)), ["Café.md", "Cafe.txt"])
+            XCTAssertFalse(full.hasMore)
+            XCTAssertEqual(full.unreadable, 0)
+        }
+    }
+
     private func withDirectories(_ action: (URL, URL) throws -> Void) throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }

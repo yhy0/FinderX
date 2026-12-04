@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import UniformTypeIdentifiers
 
 struct SearchScopeOption {
     let title: String
@@ -49,6 +50,14 @@ final class SpotlightSearchPanel: NSPanel,
     private var isGatheringResults = false
     private var debounceTimer: Timer?
     private var outsideClickMonitor: Any?
+    private var diskSearch: FileOperationCancellation?
+    private var diskMode = false
+    private var spotlightOptions = (name: NSControl.StateValue.on, contents: NSControl.StateValue.on)
+    private let pageSize = 200
+    private var visibleLimit = 200
+    private var totalMatches: Int?
+    private var hasMoreResults = false
+    private var unreadableFolders = 0
 
     private let backdrop = GlassSurfaceView()
     private let searchField = NSSearchField()
@@ -59,6 +68,8 @@ final class SpotlightSearchPanel: NSPanel,
     private let kindPopup = NSPopUpButton()
     private let statusLabel = NSTextField(labelWithString: "")
     private let emptyLabel = NSTextField(labelWithString: "")
+    private let scanButton = NSButton()
+    private let moreButton = NSButton()
     private let scrollView = NSScrollView()
     private let tableView = SpotlightResultsTableView()
 
@@ -83,16 +94,21 @@ final class SpotlightSearchPanel: NSPanel,
             }
         }
 
-        var predicateFormat: String? {
+        var contentTypes: [UTType] {
             switch self {
-            case .all: return nil
-            case .folder: return "kMDItemContentTypeTree == 'public.folder'"
-            case .document: return "(kMDItemContentTypeTree == 'com.adobe.pdf' || kMDItemContentTypeTree == 'public.composite-content' || kMDItemContentTypeTree == 'org.openxmlformats.wordprocessingml.document')"
-            case .image: return "kMDItemContentTypeTree == 'public.image'"
-            case .code: return "(kMDItemContentTypeTree == 'public.source-code' || kMDItemContentTypeTree == 'public.plain-text')"
-            case .archive: return "kMDItemContentTypeTree == 'public.archive'"
-            case .application: return "kMDItemContentTypeTree == 'com.apple.application'"
+            case .all: return []
+            case .folder: return [.folder]
+            case .document: return [.pdf, .compositeContent, UTType("org.openxmlformats.wordprocessingml.document")].compactMap { $0 }
+            case .image: return [.image]
+            case .code: return [.sourceCode, .plainText]
+            case .archive: return [.archive]
+            case .application: return [.application]
             }
+        }
+
+        var predicate: NSPredicate? {
+            let predicates = contentTypes.map { NSPredicate(format: "kMDItemContentTypeTree == %@", $0.identifier) }
+            return predicates.count > 1 ? NSCompoundPredicate(orPredicateWithSubpredicates: predicates) : predicates.first
         }
     }
 
@@ -128,6 +144,7 @@ final class SpotlightSearchPanel: NSPanel,
     }
 
     func present(relativeTo parentWindow: NSWindow?, scopes: [SearchScopeOption], defaultScopeIndex: Int = 0) {
+        setDiskMode(false)
         self.scopes = scopes
         self.selectedScopeIndex = min(defaultScopeIndex, max(0, scopes.count - 1))
 
@@ -283,7 +300,18 @@ final class SpotlightSearchPanel: NSPanel,
         filters.alignment = .centerY
         filters.spacing = 8
         filters.setCustomSpacing(16, after: contentCheck)
-        for view in [searchField, scopePopup, filters, statusLabel, topDivider, scrollView, emptyLabel] {
+        scanButton.bezelStyle = .rounded
+        scanButton.controlSize = .small
+        scanButton.target = self
+        scanButton.action = #selector(toggleDiskSearch)
+        moreButton.bezelStyle = .rounded
+        moreButton.controlSize = .small
+        moreButton.target = self
+        moreButton.action = #selector(loadMoreResults)
+        moreButton.isHidden = true
+        let footer = NSStackView(views: [scanButton, moreButton])
+        footer.spacing = 8
+        for view in [searchField, scopePopup, filters, statusLabel, topDivider, scrollView, emptyLabel, footer] {
             view.translatesAutoresizingMaskIntoConstraints = false
             backdrop.addSubview(view)
         }
@@ -312,7 +340,9 @@ final class SpotlightSearchPanel: NSPanel,
             scrollView.topAnchor.constraint(equalTo: topDivider.bottomAnchor),
             scrollView.leadingAnchor.constraint(equalTo: backdrop.leadingAnchor),
             scrollView.trailingAnchor.constraint(equalTo: backdrop.trailingAnchor),
-            scrollView.bottomAnchor.constraint(equalTo: backdrop.bottomAnchor),
+            scrollView.bottomAnchor.constraint(equalTo: footer.topAnchor, constant: -6),
+            footer.leadingAnchor.constraint(equalTo: searchField.leadingAnchor),
+            footer.bottomAnchor.constraint(equalTo: backdrop.bottomAnchor, constant: -8),
 
             emptyLabel.centerXAnchor.constraint(equalTo: scrollView.centerXAnchor),
             emptyLabel.centerYAnchor.constraint(equalTo: scrollView.centerYAnchor)
@@ -335,6 +365,8 @@ final class SpotlightSearchPanel: NSPanel,
         contentCheck.title = L("内容", "Contents")
         kindLabel.stringValue = L("种类", "Kind")
         kindPopup.setAccessibilityLabel(kindLabel.stringValue)
+        updateSearchControls()
+        moreButton.title = L("显示更多", "Show More")
         for kind in KindFilter.allCases {
             kindPopup.item(at: kind.rawValue)?.title = kind.title
         }
@@ -346,28 +378,86 @@ final class SpotlightSearchPanel: NSPanel,
 
     // MARK: - Spotlight NSMetadataQuery
 
-    private func updateScopeSubtitle() {
-        let subtitle = scopes.indices.contains(selectedScopeIndex) ? scopes[selectedScopeIndex].subtitle : ""
-        if results.isEmpty {
-            statusLabel.stringValue = subtitle
+    private func updateSearchControls() {
+        scanButton.title = diskMode ? L("使用 Spotlight", "Use Spotlight") : L("递归扫描文件名", "Scan Filenames")
+        scanButton.toolTip = diskMode
+            ? L("返回按 Spotlight 索引搜索", "Return to Spotlight index search")
+            : L("扫描选定的文件夹。全局范围会切换到当前文件夹。", "Scan the selected folder. Global scope switches to the current folder.")
+        nameCheck.isEnabled = !diskMode
+        contentCheck.isEnabled = !diskMode
+    }
+
+    private func setDiskMode(_ enabled: Bool) {
+        guard diskMode != enabled else { return }
+        diskMode = enabled
+        if enabled {
+            spotlightOptions = (nameCheck.state, contentCheck.state)
+            nameCheck.state = .on
+            contentCheck.state = .off
         } else {
-            let count = isGatheringResults
-                ? L("正在搜索…（已找到 \(results.count) 项）", "Searching… (\(results.count) found)")
-                : L("找到 \(results.count) 项", "\(results.count) found")
-            statusLabel.stringValue = subtitle.isEmpty ? count : "\(count) · \(subtitle)"
+            nameCheck.state = spotlightOptions.name
+            contentCheck.state = spotlightOptions.contents
+        }
+        updateSearchControls()
+    }
+
+    @objc private func toggleDiskSearch() {
+        if !diskMode, scopes.indices.contains(selectedScopeIndex), scopes[selectedScopeIndex].scopeURL == nil,
+           let folderIndex = scopes.firstIndex(where: { $0.scopeURL != nil }) {
+            selectedScopeIndex = folderIndex
+            scopePopup.selectItem(at: folderIndex)
+        }
+        setDiskMode(!diskMode)
+        runSearch()
+    }
+
+    @objc private func loadMoreResults() {
+        visibleLimit += pageSize
+        if diskMode {
+            runSearch(resetLimit: false)
+        } else if let query = metadataQuery {
+            collectResults(from: query, emptyMessage: L("未找到匹配的文件", "No matching files"))
         }
     }
 
+    private func updateScopeSubtitle() {
+        let subtitle = scopes.indices.contains(selectedScopeIndex) ? scopes[selectedScopeIndex].subtitle : ""
+        var parts: [String] = []
+        if !results.isEmpty {
+            let count = results.count
+            if isGatheringResults {
+                parts.append(L("正在搜索…（已找到 \(count) 项）", "Searching… (\(count) found)"))
+            } else if hasMoreResults, let totalMatches {
+                parts.append(L("显示 \(count) / \(totalMatches) 项", "Showing \(count) of \(totalMatches)"))
+            } else if hasMoreResults {
+                parts.append(L("显示前 \(count) 项，还有更多", "Showing the first \(count), more available"))
+            } else {
+                parts.append(L("找到 \(count) 项", "\(count) found"))
+            }
+        }
+        if unreadableFolders > 0 {
+            parts.append(L("\(unreadableFolders) 个目录无法读取", "\(unreadableFolders) unreadable folders"))
+        }
+        if !subtitle.isEmpty { parts.append(subtitle) }
+        statusLabel.stringValue = parts.joined(separator: " · ")
+        statusLabel.toolTip = statusLabel.stringValue
+        moreButton.isHidden = !hasMoreResults || isGatheringResults
+    }
+
     private func showResults(_ items: [FileItem], emptyMessage: String) {
+        let selected = Set(selectedResults().map(\.url))
         results = items
         emptyLabel.stringValue = emptyMessage
         emptyLabel.isHidden = !items.isEmpty
         tableView.reloadData()
+        let retained = results.indices.filter { selected.contains(results[$0].url) }
+        tableView.selectRowIndexes(IndexSet(retained), byExtendingSelection: false)
         updateScopeSubtitle()
     }
 
     @objc private func filterOptionsChanged() {
         selectedScopeIndex = max(0, scopePopup.indexOfSelectedItem)
+        if scopes.indices.contains(selectedScopeIndex), scopes[selectedScopeIndex].scopeURL == nil { setDiskMode(false) }
         runSearch()
     }
 
@@ -425,6 +515,8 @@ final class SpotlightSearchPanel: NSPanel,
         debounceTimer?.invalidate()
         debounceTimer = nil
         isGatheringResults = false
+        diskSearch?.cancel()
+        diskSearch = nil
         if let q = metadataQuery {
             NotificationCenter.default.removeObserver(self, name: .NSMetadataQueryGatheringProgress, object: q)
             NotificationCenter.default.removeObserver(self, name: .NSMetadataQueryDidFinishGathering, object: q)
@@ -446,11 +538,21 @@ final class SpotlightSearchPanel: NSPanel,
         return predicates.count > 1 ? NSCompoundPredicate(orPredicateWithSubpredicates: predicates) : predicates.first
     }
 
-    private func runSearch() {
+    private func runSearch(resetLimit: Bool = true) {
         stopQuery()
+        if resetLimit { visibleLimit = pageSize }
+        totalMatches = nil
+        hasMoreResults = false
+        unreadableFolders = 0
         let keyword = searchField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !keyword.isEmpty else {
             showResults([], emptyMessage: L("输入关键词搜索文件", "Enter a keyword to search for files"))
+            return
+        }
+
+        let kindFilter = KindFilter(rawValue: kindPopup.indexOfSelectedItem) ?? .all
+        if diskMode, scopes.indices.contains(selectedScopeIndex), let folder = scopes[selectedScopeIndex].scopeURL {
+            runDiskSearch(in: folder, keyword: keyword, types: kindFilter.contentTypes, keepingResults: !resetLimit)
             return
         }
 
@@ -463,9 +565,7 @@ final class SpotlightSearchPanel: NSPanel,
 
         let query = NSMetadataQuery()
 
-        let kindFilter = KindFilter(rawValue: kindPopup.indexOfSelectedItem) ?? .all
-        if let kindFmt = kindFilter.predicateFormat {
-            let kindPred = NSPredicate(format: kindFmt)
+        if let kindPred = kindFilter.predicate {
             query.predicate = NSCompoundPredicate(andPredicateWithSubpredicates: [textPredicate, kindPred])
         } else {
             query.predicate = textPredicate
@@ -510,6 +610,28 @@ final class SpotlightSearchPanel: NSPanel,
         }
     }
 
+    private func runDiskSearch(in folder: URL, keyword: String, types: [UTType], keepingResults: Bool) {
+        let control = FileOperationCancellation()
+        diskSearch = control
+        isGatheringResults = true
+        if keepingResults {
+            updateScopeSubtitle()
+        } else {
+            showResults([], emptyMessage: L("正在扫描文件名…", "Scanning filenames…"))
+        }
+        DirectoryNameSearch.start(in: folder, keyword: keyword, types: types, limit: visibleLimit, control: control) { [weak self] result in
+            guard let self, self.diskSearch === control else { return }
+            self.isGatheringResults = false
+            self.hasMoreResults = result.hasMore
+            self.unreadableFolders = result.unreadable
+            let items = result.matches.compactMap { FileItem(url: $0) }
+            let empty = result.unreadable > 0
+                ? L("已扫描的目录中未找到匹配文件。部分目录无法读取。", "No matches in scanned folders. Some folders could not be read.")
+                : L("未找到匹配的文件名", "No matching filenames")
+            self.showResults(items, emptyMessage: empty)
+        }
+    }
+
     @objc private func queryDidGatherProgress(_ note: Notification) {
         guard let query = note.object as? NSMetadataQuery, query === metadataQuery else { return }
         collectResults(from: query, emptyMessage: L("正在搜索…", "Searching…"))
@@ -518,7 +640,7 @@ final class SpotlightSearchPanel: NSPanel,
     @objc private func queryDidFinish(_ note: Notification) {
         guard let query = note.object as? NSMetadataQuery, query === metadataQuery else { return }
         isGatheringResults = false
-        collectResults(from: query, emptyMessage: L("未找到匹配的文件", "No matching files"))
+        collectResults(from: query, emptyMessage: L("Spotlight 未找到匹配项。可按文件名扫描文件夹。", "Spotlight found no matches. Try scanning a folder by filename."))
     }
 
     private func collectResults(from query: NSMetadataQuery, emptyMessage: String) {
@@ -526,7 +648,9 @@ final class SpotlightSearchPanel: NSPanel,
         defer { query.enableUpdates() }
 
         var items: [FileItem] = []
-        let limit = min(query.resultCount, 200)
+        totalMatches = query.resultCount
+        hasMoreResults = query.resultCount > visibleLimit
+        let limit = min(query.resultCount, visibleLimit)
         items.reserveCapacity(limit)
 
         for i in 0..<limit {

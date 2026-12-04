@@ -481,7 +481,7 @@ final class SinglePaneWindowController: NSWindowController, NSWindowDelegate, NS
         let curDir = pane.currentDirectory
         let home = FileManager.default.homeDirectoryForCurrentUser
         let scopes: [SearchScopeOption] = [
-            SearchScopeOption(title: L("全局", "Global"), subtitle: L("所有允许访问的本地文件夹", "All accessible local folders"), scopeURL: nil),
+            SearchScopeOption(title: L("全局", "Global"), subtitle: L("Spotlight 已索引的本地位置", "Local locations indexed by Spotlight"), scopeURL: nil),
             SearchScopeOption(
                 title: L("当前目录 (\(curDir.lastPathComponent))", "Current Folder (\(curDir.lastPathComponent))"),
                 subtitle: curDir.path,
