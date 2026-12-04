@@ -1376,7 +1376,7 @@ final class FilePaneViewController: NSViewController,
     }
 
     func showProperties(for urls: [URL]) {
-        PropertiesPanel.show(for: urls, relativeTo: view.window)
+        FileActions.showInfoInFinder(urls, relativeTo: view.window)
     }
 
     func shareItems(_ items: [FileItem]) {
