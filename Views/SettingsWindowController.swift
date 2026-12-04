@@ -59,6 +59,7 @@ final class SettingsWindowController: NSWindowController {
 
     // Takeover & Permissions
     private let defaultViewerSwitch = NSSwitch()
+    private let folderHandlerButton = NSButton()
     private let defaultViewerStatusLabel = NSTextField(wrappingLabelWithString: "")
     private let singlePaneExternalSwitch = NSSwitch()
     private let finderRightClickSwitch = NSSwitch()
@@ -318,6 +319,9 @@ final class SettingsWindowController: NSWindowController {
 
         defaultViewerSwitch.target = self
         defaultViewerSwitch.action = #selector(defaultViewerChanged)
+        folderHandlerButton.target = self
+        folderHandlerButton.action = #selector(folderHandlerChanged)
+        folderHandlerButton.bezelStyle = .rounded
 
         singlePaneExternalSwitch.target = self
         singlePaneExternalSwitch.action = #selector(singlePaneExternalChanged)
@@ -361,6 +365,10 @@ final class SettingsWindowController: NSWindowController {
 
         let takeoverCard = makeCard(rows: [
             defaultViewerControls,
+            makeRow(title: L("默认打开文件夹的应用", "Default App for Folders"),
+                    subtitle: L("由 macOS 决定是否允许更改。也可在访达中使用「服务 → 在 Finder X 中打开」。",
+                                "macOS controls this association. You can also use Services → Open in Finder X from Finder."),
+                    control: folderHandlerButton),
             rightClickControls,
             makeRow(title: L("外部路径使用独立单分区窗口", "Open External Paths in Single-Pane Window"), subtitle: L("从其他 App 定位文件/目录时弹出独立单分区窗口并高亮目标，不覆盖主窗口布局", "Reveals external paths in a single-pane window without changing main panes"), control: singlePaneExternalSwitch),
             makeRow(title: L("首次使用引导", "Setup Guide"), subtitle: L("检查权限、默认文件管理器与外部窗口设置", "Review permissions, default file manager, and external window settings"), control: onboardingButton),
@@ -630,6 +638,9 @@ final class SettingsWindowController: NSWindowController {
         let viewerStatus = DefaultFileViewer.shared.status
         defaultViewerSwitch.state = viewerStatus.isRevealEnabled ? .on : .off
         defaultViewerStatusLabel.stringValue = viewerStatus.description
+        folderHandlerButton.title = viewerStatus.isFolderEnabled
+            ? L("恢复文件夹关联", "Restore Folder App")
+            : L("设为默认…", "Set as Default…")
         singlePaneExternalSwitch.state = s.openExternalPathsInSinglePane ? .on : .off
         updateFinderRightClickStatus()
         refreshFDAStatus()
@@ -773,7 +784,13 @@ final class SettingsWindowController: NSWindowController {
     }
 
     @objc private func defaultViewerChanged() {
-        changeDefaultViewer(enabled: defaultViewerSwitch.state == .on)
+        let enabled = defaultViewerSwitch.state == .on
+        changeSystemAssociation { try await $0.setRevealEnabled(enabled) }
+    }
+
+    @objc private func folderHandlerChanged() {
+        let enabled = !DefaultFileViewer.shared.status.isFolderEnabled
+        changeSystemAssociation { try await $0.setFolderEnabled(enabled) }
     }
 
     @objc private func singlePaneExternalChanged() {
@@ -820,21 +837,23 @@ final class SettingsWindowController: NSWindowController {
     }
 
     @objc private func restoreFinderDefaults() {
-        changeDefaultViewer(enabled: false)
+        changeSystemAssociation { try await $0.restoreDefaults() }
     }
 
-    private func changeDefaultViewer(enabled: Bool) {
+    private func changeSystemAssociation(_ change: @escaping (DefaultFileViewer) async throws -> Void) {
         guard !changingFolderHandler else { return }
         changingFolderHandler = true
         defaultViewerSwitch.isEnabled = false
+        folderHandlerButton.isEnabled = false
         Task {
             defer {
                 changingFolderHandler = false
                 defaultViewerSwitch.isEnabled = true
+                folderHandlerButton.isEnabled = true
                 syncFromSettings()
             }
             do {
-                try await DefaultFileViewer.shared.setEnabled(enabled)
+                try await change(DefaultFileViewer.shared)
             } catch {
                 let alert = NSAlert()
                 alert.messageText = L("默认文件管理器设置未完成", "Couldn’t finish changing the default file manager")
