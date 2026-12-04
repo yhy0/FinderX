@@ -38,6 +38,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             self, selector: #selector(applyAppearance), name: .appSettingsDidChange, object: nil
         )
         if mainWindowController == nil { setupMainMenu() }
+        NSApp.servicesProvider = self
         FinderRightClickMenu.shared.openPane = { [weak self] directory, selection in
             self?.openFinderMenuPane(directory: directory, selecting: selection)
         }
@@ -140,6 +141,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
     func application(_ application: NSApplication, open urls: [URL]) {
         // Launch Services and NSFileViewer both deliver Open Documents. Browse directories and reveal files.
+        openExternalURLs(urls, as: .open)
+    }
+
+    @objc(openItemsInFinderX:userData:error:)
+    func openItemsInFinderX(_ pasteboard: NSPasteboard, userData: String?, error: AutoreleasingUnsafeMutablePointer<NSString?>) {
+        let urls = (pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]) ?? []
+        guard !urls.isEmpty else {
+            error.pointee = L("没有可打开的文件或文件夹。", "There are no files or folders to open.") as NSString
+            return
+        }
         openExternalURLs(urls, as: .open)
     }
 
@@ -296,6 +307,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         fileMenu.addItem(withTitle: "在终端中打开", action: #selector(menuOpenTerminal), keyEquivalent: "t")
         fileMenu.addItem(withTitle: "在编辑器打开", action: #selector(menuOpenEditor), keyEquivalent: "e")
         fileMenu.addItem(.separator())
+        let transfers = fileMenu.addItem(withTitle: L("文件传输…", "File Transfers…"), action: #selector(menuFileTransfers), keyEquivalent: "")
+        transfers.target = self
         fileMenu.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         fileMenuItem.submenu = fileMenu
         mainMenu.addItem(fileMenuItem)
@@ -303,12 +316,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         // Edit Menu
         let editMenuItem = NSMenuItem()
         let editMenu = NSMenu(title: "编辑")
+        let undo = editMenu.addItem(withTitle: L("撤销", "Undo"), action: #selector(menuUndo), keyEquivalent: "z")
+        undo.target = self
+        editMenu.addItem(.separator())
         editMenu.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
         editMenu.addItem(withTitle: "复制", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
         let copyPathItem = editMenu.addItem(withTitle: "复制路径 (Copy Path)", action: #selector(menuCopyPath), keyEquivalent: "c")
         copyPathItem.keyEquivalentModifierMask = [.command, .option]
-        let transfers = fileMenu.addItem(withTitle: L("文件传输…", "File Transfers…"), action: #selector(menuFileTransfers), keyEquivalent: "")
-        transfers.target = self
         editMenu.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
         editMenu.addItem(.separator())
         editMenu.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
@@ -316,9 +330,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         mainMenu.addItem(editMenuItem)
 
         // View Menu
-        let undo = editMenu.addItem(withTitle: L("撤销", "Undo"), action: #selector(menuUndo), keyEquivalent: "z")
-        undo.target = self
-        editMenu.addItem(.separator())
         let viewMenuItem = NSMenuItem()
         let viewMenu = NSMenu(title: "显示")
         viewMenu.addItem(withTitle: "显示/隐藏侧边栏", action: #selector(menuToggleSidebar), keyEquivalent: "s")
@@ -360,17 +371,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         return mainWindowController?.quadGridVC.activePane ?? singlePaneWindows.last?.pane
     }
 
-    @objc private func menuOpenSettings() {
-        SettingsWindowController.shared.showSettings()
-    }
-
-    @objc private func menuNewFolder() {
-        guard let pane = activePane else { return }
-        pane.createNewItem(template: .folder, in: pane.currentDirectory)
-    }
-
-    @objc private func menuNewTextFile() {
-        guard let pane = activePane else { return }
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         if menuItem.action == #selector(menuUndo) {
             if let editor = NSApp.keyWindow?.firstResponder as? NSTextView {
@@ -397,6 +397,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         TransferWindowController.shared.showWindow(nil)
     }
 
+    @objc private func menuOpenSettings() {
+        SettingsWindowController.shared.showSettings()
+    }
+
+    @objc private func menuNewFolder() {
+        guard let pane = activePane else { return }
+        pane.createNewItem(template: .folder, in: pane.currentDirectory)
+    }
+
+    @objc private func menuNewTextFile() {
+        guard let pane = activePane else { return }
         pane.createNewItem(template: .plainText, in: pane.currentDirectory)
     }
 

@@ -19,6 +19,7 @@ let package = Package(
                 "README.md",
                 "LICENSE",
                 "Resources/AppIcon.png",
+                "Resources/zh_CN.lproj",
                 "Tests",
                 "Extensions",
                 "Finder X.app"

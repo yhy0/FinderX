@@ -43,6 +43,8 @@ macOS 会用代码签名的指定要求识别更新前后的应用。临时签�
 
 当前发布使用临时签名，Bundle ID 固定为 `com.local.FinderX`。遇到无法读取的工作目录时，分区显示系统返回的错误，并提供原生文件夹选择器。用 `codesign -d -r - "Finder X.app"` 可以对照各版的指定要求。
 
+「系统」设置可以分别更改「在访达中显示」与普通文件夹打开的系统关联。Finder X 安装到应用程序目录后，可在访达选中文件或文件夹，再通过「服务 → 在 Finder X 中打开」进入工作区。这个入口同样适用于 macOS 拒绝更改文件夹关联的机器。
+
 参考 [Apple 代码签名指定要求说明](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements/)。
 
 ## 空格预览和回归测试

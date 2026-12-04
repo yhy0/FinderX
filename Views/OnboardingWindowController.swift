@@ -301,7 +301,7 @@ final class OnboardingWindowController: NSWindowController, NSWindowDelegate {
                 syncState()
             }
             do {
-                try await DefaultFileViewer.shared.setEnabled(enabled)
+                try await DefaultFileViewer.shared.setRevealEnabled(enabled)
             } catch {
                 guard let window, window.isVisible else { return }
                 let alert = NSAlert()

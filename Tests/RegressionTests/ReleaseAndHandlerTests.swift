@@ -51,8 +51,9 @@ final class ReleaseAndHandlerTests: XCTestCase {
         defer { fixture.removePreferences() }
         fixture.folder.acceptsChanges = false
 
+        try await fixture.viewer.setRevealEnabled(true)
         do {
-            try await fixture.viewer.setEnabled(true)
+            try await fixture.viewer.setFolderEnabled(true)
             XCTFail("The folder handler did not change")
         } catch {
             XCTAssertTrue(fixture.viewer.status.isRevealEnabled)
@@ -61,12 +62,25 @@ final class ReleaseAndHandlerTests: XCTestCase {
         }
 
         fixture.folder.acceptsChanges = true
-        try await fixture.viewer.setEnabled(true)
+        try await fixture.viewer.setRevealEnabled(true)
+        try await fixture.viewer.setFolderEnabled(true)
         XCTAssertTrue(fixture.viewer.status.isRevealEnabled)
         XCTAssertEqual(fixture.viewer.status.folder, fixture.bundleID)
 
-        try await fixture.viewer.setEnabled(false)
+        try await fixture.viewer.restoreDefaults()
         XCTAssertEqual(fixture.viewer.status.folder, "com.apple.finder")
+        XCTAssertEqual(fixture.viewer.status.reveal, "com.example.OtherViewer")
+    }
+
+    @MainActor
+    func testRevealAndFolderControlsChangeOnlyTheirOwnAssociation() async throws {
+        let fixture = ViewerFixture(folder: "com.apple.finder", reveal: "com.example.OtherViewer")
+        defer { fixture.removePreferences() }
+        try await fixture.viewer.setRevealEnabled(true)
+        XCTAssertEqual(fixture.viewer.status.folder, "com.apple.finder")
+        try await fixture.viewer.setFolderEnabled(true)
+        try await fixture.viewer.setRevealEnabled(false)
+        XCTAssertTrue(fixture.viewer.status.isFolderEnabled)
         XCTAssertEqual(fixture.viewer.status.reveal, "com.example.OtherViewer")
     }
 
@@ -78,12 +92,13 @@ final class ReleaseAndHandlerTests: XCTestCase {
             NSUnderlyingErrorKey: NSError(domain: NSOSStatusErrorDomain, code: -50)
         ])
 
-        try await fixture.viewer.setEnabled(true)
+        try await fixture.viewer.setRevealEnabled(true)
+        try await fixture.viewer.setFolderEnabled(true)
         XCTAssertTrue(fixture.viewer.status.isRevealEnabled)
         XCTAssertTrue(fixture.viewer.status.folderChangeRejected)
         XCTAssertEqual(fixture.viewer.status.folder, "com.apple.finder")
 
-        try await fixture.viewer.setEnabled(false)
+        try await fixture.viewer.restoreDefaults()
         XCTAssertFalse(fixture.viewer.status.folderChangeRejected)
         XCTAssertEqual(fixture.viewer.status.reveal, "com.example.OtherViewer")
     }
@@ -94,8 +109,9 @@ final class ReleaseAndHandlerTests: XCTestCase {
         defer { fixture.removePreferences() }
         fixture.folder.writeError = CocoaError(.userCancelled)
 
+        try await fixture.viewer.setRevealEnabled(true)
         do {
-            try await fixture.viewer.setEnabled(true)
+            try await fixture.viewer.setFolderEnabled(true)
             XCTFail("A cancelled change should be reported")
         } catch {
             XCTAssertTrue(fixture.viewer.status.isRevealEnabled)
@@ -107,10 +123,11 @@ final class ReleaseAndHandlerTests: XCTestCase {
     func testRestoreKeepsChangesMadeByAnotherAppAndRemovesFormerlyUnsetRevealOverride() async throws {
         let fixture = ViewerFixture(folder: "com.apple.finder", reveal: nil)
         defer { fixture.removePreferences() }
-        try await fixture.viewer.setEnabled(true)
+        try await fixture.viewer.setRevealEnabled(true)
+        try await fixture.viewer.setFolderEnabled(true)
 
         fixture.folder.value = "com.example.NewFolderHandler"
-        try await fixture.viewer.setEnabled(false)
+        try await fixture.viewer.restoreDefaults()
 
         XCTAssertEqual(fixture.viewer.status.folder, "com.example.NewFolderHandler")
         XCTAssertNil(fixture.viewer.status.reveal)
@@ -120,11 +137,12 @@ final class ReleaseAndHandlerTests: XCTestCase {
     func testFailedRestoreKeepsOriginalAssociationForRetry() async throws {
         let fixture = ViewerFixture(folder: "com.example.OriginalFolderHandler", reveal: nil)
         defer { fixture.removePreferences() }
-        try await fixture.viewer.setEnabled(true)
+        try await fixture.viewer.setRevealEnabled(true)
+        try await fixture.viewer.setFolderEnabled(true)
         fixture.folder.acceptsChanges = false
 
         do {
-            try await fixture.viewer.setEnabled(false)
+            try await fixture.viewer.restoreDefaults()
             XCTFail("The folder handler did not restore")
         } catch {
             XCTAssertEqual(fixture.viewer.status.folder, fixture.bundleID)
@@ -132,7 +150,7 @@ final class ReleaseAndHandlerTests: XCTestCase {
         }
 
         fixture.folder.acceptsChanges = true
-        try await fixture.viewer.setEnabled(false)
+        try await fixture.viewer.restoreDefaults()
         XCTAssertEqual(fixture.viewer.status.folder, "com.example.OriginalFolderHandler")
     }
 }

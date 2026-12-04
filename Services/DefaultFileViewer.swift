@@ -68,6 +68,8 @@ final class DefaultFileViewer {
             bundleIDsMatch(reveal, bundleID)
         }
 
+        var isFolderEnabled: Bool { bundleIDsMatch(folder, bundleID) }
+
         @MainActor var description: String {
             let revealName = DefaultFileViewer.displayName(reveal, ownBundleID: bundleID)
             let folderName = DefaultFileViewer.displayName(folder, ownBundleID: bundleID)
@@ -166,31 +168,52 @@ final class DefaultFileViewer {
                folderChangeRejected: folderChangeRejected)
     }
 
-    func setEnabled(_ enabled: Bool) async throws {
-        guard !changing else {
-            throw ChangeError(errorDescription: L("正在更新默认文件管理器。", "The default file manager is being updated."))
-        }
-        changing = true
+    func setRevealEnabled(_ enabled: Bool) async throws {
+        try beginChange()
         defer { changing = false }
-        folderChangeRejected = false
+        try await change(reveal, enabled: enabled)
+    }
 
+    func setFolderEnabled(_ enabled: Bool) async throws {
+        try beginChange()
+        defer { changing = false }
+        try await changeFolder(enabled)
+    }
+
+    func restoreDefaults() async throws {
+        try beginChange()
+        defer { changing = false }
         var failures: [String] = []
         do {
-            try await change(reveal, enabled: enabled)
+            try await change(reveal, enabled: false)
         } catch {
             failures.append(L("在访达中显示：\(error.localizedDescription)", "Show in Finder: \(error.localizedDescription)"))
         }
+        do {
+            try await changeFolder(false)
+        } catch {
+            failures.append(L("打开文件夹：\(error.localizedDescription)", "Open Folders: \(error.localizedDescription)"))
+        }
+        if !failures.isEmpty {
+            throw ChangeError(errorDescription: failures.joined(separator: "\n"))
+        }
+    }
+
+    private func beginChange() throws {
+        guard !changing else {
+            throw ChangeError(errorDescription: L("正在更新系统关联。", "System associations are being updated."))
+        }
+        changing = true
+    }
+
+    private func changeFolder(_ enabled: Bool) async throws {
+        folderChangeRejected = false
         do {
             try await change(folder, enabled: enabled) {
                 if !enabled { try cleanLegacyFolderOverrides(bundleID) }
             }
         } catch where enabled && Self.isRejectedFolderChange(error) {
             folderChangeRejected = true
-        } catch {
-            failures.append(L("打开文件夹：\(error.localizedDescription)", "Open Folders: \(error.localizedDescription)"))
-        }
-        if !failures.isEmpty {
-            throw ChangeError(errorDescription: failures.joined(separator: "\n"))
         }
     }
 

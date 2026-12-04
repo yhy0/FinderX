@@ -25,6 +25,7 @@ rm -rf "$APP_BUNDLE"
 mkdir -p "$APP_BUNDLE/Contents/MacOS"
 mkdir -p "$APP_BUNDLE/Contents/Resources"
 cp -R "$PROJECT_DIR/Resources/CodeHighlight" "$PROJECT_DIR/Resources/Markdown" "$APP_BUNDLE/Contents/Resources/"
+cp -R "$PROJECT_DIR/Resources/zh_CN.lproj" "$APP_BUNDLE/Contents/Resources/"
 
 prepare_extension() {
     local bundle="$1"
@@ -152,6 +153,26 @@ cat > "$APP_BUNDLE/Contents/Info.plist" << EOF
     <key>NSAppleEventsUsageDescription</key>
     <string>Finder X 需要访达自动化权限来显示原生简介、打开废纸篓，并在使用自定义右键菜单时识别当前文件夹。</string>
 ${ICON_PLIST_ENTRY}
+    <key>NSServices</key>
+    <array>
+        <dict>
+            <key>NSMenuItem</key>
+            <dict>
+                <key>default</key>
+                <string>Open in Finder X</string>
+            </dict>
+            <key>NSMessage</key>
+            <string>openItemsInFinderX</string>
+            <key>NSPortName</key>
+            <string>Finder X</string>
+            <key>NSRequiredContext</key>
+            <dict/>
+            <key>NSSendFileTypes</key>
+            <array>
+                <string>public.item</string>
+            </array>
+        </dict>
+    </array>
     <key>CFBundleDocumentTypes</key>
     <array>
         <dict>
