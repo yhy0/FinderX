@@ -192,9 +192,16 @@ ${ICON_PLIST_ENTRY}
 </plist>
 EOF
 
-codesign --force --sign - --entitlements "$QL_SOURCE/Preview.entitlements" "$QL_BUNDLE"
-codesign --force --sign - --entitlements "$QL_SOURCE/Preview.entitlements" "$MD_BUNDLE"
-codesign --force --sign - "$APP_BUNDLE"
+# Apple Events are used for the Finder menu and Trash. Hardened Runtime requires
+# the automation entitlement to retain those features in Developer ID builds.
+SIGNING_IDENTITY="${SIGNING_IDENTITY:--}"
+SIGNING_OPTIONS=(--force --sign "$SIGNING_IDENTITY")
+if [[ "$SIGNING_IDENTITY" != "-" ]]; then
+    SIGNING_OPTIONS+=(--options runtime --timestamp)
+fi
+codesign "${SIGNING_OPTIONS[@]}" --entitlements "$QL_SOURCE/Preview.entitlements" "$QL_BUNDLE"
+codesign "${SIGNING_OPTIONS[@]}" --entitlements "$QL_SOURCE/Preview.entitlements" "$MD_BUNDLE"
+codesign "${SIGNING_OPTIONS[@]}" --entitlements "$PROJECT_DIR/Resources/FinderX.entitlements" "$APP_BUNDLE"
 codesign --verify --deep --strict "$APP_BUNDLE"
 
 echo "Done! App bundle created at: $APP_BUNDLE"
