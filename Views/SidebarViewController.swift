@@ -21,6 +21,7 @@ private final class SidebarTableView: NSTableView {
 
 final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTableViewDelegate {
     var onSelectURL: ((URL) -> Void)?
+    var onShowSpace: ((URL) -> Void)?
     var onSelectRecents: (() -> Void)?
     var onSelectTag: ((FinderTag) -> Void)?
     var onOpenAirDrop: (() -> Void)?
@@ -1033,6 +1034,13 @@ extension SidebarViewController: NSMenuDelegate {
         openItem.representedObject = url
         menu.addItem(openItem)
 
+        if onShowSpace != nil {
+            let usage = NSMenuItem(title: L("查看空间用量", "Show Space Usage"), action: #selector(contextShowSpace(_:)), keyEquivalent: "")
+            usage.target = self
+            usage.representedObject = url
+            menu.addItem(usage)
+        }
+
         let copyPathItem = NSMenuItem(title: L("复制路径 (Copy Path)", "Copy Path"), action: #selector(contextCopyPath(_:)), keyEquivalent: "")
         copyPathItem.target = self
         copyPathItem.representedObject = url
@@ -1079,6 +1087,11 @@ extension SidebarViewController: NSMenuDelegate {
             syncItem.target = self
             menu.addItem(syncItem)
         }
+    }
+
+    @objc private func contextShowSpace(_ sender: NSMenuItem) {
+        guard let url = sender.representedObject as? URL else { return }
+        onShowSpace?(url)
     }
 
     @objc private func contextOpen(_ sender: NSMenuItem) {

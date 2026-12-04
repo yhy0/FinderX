@@ -151,6 +151,26 @@ final class FilePaneViewController: NSViewController,
         }
     }
 
+    enum BrowsingMode: CaseIterable {
+        case list, thumbnails, space
+
+        var title: String {
+            switch self {
+            case .list: return L("列表", "List")
+            case .thumbnails: return L("缩略图", "Thumbnails")
+            case .space: return L("空间用量", "Space Usage")
+            }
+        }
+
+        var symbol: String {
+            switch self {
+            case .list: return "list.bullet"
+            case .thumbnails: return "square.grid.2x2"
+            case .space: return "chart.bar.xaxis"
+            }
+        }
+    }
+
     private static let columns: [(type: FileSortColumn, width: CGFloat, minimumWidth: CGFloat)] = [
         (.name, 220, 120),
         (.dateModified, 125, 90),
@@ -167,8 +187,13 @@ final class FilePaneViewController: NSViewController,
     let paneIndex: Int
     var onActivate: ((FilePaneViewController) -> Void)?
     var onDirectoryChanged: ((FilePaneViewController, URL) -> Void)?
+    var onInspectionChanged: ((FilePaneViewController) -> Void)?
     var onCycleNextPane: ((FilePaneViewController) -> Void)?
 
+    private(set) var browsingMode: BrowsingMode = .list
+    let spaceAnalysis = PaneSpaceAnalysis()
+    private var thumbnails: PaneThumbnailsView?
+    private var spaceView: PaneSpaceView?
     private(set) var paneMode: PaneMode
     private(set) var currentDirectory: URL
     private(set) var sortColumn: FileSortColumn = .dateModified
@@ -227,6 +252,8 @@ final class FilePaneViewController: NSViewController,
     private let breadcrumbBar = BreadcrumbBarView()
     private let filterToggleButton = NSButton()
     private let moreButton = NSButton()
+    private let browsingButton = NSButton()
+    private let spaceButton = NSButton()
     private let filterField = NSSearchField()
     private let navSeparator = NSBox()
 
@@ -264,6 +291,13 @@ final class FilePaneViewController: NSViewController,
         setupLayout()
         setupOutlineView()
         setupNotifications()
+        spaceAnalysis.onChange = { [weak self] in
+            guard let self else { return }
+            if self.browsingMode == .space {
+                self.spaceView?.display(directory: self.currentDirectory, analysis: self.spaceAnalysis)
+            }
+            self.onInspectionChanged?(self)
+        }
         if Self.containsHiddenURL(initialSelection) {
             showHiddenFiles = true
         }
@@ -293,6 +327,8 @@ final class FilePaneViewController: NSViewController,
         configureIconButton(filterToggleButton, symbol: "magnifyingglass", tooltip: "过滤当前目录 (⌘F)", action: #selector(toggleFilterField))
         configureIconButton(moreButton, symbol: "ellipsis", tooltip: "当前目录更多操作", action: #selector(showMoreMenu(_:)))
 
+        configureIconButton(browsingButton, symbol: browsingMode.symbol, tooltip: L("当前分区视图", "Pane View"),
+                            action: #selector(showBrowsingMenu(_:)))
         breadcrumbBar.translatesAutoresizingMaskIntoConstraints = false
         breadcrumbBar.onNavigate = { [weak self] url in
             self?.navigate(to: url)
@@ -314,6 +350,7 @@ final class FilePaneViewController: NSViewController,
         navBar.addSubview(breadcrumbBar)
         navBar.addSubview(filterField)
         navBar.addSubview(filterToggleButton)
+        navBar.addSubview(browsingButton)
         navBar.addSubview(moreButton)
 
         navSeparator.boxType = .separator
@@ -344,7 +381,17 @@ final class FilePaneViewController: NSViewController,
         chooseFolderButton.target = self
         chooseFolderButton.action = #selector(chooseDirectory)
         chooseFolderButton.isHidden = true
-        let statusContent = NSStackView(views: [statusLabel, chooseFolderButton])
+        spaceButton.title = L("空间", "Space")
+        spaceButton.bezelStyle = .inline
+        spaceButton.controlSize = .small
+        spaceButton.image = NSImage(systemSymbolName: "chart.bar.xaxis", accessibilityDescription: nil)
+        spaceButton.imagePosition = .imageLeading
+        spaceButton.font = .systemFont(ofSize: 10, weight: .medium)
+        spaceButton.toolTip = L("分析当前文件夹的空间用量", "Analyze this folder’s space usage")
+        spaceButton.target = self
+        spaceButton.action = #selector(toggleSpaceView)
+        spaceButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+        let statusContent = NSStackView(views: [statusLabel, chooseFolderButton, spaceButton])
         statusContent.alignment = .centerY
         statusContent.translatesAutoresizingMaskIntoConstraints = false
 
@@ -381,7 +428,11 @@ final class FilePaneViewController: NSViewController,
             moreButton.centerYAnchor.constraint(equalTo: navBar.centerYAnchor),
             moreButton.widthAnchor.constraint(equalToConstant: 20),
 
-            filterToggleButton.trailingAnchor.constraint(equalTo: moreButton.leadingAnchor, constant: -4),
+            browsingButton.trailingAnchor.constraint(equalTo: moreButton.leadingAnchor, constant: -4),
+            browsingButton.centerYAnchor.constraint(equalTo: navBar.centerYAnchor),
+            browsingButton.widthAnchor.constraint(equalToConstant: 20),
+
+            filterToggleButton.trailingAnchor.constraint(equalTo: browsingButton.leadingAnchor, constant: -4),
             filterToggleButton.centerYAnchor.constraint(equalTo: navBar.centerYAnchor),
             filterToggleButton.widthAnchor.constraint(equalToConstant: 20),
 
@@ -491,17 +542,20 @@ final class FilePaneViewController: NSViewController,
             self.goUp()
             self.focusTable()
         }
-        outlineView.onFileCommand = { [weak self] command in
-            guard let self else { return }
-            let selected = self.selectedFileItems()
-            switch command {
-            case .cut:
-                if !selected.isEmpty { self.cutItems(selected) }
-            case .copy:
-                if !selected.isEmpty { self.copyItems(selected) }
-            case .paste: self.pasteIntoDirectory(self.currentDirectory)
-            case .information: self.showProperties(for: selected.isEmpty ? [self.currentDirectory] : selected.map(\.url))
-            }
+        outlineView.onFileCommand = { [weak self] command in self?.runFileCommand(command) }
+    }
+
+    private func runFileCommand(_ command: FileOutlineView.FileCommand) {
+        let selected = selectedFileItems()
+        switch command {
+        case .cut:
+            if !selected.isEmpty { cutItems(selected) }
+        case .copy:
+            if !selected.isEmpty { copyItems(selected) }
+        case .paste:
+            pasteIntoDirectory(currentDirectory)
+        case .information:
+            showProperties(for: selected.isEmpty ? [currentDirectory] : selected.map(\.url))
         }
     }
 
@@ -521,6 +575,14 @@ final class FilePaneViewController: NSViewController,
         NotificationCenter.default.addObserver(
             self, selector: #selector(filterWindowDidResignKey(_:)), name: NSWindow.didResignKeyNotification, object: nil
         )
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(spaceContentsChanged(_:)), name: .directoryContentsDidChange, object: nil
+        )
+    }
+
+    @objc private func spaceContentsChanged(_ note: Notification) {
+        guard let directory = note.object as? URL else { return }
+        spaceAnalysis.invalidate(containing: directory)
     }
 
     @objc private func settingsDidChange() {
@@ -532,6 +594,7 @@ final class FilePaneViewController: NSViewController,
         }
         breadcrumbBar.refreshLocalization()
         filterField.placeholderString = L("筛选文件名", "Filter by Name")
+        spaceButton.title = L("空间", "Space")
         updateFilterButton()
         updateStatusBar()
         outlineView.reloadData()
@@ -551,12 +614,207 @@ final class FilePaneViewController: NSViewController,
         let opacity: CGFloat = isActivePane ? 1.0 : 0.80
         navBar.alphaValue = opacity
         scrollView.alphaValue = opacity
+        thumbnails?.alphaValue = opacity
+        spaceView?.alphaValue = opacity
         statusBar.alphaValue = opacity
         breadcrumbBar.setActive(isActivePane)
     }
 
     func focusTable() {
-        view.window?.makeFirstResponder(outlineView)
+        let responder: NSResponder
+        switch browsingMode {
+        case .list: responder = outlineView
+        case .thumbnails: responder = thumbnails?.firstResponder ?? outlineView
+        case .space: responder = spaceView?.firstResponder ?? outlineView
+        }
+        view.window?.makeFirstResponder(responder)
+    }
+
+    @objc private func showBrowsingMenu(_ sender: NSButton) {
+        onActivate?(self)
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        for (index, mode) in BrowsingMode.allCases.enumerated() {
+            let item = NSMenuItem(title: mode.title, action: #selector(chooseBrowsingMode(_:)), keyEquivalent: "")
+            item.image = NSImage(systemSymbolName: mode.symbol, accessibilityDescription: nil)
+            item.target = self
+            item.tag = index
+            item.state = browsingMode == mode ? .on : .off
+            if mode == .space {
+                if case .directory = paneMode { item.isEnabled = true }
+                else { item.isEnabled = false }
+            }
+            menu.addItem(item)
+        }
+        menu.popUp(positioning: nil, at: CGPoint(x: 0, y: sender.bounds.height + 2), in: sender)
+    }
+
+    @objc private func chooseBrowsingMode(_ sender: NSMenuItem) {
+        guard BrowsingMode.allCases.indices.contains(sender.tag) else { return }
+        setBrowsingMode(BrowsingMode.allCases[sender.tag])
+    }
+
+    @objc private func toggleSpaceView() {
+        if browsingMode == .space { setBrowsingMode(.list) }
+        else { showSpaceUsage() }
+    }
+
+    func showSpaceUsage() {
+        guard case .directory = paneMode else { return }
+        onActivate?(self)
+        setBrowsingMode(.space)
+    }
+
+    func revealInList(_ url: URL) {
+        setBrowsingMode(.list)
+        navigate(to: url.deletingLastPathComponent(), selecting: [url])
+        focusTable()
+    }
+
+    func openSpaceDirectory(_ url: URL) {
+        onActivate?(self)
+        if url.standardizedFileURL != currentDirectory || browsingMode != .space {
+            navigate(to: url)
+        }
+        setBrowsingMode(.space)
+        focusTable()
+    }
+
+    func focusSpaceEntry(_ entry: DirectorySpaceReport.Entry) {
+        guard entry.availableItem != nil else {
+            NSSound.beep()
+            return
+        }
+        showSpaceUsage()
+        if !filterText.isEmpty { cancelFilter() }
+        spaceView?.showDirectoryBreakdown(selecting: entry.url)
+        browsingSelectionChanged()
+    }
+
+    func setBrowsingMode(_ mode: BrowsingMode) {
+        guard mode != browsingMode else {
+            focusTable()
+            return
+        }
+        if mode == .space {
+            guard case .directory = paneMode else { return }
+        }
+        let selected = selectedFileItems().map(\.url)
+        if browsingMode == .space {
+            spaceAnalysis.leave(currentDirectory, discard: false)
+        }
+        browsingMode = mode
+        updateBrowsingPresentation(selection: selected)
+    }
+
+    private func updateBrowsingPresentation(selection: [URL]) {
+        scrollView.isHidden = browsingMode != .list
+        thumbnails?.isHidden = browsingMode != .thumbnails
+        spaceView?.isHidden = browsingMode != .space
+        browsingButton.image = NSImage(systemSymbolName: browsingMode.symbol, accessibilityDescription: browsingMode.title)
+        browsingButton.toolTip = L("当前分区视图：\(browsingMode.title)", "Pane View: \(browsingMode.title)")
+        switch browsingMode {
+        case .list:
+            selectURLs(selection, scroll: !selection.isEmpty)
+        case .thumbnails:
+            let grid = thumbnailBrowser()
+            grid.isHidden = false
+            grid.display(rootNodes.map(\.item), selection: selection, scrollToSelection: true)
+        case .space:
+            let space = spaceBrowser()
+            space.isHidden = false
+            space.display(directory: currentDirectory, analysis: spaceAnalysis)
+            space.filter(filterText)
+            space.select(selection, scrollToSelection: true)
+            spaceAnalysis.open(currentDirectory)
+        }
+        updateActiveAppearance()
+        focusTable()
+        browsingSelectionChanged()
+    }
+
+    private func attachBrowser(_ browser: NSView) {
+        browser.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(browser, positioned: .below, relativeTo: focusBorder)
+        NSLayoutConstraint.activate([
+            browser.topAnchor.constraint(equalTo: navSeparator.bottomAnchor),
+            browser.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            browser.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            browser.bottomAnchor.constraint(equalTo: statusSeparator.topAnchor)
+        ])
+    }
+
+    private func thumbnailBrowser() -> PaneThumbnailsView {
+        if let thumbnails { return thumbnails }
+        let browser = PaneThumbnailsView()
+        browser.onActivate = { [weak self] in
+            guard let self else { return }
+            self.onActivate?(self)
+        }
+        browser.onKeyDown = { [weak self] event in self?.handleKeyDown(event) ?? false }
+        browser.onCommand = { [weak self] command in self?.runFileCommand(command) }
+        browser.onSelection = { [weak self] in self?.browsingSelectionChanged() }
+        browser.onOpen = { [weak self] item in self?.openItems([item]) }
+        browser.onDrop = { [weak self] info, destination in self?.acceptFileDrop(info, in: destination) ?? false }
+        browser.menuProvider = { [weak self] hasSelection in self?.browsingMenu(hasSelection: hasSelection) }
+        attachBrowser(browser)
+        thumbnails = browser
+        return browser
+    }
+
+    private func spaceBrowser() -> PaneSpaceView {
+        if let spaceView { return spaceView }
+        let browser = PaneSpaceView()
+        browser.onActivate = { [weak self] in
+            guard let self else { return }
+            self.onActivate?(self)
+        }
+        browser.onKeyDown = { [weak self] event in self?.handleKeyDown(event) ?? false }
+        browser.onCommand = { [weak self] command in self?.runFileCommand(command) }
+        browser.onSelection = { [weak self] in self?.browsingSelectionChanged() }
+        browser.onOpen = { [weak self] entry in self?.openSpaceEntry(entry) }
+        browser.onDrop = { [weak self] info, destination in self?.acceptFileDrop(info, in: destination) ?? false }
+        browser.menuProvider = { [weak self] hasSelection in self?.browsingMenu(hasSelection: hasSelection) }
+        attachBrowser(browser)
+        spaceView = browser
+        return browser
+    }
+
+    func openSpaceEntry(_ entry: DirectorySpaceReport.Entry) {
+        guard entry.availableItem != nil else {
+            NSSound.beep()
+            return
+        }
+        if entry.isDirectory, !entry.isPackage {
+            openSpaceDirectory(entry.url)
+        } else {
+            revealInList(entry.url)
+        }
+    }
+
+    var selectedSpaceEntries: [DirectorySpaceReport.Entry] {
+        browsingMode == .space ? (spaceView?.selectedEntries ?? []) : []
+    }
+
+    private func browsingMenu(hasSelection: Bool) -> NSMenu {
+        let menu = ContextMenuBuilder.buildMenu(for: hasSelection ? selectedFileItems() : [], handler: self)
+        if hasSelection, let entry = selectedSpaceEntries.first {
+            let locate = NSMenuItem(title: L("在列表中定位", "Reveal in List"), action: #selector(revealSpaceItem(_:)), keyEquivalent: "")
+            locate.target = self
+            locate.representedObject = entry.url
+            menu.insertItem(locate, at: 0)
+        }
+        return menu
+    }
+
+    @objc private func revealSpaceItem(_ sender: NSMenuItem) {
+        guard let url = sender.representedObject as? URL else { return }
+        revealInList(url)
+    }
+
+    private func browsingSelectionChanged() {
+        updateStatusBar()
+        onInspectionChanged?(self)
     }
 
     // MARK: - Navigation & Virtual Spotlight Views (Recents / Finder Tags)
@@ -587,10 +845,12 @@ final class FilePaneViewController: NSViewController,
     }
 
     func showRecents() {
+        if browsingMode == .space { setBrowsingMode(.list) }
         hideFilterField()
         stopVirtualQuery()
         stopWatching()
         paneMode = .recents
+        spaceButton.isHidden = true
         breadcrumbBar.updateVirtual(title: "最近使用")
         statusLabel.stringValue = "正在加载最近使用的文件..."
 
@@ -607,10 +867,12 @@ final class FilePaneViewController: NSViewController,
     }
 
     func showFinderTag(_ tag: FinderTag) {
+        if browsingMode == .space { setBrowsingMode(.list) }
         hideFilterField()
         stopVirtualQuery()
         stopWatching()
         paneMode = .tag(tag.name)
+        spaceButton.isHidden = true
         breadcrumbBar.updateVirtual(title: "标签：\(tag.name)")
         statusLabel.stringValue = "正在加载标签「\(tag.name)」的文件..."
 
@@ -679,6 +941,9 @@ final class FilePaneViewController: NSViewController,
             forwardHistory.removeAll()
         }
 
+        if currentDirectory != target {
+            spaceAnalysis.leave(currentDirectory, discard: true)
+        }
         currentDirectory = target
         paneMode = .directory(target)
         clearFilterField()
@@ -694,6 +959,10 @@ final class FilePaneViewController: NSViewController,
         allItems = []
         applyFilterAndSort(preserveSelection: false)
         startWatching(url: target)
+        if browsingMode == .space, !updatesPaused {
+            spaceView?.display(directory: target, analysis: spaceAnalysis)
+            spaceAnalysis.open(target)
+        }
         onDirectoryChanged?(self, target)
     }
 
@@ -721,8 +990,10 @@ final class FilePaneViewController: NSViewController,
             hideFilterField()
             removeDirectoryObservation()
             stopVirtualQuery()
+            spaceAnalysis.leave(currentDirectory, discard: false)
         } else if case .directory(let url) = paneMode {
             startWatching(url: url)
+            if browsingMode == .space { spaceAnalysis.open(url) }
         } else {
             refreshDirectory()
         }
@@ -759,10 +1030,12 @@ final class FilePaneViewController: NSViewController,
             refreshAfterEditing = true
             return
         }
+        let previouslyLoaded = !isLoadingDirectory && directoryError == nil
         isLoadingDirectory = false
         switch snapshot {
         case .success(let items):
             directoryError = nil
+            if previouslyLoaded, items != allItems { spaceAnalysis.invalidate(containing: currentDirectory) }
             allItems = items
         case .failure(let error):
             directoryError = error
@@ -785,6 +1058,7 @@ final class FilePaneViewController: NSViewController,
             sorted = FileItem.sort(items, by: sortColumn, ascending: sortAscending).map(FileNode.init(item:))
             sortedNodes = sorted
         }
+        if browsingMode == .space { spaceView?.filter(filterText) }
         let filter = filterText.lowercased()
         let visible = filter.isEmpty ? sorted : sorted.filter { $0.lowercaseName.contains(filter) }
         if preserveSelection, selection == nil, expansion.isEmpty,
@@ -792,7 +1066,8 @@ final class FilePaneViewController: NSViewController,
             updateStatusBar()
             return
         }
-        let selected = selection ?? (preserveSelection ? selectedFileItems().map(\.url) : [])
+        let selected = selection ?? (preserveSelection ? selectedOutlineItems().map(\.url) : [])
+        let thumbnailSelection = selection ?? (preserveSelection ? thumbnails?.selectedItems.map(\.url) ?? [] : [])
         let expanded: [URL] = preserveSelection ? (0..<outlineView.numberOfRows).compactMap { row in
             guard let node = outlineView.item(atRow: row) as? FileNode,
                   outlineView.isItemExpanded(node) else { return nil }
@@ -808,7 +1083,12 @@ final class FilePaneViewController: NSViewController,
             }
         }
         selectURLs(selected, scroll: selection != nil)
-        updateStatusBar()
+        if browsingMode == .thumbnails {
+            thumbnails?.display(visible.map(\.item), selection: thumbnailSelection, scrollToSelection: selection != nil)
+        } else if browsingMode == .space {
+            if let selection { spaceView?.select(selection, scrollToSelection: true) }
+        }
+        browsingSelectionChanged()
     }
 
     @objc private func chooseDirectory() {
@@ -843,6 +1123,8 @@ final class FilePaneViewController: NSViewController,
             return
         }
         statusLabel.toolTip = nil
+        if case .directory = paneMode { spaceButton.isHidden = false }
+        else { spaceButton.isHidden = true }
         if isLoadingDirectory {
             statusLabel.stringValue = L("正在读取文件夹…", "Reading folder…")
             statusLabel.textColor = .secondaryLabelColor
@@ -850,8 +1132,16 @@ final class FilePaneViewController: NSViewController,
         }
 
         guard statusToastTimer == nil else { return }
-        let selected = selectedFileItems()
         let total = rootNodes.count
+        if browsingMode == .space {
+            let rows = selectedSpaceEntries
+            let bytes = rows.compactMap(\.bytes).reduce(0, +)
+            statusLabel.stringValue = rows.isEmpty ? L("目录空间分析", "Directory Space Analysis")
+                : L("已选 \(rows.count) 项 · \(FileItem.formattedSize(bytes))", "\(rows.count) selected · \(FileItem.formattedSize(bytes))")
+            statusLabel.textColor = .secondaryLabelColor
+            return
+        }
+        let selected = selectedFileItems()
         let freeSpace = FileOperations.availableDiskSpaceString(for: currentDirectory)
 
         if selected.isEmpty {
@@ -879,6 +1169,14 @@ final class FilePaneViewController: NSViewController,
     }
 
     func selectedFileItems() -> [FileItem] {
+        switch browsingMode {
+        case .list: return selectedOutlineItems()
+        case .thumbnails: return thumbnails?.selectedItems ?? []
+        case .space: return selectedSpaceEntries.compactMap(\.availableItem)
+        }
+    }
+
+    private func selectedOutlineItems() -> [FileItem] {
         outlineView.selectedRowIndexes.compactMap { row in
             (outlineView.item(atRow: row) as? FileNode)?.item
         }
@@ -1223,6 +1521,11 @@ final class FilePaneViewController: NSViewController,
     }
 
     func renameItem(_ item: FileItem) {
+        if browsingMode == .thumbnails { setBrowsingMode(.list) }
+        if browsingMode == .space {
+            renameSpaceItem(item)
+            return
+        }
         guard renameEditor == nil,
               let row = (0..<outlineView.numberOfRows).first(where: {
                   (outlineView.item(atRow: $0) as? FileNode)?.item.url == item.url
@@ -1255,6 +1558,30 @@ final class FilePaneViewController: NSViewController,
         if let editor = field.currentEditor() as? NSTextView {
             let stem = item.isDirectory ? filename : (filename as NSString).deletingPathExtension
             editor.setSelectedRange(NSRange(location: 0, length: (stem as NSString).length))
+        }
+    }
+
+    private func renameSpaceItem(_ item: FileItem) {
+        guard let window = view.window, window.attachedSheet == nil else { return }
+        let alert = NSAlert()
+        alert.messageText = L("重命名“\(item.name)”", "Rename “\(item.name)”")
+        alert.addButton(withTitle: L("重命名", "Rename"))
+        alert.addButton(withTitle: L("取消", "Cancel"))
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 290, height: 24))
+        field.stringValue = item.name
+        alert.accessoryView = field
+        alert.window.initialFirstResponder = field
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard let self, response == .alertFirstButtonReturn else { return }
+            do {
+                let renamed = try FileOperations.rename(url: item.url, to: field.stringValue)
+                if renamed.path != item.url.path, let identity = try? FileIdentity(renamed) {
+                    FileUndoHistory.shared.record(.rename, changes: [.init(original: item.url, current: renamed, identity: identity)])
+                }
+                self.spaceAnalysis.scan(self.currentDirectory)
+            } catch {
+                self.showErrorAlert(title: L("重命名失败", "Couldn’t Rename"), error: error)
+            }
         }
     }
 
@@ -1580,19 +1907,18 @@ final class FilePaneViewController: NSViewController,
     }
 
     func outlineView(_ outlineView: NSOutlineView, acceptDrop info: NSDraggingInfo, item: Any?, childIndex index: Int) -> Bool {
+        let node = item as? FileNode
+        return acceptFileDrop(info, in: node?.item.isNavigableFolder == true ? node?.item.url : nil)
+    }
+
+    private func acceptFileDrop(_ info: NSDraggingInfo, in target: URL?) -> Bool {
         let options: [NSPasteboard.ReadingOptionKey: Any] = [.urlReadingFileURLsOnly: true]
         guard let urls = info.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: options) as? [URL],
               !urls.isEmpty else {
             return false
         }
 
-        let destination: URL
-        if let node = item as? FileNode, node.item.isNavigableFolder {
-            destination = node.item.url
-        } else {
-            destination = currentDirectory
-        }
-
+        let destination = target ?? currentDirectory
         let operation = fileDropOperation(info)
         guard !operation.isEmpty else { return false }
         return startTransfer(FileTransferRequest(urls: urls, destination: destination, copy: operation == .copy))
@@ -1601,7 +1927,7 @@ final class FilePaneViewController: NSViewController,
     // MARK: - NSOutlineViewDelegate
 
     func outlineViewSelectionDidChange(_ notification: Notification) {
-        updateStatusBar()
+        if browsingMode == .list { browsingSelectionChanged() }
     }
 
     func outlineViewItemDidExpand(_ notification: Notification) {
