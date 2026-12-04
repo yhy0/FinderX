@@ -532,7 +532,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         let activeDir = quadGridVC.activePane.currentDirectory
 
         var scopes: [SearchScopeOption] = [
-            SearchScopeOption(title: L("全局", "Global"), subtitle: L("所有允许访问的本地文件夹", "All accessible local folders"), scopeURL: nil),
+            SearchScopeOption(title: L("全局", "Global"), subtitle: L("Spotlight 已索引的本地位置", "Local locations indexed by Spotlight"), scopeURL: nil),
             SearchScopeOption(
                 title: L("当前分区 (\(activeDir.lastPathComponent))", "Current Workspace (\(activeDir.lastPathComponent))"),
                 subtitle: activeDir.path,
