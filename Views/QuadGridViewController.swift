@@ -66,6 +66,7 @@ final class QuadGridViewController: NSViewController {
 
     var visiblePanes: ArraySlice<FilePaneViewController> { panes.prefix(layout.rawValue) }
     var onLayoutChanged: ((WorkspaceLayout) -> Void)?
+    var onInspectionChanged: ((FilePaneViewController) -> Void)?
     var onActivePaneChanged: ((FilePaneViewController) -> Void)?
 
     override func loadView() {
@@ -132,6 +133,10 @@ final class QuadGridViewController: NSViewController {
             pane.setUpdatesPaused(idx >= layout.rawValue)
             pane.onActivate = { [weak self] activated in
                 self?.setActivePane(index: activated.paneIndex, focus: false)
+            }
+            pane.onInspectionChanged = { [weak self] changedPane in
+                guard let self, changedPane.paneIndex == self.activePaneIndex else { return }
+                self.onInspectionChanged?(changedPane)
             }
             pane.onDirectoryChanged = { [weak self] changedPane, _ in
                 self?.savePanePaths()

@@ -54,6 +54,7 @@ private final class SinglePaneContentViewController: NSViewController {
 final class SinglePaneWindowController: NSWindowController, NSWindowDelegate, NSToolbarDelegate {
     private let rootSplitVC = NSSplitViewController()
     private let sidebarVC = SidebarViewController()
+    private let workspaceInspector = WorkspaceInspector(dockMinimumWidth: 920)
     private let contentVC: SinglePaneContentViewController
     private lazy var spotlightPanel = SpotlightSearchPanel()
 
@@ -66,6 +67,7 @@ final class SinglePaneWindowController: NSWindowController, NSWindowDelegate, NS
     var onOpenMainWorkspace: (() -> Void)?
 
     private enum ToolbarID {
+        static let inspector = NSToolbarItem.Identifier("singleInspector")
         static let toggleSidebar = NSToolbarItem.Identifier("singleToggleSidebar")
         static let navHistory = NSToolbarItem.Identifier("singleNavHistory")
         static let activeTitle = NSToolbarItem.Identifier("singleActiveTitle")
@@ -136,6 +138,10 @@ final class SinglePaneWindowController: NSWindowController, NSWindowDelegate, NS
 
         rootSplitVC.addSplitViewItem(sidebarItem)
         rootSplitVC.addSplitViewItem(mainItem)
+        workspaceInspector.attach(to: rootSplitVC)
+        sidebarVC.onShowSpace = { [weak self] url in
+            self?.pane.openSpaceDirectory(url)
+        }
 
         sidebarVC.onSelectURL = { [weak self] url in
             self?.pane.navigate(to: url)
@@ -177,9 +183,18 @@ final class SinglePaneWindowController: NSWindowController, NSWindowDelegate, NS
 
         pane.onDirectoryChanged = { [weak self] _, _ in
             self?.syncToolbarWithPane()
+            if let self { self.workspaceInspector.update(for: self.pane) }
         }
 
         window?.contentViewController = rootSplitVC
+        pane.onInspectionChanged = { [weak self] pane in
+            self?.workspaceInspector.update(for: pane)
+        }
+        workspaceInspector.update(for: pane)
+    }
+
+    func windowDidResize(_ notification: Notification) {
+        workspaceInspector.windowResized()
     }
 
     private func setupToolbar() {
@@ -257,7 +272,8 @@ final class SinglePaneWindowController: NSWindowController, NSWindowDelegate, NS
             ToolbarID.sortMenu,
             .space,
             ToolbarID.openMainWorkspace,
-            ToolbarID.spotlightSearch
+            ToolbarID.spotlightSearch,
+            ToolbarID.inspector
         ]
     }
 
@@ -393,6 +409,14 @@ final class SinglePaneWindowController: NSWindowController, NSWindowDelegate, NS
             item.image = NSImage(systemSymbolName: "square.grid.2x2", accessibilityDescription: item.label)
             item.target = self
             item.action = #selector(openMainWorkspaceAction)
+            return item
+
+        case ToolbarID.inspector:
+            let item = NSToolbarItem(itemIdentifier: itemIdentifier)
+            item.label = L("检查器", "Inspector")
+            item.toolTip = workspaceInspector.button.toolTip
+            item.view = workspaceInspector.button
+            item.visibilityPriority = .high
             return item
 
         case ToolbarID.spotlightSearch:

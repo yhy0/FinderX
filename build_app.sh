@@ -57,6 +57,7 @@ compile_arch() {
         -sdk "$SDK_PATH" \
         -framework AppKit \
         -framework QuickLookUI \
+        -framework QuickLookThumbnailing \
         -framework JavaScriptCore \
         -framework UniformTypeIdentifiers \
         -o "$output_bin" \

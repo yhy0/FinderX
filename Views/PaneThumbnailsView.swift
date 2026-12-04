@@ -1,0 +1,246 @@
+import AppKit
+@preconcurrency import QuickLookThumbnailing
+
+@MainActor
+enum FileThumbnailLoader {
+    private static let cache: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.countLimit = 160
+        cache.totalCostLimit = 48 * 1024 * 1024
+        return cache
+    }()
+
+    static func load(_ item: FileItem, edge: CGFloat, scale: CGFloat, into display: @escaping (NSImage) -> Void) -> (() -> Void)? {
+        let icon = NSWorkspace.shared.icon(forFile: item.url.path)
+        display(icon)
+        guard !item.isNavigableFolder, !item.isSymlink else { return nil }
+        let pixels = Int(edge * scale)
+        let key = "\(item.url.path)|\(item.modificationDate?.timeIntervalSinceReferenceDate ?? 0)|\(pixels)"
+        if let cached = cache.object(forKey: key as NSString) {
+            display(cached)
+            return nil
+        }
+
+        let control = FileOperationCancellation()
+        let request = QLThumbnailGenerator.Request(fileAt: item.url, size: CGSize(width: edge, height: edge),
+                                                  scale: scale, representationTypes: [.thumbnail])
+        DispatchQueue.global(qos: .utility).async {
+            let values = try? item.url.resourceValues(forKeys: [.isUbiquitousItemKey, .ubiquitousItemDownloadingStatusKey])
+            if values?.isUbiquitousItem == true, values?.ubiquitousItemDownloadingStatus != .current { return }
+            DispatchQueue.main.async {
+                guard !control.isCancelled else { return }
+                QLThumbnailGenerator.shared.generateBestRepresentation(for: request) { representation, _ in
+                    DispatchQueue.main.async {
+                        guard !control.isCancelled, let representation else { return }
+                        let image = representation.nsImage
+                        cache.setObject(image, forKey: key as NSString, cost: pixels * pixels * 4)
+                        display(image)
+                    }
+                }
+            }
+        }
+        return {
+            control.cancel()
+            QLThumbnailGenerator.shared.cancel(request)
+        }
+    }
+}
+
+private final class FileThumbnailCollection: NSCollectionView {
+    var onActivate: (() -> Void)?
+    var onOpen: ((IndexPath) -> Void)?
+    var onKeyDown: ((NSEvent) -> Bool)?
+    var onCommand: ((FileOutlineView.FileCommand) -> Void)?
+    var menuProvider: ((Bool) -> NSMenu?)?
+
+    override func mouseDown(with event: NSEvent) {
+        onActivate?()
+        let path = indexPathForItem(at: convert(event.locationInWindow, from: nil))
+        if event.clickCount == 2, let path {
+            onOpen?(path)
+        } else {
+            super.mouseDown(with: event)
+        }
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if onKeyDown?(event) != true { super.keyDown(with: event) }
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        onActivate?()
+        window?.makeFirstResponder(self)
+        let path = indexPathForItem(at: convert(event.locationInWindow, from: nil))
+        if let path, !selectionIndexPaths.contains(path) {
+            deselectItems(at: selectionIndexPaths)
+            selectItems(at: [path], scrollPosition: [])
+        }
+        return menuProvider?(path != nil)
+    }
+
+    @objc func cut(_ sender: Any?) { onCommand?(.cut) }
+    @objc func copy(_ sender: Any?) { onCommand?(.copy) }
+    @objc func paste(_ sender: Any?) { onCommand?(.paste) }
+    @objc func showInformation(_ sender: Any?) { onCommand?(.information) }
+}
+
+@MainActor
+final class PaneThumbnailsView: NSScrollView, NSCollectionViewDataSource, NSCollectionViewDelegate {
+    private let collection = FileThumbnailCollection()
+    private var items: [FileItem] = []
+
+    var onSelection: (() -> Void)?
+    var onOpen: ((FileItem) -> Void)?
+    var onDrop: ((NSDraggingInfo, URL?) -> Bool)?
+    var onActivate: (() -> Void)? { didSet { collection.onActivate = onActivate } }
+    var onKeyDown: ((NSEvent) -> Bool)? { didSet { collection.onKeyDown = onKeyDown } }
+    var onCommand: ((FileOutlineView.FileCommand) -> Void)? { didSet { collection.onCommand = onCommand } }
+    var menuProvider: ((Bool) -> NSMenu?)? { didSet { collection.menuProvider = menuProvider } }
+
+    var firstResponder: NSResponder { collection }
+    var selectedItems: [FileItem] {
+        collection.selectionIndexPaths.sorted().compactMap { items.indices.contains($0.item) ? items[$0.item] : nil }
+    }
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        borderType = .noBorder
+        drawsBackground = false
+        hasVerticalScroller = true
+        autohidesScrollers = true
+        let layout = NSCollectionViewFlowLayout()
+        layout.itemSize = NSSize(width: 96, height: 97)
+        layout.minimumInteritemSpacing = 7
+        layout.minimumLineSpacing = 7
+        layout.sectionInset = NSEdgeInsets(top: 9, left: 8, bottom: 9, right: 8)
+        collection.collectionViewLayout = layout
+        collection.backgroundColors = [.clear]
+        collection.autoresizingMask = [.width]
+        collection.isSelectable = true
+        collection.allowsMultipleSelection = true
+        collection.dataSource = self
+        collection.delegate = self
+        collection.register(ThumbnailCell.self, forItemWithIdentifier: ThumbnailCell.identifier)
+        collection.registerForDraggedTypes([.fileURL])
+        collection.setDraggingSourceOperationMask([.move, .copy], forLocal: true)
+        collection.setDraggingSourceOperationMask([.copy], forLocal: false)
+        collection.onOpen = { [weak self] path in
+            guard let self, self.items.indices.contains(path.item) else { return }
+            self.onOpen?(self.items[path.item])
+        }
+        documentView = collection
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    func display(_ items: [FileItem], selection: [URL], scrollToSelection: Bool) {
+        if items != self.items {
+            self.items = items
+            collection.reloadData()
+        }
+        select(selection, scrollToSelection: scrollToSelection)
+    }
+
+    func select(_ urls: [URL], scrollToSelection: Bool) {
+        let targets = Set(urls.map(\.standardizedFileURL))
+        let selected = Set(items.indices.compactMap { index in
+            targets.contains(items[index].url.standardizedFileURL) ? IndexPath(item: index, section: 0) : nil
+        })
+        if selected != collection.selectionIndexPaths {
+            collection.selectionIndexPaths = selected
+        }
+        if scrollToSelection, !selected.isEmpty {
+            collection.scrollToItems(at: selected, scrollPosition: .nearestVerticalEdge)
+        }
+    }
+
+    func collectionView(_ collectionView: NSCollectionView, numberOfItemsInSection section: Int) -> Int { items.count }
+
+    func collectionView(_ collectionView: NSCollectionView, itemForRepresentedObjectAt indexPath: IndexPath) -> NSCollectionViewItem {
+        let cell = collectionView.makeItem(withIdentifier: ThumbnailCell.identifier, for: indexPath)
+        if let thumbnail = cell as? ThumbnailCell, items.indices.contains(indexPath.item) {
+            thumbnail.display(items[indexPath.item])
+        }
+        return cell
+    }
+
+    func collectionView(_ collectionView: NSCollectionView, didSelectItemsAt indexPaths: Set<IndexPath>) { onSelection?() }
+    func collectionView(_ collectionView: NSCollectionView, didDeselectItemsAt indexPaths: Set<IndexPath>) { onSelection?() }
+
+    func collectionView(_ collectionView: NSCollectionView, pasteboardWriterForItemAt indexPath: IndexPath) -> NSPasteboardWriting? {
+        items.indices.contains(indexPath.item) ? items[indexPath.item].url as NSURL : nil
+    }
+
+    func collectionView(_ collectionView: NSCollectionView, validateDrop info: NSDraggingInfo,
+                        proposedIndexPath indexPath: AutoreleasingUnsafeMutablePointer<NSIndexPath>,
+                        dropOperation: UnsafeMutablePointer<NSCollectionView.DropOperation>) -> NSDragOperation {
+        fileDropOperation(info)
+    }
+
+    func collectionView(_ collectionView: NSCollectionView, acceptDrop info: NSDraggingInfo,
+                        indexPath: IndexPath, dropOperation: NSCollectionView.DropOperation) -> Bool {
+        let destination = dropOperation == .on && items.indices.contains(indexPath.item)
+            && items[indexPath.item].isNavigableFolder ? items[indexPath.item].url : nil
+        return onDrop?(info, destination) ?? false
+    }
+}
+
+private final class ThumbnailCell: NSCollectionViewItem {
+    static let identifier = NSUserInterfaceItemIdentifier("PaneThumbnail")
+    private let thumbnail = NSImageView()
+    private let name = NSTextField(labelWithString: "")
+    private var cancel: (() -> Void)?
+
+    override var isSelected: Bool {
+        didSet { updateSelection() }
+    }
+
+    override func loadView() {
+        view = NSView()
+        view.wantsLayer = true
+        view.layer?.cornerRadius = 6
+        name.font = .systemFont(ofSize: 11, weight: .medium)
+        name.alignment = .center
+        name.lineBreakMode = .byTruncatingMiddle
+        thumbnail.imageScaling = .scaleProportionallyUpOrDown
+        for item in [thumbnail, name] {
+            item.translatesAutoresizingMaskIntoConstraints = false
+            view.addSubview(item)
+        }
+        NSLayoutConstraint.activate([
+            thumbnail.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            thumbnail.topAnchor.constraint(equalTo: view.topAnchor, constant: 7),
+            thumbnail.widthAnchor.constraint(equalToConstant: 62),
+            thumbnail.heightAnchor.constraint(equalTo: thumbnail.widthAnchor),
+            name.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 4),
+            name.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -4),
+            name.topAnchor.constraint(equalTo: thumbnail.bottomAnchor, constant: 5)
+        ])
+        updateSelection()
+    }
+
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        cancel?()
+        cancel = nil
+        thumbnail.image = nil
+    }
+
+    func display(_ item: FileItem) {
+        cancel?()
+        name.stringValue = item.name
+        view.toolTip = item.url.path
+        view.alphaValue = FileClipboard.shared.isCut(item.url) ? 0.48 : 1
+        cancel = FileThumbnailLoader.load(item, edge: 68, scale: view.window?.backingScaleFactor ?? 2) { [weak self] image in
+            self?.thumbnail.image = image
+        }
+    }
+
+    private func updateSelection() {
+        guard isViewLoaded else { return }
+        view.layer?.backgroundColor = (isSelected ? NSColor.selectedContentBackgroundColor.withAlphaComponent(0.24) : .clear).cgColor
+        view.layer?.borderWidth = isSelected ? 1 : 0
+        view.layer?.borderColor = NSColor.controlAccentColor.cgColor
+    }
+}
+

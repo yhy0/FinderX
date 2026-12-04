@@ -137,34 +137,6 @@ final class FolderSizeCalculator {
     }
 
     private static func computeDirectorySize(at url: URL) -> Int64 {
-        let fm = FileManager.default
-        let keys: [URLResourceKey] = [.isRegularFileKey, .isSymbolicLinkKey, .totalFileSizeKey, .fileSizeKey, .totalFileAllocatedSizeKey, .fileAllocatedSizeKey]
-        let keySet = Set(keys)
-        // Do NOT pass .skipsPackageDescendants: folders like /Applications/Utilities or iOA contain .app packages
-        // whose contents must be counted, and .app packages themselves are enumerated here too.
-        guard let enumerator = fm.enumerator(
-            at: url,
-            includingPropertiesForKeys: keys,
-            options: [],
-            errorHandler: { _, _ in true }
-        ) else {
-            return 0
-        }
-
-        var total: Int64 = 0
-        var fileCount = 0
-        let maxFilesPerFolder = 200_000
-
-        for case let fileURL as URL in enumerator {
-            fileCount += 1
-            if fileCount > maxFilesPerFolder { break }
-            guard let values = try? fileURL.resourceValues(forKeys: keySet),
-                  values.isRegularFile == true,
-                  values.isSymbolicLink != true else { continue }
-            if let size = values.totalFileSize ?? values.fileSize ?? values.totalFileAllocatedSize ?? values.fileAllocatedSize {
-                total += Int64(size)
-            }
-        }
-        return total
+        DirectorySpaceScanner.scan(url, entryLimit: 200_000, detailed: false).bytes
     }
 }
