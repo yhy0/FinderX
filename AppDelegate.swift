@@ -2,9 +2,10 @@ import AppKit
 import Foundation
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSMenuDelegate {
     private var mainWindowController: MainWindowController?
     private var singlePaneWindows: [SinglePaneWindowController] = []
+    private var statusItem: NSStatusItem?
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         applyAppearance()
@@ -35,7 +36,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NotificationCenter.default.addObserver(
-            self, selector: #selector(applyAppearance), name: .appSettingsDidChange, object: nil
+            self, selector: #selector(settingsDidChange), name: .appSettingsDidChange, object: nil
         )
         if mainWindowController == nil { setupMainMenu() }
         NSApp.servicesProvider = self
@@ -43,6 +44,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             self?.openFinderMenuPane(directory: directory, selecting: selection)
         }
         FinderRightClickMenu.shared.refresh()
+        updateStatusItemVisibility()
         AppUpdater.shared.start()
     }
 
@@ -66,6 +68,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         NotificationCenter.default.removeObserver(self)
     }
 
+    @objc private func settingsDidChange() {
+        applyAppearance()
+        updateStatusItemVisibility()
+    }
+
     @objc private func applyAppearance() {
         let name = AppSettings.shared.appearance.appearanceName
         guard NSApp.appearance?.name != name else { return }
@@ -78,19 +85,102 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        if let statusItem {
+            NSStatusBar.system.removeStatusItem(statusItem)
+            self.statusItem = nil
+        }
         FinderRightClickMenu.shared.stop()
         AppUpdater.shared.shutdown()
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        !AppSettings.shared.replacesFinderContextMenu
+        !AppSettings.shared.replacesFinderContextMenu && !AppSettings.shared.showMenuBarIcon
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        let willWait = FileOperations.waitForTransfers {
-            sender.reply(toApplicationShouldTerminate: true)
+        guard FileOperations.hasActiveOperations else { return .terminateNow }
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.icon = NSApp.applicationIconImage
+        alert.messageText = L("文件操作正在进行", "File Operation in Progress")
+        alert.informativeText = L(
+            "当前有文件传输或归档任务正在运行。请等待操作完成，或在进度窗口中取消后再退出，以便安全清理临时文件。",
+            "A file transfer or archive operation is currently running. Wait for it to finish or cancel it before quitting so temporary files can be cleaned up."
+        )
+        alert.addButton(withTitle: L("好的", "OK"))
+        alert.runModal()
+        return .terminateCancel
+    }
+
+    func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
+        buildQuickAccessMenu(includeQuit: false)
+    }
+
+    private func updateStatusItemVisibility() {
+        let shouldShow = AppSettings.shared.showMenuBarIcon
+        if shouldShow {
+            guard statusItem == nil else { return }
+            let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+            if let button = item.button {
+                let image = NSImage(systemSymbolName: "square.grid.2x2", accessibilityDescription: "Finder X")
+                image?.isTemplate = true
+                button.image = image
+                button.toolTip = "Finder X"
+            }
+            let menu = NSMenu()
+            menu.delegate = self
+            item.menu = menu
+            statusItem = item
+        } else if let existing = statusItem {
+            NSStatusBar.system.removeStatusItem(existing)
+            statusItem = nil
         }
-        return willWait ? .terminateLater : .terminateNow
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        guard menu === statusItem?.menu else { return }
+        menu.removeAllItems()
+        for item in buildQuickAccessMenu(includeQuit: true).items {
+            item.menu?.removeItem(item)
+            menu.addItem(item)
+        }
+    }
+
+    private func buildQuickAccessMenu(includeQuit: Bool) -> NSMenu {
+        let menu = NSMenu()
+        let openMain = NSMenuItem(title: L("打开主窗口", "Open Main Window"), action: #selector(menuShowMainWorkspace), keyEquivalent: "")
+        openMain.target = self
+        menu.addItem(openMain)
+
+        let spotlight = NSMenuItem(title: L("聚焦搜索…", "Spotlight Search…"), action: #selector(menuSpotlightSearch), keyEquivalent: "")
+        spotlight.target = self
+        menu.addItem(spotlight)
+
+        let passwordBook = NSMenuItem(title: L("管理归档密码本…", "Manage Archive Password Book…"), action: #selector(menuManageArchivePasswordBook), keyEquivalent: "")
+        passwordBook.target = self
+        menu.addItem(passwordBook)
+
+        menu.addItem(.separator())
+
+        let settings = NSMenuItem(title: L("设置…", "Settings…"), action: #selector(menuOpenSettings), keyEquivalent: "")
+        settings.target = self
+        menu.addItem(settings)
+
+        if includeQuit {
+            menu.addItem(.separator())
+            let quit = NSMenuItem(title: L("退出 Finder X", "Quit Finder X"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
+            menu.addItem(quit)
+        }
+        return menu
+    }
+
+    @objc private func menuShowMainWorkspace() {
+        showMainWorkspace()
+    }
+
+    @objc private func menuManageArchivePasswordBook() {
+        ArchivePasswordBookWindowController.shared.showWindow(tab: .decryption)
     }
 
     /// Handles macOS "Show/Reveal in Finder" AppleEvents ('misc'/'mvis', 'misc'/'slct', 'fndr'/'fvis').
@@ -333,6 +423,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         let viewMenuItem = NSMenuItem()
         let viewMenu = NSMenu(title: "显示")
         viewMenu.addItem(withTitle: "显示/隐藏侧边栏", action: #selector(menuToggleSidebar), keyEquivalent: "s")
+        let inspectorItem = viewMenu.addItem(withTitle: L("显示/隐藏检查器", "Show/Hide Inspector"), action: #selector(menuToggleInspector), keyEquivalent: "i")
+        inspectorItem.keyEquivalentModifierMask = [.command, .option]
+        viewMenu.addItem(.separator())
+        viewMenu.addItem(withTitle: L("列表视图", "List View"), action: #selector(menuListView), keyEquivalent: "1")
+        viewMenu.addItem(withTitle: L("缩略图视图", "Thumbnails View"), action: #selector(menuThumbnailsView), keyEquivalent: "2")
+        viewMenu.addItem(withTitle: L("空间用量视图", "Space Usage View"), action: #selector(menuSpaceView), keyEquivalent: "3")
+        viewMenu.addItem(.separator())
         if let mainWindowController {
             let layoutItem = NSMenuItem(title: L("工作区布局", "Workspace Layout"), action: nil, keyEquivalent: "")
             layoutItem.submenu = mainWindowController.makeWorkspaceLayoutMenu()
@@ -452,6 +549,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             mainWindowController?.toggleSidebarAction()
         }
     }
+
+    @objc private func menuToggleInspector() {
+        if let single = activeSinglePaneWindow {
+            single.toggleInspectorAction()
+        } else {
+            mainWindowController?.toggleInspectorAction()
+        }
+    }
+
+    @objc private func menuListView() { activePane?.setBrowsingMode(.list) }
+    @objc private func menuThumbnailsView() { activePane?.setBrowsingMode(.thumbnails) }
+    @objc private func menuSpaceView() { activePane?.showSpaceUsage() }
 
     @objc private func menuAbout() { SettingsWindowController.shared.showAbout() }
     @objc private func menuCheckUpdates() { SettingsWindowController.shared.showAbout(checkForUpdates: true) }

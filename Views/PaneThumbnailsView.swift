@@ -109,11 +109,15 @@ final class PaneThumbnailsView: NSScrollView, NSCollectionViewDataSource, NSColl
         hasVerticalScroller = true
         autohidesScrollers = true
         let layout = NSCollectionViewFlowLayout()
-        layout.itemSize = NSSize(width: 96, height: 97)
+        let edge = AppSettings.shared.thumbnailItemSize
+        layout.itemSize = NSSize(width: edge, height: edge + 1)
         layout.minimumInteritemSpacing = 7
         layout.minimumLineSpacing = 7
         layout.sectionInset = NSEdgeInsets(top: 9, left: 8, bottom: 9, right: 8)
         collection.collectionViewLayout = layout
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(settingsDidChange), name: .appSettingsDidChange, object: nil
+        )
         collection.backgroundColors = [.clear]
         collection.autoresizingMask = [.width]
         collection.isSelectable = true
@@ -132,6 +136,21 @@ final class PaneThumbnailsView: NSScrollView, NSCollectionViewDataSource, NSColl
     }
 
     required init?(coder: NSCoder) { nil }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+    }
+
+    @objc private func settingsDidChange() {
+        guard let layout = collection.collectionViewLayout as? NSCollectionViewFlowLayout else { return }
+        let edge = AppSettings.shared.thumbnailItemSize
+        let nextSize = NSSize(width: edge, height: edge + 1)
+        if layout.itemSize != nextSize {
+            layout.itemSize = nextSize
+            layout.invalidateLayout()
+            collection.reloadData()
+        }
+    }
 
     func display(_ items: [FileItem], selection: [URL], scrollToSelection: Bool) {
         if items != self.items {

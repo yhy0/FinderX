@@ -68,6 +68,7 @@ final class QuadGridViewController: NSViewController {
     var onLayoutChanged: ((WorkspaceLayout) -> Void)?
     var onInspectionChanged: ((FilePaneViewController) -> Void)?
     var onActivePaneChanged: ((FilePaneViewController) -> Void)?
+    var onOpenSpaceTab: ((URL) -> Void)?
 
     override func loadView() {
         self.view = backdrop
@@ -138,6 +139,9 @@ final class QuadGridViewController: NSViewController {
                 guard let self, changedPane.paneIndex == self.activePaneIndex else { return }
                 self.onInspectionChanged?(changedPane)
             }
+            pane.onOpenSpaceTab = { [weak self] url in
+                self?.onOpenSpaceTab?(url)
+            }
             pane.onDirectoryChanged = { [weak self] changedPane, _ in
                 self?.savePanePaths()
                 if changedPane.paneIndex == self?.activePaneIndex {
@@ -182,6 +186,10 @@ final class QuadGridViewController: NSViewController {
 
     func setFullScreenBackdrop(_ fullScreen: Bool) {
         backdrop.setFullScreen(fullScreen)
+    }
+
+    func setBackdropHidden(_ hidden: Bool) {
+        backdrop.setEffectHidden(hidden)
     }
 
     func setLayout(_ layout: WorkspaceLayout) {

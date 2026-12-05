@@ -1,6 +1,10 @@
 import AppKit
 import Foundation
 
+extension Notification.Name {
+    static let sidebarFavoritesDidChange = Notification.Name("FinderX.sidebarFavoritesDidChange")
+}
+
 private final class SidebarTableView: NSTableView {
     var onDraggingEnded: (() -> Void)?
 
@@ -55,7 +59,7 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
         case recents
         case airDrop
         case trash
-        case location(title: String, url: URL, isFavorite: Bool, isCustom: Bool, symbolFallback: String?, usesItemIcon: Bool = false, isEjectable: Bool = false)
+        case location(title: String, url: URL, isFavorite: Bool, isCustom: Bool, symbolFallback: String?, usesItemIcon: Bool = false, isEjectable: Bool = false, volumeCapacity: VolumeCapacityInfo? = nil)
         case tag(FinderTag)
     }
 
@@ -91,6 +95,7 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
             self, selector: #selector(tagCatalogChanged), name: FinderTagStore.catalogChanged, object: nil
         )
         NotificationCenter.default.addObserver(self, selector: #selector(settingsDidChange), name: .appSettingsDidChange, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(favoritesDidChange), name: .sidebarFavoritesDidChange, object: nil)
         NotificationCenter.default.addObserver(
             self, selector: #selector(applicationDidBecomeActive), name: NSApplication.didBecomeActiveNotification, object: nil
         )
@@ -123,6 +128,8 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
     }
 
     @objc private func tagCatalogChanged() { reloadLocations() }
+
+    @objc private func favoritesDidChange() { reloadLocations() }
 
     @objc private func settingsDidChange() {
         let language = AppSettings.shared.language
@@ -249,7 +256,8 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
             items.append(.location(title: homeStd.lastPathComponent, url: homeStd, isFavorite: false, isCustom: false, symbolFallback: "house"))
 
             addedLocationPaths.insert("/")
-            items.append(.location(title: "Macintosh HD", url: URL(fileURLWithPath: "/"), isFavorite: false, isCustom: false, symbolFallback: "internaldrive", usesItemIcon: true))
+            let rootURL = URL(fileURLWithPath: "/")
+            items.append(.location(title: "Macintosh HD", url: rootURL, isFavorite: false, isCustom: false, symbolFallback: "internaldrive", usesItemIcon: true, volumeCapacity: VolumeCapacityInfo.read(for: rootURL)))
 
             let volumeKeys: [URLResourceKey] = [.volumeNameKey, .volumeIsEjectableKey, .volumeIsRemovableKey, .volumeIsInternalKey, .volumeIsLocalKey, .volumeIsRootFileSystemKey]
             if let mounted = fm.mountedVolumeURLs(includingResourceValuesForKeys: volumeKeys, options: [.skipHiddenVolumes]) {
@@ -267,7 +275,7 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
                         (values?.volumeIsInternal == false) ||
                         (values?.volumeIsLocal == false)
                     )
-                    items.append(.location(title: name, url: std, isFavorite: false, isCustom: false, symbolFallback: "externaldrive", usesItemIcon: true, isEjectable: isEjectable))
+                    items.append(.location(title: name, url: std, isFavorite: false, isCustom: false, symbolFallback: "externaldrive", usesItemIcon: true, isEjectable: isEjectable, volumeCapacity: VolumeCapacityInfo.read(for: std)))
                 }
             }
 
@@ -291,19 +299,89 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
         tableView.reloadData()
     }
 
-    private struct FavoriteEntry {
+    struct FavoriteEntry {
         let title: String
         let url: URL
         let isCustom: Bool
         let symbolFallback: String?
     }
 
+    static func isFavorite(_ url: URL, defaults: UserDefaults = .standard) -> Bool {
+        let targetPath = url.standardizedFileURL.path
+        return resolvedFavoriteEntries(defaults: defaults).contains { $0.url.standardizedFileURL.path == targetPath }
+    }
+
+    @discardableResult
+    static func addFavorite(_ url: URL, defaults: UserDefaults = .standard) -> Bool {
+        let path = url.standardizedFileURL.path
+        guard !isFavorite(url, defaults: defaults) else { return false }
+
+        var custom = defaults.stringArray(forKey: customBookmarksKey) ?? []
+        var hidden = Set(defaults.stringArray(forKey: hiddenFavoritesKey) ?? [])
+        var currentOrder = resolvedFavoriteEntries(defaults: defaults).map { $0.url.standardizedFileURL.path }
+
+        let wasHidden = hidden.remove(path) != nil
+        if !wasHidden && !custom.contains(path) {
+            custom.append(path)
+        }
+        if !currentOrder.contains(path) {
+            currentOrder.append(path)
+        }
+
+        defaults.set(custom, forKey: customBookmarksKey)
+        defaults.set(Array(hidden), forKey: hiddenFavoritesKey)
+        defaults.set(currentOrder, forKey: favoriteOrderKey)
+        NotificationCenter.default.post(name: .sidebarFavoritesDidChange, object: nil)
+        return true
+    }
+
+    @discardableResult
+    static func removeFavorite(_ url: URL, defaults: UserDefaults = .standard) -> Bool {
+        let path = url.standardizedFileURL.path
+        guard isFavorite(url, defaults: defaults) else { return false }
+
+        var custom = defaults.stringArray(forKey: customBookmarksKey) ?? []
+        let wasCustom = custom.contains(path)
+        custom.removeAll { $0 == path }
+        defaults.set(custom, forKey: customBookmarksKey)
+
+        if !wasCustom {
+            var hidden = defaults.stringArray(forKey: hiddenFavoritesKey) ?? []
+            if !hidden.contains(path) {
+                hidden.append(path)
+                defaults.set(hidden, forKey: hiddenFavoritesKey)
+            }
+        }
+
+        if var order = defaults.stringArray(forKey: favoriteOrderKey) {
+            order.removeAll { $0 == path }
+            defaults.set(order, forKey: favoriteOrderKey)
+        }
+        NotificationCenter.default.post(name: .sidebarFavoritesDidChange, object: nil)
+        return true
+    }
+
+    @discardableResult
+    static func toggleFavorite(_ url: URL, defaults: UserDefaults = .standard) -> Bool {
+        if isFavorite(url, defaults: defaults) {
+            removeFavorite(url, defaults: defaults)
+            return false
+        } else {
+            addFavorite(url, defaults: defaults)
+            return true
+        }
+    }
+
     private func resolvedFavoriteEntries() -> [FavoriteEntry] {
+        Self.resolvedFavoriteEntries()
+    }
+
+    static func resolvedFavoriteEntries(defaults: UserDefaults = .standard) -> [FavoriteEntry] {
         let fm = FileManager.default
         let home = fm.homeDirectoryForCurrentUser
-        let hidden = Set(UserDefaults.standard.stringArray(forKey: Self.hiddenFavoritesKey) ?? [])
-        let customPaths = UserDefaults.standard.stringArray(forKey: Self.customBookmarksKey) ?? []
-        let savedOrder = UserDefaults.standard.stringArray(forKey: Self.favoriteOrderKey) ?? []
+        let hidden = Set(defaults.stringArray(forKey: hiddenFavoritesKey) ?? [])
+        let customPaths = defaults.stringArray(forKey: customBookmarksKey) ?? []
+        let savedOrder = defaults.stringArray(forKey: favoriteOrderKey) ?? []
 
         var entriesByPath: [String: FavoriteEntry] = [:]
         var naturalOrder: [String] = []
@@ -383,7 +461,7 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
         return ordered
     }
 
-    private func finderFavoriteCandidateFiles() -> [URL] {
+    private static func finderFavoriteCandidateFiles() -> [URL] {
         let baseDir = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/com.apple.sharedfilelist")
         let prefix = "com.apple.LSSharedFileList.FavoriteItems.sfl"
@@ -406,7 +484,7 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
     }
 
     private func finderFavoritesFileSignature() -> String? {
-        for fileURL in finderFavoriteCandidateFiles() {
+        for fileURL in Self.finderFavoriteCandidateFiles() {
             if let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path) {
                 let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
                 let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
@@ -416,7 +494,7 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
         return nil
     }
 
-    private func loadFinderFavoriteURLs() -> [URL] {
+    private static func loadFinderFavoriteURLs() -> [URL] {
         for fileURL in finderFavoriteCandidateFiles() {
             guard let data = try? Data(contentsOf: fileURL) else { continue }
             guard let unarchiver = try? NSKeyedUnarchiver(forReadingFrom: data) else { continue }
@@ -449,7 +527,7 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
         return []
     }
 
-    private func displayName(for url: URL) -> String {
+    private static func displayName(for url: URL) -> String {
         let home = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL
         let std = url.standardizedFileURL
         if std == home { return home.lastPathComponent }
@@ -484,7 +562,7 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
         let start = headerIdx + 1
         var end = start
         while end < rows.count {
-            if case .location(_, _, true, _, _, _, _) = rows[end] {
+            if case .location(_, _, true, _, _, _, _, _) = rows[end] {
                 end += 1
             } else {
                 break
@@ -505,7 +583,7 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
             onOpenAirDrop?()
         case .trash:
             onOpenTrash?()
-        case .location(_, let url, _, _, _, _, _):
+        case .location(_, let url, _, _, _, _, _, _):
             onSelectURL?(url)
         case .tag(let tag):
             onSelectTag?(tag)
@@ -515,7 +593,7 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
     @objc private func ejectButtonClicked(_ sender: NSButton) {
         let row = tableView.row(for: sender)
         guard row >= 0, row < rows.count,
-              case .location(let title, let url, _, _, _, _, true) = rows[row] else {
+              case .location(let title, let url, _, _, _, _, true, _) = rows[row] else {
             return
         }
         ejectVolume(at: url, name: title)
@@ -612,7 +690,7 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
 
     func tableView(_ tableView: NSTableView, pasteboardWriterForRow row: Int) -> NSPasteboardWriting? {
         guard row >= 0 && row < rows.count,
-              case .location(_, let url, true, _, _, _, _) = rows[row] else {
+              case .location(_, let url, true, _, _, _, _, _) = rows[row] else {
             return nil
         }
         let item = NSPasteboardItem()
@@ -643,7 +721,7 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
             case .trash:
                 trackHoverRow(row, immediate: true)
                 return .move
-            case .location(_, _, let isFavorite, _, _, _, _):
+            case .location(_, _, let isFavorite, _, _, _, _, _):
                 // Non-folder items (e.g. .app, files) or Locations rows immediately arm drop-to-move/copy.
                 // Folders hovering on a Favorite row arm drop-to-move/copy after 1s hover.
                 let immediate = !isFavorite || !hasPinnableFolder
@@ -697,7 +775,7 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
             case .trash:
                 confirmMoveToTrash(urls)
                 return true
-            case .location(_, let destURL, let isFavorite, _, _, _, _):
+            case .location(_, let destURL, let isFavorite, _, _, _, _, _):
                 if wasHoverArmed || !isFavorite || !hasPinnableFolder {
                     let operation = fileDropOperation(info)
                     guard !operation.isEmpty else { return false }
@@ -831,8 +909,11 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
     }
 
     func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
-        if case .header = rows[row] { return 30 }
-        return tableView.rowHeight
+        switch rows[row] {
+        case .header: return 30
+        case .location(_, _, _, _, _, _, _, let capacity) where capacity != nil: return 38
+        default: return tableView.rowHeight
+        }
     }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
@@ -898,7 +979,21 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
             cell.imageView?.contentTintColor = nil
             return cell
 
-        case .location(let title, let url, _, _, let symbolFallback, let usesItemIcon, let isEjectable):
+        case .location(let title, let url, _, _, let symbolFallback, let usesItemIcon, let isEjectable, let capacity):
+            if let capacity {
+                let cell = makeVolumeCell(in: tableView, showEject: isEjectable, capacity: capacity)
+                cell.textField?.stringValue = title
+                if usesItemIcon, let icon = locationIcon(for: url) {
+                    cell.imageView?.image = icon
+                    cell.imageView?.contentTintColor = nil
+                } else {
+                    let symbol = symbolFallback ?? "externaldrive"
+                    cell.imageView?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)
+                    cell.imageView?.contentTintColor = .controlAccentColor
+                }
+                cell.toolTip = "\(title) · \(capacity.summaryText)"
+                return cell
+            }
             let cell = makeStandardCell(in: tableView, showEject: isEjectable)
             cell.textField?.stringValue = title
             let applicationFolder = ["/Applications", "/System/Applications"].contains(url.path)
@@ -1006,6 +1101,120 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
         }
         return cell
     }
+
+    private func makeVolumeCell(in tableView: NSTableView, showEject: Bool, capacity: VolumeCapacityInfo) -> NSTableCellView {
+        let id = NSUserInterfaceItemIdentifier("SidebarVolumeItem")
+        let cell = (tableView.makeView(withIdentifier: id, owner: self) as? SidebarVolumeCellView) ?? {
+            let v = SidebarVolumeCellView()
+            v.identifier = id
+            v.ejectButton.target = self
+            v.ejectButton.action = #selector(ejectButtonClicked(_:))
+            return v
+        }()
+        cell.configure(showEject: showEject, capacity: capacity)
+        return cell
+    }
+}
+
+private final class SidebarVolumeCellView: NSTableCellView {
+    let freeLabel = NSTextField(labelWithString: "")
+    let bar = VolumeCapacityBar()
+    let ejectButton = NSButton()
+    private var ejectWidthConstraint: NSLayoutConstraint?
+    private var trailingGapConstraint: NSLayoutConstraint?
+
+    override var backgroundStyle: NSView.BackgroundStyle {
+        didSet { updateContrast() }
+    }
+
+    init() {
+        super.init(frame: .zero)
+        let iv = NSImageView()
+        iv.imageScaling = .scaleProportionallyUpOrDown
+        iv.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 15, weight: .regular)
+        iv.translatesAutoresizingMaskIntoConstraints = false
+
+        let tf = NSTextField(labelWithString: "")
+        tf.font = .systemFont(ofSize: NSFont.systemFontSize)
+        tf.lineBreakMode = .byTruncatingTail
+        tf.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        tf.translatesAutoresizingMaskIntoConstraints = false
+
+        freeLabel.font = .monospacedDigitSystemFont(ofSize: 9.5, weight: .regular)
+        freeLabel.textColor = .secondaryLabelColor
+        freeLabel.alignment = .right
+        freeLabel.setContentHuggingPriority(.required, for: .horizontal)
+        freeLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        freeLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        bar.translatesAutoresizingMaskIntoConstraints = false
+
+        ejectButton.identifier = NSUserInterfaceItemIdentifier("SidebarEjectButton")
+        ejectButton.isBordered = false
+        ejectButton.bezelStyle = .inline
+        ejectButton.imagePosition = .imageOnly
+        ejectButton.image = NSImage(systemSymbolName: "eject.fill", accessibilityDescription: L("推出", "Eject"))
+        ejectButton.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
+        ejectButton.contentTintColor = .secondaryLabelColor
+        ejectButton.toolTip = L("推出", "Eject")
+        ejectButton.translatesAutoresizingMaskIntoConstraints = false
+
+        addSubview(iv)
+        addSubview(tf)
+        addSubview(freeLabel)
+        addSubview(bar)
+        addSubview(ejectButton)
+        self.imageView = iv
+        self.textField = tf
+
+        let ejectWidth = ejectButton.widthAnchor.constraint(equalToConstant: 0)
+        let trailingGap = freeLabel.trailingAnchor.constraint(equalTo: ejectButton.leadingAnchor, constant: -2)
+        self.ejectWidthConstraint = ejectWidth
+        self.trailingGapConstraint = trailingGap
+
+        NSLayoutConstraint.activate([
+            iv.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 1),
+            iv.centerYAnchor.constraint(equalTo: centerYAnchor),
+            iv.widthAnchor.constraint(equalToConstant: 19),
+            iv.heightAnchor.constraint(equalToConstant: 18),
+
+            ejectButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
+            ejectButton.centerYAnchor.constraint(equalTo: centerYAnchor),
+            ejectWidth,
+            ejectButton.heightAnchor.constraint(equalToConstant: 18),
+
+            tf.leadingAnchor.constraint(equalTo: iv.trailingAnchor, constant: 8),
+            tf.topAnchor.constraint(equalTo: topAnchor, constant: 5),
+            tf.trailingAnchor.constraint(lessThanOrEqualTo: freeLabel.leadingAnchor, constant: -4),
+
+            trailingGap,
+            freeLabel.centerYAnchor.constraint(equalTo: tf.centerYAnchor),
+
+            bar.leadingAnchor.constraint(equalTo: tf.leadingAnchor),
+            bar.trailingAnchor.constraint(equalTo: freeLabel.trailingAnchor),
+            bar.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -6),
+            bar.heightAnchor.constraint(equalToConstant: 3)
+        ])
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    func configure(showEject: Bool, capacity: VolumeCapacityInfo) {
+        ejectButton.isHidden = !showEject
+        ejectButton.toolTip = L("推出", "Eject")
+        ejectWidthConstraint?.constant = showEject ? 18 : 0
+        trailingGapConstraint?.constant = showEject ? -4 : 0
+        freeLabel.stringValue = FileItem.formattedSize(capacity.availableBytes)
+        bar.fraction = capacity.usedFraction
+        updateContrast()
+    }
+
+    private func updateContrast() {
+        let emphasized = (backgroundStyle == .emphasized)
+        freeLabel.textColor = emphasized ? NSColor.white.withAlphaComponent(0.9) : .secondaryLabelColor
+        ejectButton.contentTintColor = emphasized ? NSColor.white.withAlphaComponent(0.9) : .secondaryLabelColor
+        bar.isEmphasized = emphasized
+    }
 }
 
 extension SidebarViewController: NSMenuDelegate {
@@ -1025,7 +1234,7 @@ extension SidebarViewController: NSMenuDelegate {
             return
         }
 
-        guard case .location(let title, let url, let isFavorite, _, _, _, let isEjectable) = rows[clicked] else {
+        guard case .location(let title, let url, let isFavorite, _, _, _, let isEjectable, _) = rows[clicked] else {
             return
         }
 
@@ -1116,26 +1325,7 @@ extension SidebarViewController: NSMenuDelegate {
 
     @objc private func contextRemoveFavorite(_ sender: NSMenuItem) {
         guard let url = sender.representedObject as? URL else { return }
-        let path = url.standardizedFileURL.path
-
-        var custom = UserDefaults.standard.stringArray(forKey: Self.customBookmarksKey) ?? []
-        let wasCustom = custom.contains(path)
-        custom.removeAll { $0 == path }
-        UserDefaults.standard.set(custom, forKey: Self.customBookmarksKey)
-
-        if !wasCustom {
-            var hidden = UserDefaults.standard.stringArray(forKey: Self.hiddenFavoritesKey) ?? []
-            if !hidden.contains(path) {
-                hidden.append(path)
-                UserDefaults.standard.set(hidden, forKey: Self.hiddenFavoritesKey)
-            }
-        }
-
-        if var order = UserDefaults.standard.stringArray(forKey: Self.favoriteOrderKey) {
-            order.removeAll { $0 == path }
-            UserDefaults.standard.set(order, forKey: Self.favoriteOrderKey)
-        }
-        reloadLocations()
+        Self.removeFavorite(url)
     }
 
     @objc private func contextEjectVolume(_ sender: NSMenuItem) {
