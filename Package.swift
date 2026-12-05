@@ -10,14 +10,17 @@ let package = Package(
         .executable(name: "FinderX", targets: ["FinderX"])
     ],
     targets: [
+        .systemLibrary(name: "CArchive", path: "CArchive"),
         .executableTarget(
             name: "FinderX",
+            dependencies: ["CArchive"],
             path: ".",
             exclude: [
                 "build_app.sh",
                 "DEVELOPMENT.md",
                 "README.md",
                 "LICENSE",
+                "CArchive",
                 "Resources/AppIcon.png",
                 "Resources/FinderX.entitlements",
                 "Resources/zh_CN.lproj",
@@ -28,9 +31,13 @@ let package = Package(
             resources: [.copy("Resources/CodeHighlight"), .copy("Resources/Markdown")],
             linkerSettings: [
                 .linkedFramework("AppKit"),
+                .linkedFramework("AVFoundation"),
+                .linkedFramework("CoreMedia"),
+                .linkedFramework("ImageIO"),
                 .linkedFramework("QuickLookUI"),
                 .linkedFramework("QuickLookThumbnailing"),
                 .linkedFramework("JavaScriptCore"),
+                .linkedFramework("Security"),
                 .linkedFramework("UniformTypeIdentifiers"),
                 .linkedFramework("WebKit")
             ]

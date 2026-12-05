@@ -84,6 +84,14 @@ final class FinderContextMenuActions: ContextMenuActionHandler {
         withPane(selecting: items.map(\.url)) { $0.extractItems(items) }
     }
 
+    func previewArchive(_ item: FileItem) {
+        withPane(selecting: [item.url]) { $0.previewArchive(item) }
+    }
+
+    func toggleFavoriteFolder(_ url: URL) {
+        SidebarViewController.toggleFavorite(url)
+    }
+
     func moveToTrashItems(_ items: [FileItem]) {
         withPane(selecting: items.map(\.url)) { $0.moveToTrashItems(items) }
     }

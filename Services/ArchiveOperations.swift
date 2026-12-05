@@ -7,6 +7,9 @@ struct ArchiveRequest {
     let directory: URL
     let settings: ArchiveSettings
     let archiveName: String
+    var password: String? = nil
+    var selectedEntryPaths: Set<String>? = nil
+    var candidatePasswords: [String]? = nil
 
     var separatesItems: Bool {
         action == .compress && sources.count > 1 && settings.flags.includes(.separateItems)
@@ -69,9 +72,11 @@ extension FileOperations {
     ) -> Progress {
         let progress = Progress()
         progress.isCancellable = true
+        DispatchQueue.main.async { beginArchiveOperation() }
         DispatchQueue.global(qos: .userInitiated).async {
             let result = Result { try buildArchives(request, progress: progress, onActivity: onActivity) }
             DispatchQueue.main.async {
+                endArchiveOperation()
                 switch result {
                 case .success:
                     notifyChange(in: request.directory)
@@ -144,22 +149,65 @@ extension FileOperations {
             case .compress:
                 let plan = plans[index]
                 let archive = temp.appendingPathExtension(format.rawValue)
-                let process = try compressionProcess(group, settings: request.settings, isDirectory: plan.isDirectory,
-                                                     isSymbolicLink: plan.isSymbolicLink, archive: archive, progress: progress)
-                try runArchiver(process, log: log, progress: progress, output: archive) { bytes in
-                    var update = activity
-                    update.bytesWritten = bytes
-                    onActivity(update)
+                if format == .zip, let password = request.password, !password.isEmpty {
+                    let layout = archiveSources(group)
+                    let contentsOnly = group.count == 1 && plan.isDirectory && request.settings.flags.includes(.omitRootFolder)
+                    var explicitEntries: [URL]?
+                    if request.settings.flags.includes(.respectGitIgnore) {
+                        let rulesScratch = archive.deletingLastPathComponent().appendingPathComponent(archive.lastPathComponent + "-rules", isDirectory: true)
+                        try fm.createDirectory(at: rulesScratch, withIntermediateDirectories: false)
+                        explicitEntries = try GitIgnoreArchiveFilter(scratch: rulesScratch).entries(for: layout.sources, progress: progress)
+                        if explicitEntries?.isEmpty == true { throw ArchiveError.emptyCompression }
+                    }
+                    let root = contentsOnly ? group[0] : layout.root
+                    try LibArchiveEngine.createEncryptedZip(
+                        sources: layout.sources,
+                        root: root,
+                        explicitEntries: explicitEntries,
+                        archiveURL: archive,
+                        level: request.settings.level,
+                        flags: request.settings.flags,
+                        password: password,
+                        progress: progress
+                    ) { bytes in
+                        var update = activity
+                        update.bytesWritten = bytes
+                        DispatchQueue.main.async { onActivity(update) }
+                    }
+                } else {
+                    let process = try compressionProcess(group, settings: request.settings, isDirectory: plan.isDirectory,
+                                                         isSymbolicLink: plan.isSymbolicLink, archive: archive, progress: progress)
+                    try runArchiver(process, log: log, progress: progress, output: archive) { bytes in
+                        var update = activity
+                        update.bytesWritten = bytes
+                        onActivity(update)
+                    }
                 }
                 built.append((archive, plan.name, outputIndices[index]))
 
             case .extract:
                 try fm.createDirectory(at: temp, withIntermediateDirectories: false)
-                let process = Process()
-                process.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
-                process.arguments = ["-xkf", first.path, "--safe-writes", "--no-same-owner", "--no-same-permissions"]
-                    + request.settings.flags.exclusionArguments + ["-C", temp.path]
-                try runArchiver(process, log: log, progress: progress)
+                let candidates: [String]
+                if let explicitCandidates = request.candidatePasswords {
+                    candidates = explicitCandidates
+                } else {
+                    let autoTry = ArchivePasswordPreferences.shared.autoTryPasswordBook
+                    let book = autoTry ? ((try? ArchivePasswords.readBook(.decryption)) ?? []) : []
+                    candidates = ArchivePasswords.candidatePasswords(prioritized: request.password, book: book, autoTryBook: autoTry)
+                }
+                let extracted = try LibArchiveEngine.extract(
+                    archiveURL: first,
+                    to: temp,
+                    candidatePasswords: candidates,
+                    selectedEntryPaths: request.selectedEntryPaths,
+                    flags: request.settings.flags,
+                    progress: progress
+                )
+                if let matched = extracted.matchedPassword, !matched.isEmpty,
+                   request.password == matched,
+                   ArchivePasswordPreferences.shared.autoSaveDecryptionPassword {
+                    try? ArchivePasswords.addToBook(matched, for: .decryption)
+                }
                 guard !(try fm.contentsOfDirectory(atPath: temp.path)).isEmpty else { throw ArchiveError.emptyExtraction }
                 built.append((temp, plans[index].name, outputIndices[index]))
             }

@@ -6,6 +6,9 @@ final class ArchiveOperationSheet: NSObject {
     private let suffix = NSTextField(labelWithString: "")
     private let directoryField = NSTextField(string: "")
     private let locationButton = NSButton()
+    private let passwordField = NSSecureTextField(string: "")
+    private let passwordBookButton = NSButton()
+    private let passwordHint = NSTextField(labelWithString: "")
     private let optionsView: ArchiveOptionsView
     private let progressBar = NSProgressIndicator()
     private let status = NSTextField(wrappingLabelWithString: "")
@@ -15,23 +18,34 @@ final class ArchiveOperationSheet: NSObject {
     private let action: ArchiveAction
     private let items: [FileItem]
     private let suggestedDirectory: URL
+    private let selectedEntryPaths: Set<String>?
     private var lastSuggestedName = ""
     private var job: Progress?
     private var completed = false
     private var didSucceed: ((ArchiveRequest, [URL]) -> Void)?
     private var didClose: (() -> Void)?
 
-    init(action: ArchiveAction, items: [FileItem], directory: URL) {
+    init(
+        action: ArchiveAction,
+        items: [FileItem],
+        directory: URL,
+        initialPassword: String? = nil,
+        selectedEntryPaths: Set<String>? = nil
+    ) {
         self.action = action
         self.items = items
-        suggestedDirectory = directory
+        self.suggestedDirectory = directory
+        self.selectedEntryPaths = selectedEntryPaths
         optionsView = ArchiveOptionsView(action: action, settings: ArchiveSettings.load(action))
         panel = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 540, height: action == .compress ? 490 : 355),
+            contentRect: NSRect(x: 0, y: 0, width: 540, height: action == .compress ? 560 : 425),
             styleMask: [.titled], backing: .buffered, defer: false
         )
         super.init()
         setup()
+        if let initialPassword, !initialPassword.isEmpty {
+            passwordField.stringValue = initialPassword
+        }
         setDirectoryField(directory)
         applyOptionState()
         optionsView.onChange = { [weak self] _ in self?.applyOptionState() }
@@ -94,6 +108,34 @@ final class ArchiveOperationSheet: NSObject {
             addFormRow(nameTitle, control: nameRow, to: form)
         }
         addFormRow(destinationTitle, control: locationRow, to: form)
+
+        let passwordTitle = action == .compress
+            ? L("加密密码（可选）", "Encryption Password (Optional)")
+            : L("解压密码（可选）", "Password (Optional)")
+        passwordField.setAccessibilityLabel(passwordTitle)
+        passwordField.placeholderString = action == .compress
+            ? L("留空则不加密（仅 ZIP 支持 AES-256 加密）", "Leave blank for no encryption (ZIP AES-256 only)")
+            : L("留空将自动尝试钥匙串密码本", "Leave blank to auto-try Keychain password book")
+        passwordField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        passwordBookButton.title = L("密码本…", "Book…")
+        passwordBookButton.bezelStyle = .rounded
+        passwordBookButton.image = NSImage(systemSymbolName: "key", accessibilityDescription: nil)
+        passwordBookButton.imagePosition = .imageLeading
+        passwordBookButton.setContentHuggingPriority(.required, for: .horizontal)
+        passwordBookButton.target = self
+        passwordBookButton.action = #selector(chooseFromPasswordBook(_:))
+        let passwordRow = NSStackView(views: [passwordField, passwordBookButton])
+        passwordRow.alignment = .centerY
+        passwordRow.spacing = 8
+
+        passwordHint.font = .systemFont(ofSize: 10)
+        passwordHint.textColor = .secondaryLabelColor
+        let passwordGroup = NSStackView(views: [passwordRow, passwordHint])
+        passwordGroup.orientation = .vertical
+        passwordGroup.alignment = .leading
+        passwordGroup.spacing = 3
+        passwordRow.widthAnchor.constraint(equalTo: passwordGroup.widthAnchor).isActive = true
+        addFormRow(passwordTitle, control: passwordGroup, to: form)
 
         let divider = NSBox()
         divider.boxType = .separator
@@ -202,19 +244,88 @@ final class ArchiveOperationSheet: NSObject {
     }
 
     private func applyOptionState() {
-        guard action == .compress else { return }
+        if action == .extract {
+            passwordField.isEnabled = true
+            passwordBookButton.isEnabled = true
+            if let selectedEntryPaths, !selectedEntryPaths.isEmpty {
+                passwordHint.stringValue = L(
+                    "将仅解压选中的 \(selectedEntryPaths.count) 个归档条目",
+                    "Will extract only the \(selectedEntryPaths.count) selected archive entries"
+                )
+            } else {
+                passwordHint.stringValue = ArchivePasswordPreferences.shared.autoTryPasswordBook
+                    ? L("已开启自动尝试密码本，留空时会自动匹配钥匙串中的常用密码", "Auto-try password book is enabled for encrypted archives")
+                    : L("仅使用上方输入的密码（未开启自动尝试密码本）", "Uses only the password entered above")
+            }
+            return
+        }
+
         let flags = optionsView.settings.flags
+        let format = optionsView.settings.format
         let separate = items.count > 1 && flags.includes(.separateItems)
         let singleName = items.count == 1
         let suggestedName = singleName ? ArchiveRequest.baseName(for: items[0].url, isDirectory: items[0].isDirectory, flags: flags)
                                        : L("归档", "Archive")
         if nameField.stringValue == lastSuggestedName { nameField.stringValue = suggestedName }
         lastSuggestedName = suggestedName
-        suffix.stringValue = "." + optionsView.settings.format.rawValue
+        suffix.stringValue = "." + format.rawValue
         nameField.isEnabled = !separate
+
+        let supportsEncryption = (format == .zip)
+        passwordField.isEnabled = supportsEncryption
+        passwordBookButton.isEnabled = supportsEncryption
+        if !supportsEncryption {
+            passwordField.stringValue = ""
+            passwordHint.stringValue = L(
+                "当前格式（\(format.title)）暂不支持加密，切换为 ZIP 可启用 AES-256 加密",
+                "\(format.title) does not support encryption here. Switch to ZIP for AES-256."
+            )
+        } else {
+            passwordHint.stringValue = L(
+                "ZIP 使用 AES-256 加密，保留 .gitignore 与排除规则过滤",
+                "ZIP uses AES-256 encryption while preserving .gitignore and filter rules"
+            )
+        }
+
         optionsView.setEnabled(items.count > 1, for: .separateItems)
         optionsView.setEnabled((singleName || separate) && items.contains(where: \.isDirectory), for: .omitRootFolder)
         optionsView.setEnabled((singleName || separate) && items.contains { !$0.isDirectory }, for: .omitOriginalExtension)
+    }
+
+    @objc private func chooseFromPasswordBook(_ sender: NSButton) {
+        let kind: ArchivePasswords.Kind = action == .compress ? .encryption : .decryption
+        let saved = (try? ArchivePasswords.readBook(kind)) ?? []
+        let menu = NSMenu()
+        if saved.isEmpty {
+            let empty = NSMenuItem(title: L("密码本为空", "Password Book Is Empty"), action: nil, keyEquivalent: "")
+            empty.isEnabled = false
+            menu.addItem(empty)
+        } else {
+            for (index, pw) in saved.enumerated() {
+                let masked = String(repeating: "•", count: max(6, min(pw.count, 12)))
+                let item = NSMenuItem(title: "#\(index + 1)  \(masked)", action: #selector(pickSavedPassword(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = pw
+                menu.addItem(item)
+            }
+        }
+        menu.addItem(.separator())
+        let manage = NSMenuItem(title: L("管理归档密码本…", "Manage Password Book…"), action: #selector(openPasswordBookWindow), keyEquivalent: "")
+        manage.target = self
+        menu.addItem(manage)
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 2), in: sender)
+    }
+
+    @objc private func pickSavedPassword(_ sender: NSMenuItem) {
+        guard let pw = sender.representedObject as? String else { return }
+        passwordField.stringValue = pw
+    }
+
+    @objc private func openPasswordBookWindow() {
+        let targetTab: ArchivePasswordBookWindowController.Tab = action == .compress ? .encryption : .decryption
+        Task { @MainActor in
+            ArchivePasswordBookWindowController.shared.showWindow(tab: targetTab)
+        }
     }
 
     @objc private func chooseLocation() {
@@ -275,8 +386,17 @@ final class ArchiveOperationSheet: NSObject {
         }
         let settings = optionsView.settings
         let name = nameField.currentEditor()?.string ?? nameField.stringValue
-        let request = ArchiveRequest(action: action, sources: items.map(\.url), directory: directory,
-                                     settings: settings, archiveName: name)
+        let rawPassword = passwordField.currentEditor()?.string ?? passwordField.stringValue
+        let effectivePassword = rawPassword.isEmpty ? nil : rawPassword
+        let request = ArchiveRequest(
+            action: action,
+            sources: items.map(\.url),
+            directory: directory,
+            settings: settings,
+            archiveName: name,
+            password: effectivePassword,
+            selectedEntryPaths: selectedEntryPaths
+        )
         if action == .compress && !request.separatesItems {
             do {
                 _ = try ArchiveRequest.validatedName(name, format: settings.format)
@@ -303,8 +423,15 @@ final class ArchiveOperationSheet: NSObject {
             case .success(let archives):
                 self.didComplete(request, urls: archives)
             case .failure(let error):
-                if (error as? CocoaError)?.code == .userCancelled { self.finish() }
-                else { self.showError(error) }
+                if (error as? CocoaError)?.code == .userCancelled {
+                    self.finish()
+                } else {
+                    self.showError(error)
+                    if LibArchiveEngine.isPasswordError(error) {
+                        self.panel.makeFirstResponder(self.passwordField)
+                        self.passwordField.selectText(nil)
+                    }
+                }
             }
         }
     }
@@ -327,6 +454,8 @@ final class ArchiveOperationSheet: NSObject {
             completed = true
             directoryField.isEnabled = false
             locationButton.isEnabled = false
+            passwordField.isEnabled = false
+            passwordBookButton.isEnabled = false
             optionsView.setEnabled(false)
             cancelButton.isHidden = true
             actionButton.title = L("完成", "Done")
@@ -349,6 +478,8 @@ final class ArchiveOperationSheet: NSObject {
         nameField.isEnabled = !running
         directoryField.isEnabled = !running
         locationButton.isEnabled = !running
+        passwordField.isEnabled = !running
+        passwordBookButton.isEnabled = !running
         optionsView.setEnabled(!running)
         actionButton.isEnabled = !running
         cancelButton.isEnabled = true
