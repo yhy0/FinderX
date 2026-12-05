@@ -82,6 +82,28 @@ final class DirectorySpaceScannerTests: XCTestCase {
         }
     }
 
+    func testExpandedBuildProductsAndProjectActivityClassification() throws {
+        try withFixture { root in
+            let web = root.appendingPathComponent("WebApp", isDirectory: true)
+            let nextDir = web.appendingPathComponent(".next", isDirectory: true)
+            let py = root.appendingPathComponent("PyTool", isDirectory: true)
+            let venvDir = py.appendingPathComponent(".venv", isDirectory: true)
+            for dir in [nextDir, venvDir] {
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            }
+            try file(at: web.appendingPathComponent("package.json"), bytes: 256, age: 1)
+            try file(at: nextDir.appendingPathComponent("chunk.js"), bytes: 16 * 1024, age: 1)
+            try file(at: py.appendingPathComponent("pyproject.toml"), bytes: 256, age: 45)
+            try file(at: venvDir.appendingPathComponent("site.py"), bytes: 8 * 1024, age: 45)
+
+            let report = DirectorySpaceScanner.scan(root, activeProjectDays: 14)
+            let builds = report.ranking(.buildProducts).entries
+            XCTAssertEqual(Set(builds.map(\.url.lastPathComponent)), [".next", ".venv"])
+            XCTAssertEqual(builds.first(where: { $0.url.lastPathComponent == ".next" })?.projectActivity, .active)
+            XCTAssertEqual(builds.first(where: { $0.url.lastPathComponent == ".venv" })?.projectActivity, .idle)
+        }
+    }
+
     private func file(at url: URL, bytes: Int, age: Double = 0) throws {
         try Data(repeating: 51, count: bytes).write(to: url)
         try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -age * 86_400)], ofItemAtPath: url.path)

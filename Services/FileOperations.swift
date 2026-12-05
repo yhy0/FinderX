@@ -101,7 +101,23 @@ enum FileOperations {
     static let fm = FileManager.default
     private static let transferQueue = DispatchQueue(label: "com.FinderX.file-transfer", qos: .userInitiated)
     @MainActor private static var transferCount = 0
+    @MainActor private static var archiveCount = 0
     @MainActor private static var onTransfersFinished: (() -> Void)?
+
+    @MainActor static var hasActiveOperations: Bool { transferCount > 0 || archiveCount > 0 }
+
+    @MainActor static func beginArchiveOperation() {
+        archiveCount += 1
+    }
+
+    @MainActor static func endArchiveOperation() {
+        archiveCount = max(0, archiveCount - 1)
+        if !hasActiveOperations {
+            let callback = onTransfersFinished
+            onTransfersFinished = nil
+            callback?()
+        }
+    }
 
     static func uniqueURL(in directory: URL, baseName: String, ext: String?) -> URL {
         func makeURL(suffix: String) -> URL {
@@ -225,8 +241,8 @@ enum FileOperations {
             let result = Result(catching: action)
             DispatchQueue.main.async {
                 completion(result)
-                transferCount -= 1
-                if transferCount == 0 {
+                transferCount = max(0, transferCount - 1)
+                if !hasActiveOperations {
                     let callback = onTransfersFinished
                     onTransfersFinished = nil
                     callback?()
@@ -237,7 +253,7 @@ enum FileOperations {
 
     @MainActor
     static func waitForTransfers(_ completion: @escaping () -> Void) -> Bool {
-        guard transferCount > 0 else { return false }
+        guard hasActiveOperations else { return false }
         onTransfersFinished = completion
         return true
     }

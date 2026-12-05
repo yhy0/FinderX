@@ -7,12 +7,15 @@ struct FileIdentity: Equatable {
     let birthSeconds: Int
     let birthNanoseconds: Int
 
-    init(_ url: URL) throws {
-        let info = try fileStatus(at: url)
+    init(_ info: stat) {
         device = info.st_dev
         inode = info.st_ino
         birthSeconds = info.st_birthtimespec.tv_sec
         birthNanoseconds = info.st_birthtimespec.tv_nsec
+    }
+
+    init(_ url: URL) throws {
+        self.init(try fileStatus(at: url))
     }
 }
 
