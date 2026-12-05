@@ -48,6 +48,11 @@ final class GlassSurfaceView: NSView {
         updateBackdrop()
     }
 
+    func setEffectHidden(_ hidden: Bool) {
+        effectView?.isHidden = hidden
+        tintOverlay.isHidden = hidden
+    }
+
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
         updateBackdrop()

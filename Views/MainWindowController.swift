@@ -6,12 +6,15 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
     private let sidebarVC = SidebarViewController()
     private let workspaceInspector = WorkspaceInspector(dockMinimumWidth: 1310)
     let quadGridVC: QuadGridViewController
+    let tabHostVC: WorkspaceTabHostViewController
     private lazy var spotlightPanel = SpotlightSearchPanel()
 
     private let navSegmented = NSSegmentedControl()
     private let titleLabel = NSTextField(labelWithString: "Finder X")
     private var layoutToolbarItem: NSMenuToolbarItem?
     private var hiddenToolbarItem: NSToolbarItem?
+    private var languageToolbarItem: NSToolbarItem?
+    private var appearanceToolbarItem: NSMenuToolbarItem?
 
     private enum ToolbarID {
         static let inspector = NSToolbarItem.Identifier("inspector")
@@ -27,6 +30,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         static let spotlightSearch = NSToolbarItem.Identifier("spotlightSearch")
         static let trashSelected = NSToolbarItem.Identifier("trashSelected")
         static let equalSplit = NSToolbarItem.Identifier("equalSplit")
+        static let languageToggle = NSToolbarItem.Identifier("languageToggle")
+        static let appearance = NSToolbarItem.Identifier("appearance")
         static let settings = NSToolbarItem.Identifier("settings")
     }
 
@@ -35,6 +40,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
     init() {
         let grid = QuadGridViewController()
         self.quadGridVC = grid
+        self.tabHostVC = WorkspaceTabHostViewController(quadGridVC: grid)
         let initialRect = FileWindowSizing.initialFrame(
             in: FileWindowSizing.launchScreenFrame, layout: .workspace(grid.layout), rowHeight: AppSettings.shared.listRowHeight
         )
@@ -56,10 +62,17 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         setupToolbar()
         syncToolbarWithActivePane(quadGridVC.activePane)
         FileWindowSizing.applyInitialFrame(initialRect, to: window, autosaveName: Self.frameAutosaveName)
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(updatePreferenceToolbarItems), name: .appSettingsDidChange, object: nil
+        )
     }
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
     }
 
     private func setupSplitView() {
@@ -68,7 +81,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         sidebarItem.maximumThickness = FileWindowSizing.maximumSidebarWidth
         sidebarItem.canCollapse = true
 
-        let gridItem = NSSplitViewItem(viewController: quadGridVC)
+        let gridItem = NSSplitViewItem(viewController: tabHostVC)
         gridItem.minimumThickness = 620
         gridItem.titlebarSeparatorStyle = .automatic
         if #available(macOS 26, *),
@@ -80,20 +93,23 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         rootSplitVC.addSplitViewItem(gridItem)
         workspaceInspector.attach(to: rootSplitVC)
         sidebarVC.onShowSpace = { [weak self] url in
-            self?.quadGridVC.activePane.openSpaceDirectory(url)
+            self?.tabHostVC.showSpaceTab(for: url)
         }
 
         sidebarVC.onSelectURL = { [weak self] url in
+            self?.tabHostVC.switchToWorkspace()
             self?.quadGridVC.activePane.navigate(to: url)
             self?.quadGridVC.activePane.focusTable()
         }
 
         sidebarVC.onSelectRecents = { [weak self] in
+            self?.tabHostVC.switchToWorkspace()
             self?.quadGridVC.activePane.showRecents()
             self?.quadGridVC.activePane.focusTable()
         }
 
         sidebarVC.onSelectTag = { [weak self] tag in
+            self?.tabHostVC.switchToWorkspace()
             self?.quadGridVC.activePane.showFinderTag(tag)
             self?.quadGridVC.activePane.focusTable()
         }
@@ -124,19 +140,44 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
             }
         }
 
+        quadGridVC.onOpenSpaceTab = { [weak self] url in
+            self?.tabHostVC.showSpaceTab(for: url)
+        }
+
+        tabHostVC.onOpenInWorkspace = { [weak self] dir, selection in
+            guard let self else { return }
+            let pane = self.quadGridVC.activePane
+            pane.navigate(to: dir, selecting: selection)
+            pane.focusTable()
+        }
+
+        tabHostVC.onTabChanged = { [weak self] in
+            guard let self else { return }
+            self.syncToolbarTitleForActiveTab()
+            self.refreshInspectorForActiveTab()
+        }
+
+        tabHostVC.onSpaceDirectoryChanged = { [weak self] _ in
+            self?.syncToolbarTitleForActiveTab()
+        }
+
+        tabHostVC.onSpaceSelectionChanged = { [weak self] in
+            self?.refreshInspectorForActiveTab()
+        }
+
         quadGridVC.onActivePaneChanged = { [weak self] pane in
             self?.syncToolbarWithActivePane(pane)
-            self?.workspaceInspector.update(for: pane)
+            self?.refreshInspectorForActiveTab()
         }
 
         quadGridVC.onLayoutChanged = { [weak self] layout in
             self?.updateLayoutToolbarItem(for: layout)
         }
         window?.contentViewController = rootSplitVC
-        quadGridVC.onInspectionChanged = { [weak self] pane in
-            self?.workspaceInspector.update(for: pane)
+        quadGridVC.onInspectionChanged = { [weak self] _ in
+            self?.refreshInspectorForActiveTab()
         }
-        workspaceInspector.update(for: quadGridVC.activePane)
+        refreshInspectorForActiveTab()
     }
 
     func windowWillEnterFullScreen(_ notification: Notification) {
@@ -151,13 +192,36 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         setFullScreenBackdrop(false)
     }
 
+    private func refreshInspectorForActiveTab() {
+        if tabHostVC.isSpaceTabActive, let spaceTab = tabHostVC.spaceTabVC {
+            workspaceInspector.update(for: spaceTab)
+        } else {
+            workspaceInspector.update(for: quadGridVC.activePane)
+        }
+    }
+
     private func setFullScreenBackdrop(_ fullScreen: Bool) {
         window?.backgroundColor = fullScreen ? .windowBackgroundColor : .clear
         window?.isOpaque = fullScreen
-        quadGridVC.setFullScreenBackdrop(fullScreen)
+        tabHostVC.setFullScreenBackdrop(fullScreen)
+        workspaceInspector.setFullScreen(fullScreen)
+    }
+
+    private func syncToolbarTitleForActiveTab() {
+        if tabHostVC.isSpaceTabActive, let spaceTab = tabHostVC.spaceTabVC {
+            let dir = spaceTab.currentDirectory
+            let name = dir.path == "/" ? "Macintosh HD" : dir.lastPathComponent
+            titleLabel.stringValue = L("空间与清理 · \(name)", "Space & Cleanup · \(name)")
+            titleLabel.toolTip = dir.path
+            navSegmented.setEnabled(false, forSegment: 0)
+            navSegmented.setEnabled(false, forSegment: 1)
+        } else {
+            syncToolbarWithActivePane(quadGridVC.activePane)
+        }
     }
 
     private func syncToolbarWithActivePane(_ pane: FilePaneViewController) {
+        guard !tabHostVC.isSpaceTabActive else { return }
         titleLabel.stringValue = pane.paneMode.displayTitle
         titleLabel.toolTip = pane.currentDirectory.path
         navSegmented.setEnabled(pane.canGoBack, forSegment: 0)
@@ -169,7 +233,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
     }
 
     private func setupToolbar() {
-        let toolbar = NSToolbar(identifier: "FinderXToolbarV5")
+        let toolbar = NSToolbar(identifier: "FinderXToolbarV6")
         toolbar.delegate = self
         toolbar.displayMode = .iconOnly
         toolbar.allowsUserCustomization = true
@@ -186,23 +250,56 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
             : L("全局显示隐藏文件：已关闭（点击全局显示）", "Show Hidden Files: OFF (Click to show globally)")
     }
 
+    private func updateLanguageToolbarItem() {
+        let lang = AppSettings.shared.language
+        languageToolbarItem?.label = L("语言", "Language")
+        languageToolbarItem?.toolTip = lang == .zhHans
+            ? "切换界面语言：当前中文（点击切换为 English）"
+            : "Switch Language: English (Click for 中文)"
+    }
+
+    @objc private func updatePreferenceToolbarItems() {
+        updateLanguageToolbarItem()
+        updateAppearanceToolbarItem()
+        updateGlobalHiddenToolbarIcon()
+    }
+
+    private func updateAppearanceToolbarItem() {
+        guard let item = appearanceToolbarItem else { return }
+        let appearance = AppSettings.shared.appearance
+        item.label = L("外观", "Appearance")
+        item.image = NSImage(systemSymbolName: appearance.symbol, accessibilityDescription: item.label)
+        item.toolTip = L("外观：\(appearance.title)", "Appearance: \(appearance.title)")
+    }
+
     // MARK: - NSToolbarDelegate
 
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        toolbarDefaultItemIdentifiers(toolbar) + [
-            ToolbarID.navHistory, ToolbarID.copyPath, ToolbarID.trashSelected, ToolbarID.openTerminal,
-            ToolbarID.openEditor, ToolbarID.toggleHiddenGlobal, ToolbarID.sortMenu, ToolbarID.settings, .space
-        ]
+        toolbarDefaultItemIdentifiers(toolbar) + [.flexibleSpace]
     }
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
         [
             ToolbarID.toggleSidebar,
             .sidebarTrackingSeparator,
+            ToolbarID.navHistory,
             ToolbarID.activeTitle,
             .flexibleSpace,
             ToolbarID.newFolder,
+            ToolbarID.copyPath,
+            ToolbarID.trashSelected,
+            .space,
+            ToolbarID.openTerminal,
+            ToolbarID.openEditor,
+            .space,
+            ToolbarID.toggleHiddenGlobal,
+            ToolbarID.sortMenu,
             ToolbarID.equalSplit,
+            .space,
+            ToolbarID.languageToggle,
+            ToolbarID.appearance,
+            ToolbarID.settings,
+            .space,
             ToolbarID.spotlightSearch,
             ToolbarID.inspector
         ]
@@ -359,6 +456,32 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
             updateLayoutToolbarItem(for: quadGridVC.layout)
             return item
 
+        case ToolbarID.languageToggle:
+            let item = NSToolbarItem(itemIdentifier: itemIdentifier)
+            item.image = NSImage(systemSymbolName: "character.bubble", accessibilityDescription: L("语言切换", "Switch Language"))
+            item.target = self
+            item.action = #selector(toggleLanguageAction)
+            self.languageToolbarItem = item
+            updateLanguageToolbarItem()
+            return item
+
+        case ToolbarID.appearance:
+            let item = NSMenuToolbarItem(itemIdentifier: itemIdentifier)
+            let menu = NSMenu()
+            menu.delegate = self
+            for appearance in AppAppearance.allCases {
+                let option = NSMenuItem(title: appearance.title, action: #selector(selectAppearance(_:)), keyEquivalent: "")
+                option.target = self
+                option.representedObject = appearance
+                option.image = NSImage(systemSymbolName: appearance.symbol, accessibilityDescription: nil)
+                menu.addItem(option)
+            }
+            item.menu = menu
+            item.showsIndicator = false
+            appearanceToolbarItem = item
+            updateAppearanceToolbarItem()
+            return item
+
         case ToolbarID.settings:
             let item = NSToolbarItem(itemIdentifier: itemIdentifier)
             item.label = L("设置", "Settings")
@@ -451,9 +574,30 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
+        if menu === appearanceToolbarItem?.menu {
+            for item in menu.items {
+                guard let appearance = item.representedObject as? AppAppearance else { continue }
+                item.title = appearance.title
+                item.state = appearance == AppSettings.shared.appearance ? .on : .off
+            }
+            return
+        }
         for item in menu.items where WorkspaceLayout(rawValue: item.tag) != nil {
             item.state = item.tag == quadGridVC.layout.rawValue ? .on : .off
         }
+    }
+
+    @objc private func selectAppearance(_ sender: NSMenuItem) {
+        guard let appearance = sender.representedObject as? AppAppearance else { return }
+        AppSettings.shared.appearance = appearance
+    }
+
+    @objc func toggleLanguageAction() {
+        AppSettings.shared.language = AppSettings.shared.language == .zhHans ? .en : .zhHans
+    }
+
+    @objc func toggleInspectorAction() {
+        workspaceInspector.toggle()
     }
 
     @objc private func selectWorkspaceLayout(_ sender: NSMenuItem) {

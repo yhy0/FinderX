@@ -124,6 +124,9 @@ final class AppSettings {
     static let shared = AppSettings()
     static let bundleIdentifier = "com.local.FinderX"
     static let availableFontSizes: [CGFloat] = [11, 12, 13, 14, 15, 16, 18, 20]
+    static let availableOldFileDays: [Int] = [30, 60, 90, 180]
+    static let availableActiveProjectDays: [Int] = [7, 14, 30]
+    static let availableThumbnailSizes: [CGFloat] = [76, 96, 128, 156]
 
     static let knownTerminalPaths: [String] = [
         "/Applications/Warp.app",
@@ -161,6 +164,7 @@ final class AppSettings {
         static let calculateFolderSizes = "FinderX.calculateFolderSizes"
         static let openExternalPathsInSinglePane = "FinderX.openExternalPathsInSinglePane"
         static let replacesFinderContextMenu = "FinderX.replacesFinderContextMenu"
+        static let showMenuBarIcon = "FinderX.showMenuBarIcon"
         static let hasCompletedOnboarding = "FinderX.hasCompletedOnboarding"
         static let showHiddenFilesGlobal = "FinderX.showHiddenFilesGlobal"
         static let fontFamilyName = "FinderX.fontFamilyName"
@@ -172,6 +176,9 @@ final class AppSettings {
         static let appearance = "FinderX.appearance"
         static let backgroundMaterial = "FinderX.backgroundMaterial"
         static let glassTranslucency = "FinderX.glassTranslucency"
+        static let spaceOldFileDays = "FinderX.spaceOldFileDays"
+        static let spaceActiveProjectDays = "FinderX.spaceActiveProjectDays"
+        static let thumbnailItemSize = "FinderX.thumbnailItemSize"
     }
 
     private init() {
@@ -190,6 +197,7 @@ final class AppSettings {
             Keys.confirmBeforeTrash: true,
             Keys.calculateFolderSizes: false,
             Keys.openExternalPathsInSinglePane: true,
+            Keys.showMenuBarIcon: false,
             Keys.hasCompletedOnboarding: false,
             Keys.showHiddenFilesGlobal: true,
             Keys.fontFamilyName: "",
@@ -200,7 +208,10 @@ final class AppSettings {
             Keys.language: AppLanguage.zhHans.rawValue,
             Keys.appearance: AppAppearance.system.rawValue,
             Keys.backgroundMaterial: defaultMaterial.rawValue,
-            Keys.glassTranslucency: 0.55
+            Keys.glassTranslucency: 0.55,
+            Keys.spaceOldFileDays: 90,
+            Keys.spaceActiveProjectDays: 14,
+            Keys.thumbnailItemSize: 96.0
         ])
     }
 
@@ -260,6 +271,14 @@ final class AppSettings {
         get { defaults.bool(forKey: Keys.replacesFinderContextMenu) }
         set {
             defaults.set(newValue, forKey: Keys.replacesFinderContextMenu)
+            notifyChanged()
+        }
+    }
+
+    var showMenuBarIcon: Bool {
+        get { defaults.bool(forKey: Keys.showMenuBarIcon) }
+        set {
+            defaults.set(newValue, forKey: Keys.showMenuBarIcon)
             notifyChanged()
         }
     }
@@ -359,6 +378,39 @@ final class AppSettings {
 
     var listRowHeight: CGFloat {
         max(22, ceil(fontSize + 10))
+    }
+
+    var spaceOldFileDays: Int {
+        get {
+            let v = defaults.integer(forKey: Keys.spaceOldFileDays)
+            return v > 0 ? v : 90
+        }
+        set {
+            defaults.set(max(1, newValue), forKey: Keys.spaceOldFileDays)
+            notifyChanged()
+        }
+    }
+
+    var spaceActiveProjectDays: Int {
+        get {
+            let v = defaults.integer(forKey: Keys.spaceActiveProjectDays)
+            return v > 0 ? v : 14
+        }
+        set {
+            defaults.set(max(1, newValue), forKey: Keys.spaceActiveProjectDays)
+            notifyChanged()
+        }
+    }
+
+    var thumbnailItemSize: CGFloat {
+        get {
+            let v = CGFloat(defaults.double(forKey: Keys.thumbnailItemSize))
+            return max(64, min(180, v > 0 ? v : 96))
+        }
+        set {
+            defaults.set(Double(max(64, min(180, newValue))), forKey: Keys.thumbnailItemSize)
+            notifyChanged()
+        }
     }
 
     func resetFontToDefault() {

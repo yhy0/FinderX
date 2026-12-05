@@ -46,6 +46,9 @@ final class SettingsWindowController: NSWindowController {
     private let backspacePopup = NSPopUpButton()
     private let confirmTrashSwitch = NSSwitch()
     private let calcSizeSwitch = NSSwitch()
+    private let oldFileDaysPopup = NSPopUpButton()
+    private let activeProjectDaysPopup = NSPopUpButton()
+    private let thumbnailSizePopup = NSPopUpButton()
 
     // Font settings
     private let fontFamilyPopup = NSPopUpButton()
@@ -57,7 +60,12 @@ final class SettingsWindowController: NSWindowController {
     private lazy var compressionOptions = ArchiveOptionsView(action: .compress, settings: ArchiveSettings.load(.compress), isPreferences: true)
     private lazy var extractionOptions = ArchiveOptionsView(action: .extract, settings: ArchiveSettings.load(.extract))
 
+    // Archive Password Book
+    private let autoTryPasswordBookSwitch = NSSwitch()
+    private let autoSaveDecryptionPasswordSwitch = NSSwitch()
+
     // Takeover & Permissions
+    private let menuBarIconSwitch = NSSwitch()
     private let defaultViewerSwitch = NSSwitch()
     private let folderHandlerButton = NSButton()
     private let defaultViewerStatusLabel = NSTextField(wrappingLabelWithString: "")
@@ -308,8 +316,30 @@ final class SettingsWindowController: NSWindowController {
         sizeRightStack.alignment = .centerY
         sizeRightStack.spacing = 10
 
+        for days in AppSettings.availableOldFileDays {
+            oldFileDaysPopup.addItem(withTitle: L("\(days) 天", "\(days) days"))
+        }
+        oldFileDaysPopup.target = self
+        oldFileDaysPopup.action = #selector(oldFileDaysChanged)
+
+        for days in AppSettings.availableActiveProjectDays {
+            activeProjectDaysPopup.addItem(withTitle: L("\(days) 天", "\(days) days"))
+        }
+        activeProjectDaysPopup.target = self
+        activeProjectDaysPopup.action = #selector(activeProjectDaysChanged)
+
+        let thumbLabels = [L("小 (76 pt)", "Small (76 pt)"), L("中 (96 pt)", "Medium (96 pt)"), L("大 (128 pt)", "Large (128 pt)"), L("特大 (156 pt)", "Extra Large (156 pt)")]
+        for label in thumbLabels {
+            thumbnailSizePopup.addItem(withTitle: label)
+        }
+        thumbnailSizePopup.target = self
+        thumbnailSizePopup.action = #selector(thumbnailSizeChanged)
+
         let displayCard = makeCard(rows: [
-            makeRow(title: L("计算所有大小", "Calculate All Sizes"), subtitle: L("后台异步计算并显示文件夹大小", "Compute folder sizes asynchronously"), control: sizeRightStack)
+            makeRow(title: L("计算所有大小", "Calculate All Sizes"), subtitle: L("后台异步计算并显示文件夹大小", "Compute folder sizes asynchronously"), control: sizeRightStack),
+            makeRow(title: L("缩略图尺寸", "Thumbnail Size"), subtitle: L("调整缩略图视图中每个文件卡片的显示大小", "Adjust card size in Thumbnails view"), control: thumbnailSizePopup),
+            makeRow(title: L("旧下载与安装包阈值", "Old Downloads & Installers Threshold"), subtitle: L("空间用量视图中判定为旧下载或旧安装包的未修改天数", "Days unmodified before flagging as older downloads/installers"), control: oldFileDaysPopup),
+            makeRow(title: L("活跃项目判定窗口", "Active Project Window"), subtitle: L("构建产物候选中标记为「近期活跃」的项目修改天数", "Days modified to mark build candidates as Active"), control: activeProjectDaysPopup)
         ])
         behavior.addArrangedSubview(displayCard)
         displayCard.widthAnchor.constraint(equalTo: behavior.widthAnchor, constant: -44).isActive = true
@@ -322,6 +352,9 @@ final class SettingsWindowController: NSWindowController {
         folderHandlerButton.target = self
         folderHandlerButton.action = #selector(folderHandlerChanged)
         folderHandlerButton.bezelStyle = .rounded
+
+        menuBarIconSwitch.target = self
+        menuBarIconSwitch.action = #selector(menuBarIconChanged)
 
         singlePaneExternalSwitch.target = self
         singlePaneExternalSwitch.action = #selector(singlePaneExternalChanged)
@@ -370,6 +403,7 @@ final class SettingsWindowController: NSWindowController {
                                 "macOS controls this association. You can also use Services → Open in Finder X from Finder."),
                     control: folderHandlerButton),
             rightClickControls,
+            makeRow(title: L("显示菜单栏常驻图标", "Show Menu Bar Icon"), subtitle: L("在顶部菜单栏保留 Finder X 快捷入口，关闭主窗口后仍可快速唤起", "Keep a Finder X quick-access menu in the macOS menu bar"), control: menuBarIconSwitch),
             makeRow(title: L("外部路径使用独立单分区窗口", "Open External Paths in Single-Pane Window"), subtitle: L("从其他 App 定位文件/目录时弹出独立单分区窗口并高亮目标，不覆盖主窗口布局", "Reveals external paths in a single-pane window without changing main panes"), control: singlePaneExternalSwitch),
             makeRow(title: L("首次使用引导", "Setup Guide"), subtitle: L("检查权限、默认文件管理器与外部窗口设置", "Review permissions, default file manager, and external window settings"), control: onboardingButton),
             makeRow(title: L("恢复之前的默认应用", "Restore Previous Default Apps"), subtitle: nil, control: restoreButton)
@@ -425,6 +459,7 @@ final class SettingsWindowController: NSWindowController {
 
         addArchiveOptions(compressionOptions, action: .compress, to: compression)
         addArchiveOptions(extractionOptions, action: .extract, to: extraction)
+        addPasswordBookCard(to: extraction)
         window.contentViewController = tabs
     }
 
@@ -476,12 +511,55 @@ final class SettingsWindowController: NSWindowController {
         card.widthAnchor.constraint(equalTo: page.widthAnchor, constant: -44).isActive = true
     }
 
+    private func addPasswordBookCard(to page: NSStackView) {
+        page.addArrangedSubview(makeSectionHeader(L("归档密码本 (Keychain)", "Archive Password Book (Keychain)")))
+        autoTryPasswordBookSwitch.target = self
+        autoTryPasswordBookSwitch.action = #selector(autoTryPasswordBookChanged)
+        autoSaveDecryptionPasswordSwitch.target = self
+        autoSaveDecryptionPasswordSwitch.action = #selector(autoSaveDecryptionPasswordChanged)
+
+        let manageButton = NSButton(title: L("管理密码本…", "Manage Password Book…"), target: self, action: #selector(openPasswordBookClicked))
+        manageButton.bezelStyle = .rounded
+
+        let card = makeCard(rows: [
+            makeRow(
+                title: L("解压与预览时自动尝试密码本", "Auto-Try Password Book"),
+                subtitle: L("遇到加密归档时按顺序自动尝试保存在系统钥匙串中的常用解压密码", "Automatically tries saved decryption passwords from your login Keychain"),
+                control: autoTryPasswordBookSwitch
+            ),
+            makeRow(
+                title: L("自动保存成功解压的密码", "Auto-Save Working Decryption Passwords"),
+                subtitle: L("手动输入密码成功解压后，自动追加到系统钥匙串解压密码本", "Saves manually entered passwords that succeed into your Keychain book"),
+                control: autoSaveDecryptionPasswordSwitch
+            ),
+            makeRow(
+                title: L("密码本管理", "Password Book"),
+                subtitle: L("密码仅保存在本机登录钥匙串中，支持导入/导出与分标签管理", "Passwords are stored only in your login Keychain"),
+                control: manageButton
+            )
+        ])
+        page.addArrangedSubview(card)
+        card.widthAnchor.constraint(equalTo: page.widthAnchor, constant: -44).isActive = true
+    }
+
     @objc private func resetArchiveOptions(_ sender: NSButton) {
         let action: ArchiveAction = sender.tag == 0 ? .compress : .extract
         let settings = ArchiveSettings.defaults(for: action)
         settings.save(for: action)
         if action == .compress { compressionOptions.settings = settings }
         else { extractionOptions.settings = settings }
+    }
+
+    @objc private func autoTryPasswordBookChanged() {
+        ArchivePasswordPreferences.shared.autoTryPasswordBook = (autoTryPasswordBookSwitch.state == .on)
+    }
+
+    @objc private func autoSaveDecryptionPasswordChanged() {
+        ArchivePasswordPreferences.shared.autoSaveDecryptionPassword = (autoSaveDecryptionPasswordSwitch.state == .on)
+    }
+
+    @objc private func openPasswordBookClicked() {
+        ArchivePasswordBookWindowController.shared.showWindow(tab: .decryption)
     }
 
     private func populateAppPopup(_ popup: NSPopUpButton, options: [String], selectedPath: String) {
@@ -635,13 +713,31 @@ final class SettingsWindowController: NSWindowController {
         }
         confirmTrashSwitch.state = s.confirmBeforeTrash ? .on : .off
         calcSizeSwitch.state = s.calculateFolderSizes ? .on : .off
+        if let idx = AppSettings.availableOldFileDays.firstIndex(of: s.spaceOldFileDays) {
+            oldFileDaysPopup.selectItem(at: idx)
+        } else {
+            oldFileDaysPopup.selectItem(at: 2)
+        }
+        if let idx = AppSettings.availableActiveProjectDays.firstIndex(of: s.spaceActiveProjectDays) {
+            activeProjectDaysPopup.selectItem(at: idx)
+        } else {
+            activeProjectDaysPopup.selectItem(at: 1)
+        }
+        if let idx = AppSettings.availableThumbnailSizes.firstIndex(of: s.thumbnailItemSize) {
+            thumbnailSizePopup.selectItem(at: idx)
+        } else {
+            thumbnailSizePopup.selectItem(at: 1)
+        }
         let viewerStatus = DefaultFileViewer.shared.status
         defaultViewerSwitch.state = viewerStatus.isRevealEnabled ? .on : .off
         defaultViewerStatusLabel.stringValue = viewerStatus.description
         folderHandlerButton.title = viewerStatus.isFolderEnabled
             ? L("恢复文件夹关联", "Restore Folder App")
             : L("设为默认…", "Set as Default…")
+        menuBarIconSwitch.state = s.showMenuBarIcon ? .on : .off
         singlePaneExternalSwitch.state = s.openExternalPathsInSinglePane ? .on : .off
+        autoTryPasswordBookSwitch.state = ArchivePasswordPreferences.shared.autoTryPasswordBook ? .on : .off
+        autoSaveDecryptionPasswordSwitch.state = ArchivePasswordPreferences.shared.autoSaveDecryptionPassword ? .on : .off
         updateFinderRightClickStatus()
         refreshFDAStatus()
     }
@@ -778,9 +874,34 @@ final class SettingsWindowController: NSWindowController {
     @objc private func calcSizeChanged() {
         let enabled = (calcSizeSwitch.state == .on)
         if !enabled {
-            FolderSizeCalculator.shared.invalidateAll()
+            FolderSizeCalculator.shared.cancelAll()
         }
         AppSettings.shared.calculateFolderSizes = enabled
+    }
+
+    @objc private func oldFileDaysChanged() {
+        let idx = oldFileDaysPopup.indexOfSelectedItem
+        if AppSettings.availableOldFileDays.indices.contains(idx) {
+            AppSettings.shared.spaceOldFileDays = AppSettings.availableOldFileDays[idx]
+        }
+    }
+
+    @objc private func activeProjectDaysChanged() {
+        let idx = activeProjectDaysPopup.indexOfSelectedItem
+        if AppSettings.availableActiveProjectDays.indices.contains(idx) {
+            AppSettings.shared.spaceActiveProjectDays = AppSettings.availableActiveProjectDays[idx]
+        }
+    }
+
+    @objc private func thumbnailSizeChanged() {
+        let idx = thumbnailSizePopup.indexOfSelectedItem
+        if AppSettings.availableThumbnailSizes.indices.contains(idx) {
+            AppSettings.shared.thumbnailItemSize = AppSettings.availableThumbnailSizes[idx]
+        }
+    }
+
+    @objc private func menuBarIconChanged() {
+        AppSettings.shared.showMenuBarIcon = (menuBarIconSwitch.state == .on)
     }
 
     @objc private func defaultViewerChanged() {

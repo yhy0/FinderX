@@ -197,6 +197,10 @@ final class SinglePaneWindowController: NSWindowController, NSWindowDelegate, NS
         workspaceInspector.windowResized()
     }
 
+    @objc func toggleInspectorAction() {
+        workspaceInspector.toggle()
+    }
+
     private func setupToolbar() {
         let toolbar = NSToolbar(identifier: "FinderXSinglePaneToolbarV1")
         toolbar.delegate = self
