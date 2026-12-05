@@ -38,6 +38,8 @@ final class ArchivePasswordBookWindowController: NSWindowController, NSTableView
         )
         window.minSize = NSSize(width: 440, height: 340)
         window.isReleasedWhenClosed = false
+        window.titlebarAppearsTransparent = true
+        window.contentView = GlassSurfaceView()
         super.init(window: window)
         setupUI()
         applyLocalization()
@@ -50,6 +52,7 @@ final class ArchivePasswordBookWindowController: NSWindowController, NSTableView
     func showWindow(tab: Tab = .decryption) {
         currentTab = tab
         tabControl.selectedSegment = tab.rawValue
+        tableView.rowHeight = AppSettings.shared.listRowHeight
         applyLocalization()
         reloadEntries()
         window?.center()
@@ -61,7 +64,7 @@ final class ArchivePasswordBookWindowController: NSWindowController, NSTableView
     private func setupUI() {
         guard let content = window?.contentView else { return }
 
-        tabControl.segmentStyle = .texturedRounded
+        tabControl.segmentStyle = .rounded
         tabControl.target = self
         tabControl.action = #selector(tabChanged)
 
@@ -78,11 +81,13 @@ final class ArchivePasswordBookWindowController: NSWindowController, NSTableView
         tableView.addTableColumn(passCol)
         tableView.dataSource = self
         tableView.delegate = self
-        tableView.rowHeight = 26
-        tableView.usesAlternatingRowBackgroundColors = true
+        tableView.rowHeight = AppSettings.shared.listRowHeight
+        tableView.backgroundColor = .clear
+        tableView.usesAlternatingRowBackgroundColors = false
         tableView.allowsMultipleSelection = true
 
         scrollView.documentView = tableView
+        scrollView.drawsBackground = false
         scrollView.hasVerticalScroller = true
         scrollView.borderType = .bezelBorder
 

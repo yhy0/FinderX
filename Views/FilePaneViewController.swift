@@ -1446,12 +1446,12 @@ final class FilePaneViewController: NSViewController,
 
     func cutItems(_ items: [FileItem]) {
         FileClipboard.shared.cut(urls: items.map { $0.url })
-        showStatusToast("已剪切 \(items.count) 项")
+        showStatusToast(L("已剪切 \(items.count) 项", "Cut \(items.count) item(s)"))
     }
 
     func copyItems(_ items: [FileItem]) {
         FileClipboard.shared.copy(urls: items.map { $0.url })
-        showStatusToast("已复制 \(items.count) 项")
+        showStatusToast(L("已复制 \(items.count) 项", "Copied \(items.count) item(s)"))
     }
 
     func copyPaths(_ urls: [URL], namesOnly: Bool) {
@@ -1743,15 +1743,25 @@ final class FilePaneViewController: NSViewController,
             let alert = NSAlert()
             alert.alertStyle = .warning
             alert.messageText = items.count == 1
-                ? "确定要将“\(items[0].name)”移到废纸篓吗？"
-                : "确定要将这 \(items.count) 个项目移到废纸篓吗？"
-            alert.informativeText = "文件将移入系统废纸篓，可在废纸篓中还原。"
-            alert.addButton(withTitle: "移到废纸篓")
-            alert.addButton(withTitle: "取消")
-            if alert.runModal() != .alertFirstButtonReturn {
+                ? L("确定要将“\(items[0].name)”移到废纸篓吗？", "Move “\(items[0].name)” to Trash?")
+                : L("确定要将这 \(items.count) 个项目移到废纸篓吗？", "Move \(items.count) items to Trash?")
+            alert.informativeText = L("文件将移入系统废纸篓，可在废纸篓中还原。", "Items will be moved to Trash and can be restored from Trash.")
+            alert.addButton(withTitle: L("移到废纸篓", "Move to Trash"))
+            alert.addButton(withTitle: L("取消", "Cancel"))
+            if let window = view.window, window.attachedSheet == nil {
+                alert.beginSheetModal(for: window) { [weak self] response in
+                    guard response == .alertFirstButtonReturn else { return }
+                    self?.performMoveToTrash(items)
+                }
+                return
+            } else if alert.runModal() != .alertFirstButtonReturn {
                 return
             }
         }
+        performMoveToTrash(items)
+    }
+
+    private func performMoveToTrash(_ items: [FileItem]) {
         let estimatedBytes: Int64
         if browsingMode == .space {
             let selectedURLs = Set(items.map { $0.url.standardizedFileURL })
@@ -1781,7 +1791,7 @@ final class FilePaneViewController: NSViewController,
                 spaceAnalysis.recordTrashFeedback(feedback)
             }
         } catch {
-            showErrorAlert(title: "移到废纸篓失败", error: error)
+            showErrorAlert(title: L("移到废纸篓失败", "Couldn’t Move to Trash"), error: error)
         }
     }
 
@@ -1789,19 +1799,27 @@ final class FilePaneViewController: NSViewController,
         let alert = NSAlert()
         alert.alertStyle = .critical
         alert.messageText = items.count == 1
-            ? "确定要彻底删除“\(items[0].name)”吗？"
-            : "确定要彻底删除这 \(items.count) 个项目吗？"
-        alert.informativeText = "此操作不可撤销，文件将不会进入废纸篓。"
-        alert.addButton(withTitle: "彻底删除")
-        alert.addButton(withTitle: "取消")
+            ? L("确定要彻底删除“\(items[0].name)”吗？", "Delete “\(items[0].name)” Immediately?")
+            : L("确定要彻底删除这 \(items.count) 个项目吗？", "Delete \(items.count) items immediately?")
+        alert.informativeText = L("此操作不可撤销，文件将不会进入废纸篓。", "This item will be deleted immediately. You can’t undo this action.")
+        alert.addButton(withTitle: L("彻底删除", "Delete Immediately"))
+        alert.addButton(withTitle: L("取消", "Cancel"))
 
-        if alert.runModal() == .alertFirstButtonReturn {
+        let executeDelete: () -> Void = { [weak self] in
             do {
                 try FileOperations.deletePermanently(urls: items.map { $0.url })
-                reloadFilesFromDisk()
+                self?.reloadFilesFromDisk()
             } catch {
-                showErrorAlert(title: "删除失败", error: error)
+                self?.showErrorAlert(title: L("删除失败", "Couldn’t Delete"), error: error)
             }
+        }
+
+        if let window = view.window, window.attachedSheet == nil {
+            alert.beginSheetModal(for: window) { response in
+                if response == .alertFirstButtonReturn { executeDelete() }
+            }
+        } else if alert.runModal() == .alertFirstButtonReturn {
+            executeDelete()
         }
     }
 
@@ -1809,9 +1827,9 @@ final class FilePaneViewController: NSViewController,
         do {
             try FinderTagStore.toggleTag(tagName, on: items.map { $0.url })
             reloadFilesFromDisk()
-            showStatusToast("已更新访达标签「\(tagName)」")
+            showStatusToast(L("已更新访达标签「\(tagName)」", "Updated Finder tag “\(tagName)”"))
         } catch {
-            showErrorAlert(title: "更新标签失败", error: error)
+            showErrorAlert(title: L("更新标签失败", "Couldn’t Update Tags"), error: error)
         }
     }
 
@@ -1901,7 +1919,11 @@ final class FilePaneViewController: NSViewController,
         alert.alertStyle = .warning
         alert.messageText = title
         alert.informativeText = error.localizedDescription
-        alert.runModal()
+        if let window = view.window, window.attachedSheet == nil {
+            alert.beginSheetModal(for: window, completionHandler: nil)
+        } else {
+            alert.runModal()
+        }
     }
 
     // MARK: - NSSearchFieldDelegate
