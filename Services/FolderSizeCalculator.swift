@@ -1,6 +1,7 @@
 import Foundation
 
-/// Asynchronously computes directory and package (.app/.bundle) sizes on a background queue with in-memory caching.
+/// Asynchronously computes directory and package (.app/.bundle) sizes on a bounded background queue with in-memory caching
+/// and throttled live incremental progress callbacks.
 final class FolderSizeCalculator {
     static let shared = FolderSizeCalculator()
 
@@ -12,32 +13,76 @@ final class FolderSizeCalculator {
 
     private struct Scan {
         let id = UUID()
+        let control = FileOperationCancellation()
+        var progressCallbacks: [(URL, Int64) -> Void]
         var callbacks: [(URL, Int64) -> Void]
+        var latestBytes: Int64 = 0
         var needsRescan = false
     }
 
-    private let workQueue = DispatchQueue(label: "com.quadfinder.foldersize", qos: .utility, attributes: .concurrent)
+    private let workQueue: OperationQueue
     private let lock = NSLock()
     private let cacheLifetime: TimeInterval
     private let uptime: () -> TimeInterval
-    private let measure: (URL) -> Int64
+    private let measure: (URL, FileOperationCancellation, @escaping (Int64) -> Void) -> Int64
     private var cache: [String: CachedSize] = [:]
     private var inFlight: [String: Scan] = [:]
 
+    var maxConcurrentOperations: Int {
+        workQueue.maxConcurrentOperationCount
+    }
+
     init(
         cacheLifetime: TimeInterval = 30,
+        maxConcurrentOperations: Int = 3,
         uptime: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
-        measure: @escaping (URL) -> Int64 = FolderSizeCalculator.computeDirectorySize
+        measure: ((URL) -> Int64)? = nil
     ) {
+        let queue = OperationQueue()
+        queue.name = "com.quadfinder.foldersize"
+        queue.qualityOfService = .utility
+        queue.maxConcurrentOperationCount = max(1, maxConcurrentOperations)
+        self.workQueue = queue
         self.cacheLifetime = cacheLifetime
         self.uptime = uptime
-        self.measure = measure
+        if let measure {
+            self.measure = { url, _, _ in measure(url) }
+        } else {
+            self.measure = { url, control, onProgress in
+                FolderSizeCalculator.computeDirectorySize(at: url, control: control, onProgress: onProgress)
+            }
+        }
     }
 
     func cachedSize(for url: URL, modifiedAt date: Date? = nil) -> Int64? {
         lock.lock()
         defer { lock.unlock() }
         return cachedSize(at: url.standardizedFileURL.path, modifiedAt: date)
+    }
+
+    func inFlightProgress(for url: URL) -> Int64? {
+        let path = url.standardizedFileURL.path
+        lock.lock()
+        defer { lock.unlock() }
+        guard let scan = inFlight[path], scan.latestBytes > 0 else { return nil }
+        return scan.latestBytes
+    }
+
+    /// Seeds the in-memory folder size cache from a completed DirectorySpaceReport so list views show sizes instantly.
+    func seedCache(from report: DirectorySpaceReport) {
+        let expires = uptime() + max(cacheLifetime, 60)
+        lock.lock()
+        defer { lock.unlock() }
+        if report.state == .complete {
+            let rootPath = report.root.standardizedFileURL.path
+            let rootMod = (try? report.root.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+            cache[rootPath] = CachedSize(bytes: report.bytes, modificationDate: rootMod, expiresAt: expires)
+        }
+        for entry in report.ranking(.children).entries where entry.isDirectory && entry.state == .complete {
+            guard let bytes = entry.bytes else { continue }
+            let path = entry.url.standardizedFileURL.path
+            cache[path] = CachedSize(bytes: bytes, modificationDate: entry.modified, expiresAt: expires)
+        }
     }
 
     private func cachedSize(at path: String, modifiedAt date: Date?) -> Int64? {
@@ -79,7 +124,24 @@ final class FolderSizeCalculator {
         lock.unlock()
     }
 
-    func calculateSize(for url: URL, modifiedAt date: Date? = nil, completion: @escaping (URL, Int64) -> Void) {
+    func cancelAll() {
+        lock.lock()
+        let activeControls = inFlight.values.map(\.control)
+        cache.removeAll()
+        inFlight.removeAll()
+        lock.unlock()
+        for control in activeControls {
+            control.cancel()
+        }
+        workQueue.cancelAllOperations()
+    }
+
+    func calculateSize(
+        for url: URL,
+        modifiedAt date: Date? = nil,
+        onProgress: ((URL, Int64) -> Void)? = nil,
+        completion: @escaping (URL, Int64) -> Void
+    ) {
         let path = url.standardizedFileURL.path
         let directory = URL(fileURLWithPath: path, isDirectory: true)
 
@@ -90,30 +152,54 @@ final class FolderSizeCalculator {
             return
         }
         if inFlight[path] != nil {
+            if let onProgress { inFlight[path]?.progressCallbacks.append(onProgress) }
             inFlight[path]?.callbacks.append(completion)
             lock.unlock()
             return
         }
-        let scan = Scan(callbacks: [completion])
+        let scan = Scan(
+            progressCallbacks: onProgress.map { [$0] } ?? [],
+            callbacks: [completion]
+        )
         inFlight[path] = scan
         lock.unlock()
-        measureSize(at: path, scanID: scan.id)
+        measureSize(at: path, scanID: scan.id, control: scan.control)
     }
 
-    private func measureSize(at path: String, scanID: UUID) {
-        workQueue.async { [weak self] in
-            guard let self = self else { return }
+    private func measureSize(at path: String, scanID: UUID, control: FileOperationCancellation) {
+        workQueue.addOperation { [weak self] in
+            guard let self = self, !control.isCancelled else { return }
             self.lock.lock()
             guard self.inFlight[path]?.id == scanID else {
                 self.lock.unlock()
                 return
             }
             self.inFlight[path]?.needsRescan = false
+            self.inFlight[path]?.latestBytes = 0
             self.lock.unlock()
 
             let directory = URL(fileURLWithPath: path, isDirectory: true)
             let date = (try? directory.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
-            let size = self.measure(directory)
+            let size = self.measure(directory, control) { [weak self] partialBytes in
+                guard let self, !control.isCancelled, partialBytes > 0 else { return }
+                self.lock.lock()
+                guard var scan = self.inFlight[path], scan.id == scanID else {
+                    self.lock.unlock()
+                    return
+                }
+                scan.latestBytes = partialBytes
+                let listeners = scan.progressCallbacks
+                self.inFlight[path] = scan
+                self.lock.unlock()
+                guard !listeners.isEmpty else { return }
+                DispatchQueue.main.async {
+                    for callback in listeners {
+                        callback(directory, partialBytes)
+                    }
+                }
+            }
+            guard !control.isCancelled else { return }
+
             self.lock.lock()
             guard let scan = self.inFlight[path], scan.id == scanID else {
                 self.lock.unlock()
@@ -121,7 +207,7 @@ final class FolderSizeCalculator {
             }
             if scan.needsRescan {
                 self.lock.unlock()
-                self.measureSize(at: path, scanID: scanID)
+                self.measureSize(at: path, scanID: scanID, control: control)
                 return
             }
             self.cache[path] = CachedSize(bytes: size, modificationDate: date, expiresAt: self.uptime() + self.cacheLifetime)
@@ -136,7 +222,20 @@ final class FolderSizeCalculator {
         }
     }
 
-    private static func computeDirectorySize(at url: URL) -> Int64 {
-        DirectorySpaceScanner.scan(url, entryLimit: 200_000, detailed: false).bytes
+    private static func computeDirectorySize(
+        at url: URL,
+        control: FileOperationCancellation,
+        onProgress: @escaping (Int64) -> Void
+    ) -> Int64 {
+        DirectorySpaceScanner.scan(
+            url,
+            control: control,
+            entryLimit: 200_000,
+            detailed: false,
+            reportProgress: true,
+            progress: { update in
+                onProgress(update.bytes)
+            }
+        ).bytes
     }
 }

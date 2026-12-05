@@ -619,17 +619,30 @@ final class SpotlightSearchPanel: NSPanel,
         } else {
             showResults([], emptyMessage: L("正在扫描文件名…", "Scanning filenames…"))
         }
-        DirectoryNameSearch.start(in: folder, keyword: keyword, types: types, limit: visibleLimit, control: control) { [weak self] result in
-            guard let self, self.diskSearch === control else { return }
-            self.isGatheringResults = false
-            self.hasMoreResults = result.hasMore
-            self.unreadableFolders = result.unreadable
-            let items = result.matches.compactMap { FileItem(url: $0) }
-            let empty = result.unreadable > 0
-                ? L("已扫描的目录中未找到匹配文件。部分目录无法读取。", "No matches in scanned folders. Some folders could not be read.")
-                : L("未找到匹配的文件名", "No matching filenames")
-            self.showResults(items, emptyMessage: empty)
-        }
+        DirectoryNameSearch.start(
+            in: folder,
+            keyword: keyword,
+            types: types,
+            limit: visibleLimit,
+            control: control,
+            onProgress: { [weak self] partial in
+                guard let self, self.diskSearch === control else { return }
+                self.unreadableFolders = partial.unreadable
+                let items = partial.matches.compactMap { FileItem(url: $0) }
+                self.showResults(items, emptyMessage: L("正在扫描文件名…", "Scanning filenames…"))
+            },
+            completion: { [weak self] result in
+                guard let self, self.diskSearch === control else { return }
+                self.isGatheringResults = false
+                self.hasMoreResults = result.hasMore
+                self.unreadableFolders = result.unreadable
+                let items = result.matches.compactMap { FileItem(url: $0) }
+                let empty = result.unreadable > 0
+                    ? L("已扫描的目录中未找到匹配文件。部分目录无法读取。", "No matches in scanned folders. Some folders could not be read.")
+                    : L("未找到匹配的文件名", "No matching filenames")
+                self.showResults(items, emptyMessage: empty)
+            }
+        )
     }
 
     @objc private func queryDidGatherProgress(_ note: Notification) {
