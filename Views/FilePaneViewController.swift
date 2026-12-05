@@ -188,6 +188,7 @@ final class FilePaneViewController: NSViewController,
     var onActivate: ((FilePaneViewController) -> Void)?
     var onDirectoryChanged: ((FilePaneViewController, URL) -> Void)?
     var onInspectionChanged: ((FilePaneViewController) -> Void)?
+    var onOpenSpaceTab: ((URL) -> Void)?
     var onCycleNextPane: ((FilePaneViewController) -> Void)?
 
     private(set) var browsingMode: BrowsingMode = .list
@@ -655,13 +656,21 @@ final class FilePaneViewController: NSViewController,
     }
 
     @objc private func toggleSpaceView() {
+        if let onOpenSpaceTab, case .directory(let dir) = paneMode {
+            onOpenSpaceTab(dir)
+            return
+        }
         if browsingMode == .space { setBrowsingMode(.list) }
         else { showSpaceUsage() }
     }
 
     func showSpaceUsage() {
-        guard case .directory = paneMode else { return }
+        guard case .directory(let dir) = paneMode else { return }
         onActivate?(self)
+        if let onOpenSpaceTab {
+            onOpenSpaceTab(dir)
+            return
+        }
         setBrowsingMode(.space)
     }
 
@@ -673,6 +682,10 @@ final class FilePaneViewController: NSViewController,
 
     func openSpaceDirectory(_ url: URL) {
         onActivate?(self)
+        if let onOpenSpaceTab {
+            onOpenSpaceTab(url)
+            return
+        }
         if url.standardizedFileURL != currentDirectory || browsingMode != .space {
             navigate(to: url)
         }
@@ -692,6 +705,12 @@ final class FilePaneViewController: NSViewController,
     }
 
     func setBrowsingMode(_ mode: BrowsingMode) {
+        if mode == .space, let onOpenSpaceTab {
+            if case .directory(let dir) = paneMode {
+                onOpenSpaceTab(dir)
+            }
+            return
+        }
         guard mode != browsingMode else {
             focusTable()
             return
@@ -1587,14 +1606,15 @@ final class FilePaneViewController: NSViewController,
 
     func controlTextDidEndEditing(_ notification: Notification) {
         guard let field = notification.object as? NSTextField, renameEditor?.field === field else { return }
-        let movement = notification.userInfo?[NSText.movementUserInfoKey] as? Int
-        finishRename(commit: movement == NSTextMovement.return.rawValue, focusList: false)
+        finishRename(commit: true, focusList: false)
     }
 
     private func finishRename(commit: Bool, focusList: Bool) {
         guard let state = renameEditor else { return }
         let field = state.field
-        let proposed = field.currentEditor()?.string ?? field.stringValue
+        let rawProposed = field.currentEditor()?.string ?? field.stringValue
+        let trimmedProposed = rawProposed.trimmingCharacters(in: .whitespacesAndNewlines)
+        let originalName = state.item.url.lastPathComponent
         let refresh = refreshAfterEditing
         renameEditor = nil
         refreshAfterEditing = false
@@ -1605,25 +1625,44 @@ final class FilePaneViewController: NSViewController,
         field.isBordered = false
         field.drawsBackground = false
         field.stringValue = state.item.name
-        guard commit, proposed != state.item.url.lastPathComponent else {
+
+        guard commit, !trimmedProposed.isEmpty, trimmedProposed != originalName else {
             if refresh { reloadFilesFromDisk() }
             return
         }
+        performRename(
+            item: state.item,
+            ancestors: state.ancestors,
+            to: trimmedProposed,
+            selectRenamed: focusList,
+            refreshOnFailure: refresh
+        )
+    }
+
+    private func performRename(
+        item: FileItem,
+        ancestors: [URL],
+        to proposed: String,
+        selectRenamed: Bool,
+        refreshOnFailure: Bool
+    ) {
         do {
-            let renamed = try FileOperations.rename(url: state.item.url, to: proposed)
-            if renamed.path != state.item.url.path, let identity = try? FileIdentity(renamed) {
+            let renamed = try FileOperations.rename(url: item.url, to: proposed)
+            if renamed.path != item.url.path, let identity = try? FileIdentity(renamed) {
                 FileUndoHistory.shared.record(.rename, changes: [
-                    FileChange(original: state.item.url, current: renamed, identity: identity)
+                    FileChange(original: item.url, current: renamed, identity: identity)
                 ])
             }
             if case .directory = paneMode {
-                reloadFilesFromDisk(selecting: [renamed], expanding: state.ancestors)
+                reloadFilesFromDisk(selecting: selectRenamed ? [renamed] : nil, expanding: ancestors)
             } else {
                 refreshDirectory()
             }
         } catch {
-            if refresh { reloadFilesFromDisk() }
-            showErrorAlert(title: L("重命名失败", "Couldn’t Rename"), error: error)
+            if refreshOnFailure { reloadFilesFromDisk() }
+            DispatchQueue.main.async { [weak self] in
+                self?.showErrorAlert(title: L("重命名失败", "Couldn’t Rename"), error: error)
+            }
         }
     }
 
@@ -1635,13 +1674,46 @@ final class FilePaneViewController: NSViewController,
         presentArchiveSheet(for: .extract, items: items)
     }
 
-    private func presentArchiveSheet(for action: ArchiveAction, items: [FileItem], immediately: Bool = false) {
+    func previewArchive(_ item: FileItem) {
+        ArchivePreviewPanel.shared.present(
+            archiveURL: item.url,
+            onExtractAll: { [weak self] url, password in
+                guard let self, let target = FileItem(url: url) else { return }
+                self.presentArchiveSheet(for: .extract, items: [target], initialPassword: password)
+            },
+            onExtractSelected: { [weak self] url, selectedPaths, password in
+                guard let self, let target = FileItem(url: url) else { return }
+                self.presentArchiveSheet(for: .extract, items: [target], initialPassword: password, selectedEntryPaths: selectedPaths)
+            }
+        )
+    }
+
+    func toggleFavoriteFolder(_ url: URL) {
+        let added = SidebarViewController.toggleFavorite(url)
+        showStatusToast(added
+            ? L("已添加到个人收藏：\(url.lastPathComponent)", "Added to Favorites: \(url.lastPathComponent)")
+            : L("已从个人收藏移除：\(url.lastPathComponent)", "Removed from Favorites: \(url.lastPathComponent)"))
+    }
+
+    private func presentArchiveSheet(
+        for action: ArchiveAction,
+        items: [FileItem],
+        immediately: Bool = false,
+        initialPassword: String? = nil,
+        selectedEntryPaths: Set<String>? = nil
+    ) {
         guard let first = items.first, let window = view.window,
               window.attachedSheet == nil, archiveSheet == nil else { return }
         let sourceParent = first.url.deletingLastPathComponent()
         let sameParent = items.allSatisfy { $0.url.deletingLastPathComponent() == sourceParent }
         let directory = sameParent && paneMode != .directory(currentDirectory) ? sourceParent : currentDirectory
-        let sheet = ArchiveOperationSheet(action: action, items: items, directory: directory)
+        let sheet = ArchiveOperationSheet(
+            action: action,
+            items: items,
+            directory: directory,
+            initialPassword: initialPassword,
+            selectedEntryPaths: selectedEntryPaths
+        )
         archiveSheet = sheet
         sheet.begin(in: window, immediately: immediately) { [weak self] request, urls in
             guard let self, let first = urls.first else { return }
@@ -1680,9 +1752,34 @@ final class FilePaneViewController: NSViewController,
                 return
             }
         }
+        let estimatedBytes: Int64
+        if browsingMode == .space {
+            let selectedURLs = Set(items.map { $0.url.standardizedFileURL })
+            estimatedBytes = selectedSpaceEntries
+                .filter { selectedURLs.contains($0.url.standardizedFileURL) }
+                .compactMap(\.bytes)
+                .reduce(0, +)
+        } else {
+            estimatedBytes = items.compactMap { item in
+                item.fileSize ?? FolderSizeCalculator.shared.cachedSize(for: item.url, modifiedAt: item.modificationDate)
+            }.reduce(0, +)
+        }
         do {
             try FileOperations.moveToTrash(urls: items.map { $0.url })
             reloadFilesFromDisk()
+            let freeText = VolumeCapacityInfo.read(for: currentDirectory)?.shortFreeText
+                ?? FileOperations.availableDiskSpaceString(for: currentDirectory)
+            let sizePart = estimatedBytes > 0
+                ? L("（约 \(FileItem.formattedSize(estimatedBytes))）", " (~\(FileItem.formattedSize(estimatedBytes)))")
+                : ""
+            let feedback = L(
+                "已移到废纸篓：\(items.count) 项\(sizePart) · 当前卷 \(freeText)",
+                "Moved \(items.count) item(s) to Trash\(sizePart) · Volume \(freeText)"
+            )
+            showStatusToast(feedback)
+            if browsingMode == .space || spaceAnalysis.report != nil {
+                spaceAnalysis.recordTrashFeedback(feedback)
+            }
         } catch {
             showErrorAlert(title: "移到废纸篓失败", error: error)
         }
@@ -2051,15 +2148,32 @@ final class FilePaneViewController: NSViewController,
                     if let cached = sizes.cachedSize(for: fileItem.url, modifiedAt: fileItem.modificationDate) {
                         cell.textField?.stringValue = FileItem.formattedSize(cached)
                     } else {
-                        cell.textField?.stringValue = L("计算中…", "Calculating…")
-                        sizes.calculateSize(for: fileItem.url, modifiedAt: fileItem.modificationDate) { [weak self, weak node] _, _ in
-                            guard let self, let node, !self.updatesPaused else { return }
-                            let row = self.outlineView.row(forItem: node)
-                            let column = self.outlineView.column(withIdentifier: NSUserInterfaceItemIdentifier(FileSortColumn.size.rawValue))
-                            guard row >= 0, column >= 0 else { return }
-                            self.outlineView.reloadData(forRowIndexes: IndexSet(integer: row), columnIndexes: IndexSet(integer: column))
-                            if self.outlineView.selectedRowIndexes.contains(row) { self.updateStatusBar() }
+                        if let partial = sizes.inFlightProgress(for: fileItem.url) {
+                            cell.textField?.stringValue = FileItem.formattedSize(partial) + "…"
+                        } else {
+                            cell.textField?.stringValue = L("计算中…", "Calculating…")
                         }
+                        sizes.calculateSize(
+                            for: fileItem.url,
+                            modifiedAt: fileItem.modificationDate,
+                            onProgress: { [weak self, weak node] _, partialBytes in
+                                guard let self, let node, !self.updatesPaused else { return }
+                                let row = self.outlineView.row(forItem: node)
+                                let column = self.outlineView.column(withIdentifier: NSUserInterfaceItemIdentifier(FileSortColumn.size.rawValue))
+                                guard row >= 0, column >= 0 else { return }
+                                if let sizeCell = self.outlineView.view(atColumn: column, row: row, makeIfNecessary: false) as? NSTableCellView {
+                                    sizeCell.textField?.stringValue = FileItem.formattedSize(partialBytes) + "…"
+                                }
+                            },
+                            completion: { [weak self, weak node] _, _ in
+                                guard let self, let node, !self.updatesPaused else { return }
+                                let row = self.outlineView.row(forItem: node)
+                                let column = self.outlineView.column(withIdentifier: NSUserInterfaceItemIdentifier(FileSortColumn.size.rawValue))
+                                guard row >= 0, column >= 0 else { return }
+                                self.outlineView.reloadData(forRowIndexes: IndexSet(integer: row), columnIndexes: IndexSet(integer: column))
+                                if self.outlineView.selectedRowIndexes.contains(row) { self.updateStatusBar() }
+                            }
+                        )
                     }
                 } else {
                     cell.textField?.stringValue = FileItem.formattedSize(fileItem.fileSize)
