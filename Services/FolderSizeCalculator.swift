@@ -34,7 +34,7 @@ final class FolderSizeCalculator {
 
     init(
         cacheLifetime: TimeInterval = 30,
-        maxConcurrentOperations: Int = 3,
+        maxConcurrentOperations: Int = 2,
         uptime: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
         measure: ((URL) -> Int64)? = nil
     ) {

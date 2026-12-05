@@ -459,12 +459,13 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
     private let filterField = NSSearchField()
     private let reasonBanner = NSTextField(wrappingLabelWithString: "")
 
-    // Content area (Treemap + Table)
+    // Content area (Treemap + Table + Build Contents Preview)
     private let contentSplit = NSSplitView()
     private let treemapView = SpaceTreemapView()
     private let tableCard = SpaceRoundedCardView(cornerRadius: 10, showsBorder: true)
     private let tableScroll = NSScrollView()
     private let tableView = SpaceCleanupTableView()
+    private let buildPreviewView = SpaceBuildContentsPreviewView()
 
     // Bottom batch cleanup bar
     private let cleanupBar = SpaceRoundedCardView(cornerRadius: 8, showsBorder: true)
@@ -475,10 +476,20 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
     private let revealButton = NSButton()
     private let trashCheckedButton = NSButton()
 
+    private enum BuildStatusFilter {
+        case all, idleOnly, activeOnly
+    }
+
+    private enum TableSortMode {
+        case sizeDesc, sizeAsc, ageDesc, ageAsc, nameAsc
+    }
+
     private var entries: [DirectorySpaceReport.Entry] = []
     private var checkedURLs: Set<URL> = []
     private var maximumBytes: Int64 = 1
     private var filterText = ""
+    private var buildStatusFilter: BuildStatusFilter = .all
+    private var tableSortMode: TableSortMode = .sizeDesc
 
     private var category: DirectorySpaceReport.Category {
         let idx = max(0, min(categorySegment.selectedSegment, DirectorySpaceReport.Category.allCases.count - 1))
@@ -535,12 +546,18 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
     }
 
     private func ensureBalancedSplitIfNeeded() {
-        guard !treemapView.isHidden else { return }
         let totalWidth = contentSplit.bounds.width
-        guard totalWidth > 200 else { return }
-        let leftWidth = treemapView.frame.width
-        if leftWidth < 120 || leftWidth > totalWidth - 200 {
-            contentSplit.setPosition(round(totalWidth * 0.46), ofDividerAt: 0)
+        guard totalWidth > 260 else { return }
+        if !treemapView.isHidden {
+            let leftWidth = treemapView.frame.width
+            if leftWidth < 120 || leftWidth > totalWidth - 200 {
+                contentSplit.setPosition(round(totalWidth * 0.46), ofDividerAt: 0)
+            }
+        } else if !buildPreviewView.isHidden {
+            let rightWidth = buildPreviewView.frame.width
+            if rightWidth < 180 || rightWidth > totalWidth - 260 {
+                contentSplit.setPosition(round(totalWidth * 0.62), ofDividerAt: 1)
+            }
         }
     }
 
@@ -560,7 +577,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         upButton.isEnabled = target.deletingLastPathComponent().standardizedFileURL != target
         syncVolumeSelection()
         onDirectoryChanged?(target)
-        spaceAnalysis.scan(target)
+        spaceAnalysis.open(target, forceRescan: false)
         refreshUI()
     }
 
@@ -708,12 +725,24 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
             tableScroll.leadingAnchor.constraint(equalTo: tableCard.leadingAnchor),
             tableScroll.trailingAnchor.constraint(equalTo: tableCard.trailingAnchor)
         ])
+        buildPreviewView.isHidden = true
+        buildPreviewView.onDrillDown = { [weak self] url in
+            guard let self else { return }
+            self.categorySegment.selectedSegment = 0
+            self.openDirectory(url)
+        }
+        buildPreviewView.onRevealFile = { [weak self] url in
+            self?.onOpenInWorkspace?(url.deletingLastPathComponent(), [url])
+        }
+
         contentSplit.isVertical = true
         contentSplit.dividerStyle = .thin
         contentSplit.addArrangedSubview(treemapView)
         contentSplit.addArrangedSubview(tableCard)
+        contentSplit.addArrangedSubview(buildPreviewView)
         contentSplit.setHoldingPriority(.defaultLow, forSubviewAt: 0)
         contentSplit.setHoldingPriority(.defaultLow, forSubviewAt: 1)
+        contentSplit.setHoldingPriority(.defaultLow, forSubviewAt: 2)
         contentSplit.setContentHuggingPriority(.defaultLow, for: .vertical)
         contentSplit.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
 
@@ -761,18 +790,18 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
 
         let nameCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("name"))
         nameCol.title = L("项目", "Item")
-        nameCol.minWidth = 180
-        nameCol.width = 260
+        nameCol.minWidth = 170
+        nameCol.width = 240
         nameCol.resizingMask = .autoresizingMask
 
         let metaCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("meta"))
-        metaCol.title = L("说明 / 状态", "Status")
-        metaCol.minWidth = 85
-        metaCol.width = 110
+        metaCol.title = L("状态 / 距今 ▾", "Status / Age ▾")
+        metaCol.minWidth = 125
+        metaCol.width = 165
         metaCol.resizingMask = .userResizingMask
 
         let sizeCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("size"))
-        sizeCol.title = L("占用估算", "Estimated Size")
+        sizeCol.title = L("占用估算 ↓", "Estimated Size ↓")
         sizeCol.minWidth = 100
         sizeCol.width = 128
         sizeCol.resizingMask = .userResizingMask
@@ -1015,21 +1044,71 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
 
         // Entries & columns (preserve user selection across live streaming refreshes)
         let previousSelection = Set(selectedSpaceEntries.map { $0.url.standardizedFileURL })
-        let ranked = spaceAnalysis.report?.ranking(category).entries ?? []
-        entries = filterText.isEmpty ? ranked : ranked.filter {
-            $0.url.path.localizedCaseInsensitiveContains(filterText)
+        var ranked = spaceAnalysis.report?.ranking(category).entries ?? []
+        if !filterText.isEmpty {
+            ranked = ranked.filter { $0.url.path.localizedCaseInsensitiveContains(filterText) }
         }
-        maximumBytes = max(entries.first?.bytes ?? 0, 1)
+        if category == .buildProducts {
+            switch buildStatusFilter {
+            case .all:
+                break
+            case .idleOnly:
+                ranked = ranked.filter { $0.projectActivity != .active }
+            case .activeOnly:
+                ranked = ranked.filter { $0.projectActivity == .active }
+            }
+        }
+        switch tableSortMode {
+        case .sizeDesc:
+            ranked.sort { ($0.bytes ?? -1) > ($1.bytes ?? -1) }
+        case .sizeAsc:
+            ranked.sort { ($0.bytes ?? Int64.max) < ($1.bytes ?? Int64.max) }
+        case .ageDesc:
+            ranked.sort { ($0.activityReferenceDate ?? .distantFuture) < ($1.activityReferenceDate ?? .distantFuture) }
+        case .ageAsc:
+            ranked.sort { ($0.activityReferenceDate ?? .distantPast) > ($1.activityReferenceDate ?? .distantPast) }
+        case .nameAsc:
+            ranked.sort { $0.url.lastPathComponent.localizedStandardCompare($1.url.lastPathComponent) == .orderedAscending }
+        }
+        entries = ranked
+        maximumBytes = max(entries.compactMap(\.bytes).max() ?? 0, 1)
 
-        // Toggle Treemap visibility (show Treemap on Directory Breakdown, full-width table on Cleanup/Files tabs)
-        let showTreemap = (category == .children)
-        treemapView.isHidden = !showTreemap
-        if showTreemap { ensureBalancedSplitIfNeeded() }
-        if let checkCol = tableView.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier("check")) {
-            checkCol.isHidden = !isCleanupCategory
+        // Update column header titles to reflect active filter & sort
+        if let nameCol = tableView.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier("name")) {
+            nameCol.title = tableSortMode == .nameAsc ? L("项目 ↑", "Item ↑") : L("项目", "Item")
+        }
+        if let sizeCol = tableView.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier("size")) {
+            switch tableSortMode {
+            case .sizeDesc: sizeCol.title = L("占用估算 ↓", "Estimated Size ↓")
+            case .sizeAsc: sizeCol.title = L("占用估算 ↑", "Estimated Size ↑")
+            default: sizeCol.title = L("占用估算", "Estimated Size")
+            }
         }
         if let metaCol = tableView.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier("meta")) {
             metaCol.isHidden = (category == .children)
+            if category == .buildProducts {
+                switch buildStatusFilter {
+                case .all: metaCol.title = L("状态 / 距今 ▾", "Status / Age ▾")
+                case .idleOnly: metaCol.title = L("状态：仅闲置 ▾", "Status: Idle ▾")
+                case .activeOnly: metaCol.title = L("状态：仅活跃 ▾", "Status: Active ▾")
+                }
+            } else {
+                switch tableSortMode {
+                case .ageDesc: metaCol.title = L("修改时间 ↑（最久）", "Modified (Oldest)")
+                case .ageAsc: metaCol.title = L("修改时间 ↓（最近）", "Modified (Newest)")
+                default: metaCol.title = L("修改时间 / 距今", "Modified / Age")
+                }
+            }
+        }
+
+        // Toggle Treemap (Directory Breakdown) vs Build Contents Preview (Build Candidates)
+        let showTreemap = (category == .children)
+        let showBuildPreview = (category == .buildProducts)
+        treemapView.isHidden = !showTreemap
+        buildPreviewView.isHidden = !showBuildPreview
+        if showTreemap || showBuildPreview { ensureBalancedSplitIfNeeded() }
+        if let checkCol = tableView.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier("check")) {
+            checkCol.isHidden = !isCleanupCategory
         }
 
         tableView.reloadData()
@@ -1038,10 +1117,16 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
             if !restoredRows.isEmpty {
                 tableView.selectRowIndexes(IndexSet(restoredRows), byExtendingSelection: false)
             }
+        } else if showBuildPreview && !entries.isEmpty && tableView.selectedRowIndexes.isEmpty {
+            // Auto-select first build candidate so right-side directory contents preview is immediately populated
+            tableView.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
         }
         let selectedURLSet = Set(selectedSpaceEntries.map { $0.url.standardizedFileURL })
         if showTreemap {
             treemapView.update(entries: entries, selectedURLs: selectedURLSet)
+        }
+        if showBuildPreview {
+            updateBuildPreview()
         }
         updateCleanupBar()
     }
@@ -1216,6 +1301,9 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
             return
         }
         if entry.isDirectory && !entry.isPackage {
+            if category != .children {
+                categorySegment.selectedSegment = 0
+            }
             openDirectory(entry.url)
         } else {
             onOpenInWorkspace?(entry.url.deletingLastPathComponent(), [entry.url])
@@ -1305,6 +1393,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
     func tableViewSelectionDidChange(_ notification: Notification) {
         let urls = Set(selectedSpaceEntries.map { $0.url.standardizedFileURL })
         treemapView.updateSelection(urls)
+        updateBuildPreview()
         updateCleanupBar()
         onSelectionChanged?()
     }
@@ -1373,17 +1462,21 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
             cell.font = .systemFont(ofSize: 11, weight: .medium)
             cell.lineBreakMode = .byTruncatingTail
             if category == .buildProducts, let activity = entry.projectActivity {
-                cell.stringValue = activity.badgeText
+                cell.stringValue = entry.buildAgeDetailText()
+                cell.toolTip = entry.buildAgeTooltipText()
                 switch activity {
                 case .active: cell.textColor = .systemOrange
                 case .idle: cell.textColor = .systemGreen
                 case .unknown: cell.textColor = .secondaryLabelColor
                 }
             } else if let modified = entry.modified {
-                cell.stringValue = FileItem.formattedDate(modified)
+                let days = max(0, Calendar.current.dateComponents([.day], from: modified, to: Date()).day ?? 0)
+                cell.stringValue = "\(FileItem.formattedDate(modified)) · \(DirectorySpaceReport.Entry.formattedDaysAgo(days))"
+                cell.toolTip = L("修改时间：\(FileItem.formattedDate(modified))（距今 \(days) 天）", "Modified: \(FileItem.formattedDate(modified)) (\(days)d ago)")
                 cell.textColor = .secondaryLabelColor
             } else {
                 cell.stringValue = "—"
+                cell.toolTip = nil
                 cell.textColor = .secondaryLabelColor
             }
             return cell
@@ -1402,6 +1495,359 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         default:
             return nil
         }
+    }
+
+    func tableView(_ tableView: NSTableView, didClick tableColumn: NSTableColumn) {
+        switch tableColumn.identifier.rawValue {
+        case "meta":
+            if category == .buildProducts {
+                presentBuildStatusColumnMenu(for: tableColumn)
+            } else {
+                tableSortMode = (tableSortMode == .ageDesc) ? .ageAsc : .ageDesc
+                refreshUI()
+            }
+        case "size":
+            tableSortMode = (tableSortMode == .sizeDesc) ? .sizeAsc : .sizeDesc
+            refreshUI()
+        case "name":
+            tableSortMode = (tableSortMode == .nameAsc) ? .sizeDesc : .nameAsc
+            refreshUI()
+        default:
+            break
+        }
+    }
+
+    private func presentBuildStatusColumnMenu(for column: NSTableColumn) {
+        let menu = NSMenu()
+        let filterItems: [(title: String, filter: BuildStatusFilter)] = [
+            (L("全部状态", "All Statuses"), .all),
+            (L("仅看闲置（推荐清理）", "Idle Only (Recommended)"), .idleOnly),
+            (L("仅看近期活跃", "Active Only"), .activeOnly)
+        ]
+        for (idx, item) in filterItems.enumerated() {
+            let mi = NSMenuItem(title: item.title, action: #selector(selectBuildStatusFilter(_:)), keyEquivalent: "")
+            mi.target = self
+            mi.tag = idx
+            mi.state = (buildStatusFilter == item.filter) ? .on : .off
+            menu.addItem(mi)
+        }
+        menu.addItem(.separator())
+        let sortOldest = NSMenuItem(title: L("按闲置天数排序（最久优先）", "Sort by Oldest First"), action: #selector(sortBuildByOldest), keyEquivalent: "")
+        sortOldest.target = self
+        sortOldest.state = (tableSortMode == .ageDesc) ? .on : .off
+        menu.addItem(sortOldest)
+
+        let sortNewest = NSMenuItem(title: L("按活跃时间排序（最近优先）", "Sort by Most Recent"), action: #selector(sortBuildByNewest), keyEquivalent: "")
+        sortNewest.target = self
+        sortNewest.state = (tableSortMode == .ageAsc) ? .on : .off
+        menu.addItem(sortNewest)
+
+        let sortSize = NSMenuItem(title: L("按占用大小排序", "Sort by Size"), action: #selector(sortBuildBySize), keyEquivalent: "")
+        sortSize.target = self
+        sortSize.state = (tableSortMode == .sizeDesc) ? .on : .off
+        menu.addItem(sortSize)
+
+        if let headerView = tableView.headerView {
+            let colIdx = tableView.column(withIdentifier: column.identifier)
+            let rect = colIdx >= 0 ? headerView.headerRect(ofColumn: colIdx) : headerView.bounds
+            menu.popUp(positioning: nil, at: NSPoint(x: rect.minX, y: rect.maxY + 2), in: headerView)
+        }
+    }
+
+    @objc private func selectBuildStatusFilter(_ sender: NSMenuItem) {
+        switch sender.tag {
+        case 1: buildStatusFilter = .idleOnly
+        case 2: buildStatusFilter = .activeOnly
+        default: buildStatusFilter = .all
+        }
+        refreshUI()
+    }
+
+    @objc private func sortBuildByOldest() {
+        tableSortMode = .ageDesc
+        refreshUI()
+    }
+
+    @objc private func sortBuildByNewest() {
+        tableSortMode = .ageAsc
+        refreshUI()
+    }
+
+    @objc private func sortBuildBySize() {
+        tableSortMode = .sizeDesc
+        refreshUI()
+    }
+
+    private func updateBuildPreview() {
+        guard category == .buildProducts else { return }
+        guard let selected = selectedSpaceEntries.first else {
+            buildPreviewView.showEmpty(message: L("点击左侧构建产物目录，即可查看其内部子项与占用大小", "Select a build candidate to inspect its contents and sizes"))
+            return
+        }
+        if let cachedSub = spaceAnalysis.report?.treeIndex?.report(for: selected.url) {
+            let children = cachedSub.ranking(.children).entries
+            buildPreviewView.display(parent: selected, children: children, totalBytes: max(selected.bytes ?? cachedSub.bytes, 1))
+        } else {
+            // Live fallback while scan is still in progress: list direct children immediately
+            let rawItems = (try? DirectoryReader.items(at: selected.url)) ?? []
+            let fallbackEntries: [DirectorySpaceReport.Entry] = rawItems.map { item in
+                let bytes = item.fileSize ?? FolderSizeCalculator.shared.cachedSize(for: item.url, modifiedAt: item.modificationDate)
+                return DirectorySpaceReport.Entry(
+                    url: item.url,
+                    isDirectory: item.isDirectory,
+                    isPackage: item.isPackage,
+                    modified: item.modificationDate,
+                    identity: nil,
+                    bytes: bytes,
+                    state: bytes == nil ? .partial : .complete
+                )
+            }.sorted { ($0.bytes ?? -1) > ($1.bytes ?? -1) }
+            buildPreviewView.display(parent: selected, children: fallbackEntries, totalBytes: max(selected.bytes ?? 1, 1))
+        }
+    }
+}
+
+// MARK: - Build Candidate Contents Preview Panel
+
+@MainActor
+private final class SpaceBuildContentsPreviewView: NSView, NSTableViewDataSource, NSTableViewDelegate {
+    private let card = SpaceRoundedCardView(cornerRadius: 10, showsBorder: true)
+    private let iconView = NSImageView()
+    private let titleLabel = NSTextField(labelWithString: "")
+    private let metaLabel = NSTextField(labelWithString: "")
+    private let drillButton = NSButton()
+    private let headerSeparator = NSBox()
+    private let emptyLabel = NSTextField(wrappingLabelWithString: "")
+    private let scrollView = NSScrollView()
+    private let tableView = NSTableView()
+
+    private var parentEntry: DirectorySpaceReport.Entry?
+    private var childEntries: [DirectorySpaceReport.Entry] = []
+    private var totalBytes: Int64 = 1
+    private var maxBytes: Int64 = 1
+
+    var onDrillDown: ((URL) -> Void)?
+    var onRevealFile: ((URL) -> Void)?
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        setup()
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    private func setup() {
+        card.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(card)
+        NSLayoutConstraint.activate([
+            card.topAnchor.constraint(equalTo: topAnchor),
+            card.bottomAnchor.constraint(equalTo: bottomAnchor),
+            card.leadingAnchor.constraint(equalTo: leadingAnchor),
+            card.trailingAnchor.constraint(equalTo: trailingAnchor)
+        ])
+
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        iconView.widthAnchor.constraint(equalToConstant: 22).isActive = true
+        iconView.heightAnchor.constraint(equalToConstant: 22).isActive = true
+
+        titleLabel.font = .systemFont(ofSize: 13, weight: .semibold)
+        titleLabel.lineBreakMode = .byTruncatingMiddle
+        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        metaLabel.font = .systemFont(ofSize: 11)
+        metaLabel.textColor = .secondaryLabelColor
+        metaLabel.lineBreakMode = .byTruncatingMiddle
+        metaLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        drillButton.title = L("深入分析", "Drill Down")
+        drillButton.bezelStyle = .rounded
+        drillButton.controlSize = .small
+        drillButton.target = self
+        drillButton.action = #selector(drillDownClicked)
+        drillButton.setContentHuggingPriority(.required, for: .horizontal)
+
+        let textStack = NSStackView(views: [titleLabel, metaLabel])
+        textStack.orientation = .vertical
+        textStack.alignment = .leading
+        textStack.spacing = 2
+
+        let headerStack = NSStackView(views: [iconView, textStack, drillButton])
+        headerStack.orientation = .horizontal
+        headerStack.alignment = .centerY
+        headerStack.spacing = 8
+        headerStack.translatesAutoresizingMaskIntoConstraints = false
+
+        headerSeparator.boxType = .separator
+        headerSeparator.translatesAutoresizingMaskIntoConstraints = false
+
+        let nameCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("childName"))
+        nameCol.title = L("目录内容", "Contents")
+        nameCol.minWidth = 120
+        nameCol.width = 200
+        nameCol.resizingMask = .autoresizingMask
+
+        let sizeCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("childSize"))
+        sizeCol.title = L("大小", "Size")
+        sizeCol.minWidth = 85
+        sizeCol.width = 110
+        sizeCol.resizingMask = .userResizingMask
+
+        tableView.addTableColumn(nameCol)
+        tableView.addTableColumn(sizeCol)
+        tableView.columnAutoresizingStyle = .firstColumnOnlyAutoresizingStyle
+        tableView.style = .plain
+        tableView.rowHeight = 28
+        tableView.backgroundColor = .clear
+        tableView.cornerView = NSView()
+        tableView.dataSource = self
+        tableView.delegate = self
+        tableView.target = self
+        tableView.doubleAction = #selector(rowDoubleClicked)
+
+        scrollView.documentView = tableView
+        scrollView.drawsBackground = false
+        scrollView.hasVerticalScroller = true
+        scrollView.autohidesScrollers = true
+        scrollView.borderType = .noBorder
+        scrollView.translatesAutoresizingMaskIntoConstraints = false
+
+        emptyLabel.font = .systemFont(ofSize: 12)
+        emptyLabel.textColor = .secondaryLabelColor
+        emptyLabel.alignment = .center
+        emptyLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        card.addSubview(headerStack)
+        card.addSubview(headerSeparator)
+        card.addSubview(scrollView)
+        card.addSubview(emptyLabel)
+
+        NSLayoutConstraint.activate([
+            headerStack.topAnchor.constraint(equalTo: card.topAnchor, constant: 10),
+            headerStack.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 12),
+            headerStack.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -12),
+
+            headerSeparator.topAnchor.constraint(equalTo: headerStack.bottomAnchor, constant: 8),
+            headerSeparator.leadingAnchor.constraint(equalTo: card.leadingAnchor),
+            headerSeparator.trailingAnchor.constraint(equalTo: card.trailingAnchor),
+            headerSeparator.heightAnchor.constraint(equalToConstant: 1),
+
+            scrollView.topAnchor.constraint(equalTo: headerSeparator.bottomAnchor),
+            scrollView.leadingAnchor.constraint(equalTo: card.leadingAnchor),
+            scrollView.trailingAnchor.constraint(equalTo: card.trailingAnchor),
+            scrollView.bottomAnchor.constraint(equalTo: card.bottomAnchor),
+
+            emptyLabel.centerXAnchor.constraint(equalTo: card.centerXAnchor),
+            emptyLabel.centerYAnchor.constraint(equalTo: card.centerYAnchor),
+            emptyLabel.leadingAnchor.constraint(greaterThanOrEqualTo: card.leadingAnchor, constant: 20),
+            emptyLabel.trailingAnchor.constraint(lessThanOrEqualTo: card.trailingAnchor, constant: -20)
+        ])
+    }
+
+    func showEmpty(message: String) {
+        parentEntry = nil
+        childEntries = []
+        iconView.image = NSImage(systemSymbolName: "folder.badge.questionmark", accessibilityDescription: nil)
+        titleLabel.stringValue = L("构建目录内容预览", "Build Folder Contents")
+        metaLabel.stringValue = ""
+        drillButton.isHidden = true
+        emptyLabel.stringValue = message
+        emptyLabel.isHidden = false
+        scrollView.isHidden = true
+        tableView.reloadData()
+    }
+
+    func display(parent: DirectorySpaceReport.Entry, children: [DirectorySpaceReport.Entry], totalBytes: Int64) {
+        self.parentEntry = parent
+        self.childEntries = children
+        self.totalBytes = max(totalBytes, 1)
+        self.maxBytes = max(children.first?.bytes ?? 1, 1)
+
+        iconView.image = NSWorkspace.shared.icon(forFile: parent.url.path)
+        let parentFolder = parent.url.deletingLastPathComponent().lastPathComponent
+        titleLabel.stringValue = "\(parent.url.lastPathComponent)  (\(parentFolder))  ·  \(parent.measuredSize)"
+        titleLabel.toolTip = parent.url.path
+        let ageLine = parent.buildAgeDetailText()
+        metaLabel.stringValue = L("\(ageLine) · 共 \(children.count) 个直接子项", "\(ageLine) · \(children.count) direct items")
+        metaLabel.toolTip = parent.buildAgeTooltipText()
+        drillButton.isHidden = false
+
+        if children.isEmpty {
+            emptyLabel.stringValue = L("该目录为空或暂无可读取子项", "Folder is empty or unreadable")
+            emptyLabel.isHidden = false
+            scrollView.isHidden = true
+        } else {
+            emptyLabel.isHidden = true
+            scrollView.isHidden = false
+        }
+        tableView.reloadData()
+    }
+
+    @objc private func drillDownClicked() {
+        guard let url = parentEntry?.url else { return }
+        onDrillDown?(url)
+    }
+
+    @objc private func rowDoubleClicked() {
+        let row = tableView.clickedRow
+        guard childEntries.indices.contains(row) else { return }
+        let item = childEntries[row]
+        if item.isDirectory && !item.isPackage {
+            onDrillDown?(item.url)
+        } else {
+            onRevealFile?(item.url)
+        }
+    }
+
+    func numberOfRows(in tableView: NSTableView) -> Int { childEntries.count }
+
+    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+        guard childEntries.indices.contains(row), let id = tableColumn?.identifier else { return nil }
+        let entry = childEntries[row]
+
+        if id.rawValue == "childName" {
+            let cell = (tableView.makeView(withIdentifier: id, owner: self) as? NSTableCellView) ?? {
+                let v = NSTableCellView()
+                v.identifier = id
+                let iv = NSImageView()
+                iv.translatesAutoresizingMaskIntoConstraints = false
+                let tf = NSTextField(labelWithString: "")
+                tf.font = .systemFont(ofSize: 12)
+                tf.lineBreakMode = .byTruncatingMiddle
+                tf.translatesAutoresizingMaskIntoConstraints = false
+                v.addSubview(iv)
+                v.addSubview(tf)
+                v.imageView = iv
+                v.textField = tf
+                NSLayoutConstraint.activate([
+                    iv.leadingAnchor.constraint(equalTo: v.leadingAnchor, constant: 4),
+                    iv.centerYAnchor.constraint(equalTo: v.centerYAnchor),
+                    iv.widthAnchor.constraint(equalToConstant: 15),
+                    iv.heightAnchor.constraint(equalToConstant: 15),
+                    tf.leadingAnchor.constraint(equalTo: iv.trailingAnchor, constant: 6),
+                    tf.trailingAnchor.constraint(equalTo: v.trailingAnchor, constant: -4),
+                    tf.centerYAnchor.constraint(equalTo: v.centerYAnchor)
+                ])
+                return v
+            }()
+            cell.imageView?.image = NSWorkspace.shared.icon(forFile: entry.url.path)
+            cell.textField?.stringValue = entry.url.lastPathComponent
+            cell.toolTip = entry.url.path
+            return cell
+        }
+
+        let cell = (tableView.makeView(withIdentifier: id, owner: self) as? SpaceTabSizeCell) ?? SpaceTabSizeCell()
+        cell.identifier = id
+        if let bytes = entry.bytes {
+            cell.sizeLabel.stringValue = FileItem.formattedSize(bytes)
+            let pct = Double(bytes) / Double(totalBytes) * 100
+            cell.percentLabel.stringValue = pct >= 0.1 ? String(format: "%.1f%%", pct) : "<0.1%"
+            cell.bar.fraction = Double(bytes) / Double(maxBytes)
+        } else {
+            cell.sizeLabel.stringValue = L("—", "—")
+            cell.percentLabel.stringValue = ""
+            cell.bar.fraction = 0
+        }
+        return cell
     }
 }
 

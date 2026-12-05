@@ -6,15 +6,26 @@ final class PaneSpaceAnalysis {
     private(set) var progress: DirectorySpaceScanner.Progress?
     private(set) var stale = false
     private(set) var lastTrashFeedback: String?
+    private var cachedTree: SpaceSubtreeIndex?
     private var operation: FileOperationCancellation?
     private var directory: URL?
     var onChange: (() -> Void)?
 
     var isScanning: Bool { operation != nil }
 
-    func open(_ directory: URL) {
+    func open(_ directory: URL, forceRescan: Bool = false) {
         let directory = directory.standardizedFileURL
-        guard self.directory != directory || (report == nil && !isScanning) else { return }
+        if !forceRescan, !stale, let cached = cachedTree?.report(for: directory) {
+            operation?.cancel()
+            operation = nil
+            self.directory = directory
+            self.progress = nil
+            self.report = cached
+            self.lastTrashFeedback = nil
+            onChange?()
+            return
+        }
+        guard forceRescan || self.directory != directory || (report == nil && !isScanning) else { return }
         scan(directory)
     }
 
@@ -41,6 +52,9 @@ final class PaneSpaceAnalysis {
             self.operation = nil
             self.progress = nil
             self.report = report
+            if let tree = report.treeIndex {
+                self.cachedTree = tree
+            }
             FolderSizeCalculator.shared.seedCache(from: report)
             self.onChange?()
         })
@@ -49,14 +63,16 @@ final class PaneSpaceAnalysis {
     func recordTrashFeedback(_ message: String) {
         lastTrashFeedback = message
         stale = true
+        cachedTree = nil
         onChange?()
     }
 
     func invalidate(containing changedDirectory: URL) {
-        guard let directory, report != nil || isScanning else { return }
-        let root = directory.resolvingSymlinksInPath().path
+        guard let directory, report != nil || isScanning || cachedTree != nil else { return }
+        let root = (cachedTree?.rootPath ?? directory.resolvingSymlinksInPath().path)
         let changed = changedDirectory.resolvingSymlinksInPath().path
         guard changed == root || changed.hasPrefix(root == "/" ? "/" : root + "/") else { return }
+        cachedTree = nil
         if !stale {
             stale = true
             onChange?()
@@ -71,6 +87,7 @@ final class PaneSpaceAnalysis {
         if discard {
             self.directory = nil
             report = nil
+            cachedTree = nil
             stale = false
             lastTrashFeedback = nil
             onChange?()
