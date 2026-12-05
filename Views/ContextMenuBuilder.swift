@@ -17,12 +17,21 @@ protocol ContextMenuActionHandler: AnyObject {
     func batchRenameItems(_ items: [FileItem])
     func compressItems(_ items: [FileItem], immediately: Bool)
     func extractItems(_ items: [FileItem])
+    func previewArchive(_ item: FileItem)
+    func toggleFavoriteFolder(_ url: URL)
     func moveToTrashItems(_ items: [FileItem])
     func deletePermanentlyItems(_ items: [FileItem])
     func toggleFinderTag(_ tagName: String, on items: [FileItem])
     func showProperties(for urls: [URL])
     func editFinderTags(on items: [FileItem])
     func shareItems(_ items: [FileItem])
+}
+
+extension ContextMenuActionHandler {
+    func previewArchive(_ item: FileItem) {}
+    func toggleFavoriteFolder(_ url: URL) {
+        SidebarViewController.toggleFavorite(url)
+    }
 }
 
 @MainActor
@@ -154,7 +163,17 @@ final class ContextMenuBuilder {
                 target: target
             ))
         }
-        let archives = items.filter { !$0.isDirectory && ArchiveFormat.fileExtension(for: $0.url) != nil }
+        let archives = items.filter { !$0.isDirectory && LibArchiveEngine.canRead($0.url) }
+        if let singleArchive = archives.first, items.count == 1 {
+            let previewItem = makeItem(
+                title: L("预览压缩包内容", "Preview Archive Contents"),
+                symbol: "doc.text.magnifyingglass",
+                action: #selector(MenuActionProxy.previewArchiveAction(_:)),
+                target: target
+            )
+            previewItem.representedObject = singleArchive
+            menu.addItem(previewItem)
+        }
         if !archives.isEmpty {
             let title = archives.count == 1 ? L("解压…", "Extract…") : L("解压 \(archives.count) 个归档…", "Extract \(archives.count) Archives…")
             let item = makeItem(
@@ -233,6 +252,18 @@ final class ContextMenuBuilder {
             action: #selector(MenuActionProxy.revealInFinderAction),
             target: target
         ))
+
+        if let single, single.isNavigableFolder {
+            let isFav = SidebarViewController.isFavorite(single.url)
+            let favItem = makeItem(
+                title: isFav ? L("从个人收藏移除", "Remove from Favorites") : L("添加到个人收藏", "Add to Favorites"),
+                symbol: isFav ? "star.slash" : "star",
+                action: #selector(MenuActionProxy.toggleFavoriteAction(_:)),
+                target: target
+            )
+            favItem.representedObject = single.url
+            menu.addItem(favItem)
+        }
 
         menu.addItem(.separator())
 
@@ -350,6 +381,16 @@ final class ContextMenuBuilder {
             action: #selector(MenuActionProxy.revealCurrentDirInFinderAction),
             target: target
         ))
+
+        let isCurrentFav = SidebarViewController.isFavorite(handler.currentDirectory)
+        let favCurrentItem = makeItem(
+            title: isCurrentFav ? L("从个人收藏移除当前目录", "Remove Current Folder from Favorites") : L("将当前目录添加到个人收藏", "Add Current Folder to Favorites"),
+            symbol: isCurrentFav ? "star.slash" : "star",
+            action: #selector(MenuActionProxy.toggleFavoriteAction(_:)),
+            target: target
+        )
+        favCurrentItem.representedObject = handler.currentDirectory
+        menu.addItem(favCurrentItem)
 
         menu.addItem(.separator())
 
@@ -578,6 +619,14 @@ private final class MenuActionProxy: NSObject {
     @objc func extractAction(_ sender: NSMenuItem) {
         guard let archives = sender.representedObject as? [FileItem] else { return }
         handler?.extractItems(archives)
+    }
+    @objc func previewArchiveAction(_ sender: NSMenuItem) {
+        guard let archive = sender.representedObject as? FileItem else { return }
+        handler?.previewArchive(archive)
+    }
+    @objc func toggleFavoriteAction(_ sender: NSMenuItem) {
+        guard let url = sender.representedObject as? URL else { return }
+        handler?.toggleFavoriteFolder(url)
     }
     @objc func trashAction() { handler?.moveToTrashItems(items) }
     @objc func deletePermanentlyAction() { handler?.deletePermanentlyItems(items) }

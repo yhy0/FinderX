@@ -56,6 +56,9 @@ compile_arch() {
         -target "${target_arch}-apple-macosx13.0" \
         -sdk "$SDK_PATH" \
         -framework AppKit \
+        -framework AVFoundation \
+        -framework CoreMedia \
+        -framework ImageIO \
         -framework QuickLookUI \
         -framework QuickLookThumbnailing \
         -framework JavaScriptCore \
@@ -92,7 +95,7 @@ else
     echo "Building $DISPLAY_NAME v${APP_VERSION} (native $ARCH release)..."
 fi
 
-compile_binary "$APP_BUNDLE/Contents/MacOS/$EXEC_NAME" -framework WebKit "${SWIFT_FILES[@]}"
+compile_binary "$APP_BUNDLE/Contents/MacOS/$EXEC_NAME" -framework WebKit -framework Security -I "$PROJECT_DIR/CArchive" -larchive "${SWIFT_FILES[@]}"
 compile_binary "$QL_BUNDLE/Contents/MacOS/$QL_NAME" -module-name "$QL_NAME" "${EXTENSION_ARGS[@]}" \
     "$PROJECT_DIR/Views/CodePreviewText.swift" "$QL_SOURCE/PreviewViewController.swift"
 compile_binary "$MD_BUNDLE/Contents/MacOS/$MD_NAME" -module-name "$MD_NAME" "${EXTENSION_ARGS[@]}" \
