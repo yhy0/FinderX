@@ -427,10 +427,11 @@ private final class SpaceCleanupTableView: NSTableView {
 // MARK: - Full-Width Space & Cleanup Tab ViewController
 
 @MainActor
-final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSource, NSTableViewDelegate {
+final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate {
     let spaceAnalysis = PaneSpaceAnalysis()
     private(set) var currentDirectory: URL
     private var backHistory: [URL] = []
+    private var forwardHistory: [URL] = []
 
     var onOpenInWorkspace: ((URL, [URL]) -> Void)?
     var onSelectionChanged: (() -> Void)?
@@ -438,6 +439,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
 
     // Header controls
     private let backButton = NSButton()
+    private let forwardButton = NSButton()
     private let upButton = NSButton()
     private let breadcrumbBar = BreadcrumbBarView()
     private let volumePopup = NSPopUpButton()
@@ -468,7 +470,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
     private let buildPreviewView = SpaceBuildContentsPreviewView()
 
     // Bottom batch cleanup bar
-    private let cleanupBar = SpaceRoundedCardView(cornerRadius: 8, showsBorder: true)
+    private let cleanupBar = SpaceRoundedCardView(cornerRadius: 10, showsBorder: true)
     private let cleanupSummaryLabel = NSTextField(labelWithString: "")
     private let selectRecommendedButton = NSButton()
     private let clearChecksButton = NSButton()
@@ -569,11 +571,13 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         let target = url.standardizedFileURL
         if pushHistory && target != currentDirectory {
             backHistory.append(currentDirectory)
+            forwardHistory.removeAll()
         }
         currentDirectory = target
         checkedURLs.removeAll()
         breadcrumbBar.update(url: target)
         backButton.isEnabled = !backHistory.isEmpty
+        forwardButton.isEnabled = !forwardHistory.isEmpty
         upButton.isEnabled = target.deletingLastPathComponent().standardizedFileURL != target
         syncVolumeSelection()
         onDirectoryChanged?(target)
@@ -616,8 +620,9 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
 
     private func setupUI() {
         // 1. Header bar
-        configureIconBtn(backButton, symbol: "chevron.left", tooltip: L("返回", "Back"), action: #selector(goBack))
-        configureIconBtn(upButton, symbol: "chevron.up", tooltip: L("上级目录", "Parent Folder"), action: #selector(goUp))
+        configureIconBtn(backButton, symbol: "chevron.left", tooltip: L("后退 (⌘[)", "Back (⌘[)"), action: #selector(goBack))
+        configureIconBtn(forwardButton, symbol: "chevron.right", tooltip: L("前进 (⌘])", "Forward (⌘])"), action: #selector(goForward))
+        configureIconBtn(upButton, symbol: "chevron.up", tooltip: L("上级目录 (⌘↑)", "Parent Folder (⌘↑)"), action: #selector(goUp))
         breadcrumbBar.onNavigate = { [weak self] url in self?.openDirectory(url) }
         breadcrumbBar.translatesAutoresizingMaskIntoConstraints = false
 
@@ -643,10 +648,10 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         scanButton.target = self
         scanButton.action = #selector(scanAction)
 
-        let headerBar = NSStackView(views: [backButton, upButton, breadcrumbBar, volumePopup, openInWorkspaceButton, spinner, scanButton])
+        let headerBar = NSStackView(views: [backButton, forwardButton, upButton, breadcrumbBar, volumePopup, openInWorkspaceButton, spinner, scanButton])
         headerBar.orientation = .horizontal
         headerBar.alignment = .centerY
-        headerBar.spacing = 8
+        headerBar.spacing = 6
         breadcrumbBar.setContentHuggingPriority(.defaultLow, for: .horizontal)
         breadcrumbBar.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
@@ -682,6 +687,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
 
         filterField.controlSize = .small
         filterField.placeholderString = L("筛选路径或名称…", "Filter path or name…")
+        filterField.delegate = self
         filterField.target = self
         filterField.action = #selector(filterChanged)
         filterField.sendsSearchStringImmediately = true
@@ -812,7 +818,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         tableView.addTableColumn(sizeCol)
         tableView.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
         tableView.style = .plain
-        tableView.rowHeight = 30
+        tableView.rowHeight = max(28, AppSettings.shared.listRowHeight + 2)
         tableView.backgroundColor = .clear
         tableView.cornerView = NSView()
         tableView.allowsMultipleSelection = true
@@ -821,16 +827,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         tableView.target = self
         tableView.doubleAction = #selector(tableDoubleClicked)
         tableView.onKeyDown = { [weak self] event in
-            guard let self else { return false }
-            if event.keyCode == 49 && event.modifierFlags.intersection([.command, .option, .shift, .control]).isEmpty {
-                self.previewSelected()
-                return true
-            }
-            if event.keyCode == 51 && event.modifierFlags.intersection([.command, .option, .shift, .control]) == .command {
-                self.trashSelectedEntries()
-                return true
-            }
-            return false
+            self?.handleSpaceKeyDown(event) ?? false
         }
         tableView.menuProvider = { [weak self] row in
             guard let self, row >= 0 else { return nil }
@@ -845,9 +842,50 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         tableScroll.borderType = .noBorder
     }
 
+    private func handleSpaceKeyDown(_ event: NSEvent) -> Bool {
+        let flags = event.modifierFlags.intersection([.command, .option, .shift, .control])
+        let keyCode = event.keyCode
+        let chars = event.charactersIgnoringModifiers?.lowercased() ?? ""
+
+        if keyCode == 49 && flags.isEmpty {
+            previewSelected()
+            return true
+        }
+        if keyCode == 51 && flags == .command {
+            trashSelectedEntries()
+            return true
+        }
+        if keyCode == 126 && flags == .command {
+            goUp()
+            return true
+        }
+        if flags == .command && chars == "[" {
+            goBack()
+            return true
+        }
+        if flags == .command && chars == "]" {
+            goForward()
+            return true
+        }
+        if flags == .command && chars == "r" {
+            spaceAnalysis.scan(currentDirectory)
+            return true
+        }
+        if flags == .command && chars == "f" {
+            view.window?.makeFirstResponder(filterField)
+            return true
+        }
+        if flags == [.command, .option] && chars == "c" {
+            let urls = selectedSpaceEntries.isEmpty ? [currentDirectory] : selectedSpaceEntries.map(\.url)
+            FileOperations.copyPathsToPasteboard(urls, namesOnly: false)
+            return true
+        }
+        return false
+    }
+
     private func setupCleanupBar() {
         cleanupBar.wantsLayer = true
-        cleanupBar.layer?.cornerRadius = 8
+        cleanupBar.layer?.cornerRadius = 10
 
         cleanupSummaryLabel.font = .systemFont(ofSize: 12, weight: .medium)
         cleanupSummaryLabel.textColor = .secondaryLabelColor
@@ -904,13 +942,17 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
     }
 
     private func configureIconBtn(_ btn: NSButton, symbol: String, tooltip: String, action: Selector) {
-        btn.bezelStyle = .texturedRounded
-        btn.controlSize = .small
+        btn.bezelStyle = .inline
+        btn.isBordered = false
         btn.image = NSImage(systemSymbolName: symbol, accessibilityDescription: tooltip)
         btn.imagePosition = .imageOnly
+        btn.contentTintColor = .secondaryLabelColor
         btn.toolTip = tooltip
         btn.target = self
         btn.action = action
+        btn.translatesAutoresizingMaskIntoConstraints = false
+        btn.widthAnchor.constraint(equalToConstant: 22).isActive = true
+        btn.heightAnchor.constraint(equalToConstant: 22).isActive = true
     }
 
     // MARK: - Volumes & Data Refresh
@@ -1177,7 +1219,14 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
 
     @objc private func goBack() {
         guard let prev = backHistory.popLast() else { return }
+        forwardHistory.append(currentDirectory)
         openDirectory(prev, pushHistory: false)
+    }
+
+    @objc private func goForward() {
+        guard let next = forwardHistory.popLast() else { return }
+        backHistory.append(currentDirectory)
+        openDirectory(next, pushHistory: false)
     }
 
     @objc private func goUp() {
@@ -1266,8 +1315,20 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
             alert.informativeText = L("文件将移入系统废纸篓\(sizeInfo)，可在废纸篓中还原。", "Items will be moved to Trash\(sizeInfo) and can be restored from Trash.")
             alert.addButton(withTitle: L("移到废纸篓", "Move to Trash"))
             alert.addButton(withTitle: L("取消", "Cancel"))
-            if alert.runModal() != .alertFirstButtonReturn { return }
+            if let window = view.window, window.attachedSheet == nil {
+                alert.beginSheetModal(for: window) { [weak self] response in
+                    guard response == .alertFirstButtonReturn else { return }
+                    self?.performMoveEntriesToTrash(items: items, estimatedBytes: estimatedBytes)
+                }
+                return
+            } else if alert.runModal() != .alertFirstButtonReturn {
+                return
+            }
         }
+        performMoveEntriesToTrash(items: items, estimatedBytes: estimatedBytes)
+    }
+
+    private func performMoveEntriesToTrash(items: [FileItem], estimatedBytes: Int64) {
         do {
             try FileOperations.moveToTrash(urls: items.map(\.url))
             checkedURLs.subtract(items.map { $0.url.standardizedFileURL })
@@ -1285,7 +1346,11 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
             alert.alertStyle = .warning
             alert.messageText = L("移到废纸篓失败", "Couldn’t Move to Trash")
             alert.informativeText = error.localizedDescription
-            alert.runModal()
+            if let window = view.window, window.attachedSheet == nil {
+                alert.beginSheetModal(for: window, completionHandler: nil)
+            } else {
+                alert.runModal()
+            }
         }
     }
 
@@ -1378,7 +1443,28 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         for (i, cat) in DirectorySpaceReport.Category.allCases.enumerated() {
             categorySegment.setLabel(cat.title, forSegment: i)
         }
+        tableView.rowHeight = max(28, AppSettings.shared.listRowHeight + 2)
+        buildPreviewView.syncRowHeight()
         refreshUI()
+    }
+
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        guard control === filterField else { return false }
+        switch commandSelector {
+        case #selector(NSResponder.cancelOperation(_:)):
+            if !filterText.isEmpty || !filterField.stringValue.isEmpty {
+                filterText = ""
+                filterField.stringValue = ""
+                refreshUI()
+            }
+            view.window?.makeFirstResponder(tableView)
+            return true
+        case #selector(NSResponder.insertNewline(_:)):
+            view.window?.makeFirstResponder(tableView)
+            return true
+        default:
+            return false
+        }
     }
 
     @objc private func directoryContentsChanged(_ note: Notification) {
@@ -1636,6 +1722,10 @@ private final class SpaceBuildContentsPreviewView: NSView, NSTableViewDataSource
 
     required init?(coder: NSCoder) { nil }
 
+    func syncRowHeight() {
+        tableView.rowHeight = max(26, AppSettings.shared.listRowHeight)
+    }
+
     private func setup() {
         card.translatesAutoresizingMaskIntoConstraints = false
         addSubview(card)
@@ -1696,7 +1786,7 @@ private final class SpaceBuildContentsPreviewView: NSView, NSTableViewDataSource
         tableView.addTableColumn(sizeCol)
         tableView.columnAutoresizingStyle = .firstColumnOnlyAutoresizingStyle
         tableView.style = .plain
-        tableView.rowHeight = 28
+        tableView.rowHeight = max(26, AppSettings.shared.listRowHeight)
         tableView.backgroundColor = .clear
         tableView.cornerView = NSView()
         tableView.dataSource = self

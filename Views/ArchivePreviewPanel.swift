@@ -71,6 +71,7 @@ final class ArchivePreviewPanel: NSPanel, NSOutlineViewDataSource, NSOutlineView
         self.isFloatingPanel = false
         self.becomesKeyOnlyIfNeeded = false
         self.isReleasedWhenClosed = false
+        self.titlebarAppearsTransparent = true
         self.minSize = NSSize(width: 520, height: 360)
         setupUI()
         applyLocalization()
@@ -92,6 +93,7 @@ final class ArchivePreviewPanel: NSPanel, NSOutlineViewDataSource, NSOutlineView
         unlockButton.isHidden = true
         allRootNodes = []
         visibleRootNodes = []
+        outlineView.rowHeight = AppSettings.shared.listRowHeight
         outlineView.reloadData()
         updateFooterButtons()
 
@@ -106,7 +108,7 @@ final class ArchivePreviewPanel: NSPanel, NSOutlineViewDataSource, NSOutlineView
     }
 
     private func setupUI() {
-        let root = NSView()
+        let root = GlassSurfaceView()
         contentView = root
 
         titleLabel.font = .systemFont(ofSize: 15, weight: .semibold)
@@ -170,11 +172,13 @@ final class ArchivePreviewPanel: NSPanel, NSOutlineViewDataSource, NSOutlineView
         outlineView.outlineTableColumn = nameCol
         outlineView.dataSource = self
         outlineView.delegate = self
-        outlineView.rowHeight = 24
+        outlineView.rowHeight = AppSettings.shared.listRowHeight
+        outlineView.backgroundColor = .clear
         outlineView.allowsMultipleSelection = true
-        outlineView.usesAlternatingRowBackgroundColors = true
+        outlineView.usesAlternatingRowBackgroundColors = false
 
         scrollView.documentView = outlineView
+        scrollView.drawsBackground = false
         scrollView.hasVerticalScroller = true
         scrollView.hasHorizontalScroller = true
         scrollView.borderType = .bezelBorder
