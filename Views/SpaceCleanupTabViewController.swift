@@ -1,0 +1,1442 @@
+import AppKit
+import Foundation
+
+// MARK: - Squarified Treemap View (Interactive CoreGraphics Visualization)
+
+@MainActor
+final class SpaceTreemapView: NSView {
+    private struct Tile {
+        let entry: DirectorySpaceReport.Entry
+        let rect: NSRect
+        let color: NSColor
+    }
+
+    private var entries: [DirectorySpaceReport.Entry] = []
+    private var tiles: [Tile] = []
+    private var selectedURLs: Set<URL> = []
+    var scanningStatusText: String? { didSet { if oldValue != scanningStatusText { needsDisplay = true } } }
+    private var hoveredIndex: Int? {
+        didSet { if oldValue != hoveredIndex { needsDisplay = true } }
+    }
+    private var trackingAreaRef: NSTrackingArea?
+
+    var onSelect: (([DirectorySpaceReport.Entry]) -> Void)?
+    var onDoubleClick: ((DirectorySpaceReport.Entry) -> Void)?
+    var onContextMenu: ((DirectorySpaceReport.Entry) -> NSMenu?)?
+
+    override var isFlipped: Bool { true }
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        layer?.cornerRadius = 10
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    func update(entries: [DirectorySpaceReport.Entry], selectedURLs: Set<URL>) {
+        self.entries = entries.filter { ($0.bytes ?? 0) > 0 }
+        self.selectedURLs = selectedURLs
+        recomputeTiles()
+        needsDisplay = true
+    }
+
+    func updateSelection(_ urls: Set<URL>) {
+        guard urls != selectedURLs else { return }
+        selectedURLs = urls
+        needsDisplay = true
+    }
+
+    override func layout() {
+        super.layout()
+        recomputeTiles()
+        needsDisplay = true
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingAreaRef { removeTrackingArea(existing) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingAreaRef = area
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        let idx = tiles.firstIndex { $0.rect.contains(pt) }
+        hoveredIndex = idx
+        if let idx {
+            let e = tiles[idx].entry
+            toolTip = "\(e.url.lastPathComponent) · \(e.measuredSize)\n\(e.url.path)"
+        } else {
+            toolTip = nil
+        }
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        hoveredIndex = nil
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        guard let idx = tiles.firstIndex(where: { $0.rect.contains(pt) }) else {
+            selectedURLs = []
+            onSelect?([])
+            needsDisplay = true
+            return
+        }
+        let entry = tiles[idx].entry
+        if event.clickCount == 2 {
+            onDoubleClick?(entry)
+            return
+        }
+        selectedURLs = [entry.url.standardizedFileURL]
+        onSelect?([entry])
+        needsDisplay = true
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let pt = convert(event.locationInWindow, from: nil)
+        guard let idx = tiles.firstIndex(where: { $0.rect.contains(pt) }) else { return nil }
+        let entry = tiles[idx].entry
+        if !selectedURLs.contains(entry.url.standardizedFileURL) {
+            selectedURLs = [entry.url.standardizedFileURL]
+            onSelect?([entry])
+            needsDisplay = true
+        }
+        return onContextMenu?(entry)
+    }
+
+    private func recomputeTiles() {
+        tiles.removeAll()
+        let insetBounds = bounds.insetBy(dx: 4, dy: 4)
+        guard insetBounds.width > 12, insetBounds.height > 12, !entries.isEmpty else { return }
+
+        // Cap visible tiles for legibility; group tail into largest 48 items
+        let visible = Array(entries.prefix(48))
+        let total = Double(visible.reduce(Int64(0)) { $0 + max(0, $1.bytes ?? 0) })
+        guard total > 0 else { return }
+
+        let totalArea = Double(insetBounds.width * insetBounds.height)
+        let areas = visible.map { Double(max(1, $0.bytes ?? 1)) / total * totalArea }
+        var rects: [(DirectorySpaceReport.Entry, NSRect)] = []
+        squarify(items: Array(zip(visible, areas)), rect: insetBounds, out: &rects)
+
+        tiles = rects.map { entry, rect in
+            Tile(entry: entry, rect: rect, color: Self.tileColor(for: entry))
+        }
+    }
+
+    private func squarify(
+        items: [(DirectorySpaceReport.Entry, Double)],
+        rect: NSRect,
+        out: inout [(DirectorySpaceReport.Entry, NSRect)]
+    ) {
+        guard !items.isEmpty, rect.width > 0.5, rect.height > 0.5 else { return }
+        if items.count == 1 {
+            out.append((items[0].0, rect))
+            return
+        }
+
+        let shortSide = Double(min(rect.width, rect.height))
+        var row: [(DirectorySpaceReport.Entry, Double)] = [items[0]]
+        var rowArea = items[0].1
+        var index = 1
+
+        func worstAspect(_ areas: [Double], sum: Double, side: Double) -> Double {
+            guard side > 0, sum > 0 else { return .infinity }
+            let s2 = side * side
+            let sum2 = sum * sum
+            var maxRatio = 0.0
+            for a in areas where a > 0 {
+                let r1 = (s2 * a) / sum2
+                let r2 = sum2 / (s2 * a)
+                maxRatio = max(maxRatio, max(r1, r2))
+            }
+            return maxRatio
+        }
+
+        while index < items.count {
+            let next = items[index]
+            let currentWorst = worstAspect(row.map(\.1), sum: rowArea, side: shortSide)
+            let candidateWorst = worstAspect(row.map(\.1) + [next.1], sum: rowArea + next.1, side: shortSide)
+            if candidateWorst <= currentWorst {
+                row.append(next)
+                rowArea += next.1
+                index += 1
+            } else {
+                break
+            }
+        }
+
+        let horizontalSplit = rect.width >= rect.height
+        let stripThickness = CGFloat(rowArea / max(1, Double(horizontalSplit ? rect.height : rect.width)))
+
+        var cursor: CGFloat = horizontalSplit ? rect.minY : rect.minX
+        for (entry, area) in row {
+            let length = stripThickness > 0 ? CGFloat(area / Double(stripThickness)) : 0
+            let tileRect: NSRect
+            if horizontalSplit {
+                tileRect = NSRect(x: rect.minX, y: cursor, width: min(stripThickness, rect.width), height: length)
+            } else {
+                tileRect = NSRect(x: cursor, y: rect.minY, width: length, height: min(stripThickness, rect.height))
+            }
+            out.append((entry, tileRect))
+            cursor += length
+        }
+
+        let remaining: NSRect
+        if horizontalSplit {
+            let used = min(stripThickness, rect.width)
+            remaining = NSRect(x: rect.minX + used, y: rect.minY, width: max(0, rect.width - used), height: rect.height)
+        } else {
+            let used = min(stripThickness, rect.height)
+            remaining = NSRect(x: rect.minX, y: rect.minY + used, width: rect.width, height: max(0, rect.height - used))
+        }
+
+        if index < items.count {
+            squarify(items: Array(items[index...]), rect: remaining, out: &out)
+        }
+    }
+
+    private static func tileColor(for entry: DirectorySpaceReport.Entry) -> NSColor {
+        if entry.isDirectory && !entry.isPackage {
+            return NSColor.systemBlue
+        }
+        let ext = entry.url.pathExtension.lowercased()
+        if ["mp4", "mov", "mkv", "avi", "webm", "m4v"].contains(ext) { return .systemPurple }
+        if ["png", "jpg", "jpeg", "heic", "webp", "gif", "psd", "raw", "dng", "tiff"].contains(ext) { return .systemPink }
+        if ["mp3", "wav", "flac", "aac", "m4a", "ogg"].contains(ext) { return .systemOrange }
+        if ["zip", "tar", "gz", "7z", "rar", "dmg", "pkg", "iso", "xz"].contains(ext) { return .systemYellow }
+        if ["swift", "ts", "tsx", "js", "py", "rs", "go", "c", "cpp", "java", "kt", "json", "md"].contains(ext) { return .systemTeal }
+        if entry.isPackage { return .systemIndigo }
+        return .systemGray
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let bg = NSColor.labelColor.withAlphaComponent(isDark ? 0.05 : 0.035)
+        bg.setFill()
+        NSBezierPath(roundedRect: bounds, xRadius: 10, yRadius: 10).fill()
+
+        if tiles.isEmpty {
+            let text = scanningStatusText ?? L("暂无可视化数据", "No size data to visualize")
+            let para = NSMutableParagraphStyle()
+            para.alignment = .center
+            para.lineSpacing = 4
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: 12.5, weight: .medium),
+                .foregroundColor: NSColor.secondaryLabelColor,
+                .paragraphStyle: para
+            ]
+            let bounding = (text as NSString).boundingRect(
+                with: NSSize(width: max(120, bounds.width - 32), height: 120),
+                options: [.usesLineFragmentOrigin, .usesFontLeading],
+                attributes: attrs
+            )
+            let drawRect = NSRect(
+                x: (bounds.width - bounding.width) / 2,
+                y: (bounds.height - bounding.height) / 2,
+                width: bounding.width,
+                height: bounding.height
+            )
+            (text as NSString).draw(in: drawRect, withAttributes: attrs)
+            return
+        }
+
+        for (index, tile) in tiles.enumerated() {
+            let drawn = tile.rect.insetBy(dx: 2, dy: 2)
+            guard drawn.width > 1, drawn.height > 1 else { continue }
+            let isSelected = selectedURLs.contains(tile.entry.url.standardizedFileURL)
+            let isHovered = hoveredIndex == index
+
+            let baseAlpha: CGFloat
+            if isSelected {
+                baseAlpha = isDark ? 0.62 : 0.50
+            } else if isHovered {
+                baseAlpha = isDark ? 0.44 : 0.34
+            } else {
+                baseAlpha = isDark ? 0.28 : 0.20
+            }
+
+            let radius: CGFloat = min(6, min(drawn.width, drawn.height) * 0.25)
+            let path = NSBezierPath(roundedRect: drawn, xRadius: radius, yRadius: radius)
+            tile.color.withAlphaComponent(baseAlpha).setFill()
+            path.fill()
+
+            if isSelected {
+                NSColor.controlAccentColor.setStroke()
+                path.lineWidth = 2.0
+                path.stroke()
+            } else {
+                tile.color.withAlphaComponent(isDark ? 0.55 : 0.45).setStroke()
+                path.lineWidth = 0.75
+                path.stroke()
+            }
+
+            // Draw name + size labels if tile is large enough
+            if drawn.width >= 54 && drawn.height >= 26 {
+                let textRect = drawn.insetBy(dx: 6, dy: 5)
+                let titlePara = NSMutableParagraphStyle()
+                titlePara.lineBreakMode = .byTruncatingTail
+                let nameAttrs: [NSAttributedString.Key: Any] = [
+                    .font: NSFont.systemFont(ofSize: 11, weight: .semibold),
+                    .foregroundColor: NSColor.labelColor,
+                    .paragraphStyle: titlePara
+                ]
+                let name = tile.entry.url.lastPathComponent as NSString
+                name.draw(in: NSRect(x: textRect.minX, y: textRect.minY, width: textRect.width, height: 15), withAttributes: nameAttrs)
+
+                if drawn.height >= 40 {
+                    let sizeAttrs: [NSAttributedString.Key: Any] = [
+                        .font: NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .medium),
+                        .foregroundColor: NSColor.secondaryLabelColor,
+                        .paragraphStyle: titlePara
+                    ]
+                    let sizeStr = tile.entry.measuredSize as NSString
+                    sizeStr.draw(in: NSRect(x: textRect.minX, y: textRect.minY + 16, width: textRect.width, height: 14), withAttributes: sizeAttrs)
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Stat Card View (Spacedrive HeroStats Inspired)
+
+private final class SpaceStatCardView: NSView {
+    private let titleLabel = NSTextField(labelWithString: "")
+    private let valueLabel = NSTextField(labelWithString: "—")
+    private let subtitleLabel = NSTextField(labelWithString: "")
+
+    init(title: String) {
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.cornerRadius = 10
+        layer?.borderWidth = 1
+
+        titleLabel.stringValue = title
+        titleLabel.font = .systemFont(ofSize: 11, weight: .medium)
+        titleLabel.textColor = .secondaryLabelColor
+        titleLabel.lineBreakMode = .byTruncatingTail
+
+        valueLabel.font = .monospacedDigitSystemFont(ofSize: 18, weight: .semibold)
+        valueLabel.textColor = .labelColor
+        valueLabel.lineBreakMode = .byTruncatingTail
+
+        subtitleLabel.font = .systemFont(ofSize: 10.5)
+        subtitleLabel.textColor = .secondaryLabelColor
+        subtitleLabel.lineBreakMode = .byTruncatingTail
+
+        let stack = NSStackView(views: [titleLabel, valueLabel, subtitleLabel])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 3
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: topAnchor, constant: 10),
+            stack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -10),
+            stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
+            stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12)
+        ])
+        updateColors()
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    func update(title: String? = nil, value: String, subtitle: String, accentColor: NSColor? = nil) {
+        if let title { titleLabel.stringValue = title }
+        valueLabel.stringValue = value
+        valueLabel.textColor = accentColor ?? .labelColor
+        subtitleLabel.stringValue = subtitle
+        subtitleLabel.toolTip = subtitle
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateColors()
+    }
+
+    private func updateColors() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            layer?.backgroundColor = NSColor.controlBackgroundColor.withAlphaComponent(isDark ? 0.42 : 0.65).cgColor
+            layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.6).cgColor
+        }
+    }
+}
+
+private final class SpaceRoundedCardView: NSView {
+    private let cornerRadius: CGFloat
+    private let showsBorder: Bool
+
+    init(cornerRadius: CGFloat = 10, showsBorder: Bool = true) {
+        self.cornerRadius = cornerRadius
+        self.showsBorder = showsBorder
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.cornerRadius = cornerRadius
+        layer?.masksToBounds = true
+        layer?.borderWidth = showsBorder ? 1 : 0
+        updateColors()
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateColors()
+    }
+
+    private func updateColors() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            layer?.backgroundColor = NSColor.controlBackgroundColor.withAlphaComponent(isDark ? 0.30 : 0.45).cgColor
+            if showsBorder {
+                layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.55).cgColor
+            }
+        }
+    }
+}
+
+// MARK: - Custom Table for Keyboard & Context Menu
+
+private final class SpaceCleanupTableView: NSTableView {
+    var onKeyDown: ((NSEvent) -> Bool)?
+    var menuProvider: ((Int) -> NSMenu?)?
+
+    override func keyDown(with event: NSEvent) {
+        if onKeyDown?(event) != true { super.keyDown(with: event) }
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        window?.makeFirstResponder(self)
+        let row = row(at: convert(event.locationInWindow, from: nil))
+        if row >= 0, !selectedRowIndexes.contains(row) {
+            selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+        }
+        return menuProvider?(row)
+    }
+}
+
+// MARK: - Full-Width Space & Cleanup Tab ViewController
+
+@MainActor
+final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSource, NSTableViewDelegate {
+    let spaceAnalysis = PaneSpaceAnalysis()
+    private(set) var currentDirectory: URL
+    private var backHistory: [URL] = []
+
+    var onOpenInWorkspace: ((URL, [URL]) -> Void)?
+    var onSelectionChanged: (() -> Void)?
+    var onDirectoryChanged: ((URL) -> Void)?
+
+    // Header controls
+    private let backButton = NSButton()
+    private let upButton = NSButton()
+    private let breadcrumbBar = BreadcrumbBarView()
+    private let volumePopup = NSPopUpButton()
+    private let openInWorkspaceButton = NSButton()
+    private let scanButton = NSButton()
+    private let spinner = NSProgressIndicator()
+    private var mountedVolumes: [(name: String, url: URL)] = []
+
+    // Overview strip
+    private let volumeLabel = NSTextField(labelWithString: "")
+    private let volumeBar = VolumeCapacityBar()
+    private let dirSizeCard = SpaceStatCardView(title: L("当前目录占用", "Folder Size"))
+    private let filesCard = SpaceStatCardView(title: L("扫描状态与文件数", "Files & Status"))
+    private let cleanableCard = SpaceStatCardView(title: L("可清理候选估算", "Cleanup Candidates"))
+    private let freeSpaceCard = SpaceStatCardView(title: L("当前卷可用空间", "Volume Available"))
+
+    // Category tabs + filter
+    private let categorySegment = NSSegmentedControl()
+    private let filterField = NSSearchField()
+    private let reasonBanner = NSTextField(wrappingLabelWithString: "")
+
+    // Content area (Treemap + Table)
+    private let contentSplit = NSSplitView()
+    private let treemapView = SpaceTreemapView()
+    private let tableCard = SpaceRoundedCardView(cornerRadius: 10, showsBorder: true)
+    private let tableScroll = NSScrollView()
+    private let tableView = SpaceCleanupTableView()
+
+    // Bottom batch cleanup bar
+    private let cleanupBar = SpaceRoundedCardView(cornerRadius: 8, showsBorder: true)
+    private let cleanupSummaryLabel = NSTextField(labelWithString: "")
+    private let selectRecommendedButton = NSButton()
+    private let clearChecksButton = NSButton()
+    private let previewButton = NSButton()
+    private let revealButton = NSButton()
+    private let trashCheckedButton = NSButton()
+
+    private var entries: [DirectorySpaceReport.Entry] = []
+    private var checkedURLs: Set<URL> = []
+    private var maximumBytes: Int64 = 1
+    private var filterText = ""
+
+    private var category: DirectorySpaceReport.Category {
+        let idx = max(0, min(categorySegment.selectedSegment, DirectorySpaceReport.Category.allCases.count - 1))
+        return DirectorySpaceReport.Category.allCases[idx]
+    }
+
+    private var isCleanupCategory: Bool {
+        switch category {
+        case .oldDownloads, .installers, .buildProducts: return true
+        case .children, .largeFiles: return false
+        }
+    }
+
+    var selectedSpaceEntries: [DirectorySpaceReport.Entry] {
+        tableView.selectedRowIndexes.compactMap { entries.indices.contains($0) ? entries[$0] : nil }
+    }
+
+    var selectedFileItems: [FileItem] {
+        selectedSpaceEntries.compactMap(\.availableItem)
+    }
+
+    init(initialURL: URL) {
+        self.currentDirectory = initialURL.standardizedFileURL
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func loadView() {
+        self.view = NSView()
+    }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        setupUI()
+        populateVolumes()
+        spaceAnalysis.onChange = { [weak self] in
+            self?.refreshUI()
+        }
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(settingsDidChange), name: .appSettingsDidChange, object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(directoryContentsChanged(_:)), name: .directoryContentsDidChange, object: nil
+        )
+        openDirectory(currentDirectory, pushHistory: false)
+    }
+
+    override func viewDidAppear() {
+        super.viewDidAppear()
+        DispatchQueue.main.async { [weak self] in
+            self?.ensureBalancedSplitIfNeeded()
+        }
+    }
+
+    private func ensureBalancedSplitIfNeeded() {
+        guard !treemapView.isHidden else { return }
+        let totalWidth = contentSplit.bounds.width
+        guard totalWidth > 200 else { return }
+        let leftWidth = treemapView.frame.width
+        if leftWidth < 120 || leftWidth > totalWidth - 200 {
+            contentSplit.setPosition(round(totalWidth * 0.46), ofDividerAt: 0)
+        }
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+    }
+
+    func openDirectory(_ url: URL, pushHistory: Bool = true) {
+        let target = url.standardizedFileURL
+        if pushHistory && target != currentDirectory {
+            backHistory.append(currentDirectory)
+        }
+        currentDirectory = target
+        checkedURLs.removeAll()
+        breadcrumbBar.update(url: target)
+        backButton.isEnabled = !backHistory.isEmpty
+        upButton.isEnabled = target.deletingLastPathComponent().standardizedFileURL != target
+        syncVolumeSelection()
+        onDirectoryChanged?(target)
+        spaceAnalysis.scan(target)
+        refreshUI()
+    }
+
+    func focusEntry(_ entry: DirectorySpaceReport.Entry) {
+        guard entry.availableItem != nil else {
+            NSSound.beep()
+            return
+        }
+        categorySegment.selectedSegment = 0
+        if !filterText.isEmpty {
+            filterText = ""
+            filterField.stringValue = ""
+        }
+        refreshUI()
+        let target = entry.url.standardizedFileURL
+        if let row = entries.firstIndex(where: { $0.url.standardizedFileURL == target }) {
+            tableView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            tableView.scrollRowToVisible(row)
+            treemapView.updateSelection([target])
+            onSelectionChanged?()
+        }
+    }
+
+    func previewSelected() {
+        let urls = selectedFileItems.map(\.url)
+        guard !urls.isEmpty else { return }
+        FilePreviewController.shared.toggle(urls, relativeTo: view.window)
+    }
+
+    func revealSelectedInWorkspace() {
+        guard let url = selectedFileItems.first?.url else { return }
+        onOpenInWorkspace?(url.deletingLastPathComponent(), [url])
+    }
+
+    // MARK: - UI Construction
+
+    private func setupUI() {
+        // 1. Header bar
+        configureIconBtn(backButton, symbol: "chevron.left", tooltip: L("返回", "Back"), action: #selector(goBack))
+        configureIconBtn(upButton, symbol: "chevron.up", tooltip: L("上级目录", "Parent Folder"), action: #selector(goUp))
+        breadcrumbBar.onNavigate = { [weak self] url in self?.openDirectory(url) }
+        breadcrumbBar.translatesAutoresizingMaskIntoConstraints = false
+
+        volumePopup.controlSize = .small
+        volumePopup.target = self
+        volumePopup.action = #selector(volumeSelected)
+
+        openInWorkspaceButton.title = L("在工作区打开", "Open in Workspace")
+        openInWorkspaceButton.bezelStyle = .rounded
+        openInWorkspaceButton.controlSize = .small
+        openInWorkspaceButton.image = NSImage(systemSymbolName: "rectangle.split.2x2", accessibilityDescription: nil)
+        openInWorkspaceButton.imagePosition = .imageLeading
+        openInWorkspaceButton.target = self
+        openInWorkspaceButton.action = #selector(openCurrentInWorkspace)
+
+        spinner.style = .spinning
+        spinner.controlSize = .small
+        spinner.isDisplayedWhenStopped = false
+
+        scanButton.title = L("重新扫描", "Rescan")
+        scanButton.bezelStyle = .rounded
+        scanButton.controlSize = .small
+        scanButton.target = self
+        scanButton.action = #selector(scanAction)
+
+        let headerBar = NSStackView(views: [backButton, upButton, breadcrumbBar, volumePopup, openInWorkspaceButton, spinner, scanButton])
+        headerBar.orientation = .horizontal
+        headerBar.alignment = .centerY
+        headerBar.spacing = 8
+        breadcrumbBar.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        breadcrumbBar.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        // 2. Volume bar + 4 Hero Stat Cards
+        volumeLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+        volumeLabel.textColor = .secondaryLabelColor
+        volumeBar.translatesAutoresizingMaskIntoConstraints = false
+        volumeBar.heightAnchor.constraint(equalToConstant: 6).isActive = true
+
+        let volumeStack = NSStackView(views: [volumeLabel, volumeBar])
+        volumeStack.orientation = .vertical
+        volumeStack.alignment = .leading
+        volumeStack.spacing = 4
+        volumeLabel.widthAnchor.constraint(equalTo: volumeStack.widthAnchor).isActive = true
+        volumeBar.widthAnchor.constraint(equalTo: volumeStack.widthAnchor).isActive = true
+
+        let cardsStack = NSStackView(views: [dirSizeCard, filesCard, cleanableCard, freeSpaceCard])
+        cardsStack.orientation = .horizontal
+        cardsStack.distribution = .fillEqually
+        cardsStack.spacing = 10
+
+        // 3. Category switcher + search filter
+        let categories = DirectorySpaceReport.Category.allCases
+        categorySegment.segmentCount = categories.count
+        categorySegment.trackingMode = .selectOne
+        categorySegment.segmentStyle = .rounded
+        for (i, cat) in categories.enumerated() {
+            categorySegment.setLabel(cat.title, forSegment: i)
+        }
+        categorySegment.selectedSegment = 0
+        categorySegment.target = self
+        categorySegment.action = #selector(categoryChanged)
+
+        filterField.controlSize = .small
+        filterField.placeholderString = L("筛选路径或名称…", "Filter path or name…")
+        filterField.target = self
+        filterField.action = #selector(filterChanged)
+        filterField.sendsSearchStringImmediately = true
+        filterField.widthAnchor.constraint(equalToConstant: 200).isActive = true
+
+        let spacer = NSView()
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let modeBar = NSStackView(views: [categorySegment, spacer, filterField])
+        modeBar.orientation = .horizontal
+        modeBar.alignment = .centerY
+        modeBar.spacing = 10
+
+        reasonBanner.font = .systemFont(ofSize: 11)
+        reasonBanner.textColor = .secondaryLabelColor
+        reasonBanner.maximumNumberOfLines = 2
+        reasonBanner.setContentCompressionResistancePriority(.required, for: .vertical)
+        reasonBanner.setContentHuggingPriority(.required, for: .vertical)
+
+        // 4. Split view: Left Treemap + Right Table
+        treemapView.onSelect = { [weak self] selected in
+            guard let self else { return }
+            let urls = Set(selected.map { $0.url.standardizedFileURL })
+            let rows = self.entries.indices.filter { urls.contains(self.entries[$0].url.standardizedFileURL) }
+            self.tableView.selectRowIndexes(IndexSet(rows), byExtendingSelection: false)
+            if let first = rows.first { self.tableView.scrollRowToVisible(first) }
+            self.onSelectionChanged?()
+        }
+        treemapView.onDoubleClick = { [weak self] entry in
+            self?.handleEntryDoubleClick(entry)
+        }
+        treemapView.onContextMenu = { [weak self] entry in
+            self?.buildContextMenu(for: [entry])
+        }
+
+        setupTable()
+        tableScroll.translatesAutoresizingMaskIntoConstraints = false
+        tableCard.addSubview(tableScroll)
+        NSLayoutConstraint.activate([
+            tableScroll.topAnchor.constraint(equalTo: tableCard.topAnchor),
+            tableScroll.bottomAnchor.constraint(equalTo: tableCard.bottomAnchor),
+            tableScroll.leadingAnchor.constraint(equalTo: tableCard.leadingAnchor),
+            tableScroll.trailingAnchor.constraint(equalTo: tableCard.trailingAnchor)
+        ])
+        contentSplit.isVertical = true
+        contentSplit.dividerStyle = .thin
+        contentSplit.addArrangedSubview(treemapView)
+        contentSplit.addArrangedSubview(tableCard)
+        contentSplit.setHoldingPriority(.defaultLow, forSubviewAt: 0)
+        contentSplit.setHoldingPriority(.defaultLow, forSubviewAt: 1)
+        contentSplit.setContentHuggingPriority(.defaultLow, for: .vertical)
+        contentSplit.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
+
+        // 5. Bottom Cleanup Action Bar
+        setupCleanupBar()
+
+        let topSection = NSStackView(views: [headerBar, volumeStack, cardsStack, modeBar, reasonBanner])
+        topSection.orientation = .vertical
+        topSection.alignment = .leading
+        topSection.spacing = 10
+        topSection.setContentHuggingPriority(.required, for: .vertical)
+        topSection.setContentCompressionResistancePriority(.required, for: .vertical)
+        for v in [headerBar, volumeStack, cardsStack, modeBar, reasonBanner] {
+            v.widthAnchor.constraint(equalTo: topSection.widthAnchor).isActive = true
+        }
+
+        for v in [topSection, contentSplit, cleanupBar] {
+            v.translatesAutoresizingMaskIntoConstraints = false
+            view.addSubview(v)
+        }
+
+        NSLayoutConstraint.activate([
+            topSection.topAnchor.constraint(equalTo: view.topAnchor, constant: 12),
+            topSection.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
+            topSection.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
+
+            contentSplit.topAnchor.constraint(equalTo: topSection.bottomAnchor, constant: 10),
+            contentSplit.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
+            contentSplit.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
+            contentSplit.bottomAnchor.constraint(equalTo: cleanupBar.topAnchor, constant: -8),
+
+            cleanupBar.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
+            cleanupBar.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
+            cleanupBar.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -12),
+            cleanupBar.heightAnchor.constraint(equalToConstant: 36)
+        ])
+    }
+
+    private func setupTable() {
+        let checkCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("check"))
+        checkCol.title = ""
+        checkCol.width = 28
+        checkCol.minWidth = 28
+        checkCol.maxWidth = 28
+
+        let nameCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("name"))
+        nameCol.title = L("项目", "Item")
+        nameCol.minWidth = 180
+        nameCol.width = 260
+        nameCol.resizingMask = .autoresizingMask
+
+        let metaCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("meta"))
+        metaCol.title = L("说明 / 状态", "Status")
+        metaCol.minWidth = 85
+        metaCol.width = 110
+        metaCol.resizingMask = .userResizingMask
+
+        let sizeCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("size"))
+        sizeCol.title = L("占用估算", "Estimated Size")
+        sizeCol.minWidth = 100
+        sizeCol.width = 128
+        sizeCol.resizingMask = .userResizingMask
+
+        tableView.addTableColumn(checkCol)
+        tableView.addTableColumn(nameCol)
+        tableView.addTableColumn(metaCol)
+        tableView.addTableColumn(sizeCol)
+        tableView.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
+        tableView.style = .plain
+        tableView.rowHeight = 30
+        tableView.backgroundColor = .clear
+        tableView.cornerView = NSView()
+        tableView.allowsMultipleSelection = true
+        tableView.dataSource = self
+        tableView.delegate = self
+        tableView.target = self
+        tableView.doubleAction = #selector(tableDoubleClicked)
+        tableView.onKeyDown = { [weak self] event in
+            guard let self else { return false }
+            if event.keyCode == 49 && event.modifierFlags.intersection([.command, .option, .shift, .control]).isEmpty {
+                self.previewSelected()
+                return true
+            }
+            if event.keyCode == 51 && event.modifierFlags.intersection([.command, .option, .shift, .control]) == .command {
+                self.trashSelectedEntries()
+                return true
+            }
+            return false
+        }
+        tableView.menuProvider = { [weak self] row in
+            guard let self, row >= 0 else { return nil }
+            let items = self.selectedSpaceEntries
+            return items.isEmpty ? nil : self.buildContextMenu(for: items)
+        }
+
+        tableScroll.documentView = tableView
+        tableScroll.drawsBackground = false
+        tableScroll.hasVerticalScroller = true
+        tableScroll.autohidesScrollers = true
+        tableScroll.borderType = .noBorder
+    }
+
+    private func setupCleanupBar() {
+        cleanupBar.wantsLayer = true
+        cleanupBar.layer?.cornerRadius = 8
+
+        cleanupSummaryLabel.font = .systemFont(ofSize: 12, weight: .medium)
+        cleanupSummaryLabel.textColor = .secondaryLabelColor
+        cleanupSummaryLabel.lineBreakMode = .byTruncatingTail
+        cleanupSummaryLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        selectRecommendedButton.title = L("勾选建议项", "Select Recommended")
+        selectRecommendedButton.bezelStyle = .rounded
+        selectRecommendedButton.controlSize = .small
+        selectRecommendedButton.target = self
+        selectRecommendedButton.action = #selector(selectRecommendedCleanup)
+
+        clearChecksButton.title = L("清空勾选", "Clear")
+        clearChecksButton.bezelStyle = .rounded
+        clearChecksButton.controlSize = .small
+        clearChecksButton.target = self
+        clearChecksButton.action = #selector(clearChecks)
+
+        previewButton.title = L("空格预览", "Quick Look")
+        previewButton.bezelStyle = .rounded
+        previewButton.controlSize = .small
+        previewButton.target = self
+        previewButton.action = #selector(previewButtonClicked)
+
+        revealButton.title = L("在工作区定位", "Reveal in Workspace")
+        revealButton.bezelStyle = .rounded
+        revealButton.controlSize = .small
+        revealButton.target = self
+        revealButton.action = #selector(revealButtonClicked)
+
+        trashCheckedButton.title = L("移到废纸篓", "Move to Trash")
+        trashCheckedButton.bezelStyle = .rounded
+        trashCheckedButton.controlSize = .small
+        trashCheckedButton.contentTintColor = .systemRed
+        trashCheckedButton.target = self
+        trashCheckedButton.action = #selector(trashCheckedAction)
+
+        let spacer = NSView()
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+
+        let barStack = NSStackView(views: [
+            cleanupSummaryLabel, spacer, selectRecommendedButton, clearChecksButton, previewButton, revealButton, trashCheckedButton
+        ])
+        barStack.orientation = .horizontal
+        barStack.alignment = .centerY
+        barStack.spacing = 8
+        barStack.translatesAutoresizingMaskIntoConstraints = false
+        cleanupBar.addSubview(barStack)
+        NSLayoutConstraint.activate([
+            barStack.leadingAnchor.constraint(equalTo: cleanupBar.leadingAnchor, constant: 10),
+            barStack.trailingAnchor.constraint(equalTo: cleanupBar.trailingAnchor, constant: -10),
+            barStack.centerYAnchor.constraint(equalTo: cleanupBar.centerYAnchor)
+        ])
+    }
+
+    private func configureIconBtn(_ btn: NSButton, symbol: String, tooltip: String, action: Selector) {
+        btn.bezelStyle = .texturedRounded
+        btn.controlSize = .small
+        btn.image = NSImage(systemSymbolName: symbol, accessibilityDescription: tooltip)
+        btn.imagePosition = .imageOnly
+        btn.toolTip = tooltip
+        btn.target = self
+        btn.action = action
+    }
+
+    // MARK: - Volumes & Data Refresh
+
+    private func populateVolumes() {
+        mountedVolumes = [(name: "Macintosh HD", url: URL(fileURLWithPath: "/"))]
+        let keys: [URLResourceKey] = [.volumeNameKey]
+        if let mounted = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: keys, options: [.skipHiddenVolumes]) {
+            for vol in mounted {
+                let std = vol.standardizedFileURL
+                if std.path == "/" { continue }
+                let name = (try? std.resourceValues(forKeys: Set(keys)).volumeName) ?? std.lastPathComponent
+                mountedVolumes.append((name: name, url: std))
+            }
+        }
+        volumePopup.removeAllItems()
+        for vol in mountedVolumes {
+            volumePopup.addItem(withTitle: vol.name)
+        }
+        syncVolumeSelection()
+    }
+
+    private func syncVolumeSelection() {
+        let cur = currentDirectory.path
+        if let idx = mountedVolumes.lastIndex(where: { cur == $0.url.path || cur.hasPrefix($0.url.path == "/" ? "/" : $0.url.path + "/") }) {
+            volumePopup.selectItem(at: idx)
+        }
+    }
+
+    private func refreshUI() {
+        // Volume capacity strip
+        let capacity = VolumeCapacityInfo.read(for: currentDirectory)
+        if let capacity {
+            volumeLabel.stringValue = capacity.summaryText
+            volumeBar.fraction = capacity.usedFraction
+            let pct = Int(round(capacity.usedFraction * 100))
+            freeSpaceCard.update(
+                value: FileItem.formattedSize(capacity.availableBytes),
+                subtitle: L("已用 \(pct)% · 共 \(FileItem.formattedSize(capacity.totalBytes))", "\(pct)% used of \(FileItem.formattedSize(capacity.totalBytes))"),
+                accentColor: capacity.usedFraction >= 0.90 ? .systemRed : (capacity.usedFraction >= 0.80 ? .systemOrange : nil)
+            )
+        } else {
+            volumeLabel.stringValue = ""
+            volumeBar.fraction = 0
+            freeSpaceCard.update(value: "—", subtitle: L("无法读取卷容量", "Volume info unavailable"))
+        }
+
+        let liveCandidates: (bytes: Int64, count: Int) = {
+            guard let report = spaceAnalysis.report else { return (0, 0) }
+            let oldDl = report.ranking(.oldDownloads).entries
+            let oldInst = report.ranking(.installers).entries
+            let idleBuilds = report.ranking(.buildProducts).entries.filter { $0.projectActivity != .active }
+            var seen = Set<URL>()
+            var candidateBytes: Int64 = 0
+            var candidateCount = 0
+            for item in oldDl + oldInst + idleBuilds {
+                if seen.insert(item.url.standardizedFileURL).inserted {
+                    candidateBytes += max(0, item.bytes ?? 0)
+                    candidateCount += 1
+                }
+            }
+            return (candidateBytes, candidateCount)
+        }()
+
+        // Scanning vs completed state
+        if let progress = spaceAnalysis.progress {
+            spinner.startAnimation(nil)
+            scanButton.title = L("取消", "Cancel")
+            dirSizeCard.update(value: FileItem.formattedSize(progress.bytes), subtitle: L("正在多核扫描…", "Scanning across cores…"))
+            filesCard.update(value: "\(progress.files)", subtitle: L("已读取文件数", "Files read so far"))
+            if liveCandidates.count > 0 {
+                cleanableCard.update(
+                    value: FileItem.formattedSize(liveCandidates.bytes),
+                    subtitle: L("扫描中 · 已发现 \(liveCandidates.count) 项", "Scanning · \(liveCandidates.count) found so far"),
+                    accentColor: .controlAccentColor
+                )
+            } else {
+                cleanableCard.update(value: "…", subtitle: L("扫描中实时汇总", "Updating as scan runs…"))
+            }
+            treemapView.scanningStatusText = L(
+                "正在多核扫描目录占用…\n已读取 \(progress.files) 个文件 · \(FileItem.formattedSize(progress.bytes))",
+                "Scanning folder space across CPU cores…\n\(progress.files) files read · \(FileItem.formattedSize(progress.bytes))"
+            )
+        } else {
+            treemapView.scanningStatusText = nil
+            spinner.stopAnimation(nil)
+            scanButton.title = L("重新扫描", "Rescan")
+            if let report = spaceAnalysis.report {
+                let shareText: String
+                if let capacity, capacity.usedBytes > 0 {
+                    let pct = min(100, Int(round(Double(report.bytes) / Double(capacity.usedBytes) * 100)))
+                    shareText = L("约占卷已用空间的 \(pct)%", "~\(pct)% of used volume space")
+                } else {
+                    shareText = currentDirectory.lastPathComponent
+                }
+                dirSizeCard.update(value: report.sizeText, subtitle: shareText)
+
+                let stateText: String
+                switch report.state {
+                case .complete: stateText = L("完整测量", "Complete")
+                case .partial: stateText = L("部分测量（\(report.errors) 项受限）", "Partial (\(report.errors) skipped)")
+                case .unavailable: stateText = L("此目录无法读取", "Unreadable")
+                }
+                filesCard.update(value: "\(report.files)", subtitle: stateText)
+
+                cleanableCard.update(
+                    value: liveCandidates.count > 0 ? FileItem.formattedSize(liveCandidates.bytes) : L("0 B", "0 B"),
+                    subtitle: liveCandidates.count > 0
+                        ? L("共 \(liveCandidates.count) 项可评估清理", "\(liveCandidates.count) items to review")
+                        : L("未发现明显旧文件或闲置构建产物", "No stale candidates found"),
+                    accentColor: liveCandidates.count > 0 ? .controlAccentColor : nil
+                )
+            } else {
+                dirSizeCard.update(value: "—", subtitle: L("扫描已停止", "Scan stopped"))
+                filesCard.update(value: "—", subtitle: "")
+                cleanableCard.update(value: "—", subtitle: "")
+            }
+        }
+
+        // Banner text
+        if let feedback = spaceAnalysis.lastTrashFeedback {
+            reasonBanner.stringValue = feedback
+            reasonBanner.textColor = .controlAccentColor
+        } else if spaceAnalysis.stale {
+            reasonBanner.stringValue = L("目录已发生变化，点击「重新扫描」可更新排行与候选列表。", "Folder changed. Click Rescan to update rankings.")
+            reasonBanner.textColor = .systemOrange
+        } else {
+            reasonBanner.stringValue = category.reason ?? L("按文件报告的磁盘占用估算（包含隐藏文件）。双击目录可继续下钻，单击联动右侧检查器。", "Estimated from reported file allocation (including hidden files). Double-click a folder to drill down.")
+            reasonBanner.textColor = .secondaryLabelColor
+        }
+
+        // Entries & columns (preserve user selection across live streaming refreshes)
+        let previousSelection = Set(selectedSpaceEntries.map { $0.url.standardizedFileURL })
+        let ranked = spaceAnalysis.report?.ranking(category).entries ?? []
+        entries = filterText.isEmpty ? ranked : ranked.filter {
+            $0.url.path.localizedCaseInsensitiveContains(filterText)
+        }
+        maximumBytes = max(entries.first?.bytes ?? 0, 1)
+
+        // Toggle Treemap visibility (show Treemap on Directory Breakdown, full-width table on Cleanup/Files tabs)
+        let showTreemap = (category == .children)
+        treemapView.isHidden = !showTreemap
+        if showTreemap { ensureBalancedSplitIfNeeded() }
+        if let checkCol = tableView.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier("check")) {
+            checkCol.isHidden = !isCleanupCategory
+        }
+        if let metaCol = tableView.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier("meta")) {
+            metaCol.isHidden = (category == .children)
+        }
+
+        tableView.reloadData()
+        if !previousSelection.isEmpty {
+            let restoredRows = entries.indices.filter { previousSelection.contains(entries[$0].url.standardizedFileURL) }
+            if !restoredRows.isEmpty {
+                tableView.selectRowIndexes(IndexSet(restoredRows), byExtendingSelection: false)
+            }
+        }
+        let selectedURLSet = Set(selectedSpaceEntries.map { $0.url.standardizedFileURL })
+        if showTreemap {
+            treemapView.update(entries: entries, selectedURLs: selectedURLSet)
+        }
+        updateCleanupBar()
+    }
+
+    private func updateCleanupBar() {
+
+        selectRecommendedButton.isHidden = !isCleanupCategory
+        clearChecksButton.isHidden = !isCleanupCategory || checkedURLs.isEmpty
+
+        let actionEntries: [DirectorySpaceReport.Entry]
+        if isCleanupCategory && !checkedURLs.isEmpty {
+            actionEntries = entries.filter { checkedURLs.contains($0.url.standardizedFileURL) }
+        } else {
+            actionEntries = selectedSpaceEntries
+        }
+
+        let totalBytes = actionEntries.compactMap(\.bytes).reduce(0, +)
+        if isCleanupCategory {
+            if checkedURLs.isEmpty {
+                cleanupSummaryLabel.stringValue = L("勾选要清理的项目，或点「勾选建议项」自动跳过近期活跃项目", "Check items to clean, or click Select Recommended (skips active projects)")
+            } else {
+                cleanupSummaryLabel.stringValue = L(
+                    "已勾选 \(actionEntries.count) 项 · 预计移入废纸篓 \(FileItem.formattedSize(totalBytes))",
+                    "\(actionEntries.count) checked · ~\(FileItem.formattedSize(totalBytes)) to Trash"
+                )
+            }
+        } else {
+            if actionEntries.isEmpty {
+                cleanupSummaryLabel.stringValue = L("共 \(entries.count) 项 · 单击选中可预览或定位", "\(entries.count) items · Select to preview or reveal")
+            } else {
+                cleanupSummaryLabel.stringValue = L(
+                    "已选中 \(actionEntries.count) 项 · \(FileItem.formattedSize(totalBytes))",
+                    "\(actionEntries.count) selected · \(FileItem.formattedSize(totalBytes))"
+                )
+            }
+        }
+
+        let hasSelection = !selectedSpaceEntries.isEmpty
+        previewButton.isEnabled = hasSelection
+        revealButton.isEnabled = hasSelection
+        trashCheckedButton.isEnabled = !actionEntries.isEmpty
+        trashCheckedButton.title = actionEntries.count > 1
+            ? L("移到废纸篓 (\(actionEntries.count))", "Move to Trash (\(actionEntries.count))")
+            : L("移到废纸篓", "Move to Trash")
+    }
+
+    // MARK: - Actions
+
+    @objc private func goBack() {
+        guard let prev = backHistory.popLast() else { return }
+        openDirectory(prev, pushHistory: false)
+    }
+
+    @objc private func goUp() {
+        let parent = currentDirectory.deletingLastPathComponent().standardizedFileURL
+        guard parent != currentDirectory else { return }
+        openDirectory(parent)
+    }
+
+    @objc private func volumeSelected() {
+        let idx = volumePopup.indexOfSelectedItem
+        guard mountedVolumes.indices.contains(idx) else { return }
+        openDirectory(mountedVolumes[idx].url)
+    }
+
+    @objc private func openCurrentInWorkspace() {
+        onOpenInWorkspace?(currentDirectory, [])
+    }
+
+    @objc private func scanAction() {
+        if spaceAnalysis.isScanning {
+            spaceAnalysis.stop()
+        } else {
+            spaceAnalysis.scan(currentDirectory)
+        }
+    }
+
+    @objc private func categoryChanged() {
+        checkedURLs.removeAll()
+        refreshUI()
+        onSelectionChanged?()
+    }
+
+    @objc private func filterChanged() {
+        filterText = filterField.stringValue
+        refreshUI()
+    }
+
+    @objc private func selectRecommendedCleanup() {
+        checkedURLs.removeAll()
+        for entry in entries {
+            // Never auto-check recently active build products (Mole purge safety rule)
+            if category == .buildProducts && entry.projectActivity == .active { continue }
+            checkedURLs.insert(entry.url.standardizedFileURL)
+        }
+        tableView.reloadData()
+        updateCleanupBar()
+    }
+
+    @objc private func clearChecks() {
+        checkedURLs.removeAll()
+        tableView.reloadData()
+        updateCleanupBar()
+    }
+
+    @objc private func previewButtonClicked() { previewSelected() }
+    @objc private func revealButtonClicked() { revealSelectedInWorkspace() }
+
+    @objc private func trashCheckedAction() {
+        let targets: [DirectorySpaceReport.Entry]
+        if isCleanupCategory && !checkedURLs.isEmpty {
+            targets = entries.filter { checkedURLs.contains($0.url.standardizedFileURL) }
+        } else {
+            targets = selectedSpaceEntries
+        }
+        moveEntriesToTrash(targets)
+    }
+
+    private func trashSelectedEntries() {
+        moveEntriesToTrash(selectedSpaceEntries)
+    }
+
+    private func moveEntriesToTrash(_ targetEntries: [DirectorySpaceReport.Entry]) {
+        let items = targetEntries.compactMap(\.availableItem)
+        guard !items.isEmpty else {
+            NSSound.beep()
+            return
+        }
+        let estimatedBytes = targetEntries.compactMap(\.bytes).reduce(0, +)
+        if AppSettings.shared.confirmBeforeTrash {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = items.count == 1
+                ? L("确定要将“\(items[0].name)”移到废纸篓吗？", "Move “\(items[0].name)” to Trash?")
+                : L("确定要将这 \(items.count) 个项目移到废纸篓吗？", "Move \(items.count) items to Trash?")
+            let sizeInfo = estimatedBytes > 0 ? L("（预计约 \(FileItem.formattedSize(estimatedBytes))）", " (~\(FileItem.formattedSize(estimatedBytes)))") : ""
+            alert.informativeText = L("文件将移入系统废纸篓\(sizeInfo)，可在废纸篓中还原。", "Items will be moved to Trash\(sizeInfo) and can be restored from Trash.")
+            alert.addButton(withTitle: L("移到废纸篓", "Move to Trash"))
+            alert.addButton(withTitle: L("取消", "Cancel"))
+            if alert.runModal() != .alertFirstButtonReturn { return }
+        }
+        do {
+            try FileOperations.moveToTrash(urls: items.map(\.url))
+            checkedURLs.subtract(items.map { $0.url.standardizedFileURL })
+            let freeText = VolumeCapacityInfo.read(for: currentDirectory)?.shortFreeText
+                ?? FileOperations.availableDiskSpaceString(for: currentDirectory)
+            let sizePart = estimatedBytes > 0 ? L("（约 \(FileItem.formattedSize(estimatedBytes))）", " (~\(FileItem.formattedSize(estimatedBytes)))") : ""
+            let feedback = L(
+                "已移到废纸篓：\(items.count) 项\(sizePart) · 当前卷 \(freeText)（点击「重新扫描」刷新列表）",
+                "Moved \(items.count) item(s) to Trash\(sizePart) · Volume \(freeText) (Click Rescan to refresh)"
+            )
+            spaceAnalysis.recordTrashFeedback(feedback)
+            refreshUI()
+        } catch {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = L("移到废纸篓失败", "Couldn’t Move to Trash")
+            alert.informativeText = error.localizedDescription
+            alert.runModal()
+        }
+    }
+
+    @objc private func tableDoubleClicked() {
+        let row = tableView.clickedRow
+        guard entries.indices.contains(row) else { return }
+        handleEntryDoubleClick(entries[row])
+    }
+
+    private func handleEntryDoubleClick(_ entry: DirectorySpaceReport.Entry) {
+        guard entry.availableItem != nil else {
+            NSSound.beep()
+            return
+        }
+        if entry.isDirectory && !entry.isPackage {
+            openDirectory(entry.url)
+        } else {
+            onOpenInWorkspace?(entry.url.deletingLastPathComponent(), [entry.url])
+        }
+    }
+
+    private func buildContextMenu(for targetEntries: [DirectorySpaceReport.Entry]) -> NSMenu {
+        let menu = NSMenu()
+        if let first = targetEntries.first {
+            if first.isDirectory && !first.isPackage {
+                let drill = NSMenuItem(title: L("进入此目录分析", "Analyze This Folder"), action: #selector(contextDrillDown(_:)), keyEquivalent: "")
+                drill.target = self
+                drill.representedObject = first.url
+                menu.addItem(drill)
+            }
+            let reveal = NSMenuItem(title: L("在工作区中定位", "Reveal in Workspace"), action: #selector(contextReveal(_:)), keyEquivalent: "")
+            reveal.target = self
+            reveal.representedObject = first.url
+            menu.addItem(reveal)
+
+            let preview = NSMenuItem(title: L("空格预览", "Quick Look"), action: #selector(previewButtonClicked), keyEquivalent: "")
+            preview.target = self
+            menu.addItem(preview)
+
+            let copyPath = NSMenuItem(title: L("复制路径", "Copy Path"), action: #selector(contextCopyPath(_:)), keyEquivalent: "")
+            copyPath.target = self
+            copyPath.representedObject = targetEntries.map(\.url)
+            menu.addItem(copyPath)
+
+            menu.addItem(.separator())
+            let trash = NSMenuItem(title: L("移到废纸篓", "Move to Trash"), action: #selector(contextTrash(_:)), keyEquivalent: "")
+            trash.target = self
+            trash.representedObject = targetEntries
+            menu.addItem(trash)
+        }
+        return menu
+    }
+
+    @objc private func contextDrillDown(_ sender: NSMenuItem) {
+        guard let url = sender.representedObject as? URL else { return }
+        openDirectory(url)
+    }
+
+    @objc private func contextReveal(_ sender: NSMenuItem) {
+        guard let url = sender.representedObject as? URL else { return }
+        onOpenInWorkspace?(url.deletingLastPathComponent(), [url])
+    }
+
+    @objc private func contextCopyPath(_ sender: NSMenuItem) {
+        guard let urls = sender.representedObject as? [URL] else { return }
+        FileOperations.copyPathsToPasteboard(urls, namesOnly: false)
+    }
+
+    @objc private func contextTrash(_ sender: NSMenuItem) {
+        guard let targetEntries = sender.representedObject as? [DirectorySpaceReport.Entry] else { return }
+        moveEntriesToTrash(targetEntries)
+    }
+
+    @objc private func rowCheckToggled(_ sender: NSButton) {
+        let row = tableView.row(for: sender)
+        guard entries.indices.contains(row) else { return }
+        let url = entries[row].url.standardizedFileURL
+        if sender.state == .on {
+            checkedURLs.insert(url)
+        } else {
+            checkedURLs.remove(url)
+        }
+        updateCleanupBar()
+    }
+
+    @objc private func settingsDidChange() {
+        for (i, cat) in DirectorySpaceReport.Category.allCases.enumerated() {
+            categorySegment.setLabel(cat.title, forSegment: i)
+        }
+        refreshUI()
+    }
+
+    @objc private func directoryContentsChanged(_ note: Notification) {
+        guard let changed = note.object as? URL else { return }
+        spaceAnalysis.invalidate(containing: changed)
+    }
+
+    // MARK: - NSTableViewDataSource & Delegate
+
+    func numberOfRows(in tableView: NSTableView) -> Int { entries.count }
+
+    func tableViewSelectionDidChange(_ notification: Notification) {
+        let urls = Set(selectedSpaceEntries.map { $0.url.standardizedFileURL })
+        treemapView.updateSelection(urls)
+        updateCleanupBar()
+        onSelectionChanged?()
+    }
+
+    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+        guard entries.indices.contains(row), let id = tableColumn?.identifier else { return nil }
+        let entry = entries[row]
+
+        switch id.rawValue {
+        case "check":
+            let cell = (tableView.makeView(withIdentifier: id, owner: self) as? NSTableCellView) ?? {
+                let v = NSTableCellView()
+                v.identifier = id
+                let cb = NSButton(checkboxWithTitle: "", target: self, action: #selector(rowCheckToggled(_:)))
+                cb.translatesAutoresizingMaskIntoConstraints = false
+                v.addSubview(cb)
+                NSLayoutConstraint.activate([
+                    cb.centerXAnchor.constraint(equalTo: v.centerXAnchor),
+                    cb.centerYAnchor.constraint(equalTo: v.centerYAnchor)
+                ])
+                return v
+            }()
+            if let cb = cell.subviews.first as? NSButton {
+                cb.state = checkedURLs.contains(entry.url.standardizedFileURL) ? .on : .off
+            }
+            return cell
+
+        case "name":
+            let cell = (tableView.makeView(withIdentifier: id, owner: self) as? NSTableCellView) ?? {
+                let v = NSTableCellView()
+                v.identifier = id
+                let iv = NSImageView()
+                iv.translatesAutoresizingMaskIntoConstraints = false
+                let tf = NSTextField(labelWithString: "")
+                tf.font = .systemFont(ofSize: 12.5, weight: .regular)
+                tf.lineBreakMode = .byTruncatingMiddle
+                tf.translatesAutoresizingMaskIntoConstraints = false
+                v.addSubview(iv)
+                v.addSubview(tf)
+                v.imageView = iv
+                v.textField = tf
+                NSLayoutConstraint.activate([
+                    iv.leadingAnchor.constraint(equalTo: v.leadingAnchor, constant: 4),
+                    iv.centerYAnchor.constraint(equalTo: v.centerYAnchor),
+                    iv.widthAnchor.constraint(equalToConstant: 16),
+                    iv.heightAnchor.constraint(equalToConstant: 16),
+                    tf.leadingAnchor.constraint(equalTo: iv.trailingAnchor, constant: 6),
+                    tf.trailingAnchor.constraint(equalTo: v.trailingAnchor, constant: -4),
+                    tf.centerYAnchor.constraint(equalTo: v.centerYAnchor)
+                ])
+                return v
+            }()
+            cell.imageView?.image = NSWorkspace.shared.icon(forFile: entry.url.path)
+            if category == .children {
+                cell.textField?.stringValue = entry.url.lastPathComponent
+            } else {
+                let parentName = entry.url.deletingLastPathComponent().lastPathComponent
+                cell.textField?.stringValue = "\(entry.url.lastPathComponent)  ·  \(parentName)"
+            }
+            cell.toolTip = entry.url.path
+            return cell
+
+        case "meta":
+            let cell = (tableView.makeView(withIdentifier: id, owner: self) as? NSTextField) ?? NSTextField(labelWithString: "")
+            cell.identifier = id
+            cell.font = .systemFont(ofSize: 11, weight: .medium)
+            cell.lineBreakMode = .byTruncatingTail
+            if category == .buildProducts, let activity = entry.projectActivity {
+                cell.stringValue = activity.badgeText
+                switch activity {
+                case .active: cell.textColor = .systemOrange
+                case .idle: cell.textColor = .systemGreen
+                case .unknown: cell.textColor = .secondaryLabelColor
+                }
+            } else if let modified = entry.modified {
+                cell.stringValue = FileItem.formattedDate(modified)
+                cell.textColor = .secondaryLabelColor
+            } else {
+                cell.stringValue = "—"
+                cell.textColor = .secondaryLabelColor
+            }
+            return cell
+
+        case "size":
+            let cell = (tableView.makeView(withIdentifier: id, owner: self) as? SpaceTabSizeCell) ?? SpaceTabSizeCell()
+            cell.identifier = id
+            cell.sizeLabel.stringValue = entry.measuredSize
+            let total = max(spaceAnalysis.progress?.bytes ?? spaceAnalysis.report?.bytes ?? 1, 1)
+            let pct = Double(entry.bytes ?? 0) / Double(total) * 100
+            cell.percentLabel.stringValue = pct >= 0.1 ? String(format: "%.1f%%", pct) : "<0.1%"
+            cell.bar.fraction = Double(entry.bytes ?? 0) / Double(maximumBytes)
+            cell.toolTip = entry.measuredSize
+            return cell
+
+        default:
+            return nil
+        }
+    }
+}
+
+private final class SpaceTabSizeCell: NSTableCellView {
+    let sizeLabel = NSTextField(labelWithString: "")
+    let percentLabel = NSTextField(labelWithString: "")
+    let bar = VolumeCapacityBar()
+
+    init() {
+        super.init(frame: .zero)
+        sizeLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+        sizeLabel.alignment = .right
+        percentLabel.font = .monospacedDigitSystemFont(ofSize: 9.5, weight: .regular)
+        percentLabel.textColor = .secondaryLabelColor
+        percentLabel.alignment = .left
+
+        let topRow = NSStackView(views: [percentLabel, NSView(), sizeLabel])
+        topRow.orientation = .horizontal
+        topRow.alignment = .centerY
+
+        let stack = NSStackView(views: [topRow, bar])
+        stack.orientation = .vertical
+        stack.alignment = .trailing
+        stack.spacing = 2
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
+            stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
+            stack.centerYAnchor.constraint(equalTo: centerYAnchor),
+            topRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            bar.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            bar.heightAnchor.constraint(equalToConstant: 3)
+        ])
+    }
+
+    required init?(coder: NSCoder) { nil }
+}

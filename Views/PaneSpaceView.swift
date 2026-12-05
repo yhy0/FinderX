@@ -5,6 +5,7 @@ final class PaneSpaceAnalysis {
     private(set) var report: DirectorySpaceReport?
     private(set) var progress: DirectorySpaceScanner.Progress?
     private(set) var stale = false
+    private(set) var lastTrashFeedback: String?
     private var operation: FileOperationCancellation?
     private var directory: URL?
     var onChange: (() -> Void)?
@@ -25,19 +26,30 @@ final class PaneSpaceAnalysis {
         operation = control
         report = nil
         stale = false
+        lastTrashFeedback = nil
         progress = .init(files: 0, bytes: 0)
         onChange?()
         DirectorySpaceScanner.start(in: directory, control: control, progress: { [weak self] update in
             guard let self, self.operation === control else { return }
             self.progress = update
+            if let snapshot = update.snapshot {
+                self.report = snapshot
+            }
             self.onChange?()
         }, completion: { [weak self] report in
             guard let self, self.operation === control else { return }
             self.operation = nil
             self.progress = nil
             self.report = report
+            FolderSizeCalculator.shared.seedCache(from: report)
             self.onChange?()
         })
+    }
+
+    func recordTrashFeedback(_ message: String) {
+        lastTrashFeedback = message
+        stale = true
+        onChange?()
     }
 
     func invalidate(containing changedDirectory: URL) {
@@ -60,6 +72,7 @@ final class PaneSpaceAnalysis {
             self.directory = nil
             report = nil
             stale = false
+            lastTrashFeedback = nil
             onChange?()
         }
     }
@@ -104,11 +117,43 @@ private final class SpaceResultTable: NSTableView {
     @objc func showInformation(_ sender: Any?) { onCommand?(.information) }
 }
 
+final class VolumeCapacityBar: NSView {
+    var fraction: Double = 0 { didSet { needsDisplay = true } }
+    var isEmphasized: Bool = false { didSet { if oldValue != isEmphasized { needsDisplay = true } } }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let radius = bounds.height / 2
+        let trackColor = isEmphasized
+            ? NSColor.white.withAlphaComponent(0.28)
+            : NSColor.secondaryLabelColor.withAlphaComponent(0.18)
+        trackColor.setFill()
+        NSBezierPath(roundedRect: bounds, xRadius: radius, yRadius: radius).fill()
+        guard fraction > 0 else { return }
+        let clamped = min(1, max(0, fraction))
+        let fill = NSRect(x: bounds.minX, y: bounds.minY, width: max(bounds.height, bounds.width * clamped), height: bounds.height)
+        let color: NSColor
+        if isEmphasized {
+            color = NSColor.white.withAlphaComponent(0.92)
+        } else if clamped >= 0.90 {
+            color = .systemRed
+        } else if clamped >= 0.80 {
+            color = .systemOrange
+        } else {
+            color = .controlAccentColor
+        }
+        color.setFill()
+        NSBezierPath(roundedRect: fill, xRadius: radius, yRadius: radius).fill()
+    }
+}
+
 @MainActor
 final class PaneSpaceView: NSView, NSTableViewDataSource, NSTableViewDelegate {
     private let picker = NSPopUpButton()
     private let action = NSButton()
     private let meter = NSProgressIndicator()
+    private let volumeLabel = NSTextField(labelWithString: "")
+    private let volumeBar = VolumeCapacityBar()
+    private let volumeRow = NSStackView()
     private let status = NSTextField(labelWithString: "")
     private let hint = NSTextField(wrappingLabelWithString: "")
     private let scroll = NSScrollView()
@@ -149,6 +194,20 @@ final class PaneSpaceView: NSView, NSTableViewDataSource, NSTableViewDelegate {
         action.controlSize = .small
         action.target = self
         action.action = #selector(actionClicked)
+
+        volumeLabel.font = .monospacedDigitSystemFont(ofSize: 10, weight: .regular)
+        volumeLabel.textColor = .secondaryLabelColor
+        volumeLabel.lineBreakMode = .byTruncatingTail
+        volumeBar.translatesAutoresizingMaskIntoConstraints = false
+        volumeBar.heightAnchor.constraint(equalToConstant: 4).isActive = true
+        volumeRow.orientation = .vertical
+        volumeRow.alignment = .leading
+        volumeRow.spacing = 3
+        volumeRow.addArrangedSubview(volumeLabel)
+        volumeRow.addArrangedSubview(volumeBar)
+        volumeLabel.widthAnchor.constraint(equalTo: volumeRow.widthAnchor).isActive = true
+        volumeBar.widthAnchor.constraint(equalTo: volumeRow.widthAnchor).isActive = true
+
         status.font = .systemFont(ofSize: 11, weight: .medium)
         status.lineBreakMode = .byTruncatingTail
         status.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -163,11 +222,11 @@ final class PaneSpaceView: NSView, NSTableViewDataSource, NSTableViewDelegate {
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
         let controls = NSStackView(views: [picker, spacer, meter, action])
         controls.spacing = 5
-        let top = NSStackView(views: [controls, status, hint])
+        let top = NSStackView(views: [controls, volumeRow, status, hint])
         top.orientation = .vertical
         top.alignment = .leading
-        top.spacing = 4
-        for view in [controls, status, hint] { view.widthAnchor.constraint(equalTo: top.widthAnchor).isActive = true }
+        top.spacing = 5
+        for view in [controls, volumeRow, status, hint] { view.widthAnchor.constraint(equalTo: top.widthAnchor).isActive = true }
 
         let name = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("path"))
         name.title = L("项目", "Item")
@@ -222,7 +281,8 @@ final class PaneSpaceView: NSView, NSTableViewDataSource, NSTableViewDelegate {
         }
         self.directory = directory
         self.analysis = analysis
-        update(reloadRows: analysis.progress == nil || !entries.isEmpty)
+        updateVolumeCapacity()
+        update(reloadRows: analysis.progress == nil || analysis.progress?.snapshot != nil || !entries.isEmpty)
     }
 
     func filter(_ text: String) {
@@ -247,12 +307,25 @@ final class PaneSpaceView: NSView, NSTableViewDataSource, NSTableViewDelegate {
         if scrollToSelection, let row = rows.first { table.scrollRowToVisible(row) }
     }
 
+    private func updateVolumeCapacity() {
+        guard let directory, let capacity = VolumeCapacityInfo.read(for: directory) else {
+            volumeRow.isHidden = true
+            return
+        }
+        volumeRow.isHidden = false
+        volumeLabel.stringValue = capacity.summaryText
+        volumeLabel.toolTip = capacity.summaryText
+        volumeBar.fraction = capacity.usedFraction
+    }
+
     private func update(reloadRows: Bool) {
         guard let analysis else { return }
+        updateVolumeCapacity()
         if let progress = analysis.progress {
             status.stringValue = L("正在扫描… 已读取 \(progress.files) 个文件", "Scanning… \(progress.files) files read")
             action.title = L("取消", "Cancel")
             hint.stringValue = ""
+            hint.textColor = .secondaryLabelColor
             meter.startAnimation(nil)
         } else {
             meter.stopAnimation(nil)
@@ -263,15 +336,22 @@ final class PaneSpaceView: NSView, NSTableViewDataSource, NSTableViewDelegate {
                     ? L(" · 显示 \(ranking.entries.count)/\(ranking.count) 项", " · Showing \(ranking.entries.count) of \(ranking.count)")
                     : ""
                 status.stringValue = report.summary + more
-                if analysis.stale {
+                if let feedback = analysis.lastTrashFeedback {
+                    hint.stringValue = feedback
+                    hint.textColor = .controlAccentColor
+                    hint.toolTip = L("实际腾出的磁盘空间以卷容量为准，点击「重新扫描」更新目录排行。", "Actual freed disk space is reflected by volume capacity. Click Rescan to update the rankings.")
+                } else if analysis.stale {
                     hint.stringValue = L("目录已变化，请重新扫描以更新排行。", "The folder changed. Rescan to update the rankings.")
+                    hint.textColor = .systemOrange
                 } else {
                     hint.stringValue = category.reason ?? L("按文件报告的磁盘占用估算，包含隐藏文件。", "Estimated from reported file allocation, including hidden files.")
+                    hint.textColor = .secondaryLabelColor
                     hint.toolTip = L("共享磁盘块可能重复计入。此数字用于比较文件占用。", "Shared blocks may be counted more than once. Use this estimate to compare files.")
                 }
             } else {
                 status.stringValue = L("扫描已停止", "Scan stopped")
                 hint.stringValue = ""
+                hint.textColor = .secondaryLabelColor
             }
         }
         status.toolTip = status.stringValue
@@ -325,10 +405,19 @@ final class PaneSpaceView: NSView, NSTableViewDataSource, NSTableViewDelegate {
         let cell = (tableView.makeView(withIdentifier: identifier, owner: self) as? NSTextField) ?? NSTextField(labelWithString: "")
         cell.identifier = identifier
         let parent = entry.url.deletingLastPathComponent()
-        cell.stringValue = category == .children ? entry.url.lastPathComponent
-            : "\(entry.url.lastPathComponent)  ·  \(parent.lastPathComponent)"
+        if category == .children {
+            cell.stringValue = entry.url.lastPathComponent
+        } else if category == .buildProducts, let activity = entry.projectActivity {
+            cell.stringValue = "\(entry.url.lastPathComponent)  ·  \(parent.lastPathComponent)  ·  \(activity.badgeText)"
+        } else {
+            cell.stringValue = "\(entry.url.lastPathComponent)  ·  \(parent.lastPathComponent)"
+        }
         cell.lineBreakMode = .byTruncatingTail
-        cell.toolTip = entry.url.path
+        if let activity = entry.projectActivity {
+            cell.toolTip = "\(entry.url.path) (\(activity.badgeText))"
+        } else {
+            cell.toolTip = entry.url.path
+        }
         return cell
     }
 
@@ -391,4 +480,3 @@ private final class SpaceAmountBar: NSView {
         NSBezierPath(roundedRect: fill, xRadius: 1.5, yRadius: 1.5).fill()
     }
 }
-
