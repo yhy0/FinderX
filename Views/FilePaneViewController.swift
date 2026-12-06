@@ -189,6 +189,7 @@ final class FilePaneViewController: NSViewController,
     var onDirectoryChanged: ((FilePaneViewController, URL) -> Void)?
     var onInspectionChanged: ((FilePaneViewController) -> Void)?
     var onOpenSpaceTab: ((URL) -> Void)?
+    var onUninstallApp: ((URL) -> Void)?
     var onCycleNextPane: ((FilePaneViewController) -> Void)?
 
     private(set) var browsingMode: BrowsingMode = .list
@@ -1686,6 +1687,10 @@ final class FilePaneViewController: NSViewController,
                 self.presentArchiveSheet(for: .extract, items: [target], initialPassword: password, selectedEntryPaths: selectedPaths)
             }
         )
+    }
+
+    func uninstallApp(_ item: FileItem) {
+        onUninstallApp?(item.url)
     }
 
     func toggleFavoriteFolder(_ url: URL) {

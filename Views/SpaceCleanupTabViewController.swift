@@ -372,7 +372,7 @@ private final class SpaceStatCardView: NSView {
     }
 }
 
-private final class SpaceRoundedCardView: NSView {
+final class SpaceRoundedCardView: NSView {
     private let cornerRadius: CGFloat
     private let showsBorder: Bool
 
@@ -457,18 +457,27 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
     private let cleanableCard = SpaceStatCardView(title: L("可清理候选估算", "Cleanup Candidates"))
     private let freeSpaceCard = SpaceStatCardView(title: L("当前卷可用空间", "Volume Available"))
 
+    private static var allCategoryTitles: [String] {
+        DirectorySpaceReport.Category.allCases.map(\.title) + [
+            L("应用卸载", "Uninstall Apps"),
+            L("已删应用残留", "Orphan Leftovers")
+        ]
+    }
+
     // Category tabs + filter
-    private let categoryBar = SpaceCategoryPillBar(titles: DirectorySpaceReport.Category.allCases.map(\.title))
+    private let categoryBar = SpaceCategoryPillBar(titles: SpaceCleanupTabViewController.allCategoryTitles)
     private let filterField = NSSearchField()
     private let reasonBanner = NSTextField(wrappingLabelWithString: "")
 
-    // Content area (Treemap + Table + Build Contents Preview)
+    // Content area (Treemap + Table + Build Contents Preview + App Uninstaller + Orphan Leftovers)
     private let contentSplit = NSSplitView()
     private let treemapView = SpaceTreemapView()
     private let tableCard = SpaceRoundedCardView(cornerRadius: 10, showsBorder: true)
     private let tableScroll = NSScrollView()
     private let tableView = SpaceCleanupTableView()
     private let buildPreviewView = SpaceBuildContentsPreviewView()
+    private let appUninstallerView = AppUninstallerView()
+    private let orphanLeftoversView = OrphanLeftoversView()
 
     // Contextual action toolbar (positioned above table)
     private let cleanupBar = SpaceRoundedCardView(cornerRadius: 10, showsBorder: true)
@@ -493,6 +502,14 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
     private var buildStatusFilter: BuildStatusFilter = .all
     private var tableSortMode: TableSortMode = .sizeDesc
 
+    private var isAppUninstallerTab: Bool {
+        categoryBar.selectedIndex == DirectorySpaceReport.Category.allCases.count
+    }
+
+    private var isOrphanLeftoversTab: Bool {
+        categoryBar.selectedIndex == DirectorySpaceReport.Category.allCases.count + 1
+    }
+
     private var category: DirectorySpaceReport.Category {
         let idx = max(0, min(categoryBar.selectedIndex, DirectorySpaceReport.Category.allCases.count - 1))
         return DirectorySpaceReport.Category.allCases[idx]
@@ -511,6 +528,21 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
 
     var selectedFileItems: [FileItem] {
         selectedSpaceEntries.compactMap(\.availableItem)
+    }
+
+    func openAppUninstaller(selecting appURL: URL? = nil) {
+        let idx = DirectorySpaceReport.Category.allCases.count
+        categoryBar.select(index: idx, animated: true)
+        categoryChanged()
+        if let appURL {
+            appUninstallerView.focusApp(at: appURL)
+        }
+    }
+
+    func stopAllScans() {
+        spaceAnalysis.stop()
+        appUninstallerView.stopScan()
+        orphanLeftoversView.stopScan()
     }
 
     init(initialURL: URL) {
@@ -747,6 +779,22 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         // 5. Contextual Action Bar (positioned directly above the table/treemap split)
         setupCleanupBar()
 
+        appUninstallerView.isHidden = true
+        appUninstallerView.onOpenInNewTab = { [weak self] dir, sel in
+            self?.onOpenInWorkspace?(dir, sel)
+        }
+        appUninstallerView.onTrashCompleted = { [weak self] msg in
+            self?.spaceAnalysis.recordTrashFeedback(msg)
+        }
+
+        orphanLeftoversView.isHidden = true
+        orphanLeftoversView.onOpenInNewTab = { [weak self] dir, sel in
+            self?.onOpenInWorkspace?(dir, sel)
+        }
+        orphanLeftoversView.onTrashCompleted = { [weak self] msg in
+            self?.spaceAnalysis.recordTrashFeedback(msg)
+        }
+
         let topSection = NSStackView(views: [headerBar, volumeStack, cardsStack, modeBar, reasonBanner])
         topSection.orientation = .vertical
         topSection.alignment = .leading
@@ -757,7 +805,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
             v.widthAnchor.constraint(equalTo: topSection.widthAnchor).isActive = true
         }
 
-        for v in [topSection, cleanupBar, contentSplit] {
+        for v in [topSection, cleanupBar, contentSplit, appUninstallerView, orphanLeftoversView] {
             v.translatesAutoresizingMaskIntoConstraints = false
             view.addSubview(v)
         }
@@ -775,7 +823,17 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
             contentSplit.topAnchor.constraint(equalTo: cleanupBar.bottomAnchor, constant: 8),
             contentSplit.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
             contentSplit.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
-            contentSplit.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -12)
+            contentSplit.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -12),
+
+            appUninstallerView.topAnchor.constraint(equalTo: topSection.bottomAnchor, constant: 8),
+            appUninstallerView.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
+            appUninstallerView.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
+            appUninstallerView.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -12),
+
+            orphanLeftoversView.topAnchor.constraint(equalTo: topSection.bottomAnchor, constant: 8),
+            orphanLeftoversView.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
+            orphanLeftoversView.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
+            orphanLeftoversView.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -12)
         ])
     }
 
@@ -1075,7 +1133,19 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         }
 
         // Banner text
-        if let feedback = spaceAnalysis.lastTrashFeedback {
+        if isAppUninstallerTab {
+            reasonBanner.stringValue = L(
+                "选择已安装应用可查看其本体与 ~/Library 关联目录，勾选后统一移入废纸篓可还原。",
+                "Select an installed app to inspect its bundle and ~/Library related files. Items move to Trash safely."
+            )
+            reasonBanner.textColor = .secondaryLabelColor
+        } else if isOrphanLeftoversTab {
+            reasonBanner.stringValue = L(
+                "反向比对本机已安装应用，扫描已删除软件残留的 ~/Library 目录与 ~/ 隐藏目录（已自动保护系统与开发工具，右键可忽略）。",
+                "Finds ~/Library and hidden ~/ leftovers from removed apps (system & dev tools protected; right-click to ignore)."
+            )
+            reasonBanner.textColor = .secondaryLabelColor
+        } else if let feedback = spaceAnalysis.lastTrashFeedback {
             reasonBanner.stringValue = feedback
             reasonBanner.textColor = .controlAccentColor
         } else if spaceAnalysis.stale {
@@ -1085,6 +1155,13 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
             reasonBanner.stringValue = category.reason ?? L("按文件报告的磁盘占用估算（包含隐藏文件）。双击目录可继续下钻，单击联动右侧检查器。", "Estimated from reported file allocation (including hidden files). Double-click a folder to drill down.")
             reasonBanner.textColor = .secondaryLabelColor
         }
+
+        let showingAppTools = isAppUninstallerTab || isOrphanLeftoversTab
+        cleanupBar.isHidden = showingAppTools
+        contentSplit.isHidden = showingAppTools
+        appUninstallerView.isHidden = !isAppUninstallerTab
+        orphanLeftoversView.isHidden = !isOrphanLeftoversTab
+        if showingAppTools { return }
 
         // Entries & columns (preserve user selection across live streaming refreshes)
         let previousSelection = Set(selectedSpaceEntries.map { $0.url.standardizedFileURL })
@@ -1247,6 +1324,16 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
     }
 
     @objc private func scanAction() {
+        if isAppUninstallerTab {
+            if appUninstallerView.isScanning { appUninstallerView.stopScan() }
+            else { appUninstallerView.rescan() }
+            return
+        }
+        if isOrphanLeftoversTab {
+            if orphanLeftoversView.isScanning { orphanLeftoversView.stopScan() }
+            else { orphanLeftoversView.rescan() }
+            return
+        }
         if spaceAnalysis.isScanning {
             spaceAnalysis.stop()
         } else {
@@ -1256,20 +1343,41 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
 
     @objc private func categoryChanged() {
         checkedURLs.removeAll()
+        if isAppUninstallerTab {
+            appUninstallerView.ensureLoaded()
+            appUninstallerView.applySearchFilter(filterText)
+        } else if isOrphanLeftoversTab {
+            orphanLeftoversView.ensureLoaded()
+            orphanLeftoversView.applySearchFilter(filterText)
+        }
         refreshUI()
         onSelectionChanged?()
-        contentSplit.wantsLayer = true
-        contentSplit.alphaValue = 0.0
+        let activeView: NSView
+        if isAppUninstallerTab {
+            activeView = appUninstallerView
+        } else if isOrphanLeftoversTab {
+            activeView = orphanLeftoversView
+        } else {
+            activeView = contentSplit
+        }
+        activeView.wantsLayer = true
+        activeView.alphaValue = 0.0
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = 0.16
             ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            contentSplit.animator().alphaValue = 1.0
+            activeView.animator().alphaValue = 1.0
         }
     }
 
     @objc private func filterChanged() {
         filterText = filterField.stringValue
-        refreshUI()
+        if isAppUninstallerTab {
+            appUninstallerView.applySearchFilter(filterText)
+        } else if isOrphanLeftoversTab {
+            orphanLeftoversView.applySearchFilter(filterText)
+        } else {
+            refreshUI()
+        }
     }
 
     @objc private func selectRecommendedCleanup() {
@@ -1446,9 +1554,11 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
     }
 
     @objc private func settingsDidChange() {
-        categoryBar.updateTitles(DirectorySpaceReport.Category.allCases.map(\.title))
+        categoryBar.updateTitles(Self.allCategoryTitles)
         tableView.rowHeight = max(28, AppSettings.shared.listRowHeight + 2)
         buildPreviewView.syncRowHeight()
+        appUninstallerView.syncRowHeight()
+        orphanLeftoversView.syncRowHeight()
         refreshUI()
     }
 
@@ -1987,7 +2097,7 @@ private final class SpaceTabSizeCell: NSTableCellView {
 
 // MARK: - Spacedrive-Inspired Pill Button & Status Badge
 
-private final class SpacePillButton: NSButton {
+final class SpacePillButton: NSButton {
     enum Tone {
         case subtle
         case accent
@@ -2244,7 +2354,7 @@ private final class SpaceCategoryPillBar: NSView {
     }
 }
 
-private final class SpaceStatusBadgeCell: NSTableCellView {
+final class SpaceStatusBadgeCell: NSTableCellView {
     private let pill = NSView()
     private let label = NSTextField(labelWithString: "")
     private var badgeColor: NSColor = .secondaryLabelColor
