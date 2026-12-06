@@ -76,7 +76,7 @@ final class ArchivePasswordBookWindowController: NSWindowController, NSTableView
         indexCol.minWidth = 36
         indexCol.maxWidth = 60
         let passCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("password"))
-        passCol.resizingMask = .autoresizingMask
+        passCol.resizingMask = [.autoresizingMask, .userResizingMask]
         tableView.addTableColumn(indexCol)
         tableView.addTableColumn(passCol)
         tableView.dataSource = self

@@ -165,6 +165,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
             self?.refreshInspectorForActiveTab()
         }
 
+        tabHostVC.onFolderPaneChanged = { [weak self] pane in
+            self?.syncToolbarWithActivePane(pane)
+            self?.refreshInspectorForActiveTab()
+        }
+
         quadGridVC.onActivePaneChanged = { [weak self] pane in
             self?.syncToolbarWithActivePane(pane)
             self?.refreshInspectorForActiveTab()
@@ -196,7 +201,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         if tabHostVC.isSpaceTabActive, let spaceTab = tabHostVC.spaceTabVC {
             workspaceInspector.update(for: spaceTab)
         } else {
-            workspaceInspector.update(for: quadGridVC.activePane)
+            workspaceInspector.update(for: tabHostVC.activeFilePane)
         }
     }
 
@@ -216,12 +221,13 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
             navSegmented.setEnabled(false, forSegment: 0)
             navSegmented.setEnabled(false, forSegment: 1)
         } else {
-            syncToolbarWithActivePane(quadGridVC.activePane)
+            syncToolbarWithActivePane(tabHostVC.activeFilePane)
         }
     }
 
     private func syncToolbarWithActivePane(_ pane: FilePaneViewController) {
         guard !tabHostVC.isSpaceTabActive else { return }
+        if tabHostVC.activeFolderTabPane != nil, pane !== tabHostVC.activeFolderTabPane { return }
         titleLabel.stringValue = pane.paneMode.displayTitle
         titleLabel.toolTip = pane.currentDirectory.path
         navSegmented.setEnabled(pane.canGoBack, forSegment: 0)
@@ -230,6 +236,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
 
     func windowDidResize(_ notification: Notification) {
         workspaceInspector.windowResized()
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        tabHostVC.closeAllExtraTabs()
     }
 
     private func setupToolbar() {
@@ -504,9 +514,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
 
     @objc private func navHistoryAction(_ sender: NSSegmentedControl) {
         if sender.selectedSegment == 0 {
-            quadGridVC.activePane.goBack()
+            tabHostVC.activeFilePane.goBack()
         } else {
-            quadGridVC.activePane.goForward()
+            tabHostVC.activeFilePane.goForward()
         }
     }
 
@@ -514,29 +524,30 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         let next = !AppSettings.shared.showHiddenFilesGlobal
         AppSettings.shared.showHiddenFilesGlobal = next
         quadGridVC.setAllPanesShowHiddenFiles(next)
+        tabHostVC.activeFolderTabPane?.setShowHiddenFiles(next)
         updateGlobalHiddenToolbarIcon()
     }
 
     @objc func copyPathAction() {
-        let pane = quadGridVC.activePane
+        let pane = tabHostVC.activeFilePane
         let selected = pane.selectedFileItems()
         let urls = selected.isEmpty ? [pane.currentDirectory] : selected.map { $0.url }
         pane.copyPaths(urls, namesOnly: false)
     }
 
     @objc func newFolderAction() {
-        let pane = quadGridVC.activePane
+        let pane = tabHostVC.activeFilePane
         pane.createNewItem(template: .folder, in: pane.currentDirectory)
     }
 
     @objc func openTerminalAction() {
-        let pane = quadGridVC.activePane
+        let pane = tabHostVC.activeFilePane
         let selected = pane.selectedFileItems()
         FileActions.openTerminal(for: selected.count == 1 ? selected.first : nil, fallback: pane.currentDirectory)
     }
 
     @objc func openEditorAction() {
-        let pane = quadGridVC.activePane
+        let pane = tabHostVC.activeFilePane
         let selected = pane.selectedFileItems()
         let urls = selected.isEmpty ? [pane.currentDirectory] : selected.map { $0.url }
         FileOperations.openInEditor(urls: urls)
@@ -544,14 +555,14 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
 
     @objc private func sortColumnToolbarAction(_ sender: NSMenuItem) {
         guard let col = sender.representedObject as? FileSortColumn else { return }
-        let pane = quadGridVC.activePane
+        let pane = tabHostVC.activeFilePane
         let defaultAsc = (col != .dateModified && col != .size)
         let asc = (pane.sortColumn == col) ? !pane.sortAscending : defaultAsc
         pane.setSort(column: col, ascending: asc)
     }
 
     @objc private func toggleSortOrderAction() {
-        let pane = quadGridVC.activePane
+        let pane = tabHostVC.activeFilePane
         pane.setSort(column: pane.sortColumn, ascending: !pane.sortAscending)
     }
 
@@ -659,7 +670,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
     }
 
     @objc private func trashSelectedAction() {
-        let pane = quadGridVC.activePane
+        let pane = tabHostVC.activeFilePane
         let items = pane.selectedFileItems()
         guard !items.isEmpty else {
             NSSound.beep()
@@ -669,7 +680,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
     }
 
     @objc func toggleHiddenAction() {
-        quadGridVC.activePane.toggleHiddenFiles()
+        tabHostVC.activeFilePane.toggleHiddenFiles()
     }
 
     @objc func equalSplitAction() {

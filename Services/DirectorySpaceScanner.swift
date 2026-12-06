@@ -104,7 +104,8 @@ struct DirectorySpaceReport {
         var projectLastModified: Date? = nil
 
         var availableItem: FileItem? {
-            guard let current = try? FileIdentity(url), identity.map({ $0 == current }) ?? false else { return nil }
+            guard let current = try? FileIdentity(url) else { return nil }
+            if let identity, identity != current { return nil }
             return FileItem(url: url)
         }
 
@@ -239,11 +240,13 @@ struct DirectorySpaceReport {
     }
 }
 
-/// In-memory directory tree built during a space scan so drilling into any scanned subfolder
-/// or navigating back/up opens instantaneously with zero disk I/O.
+/// Thread-safe live in-memory directory tree populated incrementally during a space scan.
+/// Allows drilling into ANY subfolder (or navigating back/up) WHILE the parent scan is still running
+/// with zero interruption and live real-time updates, and instant 0ms drill-down after completion.
 final class SpaceSubtreeIndex: @unchecked Sendable {
     struct DirNode {
         let path: String
+        let parentPath: String?
         let isPackage: Bool
         let modified: Date?
         var bytes: Int64
@@ -256,31 +259,233 @@ final class SpaceSubtreeIndex: @unchecked Sendable {
     }
 
     let rootPath: String
-    private let nodesByPath: [String: DirNode]
-    private let rootLargeFiles: [DirectorySpaceReport.Entry]
-    private let rootOldDownloads: [DirectorySpaceReport.Entry]
-    private let rootInstallers: [DirectorySpaceReport.Entry]
-    private let rootBuildProducts: [DirectorySpaceReport.Entry]
+    private let lock = NSLock()
+    private var nodesByPath: [String: DirNode] = [:]
+    private var rootLargeFiles: [DirectorySpaceReport.Entry] = []
+    private var rootOldDownloads: [DirectorySpaceReport.Entry] = []
+    private var rootInstallers: [DirectorySpaceReport.Entry] = []
+    private var rootBuildProducts: [DirectorySpaceReport.Entry] = []
 
-    init(
-        rootPath: String,
-        nodesByPath: [String: DirNode],
-        rootLargeFiles: [DirectorySpaceReport.Entry],
-        rootOldDownloads: [DirectorySpaceReport.Entry],
-        rootInstallers: [DirectorySpaceReport.Entry],
-        rootBuildProducts: [DirectorySpaceReport.Entry]
-    ) {
+    init(rootPath: String) {
         self.rootPath = rootPath
-        self.nodesByPath = nodesByPath
-        self.rootLargeFiles = rootLargeFiles
-        self.rootOldDownloads = rootOldDownloads
-        self.rootInstallers = rootInstallers
-        self.rootBuildProducts = rootBuildProducts
     }
 
-    func report(for targetURL: URL) -> DirectorySpaceReport? {
+    func registerRoot(
+        modified: Date?,
+        topFiles: [DirectorySpaceReport.Entry],
+        childDirs: [(path: String, isPackage: Bool, modified: Date?)],
+        bytes: Int64,
+        files: Int,
+        errors: Int,
+        excludedVolumes: Int
+    ) {
+        lock.lock()
+        nodesByPath[rootPath] = DirNode(
+            path: rootPath,
+            parentPath: nil,
+            isPackage: false,
+            modified: modified,
+            bytes: bytes,
+            files: files,
+            errors: errors,
+            excludedVolumes: excludedVolumes,
+            state: .partial,
+            childDirPaths: childDirs.map(\.path),
+            topFiles: topFiles
+        )
+        for child in childDirs {
+            nodesByPath[child.path] = DirNode(
+                path: child.path,
+                parentPath: rootPath,
+                isPackage: child.isPackage,
+                modified: child.modified,
+                bytes: 0,
+                files: 0,
+                errors: 0,
+                excludedVolumes: 0,
+                state: .partial,
+                childDirPaths: [],
+                topFiles: []
+            )
+        }
+        lock.unlock()
+    }
+
+    func recordDirectory(
+        path: String,
+        newSubdirs: [(path: String, isPackage: Bool, modified: Date?)],
+        deltaBytes: Int64,
+        deltaFiles: Int,
+        deltaErrors: Int,
+        deltaExcluded: Int,
+        topFiles: [DirectorySpaceReport.Entry],
+        markUnavailable: Bool
+    ) {
+        lock.lock()
+        if var node = nodesByPath[path] {
+            if !newSubdirs.isEmpty {
+                node.childDirPaths.append(contentsOf: newSubdirs.map(\.path))
+            }
+            if !topFiles.isEmpty {
+                node.topFiles = topFiles
+            }
+            if markUnavailable {
+                node.state = .unavailable
+            }
+            nodesByPath[path] = node
+        }
+        for sub in newSubdirs {
+            nodesByPath[sub.path] = DirNode(
+                path: sub.path,
+                parentPath: path,
+                isPackage: sub.isPackage,
+                modified: sub.modified,
+                bytes: 0,
+                files: 0,
+                errors: 0,
+                excludedVolumes: 0,
+                state: .partial,
+                childDirPaths: [],
+                topFiles: []
+            )
+        }
+        // Bubble up byte/file/error counters along ancestor chain to rootPath (O(depth) ~5-12 hops)
+        if deltaBytes > 0 || deltaFiles > 0 || deltaErrors > 0 || deltaExcluded > 0 {
+            var currentPath: String? = path
+            while let p = currentPath, var cur = nodesByPath[p] {
+                cur.bytes += deltaBytes
+                cur.files += deltaFiles
+                cur.errors += deltaErrors
+                cur.excludedVolumes += deltaExcluded
+                nodesByPath[p] = cur
+                currentPath = cur.parentPath
+            }
+        }
+        lock.unlock()
+    }
+
+    func markSubtreeComplete(path: String, state: DirectorySpaceReport.State) {
+        lock.lock()
+        if var node = nodesByPath[path], node.state != .unavailable {
+            node.state = state
+            nodesByPath[path] = node
+        }
+        lock.unlock()
+    }
+
+    func updateLiveRankings(
+        largeFiles: [DirectorySpaceReport.Entry],
+        oldDownloads: [DirectorySpaceReport.Entry],
+        installers: [DirectorySpaceReport.Entry],
+        buildProducts: [DirectorySpaceReport.Entry]
+    ) {
+        lock.lock()
+        self.rootLargeFiles = largeFiles
+        self.rootOldDownloads = oldDownloads
+        self.rootInstallers = installers
+        self.rootBuildProducts = buildProducts
+        lock.unlock()
+    }
+
+    func finalize(
+        rootState: DirectorySpaceReport.State,
+        largeFiles: [DirectorySpaceReport.Entry],
+        oldDownloads: [DirectorySpaceReport.Entry],
+        installers: [DirectorySpaceReport.Entry],
+        buildProducts: [DirectorySpaceReport.Entry]
+    ) {
+        lock.lock()
+        self.rootLargeFiles = largeFiles
+        self.rootOldDownloads = oldDownloads
+        self.rootInstallers = installers
+        self.rootBuildProducts = buildProducts
+        for key in nodesByPath.keys {
+            if var node = nodesByPath[key], node.state == .partial {
+                node.state = node.errors > 0 ? .partial : .complete
+                nodesByPath[key] = node
+            }
+        }
+        if var rootNode = nodesByPath[rootPath] {
+            rootNode.state = rootState
+            nodesByPath[rootPath] = rootNode
+        }
+        lock.unlock()
+    }
+
+    /// Removes trashed URLs in-place from the cached tree and subtracts their size from all ancestors
+    /// so the user can keep browsing and cleaning without triggering a full rescan.
+    func removeTrashed(urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        let removedPaths = Set(urls.map { $0.resolvingSymlinksInPath().standardizedFileURL.path })
+        lock.lock()
+        for path in removedPaths {
+            let parentPath = (path as NSString).deletingLastPathComponent
+            var deltaBytes: Int64 = 0
+            var deltaFiles = 0
+
+            if let removedDir = nodesByPath.removeValue(forKey: path) {
+                deltaBytes = removedDir.bytes
+                deltaFiles = removedDir.files
+                let prefix = path == "/" ? "/" : path + "/"
+                let descendantKeys = nodesByPath.keys.filter { $0.hasPrefix(prefix) }
+                for key in descendantKeys {
+                    nodesByPath.removeValue(forKey: key)
+                }
+            }
+            if var parentNode = nodesByPath[parentPath] {
+                parentNode.childDirPaths.removeAll { $0 == path }
+                if deltaBytes == 0, let fileIdx = parentNode.topFiles.firstIndex(where: { $0.url.resolvingSymlinksInPath().standardizedFileURL.path == path }) {
+                    deltaBytes = parentNode.topFiles[fileIdx].bytes ?? 0
+                    deltaFiles = 1
+                    parentNode.topFiles.remove(at: fileIdx)
+                }
+                nodesByPath[parentPath] = parentNode
+            }
+            if deltaBytes > 0 || deltaFiles > 0 {
+                var cursor: String? = parentPath
+                while let p = cursor, var cur = nodesByPath[p] {
+                    cur.bytes = max(0, cur.bytes - deltaBytes)
+                    cur.files = max(0, cur.files - deltaFiles)
+                    nodesByPath[p] = cur
+                    cursor = cur.parentPath
+                }
+            }
+        }
+        func isNotRemoved(_ entry: DirectorySpaceReport.Entry) -> Bool {
+            let p = entry.url.resolvingSymlinksInPath().standardizedFileURL.path
+            for removed in removedPaths {
+                if p == removed || p.hasPrefix(removed == "/" ? "/" : removed + "/") { return false }
+            }
+            return true
+        }
+        rootLargeFiles.removeAll { !isNotRemoved($0) }
+        rootOldDownloads.removeAll { !isNotRemoved($0) }
+        rootInstallers.removeAll { !isNotRemoved($0) }
+        rootBuildProducts.removeAll { !isNotRemoved($0) }
+        lock.unlock()
+    }
+
+    func contains(_ targetURL: URL) -> Bool {
         let canonicalPath = targetURL.resolvingSymlinksInPath().standardizedFileURL.path
-        guard let node = nodesByPath[canonicalPath] else { return nil }
+        if canonicalPath == rootPath { return true }
+        let prefix = rootPath == "/" ? "/" : rootPath + "/"
+        return canonicalPath.hasPrefix(prefix)
+    }
+
+    func report(for targetURL: URL, captureIdentity: Bool = true) -> DirectorySpaceReport? {
+        let canonicalPath = targetURL.resolvingSymlinksInPath().standardizedFileURL.path
+
+        lock.lock()
+        guard let node = nodesByPath[canonicalPath] else {
+            lock.unlock()
+            return nil
+        }
+        let childNodes = node.childDirPaths.compactMap { nodesByPath[$0] }
+        let largeSnapshot = rootLargeFiles
+        let oldDlSnapshot = rootOldDownloads
+        let instSnapshot = rootInstallers
+        let buildsSnapshot = rootBuildProducts
+        lock.unlock()
 
         var report = DirectorySpaceReport(root: targetURL.standardizedFileURL)
         report.bytes = node.bytes
@@ -291,8 +496,7 @@ final class SpaceSubtreeIndex: @unchecked Sendable {
         report.treeIndex = self
 
         var childrenRanking = DirectorySpaceReport.Ranking()
-        for childPath in node.childDirPaths {
-            guard let child = nodesByPath[childPath] else { continue }
+        for child in childNodes {
             childrenRanking.append(DirectorySpaceReport.Entry(
                 url: URL(fileURLWithPath: child.path),
                 isDirectory: true,
@@ -306,7 +510,7 @@ final class SpaceSubtreeIndex: @unchecked Sendable {
         for file in node.topFiles {
             childrenRanking.append(file)
         }
-        childrenRanking.finish(captureIdentity: true)
+        childrenRanking.finish(captureIdentity: captureIdentity)
         report.rankings[.children] = childrenRanking
 
         let prefix = canonicalPath == "/" ? "/" : canonicalPath + "/"
@@ -317,28 +521,28 @@ final class SpaceSubtreeIndex: @unchecked Sendable {
 
         var large = DirectorySpaceReport.Ranking()
         var seenLarge = Set<String>()
-        for entry in rootLargeFiles where isInside(entry) {
+        for entry in largeSnapshot where isInside(entry) {
             if seenLarge.insert(entry.url.path).inserted { large.append(entry) }
         }
         for file in node.topFiles {
             if seenLarge.insert(file.url.path).inserted { large.append(file) }
         }
-        large.finish(captureIdentity: true)
+        large.finish(captureIdentity: captureIdentity)
         report.rankings[.largeFiles] = large
 
         var oldDl = DirectorySpaceReport.Ranking()
-        for entry in rootOldDownloads where isInside(entry) { oldDl.append(entry) }
-        oldDl.finish(captureIdentity: true)
+        for entry in oldDlSnapshot where isInside(entry) { oldDl.append(entry) }
+        oldDl.finish(captureIdentity: captureIdentity)
         report.rankings[.oldDownloads] = oldDl
 
         var inst = DirectorySpaceReport.Ranking()
-        for entry in rootInstallers where isInside(entry) { inst.append(entry) }
-        inst.finish(captureIdentity: true)
+        for entry in instSnapshot where isInside(entry) { inst.append(entry) }
+        inst.finish(captureIdentity: captureIdentity)
         report.rankings[.installers] = inst
 
         var builds = DirectorySpaceReport.Ranking()
-        for entry in rootBuildProducts where isInside(entry) { builds.append(entry) }
-        builds.finish(captureIdentity: true)
+        for entry in buildsSnapshot where isInside(entry) { builds.append(entry) }
+        builds.finish(captureIdentity: captureIdentity)
         report.rankings[.buildProducts] = builds
 
         return report
@@ -365,11 +569,13 @@ enum DirectorySpaceScanner {
         let files: Int
         let bytes: Int64
         let snapshot: DirectorySpaceReport?
+        let liveTree: SpaceSubtreeIndex?
 
-        init(files: Int, bytes: Int64, snapshot: DirectorySpaceReport? = nil) {
+        init(files: Int, bytes: Int64, snapshot: DirectorySpaceReport? = nil, liveTree: SpaceSubtreeIndex? = nil) {
             self.files = files
             self.bytes = bytes
             self.snapshot = snapshot
+            self.liveTree = liveTree
         }
     }
 
@@ -409,7 +615,6 @@ enum DirectorySpaceScanner {
         var oldDownloads = DirectorySpaceReport.Ranking()
         var installers = DirectorySpaceReport.Ranking()
         var buildProducts = DirectorySpaceReport.Ranking()
-        var treeNodes: [SpaceSubtreeIndex.DirNode] = []
     }
 
     private final class ScanAccumulator: @unchecked Sendable {
@@ -424,6 +629,7 @@ enum DirectorySpaceScanner {
         let entryLimit: Int?
         let detailed: Bool
         let reportProgress: Bool
+        let liveTree: SpaceSubtreeIndex?
         let progress: (Progress) -> Void
 
         // Live streaming state (protected by `lock`)
@@ -437,11 +643,19 @@ enum DirectorySpaceScanner {
         var childInstallers: [DirectorySpaceReport.Ranking] = []
         var childBuildProducts: [DirectorySpaceReport.Ranking] = []
 
-        init(root: URL, entryLimit: Int?, detailed: Bool, reportProgress: Bool = false, progress: @escaping (Progress) -> Void) {
+        init(
+            root: URL,
+            entryLimit: Int?,
+            detailed: Bool,
+            reportProgress: Bool = false,
+            liveTree: SpaceSubtreeIndex? = nil,
+            progress: @escaping (Progress) -> Void
+        ) {
             self.root = root
             self.entryLimit = entryLimit
             self.detailed = detailed
             self.reportProgress = reportProgress
+            self.liveTree = liveTree
             self.progress = progress
         }
 
@@ -467,7 +681,8 @@ enum DirectorySpaceScanner {
             if detailed && (!staticTopChildren.isEmpty || !dirChildEntries.isEmpty) {
                 lastSnapshotUpdate = ProcessInfo.processInfo.systemUptime
                 lastProgressUpdate = lastSnapshotUpdate
-                initialProgress = Progress(files: files, bytes: bytes, snapshot: buildSnapshotLocked())
+                let snap = buildSnapshotLocked()
+                initialProgress = Progress(files: files, bytes: bytes, snapshot: snap, liveTree: liveTree)
             }
             lock.unlock()
             if let initialProgress { progress(initialProgress) }
@@ -491,10 +706,11 @@ enum DirectorySpaceScanner {
                 if now - lastSnapshotUpdate >= 0.45 {
                     lastSnapshotUpdate = now
                     lastProgressUpdate = now
-                    emitProgress = Progress(files: files, bytes: bytes, snapshot: buildSnapshotLocked())
+                    let snap = buildSnapshotLocked()
+                    emitProgress = Progress(files: files, bytes: bytes, snapshot: snap, liveTree: liveTree)
                 } else if now - lastProgressUpdate >= 0.20 {
                     lastProgressUpdate = now
-                    emitProgress = Progress(files: files, bytes: bytes, snapshot: nil)
+                    emitProgress = Progress(files: files, bytes: bytes, snapshot: nil, liveTree: liveTree)
                 }
             } else if reportProgress {
                 let now = ProcessInfo.processInfo.systemUptime
@@ -543,7 +759,8 @@ enum DirectorySpaceScanner {
             if now - lastSnapshotUpdate >= 0.15 {
                 lastSnapshotUpdate = now
                 lastProgressUpdate = now
-                emitProgress = Progress(files: files, bytes: bytes, snapshot: buildSnapshotLocked())
+                let snap = buildSnapshotLocked()
+                emitProgress = Progress(files: files, bytes: bytes, snapshot: snap, liveTree: liveTree)
             }
             lock.unlock()
             if let emitProgress { progress(emitProgress) }
@@ -554,6 +771,7 @@ enum DirectorySpaceScanner {
             snapshot.bytes = bytes
             snapshot.files = files
             snapshot.state = .partial
+            snapshot.treeIndex = liveTree
 
             var childrenRanking = DirectorySpaceReport.Ranking()
             for entry in staticTopChildren { childrenRanking.append(entry) }
@@ -579,6 +797,12 @@ enum DirectorySpaceScanner {
             snapshot.rankings[.oldDownloads] = oldDl
             snapshot.rankings[.installers] = inst
             snapshot.rankings[.buildProducts] = builds
+            liveTree?.updateLiveRankings(
+                largeFiles: large.entries,
+                oldDownloads: oldDl.entries,
+                installers: inst.entries,
+                buildProducts: builds.entries
+            )
             return snapshot
         }
 
@@ -665,7 +889,15 @@ enum DirectorySpaceScanner {
         }
         closedir(rootDir)
 
-        let accumulator = ScanAccumulator(root: report.root, entryLimit: entryLimit, detailed: detailed, reportProgress: reportProgress, progress: progress)
+        let liveTree: SpaceSubtreeIndex? = detailed ? SpaceSubtreeIndex(rootPath: rootPath) : nil
+        let accumulator = ScanAccumulator(
+            root: report.root,
+            entryLimit: entryLimit,
+            detailed: detailed,
+            reportProgress: reportProgress,
+            liveTree: liveTree,
+            progress: progress
+        )
         if rootLimited {
             _ = accumulator.addBatch(files: 0, bytes: 0, visited: rootVisited)
             accumulator.lock.withLock { accumulator.limited = true }
@@ -731,6 +963,26 @@ enum DirectorySpaceScanner {
         if fileCount > 0 {
             _ = accumulator.addBatch(files: fileCount, bytes: fileBytes, visited: 0)
         }
+        if let liveTree {
+            let rootModified = Date(timeIntervalSince1970: TimeInterval(rootStat.st_mtimespec.tv_sec))
+            let rootTopFiles = Array(staticTopEntries.filter { !$0.isDirectory }.sorted { ($0.bytes ?? -1) > ($1.bytes ?? -1) }.prefix(200))
+            let rootChildDirs = dirChildren.map { child in
+                (
+                    path: child.path,
+                    isPackage: child.isPackage,
+                    modified: Optional(Date(timeIntervalSince1970: TimeInterval(child.statInfo.st_mtimespec.tv_sec)))
+                )
+            }
+            liveTree.registerRoot(
+                modified: rootModified,
+                topFiles: rootTopFiles,
+                childDirs: rootChildDirs,
+                bytes: fileBytes,
+                files: fileCount,
+                errors: rootErrors,
+                excludedVolumes: rootExcludedVolumes
+            )
+        }
         if detailed {
             accumulator.configureLiveState(
                 staticTopChildren: staticTopEntries,
@@ -765,7 +1017,8 @@ enum DirectorySpaceScanner {
                         activeCutoff: activeCutoff,
                         detailed: detailed,
                         control: control,
-                        accumulator: accumulator
+                        accumulator: accumulator,
+                        liveTree: liveTree
                     )
                     resultsLock.withLock { subtreeResults[idx] = result }
                     accumulator.completeSubtree(childIndex: idx, result: result)
@@ -813,37 +1066,15 @@ enum DirectorySpaceScanner {
             for category in DirectorySpaceReport.Category.allCases {
                 report.rankings[category]?.finish(captureIdentity: true)
             }
-            if !control.isCancelled {
-                var nodesByPath: [String: SpaceSubtreeIndex.DirNode] = [:]
-                let totalNodeCount = 1 + subtreeResults.compactMap({ $0?.treeNodes.count }).reduce(0, +)
-                nodesByPath.reserveCapacity(totalNodeCount)
-                let rootModified = Date(timeIntervalSince1970: TimeInterval(rootStat.st_mtimespec.tv_sec))
-                let rootTopFiles = Array(staticTopEntries.filter { !$0.isDirectory }.sorted { ($0.bytes ?? -1) > ($1.bytes ?? -1) }.prefix(200))
-                nodesByPath[rootPath] = SpaceSubtreeIndex.DirNode(
-                    path: rootPath,
-                    isPackage: false,
-                    modified: rootModified,
-                    bytes: report.bytes,
-                    files: report.files,
-                    errors: report.errors,
-                    excludedVolumes: report.excludedVolumes,
-                    state: report.state,
-                    childDirPaths: dirChildren.map(\.path),
-                    topFiles: rootTopFiles
+            if let liveTree, !control.isCancelled {
+                liveTree.finalize(
+                    rootState: report.state,
+                    largeFiles: report.ranking(.largeFiles).entries,
+                    oldDownloads: report.ranking(.oldDownloads).entries,
+                    installers: report.ranking(.installers).entries,
+                    buildProducts: report.ranking(.buildProducts).entries
                 )
-                for result in subtreeResults.compactMap({ $0 }) {
-                    for node in result.treeNodes {
-                        nodesByPath[node.path] = node
-                    }
-                }
-                report.treeIndex = SpaceSubtreeIndex(
-                    rootPath: rootPath,
-                    nodesByPath: nodesByPath,
-                    rootLargeFiles: report.ranking(.largeFiles).entries,
-                    rootOldDownloads: report.ranking(.oldDownloads).entries,
-                    rootInstallers: report.ranking(.installers).entries,
-                    rootBuildProducts: report.ranking(.buildProducts).entries
-                )
+                report.treeIndex = liveTree
             }
         }
         return report
@@ -865,49 +1096,6 @@ enum DirectorySpaceScanner {
         let path: String
         let insidePackage: Bool
         let buildIndex: Int? // index in localBuilds if currently inside a build product directory
-        let nodeIndex: Int   // index in localNodes when detailed == true, else -1
-    }
-
-    private struct LocalDirNode {
-        let parentIndex: Int
-        let path: String
-        let isPackage: Bool
-        let modified: Date?
-        var bytes: Int64 = 0
-        var files: Int = 0
-        var errors: Int = 0
-        var excludedVolumes: Int = 0
-        var state: DirectorySpaceReport.State = .complete
-        var childDirPaths: [String] = []
-        var topFiles: [DirectorySpaceReport.Entry] = []
-        var minTopFileBytes: Int64 = 0
-        static let maxTopFiles = 64
-
-        mutating func recordFile(path: String, bytes: Int64, modified: Date?) {
-            self.bytes += bytes
-            self.files += 1
-            guard bytes > 0 else { return }
-            if topFiles.count >= Self.maxTopFiles && bytes <= minTopFileBytes { return }
-            topFiles.append(DirectorySpaceReport.Entry(
-                url: URL(fileURLWithPath: path),
-                isDirectory: false,
-                isPackage: false,
-                modified: modified,
-                identity: nil,
-                bytes: bytes,
-                state: .complete
-            ))
-            if topFiles.count >= Self.maxTopFiles * 2 {
-                trimTopFiles()
-            }
-        }
-
-        mutating func trimTopFiles() {
-            guard topFiles.count > Self.maxTopFiles else { return }
-            topFiles.sort { ($0.bytes ?? -1) > ($1.bytes ?? -1) }
-            topFiles.removeLast(topFiles.count - Self.maxTopFiles)
-            minTopFileBytes = topFiles.last?.bytes ?? 0
-        }
     }
 
     private static func scanSubtree(
@@ -920,7 +1108,8 @@ enum DirectorySpaceScanner {
         activeCutoff: Date,
         detailed: Bool,
         control: FileOperationCancellation,
-        accumulator: ScanAccumulator
+        accumulator: ScanAccumulator,
+        liveTree: SpaceSubtreeIndex?
     ) -> SubtreeResult {
         let childURL = URL(fileURLWithPath: child.path)
         let childModified = Date(timeIntervalSince1970: TimeInterval(child.statInfo.st_mtimespec.tv_sec))
@@ -931,16 +1120,6 @@ enum DirectorySpaceScanner {
                 bytes: 0, state: .complete
             )
         )
-
-        var localNodes: [LocalDirNode] = []
-        if detailed {
-            localNodes.append(LocalDirNode(
-                parentIndex: -1,
-                path: child.path,
-                isPackage: child.isPackage,
-                modified: childModified
-            ))
-        }
 
         var localBuilds: [DirectorySpaceReport.Entry] = []
         var initialBuildIndex: Int?
@@ -958,7 +1137,7 @@ enum DirectorySpaceScanner {
             localBuilds.append(buildEntry)
         }
 
-        var stack: [DirFrame] = [DirFrame(path: child.path, insidePackage: child.isPackage, buildIndex: initialBuildIndex, nodeIndex: detailed ? 0 : -1)]
+        var stack: [DirFrame] = [DirFrame(path: child.path, insidePackage: child.isPackage, buildIndex: initialBuildIndex)]
         var batchFiles = 0
         var batchBytes: Int64 = 0
         var batchVisited = 0
@@ -980,16 +1159,31 @@ enum DirectorySpaceScanner {
                 } else if result.childEntry.state == .complete {
                     result.childEntry.state = .partial
                 }
-                if frame.nodeIndex >= 0 {
-                    localNodes[frame.nodeIndex].errors += 1
-                    localNodes[frame.nodeIndex].state = .unavailable
-                }
                 if let bIdx = frame.buildIndex, localBuilds[bIdx].state == .complete {
                     localBuilds[bIdx].state = .partial
                 }
+                liveTree?.recordDirectory(
+                    path: frame.path,
+                    newSubdirs: [],
+                    deltaBytes: 0,
+                    deltaFiles: 0,
+                    deltaErrors: 1,
+                    deltaExcluded: 0,
+                    topFiles: [],
+                    markUnavailable: true
+                )
                 continue
             }
             let fd = dirfd(dir)
+
+            // Per-directory local accumulators flushed once to liveTree after closedir(dir)
+            var dirSubdirs: [(path: String, isPackage: Bool, modified: Date?)] = []
+            var dirDeltaBytes: Int64 = 0
+            var dirDeltaFiles = 0
+            var dirDeltaErrors = 0
+            var dirDeltaExcluded = 0
+            var dirTopFiles: [DirectorySpaceReport.Entry] = []
+            var dirMinTopBytes: Int64 = 0
 
             while !control.isCancelled, let ent = readdir(dir) {
                 let name = nameString(from: ent)
@@ -1019,9 +1213,6 @@ enum DirectorySpaceScanner {
                     batchVisited = 0
                     if hitLimit {
                         result.childEntry.state = .partial
-                        if frame.nodeIndex >= 0 && localNodes[frame.nodeIndex].state == .complete {
-                            localNodes[frame.nodeIndex].state = .partial
-                        }
                         if let bIdx = frame.buildIndex { localBuilds[bIdx].state = .partial }
                         break
                     }
@@ -1033,13 +1224,8 @@ enum DirectorySpaceScanner {
                 var st = stat()
                 if fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW) != 0 {
                     result.errors += 1
+                    dirDeltaErrors += 1
                     if result.childEntry.state == .complete { result.childEntry.state = .partial }
-                    if frame.nodeIndex >= 0 {
-                        localNodes[frame.nodeIndex].errors += 1
-                        if localNodes[frame.nodeIndex].state == .complete {
-                            localNodes[frame.nodeIndex].state = .partial
-                        }
-                    }
                     if let bIdx = frame.buildIndex, localBuilds[bIdx].state == .complete {
                         localBuilds[bIdx].state = .partial
                     }
@@ -1052,14 +1238,14 @@ enum DirectorySpaceScanner {
                 if modeType == S_IFDIR {
                     if st.st_dev != rootDev {
                         result.excludedVolumes += 1
-                        if frame.nodeIndex >= 0 { localNodes[frame.nodeIndex].excludedVolumes += 1 }
+                        dirDeltaExcluded += 1
                         continue
                     }
                     let subPath = joinPath(frame.path, name)
                     // Avoid double-counting APFS Data volume mirror when scanning Macintosh HD (/)
                     if isRootSlash && subPath == "/System/Volumes" {
                         result.excludedVolumes += 1
-                        if frame.nodeIndex >= 0 { localNodes[frame.nodeIndex].excludedVolumes += 1 }
+                        dirDeltaExcluded += 1
                         continue
                     }
                     let subIsPkg = frame.insidePackage || isPackageName(name)
@@ -1077,38 +1263,43 @@ enum DirectorySpaceScanner {
                         subBuildIndex = localBuilds.count
                         localBuilds.append(buildEntry)
                     }
-                    var subNodeIndex = -1
-                    if frame.nodeIndex >= 0 {
-                        subNodeIndex = localNodes.count
-                        localNodes[frame.nodeIndex].childDirPaths.append(subPath)
-                        localNodes.append(LocalDirNode(
-                            parentIndex: frame.nodeIndex,
-                            path: subPath,
-                            isPackage: subIsPkg,
-                            modified: subModified
-                        ))
+                    if liveTree != nil {
+                        dirSubdirs.append((path: subPath, isPackage: subIsPkg, modified: subModified))
                     }
-                    stack.append(DirFrame(path: subPath, insidePackage: subIsPkg, buildIndex: subBuildIndex, nodeIndex: subNodeIndex))
+                    stack.append(DirFrame(path: subPath, insidePackage: subIsPkg, buildIndex: subBuildIndex))
                 } else if modeType == S_IFREG {
                     let bytes = fileBytesFromStat(st, detailed: detailed)
                     result.bytes += bytes
                     result.files += 1
                     batchFiles += 1
                     batchBytes += bytes
+                    dirDeltaBytes += bytes
+                    dirDeltaFiles += 1
                     if !childUnreadableAtRoot {
                         result.childEntry.bytes = (result.childEntry.bytes ?? 0) + bytes
                     }
                     if let bIdx = frame.buildIndex {
                         localBuilds[bIdx].bytes = (localBuilds[bIdx].bytes ?? 0) + bytes
                     }
-                    if frame.nodeIndex >= 0 {
-                        if frame.insidePackage {
-                            localNodes[frame.nodeIndex].bytes += bytes
-                            localNodes[frame.nodeIndex].files += 1
-                        } else {
+
+                    if liveTree != nil && !frame.insidePackage && bytes > 0 {
+                        if dirTopFiles.count < 64 || bytes > dirMinTopBytes {
                             let filePath = joinPath(frame.path, name)
                             let modified = Date(timeIntervalSince1970: TimeInterval(st.st_mtimespec.tv_sec))
-                            localNodes[frame.nodeIndex].recordFile(path: filePath, bytes: bytes, modified: modified)
+                            dirTopFiles.append(DirectorySpaceReport.Entry(
+                                url: URL(fileURLWithPath: filePath),
+                                isDirectory: false,
+                                isPackage: false,
+                                modified: modified,
+                                identity: nil,
+                                bytes: bytes,
+                                state: .complete
+                            ))
+                            if dirTopFiles.count >= 128 {
+                                dirTopFiles.sort { ($0.bytes ?? -1) > ($1.bytes ?? -1) }
+                                dirTopFiles.removeLast(dirTopFiles.count - 64)
+                                dirMinTopBytes = dirTopFiles.last?.bytes ?? 0
+                            }
                         }
                     }
 
@@ -1135,6 +1326,23 @@ enum DirectorySpaceScanner {
                 }
             }
             closedir(dir)
+
+            if let liveTree {
+                if dirTopFiles.count > 64 {
+                    dirTopFiles.sort { ($0.bytes ?? -1) > ($1.bytes ?? -1) }
+                    dirTopFiles.removeLast(dirTopFiles.count - 64)
+                }
+                liveTree.recordDirectory(
+                    path: frame.path,
+                    newSubdirs: dirSubdirs,
+                    deltaBytes: dirDeltaBytes,
+                    deltaFiles: dirDeltaFiles,
+                    deltaErrors: dirDeltaErrors,
+                    deltaExcluded: dirDeltaExcluded,
+                    topFiles: dirTopFiles,
+                    markUnavailable: false
+                )
+            }
         }
 
         if batchFiles > 0 || batchBytes > 0 || batchVisited > 0 {
@@ -1151,38 +1359,8 @@ enum DirectorySpaceScanner {
         for build in localBuilds {
             result.buildProducts.append(build)
         }
-        if detailed && !control.isCancelled && !localNodes.isEmpty {
-            // O(N) bottom-up rollup from leaves to root (child index is always > parentIndex)
-            if localNodes.count > 1 {
-                for i in stride(from: localNodes.count - 1, through: 1, by: -1) {
-                    let parent = localNodes[i].parentIndex
-                    guard parent >= 0 else { continue }
-                    localNodes[parent].bytes += localNodes[i].bytes
-                    localNodes[parent].files += localNodes[i].files
-                    localNodes[parent].errors += localNodes[i].errors
-                    localNodes[parent].excludedVolumes += localNodes[i].excludedVolumes
-                    if localNodes[i].state != .complete && localNodes[parent].state == .complete {
-                        localNodes[parent].state = .partial
-                    }
-                }
-            }
-            result.treeNodes.reserveCapacity(localNodes.count)
-            for idx in localNodes.indices {
-                localNodes[idx].trimTopFiles()
-                let n = localNodes[idx]
-                result.treeNodes.append(SpaceSubtreeIndex.DirNode(
-                    path: n.path,
-                    isPackage: n.isPackage,
-                    modified: n.modified,
-                    bytes: n.bytes,
-                    files: n.files,
-                    errors: n.errors,
-                    excludedVolumes: n.excludedVolumes,
-                    state: n.state,
-                    childDirPaths: n.childDirPaths,
-                    topFiles: n.topFiles
-                ))
-            }
+        if let liveTree, !control.isCancelled {
+            liveTree.markSubtreeComplete(path: child.path, state: result.childEntry.state)
         }
         return result
     }
