@@ -29,6 +29,7 @@ protocol ContextMenuActionHandler: AnyObject {
 
 extension ContextMenuActionHandler {
     func previewArchive(_ item: FileItem) {}
+    func uninstallApp(_ item: FileItem) {}
     func toggleFavoriteFolder(_ url: URL) {
         SidebarViewController.toggleFavorite(url)
     }
@@ -252,6 +253,17 @@ final class ContextMenuBuilder {
             action: #selector(MenuActionProxy.revealInFinderAction),
             target: target
         ))
+
+        if let single, single.url.pathExtension.lowercased() == "app" {
+            let uninstallItem = makeItem(
+                title: L("彻底卸载（含关联文件）…", "Uninstall App & Leftovers…"),
+                symbol: "trash.slash",
+                action: #selector(MenuActionProxy.uninstallAppAction(_:)),
+                target: target
+            )
+            uninstallItem.representedObject = single
+            menu.addItem(uninstallItem)
+        }
 
         if let single, single.isNavigableFolder {
             let isFav = SidebarViewController.isFavorite(single.url)
@@ -627,6 +639,10 @@ private final class MenuActionProxy: NSObject {
     @objc func toggleFavoriteAction(_ sender: NSMenuItem) {
         guard let url = sender.representedObject as? URL else { return }
         handler?.toggleFavoriteFolder(url)
+    }
+    @objc func uninstallAppAction(_ sender: NSMenuItem) {
+        guard let item = sender.representedObject as? FileItem else { return }
+        handler?.uninstallApp(item)
     }
     @objc func trashAction() { handler?.moveToTrashItems(items) }
     @objc func deletePermanentlyAction() { handler?.deletePermanentlyItems(items) }

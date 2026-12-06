@@ -69,6 +69,7 @@ final class QuadGridViewController: NSViewController {
     var onInspectionChanged: ((FilePaneViewController) -> Void)?
     var onActivePaneChanged: ((FilePaneViewController) -> Void)?
     var onOpenSpaceTab: ((URL) -> Void)?
+    var onUninstallApp: ((URL) -> Void)?
 
     override func loadView() {
         self.view = backdrop
@@ -141,6 +142,9 @@ final class QuadGridViewController: NSViewController {
             }
             pane.onOpenSpaceTab = { [weak self] url in
                 self?.onOpenSpaceTab?(url)
+            }
+            pane.onUninstallApp = { [weak self] url in
+                self?.onUninstallApp?(url)
             }
             pane.onDirectoryChanged = { [weak self] changedPane, _ in
                 self?.savePanePaths()

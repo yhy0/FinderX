@@ -179,6 +179,7 @@ final class AppSettings {
         static let spaceOldFileDays = "FinderX.spaceOldFileDays"
         static let spaceActiveProjectDays = "FinderX.spaceActiveProjectDays"
         static let thumbnailItemSize = "FinderX.thumbnailItemSize"
+        static let ignoredOrphanPaths = "FinderX.ignoredOrphanPaths"
     }
 
     private init() {
@@ -399,6 +400,23 @@ final class AppSettings {
         set {
             defaults.set(max(1, newValue), forKey: Keys.spaceActiveProjectDays)
             notifyChanged()
+        }
+    }
+
+    var ignoredOrphanPaths: [String] {
+        get { defaults.stringArray(forKey: Keys.ignoredOrphanPaths) ?? [] }
+        set {
+            defaults.set(newValue, forKey: Keys.ignoredOrphanPaths)
+            notifyChanged()
+        }
+    }
+
+    func addIgnoredOrphanPath(_ path: String) {
+        let std = URL(fileURLWithPath: path).standardizedFileURL.path
+        var current = ignoredOrphanPaths
+        if !current.contains(std) {
+            current.append(std)
+            ignoredOrphanPaths = current
         }
     }
 

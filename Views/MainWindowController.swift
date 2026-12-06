@@ -144,6 +144,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
             self?.tabHostVC.showSpaceTab(for: url)
         }
 
+        quadGridVC.onUninstallApp = { [weak self] url in
+            self?.tabHostVC.showAppUninstaller(for: url)
+        }
+
         tabHostVC.onOpenInWorkspace = { [weak self] dir, selection in
             guard let self else { return }
             let pane = self.quadGridVC.activePane

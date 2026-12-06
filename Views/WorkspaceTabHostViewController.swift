@@ -291,6 +291,13 @@ final class WorkspaceTabHostViewController: NSViewController {
         switchTo(.space)
     }
 
+    /// Opens the Space & Cleanup tab directly into the App Uninstaller mode and focuses the target .app.
+    func showAppUninstaller(for appURL: URL) {
+        let root = spaceTabVC?.currentDirectory ?? URL(fileURLWithPath: "/Applications")
+        showSpaceTab(for: root)
+        spaceTabVC?.openAppUninstaller(selecting: appURL)
+    }
+
     /// Opens a standalone single-pane folder tab (or switches to an existing one for the same folder)
     /// without disrupting the user's 4-pane Workspace layout.
     func openFolderTab(for directory: URL, selecting selection: [URL] = []) {
@@ -312,6 +319,9 @@ final class WorkspaceTabHostViewController: NSViewController {
         pane.isActivePane = true
         pane.onOpenSpaceTab = { [weak self] url in
             self?.showSpaceTab(for: url)
+        }
+        pane.onUninstallApp = { [weak self] url in
+            self?.showAppUninstaller(for: url)
         }
         pane.onDirectoryChanged = { [weak self] changedPane, url in
             guard let self else { return }
@@ -358,7 +368,7 @@ final class WorkspaceTabHostViewController: NSViewController {
 
     func closeSpaceTab() {
         if let vc = spaceTabVC {
-            vc.spaceAnalysis.stop()
+            vc.stopAllScans()
             vc.view.removeFromSuperview()
             vc.removeFromParent()
             spaceTabVC = nil
