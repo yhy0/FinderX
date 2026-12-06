@@ -6,6 +6,7 @@ final class PaneSpaceAnalysis {
     private(set) var progress: DirectorySpaceScanner.Progress?
     private(set) var stale = false
     private(set) var lastTrashFeedback: String?
+    private(set) var scanRoot: URL?
     private var cachedTree: SpaceSubtreeIndex?
     private var operation: FileOperationCancellation?
     private var directory: URL?
@@ -14,28 +15,35 @@ final class PaneSpaceAnalysis {
     var isScanning: Bool { operation != nil }
 
     func open(_ directory: URL, forceRescan: Bool = false) {
-        let directory = directory.standardizedFileURL
-        if !forceRescan, !stale, let cached = cachedTree?.report(for: directory) {
-            operation?.cancel()
-            operation = nil
-            self.directory = directory
-            self.progress = nil
-            self.report = cached
+        let target = directory.standardizedFileURL
+        if !forceRescan, let tree = cachedTree, tree.contains(target) {
+            // Target is inside the active or completed scan tree: switch viewed folder live WITHOUT restarting scan!
+            self.directory = target
             self.lastTrashFeedback = nil
+            if let subReport = tree.report(for: target, captureIdentity: true) {
+                self.report = subReport
+            } else {
+                var pending = DirectorySpaceReport(root: target)
+                pending.state = .partial
+                pending.treeIndex = tree
+                self.report = pending
+            }
             onChange?()
             return
         }
-        guard forceRescan || self.directory != directory || (report == nil && !isScanning) else { return }
-        scan(directory)
+        guard forceRescan || self.directory != target || (report == nil && !isScanning) else { return }
+        scan(target)
     }
 
     func scan(_ directory: URL) {
         operation?.cancel()
         let directory = directory.standardizedFileURL
         self.directory = directory
+        self.scanRoot = directory
         let control = FileOperationCancellation()
         operation = control
         report = nil
+        cachedTree = nil
         stale = false
         lastTrashFeedback = nil
         progress = .init(files: 0, bytes: 0)
@@ -43,7 +51,19 @@ final class PaneSpaceAnalysis {
         DirectorySpaceScanner.start(in: directory, control: control, progress: { [weak self] update in
             guard let self, self.operation === control else { return }
             self.progress = update
-            if let snapshot = update.snapshot {
+            if let tree = update.liveTree {
+                self.cachedTree = tree
+            }
+            if let viewed = self.directory, let tree = self.cachedTree {
+                // Only rebuild full viewed-folder report when a snapshot tick arrives or report isn't populated yet
+                if update.snapshot != nil || self.report == nil {
+                    if let subReport = tree.report(for: viewed, captureIdentity: false) {
+                        self.report = subReport
+                    } else if let snapshot = update.snapshot, viewed == self.scanRoot {
+                        self.report = snapshot
+                    }
+                }
+            } else if let snapshot = update.snapshot {
                 self.report = snapshot
             }
             self.onChange?()
@@ -51,19 +71,30 @@ final class PaneSpaceAnalysis {
             guard let self, self.operation === control else { return }
             self.operation = nil
             self.progress = nil
-            self.report = report
             if let tree = report.treeIndex {
                 self.cachedTree = tree
+            }
+            if let viewed = self.directory, let tree = self.cachedTree,
+               let subReport = tree.report(for: viewed, captureIdentity: true) {
+                self.report = subReport
+            } else {
+                self.report = report
             }
             FolderSizeCalculator.shared.seedCache(from: report)
             self.onChange?()
         })
     }
 
-    func recordTrashFeedback(_ message: String) {
+    func recordTrashFeedback(_ message: String, removedURLs: [URL] = []) {
         lastTrashFeedback = message
-        stale = true
-        cachedTree = nil
+        if !removedURLs.isEmpty, let tree = cachedTree {
+            tree.removeTrashed(urls: removedURLs)
+            if let viewed = self.directory, let updated = tree.report(for: viewed, captureIdentity: true) {
+                self.report = updated
+            }
+        } else {
+            stale = true
+        }
         onChange?()
     }
 
@@ -72,7 +103,6 @@ final class PaneSpaceAnalysis {
         let root = (cachedTree?.rootPath ?? directory.resolvingSymlinksInPath().path)
         let changed = changedDirectory.resolvingSymlinksInPath().path
         guard changed == root || changed.hasPrefix(root == "/" ? "/" : root + "/") else { return }
-        cachedTree = nil
         if !stale {
             stale = true
             onChange?()
@@ -86,6 +116,7 @@ final class PaneSpaceAnalysis {
         }
         if discard {
             self.directory = nil
+            self.scanRoot = nil
             report = nil
             cachedTree = nil
             stale = false
@@ -249,7 +280,7 @@ final class PaneSpaceView: NSView, NSTableViewDataSource, NSTableViewDelegate {
         name.title = L("项目", "Item")
         name.minWidth = 100
         name.width = 150
-        name.resizingMask = .autoresizingMask
+        name.resizingMask = [.autoresizingMask, .userResizingMask]
         let size = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("size"))
         size.title = L("占用估算", "Estimated Size")
         size.minWidth = 74
@@ -257,6 +288,7 @@ final class PaneSpaceView: NSView, NSTableViewDataSource, NSTableViewDelegate {
         size.resizingMask = .userResizingMask
         table.addTableColumn(name)
         table.addTableColumn(size)
+        table.allowsColumnResizing = true
         table.columnAutoresizingStyle = .firstColumnOnlyAutoresizingStyle
         table.cornerView = NSView()
         table.style = .plain

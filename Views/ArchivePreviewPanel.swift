@@ -156,7 +156,7 @@ final class ArchivePreviewPanel: NSPanel, NSOutlineViewDataSource, NSOutlineView
         let nameCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("name"))
         nameCol.width = 360
         nameCol.minWidth = 180
-        nameCol.resizingMask = .autoresizingMask
+        nameCol.resizingMask = [.autoresizingMask, .userResizingMask]
 
         let sizeCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("size"))
         sizeCol.width = 96

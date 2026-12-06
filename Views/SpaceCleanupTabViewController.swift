@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import QuartzCore
 
 // MARK: - Squarified Treemap View (Interactive CoreGraphics Visualization)
 
@@ -443,8 +444,8 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
     private let upButton = NSButton()
     private let breadcrumbBar = BreadcrumbBarView()
     private let volumePopup = NSPopUpButton()
-    private let openInWorkspaceButton = NSButton()
-    private let scanButton = NSButton()
+    private let openInWorkspaceButton = SpacePillButton(tone: .subtle)
+    private let scanButton = SpacePillButton(tone: .subtle)
     private let spinner = NSProgressIndicator()
     private var mountedVolumes: [(name: String, url: URL)] = []
 
@@ -457,7 +458,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
     private let freeSpaceCard = SpaceStatCardView(title: L("当前卷可用空间", "Volume Available"))
 
     // Category tabs + filter
-    private let categorySegment = NSSegmentedControl()
+    private let categoryBar = SpaceCategoryPillBar(titles: DirectorySpaceReport.Category.allCases.map(\.title))
     private let filterField = NSSearchField()
     private let reasonBanner = NSTextField(wrappingLabelWithString: "")
 
@@ -469,14 +470,13 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
     private let tableView = SpaceCleanupTableView()
     private let buildPreviewView = SpaceBuildContentsPreviewView()
 
-    // Bottom batch cleanup bar
+    // Contextual action toolbar (positioned above table)
     private let cleanupBar = SpaceRoundedCardView(cornerRadius: 10, showsBorder: true)
     private let cleanupSummaryLabel = NSTextField(labelWithString: "")
-    private let selectRecommendedButton = NSButton()
-    private let clearChecksButton = NSButton()
-    private let previewButton = NSButton()
-    private let revealButton = NSButton()
-    private let trashCheckedButton = NSButton()
+    private let selectRecommendedButton = SpacePillButton(tone: .accent)
+    private let clearChecksButton = SpacePillButton(tone: .subtle)
+    private let revealButton = SpacePillButton(tone: .subtle)
+    private let trashCheckedButton = SpacePillButton(tone: .destructive)
 
     private enum BuildStatusFilter {
         case all, idleOnly, activeOnly
@@ -494,7 +494,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
     private var tableSortMode: TableSortMode = .sizeDesc
 
     private var category: DirectorySpaceReport.Category {
-        let idx = max(0, min(categorySegment.selectedSegment, DirectorySpaceReport.Category.allCases.count - 1))
+        let idx = max(0, min(categoryBar.selectedIndex, DirectorySpaceReport.Category.allCases.count - 1))
         return DirectorySpaceReport.Category.allCases[idx]
     }
 
@@ -590,7 +590,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
             NSSound.beep()
             return
         }
-        categorySegment.selectedSegment = 0
+        categoryBar.select(index: 0, animated: true)
         if !filterText.isEmpty {
             filterText = ""
             filterField.stringValue = ""
@@ -630,11 +630,10 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         volumePopup.target = self
         volumePopup.action = #selector(volumeSelected)
 
-        openInWorkspaceButton.title = L("在工作区打开", "Open in Workspace")
-        openInWorkspaceButton.bezelStyle = .rounded
-        openInWorkspaceButton.controlSize = .small
-        openInWorkspaceButton.image = NSImage(systemSymbolName: "rectangle.split.2x2", accessibilityDescription: nil)
-        openInWorkspaceButton.imagePosition = .imageLeading
+        openInWorkspaceButton.title = L("新标签页打开", "Open in New Tab")
+        openInWorkspaceButton.setSymbol("plus.rectangle.on.folder")
+        openInWorkspaceButton.toolTip = L("在新的单工作区标签页中打开当前目录", "Open current folder in a new single-pane tab")
+        openInWorkspaceButton.tone = .subtle
         openInWorkspaceButton.target = self
         openInWorkspaceButton.action = #selector(openCurrentInWorkspace)
 
@@ -643,8 +642,8 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         spinner.isDisplayedWhenStopped = false
 
         scanButton.title = L("重新扫描", "Rescan")
-        scanButton.bezelStyle = .rounded
-        scanButton.controlSize = .small
+        scanButton.setSymbol("arrow.clockwise")
+        scanButton.tone = .subtle
         scanButton.target = self
         scanButton.action = #selector(scanAction)
 
@@ -673,17 +672,10 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         cardsStack.distribution = .fillEqually
         cardsStack.spacing = 10
 
-        // 3. Category switcher + search filter
-        let categories = DirectorySpaceReport.Category.allCases
-        categorySegment.segmentCount = categories.count
-        categorySegment.trackingMode = .selectOne
-        categorySegment.segmentStyle = .rounded
-        for (i, cat) in categories.enumerated() {
-            categorySegment.setLabel(cat.title, forSegment: i)
+        // 3. Category switcher (animated sliding pill bar) + search filter
+        categoryBar.onSelect = { [weak self] _ in
+            self?.categoryChanged()
         }
-        categorySegment.selectedSegment = 0
-        categorySegment.target = self
-        categorySegment.action = #selector(categoryChanged)
 
         filterField.controlSize = .small
         filterField.placeholderString = L("筛选路径或名称…", "Filter path or name…")
@@ -695,7 +687,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
 
         let spacer = NSView()
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        let modeBar = NSStackView(views: [categorySegment, spacer, filterField])
+        let modeBar = NSStackView(views: [categoryBar, spacer, filterField])
         modeBar.orientation = .horizontal
         modeBar.alignment = .centerY
         modeBar.spacing = 10
@@ -734,7 +726,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         buildPreviewView.isHidden = true
         buildPreviewView.onDrillDown = { [weak self] url in
             guard let self else { return }
-            self.categorySegment.selectedSegment = 0
+            self.categoryBar.select(index: 0, animated: true)
             self.openDirectory(url)
         }
         buildPreviewView.onRevealFile = { [weak self] url in
@@ -752,20 +744,20 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         contentSplit.setContentHuggingPriority(.defaultLow, for: .vertical)
         contentSplit.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
 
-        // 5. Bottom Cleanup Action Bar
+        // 5. Contextual Action Bar (positioned directly above the table/treemap split)
         setupCleanupBar()
 
         let topSection = NSStackView(views: [headerBar, volumeStack, cardsStack, modeBar, reasonBanner])
         topSection.orientation = .vertical
         topSection.alignment = .leading
-        topSection.spacing = 10
+        topSection.spacing = 9
         topSection.setContentHuggingPriority(.required, for: .vertical)
         topSection.setContentCompressionResistancePriority(.required, for: .vertical)
         for v in [headerBar, volumeStack, cardsStack, modeBar, reasonBanner] {
             v.widthAnchor.constraint(equalTo: topSection.widthAnchor).isActive = true
         }
 
-        for v in [topSection, contentSplit, cleanupBar] {
+        for v in [topSection, cleanupBar, contentSplit] {
             v.translatesAutoresizingMaskIntoConstraints = false
             view.addSubview(v)
         }
@@ -775,15 +767,15 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
             topSection.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
             topSection.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
 
-            contentSplit.topAnchor.constraint(equalTo: topSection.bottomAnchor, constant: 10),
-            contentSplit.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
-            contentSplit.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
-            contentSplit.bottomAnchor.constraint(equalTo: cleanupBar.topAnchor, constant: -8),
-
+            cleanupBar.topAnchor.constraint(equalTo: topSection.bottomAnchor, constant: 8),
             cleanupBar.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
             cleanupBar.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
-            cleanupBar.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -12),
-            cleanupBar.heightAnchor.constraint(equalToConstant: 36)
+            cleanupBar.heightAnchor.constraint(equalToConstant: 38),
+
+            contentSplit.topAnchor.constraint(equalTo: cleanupBar.bottomAnchor, constant: 8),
+            contentSplit.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
+            contentSplit.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
+            contentSplit.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -12)
         ])
     }
 
@@ -798,7 +790,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         nameCol.title = L("项目", "Item")
         nameCol.minWidth = 170
         nameCol.width = 240
-        nameCol.resizingMask = .autoresizingMask
+        nameCol.resizingMask = [.autoresizingMask, .userResizingMask]
 
         let metaCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("meta"))
         metaCol.title = L("状态 / 距今 ▾", "Status / Age ▾")
@@ -816,7 +808,8 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         tableView.addTableColumn(nameCol)
         tableView.addTableColumn(metaCol)
         tableView.addTableColumn(sizeCol)
-        tableView.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
+        tableView.allowsColumnResizing = true
+        tableView.columnAutoresizingStyle = .firstColumnOnlyAutoresizingStyle
         tableView.style = .plain
         tableView.rowHeight = max(28, AppSettings.shared.listRowHeight + 2)
         tableView.backgroundColor = .clear
@@ -887,39 +880,33 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         cleanupBar.wantsLayer = true
         cleanupBar.layer?.cornerRadius = 10
 
-        cleanupSummaryLabel.font = .systemFont(ofSize: 12, weight: .medium)
+        cleanupSummaryLabel.font = .systemFont(ofSize: 11.5, weight: .medium)
         cleanupSummaryLabel.textColor = .secondaryLabelColor
         cleanupSummaryLabel.lineBreakMode = .byTruncatingTail
         cleanupSummaryLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         selectRecommendedButton.title = L("勾选建议项", "Select Recommended")
-        selectRecommendedButton.bezelStyle = .rounded
-        selectRecommendedButton.controlSize = .small
+        selectRecommendedButton.setSymbol("checkmark.circle")
+        selectRecommendedButton.tone = .accent
         selectRecommendedButton.target = self
         selectRecommendedButton.action = #selector(selectRecommendedCleanup)
 
         clearChecksButton.title = L("清空勾选", "Clear")
-        clearChecksButton.bezelStyle = .rounded
-        clearChecksButton.controlSize = .small
+        clearChecksButton.setSymbol("xmark.circle")
+        clearChecksButton.tone = .subtle
         clearChecksButton.target = self
         clearChecksButton.action = #selector(clearChecks)
 
-        previewButton.title = L("空格预览", "Quick Look")
-        previewButton.bezelStyle = .rounded
-        previewButton.controlSize = .small
-        previewButton.target = self
-        previewButton.action = #selector(previewButtonClicked)
-
-        revealButton.title = L("在工作区定位", "Reveal in Workspace")
-        revealButton.bezelStyle = .rounded
-        revealButton.controlSize = .small
+        revealButton.title = L("新标签页定位", "Reveal in New Tab")
+        revealButton.setSymbol("plus.rectangle.on.folder")
+        revealButton.toolTip = L("在新的单工作区标签页中打开并定位选中项", "Open and reveal selection in a new single-pane tab")
+        revealButton.tone = .subtle
         revealButton.target = self
         revealButton.action = #selector(revealButtonClicked)
 
         trashCheckedButton.title = L("移到废纸篓", "Move to Trash")
-        trashCheckedButton.bezelStyle = .rounded
-        trashCheckedButton.controlSize = .small
-        trashCheckedButton.contentTintColor = .systemRed
+        trashCheckedButton.setSymbol("trash")
+        trashCheckedButton.tone = .destructive
         trashCheckedButton.target = self
         trashCheckedButton.action = #selector(trashCheckedAction)
 
@@ -927,11 +914,11 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
         let barStack = NSStackView(views: [
-            cleanupSummaryLabel, spacer, selectRecommendedButton, clearChecksButton, previewButton, revealButton, trashCheckedButton
+            cleanupSummaryLabel, spacer, selectRecommendedButton, clearChecksButton, revealButton, trashCheckedButton
         ])
         barStack.orientation = .horizontal
         barStack.alignment = .centerY
-        barStack.spacing = 8
+        barStack.spacing = 6
         barStack.translatesAutoresizingMaskIntoConstraints = false
         cleanupBar.addSubview(barStack)
         NSLayoutConstraint.activate([
@@ -1021,8 +1008,22 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         if let progress = spaceAnalysis.progress {
             spinner.startAnimation(nil)
             scanButton.title = L("取消", "Cancel")
-            dirSizeCard.update(value: FileItem.formattedSize(progress.bytes), subtitle: L("正在多核扫描…", "Scanning across cores…"))
-            filesCard.update(value: "\(progress.files)", subtitle: L("已读取文件数", "Files read so far"))
+            let isViewingSubfolder = spaceAnalysis.scanRoot != nil && spaceAnalysis.scanRoot != currentDirectory
+            let scanRootName = spaceAnalysis.scanRoot.map { $0.path == "/" ? "Macintosh HD" : $0.lastPathComponent } ?? ""
+            let displayedBytes = isViewingSubfolder ? (spaceAnalysis.report?.bytes ?? 0) : progress.bytes
+            let displayedFiles = isViewingSubfolder ? (spaceAnalysis.report?.files ?? 0) : progress.files
+            dirSizeCard.update(
+                value: FileItem.formattedSize(displayedBytes),
+                subtitle: isViewingSubfolder
+                    ? L("随 \(scanRootName) 扫描实时更新…", "Updating live with \(scanRootName) scan…")
+                    : L("正在多核扫描…", "Scanning across cores…")
+            )
+            filesCard.update(
+                value: "\(displayedFiles)",
+                subtitle: isViewingSubfolder
+                    ? L("本目录已读（总计 \(progress.files)）", "In folder (\(progress.files) total)")
+                    : L("已读取文件数", "Files read so far")
+            )
             if liveCandidates.count > 0 {
                 cleanableCard.update(
                     value: FileItem.formattedSize(liveCandidates.bytes),
@@ -1032,10 +1033,11 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
             } else {
                 cleanableCard.update(value: "…", subtitle: L("扫描中实时汇总", "Updating as scan runs…"))
             }
-            treemapView.scanningStatusText = L(
-                "正在多核扫描目录占用…\n已读取 \(progress.files) 个文件 · \(FileItem.formattedSize(progress.bytes))",
-                "Scanning folder space across CPU cores…\n\(progress.files) files read · \(FileItem.formattedSize(progress.bytes))"
-            )
+            treemapView.scanningStatusText = isViewingSubfolder
+                ? L("正在等待 \(scanRootName) 扫描进入此目录…\n总计已读取 \(progress.files) 个文件 · \(FileItem.formattedSize(progress.bytes))",
+                    "Waiting for \(scanRootName) scan to reach this folder…\n\(progress.files) files read · \(FileItem.formattedSize(progress.bytes))")
+                : L("正在多核扫描目录占用…\n已读取 \(progress.files) 个文件 · \(FileItem.formattedSize(progress.bytes))",
+                    "Scanning folder space across CPU cores…\n\(progress.files) files read · \(FileItem.formattedSize(progress.bytes))")
         } else {
             treemapView.scanningStatusText = nil
             spinner.stopAnimation(nil)
@@ -1207,7 +1209,6 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         }
 
         let hasSelection = !selectedSpaceEntries.isEmpty
-        previewButton.isEnabled = hasSelection
         revealButton.isEnabled = hasSelection
         trashCheckedButton.isEnabled = !actionEntries.isEmpty
         trashCheckedButton.title = actionEntries.count > 1
@@ -1257,6 +1258,13 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         checkedURLs.removeAll()
         refreshUI()
         onSelectionChanged?()
+        contentSplit.wantsLayer = true
+        contentSplit.alphaValue = 0.0
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.16
+            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            contentSplit.animator().alphaValue = 1.0
+        }
     }
 
     @objc private func filterChanged() {
@@ -1330,16 +1338,17 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
 
     private func performMoveEntriesToTrash(items: [FileItem], estimatedBytes: Int64) {
         do {
-            try FileOperations.moveToTrash(urls: items.map(\.url))
-            checkedURLs.subtract(items.map { $0.url.standardizedFileURL })
+            let urls = items.map(\.url)
+            try FileOperations.moveToTrash(urls: urls)
+            checkedURLs.subtract(urls.map(\.standardizedFileURL))
             let freeText = VolumeCapacityInfo.read(for: currentDirectory)?.shortFreeText
                 ?? FileOperations.availableDiskSpaceString(for: currentDirectory)
             let sizePart = estimatedBytes > 0 ? L("（约 \(FileItem.formattedSize(estimatedBytes))）", " (~\(FileItem.formattedSize(estimatedBytes)))") : ""
             let feedback = L(
-                "已移到废纸篓：\(items.count) 项\(sizePart) · 当前卷 \(freeText)（点击「重新扫描」刷新列表）",
-                "Moved \(items.count) item(s) to Trash\(sizePart) · Volume \(freeText) (Click Rescan to refresh)"
+                "已移到废纸篓：\(items.count) 项\(sizePart) · 当前卷 \(freeText)",
+                "Moved \(items.count) item(s) to Trash\(sizePart) · Volume \(freeText)"
             )
-            spaceAnalysis.recordTrashFeedback(feedback)
+            spaceAnalysis.recordTrashFeedback(feedback, removedURLs: urls)
             refreshUI()
         } catch {
             let alert = NSAlert()
@@ -1361,13 +1370,14 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
     }
 
     private func handleEntryDoubleClick(_ entry: DirectorySpaceReport.Entry) {
-        guard entry.availableItem != nil else {
+        let exists = entry.availableItem != nil || FileManager.default.fileExists(atPath: entry.url.path)
+        guard exists else {
             NSSound.beep()
             return
         }
         if entry.isDirectory && !entry.isPackage {
             if category != .children {
-                categorySegment.selectedSegment = 0
+                categoryBar.select(index: 0, animated: true)
             }
             openDirectory(entry.url)
         } else {
@@ -1384,14 +1394,10 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
                 drill.representedObject = first.url
                 menu.addItem(drill)
             }
-            let reveal = NSMenuItem(title: L("在工作区中定位", "Reveal in Workspace"), action: #selector(contextReveal(_:)), keyEquivalent: "")
+            let reveal = NSMenuItem(title: L("在新标签页中定位", "Reveal in New Tab"), action: #selector(contextReveal(_:)), keyEquivalent: "")
             reveal.target = self
             reveal.representedObject = first.url
             menu.addItem(reveal)
-
-            let preview = NSMenuItem(title: L("空格预览", "Quick Look"), action: #selector(previewButtonClicked), keyEquivalent: "")
-            preview.target = self
-            menu.addItem(preview)
 
             let copyPath = NSMenuItem(title: L("复制路径", "Copy Path"), action: #selector(contextCopyPath(_:)), keyEquivalent: "")
             copyPath.target = self
@@ -1440,9 +1446,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
     }
 
     @objc private func settingsDidChange() {
-        for (i, cat) in DirectorySpaceReport.Category.allCases.enumerated() {
-            categorySegment.setLabel(cat.title, forSegment: i)
-        }
+        categoryBar.updateTitles(DirectorySpaceReport.Category.allCases.map(\.title))
         tableView.rowHeight = max(28, AppSettings.shared.listRowHeight + 2)
         buildPreviewView.syncRowHeight()
         refreshUI()
@@ -1543,19 +1547,24 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
             return cell
 
         case "meta":
+            if category == .buildProducts, let activity = entry.projectActivity {
+                let badgeID = NSUserInterfaceItemIdentifier("metaBadge")
+                let badge = (tableView.makeView(withIdentifier: badgeID, owner: self) as? SpaceStatusBadgeCell) ?? SpaceStatusBadgeCell()
+                badge.identifier = badgeID
+                let color: NSColor
+                switch activity {
+                case .active: color = .systemOrange
+                case .idle: color = .systemGreen
+                case .unknown: color = .secondaryLabelColor
+                }
+                badge.configure(text: entry.buildAgeDetailText(), color: color, tooltip: entry.buildAgeTooltipText())
+                return badge
+            }
             let cell = (tableView.makeView(withIdentifier: id, owner: self) as? NSTextField) ?? NSTextField(labelWithString: "")
             cell.identifier = id
             cell.font = .systemFont(ofSize: 11, weight: .medium)
             cell.lineBreakMode = .byTruncatingTail
-            if category == .buildProducts, let activity = entry.projectActivity {
-                cell.stringValue = entry.buildAgeDetailText()
-                cell.toolTip = entry.buildAgeTooltipText()
-                switch activity {
-                case .active: cell.textColor = .systemOrange
-                case .idle: cell.textColor = .systemGreen
-                case .unknown: cell.textColor = .secondaryLabelColor
-                }
-            } else if let modified = entry.modified {
+            if let modified = entry.modified {
                 let days = max(0, Calendar.current.dateComponents([.day], from: modified, to: Date()).day ?? 0)
                 cell.stringValue = "\(FileItem.formattedDate(modified)) · \(DirectorySpaceReport.Entry.formattedDaysAgo(days))"
                 cell.toolTip = L("修改时间：\(FileItem.formattedDate(modified))（距今 \(days) 天）", "Modified: \(FileItem.formattedDate(modified)) (\(days)d ago)")
@@ -1571,7 +1580,8 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
             let cell = (tableView.makeView(withIdentifier: id, owner: self) as? SpaceTabSizeCell) ?? SpaceTabSizeCell()
             cell.identifier = id
             cell.sizeLabel.stringValue = entry.measuredSize
-            let total = max(spaceAnalysis.progress?.bytes ?? spaceAnalysis.report?.bytes ?? 1, 1)
+            let viewedBytes = spaceAnalysis.report?.bytes ?? 0
+            let total = max(viewedBytes > 0 ? viewedBytes : (spaceAnalysis.progress?.bytes ?? 1), 1)
             let pct = Double(entry.bytes ?? 0) / Double(total) * 100
             cell.percentLabel.stringValue = pct >= 0.1 ? String(format: "%.1f%%", pct) : "<0.1%"
             cell.bar.fraction = Double(entry.bytes ?? 0) / Double(maximumBytes)
@@ -1701,7 +1711,7 @@ private final class SpaceBuildContentsPreviewView: NSView, NSTableViewDataSource
     private let iconView = NSImageView()
     private let titleLabel = NSTextField(labelWithString: "")
     private let metaLabel = NSTextField(labelWithString: "")
-    private let drillButton = NSButton()
+    private let drillButton = SpacePillButton(title: L("深入分析", "Drill Down"), symbol: "arrow.down.right.circle", tone: .accent)
     private let headerSeparator = NSBox()
     private let emptyLabel = NSTextField(wrappingLabelWithString: "")
     private let scrollView = NSScrollView()
@@ -1749,9 +1759,6 @@ private final class SpaceBuildContentsPreviewView: NSView, NSTableViewDataSource
         metaLabel.lineBreakMode = .byTruncatingMiddle
         metaLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-        drillButton.title = L("深入分析", "Drill Down")
-        drillButton.bezelStyle = .rounded
-        drillButton.controlSize = .small
         drillButton.target = self
         drillButton.action = #selector(drillDownClicked)
         drillButton.setContentHuggingPriority(.required, for: .horizontal)
@@ -1774,7 +1781,7 @@ private final class SpaceBuildContentsPreviewView: NSView, NSTableViewDataSource
         nameCol.title = L("目录内容", "Contents")
         nameCol.minWidth = 120
         nameCol.width = 200
-        nameCol.resizingMask = .autoresizingMask
+        nameCol.resizingMask = [.autoresizingMask, .userResizingMask]
 
         let sizeCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("childSize"))
         sizeCol.title = L("大小", "Size")
@@ -1784,6 +1791,7 @@ private final class SpaceBuildContentsPreviewView: NSView, NSTableViewDataSource
 
         tableView.addTableColumn(nameCol)
         tableView.addTableColumn(sizeCol)
+        tableView.allowsColumnResizing = true
         tableView.columnAutoresizingStyle = .firstColumnOnlyAutoresizingStyle
         tableView.style = .plain
         tableView.rowHeight = max(26, AppSettings.shared.listRowHeight)
@@ -1975,4 +1983,328 @@ private final class SpaceTabSizeCell: NSTableCellView {
     }
 
     required init?(coder: NSCoder) { nil }
+}
+
+// MARK: - Spacedrive-Inspired Pill Button & Status Badge
+
+private final class SpacePillButton: NSButton {
+    enum Tone {
+        case subtle
+        case accent
+        case destructive
+    }
+
+    var tone: Tone {
+        didSet { updateStyle() }
+    }
+
+    private var isHovered = false {
+        didSet { if oldValue != isHovered { updateStyle() } }
+    }
+    private var trackingRef: NSTrackingArea?
+
+    override var isEnabled: Bool {
+        didSet { updateStyle() }
+    }
+
+    override var title: String {
+        didSet {
+            updateStyle()
+            invalidateIntrinsicContentSize()
+        }
+    }
+
+    init(title: String = "", symbol: String? = nil, tone: Tone = .subtle) {
+        self.tone = tone
+        super.init(frame: .zero)
+        self.isBordered = false
+        self.bezelStyle = .inline
+        self.font = .systemFont(ofSize: 11.5, weight: .medium)
+        self.imagePosition = symbol != nil ? .imageLeading : .noImage
+        self.imageHugsTitle = true
+        self.wantsLayer = true
+        self.layer?.cornerRadius = 7
+        self.layer?.borderWidth = 1
+        self.title = title
+        if let symbol {
+            setSymbol(symbol)
+        }
+        self.translatesAutoresizingMaskIntoConstraints = false
+        self.heightAnchor.constraint(equalToConstant: 26).isActive = true
+        updateStyle()
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    func setSymbol(_ name: String) {
+        let cfg = NSImage.SymbolConfiguration(pointSize: 11, weight: .medium)
+        self.image = NSImage(systemSymbolName: name, accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
+        self.imagePosition = .imageLeading
+        updateStyle()
+    }
+
+    override var intrinsicContentSize: NSSize {
+        let base = super.intrinsicContentSize
+        let horizontalPad: CGFloat = (image != nil) ? 18 : 16
+        return NSSize(width: max(base.width + horizontalPad, 30), height: 26)
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingRef { removeTrackingArea(existing) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingRef = area
+    }
+
+    override func mouseEntered(with event: NSEvent) { isHovered = true }
+    override func mouseExited(with event: NSEvent) { isHovered = false }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateStyle()
+    }
+
+    private func updateStyle() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            let fg: NSColor
+            let bg: NSColor
+            let border: NSColor
+
+            if !isEnabled {
+                fg = NSColor.labelColor.withAlphaComponent(0.32)
+                bg = NSColor.labelColor.withAlphaComponent(isDark ? 0.04 : 0.03)
+                border = NSColor.separatorColor.withAlphaComponent(0.30)
+            } else {
+                switch tone {
+                case .subtle:
+                    fg = .labelColor
+                    bg = NSColor.labelColor.withAlphaComponent(isHovered ? (isDark ? 0.14 : 0.10) : (isDark ? 0.075 : 0.055))
+                    border = NSColor.separatorColor.withAlphaComponent(isHovered ? 0.75 : 0.48)
+                case .accent:
+                    fg = isDark ? NSColor.white : NSColor.controlAccentColor
+                    bg = NSColor.controlAccentColor.withAlphaComponent(isHovered ? (isDark ? 0.36 : 0.22) : (isDark ? 0.24 : 0.14))
+                    border = NSColor.controlAccentColor.withAlphaComponent(isHovered ? 0.65 : 0.42)
+                case .destructive:
+                    fg = .white
+                    bg = NSColor.systemRed.withAlphaComponent(isHovered ? 0.98 : 0.86)
+                    border = NSColor.systemRed.withAlphaComponent(isHovered ? 1.0 : 0.90)
+                }
+            }
+
+            CATransaction.begin()
+            CATransaction.setAnimationDuration(0.14)
+            CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeOut))
+            layer?.backgroundColor = bg.cgColor
+            layer?.borderColor = border.cgColor
+            CATransaction.commit()
+            contentTintColor = fg
+            let weight: NSFont.Weight = (tone == .destructive || tone == .accent) ? .semibold : .medium
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: 11.5, weight: weight),
+                .foregroundColor: fg
+            ]
+            attributedTitle = NSAttributedString(string: title, attributes: attrs)
+        }
+    }
+}
+
+/// Spacedrive-style category switcher with a smooth sliding active pill indicator.
+@MainActor
+private final class SpaceCategoryPillBar: NSView {
+    private let indicator = NSView()
+    private let stack = NSStackView()
+    private var buttons: [NSButton] = []
+    private(set) var selectedIndex: Int = 0
+    var onSelect: ((Int) -> Void)?
+
+    init(titles: [String]) {
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.cornerRadius = 8
+        layer?.borderWidth = 1
+        translatesAutoresizingMaskIntoConstraints = false
+
+        indicator.wantsLayer = true
+        indicator.layer?.cornerRadius = 6
+        indicator.layer?.borderWidth = 0.75
+        addSubview(indicator)
+
+        stack.orientation = .horizontal
+        stack.alignment = .centerY
+        stack.spacing = 2
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(stack)
+
+        NSLayoutConstraint.activate([
+            heightAnchor.constraint(equalToConstant: 30),
+            stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 3),
+            stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -3),
+            stack.topAnchor.constraint(equalTo: topAnchor, constant: 3),
+            stack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -3)
+        ])
+
+        for (idx, title) in titles.enumerated() {
+            let btn = NSButton()
+            btn.title = title
+            btn.tag = idx
+            btn.isBordered = false
+            btn.bezelStyle = .inline
+            btn.font = .systemFont(ofSize: 12, weight: .medium)
+            btn.target = self
+            btn.action = #selector(itemClicked(_:))
+            btn.translatesAutoresizingMaskIntoConstraints = false
+            btn.heightAnchor.constraint(equalToConstant: 24).isActive = true
+            buttons.append(btn)
+            stack.addArrangedSubview(btn)
+        }
+
+        updateAppearance()
+        updateButtonStyles()
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    func updateTitles(_ titles: [String]) {
+        for (idx, title) in titles.enumerated() where buttons.indices.contains(idx) {
+            buttons[idx].title = title
+        }
+        updateButtonStyles()
+        needsLayout = true
+    }
+
+    func select(index: Int, animated: Bool) {
+        guard buttons.indices.contains(index) else { return }
+        selectedIndex = index
+        updateButtonStyles()
+        positionIndicator(animated: animated)
+    }
+
+    override func layout() {
+        super.layout()
+        positionIndicator(animated: false)
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateAppearance()
+        updateButtonStyles()
+    }
+
+    private func updateAppearance() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(isDark ? 0.06 : 0.045).cgColor
+            layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.45).cgColor
+            indicator.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(isDark ? 0.88 : 0.92).cgColor
+            indicator.layer?.borderColor = NSColor.controlAccentColor.cgColor
+        }
+    }
+
+    private func updateButtonStyles() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            for (idx, btn) in buttons.enumerated() {
+                let isSelected = (idx == selectedIndex)
+                let color: NSColor = isSelected ? .white : .secondaryLabelColor
+                let weight: NSFont.Weight = isSelected ? .semibold : .medium
+                btn.attributedTitle = NSAttributedString(string: "  \(btn.title.trimmingCharacters(in: .whitespaces))  ", attributes: [
+                    .font: NSFont.systemFont(ofSize: 11.5, weight: weight),
+                    .foregroundColor: color
+                ])
+            }
+        }
+    }
+
+    private func positionIndicator(animated: Bool) {
+        guard buttons.indices.contains(selectedIndex) else { return }
+        stack.layoutSubtreeIfNeeded()
+        let targetFrame = stack.convert(buttons[selectedIndex].frame, to: self)
+        guard targetFrame.width > 0 else { return }
+        if animated && indicator.frame.width > 0 {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.20
+                ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+                indicator.animator().frame = targetFrame
+            }
+        } else {
+            indicator.frame = targetFrame
+        }
+    }
+
+    @objc private func itemClicked(_ sender: NSButton) {
+        guard sender.tag != selectedIndex else { return }
+        select(index: sender.tag, animated: true)
+        onSelect?(sender.tag)
+    }
+}
+
+private final class SpaceStatusBadgeCell: NSTableCellView {
+    private let pill = NSView()
+    private let label = NSTextField(labelWithString: "")
+    private var badgeColor: NSColor = .secondaryLabelColor
+
+    override var backgroundStyle: NSView.BackgroundStyle {
+        didSet { updateColors() }
+    }
+
+    init() {
+        super.init(frame: .zero)
+        pill.wantsLayer = true
+        pill.layer?.cornerRadius = 5
+        pill.layer?.borderWidth = 0.75
+        pill.translatesAutoresizingMaskIntoConstraints = false
+
+        label.font = .systemFont(ofSize: 10.5, weight: .semibold)
+        label.lineBreakMode = .byTruncatingTail
+        label.translatesAutoresizingMaskIntoConstraints = false
+
+        pill.addSubview(label)
+        addSubview(pill)
+        NSLayoutConstraint.activate([
+            label.leadingAnchor.constraint(equalTo: pill.leadingAnchor, constant: 6),
+            label.trailingAnchor.constraint(equalTo: pill.trailingAnchor, constant: -6),
+            label.topAnchor.constraint(equalTo: pill.topAnchor, constant: 2),
+            label.bottomAnchor.constraint(equalTo: pill.bottomAnchor, constant: -2),
+
+            pill.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 2),
+            pill.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -2),
+            pill.centerYAnchor.constraint(equalTo: centerYAnchor)
+        ])
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    func configure(text: String, color: NSColor, tooltip: String?) {
+        label.stringValue = text
+        badgeColor = color
+        toolTip = tooltip
+        updateColors()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateColors()
+    }
+
+    private func updateColors() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let isEmphasized = (backgroundStyle == .emphasized)
+            if isEmphasized {
+                pill.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.20).cgColor
+                pill.layer?.borderColor = NSColor.white.withAlphaComponent(0.35).cgColor
+                label.textColor = .white
+            } else {
+                let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+                pill.layer?.backgroundColor = badgeColor.withAlphaComponent(isDark ? 0.18 : 0.12).cgColor
+                pill.layer?.borderColor = badgeColor.withAlphaComponent(isDark ? 0.36 : 0.28).cgColor
+                label.textColor = badgeColor
+            }
+        }
+    }
 }
