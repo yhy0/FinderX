@@ -102,7 +102,7 @@ else
     echo "Building $DISPLAY_NAME v${APP_VERSION} (native $ARCH release)..."
 fi
 
-compile_binary "$APP_BUNDLE/Contents/MacOS/$EXEC_NAME" -framework WebKit -framework Security -framework FinderSync -I "$PROJECT_DIR/CArchive" -larchive "${SWIFT_FILES[@]}"
+compile_binary "$APP_BUNDLE/Contents/MacOS/$EXEC_NAME" -framework WebKit -framework Security -framework FinderSync -framework IOKit -I "$PROJECT_DIR/CArchive" -larchive "${SWIFT_FILES[@]}"
 compile_binary "$QL_BUNDLE/Contents/MacOS/$QL_NAME" -module-name "$QL_NAME" "${EXTENSION_ARGS[@]}" \
     "$PROJECT_DIR/Views/CodePreviewText.swift" "$QL_SOURCE/PreviewViewController.swift"
 compile_binary "$MD_BUNDLE/Contents/MacOS/$MD_NAME" -module-name "$MD_NAME" "${EXTENSION_ARGS[@]}" \

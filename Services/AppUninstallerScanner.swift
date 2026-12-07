@@ -140,18 +140,62 @@ enum AppUninstallerScanner {
         "service", "services", "daemon", "core", "shared", "common", "default"
     ]
 
-    /// Conservative system & developer library entries excluded from Orphan Leftover detection.
+    /// Conservative system, vendor & developer library entries excluded from Orphan Leftover detection.
     private static let protectedLibraryNames: Set<String> = [
         "apple", "addressbook", "animoji", "assistant", "audiocomponentregistrar",
         "callhistorydb", "callhistorytransactions", "clouddocs", "cloudkit", "contacts",
-        "coredata", "coresimulator", "crashreporter", "developer", "diagnosticreports",
+        "coredata", "coresimulator", "crashreporter", "crashpad", "developer", "diagnosticreports",
         "dock", "fileprovider", "geoservices", "icloud", "knowledge", "launchservices",
         "mail", "messages", "metadata", "mobile documents", "mobilesync", "passkit",
         "photos", "preferences", "quick look", "safari", "spotlight", "syncedpreferences",
         "tcc", "xcode", "homebrew", "pip", "cocoapods", "yarn", "go-build", "node-gyp",
         "typescript", "pnpm", "bun", "cargo", "rustup", "uv", "poetry", "pre-commit",
         "huggingface", "torch", "ollama", "google", "microsoft", "adobe", "jetbrains",
-        "mozilla", "nvidia", "intel", "oracle", "python", "ruby", "perl", "java"
+        "mozilla", "nvidia", "intel", "oracle", "python", "ruby", "perl", "java",
+        "tencent", "bytedance", "lark", "feishu", "alibaba", "netease", "electron",
+        "chromium", "sparkle", "sentry", "github", "gitlab", "caches", "webkit",
+        "httpstorages", "cef", "cefcache", "webview", "opengl", "metal", "swiftpm",
+        "org.swift.swiftpm", "cloudtelemetry", "siri", "bird", "nsurlsessiond",
+        "geod", "imcore", "sharedfilelists", "application scripts"
+    ]
+
+    /// OS-critical hidden files under $HOME that must never be attached to any app uninstaller.
+    private static let osCriticalHomeHidden: Set<String> = [
+        ".trash", ".ds_store", ".localized", ".cfusertextencoding", ".cups", ".hushlogin",
+        ".ssh", ".gnupg", ".gitconfig", ".gitignore", ".gitignore_global", ".git-credentials",
+        ".zshrc", ".zprofile", ".zshenv", ".zlogin", ".zlogout", ".zsh_history", ".zsh_sessions",
+        ".bashrc", ".bash_profile", ".bash_history", ".bash_sessions", ".profile", ".inputrc",
+        ".config", ".local", ".cache", ".state", ".share"
+    ]
+
+    /// Lightweight known mapping for popular apps whose .app name differs from their ~/.xxx or ~/.config/xxx folder.
+    private static let knownHomeHiddenByAppKey: [String: [String]] = [
+        "visual studio code": [".vscode"],
+        "com.microsoft.vscode": [".vscode"],
+        "visual studio code - insiders": [".vscode-insiders"],
+        "cursor": [".cursor"],
+        "com.todesktop.230313mzl4w4u92": [".cursor"],
+        "windsurf": [".windsurf", ".codeium"],
+        "antigravity": [".antigravity", ".gemini"],
+        "claude": [".claude"],
+        "com.anthropic.claudefordesktop": [".claude"],
+        "docker": [".docker"],
+        "com.docker.docker": [".docker"],
+        "orbstack": [".orbstack"],
+        "dev.kdrag0n.macvirt": [".orbstack"],
+        "ollama": [".ollama"],
+        "android studio": [".android"],
+        "warp": [".warp", ".config/warp-terminal"],
+        "ghostty": [".config/ghostty"],
+        "alacritty": [".config/alacritty"],
+        "zed": [".config/zed"],
+        "wezterm": [".config/wezterm", ".wezterm.lua"],
+        "kitty": [".config/kitty"],
+        "clashx": [".config/clash"],
+        "clash verge": [".config/clash-verge"],
+        "wireshark": [".config/wireshark"],
+        "sublime text": [".sublime-text"],
+        "karabiner-elements": [".config/karabiner"]
     ]
 
     /// Strict whitelist of essential macOS & developer CLI hidden files/folders under $HOME (~/.xxx).
@@ -292,6 +336,8 @@ enum AppUninstallerScanner {
             let installedTokens = collectAllInstalledAppTokens(home: home)
 
             // 2. Gather candidate entries in ~/Library and ~/.xxx
+            // Active-use safety guard: skip anything modified in the last 7 days (actively used by running apps/tools).
+            let activeCutoff = Date(timeIntervalSinceNow: -7 * 24 * 3600)
             struct RawCandidate {
                 let url: URL
                 let name: String
@@ -317,6 +363,7 @@ enum AppUninstallerScanner {
                     if ignoredPaths.contains(stdPath) { continue }
                     let values = try? child.resourceValues(forKeys: [.isDirectoryKey, .contentModificationDateKey, .isSymbolicLinkKey])
                     if values?.isSymbolicLink == true { continue }
+                    if let mod = values?.contentModificationDate, mod > activeCutoff { continue }
 
                     let name = child.lastPathComponent
                     if isProtectedOrInstalledLibraryEntry(name: name, installedTokens: installedTokens) {
@@ -333,11 +380,12 @@ enum AppUninstallerScanner {
                 }
             }
 
-            // Group B: ~/ hidden dotfiles/dotdirs (strictly whitelisted!)
+            // Group B: ~/ hidden dotfiles/dotdirs (strictly whitelisted + active recency guard)
             let hiddenEntries = listHomeHiddenEntries(home: home)
             for entry in hiddenEntries where !control.isCancelled {
                 let stdPath = entry.url.standardizedFileURL.path
                 if ignoredPaths.contains(stdPath) { continue }
+                if let mod = entry.modified, mod > activeCutoff { continue }
                 if isProtectedOrInstalledHomeHidden(name: entry.name, installedTokens: installedTokens) {
                     continue
                 }
@@ -558,12 +606,47 @@ enum AppUninstallerScanner {
             }
         }
 
-        // Match ~/ hidden dotfiles/dotdirs (strict exact match on `.name`, skipping protected CLI tools)
+        // Match ~/ hidden dotfiles/dotdirs & ~/.config/<app> via automatic rules + known-app mapping
+        // (Home hidden items are default-unchecked in UI so users can opt in safely.)
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        var seenHiddenPaths = Set<String>()
+        var dotTokens = exactNames
+        if let bid = lowerBundleID, let lastSeg = bid.split(separator: ".").last.map(String.init), lastSeg.count >= 3, !genericNames.contains(lastSeg) {
+            dotTokens.insert(lastSeg)
+        }
+
+        // 1. Curated known-app hidden paths (~/.vscode, ~/.cursor, ~/.config/ghostty, etc.)
+        var knownRelPaths: [String] = []
+        for key in [stem.lowercased(), displayName.lowercased(), lowerBundleID].compactMap({ $0 }) {
+            if let mapped = knownHomeHiddenByAppKey[key] {
+                knownRelPaths.append(contentsOf: mapped)
+            }
+        }
+        for rel in knownRelPaths where !control.isCancelled {
+            let targetURL = home.appendingPathComponent(rel).standardizedFileURL
+            if seenHiddenPaths.contains(targetURL.path) { continue }
+            var isDir: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: targetURL.path, isDirectory: &isDir) else { continue }
+            seenHiddenPaths.insert(targetURL.path)
+            let mod = (try? targetURL.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+            let bytes = measureSize(of: targetURL, isDirectory: isDir.boolValue, control: control)
+            associated.append(AppAssociatedItem(
+                url: targetURL,
+                category: .homeHidden,
+                bytes: bytes,
+                modified: mod,
+                isDirectory: isDir.boolValue
+            ))
+        }
+
+        // 2. Automatic exact match against ~/.<token> (excluding OS-critical dotfiles like .ssh/.zshrc)
         for hidden in homeHiddenEntries where !control.isCancelled {
             let lower = hidden.name.lowercased()
-            if protectedHomeHiddenNames.contains(lower) { continue }
+            if osCriticalHomeHidden.contains(lower) { continue }
+            if seenHiddenPaths.contains(hidden.url.path) { continue }
             let withoutDot = String(lower.dropFirst())
-            if withoutDot.count >= 4 && (exactNames.contains(withoutDot) || (lowerBundleID != nil && withoutDot == lowerBundleID)) {
+            if withoutDot.count >= 3 && (dotTokens.contains(withoutDot) || (lowerBundleID != nil && withoutDot == lowerBundleID)) {
+                seenHiddenPaths.insert(hidden.url.path)
                 let bytes = measureSize(of: hidden.url, isDirectory: hidden.isDirectory, control: control)
                 associated.append(AppAssociatedItem(
                     url: hidden.url,
@@ -573,6 +656,25 @@ enum AppUninstallerScanner {
                     isDirectory: hidden.isDirectory
                 ))
             }
+        }
+
+        // 3. Automatic match against ~/.config/<token>
+        let xdgConfigDir = home.appendingPathComponent(".config", isDirectory: true)
+        for token in dotTokens where token.count >= 3 && !control.isCancelled {
+            let candidate = xdgConfigDir.appendingPathComponent(token).standardizedFileURL
+            if seenHiddenPaths.contains(candidate.path) { continue }
+            var isDir: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: candidate.path, isDirectory: &isDir) else { continue }
+            seenHiddenPaths.insert(candidate.path)
+            let mod = (try? candidate.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+            let bytes = measureSize(of: candidate, isDirectory: isDir.boolValue, control: control)
+            associated.append(AppAssociatedItem(
+                url: candidate,
+                category: .homeHidden,
+                bytes: bytes,
+                modified: mod,
+                isDirectory: isDir.boolValue
+            ))
         }
 
         // Keep appBundle first, sort leftovers by size descending
@@ -627,12 +729,40 @@ enum AppUninstallerScanner {
             URL(fileURLWithPath: "/System/Applications", isDirectory: true),
             URL(fileURLWithPath: "/System/Applications/Utilities", isDirectory: true),
             URL(fileURLWithPath: "/System/Library/CoreServices", isDirectory: true),
+            URL(fileURLWithPath: "/opt/homebrew/Caskroom", isDirectory: true),
+            URL(fileURLWithPath: "/usr/local/Caskroom", isDirectory: true),
             home.appendingPathComponent("Applications", isDirectory: true)
         ]
 
         var index = InstalledTokenIndex()
         var appURLs: [URL] = []
 
+        func registerAppTokens(name: String?, bundleID: String?) {
+            if let raw = name?.lowercased().trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+                index.names.insert(raw)
+                index.names.insert(raw.replacingOccurrences(of: " ", with: ""))
+                for tok in raw.components(separatedBy: CharacterSet(charactersIn: " .-_/")) where tok.count >= 3 && !genericNames.contains(tok) {
+                    index.productTokens.insert(tok)
+                }
+            }
+            if let bid = bundleID?.lowercased().trimmingCharacters(in: .whitespacesAndNewlines), !bid.isEmpty {
+                index.bundleIDs.insert(bid)
+                let parts = bid.split(separator: ".").map(String.init)
+                for part in parts.dropFirst() where part.count >= 3 && !genericNames.contains(part) {
+                    index.productTokens.insert(part)
+                }
+            }
+        }
+
+        // 1. Include all currently running applications (guaranteed in use!)
+        for running in NSWorkspace.shared.runningApplications {
+            registerAppTokens(name: running.localizedName, bundleID: running.bundleIdentifier)
+            if let url = running.bundleURL {
+                appURLs.append(url)
+            }
+        }
+
+        // 2. Scan installed app directories (up to 2 levels deep)
         for root in roots {
             guard let children = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) else { continue }
             for child in children {
@@ -647,28 +777,27 @@ enum AppUninstallerScanner {
             }
         }
 
+        // 3. Extract metadata + executable name + embedded LoginItems helpers
+        var seenAppPaths = Set<String>()
         for appURL in appURLs {
+            let stdPath = appURL.standardizedFileURL.path
+            guard seenAppPaths.insert(stdPath).inserted else { continue }
             let meta = readAppMetadata(at: appURL)
-            let stem = appURL.deletingPathExtension().lastPathComponent.lowercased()
-            index.names.insert(stem)
-            index.names.insert(stem.replacingOccurrences(of: " ", with: ""))
-            if let bName = meta.bundleName?.lowercased(), !bName.isEmpty {
-                index.names.insert(bName)
-                index.names.insert(bName.replacingOccurrences(of: " ", with: ""))
+            let stem = appURL.deletingPathExtension().lastPathComponent
+            registerAppTokens(name: stem, bundleID: meta.bundleID)
+            registerAppTokens(name: meta.bundleName, bundleID: nil)
+            registerAppTokens(name: meta.displayName, bundleID: nil)
+            if let plistData = try? Data(contentsOf: appURL.appendingPathComponent("Contents/Info.plist")),
+               let dict = try? PropertyListSerialization.propertyList(from: plistData, format: nil) as? [String: Any],
+               let execName = dict["CFBundleExecutable"] as? String {
+                registerAppTokens(name: execName, bundleID: nil)
             }
-            if let dName = meta.displayName?.lowercased(), !dName.isEmpty {
-                index.names.insert(dName)
-                index.names.insert(dName.replacingOccurrences(of: " ", with: ""))
-            }
-            if let bid = meta.bundleID?.lowercased(), !bid.isEmpty {
-                index.bundleIDs.insert(bid)
-                let parts = bid.split(separator: ".").map(String.init)
-                if parts.count >= 2 {
-                    let vendor = parts[1]
-                    if vendor.count >= 3 { index.productTokens.insert(vendor) }
-                }
-                if let last = parts.last, last.count >= 3 {
-                    index.productTokens.insert(last)
+            // Also register embedded LoginItems helper bundle IDs
+            let loginItemsDir = appURL.appendingPathComponent("Contents/Library/LoginItems", isDirectory: true)
+            if let helpers = try? fm.contentsOfDirectory(at: loginItemsDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
+                for helper in helpers where helper.pathExtension.lowercased() == "app" {
+                    let hMeta = readAppMetadata(at: helper)
+                    registerAppTokens(name: helper.deletingPathExtension().lastPathComponent, bundleID: hMeta.bundleID)
                 }
             }
         }
@@ -689,21 +818,22 @@ enum AppUninstallerScanner {
         if protectedLibraryNames.contains(base) || protectedLibraryNames.contains(lower) {
             return true
         }
-        // Check exact or prefix match against installed bundle IDs
+        // Check exact or prefix/suffix match against installed bundle IDs
         for bid in installedTokens.bundleIDs {
             if base == bid || base.hasPrefix(bid + ".") || base.hasPrefix("group." + bid) || base.hasSuffix("." + bid) || base.contains("." + bid + ".") {
                 return true
             }
         }
-        // Check exact match against installed app names or vendor/product tokens
+        // Check exact match against installed app names
         let compact = base.replacingOccurrences(of: " ", with: "")
         if installedTokens.names.contains(base) || installedTokens.names.contains(compact) {
             return true
         }
-        // Reverse-DNS entry like `com.vendor.product` or `TEAMID.com.vendor.product`
-        let parts = base.split(separator: ".").map(String.init)
-        for part in parts where part.count >= 4 {
-            if installedTokens.names.contains(part) || installedTokens.productTokens.contains(part) {
+        // Split on `.`, `-`, `_`, and whitespace so entries like `tencent-meeting`, `WeChat_Data`,
+        // `TEAMID.com.vendor.product`, or `Code Helper` match installed apps & vendors accurately.
+        let tokens = base.components(separatedBy: CharacterSet(charactersIn: ".-_ ")).filter { !$0.isEmpty }
+        for token in tokens where token.count >= 3 {
+            if protectedLibraryNames.contains(token) || installedTokens.names.contains(token) || installedTokens.productTokens.contains(token) {
                 return true
             }
         }
