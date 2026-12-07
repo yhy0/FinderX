@@ -52,7 +52,6 @@ enum FinderTagStore {
     ]
 
     static let catalogChanged = Notification.Name("FinderX.TagCatalogChanged")
-    private static let customTagsKey = "FinderX.KnownCustomTags"
     private static var cachedTags: [FinderTag]?
 
     static func allTags(forceReload: Bool = false) -> [FinderTag] {
@@ -62,7 +61,7 @@ enum FinderTagStore {
         let loaded = loadSystemFinderTags()
         let systemTags = loaded.isEmpty ? standardTags : loaded
         let systemNames = Set(systemTags.map(\.name))
-        let custom = (UserDefaults.standard.stringArray(forKey: customTagsKey) ?? [])
+        let custom = AppStorage.knownCustomTags
             .filter { !systemNames.contains($0) }.map { FinderTag(name: $0, colorIndex: 0) }
         let result = systemTags + custom
         cachedTags = result
@@ -164,8 +163,7 @@ enum FinderTagStore {
         let known = Set(allTags().map(\.name))
         let newTags = added.filter { !known.contains($0) }
         guard !newTags.isEmpty else { return }
-        let previous = UserDefaults.standard.stringArray(forKey: customTagsKey) ?? []
-        UserDefaults.standard.set(previous + newTags, forKey: customTagsKey)
+        AppStorage.knownCustomTags = AppStorage.knownCustomTags + newTags
         cachedTags = nil
         NotificationCenter.default.post(name: catalogChanged, object: nil)
     }

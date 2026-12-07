@@ -478,18 +478,6 @@ enum AppUninstallerScanner {
         let modified: Date?
     }
 
-    private final class LockedCounter: @unchecked Sendable {
-        private let lock = NSLock()
-        private var value = 0
-        func next() -> Int {
-            lock.lock()
-            let cur = value
-            value += 1
-            lock.unlock()
-            return cur
-        }
-    }
-
     private static func buildLibraryCatalog(home: URL) -> [CatalogEntry] {
         let fm = FileManager.default
         var entries: [CatalogEntry] = []

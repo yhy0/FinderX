@@ -1,0 +1,262 @@
+import AppKit
+import Foundation
+import QuartzCore
+
+/// Reusable capacity / share progress bar with automatic warning color thresholds.
+final class VolumeCapacityBar: NSView {
+    var fraction: Double = 0 { didSet { needsDisplay = true } }
+    var isEmphasized: Bool = false { didSet { if oldValue != isEmphasized { needsDisplay = true } } }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let radius = bounds.height / 2
+        let trackColor = isEmphasized
+            ? NSColor.white.withAlphaComponent(0.28)
+            : NSColor.secondaryLabelColor.withAlphaComponent(0.18)
+        trackColor.setFill()
+        NSBezierPath(roundedRect: bounds, xRadius: radius, yRadius: radius).fill()
+        guard fraction > 0 else { return }
+        let clamped = min(1, max(0, fraction))
+        let fill = NSRect(x: bounds.minX, y: bounds.minY, width: max(bounds.height, bounds.width * clamped), height: bounds.height)
+        let color: NSColor
+        if isEmphasized {
+            color = NSColor.white.withAlphaComponent(0.92)
+        } else if clamped >= 0.90 {
+            color = .systemRed
+        } else if clamped >= 0.80 {
+            color = .systemOrange
+        } else {
+            color = .controlAccentColor
+        }
+        color.setFill()
+        NSBezierPath(roundedRect: fill, xRadius: radius, yRadius: radius).fill()
+    }
+}
+
+/// Adaptive light/dark rounded card container shared across Space Cleanup, App Uninstaller, and Orphan Leftovers views.
+final class SpaceRoundedCardView: NSView {
+    private let cornerRadius: CGFloat
+    private let showsBorder: Bool
+
+    init(cornerRadius: CGFloat = 10, showsBorder: Bool = true) {
+        self.cornerRadius = cornerRadius
+        self.showsBorder = showsBorder
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.cornerRadius = cornerRadius
+        layer?.masksToBounds = true
+        layer?.borderWidth = showsBorder ? 1 : 0
+        updateColors()
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateColors()
+    }
+
+    private func updateColors() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            layer?.backgroundColor = NSColor.controlBackgroundColor.withAlphaComponent(isDark ? 0.30 : 0.45).cgColor
+            if showsBorder {
+                layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.55).cgColor
+            }
+        }
+    }
+}
+
+/// Spacedrive-inspired pill button shared across Space Cleanup, App Uninstaller, and Desktop Widgets.
+final class SpacePillButton: NSButton {
+    enum Tone {
+        case subtle
+        case accent
+        case destructive
+    }
+
+    var tone: Tone {
+        didSet { updateStyle() }
+    }
+
+    private var isHovered = false {
+        didSet { if oldValue != isHovered { updateStyle() } }
+    }
+    private var trackingRef: NSTrackingArea?
+
+    override var isEnabled: Bool {
+        didSet { updateStyle() }
+    }
+
+    override var title: String {
+        didSet {
+            updateStyle()
+            invalidateIntrinsicContentSize()
+        }
+    }
+
+    init(title: String = "", symbol: String? = nil, tone: Tone = .subtle) {
+        self.tone = tone
+        super.init(frame: .zero)
+        self.isBordered = false
+        self.bezelStyle = .inline
+        self.font = .systemFont(ofSize: 11.5, weight: .medium)
+        self.imagePosition = symbol != nil ? .imageLeading : .noImage
+        self.imageHugsTitle = true
+        self.wantsLayer = true
+        self.layer?.cornerRadius = 7
+        self.layer?.borderWidth = 1
+        self.title = title
+        if let symbol {
+            setSymbol(symbol)
+        }
+        self.translatesAutoresizingMaskIntoConstraints = false
+        self.heightAnchor.constraint(equalToConstant: 26).isActive = true
+        updateStyle()
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    func setSymbol(_ name: String) {
+        let cfg = NSImage.SymbolConfiguration(pointSize: 11, weight: .medium)
+        self.image = NSImage(systemSymbolName: name, accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
+        self.imagePosition = .imageLeading
+        updateStyle()
+    }
+
+    override var intrinsicContentSize: NSSize {
+        let base = super.intrinsicContentSize
+        let horizontalPad: CGFloat = (image != nil) ? 18 : 16
+        return NSSize(width: max(base.width + horizontalPad, 30), height: 26)
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingRef { removeTrackingArea(existing) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingRef = area
+    }
+
+    override func mouseEntered(with event: NSEvent) { isHovered = true }
+    override func mouseExited(with event: NSEvent) { isHovered = false }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateStyle()
+    }
+
+    private func updateStyle() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            let fg: NSColor
+            let bg: NSColor
+            let border: NSColor
+
+            if !isEnabled {
+                fg = NSColor.labelColor.withAlphaComponent(0.32)
+                bg = NSColor.labelColor.withAlphaComponent(isDark ? 0.04 : 0.03)
+                border = NSColor.separatorColor.withAlphaComponent(0.30)
+            } else {
+                switch tone {
+                case .subtle:
+                    fg = .labelColor
+                    bg = NSColor.labelColor.withAlphaComponent(isHovered ? (isDark ? 0.14 : 0.10) : (isDark ? 0.075 : 0.055))
+                    border = NSColor.separatorColor.withAlphaComponent(isHovered ? 0.75 : 0.48)
+                case .accent:
+                    fg = isDark ? NSColor.white : NSColor.controlAccentColor
+                    bg = NSColor.controlAccentColor.withAlphaComponent(isHovered ? (isDark ? 0.36 : 0.22) : (isDark ? 0.24 : 0.14))
+                    border = NSColor.controlAccentColor.withAlphaComponent(isHovered ? 0.65 : 0.42)
+                case .destructive:
+                    fg = .white
+                    bg = NSColor.systemRed.withAlphaComponent(isHovered ? 0.98 : 0.86)
+                    border = NSColor.systemRed.withAlphaComponent(isHovered ? 1.0 : 0.90)
+                }
+            }
+
+            CATransaction.begin()
+            CATransaction.setAnimationDuration(0.14)
+            CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeOut))
+            layer?.backgroundColor = bg.cgColor
+            layer?.borderColor = border.cgColor
+            CATransaction.commit()
+            contentTintColor = fg
+            let weight: NSFont.Weight = (tone == .destructive || tone == .accent) ? .semibold : .medium
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: 11.5, weight: weight),
+                .foregroundColor: fg
+            ]
+            attributedTitle = NSAttributedString(string: title, attributes: attrs)
+        }
+    }
+}
+
+/// Compact pill status badge cell used in tables across Space Cleanup, App Uninstaller, and Orphan Leftovers.
+final class SpaceStatusBadgeCell: NSTableCellView {
+    private let pill = NSView()
+    private let label = NSTextField(labelWithString: "")
+    private var badgeColor: NSColor = .secondaryLabelColor
+
+    override var backgroundStyle: NSView.BackgroundStyle {
+        didSet { updateColors() }
+    }
+
+    init() {
+        super.init(frame: .zero)
+        pill.wantsLayer = true
+        pill.layer?.cornerRadius = 5
+        pill.layer?.borderWidth = 0.75
+        pill.translatesAutoresizingMaskIntoConstraints = false
+
+        label.font = .systemFont(ofSize: 10.5, weight: .semibold)
+        label.lineBreakMode = .byTruncatingTail
+        label.translatesAutoresizingMaskIntoConstraints = false
+
+        pill.addSubview(label)
+        addSubview(pill)
+        NSLayoutConstraint.activate([
+            label.leadingAnchor.constraint(equalTo: pill.leadingAnchor, constant: 6),
+            label.trailingAnchor.constraint(equalTo: pill.trailingAnchor, constant: -6),
+            label.topAnchor.constraint(equalTo: pill.topAnchor, constant: 2),
+            label.bottomAnchor.constraint(equalTo: pill.bottomAnchor, constant: -2),
+
+            pill.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 2),
+            pill.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -2),
+            pill.centerYAnchor.constraint(equalTo: centerYAnchor)
+        ])
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    func configure(text: String, color: NSColor, tooltip: String?) {
+        label.stringValue = text
+        badgeColor = color
+        toolTip = tooltip
+        updateColors()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateColors()
+    }
+
+    private func updateColors() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let isEmphasized = (backgroundStyle == .emphasized)
+            if isEmphasized {
+                pill.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.20).cgColor
+                pill.layer?.borderColor = NSColor.white.withAlphaComponent(0.35).cgColor
+                label.textColor = .white
+            } else {
+                let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+                pill.layer?.backgroundColor = badgeColor.withAlphaComponent(isDark ? 0.18 : 0.12).cgColor
+                pill.layer?.borderColor = badgeColor.withAlphaComponent(isDark ? 0.36 : 0.28).cgColor
+                label.textColor = badgeColor
+            }
+        }
+    }
+}

@@ -78,13 +78,7 @@ final class FileUndoHistory {
     }
 
     private func showError(_ message: String, in owner: NSWindow?) {
-        let alert = NSAlert()
-        alert.messageText = L("检查撤销结果", "Review Undo Results")
-        alert.informativeText = message
-        if let owner, owner.isVisible, owner.attachedSheet == nil {
-            alert.beginSheetModal(for: owner, completionHandler: nil)
-        } else {
-            alert.runModal()
-        }
+        let targetWindow = (owner?.isVisible == true) ? owner : nil
+        AlertPresenter.showWarning(title: L("检查撤销结果", "Review Undo Results"), message: message, in: targetWindow)
     }
 }

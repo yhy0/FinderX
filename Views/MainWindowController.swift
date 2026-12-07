@@ -76,69 +76,16 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
     }
 
     private func setupSplitView() {
-        let sidebarItem = NSSplitViewItem(sidebarWithViewController: sidebarVC)
-        sidebarItem.minimumThickness = 188
-        sidebarItem.maximumThickness = FileWindowSizing.maximumSidebarWidth
-        sidebarItem.canCollapse = true
-
-        let gridItem = NSSplitViewItem(viewController: tabHostVC)
-        gridItem.minimumThickness = 620
-        gridItem.titlebarSeparatorStyle = .automatic
-        if #available(macOS 26, *),
-           gridItem.responds(to: NSSelectorFromString("setAutomaticallyAdjustsSafeAreaInsets:")) {
-            gridItem.setValue(true, forKey: "automaticallyAdjustsSafeAreaInsets")
-        }
-
-        rootSplitVC.addSplitViewItem(sidebarItem)
-        rootSplitVC.addSplitViewItem(gridItem)
+        rootSplitVC.addSplitViewItem(WindowChromeHelper.makeSidebarSplitItem(sidebarVC: sidebarVC))
+        rootSplitVC.addSplitViewItem(WindowChromeHelper.makeContentSplitItem(viewController: tabHostVC, minimumThickness: 620))
         workspaceInspector.attach(to: rootSplitVC)
-        sidebarVC.onShowSpace = { [weak self] url in
-            self?.tabHostVC.showSpaceTab(for: url)
-        }
-
-        sidebarVC.onSelectURL = { [weak self] url in
-            self?.tabHostVC.switchToWorkspace()
-            self?.quadGridVC.activePane.navigate(to: url)
-            self?.quadGridVC.activePane.focusTable()
-        }
-
-        sidebarVC.onSelectRecents = { [weak self] in
-            self?.tabHostVC.switchToWorkspace()
-            self?.quadGridVC.activePane.showRecents()
-            self?.quadGridVC.activePane.focusTable()
-        }
-
-        sidebarVC.onSelectTag = { [weak self] tag in
-            self?.tabHostVC.switchToWorkspace()
-            self?.quadGridVC.activePane.showFinderTag(tag)
-            self?.quadGridVC.activePane.focusTable()
-        }
-
-        sidebarVC.onOpenAirDrop = {
-            if let url = URL(string: "nwnode://domain-AirDrop") {
-                NSWorkspace.shared.open(url)
-            }
-        }
-
-        sidebarVC.onOpenTrash = {
-            FileActions.openFinderTrash()
-        }
-        sidebarVC.onTransfer = { [weak self] request in
-            self?.quadGridVC.activePane.startTransfer(request)
-        }
-
-        sidebarVC.onWillEjectVolume = { [weak self] volumeURL in
-            guard let self else { return }
-            let volPath = volumeURL.standardizedFileURL.path
-            let prefix = volPath.hasSuffix("/") ? volPath : volPath + "/"
-            let home = FileManager.default.homeDirectoryForCurrentUser
-            for pane in self.quadGridVC.visiblePanes {
-                let cur = pane.currentDirectory.standardizedFileURL.path
-                if cur == volPath || cur.hasPrefix(prefix) {
-                    pane.navigate(to: home)
-                }
-            }
-        }
+        WindowChromeHelper.wireSidebar(
+            sidebarVC,
+            onShowSpace: { [weak self] url in self?.tabHostVC.showSpaceTab(for: url) },
+            prepareForNavigation: { [weak self] in self?.tabHostVC.switchToWorkspace() },
+            targetPane: { [weak self] in self?.quadGridVC.activePane },
+            allVisiblePanes: { [weak self] in self.map { Array($0.quadGridVC.visiblePanes) } ?? [] }
+        )
 
         quadGridVC.onOpenSpaceTab = { [weak self] url in
             self?.tabHostVC.showSpaceTab(for: url)
@@ -333,46 +280,22 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
     private func makeToolbarItem(_ itemIdentifier: NSToolbarItem.Identifier) -> NSToolbarItem? {
         switch itemIdentifier {
         case ToolbarID.toggleSidebar:
-            let item = NSToolbarItem(itemIdentifier: itemIdentifier)
-            item.label = "侧边栏"
-            item.toolTip = "显示/隐藏侧边栏"
-            item.image = NSImage(systemSymbolName: "sidebar.left", accessibilityDescription: "侧边栏")
-            item.target = self
-            item.action = #selector(toggleSidebarAction)
-            item.isNavigational = true
-            return item
+            return WindowChromeHelper.makeButtonToolbarItem(
+                id: itemIdentifier, label: L("侧边栏", "Sidebar"), toolTip: L("显示/隐藏侧边栏", "Show/Hide Sidebar"),
+                symbol: "sidebar.left", target: self, action: #selector(toggleSidebarAction), isNavigational: true
+            )
 
         case ToolbarID.navHistory:
-            let item = NSToolbarItem(itemIdentifier: itemIdentifier)
-            item.label = "前进/后退"
-            navSegmented.segmentCount = 2
-            navSegmented.trackingMode = .momentary
-            navSegmented.segmentStyle = .automatic
-            navSegmented.setImage(NSImage(systemSymbolName: "chevron.left", accessibilityDescription: "后退"), forSegment: 0)
-            navSegmented.setImage(NSImage(systemSymbolName: "chevron.right", accessibilityDescription: "前进"), forSegment: 1)
-            navSegmented.setWidth(28, forSegment: 0)
-            navSegmented.setWidth(28, forSegment: 1)
-            navSegmented.setEnabled(false, forSegment: 0)
-            navSegmented.setEnabled(false, forSegment: 1)
-            navSegmented.target = self
-            navSegmented.action = #selector(navHistoryAction(_:))
-            item.view = navSegmented
-            item.isNavigational = true
-            return item
+            return WindowChromeHelper.makeNavHistoryItem(
+                id: itemIdentifier, control: navSegmented, target: self, action: #selector(navHistoryAction(_:))
+            )
 
         case ToolbarID.activeTitle:
-            let item = NSToolbarItem(itemIdentifier: itemIdentifier)
-            titleLabel.font = .systemFont(ofSize: 14, weight: .semibold)
-            titleLabel.textColor = .labelColor
-            titleLabel.lineBreakMode = .byTruncatingMiddle
-            titleLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
-            titleLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 190).isActive = true
-            item.view = titleLabel
-            return item
+            return WindowChromeHelper.makeTitleToolbarItem(id: itemIdentifier, label: titleLabel, maxWidth: 190)
 
         case ToolbarID.toggleHiddenGlobal:
             let item = NSToolbarItem(itemIdentifier: itemIdentifier)
-            item.label = "隐藏文件"
+            item.label = L("隐藏文件", "Hidden Files")
             item.target = self
             item.action = #selector(toggleHiddenGlobalAction)
             self.hiddenToolbarItem = item
@@ -380,86 +303,56 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
             return item
 
         case ToolbarID.copyPath:
-            let item = NSToolbarItem(itemIdentifier: itemIdentifier)
-            item.label = "复制路径"
-            item.toolTip = "复制选中项或当前目录路径 (⌥⌘C)"
-            item.image = NSImage(systemSymbolName: "link", accessibilityDescription: "复制路径")
-            item.target = self
-            item.action = #selector(copyPathAction)
-            return item
+            return WindowChromeHelper.makeButtonToolbarItem(
+                id: itemIdentifier, label: L("复制路径", "Copy Path"),
+                toolTip: L("复制选中项或当前目录路径 (⌥⌘C)", "Copy Selected or Current Path (⌥⌘C)"),
+                symbol: "link", target: self, action: #selector(copyPathAction)
+            )
 
         case ToolbarID.openTerminal:
-            let item = NSToolbarItem(itemIdentifier: itemIdentifier)
-            item.label = "终端"
-            item.toolTip = "在终端中打开当前分区目录 (⌘T)"
-            item.image = NSImage(systemSymbolName: "terminal", accessibilityDescription: "在终端中打开")
-            item.target = self
-            item.action = #selector(openTerminalAction)
-            return item
+            return WindowChromeHelper.makeButtonToolbarItem(
+                id: itemIdentifier, label: L("终端", "Terminal"),
+                toolTip: L("在终端中打开当前分区目录 (⌘T)", "Open in Terminal (⌘T)"),
+                symbol: "terminal", target: self, action: #selector(openTerminalAction)
+            )
 
         case ToolbarID.openEditor:
-            let item = NSToolbarItem(itemIdentifier: itemIdentifier)
-            item.label = "在编辑器打开"
-            item.toolTip = "在编辑器中打开选中项或当前目录 (⌘E)"
-            item.image = NSImage(systemSymbolName: "square.and.pencil", accessibilityDescription: "在编辑器打开")
-            item.target = self
-            item.action = #selector(openEditorAction)
-            return item
+            return WindowChromeHelper.makeButtonToolbarItem(
+                id: itemIdentifier, label: L("在编辑器打开", "Open in Editor"),
+                toolTip: L("在编辑器中打开选中项或当前目录 (⌘E)", "Open in Editor (⌘E)"),
+                symbol: "square.and.pencil", target: self, action: #selector(openEditorAction)
+            )
 
         case ToolbarID.newFolder:
-            let item = NSToolbarItem(itemIdentifier: itemIdentifier)
-            item.label = "新建"
-            item.toolTip = "在当前分区新建文件夹 (⌘N)"
-            item.image = NSImage(systemSymbolName: "folder.badge.plus", accessibilityDescription: "新建文件夹")
-            item.target = self
-            item.action = #selector(newFolderAction)
-            return item
+            return WindowChromeHelper.makeButtonToolbarItem(
+                id: itemIdentifier, label: L("新建", "New Folder"),
+                toolTip: L("在当前分区新建文件夹 (⌘N)", "New Folder (⌘N)"),
+                symbol: "folder.badge.plus", target: self, action: #selector(newFolderAction)
+            )
 
         case ToolbarID.sortMenu:
-            let item = NSMenuToolbarItem(itemIdentifier: itemIdentifier)
-            item.label = "排序"
-            item.toolTip = "当前分区排序方式"
-            item.image = NSImage(systemSymbolName: "arrow.up.arrow.down", accessibilityDescription: "排序")
-            item.showsIndicator = false
-            let menu = NSMenu()
-            for col in FileSortColumn.allCases {
-                let mi = NSMenuItem(title: "按\(col.title)排序", action: #selector(sortColumnToolbarAction(_:)), keyEquivalent: "")
-                mi.target = self
-                mi.representedObject = col
-                menu.addItem(mi)
-            }
-            menu.addItem(.separator())
-            let toggleDir = NSMenuItem(title: "切换升序 / 降序", action: #selector(toggleSortOrderAction), keyEquivalent: "")
-            toggleDir.target = self
-            menu.addItem(toggleDir)
-            item.menu = menu
-            return item
+            return WindowChromeHelper.makeSortMenuItem(
+                id: itemIdentifier, target: self,
+                sortColumnAction: #selector(sortColumnToolbarAction(_:)),
+                toggleOrderAction: #selector(toggleSortOrderAction)
+            )
 
         case ToolbarID.inspector:
-            let item = NSToolbarItem(itemIdentifier: itemIdentifier)
-            item.label = L("检查器", "Inspector")
-            item.toolTip = workspaceInspector.button.toolTip
-            item.view = workspaceInspector.button
-            item.visibilityPriority = .high
-            return item
+            return WindowChromeHelper.makeInspectorItem(id: itemIdentifier, inspector: workspaceInspector)
 
         case ToolbarID.spotlightSearch:
-            let item = NSToolbarItem(itemIdentifier: itemIdentifier)
-            item.label = "聚焦搜索"
-            item.toolTip = "聚焦搜索（全局或按分区搜索文件名/内容，⇧⌘F）"
-            item.image = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: "聚焦搜索")
-            item.target = self
-            item.action = #selector(openSpotlightSearchAction)
-            return item
+            return WindowChromeHelper.makeButtonToolbarItem(
+                id: itemIdentifier, label: L("聚焦搜索", "Spotlight Search"),
+                toolTip: L("聚焦搜索（全局或按分区搜索文件名/内容，⇧⌘F）", "Spotlight Search (⇧⌘F)"),
+                symbol: "magnifyingglass", target: self, action: #selector(openSpotlightSearchAction)
+            )
 
         case ToolbarID.trashSelected:
-            let item = NSToolbarItem(itemIdentifier: itemIdentifier)
-            item.label = "废纸篓"
-            item.toolTip = "将选中项移到废纸篓 (⌘⌫)"
-            item.image = NSImage(systemSymbolName: "trash", accessibilityDescription: "移到废纸篓")
-            item.target = self
-            item.action = #selector(trashSelectedAction)
-            return item
+            return WindowChromeHelper.makeButtonToolbarItem(
+                id: itemIdentifier, label: L("废纸篓", "Trash"),
+                toolTip: L("将选中项移到废纸篓 (⌘⌫)", "Move Selected to Trash (⌘⌫)"),
+                symbol: "trash", target: self, action: #selector(trashSelectedAction)
+            )
 
         case ToolbarID.equalSplit:
             let item = NSMenuToolbarItem(itemIdentifier: itemIdentifier)
@@ -632,7 +525,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
             return
         }
         let paneNames = quadGridVC.layout.paneTitles
-        let activeDir = quadGridVC.activePane.currentDirectory
+        let activeDir = tabHostVC.activeFilePane.currentDirectory
 
         var scopes: [SearchScopeOption] = [
             SearchScopeOption(title: L("全局", "Global"), subtitle: L("Spotlight 已索引的本地位置", "Local locations indexed by Spotlight"), scopeURL: nil),
@@ -661,7 +554,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
 
         spotlightPanel.onNavigateToURL = { [weak self] url, isDir in
             guard let self = self else { return }
-            let pane = self.quadGridVC.activePane
+            let pane = self.tabHostVC.activeFilePane
             if isDir {
                 pane.navigate(to: url)
             } else {

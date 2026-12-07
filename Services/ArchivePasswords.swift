@@ -138,32 +138,27 @@ enum ArchivePasswords {
 final class ArchivePasswordPreferences {
     static let shared = ArchivePasswordPreferences()
 
-    private let defaults = UserDefaults.standard
-
-    private enum Keys {
-        static let autoTryPasswordBook = "FinderX.archive.autoTryPasswordBook"
-        static let autoSaveDecryptionPassword = "FinderX.archive.autoSaveDecryptionPassword"
-    }
+    private let defaults = AppStorage.defaults
 
     private init() {
         defaults.register(defaults: [
-            Keys.autoTryPasswordBook: true,
-            Keys.autoSaveDecryptionPassword: true
+            AppStorageKeys.autoTryPasswordBook: true,
+            AppStorageKeys.autoSaveDecryptionPassword: true
         ])
     }
 
     var autoTryPasswordBook: Bool {
-        get { defaults.bool(forKey: Keys.autoTryPasswordBook) }
+        get { defaults.bool(forKey: AppStorageKeys.autoTryPasswordBook) }
         set {
-            defaults.set(newValue, forKey: Keys.autoTryPasswordBook)
+            defaults.set(newValue, forKey: AppStorageKeys.autoTryPasswordBook)
             NotificationCenter.default.post(name: .archivePasswordPreferencesDidChange, object: nil)
         }
     }
 
     var autoSaveDecryptionPassword: Bool {
-        get { defaults.bool(forKey: Keys.autoSaveDecryptionPassword) }
+        get { defaults.bool(forKey: AppStorageKeys.autoSaveDecryptionPassword) }
         set {
-            defaults.set(newValue, forKey: Keys.autoSaveDecryptionPassword)
+            defaults.set(newValue, forKey: AppStorageKeys.autoSaveDecryptionPassword)
             NotificationCenter.default.post(name: .archivePasswordPreferencesDidChange, object: nil)
         }
     }

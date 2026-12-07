@@ -69,23 +69,14 @@ enum DesktopOrganizer {
         }
 
         static func classify(url: URL) -> Category {
-            let ext = url.pathExtension.lowercased()
-            if ["png", "jpg", "jpeg", "heic", "heif", "webp", "gif", "svg", "tiff", "tif", "bmp", "ico", "psd", "raw", "dng", "avif"].contains(ext) {
-                return .images
+            switch FileTypeCategory.classify(url: url) {
+            case .images: return .images
+            case .documents: return .documents
+            case .video, .audio: return .media
+            case .archives: return .archives
+            case .code: return .code
+            case .others: return .others
             }
-            if ["pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "md", "markdown", "rtf", "rtfd", "csv", "pages", "numbers", "key", "epub"].contains(ext) {
-                return .documents
-            }
-            if ["mp4", "mov", "m4v", "mkv", "avi", "webm", "mp3", "m4a", "wav", "flac", "aac", "ogg", "aiff"].contains(ext) {
-                return .media
-            }
-            if ["zip", "tar", "gz", "tgz", "bz2", "xz", "zst", "7z", "rar", "dmg", "pkg", "iso"].contains(ext) {
-                return .archives
-            }
-            if ["swift", "py", "js", "jsx", "ts", "tsx", "go", "rs", "c", "cpp", "cc", "h", "hpp", "java", "kt", "rb", "php", "sh", "zsh", "json", "yaml", "yml", "toml", "xml", "sql", "html", "css", "scss"].contains(ext) {
-                return .code
-            }
-            return .others
         }
     }
 

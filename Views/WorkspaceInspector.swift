@@ -185,18 +185,11 @@ private struct MediaMetadata: Equatable {
 }
 
 private enum MediaMetadataLoader {
-    private static let imageExtensions: Set<String> = [
-        "png", "jpg", "jpeg", "heic", "heif", "webp", "gif", "tiff", "tif", "bmp", "ico", "icns", "psd", "dng", "raw", "avif"
-    ]
-    private static let avExtensions: Set<String> = [
-        "mp4", "mov", "m4v", "mkv", "avi", "webm", "mts", "m2ts", "mp3", "m4a", "wav", "aiff", "aif", "flac", "aac", "ogg", "opus"
-    ]
-
     static func load(for item: FileItem, completion: @escaping @MainActor (MediaMetadata?) -> Void) -> (() -> Void)? {
         guard !item.isDirectory, !item.isSymlink else { return nil }
         let ext = item.url.pathExtension.lowercased()
-        let isImage = imageExtensions.contains(ext)
-        let isAV = avExtensions.contains(ext)
+        let isImage = FileTypeCategory.imageExtensions.contains(ext)
+        let isAV = FileTypeCategory.avExtensions.contains(ext)
         guard isImage || isAV else { return nil }
 
         let control = FileOperationCancellation()

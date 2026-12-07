@@ -33,10 +33,10 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
     var onWillEjectVolume: ((URL) -> Void)?
     var onTransfer: ((FileTransferRequest) -> Void)?
 
-    private static let customBookmarksKey = "FinderX.CustomSidebarBookmarks"
-    private static let favoriteOrderKey = "FinderX.SidebarFavoriteOrder"
-    private static let hiddenFavoritesKey = "FinderX.HiddenFinderFavorites"
-    private static let collapsedSectionsKey = "FinderX.CollapsedSidebarSections"
+    private static let customBookmarksKey = AppStorageKeys.customSidebarBookmarks
+    private static let favoriteOrderKey = AppStorageKeys.sidebarFavoriteOrder
+    private static let hiddenFavoritesKey = AppStorageKeys.hiddenFinderFavorites
+    private static let collapsedSectionsKey = AppStorageKeys.collapsedSidebarSections
     private static let favoriteRowPasteboardType = NSPasteboard.PasteboardType("com.local.FinderX.sidebarFavoriteRow")
     private static let hoverTransferDelay: TimeInterval = 1.0
 
@@ -81,7 +81,7 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        if let saved = UserDefaults.standard.stringArray(forKey: Self.collapsedSectionsKey) {
+        if let saved = AppStorage.collapsedSidebarSections {
             collapsedSections = Set(saved)
         }
         setupTable()
@@ -187,7 +187,7 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
         } else {
             collapsedSections.insert(section.rawValue)
         }
-        UserDefaults.standard.set(Array(collapsedSections), forKey: Self.collapsedSectionsKey)
+        AppStorage.collapsedSidebarSections = Array(collapsedSections)
         reloadLocations()
     }
 
@@ -227,7 +227,7 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
             let icloudURL = home.appendingPathComponent("Library/Mobile Documents/com~apple~CloudDocs").standardizedFileURL
             if fm.fileExists(atPath: icloudURL.path) {
                 addedLocationPaths.insert(icloudURL.path)
-                items.append(.location(title: "iCloud 云盘", url: icloudURL, isFavorite: false, isCustom: false, symbolFallback: "icloud"))
+                items.append(.location(title: L("iCloud 云盘", "iCloud Drive"), url: icloudURL, isFavorite: false, isCustom: false, symbolFallback: "icloud"))
             }
 
             let cloudStorageDir = home.appendingPathComponent("Library/CloudStorage")
@@ -403,13 +403,13 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
             }
         } else {
             let defaults: [(String, URL, String?)] = [
-                ("应用程序", URL(fileURLWithPath: "/Applications"), "app.badge"),
-                ("桌面", home.appendingPathComponent("Desktop"), "menubar.dock.rectangle"),
-                ("文稿", home.appendingPathComponent("Documents"), "doc"),
-                ("Downloads", home.appendingPathComponent("Downloads"), "arrow.down.circle"),
-                ("影片", home.appendingPathComponent("Movies"), "film"),
-                ("音乐", home.appendingPathComponent("Music"), "music.note"),
-                ("图片", home.appendingPathComponent("Pictures"), "photo")
+                (L("应用程序", "Applications"), URL(fileURLWithPath: "/Applications"), "app.badge"),
+                (L("桌面", "Desktop"), home.appendingPathComponent("Desktop"), "menubar.dock.rectangle"),
+                (L("文稿", "Documents"), home.appendingPathComponent("Documents"), "doc"),
+                (L("下载", "Downloads"), home.appendingPathComponent("Downloads"), "arrow.down.circle"),
+                (L("影片", "Movies"), home.appendingPathComponent("Movies"), "film"),
+                (L("音乐", "Music"), home.appendingPathComponent("Music"), "music.note"),
+                (L("图片", "Pictures"), home.appendingPathComponent("Pictures"), "photo")
             ]
             for (title, url, sym) in defaults {
                 let std = url.standardizedFileURL
@@ -531,16 +531,16 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
         let home = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL
         let std = url.standardizedFileURL
         if std == home { return home.lastPathComponent }
-        if std.path == "/Applications" { return "应用程序" }
-        if std == home.appendingPathComponent(".Trash").standardizedFileURL { return "废纸篓" }
+        if std.path == "/Applications" { return L("应用程序", "Applications") }
+        if std == home.appendingPathComponent(".Trash").standardizedFileURL { return L("废纸篓", "Trash") }
         if std.deletingLastPathComponent().standardizedFileURL == home {
             switch std.lastPathComponent {
-            case "Desktop": return "桌面"
-            case "Documents": return "文稿"
-            case "Downloads": return "Downloads"
-            case "Movies": return "影片"
-            case "Music": return "音乐"
-            case "Pictures": return "图片"
+            case "Desktop": return L("桌面", "Desktop")
+            case "Documents": return L("文稿", "Documents")
+            case "Downloads": return L("下载", "Downloads")
+            case "Movies": return L("影片", "Movies")
+            case "Music": return L("音乐", "Music")
+            case "Pictures": return L("图片", "Pictures")
             default: break
             }
         }
@@ -757,7 +757,7 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
             currentPaths.remove(at: sourceIdx)
             if targetIdx > sourceIdx { targetIdx -= 1 }
             currentPaths.insert(draggedPath, at: targetIdx)
-            UserDefaults.standard.set(currentPaths, forKey: Self.favoriteOrderKey)
+            AppStorage.defaults.set(currentPaths, forKey: Self.favoriteOrderKey)
             reloadLocations()
             return true
         }
@@ -790,8 +790,8 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
         let dirPaths = urls.filter { isNavigableFolder($0) }.map { $0.standardizedFileURL.path }
         guard !dirPaths.isEmpty else { return false }
 
-        var custom = UserDefaults.standard.stringArray(forKey: Self.customBookmarksKey) ?? []
-        var hidden = Set(UserDefaults.standard.stringArray(forKey: Self.hiddenFavoritesKey) ?? [])
+        var custom = AppStorage.defaults.stringArray(forKey: Self.customBookmarksKey) ?? []
+        var hidden = Set(AppStorage.defaults.stringArray(forKey: Self.hiddenFavoritesKey) ?? [])
         var currentOrder = resolvedFavoriteEntries().map { $0.url.standardizedFileURL.path }
         let insertBase = favoriteRowBounds().map { min(max(row - $0.start, 0), currentOrder.count) } ?? currentOrder.count
 
@@ -818,9 +818,9 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
         }
 
         if changed {
-            UserDefaults.standard.set(custom, forKey: Self.customBookmarksKey)
-            UserDefaults.standard.set(Array(hidden), forKey: Self.hiddenFavoritesKey)
-            UserDefaults.standard.set(currentOrder, forKey: Self.favoriteOrderKey)
+            AppStorage.defaults.set(custom, forKey: Self.customBookmarksKey)
+            AppStorage.defaults.set(Array(hidden), forKey: Self.hiddenFavoritesKey)
+            AppStorage.defaults.set(currentOrder, forKey: Self.favoriteOrderKey)
             reloadLocations()
         }
         return changed
@@ -849,41 +849,19 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
     }
 
     private func confirmMoveToTrash(_ urls: [URL]) {
-        let performTrash = { [weak self] in
+        let messageText = urls.count == 1
+            ? L("确定要将“\(urls[0].lastPathComponent)”移到废纸篓吗？", "Move “\(urls[0].lastPathComponent)” to Trash?")
+            : L("确定要将这 \(urls.count) 个项目移到废纸篓吗？", "Move \(urls.count) items to Trash?")
+        AlertPresenter.confirmTrash(
+            messageText: messageText,
+            informativeText: L("文件将移入系统废纸篓，可在废纸篓中还原。", "You can restore moved items from the Trash."),
+            in: view.window
+        ) { [weak self] in
             do {
                 try FileOperations.moveToTrash(urls: urls)
             } catch {
-                let errAlert = NSAlert()
-                errAlert.alertStyle = .warning
-                errAlert.icon = NSApp.applicationIconImage
-                errAlert.messageText = L("移到废纸篓失败", "Couldn’t Move to Trash")
-                errAlert.informativeText = error.localizedDescription
-                if let window = self?.view.window {
-                    errAlert.beginSheetModal(for: window, completionHandler: nil)
-                } else {
-                    errAlert.runModal()
-                }
+                AlertPresenter.showError(title: L("移到废纸篓失败", "Couldn’t Move to Trash"), error: error, in: self?.view.window)
             }
-        }
-
-        guard AppSettings.shared.confirmBeforeTrash else {
-            performTrash()
-            return
-        }
-        let alert = NSAlert()
-        alert.icon = NSApp.applicationIconImage
-        alert.messageText = urls.count == 1
-            ? L("确定要将“\(urls[0].lastPathComponent)”移到废纸篓吗？", "Move “\(urls[0].lastPathComponent)” to Trash?")
-            : L("确定要将这 \(urls.count) 个项目移到废纸篓吗？", "Move \(urls.count) items to Trash?")
-        alert.informativeText = L("文件将移入系统废纸篓，可在废纸篓中还原。", "You can restore moved items from the Trash.")
-        alert.addButton(withTitle: L("好的", "OK"))
-        alert.addButton(withTitle: L("取消", "Cancel"))
-        if let window = view.window {
-            alert.beginSheetModal(for: window) { response in
-                if response == .alertFirstButtonReturn { performTrash() }
-            }
-        } else if alert.runModal() == .alertFirstButtonReturn {
-            performTrash()
         }
     }
 
@@ -1334,8 +1312,8 @@ extension SidebarViewController: NSMenuDelegate {
     }
 
     @objc private func contextResetFinderFavorites() {
-        UserDefaults.standard.removeObject(forKey: Self.favoriteOrderKey)
-        UserDefaults.standard.removeObject(forKey: Self.hiddenFavoritesKey)
+        AppStorage.defaults.removeObject(forKey: Self.favoriteOrderKey)
+        AppStorage.defaults.removeObject(forKey: Self.hiddenFavoritesKey)
         reloadLocations()
     }
 }

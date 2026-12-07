@@ -62,9 +62,9 @@ final class TransferWindowController: NSWindowController {
         func update(_ progress: FileTransferProgress) {
             guard !control.isCancelled else { return }
             let count = L("\(progress.processed)/\(total) 项", "\(progress.processed)/\(total) items")
-            let bytes = ByteCountFormatter.string(fromByteCount: progress.bytes, countStyle: .file)
+            let bytes = FileItem.formattedSize(progress.bytes)
             if let total = progress.totalBytes, total > 0 {
-                let size = ByteCountFormatter.string(fromByteCount: total, countStyle: .file)
+                let size = FileItem.formattedSize(total)
                 detail.stringValue = "\(count) · \(progress.currentFile) · \(bytes) / \(size)"
                 meter.isIndeterminate = false
                 meter.doubleValue = 100 * Double(progress.bytes) / Double(total)

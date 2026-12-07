@@ -25,9 +25,9 @@ final class AppUpdater {
         }
     }
 
-    private let defaults = UserDefaults.standard
-    private let checkKey = "FinderX.checkForUpdatesAutomatically"
-    private let remindedTagKey = "FinderX.lastRemindedRelease"
+    private let defaults = AppStorage.defaults
+    private let checkKey = AppStorageKeys.checkForUpdatesAutomatically
+    private let remindedTagKey = AppStorageKeys.lastRemindedRelease
     private var nextCheck: Date = .distantPast
     private var timer: Timer?
 
