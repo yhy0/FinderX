@@ -550,12 +550,7 @@ private final class InspectorContentView: NSView {
         if !item.tagNames.isEmpty { row(L("标签", "Tags"), item.tagNames.joined(separator: " · ")) }
         section(L("路径", "Path"))
         note(item.url.path)
-        let preview = makeButton(L("预览", "Preview"), #selector(previewSelection))
-        let locate = makeButton(L("在列表中定位", "Reveal in List"), #selector(revealSelection))
-        let buttons = NSStackView(views: [preview, locate])
-        buttons.spacing = 6
-        buttons.distribution = .fillEqually
-        add(buttons)
+        action(L("在列表中定位", "Reveal in List"), #selector(revealSelection))
     }
 
     private func showSelection(_ items: [FileItem], measured: [DirectorySpaceReport.Entry], isSpace: Bool) {
@@ -604,7 +599,6 @@ private final class InspectorContentView: NSView {
                 row(name, "\(tags[name]?.count ?? 0)/\(items.count)")
             }
         }
-        action(L("预览选中项", "Preview Selection"), #selector(previewSelection))
     }
 
     private func updatePreviewTarget(_ item: FileItem?) {
@@ -695,13 +689,6 @@ private final class InspectorContentView: NSView {
         else { pane?.focusSpaceEntry(entry) }
     }
 
-    @objc private func previewSelection() {
-        if let spaceTab {
-            spaceTab.previewSelected()
-        } else if let pane {
-            pane.quickLookItems(pane.selectedFileItems())
-        }
-    }
 
     @objc private func revealSelection() {
         if let spaceTab {

@@ -823,10 +823,6 @@ final class SpotlightSearchPanel: NSPanel,
         finder.target = self
         menu.addItem(finder)
 
-        let ql = NSMenuItem(title: L("快速查看 (Space)", "Quick Look (Space)"), action: #selector(ctxQuickLook), keyEquivalent: "")
-        ql.target = self
-        menu.addItem(ql)
-
         _ = first
     }
 
@@ -856,8 +852,5 @@ final class SpotlightSearchPanel: NSPanel,
         FileActions.revealInFinder(selectedResults().map(\.url))
     }
 
-    @objc private func ctxQuickLook() {
-        let items = selectedResults()
-        if !items.isEmpty { quickLook(items) }
-    }
+
 }

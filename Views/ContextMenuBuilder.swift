@@ -86,14 +86,6 @@ final class ContextMenuBuilder {
             menu.addItem(buildOpenWithItem(for: single.url, target: target))
         }
 
-        // Quick Look
-        menu.addItem(makeItem(
-            title: "快速查看",
-            symbol: "eye",
-            action: #selector(MenuActionProxy.quickLookAction),
-            target: target
-        ))
-
         menu.addItem(.separator())
 
         // Clipboard + Copy Path
@@ -560,7 +552,7 @@ private final class MenuActionProxy: NSObject {
         guard let item = items.first, let appURL = sender.representedObject as? URL else { return }
         handler?.openItem(item, withApplication: appURL)
     }
-    @objc func quickLookAction() { handler?.quickLookItems(items) }
+
     @objc func cutAction() { handler?.cutItems(items) }
     @objc func copyAction() { handler?.copyItems(items) }
     @objc func pasteAction(_ sender: NSMenuItem) {
