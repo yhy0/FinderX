@@ -440,7 +440,7 @@ final class ArchiveOperationSheet: NSObject {
         let title = action == .compress ? L("正在压缩", "Compressing") : L("正在解压", "Extracting")
         let count = activity.total > 1 ? " \(activity.index)/\(activity.total)" : ""
         if let bytes = activity.bytesWritten {
-            let size = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+            let size = FileItem.formattedSize(bytes)
             status.stringValue = title + count + L("，已写入 \(size)", ", \(size) written")
         } else {
             status.stringValue = title + count + "…"

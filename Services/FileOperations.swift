@@ -10,19 +10,19 @@ enum NewFileTemplate: CaseIterable {
 
     var menuTitle: String {
         switch self {
-        case .folder: return "文件夹"
-        case .plainText: return "文本文档 (.txt)"
-        case .markdown: return "Markdown 文档 (.md)"
-        case .shellScript: return "Shell 脚本 (.sh)"
-        case .json: return "JSON 文件 (.json)"
+        case .folder: return L("文件夹", "Folder")
+        case .plainText: return L("文本文档 (.txt)", "Plain Text (.txt)")
+        case .markdown: return L("Markdown 文档 (.md)", "Markdown (.md)")
+        case .shellScript: return L("Shell 脚本 (.sh)", "Shell Script (.sh)")
+        case .json: return L("JSON 文件 (.json)", "JSON File (.json)")
         }
     }
 
     var defaultBaseName: String {
         switch self {
-        case .folder: return "新建文件夹"
-        case .plainText: return "新建文本文档"
-        case .markdown: return "新建文档"
+        case .folder: return L("新建文件夹", "Untitled Folder")
+        case .plainText: return L("新建文本文档", "Untitled")
+        case .markdown: return L("新建文档", "Untitled")
         case .shellScript: return "script"
         case .json: return "data"
         }
@@ -312,15 +312,7 @@ enum FileOperations {
     }
 
     static func availableDiskSpaceString(for url: URL) -> String {
-        do {
-            let values = try url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey])
-            if let important = values.volumeAvailableCapacityForImportantUsage {
-                return ByteCountFormatter.string(fromByteCount: important, countStyle: .file) + " 可用"
-            } else if let cap = values.volumeAvailableCapacity {
-                return ByteCountFormatter.string(fromByteCount: Int64(cap), countStyle: .file) + " 可用"
-            }
-        } catch {}
-        return ""
+        VolumeCapacityInfo.read(for: url)?.shortFreeText ?? ""
     }
 
     static func notifyChange(in directory: URL) {

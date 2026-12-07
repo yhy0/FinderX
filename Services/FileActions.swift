@@ -102,12 +102,8 @@ enum FileActions {
             alert.informativeText = message
         }
         alert.addButton(withTitle: L("好", "OK"))
-        if let window, window.attachedSheet == nil {
-            alert.beginSheetModal(for: window)
-        } else {
-            NSApp.activate(ignoringOtherApps: true)
-            alert.runModal()
-        }
+        if window == nil { NSApp.activate(ignoringOtherApps: true) }
+        AlertPresenter.present(alert, in: window)
     }
 
     static func openFinderTrash() {
@@ -126,10 +122,10 @@ enum FileActions {
 
     static func promptToCreateItem(template: NewFileTemplate, in directory: URL) -> URL? {
         let alert = NSAlert()
-        alert.messageText = "新建\(template.menuTitle)"
-        alert.informativeText = "请输入名称："
-        alert.addButton(withTitle: "创建")
-        alert.addButton(withTitle: "取消")
+        alert.messageText = L("新建\(template.menuTitle)", "New \(template.menuTitle)")
+        alert.informativeText = L("请输入名称：", "Enter a name:")
+        alert.addButton(withTitle: L("创建", "Create"))
+        alert.addButton(withTitle: L("取消", "Cancel"))
 
         let defaultURL = FileOperations.uniqueURL(in: directory, baseName: template.defaultBaseName, ext: template.fileExtension)
         let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))

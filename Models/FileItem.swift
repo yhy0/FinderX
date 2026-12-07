@@ -55,7 +55,7 @@ struct FileItem: Equatable, Hashable {
     private static let kindCacheLock = NSLock()
 
     private static func cachedKindDescription(for url: URL, isDirectory: Bool, isPackage: Bool) -> String {
-        if isDirectory && !isPackage { return "文件夹" }
+        if isDirectory && !isPackage { return L("文件夹", "Folder") }
         let ext = url.pathExtension.lowercased()
         if !ext.isEmpty {
             kindCacheLock.lock()
@@ -64,7 +64,7 @@ struct FileItem: Equatable, Hashable {
             if let hit = hit { return hit }
         }
         let resolved = (try? url.resourceValues(forKeys: [.localizedTypeDescriptionKey]).localizedTypeDescription)
-            ?? (isDirectory ? "文件夹" : "文稿")
+            ?? (isDirectory ? L("文件夹", "Folder") : L("文稿", "Document"))
         if !ext.isEmpty {
             kindCacheLock.lock()
             kindCache[ext] = resolved
@@ -108,7 +108,7 @@ struct FileItem: Equatable, Hashable {
         if calendar.isDateInToday(date) {
             return DateFormatters.timeOnly.string(from: date)
         } else if calendar.isDateInYesterday(date) {
-            return "昨天 " + DateFormatters.timeOnly.string(from: date)
+            return L("昨天 ", "Yesterday ") + DateFormatters.timeOnly.string(from: date)
         } else {
             return DateFormatters.fullDate.string(from: date)
         }

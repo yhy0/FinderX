@@ -55,11 +55,6 @@ final class ArchivePreviewPanel: NSPanel, NSOutlineViewDataSource, NSOutlineView
     private let extractSelectedButton = NSButton()
     private let extractAllButton = NSButton()
 
-    private static let dateFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.dateFormat = "yyyy/MM/dd HH:mm"
-        return f
-    }()
 
     private init() {
         super.init(
@@ -268,7 +263,7 @@ final class ArchivePreviewPanel: NSPanel, NSOutlineViewDataSource, NSOutlineView
                     self.allRootNodes = Self.buildTree(from: inspection.entries)
                     self.applyFilterAndReload()
                     self.outlineView.expandItem(nil, expandChildren: self.allRootNodes.count <= 40)
-                    let sizeText = ByteCountFormatter.string(fromByteCount: inspection.totalUncompressedSize, countStyle: .file)
+                    let sizeText = FileItem.formattedSize(inspection.totalUncompressedSize)
                     let encSuffix = inspection.hasEncryptedEntries
                         ? (self.currentPassword != nil ? L(" · 已解锁加密归档", " · Encrypted (Unlocked)") : L(" · 加密归档", " · Encrypted"))
                         : ""
@@ -512,12 +507,12 @@ final class ArchivePreviewPanel: NSPanel, NSOutlineViewDataSource, NSOutlineView
             cell.imageView?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
             cell.imageView?.contentTintColor = node.isDirectory ? .controlAccentColor : .secondaryLabelColor
         case "size":
-            cell.textField?.stringValue = ByteCountFormatter.string(fromByteCount: node.size, countStyle: .file)
+            cell.textField?.stringValue = FileItem.formattedSize(node.size)
             cell.textField?.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
             cell.textField?.textColor = .secondaryLabelColor
             cell.textField?.alignment = .right
         case "date":
-            cell.textField?.stringValue = node.modificationDate.map { Self.dateFormatter.string(from: $0) } ?? "--"
+            cell.textField?.stringValue = FileItem.formattedDate(node.modificationDate)
             cell.textField?.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
             cell.textField?.textColor = .secondaryLabelColor
         default:

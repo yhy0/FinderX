@@ -6,6 +6,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     private var mainWindowController: MainWindowController?
     private var singlePaneWindows: [SinglePaneWindowController] = []
     private var statusItem: NSStatusItem?
+    private var appliedMenuLanguage: AppLanguage = AppSettings.shared.language
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         applyAppearance()
@@ -80,6 +81,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     @objc private func settingsDidChange() {
         applyAppearance()
         updateStatusItemVisibility()
+        if AppSettings.shared.language != appliedMenuLanguage {
+            appliedMenuLanguage = AppSettings.shared.language
+            setupMainMenu()
+        }
     }
 
     @objc private func applyAppearance() {
@@ -391,7 +396,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     @discardableResult
     private func openInMainWorkspace(directory: URL, selecting selection: [URL]) -> FilePaneViewController {
-        let pane = mainWorkspace().quadGridVC.activePane
+        let controller = mainWorkspace()
+        controller.tabHostVC.switchToWorkspace()
+        let pane = controller.quadGridVC.activePane
         pane.navigate(to: directory, selecting: selection)
         showMainWorkspace()
         pane.focusTable()
@@ -417,6 +424,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         controller.onOpenMainWorkspace = { [weak self] in
             self?.showMainWorkspace()
         }
+        controller.onOpenSpaceTab = { [weak self] url in
+            guard let self else { return }
+            self.showMainWorkspace()
+            self.mainWorkspace().tabHostVC.showSpaceTab(for: url)
+        }
+        controller.onUninstallApp = { [weak self] url in
+            guard let self else { return }
+            self.showMainWorkspace()
+            self.mainWorkspace().tabHostVC.showAppUninstaller(for: url)
+        }
         singlePaneWindows.append(controller)
         controller.showWindow(nil)
         controller.window?.makeKeyAndOrderFront(nil)
@@ -440,6 +457,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     }
 
     private func setupMainMenu() {
+        appliedMenuLanguage = AppSettings.shared.language
         let mainMenu = NSMenu()
 
         // App Menu
@@ -448,56 +466,56 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         appMenu.addItem(withTitle: L("关于 Finder X", "About Finder X"), action: #selector(menuAbout), keyEquivalent: "")
         appMenu.addItem(withTitle: L("检查更新…", "Check for Updates…"), action: #selector(menuCheckUpdates), keyEquivalent: "")
         appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: "设置...", action: #selector(menuOpenSettings), keyEquivalent: ",")
+        appMenu.addItem(withTitle: L("设置…", "Settings…"), action: #selector(menuOpenSettings), keyEquivalent: ",")
         appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: "隐藏 Finder X", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
-        let hideOthers = appMenu.addItem(withTitle: "隐藏其他", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
+        appMenu.addItem(withTitle: L("隐藏 Finder X", "Hide Finder X"), action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        let hideOthers = appMenu.addItem(withTitle: L("隐藏其他", "Hide Others"), action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
         hideOthers.keyEquivalentModifierMask = [.command, .option]
-        appMenu.addItem(withTitle: "全部显示", action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
+        appMenu.addItem(withTitle: L("全部显示", "Show All"), action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
         appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: "退出 Finder X", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenu.addItem(withTitle: L("退出 Finder X", "Quit Finder X"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appMenuItem.submenu = appMenu
         mainMenu.addItem(appMenuItem)
 
         // File Menu
         let fileMenuItem = NSMenuItem()
-        let fileMenu = NSMenu(title: "文件")
-        fileMenu.addItem(withTitle: "新建文件夹", action: #selector(menuNewFolder), keyEquivalent: "n")
-        fileMenu.addItem(withTitle: "新建文本文档 (.txt)", action: #selector(menuNewTextFile), keyEquivalent: "")
+        let fileMenu = NSMenu(title: L("文件", "File"))
+        fileMenu.addItem(withTitle: L("新建文件夹", "New Folder"), action: #selector(menuNewFolder), keyEquivalent: "n")
+        fileMenu.addItem(withTitle: L("新建文本文档 (.txt)", "New Plain Text (.txt)"), action: #selector(menuNewTextFile), keyEquivalent: "")
         fileMenu.addItem(.separator())
-        let spotlightItem = fileMenu.addItem(withTitle: "聚焦搜索...", action: #selector(menuSpotlightSearch), keyEquivalent: "f")
+        let spotlightItem = fileMenu.addItem(withTitle: L("聚焦搜索…", "Spotlight Search…"), action: #selector(menuSpotlightSearch), keyEquivalent: "f")
         spotlightItem.keyEquivalentModifierMask = [.command, .shift]
         fileMenu.addItem(withTitle: L("显示简介", "Get Info"), action: #selector(FileOutlineView.showInformation(_:)), keyEquivalent: "i")
-        fileMenu.addItem(withTitle: "刷新当前分区", action: #selector(menuRefresh), keyEquivalent: "r")
-        fileMenu.addItem(withTitle: "在终端中打开", action: #selector(menuOpenTerminal), keyEquivalent: "t")
-        fileMenu.addItem(withTitle: "在编辑器打开", action: #selector(menuOpenEditor), keyEquivalent: "e")
+        fileMenu.addItem(withTitle: L("刷新当前分区", "Refresh Current Pane"), action: #selector(menuRefresh), keyEquivalent: "r")
+        fileMenu.addItem(withTitle: L("在终端中打开", "Open in Terminal"), action: #selector(menuOpenTerminal), keyEquivalent: "t")
+        fileMenu.addItem(withTitle: L("在编辑器打开", "Open in Editor"), action: #selector(menuOpenEditor), keyEquivalent: "e")
         fileMenu.addItem(.separator())
         let transfers = fileMenu.addItem(withTitle: L("文件传输…", "File Transfers…"), action: #selector(menuFileTransfers), keyEquivalent: "")
         transfers.target = self
-        fileMenu.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        fileMenu.addItem(withTitle: L("关闭窗口", "Close Window"), action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         fileMenuItem.submenu = fileMenu
         mainMenu.addItem(fileMenuItem)
 
         // Edit Menu
         let editMenuItem = NSMenuItem()
-        let editMenu = NSMenu(title: "编辑")
+        let editMenu = NSMenu(title: L("编辑", "Edit"))
         let undo = editMenu.addItem(withTitle: L("撤销", "Undo"), action: #selector(menuUndo), keyEquivalent: "z")
         undo.target = self
         editMenu.addItem(.separator())
-        editMenu.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
-        editMenu.addItem(withTitle: "复制", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
-        let copyPathItem = editMenu.addItem(withTitle: "复制路径 (Copy Path)", action: #selector(menuCopyPath), keyEquivalent: "c")
+        editMenu.addItem(withTitle: L("剪切", "Cut"), action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: L("复制", "Copy"), action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        let copyPathItem = editMenu.addItem(withTitle: L("复制路径", "Copy Path"), action: #selector(menuCopyPath), keyEquivalent: "c")
         copyPathItem.keyEquivalentModifierMask = [.command, .option]
-        editMenu.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: L("粘贴", "Paste"), action: #selector(NSText.paste(_:)), keyEquivalent: "v")
         editMenu.addItem(.separator())
-        editMenu.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editMenu.addItem(withTitle: L("全选", "Select All"), action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         editMenuItem.submenu = editMenu
         mainMenu.addItem(editMenuItem)
 
         // View Menu
         let viewMenuItem = NSMenuItem()
-        let viewMenu = NSMenu(title: "显示")
-        viewMenu.addItem(withTitle: "显示/隐藏侧边栏", action: #selector(menuToggleSidebar), keyEquivalent: "s")
+        let viewMenu = NSMenu(title: L("显示", "View"))
+        viewMenu.addItem(withTitle: L("显示/隐藏侧边栏", "Show/Hide Sidebar"), action: #selector(menuToggleSidebar), keyEquivalent: "s")
         let inspectorItem = viewMenu.addItem(withTitle: L("显示/隐藏检查器", "Show/Hide Inspector"), action: #selector(menuToggleInspector), keyEquivalent: "i")
         inspectorItem.keyEquivalentModifierMask = [.command, .option]
         viewMenu.addItem(.separator())
@@ -511,18 +529,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             viewMenu.addItem(layoutItem)
         }
         viewMenu.addItem(withTitle: L("均分当前布局", "Equalize Current Layout"), action: #selector(menuEqualSplit), keyEquivalent: "0")
-        let hiddenItem = viewMenu.addItem(withTitle: "显示/隐藏隐藏文件", action: #selector(menuToggleHidden), keyEquivalent: ".")
+        let hiddenItem = viewMenu.addItem(withTitle: L("显示/隐藏隐藏文件", "Show/Hide Hidden Files"), action: #selector(menuToggleHidden), keyEquivalent: ".")
         hiddenItem.keyEquivalentModifierMask = [.command, .shift]
         viewMenuItem.submenu = viewMenu
         mainMenu.addItem(viewMenuItem)
 
         // Go Menu
         let goMenuItem = NSMenuItem()
-        let goMenu = NSMenu(title: "前往")
-        goMenu.addItem(withTitle: "后退", action: #selector(menuGoBack), keyEquivalent: "[")
-        goMenu.addItem(withTitle: "前进", action: #selector(menuGoForward), keyEquivalent: "]")
-        goMenu.addItem(withTitle: "上级目录", action: #selector(menuGoUp), keyEquivalent: String(UnicodeScalar(NSUpArrowFunctionKey)!))
-        goMenu.addItem(withTitle: "编辑路径栏", action: #selector(menuEditPath), keyEquivalent: "l")
+        let goMenu = NSMenu(title: L("前往", "Go"))
+        goMenu.addItem(withTitle: L("后退", "Back"), action: #selector(menuGoBack), keyEquivalent: "[")
+        goMenu.addItem(withTitle: L("前进", "Forward"), action: #selector(menuGoForward), keyEquivalent: "]")
+        goMenu.addItem(withTitle: L("上级目录", "Enclosing Folder"), action: #selector(menuGoUp), keyEquivalent: String(UnicodeScalar(NSUpArrowFunctionKey)!))
+        goMenu.addItem(withTitle: L("编辑路径栏", "Edit Location"), action: #selector(menuEditPath), keyEquivalent: "l")
         goMenuItem.submenu = goMenu
         mainMenu.addItem(goMenuItem)
 
@@ -538,9 +556,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             return single.pane
         }
         if let main = NSApp.keyWindow?.windowController as? MainWindowController {
-            return main.quadGridVC.activePane
+            return main.tabHostVC.activeFilePane
         }
-        return mainWindowController?.quadGridVC.activePane ?? singlePaneWindows.last?.pane
+        return mainWindowController?.tabHostVC.activeFilePane ?? singlePaneWindows.last?.pane
     }
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {

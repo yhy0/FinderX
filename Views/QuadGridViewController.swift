@@ -47,10 +47,7 @@ enum WorkspaceLayout: Int, CaseIterable {
 }
 
 final class QuadGridViewController: NSViewController {
-    private static let savedPathsKey = "FinderX.SavedPanePaths"
-
-    private static let layoutKey = "FinderX.WorkspaceLayout"
-    private(set) var layout = WorkspaceLayout(rawValue: UserDefaults.standard.integer(forKey: layoutKey)) ?? .four
+    private(set) var layout = WorkspaceLayout(rawValue: AppStorage.workspaceLayoutRaw) ?? .four
 
     private let backdrop = GlassSurfaceView()
     private let verticalSplit = NSSplitView()
@@ -110,7 +107,7 @@ final class QuadGridViewController: NSViewController {
             home.appendingPathComponent("Downloads")
         ]
 
-        if let saved = UserDefaults.standard.stringArray(forKey: Self.savedPathsKey), saved.count == 4 {
+        if let saved = AppStorage.savedPanePaths, saved.count == 4 {
             return saved.enumerated().map { idx, path in
                 let url = URL(fileURLWithPath: path)
                 var isDir: ObjCBool = false
@@ -124,8 +121,7 @@ final class QuadGridViewController: NSViewController {
     }
 
     private func savePanePaths() {
-        let paths = panes.map { $0.currentDirectory.path }
-        UserDefaults.standard.set(paths, forKey: Self.savedPathsKey)
+        AppStorage.savedPanePaths = panes.map { $0.currentDirectory.path }
     }
 
     private func setupPanes() {
@@ -199,7 +195,7 @@ final class QuadGridViewController: NSViewController {
     func setLayout(_ layout: WorkspaceLayout) {
         guard self.layout != layout else { return }
         self.layout = layout
-        UserDefaults.standard.set(layout.rawValue, forKey: Self.layoutKey)
+        AppStorage.workspaceLayoutRaw = layout.rawValue
         updateVisiblePanes()
         setActivePane(index: min(activePaneIndex, layout.rawValue - 1), focus: true)
         resetEqualSplits()

@@ -71,12 +71,26 @@ struct SystemTelemetrySnapshot {
     let topCPUProcesses: [SystemProcessUsage]
     let topMemoryProcesses: [SystemProcessUsage]
 
+    private static let memoryGBFormatter: ByteCountFormatter = {
+        let f = ByteCountFormatter()
+        f.countStyle = .memory
+        f.allowedUnits = [.useGB]
+        f.isAdaptive = true
+        return f
+    }()
+
+    private static let memoryMBFormatter: ByteCountFormatter = {
+        let f = ByteCountFormatter()
+        f.countStyle = .memory
+        f.allowedUnits = [.useMB, .useGB]
+        f.isAdaptive = true
+        return f
+    }()
+
     static func formatMemoryBytes(_ bytes: Int64) -> String {
-        let formatter = ByteCountFormatter()
-        formatter.countStyle = .memory
-        formatter.allowedUnits = bytes >= 1024 * 1024 * 1024 ? [.useGB] : [.useMB, .useGB]
-        formatter.isAdaptive = true
-        return formatter.string(fromByteCount: max(0, bytes))
+        let clamped = max(0, bytes)
+        let formatter = clamped >= 1024 * 1024 * 1024 ? memoryGBFormatter : memoryMBFormatter
+        return formatter.string(fromByteCount: clamped)
     }
 }
 

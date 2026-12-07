@@ -75,7 +75,7 @@ final class ContextMenuBuilder {
 
         // Open
         menu.addItem(makeItem(
-            title: single?.isNavigableFolder == true ? "打开文件夹" : "打开",
+            title: single?.isNavigableFolder == true ? L("打开文件夹", "Open Folder") : L("打开", "Open"),
             symbol: "arrow.up.forward.app",
             action: #selector(MenuActionProxy.openAction),
             target: target
@@ -90,21 +90,23 @@ final class ContextMenuBuilder {
 
         // Clipboard + Copy Path
         menu.addItem(makeItem(
-            title: "剪切",
+            title: L("剪切", "Cut"),
             symbol: "scissors",
             action: #selector(MenuActionProxy.cutAction),
             target: target,
             keyEquivalent: "x"
         ))
         menu.addItem(makeItem(
-            title: "复制",
+            title: L("复制", "Copy"),
             symbol: "doc.on.doc",
             action: #selector(MenuActionProxy.copyAction),
             target: target,
             keyEquivalent: "c"
         ))
         menu.addItem(makeItem(
-            title: items.count > 1 ? "复制路径 (共 \(items.count) 项)" : "复制路径 (Copy Path)",
+            title: items.count > 1
+                ? L("复制路径 (共 \(items.count) 项)", "Copy Paths (\(items.count) items)")
+                : L("复制路径 (Copy Path)", "Copy Path"),
             symbol: "doc.on.clipboard.fill",
             action: #selector(MenuActionProxy.copyPathAction),
             target: target,
@@ -112,7 +114,7 @@ final class ContextMenuBuilder {
             modifiers: [.command, .option]
         ))
         menu.addItem(makeItem(
-            title: "复制文件名",
+            title: L("复制文件名", "Copy Name"),
             symbol: "textformat",
             action: #selector(MenuActionProxy.copyNameAction),
             target: target
@@ -122,14 +124,14 @@ final class ContextMenuBuilder {
         let pasteDest = (single?.isNavigableFolder == true) ? single!.url : handler.currentDirectory
         let pasteTitle: String
         if let payload = pastePayload {
-            let verb = payload.mode == .cut ? "移动" : "复制"
+            let verb = payload.mode == .cut ? L("移动", "Move") : L("复制", "Copy")
             if single?.isNavigableFolder == true {
-                pasteTitle = "粘贴到此文件夹 (\(verb) \(payload.urls.count) 项)"
+                pasteTitle = L("粘贴到此文件夹 (\(verb) \(payload.urls.count) 项)", "Paste Into Folder (\(verb) \(payload.urls.count))")
             } else {
-                pasteTitle = "粘贴 (\(verb) \(payload.urls.count) 项)"
+                pasteTitle = L("粘贴 (\(verb) \(payload.urls.count) 项)", "Paste (\(verb) \(payload.urls.count))")
             }
         } else {
-            pasteTitle = "粘贴"
+            pasteTitle = L("粘贴", "Paste")
         }
         let pasteItem = makeItem(
             title: pasteTitle,
@@ -223,7 +225,7 @@ final class ContextMenuBuilder {
         // Terminal, Editor & Finder
         let terminalDir = (single?.isNavigableFolder == true) ? single!.url : handler.currentDirectory
         let terminalItem = makeItem(
-            title: single?.isNavigableFolder == true ? "在终端中打开此文件夹" : "在终端中打开所在目录",
+            title: single?.isNavigableFolder == true ? L("在终端中打开此文件夹", "Open Folder in Terminal") : L("在终端中打开所在目录", "Open Enclosing Folder in Terminal"),
             symbol: "terminal",
             action: #selector(MenuActionProxy.openTerminalAction(_:)),
             target: target
@@ -232,7 +234,7 @@ final class ContextMenuBuilder {
         menu.addItem(terminalItem)
 
         menu.addItem(makeItem(
-            title: "在编辑器打开",
+            title: L("在编辑器打开", "Open in Editor"),
             symbol: "square.and.pencil",
             action: #selector(MenuActionProxy.openEditorItemsAction),
             target: target,
@@ -240,7 +242,7 @@ final class ContextMenuBuilder {
         ))
 
         menu.addItem(makeItem(
-            title: target.openInFinderX == nil ? "在访达中显示" : L("在 Finder X 中定位", "Reveal in Finder X"),
+            title: target.openInFinderX == nil ? L("在访达中显示", "Reveal in Finder") : L("在 Finder X 中定位", "Reveal in Finder X"),
             symbol: "magnifyingglass.circle",
             action: #selector(MenuActionProxy.revealInFinderAction),
             target: target
@@ -274,7 +276,7 @@ final class ContextMenuBuilder {
         // Rename and deletion
         if single != nil {
             menu.addItem(makeItem(
-                title: "重命名 (F2)",
+                title: L("重命名 (F2)", "Rename (F2)"),
                 symbol: "pencil",
                 action: #selector(MenuActionProxy.renameAction),
                 target: target
@@ -291,14 +293,14 @@ final class ContextMenuBuilder {
         }
 
         menu.addItem(makeItem(
-            title: "移到废纸篓",
+            title: L("移到废纸篓", "Move to Trash"),
             symbol: "trash",
             action: #selector(MenuActionProxy.trashAction),
             target: target
         ))
 
         menu.addItem(makeItem(
-            title: "彻底删除...",
+            title: L("彻底删除...", "Delete Immediately…"),
             symbol: "trash.slash",
             action: #selector(MenuActionProxy.deletePermanentlyAction),
             target: target
@@ -333,10 +335,10 @@ final class ContextMenuBuilder {
         let pastePayload = FileClipboard.shared.pasteboardPayload()
         let pasteTitle: String
         if let payload = pastePayload {
-            let verb = payload.mode == .cut ? "移动" : "复制"
-            pasteTitle = "粘贴 (\(verb) \(payload.urls.count) 项)"
+            let verb = payload.mode == .cut ? L("移动", "Move") : L("复制", "Copy")
+            pasteTitle = L("粘贴 (\(verb) \(payload.urls.count) 项)", "Paste (\(verb) \(payload.urls.count))")
         } else {
-            pasteTitle = "粘贴"
+            pasteTitle = L("粘贴", "Paste")
         }
         let pasteItem = makeItem(
             title: pasteTitle,
@@ -350,7 +352,7 @@ final class ContextMenuBuilder {
         menu.addItem(pasteItem)
 
         menu.addItem(makeItem(
-            title: "复制当前目录路径 (Copy Path)",
+            title: L("复制当前目录路径 (Copy Path)", "Copy Folder Path"),
             symbol: "doc.on.clipboard.fill",
             action: #selector(MenuActionProxy.copyCurrentDirPathAction),
             target: target,
@@ -363,7 +365,7 @@ final class ContextMenuBuilder {
         }
 
         let termItem = makeItem(
-            title: "在终端中打开当前目录",
+            title: L("在终端中打开当前目录", "Open Folder in Terminal"),
             symbol: "terminal",
             action: #selector(MenuActionProxy.openTerminalAction(_:)),
             target: target
@@ -372,7 +374,7 @@ final class ContextMenuBuilder {
         menu.addItem(termItem)
 
         menu.addItem(makeItem(
-            title: "在编辑器中打开当前目录",
+            title: L("在编辑器中打开当前目录", "Open Folder in Editor"),
             symbol: "square.and.pencil",
             action: #selector(MenuActionProxy.openEditorCurrentDirAction),
             target: target,
@@ -380,7 +382,7 @@ final class ContextMenuBuilder {
         ))
 
         menu.addItem(makeItem(
-            title: target.openInFinderX == nil ? "在访达中打开" : L("在 Finder X 中打开", "Open in Finder X"),
+            title: target.openInFinderX == nil ? L("在访达中打开", "Open in Finder") : L("在 Finder X 中打开", "Open in Finder X"),
             symbol: "magnifyingglass.circle",
             action: #selector(MenuActionProxy.revealCurrentDirInFinderAction),
             target: target
@@ -412,7 +414,7 @@ final class ContextMenuBuilder {
         to menu: NSMenu, target: MenuActionProxy, handler: WorkspaceContextMenuActionHandler
     ) {
         menu.addItem(makeItem(
-            title: "刷新",
+            title: L("刷新", "Refresh"),
             symbol: "arrow.clockwise",
             action: #selector(MenuActionProxy.refreshAction),
             target: target,
@@ -421,7 +423,7 @@ final class ContextMenuBuilder {
 
         menu.addItem(.separator())
 
-        let sortParent = makeItem(title: "排序方式", symbol: "arrow.up.arrow.down", action: nil, target: nil)
+        let sortParent = makeItem(title: L("排序方式", "Sort By"), symbol: "arrow.up.arrow.down", action: nil, target: nil)
         let sortMenu = NSMenu()
         for col in FileSortColumn.allCases {
             let colItem = NSMenuItem(title: col.title, action: #selector(MenuActionProxy.sortColumnAction(_:)), keyEquivalent: "")
@@ -431,12 +433,12 @@ final class ContextMenuBuilder {
             sortMenu.addItem(colItem)
         }
         sortMenu.addItem(.separator())
-        let ascItem = NSMenuItem(title: "升序", action: #selector(MenuActionProxy.sortAscAction), keyEquivalent: "")
+        let ascItem = NSMenuItem(title: L("升序", "Ascending"), action: #selector(MenuActionProxy.sortAscAction), keyEquivalent: "")
         ascItem.target = target
         ascItem.state = handler.sortAscending ? .on : .off
         sortMenu.addItem(ascItem)
 
-        let descItem = NSMenuItem(title: "降序", action: #selector(MenuActionProxy.sortDescAction), keyEquivalent: "")
+        let descItem = NSMenuItem(title: L("降序", "Descending"), action: #selector(MenuActionProxy.sortDescAction), keyEquivalent: "")
         descItem.target = target
         descItem.state = !handler.sortAscending ? .on : .off
         sortMenu.addItem(descItem)
@@ -445,7 +447,7 @@ final class ContextMenuBuilder {
         menu.addItem(sortParent)
 
         let hiddenItem = makeItem(
-            title: "显示隐藏文件",
+            title: L("显示隐藏文件", "Show Hidden Files"),
             symbol: handler.showHiddenFiles ? "eye" : "eye.slash",
             action: #selector(MenuActionProxy.toggleHiddenAction),
             target: target
@@ -497,7 +499,7 @@ final class ContextMenuBuilder {
     }
 
     private static func buildNewSubmenuItem(target: MenuActionProxy, destination: URL) -> NSMenuItem {
-        let parent = makeItem(title: "新建", symbol: "plus.square", action: nil, target: nil)
+        let parent = makeItem(title: L("新建", "New"), symbol: "plus.square", action: nil, target: nil)
         let sub = NSMenu()
         for template in NewFileTemplate.allCases {
             let item = makeItem(

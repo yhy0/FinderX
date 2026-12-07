@@ -1,0 +1,136 @@
+import Foundation
+
+/// Stateful coordinator for directory space scans, live tree caching, and post-trash updates.
+@MainActor
+final class PaneSpaceAnalysis {
+    private(set) var report: DirectorySpaceReport?
+    private(set) var progress: DirectorySpaceScanner.Progress?
+    private(set) var stale = false
+    private(set) var lastTrashFeedback: String?
+    private(set) var scanRoot: URL?
+    private var cachedTree: SpaceSubtreeIndex?
+    private var operation: FileOperationCancellation?
+    private var directory: URL?
+    var onChange: (() -> Void)?
+
+    var isScanning: Bool { operation != nil }
+
+    func open(_ directory: URL, forceRescan: Bool = false) {
+        let target = directory.standardizedFileURL
+        if !forceRescan, let tree = cachedTree, tree.contains(target) {
+            // Target is inside the active or completed scan tree: switch viewed folder live WITHOUT restarting scan!
+            self.directory = target
+            self.lastTrashFeedback = nil
+            if let subReport = tree.report(for: target, captureIdentity: true) {
+                self.report = subReport
+            } else {
+                var pending = DirectorySpaceReport(root: target)
+                pending.state = .partial
+                pending.treeIndex = tree
+                self.report = pending
+            }
+            onChange?()
+            return
+        }
+        guard forceRescan || self.directory != target || (report == nil && !isScanning) else { return }
+        scan(target)
+    }
+
+    func scan(_ directory: URL) {
+        operation?.cancel()
+        let directory = directory.standardizedFileURL
+        self.directory = directory
+        self.scanRoot = directory
+        let control = FileOperationCancellation()
+        operation = control
+        report = nil
+        cachedTree = nil
+        stale = false
+        lastTrashFeedback = nil
+        progress = .init(files: 0, bytes: 0)
+        onChange?()
+        DirectorySpaceScanner.start(in: directory, control: control, progress: { [weak self] update in
+            guard let self, self.operation === control else { return }
+            self.progress = update
+            if let tree = update.liveTree {
+                self.cachedTree = tree
+            }
+            if let viewed = self.directory, let tree = self.cachedTree {
+                // Only rebuild full viewed-folder report when a snapshot tick arrives or report isn't populated yet
+                if update.snapshot != nil || self.report == nil {
+                    if let subReport = tree.report(for: viewed, captureIdentity: false) {
+                        self.report = subReport
+                    } else if let snapshot = update.snapshot, viewed == self.scanRoot {
+                        self.report = snapshot
+                    }
+                }
+            } else if let snapshot = update.snapshot {
+                self.report = snapshot
+            }
+            self.onChange?()
+        }, completion: { [weak self] report in
+            guard let self, self.operation === control else { return }
+            self.operation = nil
+            self.progress = nil
+            if let tree = report.treeIndex {
+                self.cachedTree = tree
+            }
+            if let viewed = self.directory, let tree = self.cachedTree,
+               let subReport = tree.report(for: viewed, captureIdentity: true) {
+                self.report = subReport
+            } else {
+                self.report = report
+            }
+            FolderSizeCalculator.shared.seedCache(from: report)
+            self.onChange?()
+        })
+    }
+
+    func recordTrashFeedback(_ message: String, removedURLs: [URL] = []) {
+        lastTrashFeedback = message
+        if !removedURLs.isEmpty, let tree = cachedTree {
+            tree.removeTrashed(urls: removedURLs)
+            if let viewed = self.directory, let updated = tree.report(for: viewed, captureIdentity: true) {
+                self.report = updated
+            }
+        } else {
+            stale = true
+        }
+        onChange?()
+    }
+
+    func invalidate(containing changedDirectory: URL) {
+        guard let directory, report != nil || isScanning || cachedTree != nil else { return }
+        let root = (cachedTree?.rootPath ?? directory.resolvingSymlinksInPath().path)
+        let changed = changedDirectory.resolvingSymlinksInPath().path
+        guard changed == root || changed.hasPrefix(root == "/" ? "/" : root + "/") else { return }
+        if !stale {
+            stale = true
+            onChange?()
+        }
+    }
+
+    func leave(_ directory: URL, discard: Bool) {
+        guard self.directory == directory.standardizedFileURL else { return }
+        if isScanning {
+            stop()
+        }
+        if discard {
+            self.directory = nil
+            self.scanRoot = nil
+            report = nil
+            cachedTree = nil
+            stale = false
+            lastTrashFeedback = nil
+            onChange?()
+        }
+    }
+
+    func stop() {
+        guard let operation else { return }
+        operation.cancel()
+        self.operation = nil
+        progress = nil
+        onChange?()
+    }
+}

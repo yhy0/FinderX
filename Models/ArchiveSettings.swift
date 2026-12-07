@@ -128,11 +128,11 @@ struct ArchiveSettings: Codable {
     }
 
     private static func key(for action: ArchiveAction) -> String {
-        action == .compress ? "FinderX.archiveCompression" : "FinderX.archiveExtraction"
+        action == .compress ? AppStorageKeys.archiveCompression : AppStorageKeys.archiveExtraction
     }
 
     static func load(_ action: ArchiveAction) -> Self {
-        guard let data = UserDefaults.standard.data(forKey: key(for: action)),
+        guard let data = AppStorage.defaults.data(forKey: key(for: action)),
               var settings = try? PropertyListDecoder().decode(Self.self, from: data) else {
             return defaults(for: action)
         }
@@ -145,6 +145,6 @@ struct ArchiveSettings: Codable {
 
     func save(for action: ArchiveAction) {
         guard let data = try? PropertyListEncoder().encode(self) else { return }
-        UserDefaults.standard.set(data, forKey: Self.key(for: action))
+        AppStorage.defaults.set(data, forKey: Self.key(for: action))
     }
 }

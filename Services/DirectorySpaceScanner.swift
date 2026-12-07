@@ -639,11 +639,6 @@ enum DirectorySpaceScanner {
         ".build", "target", "node_modules", ".next", ".nuxt", ".turbo", "dist",
         ".venv", "venv", "__pycache__", ".pytest_cache", "build", "Pods", "DerivedData"
     ]
-    private static let packageExtensions: Set<String> = [
-        "app", "bundle", "framework", "kext", "plugin", "appex", "xpc",
-        "xcodeproj", "xcworkspace", "playground", "photoslibrary", "fcpbundle",
-        "logicx", "garageband", "rtfd", "pages", "numbers", "key", "pkg", "mpkg"
-    ]
     private static let installerExtensions: Set<String> = ["dmg", "pkg", "mpkg"]
 
     struct Progress {
@@ -1162,18 +1157,6 @@ enum DirectorySpaceScanner {
         return report
     }
 
-    private final class LockedCounter: @unchecked Sendable {
-        private let lock = NSLock()
-        private var value = 0
-        func next() -> Int {
-            lock.lock()
-            let current = value
-            value += 1
-            lock.unlock()
-            return current
-        }
-    }
-
     private struct DirFrame {
         let path: String
         let insidePackage: Bool
@@ -1475,23 +1458,17 @@ enum DirectorySpaceScanner {
 
     @inline(__always)
     private static func nameString(from ent: UnsafeMutablePointer<dirent>) -> String {
-        withUnsafePointer(to: &ent.pointee.d_name) { ptr in
-            ptr.withMemoryRebound(to: CChar.self, capacity: Int(ent.pointee.d_namlen) + 1) { cStr in
-                String(cString: cStr)
-            }
-        }
+        POSIXDirectoryHelpers.nameString(from: ent)
     }
 
     @inline(__always)
     private static func joinPath(_ dir: String, _ name: String) -> String {
-        dir == "/" ? "/" + name : dir + "/" + name
+        POSIXDirectoryHelpers.joinPath(dir, name)
     }
 
     @inline(__always)
     private static func isPackageName(_ name: String) -> Bool {
-        guard let dot = name.lastIndex(of: ".") else { return false }
-        let ext = name[name.index(after: dot)...].lowercased()
-        return packageExtensions.contains(ext)
+        POSIXDirectoryHelpers.isPackageName(name)
     }
 
     @inline(__always)

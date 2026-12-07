@@ -22,6 +22,7 @@ let package = Package(
                 "LICENSE",
                 "CArchive",
                 "Resources/AppIcon.png",
+                "Resources/Preview.png",
                 "Resources/FinderX.entitlements",
                 "Resources/zh_CN.lproj",
                 "Tests",
