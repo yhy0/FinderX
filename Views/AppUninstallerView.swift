@@ -56,17 +56,31 @@ final class AppUninstallerView: NSView, NSTableViewDataSource, NSTableViewDelega
         scanControl?.cancel()
         let control = FileOperationCancellation()
         scanControl = control
-        loadingLabel.stringValue = L("正在扫描已安装应用及关联目录…", "Scanning installed apps and associated files…")
-        loadingLabel.isHidden = false
-        AppUninstallerScanner.scanInstalledApps(control: control, progress: { [weak self] done, total in
+        if visibleApps.isEmpty {
+            loadingLabel.stringValue = L("正在读取已安装应用…", "Reading installed apps…")
+            loadingLabel.isHidden = false
+        }
+        updateAppsColumnHeader(done: 0, total: 0, scanning: true)
+        AppUninstallerScanner.scanInstalledApps(control: control, progress: { [weak self] done, total, partialApps in
             guard let self, self.scanControl === control else { return }
-            self.loadingLabel.stringValue = L("正在分析应用关联目录… (\(done)/\(total))", "Analyzing app leftovers… (\(done)/\(total))")
+            self.updateAppsColumnHeader(done: done, total: total, scanning: true)
+            if !partialApps.isEmpty {
+                self.loadingLabel.isHidden = true
+                self.allApps = partialApps
+                self.applyFilter(preservingSelection: true)
+                if let pending = self.pendingFocusAppURL {
+                    self.selectApp(at: pending)
+                }
+            } else {
+                self.loadingLabel.stringValue = L("正在分析应用关联目录… (\(done)/\(total))", "Analyzing app leftovers… (\(done)/\(total))")
+            }
         }, completion: { [weak self] apps in
             guard let self, self.scanControl === control else { return }
             self.scanControl = nil
             self.hasLoadedOnce = true
             self.loadingLabel.isHidden = true
             self.allApps = apps
+            self.updateAppsColumnHeader(done: apps.count, total: apps.count, scanning: false)
             self.applyFilter(preservingSelection: true)
             if let pending = self.pendingFocusAppURL {
                 self.pendingFocusAppURL = nil
@@ -78,9 +92,24 @@ final class AppUninstallerView: NSView, NSTableViewDataSource, NSTableViewDelega
         })
     }
 
+    private func updateAppsColumnHeader(done: Int, total: Int, scanning: Bool) {
+        guard let col = appsTable.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier("appName")) else { return }
+        if scanning {
+            col.title = total > 0
+                ? L("已安装应用 (\(done)/\(total) · 分析中…)", "Installed Apps (\(done)/\(total) · Scanning…)")
+                : L("已安装应用 (扫描中…)", "Installed Apps (Scanning…)")
+        } else {
+            col.title = done > 0
+                ? L("已安装应用 (\(done))", "Installed Apps (\(done))")
+                : L("已安装应用", "Installed Apps")
+        }
+    }
+
     func stopScan() {
         scanControl?.cancel()
         scanControl = nil
+        loadingLabel.isHidden = true
+        updateAppsColumnHeader(done: allApps.count, total: allApps.count, scanning: false)
     }
 
     func applySearchFilter(_ text: String) {

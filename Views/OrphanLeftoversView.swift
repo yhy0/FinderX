@@ -38,6 +38,7 @@ final class OrphanLeftoversView: NSView, NSTableViewDataSource, NSTableViewDeleg
     private let scrollView = NSScrollView()
     private let tableView = OrphanLeftoverTableView()
     private let statusOverlay = NSTextField(labelWithString: "")
+    private let startScanButton = SpacePillButton(title: L("开始扫描已删应用残留", "Start Leftover Scan"), symbol: "magnifyingglass", tone: .accent)
 
     private var allItems: [OrphanLeftoverItem] = []
     private var visibleItems: [OrphanLeftoverItem] = []
@@ -46,6 +47,8 @@ final class OrphanLeftoversView: NSView, NSTableViewDataSource, NSTableViewDeleg
     private var filterText = ""
     private var scanControl: FileOperationCancellation?
     private var hasLoadedOnce = false
+    private var scanDoneCount = 0
+    private var scanTotalCount = 0
 
     var isScanning: Bool { scanControl != nil }
 
@@ -58,7 +61,19 @@ final class OrphanLeftoversView: NSView, NSTableViewDataSource, NSTableViewDeleg
 
     func ensureLoaded() {
         if !hasLoadedOnce && scanControl == nil {
-            rescan()
+            updateIdleOverlay()
+        }
+    }
+
+    private func updateIdleOverlay() {
+        let showIdle = !hasLoadedOnce && !isScanning
+        statusOverlay.isHidden = !showIdle && !visibleItems.isEmpty
+        startScanButton.isHidden = !showIdle
+        if showIdle {
+            statusOverlay.stringValue = L(
+                "反向比对本机已安装应用，检测 ~/Library 与主目录隐藏残留（系统与常用开发工具已自动保护）",
+                "Compares installed apps to find ~/Library & hidden home leftovers (system & dev tools protected)"
+            )
         }
     }
 
@@ -66,18 +81,26 @@ final class OrphanLeftoversView: NSView, NSTableViewDataSource, NSTableViewDeleg
         scanControl?.cancel()
         let control = FileOperationCancellation()
         scanControl = control
-        statusOverlay.stringValue = L("正在扫描已删除应用的 Library 与主目录隐藏残留…", "Scanning Library & hidden home leftovers…")
+        scanDoneCount = 0
+        scanTotalCount = 0
+        allItems = []
+        checkedIDs.removeAll()
+        startScanButton.isHidden = true
+        statusOverlay.stringValue = L("正在检索已删除应用的残留目录…", "Discovering orphaned leftover folders…")
         statusOverlay.isHidden = false
+        applyFilter()
         let ignored = Set(AppSettings.shared.ignoredOrphanPaths)
-        AppUninstallerScanner.scanOrphanLeftovers(ignoredPaths: ignored, control: control, progress: { [weak self] done in
+        AppUninstallerScanner.scanOrphanLeftovers(ignoredPaths: ignored, control: control, progress: { [weak self] done, total, partialItems in
             guard let self, self.scanControl === control else { return }
-            self.statusOverlay.stringValue = L("正在测量疑似残留体积… 已检查 \(done) 项", "Measuring leftover candidates… \(done) checked")
+            self.scanDoneCount = done
+            self.scanTotalCount = total
+            self.allItems = partialItems
+            self.applyFilter()
         }, completion: { [weak self] items in
             guard let self, self.scanControl === control else { return }
             self.scanControl = nil
             self.hasLoadedOnce = true
             self.allItems = items
-            self.checkedIDs.removeAll()
             self.applyFilter()
         })
     }
@@ -85,6 +108,8 @@ final class OrphanLeftoversView: NSView, NSTableViewDataSource, NSTableViewDeleg
     func stopScan() {
         scanControl?.cancel()
         scanControl = nil
+        updateIdleOverlay()
+        updateActionBar()
     }
 
     func applySearchFilter(_ text: String) {
@@ -139,7 +164,14 @@ final class OrphanLeftoversView: NSView, NSTableViewDataSource, NSTableViewDeleg
             ? L("移到废纸篓 (\(actionTargets.count))", "Move to Trash (\(actionTargets.count))")
             : L("移到废纸篓", "Move to Trash")
 
-        if !checkedItems.isEmpty {
+        if isScanning {
+            let allBytes = visibleItems.reduce(Int64(0)) { $0 + $1.bytes }
+            let progressPart = scanTotalCount > 0 ? " (\(scanDoneCount)/\(scanTotalCount))" : ""
+            summaryLabel.stringValue = L(
+                "正在扫描残留\(progressPart) · 已实时发现 \(visibleItems.count) 项 · 合计 \(FileItem.formattedSize(allBytes))",
+                "Scanning leftovers\(progressPart) · \(visibleItems.count) found · \(FileItem.formattedSize(allBytes))"
+            )
+        } else if !checkedItems.isEmpty {
             summaryLabel.stringValue = L(
                 "已勾选 \(checkedItems.count) 项 · 约 \(FileItem.formattedSize(totalBytes))（主目录隐藏项需手动核对勾选）",
                 "\(checkedItems.count) checked · ~\(FileItem.formattedSize(totalBytes)) (hidden home items require manual check)"
@@ -249,16 +281,24 @@ final class OrphanLeftoversView: NSView, NSTableViewDataSource, NSTableViewDeleg
         statusOverlay.alignment = .center
         statusOverlay.translatesAutoresizingMaskIntoConstraints = false
 
+        startScanButton.target = self
+        startScanButton.action = #selector(startScanClicked)
+        startScanButton.translatesAutoresizingMaskIntoConstraints = false
+
         tableCard.addSubview(scrollView)
         tableCard.addSubview(statusOverlay)
+        tableCard.addSubview(startScanButton)
         NSLayoutConstraint.activate([
             scrollView.topAnchor.constraint(equalTo: tableCard.topAnchor),
             scrollView.bottomAnchor.constraint(equalTo: tableCard.bottomAnchor),
             scrollView.leadingAnchor.constraint(equalTo: tableCard.leadingAnchor),
             scrollView.trailingAnchor.constraint(equalTo: tableCard.trailingAnchor),
             statusOverlay.centerXAnchor.constraint(equalTo: tableCard.centerXAnchor),
-            statusOverlay.centerYAnchor.constraint(equalTo: tableCard.centerYAnchor)
+            statusOverlay.centerYAnchor.constraint(equalTo: tableCard.centerYAnchor, constant: -14),
+            startScanButton.centerXAnchor.constraint(equalTo: tableCard.centerXAnchor),
+            startScanButton.topAnchor.constraint(equalTo: statusOverlay.bottomAnchor, constant: 12)
         ])
+        updateIdleOverlay()
 
         actionBar.translatesAutoresizingMaskIntoConstraints = false
         tableCard.translatesAutoresizingMaskIntoConstraints = false
@@ -307,6 +347,10 @@ final class OrphanLeftoversView: NSView, NSTableViewDataSource, NSTableViewDeleg
     }
 
     // MARK: - Actions
+
+    @objc private func startScanClicked() {
+        rescan()
+    }
 
     @objc private func showGroupFilterMenu(_ sender: NSButton) {
         let menu = NSMenu()

@@ -100,38 +100,61 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
     var onSelectionChanged: (() -> Void)?
     var onDirectoryChanged: ((URL) -> Void)?
 
-    // Header controls
+    private enum PrimarySection: Int {
+        case junkCleanup = 0
+        case spaceAnalysis = 1
+        case appUninstaller = 2
+        case orphanLeftovers = 3
+    }
+
+    // Header controls (used in Space Analysis section)
+    private let headerBar = NSStackView()
     private let backButton = NSButton()
     private let forwardButton = NSButton()
     private let upButton = NSButton()
     private let breadcrumbBar = BreadcrumbBarView()
     private let volumePopup = NSPopUpButton()
     private let openInWorkspaceButton = SpacePillButton(tone: .subtle)
-    private let scanButton = SpacePillButton(tone: .subtle)
+    private let scanButton = SpacePillButton(tone: .accent)
     private let spinner = NSProgressIndicator()
     private var mountedVolumes: [(name: String, url: URL)] = []
 
     // Overview strip
     private let volumeLabel = NSTextField(labelWithString: "")
     private let volumeBar = VolumeCapacityBar()
+    private let cardsStack = NSStackView()
     private let dirSizeCard = SpaceStatCardView(title: L("当前目录占用", "Folder Size"))
     private let filesCard = SpaceStatCardView(title: L("扫描状态与文件数", "Files & Status"))
     private let cleanableCard = SpaceStatCardView(title: L("可清理候选估算", "Cleanup Candidates"))
     private let freeSpaceCard = SpaceStatCardView(title: L("当前卷可用空间", "Volume Available"))
 
-    private static var allCategoryTitles: [String] {
-        DirectorySpaceReport.Category.allCases.map(\.title) + [
+    private static var primarySectionTitles: [String] {
+        [
+            L("垃圾清理", "Junk Cleanup"),
+            L("空间分析", "Space Analysis"),
             L("应用卸载", "Uninstall Apps"),
             L("已删应用残留", "Orphan Leftovers")
         ]
     }
 
-    // Category tabs + filter
-    private let categoryBar = SpaceCategoryPillBar(titles: SpaceCleanupTabViewController.allCategoryTitles)
+    private static var spaceSubCategoryTitles: [String] {
+        DirectorySpaceReport.Category.allCases.map(\.title)
+    }
+
+    // Primary section bar + Space Analysis sub-category bar + filter
+    private let primaryModeBar = SpaceCategoryPillBar(titles: SpaceCleanupTabViewController.primarySectionTitles)
+    private let categoryBar = SpaceCategoryPillBar(titles: SpaceCleanupTabViewController.spaceSubCategoryTitles)
+    private let subModeRow = NSStackView()
     private let filterField = NSSearchField()
     private let reasonBanner = NSTextField(wrappingLabelWithString: "")
 
-    // Content area (Treemap + Table + Build Contents Preview + App Uninstaller + Orphan Leftovers)
+    // Space Analysis idle landing card (no auto-scan on entry)
+    private let analysisIdleCard = SpaceRoundedCardView(cornerRadius: 12, showsBorder: true)
+    private let analysisIdlePathLabel = NSTextField(labelWithString: "")
+    private let analysisStartButton = SpacePillButton(title: L("开始分析空间", "Start Space Analysis"), symbol: "chart.pie.fill", tone: .accent)
+
+    // Content area (Junk Cleanup + Space Analysis Split + App Uninstaller + Orphan Leftovers)
+    private let junkCleanupView = JunkCleanupView()
     private let contentSplit = NSSplitView()
     private let treemapView = SpaceTreemapView()
     private let tableCard = SpaceRoundedCardView(cornerRadius: 10, showsBorder: true)
@@ -164,13 +187,14 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
     private var buildStatusFilter: BuildStatusFilter = .all
     private var tableSortMode: TableSortMode = .sizeDesc
 
-    private var isAppUninstallerTab: Bool {
-        categoryBar.selectedIndex == DirectorySpaceReport.Category.allCases.count
+    private var activeSection: PrimarySection {
+        PrimarySection(rawValue: primaryModeBar.selectedIndex) ?? .junkCleanup
     }
 
-    private var isOrphanLeftoversTab: Bool {
-        categoryBar.selectedIndex == DirectorySpaceReport.Category.allCases.count + 1
-    }
+    private var isJunkCleanupTab: Bool { activeSection == .junkCleanup }
+    private var isSpaceAnalysisTab: Bool { activeSection == .spaceAnalysis }
+    private var isAppUninstallerTab: Bool { activeSection == .appUninstaller }
+    private var isOrphanLeftoversTab: Bool { activeSection == .orphanLeftovers }
 
     private var category: DirectorySpaceReport.Category {
         let idx = max(0, min(categoryBar.selectedIndex, DirectorySpaceReport.Category.allCases.count - 1))
@@ -185,7 +209,8 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
     }
 
     var selectedSpaceEntries: [DirectorySpaceReport.Entry] {
-        tableView.selectedRowIndexes.compactMap { entries.indices.contains($0) ? entries[$0] : nil }
+        guard isSpaceAnalysisTab else { return [] }
+        return tableView.selectedRowIndexes.compactMap { entries.indices.contains($0) ? entries[$0] : nil }
     }
 
     var selectedFileItems: [FileItem] {
@@ -193,9 +218,8 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
     }
 
     func openAppUninstaller(selecting appURL: URL? = nil) {
-        let idx = DirectorySpaceReport.Category.allCases.count
-        categoryBar.select(index: idx, animated: true)
-        categoryChanged()
+        primaryModeBar.select(index: PrimarySection.appUninstaller.rawValue, animated: true)
+        primarySectionChanged()
         if let appURL {
             appUninstallerView.focusApp(at: appURL)
         }
@@ -203,6 +227,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
 
     func stopAllScans() {
         spaceAnalysis.stop()
+        junkCleanupView.stopScan()
         appUninstallerView.stopScan()
         orphanLeftoversView.stopScan()
     }
@@ -284,6 +309,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
             NSSound.beep()
             return
         }
+        primaryModeBar.select(index: PrimarySection.spaceAnalysis.rawValue, animated: true)
         categoryBar.select(index: 0, animated: true)
         if !filterText.isEmpty {
             filterText = ""
@@ -313,7 +339,40 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
     // MARK: - UI Construction
 
     private func setupUI() {
-        // 1. Header bar
+        // 1. Primary section switcher + search filter
+        primaryModeBar.onSelect = { [weak self] _ in
+            self?.primarySectionChanged()
+        }
+
+        filterField.controlSize = .small
+        filterField.placeholderString = L("筛选路径或名称…", "Filter path or name…")
+        filterField.delegate = self
+        filterField.target = self
+        filterField.action = #selector(filterChanged)
+        filterField.sendsSearchStringImmediately = true
+        filterField.widthAnchor.constraint(equalToConstant: 210).isActive = true
+
+        let primarySpacer = NSView()
+        primarySpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let primaryRow = NSStackView(views: [primaryModeBar, primarySpacer, filterField])
+        primaryRow.orientation = .horizontal
+        primaryRow.alignment = .centerY
+        primaryRow.spacing = 10
+
+        // 2. Volume bar
+        volumeLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+        volumeLabel.textColor = .secondaryLabelColor
+        volumeBar.translatesAutoresizingMaskIntoConstraints = false
+        volumeBar.heightAnchor.constraint(equalToConstant: 6).isActive = true
+
+        let volumeStack = NSStackView(views: [volumeLabel, volumeBar])
+        volumeStack.orientation = .vertical
+        volumeStack.alignment = .leading
+        volumeStack.spacing = 4
+        volumeLabel.widthAnchor.constraint(equalTo: volumeStack.widthAnchor).isActive = true
+        volumeBar.widthAnchor.constraint(equalTo: volumeStack.widthAnchor).isActive = true
+
+        // 3. Space Analysis directory header bar
         configureIconBtn(backButton, symbol: "chevron.left", tooltip: L("后退 (⌘[)", "Back (⌘[)"), action: #selector(goBack))
         configureIconBtn(forwardButton, symbol: "chevron.right", tooltip: L("前进 (⌘])", "Forward (⌘])"), action: #selector(goForward))
         configureIconBtn(upButton, symbol: "chevron.up", tooltip: L("上级目录 (⌘↑)", "Parent Folder (⌘↑)"), action: #selector(goUp))
@@ -335,56 +394,40 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         spinner.controlSize = .small
         spinner.isDisplayedWhenStopped = false
 
-        scanButton.title = L("重新扫描", "Rescan")
-        scanButton.setSymbol("arrow.clockwise")
-        scanButton.tone = .subtle
+        scanButton.title = L("开始分析", "Start Analysis")
+        scanButton.setSymbol("chart.pie")
+        scanButton.tone = .accent
         scanButton.target = self
         scanButton.action = #selector(scanAction)
 
-        let headerBar = NSStackView(views: [backButton, forwardButton, upButton, breadcrumbBar, volumePopup, openInWorkspaceButton, spinner, scanButton])
+        for v in [backButton, forwardButton, upButton, breadcrumbBar, volumePopup, openInWorkspaceButton, spinner, scanButton] {
+            headerBar.addArrangedSubview(v)
+        }
         headerBar.orientation = .horizontal
         headerBar.alignment = .centerY
         headerBar.spacing = 6
         breadcrumbBar.setContentHuggingPriority(.defaultLow, for: .horizontal)
         breadcrumbBar.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-        // 2. Volume bar + 4 Hero Stat Cards
-        volumeLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
-        volumeLabel.textColor = .secondaryLabelColor
-        volumeBar.translatesAutoresizingMaskIntoConstraints = false
-        volumeBar.heightAnchor.constraint(equalToConstant: 6).isActive = true
-
-        let volumeStack = NSStackView(views: [volumeLabel, volumeBar])
-        volumeStack.orientation = .vertical
-        volumeStack.alignment = .leading
-        volumeStack.spacing = 4
-        volumeLabel.widthAnchor.constraint(equalTo: volumeStack.widthAnchor).isActive = true
-        volumeBar.widthAnchor.constraint(equalTo: volumeStack.widthAnchor).isActive = true
-
-        let cardsStack = NSStackView(views: [dirSizeCard, filesCard, cleanableCard, freeSpaceCard])
+        // 4. 4 Hero Stat Cards (shown when Space Analysis is active/completed)
+        for v in [dirSizeCard, filesCard, cleanableCard, freeSpaceCard] {
+            cardsStack.addArrangedSubview(v)
+        }
         cardsStack.orientation = .horizontal
         cardsStack.distribution = .fillEqually
         cardsStack.spacing = 10
 
-        // 3. Category switcher (animated sliding pill bar) + search filter
+        // 5. Space Analysis secondary category bar
         categoryBar.onSelect = { [weak self] _ in
             self?.categoryChanged()
         }
-
-        filterField.controlSize = .small
-        filterField.placeholderString = L("筛选路径或名称…", "Filter path or name…")
-        filterField.delegate = self
-        filterField.target = self
-        filterField.action = #selector(filterChanged)
-        filterField.sendsSearchStringImmediately = true
-        filterField.widthAnchor.constraint(equalToConstant: 200).isActive = true
-
-        let spacer = NSView()
-        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        let modeBar = NSStackView(views: [categoryBar, spacer, filterField])
-        modeBar.orientation = .horizontal
-        modeBar.alignment = .centerY
-        modeBar.spacing = 10
+        let subSpacer = NSView()
+        subSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        subModeRow.addArrangedSubview(categoryBar)
+        subModeRow.addArrangedSubview(subSpacer)
+        subModeRow.orientation = .horizontal
+        subModeRow.alignment = .centerY
+        subModeRow.spacing = 10
 
         reasonBanner.font = .systemFont(ofSize: 11)
         reasonBanner.textColor = .secondaryLabelColor
@@ -392,7 +435,10 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         reasonBanner.setContentCompressionResistancePriority(.required, for: .vertical)
         reasonBanner.setContentHuggingPriority(.required, for: .vertical)
 
-        // 4. Split view: Left Treemap + Right Table
+        // 6. Space Analysis idle landing card (active scan button)
+        setupAnalysisIdleCard()
+
+        // 7. Split view: Left Treemap + Right Table
         treemapView.onSelect = { [weak self] selected in
             guard let self else { return }
             let urls = Set(selected.map { $0.url.standardizedFileURL })
@@ -438,8 +484,19 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         contentSplit.setContentHuggingPriority(.defaultLow, for: .vertical)
         contentSplit.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
 
-        // 5. Contextual Action Bar (positioned directly above the table/treemap split)
+        // 8. Contextual Action Bar (positioned directly above the table/treemap split)
         setupCleanupBar()
+
+        junkCleanupView.onOpenInNewTab = { [weak self] dir, sel in
+            self?.onOpenInWorkspace?(dir, sel)
+        }
+        junkCleanupView.onCleanupCompleted = { [weak self] msg in
+            self?.spaceAnalysis.recordTrashFeedback(msg)
+            self?.refreshUI()
+        }
+        junkCleanupView.onStateChanged = { [weak self] in
+            self?.refreshUI()
+        }
 
         appUninstallerView.isHidden = true
         appUninstallerView.onOpenInNewTab = { [weak self] dir, sel in
@@ -447,6 +504,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         }
         appUninstallerView.onTrashCompleted = { [weak self] msg in
             self?.spaceAnalysis.recordTrashFeedback(msg)
+            self?.refreshUI()
         }
 
         orphanLeftoversView.isHidden = true
@@ -455,19 +513,20 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         }
         orphanLeftoversView.onTrashCompleted = { [weak self] msg in
             self?.spaceAnalysis.recordTrashFeedback(msg)
+            self?.refreshUI()
         }
 
-        let topSection = NSStackView(views: [headerBar, volumeStack, cardsStack, modeBar, reasonBanner])
+        let topSection = NSStackView(views: [primaryRow, volumeStack, headerBar, cardsStack, subModeRow, reasonBanner])
         topSection.orientation = .vertical
         topSection.alignment = .leading
-        topSection.spacing = 9
+        topSection.spacing = 8
         topSection.setContentHuggingPriority(.required, for: .vertical)
         topSection.setContentCompressionResistancePriority(.required, for: .vertical)
-        for v in [headerBar, volumeStack, cardsStack, modeBar, reasonBanner] {
+        for v in [primaryRow, volumeStack, headerBar, cardsStack, subModeRow, reasonBanner] {
             v.widthAnchor.constraint(equalTo: topSection.widthAnchor).isActive = true
         }
 
-        for v in [topSection, cleanupBar, contentSplit, appUninstallerView, orphanLeftoversView] {
+        for v in [topSection, junkCleanupView, analysisIdleCard, cleanupBar, contentSplit, appUninstallerView, orphanLeftoversView] {
             v.translatesAutoresizingMaskIntoConstraints = false
             view.addSubview(v)
         }
@@ -476,6 +535,16 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
             topSection.topAnchor.constraint(equalTo: view.topAnchor, constant: 12),
             topSection.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
             topSection.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
+
+            junkCleanupView.topAnchor.constraint(equalTo: topSection.bottomAnchor, constant: 8),
+            junkCleanupView.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
+            junkCleanupView.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
+            junkCleanupView.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -12),
+
+            analysisIdleCard.topAnchor.constraint(equalTo: topSection.bottomAnchor, constant: 8),
+            analysisIdleCard.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
+            analysisIdleCard.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
+            analysisIdleCard.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -12),
 
             cleanupBar.topAnchor.constraint(equalTo: topSection.bottomAnchor, constant: 8),
             cleanupBar.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
@@ -496,6 +565,73 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
             orphanLeftoversView.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
             orphanLeftoversView.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
             orphanLeftoversView.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -12)
+        ])
+    }
+
+    private func setupAnalysisIdleCard() {
+        let icon = NSImageView()
+        let cfg = NSImage.SymbolConfiguration(pointSize: 34, weight: .regular)
+        icon.image = NSImage(systemSymbolName: "chart.pie", accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
+        icon.contentTintColor = .controlAccentColor
+
+        let titleLbl = NSTextField(labelWithString: L("主动分析目录空间占用", "On-Demand Disk Space Analysis"))
+        titleLbl.font = .systemFont(ofSize: 18, weight: .semibold)
+        titleLbl.alignment = .center
+
+        let descLbl = NSTextField(wrappingLabelWithString: L(
+            "选择需要分析的目录或磁盘卷，点击下方按钮开始多核扫描。扫描完成后可查看 Treemap 占比图、大文件、旧下载与闲置构建产物，并支持秒级下钻。",
+            "Choose a folder or volume and click Start to analyze disk usage across CPU cores. View Treemap, large files, old downloads, and idle build folders."
+        ))
+        descLbl.font = .systemFont(ofSize: 12.5)
+        descLbl.textColor = .secondaryLabelColor
+        descLbl.alignment = .center
+        descLbl.maximumNumberOfLines = 3
+
+        analysisIdlePathLabel.font = .monospacedSystemFont(ofSize: 11.5, weight: .medium)
+        analysisIdlePathLabel.textColor = .labelColor
+        analysisIdlePathLabel.lineBreakMode = .byTruncatingMiddle
+        analysisIdlePathLabel.alignment = .center
+
+        let homeBtn = SpacePillButton(title: L("用户目录 (~)", "Home (~)"), symbol: "house", tone: .subtle)
+        homeBtn.target = self
+        homeBtn.action = #selector(selectQuickTargetHome)
+
+        let rootBtn = SpacePillButton(title: "Macintosh HD (/)", symbol: "internaldrive", tone: .subtle)
+        rootBtn.target = self
+        rootBtn.action = #selector(selectQuickTargetRoot)
+
+        let dlBtn = SpacePillButton(title: L("下载", "Downloads"), symbol: "arrow.down.circle", tone: .subtle)
+        dlBtn.target = self
+        dlBtn.action = #selector(selectQuickTargetDownloads)
+
+        let desktopBtn = SpacePillButton(title: L("桌面", "Desktop"), symbol: "menubar.dock.rectangle", tone: .subtle)
+        desktopBtn.target = self
+        desktopBtn.action = #selector(selectQuickTargetDesktop)
+
+        let quickRow = NSStackView(views: [homeBtn, rootBtn, dlBtn, desktopBtn])
+        quickRow.orientation = .horizontal
+        quickRow.alignment = .centerY
+        quickRow.spacing = 8
+
+        analysisStartButton.target = self
+        analysisStartButton.action = #selector(startSpaceAnalysisClicked)
+
+        let stack = NSStackView(views: [icon, titleLbl, descLbl, analysisIdlePathLabel, quickRow, analysisStartButton])
+        stack.orientation = .vertical
+        stack.alignment = .centerX
+        stack.spacing = 12
+        stack.setCustomSpacing(6, after: titleLbl)
+        stack.setCustomSpacing(14, after: descLbl)
+        stack.setCustomSpacing(14, after: quickRow)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+
+        analysisIdleCard.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.centerXAnchor.constraint(equalTo: analysisIdleCard.centerXAnchor),
+            stack.centerYAnchor.constraint(equalTo: analysisIdleCard.centerYAnchor),
+            stack.leadingAnchor.constraint(greaterThanOrEqualTo: analysisIdleCard.leadingAnchor, constant: 32),
+            stack.trailingAnchor.constraint(lessThanOrEqualTo: analysisIdleCard.trailingAnchor, constant: -32),
+            descLbl.widthAnchor.constraint(lessThanOrEqualToConstant: 560)
         ])
     }
 
@@ -724,10 +860,21 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
             return (candidateBytes, candidateCount)
         }()
 
-        // Scanning vs completed state
+        // Update Space Analysis idle card path label
+        let displayTarget = currentDirectory.path == "/" ? "Macintosh HD (/)" : currentDirectory.path
+        analysisIdlePathLabel.stringValue = L("当前目标：\(displayTarget)", "Target: \(displayTarget)")
+
+        let hasSpaceDataOrScanning = (spaceAnalysis.report != nil || spaceAnalysis.isScanning)
+        headerBar.isHidden = !isSpaceAnalysisTab
+        cardsStack.isHidden = !(isSpaceAnalysisTab && hasSpaceDataOrScanning)
+        subModeRow.isHidden = !(isSpaceAnalysisTab && hasSpaceDataOrScanning)
+
+        // Scanning vs completed vs idle state for Space Analysis
         if let progress = spaceAnalysis.progress {
             spinner.startAnimation(nil)
             scanButton.title = L("取消", "Cancel")
+            scanButton.setSymbol("xmark")
+            scanButton.tone = .subtle
             let isViewingSubfolder = spaceAnalysis.scanRoot != nil && spaceAnalysis.scanRoot != currentDirectory
             let scanRootName = spaceAnalysis.scanRoot.map { $0.path == "/" ? "Macintosh HD" : $0.lastPathComponent } ?? ""
             let displayedBytes = isViewingSubfolder ? (spaceAnalysis.report?.bytes ?? 0) : progress.bytes
@@ -761,8 +908,10 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         } else {
             treemapView.scanningStatusText = nil
             spinner.stopAnimation(nil)
-            scanButton.title = L("重新扫描", "Rescan")
             if let report = spaceAnalysis.report {
+                scanButton.title = L("重新分析", "Rescan")
+                scanButton.setSymbol("arrow.clockwise")
+                scanButton.tone = .subtle
                 let shareText: String
                 if let capacity, capacity.usedBytes > 0 {
                     let pct = min(100, Int(round(Double(report.bytes) / Double(capacity.usedBytes) * 100)))
@@ -788,14 +937,28 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
                     accentColor: liveCandidates.count > 0 ? .controlAccentColor : nil
                 )
             } else {
-                dirSizeCard.update(value: "—", subtitle: L("扫描已停止", "Scan stopped"))
+                scanButton.title = L("开始分析", "Start Analysis")
+                scanButton.setSymbol("chart.pie")
+                scanButton.tone = .accent
+                dirSizeCard.update(value: "—", subtitle: L("点击「开始分析」后扫描", "Click Start Analysis to scan"))
                 filesCard.update(value: "—", subtitle: "")
                 cleanableCard.update(value: "—", subtitle: "")
             }
         }
 
         // Banner text
-        if isAppUninstallerTab {
+        if isJunkCleanupTab {
+            if let feedback = spaceAnalysis.lastTrashFeedback {
+                reasonBanner.stringValue = feedback
+                reasonBanner.textColor = .controlAccentColor
+            } else {
+                reasonBanner.stringValue = L(
+                    "按规则定向扫描应用缓存、浏览器缓存、日志、开发工具与 AI 缓存；右键任意项可加入白名单。",
+                    "Rule-based targeted scan for app, browser, log, dev & AI caches; right-click any item to whitelist."
+                )
+                reasonBanner.textColor = .secondaryLabelColor
+            }
+        } else if isAppUninstallerTab {
             reasonBanner.stringValue = L(
                 "选择已安装应用可查看其本体与 ~/Library 关联目录，勾选后统一移入废纸篓可还原。",
                 "Select an installed app to inspect its bundle and ~/Library related files. Items move to Trash safely."
@@ -811,19 +974,26 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
             reasonBanner.stringValue = feedback
             reasonBanner.textColor = .controlAccentColor
         } else if spaceAnalysis.stale {
-            reasonBanner.stringValue = L("目录已发生变化，点击「重新扫描」可更新排行与候选列表。", "Folder changed. Click Rescan to update rankings.")
+            reasonBanner.stringValue = L("目录已发生变化，点击「重新分析」可更新排行与候选列表。", "Folder changed. Click Rescan to update rankings.")
             reasonBanner.textColor = .systemOrange
+        } else if !hasSpaceDataOrScanning {
+            reasonBanner.stringValue = L("在上方选择目标目录或卷，点击「开始分析空间」启动多核扫描。", "Select a folder or volume above and click Start Space Analysis.")
+            reasonBanner.textColor = .secondaryLabelColor
         } else {
             reasonBanner.stringValue = category.reason ?? L("按文件报告的磁盘占用估算（包含隐藏文件）。双击目录可继续下钻，单击联动右侧检查器。", "Estimated from reported file allocation (including hidden files). Double-click a folder to drill down.")
             reasonBanner.textColor = .secondaryLabelColor
         }
 
-        let showingAppTools = isAppUninstallerTab || isOrphanLeftoversTab
-        cleanupBar.isHidden = showingAppTools
-        contentSplit.isHidden = showingAppTools
+        junkCleanupView.isHidden = !isJunkCleanupTab
         appUninstallerView.isHidden = !isAppUninstallerTab
         orphanLeftoversView.isHidden = !isOrphanLeftoversTab
-        if showingAppTools { return }
+
+        let showSpaceIdle = isSpaceAnalysisTab && !hasSpaceDataOrScanning
+        let showSpaceContent = isSpaceAnalysisTab && hasSpaceDataOrScanning
+        analysisIdleCard.isHidden = !showSpaceIdle
+        cleanupBar.isHidden = !showSpaceContent
+        contentSplit.isHidden = !showSpaceContent
+        if !showSpaceContent { return }
 
         // Entries & columns (preserve user selection across live streaming refreshes)
         let previousSelection = Set(selectedSpaceEntries.map { $0.url.standardizedFileURL })
@@ -986,6 +1156,11 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
     }
 
     @objc private func scanAction() {
+        if isJunkCleanupTab {
+            if junkCleanupView.isScanning { junkCleanupView.stopScan() }
+            else { junkCleanupView.startScan() }
+            return
+        }
         if isAppUninstallerTab {
             if appUninstallerView.isScanning { appUninstallerView.stopScan() }
             else { appUninstallerView.rescan() }
@@ -1003,9 +1178,35 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         }
     }
 
-    @objc private func categoryChanged() {
+    @objc private func startSpaceAnalysisClicked() {
+        spaceAnalysis.scan(currentDirectory)
+    }
+
+    @objc private func selectQuickTargetHome() {
+        openDirectory(FileManager.default.homeDirectoryForCurrentUser)
+    }
+
+    @objc private func selectQuickTargetRoot() {
+        openDirectory(URL(fileURLWithPath: "/"))
+    }
+
+    @objc private func selectQuickTargetDownloads() {
+        let dl = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads")
+        openDirectory(dl)
+    }
+
+    @objc private func selectQuickTargetDesktop() {
+        let desktop = FileManager.default.urls(for: .desktopDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Desktop")
+        openDirectory(desktop)
+    }
+
+    @objc private func primarySectionChanged() {
         checkedURLs.removeAll()
-        if isAppUninstallerTab {
+        if isJunkCleanupTab {
+            junkCleanupView.applySearchFilter(filterText)
+        } else if isAppUninstallerTab {
             appUninstallerView.ensureLoaded()
             appUninstallerView.applySearchFilter(filterText)
         } else if isOrphanLeftoversTab {
@@ -1014,13 +1215,17 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         }
         refreshUI()
         onSelectionChanged?()
+
         let activeView: NSView
-        if isAppUninstallerTab {
+        switch activeSection {
+        case .junkCleanup:
+            activeView = junkCleanupView
+        case .spaceAnalysis:
+            activeView = (spaceAnalysis.report != nil || spaceAnalysis.isScanning) ? contentSplit : analysisIdleCard
+        case .appUninstaller:
             activeView = appUninstallerView
-        } else if isOrphanLeftoversTab {
+        case .orphanLeftovers:
             activeView = orphanLeftoversView
-        } else {
-            activeView = contentSplit
         }
         activeView.wantsLayer = true
         activeView.alphaValue = 0.0
@@ -1031,9 +1236,24 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         }
     }
 
+    @objc private func categoryChanged() {
+        checkedURLs.removeAll()
+        refreshUI()
+        onSelectionChanged?()
+        contentSplit.wantsLayer = true
+        contentSplit.alphaValue = 0.0
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.14
+            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            contentSplit.animator().alphaValue = 1.0
+        }
+    }
+
     @objc private func filterChanged() {
         filterText = filterField.stringValue
-        if isAppUninstallerTab {
+        if isJunkCleanupTab {
+            junkCleanupView.applySearchFilter(filterText)
+        } else if isAppUninstallerTab {
             appUninstallerView.applySearchFilter(filterText)
         } else if isOrphanLeftoversTab {
             orphanLeftoversView.applySearchFilter(filterText)
@@ -1199,9 +1419,11 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
     }
 
     @objc private func settingsDidChange() {
-        categoryBar.updateTitles(Self.allCategoryTitles)
+        primaryModeBar.updateTitles(Self.primarySectionTitles)
+        categoryBar.updateTitles(Self.spaceSubCategoryTitles)
         tableView.rowHeight = max(28, AppSettings.shared.listRowHeight + 2)
         buildPreviewView.syncRowHeight()
+        junkCleanupView.syncRowHeight()
         appUninstallerView.syncRowHeight()
         orphanLeftoversView.syncRowHeight()
         refreshUI()

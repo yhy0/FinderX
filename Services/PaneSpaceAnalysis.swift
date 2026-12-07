@@ -32,8 +32,23 @@ final class PaneSpaceAnalysis {
             onChange?()
             return
         }
-        guard forceRescan || self.directory != target || (report == nil && !isScanning) else { return }
-        scan(target)
+        if forceRescan {
+            scan(target)
+            return
+        }
+        // Do NOT auto-start a heavy directory scan on open or folder switch; wait for user to click "Start Analysis".
+        if self.directory != target {
+            if isScanning {
+                stop()
+            }
+            self.directory = target
+            self.scanRoot = nil
+            self.report = nil
+            self.cachedTree = nil
+            self.stale = false
+            self.lastTrashFeedback = nil
+            onChange?()
+        }
     }
 
     func scan(_ directory: URL) {

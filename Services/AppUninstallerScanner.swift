@@ -223,7 +223,7 @@ enum AppUninstallerScanner {
 
     static func scanInstalledApps(
         control: FileOperationCancellation,
-        progress: @escaping @MainActor (Int, Int) -> Void,
+        progress: @escaping @MainActor (Int, Int, [InstalledAppInfo]) -> Void,
         completion: @escaping @MainActor ([InstalledAppInfo]) -> Void
     ) {
         queue.async {
@@ -260,11 +260,12 @@ enum AppUninstallerScanner {
             let libraryCatalog = buildLibraryCatalog(home: home)
             let homeHiddenEntries = listHomeHiddenEntries(home: home)
             let total = appURLs.count
-            DispatchQueue.main.async { if !control.isCancelled { progress(0, total) } }
+            DispatchQueue.main.async { if !control.isCancelled { progress(0, total, []) } }
 
             var results = [InstalledAppInfo?](repeating: nil, count: total)
             let lock = NSLock()
             var completed = 0
+            var lastEmitTime: TimeInterval = 0
             let nextIndex = LockedCounter()
             let workerCount = min(max(1, total), max(2, min(ProcessInfo.processInfo.activeProcessorCount / 2, 4)))
 
@@ -279,13 +280,21 @@ enum AppUninstallerScanner {
                         homeHiddenEntries: homeHiddenEntries,
                         control: control
                     )
+                    var snapshotToEmit: (Int, [InstalledAppInfo])?
                     lock.lock()
                     results[idx] = info
                     completed += 1
-                    let done = completed
+                    let now = ProcessInfo.processInfo.systemUptime
+                    if completed == total || completed == 1 || now - lastEmitTime >= 0.16 {
+                        lastEmitTime = now
+                        let partial = results.compactMap { $0 }.sorted { $0.totalBytes > $1.totalBytes }
+                        snapshotToEmit = (completed, partial)
+                    }
                     lock.unlock()
-                    if done == total || done.isMultiple(of: 4) {
-                        DispatchQueue.main.async { if !control.isCancelled { progress(done, total) } }
+                    if let (done, partial) = snapshotToEmit {
+                        DispatchQueue.main.async {
+                            if !control.isCancelled { progress(done, total, partial) }
+                        }
                     }
                 }
             }
@@ -325,7 +334,7 @@ enum AppUninstallerScanner {
     static func scanOrphanLeftovers(
         ignoredPaths: Set<String>,
         control: FileOperationCancellation,
-        progress: @escaping @MainActor (Int) -> Void,
+        progress: @escaping @MainActor (Int, Int, [OrphanLeftoverItem]) -> Void,
         completion: @escaping @MainActor ([OrphanLeftoverItem]) -> Void
     ) {
         queue.async {
@@ -399,11 +408,14 @@ enum AppUninstallerScanner {
                 ))
             }
 
-            // 3. Measure sizes concurrently across 2-4 workers on .utility QoS
+            // 3. Measure sizes concurrently across 2-4 workers on .utility QoS and stream live snapshots
             let total = candidates.count
+            DispatchQueue.main.async { if !control.isCancelled { progress(0, total, []) } }
+
             var measured = [OrphanLeftoverItem?](repeating: nil, count: total)
             let lock = NSLock()
             var done = 0
+            var lastEmitTime: TimeInterval = 0
             let nextIndex = LockedCounter()
             let workerCount = min(max(1, total), max(2, min(ProcessInfo.processInfo.activeProcessorCount / 2, 4)))
 
@@ -422,13 +434,23 @@ enum AppUninstallerScanner {
                         modified: c.modified,
                         isDirectory: c.isDirectory
                     )
+                    var snapshotToEmit: (Int, [OrphanLeftoverItem])?
                     lock.lock()
                     measured[idx] = item
                     done += 1
-                    let countNow = done
+                    let now = ProcessInfo.processInfo.systemUptime
+                    if done == total || done == 1 || now - lastEmitTime >= 0.16 {
+                        lastEmitTime = now
+                        let partial = measured.compactMap { $0 }
+                            .filter { $0.bytes > 0 || $0.isDirectory }
+                            .sorted { $0.bytes > $1.bytes }
+                        snapshotToEmit = (done, partial)
+                    }
                     lock.unlock()
-                    if countNow == total || countNow.isMultiple(of: 12) {
-                        DispatchQueue.main.async { if !control.isCancelled { progress(countNow) } }
+                    if let (countNow, partial) = snapshotToEmit {
+                        DispatchQueue.main.async {
+                            if !control.isCancelled { progress(countNow, total, partial) }
+                        }
                     }
                 }
             }
@@ -439,7 +461,6 @@ enum AppUninstallerScanner {
                 DispatchQueue.concurrentPerform(iterations: workerCount) { _ in runWorker() }
             }
 
-            // Filter out 0-byte empty stubs? Keep > 0 bytes or directories so real leftovers surface cleanly.
             let finalItems = measured.compactMap { $0 }
                 .filter { $0.bytes > 0 || $0.isDirectory }
                 .sorted { $0.bytes > $1.bytes }

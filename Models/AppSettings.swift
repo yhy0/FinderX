@@ -180,6 +180,7 @@ final class AppSettings {
         static let spaceActiveProjectDays = "FinderX.spaceActiveProjectDays"
         static let thumbnailItemSize = "FinderX.thumbnailItemSize"
         static let ignoredOrphanPaths = "FinderX.ignoredOrphanPaths"
+        static let ignoredJunkPaths = "FinderX.ignoredJunkPaths"
         static let desktopWidgetsEnabled = "FinderX.desktopWidgetsEnabled"
         static let showSystemMonitorWidget = "FinderX.showSystemMonitorWidget"
         static let showDesktopBoxWidget = "FinderX.showDesktopBoxWidget"
@@ -431,6 +432,28 @@ final class AppSettings {
             current.append(std)
             ignoredOrphanPaths = current
         }
+    }
+
+    var ignoredJunkPaths: [String] {
+        get { defaults.stringArray(forKey: Keys.ignoredJunkPaths) ?? [] }
+        set {
+            defaults.set(newValue, forKey: Keys.ignoredJunkPaths)
+            notifyChanged()
+        }
+    }
+
+    func addIgnoredJunkPath(_ path: String) {
+        let std = URL(fileURLWithPath: path).standardizedFileURL.path
+        var current = ignoredJunkPaths
+        if !current.contains(std) {
+            current.append(std)
+            ignoredJunkPaths = current
+        }
+    }
+
+    func removeIgnoredJunkPath(_ path: String) {
+        let std = URL(fileURLWithPath: path).standardizedFileURL.path
+        ignoredJunkPaths = ignoredJunkPaths.filter { $0 != std }
     }
 
     var desktopWidgetsEnabled: Bool {
