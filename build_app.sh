@@ -18,6 +18,9 @@ QL_BUNDLE="$APP_BUNDLE/Contents/PlugIns/$QL_NAME.appex"
 MD_NAME="FinderXMarkdownPreview"
 MD_SOURCE="$PROJECT_DIR/Extensions/MarkdownQuickLook"
 MD_BUNDLE="$APP_BUNDLE/Contents/PlugIns/$MD_NAME.appex"
+FS_NAME="FinderXFinderSync"
+FS_SOURCE="$PROJECT_DIR/Extensions/FinderSync"
+FS_BUNDLE="$APP_BUNDLE/Contents/PlugIns/$FS_NAME.appex"
 
 cd "$PROJECT_DIR"
 
@@ -40,6 +43,10 @@ prepare_extension() {
 prepare_extension "$QL_BUNDLE" "$QL_SOURCE"
 prepare_extension "$MD_BUNDLE" "$MD_SOURCE"
 cp -R "$PROJECT_DIR/Resources/Markdown" "$MD_BUNDLE/Contents/Resources/"
+mkdir -p "$FS_BUNDLE/Contents/MacOS"
+cp "$FS_SOURCE/Info.plist" "$FS_BUNDLE/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $APP_VERSION" "$FS_BUNDLE/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion $APP_VERSION" "$FS_BUNDLE/Contents/Info.plist"
 
 SWIFT_FILES=()
 while IFS= read -r file; do
@@ -95,11 +102,14 @@ else
     echo "Building $DISPLAY_NAME v${APP_VERSION} (native $ARCH release)..."
 fi
 
-compile_binary "$APP_BUNDLE/Contents/MacOS/$EXEC_NAME" -framework WebKit -framework Security -I "$PROJECT_DIR/CArchive" -larchive "${SWIFT_FILES[@]}"
+compile_binary "$APP_BUNDLE/Contents/MacOS/$EXEC_NAME" -framework WebKit -framework Security -framework FinderSync -I "$PROJECT_DIR/CArchive" -larchive "${SWIFT_FILES[@]}"
 compile_binary "$QL_BUNDLE/Contents/MacOS/$QL_NAME" -module-name "$QL_NAME" "${EXTENSION_ARGS[@]}" \
     "$PROJECT_DIR/Views/CodePreviewText.swift" "$QL_SOURCE/PreviewViewController.swift"
 compile_binary "$MD_BUNDLE/Contents/MacOS/$MD_NAME" -module-name "$MD_NAME" "${EXTENSION_ARGS[@]}" \
     "$PROJECT_DIR/Services/MarkdownPreview.swift" "$MD_SOURCE/PreviewProvider.swift"
+compile_binary "$FS_BUNDLE/Contents/MacOS/$FS_NAME" -module-name "$FS_NAME" \
+    -parse-as-library -application-extension -Xlinker -e -Xlinker _NSExtensionMain \
+    -framework FinderSync "$FS_SOURCE/FinderSync.swift"
 
 # Generate multi-resolution macOS .icns from Resources/AppIcon.png if present
 ICON_PLIST_ENTRY=""
@@ -177,6 +187,17 @@ ${ICON_PLIST_ENTRY}
             </array>
         </dict>
     </array>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleURLName</key>
+            <string>com.local.FinderX.url</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>finderx</string>
+            </array>
+        </dict>
+    </array>
     <key>CFBundleDocumentTypes</key>
     <array>
         <dict>
@@ -205,6 +226,7 @@ if [[ "$SIGNING_IDENTITY" != "-" ]]; then
 fi
 codesign "${SIGNING_OPTIONS[@]}" --entitlements "$QL_SOURCE/Preview.entitlements" "$QL_BUNDLE"
 codesign "${SIGNING_OPTIONS[@]}" --entitlements "$QL_SOURCE/Preview.entitlements" "$MD_BUNDLE"
+codesign "${SIGNING_OPTIONS[@]}" --entitlements "$FS_SOURCE/FinderSync.entitlements" "$FS_BUNDLE"
 codesign "${SIGNING_OPTIONS[@]}" --entitlements "$PROJECT_DIR/Resources/FinderX.entitlements" "$APP_BUNDLE"
 codesign --verify --deep --strict "$APP_BUNDLE"
 

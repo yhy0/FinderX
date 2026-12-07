@@ -1744,6 +1744,38 @@ final class FilePaneViewController: NSViewController,
 
     func moveToTrashItems(_ items: [FileItem]) {
         guard !items.isEmpty else { return }
+        if items.count == 1,
+           let single = items.first,
+           single.url.pathExtension.lowercased() == "app",
+           let onUninstallApp {
+            let alert = NSAlert()
+            alert.alertStyle = .informational
+            alert.icon = NSWorkspace.shared.icon(forFile: single.url.path)
+            alert.messageText = L("检测到正在删除应用“\(single.name)”", "Deleting App “\(single.name)”")
+            alert.informativeText = L(
+                "是否同时扫描并清理该应用在 ~/Library 及隐藏目录中的关联文件？",
+                "Would you also like to scan and clean up its associated files in ~/Library and hidden folders?"
+            )
+            alert.addButton(withTitle: L("彻底卸载（含关联文件）", "Uninstall with Related Files"))
+            alert.addButton(withTitle: L("仅移到废纸篓", "Move App Only to Trash"))
+            alert.addButton(withTitle: L("取消", "Cancel"))
+            let handleResponse: (NSApplication.ModalResponse) -> Void = { [weak self] response in
+                switch response {
+                case .alertFirstButtonReturn:
+                    onUninstallApp(single.url)
+                case .alertSecondButtonReturn:
+                    self?.performMoveToTrash(items)
+                default:
+                    break
+                }
+            }
+            if let window = view.window, window.attachedSheet == nil {
+                alert.beginSheetModal(for: window, completionHandler: handleResponse)
+            } else {
+                handleResponse(alert.runModal())
+            }
+            return
+        }
         if AppSettings.shared.confirmBeforeTrash {
             let alert = NSAlert()
             alert.alertStyle = .warning

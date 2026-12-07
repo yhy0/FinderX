@@ -88,6 +88,10 @@ final class FinderContextMenuActions: ContextMenuActionHandler {
         withPane(selecting: [item.url]) { $0.previewArchive(item) }
     }
 
+    func uninstallApp(_ item: FileItem) {
+        withPane(selecting: [item.url]) { $0.uninstallApp(item) }
+    }
+
     func toggleFavoriteFolder(_ url: URL) {
         SidebarViewController.toggleFavorite(url)
     }
