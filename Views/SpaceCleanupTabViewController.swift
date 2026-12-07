@@ -1276,7 +1276,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
             }
         } else {
             if actionEntries.isEmpty {
-                cleanupSummaryLabel.stringValue = L("共 \(entries.count) 项 · 单击选中可预览或定位", "\(entries.count) items · Select to preview or reveal")
+                cleanupSummaryLabel.stringValue = L("共 \(entries.count) 项 · 单击选中可定位或移入废纸篓", "\(entries.count) items · Select to reveal or move to Trash")
             } else {
                 cleanupSummaryLabel.stringValue = L(
                     "已选中 \(actionEntries.count) 项 · \(FileItem.formattedSize(totalBytes))",
@@ -1397,7 +1397,6 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         updateCleanupBar()
     }
 
-    @objc private func previewButtonClicked() { previewSelected() }
     @objc private func revealButtonClicked() { revealSelectedInWorkspace() }
 
     @objc private func trashCheckedAction() {
