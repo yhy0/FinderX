@@ -76,6 +76,11 @@ final class SettingsWindowController: NSWindowController {
     private let finderRightClickPermission = NSButton()
     private let finderSyncStatus = NSTextField(wrappingLabelWithString: "")
     private let finderSyncButton = NSButton()
+    private let desktopWidgetsSwitch = NSSwitch()
+    private let systemMonitorWidgetSwitch = NSSwitch()
+    private let desktopBoxWidgetSwitch = NSSwitch()
+    private let hideNativeDesktopIconsSwitch = NSSwitch()
+    private let lockDesktopWidgetsSwitch = NSSwitch()
     private var changingFolderHandler = false
     private let fdaStatusIcon = NSImageView()
     private let fdaStatusLabel = NSTextField(labelWithString: "")
@@ -479,6 +484,58 @@ final class SettingsWindowController: NSWindowController {
         system.addArrangedSubview(permCard)
         permCard.widthAnchor.constraint(equalTo: system.widthAnchor, constant: -44).isActive = true
 
+        // 8. Finder X 桌面小组件
+        system.addArrangedSubview(makeSectionHeader(L("Finder X 桌面小组件", "Finder X Desktop Widgets")))
+
+        desktopWidgetsSwitch.target = self
+        desktopWidgetsSwitch.action = #selector(desktopWidgetsChanged)
+        systemMonitorWidgetSwitch.target = self
+        systemMonitorWidgetSwitch.action = #selector(systemMonitorWidgetChanged)
+        desktopBoxWidgetSwitch.target = self
+        desktopBoxWidgetSwitch.action = #selector(desktopBoxWidgetChanged)
+        hideNativeDesktopIconsSwitch.target = self
+        hideNativeDesktopIconsSwitch.action = #selector(hideNativeDesktopIconsChanged)
+        lockDesktopWidgetsSwitch.target = self
+        lockDesktopWidgetsSwitch.action = #selector(lockDesktopWidgetsChanged)
+
+        let resetWidgetsBtn = NSButton(title: L("重置位置", "Reset Positions"), target: self, action: #selector(resetDesktopWidgetPositionsClicked))
+        resetWidgetsBtn.bezelStyle = .rounded
+
+        let widgetsCard = makeCard(rows: [
+            makeRow(
+                title: L("开启 Finder X 桌面小组件", "Enable Finder X Desktop Widgets"),
+                subtitle: L("在桌面壁纸上贴放原生液态玻璃小组件，拖动标题栏即可调整位置", "Pins native Liquid Glass cards on your desktop; drag headers to move"),
+                control: desktopWidgetsSwitch
+            ),
+            makeRow(
+                title: L("系统状态卡片（CPU / 内存 / Swap / 磁盘 / 温度与 Top 进程）", "System Status Card (CPU / RAM / Swap / Disk / Thermal & Top)"),
+                subtitle: L("每 2 秒低功耗刷新，点击磁盘条直达空间与清理", "Low-overhead 2s refresh; click Disk to open Space & Cleanup"),
+                control: systemMonitorWidgetSwitch
+            ),
+            makeRow(
+                title: L("桌面文件收纳盒（含一键按类型整理）", "Desktop Organizer Box (One-Click Tidy)"),
+                subtitle: L("可折叠收纳卡片，支持分类筛选、拖入文件、按类型整理并一键撤销", "Collapsible glass box with filters, drag-and-drop, and undoable category tidy"),
+                control: desktopBoxWidgetSwitch
+            ),
+            makeRow(
+                title: L("隐藏原生桌面图标", "Hide Native Desktop Icons"),
+                subtitle: L("配合桌面收纳盒保持桌面清爽；关闭小组件或退出 Finder X 时自动恢复显示", "Keeps your desktop clean while using the box; automatically restored on disable or quit"),
+                control: hideNativeDesktopIconsSwitch
+            ),
+            makeRow(
+                title: L("锁定小组件位置", "Lock Widget Positions"),
+                subtitle: L("防止在桌面上误拖动小组件", "Prevents accidental dragging on the desktop"),
+                control: lockDesktopWidgetsSwitch
+            ),
+            makeRow(
+                title: L("小组件布局", "Widget Layout"),
+                subtitle: L("将桌面小组件恢复到屏幕右上角默认排布", "Restore widgets to default top-right desktop positions"),
+                control: resetWidgetsBtn
+            )
+        ])
+        system.addArrangedSubview(widgetsCard)
+        widgetsCard.widthAnchor.constraint(equalTo: system.widthAnchor, constant: -44).isActive = true
+
         addArchiveOptions(compressionOptions, action: .compress, to: compression)
         addArchiveOptions(extractionOptions, action: .extract, to: extraction)
         addPasswordBookCard(to: extraction)
@@ -764,6 +821,15 @@ final class SettingsWindowController: NSWindowController {
         finderSyncStatus.stringValue = FIFinderSyncController.isExtensionEnabled
             ? L("状态：已在系统设置中启用", "Status: Enabled in System Settings")
             : L("状态：未启用（点击右侧按钮在「登录项与扩展 → 文件提供程序 / 访达」中勾选 Finder X 右键扩展）", "Status: Disabled (enable “Finder X Finder Extension” in System Settings)")
+        desktopWidgetsSwitch.state = s.desktopWidgetsEnabled ? .on : .off
+        systemMonitorWidgetSwitch.state = s.showSystemMonitorWidget ? .on : .off
+        desktopBoxWidgetSwitch.state = s.showDesktopBoxWidget ? .on : .off
+        hideNativeDesktopIconsSwitch.state = s.hideNativeDesktopIcons ? .on : .off
+        lockDesktopWidgetsSwitch.state = s.desktopWidgetsLocked ? .on : .off
+        systemMonitorWidgetSwitch.isEnabled = s.desktopWidgetsEnabled
+        desktopBoxWidgetSwitch.isEnabled = s.desktopWidgetsEnabled
+        hideNativeDesktopIconsSwitch.isEnabled = s.desktopWidgetsEnabled && s.showDesktopBoxWidget
+        lockDesktopWidgetsSwitch.isEnabled = s.desktopWidgetsEnabled
         refreshFDAStatus()
     }
 
@@ -980,6 +1046,37 @@ final class SettingsWindowController: NSWindowController {
 
     @objc private func openFinderSyncSettings() {
         FIFinderSyncController.showExtensionManagementInterface()
+    }
+
+    @objc private func desktopWidgetsChanged() {
+        let enabled = (desktopWidgetsSwitch.state == .on)
+        AppSettings.shared.desktopWidgetsEnabled = enabled
+        systemMonitorWidgetSwitch.isEnabled = enabled
+        desktopBoxWidgetSwitch.isEnabled = enabled
+        hideNativeDesktopIconsSwitch.isEnabled = enabled && AppSettings.shared.showDesktopBoxWidget
+        lockDesktopWidgetsSwitch.isEnabled = enabled
+    }
+
+    @objc private func systemMonitorWidgetChanged() {
+        AppSettings.shared.showSystemMonitorWidget = (systemMonitorWidgetSwitch.state == .on)
+    }
+
+    @objc private func desktopBoxWidgetChanged() {
+        let enabled = (desktopBoxWidgetSwitch.state == .on)
+        AppSettings.shared.showDesktopBoxWidget = enabled
+        hideNativeDesktopIconsSwitch.isEnabled = AppSettings.shared.desktopWidgetsEnabled && enabled
+    }
+
+    @objc private func hideNativeDesktopIconsChanged() {
+        AppSettings.shared.hideNativeDesktopIcons = (hideNativeDesktopIconsSwitch.state == .on)
+    }
+
+    @objc private func lockDesktopWidgetsChanged() {
+        AppSettings.shared.desktopWidgetsLocked = (lockDesktopWidgetsSwitch.state == .on)
+    }
+
+    @objc private func resetDesktopWidgetPositionsClicked() {
+        DesktopWidgetsController.shared.resetPositions()
     }
 
     @objc private func openOnboardingAction() {

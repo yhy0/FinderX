@@ -44,6 +44,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             self?.openFinderMenuPane(directory: directory, selecting: selection)
         }
         FinderRightClickMenu.shared.refresh()
+        DesktopWidgetsController.shared.onOpenSpaceCleanup = { [weak self] url in
+            guard let self else { return }
+            self.showMainWorkspace()
+            self.mainWorkspace().tabHostVC.showSpaceTab(for: url)
+        }
+        DesktopWidgetsController.shared.onOpenDirectory = { [weak self] dir, sel in
+            _ = self?.openFinderMenuPane(directory: dir, selecting: sel)
+        }
+        DesktopWidgetsController.shared.refresh()
         updateStatusItemVisibility()
         AppUpdater.shared.start()
     }
@@ -90,11 +99,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             self.statusItem = nil
         }
         FinderRightClickMenu.shared.stop()
+        DesktopWidgetsController.shared.hideAll(restoreDesktopIconsSync: true)
         AppUpdater.shared.shutdown()
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        !AppSettings.shared.replacesFinderContextMenu && !AppSettings.shared.showMenuBarIcon
+        !AppSettings.shared.replacesFinderContextMenu
+            && !AppSettings.shared.showMenuBarIcon
+            && !AppSettings.shared.desktopWidgetsEnabled
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -161,6 +173,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         passwordBook.target = self
         menu.addItem(passwordBook)
 
+        let widgetsToggle = NSMenuItem(title: L("显示桌面小组件", "Show Desktop Widgets"), action: #selector(menuToggleDesktopWidgets), keyEquivalent: "")
+        widgetsToggle.target = self
+        widgetsToggle.state = AppSettings.shared.desktopWidgetsEnabled ? .on : .off
+        menu.addItem(widgetsToggle)
+
         menu.addItem(.separator())
 
         let settings = NSMenuItem(title: L("设置…", "Settings…"), action: #selector(menuOpenSettings), keyEquivalent: "")
@@ -181,6 +198,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     @objc private func menuManageArchivePasswordBook() {
         ArchivePasswordBookWindowController.shared.showWindow(tab: .decryption)
+    }
+
+    @objc private func menuToggleDesktopWidgets() {
+        AppSettings.shared.desktopWidgetsEnabled.toggle()
     }
 
     /// Handles macOS "Show/Reveal in Finder" AppleEvents ('misc'/'mvis', 'misc'/'slct', 'fndr'/'fvis').

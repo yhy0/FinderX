@@ -34,6 +34,7 @@ let package = Package(
                 .linkedFramework("AVFoundation"),
                 .linkedFramework("CoreMedia"),
                 .linkedFramework("FinderSync"),
+                .linkedFramework("IOKit"),
                 .linkedFramework("ImageIO"),
                 .linkedFramework("QuickLookUI"),
                 .linkedFramework("QuickLookThumbnailing"),

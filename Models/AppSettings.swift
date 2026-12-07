@@ -180,6 +180,14 @@ final class AppSettings {
         static let spaceActiveProjectDays = "FinderX.spaceActiveProjectDays"
         static let thumbnailItemSize = "FinderX.thumbnailItemSize"
         static let ignoredOrphanPaths = "FinderX.ignoredOrphanPaths"
+        static let desktopWidgetsEnabled = "FinderX.desktopWidgetsEnabled"
+        static let showSystemMonitorWidget = "FinderX.showSystemMonitorWidget"
+        static let showDesktopBoxWidget = "FinderX.showDesktopBoxWidget"
+        static let desktopWidgetsLocked = "FinderX.desktopWidgetsLocked"
+        static let systemMonitorWidgetOrigin = "FinderX.systemMonitorWidgetOrigin"
+        static let desktopBoxWidgetOrigin = "FinderX.desktopBoxWidgetOrigin"
+        static let desktopBoxDirectoryPath = "FinderX.desktopBoxDirectoryPath"
+        static let hideNativeDesktopIcons = "FinderX.hideNativeDesktopIcons"
     }
 
     private init() {
@@ -212,7 +220,12 @@ final class AppSettings {
             Keys.glassTranslucency: 0.55,
             Keys.spaceOldFileDays: 90,
             Keys.spaceActiveProjectDays: 14,
-            Keys.thumbnailItemSize: 96.0
+            Keys.thumbnailItemSize: 96.0,
+            Keys.desktopWidgetsEnabled: false,
+            Keys.showSystemMonitorWidget: true,
+            Keys.showDesktopBoxWidget: true,
+            Keys.desktopWidgetsLocked: false,
+            Keys.hideNativeDesktopIcons: false
         ])
     }
 
@@ -418,6 +431,96 @@ final class AppSettings {
             current.append(std)
             ignoredOrphanPaths = current
         }
+    }
+
+    var desktopWidgetsEnabled: Bool {
+        get { defaults.bool(forKey: Keys.desktopWidgetsEnabled) }
+        set {
+            defaults.set(newValue, forKey: Keys.desktopWidgetsEnabled)
+            notifyChanged()
+        }
+    }
+
+    var showSystemMonitorWidget: Bool {
+        get { defaults.bool(forKey: Keys.showSystemMonitorWidget) }
+        set {
+            defaults.set(newValue, forKey: Keys.showSystemMonitorWidget)
+            notifyChanged()
+        }
+    }
+
+    var showDesktopBoxWidget: Bool {
+        get { defaults.bool(forKey: Keys.showDesktopBoxWidget) }
+        set {
+            defaults.set(newValue, forKey: Keys.showDesktopBoxWidget)
+            notifyChanged()
+        }
+    }
+
+    var desktopWidgetsLocked: Bool {
+        get { defaults.bool(forKey: Keys.desktopWidgetsLocked) }
+        set {
+            defaults.set(newValue, forKey: Keys.desktopWidgetsLocked)
+            notifyChanged()
+        }
+    }
+
+    var systemMonitorWidgetOrigin: NSPoint? {
+        get {
+            guard let raw = defaults.string(forKey: Keys.systemMonitorWidgetOrigin) else { return nil }
+            let pt = NSPointFromString(raw)
+            return pt == .zero && raw != "{0, 0}" ? nil : pt
+        }
+        set {
+            if let newValue {
+                defaults.set(NSStringFromPoint(newValue), forKey: Keys.systemMonitorWidgetOrigin)
+            } else {
+                defaults.removeObject(forKey: Keys.systemMonitorWidgetOrigin)
+            }
+        }
+    }
+
+    var desktopBoxWidgetOrigin: NSPoint? {
+        get {
+            guard let raw = defaults.string(forKey: Keys.desktopBoxWidgetOrigin) else { return nil }
+            let pt = NSPointFromString(raw)
+            return pt == .zero && raw != "{0, 0}" ? nil : pt
+        }
+        set {
+            if let newValue {
+                defaults.set(NSStringFromPoint(newValue), forKey: Keys.desktopBoxWidgetOrigin)
+            } else {
+                defaults.removeObject(forKey: Keys.desktopBoxWidgetOrigin)
+            }
+        }
+    }
+
+    var desktopBoxDirectoryPath: String {
+        get {
+            if let saved = defaults.string(forKey: Keys.desktopBoxDirectoryPath), !saved.isEmpty {
+                return saved
+            }
+            return FileManager.default.urls(for: .desktopDirectory, in: .userDomainMask).first?.path
+                ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Desktop").path
+        }
+        set {
+            defaults.set(newValue, forKey: Keys.desktopBoxDirectoryPath)
+            notifyChanged()
+        }
+    }
+
+    var hideNativeDesktopIcons: Bool {
+        get { defaults.bool(forKey: Keys.hideNativeDesktopIcons) }
+        set {
+            defaults.set(newValue, forKey: Keys.hideNativeDesktopIcons)
+            notifyChanged()
+        }
+    }
+
+    func resetDesktopWidgetPositions() {
+        defaults.removeObject(forKey: Keys.systemMonitorWidgetOrigin)
+        defaults.removeObject(forKey: Keys.desktopBoxWidgetOrigin)
+        notifyChanged()
     }
 
     var thumbnailItemSize: CGFloat {
