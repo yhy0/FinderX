@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import FinderSync
 import Foundation
 import UniformTypeIdentifiers
 
@@ -73,6 +74,8 @@ final class SettingsWindowController: NSWindowController {
     private let finderRightClickSwitch = NSSwitch()
     private let finderRightClickStatus = NSTextField(wrappingLabelWithString: "")
     private let finderRightClickPermission = NSButton()
+    private let finderSyncStatus = NSTextField(wrappingLabelWithString: "")
+    private let finderSyncButton = NSButton()
     private var changingFolderHandler = false
     private let fdaStatusIcon = NSImageView()
     private let fdaStatusLabel = NSTextField(labelWithString: "")
@@ -396,12 +399,31 @@ final class SettingsWindowController: NSWindowController {
         defaultViewerRow.widthAnchor.constraint(equalTo: defaultViewerControls.widthAnchor).isActive = true
         defaultViewerStatusLabel.widthAnchor.constraint(lessThanOrEqualTo: defaultViewerControls.widthAnchor).isActive = true
 
+        finderSyncButton.title = L("打开扩展设置…", "Open Extension Settings…")
+        finderSyncButton.target = self
+        finderSyncButton.action = #selector(openFinderSyncSettings)
+        finderSyncButton.bezelStyle = .rounded
+        finderSyncStatus.font = .systemFont(ofSize: 11)
+        finderSyncStatus.textColor = .secondaryLabelColor
+        let finderSyncRow = makeRow(
+            title: L("访达原生右键扩展（FinderSync）", "Finder Native Context Menu Extension"),
+            subtitle: L("在原生访达与桌面右键菜单中追加快捷项，无需辅助功能权限。", "Adds Finder X actions to native Finder & Desktop menus without Accessibility access."),
+            control: finderSyncButton
+        )
+        let finderSyncControls = NSStackView(views: [finderSyncRow, finderSyncStatus])
+        finderSyncControls.orientation = .vertical
+        finderSyncControls.alignment = .leading
+        finderSyncControls.spacing = 6
+        finderSyncRow.widthAnchor.constraint(equalTo: finderSyncControls.widthAnchor).isActive = true
+        finderSyncStatus.widthAnchor.constraint(lessThanOrEqualTo: finderSyncControls.widthAnchor).isActive = true
+
         let takeoverCard = makeCard(rows: [
             defaultViewerControls,
             makeRow(title: L("默认打开文件夹的应用", "Default App for Folders"),
                     subtitle: L("由 macOS 决定是否允许更改。也可在访达中使用「服务 → 在 Finder X 中打开」。",
                                 "macOS controls this association. You can also use Services → Open in Finder X from Finder."),
                     control: folderHandlerButton),
+            finderSyncControls,
             rightClickControls,
             makeRow(title: L("显示菜单栏常驻图标", "Show Menu Bar Icon"), subtitle: L("在顶部菜单栏保留 Finder X 快捷入口，关闭主窗口后仍可快速唤起", "Keep a Finder X quick-access menu in the macOS menu bar"), control: menuBarIconSwitch),
             makeRow(title: L("外部路径使用独立单分区窗口", "Open External Paths in Single-Pane Window"), subtitle: L("从其他 App 定位文件/目录时弹出独立单分区窗口并高亮目标，不覆盖主窗口布局", "Reveals external paths in a single-pane window without changing main panes"), control: singlePaneExternalSwitch),
@@ -739,6 +761,9 @@ final class SettingsWindowController: NSWindowController {
         autoTryPasswordBookSwitch.state = ArchivePasswordPreferences.shared.autoTryPasswordBook ? .on : .off
         autoSaveDecryptionPasswordSwitch.state = ArchivePasswordPreferences.shared.autoSaveDecryptionPassword ? .on : .off
         updateFinderRightClickStatus()
+        finderSyncStatus.stringValue = FIFinderSyncController.isExtensionEnabled
+            ? L("状态：已在系统设置中启用", "Status: Enabled in System Settings")
+            : L("状态：未启用（点击右侧按钮在「登录项与扩展 → 文件提供程序 / 访达」中勾选 Finder X 右键扩展）", "Status: Disabled (enable “Finder X Finder Extension” in System Settings)")
         refreshFDAStatus()
     }
 
@@ -951,6 +976,10 @@ final class SettingsWindowController: NSWindowController {
         } else if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
             NSWorkspace.shared.open(url)
         }
+    }
+
+    @objc private func openFinderSyncSettings() {
+        FIFinderSyncController.showExtensionManagementInterface()
     }
 
     @objc private func openOnboardingAction() {

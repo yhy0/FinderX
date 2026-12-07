@@ -230,8 +230,62 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
-        // Launch Services and NSFileViewer both deliver Open Documents. Browse directories and reveal files.
-        openExternalURLs(urls, as: .open)
+        let schemeURLs = urls.filter { $0.scheme?.lowercased() == "finderx" }
+        let fileURLs = urls.filter { $0.scheme?.lowercased() != "finderx" }
+        for url in schemeURLs {
+            handleCustomSchemeURL(url)
+        }
+        if !fileURLs.isEmpty {
+            // Launch Services and NSFileViewer both deliver Open Documents. Browse directories and reveal files.
+            openExternalURLs(fileURLs, as: .open)
+        }
+    }
+
+    private func handleCustomSchemeURL(_ url: URL) {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let action = components.host?.lowercased() else { return }
+        let queryItems = components.queryItems ?? []
+        let paths = queryItems.filter { $0.name == "path" }.compactMap(\.value).filter { !$0.isEmpty }
+        let fileURLs = paths.map { URL(fileURLWithPath: $0).standardizedFileURL }
+
+        switch action {
+        case "open":
+            if !fileURLs.isEmpty {
+                openExternalURLs(fileURLs, as: .open)
+            }
+        case "uninstall":
+            guard let appURL = fileURLs.first else { return }
+            showMainWorkspace()
+            mainWorkspace().tabHostVC.showAppUninstaller(for: appURL)
+        case "space":
+            guard let dirURL = fileURLs.first else { return }
+            showMainWorkspace()
+            mainWorkspace().tabHostVC.showSpaceTab(for: dirURL)
+        case "terminal":
+            guard let dirURL = fileURLs.first else { return }
+            FileOperations.openInTerminal(directory: dirURL)
+        case "editor":
+            if !fileURLs.isEmpty {
+                FileOperations.openInEditor(urls: fileURLs)
+            }
+        case "newfile":
+            guard let dirPath = queryItems.first(where: { $0.name == "dir" })?.value, !dirPath.isEmpty else { return }
+            let key = queryItems.first(where: { $0.name == "template" })?.value?.lowercased() ?? "txt"
+            let template: NewFileTemplate
+            switch key {
+            case "md": template = .markdown
+            case "json": template = .json
+            case "sh": template = .shellScript
+            default: template = .plainText
+            }
+            let dirURL = URL(fileURLWithPath: dirPath).standardizedFileURL
+            DispatchQueue.main.async {
+                NSApp.activate(ignoringOtherApps: true)
+                _ = FileActions.promptToCreateItem(template: template, in: dirURL)
+            }
+        default:
+            break
+        }
     }
 
     @objc(openItemsInFinderX:userData:error:)
