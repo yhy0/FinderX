@@ -1,3 +1,4 @@
+import AppKit
 import Darwin
 import Foundation
 import IOKit
@@ -6,15 +7,52 @@ import IOKit.ps
 struct SystemProcessUsage: Equatable {
     let pid: Int32
     let name: String
+    let executablePath: String
     let cpuPercent: Double
     let memoryBytes: Int64
+
+    var appBundleURL: URL? {
+        if let app = NSRunningApplication(processIdentifier: pid), let url = app.bundleURL {
+            return url
+        }
+        var url = URL(fileURLWithPath: executablePath)
+        for _ in 0..<6 {
+            if url.pathExtension.lowercased() == "app" {
+                return url
+            }
+            let parent = url.deletingLastPathComponent()
+            if parent.path == url.path { break }
+            url = parent
+        }
+        return nil
+    }
+
+    var revealURL: URL {
+        appBundleURL ?? URL(fileURLWithPath: executablePath)
+    }
+
+    var isSystemCritical: Bool {
+        if pid <= 1 || pid == getpid() { return true }
+        let protected: Set<String> = [
+            "kernel_task", "launchd", "windowserver", "loginwindow", "finder",
+            "dock", "systemuiserver", "mds", "mds_stores", "coreaudiod",
+            "bluetoothd", "airportd", "usereventagent", "distnoted",
+            "notifyd", "cfprefsd", "securityd", "trustd", "fseventsd", "configd"
+        ]
+        return protected.contains(name.lowercased())
+    }
 }
 
 struct SystemTelemetrySnapshot {
     let cpuPercent: Double
+    let cpuUserPercent: Double
+    let cpuSystemPercent: Double
     let cpuHistory: [Double]
     let memoryUsedBytes: Int64
     let memoryTotalBytes: Int64
+    let memoryAppBytes: Int64
+    let memoryWiredBytes: Int64
+    let memoryCompressedBytes: Int64
     let memoryFraction: Double
     let swapUsedBytes: Int64
     let swapTotalBytes: Int64
@@ -82,6 +120,28 @@ final class SystemMonitorService {
         }
     }
 
+    func refreshProcessesNow() {
+        refreshTopProcessesAsync()
+    }
+
+    static func terminateProcess(_ process: SystemProcessUsage, force: Bool) {
+        guard !process.isSystemCritical else { return }
+        if let running = NSRunningApplication(processIdentifier: process.pid) {
+            if force {
+                running.forceTerminate()
+            } else {
+                running.terminate()
+            }
+            return
+        }
+        kill(process.pid, force ? SIGKILL : SIGTERM)
+    }
+
+    static func openActivityMonitor() {
+        let url = URL(fileURLWithPath: "/System/Applications/Utilities/Activity Monitor.app")
+        NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration(), completionHandler: nil)
+    }
+
     private func startIfNeeded() {
         guard timer == nil else { return }
         tickCount = 0
@@ -103,8 +163,8 @@ final class SystemMonitorService {
     }
 
     private func sampleNow() {
-        let cpu = readCPUPercent()
-        cpuHistory.append(cpu)
+        let cpu = readCPU()
+        cpuHistory.append(cpu.total)
         if cpuHistory.count > 24 {
             cpuHistory.removeFirst(cpuHistory.count - 24)
         }
@@ -125,10 +185,15 @@ final class SystemMonitorService {
         tickCount += 1
 
         let snapshot = SystemTelemetrySnapshot(
-            cpuPercent: cpu,
+            cpuPercent: cpu.total,
+            cpuUserPercent: cpu.user,
+            cpuSystemPercent: cpu.system,
             cpuHistory: cpuHistory,
             memoryUsedBytes: mem.used,
             memoryTotalBytes: mem.total,
+            memoryAppBytes: mem.app,
+            memoryWiredBytes: mem.wired,
+            memoryCompressedBytes: mem.compressed,
             memoryFraction: mem.total > 0 ? min(1, max(0, Double(mem.used) / Double(mem.total))) : 0,
             swapUsedBytes: swap.used,
             swapTotalBytes: swap.total,
@@ -160,13 +225,47 @@ final class SystemMonitorService {
         isSamplingProcesses = true
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let parsed = Self.sampleProcesses()
-            let topCPU = Array(parsed.sorted { $0.cpuPercent > $1.cpuPercent }.prefix(3))
-            let topMem = Array(parsed.sorted { $0.memoryBytes > $1.memoryBytes }.prefix(3))
+            let topCPU = Array(parsed.sorted { $0.cpuPercent > $1.cpuPercent }.prefix(10))
+            let topMem = Array(parsed.sorted { $0.memoryBytes > $1.memoryBytes }.prefix(10))
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.isSamplingProcesses = false
                 self.latestTopCPU = topCPU
                 self.latestTopMem = topMem
+                if let current = self.latest {
+                    let updated = SystemTelemetrySnapshot(
+                        cpuPercent: current.cpuPercent,
+                        cpuUserPercent: current.cpuUserPercent,
+                        cpuSystemPercent: current.cpuSystemPercent,
+                        cpuHistory: current.cpuHistory,
+                        memoryUsedBytes: current.memoryUsedBytes,
+                        memoryTotalBytes: current.memoryTotalBytes,
+                        memoryAppBytes: current.memoryAppBytes,
+                        memoryWiredBytes: current.memoryWiredBytes,
+                        memoryCompressedBytes: current.memoryCompressedBytes,
+                        memoryFraction: current.memoryFraction,
+                        swapUsedBytes: current.swapUsedBytes,
+                        swapTotalBytes: current.swapTotalBytes,
+                        diskAvailableBytes: current.diskAvailableBytes,
+                        diskTotalBytes: current.diskTotalBytes,
+                        diskUsedFraction: current.diskUsedFraction,
+                        netDownBytesPerSec: current.netDownBytesPerSec,
+                        netUpBytesPerSec: current.netUpBytesPerSec,
+                        cpuTempCelsius: current.cpuTempCelsius,
+                        fanRPM: current.fanRPM,
+                        thermalState: current.thermalState,
+                        batteryPercent: current.batteryPercent,
+                        isCharging: current.isCharging,
+                        loadAverage1m: current.loadAverage1m,
+                        uptimeSeconds: current.uptimeSeconds,
+                        topCPUProcesses: topCPU,
+                        topMemoryProcesses: topMem
+                    )
+                    self.latest = updated
+                    for handler in self.subscribers.values {
+                        handler(updated)
+                    }
+                }
             }
         }
     }
@@ -187,7 +286,7 @@ final class SystemMonitorService {
         proc.waitUntilExit()
         guard let output = String(data: data, encoding: .utf8) else { return [] }
 
-        var byName: [String: SystemProcessUsage] = [:]
+        var result: [SystemProcessUsage] = []
         for rawLine in output.split(separator: "\n") {
             let line = rawLine.trimmingCharacters(in: .whitespaces)
             guard !line.isEmpty else { continue }
@@ -200,18 +299,15 @@ final class SystemMonitorService {
             let name = URL(fileURLWithPath: comm).lastPathComponent
             if name.isEmpty || name == "ps" { continue }
             let memBytes = rssKB * 1024
-            if let existing = byName[name] {
-                byName[name] = SystemProcessUsage(
-                    pid: existing.pid,
-                    name: name,
-                    cpuPercent: existing.cpuPercent + cpu,
-                    memoryBytes: existing.memoryBytes + memBytes
-                )
-            } else {
-                byName[name] = SystemProcessUsage(pid: pid, name: name, cpuPercent: cpu, memoryBytes: memBytes)
-            }
+            result.append(SystemProcessUsage(
+                pid: pid,
+                name: name,
+                executablePath: comm,
+                cpuPercent: cpu,
+                memoryBytes: memBytes
+            ))
         }
-        return Array(byName.values)
+        return result
     }
 
     // MARK: - CPU / Load
@@ -224,7 +320,7 @@ final class SystemMonitorService {
         return 0
     }
 
-    private func readCPUPercent() -> Double {
+    private func readCPU() -> (total: Double, user: Double, system: Double) {
         var cpuInfo: processor_info_array_t?
         var numCPUInfo: mach_msg_type_number_t = 0
         var numCPUs: natural_t = 0
@@ -236,7 +332,7 @@ final class SystemMonitorService {
             &cpuInfo,
             &numCPUInfo
         )
-        guard kr == KERN_SUCCESS, let cpuInfo else { return 0 }
+        guard kr == KERN_SUCCESS, let cpuInfo else { return (0, 0, 0) }
         defer {
             let size = vm_size_t(numCPUInfo) * vm_size_t(MemoryLayout<integer_t>.stride)
             vm_deallocate(mach_task_self_, vm_address_t(bitPattern: cpuInfo), size)
@@ -259,20 +355,21 @@ final class SystemMonitorService {
         let current = (user, system, idle, nice)
         defer { previousCPUTicks = current }
 
-        guard let prev = previousCPUTicks else { return 0 }
+        guard let prev = previousCPUTicks else { return (0, 0, 0) }
         let dUser = user >= prev.user ? user - prev.user : 0
         let dSys = system >= prev.system ? system - prev.system : 0
         let dIdle = idle >= prev.idle ? idle - prev.idle : 0
         let dNice = nice >= prev.nice ? nice - prev.nice : 0
         let total = dUser + dSys + dIdle + dNice
-        guard total > 0 else { return 0 }
-        let busy = dUser + dSys + dNice
-        return min(100, max(0, Double(busy) / Double(total) * 100.0))
+        guard total > 0 else { return (0, 0, 0) }
+        let userPct = min(100, max(0, Double(dUser + dNice) / Double(total) * 100.0))
+        let sysPct = min(100, max(0, Double(dSys) / Double(total) * 100.0))
+        return (min(100, userPct + sysPct), userPct, sysPct)
     }
 
     // MARK: - Memory & Swap
 
-    private func readMemory() -> (used: Int64, total: Int64) {
+    private func readMemory() -> (used: Int64, total: Int64, app: Int64, wired: Int64, compressed: Int64) {
         let total = Int64(ProcessInfo.processInfo.physicalMemory)
         var stats = vm_statistics64()
         var count = mach_msg_type_number_t(MemoryLayout<vm_statistics64_data_t>.stride / MemoryLayout<integer_t>.stride)
@@ -281,13 +378,15 @@ final class SystemMonitorService {
                 host_statistics64(mach_host_self(), HOST_VM_INFO64, intPtr, &count)
             }
         }
-        guard kr == KERN_SUCCESS else { return (0, total) }
+        guard kr == KERN_SUCCESS else { return (0, total, 0, 0, 0) }
         var pageSize: vm_size_t = 0
         host_page_size(mach_host_self(), &pageSize)
         let p = Int64(pageSize)
-        let appPages = Int64(stats.internal_page_count) - Int64(stats.purgeable_count)
-        let used = max(0, appPages + Int64(stats.wire_count) + Int64(stats.compressor_page_count)) * p
-        return (min(used, total), total)
+        let app = max(0, Int64(stats.internal_page_count) - Int64(stats.purgeable_count)) * p
+        let wired = max(0, Int64(stats.wire_count)) * p
+        let compressed = max(0, Int64(stats.compressor_page_count)) * p
+        let used = min(total, app + wired + compressed)
+        return (used, total, app, wired, compressed)
     }
 
     private func readSwap() -> (used: Int64, total: Int64) {
@@ -431,7 +530,6 @@ private final class AppleSMCReader {
     func readThermalAndFan() -> (tempCelsius: Double?, fanRPM: Int?) {
         guard opened else { return (nil, nil) }
 
-        // Expanded Apple Silicon (M1/M2/M3/M4) + Intel CPU/SoC die temperature keys
         let tempKeys = [
             "Tp09", "Tp01", "Tp05", "Tp0D", "Tp0H", "Tp0L", "Tp0P", "Tp0X",
             "Tp0b", "Tp0f", "Tp0j", "Tc0a", "Tc0b", "Tc0x", "Te05", "Te0L",
@@ -570,7 +668,6 @@ private final class AppleSiliconThermalReader {
         }
         let services = servicesCF as [AnyObject]
         var temps: [Double] = []
-        // kIOHIDEventTypeTemperature = 15, field = 15 << 16
         for svc in services {
             if let event = copyEvent(svc, 15, 0, 0)?.takeRetainedValue() {
                 let value = getFloat(event, 15 << 16)
