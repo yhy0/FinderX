@@ -1,0 +1,4 @@
+module CNVMeSMART [system] {
+    header "nvme_smart_bridge.h"
+    export *
+}
