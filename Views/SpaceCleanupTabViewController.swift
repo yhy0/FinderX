@@ -101,11 +101,11 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
     var onDirectoryChanged: ((URL) -> Void)?
 
     private enum PrimarySection: Int {
-        case junkCleanup = 0
-        case spaceAnalysis = 1
-        case appUninstaller = 2
-        case orphanLeftovers = 3
-        case systemStatus = 4
+        case systemStatus = 0
+        case junkCleanup = 1
+        case spaceAnalysis = 2
+        case appUninstaller = 3
+        case orphanLeftovers = 4
     }
 
     // Header controls (used in Space Analysis section)
@@ -131,11 +131,11 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
 
     private static var primarySectionTitles: [String] {
         [
+            L("系统状态", "System Status"),
             L("垃圾清理", "Junk Cleanup"),
             L("空间分析", "Space Analysis"),
             L("应用卸载", "Uninstall Apps"),
-            L("已删应用残留", "Orphan Leftovers"),
-            L("系统状态", "System Status")
+            L("已删应用残留", "Orphan Leftovers")
         ]
     }
 
@@ -191,7 +191,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
     private var tableSortMode: TableSortMode = .sizeDesc
 
     private var activeSection: PrimarySection {
-        PrimarySection(rawValue: primaryModeBar.selectedIndex) ?? .junkCleanup
+        PrimarySection(rawValue: primaryModeBar.selectedIndex) ?? .systemStatus
     }
 
     private var isJunkCleanupTab: Bool { activeSection == .junkCleanup }
@@ -262,6 +262,9 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
             self, selector: #selector(directoryContentsChanged(_:)), name: .directoryContentsDidChange, object: nil
         )
         openDirectory(currentDirectory, pushHistory: false)
+        if isSystemStatusTab {
+            systemStatusView.startMonitoring()
+        }
     }
 
     override func viewDidAppear() {
@@ -315,6 +318,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
             return
         }
         primaryModeBar.select(index: PrimarySection.spaceAnalysis.rawValue, animated: true)
+        systemStatusView.stopMonitoring()
         categoryBar.select(index: 0, animated: true)
         if !filterText.isEmpty {
             filterText = ""
@@ -492,6 +496,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         // 8. Contextual Action Bar (positioned directly above the table/treemap split)
         setupCleanupBar()
 
+        junkCleanupView.isHidden = true
         junkCleanupView.onOpenInNewTab = { [weak self] dir, sel in
             self?.onOpenInWorkspace?(dir, sel)
         }
@@ -521,7 +526,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
             self?.refreshUI()
         }
 
-        systemStatusView.isHidden = true
+        systemStatusView.isHidden = false
         systemStatusView.onOpenInNewTab = { [weak self] dir, sel in
             self?.onOpenInWorkspace?(dir, sel)
         }
@@ -987,8 +992,8 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
             reasonBanner.textColor = .secondaryLabelColor
         } else if isSystemStatusTab {
             reasonBanner.stringValue = L(
-                "实时监测 CPU 每核负载、GPU、内存压力、磁盘读写、网络、电池健康、风扇转速与完整进程列表（右键进程可定位或结束）。",
-                "Live per-core CPU, GPU, memory pressure, disk I/O, network, battery health, fan RPM & full process list."
+                "实时监测 CPU 每核负载、GPU、内存压力、磁盘读写与硬盘健康、网络、电池健康、风扇转速与完整进程列表（点击磁盘卡片可查看 S.M.A.R.T. 详情）。",
+                "Live per-core CPU, GPU, memory pressure, disk I/O & S.M.A.R.T. health, network, battery health, fan RPM & full process list."
             )
             reasonBanner.textColor = .secondaryLabelColor
         } else if let feedback = spaceAnalysis.lastTrashFeedback {

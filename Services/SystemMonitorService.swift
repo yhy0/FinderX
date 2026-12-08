@@ -1,4 +1,5 @@
 import AppKit
+import CNVMeSMART
 import Darwin
 import Foundation
 import IOKit
@@ -57,6 +58,138 @@ enum MemoryPressureLevel: Int {
     }
 }
 
+enum DiskSMARTStatus: Equatable {
+    case verified
+    case warning
+    case failing
+    case notSupported
+    case unknown
+
+    var title: String {
+        switch self {
+        case .verified: return L("正常 (已验证)", "Verified")
+        case .warning: return L("告警", "Warning")
+        case .failing: return L("异常", "Failing")
+        case .notSupported: return L("不支持 S.M.A.R.T.", "Not Supported")
+        case .unknown: return L("检测中", "Unknown")
+        }
+    }
+
+    var shortTitle: String {
+        switch self {
+        case .verified: return L("健康正常", "Healthy")
+        case .warning: return L("健康告警", "Warning")
+        case .failing: return L("硬盘异常", "Failing")
+        case .notSupported: return L("不支持", "N/A")
+        case .unknown: return L("—", "—")
+        }
+    }
+}
+
+struct DiskHealthSnapshot: Equatable {
+    let modelName: String
+    let protocolName: String?
+    let firmwareRevision: String?
+    let isSolidState: Bool
+    let trimSupported: Bool?
+    let smartStatus: DiskSMARTStatus
+    let criticalWarning: UInt8
+    let percentageUsed: Int?
+    let availableSparePercent: Int?
+    let availableSpareThreshold: Int?
+    let temperatureCelsius: Double?
+    let totalBytesRead: Double?
+    let totalBytesWritten: Double?
+    let powerCycles: UInt64?
+    let powerOnHours: UInt64?
+    let unsafeShutdowns: UInt64?
+    let mediaErrors: UInt64?
+    let sessionBytesRead: Double?
+    let sessionBytesWritten: Double?
+    let ioReadErrors: UInt64?
+    let ioWriteErrors: UInt64?
+    let ioRetries: UInt64?
+    let dataSource: String
+
+    var hasDetailedSMART: Bool {
+        percentageUsed != nil || totalBytesWritten != nil || powerOnHours != nil
+    }
+
+    var lifeRemainingPercent: Int? {
+        guard let used = percentageUsed else { return nil }
+        return max(0, min(100, 100 - used))
+    }
+
+    func withTemperature(_ temp: Double?) -> DiskHealthSnapshot {
+        DiskHealthSnapshot(
+            modelName: modelName,
+            protocolName: protocolName,
+            firmwareRevision: firmwareRevision,
+            isSolidState: isSolidState,
+            trimSupported: trimSupported,
+            smartStatus: smartStatus,
+            criticalWarning: criticalWarning,
+            percentageUsed: percentageUsed,
+            availableSparePercent: availableSparePercent,
+            availableSpareThreshold: availableSpareThreshold,
+            temperatureCelsius: temp,
+            totalBytesRead: totalBytesRead,
+            totalBytesWritten: totalBytesWritten,
+            powerCycles: powerCycles,
+            powerOnHours: powerOnHours,
+            unsafeShutdowns: unsafeShutdowns,
+            mediaErrors: mediaErrors,
+            sessionBytesRead: sessionBytesRead,
+            sessionBytesWritten: sessionBytesWritten,
+            ioReadErrors: ioReadErrors,
+            ioWriteErrors: ioWriteErrors,
+            ioRetries: ioRetries,
+            dataSource: dataSource
+        )
+    }
+
+    var shortBadgeText: String {
+        if smartStatus == .failing {
+            return L("SMART 异常", "SMART Failing")
+        }
+        if smartStatus == .warning {
+            if let life = lifeRemainingPercent {
+                return L("告警 · 寿命 \(life)%", "Warn · \(life)%")
+            }
+            return L("SMART 告警", "SMART Warning")
+        }
+        if let life = lifeRemainingPercent {
+            return L("健康 \(life)%", "Health \(life)%")
+        }
+        if smartStatus == .verified {
+            return L("SMART 正常", "SMART OK")
+        }
+        return smartStatus.shortTitle
+    }
+
+    static func formatDataVolume(_ bytes: Double) -> String {
+        let clamped = max(0, bytes)
+        let tb = clamped / 1_000_000_000_000.0
+        if tb >= 1.0 {
+            return String(format: "%.2f TB", tb)
+        }
+        let gb = clamped / 1_000_000_000.0
+        if gb >= 1.0 {
+            return String(format: "%.1f GB", gb)
+        }
+        let mb = clamped / 1_000_000.0
+        return String(format: "%.0f MB", mb)
+    }
+
+    static func formatHours(_ hours: UInt64) -> String {
+        if hours >= 24 {
+            let days = hours / 24
+            return L("\(hours) 小时 (约 \(days) 天)", "\(hours)h (~\(days)d)")
+        }
+        return L("\(hours) 小时", "\(hours)h")
+    }
+}
+
 struct SystemTelemetrySnapshot {
     // Device & Health
     let chipModel: String
@@ -90,12 +223,13 @@ struct SystemTelemetrySnapshot {
     let swapUsedBytes: Int64
     let swapTotalBytes: Int64
 
-    // Disk Capacity & Live I/O
+    // Disk Capacity, Live I/O & Health
     let diskAvailableBytes: Int64
     let diskTotalBytes: Int64
     let diskUsedFraction: Double
     let diskReadBytesPerSec: Double
     let diskWriteBytesPerSec: Double
+    let diskHealth: DiskHealthSnapshot?
 
     // Network
     let networkType: String
@@ -198,6 +332,8 @@ final class SystemMonitorService {
     private var latestTopMem: [SystemProcessUsage] = []
     private var latestAllProcesses: [SystemProcessUsage] = []
     private var isSamplingProcesses = false
+    private var latestDiskHealth: DiskHealthSnapshot?
+    private var isSamplingDiskHealth = false
 
     private let smcReader = AppleSMCReader()
     private let hidThermalReader = AppleSiliconThermalReader()
@@ -236,6 +372,10 @@ final class SystemMonitorService {
         refreshTopProcessesAsync()
     }
 
+    func refreshDiskHealthNow() {
+        refreshDiskHealthAsync()
+    }
+
     static func terminateProcess(_ process: SystemProcessUsage, force: Bool) {
         guard !process.isSystemCritical else { return }
         if let running = NSRunningApplication(processIdentifier: process.pid) {
@@ -251,6 +391,11 @@ final class SystemMonitorService {
 
     static func openActivityMonitor() {
         let url = URL(fileURLWithPath: "/System/Applications/Utilities/Activity Monitor.app")
+        NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration(), completionHandler: nil)
+    }
+
+    static func openDiskUtility() {
+        let url = URL(fileURLWithPath: "/System/Applications/Utilities/Disk Utility.app")
         NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration(), completionHandler: nil)
     }
 
@@ -306,17 +451,25 @@ final class SystemMonitorService {
         let load1m = readLoadAverage1m()
         let thermalState = ProcessInfo.processInfo.thermalState
 
+        if let smcDiskTemp = smc.diskTempCelsius, let currentHealth = latestDiskHealth, !currentHealth.hasDetailedSMART {
+            latestDiskHealth = currentHealth.withTemperature(smcDiskTemp)
+        }
+
         let health = computeHealthScore(
             cpuPercent: cpu.total,
             memPressure: memPressure,
             memFraction: memFraction,
             diskUsedFraction: disk?.usedFraction ?? 0,
+            diskHealth: latestDiskHealth,
             cpuTemp: resolvedCPUTemp,
             thermalState: thermalState
         )
 
         if tickCount % 2 == 0 {
             refreshTopProcessesAsync()
+        }
+        if tickCount % 30 == 0 || latestDiskHealth == nil {
+            refreshDiskHealthAsync(smcDiskTemp: smc.diskTempCelsius)
         }
         tickCount += 1
 
@@ -350,6 +503,7 @@ final class SystemMonitorService {
             diskUsedFraction: disk?.usedFraction ?? 0,
             diskReadBytesPerSec: diskIO.read,
             diskWriteBytesPerSec: diskIO.write,
+            diskHealth: latestDiskHealth,
             networkType: net.type,
             netDownBytesPerSec: net.down,
             netUpBytesPerSec: net.up,
@@ -385,11 +539,25 @@ final class SystemMonitorService {
         memPressure: MemoryPressureLevel,
         memFraction: Double,
         diskUsedFraction: Double,
+        diskHealth: DiskHealthSnapshot?,
         cpuTemp: Double?,
         thermalState: ProcessInfo.ThermalState
     ) -> (score: Int, label: String, hint: String) {
         var score = 100
         var reasons: [String] = []
+
+        if let dh = diskHealth {
+            if dh.smartStatus == .failing {
+                score -= 30
+                reasons.append(L("硬盘 S.M.A.R.T. 异常", "Disk S.M.A.R.T. failing"))
+            } else if dh.smartStatus == .warning {
+                score -= 15
+                reasons.append(L("硬盘健康告警", "Disk S.M.A.R.T. warning"))
+            } else if let life = dh.lifeRemainingPercent, life <= 15 {
+                score -= 12
+                reasons.append(L("SSD 剩余寿命偏低 (\(life)%)", "Low SSD health (\(life)%)"))
+            }
+        }
 
         if cpuPercent >= 85 {
             score -= 18
@@ -484,6 +652,7 @@ final class SystemMonitorService {
                         diskUsedFraction: current.diskUsedFraction,
                         diskReadBytesPerSec: current.diskReadBytesPerSec,
                         diskWriteBytesPerSec: current.diskWriteBytesPerSec,
+                        diskHealth: current.diskHealth,
                         networkType: current.networkType,
                         netDownBytesPerSec: current.netDownBytesPerSec,
                         netUpBytesPerSec: current.netUpBytesPerSec,
@@ -512,6 +681,90 @@ final class SystemMonitorService {
                     for handler in self.subscribers.values {
                         handler(updated)
                     }
+                }
+            }
+        }
+    }
+
+    // MARK: - Disk Health / NVMe S.M.A.R.T. (Background IOKit + diskutil fallback)
+
+    private func refreshDiskHealthAsync(smcDiskTemp: Double? = nil) {
+        guard !isSamplingDiskHealth else { return }
+        isSamplingDiskHealth = true
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let health = AppleNVMeSMARTReader.readPrimaryDiskHealth(smcDiskTemp: smcDiskTemp)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.isSamplingDiskHealth = false
+                self.latestDiskHealth = health
+                guard let current = self.latest else { return }
+                let recomputed = self.computeHealthScore(
+                    cpuPercent: current.cpuPercent,
+                    memPressure: current.memoryPressure,
+                    memFraction: current.memoryFraction,
+                    diskUsedFraction: current.diskUsedFraction,
+                    diskHealth: health,
+                    cpuTemp: current.cpuTempCelsius,
+                    thermalState: current.thermalState
+                )
+                let updated = SystemTelemetrySnapshot(
+                    chipModel: current.chipModel,
+                    osVersionString: current.osVersionString,
+                    cpuCoreCount: current.cpuCoreCount,
+                    healthScore: recomputed.score,
+                    healthLabel: recomputed.label,
+                    healthHint: recomputed.hint,
+                    cpuPercent: current.cpuPercent,
+                    cpuUserPercent: current.cpuUserPercent,
+                    cpuSystemPercent: current.cpuSystemPercent,
+                    perCoreCPUUsage: current.perCoreCPUUsage,
+                    cpuHistory: current.cpuHistory,
+                    gpuPercent: current.gpuPercent,
+                    gpuTempCelsius: current.gpuTempCelsius,
+                    gpuHistory: current.gpuHistory,
+                    memoryUsedBytes: current.memoryUsedBytes,
+                    memoryTotalBytes: current.memoryTotalBytes,
+                    memoryAppBytes: current.memoryAppBytes,
+                    memoryWiredBytes: current.memoryWiredBytes,
+                    memoryCompressedBytes: current.memoryCompressedBytes,
+                    memoryFraction: current.memoryFraction,
+                    memoryPressure: current.memoryPressure,
+                    memoryHistory: current.memoryHistory,
+                    swapUsedBytes: current.swapUsedBytes,
+                    swapTotalBytes: current.swapTotalBytes,
+                    diskAvailableBytes: current.diskAvailableBytes,
+                    diskTotalBytes: current.diskTotalBytes,
+                    diskUsedFraction: current.diskUsedFraction,
+                    diskReadBytesPerSec: current.diskReadBytesPerSec,
+                    diskWriteBytesPerSec: current.diskWriteBytesPerSec,
+                    diskHealth: health,
+                    networkType: current.networkType,
+                    netDownBytesPerSec: current.netDownBytesPerSec,
+                    netUpBytesPerSec: current.netUpBytesPerSec,
+                    netHistory: current.netHistory,
+                    cpuTempCelsius: current.cpuTempCelsius,
+                    fanRPM: current.fanRPM,
+                    fanMaxRPM: current.fanMaxRPM,
+                    fanPercent: current.fanPercent,
+                    thermalState: current.thermalState,
+                    batteryPercent: current.batteryPercent,
+                    isCharging: current.isCharging,
+                    isExternalPowerConnected: current.isExternalPowerConnected,
+                    batteryCycleCount: current.batteryCycleCount,
+                    batteryHealthPercent: current.batteryHealthPercent,
+                    batteryPowerWatts: current.batteryPowerWatts,
+                    adapterWatts: current.adapterWatts,
+                    systemPowerWatts: current.systemPowerWatts,
+                    loadAverage1m: current.loadAverage1m,
+                    uptimeSeconds: current.uptimeSeconds,
+                    totalProcessCount: current.totalProcessCount,
+                    topCPUProcesses: current.topCPUProcesses,
+                    topMemoryProcesses: current.topMemoryProcesses,
+                    allProcesses: current.allProcesses
+                )
+                self.latest = updated
+                for handler in self.subscribers.values {
+                    handler(updated)
                 }
             }
         }
@@ -971,8 +1224,8 @@ private final class AppleSMCReader {
         }
     }
 
-    func readThermalAndFan() -> (cpuTempCelsius: Double?, gpuTempCelsius: Double?, fanRPM: Int?, fanMaxRPM: Int?, fanPercent: Int?) {
-        guard opened else { return (nil, nil, nil, nil, nil) }
+    func readThermalAndFan() -> (cpuTempCelsius: Double?, gpuTempCelsius: Double?, diskTempCelsius: Double?, fanRPM: Int?, fanMaxRPM: Int?, fanPercent: Int?) {
+        guard opened else { return (nil, nil, nil, nil, nil, nil) }
 
         let cpuTempKeys = [
             "Tp09", "Tp01", "Tp05", "Tp0D", "Tp0H", "Tp0L", "Tp0P", "Tp0X",
@@ -998,6 +1251,16 @@ private final class AppleSMCReader {
         }
         let gpuTemp: Double? = gpuSamples.isEmpty ? nil : (gpuSamples.reduce(0, +) / Double(gpuSamples.count))
 
+        let diskTempKeys = ["TH0a", "TH0b", "TH0c", "TH0x", "TH0A", "TH0B", "TH0C", "TN0D", "TN0H", "TN0P", "TS0D"]
+        var diskSamples: [Double] = []
+        for key in diskTempKeys {
+            if let val = readNumericKey(key), val >= 15 && val <= 95 {
+                diskSamples.append(val)
+                if diskSamples.count >= 2 { break }
+            }
+        }
+        let diskTemp: Double? = diskSamples.isEmpty ? nil : (diskSamples.reduce(0, +) / Double(diskSamples.count))
+
         var fanRPM: Int?
         var fanMaxRPM: Int?
         var fanPercent: Int?
@@ -1016,7 +1279,7 @@ private final class AppleSMCReader {
                 }
             }
         }
-        return (cpuTemp, gpuTemp, fanRPM, fanMaxRPM, fanPercent)
+        return (cpuTemp, gpuTemp, diskTemp, fanRPM, fanMaxRPM, fanPercent)
     }
 
     private func fourCC(_ s: String) -> UInt32 {
@@ -1142,5 +1405,407 @@ private final class AppleSiliconThermalReader {
         }
         guard !temps.isEmpty else { return nil }
         return temps.reduce(0, +) / Double(temps.count)
+    }
+}
+
+// MARK: - Native NVMe S.M.A.R.T. & Disk Health Reader (Official Apple SDK NVMeSMARTLib C Bridge + diskutil -plist + SPNVMe)
+
+private enum AppleNVMeSMARTReader {
+    private struct DiskHardwareMeta {
+        let model: String
+        let proto: String?
+        let firmware: String?
+        let isSSD: Bool
+        let isSmartCapable: Bool
+        let bsdName: String?
+        let trimSupported: Bool?
+    }
+
+    private struct DriverSessionStats {
+        let bytesRead: Double
+        let bytesWritten: Double
+        let readErrors: UInt64
+        let writeErrors: UInt64
+        let retries: UInt64
+    }
+
+    static func readPrimaryDiskHealth(smcDiskTemp: Double?) -> DiskHealthSnapshot? {
+        let bestMeta = readPrimaryHardwareMeta()
+        let sessionStats = readPrimaryDriverSessionStats()
+        let targetBSD = bestMeta?.bsdName ?? "disk0"
+
+        // 1. Primary: Official Apple SDK NVMeSMARTLibExternal.h C bridge (zero third-party tools, no sudo)
+        let nvmeRes = targetBSD.withCString { fx_read_nvme_smart($0) }
+        if nvmeRes.ok == 1 {
+            let criticalWarning = nvmeRes.criticalWarning
+            let tempKelvin = nvmeRes.temperatureKelvin
+            let smartTempC: Double? = {
+                guard tempKelvin > 200 && tempKelvin < 400 else { return nil }
+                let c = Double(tempKelvin) - 273.15
+                return (c >= 5 && c <= 110) ? c : nil
+            }()
+            let availableSpare = Int(nvmeRes.availableSpare)
+            let spareThreshold = Int(nvmeRes.availableSpareThreshold)
+            let percentageUsed = Int(nvmeRes.percentageUsed)
+            let totalReadBytes = Double(nvmeRes.dataUnitsReadLo) * 512_000.0
+            let totalWrittenBytes = Double(nvmeRes.dataUnitsWrittenLo) * 512_000.0
+
+            let status: DiskSMARTStatus
+            if (criticalWarning & 0x0D) != 0 || nvmeRes.mediaErrorsLo > 0 {
+                status = .failing
+            } else if criticalWarning != 0 || percentageUsed >= 90 || (spareThreshold > 0 && availableSpare <= spareThreshold) {
+                status = .warning
+            } else {
+                status = .verified
+            }
+
+            return DiskHealthSnapshot(
+                modelName: bestMeta?.model ?? L("内置硬盘", "Internal Disk"),
+                protocolName: bestMeta?.proto ?? "NVMe",
+                firmwareRevision: bestMeta?.firmware,
+                isSolidState: bestMeta?.isSSD ?? true,
+                trimSupported: bestMeta?.trimSupported,
+                smartStatus: status,
+                criticalWarning: criticalWarning,
+                percentageUsed: percentageUsed,
+                availableSparePercent: availableSpare,
+                availableSpareThreshold: spareThreshold,
+                temperatureCelsius: smartTempC ?? smcDiskTemp,
+                totalBytesRead: totalReadBytes,
+                totalBytesWritten: totalWrittenBytes,
+                powerCycles: nvmeRes.powerCyclesLo,
+                powerOnHours: nvmeRes.powerOnHoursLo,
+                unsafeShutdowns: nvmeRes.unsafeShutdownsLo,
+                mediaErrors: nvmeRes.mediaErrorsLo,
+                sessionBytesRead: sessionStats?.bytesRead,
+                sessionBytesWritten: sessionStats?.bytesWritten,
+                ioReadErrors: sessionStats?.readErrors,
+                ioWriteErrors: sessionStats?.writeErrors,
+                ioRetries: sessionStats?.retries,
+                dataSource: "NVMe S.M.A.R.T."
+            )
+        }
+
+        let diagTag = String(format: "s%d:0x%x", nvmeRes.failStep, UInt32(bitPattern: nvmeRes.lastError))
+
+        // 2. Authoritative macOS diskutil -plist on physical whole disk
+        let diskutilSnap = readDiskutilPlistSMART(
+            preferredBSD: targetBSD,
+            meta: bestMeta,
+            session: sessionStats,
+            smcDiskTemp: smcDiskTemp,
+            diagTag: diagTag
+        )
+        if let diskutilSnap, diskutilSnap.smartStatus != .notSupported && diskutilSnap.smartStatus != .unknown {
+            return diskutilSnap
+        }
+
+        // 3. system_profiler SPNVMeDataType -json
+        if let spSnap = readSystemProfilerNVMe(
+            meta: bestMeta,
+            session: sessionStats,
+            smcDiskTemp: smcDiskTemp,
+            diagTag: diagTag
+        ) {
+            return spSnap
+        }
+
+        if let diskutilSnap {
+            return diskutilSnap
+        }
+
+        // 4. Hardware + I/O session fallback
+        if let meta = bestMeta {
+            return DiskHealthSnapshot(
+                modelName: meta.model,
+                protocolName: meta.proto,
+                firmwareRevision: meta.firmware,
+                isSolidState: meta.isSSD,
+                trimSupported: meta.trimSupported,
+                smartStatus: meta.isSmartCapable ? .unknown : .notSupported,
+                criticalWarning: 0,
+                percentageUsed: nil,
+                availableSparePercent: nil,
+                availableSpareThreshold: nil,
+                temperatureCelsius: smcDiskTemp,
+                totalBytesRead: nil,
+                totalBytesWritten: nil,
+                powerCycles: nil,
+                powerOnHours: nil,
+                unsafeShutdowns: nil,
+                mediaErrors: nil,
+                sessionBytesRead: sessionStats?.bytesRead,
+                sessionBytesWritten: sessionStats?.bytesWritten,
+                ioReadErrors: sessionStats?.readErrors,
+                ioWriteErrors: sessionStats?.writeErrors,
+                ioRetries: sessionStats?.retries,
+                dataSource: "IOKit (\(diagTag))"
+            )
+        }
+        return nil
+    }
+
+    private static func readPrimaryHardwareMeta() -> DiskHardwareMeta? {
+        var iterator: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOBlockStorageDevice"), &iterator) == kIOReturnSuccess else {
+            return nil
+        }
+        defer { IOObjectRelease(iterator) }
+
+        var candidates: [(score: Int, meta: DiskHardwareMeta)] = []
+        while case let svc = IOIteratorNext(iterator), svc != 0 {
+            defer { IOObjectRelease(svc) }
+            var props: Unmanaged<CFMutableDictionary>?
+            guard IORegistryEntryCreateCFProperties(svc, &props, kCFAllocatorDefault, 0) == kIOReturnSuccess,
+                  let dict = props?.takeRetainedValue() as? [String: Any] else { continue }
+            let devChars = dict["Device Characteristics"] as? [String: Any]
+            let protoChars = dict["Protocol Characteristics"] as? [String: Any]
+            let storageFeatures = dict["IOStorageFeatures"] as? [String: Any]
+            let model = (devChars?["Product Name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let firmware = (devChars?["Product Revision Level"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let medium = (devChars?["Medium Type"] as? String) ?? ""
+            let isSSD = medium.localizedCaseInsensitiveContains("Solid State") || model.localizedCaseInsensitiveContains("SSD")
+            let proto = (protoChars?["Physical Interconnect"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let location = (protoChars?["Physical Interconnect Location"] as? String) ?? ""
+            let isRoot = (dict["EmbeddedDeviceTypeRoot"] as? Bool) == true
+            let isNVMeSmart = (dict["NVMe SMART Capable"] as? Bool) == true
+            let trim = storageFeatures?["Unmap"] as? Bool
+
+            if proto == "Secure Digital" || model.isEmpty { continue }
+
+            let bsdName = findWholeDiskBSDName(under: svc)
+            var score = 0
+            if isRoot { score += 100 }
+            if isNVMeSmart { score += 50 }
+            if location.localizedCaseInsensitiveContains("Internal") { score += 30 }
+            if bsdName == "disk0" { score += 20 }
+            if isSSD { score += 10 }
+
+            let meta = DiskHardwareMeta(
+                model: model,
+                proto: proto,
+                firmware: firmware,
+                isSSD: isSSD,
+                isSmartCapable: isNVMeSmart,
+                bsdName: bsdName,
+                trimSupported: trim
+            )
+            candidates.append((score, meta))
+        }
+        return candidates.max(by: { $0.score < $1.score })?.meta
+    }
+
+    private static func findWholeDiskBSDName(under service: io_service_t) -> String? {
+        var iter: io_iterator_t = 0
+        guard IORegistryEntryCreateIterator(service, kIOServicePlane, IOOptionBits(kIORegistryIterateRecursively), &iter) == kIOReturnSuccess else {
+            return nil
+        }
+        defer { IOObjectRelease(iter) }
+        while case let child = IOIteratorNext(iter), child != 0 {
+            defer { IOObjectRelease(child) }
+            guard IOObjectConformsTo(child, "IOMedia") != 0 else { continue }
+            var props: Unmanaged<CFMutableDictionary>?
+            guard IORegistryEntryCreateCFProperties(child, &props, kCFAllocatorDefault, 0) == kIOReturnSuccess,
+                  let dict = props?.takeRetainedValue() as? [String: Any] else { continue }
+            if (dict["Whole"] as? Bool) == true, let bsd = dict["BSD Name"] as? String, !bsd.isEmpty {
+                return bsd
+            }
+        }
+        return nil
+    }
+
+    private static func readPrimaryDriverSessionStats() -> DriverSessionStats? {
+        var iterator: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOBlockStorageDriver"), &iterator) == kIOReturnSuccess else {
+            return nil
+        }
+        defer { IOObjectRelease(iterator) }
+
+        var best: DriverSessionStats?
+        var bestTotalBytes: Double = -1
+        while case let service = IOIteratorNext(iterator), service != 0 {
+            defer { IOObjectRelease(service) }
+            var props: Unmanaged<CFMutableDictionary>?
+            guard IORegistryEntryCreateCFProperties(service, &props, kCFAllocatorDefault, 0) == kIOReturnSuccess,
+                  let dict = props?.takeRetainedValue() as? [String: Any],
+                  let stats = dict["Statistics"] as? [String: Any] else { continue }
+            let r = (stats["Bytes (Read)"] as? NSNumber)?.doubleValue ?? 0
+            let w = (stats["Bytes (Write)"] as? NSNumber)?.doubleValue ?? 0
+            let total = r + w
+            if total > bestTotalBytes && total > 0 {
+                bestTotalBytes = total
+                let rErr = (stats["Errors (Read)"] as? NSNumber)?.uint64Value ?? 0
+                let wErr = (stats["Errors (Write)"] as? NSNumber)?.uint64Value ?? 0
+                let rRet = (stats["Retries (Read)"] as? NSNumber)?.uint64Value ?? 0
+                let wRet = (stats["Retries (Write)"] as? NSNumber)?.uint64Value ?? 0
+                best = DriverSessionStats(
+                    bytesRead: r,
+                    bytesWritten: w,
+                    readErrors: rErr,
+                    writeErrors: wErr,
+                    retries: rRet + wRet
+                )
+            }
+        }
+        return best
+    }
+
+    private static func readDiskutilPlistSMART(
+        preferredBSD: String,
+        meta: DiskHardwareMeta?,
+        session: DriverSessionStats?,
+        smcDiskTemp: Double?,
+        diagTag: String
+    ) -> DiskHealthSnapshot? {
+        var targets = [preferredBSD]
+        if let rootDict = runDiskutilPlist("/"),
+           let stores = rootDict["APFSPhysicalStores"] as? [[String: Any]],
+           let firstStore = stores.first?["APFSPhysicalStore"] as? String {
+            let whole = firstStore.replacingOccurrences(of: #"s\d+$"#, with: "", options: .regularExpression)
+            if !whole.isEmpty && !targets.contains(whole) {
+                targets.append(whole)
+            }
+        }
+        if !targets.contains("disk0") {
+            targets.append("disk0")
+        }
+
+        for target in targets {
+            guard let dict = runDiskutilPlist(target) else { continue }
+            guard let smartRaw = dict["SMARTStatus"] as? String, !smartRaw.isEmpty else { continue }
+            let lower = smartRaw.lowercased()
+            let status: DiskSMARTStatus
+            if lower.contains("verified") {
+                status = .verified
+            } else if lower.contains("failing") || lower.contains("failed") {
+                status = .failing
+            } else if lower.contains("not supported") {
+                status = .notSupported
+            } else {
+                status = .unknown
+            }
+
+            let mediaName = (dict["MediaName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let protoName = (dict["BusProtocol"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let isSSD = (dict["SolidState"] as? Bool) ?? meta?.isSSD ?? true
+
+            return DiskHealthSnapshot(
+                modelName: meta?.model ?? mediaName ?? L("内置硬盘", "Internal Disk"),
+                protocolName: meta?.proto ?? protoName,
+                firmwareRevision: meta?.firmware,
+                isSolidState: isSSD,
+                trimSupported: meta?.trimSupported,
+                smartStatus: status,
+                criticalWarning: status == .failing ? 1 : 0,
+                percentageUsed: nil,
+                availableSparePercent: nil,
+                availableSpareThreshold: nil,
+                temperatureCelsius: smcDiskTemp,
+                totalBytesRead: nil,
+                totalBytesWritten: nil,
+                powerCycles: nil,
+                powerOnHours: nil,
+                unsafeShutdowns: nil,
+                mediaErrors: nil,
+                sessionBytesRead: session?.bytesRead,
+                sessionBytesWritten: session?.bytesWritten,
+                ioReadErrors: session?.readErrors,
+                ioWriteErrors: session?.writeErrors,
+                ioRetries: session?.retries,
+                dataSource: "diskutil · IOKit (\(diagTag))"
+            )
+        }
+        return nil
+    }
+
+    private static func readSystemProfilerNVMe(
+        meta: DiskHardwareMeta?,
+        session: DriverSessionStats?,
+        smcDiskTemp: Double?,
+        diagTag: String
+    ) -> DiskHealthSnapshot? {
+        guard let data = runProcessData(executable: "/usr/sbin/system_profiler", arguments: ["SPNVMeDataType", "-json"]),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let controllers = root["SPNVMeDataType"] as? [[String: Any]] else {
+            return nil
+        }
+
+        for ctrl in controllers {
+            guard let items = ctrl["_items"] as? [[String: Any]] else { continue }
+            for item in items {
+                let smartRaw = (item["smart_status"] as? String) ?? ""
+                let trimRaw = (item["spnvme_trim_support"] as? String) ?? ""
+                let trimSupported: Bool? = trimRaw.isEmpty ? meta?.trimSupported : trimRaw.lowercased().hasPrefix("y")
+                let model = (item["device_model"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    ?? (item["_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    ?? meta?.model ?? L("内置硬盘", "Internal Disk")
+                let fw = (item["device_revision"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? meta?.firmware
+
+                let status: DiskSMARTStatus
+                let lower = smartRaw.lowercased()
+                if lower.contains("verified") {
+                    status = .verified
+                } else if lower.contains("failing") || lower.contains("failed") {
+                    status = .failing
+                } else if lower.contains("not supported") {
+                    status = .notSupported
+                } else {
+                    status = (session != nil && (session!.readErrors + session!.writeErrors) == 0) ? .verified : .unknown
+                }
+
+                return DiskHealthSnapshot(
+                    modelName: model,
+                    protocolName: meta?.proto ?? "NVMe",
+                    firmwareRevision: fw,
+                    isSolidState: true,
+                    trimSupported: trimSupported,
+                    smartStatus: status,
+                    criticalWarning: status == .failing ? 1 : 0,
+                    percentageUsed: nil,
+                    availableSparePercent: nil,
+                    availableSpareThreshold: nil,
+                    temperatureCelsius: smcDiskTemp,
+                    totalBytesRead: nil,
+                    totalBytesWritten: nil,
+                    powerCycles: nil,
+                    powerOnHours: nil,
+                    unsafeShutdowns: nil,
+                    mediaErrors: nil,
+                    sessionBytesRead: session?.bytesRead,
+                    sessionBytesWritten: session?.bytesWritten,
+                    ioReadErrors: session?.readErrors,
+                    ioWriteErrors: session?.writeErrors,
+                    ioRetries: session?.retries,
+                    dataSource: "SPNVMe · IOKit (\(diagTag))"
+                )
+            }
+        }
+        return nil
+    }
+
+    private static func runDiskutilPlist(_ target: String) -> [String: Any]? {
+        guard let data = runProcessData(executable: "/usr/sbin/diskutil", arguments: ["info", "-plist", target]),
+              let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any] else {
+            return nil
+        }
+        return plist
+    }
+
+    private static func runProcessData(executable: String, arguments: [String]) -> Data? {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: executable)
+        proc.arguments = arguments
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = FileHandle.nullDevice
+        do {
+            try proc.run()
+        } catch {
+            return nil
+        }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        proc.waitUntilExit()
+        guard proc.terminationStatus == 0, !data.isEmpty else { return nil }
+        return data
     }
 }

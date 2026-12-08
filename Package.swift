@@ -11,9 +11,10 @@ let package = Package(
     ],
     targets: [
         .systemLibrary(name: "CArchive", path: "CArchive"),
+        .systemLibrary(name: "CNVMeSMART", path: "CNVMeSMART"),
         .executableTarget(
             name: "FinderX",
-            dependencies: ["CArchive"],
+            dependencies: ["CArchive", "CNVMeSMART"],
             path: ".",
             exclude: [
                 "build_app.sh",
@@ -21,6 +22,7 @@ let package = Package(
                 "README.md",
                 "LICENSE",
                 "CArchive",
+                "CNVMeSMART",
                 "Resources/AppIcon.png",
                 "Resources/Preview.png",
                 "Resources/FinderX.entitlements",
@@ -33,6 +35,7 @@ let package = Package(
             linkerSettings: [
                 .linkedFramework("AppKit"),
                 .linkedFramework("AVFoundation"),
+                .linkedFramework("Carbon"),
                 .linkedFramework("CoreMedia"),
                 .linkedFramework("FinderSync"),
                 .linkedFramework("IOKit"),
@@ -42,7 +45,9 @@ let package = Package(
                 .linkedFramework("JavaScriptCore"),
                 .linkedFramework("Security"),
                 .linkedFramework("UniformTypeIdentifiers"),
-                .linkedFramework("WebKit")
+                .linkedFramework("Vision"),
+                .linkedFramework("WebKit"),
+                .linkedLibrary("sqlite3")
             ]
         ),
         .testTarget(name: "FinderXTests", dependencies: ["FinderX"], path: "Tests/RegressionTests")

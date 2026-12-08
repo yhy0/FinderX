@@ -7,6 +7,7 @@ import Foundation
 private enum SystemDetailMode: Int {
     case cpu = 0
     case memory = 1
+    case disk = 2
 }
 
 @MainActor
@@ -103,7 +104,7 @@ final class SystemMonitorWidgetPanel: DesktopWidgetBasePanel {
     private var topValueLabels: [NSTextField] = []
 
     init() {
-        super.init(size: NSSize(width: 296, height: 382))
+        super.init(size: NSSize(width: 296, height: 398))
         setupContent()
         restoreOrDefaultPosition()
         telemetryToken = SystemMonitorService.shared.subscribe { [weak self] snap in
@@ -249,8 +250,8 @@ final class SystemMonitorWidgetPanel: DesktopWidgetBasePanel {
         diskContainer.spacing = 3
         diskRow.widthAnchor.constraint(equalTo: diskContainer.widthAnchor).isActive = true
         diskBar.widthAnchor.constraint(equalTo: diskContainer.widthAnchor).isActive = true
-        diskContainer.addGestureRecognizer(NSClickGestureRecognizer(target: self, action: #selector(openSpaceClicked)))
-        diskContainer.toolTip = L("点击打开空间与清理", "Click to open Space & Cleanup")
+        diskContainer.addGestureRecognizer(NSClickGestureRecognizer(target: self, action: #selector(diskSectionClicked)))
+        diskContainer.toolTip = L("点击查看硬盘 S.M.A.R.T. 健康详情", "Click to view Disk S.M.A.R.T. health details")
 
         let midSep = NSBox()
         midSep.boxType = .separator
@@ -381,6 +382,10 @@ final class SystemMonitorWidgetPanel: DesktopWidgetBasePanel {
         toggleDetailPopover(mode: .memory)
     }
 
+    @objc private func diskSectionClicked() {
+        toggleDetailPopover(mode: .disk)
+    }
+
     @objc private func topHeaderClicked() {
         toggleDetailPopover(mode: topMode)
     }
@@ -406,6 +411,7 @@ final class SystemMonitorWidgetPanel: DesktopWidgetBasePanel {
         }
         let panel = SystemDetailPopoverPanel(mode: mode)
         panel.onOpenDirectory = onOpenDirectory
+        panel.onOpenSpaceCleanup = onOpenSpaceCleanup
         panel.onDismiss = { [weak self] in
             self?.detailPanel = nil
         }
@@ -501,13 +507,51 @@ final class SystemMonitorWidgetPanel: DesktopWidgetBasePanel {
 
         let freeStr = FileItem.formattedSize(s.diskAvailableBytes)
         let diskPct = Int(round(s.diskUsedFraction * 100))
+        if let dh = s.diskHealth {
+            let badge = dh.shortBadgeText
+            diskTitleLabel.stringValue = badge == "—"
+                ? L("磁盘", "Disk")
+                : "\(L("磁盘", "Disk")) · \(badge)"
+            switch dh.smartStatus {
+            case .failing:
+                diskTitleLabel.textColor = .systemRed
+            case .warning:
+                diskTitleLabel.textColor = .systemOrange
+            case .verified:
+                diskTitleLabel.textColor = (dh.lifeRemainingPercent ?? 100) <= 20 ? .systemOrange : .systemGreen
+            case .notSupported, .unknown:
+                diskTitleLabel.textColor = .secondaryLabelColor
+            }
+            var tipParts: [String] = [dh.modelName, L("S.M.A.R.T.：\(dh.smartStatus.title)", "S.M.A.R.T.: \(dh.smartStatus.title)")]
+            if let life = dh.lifeRemainingPercent {
+                tipParts.append(L("剩余寿命 \(life)%", "Life \(life)%"))
+            }
+            if let temp = dh.temperatureCelsius {
+                tipParts.append(String(format: "%.0f°C", temp))
+            }
+            if let tbw = dh.totalBytesWritten {
+                tipParts.append(L("累计写入 \(DiskHealthSnapshot.formatDataVolume(tbw))", "TBW \(DiskHealthSnapshot.formatDataVolume(tbw))"))
+            } else if let written = dh.sessionBytesWritten {
+                tipParts.append(L("本次开机写入 \(DiskHealthSnapshot.formatDataVolume(written))", "Session W \(DiskHealthSnapshot.formatDataVolume(written))"))
+            }
+            diskTitleLabel.toolTip = tipParts.joined(separator: " · ")
+        } else {
+            diskTitleLabel.stringValue = L("磁盘", "Disk")
+            diskTitleLabel.textColor = .secondaryLabelColor
+            diskTitleLabel.toolTip = nil
+        }
         diskValueLabel.stringValue = L("可用 \(freeStr) · 已用 \(diskPct)%", "\(freeStr) free · \(diskPct)%")
         diskBar.fraction = s.diskUsedFraction
         diskBar.tintColor = s.diskUsedFraction >= 0.90 ? .systemRed : (s.diskUsedFraction >= 0.80 ? .systemOrange : .systemTeal)
-        diskIOLabel.stringValue = L(
+        let ioLine = L(
             "读 \(Self.formatRate(s.diskReadBytesPerSec)) · 写 \(Self.formatRate(s.diskWriteBytesPerSec))",
             "R \(Self.formatRate(s.diskReadBytesPerSec)) · W \(Self.formatRate(s.diskWriteBytesPerSec))"
         )
+        if let dTemp = s.diskHealth?.temperatureCelsius {
+            diskIOLabel.stringValue = String(format: "%.0f°C · %@", dTemp, ioLine)
+        } else {
+            diskIOLabel.stringValue = ioLine
+        }
 
         netLabel.stringValue = "\(s.networkType)  ↓ \(Self.formatRate(s.netDownBytesPerSec))   ↑ \(Self.formatRate(s.netUpBytesPerSec))"
 
@@ -605,12 +649,13 @@ final class SystemMonitorWidgetPanel: DesktopWidgetBasePanel {
     }
 }
 
-// MARK: - System Detail Popover (CPU / Memory Breakdown + Top 10 Processes)
+// MARK: - System Detail Popover (CPU / Memory Top 10 + Disk Health Details)
 
 @MainActor
 private final class SystemDetailPopoverPanel: DesktopWidgetBasePanel, NSTableViewDataSource, NSTableViewDelegate {
     private(set) var mode: SystemDetailMode
     var onOpenDirectory: ((URL, [URL]) -> Void)?
+    var onOpenSpaceCleanup: (() -> Void)?
     var onDismiss: (() -> Void)?
 
     private var processes: [SystemProcessUsage] = []
@@ -626,12 +671,25 @@ private final class SystemDetailPopoverPanel: DesktopWidgetBasePanel, NSTableVie
     private let summaryLabel = NSTextField(wrappingLabelWithString: "")
     private let scrollView = NSScrollView()
     private let tableView = NSTableView()
+
+    // Disk health detail view (shown when mode == .disk)
+    private let diskDetailStack = NSStackView()
+    private let diskModelLabel = NSTextField(labelWithString: "")
+    private let diskMetaLabel = NSTextField(labelWithString: "")
+    private let diskStatusBadge = NSTextField(labelWithString: "")
+    private let diskMeterBar = WidgetMeterBar()
+    private var diskRowTitles: [String: NSTextField] = [:]
+    private var diskRowValues: [String: NSTextField] = [:]
+    private var diskRowViews: [String: NSView] = [:]
+
     private let activityBtn = SpacePillButton(title: L("打开活动监视器", "Activity Monitor"), symbol: "waveform.path.ecg", tone: .subtle)
+    private let diskUtilityBtn = SpacePillButton(title: L("磁盘工具", "Disk Utility"), symbol: "internaldrive", tone: .subtle)
+    private let spaceCleanupBtn = SpacePillButton(title: L("空间分析", "Space"), symbol: "chart.bar.xaxis", tone: .subtle)
     private let hintLabel = NSTextField(labelWithString: "")
 
     init(mode: SystemDetailMode) {
         self.mode = mode
-        super.init(size: NSSize(width: 356, height: 404))
+        super.init(size: NSSize(width: 364, height: 408))
         level = .floating
         setupUI()
         setMode(mode)
@@ -640,11 +698,27 @@ private final class SystemDetailPopoverPanel: DesktopWidgetBasePanel, NSTableVie
     func setMode(_ newMode: SystemDetailMode) {
         mode = newMode
         modeSwitch.selectedSegment = newMode.rawValue
-        let symbol = newMode == .cpu ? "cpu" : "memorychip"
-        iconView.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
-        titleLabel.stringValue = newMode == .cpu
-            ? L("CPU 详情 · Top 10", "CPU Details · Top 10")
-            : L("内存详情 · Top 10", "Memory Details · Top 10")
+        switch newMode {
+        case .cpu:
+            iconView.image = NSImage(systemSymbolName: "cpu", accessibilityDescription: nil)
+            titleLabel.stringValue = L("CPU 详情 · Top 10", "CPU Details · Top 10")
+        case .memory:
+            iconView.image = NSImage(systemSymbolName: "memorychip", accessibilityDescription: nil)
+            titleLabel.stringValue = L("内存详情 · Top 10", "Memory Details · Top 10")
+        case .disk:
+            iconView.image = NSImage(systemSymbolName: "internaldrive", accessibilityDescription: nil)
+            titleLabel.stringValue = L("硬盘健康与存储", "Disk Health & Storage")
+        }
+        let isDisk = (newMode == .disk)
+        scrollView.isHidden = isDisk
+        diskDetailStack.isHidden = !isDisk
+        hintLabel.isHidden = isDisk
+        activityBtn.isHidden = isDisk
+        spaceCleanupBtn.isHidden = !isDisk
+        diskUtilityBtn.isHidden = !isDisk
+        if isDisk {
+            SystemMonitorService.shared.refreshDiskHealthNow()
+        }
         if let lastSnapshot { render(lastSnapshot) }
     }
 
@@ -676,13 +750,15 @@ private final class SystemDetailPopoverPanel: DesktopWidgetBasePanel, NSTableVie
 
     func render(_ s: SystemTelemetrySnapshot) {
         lastSnapshot = s
-        if mode == .cpu {
+        switch mode {
+        case .cpu:
             summaryLabel.stringValue = L(
                 String(format: "总计 %.0f%% · 用户 %.0f%% · 系统 %.0f%% · 负载 %.2f", s.cpuPercent, s.cpuUserPercent, s.cpuSystemPercent, s.loadAverage1m),
                 String(format: "Total %.0f%% · User %.0f%% · Sys %.0f%% · Load %.2f", s.cpuPercent, s.cpuUserPercent, s.cpuSystemPercent, s.loadAverage1m)
             )
             processes = s.topCPUProcesses
-        } else {
+            tableView.reloadData()
+        case .memory:
             let appStr = SystemTelemetrySnapshot.formatMemoryBytes(s.memoryAppBytes)
             let wiredStr = SystemTelemetrySnapshot.formatMemoryBytes(s.memoryWiredBytes)
             let compStr = SystemTelemetrySnapshot.formatMemoryBytes(s.memoryCompressedBytes)
@@ -692,8 +768,106 @@ private final class SystemDetailPopoverPanel: DesktopWidgetBasePanel, NSTableVie
             }
             summaryLabel.stringValue = line
             processes = s.topMemoryProcesses
+            tableView.reloadData()
+        case .disk:
+            let freeStr = FileItem.formattedSize(s.diskAvailableBytes)
+            let totalStr = FileItem.formattedSize(s.diskTotalBytes)
+            let usedPct = Int(round(s.diskUsedFraction * 100))
+            summaryLabel.stringValue = L(
+                "可用 \(freeStr) / 共 \(totalStr)（已用 \(usedPct)%）· 读 \(SystemTelemetrySnapshot.formatRate(s.diskReadBytesPerSec)) · 写 \(SystemTelemetrySnapshot.formatRate(s.diskWriteBytesPerSec))",
+                "\(freeStr) free / \(totalStr) (\(usedPct)% used) · R \(SystemTelemetrySnapshot.formatRate(s.diskReadBytesPerSec)) · W \(SystemTelemetrySnapshot.formatRate(s.diskWriteBytesPerSec))"
+            )
+            renderDiskDetails(s)
         }
-        tableView.reloadData()
+    }
+
+    private func renderDiskDetails(_ s: SystemTelemetrySnapshot) {
+        diskMeterBar.fraction = s.diskUsedFraction
+        diskMeterBar.tintColor = s.diskUsedFraction >= 0.90 ? .systemRed : (s.diskUsedFraction >= 0.80 ? .systemOrange : .systemTeal)
+
+        guard let dh = s.diskHealth else {
+            diskModelLabel.stringValue = L("内置磁盘", "Internal Disk")
+            diskMetaLabel.stringValue = FileItem.formattedSize(s.diskTotalBytes)
+            diskStatusBadge.stringValue = L("读取中…", "Reading…")
+            diskStatusBadge.textColor = .secondaryLabelColor
+            for lbl in diskRowValues.values { lbl.stringValue = "—" }
+            return
+        }
+
+        diskModelLabel.stringValue = dh.modelName
+        var metaParts: [String] = []
+        if dh.isSolidState { metaParts.append("SSD") }
+        if let proto = dh.protocolName, !proto.isEmpty { metaParts.append(proto) }
+        if let fw = dh.firmwareRevision, !fw.isEmpty { metaParts.append(L("固件 \(fw)", "FW \(fw)")) }
+        diskMetaLabel.stringValue = metaParts.joined(separator: " · ")
+
+        diskStatusBadge.stringValue = dh.smartStatus.title
+        switch dh.smartStatus {
+        case .verified: diskStatusBadge.textColor = .systemGreen
+        case .warning: diskStatusBadge.textColor = .systemOrange
+        case .failing: diskStatusBadge.textColor = .systemRed
+        case .notSupported, .unknown: diskStatusBadge.textColor = .secondaryLabelColor
+        }
+
+        diskRowValues["temp"]?.stringValue = dh.temperatureCelsius.map { String(format: "%.0f°C", $0) } ?? "—"
+
+        if dh.hasDetailedSMART {
+            diskRowViews["life"]?.isHidden = false
+            diskRowViews["spare"]?.isHidden = false
+            diskRowViews["hours"]?.isHidden = false
+            diskRowTitles["written"]?.stringValue = L("累计写入 (TBW)", "Data Written (TBW)")
+            diskRowTitles["read"]?.stringValue = L("累计读取", "Data Read")
+            diskRowTitles["errors"]?.stringValue = L("异常断电 / 介质错误", "Unsafe Shutdowns / Errors")
+
+            if let life = dh.lifeRemainingPercent, let used = dh.percentageUsed {
+                diskRowValues["life"]?.stringValue = L("\(life)%（已损耗 \(used)%）", "\(life)% (\(used)% used)")
+                diskRowValues["life"]?.textColor = life <= 20 ? .systemOrange : .systemGreen
+            } else {
+                diskRowValues["life"]?.stringValue = "—"
+                diskRowValues["life"]?.textColor = .labelColor
+            }
+            if let spare = dh.availableSparePercent {
+                diskRowValues["spare"]?.stringValue = "\(spare)%"
+            } else {
+                diskRowValues["spare"]?.stringValue = "—"
+            }
+            diskRowValues["written"]?.stringValue = dh.totalBytesWritten.map { DiskHealthSnapshot.formatDataVolume($0) } ?? "—"
+            diskRowValues["read"]?.stringValue = dh.totalBytesRead.map { DiskHealthSnapshot.formatDataVolume($0) } ?? "—"
+            diskRowValues["hours"]?.stringValue = dh.powerOnHours.map { DiskHealthSnapshot.formatHours($0) } ?? "—"
+            if let unsafe = dh.unsafeShutdowns, let errs = dh.mediaErrors {
+                diskRowValues["errors"]?.stringValue = L("\(unsafe) 次 / \(errs)", "\(unsafe) / \(errs)")
+                diskRowValues["errors"]?.textColor = errs > 0 ? .systemRed : .labelColor
+            } else {
+                diskRowValues["errors"]?.stringValue = "—"
+                diskRowValues["errors"]?.textColor = .labelColor
+            }
+        } else {
+            diskRowViews["life"]?.isHidden = true
+            diskRowViews["spare"]?.isHidden = true
+            diskRowViews["hours"]?.isHidden = true
+            diskRowTitles["written"]?.stringValue = L("本次开机写入", "Session Written")
+            diskRowTitles["read"]?.stringValue = L("本次开机读取", "Session Read")
+            diskRowTitles["errors"]?.stringValue = L("I/O 错误 / 重试", "I/O Errors / Retries")
+
+            diskRowValues["written"]?.stringValue = dh.sessionBytesWritten.map { DiskHealthSnapshot.formatDataVolume($0) } ?? "—"
+            diskRowValues["read"]?.stringValue = dh.sessionBytesRead.map { DiskHealthSnapshot.formatDataVolume($0) } ?? "—"
+            if let rErr = dh.ioReadErrors, let wErr = dh.ioWriteErrors, let ret = dh.ioRetries {
+                let totalErr = rErr + wErr
+                diskRowValues["errors"]?.stringValue = L("\(totalErr) 次 / \(ret) 次", "\(totalErr) / \(ret)")
+                diskRowValues["errors"]?.textColor = totalErr > 0 ? .systemRed : .systemGreen
+            } else {
+                diskRowValues["errors"]?.stringValue = "—"
+                diskRowValues["errors"]?.textColor = .labelColor
+            }
+        }
+
+        if let trim = dh.trimSupported {
+            diskRowViews["trim"]?.isHidden = false
+            diskRowValues["trim"]?.stringValue = trim ? L("已开启", "Enabled") : L("未开启", "Disabled")
+        } else {
+            diskRowViews["trim"]?.isHidden = true
+        }
+        diskRowValues["source"]?.stringValue = dh.dataSource
     }
 
     private func installOutsideClickMonitors(anchor: NSWindow) {
@@ -727,9 +901,10 @@ private final class SystemDetailPopoverPanel: DesktopWidgetBasePanel, NSTableVie
 
         modeSwitch.segmentStyle = .texturedRounded
         modeSwitch.controlSize = .mini
-        modeSwitch.segmentCount = 2
+        modeSwitch.segmentCount = 3
         modeSwitch.setLabel("CPU", forSegment: 0)
         modeSwitch.setLabel(L("内存", "RAM"), forSegment: 1)
+        modeSwitch.setLabel(L("磁盘", "Disk"), forSegment: 2)
         modeSwitch.target = self
         modeSwitch.action = #selector(modeSwitchChanged)
 
@@ -762,7 +937,7 @@ private final class SystemDetailPopoverPanel: DesktopWidgetBasePanel, NSTableVie
         summaryLabel.translatesAutoresizingMaskIntoConstraints = false
 
         let nameCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("procName"))
-        nameCol.width = 222
+        nameCol.width = 230
         nameCol.minWidth = 148
         nameCol.resizingMask = .autoresizingMask
 
@@ -789,6 +964,10 @@ private final class SystemDetailPopoverPanel: DesktopWidgetBasePanel, NSTableVie
         scrollView.borderType = .noBorder
         scrollView.translatesAutoresizingMaskIntoConstraints = false
 
+        setupDiskDetailView()
+        diskDetailStack.isHidden = true
+        diskDetailStack.translatesAutoresizingMaskIntoConstraints = false
+
         let bottomSep = NSBox()
         bottomSep.boxType = .separator
         bottomSep.translatesAutoresizingMaskIntoConstraints = false
@@ -796,19 +975,27 @@ private final class SystemDetailPopoverPanel: DesktopWidgetBasePanel, NSTableVie
         activityBtn.target = self
         activityBtn.action = #selector(openActivityMonitorClicked)
 
+        spaceCleanupBtn.target = self
+        spaceCleanupBtn.action = #selector(openSpaceCleanupClicked)
+
+        diskUtilityBtn.target = self
+        diskUtilityBtn.action = #selector(openDiskUtilityClicked)
+
         hintLabel.font = .systemFont(ofSize: 10)
         hintLabel.textColor = .secondaryLabelColor
         hintLabel.stringValue = L("点击进程可定位或结束", "Click a process for actions")
 
-        let footer = NSStackView(views: [hintLabel, NSView(), activityBtn])
+        let footer = NSStackView(views: [hintLabel, spaceCleanupBtn, NSView(), activityBtn, diskUtilityBtn])
         footer.orientation = .horizontal
         footer.alignment = .centerY
+        footer.spacing = 6
         footer.translatesAutoresizingMaskIntoConstraints = false
 
         root.addSubview(header)
         root.addSubview(topSep)
         root.addSubview(summaryLabel)
         root.addSubview(scrollView)
+        root.addSubview(diskDetailStack)
         root.addSubview(bottomSep)
         root.addSubview(footer)
 
@@ -831,6 +1018,11 @@ private final class SystemDetailPopoverPanel: DesktopWidgetBasePanel, NSTableVie
             scrollView.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -14),
             scrollView.bottomAnchor.constraint(equalTo: bottomSep.topAnchor, constant: -6),
 
+            diskDetailStack.topAnchor.constraint(equalTo: summaryLabel.bottomAnchor, constant: 10),
+            diskDetailStack.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 14),
+            diskDetailStack.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -14),
+            diskDetailStack.bottomAnchor.constraint(lessThanOrEqualTo: bottomSep.topAnchor, constant: -8),
+
             bottomSep.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 14),
             bottomSep.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -14),
             bottomSep.heightAnchor.constraint(equalToConstant: 1),
@@ -840,6 +1032,80 @@ private final class SystemDetailPopoverPanel: DesktopWidgetBasePanel, NSTableVie
             footer.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -14),
             footer.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -11)
         ])
+    }
+
+    private func setupDiskDetailView() {
+        diskModelLabel.font = .systemFont(ofSize: 13, weight: .semibold)
+        diskModelLabel.textColor = .labelColor
+        diskModelLabel.lineBreakMode = .byTruncatingMiddle
+
+        diskMetaLabel.font = .systemFont(ofSize: 10.5)
+        diskMetaLabel.textColor = .secondaryLabelColor
+        diskMetaLabel.lineBreakMode = .byTruncatingTail
+
+        let modelCol = NSStackView(views: [diskModelLabel, diskMetaLabel])
+        modelCol.orientation = .vertical
+        modelCol.alignment = .leading
+        modelCol.spacing = 2
+
+        diskStatusBadge.font = .systemFont(ofSize: 11, weight: .semibold)
+        diskStatusBadge.alignment = .right
+        diskStatusBadge.setContentHuggingPriority(.required, for: .horizontal)
+
+        let sp = NSView()
+        sp.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let modelRow = NSStackView(views: [modelCol, sp, diskStatusBadge])
+        modelRow.orientation = .horizontal
+        modelRow.alignment = .centerY
+
+        diskMeterBar.translatesAutoresizingMaskIntoConstraints = false
+        diskMeterBar.heightAnchor.constraint(equalToConstant: 6).isActive = true
+
+        let midSep = NSBox()
+        midSep.boxType = .separator
+
+        diskDetailStack.orientation = .vertical
+        diskDetailStack.alignment = .leading
+        diskDetailStack.spacing = 8
+        diskDetailStack.addArrangedSubview(modelRow)
+        diskDetailStack.addArrangedSubview(diskMeterBar)
+        diskDetailStack.addArrangedSubview(midSep)
+
+        let rows: [(key: String, title: String)] = [
+            ("life", L("预估剩余寿命", "Estimated Life")),
+            ("temp", L("硬盘温度", "Temperature")),
+            ("spare", L("可用备用空间", "Available Spare")),
+            ("written", L("累计写入 (TBW)", "Data Written")),
+            ("read", L("累计读取", "Data Read")),
+            ("hours", L("通电时长", "Power-On Hours")),
+            ("errors", L("I/O 错误 / 重试", "I/O Errors / Retries")),
+            ("trim", L("TRIM 支持", "TRIM Support")),
+            ("source", L("数据来源", "Source"))
+        ]
+        for row in rows {
+            let kLbl = NSTextField(labelWithString: row.title)
+            kLbl.font = .systemFont(ofSize: 11.5)
+            kLbl.textColor = .secondaryLabelColor
+            diskRowTitles[row.key] = kLbl
+
+            let vLbl = NSTextField(labelWithString: "—")
+            vLbl.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
+            vLbl.textColor = .labelColor
+            vLbl.alignment = .right
+            diskRowValues[row.key] = vLbl
+
+            let rSp = NSView()
+            rSp.setContentHuggingPriority(.defaultLow, for: .horizontal)
+            let line = NSStackView(views: [kLbl, rSp, vLbl])
+            line.orientation = .horizontal
+            line.alignment = .centerY
+            diskRowViews[row.key] = line
+            diskDetailStack.addArrangedSubview(line)
+        }
+
+        for v in diskDetailStack.arrangedSubviews {
+            v.widthAnchor.constraint(equalTo: diskDetailStack.widthAnchor).isActive = true
+        }
     }
 
     @objc private func modeSwitchChanged() {
@@ -852,6 +1118,16 @@ private final class SystemDetailPopoverPanel: DesktopWidgetBasePanel, NSTableVie
 
     @objc private func openActivityMonitorClicked() {
         SystemMonitorService.openActivityMonitor()
+        dismiss()
+    }
+
+    @objc private func openSpaceCleanupClicked() {
+        dismiss()
+        onOpenSpaceCleanup?()
+    }
+
+    @objc private func openDiskUtilityClicked() {
+        SystemMonitorService.openDiskUtility()
         dismiss()
     }
 

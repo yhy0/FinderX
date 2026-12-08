@@ -115,6 +115,8 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
     private var visibleProcesses: [SystemProcessUsage] = []
     private var filterText = ""
     private var sortMode: SortMode = .cpuDesc
+    private var diskHealthPopover: NSPopover?
+    private var diskHealthController: DiskHealthDetailPopoverController?
 
     // 8 Metric Cards (2 rows x 4 columns)
     private let healthCard = SpaceRoundedCardView(cornerRadius: 10, showsBorder: true)
@@ -190,6 +192,7 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
     }
 
     func stopMonitoring() {
+        diskHealthPopover?.performClose(nil)
         if let token = telemetryToken {
             SystemMonitorService.shared.unsubscribe(token)
             telemetryToken = nil
@@ -273,13 +276,15 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
         configureMetricCard(
             card: diskCard,
             symbol: "internaldrive",
-            title: L("可用空间", "Storage"),
+            title: L("磁盘与健康", "Disk & Health"),
             rightLabel: diskTotalLabel,
             bigLabel: diskFreeLabel,
             middleView: diskBar,
             footerLabel: diskIOLabel
         )
         diskBar.heightAnchor.constraint(equalToConstant: 6).isActive = true
+        diskCard.addGestureRecognizer(NSClickGestureRecognizer(target: self, action: #selector(diskCardClicked)))
+        diskCard.toolTip = L("点击查看硬盘 S.M.A.R.T. 健康详情", "Click to view Disk S.M.A.R.T. health details")
 
         netSparkline.lineColor = .systemBlue
         netSparkline.maxValue = nil
@@ -581,14 +586,52 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
             batteryFooterLabel.stringValue = L("台式机 / 无内置电池", "Desktop / No internal battery")
         }
 
-        // 6. Disk
-        diskTotalLabel.stringValue = FileItem.formattedSize(s.diskTotalBytes)
+        // 6. Disk & Health
+        if let dh = s.diskHealth {
+            let badge = dh.shortBadgeText
+            let totalText = FileItem.formattedSize(s.diskTotalBytes)
+            diskTotalLabel.stringValue = badge == "—" ? totalText : "\(badge) · \(totalText)"
+            switch dh.smartStatus {
+            case .failing:
+                diskTotalLabel.textColor = .systemRed
+            case .warning:
+                diskTotalLabel.textColor = .systemOrange
+            case .verified:
+                if let life = dh.lifeRemainingPercent, life <= 20 {
+                    diskTotalLabel.textColor = .systemOrange
+                } else {
+                    diskTotalLabel.textColor = .systemGreen
+                }
+            case .notSupported, .unknown:
+                diskTotalLabel.textColor = .secondaryLabelColor
+            }
+            var tipLines: [String] = [
+                "\(dh.modelName) · \(dh.smartStatus.title)",
+                L("点击查看完整 S.M.A.R.T. 健康详情", "Click for full S.M.A.R.T. health details")
+            ]
+            if let tbw = dh.totalBytesWritten {
+                tipLines.insert(L("累计写入：\(DiskHealthSnapshot.formatDataVolume(tbw))", "TBW: \(DiskHealthSnapshot.formatDataVolume(tbw))"), at: 1)
+            }
+            diskCard.toolTip = tipLines.joined(separator: "\n")
+        } else {
+            diskTotalLabel.stringValue = FileItem.formattedSize(s.diskTotalBytes)
+            diskTotalLabel.textColor = .secondaryLabelColor
+            diskCard.toolTip = L("点击查看硬盘 S.M.A.R.T. 健康详情", "Click to view Disk S.M.A.R.T. health details")
+        }
         diskFreeLabel.stringValue = FileItem.formattedSize(s.diskAvailableBytes)
         diskBar.fraction = s.diskUsedFraction
-        diskIOLabel.stringValue = L(
+        let ioText = L(
             "读 \(SystemTelemetrySnapshot.formatRate(s.diskReadBytesPerSec)) · 写 \(SystemTelemetrySnapshot.formatRate(s.diskWriteBytesPerSec))",
             "R \(SystemTelemetrySnapshot.formatRate(s.diskReadBytesPerSec)) · W \(SystemTelemetrySnapshot.formatRate(s.diskWriteBytesPerSec))"
         )
+        if let temp = s.diskHealth?.temperatureCelsius {
+            diskIOLabel.stringValue = String(format: "%.0f°C · %@", temp, ioText)
+        } else {
+            diskIOLabel.stringValue = ioText
+        }
+        if diskHealthPopover?.isShown == true {
+            diskHealthController?.update(snapshot: s)
+        }
 
         // 7. Network
         netTypeLabel.stringValue = s.networkType
@@ -662,6 +705,29 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
 
     @objc private func openActivityMonitorClicked() {
         SystemMonitorService.openActivityMonitor()
+    }
+
+    @objc private func diskCardClicked() {
+        if let existing = diskHealthPopover, existing.isShown {
+            existing.performClose(nil)
+            return
+        }
+        let controller = diskHealthController ?? DiskHealthDetailPopoverController()
+        diskHealthController = controller
+        let popover = diskHealthPopover ?? {
+            let p = NSPopover()
+            p.behavior = .transient
+            p.animates = true
+            p.contentViewController = controller
+            return p
+        }()
+        diskHealthPopover = popover
+        popover.contentViewController = controller
+        popover.show(relativeTo: diskCard.bounds, of: diskCard, preferredEdge: .maxY)
+        if let snap = latestSnapshot {
+            controller.update(snapshot: snap)
+        }
+        SystemMonitorService.shared.refreshDiskHealthNow()
     }
 
     private func buildProcessContextMenu(for proc: SystemProcessUsage) -> NSMenu {
@@ -813,5 +879,255 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
         default:
             return nil
         }
+    }
+}
+
+// MARK: - Disk S.M.A.R.T. Health Detail Popover
+
+@MainActor
+private final class DiskHealthDetailPopoverController: NSViewController {
+    private let iconView = NSImageView()
+    private let modelLabel = NSTextField(labelWithString: "")
+    private let subtitleLabel = NSTextField(labelWithString: "")
+    private let statusBadge = NSTextField(labelWithString: "")
+    private let lifeBar = VolumeCapacityBar()
+    private let lifeSummaryLabel = NSTextField(labelWithString: "")
+    private let metricsStack = NSStackView()
+    private let refreshButton = SpacePillButton(title: L("刷新", "Refresh"), symbol: "arrow.clockwise", tone: .subtle)
+    private let diskUtilityButton = SpacePillButton(title: L("磁盘工具", "Disk Utility"), symbol: "internaldrive", tone: .subtle)
+
+    private var metricTitleLabels: [String: NSTextField] = [:]
+    private var metricValueLabels: [String: NSTextField] = [:]
+    private var metricRowViews: [String: NSView] = [:]
+
+    override func loadView() {
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: 348, height: 300))
+        self.view = root
+        setupUI()
+    }
+
+    private func setupUI() {
+        let cfg = NSImage.SymbolConfiguration(pointSize: 20, weight: .semibold)
+        iconView.image = NSImage(systemSymbolName: "internaldrive.fill", accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
+        iconView.contentTintColor = .controlAccentColor
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        iconView.widthAnchor.constraint(equalToConstant: 26).isActive = true
+        iconView.heightAnchor.constraint(equalToConstant: 26).isActive = true
+
+        modelLabel.font = .systemFont(ofSize: 13.5, weight: .semibold)
+        modelLabel.textColor = .labelColor
+        modelLabel.lineBreakMode = .byTruncatingMiddle
+
+        subtitleLabel.font = .systemFont(ofSize: 11)
+        subtitleLabel.textColor = .secondaryLabelColor
+        subtitleLabel.lineBreakMode = .byTruncatingTail
+
+        let titleCol = NSStackView(views: [modelLabel, subtitleLabel])
+        titleCol.orientation = .vertical
+        titleCol.alignment = .leading
+        titleCol.spacing = 2
+
+        statusBadge.font = .systemFont(ofSize: 11, weight: .semibold)
+        statusBadge.alignment = .right
+        statusBadge.setContentHuggingPriority(.required, for: .horizontal)
+
+        let headerSpacer = NSView()
+        headerSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let headerRow = NSStackView(views: [iconView, titleCol, headerSpacer, statusBadge])
+        headerRow.orientation = .horizontal
+        headerRow.alignment = .centerY
+        headerRow.spacing = 8
+
+        let topSep = NSBox()
+        topSep.boxType = .separator
+
+        lifeSummaryLabel.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
+        lifeSummaryLabel.textColor = .labelColor
+        lifeBar.translatesAutoresizingMaskIntoConstraints = false
+        lifeBar.heightAnchor.constraint(equalToConstant: 6).isActive = true
+
+        let lifeStack = NSStackView(views: [lifeSummaryLabel, lifeBar])
+        lifeStack.orientation = .vertical
+        lifeStack.alignment = .leading
+        lifeStack.spacing = 5
+        lifeBar.widthAnchor.constraint(equalTo: lifeStack.widthAnchor).isActive = true
+
+        metricsStack.orientation = .vertical
+        metricsStack.alignment = .leading
+        metricsStack.spacing = 6
+
+        let rows: [(key: String, title: String)] = [
+            ("temp", L("硬盘温度", "Temperature")),
+            ("spare", L("可用备用空间", "Available Spare")),
+            ("written", L("累计写入 (TBW)", "Data Written")),
+            ("read", L("累计读取", "Data Read")),
+            ("hours", L("通电时长", "Power-On Hours")),
+            ("cycles", L("通电次数", "Power Cycles")),
+            ("errors", L("读写错误 / 重试", "Errors / Retries")),
+            ("trim", L("TRIM 支持", "TRIM Support")),
+            ("source", L("数据来源", "Source"))
+        ]
+        for row in rows {
+            let kLbl = NSTextField(labelWithString: row.title)
+            kLbl.font = .systemFont(ofSize: 11.5)
+            kLbl.textColor = .secondaryLabelColor
+            metricTitleLabels[row.key] = kLbl
+
+            let vLbl = NSTextField(labelWithString: "—")
+            vLbl.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
+            vLbl.textColor = .labelColor
+            vLbl.alignment = .right
+            vLbl.lineBreakMode = .byTruncatingTail
+            metricValueLabels[row.key] = vLbl
+
+            let sp = NSView()
+            sp.setContentHuggingPriority(.defaultLow, for: .horizontal)
+            let line = NSStackView(views: [kLbl, sp, vLbl])
+            line.orientation = .horizontal
+            line.alignment = .centerY
+            metricRowViews[row.key] = line
+            metricsStack.addArrangedSubview(line)
+            line.widthAnchor.constraint(equalTo: metricsStack.widthAnchor).isActive = true
+        }
+
+        let bottomSep = NSBox()
+        bottomSep.boxType = .separator
+
+        refreshButton.target = self
+        refreshButton.action = #selector(refreshClicked)
+
+        diskUtilityButton.target = self
+        diskUtilityButton.action = #selector(openDiskUtilityClicked)
+
+        let footSpacer = NSView()
+        footSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let footerRow = NSStackView(views: [refreshButton, footSpacer, diskUtilityButton])
+        footerRow.orientation = .horizontal
+        footerRow.alignment = .centerY
+        footerRow.spacing = 8
+
+        let mainStack = NSStackView(views: [headerRow, topSep, lifeStack, metricsStack, bottomSep, footerRow])
+        mainStack.orientation = .vertical
+        mainStack.alignment = .leading
+        mainStack.spacing = 10
+        mainStack.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(mainStack)
+
+        NSLayoutConstraint.activate([
+            mainStack.topAnchor.constraint(equalTo: view.topAnchor, constant: 14),
+            mainStack.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -14),
+            mainStack.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
+            mainStack.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16)
+        ])
+        for v in mainStack.arrangedSubviews {
+            v.widthAnchor.constraint(equalTo: mainStack.widthAnchor).isActive = true
+        }
+    }
+
+    func update(snapshot: SystemTelemetrySnapshot) {
+        if let dh = snapshot.diskHealth {
+            modelLabel.stringValue = dh.modelName
+            var subParts: [String] = []
+            if dh.isSolidState { subParts.append("SSD") }
+            if let proto = dh.protocolName, !proto.isEmpty { subParts.append(proto) }
+            if let fw = dh.firmwareRevision, !fw.isEmpty { subParts.append(L("固件 \(fw)", "FW \(fw)")) }
+            subtitleLabel.stringValue = subParts.isEmpty ? FileItem.formattedSize(snapshot.diskTotalBytes) : subParts.joined(separator: " · ")
+
+            statusBadge.stringValue = dh.smartStatus.title
+            switch dh.smartStatus {
+            case .verified: statusBadge.textColor = .systemGreen
+            case .warning: statusBadge.textColor = .systemOrange
+            case .failing: statusBadge.textColor = .systemRed
+            case .notSupported, .unknown: statusBadge.textColor = .secondaryLabelColor
+            }
+
+            if let life = dh.lifeRemainingPercent, let used = dh.percentageUsed {
+                lifeSummaryLabel.stringValue = L("预估剩余寿命 \(life)%（已损耗 \(used)%）", "Estimated Life \(life)% (\(used)% used)")
+                lifeBar.fraction = Double(life) / 100.0
+            } else {
+                let pct = Int(round(snapshot.diskUsedFraction * 100))
+                lifeSummaryLabel.stringValue = L(
+                    "S.M.A.R.T.：\(dh.smartStatus.title) · 空间已用 \(pct)%",
+                    "S.M.A.R.T.: \(dh.smartStatus.title) · \(pct)% used"
+                )
+                lifeBar.fraction = snapshot.diskUsedFraction
+            }
+
+            metricValueLabels["temp"]?.stringValue = dh.temperatureCelsius.map { String(format: "%.0f°C", $0) } ?? "—"
+
+            if dh.hasDetailedSMART {
+                metricRowViews["spare"]?.isHidden = false
+                metricRowViews["hours"]?.isHidden = false
+                metricRowViews["cycles"]?.isHidden = false
+                metricTitleLabels["written"]?.stringValue = L("累计写入 (TBW)", "Data Written (TBW)")
+                metricTitleLabels["read"]?.stringValue = L("累计读取", "Data Read")
+                metricTitleLabels["errors"]?.stringValue = L("异常断电 / 介质错误", "Unsafe Shutdowns / Errors")
+
+                if let spare = dh.availableSparePercent {
+                    if let thresh = dh.availableSpareThreshold, thresh > 0 {
+                        metricValueLabels["spare"]?.stringValue = L("\(spare)%（阈值 \(thresh)%）", "\(spare)% (thresh \(thresh)%)")
+                    } else {
+                        metricValueLabels["spare"]?.stringValue = "\(spare)%"
+                    }
+                } else {
+                    metricValueLabels["spare"]?.stringValue = "—"
+                }
+                metricValueLabels["written"]?.stringValue = dh.totalBytesWritten.map { DiskHealthSnapshot.formatDataVolume($0) } ?? "—"
+                metricValueLabels["read"]?.stringValue = dh.totalBytesRead.map { DiskHealthSnapshot.formatDataVolume($0) } ?? "—"
+                metricValueLabels["hours"]?.stringValue = dh.powerOnHours.map { DiskHealthSnapshot.formatHours($0) } ?? "—"
+                metricValueLabels["cycles"]?.stringValue = dh.powerCycles.map { L("\($0) 次", "\($0)") } ?? "—"
+                if let unsafe = dh.unsafeShutdowns, let errs = dh.mediaErrors {
+                    metricValueLabels["errors"]?.stringValue = L("\(unsafe) 次 / \(errs)", "\(unsafe) / \(errs)")
+                    metricValueLabels["errors"]?.textColor = errs > 0 ? .systemRed : .labelColor
+                } else {
+                    metricValueLabels["errors"]?.stringValue = "—"
+                    metricValueLabels["errors"]?.textColor = .labelColor
+                }
+            } else {
+                metricRowViews["spare"]?.isHidden = true
+                metricRowViews["hours"]?.isHidden = true
+                metricRowViews["cycles"]?.isHidden = true
+                metricTitleLabels["written"]?.stringValue = L("本次开机写入", "Session Written")
+                metricTitleLabels["read"]?.stringValue = L("本次开机读取", "Session Read")
+                metricTitleLabels["errors"]?.stringValue = L("I/O 错误 / 重试", "I/O Errors / Retries")
+
+                metricValueLabels["written"]?.stringValue = dh.sessionBytesWritten.map { DiskHealthSnapshot.formatDataVolume($0) } ?? "—"
+                metricValueLabels["read"]?.stringValue = dh.sessionBytesRead.map { DiskHealthSnapshot.formatDataVolume($0) } ?? "—"
+                if let rErr = dh.ioReadErrors, let wErr = dh.ioWriteErrors, let ret = dh.ioRetries {
+                    let totalErr = rErr + wErr
+                    metricValueLabels["errors"]?.stringValue = L("\(totalErr) 次 / \(ret) 次", "\(totalErr) / \(ret)")
+                    metricValueLabels["errors"]?.textColor = totalErr > 0 ? .systemRed : .systemGreen
+                } else {
+                    metricValueLabels["errors"]?.stringValue = "—"
+                    metricValueLabels["errors"]?.textColor = .labelColor
+                }
+            }
+
+            if let trim = dh.trimSupported {
+                metricRowViews["trim"]?.isHidden = false
+                metricValueLabels["trim"]?.stringValue = trim ? L("已开启", "Enabled") : L("未开启", "Disabled")
+            } else {
+                metricRowViews["trim"]?.isHidden = true
+            }
+            metricValueLabels["source"]?.stringValue = dh.dataSource
+        } else {
+            modelLabel.stringValue = L("内置磁盘", "Internal Disk")
+            subtitleLabel.stringValue = FileItem.formattedSize(snapshot.diskTotalBytes)
+            statusBadge.stringValue = L("正在读取…", "Reading…")
+            statusBadge.textColor = .secondaryLabelColor
+            lifeSummaryLabel.stringValue = L("正在采集硬盘 S.M.A.R.T. 健康数据…", "Reading disk S.M.A.R.T. telemetry…")
+            lifeBar.fraction = 0
+            for lbl in metricValueLabels.values {
+                lbl.stringValue = "—"
+            }
+        }
+    }
+
+    @objc private func refreshClicked() {
+        SystemMonitorService.shared.refreshDiskHealthNow()
+    }
+
+    @objc private func openDiskUtilityClicked() {
+        SystemMonitorService.openDiskUtility()
     }
 }
