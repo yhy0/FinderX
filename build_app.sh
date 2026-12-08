@@ -103,6 +103,8 @@ else
 fi
 
 compile_binary "$APP_BUNDLE/Contents/MacOS/$EXEC_NAME" -framework WebKit -framework Security -framework FinderSync -framework IOKit -I "$PROJECT_DIR/CArchive" -I "$PROJECT_DIR/CNVMeSMART" -larchive "${SWIFT_FILES[@]}"
+mkdir -p "$APP_BUNDLE/Contents/Helpers"
+clang -O2 -arch "$ARCH" -mmacosx-version-min=13.0 -isysroot "$SDK_PATH" -framework CoreFoundation -framework IOKit -I "$PROJECT_DIR/CNVMeSMART" "$PROJECT_DIR/CNVMeSMART/fan_helper.c" -o "$APP_BUNDLE/Contents/Helpers/FinderXFanHelper"
 compile_binary "$QL_BUNDLE/Contents/MacOS/$QL_NAME" -module-name "$QL_NAME" "${EXTENSION_ARGS[@]}" \
     "$PROJECT_DIR/Views/CodePreviewText.swift" "$QL_SOURCE/PreviewViewController.swift"
 compile_binary "$MD_BUNDLE/Contents/MacOS/$MD_NAME" -module-name "$MD_NAME" "${EXTENSION_ARGS[@]}" \
