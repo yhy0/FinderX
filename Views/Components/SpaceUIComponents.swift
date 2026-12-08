@@ -2,8 +2,18 @@ import AppKit
 import Foundation
 import QuartzCore
 
-/// Reusable capacity / share progress bar with automatic warning color thresholds.
+/// Reusable capacity / share / health progress bar with automatic warning color thresholds.
 final class VolumeCapacityBar: NSView {
+    enum SemanticMode {
+        /// Higher is fuller/worse (disk used %: >= 90% red, >= 80% orange, else blue).
+        case usage
+        /// Higher is healthier/better (SSD remaining life, battery %: < 20% red, < 50% orange, >= 50% blue).
+        case remainingHealth
+        /// Fan speed %: >= 90% orange, else blue.
+        case fanLoad
+    }
+
+    var semanticMode: SemanticMode = .usage { didSet { if oldValue != semanticMode { needsDisplay = true } } }
     var fraction: Double = 0 { didSet { needsDisplay = true } }
     var isEmphasized: Bool = false { didSet { if oldValue != isEmphasized { needsDisplay = true } } }
 
@@ -20,12 +30,27 @@ final class VolumeCapacityBar: NSView {
         let color: NSColor
         if isEmphasized {
             color = NSColor.white.withAlphaComponent(0.92)
-        } else if clamped >= 0.90 {
-            color = .systemRed
-        } else if clamped >= 0.80 {
-            color = .systemOrange
         } else {
-            color = .controlAccentColor
+            switch semanticMode {
+            case .usage:
+                if clamped >= 0.90 {
+                    color = .systemRed
+                } else if clamped >= 0.80 {
+                    color = .systemOrange
+                } else {
+                    color = .controlAccentColor
+                }
+            case .remainingHealth:
+                if clamped < 0.20 {
+                    color = .systemRed
+                } else if clamped < 0.50 {
+                    color = .systemOrange
+                } else {
+                    color = .controlAccentColor
+                }
+            case .fanLoad:
+                color = clamped >= 0.90 ? .systemOrange : .controlAccentColor
+            }
         }
         color.setFill()
         NSBezierPath(roundedRect: fill, xRadius: radius, yRadius: radius).fill()

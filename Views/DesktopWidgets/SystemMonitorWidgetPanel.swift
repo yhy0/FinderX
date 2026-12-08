@@ -92,10 +92,22 @@ final class SystemMonitorWidgetPanel: DesktopWidgetBasePanel {
     private let diskBar = WidgetMeterBar()
     private let diskIOLabel = NSTextField(labelWithString: "")
 
-    private let netLabel = NSTextField(labelWithString: "↓ 0 B/s   ↑ 0 B/s")
-    private let thermalPill = NSTextField(labelWithString: "")
-    private let batteryPill = NSTextField(labelWithString: "")
-    private let uptimeLoadLabel = NSTextField(labelWithString: "")
+    private let netIconView = NSImageView()
+    private let netTitleLabel = NSTextField(labelWithString: "Wi-Fi")
+    private let netValueLabel = NSTextField(labelWithString: "↓ 0 B/s  ↑ 0 B/s")
+
+    private let thermalIconView = NSImageView()
+    private let thermalTitleLabel = NSTextField(labelWithString: "")
+    private let thermalValueLabel = NSTextField(labelWithString: "—")
+
+    private let batteryIconView = NSImageView()
+    private let batteryTitleLabel = NSTextField(labelWithString: "")
+    private let batteryValueLabel = NSTextField(labelWithString: "—")
+    private var batteryRowView: NSView?
+
+    private let uptimeIconView = NSImageView()
+    private let uptimeTitleLabel = NSTextField(labelWithString: "")
+    private let uptimeValueLabel = NSTextField(labelWithString: "—")
 
     private let topHeaderLabel = NSTextField(labelWithString: "")
     private let topModeSwitch = NSSegmentedControl()
@@ -103,9 +115,13 @@ final class SystemMonitorWidgetPanel: DesktopWidgetBasePanel {
     private var topNameLabels: [NSTextField] = []
     private var topValueLabels: [NSTextField] = []
 
+    private var mainStack: NSStackView?
+    private static let topProcessCount = 5
+
     init() {
-        super.init(size: NSSize(width: 296, height: 398))
+        super.init(size: NSSize(width: 308, height: 420))
         setupContent()
+        updatePanelHeightToFit(anchorTop: false)
         restoreOrDefaultPosition()
         telemetryToken = SystemMonitorService.shared.subscribe { [weak self] snap in
             self?.lastSnapshot = snap
@@ -129,7 +145,10 @@ final class SystemMonitorWidgetPanel: DesktopWidgetBasePanel {
         titleLabel.stringValue = L("系统状态", "System Status")
         memTitleLabel.stringValue = L("内存", "Memory")
         diskTitleLabel.stringValue = L("磁盘", "Disk")
-        topHeaderLabel.stringValue = L("占用排行", "Top Processes")
+        thermalTitleLabel.stringValue = L("散热", "Thermal")
+        batteryTitleLabel.stringValue = L("电池", "Battery")
+        uptimeTitleLabel.stringValue = L("系统", "System")
+        topHeaderLabel.stringValue = L("占用排行 · Top 5", "Top 5 Processes")
         topModeSwitch.setLabel("CPU", forSegment: 0)
         topModeSwitch.setLabel(L("内存", "RAM"), forSegment: 1)
         updateLockIcon()
@@ -256,28 +275,25 @@ final class SystemMonitorWidgetPanel: DesktopWidgetBasePanel {
         let midSep = NSBox()
         midSep.boxType = .separator
 
-        // Network + Thermal/Fan + Battery + Load/Uptime
-        netLabel.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .medium)
-        netLabel.textColor = .labelColor
+        // Dedicated, clearly separated subsystem rows: Network / Thermal+Fan / Battery / System
+        let netRow = makeSubsystemRow(iconView: netIconView, symbol: "wifi", tint: .systemBlue, titleLabel: netTitleLabel, valueLabel: netValueLabel)
+        let thermalRow = makeSubsystemRow(iconView: thermalIconView, symbol: "fanblades", tint: .systemTeal, titleLabel: thermalTitleLabel, valueLabel: thermalValueLabel)
+        let batteryRow = makeSubsystemRow(iconView: batteryIconView, symbol: "battery.100", tint: .systemGreen, titleLabel: batteryTitleLabel, valueLabel: batteryValueLabel)
+        self.batteryRowView = batteryRow
+        let uptimeRow = makeSubsystemRow(iconView: uptimeIconView, symbol: "clock", tint: .secondaryLabelColor, titleLabel: uptimeTitleLabel, valueLabel: uptimeValueLabel)
 
-        thermalPill.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .medium)
-        thermalPill.textColor = .labelColor
-
-        batteryPill.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .semibold)
-        batteryPill.textColor = .labelColor
-        batteryPill.alignment = .right
-
-        let bottomBadges = NSStackView(views: [thermalPill, NSView(), batteryPill])
-        bottomBadges.orientation = .horizontal
-        bottomBadges.alignment = .centerY
-
-        uptimeLoadLabel.font = .monospacedDigitSystemFont(ofSize: 10, weight: .regular)
-        uptimeLoadLabel.textColor = .secondaryLabelColor
+        let subsystemsStack = NSStackView(views: [netRow, thermalRow, batteryRow, uptimeRow])
+        subsystemsStack.orientation = .vertical
+        subsystemsStack.alignment = .leading
+        subsystemsStack.spacing = 5
+        for r in [netRow, thermalRow, batteryRow, uptimeRow] {
+            r.widthAnchor.constraint(equalTo: subsystemsStack.widthAnchor).isActive = true
+        }
 
         let procSep = NSBox()
         procSep.boxType = .separator
 
-        // Top 3 Processes (click header -> open Top 10; click row -> process action menu)
+        // Top 5 Processes (click header -> open Top 10; click row -> process action menu)
         topHeaderLabel.font = .systemFont(ofSize: 11, weight: .semibold)
         topHeaderLabel.textColor = .secondaryLabelColor
         topHeaderLabel.addGestureRecognizer(NSClickGestureRecognizer(target: self, action: #selector(topHeaderClicked)))
@@ -297,7 +313,13 @@ final class SystemMonitorWidgetPanel: DesktopWidgetBasePanel {
         topHeaderRow.alignment = .centerY
 
         var procRows: [NSView] = []
-        for idx in 0..<3 {
+        for idx in 0..<Self.topProcessCount {
+            let rank = NSTextField(labelWithString: "\(idx + 1).")
+            rank.font = .monospacedDigitSystemFont(ofSize: 10, weight: .medium)
+            rank.textColor = .tertiaryLabelColor
+            rank.setContentHuggingPriority(.required, for: .horizontal)
+            rank.widthAnchor.constraint(equalToConstant: 14).isActive = true
+
             let name = NSTextField(labelWithString: "—")
             name.font = .systemFont(ofSize: 11, weight: .medium)
             name.textColor = .labelColor
@@ -313,9 +335,10 @@ final class SystemMonitorWidgetPanel: DesktopWidgetBasePanel {
             topNameLabels.append(name)
             topValueLabels.append(val)
 
-            let row = NSStackView(views: [name, NSView(), val])
+            let row = NSStackView(views: [rank, name, NSView(), val])
             row.orientation = .horizontal
             row.alignment = .centerY
+            row.spacing = 4
             row.identifier = NSUserInterfaceItemIdentifier("topRow_\(idx)")
             row.toolTip = L("点击可定位进程路径或结束进程", "Click to reveal path or quit process")
             row.addGestureRecognizer(NSClickGestureRecognizer(target: self, action: #selector(topRowClicked(_:))))
@@ -329,22 +352,23 @@ final class SystemMonitorWidgetPanel: DesktopWidgetBasePanel {
             memContainer,
             diskContainer,
             midSep,
-            netLabel, bottomBadges, uptimeLoadLabel,
+            subsystemsStack,
             procSep,
             topHeaderRow
         ] + procRows)
         stack.orientation = .vertical
         stack.alignment = .leading
-        stack.spacing = 6
-        stack.setCustomSpacing(3, after: netLabel)
-        stack.setCustomSpacing(3, after: bottomBadges)
-        stack.setCustomSpacing(4, after: topHeaderRow)
+        stack.spacing = 7
+        stack.setCustomSpacing(5, after: topHeaderRow)
+        for row in procRows.dropLast() {
+            stack.setCustomSpacing(4, after: row)
+        }
         stack.translatesAutoresizingMaskIntoConstraints = false
+        self.mainStack = stack
 
         root.addSubview(stack)
         NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: root.topAnchor, constant: 14),
-            stack.bottomAnchor.constraint(lessThanOrEqualTo: root.bottomAnchor, constant: -14),
+            stack.topAnchor.constraint(equalTo: root.topAnchor, constant: 13),
             stack.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 15),
             stack.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -15)
         ])
@@ -352,6 +376,56 @@ final class SystemMonitorWidgetPanel: DesktopWidgetBasePanel {
             v.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         }
         applySettings()
+    }
+
+    private func makeSubsystemRow(
+        iconView: NSImageView,
+        symbol: String,
+        tint: NSColor,
+        titleLabel: NSTextField,
+        valueLabel: NSTextField
+    ) -> NSView {
+        let cfg = NSImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
+        iconView.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
+        iconView.contentTintColor = tint
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        iconView.widthAnchor.constraint(equalToConstant: 15).isActive = true
+        iconView.heightAnchor.constraint(equalToConstant: 14).isActive = true
+
+        titleLabel.font = .systemFont(ofSize: 10.5, weight: .semibold)
+        titleLabel.textColor = .secondaryLabelColor
+        titleLabel.setContentHuggingPriority(.required, for: .horizontal)
+
+        valueLabel.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .medium)
+        valueLabel.textColor = .labelColor
+        valueLabel.alignment = .right
+        valueLabel.lineBreakMode = .byTruncatingTail
+        valueLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        let spacer = NSView()
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+
+        let row = NSStackView(views: [iconView, titleLabel, spacer, valueLabel])
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 5
+        return row
+    }
+
+    /// Dynamically resizes panel height to fit content with zero wasted bottom space,
+    /// keeping the top edge pinned on the desktop.
+    private func updatePanelHeightToFit(anchorTop: Bool = true) {
+        guard let mainStack else { return }
+        widgetContentView.layoutSubtreeIfNeeded()
+        let targetHeight = ceil(mainStack.fittingSize.height + 26)
+        guard targetHeight > 120, abs(frame.height - targetHeight) > 1.5 else { return }
+        var newFrame = frame
+        if anchorTop {
+            let topY = frame.maxY
+            newFrame.origin.y = topY - targetHeight
+        }
+        newFrame.size.height = targetHeight
+        setFrame(newFrame, display: true, animate: false)
     }
 
     private func updateLockIcon() {
@@ -553,11 +627,20 @@ final class SystemMonitorWidgetPanel: DesktopWidgetBasePanel {
             diskIOLabel.stringValue = ioLine
         }
 
-        netLabel.stringValue = "\(s.networkType)  ↓ \(Self.formatRate(s.netDownBytesPerSec))   ↑ \(Self.formatRate(s.netUpBytesPerSec))"
+        // Network row
+        let isEth = s.networkType.localizedCaseInsensitiveContains("eth") || s.networkType.contains("以太")
+        let netCfg = NSImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
+        netIconView.image = NSImage(systemSymbolName: isEth ? "network" : "wifi", accessibilityDescription: nil)?.withSymbolConfiguration(netCfg)
+        netTitleLabel.stringValue = s.networkType
+        netValueLabel.stringValue = "↓ \(Self.formatRate(s.netDownBytesPerSec))   ↑ \(Self.formatRate(s.netUpBytesPerSec))"
 
+        // Thermal & Fan row
         var thermalParts: [String] = []
         if let temp = s.cpuTempCelsius {
             thermalParts.append(String(format: "%.0f°C", temp))
+            thermalIconView.contentTintColor = temp >= 85 ? .systemRed : (temp >= 68 ? .systemOrange : .systemTeal)
+        } else {
+            thermalIconView.contentTintColor = .systemTeal
         }
         if let rpm = s.fanRPM {
             if let pct = s.fanPercent {
@@ -569,19 +652,24 @@ final class SystemMonitorWidgetPanel: DesktopWidgetBasePanel {
         if thermalParts.isEmpty {
             let stateText: String
             switch s.thermalState {
-            case .nominal: stateText = L("温度 正常", "Thermal Nominal")
-            case .fair: stateText = L("温度 偏温", "Thermal Fair")
-            case .serious: stateText = L("温度 较热", "Thermal Serious")
-            case .critical: stateText = L("温度 过热", "Thermal Critical")
-            @unknown default: stateText = L("温度 正常", "Thermal Nominal")
+            case .nominal: stateText = L("正常", "Nominal")
+            case .fair: stateText = L("偏温", "Fair")
+            case .serious: stateText = L("较热", "Serious")
+            case .critical: stateText = L("过热", "Critical")
+            @unknown default: stateText = L("正常", "Nominal")
             }
             thermalParts.append(stateText)
         }
-        thermalPill.stringValue = thermalParts.joined(separator: " · ")
+        thermalValueLabel.stringValue = thermalParts.joined(separator: " · ")
 
+        // Battery row
         if let pct = s.batteryPercent {
-            let prefix = (s.isCharging || s.isExternalPowerConnected) ? "⚡" : ""
-            var batParts = ["\(prefix)\(pct)%"]
+            let plugged = s.isCharging || s.isExternalPowerConnected
+            let batSymbol: String = plugged ? "battery.100.bolt" : (pct >= 75 ? "battery.100" : (pct >= 40 ? "battery.50" : "battery.25"))
+            batteryIconView.image = NSImage(systemSymbolName: batSymbol, accessibilityDescription: nil)?.withSymbolConfiguration(netCfg)
+            batteryIconView.contentTintColor = pct <= 20 ? .systemRed : (plugged ? .systemGreen : .labelColor)
+
+            var batParts = ["\(pct)%"]
             if let watts = s.batteryPowerWatts {
                 batParts.append(String(format: "%.0fW", watts))
             } else if let sysW = s.systemPowerWatts {
@@ -590,27 +678,29 @@ final class SystemMonitorWidgetPanel: DesktopWidgetBasePanel {
                 batParts.append("\(adpW)W")
             }
             if let health = s.batteryHealthPercent {
-                batParts.append(L("健康\(health)%", "H:\(health)%"))
+                batParts.append(L("健康 \(health)%", "H \(health)%"))
             }
-            batteryPill.stringValue = batParts.joined(separator: " · ")
+            batteryValueLabel.stringValue = batParts.joined(separator: " · ")
             var tipParts: [String] = []
             if let c = s.batteryCycleCount { tipParts.append(L("循环 \(c) 次", "\(c) cycles")) }
             if let h = s.batteryHealthPercent { tipParts.append(L("健康度 \(h)%", "Health \(h)%")) }
             if let adp = s.adapterWatts { tipParts.append(L("电源适配器 \(adp)W", "Adapter \(adp)W")) }
             if let sysW = s.systemPowerWatts { tipParts.append(L(String(format: "整机功耗 %.1fW", sysW), String(format: "System %.1fW", sysW))) }
-            batteryPill.toolTip = tipParts.joined(separator: " · ")
-            batteryPill.isHidden = false
+            batteryRowView?.toolTip = tipParts.joined(separator: " · ")
+            batteryRowView?.isHidden = false
         } else {
-            batteryPill.isHidden = true
+            batteryRowView?.isHidden = true
         }
 
-        uptimeLoadLabel.stringValue = L(
-            String(format: "负载 %.2f · 已运行 %@", s.loadAverage1m, Self.formatUptime(s.uptimeSeconds)),
+        // System load & uptime row
+        uptimeValueLabel.stringValue = L(
+            String(format: "负载 %.2f · 运行 %@", s.loadAverage1m, Self.formatUptime(s.uptimeSeconds)),
             String(format: "Load %.2f · Up %@", s.loadAverage1m, Self.formatUptime(s.uptimeSeconds))
         )
 
+        // Top 5 Processes
         let list = topMode == .cpu ? s.topCPUProcesses : s.topMemoryProcesses
-        for idx in 0..<3 {
+        for idx in 0..<Self.topProcessCount {
             if idx < list.count {
                 let p = list[idx]
                 topNameLabels[idx].stringValue = p.name
@@ -622,6 +712,8 @@ final class SystemMonitorWidgetPanel: DesktopWidgetBasePanel {
                 topValueLabels[idx].stringValue = ""
             }
         }
+
+        updatePanelHeightToFit(anchorTop: true)
     }
 
     private static func formatRate(_ bytesPerSec: Double) -> String {

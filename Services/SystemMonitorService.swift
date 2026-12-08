@@ -445,6 +445,7 @@ final class SystemMonitorService {
 
     static func terminateProcess(_ process: SystemProcessUsage, force: Bool) {
         guard !process.isSystemCritical else { return }
+        DebugLog.info("Process", "Terminating pid=\(process.pid) name=\(process.name) force=\(force)")
         if let running = NSRunningApplication(processIdentifier: process.pid) {
             if force {
                 running.forceTerminate()
@@ -543,7 +544,7 @@ final class SystemMonitorService {
         if tickCount % 2 == 0 {
             refreshTopProcessesAsync()
         }
-        if tickCount % 30 == 0 || latestDiskHealth == nil {
+        if tickCount % 300 == 0 || latestDiskHealth == nil {
             refreshDiskHealthAsync(smcDiskTemp: smc.diskTempCelsius)
         }
         tickCount += 1
@@ -786,6 +787,11 @@ final class SystemMonitorService {
                 guard let self else { return }
                 self.isSamplingDiskHealth = false
                 self.latestDiskHealth = health
+                if let h = health {
+                    DebugLog.info("DiskHealth", "model=\(h.modelName) status=\(h.smartStatus) life=\(h.lifeRemainingPercent.map(String.init) ?? "nil")% source=\(h.dataSource)")
+                } else {
+                    DebugLog.warn("DiskHealth", "Primary disk health returned nil")
+                }
                 guard let current = self.latest else { return }
                 let recomputed = self.computeHealthScore(
                     cpuPercent: current.cpuPercent,
@@ -1263,6 +1269,9 @@ private final class AppleSMCReader {
     init() {
         connection = fx_smc_open()
         opened = (connection != 0)
+        if !opened {
+            DebugLog.warn("SMC", "AppleSMC connection failed to open")
+        }
     }
 
     deinit {
@@ -1397,6 +1406,7 @@ private final class FanControlManager {
         mode = newMode
         lastHysteresisTemp = nil
         lastAppliedFraction = nil
+        DebugLog.info("FanControl", "Mode changed to \(newMode.rawValue) (cpuTemp=\(cpuTemp.map { String(format: "%.1f", $0) } ?? "nil"), gpuTemp=\(gpuTemp.map { String(format: "%.1f", $0) } ?? "nil"))")
 
         switch newMode {
         case .auto:
@@ -1438,9 +1448,21 @@ private final class FanControlManager {
         let desiredPct = Int(round(desiredFraction * 100.0))
         targetPercent = desiredPct
 
+        // Below silent threshold (fraction == 0): let macOS keep fans silent at 0 RPM instead of forcing minRPM
+        if desiredFraction <= 0.001 {
+            if forceApply || (lastAppliedFraction ?? 0) > 0.001 {
+                lastAppliedFraction = 0.0
+                statusMessage = L("低温静音待机中", "Silent idle (<46°C)")
+                DebugLog.info("FanControl", "Smart Cool entered silent idle (peakTemp=\(peakTemp.map { String(format: "%.1f", $0) } ?? "nil")); restoring Auto")
+                restoreAutoAsync()
+            }
+            return
+        }
+
         if let prev = lastAppliedFraction, !forceApply, abs(prev - desiredFraction) < 0.04 {
             return
         }
+        DebugLog.info("FanControl", "Smart Cool target=\(desiredPct)% (peakTemp=\(peakTemp.map { String(format: "%.1f", $0) } ?? "nil"))")
         applyManualFractionAsync(desiredFraction)
     }
 
@@ -1515,8 +1537,10 @@ private final class FanControlManager {
                     self.statusMessage = self.mode == .maxCool
                         ? L("已授权 · 强力全速降温中", "Authorized · Max cooling")
                         : L("已授权 · 智能控温运行中", "Authorized · Smart Cool active")
+                    DebugLog.info("FanControl", "Helper daemon authorized and started at \(ctrl)")
                 } else {
                     self.statusMessage = L("授权已取消", "Authorization cancelled")
+                    DebugLog.warn("FanControl", "Helper daemon authorization cancelled or failed")
                 }
                 completion(ok)
             }

@@ -274,6 +274,7 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
             middleView: batteryBar,
             footerLabel: batteryFooterLabel
         )
+        batteryBar.semanticMode = .remainingHealth
         batteryBar.heightAnchor.constraint(equalToConstant: 6).isActive = true
 
         configureMetricCard(
@@ -311,6 +312,7 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
             middleView: fanBar,
             footerLabel: fanFooterLabel
         )
+        fanBar.semanticMode = .fanLoad
         fanBar.heightAnchor.constraint(equalToConstant: 6).isActive = true
         fanCard.addGestureRecognizer(NSClickGestureRecognizer(target: self, action: #selector(fanCardClicked)))
         fanCard.toolTip = L("点击开启智能温控或切换散热模式", "Click to configure smart temperature-based fan cooling")
@@ -746,7 +748,7 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
         }()
         diskHealthPopover = popover
         popover.contentViewController = controller
-        popover.show(relativeTo: diskCard.bounds, of: diskCard, preferredEdge: .maxY)
+        popover.show(relativeTo: diskCard.bounds, of: diskCard, preferredEdge: .minY)
         if let snap = latestSnapshot {
             controller.update(snapshot: snap)
         }
@@ -769,7 +771,7 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
         }()
         fanControlPopover = popover
         popover.contentViewController = controller
-        popover.show(relativeTo: fanCard.bounds, of: fanCard, preferredEdge: .maxY)
+        popover.show(relativeTo: fanCard.bounds, of: fanCard, preferredEdge: .minY)
         if let snap = latestSnapshot {
             controller.update(snapshot: snap)
         }
@@ -1088,6 +1090,7 @@ private final class DiskHealthDetailPopoverController: NSViewController {
 
             if let life = dh.lifeRemainingPercent, let used = dh.percentageUsed {
                 lifeSummaryLabel.stringValue = L("预估剩余寿命 \(life)%（已损耗 \(used)%）", "Estimated Life \(life)% (\(used)% used)")
+                lifeBar.semanticMode = .remainingHealth
                 lifeBar.fraction = Double(life) / 100.0
             } else {
                 let pct = Int(round(snapshot.diskUsedFraction * 100))
@@ -1095,6 +1098,7 @@ private final class DiskHealthDetailPopoverController: NSViewController {
                     "S.M.A.R.T.：\(dh.smartStatus.title) · 空间已用 \(pct)%",
                     "S.M.A.R.T.: \(dh.smartStatus.title) · \(pct)% used"
                 )
+                lifeBar.semanticMode = .usage
                 lifeBar.fraction = snapshot.diskUsedFraction
             }
 
@@ -1359,6 +1363,7 @@ private final class FanControlPopoverController: NSViewController {
             top.alignment = .centerY
 
             let bar = VolumeCapacityBar()
+            bar.semanticMode = .fanLoad
             bar.translatesAutoresizingMaskIntoConstraints = false
             bar.heightAnchor.constraint(equalToConstant: 5).isActive = true
 

@@ -48,8 +48,12 @@ final class GlobalHotKeyService {
             0,
             &ref
         )
-        guard status == noErr, let ref else { return false }
+        guard status == noErr, let ref else {
+            DebugLog.warn("HotKey", "RegisterEventHotKey failed key=\(key) status=\(status)")
+            return false
+        }
 
+        DebugLog.info("HotKey", "Registered key=\(key) id=\(id)")
         registrations[key] = Registration(id: id, ref: ref, shortcut: shortcut, handler: handler)
         keyByID[id] = key
         return true
@@ -154,6 +158,7 @@ final class GlobalHotKeyService {
     }
 
     private func reregisterAll() {
+        DebugLog.info("HotKey", "Re-registering \(registrations.count) hotkeys after wake/session change")
         let snapshot = registrations.map { ($0.key, $0.value.shortcut, $0.value.handler) }
         unregisterAll()
         for (key, shortcut, handler) in snapshot {

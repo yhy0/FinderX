@@ -272,6 +272,7 @@ enum FileTransfer {
                     }
                 }
             } catch {
+                DebugLog.error("FileTransfer", "Transfer failed src=\(source.path) dst=\(request.destination.path) copy=\(request.copy) err=\(error.localizedDescription)")
                 throw FileTransferFailure(report: report, pendingSources: report.skipped + urls[index...],
                                           failedSource: source, destination: request.destination, copy: request.copy, cause: error)
             }

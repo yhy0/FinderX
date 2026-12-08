@@ -662,12 +662,16 @@ enum DirectorySpaceScanner {
     ) {
         let oldDays = AppSettings.shared.spaceOldFileDays
         let activeDays = AppSettings.shared.spaceActiveProjectDays
+        DebugLog.info("SpaceScan", "Starting space scan at \(root.path)")
         queue.async {
             let report = scan(root, control: control, oldFileDays: oldDays, activeProjectDays: activeDays, progress: { update in
                 DispatchQueue.main.async { if !control.isCancelled { progress(update) } }
             })
             DispatchQueue.main.async {
-                if !control.isCancelled { completion(report) }
+                if !control.isCancelled {
+                    DebugLog.info("SpaceScan", "Finished space scan at \(root.path): state=\(report.state), files=\(report.files), bytes=\(report.bytes), errors=\(report.errors)")
+                    completion(report)
+                }
             }
         }
     }
