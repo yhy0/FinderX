@@ -74,6 +74,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             _ = self?.openFinderMenuPane(directory: dir, selecting: sel)
         }
         syncClipboardRuntime()
+        SystemMonitorService.shared.activateSavedFanControlIfNeeded()
         updateStatusItemVisibility()
         AppUpdater.shared.start()
         installMemoryPressureResponder()
