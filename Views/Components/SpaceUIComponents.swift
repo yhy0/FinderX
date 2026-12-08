@@ -374,3 +374,231 @@ enum SettingsUI {
         return row
     }
 }
+
+// MARK: - Unified Modern Search Field (Liquid Glass / Rounded Capsule Style)
+
+private final class FinderSearchFieldCell: NSSearchFieldCell {
+    var horizontalPadding: CGFloat = 9
+    var iconSize: CGFloat = 13
+
+    override func searchButtonRect(forBounds rect: NSRect) -> NSRect {
+        let y = floor((rect.height - iconSize) / 2.0)
+        return NSRect(x: rect.minX + horizontalPadding, y: y, width: iconSize, height: iconSize)
+    }
+
+    override func cancelButtonRect(forBounds rect: NSRect) -> NSRect {
+        let size = iconSize
+        let y = floor((rect.height - size) / 2.0)
+        return NSRect(x: rect.maxX - horizontalPadding - size, y: y, width: size, height: size)
+    }
+
+    override func searchTextRect(forBounds rect: NSRect) -> NSRect {
+        let left = horizontalPadding + iconSize + 6
+        let right = horizontalPadding + iconSize + 6
+        let textHeight = (font?.ascender ?? 12) - (font?.descender ?? -3) + 3
+        let y = floor((rect.height - textHeight) / 2.0)
+        return NSRect(x: rect.minX + left, y: max(2, y), width: max(20, rect.width - left - right), height: min(rect.height - 4, textHeight))
+    }
+
+    override func drawingRect(forBounds rect: NSRect) -> NSRect {
+        searchTextRect(forBounds: rect)
+    }
+
+    override func edit(withFrame rect: NSRect, in controlView: NSView, editor textObj: NSText, delegate: Any?, event: NSEvent?) {
+        super.edit(withFrame: searchTextRect(forBounds: rect), in: controlView, editor: textObj, delegate: delegate, event: event)
+    }
+
+    override func select(withFrame rect: NSRect, in controlView: NSView, editor textObj: NSText, delegate: Any?, start selStart: Int, length selLength: Int) {
+        super.select(withFrame: searchTextRect(forBounds: rect), in: controlView, editor: textObj, delegate: delegate, start: selStart, length: selLength)
+    }
+
+    override func drawInterior(withFrame cellFrame: NSRect, in controlView: NSView) {
+        super.drawInterior(withFrame: cellFrame, in: controlView)
+    }
+}
+
+/// Unified modern search input shared across FilePane, SpaceCleanup, ClipboardDrawer, ArchivePreview, and SpotlightSearch.
+@MainActor
+final class FinderSearchField: NSSearchField {
+    enum Style {
+        case compact // 26pt height, 12pt font — matches SpacePillButton & nav bars
+        case inline  // 24pt height, 11.5pt font — fits inside 32pt pane navBar
+        case hero    // 36pt height, 15pt font — Spotlight-style prominent search bar
+
+        var height: CGFloat {
+            switch self {
+            case .compact: return 26
+            case .inline: return 24
+            case .hero: return 36
+            }
+        }
+
+        var cornerRadius: CGFloat {
+            switch self {
+            case .compact, .inline: return 8
+            case .hero: return 10
+            }
+        }
+
+        var fontSize: CGFloat {
+            switch self {
+            case .compact: return 12
+            case .inline: return 11.5
+            case .hero: return 15
+            }
+        }
+
+        var iconSize: CGFloat {
+            switch self {
+            case .compact, .inline: return 13
+            case .hero: return 16
+            }
+        }
+
+        var horizontalPadding: CGFloat {
+            switch self {
+            case .compact, .inline: return 9
+            case .hero: return 12
+            }
+        }
+    }
+
+    private let style: Style
+    private var isHovered = false {
+        didSet { if oldValue != isHovered { updateChrome(animated: true) } }
+    }
+    private var isFocused = false {
+        didSet { if oldValue != isFocused { updateChrome(animated: true) } }
+    }
+    private var trackingRef: NSTrackingArea?
+
+    override class var cellClass: AnyClass? {
+        get { FinderSearchFieldCell.self }
+        set {}
+    }
+
+    init(style: Style = .compact) {
+        self.style = style
+        super.init(frame: .zero)
+        configure()
+    }
+
+    required init?(coder: NSCoder) {
+        self.style = .compact
+        super.init(coder: coder)
+        configure()
+    }
+
+    private func configure() {
+        translatesAutoresizingMaskIntoConstraints = false
+        wantsLayer = true
+        isBezeled = false
+        isBordered = false
+        drawsBackground = false
+        focusRingType = .none
+        font = .systemFont(ofSize: style.fontSize, weight: .regular)
+        textColor = .labelColor
+        lineBreakMode = .byClipping
+        usesSingleLineMode = true
+        sendsSearchStringImmediately = true
+
+        layer?.cornerRadius = style.cornerRadius
+        layer?.cornerCurve = .continuous
+        layer?.borderWidth = 1
+
+        if let cell = self.cell as? FinderSearchFieldCell {
+            cell.horizontalPadding = style.horizontalPadding
+            cell.iconSize = style.iconSize
+            cell.isScrollable = true
+            cell.wraps = false
+
+            let symCfg = NSImage.SymbolConfiguration(pointSize: style.iconSize - 1.5, weight: .medium)
+            if let searchBtn = cell.searchButtonCell {
+                searchBtn.image = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: L("搜索", "Search"))?
+                    .withSymbolConfiguration(symCfg)
+                searchBtn.alternateImage = searchBtn.image
+                searchBtn.imageScaling = .scaleProportionallyDown
+            }
+            if let cancelBtn = cell.cancelButtonCell {
+                cancelBtn.image = NSImage(systemSymbolName: "xmark.circle.fill", accessibilityDescription: L("清除", "Clear"))?
+                    .withSymbolConfiguration(symCfg)
+                cancelBtn.alternateImage = cancelBtn.image
+                cancelBtn.imageScaling = .scaleProportionallyDown
+            }
+        }
+
+        heightAnchor.constraint(equalToConstant: style.height).isActive = true
+        updateChrome(animated: false)
+    }
+
+    override var intrinsicContentSize: NSSize {
+        var sz = super.intrinsicContentSize
+        sz.height = style.height
+        return sz
+    }
+
+    override func becomeFirstResponder() -> Bool {
+        let ok = super.becomeFirstResponder()
+        if ok { isFocused = true }
+        return ok
+    }
+
+    override func textDidEndEditing(_ notification: Notification) {
+        super.textDidEndEditing(notification)
+        isFocused = false
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingRef { removeTrackingArea(existing) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingRef = area
+    }
+
+    override func mouseEntered(with event: NSEvent) { isHovered = true }
+    override func mouseExited(with event: NSEvent) { isHovered = false }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateChrome(animated: false)
+    }
+
+    private func updateChrome(animated: Bool) {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            let bg: NSColor
+            let border: NSColor
+            let borderW: CGFloat
+
+            if isFocused {
+                bg = isDark
+                    ? NSColor.controlBackgroundColor.withAlphaComponent(0.75)
+                    : NSColor.textBackgroundColor.withAlphaComponent(0.95)
+                border = NSColor.controlAccentColor.withAlphaComponent(isDark ? 0.85 : 0.78)
+                borderW = 1.5
+            } else if isHovered {
+                bg = NSColor.labelColor.withAlphaComponent(isDark ? 0.11 : 0.075)
+                border = NSColor.separatorColor.withAlphaComponent(isDark ? 0.68 : 0.58)
+                borderW = 1.0
+            } else {
+                bg = NSColor.labelColor.withAlphaComponent(isDark ? 0.08 : 0.05)
+                border = NSColor.separatorColor.withAlphaComponent(isDark ? 0.48 : 0.40)
+                borderW = 1.0
+            }
+
+            CATransaction.begin()
+            CATransaction.setAnimationDuration(animated ? 0.14 : 0.0)
+            CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeOut))
+            layer?.backgroundColor = bg.cgColor
+            layer?.borderColor = border.cgColor
+            layer?.borderWidth = borderW
+            CATransaction.commit()
+        }
+    }
+}

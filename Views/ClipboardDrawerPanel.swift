@@ -599,7 +599,7 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
     // Header UI
     private let titleLabel = NSTextField(labelWithString: "")
     private let countLabel = NSTextField(labelWithString: "")
-    private let searchField = NSSearchField()
+    private let searchField = FinderSearchField(style: .compact)
     private let appFilterPopup = NSPopUpButton()
     private let pinDrawerButton = SpacePillButton(title: L("固定", "Pin"), symbol: "pin", tone: .subtle)
     private let settingsButton = SpacePillButton(title: L("设置", "Settings"), symbol: "gearshape", tone: .subtle)
@@ -772,14 +772,11 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
         countLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
         countLabel.textColor = .secondaryLabelColor
 
-        searchField.controlSize = .small
         searchField.placeholderString = L("搜索历史 / OCR 文字… (⌘F)", "Search history / OCR… (⌘F)")
         searchField.delegate = self
         searchField.target = self
         searchField.action = #selector(searchChanged)
-        searchField.sendsSearchStringImmediately = true
-        searchField.translatesAutoresizingMaskIntoConstraints = false
-        searchField.widthAnchor.constraint(equalToConstant: 210).isActive = true
+        searchField.widthAnchor.constraint(equalToConstant: 220).isActive = true
 
         // Type Filter Pills
         let filterSpecs: [(Int, String, String)] = [

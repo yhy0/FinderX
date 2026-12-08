@@ -224,7 +224,7 @@ final class ClipboardMonitorService {
         guard case .captured(let payload) = outcome else { return }
         if let result = database.insertCapture(payload) {
             if AppSettings.shared.clipboardSoundEnabled {
-                NSSound(named: .init("Tink"))?.play()
+                Self.playCopySound()
             }
             NotificationCenter.default.post(name: .clipboardHistoryDidChange, object: nil)
             if payload.kind == .image, let filePath = result.savedFilePath {
@@ -483,7 +483,7 @@ final class ClipboardMonitorService {
                 NotificationCenter.default.post(name: .clipboardHistoryDidChange, object: nil)
             }
             if AppSettings.shared.clipboardSoundEnabled {
-                NSSound(named: .init("Pop"))?.play()
+                Self.playPasteSound()
             }
         }
         return ok
@@ -498,6 +498,40 @@ final class ClipboardMonitorService {
         let up = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: false)
         up?.flags = .maskCommand
         up?.post(tap: .cghidEventTap)
+    }
+
+    // MARK: - Subtle Tactile Clipboard Sound Effects
+
+    private static let copySound: NSSound? = {
+        let path = "/System/Library/Components/CoreAudio.component/Contents/SharedSupport/SystemSounds/system/begin_record.caf"
+        if let s = NSSound(contentsOfFile: path, byReference: true) {
+            s.volume = 0.36
+            return s
+        }
+        let fallback = NSSound(named: .init("Morse"))
+        fallback?.volume = 0.22
+        return fallback
+    }()
+
+    private static let pasteSound: NSSound? = {
+        let path = "/System/Library/Components/CoreAudio.component/Contents/SharedSupport/SystemSounds/system/acknowledgment_sent.caf"
+        if let s = NSSound(contentsOfFile: path, byReference: true) {
+            s.volume = 0.36
+            return s
+        }
+        let fallback = NSSound(named: .init("Bottle"))
+        fallback?.volume = 0.22
+        return fallback
+    }()
+
+    static func playCopySound() {
+        copySound?.stop()
+        copySound?.play()
+    }
+
+    static func playPasteSound() {
+        pasteSound?.stop()
+        pasteSound?.play()
     }
 
     private static func trimTrailingNewlines(_ str: String) -> String {

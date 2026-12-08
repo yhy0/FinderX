@@ -44,7 +44,7 @@ final class ArchivePreviewPanel: NSPanel, NSOutlineViewDataSource, NSOutlineView
 
     private let titleLabel = NSTextField(labelWithString: "")
     private let summaryLabel = NSTextField(labelWithString: "")
-    private let searchField = NSSearchField()
+    private let searchField = FinderSearchField(style: .compact)
     private let expandAllButton = NSButton()
     private let collapseAllButton = NSButton()
     private let unlockButton = NSButton()

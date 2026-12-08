@@ -121,6 +121,7 @@ final class ContextMenuBuilder {
         ))
 
         let pastePayload = FileClipboard.shared.pasteboardPayload()
+        let hasPasteableImage = (pastePayload == nil) && FileClipboard.shared.hasPasteableImage()
         let pasteDest = (single?.isNavigableFolder == true) ? single!.url : handler.currentDirectory
         let pasteTitle: String
         if let payload = pastePayload {
@@ -130,6 +131,10 @@ final class ContextMenuBuilder {
             } else {
                 pasteTitle = L("粘贴 (\(verb) \(payload.urls.count) 项)", "Paste (\(verb) \(payload.urls.count))")
             }
+        } else if hasPasteableImage {
+            pasteTitle = single?.isNavigableFolder == true
+                ? L("粘贴图片到此文件夹", "Paste Image Into Folder")
+                : L("粘贴图片", "Paste Image")
         } else {
             pasteTitle = L("粘贴", "Paste")
         }
@@ -141,7 +146,7 @@ final class ContextMenuBuilder {
             keyEquivalent: "v"
         )
         pasteItem.representedObject = pasteDest
-        pasteItem.isEnabled = pastePayload != nil
+        pasteItem.isEnabled = pastePayload != nil || hasPasteableImage
         menu.addItem(pasteItem)
 
         menu.addItem(makeItem(
@@ -333,10 +338,13 @@ final class ContextMenuBuilder {
         menu.addItem(buildNewSubmenuItem(target: target, destination: handler.currentDirectory))
 
         let pastePayload = FileClipboard.shared.pasteboardPayload()
+        let hasPasteableImage = (pastePayload == nil) && FileClipboard.shared.hasPasteableImage()
         let pasteTitle: String
         if let payload = pastePayload {
             let verb = payload.mode == .cut ? L("移动", "Move") : L("复制", "Copy")
             pasteTitle = L("粘贴 (\(verb) \(payload.urls.count) 项)", "Paste (\(verb) \(payload.urls.count))")
+        } else if hasPasteableImage {
+            pasteTitle = L("粘贴图片", "Paste Image")
         } else {
             pasteTitle = L("粘贴", "Paste")
         }
@@ -348,7 +356,7 @@ final class ContextMenuBuilder {
             keyEquivalent: "v"
         )
         pasteItem.representedObject = handler.currentDirectory
-        pasteItem.isEnabled = pastePayload != nil
+        pasteItem.isEnabled = pastePayload != nil || hasPasteableImage
         menu.addItem(pasteItem)
 
         menu.addItem(makeItem(

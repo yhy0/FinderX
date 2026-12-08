@@ -93,6 +93,34 @@ final class FileClipboard {
         return pending.isEmpty ? nil : (pending, .cut, changeCount)
     }
 
+    /// Fast check for whether the pasteboard contains image data (PNG/TIFF) when no file URLs are present.
+    func hasPasteableImage() -> Bool {
+        guard let types = pasteboard.types else { return false }
+        return types.contains(.png)
+            || types.contains(.tiff)
+            || types.contains(NSPasteboard.PasteboardType("public.jpeg"))
+            || types.contains(NSPasteboard.PasteboardType("public.heic"))
+    }
+
+    /// Reads raw image data from system NSPasteboard as PNG bytes (supports Screenshot, Preview, Browser, and Clipboard Drawer).
+    func pasteboardImageData() -> Data? {
+        if let png = pasteboard.data(forType: .png), !png.isEmpty {
+            return png
+        }
+        if let tiff = pasteboard.data(forType: .tiff),
+           let rep = NSBitmapImageRep(data: tiff),
+           let png = rep.representation(using: .png, properties: [:]) {
+            return png
+        }
+        if let image = NSImage(pasteboard: pasteboard),
+           let tiff = image.tiffRepresentation,
+           let rep = NSBitmapImageRep(data: tiff),
+           let png = rep.representation(using: .png, properties: [:]) {
+            return png
+        }
+        return nil
+    }
+
     private func writeToPasteboard(urls: [URL]) {
         pasteboard.clearContents()
         pasteboard.writeObjects(urls as [NSURL])
