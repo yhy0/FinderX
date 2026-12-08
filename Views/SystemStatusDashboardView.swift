@@ -103,7 +103,7 @@ private final class SystemProcessTableView: NSTableView {
 final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableViewDelegate {
     var onOpenInNewTab: ((URL, [URL]) -> Void)?
 
-    private enum SortColumn {
+    private enum SortColumn: String {
         case name, memory, cpu, pid
     }
 
@@ -112,8 +112,8 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
     private var allProcesses: [SystemProcessUsage] = []
     private var visibleProcesses: [SystemProcessUsage] = []
     private var filterText = ""
-    private var sortColumn: SortColumn = .cpu
-    private var sortAscending = false
+    private var sortColumn: SortColumn = AppStorage.processSortColumnRaw.flatMap(SortColumn.init(rawValue:)) ?? .cpu
+    private var sortAscending = AppStorage.processSortAscending ?? false
     private var diskHealthPopover: NSPopover?
     private var diskHealthController: DiskHealthDetailPopoverController?
     private var fanControlPopover: NSPopover?
@@ -191,9 +191,30 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
         SystemMonitorService.shared.refreshProcessesNow()
     }
 
+    private static let processIconCache: NSCache<NSString, NSImage> = {
+        let c = NSCache<NSString, NSImage>()
+        c.countLimit = 64
+        return c
+    }()
+
+    private static func cachedProcessIcon(for path: String) -> NSImage {
+        let key = path as NSString
+        if let cached = processIconCache.object(forKey: key) {
+            return cached
+        }
+        let raw = NSWorkspace.shared.icon(forFile: path)
+        let small = NSImage(size: NSSize(width: 16, height: 16))
+        small.lockFocus()
+        raw.draw(in: NSRect(x: 0, y: 0, width: 16, height: 16), from: .zero, operation: .copy, fraction: 1.0)
+        small.unlockFocus()
+        processIconCache.setObject(small, forKey: key)
+        return small
+    }
+
     func stopMonitoring() {
         diskHealthPopover?.performClose(nil)
         fanControlPopover?.performClose(nil)
+        Self.processIconCache.removeAllObjects()
         if let token = telemetryToken {
             SystemMonitorService.shared.unsubscribe(token)
             telemetryToken = nil
@@ -881,6 +902,8 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
             sortColumn = clicked
             sortAscending = (clicked == .name)
         }
+        AppStorage.processSortColumnRaw = sortColumn.rawValue
+        AppStorage.processSortAscending = sortAscending
         updateSortHeaderTitles()
         rebuildVisibleProcesses()
     }
@@ -915,7 +938,7 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
                 ])
                 return v
             }()
-            cell.imageView?.image = NSWorkspace.shared.icon(forFile: p.revealURL.path)
+            cell.imageView?.image = Self.cachedProcessIcon(for: p.revealURL.path)
             cell.textField?.stringValue = p.name
             cell.toolTip = p.executablePath
             return cell
@@ -1326,8 +1349,8 @@ private final class FanControlPopoverController: NSViewController {
             case .smartCool:
                 let targetText = s.fanTargetPercent.map { "\($0)%" } ?? "—"
                 modeDescLabel.stringValue = L(
-                    "智能控温（当前目标 \(targetText)）：根据芯片架构与 CPU/GPU/SSD 最高温度自动平滑调速，带防抖迟滞。",
-                    "Smart Cool (Target \(targetText)): Dynamically ramps fan speed from peak CPU/GPU/SSD temp."
+                    "智能控温（当前目标 \(targetText)）：EMA 温度平滑 + 升温持续 6 秒 / 降温持续 12 秒防抖（≥85°C 立即响应）。",
+                    "Smart Cool (Target \(targetText)): EMA smoothed with 6s ramp-up / 12s cooldown dwell (instant ≥85°C)."
                 )
             case .maxCool:
                 modeDescLabel.stringValue = L("强力降温：所有风扇以硬件允许的最大转速全速散热。", "Max Cool: Runs all fans at hardware maximum RPM.")

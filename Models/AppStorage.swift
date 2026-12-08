@@ -26,6 +26,19 @@ enum AppStorageKeys {
     static let archiveExtraction = "FinderX.archiveExtraction"
     static let autoTryPasswordBook = "FinderX.archive.autoTryPasswordBook"
     static let autoSaveDecryptionPassword = "FinderX.archive.autoSaveDecryptionPassword"
+
+    // System Monitor & Fan Control
+    static let fanControlMode = "FinderX.FanControlMode"
+    static let processSortColumn = "FinderX.ProcessSortColumn"
+    static let processSortAscending = "FinderX.ProcessSortAscending"
+
+    // Workspace & UI State
+    static let filePaneSortColumn = "FinderX.FilePaneSortColumn"
+    static let filePaneSortAscending = "FinderX.FilePaneSortAscending"
+    static let filePaneBrowsingMode = "FinderX.FilePaneBrowsingMode"
+    static let spaceCleanupSectionIndex = "FinderX.SpaceCleanupSectionIndex"
+    static let clipboardDrawerPinned = "FinderX.ClipboardDrawerPinned"
+    static let desktopBoxCollapsed = "FinderX.DesktopBoxCollapsed"
 }
 
 enum WorkspaceTabColorTag: String, Codable, CaseIterable {
@@ -115,5 +128,52 @@ enum AppStorage {
     static var knownCustomTags: [String] {
         get { defaults.stringArray(forKey: AppStorageKeys.knownCustomTags) ?? [] }
         set { defaults.set(newValue, forKey: AppStorageKeys.knownCustomTags) }
+    }
+
+    static var fanControlModeRaw: Int {
+        get { defaults.integer(forKey: AppStorageKeys.fanControlMode) }
+        set { defaults.set(newValue, forKey: AppStorageKeys.fanControlMode) }
+    }
+
+    static var filePaneSortColumnRaw: String? {
+        get { defaults.string(forKey: AppStorageKeys.filePaneSortColumn) }
+        set { defaults.set(newValue, forKey: AppStorageKeys.filePaneSortColumn) }
+    }
+
+    static var filePaneSortAscending: Bool? {
+        get {
+            defaults.object(forKey: AppStorageKeys.filePaneSortAscending) as? Bool
+        }
+        set { defaults.set(newValue, forKey: AppStorageKeys.filePaneSortAscending) }
+    }
+
+    static var filePaneBrowsingModeRaw: Int {
+        get { defaults.integer(forKey: AppStorageKeys.filePaneBrowsingMode) }
+        set { defaults.set(newValue, forKey: AppStorageKeys.filePaneBrowsingMode) }
+    }
+
+    static var spaceCleanupSectionIndex: Int {
+        get { defaults.integer(forKey: AppStorageKeys.spaceCleanupSectionIndex) }
+        set { defaults.set(newValue, forKey: AppStorageKeys.spaceCleanupSectionIndex) }
+    }
+
+    static var processSortColumnRaw: String? {
+        get { defaults.string(forKey: AppStorageKeys.processSortColumn) }
+        set { defaults.set(newValue, forKey: AppStorageKeys.processSortColumn) }
+    }
+
+    static var processSortAscending: Bool? {
+        get { defaults.object(forKey: AppStorageKeys.processSortAscending) as? Bool }
+        set { defaults.set(newValue, forKey: AppStorageKeys.processSortAscending) }
+    }
+
+    static var clipboardDrawerPinned: Bool {
+        get { defaults.bool(forKey: AppStorageKeys.clipboardDrawerPinned) }
+        set { defaults.set(newValue, forKey: AppStorageKeys.clipboardDrawerPinned) }
+    }
+
+    static var desktopBoxCollapsed: Bool {
+        get { defaults.bool(forKey: AppStorageKeys.desktopBoxCollapsed) }
+        set { defaults.set(newValue, forKey: AppStorageKeys.desktopBoxCollapsed) }
     }
 }

@@ -9,7 +9,7 @@
 //
 
 import ApplicationServices
-import Cocoa
+import AppKit
 
 struct MenuBarItem: Equatable, Hashable {
     /// The item's underlying window.
@@ -218,7 +218,7 @@ struct MenuBarItem: Equatable, Hashable {
     }
 
     static func extrasMenuBarItems() -> [MenuBarItem] {
-        guard AXIsProcessTrusted() else { return [] }
+        guard PermissionManager.isGranted(.accessibility) else { return [] }
         if Date().timeIntervalSince(extrasCacheDate) < 1.2 {
             return extrasCache
         }
@@ -533,7 +533,7 @@ enum MenuBarItemNaming {
     }
 
     private static func extrasMenuBarTitles() -> [(midX: CGFloat, title: String)] {
-        guard AXIsProcessTrusted() else { return [] }
+        guard PermissionManager.isGranted(.accessibility) else { return [] }
 
         let bundleIDs = [
             "com.apple.controlcenter",

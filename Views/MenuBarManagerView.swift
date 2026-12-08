@@ -861,13 +861,9 @@ final class MenuBarManagerView: NSView {
         case .refresh:
             refreshClicked()
         case .accessibility:
-            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
-                NSWorkspace.shared.open(url)
-            }
+            PermissionManager.openSettings(for: .accessibility)
         case .screenRecording:
-            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
-                NSWorkspace.shared.open(url)
-            }
+            PermissionManager.openSettings(for: .screenRecording)
         }
     }
 
@@ -1004,7 +1000,7 @@ final class MenuBarManagerView: NSView {
                 syncFromState()
                 showMoveStatus(L("已移动到「\(targetSection.displayString)」", "Moved to \(targetSection.displayString)"))
             } catch {
-                MenuBarLogger.controller.error("Move menu bar item failed: \(error.localizedDescription, privacy: .public)")
+                DebugLog.error("MenuBar.Controller", "Move menu bar item failed: \(error.localizedDescription)")
                 showMoveStatus(error.localizedDescription, isError: true)
             }
         }

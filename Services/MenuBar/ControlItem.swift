@@ -14,9 +14,7 @@
 //    • alwaysHidden         - divider between hidden and always-hidden
 //
 
-import Cocoa
-import Combine
-import OSLog
+import AppKit
 
 @MainActor
 final class ControlItem {
@@ -56,11 +54,20 @@ final class ControlItem {
         }
     }
 
-    // MARK: - Published State
+    // MARK: - Observable State
 
-    @Published var state: HidingState = .hideItems
-    @Published var isVisible: Bool = true
-    @Published private(set) var windowFrame: CGRect?
+    var state: HidingState = .hideItems {
+        didSet {
+            updateStatusItem(with: state)
+            applyStatusItemLength(isVisible: isVisible, state: state)
+        }
+    }
+    var isVisible: Bool = true {
+        didSet {
+            applyStatusItemLength(isVisible: isVisible, state: state)
+        }
+    }
+    private(set) var windowFrame: CGRect?
 
     // MARK: - Properties
 
@@ -249,7 +256,7 @@ final class ControlItem {
 
     private func configureStatusItem() {
         defer {
-            configureCancellables()
+            configureWindowFrameObserver()
             refreshConfiguration()
         }
         guard let button = statusItem.button else { return }
@@ -293,29 +300,15 @@ final class ControlItem {
         }
     }
 
-    private func configureCancellables() {
-        $state
-            .sink { [weak self] state in
-                self?.updateStatusItem(with: state)
+    private func configureWindowFrameObserver() {
+        windowFrameObservation = window?.observe(\.frame, options: [.initial, .new]) { [weak self] window, _ in
+            let frame = window.frame
+            let screen = window.screen
+            Task { @MainActor [weak self] in
+                guard let self, let screen, screen.frame.intersects(frame) else { return }
+                self.windowFrame = frame
             }
-            .store(in: &cancellables)
-
-        Publishers.CombineLatest($isVisible, $state)
-            .sink { [weak self] isVisible, state in
-                self?.applyStatusItemLength(isVisible: isVisible, state: state)
-            }
-            .store(in: &cancellables)
-
-        // Track window frame for event-manager position checks.
-        window?.publisher(for: \.frame)
-            .sink { [weak self] frame in
-                guard let self,
-                      let screen = window?.screen,
-                      screen.frame.intersects(frame)
-                else { return }
-                windowFrame = frame
-            }
-            .store(in: &cancellables)
+        }
     }
 
     // MARK: - Appearance
@@ -374,7 +367,7 @@ final class ControlItem {
 
     @objc private func performAction() {
         guard let event = NSApp.currentEvent else { return }
-        MenuBarLogger.controlItem.debug("performAction id=\(self.identifier.rawValue) type=\(event.type.rawValue)")
+        DebugLog.info("MenuBar.ControlItem", "performAction id=\(self.identifier.rawValue) type=\(event.type.rawValue)")
         switch event.type {
         case .leftMouseDown, .leftMouseUp:
             if NSEvent.modifierFlags == .control {
@@ -464,9 +457,7 @@ final class ControlItem {
         // (created but never placed in the menu bar) - either way the divider
         // cannot be located, so re-assert visibility.
         if let window, window.windowNumber > 0 { return false }
-        MenuBarLogger.controlItem.info(
-            "Re-attaching status item \(self.identifier.rawValue, privacy: .public)"
-        )
+        DebugLog.info("MenuBar.ControlItem", "Re-attaching status item \(self.identifier.rawValue)")
         statusItem.isVisible = false
         statusItem.isVisible = true
         refreshConfiguration()
@@ -503,7 +494,7 @@ final class ControlItem {
 
     // MARK: - Private
 
-    private var cancellables = Set<AnyCancellable>()
+    private var windowFrameObservation: NSKeyValueObservation?
 }
 
 // MARK: - StatusItemDefaults

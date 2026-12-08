@@ -1,28 +1,9 @@
 import AppKit
-import ApplicationServices
-import FinderSync
 import Foundation
 import UniformTypeIdentifiers
 
 private final class SettingsPageView: NSView {
     override var isFlipped: Bool { true }
-}
-
-private final class SettingsCardView: NSView {
-    override func updateLayer() {
-        super.updateLayer()
-        effectiveAppearance.performAsCurrentDrawingAppearance {
-            layer?.backgroundColor = NSColor.controlBackgroundColor.withAlphaComponent(0.65).cgColor
-            layer?.borderColor = NSColor.separatorColor.cgColor
-        }
-    }
-
-    override var wantsUpdateLayer: Bool { true }
-
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        needsDisplay = true
-    }
 }
 
 @MainActor
@@ -736,83 +717,15 @@ final class SettingsWindowController: NSWindowController {
     }
 
     private func makeSectionHeader(_ title: String) -> NSTextField {
-        let label = NSTextField(labelWithString: title)
-        label.font = .systemFont(ofSize: 13, weight: .bold)
-        label.textColor = .labelColor
-        return label
+        SettingsUI.makeSectionHeader(title)
     }
 
     private func makeCard(rows: [NSView]) -> NSView {
-        let box = SettingsCardView()
-        box.wantsLayer = true
-        box.layer?.cornerRadius = 10
-        box.layer?.borderWidth = 1
-        box.translatesAutoresizingMaskIntoConstraints = false
-
-        let stack = NSStackView()
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 0
-        stack.translatesAutoresizingMaskIntoConstraints = false
-
-        for (idx, row) in rows.enumerated() {
-            if idx > 0 {
-                let sep = NSBox()
-                sep.boxType = .separator
-                sep.translatesAutoresizingMaskIntoConstraints = false
-                stack.addArrangedSubview(sep)
-                sep.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -28).isActive = true
-                sep.leadingAnchor.constraint(equalTo: stack.leadingAnchor, constant: 14).isActive = true
-            }
-            let wrapper = NSView()
-            wrapper.translatesAutoresizingMaskIntoConstraints = false
-            row.translatesAutoresizingMaskIntoConstraints = false
-            wrapper.addSubview(row)
-            NSLayoutConstraint.activate([
-                row.topAnchor.constraint(equalTo: wrapper.topAnchor, constant: 11),
-                row.bottomAnchor.constraint(equalTo: wrapper.bottomAnchor, constant: -11),
-                row.leadingAnchor.constraint(equalTo: wrapper.leadingAnchor, constant: 14),
-                row.trailingAnchor.constraint(equalTo: wrapper.trailingAnchor, constant: -14)
-            ])
-            stack.addArrangedSubview(wrapper)
-            wrapper.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-        }
-
-        box.addSubview(stack)
-        NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: box.topAnchor),
-            stack.bottomAnchor.constraint(equalTo: box.bottomAnchor),
-            stack.leadingAnchor.constraint(equalTo: box.leadingAnchor),
-            stack.trailingAnchor.constraint(equalTo: box.trailingAnchor)
-        ])
-        return box
+        SettingsUI.makeCard(rows: rows)
     }
 
     private func makeRow(title: String, subtitle: String?, control: NSView) -> NSView {
-        let titleLabel = NSTextField(labelWithString: title)
-        titleLabel.font = .systemFont(ofSize: 13)
-        titleLabel.textColor = .labelColor
-
-        let leftStack = NSStackView(views: [titleLabel])
-        leftStack.orientation = .vertical
-        leftStack.alignment = .leading
-        leftStack.spacing = 2
-
-        if let sub = subtitle {
-            let subLabel = NSTextField(labelWithString: sub)
-            subLabel.font = .systemFont(ofSize: 11)
-            subLabel.textColor = .secondaryLabelColor
-            leftStack.addArrangedSubview(subLabel)
-        }
-
-        let spacer = NSView()
-        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-
-        let row = NSStackView(views: [leftStack, spacer, control])
-        row.orientation = .horizontal
-        row.alignment = .centerY
-        row.spacing = 12
-        return row
+        SettingsUI.makeRow(title: title, subtitle: subtitle, control: control)
     }
 
     private func syncFromSettings() {
@@ -897,7 +810,7 @@ final class SettingsWindowController: NSWindowController {
         autoTryPasswordBookSwitch.state = ArchivePasswordPreferences.shared.autoTryPasswordBook ? .on : .off
         autoSaveDecryptionPasswordSwitch.state = ArchivePasswordPreferences.shared.autoSaveDecryptionPassword ? .on : .off
         updateFinderRightClickStatus()
-        finderSyncStatus.stringValue = FIFinderSyncController.isExtensionEnabled
+        finderSyncStatus.stringValue = PermissionManager.isGranted(.finderSync)
             ? L("状态：已在系统设置中启用", "Status: Enabled in System Settings")
             : L("状态：未启用（点击右侧按钮在「登录项与扩展 → 文件提供程序 / 访达」中勾选 Finder X 右键扩展）", "Status: Disabled (enable “Finder X Finder Extension” in System Settings)")
         desktopWidgetsSwitch.state = s.desktopWidgetsEnabled ? .on : .off
@@ -1101,7 +1014,7 @@ final class SettingsWindowController: NSWindowController {
         finderRightClickStatus.isHidden = !enabled
         finderRightClickPermission.isHidden = true
         guard enabled else { return }
-        if !AXIsProcessTrusted() {
+        if !PermissionManager.isGranted(.accessibility) {
             finderRightClickStatus.stringValue = L("开启右键菜单需要辅助功能权限。", "Accessibility access is required to show the menu.")
             finderRightClickPermission.title = L("打开辅助功能设置", "Open Accessibility Settings")
             finderRightClickPermission.isHidden = false
@@ -1117,15 +1030,15 @@ final class SettingsWindowController: NSWindowController {
     }
 
     @objc private func requestFinderRightClickPermission() {
-        if AXIsProcessTrusted() {
+        if PermissionManager.isGranted(.accessibility) {
             FinderRightClickMenu.shared.requestFinderAutomation()
-        } else if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
-            NSWorkspace.shared.open(url)
+        } else {
+            PermissionManager.openSettings(for: .accessibility)
         }
     }
 
     @objc private func openFinderSyncSettings() {
-        FIFinderSyncController.showExtensionManagementInterface()
+        PermissionManager.openSettings(for: .finderSync)
     }
 
     @objc private func desktopWidgetsChanged() {

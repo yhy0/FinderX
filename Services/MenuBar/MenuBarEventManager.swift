@@ -7,8 +7,7 @@
 //  or premature closing while moving into the floating Ice Bar.
 //
 
-import Cocoa
-import OSLog
+import AppKit
 
 @MainActor
 final class MenuBarEventManager {
@@ -35,7 +34,7 @@ final class MenuBarEventManager {
 
     func start() {
         guard mouseDownMonitor == nil else { return }
-        MenuBarLogger.eventManager.info("Starting event monitors")
+        DebugLog.info("MenuBar.EventManager", "Starting event monitors")
 
         mouseDownMonitor = UniversalEventMonitor(mask: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
             self?.handleMouseDown(event)
@@ -64,7 +63,7 @@ final class MenuBarEventManager {
     }
 
     func stop() {
-        MenuBarLogger.eventManager.info("Stopping event monitors")
+        DebugLog.info("MenuBar.EventManager", "Stopping event monitors")
         mouseDownMonitor?.stop()
         mouseDraggedMonitor?.stop()
         mouseMovedMonitor?.stop()
@@ -86,7 +85,7 @@ final class MenuBarEventManager {
         guard !MenuBarItemManager.shared.isMovingItem else { return }
 
         let inMenuBar = isMouseInMenuBarArea
-        MenuBarLogger.eventManager.debug("mouseDown type=\(event.type.rawValue) inMenuBar=\(inMenuBar)")
+        DebugLog.info("MenuBar.EventManager", "mouseDown type=\(event.type.rawValue) inMenuBar=\(inMenuBar)")
 
         // Handle show/hide on click in empty menu bar space.
         if MenuBarSettings.showOnClick, inMenuBar, isMouseInsideEmptyMenuBarSpace {

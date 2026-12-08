@@ -44,12 +44,14 @@ private final class TabHostRootView: NSView {
     }
 }
 
-/// Interactive pill tab item with color tag dot, pin badge, hover feedback, double-click rename, and context menu.
+/// Interactive pill tab item with color tag dot, pin badge, hover feedback, double-click inline rename, and context menu.
 @MainActor
-private final class WorkspaceTabPillView: NSView {
+private final class WorkspaceTabPillView: NSView, NSTextFieldDelegate {
     private let contentStack = NSStackView()
     private let colorDot = NSView()
-    private let titleButton = NSButton()
+    private let iconView = NSImageView()
+    private let titleLabel = NSTextField(labelWithString: "")
+    private let renameField = NSTextField(string: "")
     private let pinBadge = NSImageView()
     private let closeButton = NSButton()
 
@@ -57,6 +59,8 @@ private final class WorkspaceTabPillView: NSView {
     private var isPinned = false
     private var colorTag: WorkspaceTabColorTag = .none
     private var isActive = false
+    private var isRenaming = false
+    private var renameCommitHandler: ((String) -> Void)?
     private var isHovered = false {
         didSet { if oldValue != isHovered { updateColors(animated: true) } }
     }
@@ -65,6 +69,7 @@ private final class WorkspaceTabPillView: NSView {
     var onSelect: (() -> Void)?
     var onClose: (() -> Void)?
     var onRename: (() -> Void)?
+    var onLayoutChange: (() -> Void)?
     var menuProvider: (() -> NSMenu?)?
 
     init(title: String, symbol: String, colorTag: WorkspaceTabColorTag, isPinned: Bool, canClose: Bool) {
@@ -83,18 +88,30 @@ private final class WorkspaceTabPillView: NSView {
         colorDot.widthAnchor.constraint(equalToConstant: 8).isActive = true
         colorDot.heightAnchor.constraint(equalToConstant: 8).isActive = true
 
-        titleButton.title = title
         let cfg = NSImage.SymbolConfiguration(pointSize: 11, weight: .medium)
-        titleButton.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
-        titleButton.imagePosition = .imageLeading
-        titleButton.imageHugsTitle = true
-        titleButton.bezelStyle = .inline
-        titleButton.isBordered = false
-        titleButton.font = .systemFont(ofSize: 12, weight: .medium)
-        titleButton.lineBreakMode = .byTruncatingTail
-        titleButton.target = self
-        titleButton.action = #selector(selectClicked)
-        titleButton.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        iconView.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        iconView.widthAnchor.constraint(equalToConstant: 14).isActive = true
+        iconView.heightAnchor.constraint(equalToConstant: 14).isActive = true
+
+        titleLabel.stringValue = title
+        titleLabel.font = .systemFont(ofSize: 12, weight: .medium)
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        renameField.font = .systemFont(ofSize: 12, weight: .medium)
+        renameField.controlSize = .small
+        renameField.isBezeled = true
+        renameField.bezelStyle = .roundedBezel
+        renameField.drawsBackground = true
+        renameField.backgroundColor = .textBackgroundColor
+        renameField.focusRingType = .default
+        renameField.lineBreakMode = .byClipping
+        renameField.usesSingleLineMode = true
+        renameField.delegate = self
+        renameField.isHidden = true
+        renameField.translatesAutoresizingMaskIntoConstraints = false
+        renameField.widthAnchor.constraint(equalToConstant: 132).isActive = true
 
         let pinCfg = NSImage.SymbolConfiguration(pointSize: 9.5, weight: .semibold)
         pinBadge.image = NSImage(systemSymbolName: "pin.fill", accessibilityDescription: L("已固定", "Pinned"))?.withSymbolConfiguration(pinCfg)
@@ -121,7 +138,9 @@ private final class WorkspaceTabPillView: NSView {
         contentStack.spacing = 5
         contentStack.translatesAutoresizingMaskIntoConstraints = false
         contentStack.addArrangedSubview(colorDot)
-        contentStack.addArrangedSubview(titleButton)
+        contentStack.addArrangedSubview(iconView)
+        contentStack.addArrangedSubview(titleLabel)
+        contentStack.addArrangedSubview(renameField)
         contentStack.addArrangedSubview(pinBadge)
         contentStack.addArrangedSubview(closeButton)
         addSubview(contentStack)
@@ -134,11 +153,6 @@ private final class WorkspaceTabPillView: NSView {
             contentStack.centerYAnchor.constraint(equalTo: centerYAnchor)
         ])
 
-        let doubleClick = NSClickGestureRecognizer(target: self, action: #selector(doubleClicked))
-        doubleClick.numberOfClicksRequired = 2
-        doubleClick.delaysPrimaryMouseButtonEvents = false
-        addGestureRecognizer(doubleClick)
-
         applyState(title: title, colorTag: colorTag, isPinned: isPinned, canClose: canClose)
         updateColors(animated: false)
     }
@@ -146,21 +160,93 @@ private final class WorkspaceTabPillView: NSView {
     required init?(coder: NSCoder) { nil }
 
     func applyState(title: String? = nil, colorTag: WorkspaceTabColorTag? = nil, isPinned: Bool? = nil, canClose: Bool? = nil) {
-        if let title { titleButton.title = title }
+        if let title { titleLabel.stringValue = title }
         if let colorTag { self.colorTag = colorTag }
         if let isPinned { self.isPinned = isPinned }
         if let canClose { self.canClose = canClose }
 
         colorDot.isHidden = (self.colorTag == .none)
         colorDot.layer?.backgroundColor = self.colorTag.nsColor?.cgColor
-        pinBadge.isHidden = !self.isPinned
-        closeButton.isHidden = !self.canClose || self.isPinned
+        pinBadge.isHidden = !self.isPinned || isRenaming
+        closeButton.isHidden = !self.canClose || self.isPinned || isRenaming
         updateColors(animated: false)
     }
 
     func setActive(_ active: Bool, animated: Bool) {
         isActive = active
         updateColors(animated: animated)
+    }
+
+    func beginInlineRename(currentText: String, placeholder: String, onCommit: @escaping (String) -> Void) {
+        guard !isRenaming else {
+            window?.makeFirstResponder(renameField)
+            return
+        }
+        isRenaming = true
+        renameCommitHandler = onCommit
+        renameField.stringValue = currentText
+        renameField.placeholderString = placeholder
+        titleLabel.isHidden = true
+        pinBadge.isHidden = true
+        closeButton.isHidden = true
+        renameField.isHidden = false
+        onLayoutChange?()
+        window?.makeFirstResponder(renameField)
+        renameField.selectText(nil)
+    }
+
+    private func finishInlineRename(commit: Bool) {
+        guard isRenaming else { return }
+        let text = (renameField.currentEditor()?.string ?? renameField.stringValue)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let handler = renameCommitHandler
+        renameCommitHandler = nil
+        isRenaming = false
+        renameField.isHidden = true
+        titleLabel.isHidden = false
+        pinBadge.isHidden = !isPinned
+        closeButton.isHidden = !canClose || isPinned
+        if commit {
+            handler?(text)
+        }
+        onLayoutChange?()
+    }
+
+    func controlTextDidEndEditing(_ obj: Notification) {
+        guard (obj.object as? NSTextField) === renameField else { return }
+        finishInlineRename(commit: true)
+    }
+
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        guard control === renameField else { return false }
+        switch commandSelector {
+        case #selector(NSResponder.insertNewline(_:)):
+            finishInlineRename(commit: true)
+            return true
+        case #selector(NSResponder.cancelOperation(_:)):
+            finishInlineRename(commit: false)
+            return true
+        default:
+            return false
+        }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard !isRenaming else {
+            super.mouseDown(with: event)
+            return
+        }
+        let pt = convert(event.locationInWindow, from: nil)
+        if !closeButton.isHidden && closeButton.frame.contains(convert(pt, to: contentStack)) {
+            super.mouseDown(with: event)
+            return
+        }
+        if event.clickCount == 2 {
+            onSelect?()
+            onRename?()
+        } else {
+            onSelect?()
+        }
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {
@@ -221,12 +307,9 @@ private final class WorkspaceTabPillView: NSView {
             layer?.borderColor = border
             CATransaction.commit()
 
-            titleButton.contentTintColor = fg
-            let weight: NSFont.Weight = isActive ? .semibold : .medium
-            titleButton.attributedTitle = NSAttributedString(string: titleButton.title, attributes: [
-                .font: NSFont.systemFont(ofSize: 12, weight: weight),
-                .foregroundColor: fg
-            ])
+            iconView.contentTintColor = fg
+            titleLabel.textColor = fg
+            titleLabel.font = .systemFont(ofSize: 12, weight: isActive ? .semibold : .medium)
             pinBadge.contentTintColor = tagColor ?? (isActive ? fg : .secondaryLabelColor)
             if !closeButton.isHidden {
                 closeButton.alphaValue = (isActive || isHovered) ? 0.90 : 0.45
@@ -235,9 +318,7 @@ private final class WorkspaceTabPillView: NSView {
         }
     }
 
-    @objc private func selectClicked() { onSelect?() }
     @objc private func closeClicked() { onClose?() }
-    @objc private func doubleClicked() { onRename?() }
 }
 
 @MainActor
@@ -599,7 +680,7 @@ final class WorkspaceTabHostViewController: NSViewController {
 
     func stopBackgroundTasks() {
         spaceTabVC?.stopAllScans()
-        for entry in tabs {
+        for entry in tabs where entry.kind.viewController.isViewLoaded {
             switch entry.kind {
             case .workspace(let grid):
                 grid.setTabActive(false)
@@ -706,6 +787,10 @@ final class WorkspaceTabHostViewController: NSViewController {
         pill.onSelect = { [weak self] in self?.switchTo(id) }
         pill.onClose = { [weak self] in self?.closeTab(id) }
         pill.onRename = { [weak self] in self?.promptRenameTab(id) }
+        pill.onLayoutChange = { [weak self] in
+            self?.view.layoutSubtreeIfNeeded()
+            self?.positionActiveIndicator(animated: false)
+        }
         pill.menuProvider = { [weak self] in self?.buildContextMenu(for: id) }
         return pill
     }
@@ -953,8 +1038,12 @@ final class WorkspaceTabHostViewController: NSViewController {
             pane.setUpdatesPaused(true)
         }
         let childVC = entry.kind.viewController
-        childVC.view.removeFromSuperview()
-        childVC.removeFromParent()
+        if childVC.isViewLoaded {
+            childVC.view.removeFromSuperview()
+        }
+        if childVC.parent === self {
+            childVC.removeFromParent()
+        }
         tabStack.removeArrangedSubview(entry.pill)
         entry.pill.removeFromSuperview()
         tabs.remove(at: index)
@@ -981,33 +1070,25 @@ final class WorkspaceTabHostViewController: NSViewController {
 
     func promptRenameTab(_ id: UUID) {
         guard let entry = tabs.first(where: { $0.id == id }) else { return }
-        let alert = NSAlert()
-        alert.messageText = L("重命名标签页", "Rename Tab")
-        alert.informativeText = L("输入自定义名称以区分不同的工作区或目录标签页（留空恢复默认名称）：", "Enter a custom name for this tab (leave blank to restore default):")
-        alert.addButton(withTitle: L("保存", "Save"))
-        alert.addButton(withTitle: L("取消", "Cancel"))
+        if activeTabID != id {
+            switchTo(id)
+        }
+        let savedCustom = entry.customTitle
+        entry.customTitle = nil
+        let defaultPlaceholder = entry.displayTitle
+        entry.customTitle = savedCustom
 
-        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
-        field.stringValue = entry.customTitle ?? entry.displayTitle
-        field.placeholderString = entry.displayTitle
-        alert.accessoryView = field
-        alert.window.initialFirstResponder = field
-
-        let finish: (NSApplication.ModalResponse) -> Void = { [weak self] response in
-            guard let self, response == .alertFirstButtonReturn else { return }
-            let trimmed = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-            entry.customTitle = trimmed.isEmpty ? nil : trimmed
+        entry.pill.beginInlineRename(
+            currentText: savedCustom ?? defaultPlaceholder,
+            placeholder: defaultPlaceholder
+        ) { [weak self] trimmed in
+            guard let self else { return }
+            entry.customTitle = (trimmed.isEmpty || trimmed == defaultPlaceholder) ? nil : trimmed
             self.refreshTabPills()
             if self.activeTabID == id {
                 self.onTabChanged?()
             }
             self.persistSession()
-        }
-
-        if let window = view.window {
-            alert.beginSheetModal(for: window, completionHandler: finish)
-        } else {
-            finish(alert.runModal())
         }
     }
 
@@ -1245,9 +1326,7 @@ final class WorkspaceTabHostViewController: NSViewController {
         view.addSubview(tabBarSeparator)
         view.addSubview(contentContainer)
 
-        for entry in tabs {
-            attachTabViewIfNeeded(entry)
-        }
+        attachTabViewIfNeeded(activeEntry)
 
         activeIndicator.wantsLayer = true
         activeIndicator.layer?.cornerRadius = 7
@@ -1382,12 +1461,14 @@ final class WorkspaceTabHostViewController: NSViewController {
 
     private func updateTabPresentation(animated: Bool, animateContentTransition: Bool = false) {
         updateIndicatorAppearance()
+        attachTabViewIfNeeded(activeEntry)
 
         for entry in tabs {
             let isCurrent = (entry.id == activeTabID)
             entry.pill.setActive(isCurrent, animated: animated)
-            let childView = entry.kind.viewController.view
-            childView.isHidden = !isCurrent
+            let childVC = entry.kind.viewController
+            guard childVC.parent === self else { continue }
+            childVC.view.isHidden = !isCurrent
             switch entry.kind {
             case .space(let vc):
                 vc.setTabActive(isCurrent)

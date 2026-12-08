@@ -8,9 +8,7 @@
 //  immediate manual retry.
 //
 
-import Cocoa
-import Combine
-import OSLog
+import AppKit
 import ScreenCaptureKit
 
 @MainActor
@@ -40,7 +38,6 @@ final class MenuBarItemImageCache {
 
     private var lastScreenCaptureKitAttempt = Date.distantPast
     private var screenCaptureKitYieldedNothing = false
-    private static let screenCaptureKitRetryInterval: TimeInterval = 30
 
     private init() {}
 
@@ -99,9 +96,10 @@ final class MenuBarItemImageCache {
             screenCaptureKitYieldedNothing = false
         }
 
-        let shouldAttempt = force
-            || !screenCaptureKitYieldedNothing
-            || Date().timeIntervalSince(lastScreenCaptureKitAttempt) >= Self.screenCaptureKitRetryInterval
+        // 严格先用 CGPreflightScreenCaptureAccess 预检，未授权时绝不调用 ScreenCaptureKit，
+        // 避免 macOS 每隔几秒反复弹出「录屏与系统录音」权限申请窗口。
+        let hasPermission = PermissionManager.isGranted(.screenRecording)
+        let shouldAttempt = hasPermission && (force || !screenCaptureKitYieldedNothing)
 
         if !candidates.isEmpty, shouldAttempt {
             lastScreenCaptureKitAttempt = Date()
@@ -123,9 +121,7 @@ final class MenuBarItemImageCache {
 
         if images.isEmpty {
             cacheFailed = true
-            MenuBarLogger.imageCache.info(
-                "No menu bar item image could be captured (\(items.count, privacy: .public) items)"
-            )
+            DebugLog.info("MenuBar.ImageCache", "No menu bar item image could be captured (\(items.count) items)")
         }
     }
 
@@ -195,9 +191,7 @@ final class MenuBarItemImageCache {
                 onScreenWindowsOnly: false
             )
         } catch {
-            MenuBarLogger.imageCache.info(
-                "ScreenCaptureKit unavailable: \(error.localizedDescription, privacy: .public)"
-            )
+            DebugLog.info("MenuBar.ImageCache", "ScreenCaptureKit unavailable: \(error.localizedDescription)")
             return []
         }
 
@@ -301,6 +295,6 @@ final class MenuBarItemImageCache {
                 return item.title != nil
             }
         }
-        return CGPreflightScreenCaptureAccess()
+        return PermissionManager.isGranted(.screenRecording)
     }
 }

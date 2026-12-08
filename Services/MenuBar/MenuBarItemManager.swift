@@ -8,8 +8,7 @@
 //  hidden items on the correct display.
 //
 
-import Cocoa
-import OSLog
+import AppKit
 
 // MARK: - MoveDestination
 
@@ -293,9 +292,7 @@ final class MenuBarItemManager {
             }
         }
 
-        MenuBarLogger.itemManager.warning(
-            "Move did not reach destination item=\(item.displayName, privacy: .public) destination=\(destination.logString, privacy: .public)"
-        )
+        DebugLog.warn("MenuBar.ItemManager", "Move did not reach destination item=\(item.displayName) destination=\(destination.logString)")
         throw NSError(
             domain: "FinderX.MenuBarItemMove",
             code: 1,

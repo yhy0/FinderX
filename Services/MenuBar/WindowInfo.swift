@@ -7,7 +7,7 @@
 //  the MenuBar module needs (frame, layer, title, ownerPID, isOnScreen).
 //
 
-import Cocoa
+import AppKit
 
 struct WindowInfo: Equatable, Hashable {
     let windowID: CGWindowID

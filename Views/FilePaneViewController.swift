@@ -192,13 +192,13 @@ final class FilePaneViewController: NSViewController,
     var onUninstallApp: ((URL) -> Void)?
     var onCycleNextPane: ((FilePaneViewController) -> Void)?
 
-    private(set) var browsingMode: BrowsingMode = .list
+    private(set) var browsingMode: BrowsingMode = AppStorage.filePaneBrowsingModeRaw == 1 ? .thumbnails : .list
     let spaceAnalysis = PaneSpaceAnalysis()
     private var thumbnails: PaneThumbnailsView?
     private(set) var paneMode: PaneMode
     private(set) var currentDirectory: URL
-    private(set) var sortColumn: FileSortColumn = .dateModified
-    private(set) var sortAscending: Bool = false
+    private(set) var sortColumn: FileSortColumn = AppStorage.filePaneSortColumnRaw.flatMap(FileSortColumn.init(rawValue:)) ?? .dateModified
+    private(set) var sortAscending: Bool = AppStorage.filePaneSortAscending ?? false
     private(set) var showHiddenFiles: Bool = AppSettings.shared.showHiddenFilesGlobal {
         didSet { if oldValue != showHiddenFiles { sortedNodes = nil } }
     }
@@ -298,6 +298,9 @@ final class FilePaneViewController: NSViewController,
         }
         if Self.containsHiddenURL(initialSelection) {
             showHiddenFiles = true
+        }
+        if browsingMode == .thumbnails {
+            updateBrowsingPresentation(selection: [])
         }
         loadDirectory(currentDirectory, pushHistory: false, selecting: initialSelection)
     }
@@ -690,6 +693,7 @@ final class FilePaneViewController: NSViewController,
         }
         let selected = selectedFileItems().map(\.url)
         browsingMode = mode
+        AppStorage.filePaneBrowsingModeRaw = (mode == .thumbnails) ? 1 : 0
         updateBrowsingPresentation(selection: selected)
     }
 
@@ -879,8 +883,11 @@ final class FilePaneViewController: NSViewController,
     private func loadDirectory(_ url: URL, pushHistory: Bool, selecting selection: [URL] = []) {
         stopVirtualQuery()
         let target = url.standardizedFileURL
+        let previousDirectory: URL?
         if case .directory(let previous) = paneMode, previous.path != target.path {
-            FolderSizeCalculator.shared.invalidate(containing: previous)
+            previousDirectory = previous
+        } else {
+            previousDirectory = nil
         }
         if pushHistory && target != currentDirectory {
             backHistory.append(currentDirectory)
@@ -897,6 +904,10 @@ final class FilePaneViewController: NSViewController,
         breadcrumbBar.update(url: target)
         updateNavButtons()
         stopWatching()
+        // 仅当其他分区或标签页均未在观察旧目录时，才取消旧目录下尚未完成的后台扫描；已完成的结果保留在全局 300s 缓存中
+        if let previousDirectory, !DirectoryContents.shared.isObserved(previousDirectory) {
+            FolderSizeCalculator.shared.cancelPending(under: previousDirectory)
+        }
         if !selection.isEmpty {
             pendingSelection = selection
         }
@@ -1818,6 +1829,8 @@ final class FilePaneViewController: NSViewController,
         if sortColumn != column || sortAscending != ascending { sortedNodes = nil }
         sortColumn = column
         sortAscending = ascending
+        AppStorage.filePaneSortColumnRaw = column.rawValue
+        AppStorage.filePaneSortAscending = ascending
         let desired = NSSortDescriptor(key: column.rawValue, ascending: ascending)
         if outlineView.sortDescriptors.first != desired {
             outlineView.sortDescriptors = [desired]
@@ -2096,8 +2109,8 @@ final class FilePaneViewController: NSViewController,
             case .dateModified:
                 cell.textField?.stringValue = FileItem.formattedDate(fileItem.modificationDate)
             case .size:
-                let shouldCalculateDirectorySize = (fileItem.isNavigableFolder && AppSettings.shared.calculateFolderSizes)
-                    || (fileItem.isDirectory && fileItem.isPackage)
+                let shouldCalculateDirectorySize = (fileItem.isNavigableFolder || (fileItem.isDirectory && fileItem.isPackage))
+                    && AppSettings.shared.calculateFolderSizes
                 if shouldCalculateDirectorySize {
                     let sizes = FolderSizeCalculator.shared
                     if let cached = sizes.cachedSize(for: fileItem.url, modifiedAt: fileItem.modificationDate) {

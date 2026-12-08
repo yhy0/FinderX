@@ -94,22 +94,37 @@ final class CodeHighlighter {
         Bundle.main
         #endif
     }()
-    private lazy var context = JSContext()
-    private lazy var engine = loadLibrary("highlight.min", directory: "CodeHighlight", symbol: "hljs")
-    private lazy var markdown = loadLibrary("markdown-it.min", directory: "Markdown", symbol: "markdownit")
+    private var context: JSContext?
+    private var engine: JSValue?
+    private var markdown: JSValue?
+    private var renderMarkdown: JSValue?
+    private var idleReleaseWork: DispatchWorkItem?
+    private static let idleTimeout: TimeInterval = 60
 
-    private func loadLibrary(_ name: String, directory: String, symbol: String) -> JSValue? {
-        guard let url = bundle.url(forResource: name, withExtension: "js", subdirectory: directory),
-              let script = try? String(contentsOf: url, encoding: .utf8), let context
-        else { return nil }
-        context.evaluateScript(script, withSourceURL: url)
-        let value = context.objectForKeyedSubscript(symbol)
-        return value?.isUndefined == false ? value : nil
+    private func ensureContextLocked() -> JSContext? {
+        scheduleIdleReleaseLocked()
+        if let context { return context }
+        let ctx = JSContext()
+        context = ctx
+        return ctx
     }
 
-    private lazy var renderMarkdown: JSValue? = {
-        guard let markdown, let context else { return nil }
-        let factory = context.evaluateScript("""
+    private func ensureEngineLocked() -> JSValue? {
+        if let engine { return engine }
+        let loaded = loadLibraryLocked("highlight.min", directory: "CodeHighlight", symbol: "hljs")
+        engine = loaded
+        return loaded
+    }
+
+    private func ensureRenderMarkdownLocked() -> JSValue? {
+        if let renderMarkdown { return renderMarkdown }
+        guard let ctx = ensureContextLocked() else { return nil }
+        if markdown == nil {
+            markdown = loadLibraryLocked("markdown-it.min", directory: "Markdown", symbol: "markdownit")
+        }
+        guard let markdown else { return nil }
+        let hljs = ensureEngineLocked()
+        let factory = ctx.evaluateScript("""
             (function (markdownit, highlighter) {
                 const parser = markdownit({
                     html: false,
@@ -130,20 +145,59 @@ final class CodeHighlighter {
                 return function (source, readImage) { return parser.render(source, { readImage: readImage }); };
             })
             """)
-        return factory?.call(withArguments: [markdown, engine as Any? ?? NSNull()])
-    }()
+        let fn = factory?.call(withArguments: [markdown, hljs as Any? ?? NSNull()])
+        renderMarkdown = fn
+        return fn
+    }
+
+    private func loadLibraryLocked(_ name: String, directory: String, symbol: String) -> JSValue? {
+        guard let url = bundle.url(forResource: name, withExtension: "js", subdirectory: directory),
+              let script = try? String(contentsOf: url, encoding: .utf8),
+              let ctx = ensureContextLocked()
+        else { return nil }
+        ctx.evaluateScript(script, withSourceURL: url)
+        let value = ctx.objectForKeyedSubscript(symbol)
+        return value?.isUndefined == false ? value : nil
+    }
+
+    private func scheduleIdleReleaseLocked() {
+        idleReleaseWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.clearContextLocked()
+        }
+        idleReleaseWork = work
+        queue.asyncAfter(deadline: .now() + Self.idleTimeout, execute: work)
+    }
+
+    private func clearContextLocked() {
+        idleReleaseWork?.cancel()
+        idleReleaseWork = nil
+        renderMarkdown = nil
+        markdown = nil
+        engine = nil
+        context = nil
+    }
+
+    /// Reclaims the JavaScriptCore VM heap (~25-35 MB) when idle or under memory pressure.
+    func releaseIdleContext() {
+        queue.async { [weak self] in
+            self?.clearContextLocked()
+        }
+    }
 
     func markdownHTML(for text: String, readImage: @escaping @convention(block) (String) -> String?) -> String? {
         queue.sync {
             // Only bundled code is evaluated. Document content enters as a string argument.
-            guard let value = renderMarkdown?.call(withArguments: [text, readImage]), value.isString else { return nil }
+            guard let fn = ensureRenderMarkdownLocked(),
+                  let value = fn.call(withArguments: [text, readImage]),
+                  value.isString else { return nil }
             return value.toString()
         }
     }
 
     func tokens(for document: CodeDocument) -> [CodeToken] {
         queue.sync {
-            guard let markup = engine?.invokeMethod("highlight", withArguments: [
+            guard let markup = ensureEngineLocked()?.invokeMethod("highlight", withArguments: [
                 document.text, ["language": document.language.rawValue, "ignoreIllegals": true]
             ])?.forProperty("value")?.toString() else { return [] }
             let parser = XMLParser(data: Data(("<code>" + markup + "</code>").utf8))

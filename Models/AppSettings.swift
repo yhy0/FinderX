@@ -749,27 +749,13 @@ final class AppSettings {
         NotificationCenter.default.post(name: .appSettingsDidChange, object: nil)
     }
 
-    // MARK: - Full Disk Access Check
+    // MARK: - Full Disk Access Check (delegated to PermissionManager)
 
     func hasFullDiskAccess() -> Bool {
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
-        let probePaths = [
-            "\(home)/Library/Application Support/com.apple.TCC/TCC.db",
-            "/Library/Application Support/com.apple.TCC/TCC.db",
-            "\(home)/Library/Safari/Bookmarks.plist",
-            "\(home)/Library/Mail"
-        ]
-        for path in probePaths {
-            if FileManager.default.isReadableFile(atPath: path) {
-                return true
-            }
-        }
-        return false
+        PermissionManager.isGranted(.fullDiskAccess)
     }
 
     func openFullDiskAccessSettings() {
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
-            NSWorkspace.shared.open(url)
-        }
+        PermissionManager.openSettings(for: .fullDiskAccess)
     }
 }

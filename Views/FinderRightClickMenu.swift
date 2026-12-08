@@ -47,14 +47,14 @@ final class FinderRightClickMenu {
             return
         }
         let trusted = requestAccessibility
-            ? AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
-            : AXIsProcessTrusted()
+            ? PermissionManager.requestAccessibilityPrompt()
+            : PermissionManager.isGranted(.accessibility)
         guard trusted else {
             if isRunning { stop() }
             if waitingForTrust == nil {
                 waitingForTrust = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
                     DispatchQueue.main.async {
-                        if AXIsProcessTrusted() { self?.refresh() }
+                        if PermissionManager.isGranted(.accessibility) { self?.refresh() }
                     }
                 }
                 waitingForTrust?.tolerance = 0.25
@@ -72,9 +72,8 @@ final class FinderRightClickMenu {
             let status = FinderMenuTarget.automationStatus(prompt: true)
             DispatchQueue.main.async {
                 self?.refresh()
-                if status == errAEEventNotPermitted,
-                   let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation") {
-                    NSWorkspace.shared.open(url)
+                if status == errAEEventNotPermitted {
+                    PermissionManager.openSettings(for: .automation)
                 }
             }
         }

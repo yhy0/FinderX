@@ -1,4 +1,4 @@
-import CryptoKit
+import CommonCrypto
 import Foundation
 import SQLite3
 
@@ -552,8 +552,18 @@ final class ClipboardDatabase: @unchecked Sendable {
     // MARK: - Helpers
 
     static func sha256Hex(_ data: Data) -> String {
-        let digest = SHA256.hash(data: data)
-        return digest.map { String(format: "%02x", $0) }.joined()
+        var hash = [UInt8](repeating: 0, count: Int(CC_SHA256_DIGEST_LENGTH))
+        data.withUnsafeBytes { buffer in
+            _ = CC_SHA256(buffer.baseAddress, CC_LONG(buffer.count), &hash)
+        }
+        let hexChars = Array("0123456789abcdef".utf8)
+        var out = [UInt8]()
+        out.reserveCapacity(hash.count * 2)
+        for byte in hash {
+            out.append(hexChars[Int(byte >> 4)])
+            out.append(hexChars[Int(byte & 0x0F)])
+        }
+        return String(decoding: out, as: UTF8.self)
     }
 
     private func bindOptionalText(_ stmt: OpaquePointer?, index: Int32, value: String?) {

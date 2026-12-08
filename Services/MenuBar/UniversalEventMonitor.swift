@@ -7,7 +7,7 @@
 //  detect mouse activity anywhere on screen, not just inside Orbit's windows.
 //
 
-import Cocoa
+import AppKit
 
 /// A type that monitors for local and global events.
 @MainActor

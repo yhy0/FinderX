@@ -1,5 +1,4 @@
 import AppKit
-import Combine
 import Foundation
 
 /// Pure AppKit floating Ice Bar using Finder X's GlassSurfaceView.
@@ -11,7 +10,7 @@ final class IceBarPanel: NSPanel {
     private(set) var currentSection: MenuBarSection.Name?
 
     private var presentationID: UUID?
-    private var cancellables = Set<AnyCancellable>()
+    private var notificationTokens: [NSObjectProtocol] = []
     private var outsideClickMonitor: Any?
 
     private let containerView = NSView()
@@ -125,21 +124,31 @@ final class IceBarPanel: NSPanel {
     }
 
     private func configureObservers() {
-        Publishers.Merge(
-            NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.activeSpaceDidChangeNotification),
-            NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)
-        )
-        .receive(on: DispatchQueue.main)
-        .sink { [weak self] _ in self?.close() }
-        .store(in: &cancellables)
-
-        NotificationCenter.default.publisher(for: .appSettingsDidChange)
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
+        let wsToken = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.activeSpaceDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.close() }
+        }
+        let screenToken = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.close() }
+        }
+        let settingsToken = NotificationCenter.default.addObserver(
+            forName: .appSettingsDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
                 self?.glassView.applyCurrentSettings()
                 self?.updateBorderColor()
             }
-            .store(in: &cancellables)
+        }
+        notificationTokens = [wsToken, screenToken, settingsToken]
     }
 
     func show(section: MenuBarSection.Name, on screen: NSScreen) async {
@@ -281,9 +290,7 @@ final class IceBarPanel: NSPanel {
 
     @objc private func openScreenRecordingSettings() {
         close()
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
-            NSWorkspace.shared.open(url)
-        }
+        PermissionManager.openSettings(for: .screenRecording)
     }
 
     private func installOutsideClickMonitor() {

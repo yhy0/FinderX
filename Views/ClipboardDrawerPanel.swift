@@ -10,6 +10,10 @@ private final class ClipboardHeaderColorCache {
     static let shared = ClipboardHeaderColorCache()
     private var cache: [String: NSColor] = [:]
 
+    func clear() {
+        cache.removeAll(keepingCapacity: false)
+    }
+
     func headerColor(for item: ClipboardItem) -> NSColor {
         if item.kind == .color, let parsed = item.parsedColor() {
             return parsed
@@ -473,7 +477,7 @@ private final class ClipboardCardItem: NSCollectionViewItem {
         switch item.kind {
         case .image:
             imageBodyView.isHidden = false
-            imageBodyView.image = item.resolvedImage()
+            imageBodyView.image = item.resolvedThumbnailImage()
         case .color:
             colorSwatchView.isHidden = false
             colorCodeLabel.isHidden = false
@@ -612,7 +616,7 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
     private var totalMatchingCount: Int = 0
     private var hasMoreItems: Bool = false
     private var isLoadingPage: Bool = false
-    private var isDrawerPinned: Bool = false
+    private var isDrawerPinned: Bool = AppStorage.clipboardDrawerPinned
     private var selectedFilterTag: Int = 0 // 0=all, 1=text, 2=image, 3=file, 4=link, 5=color, 6=pinned
     private var selectedSourceApp: String?
     private var searchQuery: String = ""
@@ -811,6 +815,7 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
         pinDrawerButton.target = self
         pinDrawerButton.action = #selector(togglePinDrawerClicked)
         pinDrawerButton.toolTip = L("固定抽屉（点击外部或截屏时不自动隐藏）", "Keep drawer open when clicking outside or taking screenshots")
+        syncPinDrawerButton()
 
         settingsButton.target = self
         settingsButton.action = #selector(settingsClicked)
@@ -910,6 +915,8 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
             guard let self, !self.targetVisible else { return }
             self.items = []
             self.collectionView.reloadData()
+            ClipboardImageThumbnailCache.clear()
+            ClipboardHeaderColorCache.shared.clear()
         }
     }
 
@@ -1047,7 +1054,7 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
 
         dismiss {
             guard shouldDirectPaste else { return }
-            guard AXIsProcessTrusted() else { return }
+            guard PermissionManager.isGranted(.accessibility) else { return }
             if let appToActivate, appToActivate.bundleIdentifier != Bundle.main.bundleIdentifier {
                 appToActivate.activate(options: [])
             }
@@ -1362,6 +1369,11 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
 
     @objc private func togglePinDrawerClicked() {
         isDrawerPinned.toggle()
+        AppStorage.clipboardDrawerPinned = isDrawerPinned
+        syncPinDrawerButton()
+    }
+
+    private func syncPinDrawerButton() {
         pinDrawerButton.title = isDrawerPinned ? L("已固定", "Pinned") : L("固定", "Pin")
         pinDrawerButton.setSymbol(isDrawerPinned ? "pin.fill" : "pin")
         pinDrawerButton.tone = isDrawerPinned ? .accent : .subtle

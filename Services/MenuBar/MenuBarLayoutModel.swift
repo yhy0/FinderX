@@ -9,7 +9,7 @@
 //
 
 import ApplicationServices
-import Cocoa
+import AppKit
 
 @MainActor
 final class MenuBarLayoutModel {
@@ -106,7 +106,7 @@ final class MenuBarLayoutModel {
             "读到菜单栏窗口 \(queriedItems.count) 个",
             "显示器 \(NSScreen.screens.count) 块",
             hiddenSection.controlItem.diagnosticSummary,
-            AXIsProcessTrusted() ? "辅助功能=已授权" : "辅助功能=未授权",
+            PermissionManager.isGranted(.accessibility) ? "辅助功能=已授权" : "辅助功能=未授权",
         ].joined(separator: "；")
 
         let currentPID = ProcessInfo.processInfo.processIdentifier
@@ -139,7 +139,7 @@ final class MenuBarLayoutModel {
                     itemsBySection: [:],
                     controlItems: [:],
                     allItems: [],
-                    issue: AXIsProcessTrusted() ? .missingHiddenDivider : .needsAccessibility
+                    issue: PermissionManager.isGranted(.accessibility) ? .missingHiddenDivider : .needsAccessibility
                 )
                 return
             }
@@ -213,22 +213,35 @@ final class MenuBarLayoutModel {
             ControlItem.Identifier.alwaysHidden.rawValue,
         ])
         let menuBarY = hiddenDivider.frame.minY
-        let dividerBounds = MenuBarGeometry.displayID(containing: hiddenDivider.frame)
-            .map(CGDisplayBounds)
-            ?? targetDisplayBounds
+        // 用右边缘锚点（maxX - 4）确定分隔项所在显示器，避免展开态超宽分隔项的 midX 漂移到左侧副屏
+        let dividerAnchor = CGPoint(x: max(hiddenDivider.frame.minX, hiddenDivider.frame.maxX - 4), y: hiddenDivider.frame.midY)
+        let dividerDisplayID = MenuBarGeometry.screen(containingPoint: dividerAnchor)?.displayID
+            ?? visibleControlItem.flatMap { MenuBarGeometry.displayID(containing: $0.frame) }
+            ?? MenuBarGeometry.displayID(containing: hiddenDivider.frame)
+            ?? displayID
+            ?? CGMainDisplayID()
+        let dividerBounds = CGDisplayBounds(dividerDisplayID)
+        let otherDisplayBounds = NSScreen.screens
+            .filter { $0.displayID != dividerDisplayID }
+            .map { CGDisplayBounds($0.displayID) }
 
         let rawCandidates = queriedItems.filter { item in
-            // 只保留分隔项所在屏幕这一行的菜单栏图标（含被推到该屏左侧屏幕外的隐藏项），
-            // 排除并排右侧外接显示器上恰好 minY 相同的另一组菜单栏图标。
-            if let dividerBounds {
-                if item.frame.minX >= dividerBounds.maxX - 2 { return false }
-                let onSameDisplay = item.frame.intersects(dividerBounds)
-                let pushedLeftOffscreen = item.frame.maxX <= dividerBounds.minX + 16
-                guard onSameDisplay || pushedLeftOffscreen else { return false }
-                let yTolerance: CGFloat = pushedLeftOffscreen ? 24 : 12
-                return abs(item.frame.minY - menuBarY) <= yTolerance
+            // 排除右侧其他显示器上的图标
+            if item.frame.minX >= dividerBounds.maxX - 2 { return false }
+            let onSameDisplay = item.frame.intersects(dividerBounds)
+            if onSameDisplay {
+                return abs(item.frame.minY - menuBarY) <= 14
             }
-            return abs(item.frame.minY - menuBarY) <= 12
+            // 被展开分隔项推到左侧屏外的隐藏项：必须位于当前分隔项左侧，
+            // 且若正好落在左侧副屏范围内，仅在它位于 hiddenDivider 左侧（而非副屏右上角自己的可见区）时纳入。
+            let pushedLeftOfDivider = item.frame.maxX <= hiddenDivider.frame.minX + 16
+            guard pushedLeftOfDivider else { return false }
+            // 若该项位于另一块左侧副屏的可见菜单栏右半区，很可能是副屏自身图标而非主屏推过去的隐藏项
+            let isOnOtherScreen = otherDisplayBounds.contains { $0.intersects(item.frame) }
+            if isOnOtherScreen && item.frame.maxX > dividerBounds.minX - 40 {
+                return false
+            }
+            return abs(item.frame.minY - menuBarY) <= 24
         }
         .filter {
             !dividerWindowIDs.contains($0.windowID)
@@ -268,7 +281,7 @@ final class MenuBarLayoutModel {
                 itemsBySection: [:],
                 controlItems: [:],
                 allItems: [],
-                issue: AXIsProcessTrusted() ? .noItemsFound : .needsAccessibility
+                issue: PermissionManager.isGranted(.accessibility) ? .noItemsFound : .needsAccessibility
             )
             return
         }

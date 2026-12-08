@@ -8,6 +8,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     private var singlePaneWindows: [SinglePaneWindowController] = []
     private var statusItem: NSStatusItem?
     private var appliedMenuLanguage: AppLanguage = AppSettings.shared.language
+    private var memoryPressureSource: DispatchSourceMemoryPressure?
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         Self.shared = self
@@ -65,6 +66,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         }
         updateStatusItemVisibility()
         AppUpdater.shared.start()
+        installMemoryPressureResponder()
+    }
+
+    private func installMemoryPressureResponder() {
+        let source = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
+        source.setEventHandler { [weak self] in
+            guard self != nil else { return }
+            FileThumbnailLoader.clearCache()
+            ClipboardImageThumbnailCache.clear()
+            CodeHighlighter.shared.releaseIdleContext()
+            FolderSizeCalculator.shared.pruneExpired()
+            if MenuBarController.shared.iceBarPanel?.isVisible != true {
+                MenuBarItemImageCache.shared.clear()
+            }
+            DebugLog.info("Memory", "Flushed caches in response to macOS memory pressure")
+        }
+        source.resume()
+        memoryPressureSource = source
     }
 
     func applicationOpenUntitledFile(_ sender: NSApplication) -> Bool {
@@ -132,6 +151,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         FinderRightClickMenu.shared.stop()
         DesktopWidgetsController.shared.hideAll(restoreDesktopIconsSync: true)
         AppUpdater.shared.shutdown()
+        memoryPressureSource?.cancel()
+        memoryPressureSource = nil
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {

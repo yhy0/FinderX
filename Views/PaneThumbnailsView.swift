@@ -5,10 +5,14 @@ import AppKit
 enum FileThumbnailLoader {
     private static let cache: NSCache<NSString, NSImage> = {
         let cache = NSCache<NSString, NSImage>()
-        cache.countLimit = 160
-        cache.totalCostLimit = 48 * 1024 * 1024
+        cache.countLimit = 80
+        cache.totalCostLimit = 12 * 1024 * 1024
         return cache
     }()
+
+    static func clearCache() {
+        cache.removeAllObjects()
+    }
 
     static func load(_ item: FileItem, edge: CGFloat, scale: CGFloat, into display: @escaping (NSImage) -> Void) -> (() -> Void)? {
         let icon = NSWorkspace.shared.icon(forFile: item.url.path)

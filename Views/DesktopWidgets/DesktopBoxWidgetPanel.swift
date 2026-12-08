@@ -50,7 +50,7 @@ final class DesktopBoxWidgetPanel: DesktopWidgetBasePanel, NSTableViewDataSource
     private var allItems: [FileItem] = []
     private var visibleItems: [FileItem] = []
     private var filterKind: FilterKind = .all
-    private var isCollapsed = false
+    private var isCollapsed = AppStorage.desktopBoxCollapsed
     private let expandedHeight: CGFloat = 340
     private let collapsedHeight: CGFloat = 46
 
@@ -393,6 +393,7 @@ final class DesktopBoxWidgetPanel: DesktopWidgetBasePanel, NSTableViewDataSource
 
     @objc private func toggleCollapse() {
         isCollapsed.toggle()
+        AppStorage.desktopBoxCollapsed = isCollapsed
         bodyContainer.isHidden = isCollapsed
         collapseButton.image = NSImage(systemSymbolName: isCollapsed ? "chevron.down" : "chevron.up", accessibilityDescription: nil)
         let targetHeight = isCollapsed ? collapsedHeight : expandedHeight

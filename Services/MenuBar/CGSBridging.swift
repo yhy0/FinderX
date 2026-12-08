@@ -11,7 +11,6 @@
 import ApplicationServices
 import CoreGraphics
 import Foundation
-import OSLog
 
 // MARK: - Bridged Types
 
@@ -218,9 +217,7 @@ enum MenuBarBridging {
         // back to the public window list filtered by the status window level.
         let fallback = statusLevelWindowList()
         if !fallback.isEmpty {
-            MenuBarLogger.bridging.info(
-                "Menu bar window list fell back to CGWindowList (\(fallback.count) windows)"
-            )
+            DebugLog.info("MenuBar.Bridging", "Menu bar window list fell back to CGWindowList (\(fallback.count) windows)")
         }
         return fallback
     }
@@ -253,7 +250,7 @@ enum MenuBarBridging {
 
     /// Returns a list of window IDs filtered by the given options.
     static func getWindowList(option: WindowListOption = []) -> [CGWindowID] {
-        MenuBarLogger.bridging.debug("getWindowList option=\(option.rawValue)")
+        DebugLog.info("MenuBar.Bridging", "getWindowList option=\(option.rawValue)")
         let list: [CGWindowID]
         if option.contains(.menuBarItems) {
             list = option.contains(.onScreen) ? getOnScreenMenuBarWindowList() : getMenuBarWindowList()
