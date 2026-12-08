@@ -84,9 +84,10 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate 
         userTouchedIDs.removeAll()
         checkedItemIDs.removeAll()
         scanningCategoryTitle = JunkCategory.appCaches.title
-        // Immediately show the live two-pane results UI with all 6 categories instead of blocking on a spinner card!
+        // Immediately show the live two-pane results UI with all categories instead of blocking on a spinner card!
         let initialEmpty = JunkScanReport(
             categories: JunkCategory.allCases.map { JunkCategorySummary(category: $0, items: []) },
+            skippedRunningApps: [],
             scannedAt: Date()
         )
         self.report = initialEmpty
@@ -528,20 +529,30 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate 
         let checkedBytes = checked.reduce(Int64(0)) { $0 + $1.bytes }
         let totalBytes = allItems.reduce(Int64(0)) { $0 + $1.bytes }
 
+        let skippedApps = report?.skippedRunningApps ?? []
+        let skippedSuffix: String
+        if skippedApps.isEmpty {
+            skippedSuffix = ""
+        } else {
+            let preview = skippedApps.prefix(4).joined(separator: ", ")
+            let more = skippedApps.count > 4 ? " +\(skippedApps.count - 4)" : ""
+            skippedSuffix = L(" · 已保护运行中：\(preview)\(more)", " · Protected running: \(preview)\(more)")
+        }
+
         if isScanning {
             summaryLabel.stringValue = L(
-                "正在扫描：\(scanningCategoryTitle) · 已发现 \(allItems.count) 项（\(FileItem.formattedSize(totalBytes))）",
-                "Scanning: \(scanningCategoryTitle) · Found \(allItems.count) items (\(FileItem.formattedSize(totalBytes)))"
+                "正在扫描：\(scanningCategoryTitle) · 已发现 \(allItems.count) 项（\(FileItem.formattedSize(totalBytes))）\(skippedSuffix)",
+                "Scanning: \(scanningCategoryTitle) · Found \(allItems.count) items (\(FileItem.formattedSize(totalBytes)))\(skippedSuffix)"
             )
         } else if checked.isEmpty {
             summaryLabel.stringValue = L(
-                "共发现 \(allItems.count) 项（\(FileItem.formattedSize(totalBytes))）· 请勾选要清理的项目",
-                "Found \(allItems.count) items (\(FileItem.formattedSize(totalBytes))) · Check items to clean"
+                "共发现 \(allItems.count) 项（\(FileItem.formattedSize(totalBytes))）· 请勾选要清理的项目\(skippedSuffix)",
+                "Found \(allItems.count) items (\(FileItem.formattedSize(totalBytes))) · Check items to clean\(skippedSuffix)"
             )
         } else {
             summaryLabel.stringValue = L(
-                "已勾选 \(checked.count) 项 · 预计释放 \(FileItem.formattedSize(checkedBytes))（总发现 \(FileItem.formattedSize(totalBytes))）",
-                "\(checked.count) selected · ~\(FileItem.formattedSize(checkedBytes)) to free (of \(FileItem.formattedSize(totalBytes)))"
+                "已勾选 \(checked.count) 项 · 预计释放 \(FileItem.formattedSize(checkedBytes))（总发现 \(FileItem.formattedSize(totalBytes))）\(skippedSuffix)",
+                "\(checked.count) selected · ~\(FileItem.formattedSize(checkedBytes)) to free (of \(FileItem.formattedSize(totalBytes)))\(skippedSuffix)"
             )
         }
         clearChecksBtn.isHidden = checked.isEmpty || isScanning
