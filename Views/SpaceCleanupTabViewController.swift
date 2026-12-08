@@ -86,6 +86,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         case spaceAnalysis = 2
         case appUninstaller = 3
         case orphanLeftovers = 4
+        case startupItems = 5
     }
 
     // Header controls (used in Space Analysis section)
@@ -115,7 +116,8 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
             L("垃圾清理", "Junk Cleanup"),
             L("空间分析", "Space Analysis"),
             L("应用卸载", "Uninstall Apps"),
-            L("已删应用残留", "Orphan Leftovers")
+            L("已删应用残留", "Orphan Leftovers"),
+            L("启动项", "Startup Items")
         ]
     }
 
@@ -146,6 +148,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
     private let buildPreviewView = SpaceBuildContentsPreviewView()
     private var appUninstallerView: AppUninstallerView?
     private var orphanLeftoversView: OrphanLeftoversView?
+    private var startupItemsView: StartupItemsView?
     private var systemStatusView: SystemStatusDashboardView?
 
     // Contextual action toolbar (positioned above table)
@@ -179,6 +182,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
     private var isSpaceAnalysisTab: Bool { activeSection == .spaceAnalysis }
     private var isAppUninstallerTab: Bool { activeSection == .appUninstaller }
     private var isOrphanLeftoversTab: Bool { activeSection == .orphanLeftovers }
+    private var isStartupItemsTab: Bool { activeSection == .startupItems }
     private var isSystemStatusTab: Bool { activeSection == .systemStatus }
 
     private var category: DirectorySpaceReport.Category {
@@ -247,6 +251,10 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
             if let v = self.orphanLeftoversView, !v.isScanning {
                 v.removeFromSuperview()
                 self.orphanLeftoversView = nil
+            }
+            if let v = self.startupItemsView, !v.isScanning {
+                v.removeFromSuperview()
+                self.startupItemsView = nil
             }
             if let v = self.systemStatusView {
                 v.stopMonitoring()
@@ -569,6 +577,9 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         case .junkCleanup: _ = ensureJunkCleanupView()
         case .appUninstaller: _ = ensureAppUninstallerView()
         case .orphanLeftovers: _ = ensureOrphanLeftoversView()
+        case .startupItems:
+            let v = ensureStartupItemsView()
+            v.ensureLoaded()
         case .spaceAnalysis: break
         }
     }
@@ -627,6 +638,21 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         }
         pinSectionView(v)
         orphanLeftoversView = v
+        return v
+    }
+
+    @discardableResult
+    private func ensureStartupItemsView() -> StartupItemsView {
+        if let existing = startupItemsView { return existing }
+        let v = StartupItemsView()
+        v.isHidden = !isStartupItemsTab
+        v.onOpenInNewTab = { [weak self] dir, sel in self?.onOpenInWorkspace?(dir, sel) }
+        v.onOperationCompleted = { [weak self] msg in
+            self?.spaceAnalysis.recordTrashFeedback(msg)
+            self?.refreshUI()
+        }
+        pinSectionView(v)
+        startupItemsView = v
         return v
     }
 
@@ -1043,6 +1069,12 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
                 "Finds ~/Library and hidden ~/ leftovers from removed apps (system & dev tools protected; right-click to ignore)."
             )
             reasonBanner.textColor = .secondaryLabelColor
+        } else if isStartupItemsTab {
+            reasonBanner.stringValue = L(
+                "统一管理用户/系统级 LaunchAgents、LaunchDaemons 与应用内嵌登录项，实时显示运行 PID/内存与失效残留，支持空格预览 plist 与一键启停。",
+                "Manage user/system LaunchAgents, LaunchDaemons & embedded Login Items with live PID/memory, broken item detection, and Spacebar plist preview."
+            )
+            reasonBanner.textColor = .secondaryLabelColor
         } else if isSystemStatusTab {
             reasonBanner.stringValue = L(
                 "实时监测 CPU 每核负载、GPU、内存压力、磁盘读写与硬盘健康、网络、电池健康、风扇转速与完整进程列表（点击磁盘卡片可查看 S.M.A.R.T. 详情）。",
@@ -1066,6 +1098,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         junkCleanupView?.isHidden = !isJunkCleanupTab
         appUninstallerView?.isHidden = !isAppUninstallerTab
         orphanLeftoversView?.isHidden = !isOrphanLeftoversTab
+        startupItemsView?.isHidden = !isStartupItemsTab
         systemStatusView?.isHidden = !isSystemStatusTab
 
         let showSpaceIdle = isSpaceAnalysisTab && !hasSpaceDataOrScanning
@@ -1254,6 +1287,10 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
             else { v.rescan() }
             return
         }
+        if isStartupItemsTab {
+            ensureStartupItemsView().rescan()
+            return
+        }
         if spaceAnalysis.isScanning {
             spaceAnalysis.stop()
         } else {
@@ -1305,6 +1342,10 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
             let v = ensureOrphanLeftoversView()
             v.ensureLoaded()
             v.applySearchFilter(filterText)
+        } else if isStartupItemsTab {
+            let v = ensureStartupItemsView()
+            v.ensureLoaded()
+            v.applySearchFilter(filterText)
         }
         refreshUI()
         onSelectionChanged?()
@@ -1319,6 +1360,8 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
             activeView = ensureAppUninstallerView()
         case .orphanLeftovers:
             activeView = ensureOrphanLeftoversView()
+        case .startupItems:
+            activeView = ensureStartupItemsView()
         case .systemStatus:
             activeView = ensureSystemStatusView()
         }
@@ -1352,6 +1395,8 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
             appUninstallerView?.applySearchFilter(filterText)
         } else if isOrphanLeftoversTab {
             orphanLeftoversView?.applySearchFilter(filterText)
+        } else if isStartupItemsTab {
+            startupItemsView?.applySearchFilter(filterText)
         } else if isSystemStatusTab {
             systemStatusView?.applySearchFilter(filterText)
         } else {
@@ -1523,6 +1568,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         junkCleanupView?.syncRowHeight()
         appUninstallerView?.syncRowHeight()
         orphanLeftoversView?.syncRowHeight()
+        startupItemsView?.syncRowHeight()
         systemStatusView?.syncRowHeight()
         refreshUI()
     }

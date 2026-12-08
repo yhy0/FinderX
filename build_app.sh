@@ -9,7 +9,7 @@ SDK_PATH="$(xcrun --show-sdk-path)"
 ARCH="$(uname -m)"
 EXACT_TAG="$(git -C "$PROJECT_DIR" describe --tags --exact-match --match 'v[0-9]*' 2>/dev/null || true)"
 APP_VERSION="${APP_VERSION:-${EXACT_TAG#v}}"
-APP_VERSION="${APP_VERSION:-0.4.0}"
+APP_VERSION="${APP_VERSION:-0.4.1}"
 UNIVERSAL="${UNIVERSAL:-0}"
 ICON_SRC="$PROJECT_DIR/Resources/AppIcon.png"
 QL_NAME="FinderXQuickLookPreview"
@@ -100,7 +100,7 @@ else
     echo "Building $DISPLAY_NAME v${APP_VERSION} (native $ARCH release)..."
 fi
 
-compile_binary "$APP_BUNDLE/Contents/MacOS/$EXEC_NAME" -framework WebKit -framework Security -framework FinderSync -framework IOKit -I "$PROJECT_DIR/CArchive" -I "$PROJECT_DIR/CNVMeSMART" -larchive "${SWIFT_FILES[@]}"
+compile_binary "$APP_BUNDLE/Contents/MacOS/$EXEC_NAME" -framework WebKit -framework Security -framework ServiceManagement -framework FinderSync -framework IOKit -I "$PROJECT_DIR/CArchive" -I "$PROJECT_DIR/CNVMeSMART" -larchive "${SWIFT_FILES[@]}"
 mkdir -p "$APP_BUNDLE/Contents/Helpers"
 clang -O2 -arch "$ARCH" -mmacosx-version-min=13.0 -isysroot "$SDK_PATH" -framework CoreFoundation -framework IOKit -I "$PROJECT_DIR/CNVMeSMART" "$PROJECT_DIR/CNVMeSMART/fan_helper.c" -o "$APP_BUNDLE/Contents/Helpers/FinderXFanHelper"
 compile_binary "$QL_BUNDLE/Contents/MacOS/$QL_NAME" -module-name "$QL_NAME" "${EXTENSION_ARGS[@]}" \
@@ -227,7 +227,10 @@ if [[ -z "${SIGNING_IDENTITY:-}" ]]; then
 fi
 SIGNING_OPTIONS=(--force --sign "$SIGNING_IDENTITY")
 if [[ "$SIGNING_IDENTITY" != "-" ]]; then
-    SIGNING_OPTIONS+=(--options runtime --timestamp)
+    SIGNING_OPTIONS+=(--options runtime)
+    if [[ "$SIGNING_IDENTITY" == Developer\ ID\ Application* ]]; then
+        SIGNING_OPTIONS+=(--timestamp)
+    fi
 fi
 codesign "${SIGNING_OPTIONS[@]}" --entitlements "$QL_SOURCE/Preview.entitlements" "$QL_BUNDLE"
 codesign "${SIGNING_OPTIONS[@]}" --entitlements "$QL_SOURCE/Preview.entitlements" "$MD_BUNDLE"
