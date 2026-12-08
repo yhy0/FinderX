@@ -797,10 +797,16 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
         }()
         fanControlPopover = popover
         popover.contentViewController = controller
-        popover.show(relativeTo: fanCard.bounds, of: fanCard, preferredEdge: .minY)
+        controller.onPreferredSizeChanged = { [weak popover] size in
+            guard let popover else { return }
+            if abs(popover.contentSize.height - size.height) > 1 || abs(popover.contentSize.width - size.width) > 1 {
+                popover.contentSize = size
+            }
+        }
         if let snap = latestSnapshot {
             controller.update(snapshot: snap)
         }
+        popover.show(relativeTo: fanCard.bounds, of: fanCard, preferredEdge: .minY)
     }
 
     private func buildProcessContextMenu(for proc: SystemProcessUsage) -> NSMenu {
@@ -1243,10 +1249,13 @@ private final class FanControlPopoverController: NSViewController {
     private let authButton = SpacePillButton(title: L("授权控速", "Authorize"), symbol: "lock.open.fill", tone: .accent)
     private let footerNoteLabel = NSTextField(wrappingLabelWithString: "")
 
+    var onPreferredSizeChanged: ((NSSize) -> Void)?
     private var fanViews: [(title: NSTextField, rpm: NSTextField, bar: VolumeCapacityBar, meta: NSTextField)] = []
+    private var lastFittedHeight: CGFloat = 0
 
     override func loadView() {
-        let root = NSView(frame: NSRect(x: 0, y: 0, width: 344, height: 280))
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: 344, height: 220))
+        root.translatesAutoresizingMaskIntoConstraints = false
         self.view = root
         setupUI()
     }
@@ -1314,10 +1323,12 @@ private final class FanControlPopoverController: NSViewController {
         mainStack.orientation = .vertical
         mainStack.alignment = .leading
         mainStack.spacing = 10
+        mainStack.detachesHiddenViews = true
         mainStack.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(mainStack)
 
         NSLayoutConstraint.activate([
+            view.widthAnchor.constraint(equalToConstant: 344),
             mainStack.topAnchor.constraint(equalTo: view.topAnchor, constant: 14),
             mainStack.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -14),
             mainStack.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
@@ -1379,6 +1390,17 @@ private final class FanControlPopoverController: NSViewController {
         if let msg = s.fanControlStatusMessage, !msg.isEmpty {
             footerNoteLabel.stringValue = msg
         }
+        updatePreferredHeight()
+    }
+
+    private func updatePreferredHeight() {
+        view.layoutSubtreeIfNeeded()
+        let fitted = ceil(view.fittingSize.height)
+        guard fitted > 80, abs(fitted - lastFittedHeight) > 1 else { return }
+        lastFittedHeight = fitted
+        let target = NSSize(width: 344, height: fitted)
+        preferredContentSize = target
+        onPreferredSizeChanged?(target)
     }
 
     private func rebuildFanRowsIfNeeded(count: Int) {

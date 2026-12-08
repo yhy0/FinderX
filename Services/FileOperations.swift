@@ -196,6 +196,40 @@ enum FileOperations {
         return request
     }
 
+    private static let pastedImageDateFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.dateFormat = "yyyy-MM-dd HH.mm.ss"
+        return df
+    }()
+
+    /// Pastes raw image data (e.g. screenshot or copied image) from NSPasteboard directly into a folder as a PNG file.
+    @MainActor
+    static func pasteImageFromClipboard(into directory: URL, clipboard: FileClipboard) throws -> URL? {
+        guard let pngData = clipboard.pasteboardImageData() else { return nil }
+        let stamp = pastedImageDateFormatter.string(from: Date())
+        let baseName = L("剪贴板图片 \(stamp)", "Pasted Image \(stamp)")
+        let initialURL = directory.appendingPathComponent("\(baseName).png")
+        let destination = uniqueURL(for: initialURL)
+        try pngData.write(to: destination, options: .atomic)
+        notifyChange(in: directory)
+        return destination
+    }
+
+    private static func uniqueURL(for url: URL) -> URL {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: url.path) else { return url }
+        let dir = url.deletingLastPathComponent()
+        let stem = url.deletingPathExtension().lastPathComponent
+        let ext = url.pathExtension
+        for idx in 2...999 {
+            let candidate = dir.appendingPathComponent(ext.isEmpty ? "\(stem) \(idx)" : "\(stem) \(idx).\(ext)")
+            if !fm.fileExists(atPath: candidate.path) {
+                return candidate
+            }
+        }
+        return dir.appendingPathComponent("\(stem)-\(UUID().uuidString.prefix(6)).\(ext)")
+    }
+
     @MainActor
     @discardableResult
     static func runTransfer(

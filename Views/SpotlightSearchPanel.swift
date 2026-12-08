@@ -60,7 +60,7 @@ final class SpotlightSearchPanel: NSPanel,
     private var unreadableFolders = 0
 
     private let backdrop = GlassSurfaceView()
-    private let searchField = NSSearchField()
+    private let searchField = FinderSearchField(style: .hero)
     private let scopePopup = NSPopUpButton()
     private let nameCheck = NSButton(checkboxWithTitle: "名称", target: nil, action: nil)
     private let contentCheck = NSButton(checkboxWithTitle: "内容", target: nil, action: nil)
@@ -222,8 +222,6 @@ final class SpotlightSearchPanel: NSPanel,
     private func setupUI() {
         contentView = backdrop
         searchField.delegate = self
-        searchField.controlSize = .large
-        searchField.font = .systemFont(ofSize: 16)
 
         scopePopup.target = self
         scopePopup.action = #selector(filterOptionsChanged)

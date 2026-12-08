@@ -25,6 +25,8 @@ let package = Package(
                 "CNVMeSMART",
                 "Resources/AppIcon.png",
                 "Resources/Preview.png",
+                "Resources/Preview-Clipboard.jpg",
+                "Resources/Preview-SystemStatus.jpg",
                 "Resources/FinderX.entitlements",
                 "Resources/zh_CN.lproj",
                 "Tests",

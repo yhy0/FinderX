@@ -39,7 +39,7 @@ enum MenuBarSettings {
     // MARK: - Master Switch
 
     static var enabled: Bool {
-        get { bool(forKey: Keys.enabled, defaultValue: false) }
+        get { bool(forKey: Keys.enabled, defaultValue: true) }
         set { defaults.set(newValue, forKey: Keys.enabled); notify() }
     }
 

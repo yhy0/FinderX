@@ -149,7 +149,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
     private let primaryModeBar = SpaceCategoryPillBar(titles: SpaceCleanupTabViewController.primarySectionTitles)
     private let categoryBar = SpaceCategoryPillBar(titles: SpaceCleanupTabViewController.spaceSubCategoryTitles)
     private let subModeRow = NSStackView()
-    private let filterField = NSSearchField()
+    private let filterField = FinderSearchField(style: .compact)
     private let reasonBanner = NSTextField(wrappingLabelWithString: "")
 
     // Space Analysis idle landing card (no auto-scan on entry)
@@ -407,13 +407,11 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
             self?.primarySectionChanged()
         }
 
-        filterField.controlSize = .small
         filterField.placeholderString = L("筛选路径或名称…", "Filter path or name…")
         filterField.delegate = self
         filterField.target = self
         filterField.action = #selector(filterChanged)
-        filterField.sendsSearchStringImmediately = true
-        filterField.widthAnchor.constraint(equalToConstant: 210).isActive = true
+        filterField.widthAnchor.constraint(equalToConstant: 220).isActive = true
 
         let primarySpacer = NSView()
         primarySpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)

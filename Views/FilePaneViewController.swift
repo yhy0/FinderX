@@ -255,7 +255,7 @@ final class FilePaneViewController: NSViewController,
     private let moreButton = NSButton()
     private let browsingButton = NSButton()
     private let spaceButton = NSButton()
-    private let filterField = NSSearchField()
+    private let filterField = FinderSearchField(style: .inline)
     private let navSeparator = NSBox()
 
     private let scrollView = NSScrollView()
@@ -339,9 +339,6 @@ final class FilePaneViewController: NSViewController,
             self.onActivate?(self)
         }
 
-        filterField.translatesAutoresizingMaskIntoConstraints = false
-        filterField.controlSize = .small
-        filterField.font = .systemFont(ofSize: 11)
         filterField.placeholderString = L("筛选文件名", "Filter by Name")
         filterField.delegate = self
         filterField.isHidden = true
@@ -1393,8 +1390,22 @@ final class FilePaneViewController: NSViewController,
     }
 
     func pasteIntoDirectory(_ directory: URL) {
-        guard let request = FileOperations.pasteRequest(into: directory, clipboard: .shared) else { return }
-        startTransfer(request)
+        if let request = FileOperations.pasteRequest(into: directory, clipboard: .shared) {
+            startTransfer(request)
+            return
+        }
+        do {
+            if let createdURL = try FileOperations.pasteImageFromClipboard(into: directory, clipboard: .shared) {
+                if directory.standardizedFileURL == currentDirectory {
+                    reloadFilesFromDisk(selecting: [createdURL])
+                } else {
+                    reloadFilesFromDisk()
+                }
+                showStatusToast(L("已粘贴图片：\(createdURL.lastPathComponent)", "Pasted Image: \(createdURL.lastPathComponent)"))
+            }
+        } catch {
+            showErrorAlert(title: L("粘贴图片失败", "Couldn’t Paste Image"), error: error)
+        }
     }
 
     @discardableResult
