@@ -399,8 +399,4 @@ final class MenuBarItemImageCache {
         lastAttemptKeys = []
         lastAttemptDate = .distantPast
     }
-
-    static var hasScreenRecordingPermission: Bool {
-        PermissionManager.isGranted(.screenRecording)
-    }
 }

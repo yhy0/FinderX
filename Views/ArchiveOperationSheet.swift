@@ -253,7 +253,7 @@ final class ArchiveOperationSheet: NSObject {
                     "Will extract only the \(selectedEntryPaths.count) selected archive entries"
                 )
             } else {
-                passwordHint.stringValue = ArchivePasswordPreferences.shared.autoTryPasswordBook
+                passwordHint.stringValue = ArchivePasswords.autoTryPasswordBook
                     ? L("已开启自动尝试密码本，留空时会自动匹配钥匙串中的常用密码", "Auto-try password book is enabled for encrypted archives")
                     : L("仅使用上方输入的密码（未开启自动尝试密码本）", "Uses only the password entered above")
             }

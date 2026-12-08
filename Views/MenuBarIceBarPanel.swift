@@ -19,7 +19,7 @@ final class IceBarPanel: NSPanel {
         return Date().timeIntervalSince(date) < 0.25
     }
 
-    private let containerView = IceBarContainerView()
+    private let containerView = AppearanceAwareView()
     private let glassView = GlassSurfaceView()
     private let scrollView = NSScrollView()
     private let itemsStack = NSStackView()
@@ -326,15 +326,6 @@ final class IceBarPanel: NSPanel {
     private func removeOutsideClickMonitor() {
         outsideClickMonitor?.stop()
         outsideClickMonitor = nil
-    }
-}
-
-private final class IceBarContainerView: NSView {
-    var onAppearanceChanged: (() -> Void)?
-
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        onAppearanceChanged?()
     }
 }
 

@@ -749,14 +749,4 @@ final class AppSettings {
     private func notifyChanged() {
         NotificationCenter.default.post(name: .appSettingsDidChange, object: nil)
     }
-
-    // MARK: - Full Disk Access Check (delegated to PermissionManager)
-
-    func hasFullDiskAccess() -> Bool {
-        PermissionManager.isGranted(.fullDiskAccess)
-    }
-
-    func openFullDiskAccessSettings() {
-        PermissionManager.openSettings(for: .fullDiskAccess)
-    }
 }

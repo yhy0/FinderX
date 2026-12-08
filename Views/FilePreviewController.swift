@@ -29,11 +29,18 @@ final class FilePreviewController: NSObject, @preconcurrency QLPreviewPanelDataS
     private var selection = PreviewSelection([])
     private var generation = 0
     private weak var sourceWindow: NSWindow?
-    private lazy var codePanel = CodePreviewPanel()
+    private var codePanel: CodePreviewPanel?
+
+    private func ensureCodePanel() -> CodePreviewPanel {
+        if let codePanel { return codePanel }
+        let created = CodePreviewPanel()
+        codePanel = created
+        return created
+    }
 
     func isPreviewWindow(_ window: NSWindow?, openedFrom source: NSWindow) -> Bool {
         guard sourceWindow === source, let window else { return false }
-        if window === codePanel { return true }
+        if let codePanel, window === codePanel { return true }
         return (window as? QLPreviewPanel)?.dataSource === self
     }
 
@@ -43,11 +50,14 @@ final class FilePreviewController: NSObject, @preconcurrency QLPreviewPanelDataS
 
         let native = QLPreviewPanel.sharedPreviewPanelExists() ? QLPreviewPanel.shared() : nil
         let nativeVisible = native?.isVisible == true && native?.dataSource === self
-        let shouldClose = next.shouldClose(previous: selection, isVisible: codePanel.isVisible || nativeVisible)
+        let codeVisible = codePanel?.isVisible == true
+        let shouldClose = next.shouldClose(previous: selection, isVisible: codeVisible || nativeVisible)
         generation += 1
 
         if shouldClose {
-            codePanel.orderOut(nil)
+            codePanel?.orderOut(nil)
+            codePanel = nil
+            CodeHighlighter.shared.releaseIdleContext()
             if nativeVisible { native?.orderOut(nil) }
             return
         }
@@ -56,13 +66,15 @@ final class FilePreviewController: NSObject, @preconcurrency QLPreviewPanelDataS
         sourceWindow = window
         if let (file, format) = next.renderedDocument {
             if nativeVisible { native?.orderOut(nil) }
-            codePanel.showRenderedPreview(file, format: format) { [weak self] in
+            let panel = ensureCodePanel()
+            panel.showRenderedPreview(file, format: format) { [weak self] in
                 self?.loadSource(from: file, language: format.sourceLanguage, usesSystemFallback: false)
             }
             presentCodePanel(for: file, relativeTo: window)
         } else if let file = next.urls.first, let language = next.codeLanguage {
             if nativeVisible { native?.orderOut(nil) }
-            codePanel.showLoading(language: language)
+            let panel = ensureCodePanel()
+            panel.showLoading(language: language)
             presentCodePanel(for: file, relativeTo: window)
             loadSource(from: file, language: language, usesSystemFallback: true)
         } else {
@@ -71,17 +83,18 @@ final class FilePreviewController: NSObject, @preconcurrency QLPreviewPanelDataS
     }
 
     private func presentCodePanel(for file: URL, relativeTo window: NSWindow?) {
-        codePanel.title = file.lastPathComponent
-        if !codePanel.isVisible {
+        let panel = ensureCodePanel()
+        panel.title = file.lastPathComponent
+        if !panel.isVisible {
             if let window {
-                let x = window.frame.midX - codePanel.frame.width / 2
-                let y = window.frame.midY - codePanel.frame.height / 2
-                codePanel.setFrameOrigin(NSPoint(x: x, y: y))
+                let x = window.frame.midX - panel.frame.width / 2
+                let y = window.frame.midY - panel.frame.height / 2
+                panel.setFrameOrigin(NSPoint(x: x, y: y))
             } else {
-                codePanel.center()
+                panel.center()
             }
         }
-        codePanel.makeKeyAndOrderFront(nil)
+        panel.makeKeyAndOrderFront(nil)
     }
 
     private func loadSource(from file: URL, language: CodeLanguage, usesSystemFallback: Bool) {
@@ -90,20 +103,22 @@ final class FilePreviewController: NSObject, @preconcurrency QLPreviewPanelDataS
             let document = try? CodeDocument.read(file, language: language)
             let tokens = document.map { CodeHighlighter.shared.tokens(for: $0) } ?? []
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.generation == request, self.codePanel.isVisible else { return }
+                guard let self, self.generation == request, let panel = self.codePanel, panel.isVisible else { return }
                 if let document {
-                    self.codePanel.render(document, tokens: tokens)
+                    panel.render(document, tokens: tokens)
                 } else if usesSystemFallback {
                     self.showSystemPreview()
                 } else {
-                    self.codePanel.showUnavailableSource()
+                    panel.showUnavailableSource()
                 }
             }
         }
     }
 
     private func showSystemPreview() {
-        codePanel.orderOut(nil)
+        codePanel?.orderOut(nil)
+        codePanel = nil
+        CodeHighlighter.shared.releaseIdleContext()
         guard let panel = QLPreviewPanel.shared() else { return }
         panel.dataSource = self
         panel.reloadData()
@@ -273,11 +288,15 @@ private final class CodePreviewPanel: NSPanel {
 
     override func orderOut(_ sender: Any?) {
         discardRenderedPreview()
+        textView.string = ""
+        CodeHighlighter.shared.releaseIdleContext()
         super.orderOut(sender)
     }
 
     override func close() {
         discardRenderedPreview()
+        textView.string = ""
+        CodeHighlighter.shared.releaseIdleContext()
         super.close()
     }
 

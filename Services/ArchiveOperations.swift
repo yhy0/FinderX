@@ -191,7 +191,7 @@ extension FileOperations {
                 if let explicitCandidates = request.candidatePasswords {
                     candidates = explicitCandidates
                 } else {
-                    let autoTry = ArchivePasswordPreferences.shared.autoTryPasswordBook
+                    let autoTry = ArchivePasswords.autoTryPasswordBook
                     let book = autoTry ? ((try? ArchivePasswords.readBook(.decryption)) ?? []) : []
                     candidates = ArchivePasswords.candidatePasswords(prioritized: request.password, book: book, autoTryBook: autoTry)
                 }
@@ -205,7 +205,7 @@ extension FileOperations {
                 )
                 if let matched = extracted.matchedPassword, !matched.isEmpty,
                    request.password == matched,
-                   ArchivePasswordPreferences.shared.autoSaveDecryptionPassword {
+                   ArchivePasswords.autoSaveDecryptionPassword {
                     try? ArchivePasswords.addToBook(matched, for: .decryption)
                 }
                 guard !(try fm.contentsOfDirectory(atPath: temp.path)).isEmpty else { throw ArchiveError.emptyExtraction }

@@ -63,13 +63,13 @@ final class FinderRightClickMenu {
         }
         waitingForTrust?.invalidate()
         waitingForTrust = nil
-        canReadFinderWindow = FinderMenuTarget.automationStatus(prompt: false) == noErr
+        canReadFinderWindow = PermissionManager.isGranted(.automation)
         if tap == nil { startTap() }
     }
 
     func requestFinderAutomation() {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let status = FinderMenuTarget.automationStatus(prompt: true)
+            let status = PermissionManager.finderAutomationStatus(prompt: true)
             DispatchQueue.main.async {
                 self?.refresh()
                 if status == errAEEventNotPermitted {
@@ -115,7 +115,7 @@ final class FinderRightClickMenu {
     private func shouldPass(_ type: CGEventType, _ event: CGEvent) -> Bool {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             pending = nil
-            if let tap, AXIsProcessTrusted() { CGEvent.tapEnable(tap: tap, enable: true) }
+            if let tap, PermissionManager.isGranted(.accessibility) { CGEvent.tapEnable(tap: tap, enable: true) }
             return true
         }
         guard event.getIntegerValueField(.eventSourceUserData) != Self.replayMarker else { return true }

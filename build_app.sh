@@ -63,8 +63,6 @@ compile_arch() {
         -target "${target_arch}-apple-macosx13.0" \
         -sdk "$SDK_PATH" \
         -framework AppKit \
-        -framework AVFoundation \
-        -framework CoreMedia \
         -framework ImageIO \
         -framework QuickLookUI \
         -framework QuickLookThumbnailing \

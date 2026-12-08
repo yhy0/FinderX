@@ -92,11 +92,6 @@ enum FinderMenuTarget {
         return isTrash(url) ? nil : url
     }
 
-    nonisolated static func automationStatus(prompt: Bool) -> OSStatus {
-        let finder = NSAppleEventDescriptor(bundleIdentifier: "com.apple.finder")
-        return AEDeterminePermissionToAutomateTarget(finder.aeDesc, typeWildCard, typeWildCard, prompt)
-    }
-
     static func process(at point: CGPoint) -> pid_t? {
         var hit: AXUIElement?
         guard AXUIElementCopyElementAtPosition(system, Float(point.x), Float(point.y), &hit) == .success, let hit else { return nil }

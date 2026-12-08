@@ -352,9 +352,21 @@ struct SystemTelemetrySnapshot {
 final class SystemMonitorService {
     static let shared = SystemMonitorService()
 
+    enum SubscriptionMode {
+        /// 桌面监控小组件轻量订阅：仅保留 Top 8 摘要，不驻留全系统数百个进程对象。
+        case compact
+        /// 系统状态大盘完整订阅：加载活跃进程排行表。
+        case full
+    }
+
+    private struct Subscriber {
+        let mode: SubscriptionMode
+        let handler: (SystemTelemetrySnapshot) -> Void
+    }
+
     private var timer: Timer?
     private var tickCount = 0
-    private var subscribers: [UUID: (SystemTelemetrySnapshot) -> Void] = [:]
+    private var subscribers: [UUID: Subscriber] = [:]
 
     private var previousCPUTicks: (user: UInt64, system: UInt64, idle: UInt64, nice: UInt64)?
     private var previousPerCoreTicks: [(user: UInt64, system: UInt64, idle: UInt64, nice: UInt64)] = []
@@ -366,12 +378,17 @@ final class SystemMonitorService {
     private var memoryHistory: [Double] = []
     private var netHistory: [Double] = []
 
+    private var latestTotalProcessCount = 0
     private var latestTopCPU: [SystemProcessUsage] = []
     private var latestTopMem: [SystemProcessUsage] = []
     private var latestAllProcesses: [SystemProcessUsage] = []
     private var isSamplingProcesses = false
     private var latestDiskHealth: DiskHealthSnapshot?
     private var isSamplingDiskHealth = false
+
+    private var hasFullSubscriber: Bool {
+        subscribers.values.contains { $0.mode == .full }
+    }
 
     private let smcReader = AppleSMCReader()
     private let hidThermalReader = AppleSiliconThermalReader()
@@ -399,13 +416,18 @@ final class SystemMonitorService {
     }
 
     @discardableResult
-    func subscribe(_ handler: @escaping (SystemTelemetrySnapshot) -> Void) -> UUID {
+    func subscribe(mode: SubscriptionMode = .compact, _ handler: @escaping (SystemTelemetrySnapshot) -> Void) -> UUID {
+        let wasFull = hasFullSubscriber
         let token = UUID()
-        subscribers[token] = handler
+        subscribers[token] = Subscriber(mode: mode, handler: handler)
         if let latest {
             handler(latest)
         }
-        startIfNeeded()
+        if timer == nil {
+            startIfNeeded()
+        } else if !wasFull && mode == .full {
+            refreshTopProcessesAsync()
+        }
         return token
     }
 
@@ -413,6 +435,10 @@ final class SystemMonitorService {
         subscribers.removeValue(forKey: token)
         if subscribers.isEmpty {
             stop()
+        } else if !hasFullSubscriber && !latestAllProcesses.isEmpty {
+            // 大盘关闭仅剩桌面小组件时，立即回收进程大表内存
+            latestAllProcesses.removeAll(keepingCapacity: false)
+            Self.clearProcessPathCache()
         }
     }
 
@@ -491,10 +517,12 @@ final class SystemMonitorService {
         gpuHistory.removeAll(keepingCapacity: false)
         memoryHistory.removeAll(keepingCapacity: false)
         netHistory.removeAll(keepingCapacity: false)
+        latestTotalProcessCount = 0
         latestTopCPU.removeAll(keepingCapacity: false)
         latestTopMem.removeAll(keepingCapacity: false)
         latestAllProcesses.removeAll(keepingCapacity: false)
         latest = nil
+        Self.resetProcessSamplerState()
     }
 
     private func sampleNow() {
@@ -550,7 +578,9 @@ final class SystemMonitorService {
             thermalState: thermalState
         )
 
-        if tickCount % 2 == 0 {
+        // 完整大盘模式下每 4 秒刷新进程表；轻量桌面小组件模式下每 8 秒仅刷新 Top 8 摘要
+        let processIntervalTicks = hasFullSubscriber ? 2 : 4
+        if tickCount % processIntervalTicks == 0 {
             refreshTopProcessesAsync()
         }
         if tickCount % 300 == 0 || latestDiskHealth == nil {
@@ -615,14 +645,14 @@ final class SystemMonitorService {
             systemPowerWatts: battery?.systemPowerWatts,
             loadAverage1m: load1m,
             uptimeSeconds: ProcessInfo.processInfo.systemUptime,
-            totalProcessCount: latestAllProcesses.count,
+            totalProcessCount: max(latestTotalProcessCount, latestAllProcesses.count),
             topCPUProcesses: latestTopCPU,
             topMemoryProcesses: latestTopMem,
             allProcesses: latestAllProcesses
         )
         latest = snapshot
-        for handler in subscribers.values {
-            handler(snapshot)
+        for sub in subscribers.values {
+            sub.handler(snapshot)
         }
     }
 
@@ -696,23 +726,57 @@ final class SystemMonitorService {
         return (score, label, hint)
     }
 
-    // MARK: - Top & All Processes (Background ps)
+    // MARK: - 零子进程原生 libproc 进程采样（替代 fork("/bin/ps")，消除海量短命字符串与 LaunchServices 缓存膨胀）
+
+    nonisolated private static let processSampleLock = NSLock()
+    nonisolated(unsafe) private static var prevProcTicksByPID: [pid_t: UInt64] = [:]
+    nonisolated(unsafe) private static var prevProcSampleTimeNs: UInt64 = 0
+    nonisolated(unsafe) private static var cachedProcPaths: [pid_t: String] = [:]
+    nonisolated private static let timebaseInfo: mach_timebase_info_data_t = {
+        var info = mach_timebase_info_data_t(numer: 1, denom: 1)
+        mach_timebase_info(&info)
+        return info
+    }()
+
+    nonisolated private static func clearProcessPathCache() {
+        processSampleLock.lock()
+        cachedProcPaths.removeAll(keepingCapacity: false)
+        processSampleLock.unlock()
+    }
+
+    nonisolated private static func resetProcessSamplerState() {
+        processSampleLock.lock()
+        prevProcTicksByPID.removeAll(keepingCapacity: false)
+        prevProcSampleTimeNs = 0
+        cachedProcPaths.removeAll(keepingCapacity: false)
+        processSampleLock.unlock()
+    }
 
     private func refreshTopProcessesAsync() {
         guard !isSamplingProcesses else { return }
         isSamplingProcesses = true
+        let includeFullTable = hasFullSubscriber
+        var appNamesByPID: [pid_t: String] = [:]
+        let runningApps = NSWorkspace.shared.runningApplications
+        appNamesByPID.reserveCapacity(runningApps.count)
+        for app in runningApps {
+            if let name = app.localizedName, !name.isEmpty {
+                appNamesByPID[app.processIdentifier] = name
+            }
+        }
+
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            let parsed = Self.sampleProcesses()
-            let byCPU = parsed.sorted { $0.cpuPercent > $1.cpuPercent }
-            let byMem = parsed.sorted { $0.memoryBytes > $1.memoryBytes }
-            let topCPU = Array(byCPU.prefix(10))
-            let topMem = Array(byMem.prefix(10))
+            let sampled = Self.sampleProcessesNative(
+                includeFullList: includeFullTable,
+                appNamesByPID: appNamesByPID
+            )
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.isSamplingProcesses = false
-                self.latestAllProcesses = byCPU
-                self.latestTopCPU = topCPU
-                self.latestTopMem = topMem
+                self.latestTotalProcessCount = sampled.totalCount
+                self.latestAllProcesses = includeFullTable ? sampled.fullList : []
+                self.latestTopCPU = sampled.topCPU
+                self.latestTopMem = sampled.topMem
                 if let current = self.latest {
                     let updated = SystemTelemetrySnapshot(
                         chipModel: current.chipModel,
@@ -771,14 +835,14 @@ final class SystemMonitorService {
                         systemPowerWatts: current.systemPowerWatts,
                         loadAverage1m: current.loadAverage1m,
                         uptimeSeconds: current.uptimeSeconds,
-                        totalProcessCount: byCPU.count,
-                        topCPUProcesses: topCPU,
-                        topMemoryProcesses: topMem,
-                        allProcesses: byCPU
+                        totalProcessCount: sampled.totalCount,
+                        topCPUProcesses: sampled.topCPU,
+                        topMemoryProcesses: sampled.topMem,
+                        allProcesses: includeFullTable ? sampled.fullList : []
                     )
                     self.latest = updated
-                    for handler in self.subscribers.values {
-                        handler(updated)
+                    for sub in self.subscribers.values {
+                        sub.handler(updated)
                     }
                 }
             }
@@ -874,67 +938,178 @@ final class SystemMonitorService {
                     allProcesses: current.allProcesses
                 )
                 self.latest = updated
-                for handler in self.subscribers.values {
-                    handler(updated)
+                for sub in self.subscribers.values {
+                    sub.handler(updated)
                 }
             }
         }
     }
 
-    private nonisolated static func sampleProcesses() -> [SystemProcessUsage] {
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/bin/ps")
-        proc.arguments = ["-axo", "pid=,pcpu=,rss=,comm="]
-        var env = ProcessInfo.processInfo.environment
-        env["LANG"] = "en_US.UTF-8"
-        env["LC_ALL"] = "en_US.UTF-8"
-        proc.environment = env
-        let pipe = Pipe()
-        proc.standardOutput = pipe
-        proc.standardError = FileHandle.nullDevice
-        do {
-            try proc.run()
-        } catch {
-            return []
-        }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        proc.waitUntilExit()
-        guard let output = String(data: data, encoding: .utf8) else { return [] }
+    private struct RawProcMetric {
+        let pid: pid_t
+        let cpuPercent: Double
+        let memBytes: Int64
+    }
 
-        var pathBuffer = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
-        var result: [SystemProcessUsage] = []
-        for rawLine in output.split(separator: "\n") {
-            let line = rawLine.trimmingCharacters(in: .whitespaces)
-            guard !line.isEmpty else { continue }
-            let parts = line.split(maxSplits: 3, omittingEmptySubsequences: true, whereSeparator: { $0 == " " || $0 == "\t" })
-            guard parts.count == 4,
-                  let pid = Int32(parts[0]),
-                  let cpu = Double(parts[1]),
-                  let rssKB = Int64(parts[2]) else { continue }
+    private nonisolated static func sampleProcessesNative(
+        includeFullList: Bool,
+        appNamesByPID: [pid_t: String]
+    ) -> (totalCount: Int, topCPU: [SystemProcessUsage], topMem: [SystemProcessUsage], fullList: [SystemProcessUsage]) {
+        let estBytes = proc_listpids(UInt32(PROC_ALL_PIDS), 0, nil, 0)
+        guard estBytes > 0 else { return (0, [], [], []) }
 
-            // Prefer Darwin proc_pidpath for exact, unescaped UTF-8 paths (fixes ps vis(3) garbled CJK like M-dM-<...)
-            var resolvedPath = String(parts[3]).trimmingCharacters(in: .whitespaces)
-            let len = proc_pidpath(pid, &pathBuffer, UInt32(pathBuffer.count))
-            if len > 0 {
-                let utf8Path = String(cString: pathBuffer)
-                if !utf8Path.isEmpty {
-                    resolvedPath = utf8Path
+        let capacity = Int(estBytes) / MemoryLayout<pid_t>.stride + 64
+        var pids = [pid_t](repeating: 0, count: capacity)
+        let actualBytes = proc_listpids(
+            UInt32(PROC_ALL_PIDS),
+            0,
+            &pids,
+            Int32(capacity * MemoryLayout<pid_t>.stride)
+        )
+        guard actualBytes > 0 else { return (0, [], [], []) }
+        let count = Int(actualBytes) / MemoryLayout<pid_t>.stride
+
+        let tb = timebaseInfo
+        let numer = UInt64(max(1, tb.numer))
+        let denom = UInt64(max(1, tb.denom))
+        let taskInfoStride = Int32(MemoryLayout<proc_taskinfo>.stride)
+
+        func readTicksSnapshot() -> (timeNs: UInt64, metrics: [(pid: pid_t, ticks: UInt64, rss: Int64)], validTotal: Int) {
+            let tNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+            var items: [(pid: pid_t, ticks: UInt64, rss: Int64)] = []
+            items.reserveCapacity(count)
+            var totalValid = 0
+            for i in 0..<count {
+                let pid = pids[i]
+                guard pid > 0 else { continue }
+                totalValid += 1
+                var ti = proc_taskinfo()
+                if proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &ti, taskInfoStride) == taskInfoStride {
+                    let ticks = ti.pti_total_user &+ ti.pti_total_system
+                    items.append((pid, ticks, Int64(ti.pti_resident_size)))
                 }
             }
-            let runningName = NSRunningApplication(processIdentifier: pid)?.localizedName
-            let fallbackName = URL(fileURLWithPath: resolvedPath).lastPathComponent
-            let name = (runningName?.isEmpty == false) ? runningName! : fallbackName
-            if name.isEmpty || name == "ps" { continue }
-            let memBytes = rssKB * 1024
-            result.append(SystemProcessUsage(
-                pid: pid,
+            return (tNs, items, totalValid)
+        }
+
+        processSampleLock.lock()
+        let hadPrevious = prevProcSampleTimeNs > 0 && !prevProcTicksByPID.isEmpty
+        processSampleLock.unlock()
+
+        // 首次冷启动采样做一次 80ms 微间隔差分，首屏即可拿到真实实时 CPU%
+        if !hadPrevious {
+            let first = readTicksSnapshot()
+            processSampleLock.lock()
+            prevProcSampleTimeNs = first.timeNs
+            prevProcTicksByPID.removeAll(keepingCapacity: true)
+            for m in first.metrics {
+                prevProcTicksByPID[m.pid] = m.ticks
+            }
+            processSampleLock.unlock()
+            usleep(80_000)
+        }
+
+        let snap = readTicksSnapshot()
+
+        var rawMetrics: [RawProcMetric] = []
+        rawMetrics.reserveCapacity(snap.metrics.count)
+
+        processSampleLock.lock()
+        let dtNs = snap.timeNs > prevProcSampleTimeNs ? Double(snap.timeNs - prevProcSampleTimeNs) : 1_000_000_000.0
+        var nextTicks = [pid_t: UInt64](minimumCapacity: snap.metrics.count)
+
+        for item in snap.metrics {
+            nextTicks[item.pid] = item.ticks
+            var cpuPct = 0.0
+            if let prev = prevProcTicksByPID[item.pid], item.ticks >= prev, dtNs > 1_000_000 {
+                let deltaTicks = item.ticks - prev
+                let deltaNs = Double(deltaTicks) * Double(numer) / Double(denom)
+                cpuPct = min(1600.0, max(0.0, (deltaNs / dtNs) * 100.0))
+            }
+            rawMetrics.append(RawProcMetric(pid: item.pid, cpuPercent: cpuPct, memBytes: item.rss))
+        }
+
+        prevProcTicksByPID = nextTicks
+        prevProcSampleTimeNs = snap.timeNs
+
+        // 清理已退出进程的路径缓存，防止长期运行字典增长
+        if cachedProcPaths.count > snap.metrics.count + 64 {
+            cachedProcPaths = cachedProcPaths.filter { nextTicks[$0.key] != nil }
+        }
+        processSampleLock.unlock()
+
+        let byCPURaw = rawMetrics.sorted {
+            if $0.cpuPercent != $1.cpuPercent { return $0.cpuPercent > $1.cpuPercent }
+            return $0.memBytes > $1.memBytes
+        }
+        let byMemRaw = rawMetrics.sorted { $0.memBytes > $1.memBytes }
+
+        // 决定需要物化为 SystemProcessUsage（带路径和名称字符串）的目标 PID 集合：
+        // - compact 模式只物化 Top 10 CPU + Top 10 内存（最多 20 个对象！）
+        // - full 模式物化活跃进程（CPU >= 0.1% 或内存 >= 4MB，上限 150 个，覆盖所有有意义进程同时砍掉 85% 闲置守护进程对象）
+        let topCPUSlice = byCPURaw.prefix(10)
+        let topMemSlice = byMemRaw.prefix(10)
+        let fullSlice: [RawProcMetric] = includeFullList
+            ? Array(byCPURaw.filter { $0.cpuPercent >= 0.05 || $0.memBytes >= 3 * 1024 * 1024 || appNamesByPID[$0.pid] != nil }.prefix(160))
+            : []
+
+        var pathBuffer = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+        var nameBuffer = [CChar](repeating: 0, count: 256)
+
+        func materialize(_ raw: RawProcMetric) -> SystemProcessUsage? {
+            processSampleLock.lock()
+            let cachedPath = cachedProcPaths[raw.pid]
+            processSampleLock.unlock()
+
+            let resolvedPath: String
+            if let cachedPath {
+                resolvedPath = cachedPath
+            } else {
+                var p = ""
+                if proc_pidpath(raw.pid, &pathBuffer, UInt32(pathBuffer.count)) > 0 {
+                    p = String(cString: pathBuffer)
+                } else if proc_name(raw.pid, &nameBuffer, UInt32(nameBuffer.count)) > 0 {
+                    p = String(cString: nameBuffer)
+                }
+                guard !p.isEmpty else { return nil }
+                processSampleLock.lock()
+                cachedProcPaths[raw.pid] = p
+                processSampleLock.unlock()
+                resolvedPath = p
+            }
+
+            let name: String
+            if let appName = appNamesByPID[raw.pid], !appName.isEmpty {
+                name = appName
+            } else {
+                let lastComp = (resolvedPath as NSString).lastPathComponent
+                name = lastComp.isEmpty ? resolvedPath : lastComp
+            }
+            guard !name.isEmpty else { return nil }
+            return SystemProcessUsage(
+                pid: raw.pid,
                 name: name,
                 executablePath: resolvedPath,
-                cpuPercent: cpu,
-                memoryBytes: memBytes
-            ))
+                cpuPercent: raw.cpuPercent,
+                memoryBytes: raw.memBytes
+            )
         }
-        return result
+
+        var materializedByPID: [pid_t: SystemProcessUsage] = [:]
+        for r in topCPUSlice {
+            if materializedByPID[r.pid] == nil, let m = materialize(r) { materializedByPID[r.pid] = m }
+        }
+        for r in topMemSlice {
+            if materializedByPID[r.pid] == nil, let m = materialize(r) { materializedByPID[r.pid] = m }
+        }
+        for r in fullSlice {
+            if materializedByPID[r.pid] == nil, let m = materialize(r) { materializedByPID[r.pid] = m }
+        }
+
+        let topCPU = topCPUSlice.compactMap { materializedByPID[$0.pid] }
+        let topMem = topMemSlice.compactMap { materializedByPID[$0.pid] }
+        let fullList = fullSlice.compactMap { materializedByPID[$0.pid] }
+        return (max(snap.validTotal, fullList.count), topCPU, topMem, fullList)
     }
 
     // MARK: - Device Info

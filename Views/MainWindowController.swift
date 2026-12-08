@@ -2,6 +2,7 @@ import AppKit
 import Foundation
 
 final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NSMenuDelegate {
+    var onWindowClosed: ((MainWindowController) -> Void)?
     private let rootSplitVC = NSSplitViewController()
     private let sidebarVC = SidebarViewController()
     private let workspaceInspector = WorkspaceInspector(dockMinimumWidth: 1310)
@@ -183,6 +184,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
     func windowWillClose(_ notification: Notification) {
         tabHostVC.persistSession()
         tabHostVC.stopBackgroundTasks()
+        onWindowClosed?(self)
     }
 
     private func setupToolbar() {

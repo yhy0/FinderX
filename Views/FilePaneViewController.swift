@@ -956,7 +956,14 @@ final class FilePaneViewController: NSViewController,
             hideFilterField()
             removeDirectoryObservation()
             stopVirtualQuery()
-            spaceAnalysis.leave(currentDirectory, discard: false)
+            FolderSizeCalculator.shared.cancelPending(under: currentDirectory)
+            spaceAnalysis.leave(currentDirectory, discard: true)
+            // 释放隐藏/后台面板持有的文件项与树节点数组，恢复可见时通过 DirectoryContents 自动重载
+            allItems.removeAll(keepingCapacity: false)
+            rootNodes.removeAll(keepingCapacity: false)
+            sortedNodes = nil
+            outlineView.reloadData()
+            thumbnails?.display([], selection: [], scrollToSelection: false)
         } else if case .directory(let url) = paneMode {
             startWatching(url: url)
             if browsingMode == .space { spaceAnalysis.open(url) }

@@ -2,10 +2,6 @@ import AppKit
 import Foundation
 import UniformTypeIdentifiers
 
-private final class SettingsPageView: NSView {
-    override var isFlipped: Bool { true }
-}
-
 @MainActor
 private final class MenuBarSettingsTabViewController: NSViewController {
     let managerView = MenuBarManagerView()
@@ -34,8 +30,15 @@ private final class MenuBarSettingsTabViewController: NSViewController {
     }
 }
 
-final class SettingsWindowController: NSWindowController {
-    static let shared = SettingsWindowController()
+@MainActor
+final class SettingsWindowController: NSWindowController, NSWindowDelegate {
+    private static var activeInstance: SettingsWindowController?
+    static var shared: SettingsWindowController {
+        if let existing = activeInstance { return existing }
+        let created = SettingsWindowController()
+        activeInstance = created
+        return created
+    }
     private let tabs = NSTabViewController()
 
     // Appearance (Material, Glass Translucency & Language)
@@ -112,6 +115,7 @@ final class SettingsWindowController: NSWindowController {
         window.center()
 
         super.init(window: window)
+        window.delegate = self
         setupUI()
         syncFromSettings()
         NotificationCenter.default.addObserver(
@@ -128,6 +132,15 @@ final class SettingsWindowController: NSWindowController {
 
     deinit {
         NotificationCenter.default.removeObserver(self)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        menuBarTabVC.managerView.stopMonitoring()
+        DispatchQueue.main.async {
+            if Self.activeInstance === self {
+                Self.activeInstance = nil
+            }
+        }
     }
 
     func showSettings() {
@@ -608,7 +621,7 @@ final class SettingsWindowController: NSWindowController {
         scroll.autohidesScrollers = true
         scroll.drawsBackground = false
         scroll.borderType = .noBorder
-        let document = SettingsPageView()
+        let document = FlippedDocumentView()
         document.translatesAutoresizingMaskIntoConstraints = false
         scroll.documentView = document
 
@@ -689,11 +702,11 @@ final class SettingsWindowController: NSWindowController {
     }
 
     @objc private func autoTryPasswordBookChanged() {
-        ArchivePasswordPreferences.shared.autoTryPasswordBook = (autoTryPasswordBookSwitch.state == .on)
+        ArchivePasswords.autoTryPasswordBook = (autoTryPasswordBookSwitch.state == .on)
     }
 
     @objc private func autoSaveDecryptionPasswordChanged() {
-        ArchivePasswordPreferences.shared.autoSaveDecryptionPassword = (autoSaveDecryptionPasswordSwitch.state == .on)
+        ArchivePasswords.autoSaveDecryptionPassword = (autoSaveDecryptionPasswordSwitch.state == .on)
     }
 
     @objc private func openPasswordBookClicked() {
@@ -807,8 +820,8 @@ final class SettingsWindowController: NSWindowController {
             : L("设为默认…", "Set as Default…")
         menuBarIconSwitch.state = s.showMenuBarIcon ? .on : .off
         singlePaneExternalSwitch.state = s.openExternalPathsInSinglePane ? .on : .off
-        autoTryPasswordBookSwitch.state = ArchivePasswordPreferences.shared.autoTryPasswordBook ? .on : .off
-        autoSaveDecryptionPasswordSwitch.state = ArchivePasswordPreferences.shared.autoSaveDecryptionPassword ? .on : .off
+        autoTryPasswordBookSwitch.state = ArchivePasswords.autoTryPasswordBook ? .on : .off
+        autoSaveDecryptionPasswordSwitch.state = ArchivePasswords.autoSaveDecryptionPassword ? .on : .off
         updateFinderRightClickStatus()
         finderSyncStatus.stringValue = PermissionManager.isGranted(.finderSync)
             ? L("状态：已在系统设置中启用", "Status: Enabled in System Settings")
@@ -1123,11 +1136,11 @@ final class SettingsWindowController: NSWindowController {
     }
 
     @objc private func openFDASettings() {
-        AppSettings.shared.openFullDiskAccessSettings()
+        PermissionManager.openSettings(for: .fullDiskAccess)
     }
 
     @objc private func refreshFDAStatus() {
-        let granted = AppSettings.shared.hasFullDiskAccess()
+        let granted = PermissionManager.isGranted(.fullDiskAccess)
         if granted {
             fdaStatusIcon.image = NSImage(systemSymbolName: "checkmark.circle.fill", accessibilityDescription: "Granted")
             fdaStatusIcon.contentTintColor = .systemGreen

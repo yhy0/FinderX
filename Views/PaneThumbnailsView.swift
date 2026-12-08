@@ -5,8 +5,8 @@ import AppKit
 enum FileThumbnailLoader {
     private static let cache: NSCache<NSString, NSImage> = {
         let cache = NSCache<NSString, NSImage>()
-        cache.countLimit = 80
-        cache.totalCostLimit = 12 * 1024 * 1024
+        cache.countLimit = 48
+        cache.totalCostLimit = 5 * 1024 * 1024
         return cache
     }()
 
@@ -208,15 +208,6 @@ final class PaneThumbnailsView: NSScrollView, NSCollectionViewDataSource, NSColl
     }
 }
 
-private final class ThumbnailCellView: NSView {
-    var onAppearanceChanged: (() -> Void)?
-
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        onAppearanceChanged?()
-    }
-}
-
 private final class ThumbnailCell: NSCollectionViewItem {
     static let identifier = NSUserInterfaceItemIdentifier("PaneThumbnail")
     private let thumbnail = NSImageView()
@@ -228,7 +219,7 @@ private final class ThumbnailCell: NSCollectionViewItem {
     }
 
     override func loadView() {
-        let root = ThumbnailCellView()
+        let root = AppearanceAwareView()
         root.wantsLayer = true
         root.layer?.cornerRadius = 6
         root.onAppearanceChanged = { [weak self] in

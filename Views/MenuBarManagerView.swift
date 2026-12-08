@@ -8,10 +8,6 @@ private extension NSPasteboard.PasteboardType {
     static let menuBarIdentityKey = NSPasteboard.PasteboardType("com.local.FinderX.menubar.identityKey")
 }
 
-private final class FlippedMenuBarDocumentView: NSView {
-    override var isFlipped: Bool { true }
-}
-
 // MARK: - 可拖拽菜单栏图标芯片（支持拖拽排序与右键一键切换分区）
 
 @MainActor
@@ -359,7 +355,7 @@ private final class MenuBarSectionStripView: NSView {
 @MainActor
 final class MenuBarManagerView: NSView {
     private let scrollView = NSScrollView()
-    private let documentView = FlippedMenuBarDocumentView()
+    private let documentView = FlippedDocumentView()
     private let mainStack = NSStackView()
 
     private let masterSwitch = NSSwitch()

@@ -79,7 +79,7 @@ final class SystemMonitorWidgetPanel: DesktopWidgetBasePanel {
 
     private let cpuTitleLabel = NSTextField(labelWithString: "CPU")
     private let cpuValueLabel = NSTextField(labelWithString: "—")
-    private let sparkline = CPUSparklineView()
+    private let sparkline = TelemetrySparklineView()
     private let gpuLineLabel = NSTextField(labelWithString: "")
 
     private let memTitleLabel = NSTextField(labelWithString: "")

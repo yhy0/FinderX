@@ -148,8 +148,8 @@ struct ClipboardItem: Identifiable, Equatable {
         return nil
     }
 
-    /// Downsampled thumbnail for card display (avoids decoding full 4K/5K Retina bitmaps into RAM).
-    func resolvedThumbnailImage(maxPixelSize: Int = 480) -> NSImage? {
+    /// 下采样缩略图匹配卡片真实显示尺寸（避免在内存中解码高分辨率大图，单张位图内存降低 ~70%）。
+    func resolvedThumbnailImage(maxPixelSize: Int = 260) -> NSImage? {
         guard kind == .image else { return nil }
         let cacheKey = "\(contentID)|\(maxPixelSize)"
         if let cached = ClipboardImageThumbnailCache.image(forKey: cacheKey) {
@@ -459,12 +459,12 @@ enum ClipboardQuickPasteModifier: Int, CaseIterable {
     }
 }
 
-/// Bounded in-memory thumbnail cache for clipboard image cards (avoids full-res Retina bitmap retention).
+/// 有界内存缩略图缓存（抽屉关闭时主动清空）。
 enum ClipboardImageThumbnailCache {
     private static let cache: NSCache<NSString, NSImage> = {
         let c = NSCache<NSString, NSImage>()
-        c.countLimit = 40
-        c.totalCostLimit = 10 * 1024 * 1024
+        c.countLimit = 24
+        c.totalCostLimit = 4 * 1024 * 1024
         return c
     }()
 

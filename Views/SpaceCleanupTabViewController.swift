@@ -67,26 +67,6 @@ private final class SpaceStatCardView: NSView {
     }
 }
 
-// MARK: - Custom Table for Keyboard & Context Menu
-
-private final class SpaceCleanupTableView: NSTableView {
-    var onKeyDown: ((NSEvent) -> Bool)?
-    var menuProvider: ((Int) -> NSMenu?)?
-
-    override func keyDown(with event: NSEvent) {
-        if onKeyDown?(event) != true { super.keyDown(with: event) }
-    }
-
-    override func menu(for event: NSEvent) -> NSMenu? {
-        window?.makeFirstResponder(self)
-        let row = row(at: convert(event.locationInWindow, from: nil))
-        if row >= 0, !selectedRowIndexes.contains(row) {
-            selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
-        }
-        return menuProvider?(row)
-    }
-}
-
 // MARK: - Full-Width Space & Cleanup Tab ViewController
 
 @MainActor
@@ -164,7 +144,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
     private let treemapView = SpaceTreemapView()
     private let tableCard = SpaceRoundedCardView(cornerRadius: 10, showsBorder: true)
     private let tableScroll = NSScrollView()
-    private let tableView = SpaceCleanupTableView()
+    private let tableView = ContextMenuTableView()
     private let buildPreviewView = SpaceBuildContentsPreviewView()
     private var appUninstallerView: AppUninstallerView?
     private var orphanLeftoversView: OrphanLeftoversView?
@@ -278,6 +258,11 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
                 v.stopMonitoring()
                 v.removeFromSuperview()
                 self.menuBarManagerView = nil
+            }
+            if let v = self.systemStatusView {
+                v.stopMonitoring()
+                v.removeFromSuperview()
+                self.systemStatusView = nil
             }
         }
     }
