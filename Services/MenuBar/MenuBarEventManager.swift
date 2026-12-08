@@ -2,35 +2,34 @@
 //  MenuBarEventManager.swift
 //  FinderX
 //
-//  Monitors mouse events (hover, click, scroll) to trigger show/hide
-//  of menu bar sections smoothly without false triggers on app menus
-//  or premature closing while moving into the floating Ice Bar.
+//  监听鼠标悬停、点击、滚轮与手动 Cmd+拖拽，准确识别多屏菜单栏空白区、
+//  右上角状态栏图标区、刘海区及左上角应用菜单区，杜绝误触发导致菜单栏乱跳。
 //
 
 import AppKit
 
 @MainActor
 final class MenuBarEventManager {
-    // MARK: - Monitors
+    // MARK: - 事件监听器
 
     private var mouseDownMonitor: UniversalEventMonitor?
+    private var mouseUpMonitor: UniversalEventMonitor?
     private var mouseDraggedMonitor: UniversalEventMonitor?
     private var mouseMovedMonitor: UniversalEventMonitor?
     private var scrollWheelMonitor: UniversalEventMonitor?
 
-    /// Hover detection state.
     private var hoverTask: Task<Void, Never>?
 
-    /// Scroll cooldown to prevent inertial momentum from toggling repeatedly.
     private var lastScrollTriggerDate = Date.distantPast
     private static let scrollCooldown: TimeInterval = 0.32
 
-    /// Debounce: only process mouseMoved after the mouse has been still
-    /// for this many seconds.
     private var mouseMovedDebounceTimer: Timer?
-    private static let mouseMovedDebounce: TimeInterval = 0.04
+    private static let mouseMovedDebounce: TimeInterval = 0.05
 
-    // MARK: - Start / Stop
+    /// 记录用户是否正在顶部菜单栏手动按住 ⌘ 拖拽图标，松手后自动刷新分区布局。
+    private var isUserCommandDraggingInMenuBar = false
+
+    // MARK: - 启停管理
 
     func start() {
         guard mouseDownMonitor == nil else { return }
@@ -41,14 +40,19 @@ final class MenuBarEventManager {
             return event
         }
 
+        mouseUpMonitor = UniversalEventMonitor(mask: .leftMouseUp) { [weak self] event in
+            self?.handleMouseUp(event)
+            return event
+        }
+
         mouseDraggedMonitor = UniversalEventMonitor(mask: .leftMouseDragged) { [weak self] event in
             self?.handleMouseDragged(event)
             return event
         }
 
-        mouseMovedMonitor = UniversalEventMonitor(mask: .mouseMoved) { [weak self] event in
+        mouseMovedMonitor = UniversalEventMonitor(mask: .mouseMoved) { [weak self] _ in
             self?.handleMouseMoved()
-            return event
+            return nil
         }
 
         scrollWheelMonitor = UniversalEventMonitor(mask: .scrollWheel) { [weak self] event in
@@ -56,7 +60,15 @@ final class MenuBarEventManager {
             return event
         }
 
+        // 注意：localMonitor 若返回 nil 会吞掉本应用内事件，mouseMoved 必须原样返回 event！
+        mouseMovedMonitor?.stop()
+        mouseMovedMonitor = UniversalEventMonitor(mask: .mouseMoved) { [weak self] event in
+            self?.handleMouseMoved()
+            return event
+        }
+
         mouseDownMonitor?.start()
+        mouseUpMonitor?.start()
         mouseDraggedMonitor?.start()
         mouseMovedMonitor?.start()
         scrollWheelMonitor?.start()
@@ -65,10 +77,12 @@ final class MenuBarEventManager {
     func stop() {
         DebugLog.info("MenuBar.EventManager", "Stopping event monitors")
         mouseDownMonitor?.stop()
+        mouseUpMonitor?.stop()
         mouseDraggedMonitor?.stop()
         mouseMovedMonitor?.stop()
         scrollWheelMonitor?.stop()
         mouseDownMonitor = nil
+        mouseUpMonitor = nil
         mouseDraggedMonitor = nil
         mouseMovedMonitor = nil
         scrollWheelMonitor = nil
@@ -76,23 +90,37 @@ final class MenuBarEventManager {
         hoverTask = nil
         mouseMovedDebounceTimer?.invalidate()
         mouseMovedDebounceTimer = nil
+        isUserCommandDraggingInMenuBar = false
     }
 
-    // MARK: - Handlers
+    // MARK: - 事件分发处理
 
     private func handleMouseDown(_ event: NSEvent) {
         guard MenuBarController.shared.isActive else { return }
         guard !MenuBarItemManager.shared.isMovingItem else { return }
 
-        let inMenuBar = isMouseInMenuBarArea
-        DebugLog.info("MenuBar.EventManager", "mouseDown type=\(event.type.rawValue) inMenuBar=\(inMenuBar)")
+        // 按住 ⌘ 点击准备手动拖拽菜单栏图标时，不触发点击展开/收起切换
+        if event.modifierFlags.contains(.command) {
+            return
+        }
 
-        // Handle show/hide on click in empty menu bar space.
+        let inMenuBar = isMouseInMenuBarArea
+
         if MenuBarSettings.showOnClick, inMenuBar, isMouseInsideEmptyMenuBarSpace {
+            // 若玻璃悬浮栏刚由外部点击监控收起，避免同一点击再次将它弹开
+            if MenuBarSettings.useIceBar,
+               let panel = MenuBarController.shared.iceBarPanel,
+               panel.didDismissFromOutsideClickRecently
+            {
+                MenuBarController.shared.preventShowOnHover()
+                return
+            }
+
             Task { @MainActor in
                 try? await Task.sleep(for: .milliseconds(35))
+                guard !MenuBarItemManager.shared.isMovingItem else { return }
                 let controller = MenuBarController.shared
-                if NSEvent.modifierFlags == .option,
+                if NSEvent.modifierFlags.contains(.option),
                    MenuBarSettings.canToggleAlwaysHidden,
                    MenuBarSettings.enableAlwaysHidden
                 {
@@ -100,13 +128,10 @@ final class MenuBarEventManager {
                 } else {
                     controller.toggleSection(.hidden)
                 }
-                // Keep hover suppressed until the pointer leaves the menu bar so
-                // clicking to collapse doesn't immediately hover-reopen.
                 controller.preventShowOnHover()
             }
         }
 
-        // Prevent show-on-hover if clicking inside the menu bar.
         if MenuBarSettings.showOnHover, inMenuBar {
             if isMouseInsideMenuBarItem {
                 if MenuBarController.shared.sections.contains(where: { !$0.isHidden }) {
@@ -117,8 +142,6 @@ final class MenuBarEventManager {
             }
         }
 
-        // Smart rehide: only if a section is currently shown and the
-        // mouse is outside both the menu bar and the Ice Bar.
         if MenuBarSettings.autoRehide,
            MenuBarSettings.rehideStrategy == .smart,
            event.type == .leftMouseDown,
@@ -129,22 +152,32 @@ final class MenuBarEventManager {
         }
     }
 
-    /// Lightweight check: is the mouse in ANY screen's menu bar Y range?
+    private func handleMouseUp(_ event: NSEvent) {
+        guard isUserCommandDraggingInMenuBar else { return }
+        isUserCommandDraggingInMenuBar = false
+        guard !MenuBarItemManager.shared.isMovingItem else { return }
+
+        // 用户在顶部菜单栏手动完成 ⌘+拖拽后，刷新布局快照以同步最新分区结果
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(160))
+            guard !MenuBarItemManager.shared.isMovingItem else { return }
+            MenuBarItem.invalidateExtrasCache()
+            MenuBarController.shared.refreshMenuBarItems()
+        }
+    }
+
     private var isMouseInMenuBarArea: Bool {
         let mouseLocation = NSEvent.mouseLocation
         return NSScreen.screens.contains { $0.containsMenuBarMouse(mouseLocation) }
     }
 
-    /// `true` if the mouse is inside the visible Ice Bar panel (optionally including
-    /// a small vertical bridge up to the menu bar so moving down from the menu bar
-    /// into the Ice Bar never accidentally triggers hover-hide).
     func isMouseInsideIceBar(includeBridge: Bool) -> Bool {
         guard let panel = MenuBarController.shared.iceBarPanel, panel.isVisible else {
             return false
         }
         var frame = panel.frame
         if includeBridge {
-            frame.size.height += 12
+            frame.size.height += 14
         }
         return frame.contains(NSEvent.mouseLocation)
     }
@@ -153,8 +186,6 @@ final class MenuBarEventManager {
         guard MenuBarController.shared.isActive else { return }
         guard !MenuBarItemManager.shared.isMovingItem else { return }
 
-        // If hover was temporarily suppressed after a click, re-enable it as soon
-        // as the pointer leaves the menu bar and Ice Bar.
         if MenuBarController.shared.showOnHoverIsPrevented {
             if !isMouseInMenuBarArea && !isMouseInsideIceBar(includeBridge: true) {
                 MenuBarController.shared.allowShowOnHover()
@@ -180,26 +211,27 @@ final class MenuBarEventManager {
         guard let hiddenSection = controller.hiddenSection else { return }
         guard !MenuBarItemManager.shared.isMovingItem else { return }
 
-        let delay = MenuBarSettings.showOnHoverDelay
+        let delay = max(0.08, MenuBarSettings.showOnHoverDelay)
 
         hoverTask?.cancel()
         hoverTask = Task { @MainActor in
             if hiddenSection.isHidden {
                 guard isMouseInMenuBarArea else { return }
                 guard isMouseInsideEmptyMenuBarSpace else { return }
-                if delay > 0 {
-                    try? await Task.sleep(for: .seconds(delay))
-                }
+                try? await Task.sleep(for: .seconds(delay))
                 guard !Task.isCancelled else { return }
+                guard !MenuBarItemManager.shared.isMovingItem else { return }
                 guard isMouseInsideEmptyMenuBarSpace else { return }
                 guard !controller.showOnHoverIsPrevented else { return }
                 hiddenSection.show()
             } else {
-                // Keep open while mouse is in the menu bar OR over the Ice Bar (with bridge).
+                // 若未开启自动重隐，悬停离开菜单栏时不强行收起用户已展开的分区
+                guard MenuBarSettings.autoRehide else { return }
                 guard !isMouseInMenuBarArea && !isMouseInsideIceBar(includeBridge: true) else { return }
-                let hideDelay = max(delay, 0.25)
+                let hideDelay = max(delay, 0.35)
                 try? await Task.sleep(for: .seconds(hideDelay))
                 guard !Task.isCancelled else { return }
+                guard !MenuBarItemManager.shared.isMovingItem else { return }
                 guard !isMouseInMenuBarArea && !isMouseInsideIceBar(includeBridge: true) else { return }
                 hiddenSection.hide()
             }
@@ -217,6 +249,7 @@ final class MenuBarEventManager {
             let initialSpaceID = MenuBarBridging.activeSpaceID
 
             try? await Task.sleep(for: .seconds(0.25))
+            guard !MenuBarItemManager.shared.isMovingItem else { return }
 
             if MenuBarBridging.activeSpaceID != initialSpaceID {
                 controller.hideAllSections()
@@ -246,18 +279,20 @@ final class MenuBarEventManager {
     }
 
     private func handleMouseDragged(_ event: NSEvent) {
+        guard !MenuBarItemManager.shared.isMovingItem else { return }
         guard event.modifierFlags.contains(.command),
               isMouseInMenuBarArea
         else {
             return
         }
+        isUserCommandDraggingInMenuBar = true
         MenuBarController.shared.showAllSections()
     }
 
     private func handleScroll(_ event: NSEvent) {
+        guard !MenuBarItemManager.shared.isMovingItem else { return }
         guard MenuBarSettings.showOnScroll else { return }
         guard isMouseInMenuBarArea else { return }
-        // Ignore inertial momentum tail so a single swipe doesn't flap open & closed.
         guard event.momentumPhase == [] else { return }
         guard Date().timeIntervalSince(lastScrollTriggerDate) >= Self.scrollCooldown else { return }
         guard let hiddenSection = MenuBarController.shared.hiddenSection else { return }
@@ -275,7 +310,7 @@ final class MenuBarEventManager {
         }
     }
 
-    // MARK: - Mouse Position Helpers
+    // MARK: - 多屏鼠标区域精确判定
 
     var bestScreen: NSScreen? {
         NSScreen.menuBarScreenContainingMouse() ?? NSScreen.screenWithMouse ?? NSScreen.main
@@ -313,15 +348,52 @@ final class MenuBarEventManager {
         else {
             return false
         }
+
+        let targetBounds = CGDisplayBounds(screen.displayID)
+
+        // 未授权辅助功能时保护屏幕右上角系统状态栏区，防止鼠标经过时钟/Wi-Fi 时乱弹
+        if !PermissionManager.isGranted(.accessibility) {
+            return (targetBounds.maxX - mouseLocation.x) <= 360
+        }
+
         let dividerTitles: Set<String> = [
             ControlItem.Identifier.hidden.rawValue,
             ControlItem.Identifier.alwaysHidden.rawValue,
         ]
-        // 排除展开后占满整条菜单栏的隐形分隔项（HItem / AHItem），
-        // 否则外接扩展屏上的空白菜单栏会被误判为“在图标上”，导致悬停和点击完全失效！
-        let items = MenuBarItem.getMenuBarItems(on: screen.displayID, onScreenOnly: true, activeSpaceOnly: false)
-            .filter { $0.isCompactStatusItem && !dividerTitles.contains($0.title ?? "") }
-        return items.contains { $0.frame.contains(mouseLocation) }
+
+        let directItems = MenuBarItem.getMenuBarItems(
+            on: screen.displayID,
+            onScreenOnly: true,
+            activeSpaceOnly: false
+        ).filter { $0.isCompactStatusItem && !dividerTitles.contains($0.title ?? "") }
+
+        if !directItems.isEmpty {
+            return directItems.contains { $0.frame.insetBy(dx: -2, dy: -4).contains(mouseLocation) }
+        }
+
+        // 多屏适配：AXExtrasMenuBar 仅返回活跃菜单栏屏幕上的图标坐标；
+        // 当鼠标位于另一块副屏时，按距离屏幕右边缘的相同可见图标总跨度进行映射判定。
+        let allVisibleItems = MenuBarItem.getMenuBarItems(
+            on: nil,
+            onScreenOnly: true,
+            activeSpaceOnly: false
+        ).filter { !$0.isOccluded && $0.isCompactStatusItem && !dividerTitles.contains($0.title ?? "") }
+
+        if let sample = allVisibleItems.first,
+           let sourceScreen = MenuBarGeometry.screen(containing: sample.frame)
+        {
+            let sourceBounds = CGDisplayBounds(sourceScreen.displayID)
+            let sameSourceItems = allVisibleItems.filter { sourceBounds.intersects($0.frame) }
+            if let leftmostX = sameSourceItems.map(\.frame.minX).min() {
+                let trailingOccupiedWidth = max(0, sourceBounds.maxX - leftmostX)
+                let distFromTargetRight = targetBounds.maxX - mouseLocation.x
+                if distFromTargetRight <= trailingOccupiedWidth + 8 {
+                    return true
+                }
+            }
+        }
+
+        return false
     }
 
     var isMouseInsideNotch: Bool {
@@ -331,7 +403,7 @@ final class MenuBarEventManager {
         else {
             return false
         }
-        return notchFrame.contains(mouseLocation)
+        return notchFrame.insetBy(dx: -6, dy: -2).contains(mouseLocation)
     }
 
     private var cachedAppMenuFrame: CGRect?
@@ -349,19 +421,20 @@ final class MenuBarEventManager {
         let now = Date()
         let displayChanged = cachedAppMenuDisplay != screen.displayID
         if cachedAppMenuFrame == nil || displayChanged
-            || appMenuFrameCacheTimer.map({ now.timeIntervalSince($0) > 2.5 }) ?? true
+            || appMenuFrameCacheTimer.map({ now.timeIntervalSince($0) > 2.0 }) ?? true
         {
             cachedAppMenuFrame = MenuBarController.shared.getApplicationMenuFrame(for: screen.displayID)
             cachedAppMenuDisplay = screen.displayID
             appMenuFrameCacheTimer = now
         }
 
-        guard let appMenuFrame = cachedAppMenuFrame else { return false }
-        return appMenuFrame.contains(mouseLocation)
+        guard let appMenuFrame = cachedAppMenuFrame else {
+            let bounds = CGDisplayBounds(screen.displayID)
+            return (mouseLocation.x - bounds.minX) <= 340
+        }
+        return appMenuFrame.insetBy(dx: -4, dy: -4).contains(mouseLocation)
     }
 
-    /// `true` if the mouse is in the menu bar but NOT over a menu bar item,
-    /// NOT over the notch, and NOT over the left-side application menu.
     var isMouseInsideEmptyMenuBarSpace: Bool {
         isMouseInMenuBarArea
             && !isMouseInsideMenuBarItem

@@ -2,10 +2,11 @@
 //  MenuBarItemImageCache.swift
 //  FinderX
 //
-//  Caches images of menu bar items by capturing individual status item
-//  windows via ScreenCaptureKit. Supports per-display backing scale factors,
-//  concurrent captures, accurate monochrome/template icon detection, and
-//  immediate manual retry.
+//  菜单栏图标高清图像缓存。
+//  同时支持：
+//  1. macOS 26+ 整条菜单栏窄带一次截图 + 按图标真实坐标精确裁剪（解决无独立 SCWindow 问题）；
+//  2. 旧版 macOS 独立状态栏窗口并发截图回退；
+//  3. 按 identityKey 持久保留已捕获图像，使图标进入隐藏折叠态后仍显示真实原生菜单栏图标。
 //
 
 import AppKit
@@ -15,44 +16,62 @@ import ScreenCaptureKit
 final class MenuBarItemImageCache {
     static let shared = MenuBarItemImageCache()
 
-    /// Cached item images keyed by window ID.
+    /// 按窗口号索引的缓存（兼容外部直接读取）。
     private(set) var images: [CGWindowID: CGImage] = [:]
 
-    /// The backing scale factor of the display each image was captured on.
+    /// 按稳定身份键索引的缓存（跨展开/隐藏折叠态持久保留真实截图）。
+    private var imagesByIdentity: [String: (image: CGImage, scale: CGFloat)] = [:]
+
     private(set) var imageScales: [CGWindowID: CGFloat] = [:]
 
-    /// The screen the latest cache pass targeted.
     private(set) var screen: NSScreen?
 
-    /// Captured menu bar height in points.
     private(set) var menuBarHeight: CGFloat?
 
-    /// Whether the last cache attempt failed.
+    /// 仅在未授予屏幕录制权限时为 true，避免已授权时误报警告横幅。
     private(set) var cacheFailed = false
 
-    private var lastAttemptIDs: Set<CGWindowID> = []
+    private var lastAttemptKeys: Set<String> = []
     private var lastAttemptDate = Date.distantPast
 
     private var isUpdating = false
     private var needsAnotherUpdate = false
 
-    private var lastScreenCaptureKitAttempt = Date.distantPast
-    private var screenCaptureKitYieldedNothing = false
-
     private init() {}
 
-    /// Whether another capture pass is worth running for `items`.
     func needsAssetRefresh(for items: [MenuBarItem]) -> Bool {
         guard !isUpdating else { return false }
-        let ids = Set(items.map(\.windowID))
-        guard !ids.isEmpty else { return false }
-        if ids != lastAttemptIDs { return true }
-        guard images.isEmpty else { return false }
-        return Date().timeIntervalSince(lastAttemptDate) > 10
+        let visibleKeys = Set(items.filter { !$0.isOccluded }.map(\.identityKey))
+        guard !visibleKeys.isEmpty else { return false }
+        if !visibleKeys.isSubset(of: Set(imagesByIdentity.keys)) && visibleKeys != lastAttemptKeys {
+            return true
+        }
+        if imagesByIdentity.isEmpty {
+            return Date().timeIntervalSince(lastAttemptDate) > 10
+        }
+        return false
     }
 
-    /// Updates the cache for the canonical layout snapshot.
-    /// Pass `force: true` on explicit user Refresh to bypass cooldown.
+    /// 在展开隐藏分区或拖拽排序期间快速抓取所有当前在屏图标的真实外观。
+    func captureVisibleStripIfPermitted(items: [MenuBarItem]) async {
+        guard PermissionManager.isGranted(.screenRecording) else { return }
+        let onScreenCandidates = items.filter { !$0.isOccluded && $0.isCompactStatusItem }
+        guard !onScreenCandidates.isEmpty else { return }
+        if #available(macOS 14.0, *) {
+            let captured = await captureFromDisplayMenuBarStrips(onScreenCandidates)
+            var updated = false
+            for (item, cgImg, scale) in captured {
+                images[item.windowID] = cgImg
+                imageScales[item.windowID] = scale
+                imagesByIdentity[item.identityKey] = (cgImg, scale)
+                updated = true
+            }
+            if updated {
+                NotificationCenter.default.post(name: .menuBarStateDidChange, object: nil)
+            }
+        }
+    }
+
     func updateCache(
         items: [MenuBarItem]? = nil,
         on requestedScreen: NSScreen? = nil,
@@ -78,56 +97,159 @@ final class MenuBarItemImageCache {
         menuBarHeight = screen.menuBarHeight
 
         let items = items ?? MenuBarController.shared.layoutModel.allItems
-        lastAttemptIDs = Set(items.map(\.windowID))
+        lastAttemptKeys = Set(items.filter { !$0.isOccluded }.map(\.identityKey))
         lastAttemptDate = Date()
+
         guard !items.isEmpty else {
-            images = [:]
-            imageScales = [:]
             cacheFailed = false
             return
         }
 
-        let candidates = items.filter(\.isCompactStatusItem)
-        let candidateIDs = Set(candidates.map(\.windowID))
-        images = images.filter { candidateIDs.contains($0.key) }
-        imageScales = imageScales.filter { candidateIDs.contains($0.key) }
+        let activeIdentityKeys = Set(items.map(\.identityKey))
+        imagesByIdentity = imagesByIdentity.filter { activeIdentityKeys.contains($0.key) }
 
-        if force {
-            screenCaptureKitYieldedNothing = false
+        let hasPermission = PermissionManager.isGranted(.screenRecording)
+        cacheFailed = !hasPermission
+        guard hasPermission else { return }
+
+        let visibleCandidates = items.filter { !$0.isOccluded && $0.isCompactStatusItem }
+        guard !visibleCandidates.isEmpty else {
+            // 将已有按 identityKey 缓存的图像同步回当前 windowID 映射
+            for item in items {
+                if let cached = imagesByIdentity[item.identityKey] {
+                    images[item.windowID] = cached.image
+                    imageScales[item.windowID] = cached.scale
+                }
+            }
+            return
         }
 
-        // 严格先用 CGPreflightScreenCaptureAccess 预检，未授权时绝不调用 ScreenCaptureKit，
-        // 避免 macOS 每隔几秒反复弹出「录屏与系统录音」权限申请窗口。
-        let hasPermission = PermissionManager.isGranted(.screenRecording)
-        let shouldAttempt = hasPermission && (force || !screenCaptureKitYieldedNothing)
+        var capturedAny = false
+        if #available(macOS 14.0, *) {
+            // 1. 优先通过显示器顶部菜单栏窄条一次性截图并裁剪（完美支持 macOS 26+ MenuBarAgent）
+            let stripResults = await captureFromDisplayMenuBarStrips(visibleCandidates)
+            var capturedKeys = Set<String>()
+            for (item, cgImage, scale) in stripResults {
+                images[item.windowID] = cgImage
+                imageScales[item.windowID] = scale
+                imagesByIdentity[item.identityKey] = (cgImage, scale)
+                capturedKeys.insert(item.identityKey)
+                capturedAny = true
+            }
 
-        if !candidates.isEmpty, shouldAttempt {
-            lastScreenCaptureKitAttempt = Date()
-            var capturedAny = false
-            if #available(macOS 14.0, *) {
-                let results = await captureWithScreenCaptureKit(candidates, defaultScale: screen.backingScaleFactor)
-                for (windowID, cgImage, scale) in results {
-                    self.images[windowID] = cgImage
-                    self.imageScales[windowID] = scale
-                    self.cacheFailed = false
+            // 2. 对未命中的独立窗口项回退单窗口截图（兼容旧版 macOS）
+            let remaining = visibleCandidates.filter {
+                !capturedKeys.contains($0.identityKey) && (force || imagesByIdentity[$0.identityKey] == nil)
+            }
+            if !remaining.isEmpty {
+                let winResults = await captureWithScreenCaptureKit(remaining, defaultScale: screen.backingScaleFactor)
+                for (item, cgImage, scale) in winResults {
+                    images[item.windowID] = cgImage
+                    imageScales[item.windowID] = scale
+                    imagesByIdentity[item.identityKey] = (cgImage, scale)
                     capturedAny = true
                 }
             }
-            screenCaptureKitYieldedNothing = !capturedAny && images.isEmpty
-            if capturedAny {
-                NotificationCenter.default.post(name: .menuBarStateDidChange, object: nil)
+        }
+
+        for item in items {
+            if let cached = imagesByIdentity[item.identityKey] {
+                images[item.windowID] = cached.image
+                imageScales[item.windowID] = cached.scale
             }
         }
 
-        if images.isEmpty {
-            cacheFailed = true
-            DebugLog.info("MenuBar.ImageCache", "No menu bar item image could be captured (\(items.count) items)")
+        if capturedAny {
+            NotificationCenter.default.post(name: .menuBarStateDidChange, object: nil)
         }
     }
 
-    /// 采样判断整张图是否完全透明，或整张不透明纯色空方块。
-    /// 注意：单色模板图标（如白色/黑色 Wi-Fi、蓝牙、代理图标）在透明背景上
-    /// 不透明像素的亮度差为 0，但拥有明显的 alpha 轮廓，因此不能误判为空白！
+    @available(macOS 14.0, *)
+    private func captureFromDisplayMenuBarStrips(
+        _ items: [MenuBarItem]
+    ) async -> [(MenuBarItem, CGImage, CGFloat)] {
+        guard !items.isEmpty else { return [] }
+
+        let content: SCShareableContent
+        do {
+            content = try await SCShareableContent.excludingDesktopWindows(
+                false,
+                onScreenWindowsOnly: true
+            )
+        } catch {
+            return []
+        }
+
+        // 将可见菜单栏项按所属显示器分组，每块显示器最多只截一次顶部 44pt 窄条
+        var itemsByDisplay: [CGDirectDisplayID: [MenuBarItem]] = [:]
+        for item in items where !item.isOccluded {
+            guard let dispID = MenuBarGeometry.displayID(containing: item.frame) else { continue }
+            let dispBounds = CGDisplayBounds(dispID)
+            guard dispBounds.contains(CGPoint(x: item.frame.midX, y: item.frame.midY)) else { continue }
+            itemsByDisplay[dispID, default: []].append(item)
+        }
+
+        var output: [(MenuBarItem, CGImage, CGFloat)] = []
+
+        for (dispID, dispItems) in itemsByDisplay {
+            guard let scDisplay = content.displays.first(where: { $0.displayID == dispID }) else { continue }
+            let dispBounds = CGDisplayBounds(dispID)
+            let nsScreen = NSScreen.screens.first(where: { $0.displayID == dispID })
+            let scale = max(1.0, nsScreen?.backingScaleFactor ?? 2.0)
+
+            let maxLocalY = dispItems.map { $0.frame.maxY - dispBounds.minY }.max() ?? 36
+            let stripPtHeight = min(max(ceil(maxLocalY + 4), 34), 56)
+            let stripPtWidth = dispBounds.width
+            guard stripPtWidth > 10 else { continue }
+
+            let config = SCStreamConfiguration()
+            config.sourceRect = CGRect(x: 0, y: 0, width: stripPtWidth, height: stripPtHeight)
+            config.width = Int((stripPtWidth * scale).rounded())
+            config.height = Int((stripPtHeight * scale).rounded())
+            config.showsCursor = false
+            config.captureResolution = .best
+
+            // 排除本应用自身的玻璃悬浮栏窗口，避免截入覆盖层
+            let excluded = content.windows.filter {
+                $0.owningApplication?.processID == ProcessInfo.processInfo.processIdentifier
+                    && $0.frame.height > 34
+            }
+            let filter = SCContentFilter(display: scDisplay, excludingWindows: excluded)
+            guard let stripCG = try? await SCScreenshotManager.captureImage(
+                contentFilter: filter,
+                configuration: config
+            ) else {
+                continue
+            }
+
+            let actualScaleX = CGFloat(stripCG.width) / stripPtWidth
+            let actualScaleY = CGFloat(stripCG.height) / stripPtHeight
+
+            for item in dispItems {
+                // 跳过轻微裁剪内边距以避开相邻高亮框边缘
+                let localRect = CGRect(
+                    x: max(0, (item.frame.minX - dispBounds.minX) * actualScaleX),
+                    y: max(0, (item.frame.minY - dispBounds.minY) * actualScaleY),
+                    width: item.frame.width * actualScaleX,
+                    height: item.frame.height * actualScaleY
+                ).integral
+
+                guard localRect.width > 2,
+                      localRect.height > 2,
+                      localRect.maxX <= CGFloat(stripCG.width),
+                      localRect.maxY <= CGFloat(stripCG.height),
+                      let cropped = stripCG.cropping(to: localRect),
+                      !Self.isBlank(cropped)
+                else {
+                    continue
+                }
+                output.append((item, cropped, actualScaleX))
+            }
+        }
+
+        return output
+    }
+
     nonisolated private static func isBlank(_ image: CGImage) -> Bool {
         let sampleSize = 16
         let totalPixels = sampleSize * sampleSize
@@ -168,20 +290,16 @@ final class MenuBarItemImageCache {
             maxLuma = max(maxLuma, luma)
         }
 
-        // 完全透明
         if opaqueCount == 0 { return true }
-        // 既有透明背景又有不透明前景像素：这是正常的单色/模板图标，绝非空白
         if transparentCount > 4 && opaqueCount >= 2 { return false }
-        // 整张几乎完全不透明且无亮度对比度：大概率是无权限或纯色占位方块
-        return (maxLuma - minLuma) < 10
+        return (maxLuma - minLuma) < 8
     }
 
-    /// 并发用 ScreenCaptureKit 抓菜单栏图标，并按每个窗口所在显示器的真实缩放率出图。
     @available(macOS 14.0, *)
     private func captureWithScreenCaptureKit(
         _ items: [MenuBarItem],
         defaultScale: CGFloat
-    ) async -> [(CGWindowID, CGImage, CGFloat)] {
+    ) async -> [(MenuBarItem, CGImage, CGFloat)] {
         guard !items.isEmpty else { return [] }
 
         let content: SCShareableContent
@@ -191,7 +309,6 @@ final class MenuBarItemImageCache {
                 onScreenWindowsOnly: false
             )
         } catch {
-            DebugLog.info("MenuBar.ImageCache", "ScreenCaptureKit unavailable: \(error.localizedDescription)")
             return []
         }
 
@@ -200,25 +317,24 @@ final class MenuBarItemImageCache {
             uniquingKeysWith: { first, _ in first }
         )
 
-        // Precompute (window, scale) on MainActor before concurrent capture
-        var targets: [(CGWindowID, SCWindow, CGFloat)] = []
+        var targets: [(MenuBarItem, SCWindow, CGFloat)] = []
         targets.reserveCapacity(items.count)
         for item in items {
-            guard let window = windowsByID[item.windowID] else { continue }
+            guard let window = windowsByID[item.windowID], window.frame.width <= 480 else { continue }
             let winScale = MenuBarGeometry.screen(containing: window.frame)?.backingScaleFactor
                 ?? MenuBarGeometry.screen(containing: item.frame)?.backingScaleFactor
                 ?? defaultScale
-            targets.append((item.windowID, window, max(1.0, winScale)))
+            targets.append((item, window, max(1.0, winScale)))
         }
 
-        return await withTaskGroup(of: (CGWindowID, CGImage, CGFloat)?.self) { group in
-            for (windowID, window, scale) in targets {
+        return await withTaskGroup(of: (MenuBarItem, CGImage, CGFloat)?.self) { group in
+            for (item, window, scale) in targets {
                 group.addTask {
                     guard let image = await Self.capture(window, scale: scale) else { return nil }
-                    return (windowID, image, scale)
+                    return (item, image, scale)
                 }
             }
-            var collected: [(CGWindowID, CGImage, CGFloat)] = []
+            var collected: [(MenuBarItem, CGImage, CGFloat)] = []
             for await result in group {
                 if let result { collected.append(result) }
             }
@@ -252,49 +368,39 @@ final class MenuBarItemImageCache {
         return image
     }
 
-    /// Returns the cached CGImage for the given item, if available.
     func image(for item: MenuBarItem) -> CGImage? {
-        images[item.windowID]
+        imagesByIdentity[item.identityKey]?.image ?? images[item.windowID]
     }
 
-    /// Returns the backing scale factor recorded when `item` was captured.
     func scale(for item: MenuBarItem) -> CGFloat {
-        imageScales[item.windowID]
+        imagesByIdentity[item.identityKey]?.scale
+            ?? imageScales[item.windowID]
             ?? MenuBarGeometry.screen(containing: item.frame)?.backingScaleFactor
             ?? screen?.backingScaleFactor
             ?? NSScreen.main?.backingScaleFactor
             ?? 2.0
     }
 
-    /// Returns an accurately point-sized NSImage for `item` (using its own display's scale factor).
     func nsImage(for item: MenuBarItem) -> NSImage? {
-        guard let cg = images[item.windowID] else { return nil }
+        guard let cg = image(for: item) else { return nil }
         let s = max(1.0, scale(for: item))
         let ptSize = NSSize(width: CGFloat(cg.width) / s, height: CGFloat(cg.height) / s)
         return NSImage(cgImage: cg, size: ptSize)
     }
 
-    /// Clears the cache.
     func clear() {
         images.removeAll(keepingCapacity: false)
+        imagesByIdentity.removeAll(keepingCapacity: false)
         imageScales.removeAll(keepingCapacity: false)
         cacheFailed = false
         screen = nil
         menuBarHeight = nil
         needsAnotherUpdate = false
-        lastAttemptIDs = []
+        lastAttemptKeys = []
         lastAttemptDate = .distantPast
-        lastScreenCaptureKitAttempt = .distantPast
-        screenCaptureKitYieldedNothing = false
     }
 
-    /// Checks whether the app has screen recording permission.
     static var hasScreenRecordingPermission: Bool {
-        for item in MenuBarItem.getMenuBarItems(onScreenOnly: false, activeSpaceOnly: true) {
-            if item.owningApplication != .current {
-                return item.title != nil
-            }
-        }
-        return PermissionManager.isGranted(.screenRecording)
+        PermissionManager.isGranted(.screenRecording)
     }
 }

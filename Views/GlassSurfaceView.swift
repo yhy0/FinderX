@@ -122,5 +122,6 @@ final class GlassSurfaceView: NSView {
         effectiveAppearance.performAsCurrentDrawingAppearance {
             tintOverlay.layer?.backgroundColor = NSColor.textBackgroundColor.withAlphaComponent(opacity).cgColor
         }
+        effectView?.needsDisplay = true
     }
 }

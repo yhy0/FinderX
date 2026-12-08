@@ -3,6 +3,7 @@ import Foundation
 
 extension Notification.Name {
     static let appSettingsDidChange = Notification.Name("FinderX.appSettingsDidChange")
+    static let appEffectiveAppearanceDidChange = Notification.Name("FinderX.appEffectiveAppearanceDidChange")
 }
 
 enum EnterKeyAction: String, CaseIterable {

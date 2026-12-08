@@ -88,7 +88,7 @@ enum MenuBarSettings {
     // MARK: - Advanced & Appearance
 
     static var showSectionDividers: Bool {
-        get { bool(forKey: Keys.showSectionDividers, defaultValue: false) }
+        get { bool(forKey: Keys.showSectionDividers, defaultValue: true) }
         set { defaults.set(newValue, forKey: Keys.showSectionDividers); notify() }
     }
 

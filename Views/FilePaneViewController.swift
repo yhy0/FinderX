@@ -26,8 +26,15 @@ final class FileNode: NSObject {
 final class FileOutlineView: NSOutlineView {
     var onActivate: (() -> Void)?
     var onDoubleClickEmpty: (() -> Void)?
+    var onAppearanceChanged: (() -> Void)?
     var contextMenuProvider: ((_ clickedRow: Int) -> NSMenu?)?
     var keyDownHandler: ((_ event: NSEvent) -> Bool)?
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+        onAppearanceChanged?()
+    }
 
     enum FileCommand { case cut, copy, paste, information }
     var onFileCommand: ((FileCommand) -> Void)?
@@ -524,6 +531,15 @@ final class FilePaneViewController: NSViewController,
         outlineView.onActivate = { [weak self] in
             guard let self = self else { return }
             self.onActivate?(self)
+        }
+        outlineView.onAppearanceChanged = { [weak self] in
+            guard let self, self.renameEditor == nil, !self.updatesPaused else { return }
+            let visible = self.outlineView.rows(in: self.outlineView.visibleRect)
+            guard visible.location != NSNotFound, visible.length > 0 else { return }
+            self.outlineView.reloadData(
+                forRowIndexes: IndexSet(integersIn: visible.location..<(visible.location + visible.length)),
+                columnIndexes: IndexSet(integer: 0)
+            )
         }
 
         outlineView.contextMenuProvider = { [weak self] clickedRow in

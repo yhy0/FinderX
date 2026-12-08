@@ -208,6 +208,15 @@ final class PaneThumbnailsView: NSScrollView, NSCollectionViewDataSource, NSColl
     }
 }
 
+private final class ThumbnailCellView: NSView {
+    var onAppearanceChanged: (() -> Void)?
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        onAppearanceChanged?()
+    }
+}
+
 private final class ThumbnailCell: NSCollectionViewItem {
     static let identifier = NSUserInterfaceItemIdentifier("PaneThumbnail")
     private let thumbnail = NSImageView()
@@ -219,9 +228,13 @@ private final class ThumbnailCell: NSCollectionViewItem {
     }
 
     override func loadView() {
-        view = NSView()
-        view.wantsLayer = true
-        view.layer?.cornerRadius = 6
+        let root = ThumbnailCellView()
+        root.wantsLayer = true
+        root.layer?.cornerRadius = 6
+        root.onAppearanceChanged = { [weak self] in
+            self?.updateSelection()
+        }
+        view = root
         name.font = .systemFont(ofSize: 11, weight: .medium)
         name.alignment = .center
         name.lineBreakMode = .byTruncatingMiddle
@@ -261,9 +274,11 @@ private final class ThumbnailCell: NSCollectionViewItem {
 
     private func updateSelection() {
         guard isViewLoaded else { return }
-        view.layer?.backgroundColor = (isSelected ? NSColor.selectedContentBackgroundColor.withAlphaComponent(0.24) : .clear).cgColor
-        view.layer?.borderWidth = isSelected ? 1 : 0
-        view.layer?.borderColor = NSColor.controlAccentColor.cgColor
+        view.effectiveAppearance.performAsCurrentDrawingAppearance {
+            view.layer?.backgroundColor = (isSelected ? NSColor.selectedContentBackgroundColor.withAlphaComponent(0.24) : .clear).cgColor
+            view.layer?.borderWidth = isSelected ? 1 : 0
+            view.layer?.borderColor = NSColor.controlAccentColor.cgColor
+        }
     }
 }
 

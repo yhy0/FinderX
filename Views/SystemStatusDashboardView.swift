@@ -6,6 +6,11 @@ import Foundation
 private final class PerCoreCPUBarsView: NSView {
     var coreUsages: [Double] = [] { didSet { needsDisplay = true } }
 
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         guard !coreUsages.isEmpty else { return }
         let count = coreUsages.count
@@ -45,6 +50,11 @@ private final class DashboardSparklineView: NSView {
     var values: [Double] = [] { didSet { needsDisplay = true } }
     var maxValue: Double? = 100
     var lineColor: NSColor = .controlAccentColor { didSet { needsDisplay = true } }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+    }
 
     override func draw(_ dirtyRect: NSRect) {
         guard values.count >= 2 else { return }

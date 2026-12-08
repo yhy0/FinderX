@@ -17,6 +17,12 @@ final class DesktopWidgetsController {
         NotificationCenter.default.addObserver(
             self, selector: #selector(settingsDidChange), name: .appSettingsDidChange, object: nil
         )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(screenParametersDidChange),
+            name: NSApplication.didChangeScreenParametersNotification,
+            object: nil
+        )
     }
 
     deinit {
@@ -87,6 +93,11 @@ final class DesktopWidgetsController {
 
     @objc private func settingsDidChange() {
         refresh()
+    }
+
+    @objc private func screenParametersDidChange() {
+        monitorPanel?.ensureVisibleOnCurrentScreens()
+        boxPanel?.ensureVisibleOnCurrentScreens()
     }
 }
 
@@ -213,6 +224,54 @@ class DesktopWidgetBasePanel: NSPanel {
                     : NSColor.black.withAlphaComponent(0.12)).cgColor
             }
         }
+    }
+
+    /// Checks whether a candidate origin keeps enough of the widget visible on any connected display.
+    /// If the external display was disconnected, falls back to `fallbackOrigin` on the main display
+    /// without erasing the user's saved external-display coordinate.
+    func applyPositionEnsuringVisible(savedOrigin: NSPoint?, fallbackOrigin: () -> NSPoint) {
+        let size = frame.size
+        if let saved = savedOrigin {
+            let candidate = NSRect(origin: saved, size: size)
+            if let screen = Self.bestScreen(containing: candidate) {
+                let clamped = Self.clampedOrigin(for: saved, size: size, within: screen.visibleFrame)
+                setFrameOrigin(clamped)
+                return
+            }
+        }
+        let fallback = fallbackOrigin()
+        if let primary = NSScreen.main ?? NSScreen.screens.first {
+            setFrameOrigin(Self.clampedOrigin(for: fallback, size: size, within: primary.visibleFrame))
+        } else {
+            setFrameOrigin(fallback)
+        }
+    }
+
+    private static func bestScreen(containing rect: NSRect) -> NSScreen? {
+        let minVisibleWidth = min(64, rect.width * 0.4)
+        let minVisibleHeight = min(44, rect.height * 0.4)
+        var best: (screen: NSScreen, area: CGFloat)?
+        for screen in NSScreen.screens {
+            let inter = screen.visibleFrame.intersection(rect)
+            guard !inter.isNull, inter.width >= minVisibleWidth, inter.height >= minVisibleHeight else { continue }
+            let area = inter.width * inter.height
+            if best == nil || area > best!.area {
+                best = (screen, area)
+            }
+        }
+        return best?.screen
+    }
+
+    private static func clampedOrigin(for origin: NSPoint, size: NSSize, within visible: NSRect) -> NSPoint {
+        let margin: CGFloat = 12
+        let minX = visible.minX + margin
+        let maxX = max(minX, visible.maxX - size.width - margin)
+        let minY = visible.minY + margin
+        let maxY = max(minY, visible.maxY - size.height - margin)
+        return NSPoint(
+            x: min(max(origin.x, minX), maxX),
+            y: min(max(origin.y, minY), maxY)
+        )
     }
 
     func configureMiniButton(_ btn: NSButton, symbol: String, tooltip: String, action: Selector) {

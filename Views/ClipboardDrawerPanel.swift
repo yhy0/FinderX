@@ -217,6 +217,10 @@ private final class ClipboardCardItem: NSCollectionViewItem {
         let root = CardRootView()
         root.onDoubleClick = { [weak self] in self?.onDoubleClick?() }
         root.onMenu = { [weak self] event in self?.onContextMenu?(event) }
+        root.onAppearanceChanged = { [weak self] in
+            self?.updateAppearanceColors()
+            self?.updateSelectionVisual()
+        }
         self.view = root
         setupUI()
     }
@@ -535,6 +539,7 @@ private final class ClipboardCardItem: NSCollectionViewItem {
             cardSurfaceView.layer?.borderWidth = 0.75
             cardSurfaceView.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(isDark ? 0.5 : 0.35).cgColor
             shortcutPill.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(isDark ? 0.12 : 0.065).cgColor
+            colorSwatchView.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.45).cgColor
         }
     }
 
@@ -566,6 +571,12 @@ private final class ClipboardCardItem: NSCollectionViewItem {
 private final class CardRootView: NSView {
     var onDoubleClick: (() -> Void)?
     var onMenu: ((NSEvent) -> NSMenu?)?
+    var onAppearanceChanged: (() -> Void)?
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        onAppearanceChanged?()
+    }
 
     override func mouseDown(with event: NSEvent) {
         super.mouseDown(with: event)
@@ -634,6 +645,9 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
         NotificationCenter.default.addObserver(
             self, selector: #selector(settingsDidChange), name: .appSettingsDidChange, object: nil
         )
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(screenParametersDidChange), name: NSApplication.didChangeScreenParametersNotification, object: nil
+        )
     }
 
     deinit {
@@ -650,6 +664,52 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
         }
     }
 
+    private func computeDrawerLayout(on screen: NSScreen) -> (frame: NSRect, floatingAboveDock: Bool) {
+        let full = screen.frame
+        let visible = screen.visibleFrame
+        let hasBottomDock = (visible.minY - full.minY) > 4
+        let height = min(Self.drawerHeight, max(220, visible.height - 16))
+        if hasBottomDock {
+            let horizontalInset: CGFloat = 10
+            let bottomGap: CGFloat = 6
+            let frame = NSRect(
+                x: visible.minX + horizontalInset,
+                y: visible.minY + bottomGap,
+                width: max(360, visible.width - horizontalInset * 2),
+                height: height
+            )
+            return (frame, true)
+        } else {
+            let frame = NSRect(
+                x: visible.minX,
+                y: visible.minY,
+                width: max(360, visible.width),
+                height: height
+            )
+            return (frame, false)
+        }
+    }
+
+    private func applyContainerCorners(floatingAboveDock: Bool) {
+        guard let contentContainer else { return }
+        if floatingAboveDock {
+            contentContainer.layer?.maskedCorners = [
+                .layerMinXMinYCorner, .layerMaxXMinYCorner,
+                .layerMinXMaxYCorner, .layerMaxXMaxYCorner
+            ]
+        } else {
+            contentContainer.layer?.maskedCorners = [.layerMinXMaxYCorner, .layerMaxXMaxYCorner]
+        }
+    }
+
+    @objc private func screenParametersDidChange() {
+        guard targetVisible, let panel else { return }
+        let screen = panel.screen ?? preferredScreen()
+        let layout = computeDrawerLayout(on: screen)
+        applyContainerCorners(floatingAboveDock: layout.floatingAboveDock)
+        panel.setFrame(layout.frame, display: true)
+    }
+
     func show() {
         backingReleaseTask?.cancel()
         backingReleaseTask = nil
@@ -658,16 +718,16 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
 
         previousApp = NSWorkspace.shared.frontmostApplication
         let screen = preferredScreen()
-        let screenFrame = screen.frame
-        let panelFrame = NSRect(x: screenFrame.minX, y: screenFrame.minY, width: screenFrame.width, height: Self.drawerHeight)
+        let layout = computeDrawerLayout(on: screen)
+        applyContainerCorners(floatingAboveDock: layout.floatingAboveDock)
 
         glassBackdrop?.applyCurrentSettings()
         panel.sharingType = AppSettings.shared.clipboardShowDuringScreenShare ? .readOnly : .none
         reloadItems(selectFirst: true)
 
         targetVisible = true
-        panel.setFrame(panelFrame, display: false)
-        contentContainer.setFrameOrigin(NSPoint(x: 0, y: -Self.drawerHeight))
+        panel.setFrame(layout.frame, display: false)
+        contentContainer.setFrameOrigin(NSPoint(x: 0, y: -layout.frame.height))
         panel.alphaValue = 0.0
         panel.orderFrontRegardless()
         panel.makeKey()
