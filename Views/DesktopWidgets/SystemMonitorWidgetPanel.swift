@@ -72,12 +72,14 @@ final class SystemMonitorWidgetPanel: DesktopWidgetBasePanel {
     private var activeProcessMenuTarget: ProcessMenuActionTarget?
 
     private let titleLabel = NSTextField(labelWithString: "")
+    private let healthBadgeLabel = NSTextField(labelWithString: "")
     private let lockButton = NSButton()
     private let spaceButton = NSButton()
 
     private let cpuTitleLabel = NSTextField(labelWithString: "CPU")
     private let cpuValueLabel = NSTextField(labelWithString: "—")
     private let sparkline = CPUSparklineView()
+    private let gpuLineLabel = NSTextField(labelWithString: "")
 
     private let memTitleLabel = NSTextField(labelWithString: "")
     private let memValueLabel = NSTextField(labelWithString: "—")
@@ -87,8 +89,9 @@ final class SystemMonitorWidgetPanel: DesktopWidgetBasePanel {
     private let diskTitleLabel = NSTextField(labelWithString: "")
     private let diskValueLabel = NSTextField(labelWithString: "—")
     private let diskBar = WidgetMeterBar()
+    private let diskIOLabel = NSTextField(labelWithString: "")
 
-    private let netLabel = NSTextField(labelWithString: "↓ 0 KB/s   ↑ 0 KB/s")
+    private let netLabel = NSTextField(labelWithString: "↓ 0 B/s   ↑ 0 B/s")
     private let thermalPill = NSTextField(labelWithString: "")
     private let batteryPill = NSTextField(labelWithString: "")
     private let uptimeLoadLabel = NSTextField(labelWithString: "")
@@ -100,7 +103,7 @@ final class SystemMonitorWidgetPanel: DesktopWidgetBasePanel {
     private var topValueLabels: [NSTextField] = []
 
     init() {
-        super.init(size: NSSize(width: 288, height: 344))
+        super.init(size: NSSize(width: 296, height: 382))
         setupContent()
         restoreOrDefaultPosition()
         telemetryToken = SystemMonitorService.shared.subscribe { [weak self] snap in
@@ -162,12 +165,15 @@ final class SystemMonitorWidgetPanel: DesktopWidgetBasePanel {
         titleLabel.font = .systemFont(ofSize: 13, weight: .semibold)
         titleLabel.textColor = .labelColor
 
+        healthBadgeLabel.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .semibold)
+        healthBadgeLabel.textColor = .systemGreen
+
         configureMiniButton(lockButton, symbol: "lock.open", tooltip: L("锁定 / 解锁位置", "Lock / Unlock Position"), action: #selector(toggleLock))
         configureMiniButton(spaceButton, symbol: "chart.bar.xaxis", tooltip: L("打开空间与清理", "Open Space & Cleanup"), action: #selector(openSpaceClicked))
 
         let headerSpacer = NSView()
         headerSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        let header = NSStackView(views: [icon, titleLabel, headerSpacer, spaceButton, lockButton])
+        let header = NSStackView(views: [icon, titleLabel, healthBadgeLabel, headerSpacer, spaceButton, lockButton])
         header.orientation = .horizontal
         header.alignment = .centerY
         header.spacing = 6
@@ -175,7 +181,7 @@ final class SystemMonitorWidgetPanel: DesktopWidgetBasePanel {
         let headerSep = NSBox()
         headerSep.boxType = .separator
 
-        // CPU row + sparkline (clickable -> CPU Top 10 detail popover)
+        // CPU row + sparkline + GPU summary line (clickable -> CPU Top 10 detail popover)
         cpuTitleLabel.font = .systemFont(ofSize: 11, weight: .semibold)
         cpuTitleLabel.textColor = .secondaryLabelColor
         cpuValueLabel.font = .monospacedDigitSystemFont(ofSize: 12.5, weight: .bold)
@@ -185,9 +191,12 @@ final class SystemMonitorWidgetPanel: DesktopWidgetBasePanel {
         cpuRow.alignment = .centerY
 
         sparkline.translatesAutoresizingMaskIntoConstraints = false
-        sparkline.heightAnchor.constraint(equalToConstant: 30).isActive = true
+        sparkline.heightAnchor.constraint(equalToConstant: 28).isActive = true
 
-        let cpuContainer = NSStackView(views: [cpuRow, sparkline])
+        gpuLineLabel.font = .monospacedDigitSystemFont(ofSize: 10, weight: .medium)
+        gpuLineLabel.textColor = .secondaryLabelColor
+
+        let cpuContainer = NSStackView(views: [cpuRow, sparkline, gpuLineLabel])
         cpuContainer.orientation = .vertical
         cpuContainer.alignment = .leading
         cpuContainer.spacing = 3
@@ -220,7 +229,7 @@ final class SystemMonitorWidgetPanel: DesktopWidgetBasePanel {
         memContainer.addGestureRecognizer(NSClickGestureRecognizer(target: self, action: #selector(memSectionClicked)))
         memContainer.toolTip = L("点击查看内存细分与 Top 10 进程", "Click to view Memory breakdown & Top 10 processes")
 
-        // Disk (clickable -> Space & Cleanup)
+        // Disk + Live I/O (clickable -> Space & Cleanup)
         diskTitleLabel.font = .systemFont(ofSize: 11, weight: .semibold)
         diskTitleLabel.textColor = .secondaryLabelColor
         diskValueLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
@@ -231,10 +240,13 @@ final class SystemMonitorWidgetPanel: DesktopWidgetBasePanel {
         diskBar.translatesAutoresizingMaskIntoConstraints = false
         diskBar.heightAnchor.constraint(equalToConstant: 5).isActive = true
 
-        let diskContainer = NSStackView(views: [diskRow, diskBar])
+        diskIOLabel.font = .monospacedDigitSystemFont(ofSize: 10, weight: .medium)
+        diskIOLabel.textColor = .secondaryLabelColor
+
+        let diskContainer = NSStackView(views: [diskRow, diskBar, diskIOLabel])
         diskContainer.orientation = .vertical
         diskContainer.alignment = .leading
-        diskContainer.spacing = 4
+        diskContainer.spacing = 3
         diskRow.widthAnchor.constraint(equalTo: diskContainer.widthAnchor).isActive = true
         diskBar.widthAnchor.constraint(equalTo: diskContainer.widthAnchor).isActive = true
         diskContainer.addGestureRecognizer(NSClickGestureRecognizer(target: self, action: #selector(openSpaceClicked)))
@@ -453,13 +465,27 @@ final class SystemMonitorWidgetPanel: DesktopWidgetBasePanel {
     }
 
     private func render(_ s: SystemTelemetrySnapshot) {
+        healthBadgeLabel.stringValue = "· \(s.healthScore) \(s.healthLabel)"
+        healthBadgeLabel.textColor = s.healthScore >= 80 ? .systemGreen : (s.healthScore >= 60 ? .systemOrange : .systemRed)
+
         cpuValueLabel.stringValue = String(format: "%.0f%%", s.cpuPercent)
         cpuValueLabel.textColor = s.cpuPercent >= 80 ? .systemRed : (s.cpuPercent >= 55 ? .systemOrange : .labelColor)
         sparkline.values = s.cpuHistory
 
+        var gpuParts: [String] = []
+        if let gpu = s.gpuPercent {
+            gpuParts.append(String(format: "GPU %.0f%%", gpu))
+        }
+        if let gTemp = s.gpuTempCelsius {
+            gpuParts.append(String(format: "%.0f°C", gTemp))
+        }
+        gpuParts.append(L("\(s.cpuCoreCount)核 · \(s.chipModel)", "\(s.cpuCoreCount)c · \(s.chipModel)"))
+        gpuLineLabel.stringValue = gpuParts.joined(separator: " · ")
+
         let usedStr = SystemTelemetrySnapshot.formatMemoryBytes(s.memoryUsedBytes)
         let totalStr = SystemTelemetrySnapshot.formatMemoryBytes(s.memoryTotalBytes)
         let memPct = Int(round(s.memoryFraction * 100))
+        memTitleLabel.stringValue = "\(L("内存", "Memory")) · \(s.memoryPressure.title)"
         memValueLabel.stringValue = "\(usedStr) / \(totalStr) (\(memPct)%)"
         memBar.fraction = s.memoryFraction
         memBar.tintColor = s.memoryFraction >= 0.85 ? .systemRed : (s.memoryFraction >= 0.70 ? .systemOrange : .systemBlue)
@@ -478,15 +504,23 @@ final class SystemMonitorWidgetPanel: DesktopWidgetBasePanel {
         diskValueLabel.stringValue = L("可用 \(freeStr) · 已用 \(diskPct)%", "\(freeStr) free · \(diskPct)%")
         diskBar.fraction = s.diskUsedFraction
         diskBar.tintColor = s.diskUsedFraction >= 0.90 ? .systemRed : (s.diskUsedFraction >= 0.80 ? .systemOrange : .systemTeal)
+        diskIOLabel.stringValue = L(
+            "读 \(Self.formatRate(s.diskReadBytesPerSec)) · 写 \(Self.formatRate(s.diskWriteBytesPerSec))",
+            "R \(Self.formatRate(s.diskReadBytesPerSec)) · W \(Self.formatRate(s.diskWriteBytesPerSec))"
+        )
 
-        netLabel.stringValue = "↓ \(Self.formatRate(s.netDownBytesPerSec))   ↑ \(Self.formatRate(s.netUpBytesPerSec))"
+        netLabel.stringValue = "\(s.networkType)  ↓ \(Self.formatRate(s.netDownBytesPerSec))   ↑ \(Self.formatRate(s.netUpBytesPerSec))"
 
         var thermalParts: [String] = []
         if let temp = s.cpuTempCelsius {
             thermalParts.append(String(format: "%.0f°C", temp))
         }
         if let rpm = s.fanRPM {
-            thermalParts.append("\(rpm) RPM")
+            if let pct = s.fanPercent {
+                thermalParts.append("\(rpm) RPM (\(pct)%)")
+            } else {
+                thermalParts.append("\(rpm) RPM")
+            }
         }
         if thermalParts.isEmpty {
             let stateText: String
@@ -502,8 +536,25 @@ final class SystemMonitorWidgetPanel: DesktopWidgetBasePanel {
         thermalPill.stringValue = thermalParts.joined(separator: " · ")
 
         if let pct = s.batteryPercent {
-            let prefix = s.isCharging ? "⚡" : ""
-            batteryPill.stringValue = "\(prefix)\(pct)%"
+            let prefix = (s.isCharging || s.isExternalPowerConnected) ? "⚡" : ""
+            var batParts = ["\(prefix)\(pct)%"]
+            if let watts = s.batteryPowerWatts {
+                batParts.append(String(format: "%.0fW", watts))
+            } else if let sysW = s.systemPowerWatts {
+                batParts.append(String(format: "%.0fW", sysW))
+            } else if let adpW = s.adapterWatts {
+                batParts.append("\(adpW)W")
+            }
+            if let health = s.batteryHealthPercent {
+                batParts.append(L("健康\(health)%", "H:\(health)%"))
+            }
+            batteryPill.stringValue = batParts.joined(separator: " · ")
+            var tipParts: [String] = []
+            if let c = s.batteryCycleCount { tipParts.append(L("循环 \(c) 次", "\(c) cycles")) }
+            if let h = s.batteryHealthPercent { tipParts.append(L("健康度 \(h)%", "Health \(h)%")) }
+            if let adp = s.adapterWatts { tipParts.append(L("电源适配器 \(adp)W", "Adapter \(adp)W")) }
+            if let sysW = s.systemPowerWatts { tipParts.append(L(String(format: "整机功耗 %.1fW", sysW), String(format: "System %.1fW", sysW))) }
+            batteryPill.toolTip = tipParts.joined(separator: " · ")
             batteryPill.isHidden = false
         } else {
             batteryPill.isHidden = true
@@ -580,7 +631,7 @@ private final class SystemDetailPopoverPanel: DesktopWidgetBasePanel, NSTableVie
 
     init(mode: SystemDetailMode) {
         self.mode = mode
-        super.init(size: NSSize(width: 320, height: 396))
+        super.init(size: NSSize(width: 356, height: 404))
         level = .floating
         setupUI()
         setMode(mode)
@@ -711,13 +762,13 @@ private final class SystemDetailPopoverPanel: DesktopWidgetBasePanel, NSTableVie
         summaryLabel.translatesAutoresizingMaskIntoConstraints = false
 
         let nameCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("procName"))
-        nameCol.width = 212
-        nameCol.minWidth = 140
+        nameCol.width = 222
+        nameCol.minWidth = 148
         nameCol.resizingMask = .autoresizingMask
 
         let valCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("procVal"))
-        valCol.width = 72
-        valCol.minWidth = 56
+        valCol.width = 98
+        valCol.minWidth = 84
 
         tableView.addTableColumn(nameCol)
         tableView.addTableColumn(valCol)
@@ -776,8 +827,8 @@ private final class SystemDetailPopoverPanel: DesktopWidgetBasePanel, NSTableVie
             summaryLabel.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -14),
 
             scrollView.topAnchor.constraint(equalTo: summaryLabel.bottomAnchor, constant: 6),
-            scrollView.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 8),
-            scrollView.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -8),
+            scrollView.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 10),
+            scrollView.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -14),
             scrollView.bottomAnchor.constraint(equalTo: bottomSep.topAnchor, constant: -6),
 
             bottomSep.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 14),

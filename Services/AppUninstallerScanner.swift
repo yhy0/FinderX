@@ -156,7 +156,24 @@ enum AppUninstallerScanner {
         "chromium", "sparkle", "sentry", "github", "gitlab", "caches", "webkit",
         "httpstorages", "cef", "cefcache", "webview", "opengl", "metal", "swiftpm",
         "org.swift.swiftpm", "cloudtelemetry", "siri", "bird", "nsurlsessiond",
-        "geod", "imcore", "sharedfilelists", "application scripts"
+        "geod", "imcore", "sharedfilelists", "application scripts",
+        // Non-com.apple.* macOS system daemons & frameworks
+        "networkserviceproxy", "differentialprivacy", "familycircled", "familycircle",
+        "syncservices", "askpermissiond", "mbuseragent", "icdd", "siriknowledged",
+        "localizationswitcherd", "sharedfilelistd", "icloudmailagent", "locationaccessstored",
+        "homeenergyd", "intelligenceflow", "instruments", "diskimages", "sirittsservice",
+        "baseband", "gamekit", "cups", "swift-frontend", "databases", "webpush",
+        "embeddedbinaryvalidationutility", "skgactivityjournal", "group.is.workflow.my.app",
+        "org.cups.printingprefs",
+        // Developer CLI tools & browser automation binaries
+        "ms-playwright", "puppeteer", "camoufox", "gitkrakencli", "gopls", "go",
+        "httpx", "mkcert", "katana", "subfinder", "nuclei", "pdtm", "turborepo",
+        "vitest", "tree-sitter", "pyinstaller", "virtualenv", "kotlin", "nextjs-nodejs",
+        "astro", "fastmcp", "bottom", "cmux", "uncover", "segment", "agently-cli",
+        "firestore", "sentrycrash", "installation", "(null)", "~",
+        // Active suite / vendor helpers
+        "codebuddyextension", "chatgpthelper", "logipluginservicenative", "logitech",
+        "ioacloudl", "ubf8t346g9"
     ]
 
     /// OS-critical hidden files under $HOME that must never be attached to any app uninstaller.
@@ -389,23 +406,36 @@ enum AppUninstallerScanner {
                 }
             }
 
-            // Group B: ~/ hidden dotfiles/dotdirs (strictly whitelisted + active recency guard)
-            let hiddenEntries = listHomeHiddenEntries(home: home)
-            for entry in hiddenEntries where !control.isCancelled {
-                let stdPath = entry.url.standardizedFileURL.path
-                if ignoredPaths.contains(stdPath) { continue }
-                if let mod = entry.modified, mod > activeCutoff { continue }
-                if isProtectedOrInstalledHomeHidden(name: entry.name, installedTokens: installedTokens) {
+            // Group B: ~/ hidden directories — ONLY check curated GUI app hidden directories from knownHomeHiddenByAppKey
+            // whose corresponding GUI app is genuinely NOT installed and NOT running.
+            // Never blindly sweep arbitrary ~/.xxx CLI tool configs, dotfiles, virtualenvs, or license files!
+            let activeCutoffSec = activeCutoff
+            var seenKnownHidden = Set<String>()
+            for (appKey, relPaths) in knownHomeHiddenByAppKey where !control.isCancelled {
+                // If this GUI app (or any token of it) is currently installed or running, skip all its hidden dirs
+                if installedTokens.bundleIDs.contains(appKey)
+                    || installedTokens.names.contains(appKey)
+                    || installedTokens.names.contains(appKey.replacingOccurrences(of: " ", with: ""))
+                    || installedTokens.productTokens.contains(appKey) {
                     continue
                 }
-                candidates.append(RawCandidate(
-                    url: entry.url.standardizedFileURL,
-                    name: entry.name,
-                    group: .homeHidden,
-                    locationLabel: L("主目录隐藏项", "Home Hidden"),
-                    isDirectory: entry.isDirectory,
-                    modified: entry.modified
-                ))
+                for rel in relPaths {
+                    let targetURL = home.appendingPathComponent(rel).standardizedFileURL
+                    let stdPath = targetURL.path
+                    guard seenKnownHidden.insert(stdPath).inserted else { continue }
+                    if ignoredPaths.contains(stdPath) { continue }
+                    let values = try? targetURL.resourceValues(forKeys: [.isDirectoryKey, .contentModificationDateKey, .isSymbolicLinkKey])
+                    guard values?.isDirectory == true, values?.isSymbolicLink != true else { continue }
+                    if let mod = values?.contentModificationDate, mod > activeCutoffSec { continue }
+                    candidates.append(RawCandidate(
+                        url: targetURL,
+                        name: targetURL.lastPathComponent,
+                        group: .homeHidden,
+                        locationLabel: L("主目录隐藏项", "Home Hidden"),
+                        isDirectory: true,
+                        modified: values?.contentModificationDate
+                    ))
+                }
             }
 
             // 3. Measure sizes concurrently across 2-4 workers on .utility QoS and stream live snapshots
@@ -461,8 +491,9 @@ enum AppUninstallerScanner {
                 DispatchQueue.concurrentPerform(iterations: workerCount) { _ in runWorker() }
             }
 
+            // Filter out 0-byte / tiny (< 4 KB) empty stubs so only meaningful leftovers surface cleanly.
             let finalItems = measured.compactMap { $0 }
-                .filter { $0.bytes > 0 || $0.isDirectory }
+                .filter { $0.bytes >= 4096 }
                 .sorted { $0.bytes > $1.bytes }
 
             DispatchQueue.main.async {
@@ -814,6 +845,7 @@ enum AppUninstallerScanner {
     }
 
     private static func isProtectedOrInstalledLibraryEntry(name: String, installedTokens: InstalledTokenIndex) -> Bool {
+        if UUID(uuidString: name) != nil { return true }
         let lower = name.lowercased()
         if lower.hasPrefix("com.apple.") || lower.hasPrefix("group.com.apple.") || lower.hasPrefix("apple.") {
             return true
