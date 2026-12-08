@@ -67,6 +67,8 @@ final class ClipboardDatabase: @unchecked Sendable {
         execute("PRAGMA journal_mode = WAL;")
         execute("PRAGMA synchronous = NORMAL;")
         execute("PRAGMA foreign_keys = ON;")
+        execute("PRAGMA cache_size = -512;")
+        execute("PRAGMA temp_store = MEMORY;")
 
         execute("""
         CREATE TABLE IF NOT EXISTS contents (
@@ -109,6 +111,14 @@ final class ClipboardDatabase: @unchecked Sendable {
     private func execute(_ sql: String) -> Bool {
         guard let db else { return false }
         return sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK
+    }
+
+    /// 释放 SQLite 连接中可回收的页缓存内存。
+    func releaseMemory() {
+        queue.async { [weak self] in
+            guard let db = self?.db else { return }
+            _ = sqlite3_db_release_memory(db)
+        }
     }
 
     // MARK: - Write Operations

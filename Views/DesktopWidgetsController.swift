@@ -104,19 +104,9 @@ final class DesktopWidgetsController {
 // MARK: - Pure Native Liquid Glass Desktop Widget Base Panel
 
 @MainActor
-final class AdaptiveGlassContentView: NSView {
-    var onAppearanceChanged: (() -> Void)?
-
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        onAppearanceChanged?()
-    }
-}
-
-@MainActor
 class DesktopWidgetBasePanel: NSPanel {
     /// Subclasses add all UI views into `widgetContentView`.
-    let widgetContentView = AdaptiveGlassContentView()
+    let widgetContentView = AppearanceAwareView()
     private let scrimView = NSView()
     private var glassHostView: NSView?
     private var fallbackVisualEffect: NSVisualEffectView?
@@ -328,55 +318,6 @@ class DesktopWidgetBasePanel: NSPanel {
             return
         }
         super.mouseUp(with: event)
-    }
-}
-
-// MARK: - Sparkline View
-
-final class CPUSparklineView: NSView {
-    var values: [Double] = [] {
-        didSet { needsDisplay = true }
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        super.draw(dirtyRect)
-        guard values.count >= 2 else { return }
-
-        let bounds = self.bounds.insetBy(dx: 1, dy: 2)
-        guard bounds.width > 4, bounds.height > 4 else { return }
-
-        let linePath = NSBezierPath()
-        let fillPath = NSBezierPath()
-        let step = bounds.width / CGFloat(max(values.count - 1, 1))
-
-        for (i, val) in values.enumerated() {
-            let x = bounds.minX + CGFloat(i) * step
-            let clamped = CGFloat(min(100, max(0, val))) / 100.0
-            let y = bounds.minY + clamped * bounds.height
-            let pt = NSPoint(x: x, y: y)
-            if i == 0 {
-                linePath.move(to: pt)
-                fillPath.move(to: NSPoint(x: x, y: bounds.minY))
-                fillPath.line(to: pt)
-            } else {
-                linePath.line(to: pt)
-                fillPath.line(to: pt)
-            }
-        }
-        fillPath.line(to: NSPoint(x: bounds.maxX, y: bounds.minY))
-        fillPath.close()
-
-        let accent = NSColor.controlAccentColor
-        let gradient = NSGradient(
-            starting: accent.withAlphaComponent(0.38),
-            ending: accent.withAlphaComponent(0.04)
-        )
-        gradient?.draw(in: fillPath, angle: 270)
-
-        accent.withAlphaComponent(0.95).setStroke()
-        linePath.lineWidth = 1.8
-        linePath.lineJoinStyle = .round
-        linePath.stroke()
     }
 }
 

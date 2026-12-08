@@ -602,3 +602,94 @@ final class FinderSearchField: NSSearchField {
         }
     }
 }
+
+// MARK: - 通用基础视图组件（消除各模块重复的私有子类）
+
+/// 顶部原点翻转文档视图（供 NSScrollView.documentView 共享）。
+final class FlippedDocumentView: NSView {
+    override var isFlipped: Bool { true }
+}
+
+/// 监听深浅色外观变化的轻量容器视图。
+final class AppearanceAwareView: NSView {
+    var onAppearanceChanged: (() -> Void)?
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        onAppearanceChanged?()
+    }
+}
+
+/// 支持右键点击自动聚焦行并弹出上下文菜单、以及自定义快捷键回调的通用表格视图。
+final class ContextMenuTableView: NSTableView {
+    var onKeyDown: ((NSEvent) -> Bool)?
+    var menuProvider: ((Int) -> NSMenu?)?
+
+    override func keyDown(with event: NSEvent) {
+        if onKeyDown?(event) != true {
+            super.keyDown(with: event)
+        }
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        window?.makeFirstResponder(self)
+        let row = row(at: convert(event.locationInWindow, from: nil))
+        if row >= 0, !selectedRowIndexes.contains(row) {
+            selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+        }
+        return menuProvider?(row)
+    }
+}
+
+/// 统一的轻量折线面积趋势图（供系统状态大盘与桌面监控小组件共享）。
+final class TelemetrySparklineView: NSView {
+    var values: [Double] = [] { didSet { needsDisplay = true } }
+    var maxValue: Double? = 100
+    var lineColor: NSColor? = nil { didSet { needsDisplay = true } }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard values.count >= 2 else { return }
+        let bounds = self.bounds.insetBy(dx: 1, dy: 2)
+        guard bounds.width > 4, bounds.height > 4 else { return }
+
+        let ceiling = max(maxValue ?? (values.max() ?? 1), 1)
+        let stepX = bounds.width / CGFloat(max(values.count - 1, 1))
+
+        let linePath = NSBezierPath()
+        let fillPath = NSBezierPath()
+        for (idx, val) in values.enumerated() {
+            let x = bounds.minX + CGFloat(idx) * stepX
+            let norm = min(1, max(0, val / ceiling))
+            let y = bounds.minY + CGFloat(norm) * bounds.height
+            let pt = NSPoint(x: x, y: y)
+            if idx == 0 {
+                linePath.move(to: pt)
+                fillPath.move(to: NSPoint(x: x, y: bounds.minY))
+                fillPath.line(to: pt)
+            } else {
+                linePath.line(to: pt)
+                fillPath.line(to: pt)
+            }
+        }
+        fillPath.line(to: NSPoint(x: bounds.maxX, y: bounds.minY))
+        fillPath.close()
+
+        let resolvedColor = lineColor ?? .controlAccentColor
+        let gradient = NSGradient(
+            starting: resolvedColor.withAlphaComponent(0.32),
+            ending: resolvedColor.withAlphaComponent(0.03)
+        )
+        gradient?.draw(in: fillPath, angle: 270)
+
+        resolvedColor.withAlphaComponent(0.94).setStroke()
+        linePath.lineWidth = 1.7
+        linePath.lineJoinStyle = .round
+        linePath.lineCapStyle = .round
+        linePath.stroke()
+    }
+}

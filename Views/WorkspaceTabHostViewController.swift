@@ -36,14 +36,6 @@ private extension WorkspaceTabColorTag {
     }
 }
 
-private final class TabHostRootView: NSView {
-    var onAppearanceChanged: (() -> Void)?
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        onAppearanceChanged?()
-    }
-}
-
 /// Interactive pill tab item with color tag dot, pin badge, hover feedback, double-click inline rename, and context menu.
 @MainActor
 private final class WorkspaceTabPillView: NSView, NSTextFieldDelegate {
@@ -490,7 +482,7 @@ final class WorkspaceTabHostViewController: NSViewController {
     required init?(coder: NSCoder) { nil }
 
     override func loadView() {
-        let root = TabHostRootView()
+        let root = AppearanceAwareView()
         root.wantsLayer = true
         root.onAppearanceChanged = { [weak self] in
             self?.updateIndicatorAppearance()
@@ -1467,7 +1459,7 @@ final class WorkspaceTabHostViewController: NSViewController {
             let isCurrent = (entry.id == activeTabID)
             entry.pill.setActive(isCurrent, animated: animated)
             let childVC = entry.kind.viewController
-            guard childVC.parent === self else { continue }
+            guard childVC.parent === self, childVC.isViewLoaded else { continue }
             childVC.view.isHidden = !isCurrent
             switch entry.kind {
             case .space(let vc):

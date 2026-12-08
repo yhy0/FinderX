@@ -1,11 +1,6 @@
 import AppKit
-import AVFoundation
-import CoreMedia
+import CoreServices
 import ImageIO
-
-private final class InspectorFlippedView: NSView {
-    override var isFlipped: Bool { true }
-}
 
 private final class InspectorPreviewBoxView: NSView {
     override init(frame frameRect: NSRect) {
@@ -216,29 +211,15 @@ private enum MediaMetadataLoader {
 
         let control = FileOperationCancellation()
         let url = item.url
-        if isImage {
-            DispatchQueue.global(qos: .utility).async {
+        DispatchQueue.global(qos: .utility).async {
+            guard !control.isCancelled else { return }
+            let meta = isImage ? readImageMetadata(url) : readAVMetadata(url)
+            DispatchQueue.main.async {
                 guard !control.isCancelled else { return }
-                let meta = readImageMetadata(url)
-                DispatchQueue.main.async {
-                    guard !control.isCancelled else { return }
-                    completion(meta)
-                }
-            }
-            return { control.cancel() }
-        }
-
-        let task = Task.detached(priority: .utility) {
-            let meta = await readAVMetadata(url)
-            guard !Task.isCancelled, !control.isCancelled else { return }
-            await MainActor.run {
-                if !control.isCancelled { completion(meta) }
+                completion(meta)
             }
         }
-        return {
-            control.cancel()
-            task.cancel()
-        }
+        return { control.cancel() }
     }
 
     private static func readImageMetadata(_ url: URL) -> MediaMetadata? {
@@ -262,34 +243,27 @@ private enum MediaMetadataLoader {
         return meta.isEmpty ? nil : meta
     }
 
-    private static func readAVMetadata(_ url: URL) async -> MediaMetadata? {
-        let asset = AVURLAsset(url: url)
-        var meta = MediaMetadata()
-        if let duration = try? await asset.load(.duration) {
-            let seconds = CMTimeGetSeconds(duration)
-            if seconds.isFinite && seconds > 0 {
-                meta.duration = formatDuration(seconds)
-            }
+    /// 使用 CoreServices 原生 MDItem 读取音视频元数据（零解码器初始化，彻底移除 AVFoundation / CoreMedia 依赖）。
+    private static func readAVMetadata(_ url: URL) -> MediaMetadata? {
+        guard let mdItem = MDItemCreateWithURL(kCFAllocatorDefault, url as CFURL) else {
+            return nil
         }
-        if let tracks = try? await asset.load(.tracks) {
-            if let video = tracks.first(where: { $0.mediaType == .video }) {
-                if let natural = try? await video.load(.naturalSize),
-                   let transform = try? await video.load(.preferredTransform) {
-                    let transformed = natural.applying(transform)
-                    let w = Int(round(abs(transformed.width)))
-                    let h = Int(round(abs(transformed.height)))
-                    if w > 0 && h > 0 {
-                        meta.dimensions = "\(w) × \(h)"
-                    }
-                }
-                if let descs = try? await video.load(.formatDescriptions), let first = descs.first {
-                    let subType = CMFormatDescriptionGetMediaSubType(first)
-                    meta.codec = fourCCName(subType)
-                }
-            } else if let audio = tracks.first(where: { $0.mediaType == .audio }),
-                      let descs = try? await audio.load(.formatDescriptions), let first = descs.first {
-                let subType = CMFormatDescriptionGetMediaSubType(first)
-                meta.codec = fourCCName(subType)
+        var meta = MediaMetadata()
+        if let seconds = (MDItemCopyAttribute(mdItem, kMDItemDurationSeconds) as? NSNumber)?.doubleValue,
+           seconds.isFinite && seconds > 0
+        {
+            meta.duration = formatDuration(seconds)
+        }
+        if let w = (MDItemCopyAttribute(mdItem, kMDItemPixelWidth) as? NSNumber)?.intValue,
+           let h = (MDItemCopyAttribute(mdItem, kMDItemPixelHeight) as? NSNumber)?.intValue,
+           w > 0 && h > 0
+        {
+            meta.dimensions = "\(w) × \(h)"
+        }
+        if let codecs = MDItemCopyAttribute(mdItem, kMDItemCodecs) as? [String] {
+            let cleaned = codecs.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            if !cleaned.isEmpty {
+                meta.codec = cleaned.joined(separator: " / ")
             }
         }
         return meta.isEmpty ? nil : meta
@@ -305,31 +279,6 @@ private enum MediaMetadataLoader {
         }
         return String(format: "%d:%02d", m, s)
     }
-
-    private static func fourCCName(_ code: FourCharCode) -> String? {
-        switch code {
-        case 0x61766331: return "H.264"
-        case 0x68766331, 0x68657631: return "HEVC (H.265)"
-        case 0x61763031: return "AV1"
-        case 0x76703039: return "VP9"
-        case 0x6170636E, 0x61706368, 0x61706373, 0x61703468: return "ProRes"
-        case 0x61616320: return "AAC"
-        case 0x2E6D7033: return "MP3"
-        case 0x664C6143: return "FLAC"
-        case 0x6C70636D: return "PCM"
-        case 0x616C6163: return "ALAC"
-        case 0x4F707573: return "Opus"
-        default:
-            let chars: [UInt8] = [
-                UInt8((code >> 24) & 0xFF),
-                UInt8((code >> 16) & 0xFF),
-                UInt8((code >> 8) & 0xFF),
-                UInt8(code & 0xFF)
-            ]
-            let text = String(bytes: chars, encoding: .ascii)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            return text.isEmpty ? nil : text
-        }
-    }
 }
 
 @MainActor
@@ -337,7 +286,7 @@ private final class InspectorContentView: NSView {
     private let backdrop = GlassSurfaceView()
     private let divider = NSBox()
     private let scroll = NSScrollView()
-    private let document = InspectorFlippedView()
+    private let document = FlippedDocumentView()
     private let stack = NSStackView()
     private var scrollTopConstraint: NSLayoutConstraint?
 

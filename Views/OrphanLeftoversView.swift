@@ -3,18 +3,6 @@ import Foundation
 
 // MARK: - Orphaned Leftovers View (~/Library + ~/ Hidden Dotfiles with Strict Whitelist)
 
-private final class OrphanLeftoverTableView: NSTableView {
-    var menuProvider: ((Int) -> NSMenu?)?
-    override func menu(for event: NSEvent) -> NSMenu? {
-        window?.makeFirstResponder(self)
-        let row = row(at: convert(event.locationInWindow, from: nil))
-        if row >= 0, !selectedRowIndexes.contains(row) {
-            selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
-        }
-        return menuProvider?(row)
-    }
-}
-
 @MainActor
 final class OrphanLeftoversView: NSView, NSTableViewDataSource, NSTableViewDelegate {
     enum GroupFilter: Int {
@@ -36,7 +24,7 @@ final class OrphanLeftoversView: NSView, NSTableViewDataSource, NSTableViewDeleg
 
     private let tableCard = SpaceRoundedCardView(cornerRadius: 10, showsBorder: true)
     private let scrollView = NSScrollView()
-    private let tableView = OrphanLeftoverTableView()
+    private let tableView = ContextMenuTableView()
     private let statusOverlay = NSTextField(labelWithString: "")
     private let startScanButton = SpacePillButton(title: L("开始扫描已删应用残留", "Start Leftover Scan"), symbol: "magnifyingglass", tone: .accent)
 

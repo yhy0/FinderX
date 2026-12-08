@@ -3,7 +3,7 @@ import ApplicationServices
 import FinderSync
 import Foundation
 
-/// Unified permission checker and System Settings deep-link helper for Finder X.
+/// Finder X 统一系统权限检测与系统设置深链跳转入口（消除各模块分散调用）。
 enum PermissionKind {
     case fullDiskAccess
     case accessibility
@@ -40,12 +40,7 @@ enum PermissionManager {
                 "\(home)/Library/Mail",
                 "\(home)/Library/Safari/Bookmarks.plist"
             ]
-            for path in probePaths {
-                if FileManager.default.isReadableFile(atPath: path) {
-                    return true
-                }
-            }
-            return false
+            return probePaths.contains { FileManager.default.isReadableFile(atPath: $0) }
 
         case .accessibility:
             return AXIsProcessTrusted()
@@ -54,7 +49,7 @@ enum PermissionManager {
             return CGPreflightScreenCaptureAccess()
 
         case .automation:
-            return true
+            return finderAutomationStatus(prompt: false) == noErr
 
         case .finderSync:
             return FIFinderSyncController.isExtensionEnabled
@@ -65,6 +60,11 @@ enum PermissionManager {
     static func requestAccessibilityPrompt() -> Bool {
         let options = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
         return AXIsProcessTrustedWithOptions(options)
+    }
+
+    static func finderAutomationStatus(prompt: Bool) -> OSStatus {
+        let finder = NSAppleEventDescriptor(bundleIdentifier: "com.apple.finder")
+        return AEDeterminePermissionToAutomateTarget(finder.aeDesc, typeWildCard, typeWildCard, prompt)
     }
 
     static func openSettings(for kind: PermissionKind) {

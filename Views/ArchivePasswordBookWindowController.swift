@@ -3,7 +3,7 @@ import Foundation
 import UniformTypeIdentifiers
 
 @MainActor
-final class ArchivePasswordBookWindowController: NSWindowController, NSTableViewDataSource, NSTableViewDelegate {
+final class ArchivePasswordBookWindowController: NSWindowController, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate {
     enum Tab: Int {
         case decryption = 0
         case encryption = 1
@@ -13,7 +13,13 @@ final class ArchivePasswordBookWindowController: NSWindowController, NSTableView
         }
     }
 
-    static let shared = ArchivePasswordBookWindowController()
+    private static var activeInstance: ArchivePasswordBookWindowController?
+    static var shared: ArchivePasswordBookWindowController {
+        if let existing = activeInstance { return existing }
+        let created = ArchivePasswordBookWindowController()
+        activeInstance = created
+        return created
+    }
 
     private var currentTab: Tab = .decryption
     private var entries: [String] = []
@@ -41,8 +47,18 @@ final class ArchivePasswordBookWindowController: NSWindowController, NSTableView
         window.titlebarAppearsTransparent = true
         window.contentView = GlassSurfaceView()
         super.init(window: window)
+        window.delegate = self
         setupUI()
         applyLocalization()
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        entries.removeAll(keepingCapacity: false)
+        DispatchQueue.main.async {
+            if Self.activeInstance === self {
+                Self.activeInstance = nil
+            }
+        }
     }
 
     required init?(coder: NSCoder) {

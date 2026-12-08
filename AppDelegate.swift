@@ -10,6 +10,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     private var appliedMenuLanguage: AppLanguage = AppSettings.shared.language
     private var memoryPressureSource: DispatchSourceMemoryPressure?
     private var effectiveAppearanceObservation: NSKeyValueObservation?
+    private var backgroundReclaimWork: DispatchWorkItem?
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         Self.shared = self
@@ -84,18 +85,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     private func installMemoryPressureResponder() {
         let source = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
         source.setEventHandler { [weak self] in
-            guard self != nil else { return }
-            FileThumbnailLoader.clearCache()
-            ClipboardImageThumbnailCache.clear()
-            CodeHighlighter.shared.releaseIdleContext()
-            FolderSizeCalculator.shared.pruneExpired()
-            if MenuBarController.shared.iceBarPanel?.isVisible != true {
-                MenuBarItemImageCache.shared.clear()
-            }
+            guard let self else { return }
+            self.reclaimTransientMemory()
             DebugLog.info("Memory", "Flushed caches in response to macOS memory pressure")
         }
         source.resume()
         memoryPressureSource = source
+    }
+
+    private func reclaimTransientMemory() {
+        FileThumbnailLoader.clearCache()
+        FileItem.clearIconCache()
+        ClipboardImageThumbnailCache.clear()
+        CodeHighlighter.shared.releaseIdleContext()
+        FolderSizeCalculator.shared.pruneExpired()
+        ClipboardDatabase.shared.releaseMemory()
+        if MenuBarController.shared.iceBarPanel?.isVisible != true {
+            MenuBarItemImageCache.shared.clear()
+        }
     }
 
     func applicationOpenUntitledFile(_ sender: NSApplication) -> Bool {
@@ -176,8 +183,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
+        backgroundReclaimWork?.cancel()
+        backgroundReclaimWork = nil
         FinderRightClickMenu.shared.refresh()
         AppUpdater.shared.checkIfDue()
+    }
+
+    func applicationDidResignActive(_ notification: Notification) {
+        backgroundReclaimWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, !NSApp.isActive else { return }
+            if self.mainWindowController?.window?.isVisible != true && self.singlePaneWindows.isEmpty {
+                self.reclaimTransientMemory()
+            } else {
+                ClipboardDatabase.shared.releaseMemory()
+                FolderSizeCalculator.shared.pruneExpired()
+            }
+        }
+        backgroundReclaimWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 20, execute: work)
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -561,6 +585,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     private func mainWorkspace() -> MainWindowController {
         if let mainWindowController { return mainWindowController }
         let controller = MainWindowController()
+        controller.onWindowClosed = { [weak self] closed in
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.mainWindowController === closed else { return }
+                // 主窗口关闭后彻底释放整棵窗口/标签页/文件树与毛玻璃 IOSurface 显存，下次打开从持久化会话秒级恢复
+                self.mainWindowController = nil
+                self.setupMainMenu()
+                self.reclaimTransientMemory()
+            }
+        }
         mainWindowController = controller
         setupMainMenu()
         return controller

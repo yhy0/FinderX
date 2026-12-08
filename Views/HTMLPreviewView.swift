@@ -101,8 +101,11 @@ final class HTMLPreviewView: NSView, WKNavigationDelegate {
 
     func stop() {
         loading?.cancel()
+        loading = nil
         webView.navigationDelegate = nil
         webView.stopLoading()
+        webView.configuration.userContentController.removeAllContentRuleLists()
+        webView.loadHTMLString("", baseURL: nil)
     }
 
     func webView(

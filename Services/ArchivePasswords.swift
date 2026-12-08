@@ -132,33 +132,27 @@ enum ArchivePasswords {
             NSLocalizedDescriptionKey: L("钥匙串操作失败：\(msg)", "Keychain error: \(msg)")
         ])
     }
-}
 
-/// Stores non-sensitive boolean toggles for password book behavior in UserDefaults.
-final class ArchivePasswordPreferences {
-    static let shared = ArchivePasswordPreferences()
+    // MARK: - 密码本行为开关（收敛到 ArchivePasswords 静态属性，消除多余单例类）
 
-    private let defaults = AppStorage.defaults
-
-    private init() {
-        defaults.register(defaults: [
-            AppStorageKeys.autoTryPasswordBook: true,
-            AppStorageKeys.autoSaveDecryptionPassword: true
-        ])
-    }
-
-    var autoTryPasswordBook: Bool {
-        get { defaults.bool(forKey: AppStorageKeys.autoTryPasswordBook) }
+    static var autoTryPasswordBook: Bool {
+        get {
+            guard AppStorage.defaults.object(forKey: AppStorageKeys.autoTryPasswordBook) != nil else { return true }
+            return AppStorage.defaults.bool(forKey: AppStorageKeys.autoTryPasswordBook)
+        }
         set {
-            defaults.set(newValue, forKey: AppStorageKeys.autoTryPasswordBook)
+            AppStorage.defaults.set(newValue, forKey: AppStorageKeys.autoTryPasswordBook)
             NotificationCenter.default.post(name: .archivePasswordPreferencesDidChange, object: nil)
         }
     }
 
-    var autoSaveDecryptionPassword: Bool {
-        get { defaults.bool(forKey: AppStorageKeys.autoSaveDecryptionPassword) }
+    static var autoSaveDecryptionPassword: Bool {
+        get {
+            guard AppStorage.defaults.object(forKey: AppStorageKeys.autoSaveDecryptionPassword) != nil else { return true }
+            return AppStorage.defaults.bool(forKey: AppStorageKeys.autoSaveDecryptionPassword)
+        }
         set {
-            defaults.set(newValue, forKey: AppStorageKeys.autoSaveDecryptionPassword)
+            AppStorage.defaults.set(newValue, forKey: AppStorageKeys.autoSaveDecryptionPassword)
             NotificationCenter.default.post(name: .archivePasswordPreferencesDidChange, object: nil)
         }
     }

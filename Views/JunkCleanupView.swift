@@ -1,22 +1,7 @@
 import AppKit
 import Foundation
 
-// MARK: - Junk Cleanup TableView with Right-Click Context Menu
-
-private final class JunkDetailTableView: NSTableView {
-    var menuProvider: ((Int) -> NSMenu?)?
-
-    override func menu(for event: NSEvent) -> NSMenu? {
-        window?.makeFirstResponder(self)
-        let row = row(at: convert(event.locationInWindow, from: nil))
-        if row >= 0, !selectedRowIndexes.contains(row) {
-            selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
-        }
-        return menuProvider?(row)
-    }
-}
-
-// MARK: - Mole-Inspired Junk Cleanup View (Active Scan Trigger + Category/Detail Split)
+// MARK: - Junk Cleanup View (Active Scan Trigger + Category/Detail Split)
 
 @MainActor
 final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate {
@@ -54,7 +39,7 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate 
     private let rightSubtitleLabel = NSTextField(labelWithString: "")
     private let rightSeparator = NSBox()
     private let rightScroll = NSScrollView()
-    private let itemsTable = JunkDetailTableView()
+    private let itemsTable = ContextMenuTableView()
     private let rightEmptyLabel = NSTextField(wrappingLabelWithString: "")
 
     private(set) var report: JunkScanReport?

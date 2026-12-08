@@ -99,7 +99,7 @@ final class CodeHighlighter {
     private var markdown: JSValue?
     private var renderMarkdown: JSValue?
     private var idleReleaseWork: DispatchWorkItem?
-    private static let idleTimeout: TimeInterval = 60
+    private static let idleTimeout: TimeInterval = 12
 
     private func ensureContextLocked() -> JSContext? {
         scheduleIdleReleaseLocked()

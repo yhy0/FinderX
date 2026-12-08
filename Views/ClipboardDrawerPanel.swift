@@ -768,16 +768,13 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
 
     // MARK: - Build UI
 
-    private func ensurePanelBuilt() {
-        if isBuilt, panel != nil { return }
-
+    private func buildDrawerWindow() -> ClipboardDrawerWindow {
         let win = ClipboardDrawerWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1200, height: Self.drawerHeight),
             styleMask: [.borderless, .nonactivatingPanel, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
-        // Use .floating so QuickLook / Finder X CodePreviewPanel can appear cleanly above the drawer
         win.level = .floating
         win.isOpaque = false
         win.backgroundColor = .clear
@@ -789,10 +786,28 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
         win.onKeyEvent = { [weak self] event in
             self?.handleKeyEvent(event) ?? false
         }
-
         let host = NSView(frame: NSRect(x: 0, y: 0, width: 1200, height: Self.drawerHeight))
         host.wantsLayer = true
         win.contentView = host
+        return win
+    }
+
+    private func ensurePanelBuilt() {
+        if isBuilt {
+            if panel == nil, let container = contentContainer {
+                let win = buildDrawerWindow()
+                if let host = win.contentView {
+                    container.frame = host.bounds
+                    container.autoresizingMask = [.width, .height]
+                    host.addSubview(container)
+                }
+                self.panel = win
+            }
+            return
+        }
+
+        let win = buildDrawerWindow()
+        guard let host = win.contentView else { return }
 
         let container = NSView(frame: host.bounds)
         container.autoresizingMask = [.width, .height]
@@ -968,12 +983,20 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
     private func scheduleBackingRelease() {
         backingReleaseTask?.cancel()
         backingReleaseTask = Task { [weak self] in
-            do { try await Task.sleep(for: .seconds(10)) } catch { return }
+            do { try await Task.sleep(for: .seconds(12)) } catch { return }
             guard let self, !self.targetVisible else { return }
-            self.items = []
+            self.items.removeAll(keepingCapacity: false)
             self.collectionView.reloadData()
             ClipboardImageThumbnailCache.clear()
             ClipboardHeaderColorCache.shared.clear()
+            ClipboardDatabase.shared.releaseMemory()
+
+            // 卸载全屏宽 NSPanel 释放 ~15MB WindowServer IOSurface 缓冲，保留轻量 contentContainer 供下次毫秒级重挂
+            self.contentContainer?.removeFromSuperview()
+            self.panel?.delegate = nil
+            self.panel?.contentView = nil
+            self.panel?.close()
+            self.panel = nil
         }
     }
 

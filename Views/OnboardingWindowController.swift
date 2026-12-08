@@ -5,7 +5,13 @@ import Foundation
 /// default file viewer setup, and single-pane external reveal.
 @MainActor
 final class OnboardingWindowController: NSWindowController, NSWindowDelegate {
-    static let shared = OnboardingWindowController()
+    private static var activeInstance: OnboardingWindowController?
+    static var shared: OnboardingWindowController {
+        if let existing = activeInstance { return existing }
+        let created = OnboardingWindowController()
+        activeInstance = created
+        return created
+    }
 
     private let fdaIcon = NSImageView()
     private let fdaLabel = NSTextField(labelWithString: "")
@@ -49,6 +55,11 @@ final class OnboardingWindowController: NSWindowController, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) {
         AppSettings.shared.hasCompletedOnboarding = true
+        DispatchQueue.main.async {
+            if Self.activeInstance === self {
+                Self.activeInstance = nil
+            }
+        }
     }
 
     private func setupUI() {
@@ -190,7 +201,7 @@ final class OnboardingWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func syncState() {
-        let granted = AppSettings.shared.hasFullDiskAccess()
+        let granted = PermissionManager.isGranted(.fullDiskAccess)
         fdaIcon.image = NSImage(
             systemSymbolName: granted ? "checkmark.circle.fill" : "exclamationmark.circle.fill",
             accessibilityDescription: nil
@@ -207,7 +218,7 @@ final class OnboardingWindowController: NSWindowController, NSWindowDelegate {
     }
 
     @objc private func openFDASettings() {
-        AppSettings.shared.openFullDiskAccessSettings()
+        PermissionManager.openSettings(for: .fullDiskAccess)
     }
 
     @objc private func defaultViewerToggled() {

@@ -44,70 +44,7 @@ private final class PerCoreCPUBarsView: NSView {
     }
 }
 
-// MARK: - Compact Telemetry Sparkline View
-
-private final class DashboardSparklineView: NSView {
-    var values: [Double] = [] { didSet { needsDisplay = true } }
-    var maxValue: Double? = 100
-    var lineColor: NSColor = .controlAccentColor { didSet { needsDisplay = true } }
-
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        needsDisplay = true
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        guard values.count >= 2 else { return }
-        let ceiling = max(maxValue ?? (values.max() ?? 1), 1)
-        let w = bounds.width
-        let h = bounds.height
-        let stepX = w / CGFloat(values.count - 1)
-
-        let linePath = NSBezierPath()
-        let fillPath = NSBezierPath()
-        for (idx, val) in values.enumerated() {
-            let x = CGFloat(idx) * stepX
-            let norm = min(1, max(0, val / ceiling))
-            let y = 2 + CGFloat(norm) * max(1, h - 4)
-            if idx == 0 {
-                linePath.move(to: NSPoint(x: x, y: y))
-                fillPath.move(to: NSPoint(x: x, y: 0))
-                fillPath.line(to: NSPoint(x: x, y: y))
-            } else {
-                linePath.line(to: NSPoint(x: x, y: y))
-                fillPath.line(to: NSPoint(x: x, y: y))
-            }
-        }
-        fillPath.line(to: NSPoint(x: w, y: 0))
-        fillPath.close()
-
-        let gradient = NSGradient(starting: lineColor.withAlphaComponent(0.28), ending: lineColor.withAlphaComponent(0.02))
-        gradient?.draw(in: fillPath, angle: -90)
-
-        lineColor.withAlphaComponent(0.92).setStroke()
-        linePath.lineWidth = 1.6
-        linePath.lineJoinStyle = .round
-        linePath.lineCapStyle = .round
-        linePath.stroke()
-    }
-}
-
-// MARK: - Process Table with Right-Click Actions
-
-private final class SystemProcessTableView: NSTableView {
-    var menuProvider: ((Int) -> NSMenu?)?
-
-    override func menu(for event: NSEvent) -> NSMenu? {
-        window?.makeFirstResponder(self)
-        let row = row(at: convert(event.locationInWindow, from: nil))
-        if row >= 0, !selectedRowIndexes.contains(row) {
-            selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
-        }
-        return menuProvider?(row)
-    }
-}
-
-// MARK: - Mole-Inspired System Status Dashboard View
+// MARK: - System Status Dashboard View
 
 @MainActor
 final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableViewDelegate {
@@ -145,13 +82,13 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
     private let gpuCard = SpaceRoundedCardView(cornerRadius: 10, showsBorder: true)
     private let gpuTempLabel = NSTextField(labelWithString: "")
     private let gpuValueLabel = NSTextField(labelWithString: "—")
-    private let gpuSparkline = DashboardSparklineView()
+    private let gpuSparkline = TelemetrySparklineView()
     private let gpuFooterLabel = NSTextField(labelWithString: "")
 
     private let memCard = SpaceRoundedCardView(cornerRadius: 10, showsBorder: true)
     private let memPressureLabel = NSTextField(labelWithString: "")
     private let memValueLabel = NSTextField(labelWithString: "—")
-    private let memSparkline = DashboardSparklineView()
+    private let memSparkline = TelemetrySparklineView()
     private let memFooterLabel = NSTextField(labelWithString: "")
 
     private let batteryCard = SpaceRoundedCardView(cornerRadius: 10, showsBorder: true)
@@ -169,7 +106,7 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
     private let netCard = SpaceRoundedCardView(cornerRadius: 10, showsBorder: true)
     private let netTypeLabel = NSTextField(labelWithString: "")
     private let netDownLabel = NSTextField(labelWithString: "—")
-    private let netSparkline = DashboardSparklineView()
+    private let netSparkline = TelemetrySparklineView()
     private let netUpLabel = NSTextField(labelWithString: "")
 
     private let fanCard = SpaceRoundedCardView(cornerRadius: 10, showsBorder: true)
@@ -184,7 +121,7 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
     private let activityBtn = SpacePillButton(title: L("活动监视器", "Activity Monitor"), symbol: "waveform.path.ecg", tone: .subtle)
     private let procSeparator = NSBox()
     private let procScroll = NSScrollView()
-    private let procTable = SystemProcessTableView()
+    private let procTable = ContextMenuTableView()
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -195,7 +132,7 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
 
     func startMonitoring() {
         guard telemetryToken == nil else { return }
-        telemetryToken = SystemMonitorService.shared.subscribe { [weak self] snap in
+        telemetryToken = SystemMonitorService.shared.subscribe(mode: .full) { [weak self] snap in
             self?.render(snap)
         }
         SystemMonitorService.shared.refreshProcessesNow()
@@ -225,6 +162,10 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
         diskHealthPopover?.performClose(nil)
         fanControlPopover?.performClose(nil)
         Self.processIconCache.removeAllObjects()
+        allProcesses.removeAll(keepingCapacity: false)
+        visibleProcesses.removeAll(keepingCapacity: false)
+        latestSnapshot = nil
+        procTable.reloadData()
         if let token = telemetryToken {
             SystemMonitorService.shared.unsubscribe(token)
             telemetryToken = nil

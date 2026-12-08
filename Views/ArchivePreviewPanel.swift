@@ -243,7 +243,7 @@ final class ArchivePreviewPanel: NSPanel, NSOutlineViewDataSource, NSOutlineView
         spinner.startAnimation(nil)
         statusLabel.stringValue = L("正在扫描归档条目…", "Scanning archive entries…")
 
-        let autoTry = ArchivePasswordPreferences.shared.autoTryPasswordBook
+        let autoTry = ArchivePasswords.autoTryPasswordBook
         let book = autoTry ? ((try? ArchivePasswords.readBook(.decryption)) ?? []) : []
         let candidates = ArchivePasswords.candidatePasswords(prioritized: explicitPassword, book: book, autoTryBook: autoTry)
 
@@ -257,7 +257,7 @@ final class ArchivePreviewPanel: NSPanel, NSOutlineViewDataSource, NSOutlineView
                     self.currentPassword = inspection.matchedPassword ?? explicitPassword
                     if let matched = inspection.matchedPassword, !matched.isEmpty,
                        explicitPassword == matched,
-                       ArchivePasswordPreferences.shared.autoSaveDecryptionPassword {
+                       ArchivePasswords.autoSaveDecryptionPassword {
                         try? ArchivePasswords.addToBook(matched, for: .decryption)
                     }
                     self.allRootNodes = Self.buildTree(from: inspection.entries)
