@@ -45,6 +45,7 @@ let package = Package(
                 .linkedFramework("QuickLookUI"),
                 .linkedFramework("QuickLookThumbnailing"),
                 .linkedFramework("Security"),
+                .linkedFramework("ServiceManagement"),
                 .linkedFramework("UniformTypeIdentifiers"),
                 .linkedFramework("Vision"),
                 .linkedFramework("WebKit"),

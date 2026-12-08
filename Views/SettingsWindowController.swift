@@ -52,6 +52,8 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private let autoSaveDecryptionPasswordSwitch = NSSwitch()
 
     // Takeover & Permissions
+    private let launchAtLoginSwitch = NSSwitch()
+    private let launchAtLoginApprovalBtn = NSButton()
     private let menuBarIconSwitch = NSSwitch()
     private let defaultViewerSwitch = NSSwitch()
     private let folderHandlerButton = NSButton()
@@ -367,6 +369,19 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         folderHandlerButton.action = #selector(folderHandlerChanged)
         folderHandlerButton.bezelStyle = .rounded
 
+        launchAtLoginSwitch.target = self
+        launchAtLoginSwitch.action = #selector(launchAtLoginChanged)
+        launchAtLoginApprovalBtn.title = L("前往登录项批准…", "Allow in Login Items…")
+        launchAtLoginApprovalBtn.bezelStyle = .rounded
+        launchAtLoginApprovalBtn.controlSize = .small
+        launchAtLoginApprovalBtn.target = self
+        launchAtLoginApprovalBtn.action = #selector(openLoginItemsSettingsClicked)
+        launchAtLoginApprovalBtn.isHidden = true
+        let launchAtLoginRight = NSStackView(views: [launchAtLoginApprovalBtn, launchAtLoginSwitch])
+        launchAtLoginRight.orientation = .horizontal
+        launchAtLoginRight.alignment = .centerY
+        launchAtLoginRight.spacing = 8
+
         menuBarIconSwitch.target = self
         menuBarIconSwitch.action = #selector(menuBarIconChanged)
 
@@ -429,6 +444,11 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         finderSyncStatus.widthAnchor.constraint(lessThanOrEqualTo: finderSyncControls.widthAnchor).isActive = true
 
         let takeoverCard = makeCard(rows: [
+            makeRow(
+                title: L("登录时自动启动 Finder X", "Launch Finder X at Login"),
+                subtitle: L("开机登录时在后台静默就绪（剪贴板历史、桌面小组件、风扇温控等立即生效，不弹窗打扰）", "Silently start in the background at login so clipboard, widgets, and fan control are ready"),
+                control: launchAtLoginRight
+            ),
             defaultViewerControls,
             makeRow(title: L("默认打开文件夹的应用", "Default App for Folders"),
                     subtitle: L("由 macOS 决定是否允许更改。也可在访达中使用「服务 → 在 Finder X 中打开」。",
@@ -777,6 +797,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             ? L("恢复文件夹关联", "Restore Folder App")
             : L("设为默认…", "Set as Default…")
         menuBarIconSwitch.state = s.showMenuBarIcon ? .on : .off
+        syncLaunchAtLoginUI()
         singlePaneExternalSwitch.state = s.openExternalPathsInSinglePane ? .on : .off
         autoTryPasswordBookSwitch.state = ArchivePasswords.autoTryPasswordBook ? .on : .off
         autoSaveDecryptionPasswordSwitch.state = ArchivePasswords.autoSaveDecryptionPassword ? .on : .off
@@ -957,6 +978,29 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
 
     @objc private func menuBarIconChanged() {
         AppSettings.shared.showMenuBarIcon = (menuBarIconSwitch.state == .on)
+    }
+
+    private func syncLaunchAtLoginUI() {
+        launchAtLoginSwitch.state = (LaunchAtLoginManager.isEnabled || LaunchAtLoginManager.requiresApproval) ? .on : .off
+        launchAtLoginApprovalBtn.isHidden = !LaunchAtLoginManager.requiresApproval
+    }
+
+    @objc private func launchAtLoginChanged() {
+        let wantOn = (launchAtLoginSwitch.state == .on)
+        do {
+            try LaunchAtLoginManager.setEnabled(wantOn)
+        } catch {
+            AlertPresenter.showError(
+                title: L("无法更新开机自启动设置", "Could Not Update Launch at Login"),
+                error: error,
+                in: window
+            )
+        }
+        syncLaunchAtLoginUI()
+    }
+
+    @objc private func openLoginItemsSettingsClicked() {
+        LaunchAtLoginManager.openLoginItemsSettings()
     }
 
     @objc private func defaultViewerChanged() {

@@ -2,6 +2,7 @@ import AppKit
 import ApplicationServices
 import FinderSync
 import Foundation
+import ServiceManagement
 
 /// Finder X 统一系统权限检测与系统设置深链跳转入口。
 enum PermissionKind {
@@ -69,5 +70,36 @@ enum PermissionManager {
         if let url = kind.settingsURL {
             NSWorkspace.shared.open(url)
         }
+    }
+}
+
+/// Finder X 自身开机登录自启管理（基于 macOS 13+ 原生 `SMAppService.mainApp`，零外部 Helper 进程）。
+enum LaunchAtLoginManager {
+    static var status: SMAppService.Status {
+        SMAppService.mainApp.status
+    }
+
+    static var isEnabled: Bool {
+        status == .enabled
+    }
+
+    static var requiresApproval: Bool {
+        status == .requiresApproval
+    }
+
+    static func setEnabled(_ enabled: Bool) throws {
+        if enabled {
+            if SMAppService.mainApp.status != .enabled {
+                try SMAppService.mainApp.register()
+            }
+        } else {
+            if SMAppService.mainApp.status == .enabled || SMAppService.mainApp.status == .requiresApproval {
+                try SMAppService.mainApp.unregister()
+            }
+        }
+    }
+
+    static func openLoginItemsSettings() {
+        SMAppService.openSystemSettingsLoginItems()
     }
 }

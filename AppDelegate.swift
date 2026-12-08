@@ -100,6 +100,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     }
 
     func applicationOpenUntitledFile(_ sender: NSApplication) -> Bool {
+        // 若本次是由系统登录项（Launch at Login）在开机时自动拉起，且已开启任意后台常驻能力，则静默后台就绪不主动弹窗打扰
+        if isLaunchedAsLoginItemEvent() && hasActiveBackgroundCapability {
+            return true
+        }
         showMainWorkspace()
         if !AppSettings.shared.hasCompletedOnboarding {
             DispatchQueue.main.async {
@@ -107,6 +111,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             }
         }
         return true
+    }
+
+    private var hasActiveBackgroundCapability: Bool {
+        let s = AppSettings.shared
+        return s.clipboardEnabled || s.desktopWidgetsEnabled || s.showMenuBarIcon || s.replacesFinderContextMenu
+    }
+
+    private func isLaunchedAsLoginItemEvent() -> Bool {
+        guard let event = NSAppleEventManager.shared().currentAppleEvent,
+              event.eventClass == AEEventClass(kCoreEventClass),
+              event.eventID == AEEventID(kAEOpenApplication),
+              let prop = event.paramDescriptor(forKeyword: AEKeyword(keyAEPropData))
+        else {
+            return false
+        }
+        return prop.typeCodeValue == DescType(0x6C676974) // keyAELaunchedAsLogInItem ('lgit')
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
