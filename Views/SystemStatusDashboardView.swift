@@ -103,10 +103,8 @@ private final class SystemProcessTableView: NSTableView {
 final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableViewDelegate {
     var onOpenInNewTab: ((URL, [URL]) -> Void)?
 
-    private enum SortMode: Int {
-        case cpuDesc = 0
-        case memDesc = 1
-        case nameAsc = 2
+    private enum SortColumn {
+        case name, memory, cpu, pid
     }
 
     private var telemetryToken: UUID?
@@ -114,7 +112,8 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
     private var allProcesses: [SystemProcessUsage] = []
     private var visibleProcesses: [SystemProcessUsage] = []
     private var filterText = ""
-    private var sortMode: SortMode = .cpuDesc
+    private var sortColumn: SortColumn = .cpu
+    private var sortAscending = false
     private var diskHealthPopover: NSPopover?
     private var diskHealthController: DiskHealthDetailPopoverController?
     private var fanControlPopover: NSPopover?
@@ -172,7 +171,6 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
     // Process Table Card
     private let processCard = SpaceRoundedCardView(cornerRadius: 10, showsBorder: true)
     private let procHeaderLabel = NSTextField(labelWithString: "")
-    private let sortSwitch = NSSegmentedControl()
     private let activityBtn = SpacePillButton(title: L("活动监视器", "Activity Monitor"), symbol: "waveform.path.ecg", tone: .subtle)
     private let procSeparator = NSBox()
     private let procScroll = NSScrollView()
@@ -418,22 +416,12 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
         procHeaderLabel.font = .systemFont(ofSize: 12.5, weight: .semibold)
         procHeaderLabel.stringValue = L("进程列表", "Processes")
 
-        sortSwitch.segmentStyle = .texturedRounded
-        sortSwitch.controlSize = .small
-        sortSwitch.segmentCount = 3
-        sortSwitch.setLabel(L("按 CPU", "By CPU"), forSegment: 0)
-        sortSwitch.setLabel(L("按内存", "By RAM"), forSegment: 1)
-        sortSwitch.setLabel(L("按名称", "By Name"), forSegment: 2)
-        sortSwitch.selectedSegment = 0
-        sortSwitch.target = self
-        sortSwitch.action = #selector(sortModeChanged)
-
         activityBtn.target = self
         activityBtn.action = #selector(openActivityMonitorClicked)
 
         let spacer = NSView()
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        let headerRow = NSStackView(views: [procHeaderLabel, spacer, sortSwitch, activityBtn])
+        let headerRow = NSStackView(views: [procHeaderLabel, spacer, activityBtn])
         headerRow.orientation = .horizontal
         headerRow.alignment = .centerY
         headerRow.spacing = 8
@@ -482,6 +470,8 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
             guard let self, self.visibleProcesses.indices.contains(row) else { return nil }
             return self.buildProcessContextMenu(for: self.visibleProcesses[row])
         }
+
+        updateSortHeaderTitles()
 
         procScroll.documentView = procTable
         procScroll.drawsBackground = false
@@ -705,13 +695,18 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
                     || $0.executablePath.localizedCaseInsensitiveContains(filterText)
             }
         }
-        switch sortMode {
-        case .cpuDesc:
-            list.sort { $0.cpuPercent > $1.cpuPercent }
-        case .memDesc:
-            list.sort { $0.memoryBytes > $1.memoryBytes }
-        case .nameAsc:
-            list.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        switch sortColumn {
+        case .cpu:
+            list.sort { sortAscending ? ($0.cpuPercent < $1.cpuPercent) : ($0.cpuPercent > $1.cpuPercent) }
+        case .memory:
+            list.sort { sortAscending ? ($0.memoryBytes < $1.memoryBytes) : ($0.memoryBytes > $1.memoryBytes) }
+        case .name:
+            list.sort {
+                let cmp = $0.name.localizedStandardCompare($1.name)
+                return sortAscending ? (cmp == .orderedAscending) : (cmp == .orderedDescending)
+            }
+        case .pid:
+            list.sort { sortAscending ? ($0.pid < $1.pid) : ($0.pid > $1.pid) }
         }
         visibleProcesses = list
         procHeaderLabel.stringValue = L(
@@ -721,12 +716,22 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
         procTable.reloadData()
     }
 
-    // MARK: - Actions & Context Menu
-
-    @objc private func sortModeChanged() {
-        sortMode = SortMode(rawValue: sortSwitch.selectedSegment) ?? .cpuDesc
-        rebuildVisibleProcesses()
+    private func updateSortHeaderTitles() {
+        let arrow = sortAscending ? " ↑" : " ↓"
+        let specs: [(id: String, col: SortColumn, base: String)] = [
+            ("pName", .name, L("进程名称", "Process Name")),
+            ("pMem", .memory, L("内存", "Memory")),
+            ("pCPU", .cpu, "% CPU"),
+            ("pPID", .pid, "PID")
+        ]
+        for spec in specs {
+            if let tc = procTable.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier(spec.id)) {
+                tc.title = (sortColumn == spec.col) ? (spec.base + arrow) : spec.base
+            }
+        }
     }
+
+    // MARK: - Actions & Context Menu
 
     @objc private func openActivityMonitorClicked() {
         SystemMonitorService.openActivityMonitor()
@@ -860,6 +865,25 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
     // MARK: - NSTableViewDataSource & Delegate
 
     func numberOfRows(in tableView: NSTableView) -> Int { visibleProcesses.count }
+
+    func tableView(_ tableView: NSTableView, didClick tableColumn: NSTableColumn) {
+        let clicked: SortColumn
+        switch tableColumn.identifier.rawValue {
+        case "pName": clicked = .name
+        case "pMem": clicked = .memory
+        case "pCPU": clicked = .cpu
+        case "pPID": clicked = .pid
+        default: return
+        }
+        if sortColumn == clicked {
+            sortAscending.toggle()
+        } else {
+            sortColumn = clicked
+            sortAscending = (clicked == .name)
+        }
+        updateSortHeaderTitles()
+        rebuildVisibleProcesses()
+    }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         guard visibleProcesses.indices.contains(row), let id = tableColumn?.identifier else { return nil }

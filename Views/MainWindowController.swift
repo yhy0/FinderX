@@ -5,8 +5,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
     private let rootSplitVC = NSSplitViewController()
     private let sidebarVC = SidebarViewController()
     private let workspaceInspector = WorkspaceInspector(dockMinimumWidth: 1310)
-    let quadGridVC: QuadGridViewController
     let tabHostVC: WorkspaceTabHostViewController
+    var quadGridVC: QuadGridViewController { tabHostVC.activeWorkspaceGrid }
     private lazy var spotlightPanel = SpotlightSearchPanel()
 
     private let navSegmented = NSSegmentedControl()
@@ -14,7 +14,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
     private var layoutToolbarItem: NSMenuToolbarItem?
     private var hiddenToolbarItem: NSToolbarItem?
     private var languageToolbarItem: NSToolbarItem?
-    private var appearanceToolbarItem: NSMenuToolbarItem?
+    private var appearanceToolbarItem: NSToolbarItem?
 
     private enum ToolbarID {
         static let inspector = NSToolbarItem.Identifier("inspector")
@@ -38,11 +38,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
     private static let frameAutosaveName = "FinderXMainWindow"
 
     init() {
-        let grid = QuadGridViewController()
-        self.quadGridVC = grid
-        self.tabHostVC = WorkspaceTabHostViewController(quadGridVC: grid)
+        let tabHost = WorkspaceTabHostViewController()
+        self.tabHostVC = tabHost
         let initialRect = FileWindowSizing.initialFrame(
-            in: FileWindowSizing.launchScreenFrame, layout: .workspace(grid.layout), rowHeight: AppSettings.shared.listRowHeight
+            in: FileWindowSizing.launchScreenFrame, layout: .workspace(tabHost.activeWorkspaceGrid.layout), rowHeight: AppSettings.shared.listRowHeight
         )
         let window = NSWindow(
             contentRect: initialRect,
@@ -60,7 +59,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         window.delegate = self
         setupSplitView()
         setupToolbar()
-        syncToolbarWithActivePane(quadGridVC.activePane)
+        syncToolbarTitleForActiveTab()
         FileWindowSizing.applyInitialFrame(initialRect, to: window, autosaveName: Self.frameAutosaveName)
         NotificationCenter.default.addObserver(
             self, selector: #selector(updatePreferenceToolbarItems), name: .appSettingsDidChange, object: nil
@@ -87,33 +86,21 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
             allVisiblePanes: { [weak self] in self.map { Array($0.quadGridVC.visiblePanes) } ?? [] }
         )
 
-        quadGridVC.onOpenSpaceTab = { [weak self] url in
-            self?.tabHostVC.showSpaceTab(for: url)
-        }
-
-        quadGridVC.onUninstallApp = { [weak self] url in
-            self?.tabHostVC.showAppUninstaller(for: url)
-        }
-
-        tabHostVC.onOpenInWorkspace = { [weak self] dir, selection in
-            guard let self else { return }
-            let pane = self.quadGridVC.activePane
-            pane.navigate(to: dir, selecting: selection)
-            pane.focusTable()
-        }
-
         tabHostVC.onTabChanged = { [weak self] in
             guard let self else { return }
             self.syncToolbarTitleForActiveTab()
             self.refreshInspectorForActiveTab()
+            self.updateLayoutToolbarItem(for: self.quadGridVC.layout)
         }
 
         tabHostVC.onSpaceDirectoryChanged = { [weak self] _ in
-            self?.syncToolbarTitleForActiveTab()
+            guard let self, self.tabHostVC.isSpaceTabActive else { return }
+            self.syncToolbarTitleForActiveTab()
         }
 
         tabHostVC.onSpaceSelectionChanged = { [weak self] in
-            self?.refreshInspectorForActiveTab()
+            guard let self, self.tabHostVC.isSpaceTabActive else { return }
+            self.refreshInspectorForActiveTab()
         }
 
         tabHostVC.onFolderPaneChanged = { [weak self] pane in
@@ -121,18 +108,20 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
             self?.refreshInspectorForActiveTab()
         }
 
-        quadGridVC.onActivePaneChanged = { [weak self] pane in
+        tabHostVC.onWorkspaceActivePaneChanged = { [weak self] pane in
             self?.syncToolbarWithActivePane(pane)
             self?.refreshInspectorForActiveTab()
         }
 
-        quadGridVC.onLayoutChanged = { [weak self] layout in
+        tabHostVC.onWorkspaceLayoutChanged = { [weak self] layout in
             self?.updateLayoutToolbarItem(for: layout)
         }
-        window?.contentViewController = rootSplitVC
-        quadGridVC.onInspectionChanged = { [weak self] _ in
+
+        tabHostVC.onWorkspaceInspectionChanged = { [weak self] _ in
             self?.refreshInspectorForActiveTab()
         }
+
+        window?.contentViewController = rootSplitVC
         refreshInspectorForActiveTab()
     }
 
@@ -166,8 +155,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
     private func syncToolbarTitleForActiveTab() {
         if tabHostVC.isSpaceTabActive, let spaceTab = tabHostVC.spaceTabVC {
             let dir = spaceTab.currentDirectory
-            let name = dir.path == "/" ? "Macintosh HD" : dir.lastPathComponent
-            titleLabel.stringValue = L("空间与清理 · \(name)", "Space & Cleanup · \(name)")
+            titleLabel.stringValue = tabHostVC.activeTabDisplayTitle
             titleLabel.toolTip = dir.path
             navSegmented.setEnabled(false, forSegment: 0)
             navSegmented.setEnabled(false, forSegment: 1)
@@ -190,7 +178,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
     }
 
     func windowWillClose(_ notification: Notification) {
-        tabHostVC.closeAllExtraTabs()
+        tabHostVC.persistSession()
+        tabHostVC.stopBackgroundTasks()
     }
 
     private func setupToolbar() {
@@ -228,9 +217,18 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
     private func updateAppearanceToolbarItem() {
         guard let item = appearanceToolbarItem else { return }
         let appearance = AppSettings.shared.appearance
+        let isCurrentlyDark: Bool = {
+            switch appearance {
+            case .dark: return true
+            case .light: return false
+            case .system: return NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            }
+        }()
         item.label = L("外观", "Appearance")
-        item.image = NSImage(systemSymbolName: appearance.symbol, accessibilityDescription: item.label)
-        item.toolTip = L("外观：\(appearance.title)", "Appearance: \(appearance.title)")
+        item.image = NSImage(systemSymbolName: isCurrentlyDark ? "moon" : "sun.max", accessibilityDescription: item.label)
+        item.toolTip = isCurrentlyDark
+            ? L("当前为深色模式（点击切换为浅色）", "Dark Mode (Click for Light)")
+            : L("当前为浅色模式（点击切换为深色）", "Light Mode (Click for Dark)")
     }
 
     // MARK: - NSToolbarDelegate
@@ -373,18 +371,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
             return item
 
         case ToolbarID.appearance:
-            let item = NSMenuToolbarItem(itemIdentifier: itemIdentifier)
-            let menu = NSMenu()
-            menu.delegate = self
-            for appearance in AppAppearance.allCases {
-                let option = NSMenuItem(title: appearance.title, action: #selector(selectAppearance(_:)), keyEquivalent: "")
-                option.target = self
-                option.representedObject = appearance
-                option.image = NSImage(systemSymbolName: appearance.symbol, accessibilityDescription: nil)
-                menu.addItem(option)
-            }
-            item.menu = menu
-            item.showsIndicator = false
+            let item = NSToolbarItem(itemIdentifier: itemIdentifier)
+            item.target = self
+            item.action = #selector(toggleAppearanceAction)
             appearanceToolbarItem = item
             updateAppearanceToolbarItem()
             return item
@@ -482,22 +471,20 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
-        if menu === appearanceToolbarItem?.menu {
-            for item in menu.items {
-                guard let appearance = item.representedObject as? AppAppearance else { continue }
-                item.title = appearance.title
-                item.state = appearance == AppSettings.shared.appearance ? .on : .off
-            }
-            return
-        }
         for item in menu.items where WorkspaceLayout(rawValue: item.tag) != nil {
             item.state = item.tag == quadGridVC.layout.rawValue ? .on : .off
         }
     }
 
-    @objc private func selectAppearance(_ sender: NSMenuItem) {
-        guard let appearance = sender.representedObject as? AppAppearance else { return }
-        AppSettings.shared.appearance = appearance
+    @objc private func toggleAppearanceAction() {
+        let isCurrentlyDark: Bool = {
+            switch AppSettings.shared.appearance {
+            case .dark: return true
+            case .light: return false
+            case .system: return NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            }
+        }()
+        AppSettings.shared.appearance = isCurrentlyDark ? .light : .dark
     }
 
     @objc func toggleLanguageAction() {

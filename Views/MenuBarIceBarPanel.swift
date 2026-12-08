@@ -40,7 +40,7 @@ final class IceBarPanel: NSPanel {
         isReleasedWhenClosed = false
         hasShadow = true
         level = .mainMenu + 1
-        collectionBehavior = [.fullScreenAuxiliary, .ignoresCycle, .moveToActiveSpace]
+        collectionBehavior = [.fullScreenAuxiliary, .ignoresCycle, .canJoinAllSpaces]
 
         setupUI()
         configureObservers()

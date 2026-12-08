@@ -438,7 +438,7 @@ final class ClipboardDatabase: @unchecked Sendable {
             FROM content_events e
             INNER JOIN contents c ON e.content_id = c.id
             \(whereClause)
-            ORDER BY e.pinned DESC, e.created_at DESC
+            ORDER BY e.created_at DESC
             LIMIT ? OFFSET ?;
             """
 

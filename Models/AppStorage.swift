@@ -9,9 +9,10 @@ enum AppStorageKeys {
     static let hiddenFinderFavorites = "FinderX.HiddenFinderFavorites"
     static let collapsedSidebarSections = "FinderX.CollapsedSidebarSections"
 
-    // Multi-pane Workspace
+    // Multi-pane Workspace & Tab Session
     static let savedPanePaths = "FinderX.SavedPanePaths"
     static let workspaceLayout = "FinderX.WorkspaceLayout"
+    static let workspaceTabSession = "FinderX.WorkspaceTabSession"
 
     // Finder Tags
     static let knownCustomTags = "FinderX.KnownCustomTags"
@@ -27,6 +28,57 @@ enum AppStorageKeys {
     static let autoSaveDecryptionPassword = "FinderX.archive.autoSaveDecryptionPassword"
 }
 
+enum WorkspaceTabColorTag: String, Codable, CaseIterable {
+    case none
+    case blue
+    case green
+    case orange
+    case red
+    case purple
+    case pink
+    case teal
+
+    var title: String {
+        switch self {
+        case .none: return L("无颜色", "None")
+        case .blue: return L("蓝色", "Blue")
+        case .green: return L("绿色", "Green")
+        case .orange: return L("橙色", "Orange")
+        case .red: return L("红色", "Red")
+        case .purple: return L("紫色", "Purple")
+        case .pink: return L("粉色", "Pink")
+        case .teal: return L("青色", "Teal")
+        }
+    }
+}
+
+struct PersistedTabItem: Codable {
+    enum Kind: String, Codable {
+        case space
+        case workspace
+        case folder
+    }
+
+    var id: UUID
+    var kind: Kind
+    var customTitle: String?
+    var colorTag: WorkspaceTabColorTag
+    var isPinned: Bool
+
+    // Workspace state
+    var layoutRaw: Int?
+    var panePaths: [String]?
+    var activePaneIndex: Int?
+
+    // Space / Folder state
+    var directoryPath: String?
+}
+
+struct PersistedTabSession: Codable {
+    var tabs: [PersistedTabItem]
+    var activeTabID: UUID?
+}
+
 /// Typed convenience wrapper over `UserDefaults` for workspace, sidebar, and tag persistence.
 enum AppStorage {
     static var defaults: UserDefaults { .standard }
@@ -39,6 +91,20 @@ enum AppStorage {
     static var savedPanePaths: [String]? {
         get { defaults.stringArray(forKey: AppStorageKeys.savedPanePaths) }
         set { defaults.set(newValue, forKey: AppStorageKeys.savedPanePaths) }
+    }
+
+    static var workspaceTabSession: PersistedTabSession? {
+        get {
+            guard let data = defaults.data(forKey: AppStorageKeys.workspaceTabSession) else { return nil }
+            return try? JSONDecoder().decode(PersistedTabSession.self, from: data)
+        }
+        set {
+            if let newValue, let data = try? JSONEncoder().encode(newValue) {
+                defaults.set(data, forKey: AppStorageKeys.workspaceTabSession)
+            } else {
+                defaults.removeObject(forKey: AppStorageKeys.workspaceTabSession)
+            }
+        }
     }
 
     static var collapsedSidebarSections: [String]? {

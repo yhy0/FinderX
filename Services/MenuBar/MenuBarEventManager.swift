@@ -314,7 +314,14 @@ final class MenuBarEventManager {
         else {
             return false
         }
-        let items = MenuBarItem.getMenuBarItems(on: screen.displayID, onScreenOnly: true, activeSpaceOnly: true)
+        let dividerTitles: Set<String> = [
+            ControlItem.Identifier.hidden.rawValue,
+            ControlItem.Identifier.alwaysHidden.rawValue,
+        ]
+        // 排除展开后占满整条菜单栏的隐形分隔项（HItem / AHItem），
+        // 否则外接扩展屏上的空白菜单栏会被误判为“在图标上”，导致悬停和点击完全失效！
+        let items = MenuBarItem.getMenuBarItems(on: screen.displayID, onScreenOnly: true, activeSpaceOnly: false)
+            .filter { $0.isCompactStatusItem && !dividerTitles.contains($0.title ?? "") }
         return items.contains { $0.frame.contains(mouseLocation) }
     }
 
