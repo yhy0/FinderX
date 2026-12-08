@@ -60,6 +60,8 @@ final class SettingsWindowController: NSWindowController {
 
     private lazy var compressionOptions = ArchiveOptionsView(action: .compress, settings: ArchiveSettings.load(.compress), isPreferences: true)
     private lazy var extractionOptions = ArchiveOptionsView(action: .extract, settings: ArchiveSettings.load(.extract))
+    private lazy var clipboardSettingsView = ClipboardSettingsView()
+    private var clipboardTabIndex: Int = 5
 
     // Archive Password Book
     private let autoTryPasswordBookSwitch = NSSwitch()
@@ -124,6 +126,11 @@ final class SettingsWindowController: NSWindowController {
         NSApp.activate(ignoringOtherApps: true)
     }
 
+    func showClipboardSettings() {
+        tabs.selectedTabViewItemIndex = clipboardTabIndex
+        showSettings()
+    }
+
     func showAbout(checkForUpdates: Bool = false) {
         tabs.selectedTabViewItemIndex = tabs.tabViewItems.count - 1
         showSettings()
@@ -140,6 +147,10 @@ final class SettingsWindowController: NSWindowController {
         let launcher = makeSettingsTab(in: tabs, title: L("快捷启动", "Quick Launch"), symbol: "terminal")
         let compression = makeSettingsTab(in: tabs, title: L("压缩", "Compression"), symbol: "doc.zipper")
         let extraction = makeSettingsTab(in: tabs, title: L("解压", "Extraction"), symbol: "shippingbox")
+        let clipboard = makeSettingsTab(in: tabs, title: L("粘贴板", "Clipboard"), symbol: "doc.on.clipboard")
+        clipboardTabIndex = tabs.tabViewItems.count - 1
+        clipboard.addArrangedSubview(clipboardSettingsView)
+        clipboardSettingsView.widthAnchor.constraint(equalTo: clipboard.widthAnchor, constant: -44).isActive = true
         let system = makeSettingsTab(in: tabs, title: L("系统", "System"), symbol: "gear")
         let about = makeSettingsTab(in: tabs, title: L("关于", "About"), symbol: "info.circle")
         let aboutCard = makeCard(rows: [AboutSettingsView()])
@@ -741,6 +752,7 @@ final class SettingsWindowController: NSWindowController {
         let s = AppSettings.shared
         compressionOptions.settings = ArchiveSettings.load(.compress)
         extractionOptions.settings = ArchiveSettings.load(.extract)
+        clipboardSettingsView.syncFromSettings()
 
         // Appearance
         syncAppearance()

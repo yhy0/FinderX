@@ -54,6 +54,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             _ = self?.openFinderMenuPane(directory: dir, selecting: sel)
         }
         DesktopWidgetsController.shared.refresh()
+        ClipboardDrawerController.shared.onRevealFileInFinderX = { [weak self] dir, sel in
+            _ = self?.openFinderMenuPane(directory: dir, selecting: sel)
+        }
+        syncClipboardRuntime()
         updateStatusItemVisibility()
         AppUpdater.shared.start()
     }
@@ -81,9 +85,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     @objc private func settingsDidChange() {
         applyAppearance()
         updateStatusItemVisibility()
+        syncClipboardRuntime()
         if AppSettings.shared.language != appliedMenuLanguage {
             appliedMenuLanguage = AppSettings.shared.language
             setupMainMenu()
+        }
+    }
+
+    private func syncClipboardRuntime() {
+        if AppSettings.shared.clipboardEnabled {
+            ClipboardMonitorService.shared.startIfEnabled()
+            _ = GlobalHotKeyService.shared.register(key: "clipboard_drawer", shortcut: AppSettings.shared.clipboardHotKey) {
+                ClipboardDrawerController.shared.toggle()
+            }
+        } else {
+            ClipboardMonitorService.shared.stopListening()
+            GlobalHotKeyService.shared.unregister(key: "clipboard_drawer")
         }
     }
 
@@ -103,6 +120,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             NSStatusBar.system.removeStatusItem(statusItem)
             self.statusItem = nil
         }
+        ClipboardMonitorService.shared.stopListening()
+        GlobalHotKeyService.shared.shutdown()
         FinderRightClickMenu.shared.stop()
         DesktopWidgetsController.shared.hideAll(restoreDesktopIconsSync: true)
         AppUpdater.shared.shutdown()
@@ -112,6 +131,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         !AppSettings.shared.replacesFinderContextMenu
             && !AppSettings.shared.showMenuBarIcon
             && !AppSettings.shared.desktopWidgetsEnabled
+            && !AppSettings.shared.clipboardEnabled
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -174,6 +194,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         spotlight.target = self
         menu.addItem(spotlight)
 
+        let clipShortcut = AppSettings.shared.clipboardHotKey.displayString
+        let clipItem = NSMenuItem(title: L("剪贴板历史 (\(clipShortcut))", "Clipboard History (\(clipShortcut))"), action: #selector(menuToggleClipboardDrawer), keyEquivalent: "")
+        clipItem.target = self
+        menu.addItem(clipItem)
+
+        let pauseTitle = ClipboardMonitorService.shared.isPaused
+            ? L("恢复剪贴板监听", "Resume Clipboard Monitoring")
+            : L("暂停剪贴板监听", "Pause Clipboard Monitoring")
+        let pauseClip = NSMenuItem(title: pauseTitle, action: #selector(menuToggleClipboardPause), keyEquivalent: "")
+        pauseClip.target = self
+        menu.addItem(pauseClip)
+
         let passwordBook = NSMenuItem(title: L("管理归档密码本…", "Manage Archive Password Book…"), action: #selector(menuManageArchivePasswordBook), keyEquivalent: "")
         passwordBook.target = self
         menu.addItem(passwordBook)
@@ -207,6 +239,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     @objc private func menuToggleDesktopWidgets() {
         AppSettings.shared.desktopWidgetsEnabled.toggle()
+    }
+
+    @objc private func menuToggleClipboardDrawer() {
+        ClipboardDrawerController.shared.toggle()
+    }
+
+    @objc private func menuToggleClipboardPause() {
+        if ClipboardMonitorService.shared.isPaused {
+            ClipboardMonitorService.shared.resume()
+        } else {
+            ClipboardMonitorService.shared.pause(for: nil)
+        }
     }
 
     /// Handles macOS "Show/Reveal in Finder" AppleEvents ('misc'/'mvis', 'misc'/'slct', 'fndr'/'fvis').
