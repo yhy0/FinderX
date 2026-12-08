@@ -11,23 +11,27 @@ private final class FlippedMenuBarDocumentView: NSView {
     override var isFlipped: Bool { true }
 }
 
-// MARK: - Draggable Menu Bar Icon Chip
+// MARK: - Draggable Menu Bar Icon Chip (with Right-Click Quick Move)
 
 @MainActor
 private final class MenuBarLayoutChipView: NSView, NSDraggingSource {
     let item: MenuBarItem
+    let currentSection: MenuBarSection.Name
+    var onQuickMove: ((MenuBarItem, MenuBarSection.Name) -> Void)?
+
     private let imageView = NSImageView()
     private var mouseDownPoint: NSPoint?
 
-    init(item: MenuBarItem, image: NSImage?) {
+    init(item: MenuBarItem, section: MenuBarSection.Name, image: NSImage?) {
         self.item = item
+        self.currentSection = section
         super.init(frame: NSRect(x: 0, y: 0, width: 32, height: 28))
         wantsLayer = true
         layer?.cornerRadius = 7
         layer?.cornerCurve = .continuous
         layer?.borderWidth = 0.75
         toolTip = item.isMovable
-            ? L("\(item.displayName)（可拖拽重排或移到其他分区）", "\(item.displayName) (Drag to reorder or move section)")
+            ? L("\(item.displayName)（拖拽排序 / 右键快速切换分区）", "\(item.displayName) (Drag to reorder / Right-click to move)")
             : L("\(item.displayName)（系统固定项，不可移动）", "\(item.displayName) (Immovable system item)")
 
         translatesAutoresizingMaskIntoConstraints = false
@@ -88,6 +92,41 @@ private final class MenuBarLayoutChipView: NSView, NSDraggingSource {
         mouseDownPoint = nil
     }
 
+    override func rightMouseDown(with event: NSEvent) {
+        let menu = NSMenu()
+        let titleItem = NSMenuItem(title: item.displayName, action: nil, keyEquivalent: "")
+        titleItem.isEnabled = false
+        menu.addItem(titleItem)
+        menu.addItem(.separator())
+
+        if !item.isMovable {
+            let locked = NSMenuItem(title: L("系统固定项，不可移动", "Fixed system item"), action: nil, keyEquivalent: "")
+            locked.isEnabled = false
+            menu.addItem(locked)
+        } else {
+            if currentSection != .visible {
+                let toVis = NSMenuItem(title: L("移到「始终显示」", "Move to Visible"), action: #selector(moveToVisible), keyEquivalent: "")
+                toVis.target = self
+                menu.addItem(toVis)
+            }
+            if currentSection != .hidden {
+                let toHid = NSMenuItem(title: L("移到「隐藏区」", "Move to Hidden"), action: #selector(moveToHidden), keyEquivalent: "")
+                toHid.target = self
+                menu.addItem(toHid)
+            }
+            if MenuBarSettings.enableAlwaysHidden && currentSection != .alwaysHidden {
+                let toAlways = NSMenuItem(title: L("移到「始终隐藏」", "Move to Always Hidden"), action: #selector(moveToAlwaysHidden), keyEquivalent: "")
+                toAlways.target = self
+                menu.addItem(toAlways)
+            }
+        }
+        NSMenu.popUpContextMenu(menu, with: event, for: self)
+    }
+
+    @objc private func moveToVisible() { onQuickMove?(item, .visible) }
+    @objc private func moveToHidden() { onQuickMove?(item, .hidden) }
+    @objc private func moveToAlwaysHidden() { onQuickMove?(item, .alwaysHidden) }
+
     func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
         context == .withinApplication ? .move : []
     }
@@ -98,8 +137,8 @@ private final class MenuBarLayoutChipView: NSView, NSDraggingSource {
 @MainActor
 private final class MenuBarSectionStripView: NSView {
     let section: MenuBarSection.Name
-    /// Callback passes (draggedWindowID, targetSection, insertionIndexInSection).
     var onDropItem: ((CGWindowID, MenuBarSection.Name, Int) -> Void)?
+    var onQuickMoveItem: ((MenuBarItem, MenuBarSection.Name) -> Void)?
 
     private var currentItems: [MenuBarItem] = []
     private var currentInsertionIndex: Int?
@@ -216,7 +255,11 @@ private final class MenuBarSectionStripView: NSView {
             } else {
                 img = nil
             }
-            chipsStack.addArrangedSubview(MenuBarLayoutChipView(item: item, image: img))
+            let chip = MenuBarLayoutChipView(item: item, section: section, image: img)
+            chip.onQuickMove = { [weak self] movedItem, dest in
+                self?.onQuickMoveItem?(movedItem, dest)
+            }
+            chipsStack.addArrangedSubview(chip)
         }
     }
 
@@ -293,7 +336,7 @@ private final class MenuBarSectionStripView: NSView {
     }
 }
 
-// MARK: - Main MenuBarManagerView (Finder X Native AppKit Style)
+// MARK: - Streamlined Main MenuBarManagerView (Finder X Native AppKit Style)
 
 @MainActor
 final class MenuBarManagerView: NSView {
@@ -303,9 +346,7 @@ final class MenuBarManagerView: NSView {
 
     // Hero controls
     private let masterSwitch = NSSwitch()
-    private let toggleHiddenBtn = SpacePillButton(title: L("展开/收起隐藏区", "Toggle Hidden"), symbol: "eye.slash", tone: .subtle)
-    private let toggleAlwaysHiddenBtn = SpacePillButton(title: L("切换始终隐藏", "Toggle Always Hidden"), symbol: "eye.slash.fill", tone: .subtle)
-    private let toggleIceBarBtn = SpacePillButton(title: L("切换悬浮栏", "Toggle Floating Bar"), symbol: "menubar.rectangle", tone: .accent)
+    private let toggleHiddenBtn = SpacePillButton(title: L("展开 / 收起", "Toggle Hidden"), symbol: "eye.slash", tone: .subtle)
     private let refreshBtn = SpacePillButton(title: L("刷新图标", "Refresh"), symbol: "arrow.clockwise", tone: .subtle)
 
     // Conditional container (visible when enabled)
@@ -321,27 +362,28 @@ final class MenuBarManagerView: NSView {
     private let hiddenStrip = MenuBarSectionStripView(section: .hidden, title: L("隐藏区", "Hidden"), accentColor: .systemOrange)
     private let alwaysHiddenStrip = MenuBarSectionStripView(section: .alwaysHidden, title: L("始终隐藏区", "Always Hidden"), accentColor: .systemRed)
 
-    // Settings controls
-    private let hoverSwitch = NSSwitch()
-    private let clickSwitch = NSSwitch()
-    private let scrollSwitch = NSSwitch()
+    // Core settings (clean & compact)
+    private let displayModeSegmented = NSSegmentedControl()
+    private let hoverCheck = NSButton(checkboxWithTitle: L("悬停空白处", "Hover"), target: nil, action: nil)
+    private let clickCheck = NSButton(checkboxWithTitle: L("点击空白处", "Click"), target: nil, action: nil)
+    private let scrollCheck = NSButton(checkboxWithTitle: L("滚轮滑动", "Scroll"), target: nil, action: nil)
+    private let autoRehideSwitch = NSSwitch()
+    private let showIceIconSwitch = NSSwitch()
+
+    // Collapsible More Options
+    private let moreToggleBtn = NSButton()
+    private let moreOptionsStack = NSStackView()
+    private var isMoreExpanded = false
+
     private let hoverDelaySlider = NSSlider(value: 0.2, minValue: 0.0, maxValue: 2.0, target: nil, action: nil)
     private let hoverDelayValue = NSTextField(labelWithString: "0.2s")
-
-    private let autoRehideSwitch = NSSwitch()
     private let strategySegmented = NSSegmentedControl()
     private let rehideDelaySlider = NSSlider(value: 15, minValue: 1, maxValue: 30, target: nil, action: nil)
     private let rehideDelayValue = NSTextField(labelWithString: "15s")
-
-    private let useIceBarSwitch = NSSwitch()
-    private let showIceIconSwitch = NSSwitch()
     private let enableAlwaysHiddenSwitch = NSSwitch()
     private let showDividersSwitch = NSSwitch()
-    private let optionClickSwitch = NSSwitch()
     private let hideAppMenusSwitch = NSSwitch()
 
-    // Item list
-    private let itemsListStack = NSStackView()
     private var refreshTimer: Timer?
     private var moveFeedbackTask: Task<Void, Never>?
     private var isMonitoringVisible = false
@@ -402,7 +444,7 @@ final class MenuBarManagerView: NSView {
 
     func applySearchFilter(_ text: String) {
         searchFilter = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        rebuildItemsList()
+        syncFromState()
     }
 
     // MARK: - UI Setup
@@ -420,8 +462,8 @@ final class MenuBarManagerView: NSView {
 
         mainStack.orientation = .vertical
         mainStack.alignment = .leading
-        mainStack.spacing = 14
-        mainStack.edgeInsets = NSEdgeInsets(top: 4, left: 0, bottom: 16, right: 0)
+        mainStack.spacing = 12
+        mainStack.edgeInsets = NSEdgeInsets(top: 4, left: 0, bottom: 14, right: 0)
         mainStack.translatesAutoresizingMaskIntoConstraints = false
         documentView.addSubview(mainStack)
 
@@ -444,7 +486,7 @@ final class MenuBarManagerView: NSView {
 
         activeContentStack.orientation = .vertical
         activeContentStack.alignment = .leading
-        activeContentStack.spacing = 14
+        activeContentStack.spacing = 12
         mainStack.addArrangedSubview(activeContentStack)
         activeContentStack.widthAnchor.constraint(equalTo: mainStack.widthAnchor).isActive = true
 
@@ -452,39 +494,25 @@ final class MenuBarManagerView: NSView {
         activeContentStack.addArrangedSubview(layoutCard)
         layoutCard.widthAnchor.constraint(equalTo: activeContentStack.widthAnchor).isActive = true
 
-        let triggersCard = buildTriggersCard()
-        let rehideCard = buildRehideCard()
-        let settingsGrid = NSStackView(views: [triggersCard, rehideCard])
-        settingsGrid.orientation = .horizontal
-        settingsGrid.alignment = .top
-        settingsGrid.distribution = .fillEqually
-        settingsGrid.spacing = 12
-        activeContentStack.addArrangedSubview(settingsGrid)
-        settingsGrid.widthAnchor.constraint(equalTo: activeContentStack.widthAnchor).isActive = true
-
-        let advancedCard = buildAdvancedCard()
-        activeContentStack.addArrangedSubview(advancedCard)
-        advancedCard.widthAnchor.constraint(equalTo: activeContentStack.widthAnchor).isActive = true
-
-        let itemsCard = buildItemsListCard()
-        activeContentStack.addArrangedSubview(itemsCard)
-        itemsCard.widthAnchor.constraint(equalTo: activeContentStack.widthAnchor).isActive = true
+        let settingsCard = buildStreamlinedSettingsCard()
+        activeContentStack.addArrangedSubview(settingsCard)
+        settingsCard.widthAnchor.constraint(equalTo: activeContentStack.widthAnchor).isActive = true
     }
 
     private func buildHeroCard() -> NSView {
         let card = SpaceRoundedCardView(cornerRadius: 12, showsBorder: true)
 
         let icon = NSImageView()
-        let cfg = NSImage.SymbolConfiguration(pointSize: 24, weight: .semibold)
+        let cfg = NSImage.SymbolConfiguration(pointSize: 22, weight: .semibold)
         icon.image = NSImage(systemSymbolName: "menubar.rectangle", accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
         icon.contentTintColor = .controlAccentColor
 
         let title = NSTextField(labelWithString: L("菜单栏管理", "Menu Bar Manager"))
-        title.font = .systemFont(ofSize: 15, weight: .bold)
+        title.font = .systemFont(ofSize: 14.5, weight: .bold)
 
         let subtitle = NSTextField(labelWithString: L(
-            "折叠整理拥挤的顶部菜单栏图标，支持悬停/点击/滚轮展开、玻璃悬浮栏与精准拖拽排序",
-            "Organize crowded menu bar icons with hover/click/scroll triggers, Liquid Glass floating bar, and drag-and-drop sorting"
+            "折叠整理顶部菜单栏图标，支持多显示器悬停展开与拖拽分区",
+            "Organize menu bar icons with multi-display hover reveal and drag-and-drop"
         ))
         subtitle.font = .systemFont(ofSize: 11.5)
         subtitle.textColor = .secondaryLabelColor
@@ -495,42 +523,25 @@ final class MenuBarManagerView: NSView {
         titleCol.alignment = .leading
         titleCol.spacing = 2
 
+        toggleHiddenBtn.target = self
+        toggleHiddenBtn.action = #selector(toggleHiddenClicked)
+        refreshBtn.target = self
+        refreshBtn.action = #selector(refreshClicked)
         masterSwitch.target = self
         masterSwitch.action = #selector(masterSwitchChanged)
 
-        let topRow = NSStackView(views: [icon, titleCol, NSView(), masterSwitch])
-        topRow.orientation = .horizontal
-        topRow.alignment = .centerY
-        topRow.spacing = 12
+        let row = NSStackView(views: [icon, titleCol, NSView(), toggleHiddenBtn, refreshBtn, masterSwitch])
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 10
+        row.translatesAutoresizingMaskIntoConstraints = false
 
-        toggleHiddenBtn.target = self
-        toggleHiddenBtn.action = #selector(toggleHiddenClicked)
-        toggleAlwaysHiddenBtn.target = self
-        toggleAlwaysHiddenBtn.action = #selector(toggleAlwaysHiddenClicked)
-        toggleIceBarBtn.target = self
-        toggleIceBarBtn.action = #selector(toggleIceBarClicked)
-        refreshBtn.target = self
-        refreshBtn.action = #selector(refreshClicked)
-
-        let actionsRow = NSStackView(views: [toggleHiddenBtn, toggleAlwaysHiddenBtn, toggleIceBarBtn, NSView(), refreshBtn])
-        actionsRow.orientation = .horizontal
-        actionsRow.alignment = .centerY
-        actionsRow.spacing = 8
-
-        let stack = NSStackView(views: [topRow, actionsRow])
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 12
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        topRow.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-        actionsRow.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-
-        card.addSubview(stack)
+        card.addSubview(row)
         NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: card.topAnchor, constant: 14),
-            stack.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -14),
-            stack.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 16),
-            stack.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -16)
+            row.topAnchor.constraint(equalTo: card.topAnchor, constant: 12),
+            row.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -12),
+            row.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 15),
+            row.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -15)
         ])
         return card
     }
@@ -538,7 +549,7 @@ final class MenuBarManagerView: NSView {
     private func buildLayoutCard() -> NSView {
         let card = SpaceRoundedCardView(cornerRadius: 12, showsBorder: true)
 
-        let title = NSTextField(labelWithString: L("可视化分区布局（支持同分区重排与跨分区精准拖拽）", "Visual Layout (Drag to Reorder Within or Across Sections)"))
+        let title = NSTextField(labelWithString: L("分区布局（拖拽排序，或右键图标快速切换分区）", "Section Layout (Drag to Reorder or Right-Click Icon)"))
         title.font = .systemFont(ofSize: 13, weight: .semibold)
 
         moveStatusLabel.font = .systemFont(ofSize: 11, weight: .medium)
@@ -569,21 +580,18 @@ final class MenuBarManagerView: NSView {
         let dropHandler: (CGWindowID, MenuBarSection.Name, Int) -> Void = { [weak self] winID, destSection, insertIdx in
             self?.handleDrop(windowID: winID, into: destSection, at: insertIdx)
         }
-        visibleStrip.onDropItem = dropHandler
-        hiddenStrip.onDropItem = dropHandler
-        alwaysHiddenStrip.onDropItem = dropHandler
+        let quickMoveHandler: (MenuBarItem, MenuBarSection.Name) -> Void = { [weak self] item, destSection in
+            self?.handleDrop(windowID: item.windowID, into: destSection, at: nil)
+        }
+        for strip in [visibleStrip, hiddenStrip, alwaysHiddenStrip] {
+            strip.onDropItem = dropHandler
+            strip.onQuickMoveItem = quickMoveHandler
+        }
 
-        let hint = NSTextField(labelWithString: L(
-            "提示：拖动图标可看到蓝色插入指示线；未开启「屏幕录制」权限时自动降级显示应用图标，仍可正常拖拽排序。",
-            "Tip: A blue insertion line shows the exact drop slot; without Screen Recording permission, app icons are shown and drag-and-drop still works."
-        ))
-        hint.font = .systemFont(ofSize: 10.5)
-        hint.textColor = .tertiaryLabelColor
-
-        let stack = NSStackView(views: [headerRow, issueBanner, visibleStrip, hiddenStrip, alwaysHiddenStrip, hint])
+        let stack = NSStackView(views: [headerRow, issueBanner, visibleStrip, hiddenStrip, alwaysHiddenStrip])
         stack.orientation = .vertical
         stack.alignment = .leading
-        stack.spacing = 10
+        stack.spacing = 9
         stack.translatesAutoresizingMaskIntoConstraints = false
         for v in [headerRow, issueBanner, visibleStrip, hiddenStrip, alwaysHiddenStrip] {
             v.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
@@ -591,18 +599,54 @@ final class MenuBarManagerView: NSView {
 
         card.addSubview(stack)
         NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: card.topAnchor, constant: 14),
-            stack.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -14),
-            stack.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 16),
-            stack.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -16)
+            stack.topAnchor.constraint(equalTo: card.topAnchor, constant: 13),
+            stack.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -13),
+            stack.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 15),
+            stack.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -15)
         ])
         return card
     }
 
-    private func buildTriggersCard() -> NSView {
-        hoverSwitch.target = self; hoverSwitch.action = #selector(triggerChanged)
-        clickSwitch.target = self; clickSwitch.action = #selector(triggerChanged)
-        scrollSwitch.target = self; scrollSwitch.action = #selector(triggerChanged)
+    private func buildStreamlinedSettingsCard() -> NSView {
+        let card = SpaceRoundedCardView(cornerRadius: 12, showsBorder: true)
+
+        let title = NSTextField(labelWithString: L("常用设置", "Settings"))
+        title.font = .systemFont(ofSize: 13, weight: .semibold)
+
+        // 1. Display style: Floating Bar vs Direct Expand
+        displayModeSegmented.segmentCount = 2
+        displayModeSegmented.segmentStyle = .texturedRounded
+        displayModeSegmented.controlSize = .small
+        displayModeSegmented.setLabel(L("玻璃悬浮栏", "Floating Bar"), forSegment: 0)
+        displayModeSegmented.setLabel(L("顶部直接展开", "Expand Inline"), forSegment: 1)
+        displayModeSegmented.target = self
+        displayModeSegmented.action = #selector(displayModeChanged)
+
+        // 2. Compact trigger checkboxes in one row
+        for cb in [hoverCheck, clickCheck, scrollCheck] {
+            cb.controlSize = .small
+            cb.font = .systemFont(ofSize: 11.5)
+            cb.target = self
+            cb.action = #selector(triggerChanged)
+        }
+        let triggersRow = NSStackView(views: [hoverCheck, clickCheck, scrollCheck])
+        triggersRow.orientation = .horizontal
+        triggersRow.alignment = .centerY
+        triggersRow.spacing = 12
+
+        // 3. Auto-rehide & Control Icon
+        autoRehideSwitch.target = self; autoRehideSwitch.action = #selector(rehideChanged)
+        showIceIconSwitch.target = self; showIceIconSwitch.action = #selector(advancedChanged)
+
+        // 4. Collapsible More Options button + stack
+        moreToggleBtn.bezelStyle = .inline
+        moreToggleBtn.isBordered = false
+        moreToggleBtn.font = .systemFont(ofSize: 11.5, weight: .medium)
+        moreToggleBtn.contentTintColor = .secondaryLabelColor
+        moreToggleBtn.target = self
+        moreToggleBtn.action = #selector(toggleMoreOptions)
+        updateMoreToggleTitle()
+
         hoverDelaySlider.isContinuous = true
         hoverDelaySlider.target = self; hoverDelaySlider.action = #selector(hoverDelayChanged)
         hoverDelaySlider.widthAnchor.constraint(equalToConstant: 110).isActive = true
@@ -610,24 +654,10 @@ final class MenuBarManagerView: NSView {
         hoverDelayValue.textColor = .secondaryLabelColor
         hoverDelayValue.widthAnchor.constraint(equalToConstant: 36).isActive = true
         hoverDelayValue.alignment = .right
-        let delayStack = NSStackView(views: [hoverDelaySlider, hoverDelayValue])
-        delayStack.orientation = .horizontal
-        delayStack.alignment = .centerY
-        delayStack.spacing = 6
-
-        return makeSettingsCard(
-            title: L("展开触发方式", "Show Triggers"),
-            rows: [
-                makeSettingRow(L("悬停在菜单栏空白处展开", "Show on Hover"), control: hoverSwitch),
-                makeSettingRow(L("点击菜单栏空白处展开", "Show on Click"), control: clickSwitch),
-                makeSettingRow(L("在菜单栏滚动滚轮展开", "Show on Scroll"), control: scrollSwitch),
-                makeSettingRow(L("悬停触发延迟", "Hover Delay"), control: delayStack)
-            ]
-        )
-    }
-
-    private func buildRehideCard() -> NSView {
-        autoRehideSwitch.target = self; autoRehideSwitch.action = #selector(rehideChanged)
+        let hoverDelayStack = NSStackView(views: [hoverDelaySlider, hoverDelayValue])
+        hoverDelayStack.orientation = .horizontal
+        hoverDelayStack.alignment = .centerY
+        hoverDelayStack.spacing = 6
 
         strategySegmented.segmentCount = MenuBarSettings.RehideStrategy.allCases.count
         strategySegmented.segmentStyle = .texturedRounded
@@ -644,82 +674,53 @@ final class MenuBarManagerView: NSView {
         rehideDelayValue.textColor = .secondaryLabelColor
         rehideDelayValue.widthAnchor.constraint(equalToConstant: 36).isActive = true
         rehideDelayValue.alignment = .right
-        let delayStack = NSStackView(views: [rehideDelaySlider, rehideDelayValue])
-        delayStack.orientation = .horizontal
-        delayStack.alignment = .centerY
-        delayStack.spacing = 6
+        let rehideDelayStack = NSStackView(views: [rehideDelaySlider, rehideDelayValue])
+        rehideDelayStack.orientation = .horizontal
+        rehideDelayStack.alignment = .centerY
+        rehideDelayStack.spacing = 6
 
-        return makeSettingsCard(
-            title: L("自动重新隐藏", "Auto Rehide"),
-            rows: [
-                makeSettingRow(L("展开后自动重新隐藏", "Auto-Rehide After Showing"), control: autoRehideSwitch),
-                makeSettingRow(L("隐藏策略", "Rehide Strategy"), control: strategySegmented),
-                makeSettingRow(L("定时隐藏延迟", "Timed Delay"), control: delayStack)
-            ]
-        )
-    }
-
-    private func buildAdvancedCard() -> NSView {
-        useIceBarSwitch.target = self; useIceBarSwitch.action = #selector(advancedChanged)
-        showIceIconSwitch.target = self; showIceIconSwitch.action = #selector(advancedChanged)
         enableAlwaysHiddenSwitch.target = self; enableAlwaysHiddenSwitch.action = #selector(advancedChanged)
         showDividersSwitch.target = self; showDividersSwitch.action = #selector(advancedChanged)
-        optionClickSwitch.target = self; optionClickSwitch.action = #selector(advancedChanged)
         hideAppMenusSwitch.target = self; hideAppMenusSwitch.action = #selector(advancedChanged)
 
-        return makeSettingsCard(
-            title: L("高级与外观选项", "Advanced & Appearance"),
-            rows: [
-                makeSettingRow(L("使用液态玻璃悬浮栏显示隐藏项", "Use Liquid Glass Floating Bar for Hidden Items"), control: useIceBarSwitch),
-                makeSettingRow(L("在菜单栏显示主控图标", "Show Menu Bar Control Icon"), control: showIceIconSwitch),
-                makeSettingRow(L("启用第三分区「始终隐藏」", "Enable “Always Hidden” Third Section"), control: enableAlwaysHiddenSwitch),
-                makeSettingRow(L("展开时显示分区竖线分隔符", "Show Section Divider Lines"), control: showDividersSwitch),
-                makeSettingRow(L("按住 ⌥ 点击主控图标切换「始终隐藏」区", "Option+Click Icon to Toggle Always Hidden"), control: optionClickSwitch),
-                makeSettingRow(L("展开图标过多时自动避让应用菜单", "Hide Overlapping Application Menus"), control: hideAppMenusSwitch)
-            ]
-        )
-    }
+        let moreSep = NSBox()
+        moreSep.boxType = .separator
 
-    private func buildItemsListCard() -> NSView {
-        let card = SpaceRoundedCardView(cornerRadius: 12, showsBorder: true)
-        let title = NSTextField(labelWithString: L("已识别菜单栏项目列表", "Detected Menu Bar Items"))
-        title.font = .systemFont(ofSize: 13, weight: .semibold)
+        let moreRows: [NSView] = [
+            moreSep,
+            makeSettingRow(L("悬停触发延迟", "Hover Delay"), control: hoverDelayStack),
+            makeSettingRow(L("自动隐藏策略", "Rehide Strategy"), control: strategySegmented),
+            makeSettingRow(L("定时隐藏延迟", "Timed Delay"), control: rehideDelayStack),
+            makeSettingRow(L("启用第三分区「始终隐藏」", "Enable “Always Hidden” Section"), control: enableAlwaysHiddenSwitch),
+            makeSettingRow(L("展开时显示分区竖线分隔符", "Show Section Divider Lines"), control: showDividersSwitch),
+            makeSettingRow(L("展开图标过多时自动避让应用菜单", "Hide Overlapping Application Menus"), control: hideAppMenusSwitch)
+        ]
+        moreOptionsStack.orientation = .vertical
+        moreOptionsStack.alignment = .leading
+        moreOptionsStack.spacing = 8
+        for r in moreRows {
+            moreOptionsStack.addArrangedSubview(r)
+            r.widthAnchor.constraint(equalTo: moreOptionsStack.widthAnchor).isActive = true
+        }
+        moreOptionsStack.isHidden = !isMoreExpanded
 
-        itemsListStack.orientation = .vertical
-        itemsListStack.alignment = .leading
-        itemsListStack.spacing = 4
+        let rows: [NSView] = [
+            title,
+            makeSettingRow(L("隐藏项展示方式", "Hidden Items Display"), control: displayModeSegmented),
+            makeSettingRow(L("展开触发方式", "Show Triggers"), control: triggersRow),
+            makeSettingRow(L("展开后自动重新隐藏", "Auto-Rehide"), control: autoRehideSwitch),
+            makeSettingRow(L("在菜单栏显示主控图标", "Show Control Icon"), control: showIceIconSwitch),
+            moreToggleBtn,
+            moreOptionsStack
+        ]
 
-        let stack = NSStackView(views: [title, itemsListStack])
+        let stack = NSStackView(views: rows)
         stack.orientation = .vertical
         stack.alignment = .leading
-        stack.spacing = 10
+        stack.spacing = 9
         stack.translatesAutoresizingMaskIntoConstraints = false
-        itemsListStack.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-
-        card.addSubview(stack)
-        NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: card.topAnchor, constant: 14),
-            stack.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -14),
-            stack.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 16),
-            stack.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -16)
-        ])
-        return card
-    }
-
-    private func makeSettingsCard(title: String, rows: [NSView]) -> NSView {
-        let card = SpaceRoundedCardView(cornerRadius: 12, showsBorder: true)
-        let titleLbl = NSTextField(labelWithString: title)
-        titleLbl.font = .systemFont(ofSize: 13, weight: .semibold)
-
-        let stack = NSStackView(views: [titleLbl])
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 8
-        stack.translatesAutoresizingMaskIntoConstraints = false
-
-        for row in rows {
-            stack.addArrangedSubview(row)
-            row.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        for r in rows where r !== moreToggleBtn {
+            r.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         }
 
         card.addSubview(stack)
@@ -730,6 +731,12 @@ final class MenuBarManagerView: NSView {
             stack.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -15)
         ])
         return card
+    }
+
+    private func updateMoreToggleTitle() {
+        moreToggleBtn.title = isMoreExpanded
+            ? L("收起更多选项 ▴", "Hide More Options ▴")
+            : L("更多选项（延迟、第三分区、外观）▾", "More Options (Delays, 3rd Section, Appearance) ▾")
     }
 
     private func makeSettingRow(_ title: String, control: NSView) -> NSView {
@@ -761,31 +768,29 @@ final class MenuBarManagerView: NSView {
         masterSwitch.state = enabled ? .on : .off
         activeContentStack.isHidden = !enabled
         toggleHiddenBtn.isHidden = !enabled
-        toggleAlwaysHiddenBtn.isHidden = !enabled || !MenuBarSettings.enableAlwaysHidden
-        toggleIceBarBtn.isHidden = !enabled
         refreshBtn.isHidden = !enabled
 
         if !enabled { return }
 
-        hoverSwitch.state = MenuBarSettings.showOnHover ? .on : .off
-        clickSwitch.state = MenuBarSettings.showOnClick ? .on : .off
-        scrollSwitch.state = MenuBarSettings.showOnScroll ? .on : .off
+        displayModeSegmented.selectedSegment = MenuBarSettings.useIceBar ? 0 : 1
+        hoverCheck.state = MenuBarSettings.showOnHover ? .on : .off
+        clickCheck.state = MenuBarSettings.showOnClick ? .on : .off
+        scrollCheck.state = MenuBarSettings.showOnScroll ? .on : .off
+        autoRehideSwitch.state = MenuBarSettings.autoRehide ? .on : .off
+        showIceIconSwitch.state = MenuBarSettings.showIceIcon ? .on : .off
+
         hoverDelaySlider.doubleValue = MenuBarSettings.showOnHoverDelay
         hoverDelaySlider.isEnabled = MenuBarSettings.showOnHover
         hoverDelayValue.stringValue = String(format: "%.1fs", MenuBarSettings.showOnHoverDelay)
 
-        autoRehideSwitch.state = MenuBarSettings.autoRehide ? .on : .off
         strategySegmented.selectedSegment = MenuBarSettings.rehideStrategy.rawValue
         strategySegmented.isEnabled = MenuBarSettings.autoRehide
         rehideDelaySlider.doubleValue = MenuBarSettings.rehideDelay
         rehideDelaySlider.isEnabled = MenuBarSettings.autoRehide && MenuBarSettings.rehideStrategy == .timed
         rehideDelayValue.stringValue = String(format: "%.0fs", MenuBarSettings.rehideDelay)
 
-        useIceBarSwitch.state = MenuBarSettings.useIceBar ? .on : .off
-        showIceIconSwitch.state = MenuBarSettings.showIceIcon ? .on : .off
         enableAlwaysHiddenSwitch.state = MenuBarSettings.enableAlwaysHidden ? .on : .off
         showDividersSwitch.state = MenuBarSettings.showSectionDividers ? .on : .off
-        optionClickSwitch.state = MenuBarSettings.canToggleAlwaysHidden ? .on : .off
         hideAppMenusSwitch.state = MenuBarSettings.hideApplicationMenus ? .on : .off
 
         // Issue banner
@@ -801,110 +806,24 @@ final class MenuBarManagerView: NSView {
             }
         } else if cache.cacheFailed && !layout.allItems.isEmpty {
             issueBanner.isHidden = false
-            issueLabel.stringValue = L("已读到菜单栏项，但未开启「屏幕录制」权限，当前使用应用图标代替。", "Items detected; Screen Recording permission needed for live snapshots.")
+            issueLabel.stringValue = L("未开启「屏幕录制」权限，当前使用应用图标代替，拖拽排序仍可正常使用。", "Screen Recording not granted; showing app icons (drag-and-drop still works).")
             currentIssueAction = .screenRecording
             issueActionBtn.title = L("打开屏幕录制设置", "Open Screen Recording")
         } else {
             issueBanner.isHidden = true
         }
 
-        visibleStrip.update(items: layout.items(in: .visible), imageCache: cache)
-        hiddenStrip.update(items: layout.items(in: .hidden), imageCache: cache)
+        let filter: (MenuBarItem) -> Bool = { [weak self] item in
+            guard let self, !self.searchFilter.isEmpty else { return true }
+            return item.displayName.localizedCaseInsensitiveContains(self.searchFilter)
+        }
+
+        visibleStrip.update(items: layout.items(in: .visible).filter(filter), imageCache: cache)
+        hiddenStrip.update(items: layout.items(in: .hidden).filter(filter), imageCache: cache)
         alwaysHiddenStrip.isHidden = !MenuBarSettings.enableAlwaysHidden
         if MenuBarSettings.enableAlwaysHidden {
-            alwaysHiddenStrip.update(items: layout.items(in: .alwaysHidden), imageCache: cache)
+            alwaysHiddenStrip.update(items: layout.items(in: .alwaysHidden).filter(filter), imageCache: cache)
         }
-
-        rebuildItemsList()
-    }
-
-    private func rebuildItemsList() {
-        for v in itemsListStack.arrangedSubviews {
-            itemsListStack.removeArrangedSubview(v)
-            v.removeFromSuperview()
-        }
-
-        let layout = MenuBarController.shared.layoutModel
-        let cache = MenuBarItemImageCache.shared
-        let all = layout.allItems.filter { item in
-            searchFilter.isEmpty || item.displayName.localizedCaseInsensitiveContains(searchFilter)
-        }
-
-        if all.isEmpty {
-            let empty = NSTextField(labelWithString: L("暂无可显示的菜单栏项，点击上方「刷新图标」重试。", "No menu bar items detected. Click Refresh to retry."))
-            empty.font = .systemFont(ofSize: 12)
-            empty.textColor = .secondaryLabelColor
-            itemsListStack.addArrangedSubview(empty)
-            return
-        }
-
-        let sectionsToShow: [(MenuBarSection.Name, String, NSColor)] = [
-            (.visible, L("始终显示", "Visible"), .systemGreen),
-            (.hidden, L("隐藏区", "Hidden"), .systemOrange),
-            (.alwaysHidden, L("始终隐藏", "Always Hidden"), .systemRed)
-        ]
-
-        for (sec, secTitle, color) in sectionsToShow {
-            if sec == .alwaysHidden && !MenuBarSettings.enableAlwaysHidden { continue }
-            let secItems = layout.items(in: sec).filter { item in
-                searchFilter.isEmpty || item.displayName.localizedCaseInsensitiveContains(searchFilter)
-            }
-            if secItems.isEmpty { continue }
-
-            let header = NSTextField(labelWithString: "\(secTitle) (\(secItems.count))")
-            header.font = .systemFont(ofSize: 11, weight: .bold)
-            header.textColor = color
-            itemsListStack.addArrangedSubview(header)
-
-            for item in secItems {
-                let row = buildItemRow(item: item, currentSection: sec, imageCache: cache)
-                itemsListStack.addArrangedSubview(row)
-                row.widthAnchor.constraint(equalTo: itemsListStack.widthAnchor).isActive = true
-            }
-        }
-    }
-
-    private func buildItemRow(item: MenuBarItem, currentSection: MenuBarSection.Name, imageCache: MenuBarItemImageCache) -> NSView {
-        let icon = NSImageView()
-        icon.imageScaling = .scaleProportionallyDown
-        icon.translatesAutoresizingMaskIntoConstraints = false
-        icon.widthAnchor.constraint(equalToConstant: 20).isActive = true
-        icon.heightAnchor.constraint(equalToConstant: 20).isActive = true
-        if let nsImg = imageCache.nsImage(for: item) {
-            icon.image = nsImg
-        } else if let fallback = MenuBarItemNaming.fallbackIcon(for: item) {
-            let copy = (fallback.copy() as? NSImage) ?? fallback
-            copy.size = NSSize(width: 18, height: 18)
-            icon.image = copy
-        } else {
-            icon.image = NSImage(systemSymbolName: "app.dashed", accessibilityDescription: nil)
-        }
-
-        let nameLbl = NSTextField(labelWithString: item.displayName)
-        nameLbl.font = .systemFont(ofSize: 12, weight: .medium)
-        nameLbl.lineBreakMode = .byTruncatingTail
-
-        var views: [NSView] = [icon, nameLbl, NSView()]
-        if !item.isMovable {
-            let locked = NSTextField(labelWithString: L("系统固定", "Fixed"))
-            locked.font = .systemFont(ofSize: 10.5)
-            locked.textColor = .systemOrange
-            views.append(locked)
-        } else {
-            let moveBtn = NSButton(title: currentSection == .visible ? L("移到隐藏", "Move to Hidden") : L("移到显示", "Move to Visible"), target: self, action: #selector(quickMoveClicked(_:)))
-            moveBtn.bezelStyle = .inline
-            moveBtn.controlSize = .small
-            moveBtn.tag = Int(item.windowID)
-            moveBtn.identifier = NSUserInterfaceItemIdentifier(currentSection == .visible ? "hidden" : "visible")
-            views.append(moveBtn)
-        }
-
-        let row = NSStackView(views: views)
-        row.orientation = .horizontal
-        row.alignment = .centerY
-        row.spacing = 8
-        row.edgeInsets = NSEdgeInsets(top: 3, left: 4, bottom: 3, right: 4)
-        return row
     }
 
     // MARK: - Actions
@@ -924,19 +843,17 @@ final class MenuBarManagerView: NSView {
         MenuBarController.shared.toggleSection(.hidden)
     }
 
-    @objc private func toggleAlwaysHiddenClicked() {
-        MenuBarController.shared.toggleSection(.alwaysHidden)
-    }
-
-    @objc private func toggleIceBarClicked() {
-        MenuBarController.shared.toggleIceBar()
-    }
-
     @objc private func refreshClicked() {
         Task { @MainActor in
             await MenuBarController.shared.refreshMenuBarAssets(force: true)
             syncFromState()
         }
+    }
+
+    @objc private func toggleMoreOptions() {
+        isMoreExpanded.toggle()
+        moreOptionsStack.isHidden = !isMoreExpanded
+        updateMoreToggleTitle()
     }
 
     @objc private func issueActionClicked() {
@@ -954,10 +871,19 @@ final class MenuBarManagerView: NSView {
         }
     }
 
+    @objc private func displayModeChanged() {
+        let newUseFloatingBar = (displayModeSegmented.selectedSegment == 0)
+        if newUseFloatingBar != MenuBarSettings.useIceBar {
+            MenuBarSettings.useIceBar = newUseFloatingBar
+            MenuBarController.shared.hideIceBar()
+            MenuBarController.shared.refreshControlItems()
+        }
+    }
+
     @objc private func triggerChanged() {
-        MenuBarSettings.showOnHover = (hoverSwitch.state == .on)
-        MenuBarSettings.showOnClick = (clickSwitch.state == .on)
-        MenuBarSettings.showOnScroll = (scrollSwitch.state == .on)
+        MenuBarSettings.showOnHover = (hoverCheck.state == .on)
+        MenuBarSettings.showOnClick = (clickCheck.state == .on)
+        MenuBarSettings.showOnScroll = (scrollCheck.state == .on)
         hoverDelaySlider.isEnabled = MenuBarSettings.showOnHover
     }
 
@@ -983,11 +909,6 @@ final class MenuBarManagerView: NSView {
 
     @objc private func advancedChanged() {
         let controller = MenuBarController.shared
-        let newIceBar = (useIceBarSwitch.state == .on)
-        if newIceBar != MenuBarSettings.useIceBar {
-            MenuBarSettings.useIceBar = newIceBar
-            controller.hideIceBar()
-        }
 
         let newShowIcon = (showIceIconSwitch.state == .on)
         if newShowIcon != MenuBarSettings.showIceIcon {
@@ -1004,17 +925,10 @@ final class MenuBarManagerView: NSView {
         }
 
         MenuBarSettings.showSectionDividers = (showDividersSwitch.state == .on)
-        MenuBarSettings.canToggleAlwaysHidden = (optionClickSwitch.state == .on)
         MenuBarSettings.hideApplicationMenus = (hideAppMenusSwitch.state == .on)
 
         controller.refreshControlItems()
         syncFromState()
-    }
-
-    @objc private func quickMoveClicked(_ sender: NSButton) {
-        let winID = CGWindowID(sender.tag)
-        let dest: MenuBarSection.Name = (sender.identifier?.rawValue == "hidden") ? .hidden : .visible
-        handleDrop(windowID: winID, into: dest, at: nil)
     }
 
     private func showMoveStatus(_ text: String, isError: Bool = false) {
@@ -1023,7 +937,7 @@ final class MenuBarManagerView: NSView {
         moveStatusLabel.textColor = isError ? .systemRed : .secondaryLabelColor
         moveStatusLabel.isHidden = false
         moveFeedbackTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(isError ? 4.0 : 2.2))
+            try? await Task.sleep(for: .seconds(isError ? 4.5 : 2.2))
             guard !Task.isCancelled else { return }
             self?.moveStatusLabel.isHidden = true
         }
@@ -1045,8 +959,9 @@ final class MenuBarManagerView: NSView {
             return
         }
 
-        // Resolve precise MoveDestination: prefer exact neighbor chip when dropping into a populated strip,
-        // otherwise fall back to the section's divider item.
+        // Resolve MoveDestination:
+        // - Cross-section drop into an empty strip OR at the boundary: anchor to the section's divider if available,
+        //   or to the exact neighbor chip inside the target strip.
         let destination: MoveDestination?
         if let idx = insertionIndex, !targetItems.isEmpty {
             let clamped = max(0, min(idx, targetItems.count))
@@ -1061,8 +976,10 @@ final class MenuBarManagerView: NSView {
             switch targetSection {
             case .visible:
                 destination = layout.controlItem(for: .hidden).map { .rightOfItem($0) }
+                    ?? targetItems.first.map { .leftOfItem($0) }
             case .hidden:
                 destination = layout.controlItem(for: .hidden).map { .leftOfItem($0) }
+                    ?? targetItems.last.map { .rightOfItem($0) }
             case .alwaysHidden:
                 if let alwaysDivider = layout.controlItem(for: .alwaysHidden) {
                     destination = .leftOfItem(alwaysDivider)
@@ -1082,10 +999,10 @@ final class MenuBarManagerView: NSView {
         Task { @MainActor in
             do {
                 try await MenuBarItemManager.shared.move(item: item, to: destination)
-                try? await Task.sleep(for: .milliseconds(120))
+                try? await Task.sleep(for: .milliseconds(140))
                 await MenuBarController.shared.refreshMenuBarAssets()
                 syncFromState()
-                showMoveStatus(L("已移动到\(targetSection.displayString)", "Moved to \(targetSection.displayString)"))
+                showMoveStatus(L("已移动到「\(targetSection.displayString)」", "Moved to \(targetSection.displayString)"))
             } catch {
                 MenuBarLogger.controller.error("Move menu bar item failed: \(error.localizedDescription, privacy: .public)")
                 showMoveStatus(error.localizedDescription, isError: true)

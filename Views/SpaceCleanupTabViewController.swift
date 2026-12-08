@@ -233,6 +233,20 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         }
     }
 
+    private var isTabActive = false
+
+    func setTabActive(_ active: Bool) {
+        guard isTabActive != active else { return }
+        isTabActive = active
+        if active {
+            if isSystemStatusTab { systemStatusView.startMonitoring() }
+            if isMenuBarTab { menuBarManagerView.startMonitoring() }
+        } else {
+            systemStatusView.stopMonitoring()
+            menuBarManagerView.stopMonitoring()
+        }
+    }
+
     func stopAllScans() {
         spaceAnalysis.stop()
         junkCleanupView.stopScan()
@@ -267,7 +281,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
             self, selector: #selector(directoryContentsChanged(_:)), name: .directoryContentsDidChange, object: nil
         )
         openDirectory(currentDirectory, pushHistory: false)
-        if isSystemStatusTab {
+        if isTabActive && isSystemStatusTab {
             systemStatusView.startMonitoring()
         }
     }

@@ -2,7 +2,8 @@
 //  MenuBarItemManager.swift
 //  FinderX
 //
-//  Manages menu bar item operations: moving items between sections (via
+//  Manages menu bar item operations: moving items between sections (temporarily
+//  revealing hidden sections so items have real on-screen frames, then posting
 //  interpolated Cmd+drag CGEvents), clicking items, and temporarily showing
 //  hidden items on the correct display.
 //
@@ -61,10 +62,56 @@ final class MenuBarItemManager {
 
     private init() {}
 
-    // MARK: - Get Current Frame
+    // MARK: - Live Frame Resolution (CGS + AX Extras Fallback)
 
-    private func getCurrentFrame(for item: MenuBarItem) -> CGRect? {
-        MenuBarBridging.getWindowFrame(for: item.windowID) ?? item.frame
+    /// Resolves the live, up-to-date frame of `item` from the Window Server or
+    /// fresh AX extras (essential on macOS 15/26 where Control Center hosts
+    /// status items with synthetic IDs, and after temporarily expanding dividers).
+    private func resolveLiveItem(
+        for item: MenuBarItem,
+        preferredDisplay: CGDirectDisplayID? = nil
+    ) -> MenuBarItem? {
+        if let frame = MenuBarBridging.getWindowFrame(for: item.windowID),
+           frame.width > 1, frame.height > 1
+        {
+            if let live = MenuBarItem(windowID: item.windowID) {
+                return live
+            }
+            return MenuBarItem.synthetic(
+                windowID: item.windowID,
+                frame: frame,
+                title: item.title,
+                ownerPID: item.window.ownerPID
+            )
+        }
+
+        // Fallback: query fresh items (including AX extras) and match by windowID or identityKey.
+        let fresh = MenuBarItem.getMenuBarItems(
+            on: preferredDisplay,
+            onScreenOnly: false,
+            activeSpaceOnly: false
+        )
+        if let byID = fresh.first(where: { $0.windowID == item.windowID }) {
+            return byID
+        }
+        if let byKey = fresh.first(where: { $0.identityKey == item.identityKey }) {
+            return byKey
+        }
+        if preferredDisplay != nil {
+            let allFresh = MenuBarItem.getMenuBarItems(onScreenOnly: false, activeSpaceOnly: false)
+            if let byKey = allFresh.first(where: { $0.identityKey == item.identityKey }) {
+                return byKey
+            }
+        }
+        return nil
+    }
+
+    private func getCurrentFrame(
+        for item: MenuBarItem,
+        preferredDisplay: CGDirectDisplayID? = nil
+    ) -> CGRect? {
+        resolveLiveItem(for: item, preferredDisplay: preferredDisplay)?.frame
+            ?? MenuBarBridging.getWindowFrame(for: item.windowID)
     }
 
     // MARK: - CGEvent Factory
@@ -88,9 +135,7 @@ final class MenuBarItemManager {
             return nil
         }
 
-        // Move events (down + drag + up) carry .maskCommand so macOS
-        // recognizes the sequence as a status-item drag rearrange.
-        if isMove && (type == .leftMouseDown || type == .leftMouseDragged) {
+        if isMove && (type == .leftMouseDown || type == .leftMouseDragged || type == .leftMouseUp) {
             event.flags = .maskCommand
         }
 
@@ -113,50 +158,84 @@ final class MenuBarItemManager {
         return event
     }
 
-    // MARK: - Move Item (smooth interpolated Cmd+drag with retry)
+    // MARK: - Move Item (temporarily reveals hidden sections + interpolated Cmd+drag)
 
     func move(item: MenuBarItem, to destination: MoveDestination) async throws {
         guard item.isMovable else { return }
         guard item.windowID != destination.targetItem.windowID else { return }
         guard let source = CGEventSource(stateID: .hidSystemState) else { return }
-        guard let initialFrame = getCurrentFrame(for: item) else { return }
 
-        if itemIsAtDestination(item, destination: destination) { return }
+        let controller = MenuBarController.shared
+        let savedStates: [(MenuBarSection, ControlItem.HidingState)] = controller.sections.map {
+            ($0, $0.controlItem.state)
+        }
+        let hadHiddenSections = savedStates.contains { $0.1 == .hideItems }
 
         let savedCursorLocation = CGEvent(source: nil)?.location
-        let targetDisplay = MenuBarGeometry.displayID(containing: initialFrame) ?? CGMainDisplayID()
 
         itemMoveCount += 1
         defer { itemMoveCount -= 1 }
 
-        CGDisplayHideCursor(targetDisplay)
+        // Temporarily collapse dividers so both source & target items are
+        // actually visible on-screen before we post Cmd+drag CGEvents.
+        if hadHiddenSections {
+            controller.iceBarPanel?.close()
+            for section in controller.sections {
+                section.controlItem.state = .showItems
+            }
+            try? await Task.sleep(for: .milliseconds(140))
+            MenuBarItem.invalidateExtrasCache()
+        }
+
         defer {
+            if hadHiddenSections {
+                for (section, oldState) in savedStates {
+                    section.controlItem.state = oldState
+                }
+            }
             if let savedCursorLocation {
                 CGWarpMouseCursorPosition(savedCursorLocation)
             }
-            CGDisplayShowCursor(targetDisplay)
+            CGDisplayShowCursor(CGMainDisplayID())
+        }
+
+        CGDisplayHideCursor(CGMainDisplayID())
+
+        // Resolve target display from the destination item once on-screen.
+        let initialTargetFrame = getCurrentFrame(for: destination.targetItem) ?? destination.targetItem.frame
+        let preferredDisplay = MenuBarGeometry.displayID(containing: initialTargetFrame)
+
+        if itemIsAtDestination(item, destination: destination, preferredDisplay: preferredDisplay) {
+            return
         }
 
         let pid = item.window.ownerPID
 
         for attempt in 1...4 {
-            guard let itemFrame = getCurrentFrame(for: item) else { return }
+            MenuBarItem.invalidateExtrasCache()
+            guard let liveSource = resolveLiveItem(for: item, preferredDisplay: preferredDisplay),
+                  let liveTarget = resolveLiveItem(for: destination.targetItem, preferredDisplay: preferredDisplay)
+            else {
+                try? await Task.sleep(for: .milliseconds(100))
+                continue
+            }
+
+            let itemFrame = liveSource.frame
+            let targetFrame = liveTarget.frame
             let startPoint = CGPoint(x: itemFrame.midX, y: itemFrame.midY)
 
             let endPoint: CGPoint
             switch destination {
-            case .leftOfItem(let target):
-                guard let targetFrame = getCurrentFrame(for: target) else { return }
-                endPoint = CGPoint(x: targetFrame.minX, y: targetFrame.midY)
-            case .rightOfItem(let target):
-                guard let targetFrame = getCurrentFrame(for: target) else { return }
-                endPoint = CGPoint(x: targetFrame.maxX, y: targetFrame.midY)
+            case .leftOfItem:
+                endPoint = CGPoint(x: targetFrame.minX + 2, y: targetFrame.midY)
+            case .rightOfItem:
+                endPoint = CGPoint(x: targetFrame.maxX - 2, y: targetFrame.midY)
             }
 
             guard let mouseDown = createMenuBarMouseEvent(
                 type: .leftMouseDown,
                 location: startPoint,
-                item: item,
+                item: liveSource,
                 pid: pid,
                 source: source,
                 isMove: true
@@ -164,7 +243,7 @@ final class MenuBarItemManager {
             let mouseUp = createMenuBarMouseEvent(
                 type: .leftMouseUp,
                 location: endPoint,
-                item: destination.targetItem,
+                item: liveTarget,
                 pid: pid,
                 source: source,
                 isMove: true
@@ -174,10 +253,10 @@ final class MenuBarItemManager {
 
             // 1. Cmd + MouseDown at source item center
             mouseDown.post(tap: .cgSessionEventTap)
-            try? await Task.sleep(for: .milliseconds(16))
+            try? await Task.sleep(for: .milliseconds(20))
 
-            // 2. Interpolated Cmd + MouseDragged steps so macOS 14–26 reliably enters drag mode
-            let dragSteps = 4
+            // 2. Smooth interpolated Cmd + MouseDragged steps
+            let dragSteps = 5
             for step in 1...dragSteps {
                 let t = CGFloat(step) / CGFloat(dragSteps)
                 let pt = CGPoint(
@@ -187,43 +266,43 @@ final class MenuBarItemManager {
                 if let dragEvent = createMenuBarMouseEvent(
                     type: .leftMouseDragged,
                     location: pt,
-                    item: step == dragSteps ? destination.targetItem : item,
+                    item: step == dragSteps ? liveTarget : liveSource,
                     pid: pid,
                     source: source,
                     isMove: true
                 ) {
                     dragEvent.post(tap: .cgSessionEventTap)
                 }
-                try? await Task.sleep(for: .milliseconds(8))
+                try? await Task.sleep(for: .milliseconds(10))
             }
 
-            // 3. MouseUp at destination edge
+            // 3. Cmd + MouseUp at destination edge
             mouseUp.post(tap: .cgSessionEventTap)
 
-            // Wait briefly for WindowServer to settle the new frame
-            try? await Task.sleep(for: .milliseconds(90))
+            // Wait for WindowServer / Control Center to settle the new position
+            try? await Task.sleep(for: .milliseconds(110))
+            MenuBarItem.invalidateExtrasCache()
 
-            if itemIsAtDestination(item, destination: destination) {
-                MenuBarItem.invalidateExtrasCache()
+            if itemIsAtDestination(item, destination: destination, preferredDisplay: preferredDisplay) {
                 return
             }
 
             if attempt < 4 {
-                try? await wakeUpItem(item, source: source, pid: pid)
-                try? await Task.sleep(for: .milliseconds(140))
+                try? await wakeUpItem(liveSource, source: source, pid: pid)
+                try? await Task.sleep(for: .milliseconds(120))
             }
         }
 
         MenuBarLogger.itemManager.warning(
-            "Move did not reach destination item=\(item.displayName, privacy: .public) destination=\(destination.logString, privacy: .public) initialX=\(initialFrame.minX)"
+            "Move did not reach destination item=\(item.displayName, privacy: .public) destination=\(destination.logString, privacy: .public)"
         )
         throw NSError(
             domain: "FinderX.MenuBarItemMove",
             code: 1,
             userInfo: [
                 NSLocalizedDescriptionKey: L(
-                    "无法移动“\(item.displayName)”到目标位置，请确认辅助功能权限后重试。",
-                    "Could not move “\(item.displayName)” to the target position. Please retry."
+                    "无法移动“\(item.displayName)”到目标位置（也可按住 ⌘ 直接在顶部菜单栏拖动）",
+                    "Could not move “\(item.displayName)” (you can also ⌘-drag directly in the menu bar)"
                 ),
             ]
         )
@@ -231,24 +310,27 @@ final class MenuBarItemManager {
 
     private func itemIsAtDestination(
         _ item: MenuBarItem,
-        destination: MoveDestination
+        destination: MoveDestination,
+        preferredDisplay: CGDirectDisplayID? = nil
     ) -> Bool {
         guard
-            let itemFrame = getCurrentFrame(for: item),
-            let targetFrame = getCurrentFrame(for: destination.targetItem)
+            let itemFrame = getCurrentFrame(for: item, preferredDisplay: preferredDisplay),
+            let targetFrame = getCurrentFrame(for: destination.targetItem, preferredDisplay: preferredDisplay)
         else { return false }
 
-        let tolerance: CGFloat = 4
+        let tolerance: CGFloat = 10
         switch destination {
         case .leftOfItem:
             return abs(itemFrame.maxX - targetFrame.minX) <= tolerance
+                || (itemFrame.midX < targetFrame.midX && targetFrame.minX - itemFrame.maxX <= 16 && targetFrame.minX - itemFrame.maxX >= -4)
         case .rightOfItem:
             return abs(itemFrame.minX - targetFrame.maxX) <= tolerance
+                || (itemFrame.midX > targetFrame.midX && itemFrame.minX - targetFrame.maxX <= 16 && itemFrame.minX - targetFrame.maxX >= -4)
         }
     }
 
     private func wakeUpItem(_ item: MenuBarItem, source: CGEventSource, pid: pid_t) async throws {
-        guard let frame = getCurrentFrame(for: item) else { return }
+        let frame = getCurrentFrame(for: item) ?? item.frame
         let point = CGPoint(x: frame.midX, y: frame.midY)
 
         guard let mouseDown = createMenuBarMouseEvent(
@@ -328,7 +410,6 @@ final class MenuBarItemManager {
         controller.refreshMenuBarItems()
         let allItems = controller.layoutModel.allItems
 
-        // Prefer an on-screen anchor item on the same display as the hidden item (or mouse display).
         let preferredDisplayBounds: CGRect? = {
             if let disp = MenuBarGeometry.displayID(containing: item.frame) {
                 return CGDisplayBounds(disp)

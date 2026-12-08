@@ -451,10 +451,6 @@ final class MenuBarController {
             {
                 var pos = CGPoint.zero
                 var sz = CGSize.zero
-                // Verify the CF types are actually AXValue before casting.
-                // The compiler treats CFTypeRef -> AXValue as always-succeeding
-                // (toll-free bridging), but at runtime the values could be
-                // a different CF type if the AX element is in a bad state.
                 guard CFGetTypeID(position) == AXValueGetTypeID(),
                       CFGetTypeID(size) == AXValueGetTypeID()
                 else { continue }
@@ -462,6 +458,8 @@ final class MenuBarController {
                 let sizeAX = size as! AXValue
                 AXValueGetValue(posAX, .cgPoint, &pos)
                 AXValueGetValue(sizeAX, .cgSize, &sz)
+                // Guard against oversized AX elements on external displays swallowing the full bar
+                guard sz.width > 0, sz.width < 320, sz.height > 0, sz.height <= 64 else { continue }
                 let itemFrame = CGRect(origin: pos, size: sz)
                 frame = frame.union(itemFrame)
             }

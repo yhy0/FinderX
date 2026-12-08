@@ -325,7 +325,7 @@ final class ClipboardSettingsView: NSView {
         let storageCard = makeCard(rows: [
             makeRow(
                 title: L("自动保留时长", "Retention Period"),
-                subtitle: L("超期条目自动清理，已置顶（Pin）条目永久保留", "Older entries are pruned automatically; pinned items are always kept"),
+                subtitle: L("超期条目自动清理，已收藏条目永久保留", "Older entries are pruned automatically; favorited items are always kept"),
                 control: retentionPopup
             ),
             makeRow(
@@ -533,8 +533,8 @@ final class ClipboardSettingsView: NSView {
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = L("清空剪贴板历史？", "Clear Clipboard History?")
-        alert.informativeText = L("可以选择仅清理未置顶的记录，或彻底清空全部历史记录。", "You can clear unpinned items only, or remove all clipboard history.")
-        alert.addButton(withTitle: L("仅清空未置顶", "Clear Unpinned"))
+        alert.informativeText = L("可以选择仅清理未收藏的记录，或彻底清空全部历史记录。", "You can clear non-favorite items only, or remove all clipboard history.")
+        alert.addButton(withTitle: L("仅清空未收藏", "Clear Non-Favorites"))
         alert.addButton(withTitle: L("全部清空", "Clear Everything"))
         alert.addButton(withTitle: L("取消", "Cancel"))
         let res = alert.runModal()

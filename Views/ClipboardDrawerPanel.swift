@@ -276,7 +276,7 @@ private final class ClipboardCardItem: NSCollectionViewItem {
         pinButton.imagePosition = .imageOnly
         pinButton.target = self
         pinButton.action = #selector(pinClicked)
-        pinButton.toolTip = L("置顶 / 取消置顶 (⌘P)", "Pin / Unpin (⌘P)")
+        pinButton.toolTip = L("收藏 / 取消收藏 (⌘P)", "Favorite / Unfavorite (⌘P)")
         pinButton.translatesAutoresizingMaskIntoConstraints = false
         pinButton.widthAnchor.constraint(equalToConstant: 22).isActive = true
         pinButton.heightAnchor.constraint(equalToConstant: 22).isActive = true
@@ -452,7 +452,7 @@ private final class ClipboardCardItem: NSCollectionViewItem {
         timeLabel.stringValue = item.relativeTimeString()
 
         pinButton.image = NSImage(
-            systemSymbolName: item.isPinned ? "pin.fill" : "pin",
+            systemSymbolName: item.isPinned ? "star.fill" : "star",
             accessibilityDescription: nil
         )
         pinButton.contentTintColor = item.isPinned ? .systemYellow : NSColor.white.withAlphaComponent(0.75)
@@ -785,7 +785,7 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
             (3, L("文件", "File"), "folder"),
             (4, L("链接", "Link"), "link"),
             (5, L("颜色", "Color"), "paintpalette"),
-            (6, L("置顶", "Pinned"), "pin.fill")
+            (6, L("收藏", "Favorites"), "star.fill")
         ]
         filterButtons.removeAll()
         var pillViews: [NSView] = []
@@ -958,9 +958,13 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
         countLabel.stringValue = L("共 \(formattedTotal) 条", "\(formattedTotal) items")
         emptyLabel.isHidden = !items.isEmpty
         if items.isEmpty {
-            emptyLabel.stringValue = searchQuery.isEmpty
-                ? L("暂无剪贴板历史，复制任意文本、图片或文件后将自动记录", "No clipboard history yet. Copy text, images, or files to start.")
-                : L("没有匹配“\(searchQuery)”的记录", "No items matching “\(searchQuery)”")
+            if !searchQuery.isEmpty {
+                emptyLabel.stringValue = L("没有匹配“\(searchQuery)”的记录", "No items matching “\(searchQuery)”")
+            } else if selectedFilterTag == 6 {
+                emptyLabel.stringValue = L("暂无收藏条目，点击卡片右上角星标即可收藏", "No favorite items yet. Click the star on any card to favorite it.")
+            } else {
+                emptyLabel.stringValue = L("暂无剪贴板历史，复制任意文本、图片或文件后将自动记录", "No clipboard history yet. Copy text, images, or files to start.")
+            }
         }
 
         collectionView.reloadData()
@@ -1275,7 +1279,7 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
 
         menu.addItem(.separator())
 
-        let pinTitle = item.isPinned ? L("取消置顶 (⌘P)", "Unpin (⌘P)") : L("置顶此条目 (⌘P)", "Pin Item (⌘P)")
+        let pinTitle = item.isPinned ? L("取消收藏 (⌘P)", "Remove Favorite (⌘P)") : L("收藏此条目 (⌘P)", "Add to Favorites (⌘P)")
         let pinItem = NSMenuItem(title: pinTitle, action: #selector(ctxTogglePin(_:)), keyEquivalent: "")
         pinItem.target = self
         pinItem.representedObject = item

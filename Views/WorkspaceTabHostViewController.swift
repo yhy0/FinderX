@@ -2,6 +2,40 @@ import AppKit
 import Foundation
 import QuartzCore
 
+private extension WorkspaceTabColorTag {
+    var nsColor: NSColor? {
+        switch self {
+        case .none: return nil
+        case .blue: return .systemBlue
+        case .green: return .systemGreen
+        case .orange: return .systemOrange
+        case .red: return .systemRed
+        case .purple: return .systemPurple
+        case .pink: return .systemPink
+        case .teal: return .systemTeal
+        }
+    }
+
+    func menuSwatchImage() -> NSImage? {
+        let size = NSSize(width: 12, height: 12)
+        let img = NSImage(size: size, flipped: false) { rect in
+            let circleRect = rect.insetBy(dx: 1.5, dy: 1.5)
+            let path = NSBezierPath(ovalIn: circleRect)
+            if let color = self.nsColor {
+                color.setFill()
+                path.fill()
+            } else {
+                NSColor.tertiaryLabelColor.setStroke()
+                path.lineWidth = 1.2
+                path.stroke()
+            }
+            return true
+        }
+        img.isTemplate = false
+        return img
+    }
+}
+
 private final class TabHostRootView: NSView {
     var onAppearanceChanged: (() -> Void)?
     override func viewDidChangeEffectiveAppearance() {
@@ -10,12 +44,18 @@ private final class TabHostRootView: NSView {
     }
 }
 
-/// Interactive pill tab item with hover feedback and optional close button.
+/// Interactive pill tab item with color tag dot, pin badge, hover feedback, double-click rename, and context menu.
 @MainActor
 private final class WorkspaceTabPillView: NSView {
-    let titleButton = NSButton()
-    let closeButton = NSButton()
-    private let hasCloseButton: Bool
+    private let contentStack = NSStackView()
+    private let colorDot = NSView()
+    private let titleButton = NSButton()
+    private let pinBadge = NSImageView()
+    private let closeButton = NSButton()
+
+    private var canClose = false
+    private var isPinned = false
+    private var colorTag: WorkspaceTabColorTag = .none
     private var isActive = false
     private var isHovered = false {
         didSet { if oldValue != isHovered { updateColors(animated: true) } }
@@ -24,14 +64,24 @@ private final class WorkspaceTabPillView: NSView {
 
     var onSelect: (() -> Void)?
     var onClose: (() -> Void)?
+    var onRename: (() -> Void)?
+    var menuProvider: (() -> NSMenu?)?
 
-    init(title: String, symbol: String, closable: Bool) {
-        self.hasCloseButton = closable
+    init(title: String, symbol: String, colorTag: WorkspaceTabColorTag, isPinned: Bool, canClose: Bool) {
+        self.colorTag = colorTag
+        self.isPinned = isPinned
+        self.canClose = canClose
         super.init(frame: .zero)
         wantsLayer = true
         layer?.cornerRadius = 7
-        layer?.borderWidth = 0.75
+        layer?.borderWidth = 0.85
         translatesAutoresizingMaskIntoConstraints = false
+
+        colorDot.wantsLayer = true
+        colorDot.layer?.cornerRadius = 4
+        colorDot.translatesAutoresizingMaskIntoConstraints = false
+        colorDot.widthAnchor.constraint(equalToConstant: 8).isActive = true
+        colorDot.heightAnchor.constraint(equalToConstant: 8).isActive = true
 
         titleButton.title = title
         let cfg = NSImage.SymbolConfiguration(pointSize: 11, weight: .medium)
@@ -44,51 +94,77 @@ private final class WorkspaceTabPillView: NSView {
         titleButton.lineBreakMode = .byTruncatingTail
         titleButton.target = self
         titleButton.action = #selector(selectClicked)
-        titleButton.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(titleButton)
+        titleButton.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-        if closable {
-            closeButton.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: L("关闭标签页", "Close Tab"))
-            closeButton.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 8.5, weight: .bold)
-            closeButton.bezelStyle = .inline
-            closeButton.isBordered = false
-            closeButton.contentTintColor = .secondaryLabelColor
-            closeButton.toolTip = L("关闭标签页", "Close Tab")
-            closeButton.target = self
-            closeButton.action = #selector(closeClicked)
-            closeButton.translatesAutoresizingMaskIntoConstraints = false
-            addSubview(closeButton)
+        let pinCfg = NSImage.SymbolConfiguration(pointSize: 9.5, weight: .semibold)
+        pinBadge.image = NSImage(systemSymbolName: "pin.fill", accessibilityDescription: L("已固定", "Pinned"))?.withSymbolConfiguration(pinCfg)
+        pinBadge.contentTintColor = .secondaryLabelColor
+        pinBadge.toolTip = L("已固定标签页", "Pinned Tab")
+        pinBadge.translatesAutoresizingMaskIntoConstraints = false
+        pinBadge.widthAnchor.constraint(equalToConstant: 12).isActive = true
+        pinBadge.heightAnchor.constraint(equalToConstant: 12).isActive = true
 
-            NSLayoutConstraint.activate([
-                heightAnchor.constraint(equalToConstant: 26),
-                titleButton.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 9),
-                titleButton.centerYAnchor.constraint(equalTo: centerYAnchor),
-                closeButton.leadingAnchor.constraint(equalTo: titleButton.trailingAnchor, constant: 5),
-                closeButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
-                closeButton.centerYAnchor.constraint(equalTo: centerYAnchor),
-                closeButton.widthAnchor.constraint(equalToConstant: 16),
-                closeButton.heightAnchor.constraint(equalToConstant: 16)
-            ])
-        } else {
-            NSLayoutConstraint.activate([
-                heightAnchor.constraint(equalToConstant: 26),
-                titleButton.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
-                titleButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
-                titleButton.centerYAnchor.constraint(equalTo: centerYAnchor)
-            ])
-        }
+        closeButton.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: L("关闭标签页", "Close Tab"))
+        closeButton.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 8.5, weight: .bold)
+        closeButton.bezelStyle = .inline
+        closeButton.isBordered = false
+        closeButton.contentTintColor = .secondaryLabelColor
+        closeButton.toolTip = L("关闭标签页", "Close Tab")
+        closeButton.target = self
+        closeButton.action = #selector(closeClicked)
+        closeButton.translatesAutoresizingMaskIntoConstraints = false
+        closeButton.widthAnchor.constraint(equalToConstant: 15).isActive = true
+        closeButton.heightAnchor.constraint(equalToConstant: 15).isActive = true
+
+        contentStack.orientation = .horizontal
+        contentStack.alignment = .centerY
+        contentStack.spacing = 5
+        contentStack.translatesAutoresizingMaskIntoConstraints = false
+        contentStack.addArrangedSubview(colorDot)
+        contentStack.addArrangedSubview(titleButton)
+        contentStack.addArrangedSubview(pinBadge)
+        contentStack.addArrangedSubview(closeButton)
+        addSubview(contentStack)
+
+        NSLayoutConstraint.activate([
+            heightAnchor.constraint(equalToConstant: 26),
+            widthAnchor.constraint(lessThanOrEqualToConstant: 230),
+            contentStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 9),
+            contentStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
+            contentStack.centerYAnchor.constraint(equalTo: centerYAnchor)
+        ])
+
+        let doubleClick = NSClickGestureRecognizer(target: self, action: #selector(doubleClicked))
+        doubleClick.numberOfClicksRequired = 2
+        doubleClick.delaysPrimaryMouseButtonEvents = false
+        addGestureRecognizer(doubleClick)
+
+        applyState(title: title, colorTag: colorTag, isPinned: isPinned, canClose: canClose)
         updateColors(animated: false)
     }
 
     required init?(coder: NSCoder) { nil }
 
-    func setTitle(_ title: String) {
-        titleButton.title = title
+    func applyState(title: String? = nil, colorTag: WorkspaceTabColorTag? = nil, isPinned: Bool? = nil, canClose: Bool? = nil) {
+        if let title { titleButton.title = title }
+        if let colorTag { self.colorTag = colorTag }
+        if let isPinned { self.isPinned = isPinned }
+        if let canClose { self.canClose = canClose }
+
+        colorDot.isHidden = (self.colorTag == .none)
+        colorDot.layer?.backgroundColor = self.colorTag.nsColor?.cgColor
+        pinBadge.isHidden = !self.isPinned
+        closeButton.isHidden = !self.canClose || self.isPinned
+        updateColors(animated: false)
     }
 
     func setActive(_ active: Bool, animated: Bool) {
         isActive = active
         updateColors(animated: animated)
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        menuProvider?()
     }
 
     override func updateTrackingAreas() {
@@ -115,22 +191,26 @@ private final class WorkspaceTabPillView: NSView {
     private func updateColors(animated: Bool) {
         effectiveAppearance.performAsCurrentDrawingAppearance {
             let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            let tagColor = colorTag.nsColor
             let bg: CGColor
             let border: CGColor
             let fg: NSColor
 
             if isActive {
-                // Active background is rendered by the sliding indicator pill behind this view
                 bg = NSColor.clear.cgColor
                 border = NSColor.clear.cgColor
-                fg = isDark ? .white : .controlAccentColor
+                if let tagColor {
+                    fg = isDark ? .white : tagColor.blended(withFraction: 0.25, of: .labelColor) ?? tagColor
+                } else {
+                    fg = isDark ? .white : .controlAccentColor
+                }
             } else if isHovered {
-                bg = NSColor.labelColor.withAlphaComponent(isDark ? 0.10 : 0.065).cgColor
-                border = NSColor.separatorColor.withAlphaComponent(0.35).cgColor
+                bg = (tagColor ?? .labelColor).withAlphaComponent(isDark ? (tagColor != nil ? 0.14 : 0.10) : (tagColor != nil ? 0.10 : 0.065)).cgColor
+                border = (tagColor ?? .separatorColor).withAlphaComponent(tagColor != nil ? 0.45 : 0.35).cgColor
                 fg = .labelColor
             } else {
-                bg = NSColor.clear.cgColor
-                border = NSColor.clear.cgColor
+                bg = tagColor?.withAlphaComponent(isDark ? 0.08 : 0.055).cgColor ?? NSColor.clear.cgColor
+                border = tagColor?.withAlphaComponent(isDark ? 0.28 : 0.22).cgColor ?? NSColor.clear.cgColor
                 fg = .secondaryLabelColor
             }
 
@@ -147,7 +227,8 @@ private final class WorkspaceTabPillView: NSView {
                 .font: NSFont.systemFont(ofSize: 12, weight: weight),
                 .foregroundColor: fg
             ])
-            if hasCloseButton {
+            pinBadge.contentTintColor = tagColor ?? (isActive ? fg : .secondaryLabelColor)
+            if !closeButton.isHidden {
                 closeButton.alphaValue = (isActive || isHovered) ? 0.90 : 0.45
                 closeButton.contentTintColor = isActive ? fg : .secondaryLabelColor
             }
@@ -156,44 +237,156 @@ private final class WorkspaceTabPillView: NSView {
 
     @objc private func selectClicked() { onSelect?() }
     @objc private func closeClicked() { onClose?() }
+    @objc private func doubleClicked() { onRename?() }
 }
 
 @MainActor
 final class WorkspaceTabHostViewController: NSViewController {
-    enum ActiveTab: Equatable {
-        case workspace
-        case space
-        case folder(UUID)
+    @MainActor
+    private enum TabKind {
+        case space(SpaceCleanupTabViewController)
+        case workspace(QuadGridViewController)
+        case folder(FilePaneViewController)
+
+        var symbol: String {
+            switch self {
+            case .space: return "chart.bar.xaxis"
+            case .workspace: return "rectangle.split.2x2"
+            case .folder: return "folder.fill"
+            }
+        }
+
+        var viewController: NSViewController {
+            switch self {
+            case .space(let vc): return vc
+            case .workspace(let vc): return vc
+            case .folder(let vc): return vc
+            }
+        }
     }
 
-    private struct FolderTabEntry {
+    @MainActor
+    private final class TabEntry {
         let id: UUID
-        let pane: FilePaneViewController
-        let pill: WorkspaceTabPillView
+        let kind: TabKind
+        var defaultNumber: Int
+        var customTitle: String?
+        var colorTag: WorkspaceTabColorTag
+        var isPinned: Bool
+        var pill: WorkspaceTabPillView!
+
+        init(
+            id: UUID = UUID(),
+            kind: TabKind,
+            defaultNumber: Int = 1,
+            customTitle: String? = nil,
+            colorTag: WorkspaceTabColorTag = .none,
+            isPinned: Bool = false
+        ) {
+            self.id = id
+            self.kind = kind
+            self.defaultNumber = defaultNumber
+            self.customTitle = customTitle
+            self.colorTag = colorTag
+            self.isPinned = isPinned
+        }
+
+        var displayTitle: String {
+            if let custom = customTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !custom.isEmpty {
+                return custom
+            }
+            switch kind {
+            case .space(let vc):
+                let dir = vc.currentDirectory
+                let name = dir.path == "/" ? "Macintosh HD" : dir.lastPathComponent
+                return L("空间与清理 · \(name)", "Space & Cleanup · \(name)")
+            case .workspace:
+                return defaultNumber <= 1
+                    ? L("工作区", "Workspace")
+                    : L("工作区 \(defaultNumber)", "Workspace \(defaultNumber)")
+            case .folder(let pane):
+                let url = pane.currentDirectory
+                return url.path == "/" ? "Macintosh HD" : url.lastPathComponent
+            }
+        }
+
+        var isWorkspace: Bool {
+            if case .workspace = kind { return true }
+            return false
+        }
+
+        var isSpace: Bool {
+            if case .space = kind { return true }
+            return false
+        }
+
+        var isFolder: Bool {
+            if case .folder = kind { return true }
+            return false
+        }
     }
 
-    let quadGridVC: QuadGridViewController
-    private(set) var spaceTabVC: SpaceCleanupTabViewController?
-    private var folderTabs: [FolderTabEntry] = []
-    private(set) var activeTab: ActiveTab = .workspace
+    private var tabs: [TabEntry] = []
+    private var activeTabID: UUID!
+    private var lastActiveWorkspaceID: UUID?
+    private var nextFolderPaneIndex = 100
+    private var nextWorkspaceNumber = 1
+    private var isRestoring = false
+    private var isFullScreen = false
 
-    var isSpaceTabActive: Bool { activeTab == .space }
+    private var activeEntry: TabEntry {
+        tabs.first(where: { $0.id == activeTabID }) ?? tabs[0]
+    }
+
+    var activeWorkspaceGrid: QuadGridViewController {
+        if case .workspace(let grid) = activeEntry.kind {
+            return grid
+        }
+        if let lastID = lastActiveWorkspaceID,
+           let entry = tabs.first(where: { $0.id == lastID }),
+           case .workspace(let grid) = entry.kind {
+            return grid
+        }
+        for entry in tabs {
+            if case .workspace(let grid) = entry.kind {
+                return grid
+            }
+        }
+        fatalError("WorkspaceTabHostViewController must always have at least one workspace tab")
+    }
+
+    var spaceTabVC: SpaceCleanupTabViewController? {
+        for entry in tabs {
+            if case .space(let vc) = entry.kind { return vc }
+        }
+        return nil
+    }
+
+    var isSpaceTabActive: Bool {
+        activeEntry.isSpace
+    }
 
     var activeFolderTabPane: FilePaneViewController? {
-        guard case .folder(let id) = activeTab else { return nil }
-        return folderTabs.first(where: { $0.id == id })?.pane
+        if case .folder(let pane) = activeEntry.kind { return pane }
+        return nil
     }
 
-    /// Returns the currently visible FilePaneViewController (either the active single-pane folder tab or the active quad pane).
+    /// Returns the currently visible FilePaneViewController (either the active single-pane folder tab or the active workspace pane).
     var activeFilePane: FilePaneViewController {
-        activeFolderTabPane ?? quadGridVC.activePane
+        activeFolderTabPane ?? activeWorkspaceGrid.activePane
+    }
+
+    var activeTabDisplayTitle: String {
+        activeEntry.displayTitle
     }
 
     var onTabChanged: (() -> Void)?
     var onSpaceSelectionChanged: (() -> Void)?
     var onSpaceDirectoryChanged: ((URL) -> Void)?
     var onFolderPaneChanged: ((FilePaneViewController) -> Void)?
-    var onOpenInWorkspace: ((URL, [URL]) -> Void)?
+    var onWorkspaceActivePaneChanged: ((FilePaneViewController) -> Void)?
+    var onWorkspaceLayoutChanged: ((WorkspaceLayout) -> Void)?
+    var onWorkspaceInspectionChanged: ((FilePaneViewController) -> Void)?
 
     private let backdrop = GlassSurfaceView()
     private let tabBar = NSView()
@@ -201,19 +394,16 @@ final class WorkspaceTabHostViewController: NSViewController {
     private let tabStripContent = NSView()
     private let activeIndicator = NSView()
     private let tabStack = NSStackView()
+    private let trailingControls = NSStackView()
+    private let addWorkspaceButton = NSButton()
+    private let tabManagerButton = NSButton()
     private let tabBarSeparator = NSBox()
-    private var tabBarHeightConstraint: NSLayoutConstraint?
-    private var tabBarSeparatorHeightConstraint: NSLayoutConstraint?
-
-    private let workspacePill = WorkspaceTabPillView(title: L("工作区", "Workspace"), symbol: "rectangle.split.2x2", closable: false)
-    private var spacePill: WorkspaceTabPillView?
 
     private let contentContainer = NSView()
-    private var nextFolderPaneIndex = 100
 
-    init(quadGridVC: QuadGridViewController) {
-        self.quadGridVC = quadGridVC
+    init() {
         super.init(nibName: nil, bundle: nil)
+        restoreOrInitializeSession()
     }
 
     required init?(coder: NSCoder) { nil }
@@ -230,7 +420,6 @@ final class WorkspaceTabHostViewController: NSViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        quadGridVC.setBackdropHidden(true)
         setupUI()
         NotificationCenter.default.addObserver(
             self, selector: #selector(settingsDidChange), name: .appSettingsDidChange, object: nil
@@ -247,74 +436,241 @@ final class WorkspaceTabHostViewController: NSViewController {
     }
 
     func setFullScreenBackdrop(_ fullScreen: Bool) {
+        isFullScreen = fullScreen
         backdrop.setFullScreen(fullScreen)
-        quadGridVC.setFullScreenBackdrop(fullScreen)
+        for entry in tabs {
+            if case .workspace(let grid) = entry.kind {
+                grid.setFullScreenBackdrop(fullScreen)
+            }
+        }
     }
 
-    // MARK: - Tab Management
+    // MARK: - Session Restoration & Persistence
 
-    func showSpaceTab(for url: URL) {
-        let target = url.standardizedFileURL
-        if let existing = spaceTabVC {
-            existing.openDirectory(target)
+    private func restoreOrInitializeSession() {
+        isRestoring = true
+        defer { isRestoring = false }
+
+        if let session = AppStorage.workspaceTabSession, !session.tabs.isEmpty {
+            var wsCounter = 1
+            for item in session.tabs {
+                switch item.kind {
+                case .space:
+                    if spaceTabVC != nil { continue }
+                    let dir = validatedDirectory(path: item.directoryPath, fallback: FileManager.default.homeDirectoryForCurrentUser)
+                    let vc = makeSpaceViewController(initialURL: dir)
+                    let entry = TabEntry(
+                        id: item.id,
+                        kind: .space(vc),
+                        customTitle: item.customTitle,
+                        colorTag: item.colorTag,
+                        isPinned: item.isPinned
+                    )
+                    entry.pill = makePill(for: entry)
+                    tabs.append(entry)
+
+                case .workspace:
+                    let layout = item.layoutRaw.flatMap(WorkspaceLayout.init(rawValue:)) ?? .four
+                    let grid = makeWorkspaceGrid(
+                        initialLayout: layout,
+                        initialPanePaths: item.panePaths,
+                        initialActivePaneIndex: item.activePaneIndex ?? 0
+                    )
+                    let entry = TabEntry(
+                        id: item.id,
+                        kind: .workspace(grid),
+                        defaultNumber: wsCounter,
+                        customTitle: item.customTitle,
+                        colorTag: item.colorTag,
+                        isPinned: item.isPinned
+                    )
+                    wsCounter += 1
+                    entry.pill = makePill(for: entry)
+                    tabs.append(entry)
+
+                case .folder:
+                    let dir = validatedDirectory(path: item.directoryPath, fallback: FileManager.default.homeDirectoryForCurrentUser)
+                    let pane = makeFolderPane(initialURL: dir, initialSelection: [], tabID: item.id)
+                    let entry = TabEntry(
+                        id: item.id,
+                        kind: .folder(pane),
+                        customTitle: item.customTitle,
+                        colorTag: item.colorTag,
+                        isPinned: item.isPinned
+                    )
+                    entry.pill = makePill(for: entry)
+                    tabs.append(entry)
+                }
+            }
+            nextWorkspaceNumber = wsCounter
+
+            if !tabs.contains(where: \.isWorkspace) {
+                let grid = makeWorkspaceGrid(initialLayout: nil, initialPanePaths: nil, initialActivePaneIndex: 0)
+                let entry = TabEntry(kind: .workspace(grid), defaultNumber: nextWorkspaceNumber)
+                nextWorkspaceNumber += 1
+                entry.pill = makePill(for: entry)
+                tabs.append(entry)
+            }
+
+            if let savedActive = session.activeTabID, tabs.contains(where: { $0.id == savedActive }) {
+                activeTabID = savedActive
+            } else {
+                activeTabID = tabs.first(where: \.isWorkspace)?.id ?? tabs[0].id
+            }
+            if let ws = tabs.first(where: { $0.id == activeTabID && $0.isWorkspace }) ?? tabs.first(where: \.isWorkspace) {
+                lastActiveWorkspaceID = ws.id
+            }
         } else {
-            let vc = SpaceCleanupTabViewController(initialURL: target)
-            vc.onDirectoryChanged = { [weak self] dir in
-                self?.updateSpaceTabTitle(for: dir)
-                self?.onSpaceDirectoryChanged?(dir)
-            }
-            vc.onSelectionChanged = { [weak self] in
-                self?.onSpaceSelectionChanged?()
-            }
-            vc.onOpenInWorkspace = { [weak self] dir, selection in
-                self?.openFolderTab(for: dir, selecting: selection)
-            }
-            addChild(vc)
-            vc.view.translatesAutoresizingMaskIntoConstraints = false
-            vc.view.wantsLayer = true
-            contentContainer.addSubview(vc.view)
-            NSLayoutConstraint.activate([
-                vc.view.topAnchor.constraint(equalTo: contentContainer.topAnchor),
-                vc.view.bottomAnchor.constraint(equalTo: contentContainer.bottomAnchor),
-                vc.view.leadingAnchor.constraint(equalTo: contentContainer.leadingAnchor),
-                vc.view.trailingAnchor.constraint(equalTo: contentContainer.trailingAnchor)
-            ])
-            spaceTabVC = vc
+            // Default first-launch configuration: [Space & Cleanup, Workspace], with Workspace active
+            let home = FileManager.default.homeDirectoryForCurrentUser
+            let spaceVC = makeSpaceViewController(initialURL: home)
+            let spaceEntry = TabEntry(kind: .space(spaceVC))
+            spaceEntry.pill = makePill(for: spaceEntry)
 
-            let pill = WorkspaceTabPillView(title: L("空间与清理", "Space & Cleanup"), symbol: "chart.bar.xaxis", closable: true)
-            pill.onSelect = { [weak self] in self?.switchTo(.space) }
-            pill.onClose = { [weak self] in self?.closeSpaceTab() }
-            spacePill = pill
-            tabStack.insertArrangedSubview(pill, at: min(1, tabStack.arrangedSubviews.count))
+            let grid = makeWorkspaceGrid(
+                initialLayout: WorkspaceLayout(rawValue: AppStorage.workspaceLayoutRaw) ?? .four,
+                initialPanePaths: AppStorage.savedPanePaths,
+                initialActivePaneIndex: 0
+            )
+            let wsEntry = TabEntry(kind: .workspace(grid), defaultNumber: 1)
+            wsEntry.pill = makePill(for: wsEntry)
+            nextWorkspaceNumber = 2
+
+            tabs = [spaceEntry, wsEntry]
+            activeTabID = wsEntry.id
+            lastActiveWorkspaceID = wsEntry.id
+            persistSession()
         }
-        updateSpaceTabTitle(for: target)
-        switchTo(.space)
     }
 
-    /// Opens the Space & Cleanup tab directly into the App Uninstaller mode and focuses the target .app.
-    func showAppUninstaller(for appURL: URL) {
-        let root = spaceTabVC?.currentDirectory ?? URL(fileURLWithPath: "/Applications")
-        showSpaceTab(for: root)
-        spaceTabVC?.openAppUninstaller(selecting: appURL)
+    private func validatedDirectory(path: String?, fallback: URL) -> URL {
+        guard let path, !path.isEmpty else { return fallback }
+        let url = URL(fileURLWithPath: path).standardizedFileURL
+        var isDir: ObjCBool = false
+        if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue {
+            return url
+        }
+        return fallback
     }
 
-    /// Opens a standalone single-pane folder tab (or switches to an existing one for the same folder)
-    /// without disrupting the user's 4-pane Workspace layout.
-    func openFolderTab(for directory: URL, selecting selection: [URL] = []) {
-        let target = directory.standardizedFileURL
-        if let existing = folderTabs.first(where: { $0.pane.currentDirectory == target }) {
-            if !selection.isEmpty {
-                existing.pane.navigate(to: target, selecting: selection)
+    func persistSession() {
+        guard !isRestoring, !tabs.isEmpty else { return }
+        let items: [PersistedTabItem] = tabs.map { entry in
+            switch entry.kind {
+            case .space(let vc):
+                return PersistedTabItem(
+                    id: entry.id,
+                    kind: .space,
+                    customTitle: entry.customTitle,
+                    colorTag: entry.colorTag,
+                    isPinned: entry.isPinned,
+                    directoryPath: vc.currentDirectory.path
+                )
+            case .workspace(let grid):
+                let paths = grid.panes.isEmpty ? nil : grid.currentPanePaths
+                return PersistedTabItem(
+                    id: entry.id,
+                    kind: .workspace,
+                    customTitle: entry.customTitle,
+                    colorTag: entry.colorTag,
+                    isPinned: entry.isPinned,
+                    layoutRaw: grid.layout.rawValue,
+                    panePaths: paths,
+                    activePaneIndex: grid.activePaneIndex
+                )
+            case .folder(let pane):
+                return PersistedTabItem(
+                    id: entry.id,
+                    kind: .folder,
+                    customTitle: entry.customTitle,
+                    colorTag: entry.colorTag,
+                    isPinned: entry.isPinned,
+                    directoryPath: pane.currentDirectory.path
+                )
             }
-            switchTo(.folder(existing.id))
-            existing.pane.focusTable()
-            return
         }
+        AppStorage.workspaceTabSession = PersistedTabSession(tabs: items, activeTabID: activeTabID)
 
-        let id = UUID()
+        if !activeWorkspaceGrid.panes.isEmpty {
+            AppStorage.workspaceLayoutRaw = activeWorkspaceGrid.layout.rawValue
+            AppStorage.savedPanePaths = activeWorkspaceGrid.currentPanePaths
+        }
+    }
+
+    func stopBackgroundTasks() {
+        spaceTabVC?.stopAllScans()
+        for entry in tabs {
+            switch entry.kind {
+            case .workspace(let grid):
+                grid.setTabActive(false)
+            case .folder(let pane):
+                pane.setUpdatesPaused(true)
+            case .space(let vc):
+                vc.setTabActive(false)
+            }
+        }
+    }
+
+    // MARK: - Factory Helpers
+
+    private func makeWorkspaceGrid(
+        initialLayout: WorkspaceLayout?,
+        initialPanePaths: [String]?,
+        initialActivePaneIndex: Int
+    ) -> QuadGridViewController {
+        let grid = QuadGridViewController(
+            initialLayout: initialLayout,
+            initialPanePaths: initialPanePaths,
+            initialActivePaneIndex: initialActivePaneIndex,
+            syncToGlobalStorage: false
+        )
+        grid.setBackdropHidden(true)
+        grid.setFullScreenBackdrop(isFullScreen)
+        grid.onOpenSpaceTab = { [weak self] url in
+            self?.showSpaceTab(for: url)
+        }
+        grid.onUninstallApp = { [weak self] url in
+            self?.showAppUninstaller(for: url)
+        }
+        grid.onActivePaneChanged = { [weak self, weak grid] pane in
+            guard let self, let grid, grid === self.activeWorkspaceGrid, !self.isSpaceTabActive, self.activeFolderTabPane == nil else { return }
+            self.onWorkspaceActivePaneChanged?(pane)
+        }
+        grid.onLayoutChanged = { [weak self, weak grid] layout in
+            guard let self, let grid, grid === self.activeWorkspaceGrid else { return }
+            self.onWorkspaceLayoutChanged?(layout)
+        }
+        grid.onInspectionChanged = { [weak self, weak grid] pane in
+            guard let self, let grid, grid === self.activeWorkspaceGrid, !self.isSpaceTabActive, self.activeFolderTabPane == nil else { return }
+            self.onWorkspaceInspectionChanged?(pane)
+        }
+        grid.onStateChanged = { [weak self] in
+            self?.persistSession()
+        }
+        return grid
+    }
+
+    private func makeSpaceViewController(initialURL: URL) -> SpaceCleanupTabViewController {
+        let vc = SpaceCleanupTabViewController(initialURL: initialURL)
+        vc.onDirectoryChanged = { [weak self] _ in
+            guard let self else { return }
+            self.refreshTabPills()
+            self.onSpaceDirectoryChanged?(vc.currentDirectory)
+            self.persistSession()
+        }
+        vc.onSelectionChanged = { [weak self] in
+            self?.onSpaceSelectionChanged?()
+        }
+        vc.onOpenInWorkspace = { [weak self] dir, selection in
+            self?.openFolderTab(for: dir, selecting: selection)
+        }
+        return vc
+    }
+
+    private func makeFolderPane(initialURL: URL, initialSelection: [URL], tabID: UUID) -> FilePaneViewController {
         let paneIndex = nextFolderPaneIndex
         nextFolderPaneIndex += 1
-        let pane = FilePaneViewController(paneIndex: paneIndex, initialURL: target, initialSelection: selection)
+        let pane = FilePaneViewController(paneIndex: paneIndex, initialURL: initialURL, initialSelection: initialSelection)
         pane.showsFocusBorder = false
         pane.isActivePane = true
         pane.onOpenSpaceTab = { [weak self] url in
@@ -323,113 +679,554 @@ final class WorkspaceTabHostViewController: NSViewController {
         pane.onUninstallApp = { [weak self] url in
             self?.showAppUninstaller(for: url)
         }
-        pane.onDirectoryChanged = { [weak self] changedPane, url in
+        pane.onDirectoryChanged = { [weak self] changedPane, _ in
             guard let self else { return }
-            if let entry = self.folderTabs.first(where: { $0.id == id }) {
-                let name = url.path == "/" ? "Macintosh HD" : url.lastPathComponent
-                entry.pill.setTitle(name)
-                self.view.layoutSubtreeIfNeeded()
-                self.positionActiveIndicator(animated: true)
-            }
-            if self.activeTab == .folder(id) {
+            self.refreshTabPills()
+            if self.activeTabID == tabID {
                 self.onFolderPaneChanged?(changedPane)
             }
+            self.persistSession()
         }
         pane.onInspectionChanged = { [weak self] changedPane in
-            guard let self, self.activeTab == .folder(id) else { return }
+            guard let self, self.activeTabID == tabID else { return }
             self.onFolderPaneChanged?(changedPane)
         }
+        return pane
+    }
 
-        addChild(pane)
-        pane.view.translatesAutoresizingMaskIntoConstraints = false
-        pane.view.wantsLayer = true
-        contentContainer.addSubview(pane.view)
-        NSLayoutConstraint.activate([
-            pane.view.topAnchor.constraint(equalTo: contentContainer.topAnchor),
-            pane.view.bottomAnchor.constraint(equalTo: contentContainer.bottomAnchor),
-            pane.view.leadingAnchor.constraint(equalTo: contentContainer.leadingAnchor),
-            pane.view.trailingAnchor.constraint(equalTo: contentContainer.trailingAnchor)
-        ])
+    private func makePill(for entry: TabEntry) -> WorkspaceTabPillView {
+        let pill = WorkspaceTabPillView(
+            title: entry.displayTitle,
+            symbol: entry.kind.symbol,
+            colorTag: entry.colorTag,
+            isPinned: entry.isPinned,
+            canClose: canCloseTab(entry)
+        )
+        let id = entry.id
+        pill.onSelect = { [weak self] in self?.switchTo(id) }
+        pill.onClose = { [weak self] in self?.closeTab(id) }
+        pill.onRename = { [weak self] in self?.promptRenameTab(id) }
+        pill.menuProvider = { [weak self] in self?.buildContextMenu(for: id) }
+        return pill
+    }
 
-        let tabName = target.path == "/" ? "Macintosh HD" : target.lastPathComponent
-        let pill = WorkspaceTabPillView(title: tabName, symbol: "folder.fill", closable: true)
-        pill.onSelect = { [weak self] in self?.switchTo(.folder(id)) }
-        pill.onClose = { [weak self] in self?.closeFolderTab(id) }
-        tabStack.addArrangedSubview(pill)
+    private func attachTabViewIfNeeded(_ entry: TabEntry) {
+        let childVC = entry.kind.viewController
+        if childVC.parent !== self {
+            addChild(childVC)
+            childVC.view.translatesAutoresizingMaskIntoConstraints = false
+            childVC.view.wantsLayer = true
+            contentContainer.addSubview(childVC.view)
+            NSLayoutConstraint.activate([
+                childVC.view.topAnchor.constraint(equalTo: contentContainer.topAnchor),
+                childVC.view.bottomAnchor.constraint(equalTo: contentContainer.bottomAnchor),
+                childVC.view.leadingAnchor.constraint(equalTo: contentContainer.leadingAnchor),
+                childVC.view.trailingAnchor.constraint(equalTo: contentContainer.trailingAnchor)
+            ])
+        }
+    }
 
-        folderTabs.append(FolderTabEntry(id: id, pane: pane, pill: pill))
-        switchTo(.folder(id))
+    private func rebuildTabStackOrder() {
+        for view in tabStack.arrangedSubviews {
+            tabStack.removeArrangedSubview(view)
+        }
+        for entry in tabs {
+            tabStack.addArrangedSubview(entry.pill)
+        }
+    }
+
+    private func insertionIndexForUnpinnedTab() -> Int {
+        // Place after all pinned tabs (at the end of the tab strip)
+        return tabs.count
+    }
+
+    private func canCloseTab(_ entry: TabEntry) -> Bool {
+        if entry.isPinned { return false }
+        if entry.isWorkspace {
+            return tabs.filter(\.isWorkspace).count > 1
+        }
+        return true
+    }
+
+    private func refreshTabPills() {
+        for entry in tabs {
+            entry.pill.applyState(
+                title: entry.displayTitle,
+                colorTag: entry.colorTag,
+                isPinned: entry.isPinned,
+                canClose: canCloseTab(entry)
+            )
+        }
+        view.layoutSubtreeIfNeeded()
+        positionActiveIndicator(animated: true)
+    }
+
+    // MARK: - Public Tab Actions
+
+    @objc func createNewWorkspaceTab() {
+        let basePaths = activeWorkspaceGrid.panes.isEmpty ? nil : activeWorkspaceGrid.currentPanePaths
+        let grid = makeWorkspaceGrid(
+            initialLayout: activeWorkspaceGrid.layout,
+            initialPanePaths: basePaths,
+            initialActivePaneIndex: 0
+        )
+        let entry = TabEntry(kind: .workspace(grid), defaultNumber: nextWorkspaceNumber)
+        nextWorkspaceNumber += 1
+        entry.pill = makePill(for: entry)
+        tabs.insert(entry, at: insertionIndexForUnpinnedTab())
+        if isViewLoaded {
+            attachTabViewIfNeeded(entry)
+            rebuildTabStackOrder()
+            refreshTabPills()
+        }
+        switchTo(entry.id)
+        persistSession()
+    }
+
+    func duplicateWorkspaceTab(_ id: UUID) {
+        guard let source = tabs.first(where: { $0.id == id }),
+              case .workspace(let sourceGrid) = source.kind else { return }
+        let paths = sourceGrid.panes.isEmpty ? nil : sourceGrid.currentPanePaths
+        let grid = makeWorkspaceGrid(
+            initialLayout: sourceGrid.layout,
+            initialPanePaths: paths,
+            initialActivePaneIndex: sourceGrid.activePaneIndex
+        )
+        let customCopyTitle: String? = source.customTitle.map { "\($0) \(L("副本", "Copy"))" }
+        let entry = TabEntry(
+            kind: .workspace(grid),
+            defaultNumber: nextWorkspaceNumber,
+            customTitle: customCopyTitle,
+            colorTag: source.colorTag,
+            isPinned: false
+        )
+        nextWorkspaceNumber += 1
+        entry.pill = makePill(for: entry)
+
+        if let idx = tabs.firstIndex(where: { $0.id == id }) {
+            let insertAt = min(idx + 1, tabs.count)
+            tabs.insert(entry, at: max(insertAt, firstUnpinnedIndex()))
+        } else {
+            tabs.append(entry)
+        }
+        if isViewLoaded {
+            attachTabViewIfNeeded(entry)
+            rebuildTabStackOrder()
+            refreshTabPills()
+        }
+        switchTo(entry.id)
+        persistSession()
+    }
+
+    func showSpaceTab(for url: URL, activate: Bool = true) {
+        let target = url.standardizedFileURL
+        if let existing = tabs.first(where: \.isSpace), case .space(let vc) = existing.kind {
+            vc.openDirectory(target)
+            refreshTabPills()
+            if activate {
+                switchTo(existing.id)
+            }
+            persistSession()
+            return
+        }
+
+        let vc = makeSpaceViewController(initialURL: target)
+        let entry = TabEntry(kind: .space(vc))
+        entry.pill = makePill(for: entry)
+
+        let insertIdx = firstUnpinnedIndex()
+        tabs.insert(entry, at: insertIdx)
+        if isViewLoaded {
+            attachTabViewIfNeeded(entry)
+            rebuildTabStackOrder()
+            refreshTabPills()
+        }
+        if activate {
+            switchTo(entry.id)
+        } else {
+            updateTabPresentation(animated: false)
+        }
+        persistSession()
+    }
+
+    func showAppUninstaller(for appURL: URL) {
+        let root = spaceTabVC?.currentDirectory ?? URL(fileURLWithPath: "/Applications")
+        showSpaceTab(for: root)
+        spaceTabVC?.openAppUninstaller(selecting: appURL)
+    }
+
+    func openFolderTab(for directory: URL, selecting selection: [URL] = []) {
+        let target = directory.standardizedFileURL
+        if let existing = tabs.first(where: { entry in
+            if case .folder(let pane) = entry.kind { return pane.currentDirectory == target }
+            return false
+        }), case .folder(let pane) = existing.kind {
+            if !selection.isEmpty {
+                pane.navigate(to: target, selecting: selection)
+            }
+            switchTo(existing.id)
+            pane.focusTable()
+            return
+        }
+
+        let id = UUID()
+        let pane = makeFolderPane(initialURL: target, initialSelection: selection, tabID: id)
+        let entry = TabEntry(id: id, kind: .folder(pane))
+        entry.pill = makePill(for: entry)
+        tabs.append(entry)
+        if isViewLoaded {
+            attachTabViewIfNeeded(entry)
+            rebuildTabStackOrder()
+            refreshTabPills()
+        }
+        switchTo(id)
         pane.focusTable()
+        persistSession()
     }
 
     func switchToWorkspace() {
-        switchTo(.workspace)
+        if activeEntry.isWorkspace { return }
+        if let lastID = lastActiveWorkspaceID, tabs.contains(where: { $0.id == lastID }) {
+            switchTo(lastID)
+        } else if let firstWS = tabs.first(where: \.isWorkspace) {
+            switchTo(firstWS.id)
+        }
     }
 
-    func closeSpaceTab() {
-        if let vc = spaceTabVC {
+    func closeTab(_ id: UUID) {
+        guard let idx = tabs.firstIndex(where: { $0.id == id }) else { return }
+        let entry = tabs[idx]
+        guard canCloseTab(entry) else {
+            NSSound.beep()
+            return
+        }
+
+        removeTabEntry(entry, at: idx)
+
+        if activeTabID == id {
+            let nextIdx = min(idx, tabs.count - 1)
+            activeTabID = tabs[nextIdx].id
+            if tabs[nextIdx].isWorkspace {
+                lastActiveWorkspaceID = tabs[nextIdx].id
+            }
+        }
+        refreshTabPills()
+        updateTabPresentation(animated: true)
+        onTabChanged?()
+        persistSession()
+    }
+
+    func closeOtherTabs(keeping keepID: UUID) {
+        var toRemove: [(Int, TabEntry)] = []
+        let workspaceTotal = tabs.filter(\.isWorkspace).count
+        var remainingWorkspaces = workspaceTotal
+
+        for (idx, entry) in tabs.enumerated() where entry.id != keepID {
+            if entry.isPinned { continue }
+            if entry.isWorkspace {
+                if remainingWorkspaces <= 1 { continue }
+                remainingWorkspaces -= 1
+            }
+            toRemove.append((idx, entry))
+        }
+        guard !toRemove.isEmpty else { return }
+
+        for (idx, entry) in toRemove.reversed() {
+            removeTabEntry(entry, at: idx)
+        }
+        if !tabs.contains(where: { $0.id == activeTabID }) {
+            activeTabID = keepID
+        }
+        refreshTabPills()
+        updateTabPresentation(animated: true)
+        onTabChanged?()
+        persistSession()
+    }
+
+    private func removeTabEntry(_ entry: TabEntry, at index: Int) {
+        switch entry.kind {
+        case .space(let vc):
             vc.stopAllScans()
-            vc.view.removeFromSuperview()
-            vc.removeFromParent()
-            spaceTabVC = nil
+        case .workspace(let grid):
+            grid.setTabActive(false)
+        case .folder(let pane):
+            pane.setUpdatesPaused(true)
         }
-        if let pill = spacePill {
-            tabStack.removeArrangedSubview(pill)
-            pill.removeFromSuperview()
-            spacePill = nil
-        }
-        if activeTab == .space {
-            if let lastFolder = folderTabs.last {
-                activeTab = .folder(lastFolder.id)
-            } else {
-                activeTab = .workspace
-            }
-        }
-        updateTabPresentation(animated: true)
-        onTabChanged?()
+        let childVC = entry.kind.viewController
+        childVC.view.removeFromSuperview()
+        childVC.removeFromParent()
+        tabStack.removeArrangedSubview(entry.pill)
+        entry.pill.removeFromSuperview()
+        tabs.remove(at: index)
     }
 
-    func closeFolderTab(_ id: UUID) {
-        guard let idx = folderTabs.firstIndex(where: { $0.id == id }) else { return }
-        let removed = folderTabs.remove(at: idx)
-        removed.pane.setUpdatesPaused(true)
-        removed.pane.view.removeFromSuperview()
-        removed.pane.removeFromParent()
-        tabStack.removeArrangedSubview(removed.pill)
-        removed.pill.removeFromSuperview()
-
-        if activeTab == .folder(id) {
-            if !folderTabs.isEmpty {
-                let nextIdx = min(idx, folderTabs.count - 1)
-                activeTab = .folder(folderTabs[nextIdx].id)
-            } else if spaceTabVC != nil {
-                activeTab = .space
-            } else {
-                activeTab = .workspace
-            }
-        }
-        updateTabPresentation(animated: true)
-        onTabChanged?()
+    private func firstUnpinnedIndex() -> Int {
+        tabs.firstIndex(where: { !$0.isPinned }) ?? tabs.count
     }
 
-    func closeAllExtraTabs() {
-        for entry in folderTabs {
-            entry.pane.setUpdatesPaused(true)
-            entry.pane.view.removeFromSuperview()
-            entry.pane.removeFromParent()
-            tabStack.removeArrangedSubview(entry.pill)
-            entry.pill.removeFromSuperview()
+    private func switchTo(_ newID: UUID) {
+        guard tabs.contains(where: { $0.id == newID }) else { return }
+        let previous = activeTabID
+        activeTabID = newID
+        if let current = tabs.first(where: { $0.id == newID }), current.isWorkspace {
+            lastActiveWorkspaceID = newID
         }
-        folderTabs.removeAll()
-        closeSpaceTab()
-    }
-
-    private func switchTo(_ newTab: ActiveTab) {
-        let previous = activeTab
-        activeTab = newTab
-        let shouldAnimateContent = (previous != newTab)
+        let shouldAnimateContent = (previous != newID)
         updateTabPresentation(animated: true, animateContentTransition: shouldAnimateContent)
         onTabChanged?()
+        persistSession()
+    }
+
+    // MARK: - Tab Customization (Rename / Pin / Color / Reorder)
+
+    func promptRenameTab(_ id: UUID) {
+        guard let entry = tabs.first(where: { $0.id == id }) else { return }
+        let alert = NSAlert()
+        alert.messageText = L("重命名标签页", "Rename Tab")
+        alert.informativeText = L("输入自定义名称以区分不同的工作区或目录标签页（留空恢复默认名称）：", "Enter a custom name for this tab (leave blank to restore default):")
+        alert.addButton(withTitle: L("保存", "Save"))
+        alert.addButton(withTitle: L("取消", "Cancel"))
+
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
+        field.stringValue = entry.customTitle ?? entry.displayTitle
+        field.placeholderString = entry.displayTitle
+        alert.accessoryView = field
+        alert.window.initialFirstResponder = field
+
+        let finish: (NSApplication.ModalResponse) -> Void = { [weak self] response in
+            guard let self, response == .alertFirstButtonReturn else { return }
+            let trimmed = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            entry.customTitle = trimmed.isEmpty ? nil : trimmed
+            self.refreshTabPills()
+            if self.activeTabID == id {
+                self.onTabChanged?()
+            }
+            self.persistSession()
+        }
+
+        if let window = view.window {
+            alert.beginSheetModal(for: window, completionHandler: finish)
+        } else {
+            finish(alert.runModal())
+        }
+    }
+
+    func resetTabTitle(_ id: UUID) {
+        guard let entry = tabs.first(where: { $0.id == id }) else { return }
+        entry.customTitle = nil
+        refreshTabPills()
+        if activeTabID == id { onTabChanged?() }
+        persistSession()
+    }
+
+    func togglePinTab(_ id: UUID) {
+        guard let idx = tabs.firstIndex(where: { $0.id == id }) else { return }
+        let entry = tabs.remove(at: idx)
+        entry.isPinned.toggle()
+        if entry.isPinned {
+            // Move to end of pinned group
+            let targetIdx = tabs.firstIndex(where: { !$0.isPinned }) ?? tabs.count
+            tabs.insert(entry, at: targetIdx)
+        } else {
+            // Move to start of unpinned group
+            let targetIdx = tabs.firstIndex(where: { !$0.isPinned }) ?? tabs.count
+            tabs.insert(entry, at: targetIdx)
+        }
+        rebuildTabStackOrder()
+        refreshTabPills()
+        persistSession()
+    }
+
+    func setColorTag(_ tag: WorkspaceTabColorTag, for id: UUID) {
+        guard let entry = tabs.first(where: { $0.id == id }) else { return }
+        entry.colorTag = tag
+        refreshTabPills()
+        updateIndicatorAppearance()
+        persistSession()
+    }
+
+    func moveTab(_ id: UUID, offset: Int) {
+        guard let idx = tabs.firstIndex(where: { $0.id == id }) else { return }
+        let target = idx + offset
+        guard tabs.indices.contains(target), tabs[target].isPinned == tabs[idx].isPinned else { return }
+        tabs.swapAt(idx, target)
+        rebuildTabStackOrder()
+        refreshTabPills()
+        persistSession()
+    }
+
+    // MARK: - Context Menu & Tab Manager Menu
+
+    private func buildContextMenu(for id: UUID) -> NSMenu? {
+        guard let idx = tabs.firstIndex(where: { $0.id == id }) else { return nil }
+        let entry = tabs[idx]
+        let menu = NSMenu()
+
+        let newWS = NSMenuItem(title: L("新建工作区标签页", "New Workspace Tab"), action: #selector(menuNewWorkspaceAction), keyEquivalent: "")
+        newWS.target = self
+        menu.addItem(newWS)
+
+        if entry.isWorkspace {
+            let dup = NSMenuItem(title: L("复制工作区标签页", "Duplicate Workspace Tab"), action: #selector(menuDuplicateTabAction(_:)), keyEquivalent: "")
+            dup.target = self
+            dup.representedObject = id
+            menu.addItem(dup)
+        }
+
+        menu.addItem(.separator())
+
+        let rename = NSMenuItem(title: L("重命名标签页…", "Rename Tab…"), action: #selector(menuRenameTabAction(_:)), keyEquivalent: "")
+        rename.target = self
+        rename.representedObject = id
+        menu.addItem(rename)
+
+        if entry.customTitle != nil {
+            let reset = NSMenuItem(title: L("恢复默认名称", "Reset Default Name"), action: #selector(menuResetTabTitleAction(_:)), keyEquivalent: "")
+            reset.target = self
+            reset.representedObject = id
+            menu.addItem(reset)
+        }
+
+        let pinTitle = entry.isPinned ? L("取消固定标签页", "Unpin Tab") : L("固定标签页", "Pin Tab")
+        let pin = NSMenuItem(title: pinTitle, action: #selector(menuTogglePinAction(_:)), keyEquivalent: "")
+        pin.target = self
+        pin.representedObject = id
+        menu.addItem(pin)
+
+        let colorItem = NSMenuItem(title: L("标记标签颜色", "Tab Color"), action: nil, keyEquivalent: "")
+        let colorMenu = NSMenu()
+        for tag in WorkspaceTabColorTag.allCases {
+            let item = NSMenuItem(title: tag.title, action: #selector(menuSetColorTagAction(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = (id, tag)
+            item.image = tag.menuSwatchImage()
+            item.state = (entry.colorTag == tag) ? .on : .off
+            colorMenu.addItem(item)
+        }
+        colorItem.submenu = colorMenu
+        menu.addItem(colorItem)
+
+        let canMoveLeft = idx > 0 && tabs[idx - 1].isPinned == entry.isPinned
+        let canMoveRight = idx + 1 < tabs.count && tabs[idx + 1].isPinned == entry.isPinned
+        if canMoveLeft || canMoveRight {
+            menu.addItem(.separator())
+            if canMoveLeft {
+                let left = NSMenuItem(title: L("向左移动", "Move Left"), action: #selector(menuMoveLeftAction(_:)), keyEquivalent: "")
+                left.target = self
+                left.representedObject = id
+                menu.addItem(left)
+            }
+            if canMoveRight {
+                let right = NSMenuItem(title: L("向右移动", "Move Right"), action: #selector(menuMoveRightAction(_:)), keyEquivalent: "")
+                right.target = self
+                right.representedObject = id
+                menu.addItem(right)
+            }
+        }
+
+        menu.addItem(.separator())
+        if canCloseTab(entry) {
+            let close = NSMenuItem(title: L("关闭标签页", "Close Tab"), action: #selector(menuCloseTabAction(_:)), keyEquivalent: "")
+            close.target = self
+            close.representedObject = id
+            menu.addItem(close)
+        }
+
+        let closeOthers = NSMenuItem(title: L("关闭其他未固定标签页", "Close Other Unpinned Tabs"), action: #selector(menuCloseOtherTabsAction(_:)), keyEquivalent: "")
+        closeOthers.target = self
+        closeOthers.representedObject = id
+        menu.addItem(closeOthers)
+
+        return menu
+    }
+
+    @objc private func showTabManagerMenu(_ sender: NSButton) {
+        let menu = NSMenu()
+
+        let newWS = NSMenuItem(title: L("新建工作区标签页", "New Workspace Tab"), action: #selector(menuNewWorkspaceAction), keyEquivalent: "")
+        newWS.target = self
+        newWS.image = NSImage(systemSymbolName: "plus.rectangle.on.rectangle", accessibilityDescription: nil)
+        menu.addItem(newWS)
+
+        if spaceTabVC == nil {
+            let openSpace = NSMenuItem(title: L("打开「空间与清理」标签页", "Open “Space & Cleanup” Tab"), action: #selector(menuOpenSpaceTabAction), keyEquivalent: "")
+            openSpace.target = self
+            openSpace.image = NSImage(systemSymbolName: "chart.bar.xaxis", accessibilityDescription: nil)
+            menu.addItem(openSpace)
+        }
+
+        menu.addItem(.separator())
+        let header = NSMenuItem(title: L("已打开的标签页 (\(tabs.count))", "Open Tabs (\(tabs.count))"), action: nil, keyEquivalent: "")
+        header.isEnabled = false
+        menu.addItem(header)
+
+        for entry in tabs {
+            let pinPrefix = entry.isPinned ? "📌 " : ""
+            let item = NSMenuItem(title: "\(pinPrefix)\(entry.displayTitle)", action: #selector(menuSelectTabAction(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = entry.id
+            item.state = (entry.id == activeTabID) ? .on : .off
+            if entry.colorTag != .none {
+                item.image = entry.colorTag.menuSwatchImage()
+            } else {
+                item.image = NSImage(systemSymbolName: entry.kind.symbol, accessibilityDescription: nil)
+            }
+            menu.addItem(item)
+        }
+
+        if tabs.count > 1 {
+            menu.addItem(.separator())
+            let closeOthers = NSMenuItem(title: L("仅保留当前与固定标签页", "Close Other Unpinned Tabs"), action: #selector(menuCloseOtherTabsAction(_:)), keyEquivalent: "")
+            closeOthers.target = self
+            closeOthers.representedObject = activeTabID
+            menu.addItem(closeOthers)
+        }
+
+        let point = NSPoint(x: 0, y: sender.bounds.maxY + 4)
+        menu.popUp(positioning: nil, at: point, in: sender)
+    }
+
+    @objc private func menuNewWorkspaceAction() { createNewWorkspaceTab() }
+    @objc private func menuOpenSpaceTabAction() { showSpaceTab(for: FileManager.default.homeDirectoryForCurrentUser, activate: true) }
+    @objc private func menuSelectTabAction(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? UUID else { return }
+        switchTo(id)
+    }
+    @objc private func menuDuplicateTabAction(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? UUID else { return }
+        duplicateWorkspaceTab(id)
+    }
+    @objc private func menuRenameTabAction(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? UUID else { return }
+        promptRenameTab(id)
+    }
+    @objc private func menuResetTabTitleAction(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? UUID else { return }
+        resetTabTitle(id)
+    }
+    @objc private func menuTogglePinAction(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? UUID else { return }
+        togglePinTab(id)
+    }
+    @objc private func menuSetColorTagAction(_ sender: NSMenuItem) {
+        guard let pair = sender.representedObject as? (UUID, WorkspaceTabColorTag) else { return }
+        setColorTag(pair.1, for: pair.0)
+    }
+    @objc private func menuMoveLeftAction(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? UUID else { return }
+        moveTab(id, offset: -1)
+    }
+    @objc private func menuMoveRightAction(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? UUID else { return }
+        moveTab(id, offset: 1)
+    }
+    @objc private func menuCloseTabAction(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? UUID else { return }
+        closeTab(id)
+    }
+    @objc private func menuCloseOtherTabsAction(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? UUID else { return }
+        closeOtherTabs(keeping: id)
     }
 
     // MARK: - UI Setup
@@ -448,13 +1245,10 @@ final class WorkspaceTabHostViewController: NSViewController {
         view.addSubview(tabBarSeparator)
         view.addSubview(contentContainer)
 
-        // Attach QuadGridViewController inside contentContainer
-        addChild(quadGridVC)
-        quadGridVC.view.translatesAutoresizingMaskIntoConstraints = false
-        quadGridVC.view.wantsLayer = true
-        contentContainer.addSubview(quadGridVC.view)
+        for entry in tabs {
+            attachTabViewIfNeeded(entry)
+        }
 
-        // Active sliding pill indicator inside tabStripContent
         activeIndicator.wantsLayer = true
         activeIndicator.layer?.cornerRadius = 7
         activeIndicator.layer?.borderWidth = 1
@@ -464,9 +1258,7 @@ final class WorkspaceTabHostViewController: NSViewController {
         tabStack.alignment = .centerY
         tabStack.spacing = 6
         tabStack.translatesAutoresizingMaskIntoConstraints = false
-
-        workspacePill.onSelect = { [weak self] in self?.switchToWorkspace() }
-        tabStack.addArrangedSubview(workspacePill)
+        rebuildTabStackOrder()
 
         tabStripContent.translatesAutoresizingMaskIntoConstraints = false
         tabStripContent.addSubview(activeIndicator)
@@ -480,10 +1272,37 @@ final class WorkspaceTabHostViewController: NSViewController {
         tabStripScroll.translatesAutoresizingMaskIntoConstraints = false
         tabBar.addSubview(tabStripScroll)
 
-        let heightConstraint = tabBar.heightAnchor.constraint(equalToConstant: 0)
-        tabBarHeightConstraint = heightConstraint
-        let sepHeightConstraint = tabBarSeparator.heightAnchor.constraint(equalToConstant: 0)
-        tabBarSeparatorHeightConstraint = sepHeightConstraint
+        // Trailing "+" and "..." tab management controls
+        let btnCfg = NSImage.SymbolConfiguration(pointSize: 12, weight: .semibold)
+        addWorkspaceButton.image = NSImage(systemSymbolName: "plus", accessibilityDescription: L("新建工作区标签页", "New Workspace Tab"))?.withSymbolConfiguration(btnCfg)
+        addWorkspaceButton.bezelStyle = .inline
+        addWorkspaceButton.isBordered = false
+        addWorkspaceButton.contentTintColor = .secondaryLabelColor
+        addWorkspaceButton.toolTip = L("新建工作区标签页", "New Workspace Tab")
+        addWorkspaceButton.target = self
+        addWorkspaceButton.action = #selector(createNewWorkspaceTab)
+        addWorkspaceButton.translatesAutoresizingMaskIntoConstraints = false
+        addWorkspaceButton.widthAnchor.constraint(equalToConstant: 24).isActive = true
+        addWorkspaceButton.heightAnchor.constraint(equalToConstant: 24).isActive = true
+
+        tabManagerButton.image = NSImage(systemSymbolName: "ellipsis.circle", accessibilityDescription: L("管理标签页", "Manage Tabs"))?.withSymbolConfiguration(btnCfg)
+        tabManagerButton.bezelStyle = .inline
+        tabManagerButton.isBordered = false
+        tabManagerButton.contentTintColor = .secondaryLabelColor
+        tabManagerButton.toolTip = L("管理标签页（切换、重命名、固定与颜色标记）", "Manage Tabs (Switch, Rename, Pin & Color Tags)")
+        tabManagerButton.target = self
+        tabManagerButton.action = #selector(showTabManagerMenu(_:))
+        tabManagerButton.translatesAutoresizingMaskIntoConstraints = false
+        tabManagerButton.widthAnchor.constraint(equalToConstant: 24).isActive = true
+        tabManagerButton.heightAnchor.constraint(equalToConstant: 24).isActive = true
+
+        trailingControls.orientation = .horizontal
+        trailingControls.alignment = .centerY
+        trailingControls.spacing = 4
+        trailingControls.translatesAutoresizingMaskIntoConstraints = false
+        trailingControls.addArrangedSubview(addWorkspaceButton)
+        trailingControls.addArrangedSubview(tabManagerButton)
+        tabBar.addSubview(trailingControls)
 
         NSLayoutConstraint.activate([
             backdrop.topAnchor.constraint(equalTo: view.topAnchor),
@@ -494,12 +1313,15 @@ final class WorkspaceTabHostViewController: NSViewController {
             tabBar.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
             tabBar.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor),
             tabBar.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor),
-            heightConstraint,
+            tabBar.heightAnchor.constraint(equalToConstant: 36),
+
+            trailingControls.trailingAnchor.constraint(equalTo: tabBar.trailingAnchor, constant: -10),
+            trailingControls.centerYAnchor.constraint(equalTo: tabBar.centerYAnchor),
 
             tabStripScroll.topAnchor.constraint(equalTo: tabBar.topAnchor),
             tabStripScroll.bottomAnchor.constraint(equalTo: tabBar.bottomAnchor),
             tabStripScroll.leadingAnchor.constraint(equalTo: tabBar.leadingAnchor),
-            tabStripScroll.trailingAnchor.constraint(equalTo: tabBar.trailingAnchor),
+            tabStripScroll.trailingAnchor.constraint(equalTo: trailingControls.leadingAnchor, constant: -6),
 
             tabStripContent.topAnchor.constraint(equalTo: tabStripScroll.contentView.topAnchor),
             tabStripContent.bottomAnchor.constraint(equalTo: tabStripScroll.contentView.bottomAnchor),
@@ -507,59 +1329,37 @@ final class WorkspaceTabHostViewController: NSViewController {
             tabStripContent.heightAnchor.constraint(equalTo: tabBar.heightAnchor),
 
             tabStack.leadingAnchor.constraint(equalTo: tabStripContent.leadingAnchor, constant: 12),
-            tabStack.trailingAnchor.constraint(equalTo: tabStripContent.trailingAnchor, constant: -12),
+            tabStack.trailingAnchor.constraint(equalTo: tabStripContent.trailingAnchor, constant: -8),
             tabStack.centerYAnchor.constraint(equalTo: tabStripContent.centerYAnchor),
 
             tabBarSeparator.topAnchor.constraint(equalTo: tabBar.bottomAnchor),
             tabBarSeparator.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor),
             tabBarSeparator.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor),
-            sepHeightConstraint,
+            tabBarSeparator.heightAnchor.constraint(equalToConstant: 1),
 
             contentContainer.topAnchor.constraint(equalTo: tabBarSeparator.bottomAnchor),
             contentContainer.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor),
             contentContainer.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor),
-            contentContainer.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-
-            quadGridVC.view.topAnchor.constraint(equalTo: contentContainer.topAnchor),
-            quadGridVC.view.bottomAnchor.constraint(equalTo: contentContainer.bottomAnchor),
-            quadGridVC.view.leadingAnchor.constraint(equalTo: contentContainer.leadingAnchor),
-            quadGridVC.view.trailingAnchor.constraint(equalTo: contentContainer.trailingAnchor)
+            contentContainer.bottomAnchor.constraint(equalTo: view.bottomAnchor)
         ])
 
         updateIndicatorAppearance()
+        refreshTabPills()
         updateTabPresentation(animated: false)
-    }
-
-    private func updateSpaceTabTitle(for url: URL) {
-        let name = url.path == "/" ? "Macintosh HD" : url.lastPathComponent
-        spacePill?.setTitle(L("空间与清理 · \(name)", "Space & Cleanup · \(name)"))
-        view.layoutSubtreeIfNeeded()
-        positionActiveIndicator(animated: true)
     }
 
     private func updateIndicatorAppearance() {
         view.effectiveAppearance.performAsCurrentDrawingAppearance {
             let isDark = view.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            activeIndicator.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(isDark ? 0.30 : 0.16).cgColor
-            activeIndicator.layer?.borderColor = NSColor.controlAccentColor.withAlphaComponent(isDark ? 0.55 : 0.36).cgColor
-        }
-    }
-
-    private func activePillView() -> WorkspaceTabPillView {
-        switch activeTab {
-        case .workspace:
-            return workspacePill
-        case .space:
-            return spacePill ?? workspacePill
-        case .folder(let id):
-            return folderTabs.first(where: { $0.id == id })?.pill ?? workspacePill
+            let tint = activeEntry.colorTag.nsColor ?? .controlAccentColor
+            activeIndicator.layer?.backgroundColor = tint.withAlphaComponent(isDark ? 0.28 : 0.16).cgColor
+            activeIndicator.layer?.borderColor = tint.withAlphaComponent(isDark ? 0.58 : 0.38).cgColor
         }
     }
 
     private func positionActiveIndicator(animated: Bool) {
-        guard !tabBar.isHidden else { return }
         tabStripContent.layoutSubtreeIfNeeded()
-        let targetPill = activePillView()
+        let targetPill = activeEntry.pill!
         let targetFrame = tabStack.convert(targetPill.frame, to: tabStripContent)
         guard targetFrame.width > 0 else { return }
 
@@ -572,65 +1372,33 @@ final class WorkspaceTabHostViewController: NSViewController {
         } else {
             activeIndicator.frame = targetFrame
         }
+
+        // Scroll active pill into visible area if needed
+        let visibleRect = tabStripScroll.contentView.documentVisibleRect
+        if !visibleRect.contains(targetFrame) {
+            tabStripContent.scrollToVisible(targetFrame.insetBy(dx: -12, dy: 0))
+        }
     }
 
     private func updateTabPresentation(animated: Bool, animateContentTransition: Bool = false) {
-        let hasExtraTabs = (spaceTabVC != nil) || !folderTabs.isEmpty
-        let targetBarHeight: CGFloat = hasExtraTabs ? 36 : 0
-        let targetSepHeight: CGFloat = hasExtraTabs ? 1 : 0
+        updateIndicatorAppearance()
 
-        if hasExtraTabs {
-            tabBar.isHidden = false
-            tabBarSeparator.isHidden = false
+        for entry in tabs {
+            let isCurrent = (entry.id == activeTabID)
+            entry.pill.setActive(isCurrent, animated: animated)
+            let childView = entry.kind.viewController.view
+            childView.isHidden = !isCurrent
+            switch entry.kind {
+            case .space(let vc):
+                vc.setTabActive(isCurrent)
+            case .workspace(let grid):
+                grid.setTabActive(isCurrent)
+            case .folder(let pane):
+                pane.setUpdatesPaused(!isCurrent)
+            }
         }
 
-        if animated {
-            NSAnimationContext.runAnimationGroup({ ctx in
-                ctx.duration = 0.20
-                ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
-                tabBarHeightConstraint?.animator().constant = targetBarHeight
-                tabBarSeparatorHeightConstraint?.animator().constant = targetSepHeight
-            }, completionHandler: { [weak self] in
-                Task { @MainActor in
-                    guard let self else { return }
-                    if !hasExtraTabs {
-                        self.tabBar.isHidden = true
-                        self.tabBarSeparator.isHidden = true
-                    }
-                    self.positionActiveIndicator(animated: false)
-                }
-            })
-        } else {
-            tabBarHeightConstraint?.constant = targetBarHeight
-            tabBarSeparatorHeightConstraint?.constant = targetSepHeight
-            tabBar.isHidden = !hasExtraTabs
-            tabBarSeparator.isHidden = !hasExtraTabs
-        }
-
-        // Update active/inactive states of pills
-        workspacePill.setActive(activeTab == .workspace, animated: animated)
-        spacePill?.setActive(activeTab == .space, animated: animated)
-        for entry in folderTabs {
-            entry.pill.setActive(activeTab == .folder(entry.id), animated: animated)
-        }
-
-        // Show incoming view and hide others
-        let incomingView: NSView
-        switch activeTab {
-        case .workspace:
-            incomingView = quadGridVC.view
-        case .space:
-            incomingView = spaceTabVC?.view ?? quadGridVC.view
-        case .folder(let id):
-            incomingView = folderTabs.first(where: { $0.id == id })?.pane.view ?? quadGridVC.view
-        }
-
-        quadGridVC.view.isHidden = (incomingView !== quadGridVC.view)
-        spaceTabVC?.view.isHidden = (incomingView !== spaceTabVC?.view)
-        for entry in folderTabs {
-            entry.pane.view.isHidden = (incomingView !== entry.pane.view)
-        }
-
+        let incomingView = activeEntry.kind.viewController.view
         if animateContentTransition {
             incomingView.alphaValue = 0.0
             incomingView.layer?.removeAllAnimations()
@@ -657,10 +1425,9 @@ final class WorkspaceTabHostViewController: NSViewController {
 
     @objc private func settingsDidChange() {
         backdrop.applyCurrentSettings()
-        workspacePill.setTitle(L("工作区", "Workspace"))
-        if let dir = spaceTabVC?.currentDirectory {
-            updateSpaceTabTitle(for: dir)
-        }
+        addWorkspaceButton.toolTip = L("新建工作区标签页", "New Workspace Tab")
+        tabManagerButton.toolTip = L("管理标签页（切换、重命名、固定与颜色标记）", "Manage Tabs (Switch, Rename, Pin & Color Tags)")
+        refreshTabPills()
         updateIndicatorAppearance()
         updateTabPresentation(animated: false)
     }

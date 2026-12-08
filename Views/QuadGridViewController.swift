@@ -47,7 +47,11 @@ enum WorkspaceLayout: Int, CaseIterable {
 }
 
 final class QuadGridViewController: NSViewController {
-    private(set) var layout = WorkspaceLayout(rawValue: AppStorage.workspaceLayoutRaw) ?? .four
+    private(set) var layout: WorkspaceLayout
+    private let initialPanePaths: [String]?
+    private let initialActivePaneIndex: Int
+    private let syncToGlobalStorage: Bool
+    private var isTabActive = true
 
     private let backdrop = GlassSurfaceView()
     private let verticalSplit = NSSplitView()
@@ -58,7 +62,12 @@ final class QuadGridViewController: NSViewController {
     private(set) var activePaneIndex: Int = 0
 
     var activePane: FilePaneViewController {
-        panes[activePaneIndex]
+        if panes.isEmpty { _ = self.view }
+        return panes[activePaneIndex]
+    }
+
+    var currentPanePaths: [String] {
+        panes.map { $0.currentDirectory.path }
     }
 
     var visiblePanes: ArraySlice<FilePaneViewController> { panes.prefix(layout.rawValue) }
@@ -67,6 +76,24 @@ final class QuadGridViewController: NSViewController {
     var onActivePaneChanged: ((FilePaneViewController) -> Void)?
     var onOpenSpaceTab: ((URL) -> Void)?
     var onUninstallApp: ((URL) -> Void)?
+    var onStateChanged: (() -> Void)?
+
+    init(
+        initialLayout: WorkspaceLayout? = nil,
+        initialPanePaths: [String]? = nil,
+        initialActivePaneIndex: Int = 0,
+        syncToGlobalStorage: Bool = false
+    ) {
+        self.layout = initialLayout ?? WorkspaceLayout(rawValue: AppStorage.workspaceLayoutRaw) ?? .four
+        self.initialPanePaths = initialPanePaths
+        self.initialActivePaneIndex = initialActivePaneIndex
+        self.syncToGlobalStorage = syncToGlobalStorage
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
 
     override func loadView() {
         self.view = backdrop
@@ -77,7 +104,8 @@ final class QuadGridViewController: NSViewController {
         setupPanes()
         setupSplits()
         updateVisiblePanes()
-        setActivePane(index: 0, focus: true)
+        let clampedActive = min(max(0, initialActivePaneIndex), layout.rawValue - 1)
+        setActivePane(index: clampedActive, focus: true)
         NotificationCenter.default.addObserver(
             self, selector: #selector(settingsDidChange), name: .appSettingsDidChange, object: nil
         )
@@ -107,7 +135,8 @@ final class QuadGridViewController: NSViewController {
             home.appendingPathComponent("Downloads")
         ]
 
-        if let saved = AppStorage.savedPanePaths, saved.count == 4 {
+        let candidatePaths = initialPanePaths ?? (syncToGlobalStorage ? AppStorage.savedPanePaths : nil)
+        if let saved = candidatePaths, saved.count == 4 {
             return saved.enumerated().map { idx, path in
                 let url = URL(fileURLWithPath: path)
                 var isDir: ObjCBool = false
@@ -121,7 +150,10 @@ final class QuadGridViewController: NSViewController {
     }
 
     private func savePanePaths() {
-        AppStorage.savedPanePaths = panes.map { $0.currentDirectory.path }
+        if syncToGlobalStorage {
+            AppStorage.savedPanePaths = panes.map { $0.currentDirectory.path }
+        }
+        onStateChanged?()
     }
 
     private func setupPanes() {
@@ -195,18 +227,27 @@ final class QuadGridViewController: NSViewController {
     func setLayout(_ layout: WorkspaceLayout) {
         guard self.layout != layout else { return }
         self.layout = layout
-        AppStorage.workspaceLayoutRaw = layout.rawValue
+        if syncToGlobalStorage {
+            AppStorage.workspaceLayoutRaw = layout.rawValue
+        }
         updateVisiblePanes()
         setActivePane(index: min(activePaneIndex, layout.rawValue - 1), focus: true)
         resetEqualSplits()
         onLayoutChanged?(layout)
+        onStateChanged?()
+    }
+
+    func setTabActive(_ active: Bool) {
+        guard isTabActive != active else { return }
+        isTabActive = active
+        updateVisiblePanes()
     }
 
     private func updateVisiblePanes() {
         panes[3].view.isHidden = layout != .four
         bottomRowSplit.isHidden = layout == .two
         for pane in panes {
-            pane.setUpdatesPaused(pane.paneIndex >= layout.rawValue)
+            pane.setUpdatesPaused(!isTabActive || pane.paneIndex >= layout.rawValue)
         }
         bottomRowSplit.adjustSubviews()
         verticalSplit.adjustSubviews()
@@ -214,6 +255,7 @@ final class QuadGridViewController: NSViewController {
 
     func setActivePane(index: Int, focus: Bool) {
         guard index >= 0 && index < layout.rawValue else { return }
+        let changed = (activePaneIndex != index)
         activePaneIndex = index
         for (i, pane) in panes.enumerated() {
             pane.isActivePane = (i == index)
@@ -222,6 +264,9 @@ final class QuadGridViewController: NSViewController {
             panes[index].focusTable()
         }
         onActivePaneChanged?(panes[index])
+        if changed {
+            onStateChanged?()
+        }
     }
 
     func resetEqualSplits() {
