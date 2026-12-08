@@ -1,0 +1,1446 @@
+import AppKit
+import Foundation
+import QuartzCore
+import QuickLookUI
+
+// MARK: - App Icon Dominant Color Cache (for Refined Colored Card Headers)
+
+@MainActor
+private final class ClipboardHeaderColorCache {
+    static let shared = ClipboardHeaderColorCache()
+    private var cache: [String: NSColor] = [:]
+
+    func headerColor(for item: ClipboardItem) -> NSColor {
+        if item.kind == .color, let parsed = item.parsedColor() {
+            return parsed
+        }
+        let key = !item.sourceAppPath.isEmpty ? item.sourceAppPath : "kind:\(item.kind.rawValue)"
+        if let cached = cache[key] {
+            return cached
+        }
+        if !item.sourceAppPath.isEmpty,
+           FileManager.default.fileExists(atPath: item.sourceAppPath),
+           let extracted = extractDominantColor(from: NSWorkspace.shared.icon(forFile: item.sourceAppPath)) {
+            cache[key] = extracted
+            return extracted
+        }
+        let fallback = fallbackColor(for: item.kind)
+        cache[key] = fallback
+        return fallback
+    }
+
+    private func fallbackColor(for kind: ClipboardContentKind) -> NSColor {
+        switch kind {
+        case .text: return NSColor(srgbRed: 0.20, green: 0.48, blue: 0.86, alpha: 1)
+        case .richText: return NSColor(srgbRed: 0.36, green: 0.38, blue: 0.84, alpha: 1)
+        case .image: return NSColor(srgbRed: 0.82, green: 0.28, blue: 0.48, alpha: 1)
+        case .file: return NSColor(srgbRed: 0.86, green: 0.46, blue: 0.16, alpha: 1)
+        case .link: return NSColor(srgbRed: 0.12, green: 0.58, blue: 0.62, alpha: 1)
+        case .color: return NSColor(srgbRed: 0.56, green: 0.30, blue: 0.78, alpha: 1)
+        }
+    }
+
+    private func extractDominantColor(from image: NSImage) -> NSColor? {
+        let size = 16
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: size,
+            pixelsHigh: size,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ) else { return nil }
+
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+        image.draw(in: NSRect(x: 0, y: 0, width: size, height: size))
+        NSGraphicsContext.restoreGraphicsState()
+
+        var rSum: CGFloat = 0
+        var gSum: CGFloat = 0
+        var bSum: CGFloat = 0
+        var weightSum: CGFloat = 0
+
+        for y in 2..<(size - 2) {
+            for x in 2..<(size - 2) {
+                guard let c = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { continue }
+                let a = c.alphaComponent
+                guard a > 0.4 else { continue }
+                let sat = c.saturationComponent
+                let bri = c.brightnessComponent
+                // Prefer colorful, non-white, non-black pixels
+                guard sat > 0.22, bri > 0.18, bri < 0.96 else { continue }
+                let w = sat * a
+                rSum += c.redComponent * w
+                gSum += c.greenComponent * w
+                bSum += c.blueComponent * w
+                weightSum += w
+            }
+        }
+        guard weightSum > 0.5 else { return nil }
+        let raw = NSColor(srgbRed: rSum / weightSum, green: gSum / weightSum, blue: bSum / weightSum, alpha: 1)
+        // Normalize brightness & saturation so white header text always has crisp contrast
+        var h: CGFloat = 0, s: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 1
+        raw.getHue(&h, saturation: &s, brightness: &b, alpha: &a)
+        let tunedS = max(0.38, min(0.76, s))
+        let tunedB = max(0.42, min(0.72, b))
+        return NSColor(hue: h, saturation: tunedS, brightness: tunedB, alpha: 1)
+    }
+}
+
+// MARK: - Horizontal Wheel ScrollView (converts vertical trackpad/mouse wheel to horizontal scroll)
+
+private final class ClipboardHorizontalScrollView: NSScrollView {
+    override func scrollWheel(with event: NSEvent) {
+        if abs(event.scrollingDeltaY) > abs(event.scrollingDeltaX) && abs(event.scrollingDeltaY) > 0.1 {
+            let clip = contentView
+            let currentOrigin = clip.bounds.origin
+            let maxX = max(0, (documentView?.bounds.width ?? 0) - clip.bounds.width)
+            let delta = event.hasPreciseScrollingDeltas ? -event.scrollingDeltaY : -event.scrollingDeltaY * 18
+            let nextX = max(0, min(maxX, currentOrigin.x + delta))
+            clip.setBoundsOrigin(NSPoint(x: nextX, y: currentOrigin.y))
+            reflectScrolledClipView(clip)
+            return
+        }
+        super.scrollWheel(with: event)
+    }
+}
+
+// MARK: - Custom CollectionView that Intercepts Space / Arrows / Enter / Delete
+
+private final class ClipboardCollectionView: NSCollectionView {
+    var onKeyEvent: ((NSEvent) -> Bool)?
+
+    override func keyDown(with event: NSEvent) {
+        if onKeyEvent?(event) == true { return }
+        super.keyDown(with: event)
+    }
+}
+
+// MARK: - Non-Activating Bottom Drawer Panel
+
+private final class ClipboardDrawerWindow: NSPanel {
+    var onKeyEvent: ((NSEvent) -> Bool)?
+
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+
+    override func keyDown(with event: NSEvent) {
+        if onKeyEvent?(event) == true { return }
+        super.keyDown(with: event)
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if onKeyEvent?(event) == true { return true }
+        return super.performKeyEquivalent(with: event)
+    }
+}
+
+// MARK: - Gradient Header Banner View
+
+private final class CardHeaderBannerView: NSView {
+    private let gradientLayer = CAGradientLayer()
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        gradientLayer.startPoint = CGPoint(x: 0, y: 0.5)
+        gradientLayer.endPoint = CGPoint(x: 1, y: 0.5)
+        layer?.insertSublayer(gradientLayer, at: 0)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        gradientLayer.frame = bounds
+        CATransaction.commit()
+    }
+
+    func setBaseColor(_ color: NSColor) {
+        let base = color.usingColorSpace(.sRGB) ?? color
+        let darker = base.blended(withFraction: 0.18, of: .black) ?? base
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        gradientLayer.colors = [base.cgColor, darker.cgColor]
+        CATransaction.commit()
+    }
+}
+
+// MARK: - Clipboard Card CollectionView Item (Orbit-Inspired Tinted Header + Finder X Elevated Glass Card)
+
+@MainActor
+private final class ClipboardCardItem: NSCollectionViewItem {
+    static let reuseID = NSUserInterfaceItemIdentifier("FinderX.ClipboardCardItem")
+
+    var onDoubleClick: (() -> Void)?
+    var onTogglePin: (() -> Void)?
+    var onContextMenu: ((NSEvent) -> NSMenu?)?
+
+    private let selectionFrameView = NSView()
+    private let cardSurfaceView = NSView()
+    private let headerBanner = CardHeaderBannerView()
+    private let appIconView = NSImageView()
+    private let appNameLabel = NSTextField(labelWithString: "")
+    private let timeLabel = NSTextField(labelWithString: "")
+    private let pinButton = NSButton()
+
+    // Body variants
+    private let bodyContainer = NSView()
+    private let textBodyLabel = NSTextField(wrappingLabelWithString: "")
+    private let imageBodyView = NSImageView()
+    private let colorSwatchView = NSView()
+    private let colorCodeLabel = NSTextField(labelWithString: "")
+    private let fileIconView = NSImageView()
+    private let fileTitleLabel = NSTextField(labelWithString: "")
+    private let fileSubLabel = NSTextField(wrappingLabelWithString: "")
+
+    // Footer
+    private let footerSep = NSBox()
+    private let kindPill = NSTextField(labelWithString: "")
+    private let footerLabel = NSTextField(labelWithString: "")
+    private let shortcutPill = NSTextField(labelWithString: "")
+
+    private var currentItem: ClipboardItem?
+
+    override func loadView() {
+        let root = CardRootView()
+        root.onDoubleClick = { [weak self] in self?.onDoubleClick?() }
+        root.onMenu = { [weak self] event in self?.onContextMenu?(event) }
+        self.view = root
+        setupUI()
+    }
+
+    private func setupUI() {
+        selectionFrameView.wantsLayer = true
+        selectionFrameView.layer?.cornerRadius = 15
+        selectionFrameView.layer?.cornerCurve = .continuous
+        selectionFrameView.layer?.masksToBounds = false
+        selectionFrameView.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(selectionFrameView)
+
+        cardSurfaceView.wantsLayer = true
+        cardSurfaceView.layer?.cornerRadius = 13
+        cardSurfaceView.layer?.cornerCurve = .continuous
+        cardSurfaceView.layer?.masksToBounds = true
+        cardSurfaceView.translatesAutoresizingMaskIntoConstraints = false
+        selectionFrameView.addSubview(cardSurfaceView)
+
+        NSLayoutConstraint.activate([
+            selectionFrameView.topAnchor.constraint(equalTo: view.topAnchor, constant: 4),
+            selectionFrameView.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -6),
+            selectionFrameView.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 4),
+            selectionFrameView.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -4),
+
+            cardSurfaceView.topAnchor.constraint(equalTo: selectionFrameView.topAnchor, constant: 2),
+            cardSurfaceView.bottomAnchor.constraint(equalTo: selectionFrameView.bottomAnchor, constant: -2),
+            cardSurfaceView.leadingAnchor.constraint(equalTo: selectionFrameView.leadingAnchor, constant: 2),
+            cardSurfaceView.trailingAnchor.constraint(equalTo: selectionFrameView.trailingAnchor, constant: -2)
+        ])
+
+        // Header Banner (fixed 48pt height -> prevents any vertical clipping of app name/time)
+        headerBanner.translatesAutoresizingMaskIntoConstraints = false
+        cardSurfaceView.addSubview(headerBanner)
+
+        appIconView.imageScaling = .scaleProportionallyUpOrDown
+        appIconView.translatesAutoresizingMaskIntoConstraints = false
+        appIconView.widthAnchor.constraint(equalToConstant: 24).isActive = true
+        appIconView.heightAnchor.constraint(equalToConstant: 24).isActive = true
+
+        appNameLabel.font = .systemFont(ofSize: 12.5, weight: .semibold)
+        appNameLabel.textColor = .white
+        appNameLabel.lineBreakMode = .byTruncatingTail
+        appNameLabel.setContentCompressionResistancePriority(.required, for: .vertical)
+        appNameLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        timeLabel.font = .monospacedDigitSystemFont(ofSize: 10, weight: .medium)
+        timeLabel.textColor = NSColor.white.withAlphaComponent(0.84)
+        timeLabel.lineBreakMode = .byTruncatingTail
+        timeLabel.setContentCompressionResistancePriority(.required, for: .vertical)
+
+        let titleCol = NSStackView(views: [appNameLabel, timeLabel])
+        titleCol.orientation = .vertical
+        titleCol.alignment = .leading
+        titleCol.spacing = 1
+        titleCol.setContentHuggingPriority(.required, for: .vertical)
+        titleCol.setContentCompressionResistancePriority(.required, for: .vertical)
+
+        pinButton.isBordered = false
+        pinButton.bezelStyle = .inline
+        pinButton.imagePosition = .imageOnly
+        pinButton.target = self
+        pinButton.action = #selector(pinClicked)
+        pinButton.toolTip = L("置顶 / 取消置顶 (⌘P)", "Pin / Unpin (⌘P)")
+        pinButton.translatesAutoresizingMaskIntoConstraints = false
+        pinButton.widthAnchor.constraint(equalToConstant: 22).isActive = true
+        pinButton.heightAnchor.constraint(equalToConstant: 22).isActive = true
+
+        let headerSpacer = NSView()
+        headerSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let headerRow = NSStackView(views: [appIconView, titleCol, headerSpacer, pinButton])
+        headerRow.orientation = .horizontal
+        headerRow.alignment = .centerY
+        headerRow.spacing = 8
+        headerRow.translatesAutoresizingMaskIntoConstraints = false
+        headerBanner.addSubview(headerRow)
+
+        // Body Container
+        bodyContainer.translatesAutoresizingMaskIntoConstraints = false
+        cardSurfaceView.addSubview(bodyContainer)
+
+        textBodyLabel.font = .systemFont(ofSize: 12, weight: .regular)
+        textBodyLabel.textColor = .labelColor
+        textBodyLabel.maximumNumberOfLines = 6
+        textBodyLabel.lineBreakMode = .byTruncatingTail
+        textBodyLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        imageBodyView.imageScaling = .scaleProportionallyUpOrDown
+        imageBodyView.wantsLayer = true
+        imageBodyView.layer?.cornerRadius = 8
+        imageBodyView.layer?.cornerCurve = .continuous
+        imageBodyView.layer?.masksToBounds = true
+        imageBodyView.translatesAutoresizingMaskIntoConstraints = false
+
+        colorSwatchView.wantsLayer = true
+        colorSwatchView.layer?.cornerRadius = 10
+        colorSwatchView.layer?.cornerCurve = .continuous
+        colorSwatchView.layer?.borderWidth = 1
+        colorSwatchView.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.45).cgColor
+        colorSwatchView.translatesAutoresizingMaskIntoConstraints = false
+
+        colorCodeLabel.font = .monospacedSystemFont(ofSize: 13, weight: .semibold)
+        colorCodeLabel.textColor = .labelColor
+        colorCodeLabel.alignment = .center
+        colorCodeLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        fileIconView.translatesAutoresizingMaskIntoConstraints = false
+        fileTitleLabel.font = .systemFont(ofSize: 12.5, weight: .semibold)
+        fileTitleLabel.textColor = .labelColor
+        fileTitleLabel.lineBreakMode = .byTruncatingMiddle
+        fileTitleLabel.alignment = .center
+        fileTitleLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        fileSubLabel.font = .systemFont(ofSize: 10.5)
+        fileSubLabel.textColor = .secondaryLabelColor
+        fileSubLabel.maximumNumberOfLines = 2
+        fileSubLabel.lineBreakMode = .byTruncatingMiddle
+        fileSubLabel.alignment = .center
+        fileSubLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        for sub in [textBodyLabel, imageBodyView, colorSwatchView, colorCodeLabel, fileIconView, fileTitleLabel, fileSubLabel] {
+            bodyContainer.addSubview(sub)
+        }
+
+        NSLayoutConstraint.activate([
+            textBodyLabel.topAnchor.constraint(equalTo: bodyContainer.topAnchor),
+            textBodyLabel.leadingAnchor.constraint(equalTo: bodyContainer.leadingAnchor),
+            textBodyLabel.trailingAnchor.constraint(equalTo: bodyContainer.trailingAnchor),
+            textBodyLabel.bottomAnchor.constraint(lessThanOrEqualTo: bodyContainer.bottomAnchor),
+
+            imageBodyView.topAnchor.constraint(equalTo: bodyContainer.topAnchor),
+            imageBodyView.bottomAnchor.constraint(equalTo: bodyContainer.bottomAnchor),
+            imageBodyView.leadingAnchor.constraint(equalTo: bodyContainer.leadingAnchor),
+            imageBodyView.trailingAnchor.constraint(equalTo: bodyContainer.trailingAnchor),
+
+            colorSwatchView.topAnchor.constraint(equalTo: bodyContainer.topAnchor, constant: 2),
+            colorSwatchView.leadingAnchor.constraint(equalTo: bodyContainer.leadingAnchor, constant: 4),
+            colorSwatchView.trailingAnchor.constraint(equalTo: bodyContainer.trailingAnchor, constant: -4),
+            colorSwatchView.heightAnchor.constraint(equalToConstant: 76),
+
+            colorCodeLabel.topAnchor.constraint(equalTo: colorSwatchView.bottomAnchor, constant: 8),
+            colorCodeLabel.leadingAnchor.constraint(equalTo: bodyContainer.leadingAnchor),
+            colorCodeLabel.trailingAnchor.constraint(equalTo: bodyContainer.trailingAnchor),
+
+            fileIconView.topAnchor.constraint(equalTo: bodyContainer.topAnchor, constant: 4),
+            fileIconView.centerXAnchor.constraint(equalTo: bodyContainer.centerXAnchor),
+            fileIconView.widthAnchor.constraint(equalToConstant: 46),
+            fileIconView.heightAnchor.constraint(equalToConstant: 46),
+
+            fileTitleLabel.topAnchor.constraint(equalTo: fileIconView.bottomAnchor, constant: 6),
+            fileTitleLabel.leadingAnchor.constraint(equalTo: bodyContainer.leadingAnchor, constant: 2),
+            fileTitleLabel.trailingAnchor.constraint(equalTo: bodyContainer.trailingAnchor, constant: -2),
+
+            fileSubLabel.topAnchor.constraint(equalTo: fileTitleLabel.bottomAnchor, constant: 3),
+            fileSubLabel.leadingAnchor.constraint(equalTo: bodyContainer.leadingAnchor, constant: 2),
+            fileSubLabel.trailingAnchor.constraint(equalTo: bodyContainer.trailingAnchor, constant: -2),
+            fileSubLabel.bottomAnchor.constraint(lessThanOrEqualTo: bodyContainer.bottomAnchor)
+        ])
+
+        // Footer
+        footerSep.boxType = .separator
+        footerSep.translatesAutoresizingMaskIntoConstraints = false
+        cardSurfaceView.addSubview(footerSep)
+
+        kindPill.font = .systemFont(ofSize: 9.5, weight: .semibold)
+        kindPill.alignment = .center
+        kindPill.wantsLayer = true
+        kindPill.layer?.cornerRadius = 5
+        kindPill.setContentHuggingPriority(.required, for: .horizontal)
+
+        footerLabel.font = .monospacedDigitSystemFont(ofSize: 10, weight: .medium)
+        footerLabel.textColor = .secondaryLabelColor
+        footerLabel.lineBreakMode = .byTruncatingTail
+        footerLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        shortcutPill.font = .monospacedDigitSystemFont(ofSize: 10, weight: .semibold)
+        shortcutPill.textColor = .secondaryLabelColor
+        shortcutPill.alignment = .center
+        shortcutPill.wantsLayer = true
+        shortcutPill.layer?.cornerRadius = 5
+        shortcutPill.setContentHuggingPriority(.required, for: .horizontal)
+
+        let footerRow = NSStackView(views: [kindPill, footerLabel, NSView(), shortcutPill])
+        footerRow.orientation = .horizontal
+        footerRow.alignment = .centerY
+        footerRow.spacing = 6
+        footerRow.translatesAutoresizingMaskIntoConstraints = false
+        cardSurfaceView.addSubview(footerRow)
+
+        NSLayoutConstraint.activate([
+            headerBanner.topAnchor.constraint(equalTo: cardSurfaceView.topAnchor),
+            headerBanner.leadingAnchor.constraint(equalTo: cardSurfaceView.leadingAnchor),
+            headerBanner.trailingAnchor.constraint(equalTo: cardSurfaceView.trailingAnchor),
+            headerBanner.heightAnchor.constraint(equalToConstant: 48),
+
+            headerRow.leadingAnchor.constraint(equalTo: headerBanner.leadingAnchor, constant: 11),
+            headerRow.trailingAnchor.constraint(equalTo: headerBanner.trailingAnchor, constant: -9),
+            headerRow.centerYAnchor.constraint(equalTo: headerBanner.centerYAnchor),
+
+            bodyContainer.topAnchor.constraint(equalTo: headerBanner.bottomAnchor, constant: 10),
+            bodyContainer.leadingAnchor.constraint(equalTo: cardSurfaceView.leadingAnchor, constant: 12),
+            bodyContainer.trailingAnchor.constraint(equalTo: cardSurfaceView.trailingAnchor, constant: -12),
+            bodyContainer.bottomAnchor.constraint(equalTo: footerSep.topAnchor, constant: -8),
+
+            footerSep.leadingAnchor.constraint(equalTo: cardSurfaceView.leadingAnchor, constant: 10),
+            footerSep.trailingAnchor.constraint(equalTo: cardSurfaceView.trailingAnchor, constant: -10),
+            footerSep.heightAnchor.constraint(equalToConstant: 1),
+            footerSep.bottomAnchor.constraint(equalTo: footerRow.topAnchor, constant: -6),
+
+            footerRow.leadingAnchor.constraint(equalTo: cardSurfaceView.leadingAnchor, constant: 11),
+            footerRow.trailingAnchor.constraint(equalTo: cardSurfaceView.trailingAnchor, constant: -11),
+            footerRow.bottomAnchor.constraint(equalTo: cardSurfaceView.bottomAnchor, constant: -8),
+            footerRow.heightAnchor.constraint(equalToConstant: 18)
+        ])
+
+        updateAppearanceColors()
+    }
+
+    override var isSelected: Bool {
+        didSet { updateSelectionVisual() }
+    }
+
+    func configure(with item: ClipboardItem, index: Int, quickModifier: ClipboardQuickPasteModifier) {
+        currentItem = item
+
+        let bannerColor = ClipboardHeaderColorCache.shared.headerColor(for: item)
+        headerBanner.setBaseColor(bannerColor)
+
+        if !item.sourceAppPath.isEmpty, FileManager.default.fileExists(atPath: item.sourceAppPath) {
+            appIconView.image = NSWorkspace.shared.icon(forFile: item.sourceAppPath)
+            appIconView.contentTintColor = nil
+        } else {
+            appIconView.image = NSImage(systemSymbolName: item.kind.symbol, accessibilityDescription: nil)
+            appIconView.contentTintColor = .white
+        }
+        appNameLabel.stringValue = item.displayAppName
+        timeLabel.stringValue = item.relativeTimeString()
+
+        pinButton.image = NSImage(
+            systemSymbolName: item.isPinned ? "pin.fill" : "pin",
+            accessibilityDescription: nil
+        )
+        pinButton.contentTintColor = item.isPinned ? .systemYellow : NSColor.white.withAlphaComponent(0.75)
+
+        kindPill.stringValue = " \(item.kind.title) "
+        kindPill.textColor = item.kind.accentColor
+        kindPill.layer?.backgroundColor = item.kind.accentColor.withAlphaComponent(0.13).cgColor
+
+        // Reset body views
+        textBodyLabel.isHidden = true
+        imageBodyView.isHidden = true
+        colorSwatchView.isHidden = true
+        colorCodeLabel.isHidden = true
+        fileIconView.isHidden = true
+        fileTitleLabel.isHidden = true
+        fileSubLabel.isHidden = true
+
+        switch item.kind {
+        case .image:
+            imageBodyView.isHidden = false
+            imageBodyView.image = item.resolvedImage()
+        case .color:
+            colorSwatchView.isHidden = false
+            colorCodeLabel.isHidden = false
+            colorSwatchView.layer?.backgroundColor = (item.parsedColor() ?? .systemBlue).cgColor
+            colorCodeLabel.stringValue = item.previewText.trimmingCharacters(in: .whitespacesAndNewlines)
+        case .file:
+            fileIconView.isHidden = false
+            fileTitleLabel.isHidden = false
+            fileSubLabel.isHidden = false
+            let urls = item.resolvedFileURLs()
+            if let first = urls.first {
+                fileIconView.image = NSWorkspace.shared.icon(forFile: first.path)
+                fileTitleLabel.stringValue = urls.count > 1
+                    ? L("\(first.lastPathComponent) 等 \(urls.count) 项", "\(first.lastPathComponent) +\(urls.count - 1)")
+                    : first.lastPathComponent
+                fileSubLabel.stringValue = urls.count > 1
+                    ? urls.prefix(2).map(\.lastPathComponent).joined(separator: "\n")
+                    : first.deletingLastPathComponent().path
+            } else {
+                fileIconView.image = NSImage(systemSymbolName: "doc", accessibilityDescription: nil)
+                fileTitleLabel.stringValue = item.previewText
+                fileSubLabel.stringValue = ""
+            }
+        case .link:
+            textBodyLabel.isHidden = false
+            textBodyLabel.textColor = .linkColor
+            textBodyLabel.font = .systemFont(ofSize: 12, weight: .medium)
+            textBodyLabel.stringValue = item.previewText.trimmingCharacters(in: .whitespacesAndNewlines)
+        case .text, .richText:
+            textBodyLabel.isHidden = false
+            textBodyLabel.textColor = .labelColor
+            textBodyLabel.font = .systemFont(ofSize: 12, weight: .regular)
+            textBodyLabel.stringValue = item.previewText
+        }
+
+        footerLabel.stringValue = item.footerSummary()
+        if index < 9 {
+            shortcutPill.stringValue = " \(quickModifier.symbol)\(index + 1) "
+            shortcutPill.isHidden = false
+        } else {
+            shortcutPill.stringValue = ""
+            shortcutPill.isHidden = true
+        }
+        updateAppearanceColors()
+        updateSelectionVisual()
+    }
+
+    private func updateAppearanceColors() {
+        view.effectiveAppearance.performAsCurrentDrawingAppearance {
+            let isDark = view.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            cardSurfaceView.layer?.backgroundColor = (isDark
+                ? NSColor.controlBackgroundColor.withAlphaComponent(0.78)
+                : NSColor.textBackgroundColor.withAlphaComponent(0.94)
+            ).cgColor
+            cardSurfaceView.layer?.borderWidth = 0.75
+            cardSurfaceView.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(isDark ? 0.5 : 0.35).cgColor
+            shortcutPill.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(isDark ? 0.12 : 0.065).cgColor
+        }
+    }
+
+    private func updateSelectionVisual() {
+        view.effectiveAppearance.performAsCurrentDrawingAppearance {
+            if isSelected {
+                selectionFrameView.layer?.borderWidth = 2.5
+                selectionFrameView.layer?.borderColor = NSColor.controlAccentColor.cgColor
+                selectionFrameView.layer?.shadowOpacity = 0.18
+                selectionFrameView.layer?.shadowColor = NSColor.controlAccentColor.cgColor
+                selectionFrameView.layer?.shadowRadius = 6
+                selectionFrameView.layer?.shadowOffset = CGSize(width: 0, height: -1)
+            } else {
+                selectionFrameView.layer?.borderWidth = 0
+                selectionFrameView.layer?.borderColor = nil
+                selectionFrameView.layer?.shadowColor = NSColor.black.cgColor
+                selectionFrameView.layer?.shadowOpacity = 0.10
+                selectionFrameView.layer?.shadowRadius = 5
+                selectionFrameView.layer?.shadowOffset = CGSize(width: 0, height: -2)
+            }
+        }
+    }
+
+    @objc private func pinClicked() {
+        onTogglePin?()
+    }
+}
+
+private final class CardRootView: NSView {
+    var onDoubleClick: (() -> Void)?
+    var onMenu: ((NSEvent) -> NSMenu?)?
+
+    override func mouseDown(with event: NSEvent) {
+        super.mouseDown(with: event)
+        if event.clickCount == 2 {
+            onDoubleClick?()
+        }
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        onMenu?(event)
+    }
+}
+
+// MARK: - Main Clipboard Drawer Controller (Glass Bottom Slide-Up Panel)
+
+@MainActor
+final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionViewDataSource, NSCollectionViewDelegate, NSSearchFieldDelegate {
+    static let shared = ClipboardDrawerController()
+
+    var onRevealFileInFinderX: ((URL, [URL]) -> Void)?
+
+    private static let drawerHeight: CGFloat = 330
+    private static let cardWidth: CGFloat = 248
+    private static let cardHeight: CGFloat = 236
+    private static let pageSize: Int = 80
+
+    private var panel: ClipboardDrawerWindow?
+    private var glassBackdrop: GlassSurfaceView?
+    private var contentContainer: NSView?
+
+    // Header UI
+    private let titleLabel = NSTextField(labelWithString: "")
+    private let countLabel = NSTextField(labelWithString: "")
+    private let searchField = NSSearchField()
+    private let appFilterPopup = NSPopUpButton()
+    private let pinDrawerButton = SpacePillButton(title: L("固定", "Pin"), symbol: "pin", tone: .subtle)
+    private let settingsButton = SpacePillButton(title: L("设置", "Settings"), symbol: "gearshape", tone: .subtle)
+    private let closeButton = NSButton()
+    private var filterButtons: [(tag: Int, button: SpacePillButton)] = []
+
+    // Collection
+    private let scrollView = ClipboardHorizontalScrollView()
+    private let collectionView = ClipboardCollectionView()
+    private let emptyLabel = NSTextField(labelWithString: "")
+
+    // State
+    private var items: [ClipboardItem] = []
+    private var totalMatchingCount: Int = 0
+    private var hasMoreItems: Bool = false
+    private var isLoadingPage: Bool = false
+    private var isDrawerPinned: Bool = false
+    private var selectedFilterTag: Int = 0 // 0=all, 1=text, 2=image, 3=file, 4=link, 5=color, 6=pinned
+    private var selectedSourceApp: String?
+    private var searchQuery: String = ""
+    private var targetVisible = false
+    private var previousApp: NSRunningApplication?
+    private var outsideClickMonitor: Any?
+    private var backingReleaseTask: Task<Void, Never>?
+    private var isBuilt = false
+
+    private override init() {
+        super.init()
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(historyDidChange), name: .clipboardHistoryDidChange, object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(settingsDidChange), name: .appSettingsDidChange, object: nil
+        )
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+    }
+
+    var isVisible: Bool { targetVisible }
+
+    func toggle() {
+        if targetVisible {
+            dismiss()
+        } else {
+            show()
+        }
+    }
+
+    func show() {
+        backingReleaseTask?.cancel()
+        backingReleaseTask = nil
+        ensurePanelBuilt()
+        guard let panel, let contentContainer else { return }
+
+        previousApp = NSWorkspace.shared.frontmostApplication
+        let screen = preferredScreen()
+        let screenFrame = screen.frame
+        let panelFrame = NSRect(x: screenFrame.minX, y: screenFrame.minY, width: screenFrame.width, height: Self.drawerHeight)
+
+        glassBackdrop?.applyCurrentSettings()
+        panel.sharingType = AppSettings.shared.clipboardShowDuringScreenShare ? .readOnly : .none
+        reloadItems(selectFirst: true)
+
+        targetVisible = true
+        panel.setFrame(panelFrame, display: false)
+        contentContainer.setFrameOrigin(NSPoint(x: 0, y: -Self.drawerHeight))
+        panel.alphaValue = 0.0
+        panel.orderFrontRegardless()
+        panel.makeKey()
+        panel.makeFirstResponder(collectionView)
+
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.20
+            ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+            contentContainer.animator().setFrameOrigin(.zero)
+            panel.animator().alphaValue = 1.0
+        }
+
+        installOutsideClickMonitor()
+    }
+
+    func dismiss(completion: (@MainActor () -> Void)? = nil) {
+        removeOutsideClickMonitor()
+        guard targetVisible, let panel, let contentContainer else {
+            targetVisible = false
+            completion?()
+            return
+        }
+        targetVisible = false
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = 0.15
+            ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
+            contentContainer.animator().setFrameOrigin(NSPoint(x: 0, y: -Self.drawerHeight))
+            panel.animator().alphaValue = 0.0
+        }, completionHandler: { [weak self] in
+            Task { @MainActor in
+                guard let self, !self.targetVisible else { return }
+                panel.orderOut(nil)
+                self.scheduleBackingRelease()
+                completion?()
+            }
+        })
+    }
+
+    // MARK: - Build UI
+
+    private func ensurePanelBuilt() {
+        if isBuilt, panel != nil { return }
+
+        let win = ClipboardDrawerWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1200, height: Self.drawerHeight),
+            styleMask: [.borderless, .nonactivatingPanel, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        // Use .floating so QuickLook / Finder X CodePreviewPanel can appear cleanly above the drawer
+        win.level = .floating
+        win.isOpaque = false
+        win.backgroundColor = .clear
+        win.hasShadow = true
+        win.isMovable = false
+        win.hidesOnDeactivate = false
+        win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
+        win.delegate = self
+        win.onKeyEvent = { [weak self] event in
+            self?.handleKeyEvent(event) ?? false
+        }
+
+        let host = NSView(frame: NSRect(x: 0, y: 0, width: 1200, height: Self.drawerHeight))
+        host.wantsLayer = true
+        win.contentView = host
+
+        let container = NSView(frame: host.bounds)
+        container.autoresizingMask = [.width, .height]
+        container.wantsLayer = true
+        container.layer?.cornerRadius = 18
+        container.layer?.cornerCurve = .continuous
+        container.layer?.maskedCorners = [.layerMinXMaxYCorner, .layerMaxXMaxYCorner]
+        container.layer?.masksToBounds = true
+        host.addSubview(container)
+
+        let glass = GlassSurfaceView()
+        glass.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(glass)
+        NSLayoutConstraint.activate([
+            glass.topAnchor.constraint(equalTo: container.topAnchor),
+            glass.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+            glass.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            glass.trailingAnchor.constraint(equalTo: container.trailingAnchor)
+        ])
+
+        let topBorder = NSBox()
+        topBorder.boxType = .separator
+        topBorder.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(topBorder)
+
+        // Header Bar
+        let icon = NSImageView(image: NSImage(systemSymbolName: "doc.on.clipboard.fill", accessibilityDescription: nil) ?? NSImage())
+        icon.contentTintColor = .controlAccentColor
+        icon.translatesAutoresizingMaskIntoConstraints = false
+        icon.widthAnchor.constraint(equalToConstant: 16).isActive = true
+        icon.heightAnchor.constraint(equalToConstant: 16).isActive = true
+
+        titleLabel.stringValue = L("剪贴板历史", "Clipboard History")
+        titleLabel.font = .systemFont(ofSize: 13.5, weight: .semibold)
+        titleLabel.textColor = .labelColor
+
+        countLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+        countLabel.textColor = .secondaryLabelColor
+
+        searchField.controlSize = .small
+        searchField.placeholderString = L("搜索历史 / OCR 文字… (⌘F)", "Search history / OCR… (⌘F)")
+        searchField.delegate = self
+        searchField.target = self
+        searchField.action = #selector(searchChanged)
+        searchField.sendsSearchStringImmediately = true
+        searchField.translatesAutoresizingMaskIntoConstraints = false
+        searchField.widthAnchor.constraint(equalToConstant: 210).isActive = true
+
+        // Type Filter Pills
+        let filterSpecs: [(Int, String, String)] = [
+            (0, L("全部", "All"), "tray.full"),
+            (1, L("文本", "Text"), "doc.plaintext"),
+            (2, L("图片", "Image"), "photo"),
+            (3, L("文件", "File"), "folder"),
+            (4, L("链接", "Link"), "link"),
+            (5, L("颜色", "Color"), "paintpalette"),
+            (6, L("置顶", "Pinned"), "pin.fill")
+        ]
+        filterButtons.removeAll()
+        var pillViews: [NSView] = []
+        for (tag, title, symbol) in filterSpecs {
+            let btn = SpacePillButton(title: title, symbol: symbol, tone: tag == selectedFilterTag ? .accent : .subtle)
+            btn.tag = tag
+            btn.target = self
+            btn.action = #selector(filterPillClicked(_:))
+            filterButtons.append((tag, btn))
+            pillViews.append(btn)
+        }
+        let pillsStack = NSStackView(views: pillViews)
+        pillsStack.orientation = .horizontal
+        pillsStack.alignment = .centerY
+        pillsStack.spacing = 5
+
+        appFilterPopup.controlSize = .small
+        appFilterPopup.target = self
+        appFilterPopup.action = #selector(appFilterChanged)
+        appFilterPopup.translatesAutoresizingMaskIntoConstraints = false
+        appFilterPopup.widthAnchor.constraint(lessThanOrEqualToConstant: 135).isActive = true
+
+        pinDrawerButton.target = self
+        pinDrawerButton.action = #selector(togglePinDrawerClicked)
+        pinDrawerButton.toolTip = L("固定抽屉（点击外部或截屏时不自动隐藏）", "Keep drawer open when clicking outside or taking screenshots")
+
+        settingsButton.target = self
+        settingsButton.action = #selector(settingsClicked)
+
+        closeButton.isBordered = false
+        closeButton.bezelStyle = .inline
+        closeButton.image = NSImage(systemSymbolName: "xmark.circle.fill", accessibilityDescription: L("关闭", "Close"))
+        closeButton.imagePosition = .imageOnly
+        closeButton.contentTintColor = .secondaryLabelColor
+        closeButton.target = self
+        closeButton.action = #selector(closeClicked)
+        closeButton.translatesAutoresizingMaskIntoConstraints = false
+        closeButton.widthAnchor.constraint(equalToConstant: 20).isActive = true
+        closeButton.heightAnchor.constraint(equalToConstant: 20).isActive = true
+
+        let spacer = NSView()
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+
+        let topRow = NSStackView(views: [
+            icon, titleLabel, countLabel, searchField, pillsStack, spacer, appFilterPopup, pinDrawerButton, settingsButton, closeButton
+        ])
+        topRow.orientation = .horizontal
+        topRow.alignment = .centerY
+        topRow.spacing = 8
+        topRow.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(topRow)
+
+        // CollectionView
+        let layout = NSCollectionViewFlowLayout()
+        layout.scrollDirection = .horizontal
+        layout.itemSize = NSSize(width: Self.cardWidth, height: Self.cardHeight)
+        layout.minimumInteritemSpacing = 8
+        layout.minimumLineSpacing = 12
+        layout.sectionInset = NSEdgeInsets(top: 6, left: 16, bottom: 10, right: 16)
+
+        collectionView.collectionViewLayout = layout
+        collectionView.backgroundColors = [.clear]
+        collectionView.isSelectable = true
+        collectionView.allowsMultipleSelection = true
+        collectionView.allowsEmptySelection = false
+        collectionView.register(ClipboardCardItem.self, forItemWithIdentifier: ClipboardCardItem.reuseID)
+        collectionView.dataSource = self
+        collectionView.delegate = self
+        collectionView.onKeyEvent = { [weak self] event in
+            self?.handleKeyEvent(event) ?? false
+        }
+
+        scrollView.documentView = collectionView
+        scrollView.drawsBackground = false
+        scrollView.hasHorizontalScroller = true
+        scrollView.hasVerticalScroller = false
+        scrollView.autohidesScrollers = true
+        scrollView.borderType = .noBorder
+        scrollView.translatesAutoresizingMaskIntoConstraints = false
+        scrollView.contentView.postsBoundsChangedNotifications = true
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(scrollBoundsDidChange), name: NSView.boundsDidChangeNotification, object: scrollView.contentView
+        )
+        container.addSubview(scrollView)
+
+        emptyLabel.font = .systemFont(ofSize: 13, weight: .medium)
+        emptyLabel.textColor = .secondaryLabelColor
+        emptyLabel.alignment = .center
+        emptyLabel.translatesAutoresizingMaskIntoConstraints = false
+        emptyLabel.isHidden = true
+        container.addSubview(emptyLabel)
+
+        NSLayoutConstraint.activate([
+            topBorder.topAnchor.constraint(equalTo: container.topAnchor),
+            topBorder.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            topBorder.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            topBorder.heightAnchor.constraint(equalToConstant: 1),
+
+            topRow.topAnchor.constraint(equalTo: container.topAnchor, constant: 12),
+            topRow.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 16),
+            topRow.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -14),
+
+            scrollView.topAnchor.constraint(equalTo: topRow.bottomAnchor, constant: 10),
+            scrollView.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            scrollView.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            scrollView.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -8),
+
+            emptyLabel.centerXAnchor.constraint(equalTo: scrollView.centerXAnchor),
+            emptyLabel.centerYAnchor.constraint(equalTo: scrollView.centerYAnchor)
+        ])
+
+        self.panel = win
+        self.glassBackdrop = glass
+        self.contentContainer = container
+        self.isBuilt = true
+    }
+
+    private func scheduleBackingRelease() {
+        backingReleaseTask?.cancel()
+        backingReleaseTask = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(10)) } catch { return }
+            guard let self, !self.targetVisible else { return }
+            self.items = []
+            self.collectionView.reloadData()
+        }
+    }
+
+    private func preferredScreen() -> NSScreen {
+        let mouse = NSEvent.mouseLocation
+        return NSScreen.screens.first { $0.frame.contains(mouse) }
+            ?? NSScreen.main
+            ?? NSScreen.screens.first!
+    }
+
+    // MARK: - Data & Pagination
+
+    private func currentFilterParams() -> (kind: ClipboardContentKind?, pinnedOnly: Bool) {
+        switch selectedFilterTag {
+        case 1: return (.text, false)
+        case 2: return (.image, false)
+        case 3: return (.file, false)
+        case 4: return (.link, false)
+        case 5: return (.color, false)
+        case 6: return (nil, true)
+        default: return (nil, false)
+        }
+    }
+
+    private func reloadItems(selectFirst: Bool = false) {
+        let (kind, pinnedOnly) = currentFilterParams()
+        totalMatchingCount = ClipboardDatabase.shared.countItems(
+            kind: kind,
+            pinnedOnly: pinnedOnly,
+            sourceAppName: selectedSourceApp,
+            search: searchQuery
+        )
+        items = ClipboardDatabase.shared.fetchItems(
+            limit: Self.pageSize,
+            offset: 0,
+            kind: kind,
+            pinnedOnly: pinnedOnly,
+            sourceAppName: selectedSourceApp,
+            search: searchQuery
+        )
+        hasMoreItems = items.count < totalMatchingCount
+        isLoadingPage = false
+
+        refreshSourceAppPopup()
+        let formattedTotal = NumberFormatter.localizedString(from: NSNumber(value: totalMatchingCount), number: .decimal)
+        countLabel.stringValue = L("共 \(formattedTotal) 条", "\(formattedTotal) items")
+        emptyLabel.isHidden = !items.isEmpty
+        if items.isEmpty {
+            emptyLabel.stringValue = searchQuery.isEmpty
+                ? L("暂无剪贴板历史，复制任意文本、图片或文件后将自动记录", "No clipboard history yet. Copy text, images, or files to start.")
+                : L("没有匹配“\(searchQuery)”的记录", "No items matching “\(searchQuery)”")
+        }
+
+        collectionView.reloadData()
+        if selectFirst && !items.isEmpty {
+            collectionView.selectionIndexPaths = [IndexPath(item: 0, section: 0)]
+            collectionView.scrollToItems(at: [IndexPath(item: 0, section: 0)], scrollPosition: .leadingEdge)
+        }
+    }
+
+    @objc private func scrollBoundsDidChange() {
+        guard targetVisible, hasMoreItems, !isLoadingPage else { return }
+        let visibleMaxX = scrollView.contentView.bounds.maxX
+        let contentWidth = collectionView.bounds.width
+        if contentWidth > 0 && (contentWidth - visibleMaxX) < 520 {
+            loadNextPage()
+        }
+    }
+
+    private func loadNextPage() {
+        guard hasMoreItems, !isLoadingPage else { return }
+        isLoadingPage = true
+        let (kind, pinnedOnly) = currentFilterParams()
+        let nextBatch = ClipboardDatabase.shared.fetchItems(
+            limit: Self.pageSize,
+            offset: items.count,
+            kind: kind,
+            pinnedOnly: pinnedOnly,
+            sourceAppName: selectedSourceApp,
+            search: searchQuery
+        )
+        if nextBatch.isEmpty {
+            hasMoreItems = false
+            isLoadingPage = false
+            return
+        }
+        let startIdx = items.count
+        items.append(contentsOf: nextBatch)
+        hasMoreItems = items.count < totalMatchingCount
+        let newPaths = Set((startIdx..<items.count).map { IndexPath(item: $0, section: 0) })
+        collectionView.insertItems(at: newPaths)
+        isLoadingPage = false
+    }
+
+    private func refreshSourceAppPopup() {
+        let apps = ClipboardDatabase.shared.distinctSourceApps()
+        let current = selectedSourceApp
+        appFilterPopup.removeAllItems()
+        appFilterPopup.addItem(withTitle: L("全部来源", "All Apps"))
+        for app in apps {
+            appFilterPopup.addItem(withTitle: app)
+        }
+        if let current, let idx = apps.firstIndex(of: current) {
+            appFilterPopup.selectItem(at: idx + 1)
+        } else {
+            appFilterPopup.selectItem(at: 0)
+            selectedSourceApp = nil
+        }
+    }
+
+    // MARK: - Actions & Paste
+
+    private func selectedItems() -> [ClipboardItem] {
+        let indices = collectionView.selectionIndexPaths.map(\.item).sorted()
+        return indices.compactMap { items.indices.contains($0) ? items[$0] : nil }
+    }
+
+    private func pasteSelection(asPlainText: Bool = false, copyOnly: Bool = false) {
+        let targets = selectedItems()
+        guard !targets.isEmpty else { return }
+        paste(targets, asPlainText: asPlainText, copyOnly: copyOnly)
+    }
+
+    private func paste(_ targets: [ClipboardItem], asPlainText: Bool = false, copyOnly: Bool = false) {
+        guard !targets.isEmpty else { return }
+        let ok = ClipboardMonitorService.shared.writeToPasteboard(targets, asPlainText: asPlainText)
+        guard ok else { return }
+
+        let shouldDirectPaste = !copyOnly && AppSettings.shared.clipboardDirectPaste
+        let appToActivate = previousApp
+
+        dismiss {
+            guard shouldDirectPaste else { return }
+            guard AXIsProcessTrusted() else { return }
+            if let appToActivate, appToActivate.bundleIdentifier != Bundle.main.bundleIdentifier {
+                appToActivate.activate(options: [])
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
+                ClipboardMonitorService.postCommandV()
+            }
+        }
+    }
+
+    // MARK: - Reuse Finder X Built-in FilePreviewController (Spacebar Preview)
+
+    private func toggleQuickPreview(for item: ClipboardItem? = nil) {
+        guard let target = item ?? selectedItems().first else { return }
+        let urls = previewURLs(for: target)
+        guard !urls.isEmpty else { return }
+        // Activate Finder X briefly so QLPreviewPanel / CodePreviewPanel takes focus cleanly above the drawer
+        NSApp.activate(ignoringOtherApps: true)
+        FilePreviewController.shared.toggle(urls, relativeTo: panel)
+    }
+
+    private func previewURLs(for item: ClipboardItem) -> [URL] {
+        switch item.kind {
+        case .file:
+            let existing = item.resolvedFileURLs().filter { FileManager.default.fileExists(atPath: $0.path) }
+            if !existing.isEmpty { return existing }
+            return writeTempPreviewFile(for: item, text: item.resolvedFileURLs().map(\.path).joined(separator: "\n"), ext: "txt")
+        case .image:
+            if let path = item.filePath, FileManager.default.fileExists(atPath: path) {
+                return [URL(fileURLWithPath: path)]
+            }
+            if let data = item.resolvedData() {
+                return writeTempPreviewData(for: item, data: data, ext: "png")
+            }
+            return []
+        case .richText:
+            if item.storageKind == .file, let path = item.filePath, FileManager.default.fileExists(atPath: path) {
+                return [URL(fileURLWithPath: path)]
+            }
+            if let data = item.resolvedData(), item.pasteboardType == .rtf {
+                return writeTempPreviewData(for: item, data: data, ext: "rtf")
+            }
+            return writeTempPreviewFile(for: item, text: item.resolvedPlainText(), ext: "txt")
+        case .text, .link, .color:
+            let text = item.resolvedPlainText()
+            let ext = detectPreviewExtension(for: text)
+            return writeTempPreviewFile(for: item, text: text, ext: ext)
+        }
+    }
+
+    private func detectPreviewExtension(for text: String) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if (trimmed.hasPrefix("{") && trimmed.hasSuffix("}")) || (trimmed.hasPrefix("[") && trimmed.hasSuffix("]")),
+           let data = trimmed.data(using: .utf8),
+           (try? JSONSerialization.jsonObject(with: data)) != nil {
+            return "json"
+        }
+        let lower = trimmed.lowercased()
+        if lower.hasPrefix("<!doctype html") || lower.hasPrefix("<html") {
+            return "html"
+        }
+        if trimmed.hasPrefix("# ") || trimmed.hasPrefix("## ") || trimmed.contains("\n```") {
+            return "md"
+        }
+        return "txt"
+    }
+
+    private func writeTempPreviewFile(for item: ClipboardItem, text: String, ext: String) -> [URL] {
+        guard let data = text.data(using: .utf8) else { return [] }
+        return writeTempPreviewData(for: item, data: data, ext: ext)
+    }
+
+    private func writeTempPreviewData(for item: ClipboardItem, data: Data, ext: String) -> [URL] {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("FinderXClipboardPreview", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let safeApp = item.displayAppName.replacingOccurrences(of: "/", with: "-")
+        let fileURL = dir.appendingPathComponent("\(safeApp)-\(item.contentID.prefix(8)).\(ext)")
+        do {
+            try data.write(to: fileURL, options: .atomic)
+            return [fileURL]
+        } catch {
+            return []
+        }
+    }
+
+    // MARK: - Keyboard Handling
+
+    private func handleKeyEvent(_ event: NSEvent) -> Bool {
+        let flags = event.modifierFlags.intersection([.command, .option, .control, .shift])
+        let keyCode = event.keyCode
+        let chars = event.charactersIgnoringModifiers?.lowercased() ?? ""
+
+        // Escape: clear search or dismiss drawer
+        if keyCode == 53 {
+            if !searchQuery.isEmpty {
+                searchQuery = ""
+                searchField.stringValue = ""
+                reloadItems(selectFirst: true)
+                return true
+            }
+            dismiss()
+            return true
+        }
+
+        // Cmd+F: focus search field
+        if flags == .command && chars == "f" {
+            panel?.makeFirstResponder(searchField)
+            return true
+        }
+
+        // Quick paste modifier + 1...9
+        let quickFlag = AppSettings.shared.clipboardQuickPasteModifier.eventFlag
+        if flags == quickFlag, let digit = Int(chars), (1...9).contains(digit) {
+            let idx = digit - 1
+            if items.indices.contains(idx) {
+                paste([items[idx]], asPlainText: false, copyOnly: false)
+                return true
+            }
+        }
+
+        // If typing in search field, let Enter jump to paste first item
+        let isEditingSearch = (panel?.firstResponder as? NSTextView)?.delegate === searchField
+        if isEditingSearch {
+            if keyCode == 36 || keyCode == 76 { // Return
+                pasteSelection(asPlainText: flags.contains(.shift), copyOnly: false)
+                return true
+            }
+            if keyCode == 125 { // Down arrow -> move focus to cards
+                panel?.makeFirstResponder(collectionView)
+                return true
+            }
+            return false
+        }
+
+        // Navigation & actions when cards focused
+        switch keyCode {
+        case 123: // Left arrow
+            moveSelection(delta: -1)
+            return true
+        case 124: // Right arrow
+            moveSelection(delta: 1)
+            return true
+        case 36, 76: // Return / Enter
+            pasteSelection(asPlainText: flags.contains(.shift), copyOnly: false)
+            return true
+        case 49: // Spacebar -> reuse Finder X built-in FilePreviewController
+            if flags.isEmpty {
+                toggleQuickPreview()
+                return true
+            }
+        case 51, 117: // Delete / Forward delete
+            deleteSelectedItems()
+            return true
+        default:
+            break
+        }
+
+        if flags == .command && chars == "c" {
+            pasteSelection(asPlainText: false, copyOnly: true)
+            return true
+        }
+        if flags == .command && chars == "p" {
+            if let first = selectedItems().first {
+                _ = ClipboardDatabase.shared.togglePin(eventID: first.eventID)
+                reloadItems(selectFirst: false)
+            }
+            return true
+        }
+        return false
+    }
+
+    private func moveSelection(delta: Int) {
+        guard !items.isEmpty else { return }
+        let current = collectionView.selectionIndexPaths.first?.item ?? 0
+        if delta > 0 && hasMoreItems && current >= items.count - 10 {
+            loadNextPage()
+        }
+        let next = max(0, min(items.count - 1, current + delta))
+        let ip = IndexPath(item: next, section: 0)
+        collectionView.selectionIndexPaths = [ip]
+        collectionView.scrollToItems(at: [ip], scrollPosition: .nearestHorizontalEdge)
+    }
+
+    private func deleteSelectedItems() {
+        let targets = selectedItems()
+        guard !targets.isEmpty else { return }
+        for item in targets {
+            ClipboardDatabase.shared.deleteEvent(eventID: item.eventID)
+        }
+        reloadItems(selectFirst: true)
+    }
+
+    private func buildContextMenu(for item: ClipboardItem) -> NSMenu {
+        let menu = NSMenu()
+
+        let previewItem = NSMenuItem(title: L("快速预览 (空格)", "Quick Preview (Space)"), action: #selector(ctxPreview(_:)), keyEquivalent: "")
+        previewItem.target = self
+        previewItem.representedObject = item
+        menu.addItem(previewItem)
+        menu.addItem(.separator())
+
+        let pasteItem = NSMenuItem(title: L("粘贴 (↩)", "Paste (↩)"), action: #selector(ctxPaste(_:)), keyEquivalent: "")
+        pasteItem.target = self
+        pasteItem.representedObject = item
+        menu.addItem(pasteItem)
+
+        let plainItem = NSMenuItem(title: L("粘贴为纯文本 (⇧↩)", "Paste as Plain Text (⇧↩)"), action: #selector(ctxPastePlain(_:)), keyEquivalent: "")
+        plainItem.target = self
+        plainItem.representedObject = item
+        menu.addItem(plainItem)
+
+        let copyItem = NSMenuItem(title: L("仅复制到剪贴板 (⌘C)", "Copy to Clipboard Only (⌘C)"), action: #selector(ctxCopyOnly(_:)), keyEquivalent: "")
+        copyItem.target = self
+        copyItem.representedObject = item
+        menu.addItem(copyItem)
+
+        if item.kind == .image, let ocr = item.ocrText, !ocr.isEmpty {
+            let ocrItem = NSMenuItem(title: L("复制识别文字 (OCR)", "Copy OCR Text"), action: #selector(ctxCopyOCR(_:)), keyEquivalent: "")
+            ocrItem.target = self
+            ocrItem.representedObject = ocr
+            menu.addItem(ocrItem)
+        }
+
+        if item.kind == .file, let firstURL = item.resolvedFileURLs().first {
+            let revealItem = NSMenuItem(title: L("在 Finder X 中定位", "Reveal in Finder X"), action: #selector(ctxRevealInFinderX(_:)), keyEquivalent: "")
+            revealItem.target = self
+            revealItem.representedObject = firstURL
+            menu.addItem(revealItem)
+        }
+
+        menu.addItem(.separator())
+
+        let pinTitle = item.isPinned ? L("取消置顶 (⌘P)", "Unpin (⌘P)") : L("置顶此条目 (⌘P)", "Pin Item (⌘P)")
+        let pinItem = NSMenuItem(title: pinTitle, action: #selector(ctxTogglePin(_:)), keyEquivalent: "")
+        pinItem.target = self
+        pinItem.representedObject = item
+        menu.addItem(pinItem)
+
+        let delItem = NSMenuItem(title: L("删除 (⌫)", "Delete (⌫)"), action: #selector(ctxDelete(_:)), keyEquivalent: "")
+        delItem.target = self
+        delItem.representedObject = item
+        menu.addItem(delItem)
+
+        return menu
+    }
+
+    @objc private func ctxPreview(_ sender: NSMenuItem) {
+        guard let item = sender.representedObject as? ClipboardItem else { return }
+        toggleQuickPreview(for: item)
+    }
+
+    @objc private func ctxPaste(_ sender: NSMenuItem) {
+        guard let item = sender.representedObject as? ClipboardItem else { return }
+        paste([item], asPlainText: false, copyOnly: false)
+    }
+
+    @objc private func ctxPastePlain(_ sender: NSMenuItem) {
+        guard let item = sender.representedObject as? ClipboardItem else { return }
+        paste([item], asPlainText: true, copyOnly: false)
+    }
+
+    @objc private func ctxCopyOnly(_ sender: NSMenuItem) {
+        guard let item = sender.representedObject as? ClipboardItem else { return }
+        paste([item], asPlainText: false, copyOnly: true)
+    }
+
+    @objc private func ctxCopyOCR(_ sender: NSMenuItem) {
+        guard let text = sender.representedObject as? String else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        dismiss()
+    }
+
+    @objc private func ctxRevealInFinderX(_ sender: NSMenuItem) {
+        guard let url = sender.representedObject as? URL else { return }
+        dismiss { [weak self] in
+            self?.onRevealFileInFinderX?(url.deletingLastPathComponent(), [url])
+        }
+    }
+
+    @objc private func ctxTogglePin(_ sender: NSMenuItem) {
+        guard let item = sender.representedObject as? ClipboardItem else { return }
+        _ = ClipboardDatabase.shared.togglePin(eventID: item.eventID)
+        reloadItems(selectFirst: false)
+    }
+
+    @objc private func ctxDelete(_ sender: NSMenuItem) {
+        guard let item = sender.representedObject as? ClipboardItem else { return }
+        ClipboardDatabase.shared.deleteEvent(eventID: item.eventID)
+        reloadItems(selectFirst: true)
+    }
+
+    // MARK: - Header Controls
+
+    @objc private func filterPillClicked(_ sender: SpacePillButton) {
+        selectedFilterTag = sender.tag
+        for (tag, btn) in filterButtons {
+            btn.tone = (tag == selectedFilterTag) ? .accent : .subtle
+        }
+        reloadItems(selectFirst: true)
+    }
+
+    @objc private func appFilterChanged() {
+        let idx = appFilterPopup.indexOfSelectedItem
+        selectedSourceApp = idx <= 0 ? nil : appFilterPopup.titleOfSelectedItem
+        reloadItems(selectFirst: true)
+    }
+
+    @objc private func searchChanged() {
+        searchQuery = searchField.stringValue
+        reloadItems(selectFirst: true)
+    }
+
+    @objc private func togglePinDrawerClicked() {
+        isDrawerPinned.toggle()
+        pinDrawerButton.title = isDrawerPinned ? L("已固定", "Pinned") : L("固定", "Pin")
+        pinDrawerButton.setSymbol(isDrawerPinned ? "pin.fill" : "pin")
+        pinDrawerButton.tone = isDrawerPinned ? .accent : .subtle
+    }
+
+    @objc private func settingsClicked() {
+        dismiss {
+            SettingsWindowController.shared.showClipboardSettings()
+        }
+    }
+
+    @objc private func closeClicked() {
+        dismiss()
+    }
+
+    @objc private func historyDidChange() {
+        guard targetVisible else { return }
+        reloadItems(selectFirst: false)
+    }
+
+    @objc private func settingsDidChange() {
+        glassBackdrop?.applyCurrentSettings()
+        panel?.sharingType = AppSettings.shared.clipboardShowDuringScreenShare ? .readOnly : .none
+        if targetVisible {
+            collectionView.reloadData()
+        }
+    }
+
+    // MARK: - Outside Click Dismiss
+
+    private func installOutsideClickMonitor() {
+        removeOutsideClickMonitor()
+        outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.targetVisible, !self.isDrawerPinned, let panel = self.panel else { return }
+                // Do not auto-dismiss while macOS native screenshot UI is active
+                if !NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.screencaptureui").isEmpty {
+                    return
+                }
+                let pt = NSEvent.mouseLocation
+                if panel.frame.contains(pt) { return }
+                // Do not dismiss when interacting with Finder X's preview window
+                for win in NSApp.windows where win.isVisible && FilePreviewController.shared.isPreviewWindow(win, openedFrom: panel) {
+                    if win.frame.contains(pt) { return }
+                }
+                if QLPreviewPanel.sharedPreviewPanelExists(),
+                   let ql = QLPreviewPanel.shared(),
+                   ql.isVisible,
+                   ql.frame.contains(pt) {
+                    return
+                }
+                self.dismiss()
+            }
+        }
+    }
+
+    private func removeOutsideClickMonitor() {
+        if let m = outsideClickMonitor {
+            NSEvent.removeMonitor(m)
+            outsideClickMonitor = nil
+        }
+    }
+
+    // MARK: - NSCollectionViewDataSource
+
+    func collectionView(_ collectionView: NSCollectionView, numberOfItemsInSection section: Int) -> Int {
+        items.count
+    }
+
+    func collectionView(_ collectionView: NSCollectionView, itemForRepresentedObjectAt indexPath: IndexPath) -> NSCollectionViewItem {
+        let cell = collectionView.makeItem(withIdentifier: ClipboardCardItem.reuseID, for: indexPath) as! ClipboardCardItem
+        let item = items[indexPath.item]
+        cell.configure(with: item, index: indexPath.item, quickModifier: AppSettings.shared.clipboardQuickPasteModifier)
+        cell.onDoubleClick = { [weak self] in
+            self?.paste([item], asPlainText: false, copyOnly: false)
+        }
+        cell.onTogglePin = { [weak self] in
+            _ = ClipboardDatabase.shared.togglePin(eventID: item.eventID)
+            self?.reloadItems(selectFirst: false)
+        }
+        cell.onContextMenu = { [weak self] _ in
+            self?.buildContextMenu(for: item)
+        }
+        return cell
+    }
+}

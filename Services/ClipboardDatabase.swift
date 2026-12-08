@@ -1,0 +1,577 @@
+import CryptoKit
+import Foundation
+import SQLite3
+
+/// Pure native SQLite3 persistence for Finder X Clipboard History.
+/// Uses the two-table ContentCore design (`contents` deduplicated by SHA-256 hash + `content_events` per copy).
+final class ClipboardDatabase: @unchecked Sendable {
+    static let shared = ClipboardDatabase()
+
+    private let queue = DispatchQueue(label: "com.local.FinderX.clipboard.db", qos: .userInitiated)
+    private var db: OpaquePointer?
+
+    private static let inlineMaxBytes = 64 * 1024
+    private static let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+
+    let storageDirectory: URL
+    let contentsDirectory: URL
+    let databaseURL: URL
+
+    struct CapturePayload: Sendable {
+        let uniqueHash: String
+        let kind: ClipboardContentKind
+        let pasteboardTypeRaw: String
+        let rawData: Data
+        let inlineText: String?
+        let previewText: String
+        let lineCount: Int
+        let sourceAppName: String
+        let sourceBundleID: String
+        let sourceAppPath: String
+        let fileExtension: String?
+    }
+
+    private init() {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support")
+        self.storageDirectory = appSupport.appendingPathComponent("FinderX/Clipboard", isDirectory: true)
+        self.contentsDirectory = storageDirectory.appendingPathComponent("contents", isDirectory: true)
+        self.databaseURL = storageDirectory.appendingPathComponent("clipboard.sqlite3")
+
+        queue.sync {
+            openAndMigrate()
+        }
+    }
+
+    deinit {
+        if let db {
+            sqlite3_close(db)
+        }
+    }
+
+    // MARK: - Open & Schema Migration
+
+    private func openAndMigrate() {
+        let fm = FileManager.default
+        try? fm.createDirectory(at: storageDirectory, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: contentsDirectory, withIntermediateDirectories: true)
+
+        var handle: OpaquePointer?
+        let flags = SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX
+        guard sqlite3_open_v2(databaseURL.path, &handle, flags, nil) == SQLITE_OK, let handle else {
+            if let handle { sqlite3_close(handle) }
+            return
+        }
+        self.db = handle
+
+        execute("PRAGMA journal_mode = WAL;")
+        execute("PRAGMA synchronous = NORMAL;")
+        execute("PRAGMA foreign_keys = ON;")
+
+        execute("""
+        CREATE TABLE IF NOT EXISTS contents (
+            id TEXT PRIMARY KEY,
+            unique_hash TEXT NOT NULL UNIQUE,
+            kind TEXT NOT NULL,
+            pasteboard_type TEXT NOT NULL,
+            storage_kind TEXT NOT NULL,
+            inline_text TEXT,
+            file_path TEXT,
+            preview_text TEXT NOT NULL,
+            ocr_text TEXT,
+            byte_size INTEGER NOT NULL DEFAULT 0,
+            line_count INTEGER NOT NULL DEFAULT 1,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        );
+        """)
+
+        execute("""
+        CREATE TABLE IF NOT EXISTS content_events (
+            id TEXT PRIMARY KEY,
+            content_id TEXT NOT NULL,
+            source_app_name TEXT NOT NULL DEFAULT '',
+            source_bundle_id TEXT NOT NULL DEFAULT '',
+            source_app_path TEXT NOT NULL DEFAULT '',
+            created_at INTEGER NOT NULL,
+            pinned INTEGER NOT NULL DEFAULT 0,
+            category_tag TEXT NOT NULL DEFAULT '',
+            FOREIGN KEY(content_id) REFERENCES contents(id) ON DELETE CASCADE
+        );
+        """)
+
+        execute("CREATE INDEX IF NOT EXISTS idx_events_created ON content_events(created_at DESC);")
+        execute("CREATE INDEX IF NOT EXISTS idx_events_pinned_created ON content_events(pinned DESC, created_at DESC);")
+        execute("CREATE INDEX IF NOT EXISTS idx_contents_hash ON contents(unique_hash);")
+    }
+
+    @discardableResult
+    private func execute(_ sql: String) -> Bool {
+        guard let db else { return false }
+        return sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK
+    }
+
+    // MARK: - Write Operations
+
+    /// Inserts a newly captured clipboard event. Deduplicates `contents` by `uniqueHash`.
+    /// Returns `(eventID, contentID, needsOCR, savedFilePath)` if inserted.
+    func insertCapture(_ payload: CapturePayload) -> (eventID: String, contentID: String, savedFilePath: String?)? {
+        queue.sync {
+            guard let db else { return nil }
+            let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+
+            var contentID: String?
+            var savedFilePath: String?
+
+            // 1. Check if content with identical hash already exists
+            let findSQL = "SELECT id, file_path FROM contents WHERE unique_hash = ? LIMIT 1;"
+            var findStmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, findSQL, -1, &findStmt, nil) == SQLITE_OK {
+                sqlite3_bind_text(findStmt, 1, payload.uniqueHash, -1, Self.sqliteTransient)
+                if sqlite3_step(findStmt) == SQLITE_ROW {
+                    contentID = readString(findStmt, col: 0)
+                    savedFilePath = readOptionalString(findStmt, col: 1)
+                }
+            }
+            sqlite3_finalize(findStmt)
+
+            if let existingID = contentID {
+                let updSQL = "UPDATE contents SET updated_at = ? WHERE id = ?;"
+                var updStmt: OpaquePointer?
+                if sqlite3_prepare_v2(db, updSQL, -1, &updStmt, nil) == SQLITE_OK {
+                    sqlite3_bind_int64(updStmt, 1, nowMs)
+                    sqlite3_bind_text(updStmt, 2, existingID, -1, Self.sqliteTransient)
+                    sqlite3_step(updStmt)
+                }
+                sqlite3_finalize(updStmt)
+            } else {
+                let newContentID = UUID().uuidString
+                let isFileBacked = (payload.kind == .image) || (payload.rawData.count > Self.inlineMaxBytes)
+                let storageKind: ClipboardStorageKind = isFileBacked ? .file : .inline
+                var filePath: String?
+                var inlineText: String?
+
+                if isFileBacked {
+                    let ext = payload.fileExtension ?? (payload.kind == .image ? "png" : "dat")
+                    let dest = contentsDirectory.appendingPathComponent("\(newContentID).\(ext)")
+                    do {
+                        try payload.rawData.write(to: dest, options: .atomic)
+                        filePath = dest.path
+                        savedFilePath = dest.path
+                    } catch {
+                        return nil
+                    }
+                } else {
+                    inlineText = payload.inlineText
+                }
+
+                let insContentSQL = """
+                INSERT INTO contents (
+                    id, unique_hash, kind, pasteboard_type, storage_kind,
+                    inline_text, file_path, preview_text, ocr_text,
+                    byte_size, line_count, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?);
+                """
+                var stmt: OpaquePointer?
+                if sqlite3_prepare_v2(db, insContentSQL, -1, &stmt, nil) == SQLITE_OK {
+                    sqlite3_bind_text(stmt, 1, newContentID, -1, Self.sqliteTransient)
+                    sqlite3_bind_text(stmt, 2, payload.uniqueHash, -1, Self.sqliteTransient)
+                    sqlite3_bind_text(stmt, 3, payload.kind.rawValue, -1, Self.sqliteTransient)
+                    sqlite3_bind_text(stmt, 4, payload.pasteboardTypeRaw, -1, Self.sqliteTransient)
+                    sqlite3_bind_text(stmt, 5, storageKind.rawValue, -1, Self.sqliteTransient)
+                    bindOptionalText(stmt, index: 6, value: inlineText)
+                    bindOptionalText(stmt, index: 7, value: filePath)
+                    sqlite3_bind_text(stmt, 8, payload.previewText, -1, Self.sqliteTransient)
+                    sqlite3_bind_int64(stmt, 9, Int64(payload.rawData.count))
+                    sqlite3_bind_int64(stmt, 10, Int64(max(1, payload.lineCount)))
+                    sqlite3_bind_int64(stmt, 11, nowMs)
+                    sqlite3_bind_int64(stmt, 12, nowMs)
+                    if sqlite3_step(stmt) == SQLITE_DONE {
+                        contentID = newContentID
+                    }
+                }
+                sqlite3_finalize(stmt)
+            }
+
+            guard let finalContentID = contentID else { return nil }
+
+            // Avoid duplicate back-to-back events with same content within 1.5s
+            let dupSQL = "SELECT id, content_id, created_at FROM content_events ORDER BY created_at DESC LIMIT 1;"
+            var dupStmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, dupSQL, -1, &dupStmt, nil) == SQLITE_OK {
+                if sqlite3_step(dupStmt) == SQLITE_ROW {
+                    let lastCID = readString(dupStmt, col: 1)
+                    let lastTs = sqlite3_column_int64(dupStmt, 2)
+                    if lastCID == finalContentID && abs(nowMs - lastTs) < 1500 {
+                        sqlite3_finalize(dupStmt)
+                        return nil
+                    }
+                }
+            }
+            sqlite3_finalize(dupStmt)
+
+            // 2. Insert new event row
+            let eventID = UUID().uuidString
+            let insEventSQL = """
+            INSERT INTO content_events (
+                id, content_id, source_app_name, source_bundle_id, source_app_path, created_at, pinned, category_tag
+            ) VALUES (?, ?, ?, ?, ?, ?, 0, '');
+            """
+            var evStmt: OpaquePointer?
+            var ok = false
+            if sqlite3_prepare_v2(db, insEventSQL, -1, &evStmt, nil) == SQLITE_OK {
+                sqlite3_bind_text(evStmt, 1, eventID, -1, Self.sqliteTransient)
+                sqlite3_bind_text(evStmt, 2, finalContentID, -1, Self.sqliteTransient)
+                sqlite3_bind_text(evStmt, 3, payload.sourceAppName, -1, Self.sqliteTransient)
+                sqlite3_bind_text(evStmt, 4, payload.sourceBundleID, -1, Self.sqliteTransient)
+                sqlite3_bind_text(evStmt, 5, payload.sourceAppPath, -1, Self.sqliteTransient)
+                sqlite3_bind_int64(evStmt, 6, nowMs)
+                ok = (sqlite3_step(evStmt) == SQLITE_DONE)
+            }
+            sqlite3_finalize(evStmt)
+            return ok ? (eventID, finalContentID, savedFilePath) : nil
+        }
+    }
+
+    func updateOCRText(contentID: String, ocrText: String) {
+        queue.async { [weak self] in
+            guard let self, let db = self.db else { return }
+            let sql = "UPDATE contents SET ocr_text = ? WHERE id = ?;"
+            var stmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+                sqlite3_bind_text(stmt, 1, ocrText, -1, Self.sqliteTransient)
+                sqlite3_bind_text(stmt, 2, contentID, -1, Self.sqliteTransient)
+                sqlite3_step(stmt)
+            }
+            sqlite3_finalize(stmt)
+        }
+    }
+
+    func togglePin(eventID: String) -> Bool {
+        queue.sync {
+            guard let db else { return false }
+            let sql = "UPDATE content_events SET pinned = CASE WHEN pinned = 1 THEN 0 ELSE 1 END WHERE id = ?;"
+            var stmt: OpaquePointer?
+            var changed = false
+            if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+                sqlite3_bind_text(stmt, 1, eventID, -1, Self.sqliteTransient)
+                changed = (sqlite3_step(stmt) == SQLITE_DONE)
+            }
+            sqlite3_finalize(stmt)
+            return changed
+        }
+    }
+
+    func bumpEventToTop(eventID: String) {
+        queue.sync {
+            guard let db else { return }
+            let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+            let sql = "UPDATE content_events SET created_at = ? WHERE id = ?;"
+            var stmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+                sqlite3_bind_int64(stmt, 1, nowMs)
+                sqlite3_bind_text(stmt, 2, eventID, -1, Self.sqliteTransient)
+                sqlite3_step(stmt)
+            }
+            sqlite3_finalize(stmt)
+        }
+    }
+
+    func deleteEvent(eventID: String) {
+        queue.sync {
+            guard let db else { return }
+            let sql = "DELETE FROM content_events WHERE id = ?;"
+            var stmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+                sqlite3_bind_text(stmt, 1, eventID, -1, Self.sqliteTransient)
+                sqlite3_step(stmt)
+            }
+            sqlite3_finalize(stmt)
+            cleanupOrphanContentsLocked()
+        }
+    }
+
+    func pruneExpired(retentionDays: Int) {
+        guard retentionDays > 0 else { return }
+        queue.sync {
+            guard let db else { return }
+            let cutoffMs = Int64(Date().addingTimeInterval(-Double(retentionDays) * 86400).timeIntervalSince1970 * 1000)
+            // Preserve pinned items across automatic retention cleanup
+            let sql = "DELETE FROM content_events WHERE pinned = 0 AND created_at < ?;"
+            var stmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+                sqlite3_bind_int64(stmt, 1, cutoffMs)
+                sqlite3_step(stmt)
+            }
+            sqlite3_finalize(stmt)
+            cleanupOrphanContentsLocked()
+        }
+    }
+
+    func clearAll(keepPinned: Bool = false) {
+        queue.sync {
+            guard db != nil else { return }
+            if keepPinned {
+                execute("DELETE FROM content_events WHERE pinned = 0;")
+                cleanupOrphanContentsLocked()
+            } else {
+                execute("DELETE FROM content_events;")
+                execute("DELETE FROM contents;")
+                if let files = try? FileManager.default.contentsOfDirectory(at: contentsDirectory, includingPropertiesForKeys: nil) {
+                    for f in files {
+                        try? FileManager.default.removeItem(at: f)
+                    }
+                }
+            }
+            execute("VACUUM;")
+        }
+    }
+
+    private func cleanupOrphanContentsLocked() {
+        guard let db else { return }
+        // Collect file paths of unreferenced contents first
+        let selectSQL = """
+        SELECT id, file_path FROM contents
+        WHERE id NOT IN (SELECT DISTINCT content_id FROM content_events);
+        """
+        var stmt: OpaquePointer?
+        var pathsToRemove: [String] = []
+        if sqlite3_prepare_v2(db, selectSQL, -1, &stmt, nil) == SQLITE_OK {
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                if let p = readOptionalString(stmt, col: 1), !p.isEmpty {
+                    pathsToRemove.append(p)
+                }
+            }
+        }
+        sqlite3_finalize(stmt)
+
+        execute("DELETE FROM contents WHERE id NOT IN (SELECT DISTINCT content_id FROM content_events);")
+        for path in pathsToRemove {
+            try? FileManager.default.removeItem(atPath: path)
+        }
+    }
+
+    // MARK: - Queries
+
+    private func buildFilterClause(
+        kind: ClipboardContentKind?,
+        pinnedOnly: Bool,
+        sourceAppName: String?,
+        search: String?
+    ) -> (whereClause: String, bindings: [String]) {
+        var clauses: [String] = []
+        var bindings: [String] = []
+
+        if let kind {
+            if kind == .text {
+                clauses.append("(c.kind = 'text' OR c.kind = 'richText')")
+            } else {
+                clauses.append("c.kind = ?")
+                bindings.append(kind.rawValue)
+            }
+        }
+        if pinnedOnly {
+            clauses.append("e.pinned = 1")
+        }
+        if let sourceAppName, !sourceAppName.isEmpty {
+            clauses.append("e.source_app_name = ?")
+            bindings.append(sourceAppName)
+        }
+        if let search = search?.trimmingCharacters(in: .whitespacesAndNewlines), !search.isEmpty {
+            let pattern = "%\(search)%"
+            clauses.append("(c.preview_text LIKE ? COLLATE NOCASE OR c.inline_text LIKE ? COLLATE NOCASE OR c.ocr_text LIKE ? COLLATE NOCASE OR e.source_app_name LIKE ? COLLATE NOCASE)")
+            bindings.append(contentsOf: [pattern, pattern, pattern, pattern])
+        }
+
+        let whereClause = clauses.isEmpty ? "" : "WHERE " + clauses.joined(separator: " AND ")
+        return (whereClause, bindings)
+    }
+
+    func countItems(
+        kind: ClipboardContentKind? = nil,
+        pinnedOnly: Bool = false,
+        sourceAppName: String? = nil,
+        search: String? = nil
+    ) -> Int {
+        queue.sync {
+            guard let db else { return 0 }
+            let (whereClause, bindings) = buildFilterClause(kind: kind, pinnedOnly: pinnedOnly, sourceAppName: sourceAppName, search: search)
+            let sql = """
+            SELECT COUNT(*)
+            FROM content_events e
+            INNER JOIN contents c ON e.content_id = c.id
+            \(whereClause);
+            """
+            var stmt: OpaquePointer?
+            var total = 0
+            if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+                for (idx, val) in bindings.enumerated() {
+                    sqlite3_bind_text(stmt, Int32(idx + 1), val, -1, Self.sqliteTransient)
+                }
+                if sqlite3_step(stmt) == SQLITE_ROW {
+                    total = Int(sqlite3_column_int64(stmt, 0))
+                }
+            }
+            sqlite3_finalize(stmt)
+            return total
+        }
+    }
+
+    func fetchItems(
+        limit: Int = 80,
+        offset: Int = 0,
+        kind: ClipboardContentKind? = nil,
+        pinnedOnly: Bool = false,
+        sourceAppName: String? = nil,
+        search: String? = nil
+    ) -> [ClipboardItem] {
+        queue.sync {
+            guard let db else { return [] }
+            let (whereClause, bindings) = buildFilterClause(kind: kind, pinnedOnly: pinnedOnly, sourceAppName: sourceAppName, search: search)
+            let sql = """
+            SELECT
+                e.id, c.id, c.unique_hash, c.kind, c.pasteboard_type, c.storage_kind,
+                c.inline_text, c.file_path, c.preview_text, c.ocr_text,
+                c.byte_size, c.line_count,
+                e.source_app_name, e.source_bundle_id, e.source_app_path,
+                e.created_at, e.pinned, e.category_tag
+            FROM content_events e
+            INNER JOIN contents c ON e.content_id = c.id
+            \(whereClause)
+            ORDER BY e.pinned DESC, e.created_at DESC
+            LIMIT ? OFFSET ?;
+            """
+
+            var stmt: OpaquePointer?
+            var items: [ClipboardItem] = []
+            if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+                for (idx, val) in bindings.enumerated() {
+                    sqlite3_bind_text(stmt, Int32(idx + 1), val, -1, Self.sqliteTransient)
+                }
+                sqlite3_bind_int(stmt, Int32(bindings.count + 1), Int32(limit))
+                sqlite3_bind_int(stmt, Int32(bindings.count + 2), Int32(max(0, offset)))
+
+                while sqlite3_step(stmt) == SQLITE_ROW {
+                    let eventID = readString(stmt, col: 0)
+                    let contentID = readString(stmt, col: 1)
+                    let uniqueHash = readString(stmt, col: 2)
+                    let kindRaw = readString(stmt, col: 3)
+                    let pbTypeRaw = readString(stmt, col: 4)
+                    let storageRaw = readString(stmt, col: 5)
+                    let inlineText = readOptionalString(stmt, col: 6)
+                    let filePath = readOptionalString(stmt, col: 7)
+                    let previewText = readString(stmt, col: 8)
+                    let ocrText = readOptionalString(stmt, col: 9)
+                    let byteSize = Int(sqlite3_column_int64(stmt, 10))
+                    let lineCount = Int(sqlite3_column_int64(stmt, 11))
+                    let sourceAppName = readString(stmt, col: 12)
+                    let sourceBundleID = readString(stmt, col: 13)
+                    let sourceAppPath = readString(stmt, col: 14)
+                    let createdMs = sqlite3_column_int64(stmt, 15)
+                    let pinned = sqlite3_column_int(stmt, 16) != 0
+                    let categoryTag = readString(stmt, col: 17)
+
+                    let item = ClipboardItem(
+                        eventID: eventID,
+                        contentID: contentID,
+                        uniqueHash: uniqueHash,
+                        kind: ClipboardContentKind(rawValue: kindRaw) ?? .text,
+                        pasteboardTypeRaw: pbTypeRaw,
+                        storageKind: ClipboardStorageKind(rawValue: storageRaw) ?? .inline,
+                        inlineText: inlineText,
+                        filePath: filePath,
+                        previewText: previewText,
+                        ocrText: ocrText,
+                        byteSize: byteSize,
+                        lineCount: lineCount,
+                        sourceAppName: sourceAppName,
+                        sourceBundleID: sourceBundleID,
+                        sourceAppPath: sourceAppPath,
+                        createdAt: Date(timeIntervalSince1970: Double(createdMs) / 1000.0),
+                        isPinned: pinned,
+                        categoryTag: categoryTag
+                    )
+                    items.append(item)
+                }
+            }
+            sqlite3_finalize(stmt)
+            return items
+        }
+    }
+
+    func distinctSourceApps() -> [String] {
+        queue.sync {
+            guard let db else { return [] }
+            let sql = """
+            SELECT source_app_name, COUNT(*) as cnt
+            FROM content_events
+            WHERE source_app_name != ''
+            GROUP BY source_app_name
+            ORDER BY cnt DESC
+            LIMIT 24;
+            """
+            var stmt: OpaquePointer?
+            var apps: [String] = []
+            if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+                while sqlite3_step(stmt) == SQLITE_ROW {
+                    let name = readString(stmt, col: 0)
+                    if !name.isEmpty { apps.append(name) }
+                }
+            }
+            sqlite3_finalize(stmt)
+            return apps
+        }
+    }
+
+    func storageStats() -> (itemCount: Int, diskBytes: Int64) {
+        queue.sync {
+            var count = 0
+            if let db {
+                var stmt: OpaquePointer?
+                if sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM content_events;", -1, &stmt, nil) == SQLITE_OK {
+                    if sqlite3_step(stmt) == SQLITE_ROW {
+                        count = Int(sqlite3_column_int64(stmt, 0))
+                    }
+                }
+                sqlite3_finalize(stmt)
+            }
+
+            var totalBytes: Int64 = 0
+            let fm = FileManager.default
+            if let enumerator = fm.enumerator(at: storageDirectory, includingPropertiesForKeys: [.fileSizeKey], options: [.skipsHiddenFiles]) {
+                for case let url as URL in enumerator {
+                    if let sz = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize {
+                        totalBytes += Int64(sz)
+                    }
+                }
+            }
+            return (count, totalBytes)
+        }
+    }
+
+    // MARK: - Helpers
+
+    static func sha256Hex(_ data: Data) -> String {
+        let digest = SHA256.hash(data: data)
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func bindOptionalText(_ stmt: OpaquePointer?, index: Int32, value: String?) {
+        if let value {
+            sqlite3_bind_text(stmt, index, value, -1, Self.sqliteTransient)
+        } else {
+            sqlite3_bind_null(stmt, index)
+        }
+    }
+
+    private func readString(_ stmt: OpaquePointer?, col: Int32) -> String {
+        guard let cStr = sqlite3_column_text(stmt, col) else { return "" }
+        return String(cString: cStr)
+    }
+
+    private func readOptionalString(_ stmt: OpaquePointer?, col: Int32) -> String? {
+        guard sqlite3_column_type(stmt, col) != SQLITE_NULL,
+              let cStr = sqlite3_column_text(stmt, col) else { return nil }
+        return String(cString: cStr)
+    }
+}

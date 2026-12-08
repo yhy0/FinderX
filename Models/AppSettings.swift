@@ -189,6 +189,18 @@ final class AppSettings {
         static let desktopBoxWidgetOrigin = "FinderX.desktopBoxWidgetOrigin"
         static let desktopBoxDirectoryPath = "FinderX.desktopBoxDirectoryPath"
         static let hideNativeDesktopIcons = "FinderX.hideNativeDesktopIcons"
+        static let clipboardEnabled = "FinderX.clipboardEnabled"
+        static let clipboardDirectPaste = "FinderX.clipboardDirectPaste"
+        static let clipboardPasteAsPlainText = "FinderX.clipboardPasteAsPlainText"
+        static let clipboardRemoveTrailingNewline = "FinderX.clipboardRemoveTrailingNewline"
+        static let clipboardRetentionDays = "FinderX.clipboardRetentionDays"
+        static let clipboardIgnoreSensitive = "FinderX.clipboardIgnoreSensitive"
+        static let clipboardIgnoreEphemeral = "FinderX.clipboardIgnoreEphemeral"
+        static let clipboardShowDuringScreenShare = "FinderX.clipboardShowDuringScreenShare"
+        static let clipboardSoundEnabled = "FinderX.clipboardSoundEnabled"
+        static let clipboardQuickPasteModifier = "FinderX.clipboardQuickPasteModifier"
+        static let clipboardHotKey = "FinderX.clipboardHotKey"
+        static let clipboardIgnoredApps = "FinderX.clipboardIgnoredApps"
     }
 
     private init() {
@@ -226,7 +238,17 @@ final class AppSettings {
             Keys.showSystemMonitorWidget: true,
             Keys.showDesktopBoxWidget: true,
             Keys.desktopWidgetsLocked: false,
-            Keys.hideNativeDesktopIcons: false
+            Keys.hideNativeDesktopIcons: false,
+            Keys.clipboardEnabled: true,
+            Keys.clipboardDirectPaste: true,
+            Keys.clipboardPasteAsPlainText: false,
+            Keys.clipboardRemoveTrailingNewline: false,
+            Keys.clipboardRetentionDays: 30,
+            Keys.clipboardIgnoreSensitive: true,
+            Keys.clipboardIgnoreEphemeral: true,
+            Keys.clipboardShowDuringScreenShare: true,
+            Keys.clipboardSoundEnabled: false,
+            Keys.clipboardQuickPasteModifier: 0
         ])
     }
 
@@ -544,6 +566,123 @@ final class AppSettings {
         defaults.removeObject(forKey: Keys.systemMonitorWidgetOrigin)
         defaults.removeObject(forKey: Keys.desktopBoxWidgetOrigin)
         notifyChanged()
+    }
+
+    // MARK: - Clipboard History Settings
+
+    var clipboardEnabled: Bool {
+        get { defaults.bool(forKey: Keys.clipboardEnabled) }
+        set {
+            defaults.set(newValue, forKey: Keys.clipboardEnabled)
+            notifyChanged()
+        }
+    }
+
+    var clipboardDirectPaste: Bool {
+        get { defaults.bool(forKey: Keys.clipboardDirectPaste) }
+        set {
+            defaults.set(newValue, forKey: Keys.clipboardDirectPaste)
+            notifyChanged()
+        }
+    }
+
+    var clipboardPasteAsPlainText: Bool {
+        get { defaults.bool(forKey: Keys.clipboardPasteAsPlainText) }
+        set {
+            defaults.set(newValue, forKey: Keys.clipboardPasteAsPlainText)
+            notifyChanged()
+        }
+    }
+
+    var clipboardRemoveTrailingNewline: Bool {
+        get { defaults.bool(forKey: Keys.clipboardRemoveTrailingNewline) }
+        set {
+            defaults.set(newValue, forKey: Keys.clipboardRemoveTrailingNewline)
+            notifyChanged()
+        }
+    }
+
+    var clipboardRetentionDays: Int {
+        get {
+            guard defaults.object(forKey: Keys.clipboardRetentionDays) != nil else { return 30 }
+            return max(0, defaults.integer(forKey: Keys.clipboardRetentionDays))
+        }
+        set {
+            defaults.set(max(0, newValue), forKey: Keys.clipboardRetentionDays)
+            notifyChanged()
+        }
+    }
+
+    var clipboardIgnoreSensitive: Bool {
+        get { defaults.bool(forKey: Keys.clipboardIgnoreSensitive) }
+        set {
+            defaults.set(newValue, forKey: Keys.clipboardIgnoreSensitive)
+            notifyChanged()
+        }
+    }
+
+    var clipboardIgnoreEphemeral: Bool {
+        get { defaults.bool(forKey: Keys.clipboardIgnoreEphemeral) }
+        set {
+            defaults.set(newValue, forKey: Keys.clipboardIgnoreEphemeral)
+            notifyChanged()
+        }
+    }
+
+    var clipboardShowDuringScreenShare: Bool {
+        get { defaults.bool(forKey: Keys.clipboardShowDuringScreenShare) }
+        set {
+            defaults.set(newValue, forKey: Keys.clipboardShowDuringScreenShare)
+            notifyChanged()
+        }
+    }
+
+    var clipboardSoundEnabled: Bool {
+        get { defaults.bool(forKey: Keys.clipboardSoundEnabled) }
+        set {
+            defaults.set(newValue, forKey: Keys.clipboardSoundEnabled)
+            notifyChanged()
+        }
+    }
+
+    var clipboardQuickPasteModifier: ClipboardQuickPasteModifier {
+        get { ClipboardQuickPasteModifier(rawValue: defaults.integer(forKey: Keys.clipboardQuickPasteModifier)) ?? .command }
+        set {
+            defaults.set(newValue.rawValue, forKey: Keys.clipboardQuickPasteModifier)
+            notifyChanged()
+        }
+    }
+
+    var clipboardHotKey: ClipboardShortcut {
+        get {
+            guard let data = defaults.data(forKey: Keys.clipboardHotKey),
+                  let decoded = try? JSONDecoder().decode(ClipboardShortcut.self, from: data) else {
+                return .defaultDrawerShortcut
+            }
+            return decoded
+        }
+        set {
+            if let data = try? JSONEncoder().encode(newValue) {
+                defaults.set(data, forKey: Keys.clipboardHotKey)
+            }
+            notifyChanged()
+        }
+    }
+
+    var clipboardIgnoredApps: [ClipboardIgnoredApp] {
+        get {
+            guard let data = defaults.data(forKey: Keys.clipboardIgnoredApps),
+                  let decoded = try? JSONDecoder().decode([ClipboardIgnoredApp].self, from: data) else {
+                return ClipboardIgnoredApp.defaultApps
+            }
+            return decoded
+        }
+        set {
+            if let data = try? JSONEncoder().encode(newValue) {
+                defaults.set(data, forKey: Keys.clipboardIgnoredApps)
+            }
+            notifyChanged()
+        }
     }
 
     var thumbnailItemSize: CGFloat {
