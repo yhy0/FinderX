@@ -190,6 +190,37 @@ struct DiskHealthSnapshot: Equatable {
     }
 }
 
+enum FanControlMode: Int, CaseIterable {
+    case auto = 0
+    case smartCool = 1
+    case maxCool = 2
+
+    var title: String {
+        switch self {
+        case .auto: return L("系统自动", "Auto")
+        case .smartCool: return L("智能控温", "Smart Cool")
+        case .maxCool: return L("强力降温", "Max Cool")
+        }
+    }
+
+    var shortBadge: String {
+        switch self {
+        case .auto: return L("自动", "Auto")
+        case .smartCool: return L("智能控温", "Smart")
+        case .maxCool: return L("强力降温", "Max")
+        }
+    }
+}
+
+struct FanUnitTelemetry: Equatable {
+    let index: Int
+    let actualRPM: Int
+    let minRPM: Int
+    let maxRPM: Int
+    let targetRPM: Int?
+    let hardwareMode: Int32 // 0 = auto, 1 = manual, 3 = system thermalmonitord, -1 = unknown
+}
+
 struct SystemTelemetrySnapshot {
     // Device & Health
     let chipModel: String
@@ -240,8 +271,15 @@ struct SystemTelemetrySnapshot {
     // Thermal & Fan
     let cpuTempCelsius: Double?
     let fanRPM: Int?
+    let fanMinRPM: Int?
     let fanMaxRPM: Int?
     let fanPercent: Int?
+    let fanCount: Int
+    let fans: [FanUnitTelemetry]
+    let fanControlMode: FanControlMode
+    let fanTargetPercent: Int?
+    let fanControlAuthRequired: Bool
+    let fanControlStatusMessage: String?
     let thermalState: ProcessInfo.ThermalState
 
     // Battery & Power
@@ -337,6 +375,7 @@ final class SystemMonitorService {
 
     private let smcReader = AppleSMCReader()
     private let hidThermalReader = AppleSiliconThermalReader()
+    private let fanController = FanControlManager()
     private let cachedChipModel: String
     private let cachedOSVersion: String
     private let cachedCoreCount: Int
@@ -348,6 +387,15 @@ final class SystemMonitorService {
         let v = ProcessInfo.processInfo.operatingSystemVersion
         self.cachedOSVersion = "macOS \(v.majorVersion).\(v.minorVersion)\(v.patchVersion > 0 ? ".\(v.patchVersion)" : "")"
         self.cachedCoreCount = ProcessInfo.processInfo.processorCount
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.fanController.shutdownAndRestoreAuto()
+            }
+        }
     }
 
     @discardableResult
@@ -374,6 +422,25 @@ final class SystemMonitorService {
 
     func refreshDiskHealthNow() {
         refreshDiskHealthAsync()
+    }
+
+    func setFanControlMode(_ mode: FanControlMode) {
+        fanController.setMode(
+            mode,
+            cpuTemp: latest?.cpuTempCelsius,
+            gpuTemp: latest?.gpuTempCelsius,
+            diskTemp: latest?.diskHealth?.temperatureCelsius,
+            thermalState: latest?.thermalState ?? .nominal
+        )
+        sampleNow()
+    }
+
+    func authorizeFanControl() {
+        fanController.authorizeHelper { [weak self] _ in
+            Task { @MainActor in
+                self?.sampleNow()
+            }
+        }
     }
 
     static func terminateProcess(_ process: SystemProcessUsage, force: Bool) {
@@ -455,6 +522,14 @@ final class SystemMonitorService {
             latestDiskHealth = currentHealth.withTemperature(smcDiskTemp)
         }
 
+        fanController.evaluate(
+            hasFans: smc.fanCount > 0,
+            cpuTemp: resolvedCPUTemp,
+            gpuTemp: smc.gpuTempCelsius,
+            diskTemp: smc.diskTempCelsius ?? latestDiskHealth?.temperatureCelsius,
+            thermalState: thermalState
+        )
+
         let health = computeHealthScore(
             cpuPercent: cpu.total,
             memPressure: memPressure,
@@ -510,8 +585,15 @@ final class SystemMonitorService {
             netHistory: netHistory,
             cpuTempCelsius: resolvedCPUTemp,
             fanRPM: smc.fanRPM,
+            fanMinRPM: smc.fanMinRPM,
             fanMaxRPM: smc.fanMaxRPM,
             fanPercent: smc.fanPercent,
+            fanCount: smc.fanCount,
+            fans: smc.fans,
+            fanControlMode: fanController.mode,
+            fanTargetPercent: fanController.targetPercent,
+            fanControlAuthRequired: fanController.authRequired,
+            fanControlStatusMessage: fanController.statusMessage,
             thermalState: thermalState,
             batteryPercent: battery?.percent,
             isCharging: battery?.isCharging ?? false,
@@ -659,8 +741,15 @@ final class SystemMonitorService {
                         netHistory: current.netHistory,
                         cpuTempCelsius: current.cpuTempCelsius,
                         fanRPM: current.fanRPM,
+                        fanMinRPM: current.fanMinRPM,
                         fanMaxRPM: current.fanMaxRPM,
                         fanPercent: current.fanPercent,
+                        fanCount: current.fanCount,
+                        fans: current.fans,
+                        fanControlMode: current.fanControlMode,
+                        fanTargetPercent: current.fanTargetPercent,
+                        fanControlAuthRequired: current.fanControlAuthRequired,
+                        fanControlStatusMessage: current.fanControlStatusMessage,
                         thermalState: current.thermalState,
                         batteryPercent: current.batteryPercent,
                         isCharging: current.isCharging,
@@ -744,8 +833,15 @@ final class SystemMonitorService {
                     netHistory: current.netHistory,
                     cpuTempCelsius: current.cpuTempCelsius,
                     fanRPM: current.fanRPM,
+                    fanMinRPM: current.fanMinRPM,
                     fanMaxRPM: current.fanMaxRPM,
                     fanPercent: current.fanPercent,
+                    fanCount: current.fanCount,
+                    fans: current.fans,
+                    fanControlMode: current.fanControlMode,
+                    fanTargetPercent: current.fanTargetPercent,
+                    fanControlAuthRequired: current.fanControlAuthRequired,
+                    fanControlStatusMessage: current.fanControlStatusMessage,
                     thermalState: current.thermalState,
                     batteryPercent: current.batteryPercent,
                     isCharging: current.isCharging,
@@ -1158,74 +1254,37 @@ final class SystemMonitorService {
     }
 }
 
-// MARK: - Native AppleSMC Reader (M1–M5 + Intel)
+// MARK: - Native AppleSMC Reader (80-byte C ABI Bridge: M1–M5 + Intel)
 
 private final class AppleSMCReader {
     private var connection: io_connect_t = 0
     private var opened = false
 
-    private struct SMCKeyDataVers {
-        var major: UInt8 = 0
-        var minor: UInt8 = 0
-        var build: UInt8 = 0
-        var reserved: UInt8 = 0
-        var release: UInt16 = 0
-    }
-
-    private struct SMCKeyDataPLimit {
-        var version: UInt16 = 0
-        var length: UInt16 = 0
-        var cpuPLimit: UInt32 = 0
-        var gpuPLimit: UInt32 = 0
-        var memPLimit: UInt32 = 0
-    }
-
-    private struct SMCKeyDataKeyInfo {
-        var dataSize: UInt32 = 0
-        var dataType: UInt32 = 0
-        var dataAttributes: UInt8 = 0
-    }
-
-    private typealias SMCBytes = (
-        UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8,
-        UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8,
-        UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8,
-        UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8
-    )
-
-    private struct SMCKeyData {
-        var key: UInt32 = 0
-        var vers = SMCKeyDataVers()
-        var pLimitData = SMCKeyDataPLimit()
-        var keyInfo = SMCKeyDataKeyInfo()
-        var result: UInt8 = 0
-        var status: UInt8 = 0
-        var data8: UInt8 = 0
-        var data32: UInt32 = 0
-        var bytes: SMCBytes = (
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
-        )
-    }
-
     init() {
-        let matching = IOServiceMatching("AppleSMC")
-        let service = IOServiceGetMatchingService(kIOMainPortDefault, matching)
-        guard service != 0 else { return }
-        defer { IOObjectRelease(service) }
-        if IOServiceOpen(service, mach_task_self_, 0, &connection) == kIOReturnSuccess {
-            opened = true
-        }
+        connection = fx_smc_open()
+        opened = (connection != 0)
     }
 
     deinit {
         if opened {
-            IOServiceClose(connection)
+            fx_smc_close(connection)
+            connection = 0
+            opened = false
         }
     }
 
-    func readThermalAndFan() -> (cpuTempCelsius: Double?, gpuTempCelsius: Double?, diskTempCelsius: Double?, fanRPM: Int?, fanMaxRPM: Int?, fanPercent: Int?) {
-        guard opened else { return (nil, nil, nil, nil, nil, nil) }
+    func readThermalAndFan() -> (
+        cpuTempCelsius: Double?,
+        gpuTempCelsius: Double?,
+        diskTempCelsius: Double?,
+        fanRPM: Int?,
+        fanMinRPM: Int?,
+        fanMaxRPM: Int?,
+        fanPercent: Int?,
+        fanCount: Int,
+        fans: [FanUnitTelemetry]
+    ) {
+        guard opened else { return (nil, nil, nil, nil, nil, nil, nil, 0, []) }
 
         let cpuTempKeys = [
             "Tp09", "Tp01", "Tp05", "Tp0D", "Tp0H", "Tp0L", "Tp0P", "Tp0X",
@@ -1261,82 +1320,279 @@ private final class AppleSMCReader {
         }
         let diskTemp: Double? = diskSamples.isEmpty ? nil : (diskSamples.reduce(0, +) / Double(diskSamples.count))
 
-        var fanRPM: Int?
-        var fanMaxRPM: Int?
-        var fanPercent: Int?
-        if let fNum = readNumericKey("FNum"), fNum >= 1 {
-            if let rpm = readNumericKey("F0Ac"), rpm >= 0 && rpm < 12000 {
-                fanRPM = Int(round(rpm))
-                if let mx = readNumericKey("F0Mx"), mx > 500 && mx < 12000 {
-                    fanMaxRPM = Int(round(mx))
-                    fanPercent = min(100, max(0, Int(round(rpm / mx * 100.0))))
-                }
-            } else if let rpm1 = readNumericKey("F1Ac"), rpm1 >= 0 && rpm1 < 12000 {
-                fanRPM = Int(round(rpm1))
-                if let mx = readNumericKey("F1Mx"), mx > 500 && mx < 12000 {
-                    fanMaxRPM = Int(round(mx))
-                    fanPercent = min(100, max(0, Int(round(rpm1 / mx * 100.0))))
-                }
-            }
+        let fanSnap = fx_smc_read_fans(connection)
+        let fanCount = Int(fanSnap.fanCount)
+        var parsedFans: [FanUnitTelemetry] = []
+        let rawTuple = fanSnap.fans
+        let rawList: [FXSMCFanInfo] = [rawTuple.0, rawTuple.1, rawTuple.2, rawTuple.3]
+        for idx in 0..<min(fanCount, rawList.count) {
+            let f = rawList[idx]
+            guard f.actualRPM >= 0 else { continue }
+            parsedFans.append(FanUnitTelemetry(
+                index: idx,
+                actualRPM: Int(round(f.actualRPM)),
+                minRPM: max(0, Int(round(f.minRPM))),
+                maxRPM: max(0, Int(round(f.maxRPM))),
+                targetRPM: f.targetRPM >= 0 ? Int(round(f.targetRPM)) : nil,
+                hardwareMode: f.mode
+            ))
         }
-        return (cpuTemp, gpuTemp, diskTemp, fanRPM, fanMaxRPM, fanPercent)
-    }
 
-    private func fourCC(_ s: String) -> UInt32 {
-        var result: UInt32 = 0
-        for byte in s.utf8.prefix(4) {
-            result = (result << 8) | UInt32(byte)
-        }
-        return result
+        let primaryFan = parsedFans.first
+        let fanRPM = primaryFan?.actualRPM
+        let fanMinRPM = primaryFan.flatMap { $0.minRPM > 0 ? $0.minRPM : nil }
+        let fanMaxRPM = primaryFan.flatMap { $0.maxRPM > 0 ? $0.maxRPM : nil }
+        let fanPercent: Int? = {
+            guard let rpm = fanRPM, let maxR = fanMaxRPM, maxR > 0 else { return nil }
+            let minR = fanMinRPM ?? 0
+            if rpm <= 0 { return 0 }
+            if maxR > minR && minR > 0 {
+                return min(100, max(0, Int(round(Double(rpm - minR) / Double(maxR - minR) * 100.0))))
+            }
+            return min(100, max(0, Int(round(Double(rpm) / Double(maxR) * 100.0))))
+        }()
+
+        return (cpuTemp, gpuTemp, diskTemp, fanRPM, fanMinRPM, fanMaxRPM, fanPercent, fanCount, parsedFans)
     }
 
     private func readNumericKey(_ keyName: String) -> Double? {
-        let keyCode = fourCC(keyName)
-        var input = SMCKeyData()
-        var output = SMCKeyData()
-        input.key = keyCode
-        input.data8 = 9 // kSMCGetKeyInfo
-        guard callSMC(input: &input, output: &output), output.keyInfo.dataSize > 0 else { return nil }
+        let res = keyName.withCString { fx_smc_read_key(connection, $0) }
+        return res.ok == 1 ? res.value : nil
+    }
+}
 
-        let dataSize = output.keyInfo.dataSize
-        let dataType = output.keyInfo.dataType
+// MARK: - Mole-Style Zero-Config Smart Temperature-Based Fan Control
 
-        input = SMCKeyData()
-        input.key = keyCode
-        input.keyInfo.dataSize = dataSize
-        input.data8 = 5 // kSMCReadKey
-        output = SMCKeyData()
-        guard callSMC(input: &input, output: &output) else { return nil }
+@MainActor
+private final class FanControlManager {
+    private(set) var mode: FanControlMode = .auto
+    private(set) var targetPercent: Int?
+    private(set) var authRequired = false
+    private(set) var statusMessage: String?
 
-        let bytes: [UInt8] = withUnsafeBytes(of: output.bytes) { Array($0.prefix(Int(dataSize))) }
-        guard !bytes.isEmpty else { return nil }
+    private let isAppleSilicon: Bool
+    private let controlFilePath: String
+    private let workerQueue = DispatchQueue(label: "com.local.finderx.fancontrol", qos: .utility)
+    private var helperRunning = false
+    private var isApplying = false
+    private var lastAppliedFraction: Double?
+    private var lastHysteresisTemp: Double?
 
-        if dataType == fourCC("flt "), bytes.count >= 4 {
-            let bits = UInt32(bytes[0]) | (UInt32(bytes[1]) << 8) | (UInt32(bytes[2]) << 16) | (UInt32(bytes[3]) << 24)
-            return Double(Float(bitPattern: bits))
-        }
-        if dataType == fourCC("sp78"), bytes.count >= 2 {
-            let raw = Int16(bitPattern: (UInt16(bytes[0]) << 8) | UInt16(bytes[1]))
-            return Double(raw) / 256.0
-        }
-        if dataType == fourCC("fpe2"), bytes.count >= 2 {
-            let raw = (UInt16(bytes[0]) << 8) | UInt16(bytes[1])
-            return Double(raw) / 4.0
-        }
-        if dataType == fourCC("ui8 "), bytes.count >= 1 {
-            return Double(bytes[0])
-        }
-        if dataType == fourCC("ui16"), bytes.count >= 2 {
-            return Double((UInt16(bytes[0]) << 8) | UInt16(bytes[1]))
-        }
-        return nil
+    init() {
+        #if arch(arm64)
+        self.isAppleSilicon = true
+        #else
+        self.isAppleSilicon = false
+        #endif
+        self.controlFilePath = "/tmp/finderx_fan_ctrl_\(getuid()).txt"
     }
 
-    private func callSMC(input: inout SMCKeyData, output: inout SMCKeyData) -> Bool {
-        let inputSize = MemoryLayout<SMCKeyData>.stride
-        var outputSize = MemoryLayout<SMCKeyData>.stride
-        let kr = IOConnectCallStructMethod(connection, 2, &input, inputSize, &output, &outputSize)
-        return kr == kIOReturnSuccess && output.result == 0
+    func setMode(
+        _ newMode: FanControlMode,
+        cpuTemp: Double?,
+        gpuTemp: Double?,
+        diskTemp: Double?,
+        thermalState: ProcessInfo.ThermalState
+    ) {
+        mode = newMode
+        lastHysteresisTemp = nil
+        lastAppliedFraction = nil
+
+        switch newMode {
+        case .auto:
+            targetPercent = nil
+            authRequired = false
+            statusMessage = L("已交还系统自动温控", "Controlled by macOS")
+            restoreAutoAsync()
+        case .smartCool:
+            statusMessage = L("智能控温已开启", "Smart Cool active")
+            evaluate(hasFans: true, cpuTemp: cpuTemp, gpuTemp: gpuTemp, diskTemp: diskTemp, thermalState: thermalState, forceApply: true)
+        case .maxCool:
+            targetPercent = 100
+            statusMessage = L("强力全速降温中", "Max cooling active")
+            applyManualFractionAsync(1.0)
+        }
+    }
+
+    func evaluate(
+        hasFans: Bool,
+        cpuTemp: Double?,
+        gpuTemp: Double?,
+        diskTemp: Double?,
+        thermalState: ProcessInfo.ThermalState,
+        forceApply: Bool = false
+    ) {
+        guard hasFans, mode != .auto else { return }
+
+        if mode == .maxCool {
+            if forceApply || lastAppliedFraction != 1.0 {
+                targetPercent = 100
+                applyManualFractionAsync(1.0)
+            }
+            return
+        }
+
+        // Smart Cool: zero-config curve tailored for Intel vs Apple Silicon
+        let peakTemp = [cpuTemp, gpuTemp, diskTemp].compactMap { $0 }.max()
+        let desiredFraction = computeSmartFraction(peakTemp: peakTemp, thermalState: thermalState)
+        let desiredPct = Int(round(desiredFraction * 100.0))
+        targetPercent = desiredPct
+
+        if let prev = lastAppliedFraction, !forceApply, abs(prev - desiredFraction) < 0.04 {
+            return
+        }
+        applyManualFractionAsync(desiredFraction)
+    }
+
+    private func computeSmartFraction(peakTemp: Double?, thermalState: ProcessInfo.ThermalState) -> Double {
+        guard let rawTemp = peakTemp else {
+            switch thermalState {
+            case .nominal: return isAppleSilicon ? 0.20 : 0.35
+            case .fair: return 0.50
+            case .serious: return 0.78
+            case .critical: return 1.00
+            @unknown default: return 0.35
+            }
+        }
+
+        // ±2.5°C hysteresis to prevent rapid fan hunting
+        let effectiveTemp: Double
+        if let prevT = lastHysteresisTemp, abs(rawTemp - prevT) < 2.5 {
+            effectiveTemp = prevT
+        } else {
+            effectiveTemp = rawTemp
+            lastHysteresisTemp = rawTemp
+        }
+
+        if isAppleSilicon {
+            // Apple Silicon (M1–M5): silent at low temp, smooth ramp above 46°C, aggressive above 75°C
+            switch effectiveTemp {
+            case ..<46: return 0.0
+            case 46..<55: return 0.25 + (effectiveTemp - 46) / 9.0 * 0.15
+            case 55..<68: return 0.40 + (effectiveTemp - 55) / 13.0 * 0.25
+            case 68..<80: return 0.65 + (effectiveTemp - 68) / 12.0 * 0.23
+            case 80..<90: return 0.88 + (effectiveTemp - 80) / 10.0 * 0.12
+            default: return 1.0
+            }
+        } else {
+            // Intel Macs: earlier & stronger intervention to counter conservative stock fan curves
+            switch effectiveTemp {
+            case ..<42: return 0.20
+            case 42..<55: return 0.35 + (effectiveTemp - 42) / 13.0 * 0.20
+            case 55..<70: return 0.55 + (effectiveTemp - 55) / 15.0 * 0.27
+            case 70..<82: return 0.82 + (effectiveTemp - 70) / 12.0 * 0.18
+            default: return 1.0
+            }
+        }
+    }
+
+    func authorizeHelper(completion: @escaping (Bool) -> Void) {
+        guard let helperURL = Bundle.main.url(forResource: "FinderXFanHelper", withExtension: nil, subdirectory: "Helpers")
+                ?? Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/FinderXFanHelper").takeIfExists() else {
+            statusMessage = L("未找到风扇控制助手", "Fan helper not found")
+            completion(false)
+            return
+        }
+
+        let pid = ProcessInfo.processInfo.processIdentifier
+        let ctrl = controlFilePath
+        let initialCmd = mode == .maxCool ? "set 1.00" : String(format: "set %.2f", lastAppliedFraction ?? 0.40)
+        try? initialCmd.write(toFile: ctrl, atomically: true, encoding: .utf8)
+
+        let shellCmd = "\(shellEscape(helperURL.path)) --daemon \(pid) \(shellEscape(ctrl)) >/dev/null 2>&1 &"
+        let appleScriptSource = "do shell script \"\(appleScriptEscape(shellCmd))\" with administrator privileges"
+
+        workerQueue.async { [weak self] in
+            var errorInfo: NSDictionary?
+            let script = NSAppleScript(source: appleScriptSource)
+            let result = script?.executeAndReturnError(&errorInfo)
+            let ok = (result != nil && errorInfo == nil)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if ok {
+                    self.helperRunning = true
+                    self.authRequired = false
+                    self.statusMessage = self.mode == .maxCool
+                        ? L("已授权 · 强力全速降温中", "Authorized · Max cooling")
+                        : L("已授权 · 智能控温运行中", "Authorized · Smart Cool active")
+                } else {
+                    self.statusMessage = L("授权已取消", "Authorization cancelled")
+                }
+                completion(ok)
+            }
+        }
+    }
+
+    func shutdownAndRestoreAuto() {
+        if helperRunning {
+            try? "stop\n".write(toFile: controlFilePath, atomically: true, encoding: .utf8)
+            return
+        }
+        let conn = fx_smc_open()
+        if conn != 0 {
+            _ = fx_smc_restore_all_fans_auto(conn, nil, nil)
+            fx_smc_close(conn)
+        }
+    }
+
+    private func applyManualFractionAsync(_ fraction: Double) {
+        lastAppliedFraction = fraction
+        if helperRunning {
+            let line = String(format: "set %.2f\n", fraction)
+            try? line.write(toFile: controlFilePath, atomically: true, encoding: .utf8)
+            return
+        }
+        guard !isApplying else { return }
+        isApplying = true
+        workerQueue.async { [weak self] in
+            let conn = fx_smc_open()
+            var kr: Int32 = 0
+            var smcRes: UInt8 = 0
+            let ok = conn != 0 && fx_smc_set_all_fans_manual_rpm(conn, fraction, &kr, &smcRes) == 1
+            if conn != 0 { fx_smc_close(conn) }
+
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.isApplying = false
+                if ok {
+                    self.authRequired = false
+                    self.statusMessage = self.mode == .maxCool
+                        ? L("强力全速降温中", "Max cooling active")
+                        : L("智能控温运行中", "Smart Cool active")
+                } else {
+                    self.authRequired = true
+                    self.statusMessage = L("需要管理员授权以调整风扇转速", "Admin authorization required for fan control")
+                }
+            }
+        }
+    }
+
+    private func restoreAutoAsync() {
+        if helperRunning {
+            try? "auto\n".write(toFile: controlFilePath, atomically: true, encoding: .utf8)
+            return
+        }
+        workerQueue.async {
+            let conn = fx_smc_open()
+            if conn != 0 {
+                _ = fx_smc_restore_all_fans_auto(conn, nil, nil)
+                fx_smc_close(conn)
+            }
+        }
+    }
+
+    private func shellEscape(_ s: String) -> String {
+        "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    private func appleScriptEscape(_ s: String) -> String {
+        s.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+    }
+}
+
+private extension URL {
+    func takeIfExists() -> URL? {
+        FileManager.default.isExecutableFile(atPath: path) ? self : nil
     }
 }
 
@@ -1346,7 +1602,7 @@ private final class AppleSiliconThermalReader {
     private typealias CreateClientFn = @convention(c) (CFAllocator?) -> Unmanaged<AnyObject>?
     private typealias SetMatchingFn = @convention(c) (AnyObject, CFDictionary) -> Void
     private typealias CopyServicesFn = @convention(c) (AnyObject) -> Unmanaged<CFArray>?
-    private typealias CopyEventFn = @convention(c) (AnyObject, Int64, Int32, Int64) -> Unmanaged<AnyObject>?
+    private typealias CopyEventFn = @convention(c) (AnyObject, UInt32, UnsafeRawPointer?, UInt32) -> Unmanaged<AnyObject>?
     private typealias GetFloatValueFn = @convention(c) (AnyObject, UInt32) -> Double
 
     private var handle: UnsafeMutableRawPointer?
@@ -1396,7 +1652,7 @@ private final class AppleSiliconThermalReader {
         let services = servicesCF as [AnyObject]
         var temps: [Double] = []
         for svc in services {
-            if let event = copyEvent(svc, 15, 0, 0)?.takeRetainedValue() {
+            if let event = copyEvent(svc, 15, nil, 0)?.takeRetainedValue() {
                 let value = getFloat(event, 15 << 16)
                 if value >= 20 && value <= 110 {
                     temps.append(value)

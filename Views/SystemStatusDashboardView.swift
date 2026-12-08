@@ -117,6 +117,8 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
     private var sortMode: SortMode = .cpuDesc
     private var diskHealthPopover: NSPopover?
     private var diskHealthController: DiskHealthDetailPopoverController?
+    private var fanControlPopover: NSPopover?
+    private var fanControlController: FanControlPopoverController?
 
     // 8 Metric Cards (2 rows x 4 columns)
     private let healthCard = SpaceRoundedCardView(cornerRadius: 10, showsBorder: true)
@@ -193,6 +195,7 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
 
     func stopMonitoring() {
         diskHealthPopover?.performClose(nil)
+        fanControlPopover?.performClose(nil)
         if let token = telemetryToken {
             SystemMonitorService.shared.unsubscribe(token)
             telemetryToken = nil
@@ -309,6 +312,8 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
             footerLabel: fanFooterLabel
         )
         fanBar.heightAnchor.constraint(equalToConstant: 6).isActive = true
+        fanCard.addGestureRecognizer(NSClickGestureRecognizer(target: self, action: #selector(fanCardClicked)))
+        fanCard.toolTip = L("点击开启智能温控或切换散热模式", "Click to configure smart temperature-based fan cooling")
 
         let row1 = NSStackView(views: [healthCard, cpuCard, gpuCard, memCard])
         row1.orientation = .horizontal
@@ -643,19 +648,34 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
         )
 
         // 8. Fan & Thermal
-        if let rpm = s.fanRPM {
-            fanValueLabel.stringValue = "\(rpm) RPM"
+        if s.fanCount > 0, let rpm = s.fanRPM {
+            if rpm == 0 {
+                fanValueLabel.stringValue = L("0 RPM · 待机", "0 RPM · Idle")
+            } else {
+                fanValueLabel.stringValue = "\(rpm) RPM"
+            }
             if let pct = s.fanPercent {
-                fanPctLabel.stringValue = L("转速 \(pct)%", "\(pct)%")
+                fanPctLabel.stringValue = "\(s.fanControlMode.shortBadge) · \(pct)%"
                 fanBar.fraction = Double(pct) / 100.0
             } else {
-                fanPctLabel.stringValue = ""
+                fanPctLabel.stringValue = "\(s.fanControlMode.shortBadge)"
                 fanBar.fraction = min(1.0, Double(rpm) / 6000.0)
             }
-            fanFooterLabel.stringValue = L("由系统自动调节", "Auto controlled by macOS")
+            fanPctLabel.textColor = s.fanControlMode == .auto ? .secondaryLabelColor : .controlAccentColor
+
+            if s.fanControlAuthRequired {
+                fanFooterLabel.stringValue = L("点击卡片授权控速 · \(s.fanCount) 风扇", "Click to authorize fan control · \(s.fanCount) fans")
+            } else if s.fanControlMode == .smartCool, let targetPct = s.fanTargetPercent {
+                fanFooterLabel.stringValue = L("智能控温 · 目标 \(targetPct)% · 点击切换", "Smart Cool · Target \(targetPct)%")
+            } else if s.fanControlMode == .maxCool {
+                fanFooterLabel.stringValue = L("强力全速降温 · 点击切换", "Max Cooling · Click to switch")
+            } else {
+                fanFooterLabel.stringValue = L("\(s.fanCount) 风扇 · 点击开启智能控温", "\(s.fanCount) fan(s) · Click for Smart Cool")
+            }
         } else {
             fanValueLabel.stringValue = L("静音 / 无风扇", "Silent")
             fanPctLabel.stringValue = ""
+            fanPctLabel.textColor = .secondaryLabelColor
             fanBar.fraction = 0
             switch s.thermalState {
             case .nominal: fanFooterLabel.stringValue = L("散热状态：正常", "Thermal: Nominal")
@@ -664,6 +684,9 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
             case .critical: fanFooterLabel.stringValue = L("散热状态：过热", "Thermal: Critical")
             @unknown default: fanFooterLabel.stringValue = L("散热状态：正常", "Thermal: Nominal")
             }
+        }
+        if fanControlPopover?.isShown == true {
+            fanControlController?.update(snapshot: s)
         }
 
         // Processes
@@ -728,6 +751,28 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
             controller.update(snapshot: snap)
         }
         SystemMonitorService.shared.refreshDiskHealthNow()
+    }
+
+    @objc private func fanCardClicked() {
+        if let existing = fanControlPopover, existing.isShown {
+            existing.performClose(nil)
+            return
+        }
+        let controller = fanControlController ?? FanControlPopoverController()
+        fanControlController = controller
+        let popover = fanControlPopover ?? {
+            let p = NSPopover()
+            p.behavior = .transient
+            p.animates = true
+            p.contentViewController = controller
+            return p
+        }()
+        fanControlPopover = popover
+        popover.contentViewController = controller
+        popover.show(relativeTo: fanCard.bounds, of: fanCard, preferredEdge: .maxY)
+        if let snap = latestSnapshot {
+            controller.update(snapshot: snap)
+        }
     }
 
     private func buildProcessContextMenu(for proc: SystemProcessUsage) -> NSMenu {
@@ -1129,5 +1174,217 @@ private final class DiskHealthDetailPopoverController: NSViewController {
 
     @objc private func openDiskUtilityClicked() {
         SystemMonitorService.openDiskUtility()
+    }
+}
+
+// MARK: - Fan & Smart Temperature-Based Cooling Popover
+
+@MainActor
+private final class FanControlPopoverController: NSViewController {
+    private let iconView = NSImageView()
+    private let titleLabel = NSTextField(labelWithString: L("风扇与智能控温", "Fan & Smart Cooling"))
+    private let tempBadgeLabel = NSTextField(labelWithString: "")
+    private let modeSwitch = NSSegmentedControl()
+    private let modeDescLabel = NSTextField(wrappingLabelWithString: "")
+    private let fansStack = NSStackView()
+    private let authRow = NSStackView()
+    private let authHintLabel = NSTextField(wrappingLabelWithString: "")
+    private let authButton = SpacePillButton(title: L("授权控速", "Authorize"), symbol: "lock.open.fill", tone: .accent)
+    private let footerNoteLabel = NSTextField(wrappingLabelWithString: "")
+
+    private var fanViews: [(title: NSTextField, rpm: NSTextField, bar: VolumeCapacityBar, meta: NSTextField)] = []
+
+    override func loadView() {
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: 344, height: 280))
+        self.view = root
+        setupUI()
+    }
+
+    private func setupUI() {
+        let cfg = NSImage.SymbolConfiguration(pointSize: 18, weight: .semibold)
+        iconView.image = NSImage(systemSymbolName: "fanblades.fill", accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
+        iconView.contentTintColor = .controlAccentColor
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        iconView.widthAnchor.constraint(equalToConstant: 22).isActive = true
+        iconView.heightAnchor.constraint(equalToConstant: 22).isActive = true
+
+        titleLabel.font = .systemFont(ofSize: 13.5, weight: .semibold)
+        titleLabel.textColor = .labelColor
+
+        tempBadgeLabel.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .semibold)
+        tempBadgeLabel.textColor = .secondaryLabelColor
+        tempBadgeLabel.alignment = .right
+        tempBadgeLabel.setContentHuggingPriority(.required, for: .horizontal)
+
+        let sp = NSView()
+        sp.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let header = NSStackView(views: [iconView, titleLabel, sp, tempBadgeLabel])
+        header.orientation = .horizontal
+        header.alignment = .centerY
+        header.spacing = 8
+
+        modeSwitch.segmentStyle = .texturedRounded
+        modeSwitch.segmentCount = 3
+        modeSwitch.setLabel(FanControlMode.auto.title, forSegment: 0)
+        modeSwitch.setLabel(FanControlMode.smartCool.title, forSegment: 1)
+        modeSwitch.setLabel(FanControlMode.maxCool.title, forSegment: 2)
+        modeSwitch.selectedSegment = 0
+        modeSwitch.target = self
+        modeSwitch.action = #selector(modeChanged)
+
+        modeDescLabel.font = .systemFont(ofSize: 11)
+        modeDescLabel.textColor = .secondaryLabelColor
+
+        let sep = NSBox()
+        sep.boxType = .separator
+
+        fansStack.orientation = .vertical
+        fansStack.alignment = .leading
+        fansStack.spacing = 8
+
+        authHintLabel.font = .systemFont(ofSize: 10.5)
+        authHintLabel.textColor = .systemOrange
+        authHintLabel.stringValue = L("修改硬件风扇转速需要一次管理员授权（退出应用自动恢复系统温控）", "Admin authorization is required once per session (restores Auto on quit)")
+        authButton.target = self
+        authButton.action = #selector(authorizeClicked)
+
+        authRow.orientation = .horizontal
+        authRow.alignment = .centerY
+        authRow.spacing = 8
+        authRow.addArrangedSubview(authHintLabel)
+        authRow.addArrangedSubview(authButton)
+        authRow.isHidden = true
+
+        footerNoteLabel.font = .systemFont(ofSize: 10.5)
+        footerNoteLabel.textColor = .secondaryLabelColor
+        footerNoteLabel.stringValue = L("零配置温控：退出 Finder X 时自动交还 macOS 原生温控。", "Zero-config: macOS Auto control is restored automatically on quit.")
+
+        let mainStack = NSStackView(views: [header, modeSwitch, modeDescLabel, sep, fansStack, authRow, footerNoteLabel])
+        mainStack.orientation = .vertical
+        mainStack.alignment = .leading
+        mainStack.spacing = 10
+        mainStack.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(mainStack)
+
+        NSLayoutConstraint.activate([
+            mainStack.topAnchor.constraint(equalTo: view.topAnchor, constant: 14),
+            mainStack.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -14),
+            mainStack.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
+            mainStack.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16)
+        ])
+        for v in mainStack.arrangedSubviews {
+            v.widthAnchor.constraint(equalTo: mainStack.widthAnchor).isActive = true
+        }
+    }
+
+    func update(snapshot s: SystemTelemetrySnapshot) {
+        let peakTemp = [s.cpuTempCelsius, s.gpuTempCelsius, s.diskHealth?.temperatureCelsius].compactMap { $0 }.max()
+        if let t = peakTemp {
+            tempBadgeLabel.stringValue = L(String(format: "峰值 %.0f°C", t), String(format: "Peak %.0f°C", t))
+            tempBadgeLabel.textColor = t >= 80 ? .systemRed : (t >= 65 ? .systemOrange : .secondaryLabelColor)
+        } else {
+            tempBadgeLabel.stringValue = ""
+        }
+
+        modeSwitch.selectedSegment = s.fanControlMode.rawValue
+        modeSwitch.isEnabled = s.fanCount > 0
+
+        if s.fanCount == 0 {
+            modeDescLabel.stringValue = L("当前设备为被动散热（无内置风扇），无需手动调速。", "This Mac is fanless (passive cooling).")
+        } else {
+            switch s.fanControlMode {
+            case .auto:
+                modeDescLabel.stringValue = L("系统自动：完全交由 macOS 原生温控策略调度。", "Auto: Managed natively by macOS thermal daemon.")
+            case .smartCool:
+                let targetText = s.fanTargetPercent.map { "\($0)%" } ?? "—"
+                modeDescLabel.stringValue = L(
+                    "智能控温（当前目标 \(targetText)）：根据芯片架构与 CPU/GPU/SSD 最高温度自动平滑调速，带防抖迟滞。",
+                    "Smart Cool (Target \(targetText)): Dynamically ramps fan speed from peak CPU/GPU/SSD temp."
+                )
+            case .maxCool:
+                modeDescLabel.stringValue = L("强力降温：所有风扇以硬件允许的最大转速全速散热。", "Max Cool: Runs all fans at hardware maximum RPM.")
+            }
+        }
+
+        rebuildFanRowsIfNeeded(count: s.fans.count)
+        for (idx, unit) in s.fans.enumerated() where fanViews.indices.contains(idx) {
+            let row = fanViews[idx]
+            row.title.stringValue = L("风扇 \(idx + 1)", "Fan \(idx + 1)")
+            let pct: Double = unit.maxRPM > 0 ? min(1.0, max(0.0, Double(unit.actualRPM) / Double(unit.maxRPM))) : 0
+            let pctInt = Int(round(pct * 100))
+            row.rpm.stringValue = "\(unit.actualRPM) RPM (\(pctInt)%)"
+            row.bar.fraction = pct
+            var metaParts: [String] = []
+            if unit.maxRPM > 0 {
+                metaParts.append(L("范围 \(unit.minRPM)–\(unit.maxRPM) RPM", "Range \(unit.minRPM)–\(unit.maxRPM) RPM"))
+            }
+            if let tg = unit.targetRPM, tg > 0 {
+                metaParts.append(L("目标 \(tg) RPM", "Target \(tg) RPM"))
+            }
+            row.meta.stringValue = metaParts.joined(separator: " · ")
+        }
+
+        authRow.isHidden = !s.fanControlAuthRequired
+        if let msg = s.fanControlStatusMessage, !msg.isEmpty {
+            footerNoteLabel.stringValue = msg
+        }
+    }
+
+    private func rebuildFanRowsIfNeeded(count: Int) {
+        guard fanViews.count != count else { return }
+        for v in fansStack.arrangedSubviews {
+            fansStack.removeArrangedSubview(v)
+            v.removeFromSuperview()
+        }
+        fanViews.removeAll()
+
+        if count == 0 {
+            let empty = NSTextField(labelWithString: L("未检测到硬件风扇", "No hardware fans detected"))
+            empty.font = .systemFont(ofSize: 11.5)
+            empty.textColor = .secondaryLabelColor
+            fansStack.addArrangedSubview(empty)
+            return
+        }
+
+        for _ in 0..<count {
+            let tLbl = NSTextField(labelWithString: "")
+            tLbl.font = .systemFont(ofSize: 12, weight: .semibold)
+            let rLbl = NSTextField(labelWithString: "")
+            rLbl.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
+            rLbl.alignment = .right
+            let sp = NSView()
+            sp.setContentHuggingPriority(.defaultLow, for: .horizontal)
+            let top = NSStackView(views: [tLbl, sp, rLbl])
+            top.orientation = .horizontal
+            top.alignment = .centerY
+
+            let bar = VolumeCapacityBar()
+            bar.translatesAutoresizingMaskIntoConstraints = false
+            bar.heightAnchor.constraint(equalToConstant: 5).isActive = true
+
+            let mLbl = NSTextField(labelWithString: "")
+            mLbl.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
+            mLbl.textColor = .secondaryLabelColor
+
+            let box = NSStackView(views: [top, bar, mLbl])
+            box.orientation = .vertical
+            box.alignment = .leading
+            box.spacing = 4
+            fansStack.addArrangedSubview(box)
+            box.widthAnchor.constraint(equalTo: fansStack.widthAnchor).isActive = true
+            top.widthAnchor.constraint(equalTo: box.widthAnchor).isActive = true
+            bar.widthAnchor.constraint(equalTo: box.widthAnchor).isActive = true
+
+            fanViews.append((tLbl, rLbl, bar, mLbl))
+        }
+    }
+
+    @objc private func modeChanged() {
+        let mode = FanControlMode(rawValue: modeSwitch.selectedSegment) ?? .auto
+        SystemMonitorService.shared.setFanControlMode(mode)
+    }
+
+    @objc private func authorizeClicked() {
+        SystemMonitorService.shared.authorizeFanControl()
     }
 }
