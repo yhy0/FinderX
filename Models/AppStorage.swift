@@ -39,22 +39,6 @@ enum AppStorageKeys {
     static let spaceCleanupSectionIndex = "FinderX.SpaceCleanupSectionIndex"
     static let clipboardDrawerPinned = "FinderX.ClipboardDrawerPinned"
     static let desktopBoxCollapsed = "FinderX.DesktopBoxCollapsed"
-
-    // Menu Bar Manager
-    static let menuBarEnabled = "FinderX.menuBar.enabled"
-    static let menuBarShowOnHover = "FinderX.menuBar.showOnHover"
-    static let menuBarShowOnClick = "FinderX.menuBar.showOnClick"
-    static let menuBarShowOnScroll = "FinderX.menuBar.showOnScroll"
-    static let menuBarAutoRehide = "FinderX.menuBar.autoRehide"
-    static let menuBarRehideStrategy = "FinderX.menuBar.rehideStrategy"
-    static let menuBarRehideDelay = "FinderX.menuBar.rehideDelay"
-    static let menuBarShowOnHoverDelay = "FinderX.menuBar.showOnHoverDelay"
-    static let menuBarShowSectionDividers = "FinderX.menuBar.showSectionDividers"
-    static let menuBarCanToggleAlwaysHidden = "FinderX.menuBar.canToggleAlwaysHidden"
-    static let menuBarHideApplicationMenus = "FinderX.menuBar.hideApplicationMenus"
-    static let menuBarUseIceBar = "FinderX.menuBar.useIceBar"
-    static let menuBarShowIceIcon = "FinderX.menuBar.showIceIcon"
-    static let menuBarEnableAlwaysHidden = "FinderX.menuBar.enableAlwaysHidden"
 }
 
 enum WorkspaceTabColorTag: String, Codable, CaseIterable {

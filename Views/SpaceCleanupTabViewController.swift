@@ -86,7 +86,6 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         case spaceAnalysis = 2
         case appUninstaller = 3
         case orphanLeftovers = 4
-        case menuBar = 5
     }
 
     // Header controls (used in Space Analysis section)
@@ -116,8 +115,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
             L("垃圾清理", "Junk Cleanup"),
             L("空间分析", "Space Analysis"),
             L("应用卸载", "Uninstall Apps"),
-            L("已删应用残留", "Orphan Leftovers"),
-            L("菜单栏", "Menu Bar")
+            L("已删应用残留", "Orphan Leftovers")
         ]
     }
 
@@ -149,7 +147,6 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
     private var appUninstallerView: AppUninstallerView?
     private var orphanLeftoversView: OrphanLeftoversView?
     private var systemStatusView: SystemStatusDashboardView?
-    private var menuBarManagerView: MenuBarManagerView?
 
     // Contextual action toolbar (positioned above table)
     private let cleanupBar = SpaceRoundedCardView(cornerRadius: 10, showsBorder: true)
@@ -183,7 +180,6 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
     private var isAppUninstallerTab: Bool { activeSection == .appUninstaller }
     private var isOrphanLeftoversTab: Bool { activeSection == .orphanLeftovers }
     private var isSystemStatusTab: Bool { activeSection == .systemStatus }
-    private var isMenuBarTab: Bool { activeSection == .menuBar }
 
     private var category: DirectorySpaceReport.Category {
         let idx = max(0, min(categoryBar.selectedIndex, DirectorySpaceReport.Category.allCases.count - 1))
@@ -224,10 +220,8 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
             idleReclaimTask?.cancel()
             idleReclaimTask = nil
             if isSystemStatusTab { ensureSystemStatusView().startMonitoring() }
-            if isMenuBarTab { ensureMenuBarManagerView().startMonitoring() }
         } else {
             systemStatusView?.stopMonitoring()
-            menuBarManagerView?.stopMonitoring()
             scheduleIdleMemoryReclaim()
         }
     }
@@ -254,11 +248,6 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
                 v.removeFromSuperview()
                 self.orphanLeftoversView = nil
             }
-            if let v = self.menuBarManagerView {
-                v.stopMonitoring()
-                v.removeFromSuperview()
-                self.menuBarManagerView = nil
-            }
             if let v = self.systemStatusView {
                 v.stopMonitoring()
                 v.removeFromSuperview()
@@ -273,7 +262,6 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         appUninstallerView?.stopScan()
         orphanLeftoversView?.stopScan()
         systemStatusView?.stopMonitoring()
-        menuBarManagerView?.stopMonitoring()
     }
 
     init(initialURL: URL) {
@@ -581,7 +569,6 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         case .junkCleanup: _ = ensureJunkCleanupView()
         case .appUninstaller: _ = ensureAppUninstallerView()
         case .orphanLeftovers: _ = ensureOrphanLeftoversView()
-        case .menuBar: _ = ensureMenuBarManagerView()
         case .spaceAnalysis: break
         }
     }
@@ -651,16 +638,6 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         v.onOpenInNewTab = { [weak self] dir, sel in self?.onOpenInWorkspace?(dir, sel) }
         pinSectionView(v)
         systemStatusView = v
-        return v
-    }
-
-    @discardableResult
-    private func ensureMenuBarManagerView() -> MenuBarManagerView {
-        if let existing = menuBarManagerView { return existing }
-        let v = MenuBarManagerView()
-        v.isHidden = !isMenuBarTab
-        pinSectionView(v)
-        menuBarManagerView = v
         return v
     }
 
@@ -1072,12 +1049,6 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
                 "Live per-core CPU, GPU, memory pressure, disk I/O & S.M.A.R.T. health, network, battery health, fan RPM & full process list."
             )
             reasonBanner.textColor = .secondaryLabelColor
-        } else if isMenuBarTab {
-            reasonBanner.stringValue = L(
-                "管理顶部系统菜单栏图标分区（始终显示 / 隐藏 / 始终隐藏），支持拖拽排序、悬停展开与液态玻璃悬浮栏。",
-                "Manage macOS menu bar icon sections with drag-and-drop layout, hover/click triggers, and Liquid Glass floating bar."
-            )
-            reasonBanner.textColor = .secondaryLabelColor
         } else if let feedback = spaceAnalysis.lastTrashFeedback {
             reasonBanner.stringValue = feedback
             reasonBanner.textColor = .controlAccentColor
@@ -1096,7 +1067,6 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         appUninstallerView?.isHidden = !isAppUninstallerTab
         orphanLeftoversView?.isHidden = !isOrphanLeftoversTab
         systemStatusView?.isHidden = !isSystemStatusTab
-        menuBarManagerView?.isHidden = !isMenuBarTab
 
         let showSpaceIdle = isSpaceAnalysisTab && !hasSpaceDataOrScanning
         let showSpaceContent = isSpaceAnalysisTab && hasSpaceDataOrScanning
@@ -1325,13 +1295,6 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         } else {
             systemStatusView?.stopMonitoring()
         }
-        if isMenuBarTab {
-            let v = ensureMenuBarManagerView()
-            v.startMonitoring()
-            v.applySearchFilter(filterText)
-        } else {
-            menuBarManagerView?.stopMonitoring()
-        }
         if isJunkCleanupTab {
             ensureJunkCleanupView().applySearchFilter(filterText)
         } else if isAppUninstallerTab {
@@ -1358,8 +1321,6 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
             activeView = ensureOrphanLeftoversView()
         case .systemStatus:
             activeView = ensureSystemStatusView()
-        case .menuBar:
-            activeView = ensureMenuBarManagerView()
         }
         activeView.wantsLayer = true
         activeView.alphaValue = 0.0
@@ -1393,8 +1354,6 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
             orphanLeftoversView?.applySearchFilter(filterText)
         } else if isSystemStatusTab {
             systemStatusView?.applySearchFilter(filterText)
-        } else if isMenuBarTab {
-            menuBarManagerView?.applySearchFilter(filterText)
         } else {
             refreshUI()
         }

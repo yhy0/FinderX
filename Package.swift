@@ -44,7 +44,6 @@ let package = Package(
                 .linkedFramework("JavaScriptCore"),
                 .linkedFramework("QuickLookUI"),
                 .linkedFramework("QuickLookThumbnailing"),
-                .linkedFramework("ScreenCaptureKit"),
                 .linkedFramework("Security"),
                 .linkedFramework("UniformTypeIdentifiers"),
                 .linkedFramework("Vision"),
