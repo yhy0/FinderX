@@ -3,34 +3,6 @@ import Foundation
 import UniformTypeIdentifiers
 
 @MainActor
-private final class MenuBarSettingsTabViewController: NSViewController {
-    let managerView = MenuBarManagerView()
-
-    override func loadView() {
-        let container = NSView(frame: NSRect(x: 0, y: 0, width: 640, height: 520))
-        managerView.translatesAutoresizingMaskIntoConstraints = false
-        container.addSubview(managerView)
-        NSLayoutConstraint.activate([
-            managerView.topAnchor.constraint(equalTo: container.topAnchor, constant: 12),
-            managerView.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -10),
-            managerView.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 18),
-            managerView.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -18)
-        ])
-        view = container
-    }
-
-    override func viewWillAppear() {
-        super.viewWillAppear()
-        managerView.startMonitoring()
-    }
-
-    override func viewWillDisappear() {
-        super.viewWillDisappear()
-        managerView.stopMonitoring()
-    }
-}
-
-@MainActor
 final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private static var activeInstance: SettingsWindowController?
     static var shared: SettingsWindowController {
@@ -74,8 +46,6 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private lazy var extractionOptions = ArchiveOptionsView(action: .extract, settings: ArchiveSettings.load(.extract))
     private lazy var clipboardSettingsView = ClipboardSettingsView()
     private var clipboardTabIndex: Int = 5
-    private lazy var menuBarTabVC = MenuBarSettingsTabViewController()
-    private var menuBarTabIndex: Int = 6
 
     // Archive Password Book
     private let autoTryPasswordBookSwitch = NSSwitch()
@@ -135,7 +105,6 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
-        menuBarTabVC.managerView.stopMonitoring()
         DispatchQueue.main.async {
             if Self.activeInstance === self {
                 Self.activeInstance = nil
@@ -153,11 +122,6 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
 
     func showClipboardSettings() {
         tabs.selectedTabViewItemIndex = clipboardTabIndex
-        showSettings()
-    }
-
-    func showMenuBarSettings() {
-        tabs.selectedTabViewItemIndex = menuBarTabIndex
         showSettings()
     }
 
@@ -181,12 +145,6 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         clipboardTabIndex = tabs.tabViewItems.count - 1
         clipboard.addArrangedSubview(clipboardSettingsView)
         clipboardSettingsView.widthAnchor.constraint(equalTo: clipboard.widthAnchor, constant: -44).isActive = true
-
-        let menuBarTab = NSTabViewItem(viewController: menuBarTabVC)
-        menuBarTab.label = L("菜单栏", "Menu Bar")
-        menuBarTab.image = NSImage(systemSymbolName: "menubar.rectangle", accessibilityDescription: menuBarTab.label)
-        tabs.addTabViewItem(menuBarTab)
-        menuBarTabIndex = tabs.tabViewItems.count - 1
 
         let system = makeSettingsTab(in: tabs, title: L("系统", "System"), symbol: "gear")
         let about = makeSettingsTab(in: tabs, title: L("关于", "About"), symbol: "info.circle")

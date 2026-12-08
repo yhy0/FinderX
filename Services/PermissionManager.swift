@@ -3,11 +3,10 @@ import ApplicationServices
 import FinderSync
 import Foundation
 
-/// Finder X 统一系统权限检测与系统设置深链跳转入口（消除各模块分散调用）。
+/// Finder X 统一系统权限检测与系统设置深链跳转入口。
 enum PermissionKind {
     case fullDiskAccess
     case accessibility
-    case screenRecording
     case automation
     case finderSync
 
@@ -18,8 +17,6 @@ enum PermissionKind {
             raw = "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"
         case .accessibility:
             raw = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
-        case .screenRecording:
-            raw = "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
         case .automation:
             raw = "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation"
         case .finderSync:
@@ -44,9 +41,6 @@ enum PermissionManager {
 
         case .accessibility:
             return AXIsProcessTrusted()
-
-        case .screenRecording:
-            return CGPreflightScreenCaptureAccess()
 
         case .automation:
             return finderAutomationStatus(prompt: false) == noErr

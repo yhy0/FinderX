@@ -74,9 +74,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             _ = self?.openFinderMenuPane(directory: dir, selecting: sel)
         }
         syncClipboardRuntime()
-        if MenuBarSettings.enabled {
-            MenuBarController.shared.enable()
-        }
         updateStatusItemVisibility()
         AppUpdater.shared.start()
         installMemoryPressureResponder()
@@ -100,9 +97,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         CodeHighlighter.shared.releaseIdleContext()
         FolderSizeCalculator.shared.pruneExpired()
         ClipboardDatabase.shared.releaseMemory()
-        if MenuBarController.shared.iceBarPanel?.isVisible != true {
-            MenuBarItemImageCache.shared.clear()
-        }
     }
 
     func applicationOpenUntitledFile(_ sender: NSApplication) -> Bool {
@@ -212,7 +206,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         }
         ClipboardMonitorService.shared.stopListening()
         GlobalHotKeyService.shared.shutdown()
-        MenuBarController.shared.disable()
         FinderRightClickMenu.shared.stop()
         DesktopWidgetsController.shared.hideAll(restoreDesktopIconsSync: true)
         AppUpdater.shared.shutdown()
@@ -225,7 +218,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             && !AppSettings.shared.showMenuBarIcon
             && !AppSettings.shared.desktopWidgetsEnabled
             && !AppSettings.shared.clipboardEnabled
-            && !MenuBarSettings.enabled
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
