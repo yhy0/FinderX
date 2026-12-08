@@ -69,8 +69,10 @@ final class DesktopBoxWidgetPanel: DesktopWidgetBasePanel, NSTableViewDataSource
 
     init() {
         self.directoryURL = URL(fileURLWithPath: AppSettings.shared.desktopBoxDirectoryPath).standardizedFileURL
-        super.init(size: NSSize(width: 316, height: 340))
+        super.init(size: NSSize(width: 316, height: isCollapsed ? collapsedHeight : expandedHeight))
         setupContent()
+        bodyContainer.isHidden = isCollapsed
+        collapseButton.image = NSImage(systemSymbolName: isCollapsed ? "chevron.down" : "chevron.up", accessibilityDescription: nil)
         restoreOrDefaultPosition()
         startObserving()
     }
@@ -96,18 +98,24 @@ final class DesktopBoxWidgetPanel: DesktopWidgetBasePanel, NSTableViewDataSource
         updateFooter()
     }
 
+    private func defaultOrigin() -> NSPoint {
+        let visible = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        return NSPoint(x: visible.maxX - frame.width - 24, y: max(visible.minY + 16, visible.maxY - 344 - frame.height - 38))
+    }
+
     func resetToDefaultPosition() {
-        let visible = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        let origin = NSPoint(x: visible.maxX - frame.width - 24, y: visible.maxY - 344 - frame.height - 38)
-        setFrameOrigin(origin)
+        setFrameOrigin(defaultOrigin())
+    }
+
+    func ensureVisibleOnCurrentScreens() {
+        applyPositionEnsuringVisible(
+            savedOrigin: AppSettings.shared.desktopBoxWidgetOrigin,
+            fallbackOrigin: { self.defaultOrigin() }
+        )
     }
 
     private func restoreOrDefaultPosition() {
-        if let saved = AppSettings.shared.desktopBoxWidgetOrigin {
-            setFrameOrigin(saved)
-        } else {
-            resetToDefaultPosition()
-        }
+        ensureVisibleOnCurrentScreens()
     }
 
     override func saveOrigin(_ origin: NSPoint) {

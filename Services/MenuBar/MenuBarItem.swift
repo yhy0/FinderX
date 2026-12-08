@@ -1,39 +1,35 @@
 //
 //  MenuBarItem.swift
-//  Orbit
+//  FinderX
 //
-//  A representation of an item in the menu bar. Each status item is a
-//  window at kCGStatusWindowLevel; we enumerate them via CGS private APIs
-//  and wrap each one in this struct. Used for item listing, display names,
-//  and determining which items belong to which section.
+//  菜单栏项统一数据模型。兼容旧版 macOS (CGS 状态栏独立窗口) 与
+//  macOS 26+ (MenuBarAgent 托管 + AXExtrasMenuBar 枚举及溢出折叠态 isOccluded)。
 //
 
 import ApplicationServices
 import AppKit
 
 struct MenuBarItem: Equatable, Hashable {
-    /// The item's underlying window.
+    /// 底层窗口信息（或 AX 合成信息）。
     let window: WindowInfo
 
-    /// The window ID.
+    /// 在 macOS 26+ 下，当图标被展开的分隔项挤入溢出隐藏区时，其仍在 AXExtrasMenuBar 中，
+    /// 但屏幕尺寸可能变为 0；标记为 `isOccluded = true` 以便准确归入隐藏分区并在悬浮栏展示。
+    let isOccluded: Bool
+
     var windowID: CGWindowID { window.windowID }
 
-    /// The frame in screen coordinates.
     var frame: CGRect { window.frame }
 
-    /// The window title (e.g. "WiFi", "BentoBox" for Control Center).
     var title: String? { window.title }
 
-    /// Whether the item is on screen.
-    var isOnScreen: Bool { window.isOnScreen }
+    var isOnScreen: Bool { !isOccluded && window.isOnScreen }
 
-    /// The process that owns the item.
     var owningApplication: NSRunningApplication? { window.owningApplication }
 
-    /// The owner's name.
     var ownerName: String? { window.ownerName }
 
-    /// Ice 用 bundle + title 作为项身份。窗口号和 X 坐标在 macOS 26 上会抖。
+    /// 跨刷新周期稳定的菜单栏项身份键。
     var identityKey: String {
         let owner = owningApplication?.bundleIdentifier
             ?? ownerName
@@ -46,26 +42,35 @@ struct MenuBarItem: Equatable, Hashable {
         return "\(owner)|\(windowID)"
     }
 
-    /// 真正的菜单栏图标是一条很矮的细条。展开后的分隔项接近一屏宽，
-    /// 误识别的普通窗口也会更大；这两类都不能当图标去截图或排进布局。
+    /// 是否为常规紧凑型状态栏图标（排除展开后的超宽分隔项与整屏菜单栏背景窗口）。
     var isCompactStatusItem: Bool {
-        frame.width > 1
+        if isOccluded {
+            let controlDividers: Set<String> = [
+                ControlItem.Identifier.hidden.rawValue,
+                ControlItem.Identifier.alwaysHidden.rawValue,
+            ]
+            return !controlDividers.contains(title ?? "")
+        }
+        return frame.width > 1
             && frame.height > 1
             && frame.width <= 480
             && frame.height <= 80
     }
 
-    /// Whether the item can be hidden (some system items can't).
+    /// 是否允许被隐藏。
     var canBeHidden: Bool {
-        // Items owned by the window server itself shouldn't be moved.
         if window.isWindowServerWindow { return false }
+        if owningApplication?.bundleIdentifier == "com.apple.MenuBarAgent" { return false }
 
-        // Known non-hideable items (matched by title).
         if let title {
             let nonHideableTitles: Set<String> = [
-                "AudioVideoModule", // screen/audio recording indicator
+                "AudioVideoModule",
                 "FaceTime",
-                "MusicRecognition", // Shazam
+                "MusicRecognition",
+                "menu-bar-overflow-indicator",
+                "menu-bar-overflow-indicator-expanded",
+                "Show Hidden Menu Bar Items",
+                "Hide Menu Bar Items",
             ]
             if nonHideableTitles.contains(title) { return false }
         }
@@ -73,40 +78,42 @@ struct MenuBarItem: Equatable, Hashable {
         return true
     }
 
-    /// Whether the item can be moved (some system items are immovable).
+    /// 是否允许拖拽移动（时钟、Siri、控制中心固定在最右侧不可移动）。
     var isMovable: Bool {
         if let title {
             let immovableTitles: Set<String> = [
                 "Clock",
                 "Siri",
-                "BentoBox", // Control Center
+                "BentoBox",
+                "BentoBox-0",
             ]
             if immovableTitles.contains(title) { return false }
         }
         return true
     }
 
-    /// A user-friendly display name.
     var displayName: String {
         MenuBarItemNaming.displayName(for: self)
     }
 
-    init(window: WindowInfo) {
+    init(window: WindowInfo, isOccluded: Bool = false) {
         self.window = window
+        self.isOccluded = isOccluded
     }
 
     init?(windowID: CGWindowID) {
-        // CGS 给出的菜单栏窗口在 macOS 26 上可能被控制中心托管，
-        // layer 不再等于 kCGStatusWindowLevel。只要 CGWindowList 能
-        // 查到这条窗口，就当作菜单栏项，否则布局会漏掉分隔项。
         if let window = WindowInfo(windowID: windowID) {
+            // 过滤 macOS 26+ 下 layer == 0 的整屏离屏宿主窗口及 WindowServer 整条菜单栏背景
+            if window.isWindowServerWindow { return nil }
+            if window.layer != Int(kCGStatusWindowLevel) && window.frame.width > 480 {
+                return nil
+            }
             self.window = window
+            self.isOccluded = false
             return
         }
-        // 没有屏幕录制时，CGWindowList 只回本进程窗口。CGS 已经给出了
-        // 窗口号和坐标，就用坐标合成，避免把其他 App 的图标直接丢掉。
         guard let frame = MenuBarBridging.getWindowFrame(for: windowID),
-              frame.width > 1, frame.height > 1
+              frame.width > 1, frame.height > 1, frame.width <= 480
         else {
             return nil
         }
@@ -120,15 +127,16 @@ struct MenuBarItem: Equatable, Hashable {
             ownerName: nil,
             isOnScreen: false
         )
+        self.isOccluded = false
     }
 
-    /// 在 Window Server 列表里找不到对应项时，用 CGS 坐标合成一条记录，
-    /// 让隐藏区分隔项仍能作为拖放锚点。
     static func synthetic(
         windowID: CGWindowID,
         frame: CGRect,
         title: String?,
-        ownerPID: pid_t
+        ownerPID: pid_t,
+        isOnScreen: Bool = true,
+        isOccluded: Bool = false
     ) -> MenuBarItem {
         MenuBarItem(
             window: WindowInfo(
@@ -140,22 +148,21 @@ struct MenuBarItem: Equatable, Hashable {
                 ownerPID: ownerPID,
                 ownerName: NSRunningApplication(processIdentifier: ownerPID)?
                     .localizedName,
-                isOnScreen: false
-            )
+                isOnScreen: !isOccluded && isOnScreen
+            ),
+            isOccluded: isOccluded
         )
     }
 
-    // MARK: - Bulk Query
+    // MARK: - 批量枚举菜单栏项
 
-    /// Returns all menu bar items on the given display (or all displays if `nil`),
-    /// optionally filtered to on-screen and/or active-space items.
+    @MainActor
     static func getMenuBarItems(
         on display: CGDirectDisplayID? = nil,
         onScreenOnly: Bool,
         activeSpaceOnly: Bool
     ) -> [MenuBarItem] {
         var option: MenuBarBridging.WindowListOption = [.menuBarItems]
-
         if onScreenOnly { option.insert(.onScreen) }
         if activeSpaceOnly { option.insert(.activeSpace) }
 
@@ -168,33 +175,36 @@ struct MenuBarItem: Equatable, Hashable {
             }
         }
 
-        // 隐藏区分隔项展开后会落到屏幕外。再按 activeSpace 过滤会把它
-        // 丢掉，布局就会一直停在「分隔项尚未就绪」，拖到隐藏区也没有锚点。
         var items = MenuBarBridging.getWindowList(option: option)
             .filter(boundsFilter)
             .compactMap { MenuBarItem(windowID: $0) }
+
         func displayScopedKey(for item: MenuBarItem) -> String {
+            if item.isOccluded {
+                return "occluded|\(item.identityKey)"
+            }
             let disp = display ?? MenuBarGeometry.displayID(containing: item.frame) ?? 0
             return "\(disp)|\(item.identityKey)"
         }
+
         var seenIDs = Set(items.map(\.windowID))
         var seenKeys = Set(items.map(displayScopedKey))
 
-        // macOS 26+：单个状态项不再是 kCGStatusWindowLevel 的细条窗口，
-        // 而是控制中心 / MenuBarAgent 里的 extras。CGS 列表经常只剩本
-        // App 的分隔项，布局就会空着。用每个 App 的 AX extras 把图标补回来。
         for extra in extrasMenuBarItems() {
+            if onScreenOnly && extra.isOccluded {
+                continue
+            }
             if let display {
+                if extra.isOccluded { continue }
                 let displayBounds = CGDisplayBounds(display)
                 guard displayBounds.intersects(extra.frame) else { continue }
             }
             if seenIDs.contains(extra.windowID) { continue }
-            // 多屏时按 (display, identityKey) 去重，保留每块屏各自那一行，
-            // 交给 MenuBarLayoutModel 精准挑选当前目标屏幕的行。
             let scopedKey = displayScopedKey(for: extra)
             if seenKeys.contains(scopedKey) { continue }
-            if items.contains(where: {
-                abs($0.frame.midX - extra.frame.midX) < 6
+            if !extra.isOccluded, items.contains(where: {
+                !$0.isOccluded
+                    && abs($0.frame.midX - extra.frame.midX) < 6
                     && abs($0.frame.minY - extra.frame.minY) < 6
             }) {
                 continue
@@ -204,11 +214,16 @@ struct MenuBarItem: Equatable, Hashable {
             items.append(extra)
         }
 
-        return items.sorted { $0.frame.maxX < $1.frame.maxX }
+        return items.sorted { a, b in
+            if a.isOccluded != b.isOccluded {
+                return a.isOccluded && !b.isOccluded
+            }
+            return a.frame.minX < b.frame.minX
+        }
     }
 
-    /// 遍历正在跑的 App 的 `AXExtrasMenuBar`，得到真正的单图标坐标。
-    /// 结果缓存约一秒，避免 3 秒心跳把辅助功能 IPC 打满。
+    // MARK: - AXExtrasMenuBar 枚举与缓存
+
     private static var extrasCacheDate = Date.distantPast
     private static var extrasCache: [MenuBarItem] = []
 
@@ -217,9 +232,10 @@ struct MenuBarItem: Equatable, Hashable {
         extrasCache = []
     }
 
+    @MainActor
     static func extrasMenuBarItems() -> [MenuBarItem] {
         guard PermissionManager.isGranted(.accessibility) else { return [] }
-        if Date().timeIntervalSince(extrasCacheDate) < 1.2 {
+        if Date().timeIntervalSince(extrasCacheDate) < 1.0 {
             return extrasCache
         }
 
@@ -228,8 +244,18 @@ struct MenuBarItem: Equatable, Hashable {
             "com.apple.controlcenter",
             "com.apple.systemuiserver",
         ]
-        let controlTitles: Set<String> = ["SItem", "HItem", "AHItem"]
+        let systemOverflowIdentifiers: Set<String> = [
+            "menu-bar-overflow-indicator",
+            "menu-bar-overflow-indicator-expanded",
+        ]
+        let controlTitles: Set<String> = [
+            ControlItem.Identifier.iceIcon.rawValue,
+            ControlItem.Identifier.hidden.rawValue,
+            ControlItem.Identifier.alwaysHidden.rawValue,
+        ]
         let ownPID = ProcessInfo.processInfo.processIdentifier
+        let controller = MenuBarController.shared
+
         let apps = NSWorkspace.shared.runningApplications.filter { app in
             guard !app.isTerminated, app.isFinishedLaunching else { return false }
             if let bundleID = app.bundleIdentifier, alwaysInclude.contains(bundleID) {
@@ -237,6 +263,9 @@ struct MenuBarItem: Equatable, Hashable {
             }
             return app.activationPolicy == .regular || app.activationPolicy == .accessory
         }
+
+        var occludedCounter = 0
+
         for app in apps {
             let axApp = AXUIElementCreateApplication(app.processIdentifier)
             AXUIElementSetMessagingTimeout(axApp, 0.05)
@@ -259,42 +288,142 @@ struct MenuBarItem: Equatable, Hashable {
             )
             guard let children = childrenRef as? [AXUIElement] else { continue }
 
-            for (siblingIndex, child) in children.enumerated() {
-                guard let frame = axFrame(of: child),
-                      frame.width > 1, frame.height > 1
-                else { continue }
+            var seenTitlesInApp = Set<String>()
 
-                let identifier = axString(child, "AXIdentifier")
-                let title = axString(child, kAXTitleAttribute)
-                    ?? axString(child, kAXDescriptionAttribute)
-                    ?? identifier
-                let isOwnControl = app.processIdentifier == ownPID
-                    && controlTitles.contains(title ?? "")
-                // 展开后的 HItem 接近一屏宽，不能当普通图标丢掉，否则分隔项永远对不上。
-                guard isOwnControl || (frame.width <= 480 && frame.height <= 80) else {
+            for (siblingIndex, child) in children.enumerated() {
+                let axIdent = axString(child, "AXIdentifier")
+                let axTitle = axString(child, kAXTitleAttribute)
+                let axDesc = axString(child, kAXDescriptionAttribute)
+
+                if let axIdent, systemOverflowIdentifiers.contains(axIdent) {
                     continue
                 }
 
-                var windowID: CGWindowID = 0
-                _ = AXUIElementGetWindow(child, &windowID)
-                if windowID == 0 {
-                    // Ice 用真实窗口号当身份。坐标会抖 1pt，按 minX 合成 ID
-                    // 会让布局每几秒换一轮，滚动条也被弹回末尾。
-                    windowID = stableSyntheticWindowID(
-                        pid: app.processIdentifier,
-                        key: title,
-                        siblingIndex: siblingIndex
-                    )
+                // 1. 优先识别 Finder X 自身的分区控制项（SItem / HItem / AHItem）
+                if app.processIdentifier == ownPID,
+                   let controlName = [axIdent, axTitle, axDesc]
+                       .compactMap({ $0 })
+                       .first(where: { controlTitles.contains($0) }),
+                   let cid = ControlItem.Identifier(rawValue: controlName)
+                {
+                    if let sec = controller.section(for: cid), !sec.controlItem.isAddedToMenuBar {
+                        continue
+                    }
+
+                    if let frame = axFrame(of: child), frame.width > 1, frame.height > 1 {
+                        let probePt = cid == .iceIcon
+                            ? CGPoint(x: frame.midX, y: frame.midY)
+                            : CGPoint(x: frame.minX + min(8, frame.width / 2), y: frame.midY)
+                        let onScreen = NSScreen.screens.contains {
+                            CGDisplayBounds($0.displayID).insetBy(dx: -4, dy: -8).contains(probePt)
+                        }
+                        items.append(
+                            .synthetic(
+                                windowID: cid.stableWindowID,
+                                frame: frame,
+                                title: controlName,
+                                ownerPID: ownPID,
+                                isOnScreen: onScreen,
+                                isOccluded: cid == .iceIcon ? !onScreen : false
+                            )
+                        )
+                    } else {
+                        items.append(
+                            .synthetic(
+                                windowID: cid.stableWindowID,
+                                frame: CGRect(
+                                    x: -10_000,
+                                    y: 0,
+                                    width: ControlItem.Lengths.expanded,
+                                    height: 24
+                                ),
+                                title: controlName,
+                                ownerPID: ownPID,
+                                isOnScreen: false,
+                                isOccluded: true
+                            )
+                        )
+                    }
+                    continue
                 }
 
-                items.append(
-                    .synthetic(
-                        windowID: windowID,
-                        frame: frame,
-                        title: title,
-                        ownerPID: app.processIdentifier
+                // 2. 普通菜单栏图标（不限制 AXRole，兼容 ControlCenter 的 AXCheckBox / AXButton 等状态项）
+                let rawTitle = axTitle ?? axDesc ?? axIdent
+                let uniqueTitle: String? = {
+                    guard let rawTitle, !rawTitle.isEmpty else { return nil }
+                    if seenTitlesInApp.insert(rawTitle).inserted {
+                        return rawTitle
+                    }
+                    return "\(rawTitle)#\(siblingIndex)"
+                }()
+
+                if let frame = axFrame(of: child), frame.width > 1, frame.height > 1 {
+                    guard frame.width <= 480 && frame.height <= 80 else { continue }
+
+                    var realWinID: CGWindowID = 0
+                    _ = AXUIElementGetWindow(child, &realWinID)
+                    let validWinID: CGWindowID
+                    if realWinID != 0,
+                       let info = WindowInfo(windowID: realWinID),
+                       info.layer == Int(kCGStatusWindowLevel),
+                       info.frame.width <= 480
+                    {
+                        validWinID = realWinID
+                    } else {
+                        validWinID = stableSyntheticWindowID(
+                            pid: app.processIdentifier,
+                            key: uniqueTitle,
+                            siblingIndex: siblingIndex
+                        )
+                    }
+
+                    // 还要检查该项坐标是否落在任意真实屏幕内：若被推到所有屏幕之外则标记为遮挡隐藏态
+                    let center = CGPoint(x: frame.midX, y: frame.midY)
+                    let onAnyRealScreen = NSScreen.screens.contains {
+                        CGDisplayBounds($0.displayID).insetBy(dx: -2, dy: -8).contains(center)
+                    }
+
+                    items.append(
+                        .synthetic(
+                            windowID: validWinID,
+                            frame: frame,
+                            title: uniqueTitle,
+                            ownerPID: app.processIdentifier,
+                            isOnScreen: onAnyRealScreen,
+                            isOccluded: !onAnyRealScreen
+                        )
                     )
-                )
+                } else {
+                    // 尺寸 <= 1 或无可见框：被分隔项挤入 `<<` 溢出折叠区的隐藏图标
+                    let bundleID = app.bundleIdentifier ?? ""
+                    // 仅跳过控制中心内部未启用在菜单栏的匿名 Item-N 槽位，保留全部第三方无标题纯图标应用
+                    if alwaysInclude.contains(bundleID),
+                       (rawTitle == nil || rawTitle?.range(of: "^Item-\\d+$", options: .regularExpression) != nil)
+                    {
+                        continue
+                    }
+
+                    let synthID = stableSyntheticWindowID(
+                        pid: app.processIdentifier,
+                        key: uniqueTitle,
+                        siblingIndex: siblingIndex
+                    )
+                    let occludedItem = MenuBarItem.synthetic(
+                        windowID: synthID,
+                        frame: CGRect(
+                            x: -4_000 + CGFloat(occludedCounter) * 32,
+                            y: 0,
+                            width: 28,
+                            height: 24
+                        ),
+                        title: uniqueTitle,
+                        ownerPID: app.processIdentifier,
+                        isOnScreen: false,
+                        isOccluded: true
+                    )
+                    occludedCounter += 1
+                    items.append(occludedItem)
+                }
             }
         }
 
@@ -311,8 +440,13 @@ struct MenuBarItem: Equatable, Hashable {
         return (value?.isEmpty == false) ? value : nil
     }
 
-    /// 进程内稳定、不随坐标抖动。Ice 的 `MenuBarItemInfo` 也是 bundle + title，
-    /// 而不是窗口号或 X 坐标。
+    private static func axBool(_ element: AXUIElement, _ attribute: String) -> Bool? {
+        var ref: CFTypeRef?
+        let error = AXUIElementCopyAttributeValue(element, attribute as CFString, &ref)
+        guard error == .success else { return nil }
+        return ref as? Bool
+    }
+
     private static func stableSyntheticWindowID(
         pid: pid_t,
         key: String?,
@@ -325,7 +459,7 @@ struct MenuBarItem: Equatable, Hashable {
             hash = hash &* 33 &+ UInt64(byte)
         }
         let id = UInt32(truncatingIfNeeded: hash)
-        return id == 0 ? 1 : id
+        return (id == 0 || (id >= 0x4F524201 && id <= 0x4F524203)) ? 1 : id
     }
 
     private static func axFrame(of element: AXUIElement) -> CGRect? {
@@ -346,12 +480,11 @@ struct MenuBarItem: Equatable, Hashable {
     }
 }
 
-// MARK: - 可读名称
+// MARK: - 可读名称与后备图标
 
 enum MenuBarItemNaming {
-    private static let genericTitlePattern = "^Item-\\d+$"
+    private static let genericTitlePattern = "^Item-\\d+(#\\d+)?$"
 
-    /// 控制中心窗口标题 → 中文名。Item-0 这种占位不在表里，交给辅助功能。
     private static let controlCenterTitles: [String: String] = [
         "WiFi": "无线局域网",
         "Bluetooth": "蓝牙",
@@ -361,6 +494,7 @@ enum MenuBarItemNaming {
         "Battery": "电池",
         "NowPlaying": "正在播放",
         "BentoBox": "控制中心",
+        "BentoBox-0": "控制中心",
         "Clock": "时钟",
         "Focus": "专注模式",
         "FocusModes": "专注模式",
@@ -376,6 +510,7 @@ enum MenuBarItemNaming {
         "FaceTime": "FaceTime",
         "Siri": "Siri",
         "VPN": "VPN",
+        "StageManager": "台前调度",
         "com.apple.menuextra.TimeMachine": "时间机器",
         "TimeMachine": "时间机器",
     ]
@@ -387,11 +522,19 @@ enum MenuBarItemNaming {
     }
 
     static func displayName(for item: MenuBarItem) -> String {
+        let rawTitle = item.title?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if rawTitle == ControlItem.Identifier.iceIcon.rawValue {
+            return L("Finder X 主控图标", "Finder X Control Icon")
+        }
+        if rawTitle == "FinderXMainStatusItem" {
+            return "Finder X"
+        }
+
         let appName = item.owningApplication?.localizedName
             ?? item.ownerName
             ?? "未知"
-        let rawTitle = item.title?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let title = usefulTitle(rawTitle) ?? accessibilityTitle(near: item.frame)
+        let cleanedRaw = rawTitle?.replacingOccurrences(of: "#\\d+$", with: "", options: .regularExpression)
+        let title = usefulTitle(cleanedRaw) ?? (item.isOccluded ? nil : accessibilityTitle(near: item.frame))
 
         if let title {
             if isControlCenter(item) {
@@ -402,18 +545,28 @@ enum MenuBarItemNaming {
         }
 
         if isControlCenter(item) {
-            return accessibilityTitle(near: item.frame)
-                ?? controlCenterTitles[rawTitle ?? ""]
+            return (item.isOccluded ? nil : accessibilityTitle(near: item.frame))
+                ?? controlCenterTitles[cleanedRaw ?? ""]
                 ?? appName
         }
         return appName
     }
 
-    /// 截图失败时的替身图标。优先返回高质量应用图标或精确的系统 SF Symbol，
-    /// 控制中心托管的第三方项不会误用控制中心格子图标。
     static func fallbackIcon(for item: MenuBarItem) -> NSImage? {
         let rawTitle = item.title?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let title = usefulTitle(rawTitle) ?? accessibilityTitle(near: item.frame)
+        if rawTitle == ControlItem.Identifier.iceIcon.rawValue {
+            let img = NSImage(systemSymbolName: "menubar.rectangle", accessibilityDescription: "Finder X")
+            img?.isTemplate = true
+            return img
+        }
+        if rawTitle == "FinderXMainStatusItem" {
+            let img = NSImage(systemSymbolName: "square.grid.2x2", accessibilityDescription: "Finder X")
+            img?.isTemplate = true
+            return img
+        }
+
+        let cleanedRaw = rawTitle?.replacingOccurrences(of: "#\\d+$", with: "", options: .regularExpression)
+        let title = usefulTitle(cleanedRaw) ?? (item.isOccluded ? nil : accessibilityTitle(near: item.frame))
 
         if let title, let symbol = matchedControlCenterSymbol(for: title) {
             let image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)
@@ -446,7 +599,7 @@ enum MenuBarItemNaming {
         if let exact = controlCenterSymbolName[title] { return exact }
         let lower = title.lowercased()
         if lower.contains("wi-fi") || lower.contains("wifi") || title.contains("无线") { return "wifi" }
-        if lower.contains("bluetooth") || title.contains("蓝牙") { return "dot.radiowaves.left.and.right" }
+        if lower.contains("bluetooth") || lower.contains("蓝牙") { return "dot.radiowaves.left.and.right" }
         if lower.contains("battery") || title.contains("电池") { return "battery.100" }
         if lower.contains("spotlight") || title.contains("聚焦") { return "magnifyingglass" }
         if lower.contains("sound") || lower.contains("volume") || title.contains("声音") { return "speaker.wave.2.fill" }
@@ -467,6 +620,7 @@ enum MenuBarItemNaming {
         "Battery": "battery.100",
         "NowPlaying": "music.note",
         "BentoBox": "switch.2",
+        "BentoBox-0": "switch.2",
         "Clock": "clock",
         "Focus": "moon.fill",
         "FocusModes": "moon.fill",
@@ -482,6 +636,7 @@ enum MenuBarItemNaming {
         "FaceTime": "video.fill",
         "Siri": "mic.fill",
         "VPN": "network.badge.shield.half.filled",
+        "StageManager": "squares.leading.rectangle",
         "TimeMachine": "clock.arrow.circlepath",
         "com.apple.menuextra.TimeMachine": "clock.arrow.circlepath",
         "无线局域网": "wifi",
@@ -545,6 +700,7 @@ enum MenuBarItemNaming {
             let apps = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
             for app in apps {
                 let axApp = AXUIElementCreateApplication(app.processIdentifier)
+                AXUIElementSetMessagingTimeout(axApp, 0.05)
                 var extrasRef: CFTypeRef?
                 let extrasError = AXUIElementCopyAttributeValue(
                     axApp,
@@ -605,6 +761,7 @@ enum MenuBarItemNaming {
                     var size = CGSize.zero
                     AXValueGetValue(positionRef as! AXValue, .cgPoint, &point)
                     AXValueGetValue(sizeRef as! AXValue, .cgSize, &size)
+                    guard size.width > 0 else { continue }
                     result.append((midX: point.x + size.width / 2, title: name))
                 }
             }
@@ -612,4 +769,3 @@ enum MenuBarItemNaming {
         return result
     }
 }
-

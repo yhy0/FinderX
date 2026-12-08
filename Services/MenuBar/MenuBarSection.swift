@@ -1,25 +1,16 @@
 //
 //  MenuBarSection.swift
-//  Orbit
+//  FinderX
 //
-//  A named section of the menu bar. Each section has a ControlItem that
-//  acts as its left boundary. Items between two control items belong to
-//  the section on their left. The visible section is always shown; the
-//  hidden and always-hidden sections expand their control items to push
-//  items off-screen when hidden, and collapse them to reveal items when
-//  shown.
-//
-//  IMPORTANT: show()/hide() cascade across sections. Showing the hidden
-//  section also collapses the visible section's control item (otherwise
-//  items stay pushed off-screen). Hiding the visible section hides all
-//  sections. This mirrors Ice's MenuBarSection.show()/hide() exactly.
+//  菜单栏逻辑分区（始终显示 / 隐藏 / 始终隐藏）。
+//  负责分区的展开、折叠级联，以及定时自动重隐监控。
 //
 
 import AppKit
 
 @MainActor
 final class MenuBarSection {
-    // MARK: - Section Name
+    // MARK: - 分区名称
 
     enum Name: CaseIterable {
         case visible
@@ -35,32 +26,24 @@ final class MenuBarSection {
         }
     }
 
-    // MARK: - Properties
+    // MARK: - 属性
 
     let name: Name
     let controlItem: ControlItem
 
-    /// Timer for timed rehide.
     private var rehideTimer: Timer?
-
-    /// Event monitor that starts the rehide timer when the mouse leaves
-    /// the menu bar.
     private var rehideMonitor: UniversalEventMonitor?
 
-    // MARK: - Computed
+    // MARK: - 计算属性
 
-    /// `true` if the section is currently hidden.
     var isHidden: Bool {
         if MenuBarSettings.useIceBar {
             if controlItem.state == .showItems { return false }
-            return iceBarPanel?.currentSection != iceBarSectionName
+            return iceBarPanel?.isVisible != true || iceBarPanel?.currentSection != iceBarSectionName
         }
         return controlItem.state == .hideItems
     }
 
-    /// The visible control icon and the hidden divider both reveal the normal
-    /// hidden section in floating-bar mode. Treating `.visible` as panel
-    /// content showed the already-visible icons instead of the hidden ones.
     private var iceBarSectionName: Name {
         switch name {
         case .visible, .hidden: .hidden
@@ -68,64 +51,52 @@ final class MenuBarSection {
         }
     }
 
-    /// `true` if the Ice Bar is enabled.
     private var useIceBar: Bool {
         MenuBarSettings.useIceBar
     }
 
-    /// Weak reference to the Ice Bar panel.
     private var iceBarPanel: IceBarPanel? {
         MenuBarController.shared.iceBarPanel
     }
 
-    /// The best screen to show the Ice Bar on.
     private var screenForIceBar: NSScreen? {
         NSScreen.menuBarScreenContainingMouse() ?? NSScreen.screenWithMouse ?? NSScreen.main
     }
 
-    /// `true` if the section is enabled (visible section is always enabled).
     var isEnabled: Bool {
         if case .visible = name { return true }
         return controlItem.isAddedToMenuBar
     }
 
-    // MARK: - Init
+    // MARK: - 初始化
 
-    init(name: Name) {
+    init(name: Name, initiallyVisible: Bool = true) {
         self.name = name
         let identifier: ControlItem.Identifier = switch name {
         case .visible: .iceIcon
         case .hidden: .hidden
         case .alwaysHidden: .alwaysHidden
         }
-        self.controlItem = ControlItem(identifier: identifier)
+        self.controlItem = ControlItem(identifier: identifier, initiallyVisible: initiallyVisible)
     }
 
-    // MARK: - Show / Hide / Toggle
+    // MARK: - 展开 / 隐藏 / 切换
 
-    /// Shows this section. Cascades: showing hidden also shows visible;
-    /// showing always-hidden also shows hidden + visible. This is
-    /// essential because a control item at `.hideItems` is expanded to
-    /// display-width expansion, pushing everything to its right off-screen. To
-    /// reveal items in a section, ALL control items to its left must
-    /// also collapse to `.showItems`.
-    ///
-    /// In Ice Bar mode, instead of expanding sections, the Ice Bar
-    /// panel is shown below the menu bar with the hidden items.
     func show() {
-        guard isHidden, controlItem.isAddedToMenuBar else { return }
+        guard isHidden else { return }
+        if name != .visible {
+            guard controlItem.isAddedToMenuBar else { return }
+        }
         DebugLog.info("MenuBar.Section", "show section=\(self.name.displayString) useIceBar=\(self.useIceBar)")
 
         let controller = MenuBarController.shared
 
         if useIceBar {
-            // Ice Bar mode: show the floating panel instead of expanding.
             Task { @MainActor in
                 if let screenForIceBar {
                     await iceBarPanel?.show(section: iceBarSectionName, on: screenForIceBar)
                 }
-                // Collapse all sections (items stay hidden, shown via Ice Bar).
-                for section in controller.sections {
+                for section in controller.sections where section.controlItem.isAddedToMenuBar {
                     section.controlItem.state = .hideItems
                 }
             }
@@ -133,7 +104,6 @@ final class MenuBarSection {
             return
         }
 
-        // Normal mode: expand sections to reveal items.
         switch name {
         case .visible:
             controlItem.state = .showItems
@@ -151,12 +121,20 @@ final class MenuBarSection {
             controller.section(.visible)?.controlItem.state = .showItems
         }
 
+        // 展开后延迟抓取一次真实顺序与高清图标缓存
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(180))
+            guard !self.isHidden, !MenuBarItemManager.shared.isMovingItem else { return }
+            MenuBarItem.invalidateExtrasCache()
+            controller.refreshMenuBarItems()
+            await MenuBarItemImageCache.shared.captureVisibleStripIfPermitted(
+                items: controller.layoutModel.allItems
+            )
+        }
+
         startRehideChecks()
     }
 
-    /// Hides this section. Cascades: hiding visible hides ALL sections;
-    /// hiding hidden also hides always-hidden; hiding always-hidden only
-    /// hides itself.
     func hide() {
         guard !isHidden else { return }
         DebugLog.info("MenuBar.Section", "hide section=\(self.name.displayString)")
@@ -165,7 +143,7 @@ final class MenuBarSection {
 
         if useIceBar {
             iceBarPanel?.close()
-            for section in controller.sections {
+            for section in controller.sections where section.controlItem.isAddedToMenuBar {
                 section.controlItem.state = .hideItems
             }
             controller.allowShowOnHover()
@@ -179,12 +157,16 @@ final class MenuBarSection {
         case .visible:
             controlItem.state = .hideItems
             controller.section(.hidden)?.controlItem.state = .hideItems
-            controller.section(.alwaysHidden)?.controlItem.state = .hideItems
+            if MenuBarSettings.enableAlwaysHidden {
+                controller.section(.alwaysHidden)?.controlItem.state = .hideItems
+            }
 
         case .hidden:
             controlItem.state = .hideItems
             controller.section(.visible)?.controlItem.state = .hideItems
-            controller.section(.alwaysHidden)?.controlItem.state = .hideItems
+            if MenuBarSettings.enableAlwaysHidden {
+                controller.section(.alwaysHidden)?.controlItem.state = .hideItems
+            }
 
         case .alwaysHidden:
             controlItem.state = .hideItems
@@ -198,7 +180,7 @@ final class MenuBarSection {
         if isHidden { show() } else { hide() }
     }
 
-    // MARK: - Rehide
+    // MARK: - 自动重隐监控
 
     private func startRehideChecks() {
         rehideTimer?.invalidate()
@@ -209,25 +191,13 @@ final class MenuBarSection {
 
         switch MenuBarSettings.rehideStrategy {
         case .timed:
-            // Timed rehide: monitor mouse movement. When the mouse leaves
-            // the menu bar, start a timer. When it fires, hide if the
-            // mouse is still outside. If the mouse re-enters, cancel and
-            // restart. This matches Ice's timed rehide behavior.
             rehideMonitor = UniversalEventMonitor(mask: .mouseMoved) { [weak self] event in
                 self?.handleTimedRehideCheck()
                 return event
             }
             rehideMonitor?.start()
 
-        case .smart:
-            // Smart rehide is handled by MenuBarEventManager on mouse down
-            // (checks window focus, activation policy, space change).
-            // No local monitor needed here.
-            break
-
-        case .focusedApp:
-            // Focused-app rehide is handled by MenuBarController observing
-            // frontmostApplication changes; no local monitor needed here.
+        case .smart, .focusedApp:
             break
         }
     }
@@ -239,15 +209,14 @@ final class MenuBarSection {
         rehideMonitor = nil
     }
 
-    /// Timed rehide: start timer when mouse leaves menu bar AND Ice Bar,
-    /// cancel when it re-enters.
     private func handleTimedRehideCheck() {
+        guard !MenuBarItemManager.shared.isMovingItem else { return }
         let mouse = NSEvent.mouseLocation
         let inMenuBar = NSScreen.screens.contains(where: { $0.containsMenuBarMouse(mouse) })
         let inIceBar: Bool = {
             guard let panel = iceBarPanel, panel.isVisible else { return false }
             var frame = panel.frame
-            frame.size.height += 12
+            frame.size.height += 14
             return frame.contains(mouse)
         }()
 
@@ -263,11 +232,15 @@ final class MenuBarSection {
             repeats: false
         ) { [weak self] _ in
             Task { @MainActor in
-                guard let self else { return }
+                guard let self, !MenuBarItemManager.shared.isMovingItem else { return }
                 let nowMouse = NSEvent.mouseLocation
                 let stillInBar = NSScreen.screens.contains(where: { $0.containsMenuBarMouse(nowMouse) })
-                let stillInIceBar = self.iceBarPanel?.isVisible == true
-                    && (self.iceBarPanel?.frame.contains(nowMouse) ?? false)
+                let stillInIceBar: Bool = {
+                    guard let panel = self.iceBarPanel, panel.isVisible else { return false }
+                    var frame = panel.frame
+                    frame.size.height += 14
+                    return frame.contains(nowMouse)
+                }()
                 if stillInBar || stillInIceBar {
                     self.rehideTimer = nil
                     self.handleTimedRehideCheck()

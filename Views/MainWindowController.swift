@@ -64,6 +64,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         NotificationCenter.default.addObserver(
             self, selector: #selector(updatePreferenceToolbarItems), name: .appSettingsDidChange, object: nil
         )
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(updatePreferenceToolbarItems), name: .appEffectiveAppearanceDidChange, object: nil
+        )
     }
 
     required init?(coder: NSCoder) {
@@ -217,18 +220,18 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
     private func updateAppearanceToolbarItem() {
         guard let item = appearanceToolbarItem else { return }
         let appearance = AppSettings.shared.appearance
-        let isCurrentlyDark: Bool = {
-            switch appearance {
-            case .dark: return true
-            case .light: return false
-            case .system: return NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            }
-        }()
+        let isSystemDark = NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         item.label = L("外观", "Appearance")
-        item.image = NSImage(systemSymbolName: isCurrentlyDark ? "moon" : "sun.max", accessibilityDescription: item.label)
-        item.toolTip = isCurrentlyDark
-            ? L("当前为深色模式（点击切换为浅色）", "Dark Mode (Click for Light)")
-            : L("当前为浅色模式（点击切换为深色）", "Light Mode (Click for Dark)")
+        item.image = NSImage(systemSymbolName: appearance.symbol, accessibilityDescription: item.label)
+        switch appearance {
+        case .system:
+            let effectiveText = isSystemDark ? L("深色", "Dark") : L("浅色", "Light")
+            item.toolTip = L("外观：跟随系统（当前\(effectiveText)）· 点击切换为浅色", "Appearance: Follow System (\(effectiveText)) · Click for Light")
+        case .light:
+            item.toolTip = L("外观：浅色模式 · 点击切换为深色", "Appearance: Light · Click for Dark")
+        case .dark:
+            item.toolTip = L("外观：深色模式 · 点击切换为跟随系统", "Appearance: Dark · Click to Follow System")
+        }
     }
 
     // MARK: - NSToolbarDelegate
@@ -477,14 +480,14 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
     }
 
     @objc private func toggleAppearanceAction() {
-        let isCurrentlyDark: Bool = {
-            switch AppSettings.shared.appearance {
-            case .dark: return true
-            case .light: return false
-            case .system: return NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            }
-        }()
-        AppSettings.shared.appearance = isCurrentlyDark ? .light : .dark
+        switch AppSettings.shared.appearance {
+        case .system:
+            AppSettings.shared.appearance = .light
+        case .light:
+            AppSettings.shared.appearance = .dark
+        case .dark:
+            AppSettings.shared.appearance = .system
+        }
     }
 
     @objc func toggleLanguageAction() {

@@ -7,6 +7,28 @@ private final class InspectorFlippedView: NSView {
     override var isFlipped: Bool { true }
 }
 
+private final class InspectorPreviewBoxView: NSView {
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.cornerRadius = 8
+        updateColors()
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateColors()
+    }
+
+    private func updateColors() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.05).cgColor
+        }
+    }
+}
+
 @MainActor
 final class WorkspaceInspector: NSObject, NSPopoverDelegate {
     let button = NSButton()
@@ -503,10 +525,7 @@ private final class InspectorContentView: NSView {
     }
 
     private func showItem(_ item: FileItem, measurement: DirectorySpaceReport.Entry?) {
-        let previewBox = NSView()
-        previewBox.wantsLayer = true
-        previewBox.layer?.cornerRadius = 8
-        previewBox.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.05).cgColor
+        let previewBox = InspectorPreviewBoxView()
         previewBox.translatesAutoresizingMaskIntoConstraints = false
 
         let image = NSImageView(image: thumbnailImage ?? NSWorkspace.shared.icon(forFile: item.url.path))

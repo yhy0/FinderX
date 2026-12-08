@@ -9,6 +9,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     private var statusItem: NSStatusItem?
     private var appliedMenuLanguage: AppLanguage = AppSettings.shared.language
     private var memoryPressureSource: DispatchSourceMemoryPressure?
+    private var effectiveAppearanceObservation: NSKeyValueObservation?
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         Self.shared = self
@@ -42,6 +43,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         NotificationCenter.default.addObserver(
             self, selector: #selector(settingsDidChange), name: .appSettingsDidChange, object: nil
         )
+        DistributedNotificationCenter.default().addObserver(
+            self,
+            selector: #selector(systemThemeDidChange),
+            name: Notification.Name("AppleInterfaceThemeChangedNotification"),
+            object: nil
+        )
+        effectiveAppearanceObservation = NSApp.observe(\.effectiveAppearance, options: [.new]) { _, _ in
+            DispatchQueue.main.async {
+                NotificationCenter.default.post(name: .appEffectiveAppearanceDidChange, object: nil)
+            }
+        }
         if mainWindowController == nil { setupMainMenu() }
         NSApp.servicesProvider = self
         FinderRightClickMenu.shared.openPane = { [weak self] directory, selection in
@@ -103,6 +115,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     }
 
     deinit {
+        effectiveAppearanceObservation?.invalidate()
+        DistributedNotificationCenter.default().removeObserver(self)
         NotificationCenter.default.removeObserver(self)
     }
 
@@ -130,8 +144,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     @objc private func applyAppearance() {
         let name = AppSettings.shared.appearance.appearanceName
-        guard NSApp.appearance?.name != name else { return }
-        NSApp.appearance = name.flatMap { NSAppearance(named: $0) }
+        let desired = name.flatMap { NSAppearance(named: $0) }
+        if NSApp.appearance?.name != name {
+            NSApp.appearance = desired
+        }
+        refreshAllWindowsAppearance()
+        NotificationCenter.default.post(name: .appEffectiveAppearanceDidChange, object: nil)
+    }
+
+    @objc private func systemThemeDidChange() {
+        guard AppSettings.shared.appearance == .system else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, AppSettings.shared.appearance == .system else { return }
+            if NSApp.appearance != nil {
+                NSApp.appearance = nil
+            }
+            self.refreshAllWindowsAppearance()
+            NotificationCenter.default.post(name: .appEffectiveAppearanceDidChange, object: nil)
+        }
+    }
+
+    private func refreshAllWindowsAppearance() {
+        for window in NSApp.windows {
+            if window.appearance != nil {
+                window.appearance = nil
+            }
+            window.invalidateShadow()
+            window.viewsNeedDisplay = true
+            window.contentView?.needsDisplay = true
+        }
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
@@ -193,6 +234,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                 image?.isTemplate = true
                 button.image = image
                 button.toolTip = "Finder X"
+                button.identifier = NSUserInterfaceItemIdentifier("FinderXMainStatusItem")
+                button.setAccessibilityIdentifier("FinderXMainStatusItem")
+                button.setAccessibilityTitle("Finder X")
             }
             let menu = NSMenu()
             menu.delegate = self

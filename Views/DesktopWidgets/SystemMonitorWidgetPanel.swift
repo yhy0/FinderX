@@ -155,18 +155,24 @@ final class SystemMonitorWidgetPanel: DesktopWidgetBasePanel {
         if let lastSnapshot { render(lastSnapshot) }
     }
 
+    private func defaultOrigin() -> NSPoint {
+        let visible = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        return NSPoint(x: visible.maxX - frame.width - 24, y: visible.maxY - frame.height - 24)
+    }
+
     func resetToDefaultPosition() {
-        let visible = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        let origin = NSPoint(x: visible.maxX - frame.width - 24, y: visible.maxY - frame.height - 24)
-        setFrameOrigin(origin)
+        setFrameOrigin(defaultOrigin())
+    }
+
+    func ensureVisibleOnCurrentScreens() {
+        applyPositionEnsuringVisible(
+            savedOrigin: AppSettings.shared.systemMonitorWidgetOrigin,
+            fallbackOrigin: { self.defaultOrigin() }
+        )
     }
 
     private func restoreOrDefaultPosition() {
-        if let saved = AppSettings.shared.systemMonitorWidgetOrigin {
-            setFrameOrigin(saved)
-        } else {
-            resetToDefaultPosition()
-        }
+        ensureVisibleOnCurrentScreens()
     }
 
     override func saveOrigin(_ origin: NSPoint) {

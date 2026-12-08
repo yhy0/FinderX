@@ -11,14 +11,20 @@ final class IceBarPanel: NSPanel {
 
     private var presentationID: UUID?
     private var notificationTokens: [NSObjectProtocol] = []
-    private var outsideClickMonitor: Any?
+    private var outsideClickMonitor: UniversalEventMonitor?
+    private var lastOutsideClickDismissDate: Date?
 
-    private let containerView = NSView()
+    var didDismissFromOutsideClickRecently: Bool {
+        guard let date = lastOutsideClickDismissDate else { return false }
+        return Date().timeIntervalSince(date) < 0.25
+    }
+
+    private let containerView = IceBarContainerView()
     private let glassView = GlassSurfaceView()
     private let scrollView = NSScrollView()
     private let itemsStack = NSStackView()
     private let statusLabel = NSTextField(labelWithString: "")
-    private let openSettingsBtn = SpacePillButton(title: L("打开屏幕录制设置", "Open Settings"), symbol: "lock.open", tone: .accent)
+    private let openSettingsBtn = SpacePillButton(title: L("打开菜单栏设置", "Menu Bar Settings"), symbol: "slider.horizontal.3", tone: .accent)
     private let statusStack = NSStackView()
 
     init() {
@@ -83,7 +89,7 @@ final class IceBarPanel: NSPanel {
         statusLabel.font = .systemFont(ofSize: 11.5, weight: .medium)
         statusLabel.textColor = .secondaryLabelColor
         openSettingsBtn.target = self
-        openSettingsBtn.action = #selector(openScreenRecordingSettings)
+        openSettingsBtn.action = #selector(openMenuBarManagerSettings)
 
         statusStack.orientation = .horizontal
         statusStack.alignment = .centerY
@@ -114,6 +120,9 @@ final class IceBarPanel: NSPanel {
             statusStack.centerYAnchor.constraint(equalTo: containerView.centerYAnchor)
         ])
 
+        containerView.onAppearanceChanged = { [weak self] in
+            self?.updateBorderColor()
+        }
         updateBorderColor()
     }
 
@@ -192,8 +201,8 @@ final class IceBarPanel: NSPanel {
         if items.isEmpty {
             scrollView.isHidden = true
             statusStack.isHidden = false
-            statusLabel.stringValue = L("当前分区暂无隐藏图标", "No hidden items in this section")
-            openSettingsBtn.isHidden = true
+            statusLabel.stringValue = L("当前隐藏区暂无图标", "No hidden icons yet")
+            openSettingsBtn.isHidden = false
             return
         }
 
@@ -246,12 +255,12 @@ final class IceBarPanel: NSPanel {
             }
             return result + 30
         }
-        let idealWidth = items.isEmpty ? 220 : max(itemWidth + 18, 76)
+        let idealWidth = items.isEmpty ? 280 : max(itemWidth + 18, 76)
         let maximumWidth = max(76, screen.frame.width - 16)
         let menuBarHeight = screen.menuBarHeight
         return NSSize(
             width: min(idealWidth, maximumWidth),
-            height: max(36, menuBarHeight + 12)
+            height: max(36, menuBarHeight + 10)
         )
     }
 
@@ -263,14 +272,21 @@ final class IceBarPanel: NSPanel {
         let controller = MenuBarController.shared
         let mouseLoc = NSEvent.mouseLocation
 
-        // 仅当控制图标实际位于当前目标屏幕（AppKit 坐标系）时才锚定到它，
-        // 避免在外接副屏弹出时被主屏的 CG 坐标拉偏到边缘。
+        // 通过 layoutModel 中解析出的真实紧凑主控图标定位（若 AX 坐标位于另一块屏幕，则按距屏幕右缘等距映射到当前屏幕）
         let controlAnchorX: CGFloat? = {
-            guard let windowID = controller.visibleSection?.controlItem.windowID,
-                  let cgFrame = MenuBarBridging.getWindowFrame(for: windowID) else { return nil }
-            let appKitFrame = MenuBarGeometry.appKitRect(fromCG: cgFrame)
-            guard screen.frame.intersects(appKitFrame) else { return nil }
-            return appKitFrame.midX - frame.width / 2
+            guard let visControl = controller.layoutModel.controlItem(for: .visible),
+                  !visControl.isOccluded,
+                  visControl.frame.width <= 120
+            else { return nil }
+            let appKitFrame = MenuBarGeometry.appKitRect(fromCG: visControl.frame)
+            if screen.frame.intersects(appKitFrame) {
+                return appKitFrame.midX - frame.width / 2
+            }
+            if let sourceScreen = NSScreen.screens.first(where: { $0.frame.intersects(appKitFrame) }) {
+                let offsetFromRight = sourceScreen.frame.maxX - appKitFrame.midX
+                return (screen.frame.maxX - offsetFromRight) - frame.width / 2
+            }
+            return nil
         }()
 
         let idealX: CGFloat
@@ -284,33 +300,41 @@ final class IceBarPanel: NSPanel {
             idealX = upperX
         }
 
-        let originY = (screen.frame.maxY - 2 - screen.menuBarHeight) - frame.height
+        let originY = (screen.frame.maxY - 3 - screen.menuBarHeight) - frame.height
         setFrameOrigin(CGPoint(x: min(max(idealX, lowerX), upperX), y: originY))
     }
 
-    @objc private func openScreenRecordingSettings() {
+    @objc private func openMenuBarManagerSettings() {
         close()
-        PermissionManager.openSettings(for: .screenRecording)
+        SettingsWindowController.shared.showMenuBarSettings()
     }
 
     private func installOutsideClickMonitor() {
         removeOutsideClickMonitor()
-        outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
-            Task { @MainActor in
-                guard let self, self.isVisible else { return }
-                let pt = NSEvent.mouseLocation
-                if !self.frame.contains(pt) {
-                    self.close()
-                }
+        outsideClickMonitor = UniversalEventMonitor(mask: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
+            guard let self, self.isVisible else { return event }
+            let pt = NSEvent.mouseLocation
+            if !self.frame.contains(pt) {
+                self.lastOutsideClickDismissDate = Date()
+                self.close()
             }
+            return event
         }
+        outsideClickMonitor?.start()
     }
 
     private func removeOutsideClickMonitor() {
-        if let m = outsideClickMonitor {
-            NSEvent.removeMonitor(m)
-            outsideClickMonitor = nil
-        }
+        outsideClickMonitor?.stop()
+        outsideClickMonitor = nil
+    }
+}
+
+private final class IceBarContainerView: NSView {
+    var onAppearanceChanged: (() -> Void)?
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        onAppearanceChanged?()
     }
 }
 

@@ -24,8 +24,9 @@ extension NSScreen {
     func containsMenuBarMouse(_ location: NSPoint) -> Bool {
         guard location.x >= frame.minX && location.x < frame.maxX else { return false }
         let visibleDelta = frame.maxY - visibleFrame.maxY
-        let effectiveBarHeight = max(visibleDelta > 0 ? visibleDelta : NSStatusBar.system.thickness, 24)
-        return location.y >= frame.maxY - effectiveBarHeight && location.y <= frame.maxY
+        let fallbackHeight: CGFloat = hasNotch ? max(safeAreaInsets.top, 33) : 30
+        let effectiveBarHeight = max(visibleDelta > 0 ? visibleDelta : fallbackHeight, fallbackHeight)
+        return location.y >= frame.maxY - effectiveBarHeight && location.y <= frame.maxY + 1
     }
 
     /// 指针所在菜单栏对应的屏幕。比 `NSScreen.main` 可靠：主屏是键盘焦点所在，
@@ -60,18 +61,29 @@ extension NSScreen {
         )
     }
 
-    /// The actual menu bar window height when available, with a safe fallback
-    /// for the short period where macOS is hiding or recreating that window.
+    /// 实际菜单栏窗口高度（带按显示器轻量缓存，避免高频枚举全部窗口；外接无刘海屏自动隐藏时保底 30pt）。
+    private static var cachedBarHeights: [CGDirectDisplayID: (height: CGFloat, timestamp: TimeInterval)] = [:]
+
     var menuBarHeight: CGFloat {
+        let did = displayID
+        let now = ProcessInfo.processInfo.systemUptime
+        if let cached = Self.cachedBarHeights[did], now - cached.timestamp < 5.0 {
+            return cached.height
+        }
+
         let windows = WindowInfo.getOnScreenWindows(excludeDesktopWindows: false)
-        if let menuBarWindow = WindowInfo.getMenuBarWindow(from: windows, for: displayID),
+        if let menuBarWindow = WindowInfo.getMenuBarWindow(from: windows, for: did),
            menuBarWindow.frame.height > 0
         {
+            Self.cachedBarHeights[did] = (menuBarWindow.frame.height, now)
             return menuBarWindow.frame.height
         }
 
         let visibleFrameDelta = frame.maxY - visibleFrame.maxY
-        return visibleFrameDelta > 0 ? visibleFrameDelta : NSStatusBar.system.thickness
+        let fallback: CGFloat = hasNotch ? max(safeAreaInsets.top, 33) : 30
+        let resolved = visibleFrameDelta > 0 ? visibleFrameDelta : fallback
+        Self.cachedBarHeights[did] = (resolved, now)
+        return resolved
     }
 }
 
