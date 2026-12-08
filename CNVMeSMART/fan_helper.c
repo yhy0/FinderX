@@ -57,10 +57,10 @@ int main(int argc, char *argv[]) {
                         if (frac < 0.0) frac = 0.0;
                         if (frac > 1.0) frac = 1.0;
 
-                        // Re-assert if fraction changed or if sleep/wake reset hardware mode
+                        // Re-assert if fraction changed or if sleep/wake / thermalmonitord reset hardware mode
                         FXSMCFanSnapshot snap = fx_smc_read_fans(conn);
                         int hardware_reclaimed = 0;
-                        if (snap.fanCount > 0 && snap.fans[0].mode == 3) {
+                        if (snap.fanCount > 0 && snap.fans[0].mode != 1) {
                             hardware_reclaimed = 1;
                         }
                         if (last_mode != 1 || hardware_reclaimed || (frac - last_applied_fraction > 0.015) || (last_applied_fraction - frac > 0.015)) {

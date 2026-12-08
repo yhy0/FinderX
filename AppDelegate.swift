@@ -3,12 +3,14 @@ import Foundation
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSMenuDelegate {
+    static weak var shared: AppDelegate?
     private var mainWindowController: MainWindowController?
     private var singlePaneWindows: [SinglePaneWindowController] = []
     private var statusItem: NSStatusItem?
     private var appliedMenuLanguage: AppLanguage = AppSettings.shared.language
 
     func applicationWillFinishLaunching(_ notification: Notification) {
+        Self.shared = self
         applyAppearance()
         let appleEventManager = NSAppleEventManager.shared()
         let revealSelector = #selector(handleRevealAppleEvent(_:withReplyEvent:))
@@ -58,6 +60,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             _ = self?.openFinderMenuPane(directory: dir, selecting: sel)
         }
         syncClipboardRuntime()
+        if MenuBarSettings.enabled {
+            MenuBarController.shared.enable()
+        }
         updateStatusItemVisibility()
         AppUpdater.shared.start()
     }
@@ -122,6 +127,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         }
         ClipboardMonitorService.shared.stopListening()
         GlobalHotKeyService.shared.shutdown()
+        MenuBarController.shared.disable()
         FinderRightClickMenu.shared.stop()
         DesktopWidgetsController.shared.hideAll(restoreDesktopIconsSync: true)
         AppUpdater.shared.shutdown()
@@ -132,6 +138,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             && !AppSettings.shared.showMenuBarIcon
             && !AppSettings.shared.desktopWidgetsEnabled
             && !AppSettings.shared.clipboardEnabled
+            && !MenuBarSettings.enabled
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -500,7 +507,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         NSApp.activate(ignoringOtherApps: true)
     }
 
-    private func setupMainMenu() {
+    func setupMainMenu() {
         appliedMenuLanguage = AppSettings.shared.language
         let mainMenu = NSMenu()
 

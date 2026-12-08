@@ -201,6 +201,7 @@ final class AppSettings {
         static let clipboardQuickPasteModifier = "FinderX.clipboardQuickPasteModifier"
         static let clipboardHotKey = "FinderX.clipboardHotKey"
         static let clipboardIgnoredApps = "FinderX.clipboardIgnoredApps"
+        static let debugLoggingEnabled = "FinderX.debugLoggingEnabled"
     }
 
     private init() {
@@ -248,7 +249,8 @@ final class AppSettings {
             Keys.clipboardIgnoreEphemeral: true,
             Keys.clipboardShowDuringScreenShare: true,
             Keys.clipboardSoundEnabled: false,
-            Keys.clipboardQuickPasteModifier: 0
+            Keys.clipboardQuickPasteModifier: 0,
+            Keys.debugLoggingEnabled: false
         ])
     }
 
@@ -681,6 +683,14 @@ final class AppSettings {
             if let data = try? JSONEncoder().encode(newValue) {
                 defaults.set(data, forKey: Keys.clipboardIgnoredApps)
             }
+            notifyChanged()
+        }
+    }
+
+    var debugLoggingEnabled: Bool {
+        get { defaults.bool(forKey: Keys.debugLoggingEnabled) }
+        set {
+            defaults.set(newValue, forKey: Keys.debugLoggingEnabled)
             notifyChanged()
         }
     }

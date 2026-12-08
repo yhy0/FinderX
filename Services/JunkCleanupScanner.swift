@@ -282,6 +282,7 @@ enum JunkCleanupScanner {
             URL(fileURLWithPath: $0).standardizedFileURL.path
         })
         let running = RunningAppSnapshot.capture()
+        DebugLog.info("JunkScan", "Starting junk scan (oldFileDays=\(oldDays), ignored=\(ignoredSet.count))")
         queue.async {
             let report = scanSync(
                 oldFileDays: oldDays,
@@ -298,6 +299,7 @@ enum JunkCleanupScanner {
             )
             DispatchQueue.main.async {
                 if !control.isCancelled {
+                    DebugLog.info("JunkScan", "Finished junk scan: items=\(report.totalItems), totalBytes=\(report.totalBytes), skippedApps=\(report.skippedRunningApps.count)")
                     completion(report)
                 }
             }

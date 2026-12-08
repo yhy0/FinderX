@@ -25,6 +25,34 @@ private final class SettingsCardView: NSView {
     }
 }
 
+@MainActor
+private final class MenuBarSettingsTabViewController: NSViewController {
+    let managerView = MenuBarManagerView()
+
+    override func loadView() {
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 640, height: 520))
+        managerView.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(managerView)
+        NSLayoutConstraint.activate([
+            managerView.topAnchor.constraint(equalTo: container.topAnchor, constant: 12),
+            managerView.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -10),
+            managerView.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 18),
+            managerView.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -18)
+        ])
+        view = container
+    }
+
+    override func viewWillAppear() {
+        super.viewWillAppear()
+        managerView.startMonitoring()
+    }
+
+    override func viewWillDisappear() {
+        super.viewWillDisappear()
+        managerView.stopMonitoring()
+    }
+}
+
 final class SettingsWindowController: NSWindowController {
     static let shared = SettingsWindowController()
     private let tabs = NSTabViewController()
@@ -62,6 +90,8 @@ final class SettingsWindowController: NSWindowController {
     private lazy var extractionOptions = ArchiveOptionsView(action: .extract, settings: ArchiveSettings.load(.extract))
     private lazy var clipboardSettingsView = ClipboardSettingsView()
     private var clipboardTabIndex: Int = 5
+    private lazy var menuBarTabVC = MenuBarSettingsTabViewController()
+    private var menuBarTabIndex: Int = 6
 
     // Archive Password Book
     private let autoTryPasswordBookSwitch = NSSwitch()
@@ -86,6 +116,7 @@ final class SettingsWindowController: NSWindowController {
     private var changingFolderHandler = false
     private let fdaStatusIcon = NSImageView()
     private let fdaStatusLabel = NSTextField(labelWithString: "")
+    private let debugLoggingSwitch = NSSwitch()
 
     private init() {
         let window = NSWindow(
@@ -131,6 +162,11 @@ final class SettingsWindowController: NSWindowController {
         showSettings()
     }
 
+    func showMenuBarSettings() {
+        tabs.selectedTabViewItemIndex = menuBarTabIndex
+        showSettings()
+    }
+
     func showAbout(checkForUpdates: Bool = false) {
         tabs.selectedTabViewItemIndex = tabs.tabViewItems.count - 1
         showSettings()
@@ -151,6 +187,13 @@ final class SettingsWindowController: NSWindowController {
         clipboardTabIndex = tabs.tabViewItems.count - 1
         clipboard.addArrangedSubview(clipboardSettingsView)
         clipboardSettingsView.widthAnchor.constraint(equalTo: clipboard.widthAnchor, constant: -44).isActive = true
+
+        let menuBarTab = NSTabViewItem(viewController: menuBarTabVC)
+        menuBarTab.label = L("菜单栏", "Menu Bar")
+        menuBarTab.image = NSImage(systemSymbolName: "menubar.rectangle", accessibilityDescription: menuBarTab.label)
+        tabs.addTabViewItem(menuBarTab)
+        menuBarTabIndex = tabs.tabViewItems.count - 1
+
         let system = makeSettingsTab(in: tabs, title: L("系统", "System"), symbol: "gear")
         let about = makeSettingsTab(in: tabs, title: L("关于", "About"), symbol: "info.circle")
         let aboutCard = makeCard(rows: [AboutSettingsView()])
@@ -547,6 +590,30 @@ final class SettingsWindowController: NSWindowController {
         system.addArrangedSubview(widgetsCard)
         widgetsCard.widthAnchor.constraint(equalTo: system.widthAnchor, constant: -44).isActive = true
 
+        // 9. 开发与调试
+        system.addArrangedSubview(makeSectionHeader(L("开发与调试", "Developer & Debug")))
+
+        debugLoggingSwitch.target = self
+        debugLoggingSwitch.action = #selector(debugLoggingChanged)
+
+        let openLogBtn = NSButton(title: L("打开日志文件", "Reveal Log File"), target: self, action: #selector(openDebugLogClicked))
+        openLogBtn.bezelStyle = .rounded
+
+        let debugCard = makeCard(rows: [
+            makeRow(
+                title: L("开启开发调试日志", "Enable Debug Logging"),
+                subtitle: L("记录风扇控温、磁盘健康、空间/垃圾扫描、文件传输与快捷键等关键事件到 ~/Library/Logs/FinderX/finderx-debug.log", "Logs fan control, disk health, scans, file transfers, and hotkeys to ~/Library/Logs/FinderX/finderx-debug.log"),
+                control: debugLoggingSwitch
+            ),
+            makeRow(
+                title: L("调试日志位置", "Log File Location"),
+                subtitle: DebugLog.logFileURL.path,
+                control: openLogBtn
+            )
+        ])
+        system.addArrangedSubview(debugCard)
+        debugCard.widthAnchor.constraint(equalTo: system.widthAnchor, constant: -44).isActive = true
+
         addArchiveOptions(compressionOptions, action: .compress, to: compression)
         addArchiveOptions(extractionOptions, action: .extract, to: extraction)
         addPasswordBookCard(to: extraction)
@@ -842,6 +909,7 @@ final class SettingsWindowController: NSWindowController {
         desktopBoxWidgetSwitch.isEnabled = s.desktopWidgetsEnabled
         hideNativeDesktopIconsSwitch.isEnabled = s.desktopWidgetsEnabled && s.showDesktopBoxWidget
         lockDesktopWidgetsSwitch.isEnabled = s.desktopWidgetsEnabled
+        debugLoggingSwitch.state = s.debugLoggingEnabled ? .on : .off
         refreshFDAStatus()
     }
 
@@ -1120,6 +1188,24 @@ final class SettingsWindowController: NSWindowController {
                 if let window { alert.beginSheetModal(for: window, completionHandler: nil) }
                 else { alert.runModal() }
             }
+        }
+    }
+
+    @objc private func debugLoggingChanged() {
+        let enabled = (debugLoggingSwitch.state == .on)
+        AppSettings.shared.debugLoggingEnabled = enabled
+        if enabled {
+            DebugLog.info("Settings", "Debug logging enabled by user")
+        }
+    }
+
+    @objc private func openDebugLogClicked() {
+        let logURL = DebugLog.logFileURL
+        if FileManager.default.fileExists(atPath: logURL.path) {
+            NSWorkspace.shared.activateFileViewerSelecting([logURL])
+        } else {
+            try? FileManager.default.createDirectory(at: DebugLog.logDirectoryURL, withIntermediateDirectories: true)
+            NSWorkspace.shared.open(DebugLog.logDirectoryURL)
         }
     }
 
