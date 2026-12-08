@@ -133,6 +133,11 @@ private final class ClipboardDrawerWindow: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
 
+    /// 禁止 AppKit 在全屏空间（无可见 Dock 但 visibleFrame.minY 仍保留桌面 Dock 高度）下强行将抽屉向上推移。
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        frameRect
+    }
+
     override func keyDown(with event: NSEvent) {
         if onKeyEvent?(event) == true { return }
         super.keyDown(with: event)
@@ -648,9 +653,13 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
         NotificationCenter.default.addObserver(
             self, selector: #selector(screenParametersDidChange), name: NSApplication.didChangeScreenParametersNotification, object: nil
         )
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(activeSpaceDidChange), name: NSWorkspace.activeSpaceDidChangeNotification, object: nil
+        )
     }
 
     deinit {
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
         NotificationCenter.default.removeObserver(self)
     }
 
@@ -664,12 +673,17 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
         }
     }
 
+    /// 精准判定目标屏幕底部此刻是否真实显示着程序坞（同时覆盖全屏应用空间、自动隐藏、多屏切换与第三方隐藏 Dock 工具，杜绝无 Dock 时悬空留黑边）。
     private func computeDrawerLayout(on screen: NSScreen) -> (frame: NSRect, floatingAboveDock: Bool) {
         let full = screen.frame
         let visible = screen.visibleFrame
-        let hasBottomDock = (visible.minY - full.minY) > 4
-        let height = min(Self.drawerHeight, max(220, visible.height - 16))
-        if hasBottomDock {
+        let bottomInset = visible.minY - full.minY
+        let dockOnScreen = (bottomInset > 4) && Self.isDockVisibleOnScreen(screen, bottomDockInset: bottomInset)
+
+        let maxAvailHeight = dockOnScreen ? visible.height : full.height
+        let height = min(Self.drawerHeight, max(220, maxAvailHeight - 16))
+
+        if dockOnScreen {
             let horizontalInset: CGFloat = 10
             let bottomGap: CGFloat = 6
             let frame = NSRect(
@@ -681,13 +695,69 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
             return (frame, true)
         } else {
             let frame = NSRect(
-                x: visible.minX,
-                y: visible.minY,
-                width: max(360, visible.width),
+                x: full.minX,
+                y: full.minY,
+                width: max(360, full.width),
                 height: height
             )
             return (frame, false)
         }
+    }
+
+    /// 核查目标显示器在当前活跃空间下是否真实存在在屏可见的 `com.apple.dock` 程序坞窗口，且未被全屏空间窗口覆盖。
+    private static func isDockVisibleOnScreen(_ screen: NSScreen, bottomDockInset: CGFloat) -> Bool {
+        if (CFPreferencesCopyAppValue("autohide" as CFString, "com.apple.dock" as CFString) as? Bool) == true {
+            return false
+        }
+        guard let displayID = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID else {
+            return false
+        }
+        let cgScreen = CGDisplayBounds(displayID)
+        guard cgScreen.width > 0, cgScreen.height > 0,
+              let windowList = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]]
+        else {
+            return false
+        }
+
+        let dockPIDs = Set(NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").map(\.processIdentifier))
+        guard !dockPIDs.isEmpty else { return false }
+
+        let minDockLayer = Int(CGWindowLevelForKey(.dockWindow))
+        var foundOnScreenDock = false
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        let bottomThreshold = cgScreen.maxY - max(4, min(bottomDockInset * 0.5, 24))
+
+        for win in windowList {
+            guard let layer = win[kCGWindowLayer as String] as? Int,
+                  let pid = win[kCGWindowOwnerPID as String] as? pid_t,
+                  let boundsDict = win[kCGWindowBounds as String] as? NSDictionary,
+                  let rect = CGRect(dictionaryRepresentation: boundsDict)
+            else {
+                continue
+            }
+
+            if dockPIDs.contains(pid) {
+                let alpha = (win[kCGWindowAlpha as String] as? Double) ?? 1.0
+                if layer >= minDockLayer && alpha > 0.05 && rect.intersects(cgScreen) && rect.height >= 20 {
+                    foundOnScreenDock = true
+                }
+                continue
+            }
+
+            // 全屏应用空间下，前台应用窗口（layer == 0）会直接铺满延伸至屏幕物理底缘
+            if layer == 0 && pid != ownPID {
+                let inter = rect.intersection(cgScreen)
+                if !inter.isNull
+                    && inter.width >= cgScreen.width * 0.45
+                    && inter.height >= cgScreen.height - 160
+                    && inter.maxY >= bottomThreshold
+                {
+                    return false
+                }
+            }
+        }
+
+        return foundOnScreenDock
     }
 
     private func applyContainerCorners(floatingAboveDock: Bool) {
@@ -703,8 +773,19 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
     }
 
     @objc private func screenParametersDidChange() {
+        relayoutVisibleDrawer()
+    }
+
+    @objc private func activeSpaceDidChange() {
+        // 空间切换动画期间延迟一拍重算，使已固定的剪贴板抽屉在全屏与桌面间自动贴底或避让 Dock
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
+            self?.relayoutVisibleDrawer()
+        }
+    }
+
+    private func relayoutVisibleDrawer() {
         guard targetVisible, let panel else { return }
-        let screen = panel.screen ?? preferredScreen()
+        let screen = preferredScreen()
         let layout = computeDrawerLayout(on: screen)
         applyContainerCorners(floatingAboveDock: layout.floatingAboveDock)
         panel.setFrame(layout.frame, display: true)

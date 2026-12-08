@@ -365,6 +365,7 @@ final class SystemMonitorService {
     }
 
     private var timer: Timer?
+    private var backgroundFanTimer: Timer?
     private var tickCount = 0
     private var subscribers: [UUID: Subscriber] = [:]
 
@@ -424,6 +425,7 @@ final class SystemMonitorService {
             handler(latest)
         }
         if timer == nil {
+            stopBackgroundFanHeartbeat()
             startIfNeeded()
         } else if !wasFull && mode == .full {
             refreshTopProcessesAsync()
@@ -435,11 +437,55 @@ final class SystemMonitorService {
         subscribers.removeValue(forKey: token)
         if subscribers.isEmpty {
             stop()
+            syncBackgroundFanHeartbeat()
         } else if !hasFullSubscriber && !latestAllProcesses.isEmpty {
             // 大盘关闭仅剩桌面小组件时，立即回收进程大表内存
             latestAllProcesses.removeAll(keepingCapacity: false)
             Self.clearProcessPathCache()
         }
+    }
+
+    /// 应用启动或恢复保存的智能控温模式时按需启动后台轻量温控守护，防止未打开面板时风扇转速无人动态调节。
+    func activateSavedFanControlIfNeeded() {
+        syncBackgroundFanHeartbeat()
+    }
+
+    private func syncBackgroundFanHeartbeat() {
+        if subscribers.isEmpty && fanController.mode == .smartCool {
+            guard backgroundFanTimer == nil else { return }
+            backgroundFanTick()
+            let t = Timer.scheduledTimer(withTimeInterval: 4.0, repeats: true) { [weak self] _ in
+                Task { @MainActor in
+                    self?.backgroundFanTick()
+                }
+            }
+            t.tolerance = 0.8
+            backgroundFanTimer = t
+        } else {
+            stopBackgroundFanHeartbeat()
+        }
+    }
+
+    private func stopBackgroundFanHeartbeat() {
+        backgroundFanTimer?.invalidate()
+        backgroundFanTimer = nil
+    }
+
+    private func backgroundFanTick() {
+        guard subscribers.isEmpty, fanController.mode == .smartCool else {
+            stopBackgroundFanHeartbeat()
+            return
+        }
+        let smc = smcReader.readThermalAndFan()
+        let cpuTemp = smc.cpuTempCelsius ?? hidThermalReader.readAverageTemperature()
+        fanController.evaluate(
+            hasFans: smc.fanCount > 0,
+            hardwareManualActive: smc.fans.contains { $0.hardwareMode == 1 },
+            cpuTemp: cpuTemp,
+            gpuTemp: smc.gpuTempCelsius,
+            diskTemp: smc.diskTempCelsius,
+            thermalState: ProcessInfo.processInfo.thermalState
+        )
     }
 
     func refreshProcessesNow() {
@@ -451,14 +497,19 @@ final class SystemMonitorService {
     }
 
     func setFanControlMode(_ mode: FanControlMode) {
+        let smc = latest == nil ? smcReader.readThermalAndFan() : nil
         fanController.setMode(
             mode,
-            cpuTemp: latest?.cpuTempCelsius,
-            gpuTemp: latest?.gpuTempCelsius,
-            diskTemp: latest?.diskHealth?.temperatureCelsius,
-            thermalState: latest?.thermalState ?? .nominal
+            cpuTemp: latest?.cpuTempCelsius ?? smc?.cpuTempCelsius,
+            gpuTemp: latest?.gpuTempCelsius ?? smc?.gpuTempCelsius,
+            diskTemp: latest?.diskHealth?.temperatureCelsius ?? smc?.diskTempCelsius,
+            thermalState: latest?.thermalState ?? ProcessInfo.processInfo.thermalState
         )
-        sampleNow()
+        if !subscribers.isEmpty {
+            sampleNow()
+        } else {
+            syncBackgroundFanHeartbeat()
+        }
     }
 
     func authorizeFanControl() {
@@ -1488,10 +1539,19 @@ private final class AppleSMCReader {
         for key in cpuTempKeys {
             if let val = readNumericKey(key), val >= 18 && val <= 115 {
                 cpuSamples.append(val)
-                if cpuSamples.count >= 4 { break }
+                if cpuSamples.count >= 8 { break }
             }
         }
-        let cpuTemp: Double? = cpuSamples.isEmpty ? nil : (cpuSamples.reduce(0, +) / Double(cpuSamples.count))
+        // 多传感器采样时剔除单个瞬时最高尖峰后取均值，避免后台单核微脉冲误拉高整机温控
+        let cpuTemp: Double? = {
+            guard !cpuSamples.isEmpty else { return nil }
+            if cpuSamples.count >= 4 {
+                let sorted = cpuSamples.sorted()
+                let trimmed = sorted.dropLast()
+                return trimmed.reduce(0, +) / Double(trimmed.count)
+            }
+            return cpuSamples.reduce(0, +) / Double(cpuSamples.count)
+        }()
 
         let gpuTempKeys = ["Tg05", "Tg0D", "Tg0L", "Tg0T", "Tg0b", "Tg0f", "TG0P", "TG0D"]
         var gpuSamples: [Double] = []
@@ -1570,12 +1630,13 @@ private final class FanControlManager {
     private var isApplying = false
     private var lastAppliedFraction: Double?
     private var smoothedTemp: Double?
+    private var isActivelyCooling = false
     private var rampUpStreak = 0
     private var coolDownStreak = 0
     private var needsInitialApply = false
 
-    private static let rampUpTicksRequired = 3   // ~6s sustained load before ramping up
-    private static let coolDownTicksRequired = 6 // ~12s sustained cooling before stepping down
+    private static let rampUpTicksRequired = 5   // ~10s 持续高于起转线才唤醒风扇，过滤编译/打开网页的瞬时温升脉冲
+    private static let coolDownTicksRequired = 5 // ~10s 持续回落后再降档或停转
 
     init() {
         #if arch(arm64)
@@ -1605,6 +1666,7 @@ private final class FanControlManager {
         mode = newMode
         AppStorage.fanControlModeRaw = newMode.rawValue
         smoothedTemp = nil
+        isActivelyCooling = false
         rampUpStreak = 0
         coolDownStreak = 0
         lastAppliedFraction = nil
@@ -1656,18 +1718,20 @@ private final class FanControlManager {
             return
         }
 
-        // Smart Cool: EMA 平滑 + 升温 6 秒 / 降温 12 秒持续驻留防抖（≥85°C 紧急直通）
-        let peakTemp = [cpuTemp, gpuTemp, diskTemp].compactMap { $0 }.max()
+        // Smart Cool: 施密特回差（65°C 起转 / 58°C 停转回零）+ EMA 平滑 + 持续 10s 驻留防抖（≥88°C 紧急直通）
+        // 注意：固态硬盘温度通常仅 24–40°C，仅在异常过热 (>72°C) 时才纳入峰值保护
+        let diskEmergencyTemp: Double? = (diskTemp ?? 0) >= 72.0 ? diskTemp : nil
+        let peakTemp = [cpuTemp, gpuTemp, diskEmergencyTemp].compactMap { $0 }.max()
         let desiredFraction = computeSmartFraction(peakTemp: peakTemp, thermalState: thermalState)
         let desiredPct = Int(round(desiredFraction * 100.0))
         targetPercent = desiredPct
 
-        let isEmergency = (peakTemp ?? 0) >= 85.0 || thermalState == .critical
+        let isEmergency = (peakTemp ?? 0) >= 88.0 || thermalState == .critical
         let currentApplied = lastAppliedFraction ?? 0.0
 
         if !effectiveForce && !isEmergency {
             let delta = desiredFraction - currentApplied
-            if abs(delta) < 0.04 {
+            if abs(delta) < 0.035 {
                 rampUpStreak = 0
                 coolDownStreak = 0
                 return
@@ -1688,18 +1752,21 @@ private final class FanControlManager {
             coolDownStreak = 0
         }
 
-        // Below silent threshold (fraction == 0): let macOS keep fans silent at 0 RPM instead of forcing minRPM
+        // 低于静音阈值（Apple Silicon < 65°C 未触发或已回落至 <= 58°C）：交还 macOS 原生自动控制，保持 0 RPM 完全静音
         if desiredFraction <= 0.001 {
-            if effectiveForce || currentApplied > 0.001 {
+            isActivelyCooling = false
+            if effectiveForce || currentApplied > 0.001 || hardwareManualActive {
                 lastAppliedFraction = 0.0
                 authRequired = false
-                statusMessage = L("低温静音待机中 (<48°C)", "Silent idle (<48°C)")
+                let thresholdText = isAppleSilicon ? "65°C" : "60°C"
+                statusMessage = L("低温静音待机中 (<\(thresholdText))", "Silent idle (<\(thresholdText))")
                 DebugLog.info("FanControl", "Smart Cool entered silent idle (peakTemp=\(peakTemp.map { String(format: "%.1f", $0) } ?? "nil")); restoring Auto")
                 restoreAutoAsync()
             }
             return
         }
 
+        isActivelyCooling = true
         DebugLog.info("FanControl", "Smart Cool target=\(desiredPct)% (peakTemp=\(peakTemp.map { String(format: "%.1f", $0) } ?? "nil"), smoothed=\(smoothedTemp.map { String(format: "%.1f", $0) } ?? "nil"))")
         applyManualFractionAsync(desiredFraction)
     }
@@ -1707,21 +1774,21 @@ private final class FanControlManager {
     private func computeSmartFraction(peakTemp: Double?, thermalState: ProcessInfo.ThermalState) -> Double {
         guard let rawTemp = peakTemp else {
             switch thermalState {
-            case .nominal: return isAppleSilicon ? 0.20 : 0.35
-            case .fair: return 0.50
-            case .serious: return 0.78
+            case .nominal: return 0.0
+            case .fair: return 0.22
+            case .serious: return 0.60
             case .critical: return 1.00
-            @unknown default: return 0.35
+            @unknown default: return 0.0
             }
         }
 
-        // 指数移动平均 (EMA, alpha = 0.30) 过滤 1-2 秒瞬时尖峰；≥85°C 直接采用瞬时值保护硬件
+        // 指数移动平均 (EMA, alpha = 0.25) 过滤数秒瞬时结温波动；≥88°C 直接采用瞬时值保护硬件
         let effectiveTemp: Double
-        if rawTemp >= 85.0 {
+        if rawTemp >= 88.0 {
             effectiveTemp = rawTemp
             smoothedTemp = rawTemp
         } else if let prev = smoothedTemp {
-            let next = prev * 0.70 + rawTemp * 0.30
+            let next = prev * 0.75 + rawTemp * 0.25
             smoothedTemp = next
             effectiveTemp = next
         } else {
@@ -1730,23 +1797,57 @@ private final class FanControlManager {
         }
 
         if isAppleSilicon {
-            // Apple Silicon (M1–M5): 48°C 以下保持系统静音，48°C 起平滑介入，75°C+ 积极降温
+            // Apple Silicon (M1–M5)：日常办公/外接 4K 显示器核心温度常在 48–62°C，
+            // 采用 65°C 起转 + 58°C 停转的 7°C 施密特回差，并从 ~2% 最低无感转速平顺线性起步，彻底杜绝低温误转与突兀风噪。
+            let startTemp = 65.0
+            let stopTemp = 58.0
+
+            if !isActivelyCooling && effectiveTemp < startTemp {
+                return 0.0
+            }
+            if isActivelyCooling && effectiveTemp <= stopTemp {
+                return 0.0
+            }
+
             switch effectiveTemp {
-            case ..<48: return 0.0
-            case 48..<58: return 0.25 + (effectiveTemp - 48) / 10.0 * 0.15
-            case 58..<70: return 0.40 + (effectiveTemp - 58) / 12.0 * 0.25
-            case 70..<82: return 0.65 + (effectiveTemp - 70) / 12.0 * 0.23
-            case 82..<90: return 0.88 + (effectiveTemp - 82) / 8.0 * 0.12
-            default: return 1.0
+            case ..<65:
+                // 回差降温缓冲段 (58–65°C)：维持最低静音微风直至降到 58°C 平顺停转
+                return 0.02 + max(0, effectiveTemp - stopTemp) / (startTemp - stopTemp) * 0.04
+            case 65..<75:
+                // 轻中载起步段：从 6% (~1600 RPM 无感微风) 平滑升至 30% (~2680 RPM)
+                return 0.06 + (effectiveTemp - 65.0) / 10.0 * 0.24
+            case 75..<85:
+                // 持续高负载段：从 30% 升至 68% (~4350 RPM)
+                return 0.30 + (effectiveTemp - 75.0) / 10.0 * 0.38
+            case 85..<94:
+                // 极高负载保护段：从 68% 升至 100% 满速
+                return 0.68 + (effectiveTemp - 85.0) / 9.0 * 0.32
+            default:
+                return 1.0
             }
         } else {
-            // Intel Macs: earlier & stronger intervention to counter conservative stock fan curves
+            // Intel Macs：60°C 起介入，53°C 以下交还系统原生最低怠速
+            let startTemp = 60.0
+            let stopTemp = 53.0
+
+            if !isActivelyCooling && effectiveTemp < startTemp {
+                return 0.0
+            }
+            if isActivelyCooling && effectiveTemp <= stopTemp {
+                return 0.0
+            }
+
             switch effectiveTemp {
-            case ..<45: return 0.20
-            case 45..<58: return 0.35 + (effectiveTemp - 45) / 13.0 * 0.20
-            case 58..<72: return 0.55 + (effectiveTemp - 58) / 14.0 * 0.27
-            case 72..<84: return 0.82 + (effectiveTemp - 72) / 12.0 * 0.18
-            default: return 1.0
+            case ..<60:
+                return 0.05 + max(0, effectiveTemp - stopTemp) / (startTemp - stopTemp) * 0.07
+            case 60..<72:
+                return 0.12 + (effectiveTemp - 60.0) / 12.0 * 0.33
+            case 72..<84:
+                return 0.45 + (effectiveTemp - 72.0) / 12.0 * 0.40
+            case 84..<92:
+                return 0.85 + (effectiveTemp - 84.0) / 8.0 * 0.15
+            default:
+                return 1.0
             }
         }
     }
@@ -1761,7 +1862,15 @@ private final class FanControlManager {
 
         let pid = ProcessInfo.processInfo.processIdentifier
         let ctrl = controlFilePath
-        let initialCmd = mode == .maxCool ? "set 1.00" : String(format: "set %.2f", lastAppliedFraction ?? 0.40)
+        let initialCmd: String
+        if mode == .maxCool {
+            initialCmd = "set 1.00\n"
+        } else if let frac = lastAppliedFraction, frac > 0.001 {
+            initialCmd = String(format: "set %.2f\n", frac)
+        } else {
+            // 当前处于低温静音区时，守护进程启动后保持系统自动静音，绝不盲目拉高到 40%
+            initialCmd = "auto\n"
+        }
         try? initialCmd.write(toFile: ctrl, atomically: true, encoding: .utf8)
 
         let shellCmd = "\(shellEscape(helperURL.path)) --daemon \(pid) \(shellEscape(ctrl)) >/dev/null 2>&1 &"
@@ -1835,9 +1944,9 @@ private final class FanControlManager {
     }
 
     private func restoreAutoAsync() {
-        if helperRunning {
+        if helperRunning || FileManager.default.fileExists(atPath: controlFilePath) {
             try? "auto\n".write(toFile: controlFilePath, atomically: true, encoding: .utf8)
-            return
+            if helperRunning { return }
         }
         workerQueue.async {
             let conn = fx_smc_open()
