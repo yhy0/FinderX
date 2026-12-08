@@ -15,9 +15,7 @@
 //  sections. This mirrors Ice's MenuBarSection.show()/hide() exactly.
 //
 
-import Cocoa
-import Combine
-import OSLog
+import AppKit
 
 @MainActor
 final class MenuBarSection {
@@ -116,7 +114,7 @@ final class MenuBarSection {
     /// panel is shown below the menu bar with the hidden items.
     func show() {
         guard isHidden, controlItem.isAddedToMenuBar else { return }
-        MenuBarLogger.section.info("show section=\(self.name.displayString) useIceBar=\(self.useIceBar)")
+        DebugLog.info("MenuBar.Section", "show section=\(self.name.displayString) useIceBar=\(self.useIceBar)")
 
         let controller = MenuBarController.shared
 
@@ -161,7 +159,7 @@ final class MenuBarSection {
     /// hides itself.
     func hide() {
         guard !isHidden else { return }
-        MenuBarLogger.section.info("hide section=\(self.name.displayString)")
+        DebugLog.info("MenuBar.Section", "hide section=\(self.name.displayString)")
 
         let controller = MenuBarController.shared
 

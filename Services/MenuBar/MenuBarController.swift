@@ -10,10 +10,12 @@
 //  @Observable service).
 //
 
+import AppKit
 import ApplicationServices
-import Cocoa
-import Combine
-import OSLog
+
+extension Notification.Name {
+    static let menuBarStateDidChange = Notification.Name("FinderX.menuBarStateDidChange")
+}
 
 @MainActor
 final class MenuBarController {
@@ -46,7 +48,10 @@ final class MenuBarController {
     // MARK: - Private
 
     private var eventManager: MenuBarEventManager?
-    private var cancellables = Set<AnyCancellable>()
+    private var workspaceTokens: [NSObjectProtocol] = []
+    private var appTokens: [NSObjectProtocol] = []
+    private var layoutHeartbeatTimer: Timer?
+    private var appChangeDebounceWork: DispatchWorkItem?
     private var controlOrderRepairTask: Task<Void, Never>?
     private var lastControlRepairDate = Date.distantPast
 
@@ -58,14 +63,10 @@ final class MenuBarController {
     /// monitors, and adds control items to the menu bar.
     func enable() {
         guard !isActive else { return }
-        MenuBarLogger.controller.info("Enabling menu bar management")
+        DebugLog.info("MenuBar.Controller", "Enabling menu bar management")
 
-        // macOS 26 起单个图标只出现在各 App 的 AX extras 里。没辅助功能
-        // 权限时布局永远是空的，这里弹出系统授权框。
-        if !AXIsProcessTrusted() {
-            let options = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
-            _ = AXIsProcessTrustedWithOptions(options)
-        }
+        // 不在后台启动时主动弹出系统辅助功能授权框，避免每次启动反复打扰；
+        // 未授权时由菜单栏管理界面的状态横幅引导用户手动点击授权。
 
         sections = [
             MenuBarSection(name: .visible),
@@ -98,7 +99,7 @@ final class MenuBarController {
         eventManager?.start()
 
         // Observe frontmost app changes for focusedApp rehide strategy.
-        configureCancellables()
+        configureObservers()
 
         Task { @MainActor in
             // Status items are attached to Control Center asynchronously on
@@ -119,7 +120,7 @@ final class MenuBarController {
     /// event monitoring.
     func disable() {
         guard isActive else { return }
-        MenuBarLogger.controller.info("Disabling menu bar management")
+        DebugLog.info("MenuBar.Controller", "Disabling menu bar management")
 
         for section in sections {
             section.controlItem.removeFromMenuBar()
@@ -130,7 +131,7 @@ final class MenuBarController {
         eventManager = nil
         iceBarPanel?.close()
         iceBarPanel = nil
-        cancellables.removeAll()
+        teardownObservers()
         controlOrderRepairTask?.cancel()
         controlOrderRepairTask = nil
         layoutModel.reset()
@@ -349,9 +350,7 @@ final class MenuBarController {
                 try? await Task.sleep(for: .milliseconds(100))
                 await self.refreshMenuBarAssets()
             } catch {
-                MenuBarLogger.controller.error(
-                    "Failed to repair divider order: \(error.localizedDescription, privacy: .public)"
-                )
+                DebugLog.error("MenuBar.Controller", "Failed to repair divider order: \(error.localizedDescription)")
             }
         }
     }
@@ -470,53 +469,73 @@ final class MenuBarController {
 
     // MARK: - Private
 
-    private func configureCancellables() {
-        cancellables.removeAll()
+    private func teardownObservers() {
+        layoutHeartbeatTimer?.invalidate()
+        layoutHeartbeatTimer = nil
+        appChangeDebounceWork?.cancel()
+        appChangeDebounceWork = nil
+        for token in workspaceTokens {
+            NSWorkspace.shared.notificationCenter.removeObserver(token)
+        }
+        workspaceTokens.removeAll()
+        for token in appTokens {
+            NotificationCenter.default.removeObserver(token)
+        }
+        appTokens.removeAll()
+    }
+
+    private func configureObservers() {
+        teardownObservers()
+        let wsCenter = NSWorkspace.shared.notificationCenter
 
         // Focused-app rehide: hide all sections when frontmost app changes.
-        NSWorkspace.shared.publisher(for: \.frontmostApplication)
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
+        workspaceTokens.append(wsCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
                 guard let self else { return }
                 guard MenuBarSettings.rehideStrategy == .focusedApp else { return }
                 guard !self.isMouseInsideMenuBar else { return }
-                // Small delay to let the app switch settle.
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
                     guard !self.isMouseInsideMenuBar else { return }
                     self.hideAllSections()
                 }
             }
-            .store(in: &cancellables)
+        })
 
-        // Keep one canonical snapshot warm. This avoids three independent
-        // settings rows racing to query the Window Server and disagreeing on
-        // section membership.
-        Timer.publish(every: 3, on: .main, in: .common)
-            .autoconnect()
-            .sink { [weak self] _ in
+        // Keep one canonical snapshot warm.
+        let heartbeat = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
                 self?.refreshMenuBarItems()
             }
-            .store(in: &cancellables)
+        }
+        heartbeat.tolerance = 0.5
+        layoutHeartbeatTimer = heartbeat
 
-        NSWorkspace.shared.publisher(for: \.runningApplications)
-            .debounce(for: 0.25, scheduler: DispatchQueue.main)
-            .sink { [weak self] _ in
-                self?.refreshMenuBarItems()
+        let scheduleAppRefresh: @Sendable (Notification) -> Void = { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.appChangeDebounceWork?.cancel()
+                let work = DispatchWorkItem { [weak self] in
+                    self?.refreshMenuBarItems()
+                }
+                self.appChangeDebounceWork = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
             }
-            .store(in: &cancellables)
+        }
+        workspaceTokens.append(wsCenter.addObserver(forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main, using: scheduleAppRefresh))
+        workspaceTokens.append(wsCenter.addObserver(forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main, using: scheduleAppRefresh))
 
         // Close Ice Bar on space change or screen parameter change.
-        Publishers.Merge(
-            NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.activeSpaceDidChangeNotification),
-            NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)
-        )
-        .receive(on: DispatchQueue.main)
-        .sink { [weak self] _ in
-            self?.iceBarPanel?.close()
-            // Recompute the divider expansion for the new display geometry in
-            // addition to refreshing section membership.
-            self?.refreshControlItems()
+        let handleDisplayChange: @Sendable (Notification) -> Void = { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.iceBarPanel?.close()
+                self?.refreshControlItems()
+            }
         }
-        .store(in: &cancellables)
+        workspaceTokens.append(wsCenter.addObserver(forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main, using: handleDisplayChange))
+        appTokens.append(NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main, using: handleDisplayChange))
     }
 }

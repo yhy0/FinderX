@@ -1,5 +1,4 @@
 import AppKit
-import ApplicationServices
 import Foundation
 import UniformTypeIdentifiers
 
@@ -355,7 +354,7 @@ final class ClipboardSettingsView: NSView {
         ignoreEphemeralSwitch.state = s.clipboardIgnoreEphemeral ? .on : .off
         screenShareSwitch.state = s.clipboardShowDuringScreenShare ? .on : .off
 
-        let trusted = AXIsProcessTrusted()
+        let trusted = PermissionManager.isGranted(.accessibility)
         if s.clipboardDirectPaste && !trusted {
             accessibilityStatusLabel.stringValue = L("未授予辅助功能权限，直接粘贴将降级为「仅复制到剪贴板」。", "Accessibility permission not granted; direct paste falls back to copy-only.")
             accessibilityStatusLabel.textColor = .systemOrange
@@ -445,9 +444,7 @@ final class ClipboardSettingsView: NSView {
     }
 
     @objc private func openAccessibilityClicked() {
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
-            NSWorkspace.shared.open(url)
-        }
+        PermissionManager.openSettings(for: .accessibility)
     }
 
     @objc private func plainTextChanged() {
@@ -549,82 +546,17 @@ final class ClipboardSettingsView: NSView {
         }
     }
 
-    // MARK: - Card Helpers (matches SettingsWindowController visual language)
+    // MARK: - Card Helpers (delegated to shared SettingsUI)
 
     private func makeHeader(_ title: String) -> NSTextField {
-        let label = NSTextField(labelWithString: title)
-        label.font = .systemFont(ofSize: 13, weight: .bold)
-        label.textColor = .labelColor
-        return label
+        SettingsUI.makeSectionHeader(title)
     }
 
     private func makeCard(rows: [NSView]) -> NSView {
-        let box = SpaceRoundedCardView(cornerRadius: 10, showsBorder: true)
-        box.translatesAutoresizingMaskIntoConstraints = false
-
-        let cardStack = NSStackView()
-        cardStack.orientation = .vertical
-        cardStack.alignment = .leading
-        cardStack.spacing = 0
-        cardStack.translatesAutoresizingMaskIntoConstraints = false
-
-        for (idx, row) in rows.enumerated() {
-            if idx > 0 {
-                let sep = NSBox()
-                sep.boxType = .separator
-                sep.translatesAutoresizingMaskIntoConstraints = false
-                cardStack.addArrangedSubview(sep)
-                sep.widthAnchor.constraint(equalTo: cardStack.widthAnchor, constant: -28).isActive = true
-                sep.leadingAnchor.constraint(equalTo: cardStack.leadingAnchor, constant: 14).isActive = true
-            }
-            let wrapper = NSView()
-            wrapper.translatesAutoresizingMaskIntoConstraints = false
-            row.translatesAutoresizingMaskIntoConstraints = false
-            wrapper.addSubview(row)
-            NSLayoutConstraint.activate([
-                row.topAnchor.constraint(equalTo: wrapper.topAnchor, constant: 11),
-                row.bottomAnchor.constraint(equalTo: wrapper.bottomAnchor, constant: -11),
-                row.leadingAnchor.constraint(equalTo: wrapper.leadingAnchor, constant: 14),
-                row.trailingAnchor.constraint(equalTo: wrapper.trailingAnchor, constant: -14)
-            ])
-            cardStack.addArrangedSubview(wrapper)
-            wrapper.widthAnchor.constraint(equalTo: cardStack.widthAnchor).isActive = true
-        }
-
-        box.addSubview(cardStack)
-        NSLayoutConstraint.activate([
-            cardStack.topAnchor.constraint(equalTo: box.topAnchor),
-            cardStack.bottomAnchor.constraint(equalTo: box.bottomAnchor),
-            cardStack.leadingAnchor.constraint(equalTo: box.leadingAnchor),
-            cardStack.trailingAnchor.constraint(equalTo: box.trailingAnchor)
-        ])
-        return box
+        SettingsUI.makeCard(rows: rows)
     }
 
     private func makeRow(title: String, subtitle: String?, control: NSView) -> NSView {
-        let titleLabel = NSTextField(labelWithString: title)
-        titleLabel.font = .systemFont(ofSize: 13)
-        titleLabel.textColor = .labelColor
-
-        let leftStack = NSStackView(views: [titleLabel])
-        leftStack.orientation = .vertical
-        leftStack.alignment = .leading
-        leftStack.spacing = 2
-
-        if let sub = subtitle {
-            let subLabel = NSTextField(labelWithString: sub)
-            subLabel.font = .systemFont(ofSize: 11)
-            subLabel.textColor = .secondaryLabelColor
-            leftStack.addArrangedSubview(subLabel)
-        }
-
-        let spacer = NSView()
-        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-
-        let row = NSStackView(views: [leftStack, spacer, control])
-        row.orientation = .horizontal
-        row.alignment = .centerY
-        row.spacing = 12
-        return row
+        SettingsUI.makeRow(title: title, subtitle: subtitle, control: control)
     }
 }

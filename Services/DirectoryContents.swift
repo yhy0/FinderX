@@ -77,6 +77,11 @@ final class DirectoryContents {
         }
     }
 
+    func isObserved(_ url: URL) -> Bool {
+        guard let entry = entries[url.standardizedFileURL.path] else { return false }
+        return !entry.observers.isEmpty
+    }
+
     func refresh(_ url: URL) {
         guard let entry = entries[url.standardizedFileURL.path] else { return }
         entry.revision += 1

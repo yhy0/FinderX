@@ -221,7 +221,12 @@ EOF
 
 # Apple Events are used for the Finder menu and Trash. Hardened Runtime requires
 # the automation entitlement to retain those features in Developer ID builds.
-SIGNING_IDENTITY="${SIGNING_IDENTITY:--}"
+# Prefer a persistent local signing certificate (e.g. "FinderX Local Dev" or Apple Development)
+# so macOS TCC permissions (Accessibility, Screen Recording, Full Disk Access) survive rebuilds.
+if [[ -z "${SIGNING_IDENTITY:-}" ]]; then
+    DETECTED_ID="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/FinderX Local Dev|Apple Development|Developer ID Application/{print $2; exit}')"
+    SIGNING_IDENTITY="${DETECTED_ID:--}"
+fi
 SIGNING_OPTIONS=(--force --sign "$SIGNING_IDENTITY")
 if [[ "$SIGNING_IDENTITY" != "-" ]]; then
     SIGNING_OPTIONS+=(--options runtime --timestamp)

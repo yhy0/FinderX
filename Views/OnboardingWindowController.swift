@@ -1,23 +1,6 @@
 import AppKit
 import Foundation
 
-private final class OnboardingCardView: NSView {
-    override var wantsUpdateLayer: Bool { true }
-
-    override func updateLayer() {
-        super.updateLayer()
-        effectiveAppearance.performAsCurrentDrawingAppearance {
-            layer?.backgroundColor = NSColor.controlBackgroundColor.withAlphaComponent(0.72).cgColor
-            layer?.borderColor = NSColor.separatorColor.cgColor
-        }
-    }
-
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        needsDisplay = true
-    }
-}
-
 /// First-launch onboarding window guiding users through Full Disk Access,
 /// default file viewer setup, and single-pane external reveal.
 @MainActor
@@ -199,73 +182,11 @@ final class OnboardingWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func makeCard(rows: [NSView]) -> NSView {
-        let box = OnboardingCardView()
-        box.wantsLayer = true
-        box.layer?.cornerRadius = 10
-        box.layer?.borderWidth = 1
-        box.translatesAutoresizingMaskIntoConstraints = false
-
-        let stack = NSStackView()
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 0
-        stack.translatesAutoresizingMaskIntoConstraints = false
-
-        for (idx, row) in rows.enumerated() {
-            if idx > 0 {
-                let sep = NSBox()
-                sep.boxType = .separator
-                sep.translatesAutoresizingMaskIntoConstraints = false
-                stack.addArrangedSubview(sep)
-                sep.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -24).isActive = true
-                sep.leadingAnchor.constraint(equalTo: stack.leadingAnchor, constant: 12).isActive = true
-            }
-            let wrapper = NSView()
-            wrapper.translatesAutoresizingMaskIntoConstraints = false
-            row.translatesAutoresizingMaskIntoConstraints = false
-            wrapper.addSubview(row)
-            NSLayoutConstraint.activate([
-                row.topAnchor.constraint(equalTo: wrapper.topAnchor, constant: 10),
-                row.bottomAnchor.constraint(equalTo: wrapper.bottomAnchor, constant: -10),
-                row.leadingAnchor.constraint(equalTo: wrapper.leadingAnchor, constant: 12),
-                row.trailingAnchor.constraint(equalTo: wrapper.trailingAnchor, constant: -12)
-            ])
-            stack.addArrangedSubview(wrapper)
-            wrapper.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-        }
-
-        box.addSubview(stack)
-        NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: box.topAnchor),
-            stack.bottomAnchor.constraint(equalTo: box.bottomAnchor),
-            stack.leadingAnchor.constraint(equalTo: box.leadingAnchor),
-            stack.trailingAnchor.constraint(equalTo: box.trailingAnchor)
-        ])
-        return box
+        SettingsUI.makeCard(rows: rows, inset: 12, verticalPadding: 10)
     }
 
     private func makeSwitchRow(title: String, subtitle: String, toggle: NSSwitch) -> NSView {
-        let titleLabel = NSTextField(labelWithString: title)
-        titleLabel.font = .systemFont(ofSize: 13, weight: .medium)
-        titleLabel.textColor = .labelColor
-
-        let subLabel = NSTextField(wrappingLabelWithString: subtitle)
-        subLabel.font = .systemFont(ofSize: 11)
-        subLabel.textColor = .secondaryLabelColor
-
-        let left = NSStackView(views: [titleLabel, subLabel])
-        left.orientation = .vertical
-        left.alignment = .leading
-        left.spacing = 2
-
-        let spacer = NSView()
-        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-
-        let row = NSStackView(views: [left, spacer, toggle])
-        row.orientation = .horizontal
-        row.alignment = .centerY
-        row.spacing = 12
-        return row
+        SettingsUI.makeRow(title: title, subtitle: subtitle, control: toggle, titleWeight: .medium, wrappingSubtitle: true)
     }
 
     private func syncState() {

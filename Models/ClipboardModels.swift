@@ -1,6 +1,7 @@
 import AppKit
 import Carbon
 import Foundation
+import ImageIO
 
 // MARK: - Content Kind
 
@@ -130,6 +131,12 @@ struct ClipboardItem: Identifiable, Equatable {
             .map { URL(fileURLWithPath: $0) }
     }
 
+    private static let shortDateFormatter: DateFormatter = {
+        let fmt = DateFormatter()
+        fmt.dateFormat = "MM/dd HH:mm"
+        return fmt
+    }()
+
     func resolvedImage() -> NSImage? {
         guard kind == .image else { return nil }
         if let filePath, !filePath.isEmpty, FileManager.default.fileExists(atPath: filePath) {
@@ -139,6 +146,36 @@ struct ClipboardItem: Identifiable, Equatable {
             return NSImage(data: data)
         }
         return nil
+    }
+
+    /// Downsampled thumbnail for card display (avoids decoding full 4K/5K Retina bitmaps into RAM).
+    func resolvedThumbnailImage(maxPixelSize: Int = 480) -> NSImage? {
+        guard kind == .image else { return nil }
+        let cacheKey = "\(contentID)|\(maxPixelSize)"
+        if let cached = ClipboardImageThumbnailCache.image(forKey: cacheKey) {
+            return cached
+        }
+        let source: CGImageSource?
+        if let filePath, !filePath.isEmpty, FileManager.default.fileExists(atPath: filePath) {
+            source = CGImageSourceCreateWithURL(URL(fileURLWithPath: filePath) as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary)
+        } else if let data = resolvedData() {
+            source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary)
+        } else {
+            source = nil
+        }
+        guard let source else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: false,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
+        ]
+        guard let cgThumb = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+            return resolvedImage()
+        }
+        let thumb = NSImage(cgImage: cgThumb, size: NSSize(width: cgThumb.width, height: cgThumb.height))
+        ClipboardImageThumbnailCache.store(thumb, forKey: cacheKey, cost: cgThumb.width * cgThumb.height * 4)
+        return thumb
     }
 
     func parsedColor() -> NSColor? {
@@ -152,9 +189,7 @@ struct ClipboardItem: Identifiable, Equatable {
         if diff < 3600 { return L("\(diff / 60) 分钟前", "\(diff / 60)m ago") }
         if diff < 86400 { return L("\(diff / 3600) 小时前", "\(diff / 3600)h ago") }
         if diff < 86400 * 7 { return L("\(diff / 86400) 天前", "\(diff / 86400)d ago") }
-        let fmt = DateFormatter()
-        fmt.dateFormat = "MM/dd HH:mm"
-        return fmt.string(from: createdAt)
+        return Self.shortDateFormatter.string(from: createdAt)
     }
 
     func footerSummary() -> String {
@@ -421,5 +456,27 @@ enum ClipboardQuickPasteModifier: Int, CaseIterable {
         case .option: return .option
         case .control: return .control
         }
+    }
+}
+
+/// Bounded in-memory thumbnail cache for clipboard image cards (avoids full-res Retina bitmap retention).
+enum ClipboardImageThumbnailCache {
+    private static let cache: NSCache<NSString, NSImage> = {
+        let c = NSCache<NSString, NSImage>()
+        c.countLimit = 40
+        c.totalCostLimit = 10 * 1024 * 1024
+        return c
+    }()
+
+    static func image(forKey key: String) -> NSImage? {
+        cache.object(forKey: key as NSString)
+    }
+
+    static func store(_ image: NSImage, forKey key: String, cost: Int) {
+        cache.setObject(image, forKey: key as NSString, cost: max(1, cost))
+    }
+
+    static func clear() {
+        cache.removeAllObjects()
     }
 }

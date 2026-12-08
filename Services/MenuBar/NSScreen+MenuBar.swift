@@ -104,11 +104,22 @@ enum MenuBarGeometry {
     }
 
     static func screen(containing cgFrame: CGRect) -> NSScreen? {
+        // 对于展开态的超宽隐藏分隔项（width ≈ 屏宽），midX 会落到左侧屏幕甚至屏外，
+        // 优先用右边缘锚点（maxX - 4）定位所属显示器，再回退到中心点与交集。
+        let rightAnchor = CGPoint(x: max(cgFrame.minX, cgFrame.maxX - 4), y: cgFrame.midY)
+        if cgFrame.width > 300,
+           let anchored = NSScreen.screens.first(where: { CGDisplayBounds($0.displayID).contains(rightAnchor) }) {
+            return anchored
+        }
         let center = CGPoint(x: cgFrame.midX, y: cgFrame.midY)
         if let exact = NSScreen.screens.first(where: { CGDisplayBounds($0.displayID).contains(center) }) {
             return exact
         }
         return NSScreen.screens.first { CGDisplayBounds($0.displayID).intersects(cgFrame) }
+    }
+
+    static func screen(containingPoint cgPoint: CGPoint) -> NSScreen? {
+        NSScreen.screens.first { CGDisplayBounds($0.displayID).contains(cgPoint) }
     }
 
     static func displayID(containing frame: CGRect) -> CGDirectDisplayID? {

@@ -27,13 +27,14 @@ final class FolderSizeCalculator {
     private let measure: (URL, FileOperationCancellation, @escaping (Int64) -> Void) -> Int64
     private var cache: [String: CachedSize] = [:]
     private var inFlight: [String: Scan] = [:]
+    private static let maxCacheEntries = 512
 
     var maxConcurrentOperations: Int {
         workQueue.maxConcurrentOperationCount
     }
 
     init(
-        cacheLifetime: TimeInterval = 30,
+        cacheLifetime: TimeInterval = 300,
         maxConcurrentOperations: Int = 2,
         uptime: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
         measure: ((URL) -> Int64)? = nil
@@ -124,6 +125,37 @@ final class FolderSizeCalculator {
         lock.unlock()
     }
 
+    func pruneExpired() {
+        let now = uptime()
+        lock.lock()
+        cache = cache.filter { $0.value.expiresAt > now }
+        if cache.count > Self.maxCacheEntries {
+            let excess = cache.count - Self.maxCacheEntries
+            for key in cache.sorted(by: { $0.value.expiresAt < $1.value.expiresAt }).prefix(excess).map(\.key) {
+                cache.removeValue(forKey: key)
+            }
+        }
+        lock.unlock()
+    }
+
+    /// Cancels only in-flight scans under a specific directory (safe for multi-pane & multi-tab workspaces).
+    func cancelPending(under directory: URL) {
+        let prefix = directory.standardizedFileURL.path
+        let normalizedPrefix = prefix.hasSuffix("/") ? prefix : prefix + "/"
+        var toCancel: [FileOperationCancellation] = []
+        lock.lock()
+        for (key, scan) in inFlight {
+            if key == prefix || key.hasPrefix(normalizedPrefix) {
+                toCancel.append(scan.control)
+                inFlight.removeValue(forKey: key)
+            }
+        }
+        lock.unlock()
+        for control in toCancel {
+            control.cancel()
+        }
+    }
+
     func cancelAll() {
         lock.lock()
         let activeControls = inFlight.values.map(\.control)
@@ -211,6 +243,16 @@ final class FolderSizeCalculator {
                 return
             }
             self.cache[path] = CachedSize(bytes: size, modificationDate: date, expiresAt: self.uptime() + self.cacheLifetime)
+            if self.cache.count > Self.maxCacheEntries {
+                let now = self.uptime()
+                self.cache = self.cache.filter { $0.value.expiresAt > now }
+                if self.cache.count > Self.maxCacheEntries {
+                    let excess = self.cache.count - Self.maxCacheEntries
+                    for key in self.cache.sorted(by: { $0.value.expiresAt < $1.value.expiresAt }).prefix(excess).map(\.key) {
+                        self.cache.removeValue(forKey: key)
+                    }
+                }
+            }
             self.inFlight.removeValue(forKey: path)
             self.lock.unlock()
 
