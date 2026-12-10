@@ -148,17 +148,42 @@ struct ClipboardItem: Identifiable, Equatable {
         return nil
     }
 
+    static let imageFileExtensions: Set<String> = [
+        "png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "tiff", "tif", "bmp"
+    ]
+
+    var singleExistingImageFileURL: URL? {
+        guard kind == .file else { return nil }
+        let urls = resolvedFileURLs()
+        guard urls.count == 1, let first = urls.first else { return nil }
+        guard Self.imageFileExtensions.contains(first.pathExtension.lowercased()),
+              FileManager.default.fileExists(atPath: first.path) else {
+            return nil
+        }
+        return first
+    }
+
     /// 下采样缩略图匹配卡片真实显示尺寸（避免在内存中解码高分辨率大图，单张位图内存降低 ~70%）。
     func resolvedThumbnailImage(maxPixelSize: Int = 260) -> NSImage? {
-        guard kind == .image else { return nil }
+        let imageFileURL: URL?
+        if kind == .image {
+            imageFileURL = (filePath != nil && !filePath!.isEmpty && FileManager.default.fileExists(atPath: filePath!))
+                ? URL(fileURLWithPath: filePath!)
+                : nil
+        } else if let fileURL = singleExistingImageFileURL {
+            imageFileURL = fileURL
+        } else {
+            return nil
+        }
+
         let cacheKey = "\(contentID)|\(maxPixelSize)"
         if let cached = ClipboardImageThumbnailCache.image(forKey: cacheKey) {
             return cached
         }
         let source: CGImageSource?
-        if let filePath, !filePath.isEmpty, FileManager.default.fileExists(atPath: filePath) {
-            source = CGImageSourceCreateWithURL(URL(fileURLWithPath: filePath) as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary)
-        } else if let data = resolvedData() {
+        if let imageFileURL {
+            source = CGImageSourceCreateWithURL(imageFileURL as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary)
+        } else if kind == .image, let data = resolvedData() {
             source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary)
         } else {
             source = nil
@@ -171,7 +196,7 @@ struct ClipboardItem: Identifiable, Equatable {
             kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
         ]
         guard let cgThumb = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
-            return resolvedImage()
+            return kind == .image ? resolvedImage() : nil
         }
         let thumb = NSImage(cgImage: cgThumb, size: NSSize(width: cgThumb.width, height: cgThumb.height))
         ClipboardImageThumbnailCache.store(thumb, forKey: cacheKey, cost: cgThumb.width * cgThumb.height * 4)

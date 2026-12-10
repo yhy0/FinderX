@@ -46,7 +46,7 @@ final class ClipboardMonitorService {
     private var readQueue = DispatchQueue(label: "com.local.FinderX.clipboard.read", qos: .userInitiated)
     private let ocrQueue = DispatchQueue(label: "com.local.FinderX.clipboard.ocr", qos: .utility)
 
-    private let stallTimeout: TimeInterval = 3.0
+    private let stallTimeout: TimeInterval = 5.0
     private var cooldownStep: Int = 0
     private var isReading = false
     private var readStartedAt: Date?
@@ -86,10 +86,12 @@ final class ClipboardMonitorService {
 
     func startIfEnabled() {
         if AppSettings.shared.clipboardEnabled {
-            if !isPaused {
+            if !isPaused && timer == nil {
                 startListening()
             }
-            scheduleRetentionPrune()
+            if pruneTimer == nil {
+                scheduleRetentionPrune()
+            }
         } else {
             stopListening()
         }
@@ -99,6 +101,7 @@ final class ClipboardMonitorService {
         stopListening()
         changeCount = pasteboard.changeCount
         let t = Timer(timeInterval: 0.5, target: self, selector: #selector(heartbeat), userInfo: nil, repeats: true)
+        t.tolerance = 0.15
         RunLoop.main.add(t, forMode: .default)
         timer = t
         NotificationCenter.default.post(name: .clipboardMonitorStateDidChange, object: nil)
@@ -270,34 +273,47 @@ final class ClipboardMonitorService {
             return .skipped
         }
 
-        // 2. File URLs (highest priority when user copies files in Finder / Finder X)
+        // 2. File URLs (highest priority when user copies real files in Finder / Finder X)
+        // Note: Chrome, WeChat, QQ, screenshot tools, etc. often place BOTH a temporary image `.fileURL`
+        // (e.g. /tmp/.tempData_V2/.new_Clipboard/Clipboard_Screenshot_*.png) AND/OR `.png`/`.tiff` data.
+        // Treat those as `.image` so they persist in DB, show thumbnails, and receive OCR.
+        var fallbackTempImageURL: URL?
+        let hasPasteboardImageData = types.contains(.png) || types.contains(.tiff)
         if types.contains(.fileURL),
            let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
            !urls.isEmpty {
-            let paths = urls.map { $0.standardizedFileURL.path }
-            let joined = paths.joined(separator: "\n")
-            guard let data = joined.data(using: .utf8) else { return .empty }
-            let preview = paths.count == 1
-                ? urls[0].lastPathComponent
-                : "\(urls[0].lastPathComponent) (+\(paths.count - 1))"
-            let payload = ClipboardDatabase.CapturePayload(
-                uniqueHash: ClipboardDatabase.sha256Hex(Data("file:".utf8) + data),
-                kind: .file,
-                pasteboardTypeRaw: NSPasteboard.PasteboardType.fileURL.rawValue,
-                rawData: data,
-                inlineText: joined,
-                previewText: preview,
-                lineCount: paths.count,
-                sourceAppName: context.sourceAppName,
-                sourceBundleID: context.sourceBundleID,
-                sourceAppPath: context.sourceAppPath,
-                fileExtension: "txt"
-            )
-            return .captured(payload)
+            let singleURL = urls.count == 1 ? urls[0].standardizedFileURL : nil
+            let isTempClipboardImage = singleURL.map { Self.isTemporaryClipboardImageURL($0) } ?? false
+            let isSingleImageWithBitmap = (singleURL != nil) && hasPasteboardImageData
+
+            if isSingleImageWithBitmap || isTempClipboardImage {
+                fallbackTempImageURL = singleURL
+            } else {
+                let paths = urls.map { $0.standardizedFileURL.path }
+                let joined = paths.joined(separator: "\n")
+                guard let data = joined.data(using: .utf8) else { return .empty }
+                let preview = paths.count == 1
+                    ? urls[0].lastPathComponent
+                    : "\(urls[0].lastPathComponent) (+\(paths.count - 1))"
+                let payload = ClipboardDatabase.CapturePayload(
+                    uniqueHash: ClipboardDatabase.sha256Hex(Data("file:".utf8) + data),
+                    kind: .file,
+                    pasteboardTypeRaw: NSPasteboard.PasteboardType.fileURL.rawValue,
+                    rawData: data,
+                    inlineText: joined,
+                    previewText: preview,
+                    lineCount: paths.count,
+                    sourceAppName: context.sourceAppName,
+                    sourceBundleID: context.sourceBundleID,
+                    sourceAppPath: context.sourceAppPath,
+                    fileExtension: "txt"
+                )
+                return .captured(payload)
+            }
         }
 
-        // 3. Images (PNG or TIFF converted to PNG for compact storage)
-        if types.contains(.png) || types.contains(.tiff) {
+        // 3. Images (PNG, TIFF, or temporary clipboard image file converted to PNG for durable storage)
+        if hasPasteboardImageData || fallbackTempImageURL != nil {
             var pngData: Data?
             if let data = pb.data(forType: .png), !data.isEmpty {
                 pngData = data
@@ -305,6 +321,15 @@ final class ClipboardMonitorService {
                       let rep = NSBitmapImageRep(data: tiff),
                       let converted = rep.representation(using: .png, properties: [:]) {
                 pngData = converted
+            } else if let imgURL = fallbackTempImageURL,
+                      let raw = try? Data(contentsOf: imgURL),
+                      !raw.isEmpty {
+                if imgURL.pathExtension.lowercased() == "png" {
+                    pngData = raw
+                } else if let rep = NSBitmapImageRep(data: raw),
+                          let converted = rep.representation(using: .png, properties: [:]) {
+                    pngData = converted
+                }
             }
             if let pngData, !pngData.isEmpty {
                 let payload = ClipboardDatabase.CapturePayload(
@@ -490,14 +515,18 @@ final class ClipboardMonitorService {
     }
 
     static func postCommandV() {
-        let source = CGEventSource(stateID: .combinedSessionState)
-        let down = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: true)
-        down?.flags = .maskCommand
-        down?.post(tap: .cghidEventTap)
-
-        let up = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: false)
-        up?.flags = .maskCommand
-        up?.post(tap: .cghidEventTap)
+        let source = CGEventSource(stateID: .privateState) ?? CGEventSource(stateID: .hidSystemState)
+        source?.localEventsSuppressionInterval = 0.0
+        guard let down = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: true),
+              let up = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: false) else {
+            return
+        }
+        down.flags = .maskCommand
+        up.flags = .maskCommand
+        down.post(tap: .cghidEventTap)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.012) {
+            up.post(tap: .cghidEventTap)
+        }
     }
 
     // MARK: - Subtle Tactile Clipboard Sound Effects
@@ -532,6 +561,24 @@ final class ClipboardMonitorService {
     static func playPasteSound() {
         pasteSound?.stop()
         pasteSound?.play()
+    }
+
+    nonisolated private static func isTemporaryClipboardImageURL(_ url: URL) -> Bool {
+        let ext = url.pathExtension.lowercased()
+        guard ClipboardItem.imageFileExtensions.contains(ext) else { return false }
+        let path = url.standardizedFileURL.path
+        let lower = path.lowercased()
+        if lower.hasPrefix("/tmp/")
+            || lower.hasPrefix("/private/tmp/")
+            || lower.hasPrefix("/var/folders/")
+            || lower.hasPrefix("/private/var/folders/") {
+            return true
+        }
+        return lower.contains("/.tempdata")
+            || lower.contains("/.new_clipboard/")
+            || lower.contains("/clipboard/")
+            || lower.contains("/caches/")
+            || lower.contains("/temp/")
     }
 
     private static func trimTrailingNewlines(_ str: String) -> String {

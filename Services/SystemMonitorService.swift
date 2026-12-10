@@ -1728,10 +1728,11 @@ private final class FanControlManager {
 
         let isEmergency = (peakTemp ?? 0) >= 88.0 || thermalState == .critical
         let currentApplied = lastAppliedFraction ?? 0.0
+        let wantsSilentIdle = desiredFraction <= 0.001 && currentApplied > 0.001
 
         if !effectiveForce && !isEmergency {
             let delta = desiredFraction - currentApplied
-            if abs(delta) < 0.035 {
+            if !wantsSilentIdle && abs(delta) < 0.035 {
                 rampUpStreak = 0
                 coolDownStreak = 0
                 return

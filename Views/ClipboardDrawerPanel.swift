@@ -493,22 +493,27 @@ private final class ClipboardCardItem: NSCollectionViewItem {
             colorSwatchView.layer?.backgroundColor = (item.parsedColor() ?? .systemBlue).cgColor
             colorCodeLabel.stringValue = item.previewText.trimmingCharacters(in: .whitespacesAndNewlines)
         case .file:
-            fileIconView.isHidden = false
-            fileTitleLabel.isHidden = false
-            fileSubLabel.isHidden = false
-            let urls = item.resolvedFileURLs()
-            if let first = urls.first {
-                fileIconView.image = NSWorkspace.shared.icon(forFile: first.path)
-                fileTitleLabel.stringValue = urls.count > 1
-                    ? L("\(first.lastPathComponent) 等 \(urls.count) 项", "\(first.lastPathComponent) +\(urls.count - 1)")
-                    : first.lastPathComponent
-                fileSubLabel.stringValue = urls.count > 1
-                    ? urls.prefix(2).map(\.lastPathComponent).joined(separator: "\n")
-                    : first.deletingLastPathComponent().path
+            if let thumb = item.resolvedThumbnailImage() {
+                imageBodyView.isHidden = false
+                imageBodyView.image = thumb
             } else {
-                fileIconView.image = NSImage(systemSymbolName: "doc", accessibilityDescription: nil)
-                fileTitleLabel.stringValue = item.previewText
-                fileSubLabel.stringValue = ""
+                fileIconView.isHidden = false
+                fileTitleLabel.isHidden = false
+                fileSubLabel.isHidden = false
+                let urls = item.resolvedFileURLs()
+                if let first = urls.first {
+                    fileIconView.image = NSWorkspace.shared.icon(forFile: first.path)
+                    fileTitleLabel.stringValue = urls.count > 1
+                        ? L("\(first.lastPathComponent) 等 \(urls.count) 项", "\(first.lastPathComponent) +\(urls.count - 1)")
+                        : first.lastPathComponent
+                    fileSubLabel.stringValue = urls.count > 1
+                        ? urls.prefix(2).map(\.lastPathComponent).joined(separator: "\n")
+                        : first.deletingLastPathComponent().path
+                } else {
+                    fileIconView.image = NSImage(systemSymbolName: "doc", accessibilityDescription: nil)
+                    fileTitleLabel.stringValue = item.previewText
+                    fileSubLabel.stringValue = ""
+                }
             }
         case .link:
             textBodyLabel.isHidden = false
@@ -638,6 +643,9 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
     private var searchQuery: String = ""
     private var targetVisible = false
     private var previousApp: NSRunningApplication?
+    private weak var previousKeyWindow: NSWindow?
+    private var hasPromptedAccessibilityForPaste = false
+    private var suppressNextHistoryReload = false
     private var outsideClickMonitor: Any?
     private var backingReleaseTask: Task<Void, Never>?
     private var isBuilt = false
@@ -798,6 +806,11 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
         guard let panel, let contentContainer else { return }
 
         previousApp = NSWorkspace.shared.frontmostApplication
+        if previousApp?.bundleIdentifier == Bundle.main.bundleIdentifier {
+            previousKeyWindow = NSApp.keyWindow === panel ? previousKeyWindow : NSApp.keyWindow
+        } else {
+            previousKeyWindow = nil
+        }
         let screen = preferredScreen()
         let layout = computeDrawerLayout(on: screen)
         applyContainerCorners(floatingAboveDock: layout.floatingAboveDock)
@@ -824,7 +837,7 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
         installOutsideClickMonitor()
     }
 
-    func dismiss(completion: (@MainActor () -> Void)? = nil) {
+    func dismiss(immediate: Bool = false, completion: (@MainActor () -> Void)? = nil) {
         removeOutsideClickMonitor()
         guard targetVisible, let panel, let contentContainer else {
             targetVisible = false
@@ -832,6 +845,13 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
             return
         }
         targetVisible = false
+        if immediate {
+            panel.alphaValue = 0.0
+            panel.orderOut(nil)
+            scheduleBackingRelease()
+            completion?()
+            return
+        }
         NSAnimationContext.runAnimationGroup({ ctx in
             ctx.duration = 0.15
             ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
@@ -1103,6 +1123,7 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
     }
 
     private func reloadItems(selectFirst: Bool = false) {
+        let previousSelectedIDs = Set(selectedItems().map(\.eventID))
         let (kind, pinnedOnly) = currentFilterParams()
         totalMatchingCount = ClipboardDatabase.shared.countItems(
             kind: kind,
@@ -1136,9 +1157,16 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
         }
 
         collectionView.reloadData()
-        if selectFirst && !items.isEmpty {
+        guard !items.isEmpty else { return }
+        if selectFirst {
             collectionView.selectionIndexPaths = [IndexPath(item: 0, section: 0)]
-            collectionView.scrollToItems(at: [IndexPath(item: 0, section: 0)], scrollPosition: .leadingEdge)
+            scrollView.contentView.setBoundsOrigin(.zero)
+            scrollView.reflectScrolledClipView(scrollView.contentView)
+        } else {
+            let restored = Set(items.enumerated().compactMap { idx, item in
+                previousSelectedIDs.contains(item.eventID) ? IndexPath(item: idx, section: 0) : nil
+            })
+            collectionView.selectionIndexPaths = restored.isEmpty ? [IndexPath(item: 0, section: 0)] : restored
         }
     }
 
@@ -1200,28 +1228,65 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
     }
 
     private func pasteSelection(asPlainText: Bool = false, copyOnly: Bool = false) {
-        let targets = selectedItems()
+        var targets = selectedItems()
+        if targets.isEmpty, let first = items.first {
+            targets = [first]
+        }
         guard !targets.isEmpty else { return }
         paste(targets, asPlainText: asPlainText, copyOnly: copyOnly)
     }
 
     private func paste(_ targets: [ClipboardItem], asPlainText: Bool = false, copyOnly: Bool = false) {
         guard !targets.isEmpty else { return }
+        suppressNextHistoryReload = true
         let ok = ClipboardMonitorService.shared.writeToPasteboard(targets, asPlainText: asPlainText)
+        suppressNextHistoryReload = false
         guard ok else { return }
 
         let shouldDirectPaste = !copyOnly && AppSettings.shared.clipboardDirectPaste
         let appToActivate = previousApp
+        let windowToRestore = previousKeyWindow
 
-        dismiss {
+        dismiss(immediate: shouldDirectPaste) {
             guard shouldDirectPaste else { return }
-            guard PermissionManager.isGranted(.accessibility) else { return }
-            if let appToActivate, appToActivate.bundleIdentifier != Bundle.main.bundleIdentifier {
-                appToActivate.activate(options: [])
+            if !PermissionManager.isGranted(.accessibility) {
+                if !self.hasPromptedAccessibilityForPaste {
+                    self.hasPromptedAccessibilityForPaste = true
+                    _ = PermissionManager.requestAccessibilityPrompt()
+                }
+                return
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
+            self.activateTargetAndPostPaste(app: appToActivate, finderXWindow: windowToRestore)
+        }
+    }
+
+    private func activateTargetAndPostPaste(app: NSRunningApplication?, finderXWindow: NSWindow?) {
+        let isSelf = (app == nil) || (app?.bundleIdentifier == Bundle.main.bundleIdentifier)
+        if isSelf {
+            if let win = finderXWindow ?? NSApp.mainWindow {
+                win.makeKeyAndOrderFront(nil)
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) {
                 ClipboardMonitorService.postCommandV()
             }
+            return
+        }
+
+        guard let targetApp = app else { return }
+        let targetPID = targetApp.processIdentifier
+        targetApp.activate(options: [.activateIgnoringOtherApps])
+        waitForFrontmostAndPaste(targetPID: targetPID, remainingAttempts: 8)
+    }
+
+    private func waitForFrontmostAndPaste(targetPID: pid_t, remainingAttempts: Int) {
+        if NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPID || remainingAttempts <= 0 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) {
+                ClipboardMonitorService.postCommandV()
+            }
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) { [weak self] in
+            self?.waitForFrontmostAndPaste(targetPID: targetPID, remainingAttempts: remainingAttempts - 1)
         }
     }
 
@@ -1352,10 +1417,10 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
         // Navigation & actions when cards focused
         switch keyCode {
         case 123: // Left arrow
-            moveSelection(delta: -1)
+            moveSelection(delta: -1, animated: !event.isARepeat)
             return true
         case 124: // Right arrow
-            moveSelection(delta: 1)
+            moveSelection(delta: 1, animated: !event.isARepeat)
             return true
         case 36, 76: // Return / Enter
             pasteSelection(asPlainText: flags.contains(.shift), copyOnly: false)
@@ -1386,16 +1451,62 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
         return false
     }
 
-    private func moveSelection(delta: Int) {
+    private func moveSelection(delta: Int, animated: Bool = true) {
         guard !items.isEmpty else { return }
-        let current = collectionView.selectionIndexPaths.first?.item ?? 0
+        let sortedSelected = collectionView.selectionIndexPaths.map(\.item).sorted()
+        let current = (delta > 0 ? sortedSelected.last : sortedSelected.first) ?? 0
         if delta > 0 && hasMoreItems && current >= items.count - 10 {
             loadNextPage()
         }
         let next = max(0, min(items.count - 1, current + delta))
         let ip = IndexPath(item: next, section: 0)
         collectionView.selectionIndexPaths = [ip]
-        collectionView.scrollToItems(at: [ip], scrollPosition: .nearestHorizontalEdge)
+        scrollItemIntoView(at: next, animated: animated)
+    }
+
+    private func scrollItemIntoView(at index: Int, animated: Bool) {
+        collectionView.layoutSubtreeIfNeeded()
+        let ip = IndexPath(item: index, section: 0)
+        let margin: CGFloat = 16
+        let itemFrame: NSRect
+        if let attrs = collectionView.layoutAttributesForItem(at: ip), attrs.frame.width > 0 {
+            itemFrame = attrs.frame
+        } else {
+            let spacing: CGFloat = (collectionView.collectionViewLayout as? NSCollectionViewFlowLayout)?.minimumLineSpacing ?? 12
+            let x = margin + CGFloat(index) * (Self.cardWidth + spacing)
+            itemFrame = NSRect(x: x, y: 6, width: Self.cardWidth, height: Self.cardHeight)
+        }
+
+        let clipView = scrollView.contentView
+        let visibleRect = clipView.bounds
+        let docWidth = max(collectionView.bounds.width, itemFrame.maxX + margin)
+        let maxX = max(0, docWidth - visibleRect.width)
+
+        let targetX: CGFloat
+        if itemFrame.minX - margin < visibleRect.minX {
+            targetX = max(0, itemFrame.minX - margin)
+        } else if itemFrame.maxX + margin > visibleRect.maxX {
+            targetX = min(maxX, itemFrame.maxX + margin - visibleRect.width)
+        } else {
+            return
+        }
+
+        let targetOrigin = NSPoint(x: targetX, y: visibleRect.origin.y)
+        if animated {
+            NSAnimationContext.runAnimationGroup({ ctx in
+                ctx.duration = 0.14
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                clipView.animator().setBoundsOrigin(targetOrigin)
+            }, completionHandler: { [weak self] in
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.scrollView.reflectScrolledClipView(self.scrollView.contentView)
+                }
+            })
+        } else {
+            clipView.setBoundsOrigin(targetOrigin)
+            scrollView.reflectScrolledClipView(clipView)
+        }
     }
 
     private func deleteSelectedItems() {
@@ -1551,7 +1662,7 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
     }
 
     @objc private func historyDidChange() {
-        guard targetVisible else { return }
+        guard targetVisible, !suppressNextHistoryReload else { return }
         reloadItems(selectFirst: false)
     }
 
