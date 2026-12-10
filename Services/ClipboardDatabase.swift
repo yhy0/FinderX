@@ -303,8 +303,8 @@ final class ClipboardDatabase: @unchecked Sendable {
 
     func pruneExpired(retentionDays: Int) {
         guard retentionDays > 0 else { return }
-        queue.sync {
-            guard let db else { return }
+        queue.async { [weak self] in
+            guard let self, let db = self.db else { return }
             let cutoffMs = Int64(Date().addingTimeInterval(-Double(retentionDays) * 86400).timeIntervalSince1970 * 1000)
             // Preserve pinned items across automatic retention cleanup
             let sql = "DELETE FROM content_events WHERE pinned = 0 AND created_at < ?;"
@@ -314,7 +314,7 @@ final class ClipboardDatabase: @unchecked Sendable {
                 sqlite3_step(stmt)
             }
             sqlite3_finalize(stmt)
-            cleanupOrphanContentsLocked()
+            self.cleanupOrphanContentsLocked()
         }
     }
 

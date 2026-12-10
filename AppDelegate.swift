@@ -11,6 +11,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     private var memoryPressureSource: DispatchSourceMemoryPressure?
     private var effectiveAppearanceObservation: NSKeyValueObservation?
     private var backgroundReclaimWork: DispatchWorkItem?
+    private var registeredClipboardHotKey: ClipboardShortcut?
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         Self.shared = self
@@ -155,12 +156,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     private func syncClipboardRuntime() {
         if AppSettings.shared.clipboardEnabled {
             ClipboardMonitorService.shared.startIfEnabled()
-            _ = GlobalHotKeyService.shared.register(key: "clipboard_drawer", shortcut: AppSettings.shared.clipboardHotKey) {
-                ClipboardDrawerController.shared.toggle()
+            let desiredHotKey = AppSettings.shared.clipboardHotKey
+            if registeredClipboardHotKey != desiredHotKey {
+                if GlobalHotKeyService.shared.register(key: "clipboard_drawer", shortcut: desiredHotKey, handler: {
+                    ClipboardDrawerController.shared.toggle()
+                }) {
+                    registeredClipboardHotKey = desiredHotKey
+                }
             }
         } else {
             ClipboardMonitorService.shared.stopListening()
-            GlobalHotKeyService.shared.unregister(key: "clipboard_drawer")
+            if registeredClipboardHotKey != nil {
+                GlobalHotKeyService.shared.unregister(key: "clipboard_drawer")
+                registeredClipboardHotKey = nil
+            }
         }
     }
 
