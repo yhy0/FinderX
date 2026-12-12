@@ -1,6 +1,6 @@
 # Finder X
 
-> 当前版本：**v0.5.1** · 纯原生 macOS 多分区文件管理器、系统状态与空间清理、AI Agent 管理、剪贴板历史及桌面小组件工具（Swift + AppKit + QuickLookUI + SQLite3 + libarchive + IOKit），支持液态玻璃 / 毛玻璃材质与深浅色主题切换。
+> 当前版本：**v0.5.2** · 纯原生 macOS 多分区文件管理器、系统状态与空间清理、AI Agent 管理、剪贴板历史及桌面小组件工具（Swift + AppKit + QuickLookUI + SQLite3 + libarchive + IOKit），支持液态玻璃 / 毛玻璃材质与深浅色主题切换。
 
 ![Finder X 多分区工作区预览](Resources/Preview.png)
 
