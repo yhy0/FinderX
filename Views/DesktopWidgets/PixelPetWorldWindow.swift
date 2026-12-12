@@ -276,6 +276,34 @@ private final class PixelPetWorldWindow: NSWindow {
 
 @MainActor
 final class PixelPetWorldCanvasView: NSView {
+    private enum CosmicCyclePhase: Int {
+        case calm
+        case expanding
+        case singularityPull
+        case convergence
+        case bigBang
+        case rebirth
+    }
+
+    private struct CosmicBeam {
+        let start: CGPoint
+        let end: CGPoint
+        var progress: Double
+        var life: Double
+        let maxLife: Double
+        let color: NSColor
+        let isRebirth: Bool
+    }
+
+    private struct BigBangShockwave {
+        var radius: CGFloat
+        let maxRadius: CGFloat
+        let thickness: CGFloat
+        var life: Double
+        let maxLife: Double
+        let color: NSColor
+    }
+
     private enum ActorActivity {
         case roaming(target: CGPoint, pauseUntil: TimeInterval, celestialGlide: Bool)
         case showcasing(until: TimeInterval)
@@ -285,6 +313,9 @@ final class PixelPetWorldCanvasView: NSView {
         case victory(until: TimeInterval)
         case dizzy(until: TimeInterval)
         case resting(until: TimeInterval)
+        case fleeing(resistFactor: Double, lastBubbleAt: TimeInterval)
+        case constellation(absorbedAt: TimeInterval)
+        case reborn(startedAt: TimeInterval, fromPos: CGPoint, toPos: CGPoint, duration: TimeInterval)
     }
 
     private struct WorldPetActor {
@@ -295,6 +326,7 @@ final class PixelPetWorldCanvasView: NSView {
         var vy: CGFloat = 0
         var facingLeft: Bool = false
         var hopOffset: CGFloat = 0
+        var visualScale: CGFloat = 1.0
         var hp: Int = 100
         var maxHP: Int = 100
         var animFrame: Int = 0
@@ -407,6 +439,26 @@ final class PixelPetWorldCanvasView: NSView {
     private var shootingStars: [ShootingStar] = []
     private var fireflies: [FireflyMote] = []
     private var baguaRipples: [BaguaRipple] = []
+    private static let heavenlyStems: [String] = ["甲", "乙", "丙", "丁", "戊", "己", "庚", "辛", "壬", "癸"]
+    private static func stemBranchName(forIndex idx: Int) -> String {
+        let stem = heavenlyStems[idx % heavenlyStems.count]
+        let branch = PixelPetTheme.allCases[idx % PixelPetTheme.allCases.count].earthlyBranch
+        return "\(stem)\(branch)"
+    }
+
+    private var cosmicPhase: CosmicCyclePhase = .calm
+    private var cosmicPhaseStartTime: Double = 0
+    private var cosmicEpoch: Int = 1
+    private var blackHoleScale: CGFloat = 1.0
+    private var blackHoleSpinAngle: Double = -0.16
+    private var convergenceStartScale: CGFloat = 5.4
+    private var rebirthOrderCursor: Int = 0
+    private var gravityStrength: Double = 0.0
+    private var blackHoleAbsorptionPulse: Double = 0.0
+    private var bigBangFlashAlpha: CGFloat = 0.0
+    private var absorbedThemes: Set<PixelPetTheme> = []
+    private var cosmicBeams: [CosmicBeam] = []
+    private var bigBangShockwaves: [BigBangShockwave] = []
     private var timer: Timer?
     private var tickCount: Int = 0
     private var lastTickTimestamp: TimeInterval = 0
@@ -421,11 +473,12 @@ final class PixelPetWorldCanvasView: NSView {
     private var cachedBackdropSize: CGSize = .zero
     private var isGeneratingBackdrop: Bool = false
     private var actorSpriteCache: [ActorSpriteCacheKey: CGImage] = [:]
+    private var sealedCardSpriteCache: [PixelPetTheme: CGImage] = [:]
     private var cachedMansionNormalLabels: [PixelPetTheme: (NSAttributedString, CGSize)] = [:]
     private var cachedMansionResonantLabels: [PixelPetTheme: (NSAttributedString, CGSize)] = [:]
     private var cachedBaguaNormalLabels: [BaguaTrigram: (NSAttributedString, CGSize)] = [:]
     private var cachedBaguaActiveLabels: [BaguaTrigram: (NSAttributedString, CGSize)] = [:]
-    private var cachedHUDKey: (Int, Int, Int, Int)?
+    private var cachedHUDKey: (Int, Int, Int, Int, Int, Int)?
     private var cachedHUDTitle: (NSAttributedString, CGSize)?
     private var cachedHUDHint: (NSAttributedString, CGSize)?
     private var cachedHUDExit: (NSAttributedString, CGSize)?
@@ -475,9 +528,13 @@ final class PixelPetWorldCanvasView: NSView {
         cachedBackdropSize = .zero
         isGeneratingBackdrop = false
         actorSpriteCache.removeAll(keepingCapacity: false)
+        sealedCardSpriteCache.removeAll(keepingCapacity: false)
         particles.removeAll(keepingCapacity: false)
         shootingStars.removeAll(keepingCapacity: false)
         baguaRipples.removeAll(keepingCapacity: false)
+        cosmicBeams.removeAll(keepingCapacity: false)
+        bigBangShockwaves.removeAll(keepingCapacity: false)
+        absorbedThemes.removeAll(keepingCapacity: false)
         cachedMansionNormalLabels.removeAll(keepingCapacity: false)
         cachedMansionResonantLabels.removeAll(keepingCapacity: false)
         cachedBaguaNormalLabels.removeAll(keepingCapacity: false)
@@ -659,13 +716,19 @@ final class PixelPetWorldCanvasView: NSView {
             }
         }
 
-        // Pairwise social encounter matchmaking (~every 0.75s)
-        if worldTime - lastEncounterCheckTime >= 0.75 {
+        // Advance Taiji Black Hole -> Star Mansion -> Big Bang -> Resurrection cosmic cycle
+        stepCosmicCycle(dt: dt, stepFactor: stepFactor, now: now, size: size)
+
+        // Pairwise social encounter matchmaking (~every 0.75s, paused during gravitational collapse)
+        if cosmicPhase == .calm, worldTime - lastEncounterCheckTime >= 0.75 {
             lastEncounterCheckTime = worldTime
             tryTriggerEncounter(now: now)
         }
 
         let animStepCount = max(0, Int(round(worldTime * 6.25)) - Int(round((worldTime - dt) * 6.25)))
+        let bhCenter = CGPoint(x: size.width * 0.5, y: size.height * 0.535)
+        let outerR = min(size.width, size.height) * 0.39
+        let bhEventR = min(outerR * 0.68, max(28.0, outerR * 0.25 * 0.72 * blackHoleScale * 0.62))
 
         // Update each zodiac spirit actor (dt-normalized for fluid ~36 Hz motion)
         for i in actors.indices {
@@ -676,11 +739,11 @@ final class PixelPetWorldCanvasView: NSView {
             // Advance animPhase continuously for ALL 12 zodiacs so legs, tails, ears & clouds animate smoothly!
             let phaseStep: Double
             switch actors[i].activity {
-            case .resting, .dizzy:
+            case .resting, .dizzy, .constellation:
                 phaseStep = 0.09
-            case .dueling:
-                phaseStep = 0.25
-            case .playing, .victory:
+            case .dueling, .fleeing:
+                phaseStep = 0.28
+            case .playing, .victory, .reborn:
                 phaseStep = 0.22
             case .showcasing, .befriending:
                 phaseStep = (actors[i].theme == .zodiacDragon) ? 0.14 : 0.19
@@ -919,24 +982,381 @@ final class PixelPetWorldCanvasView: NSView {
                     }
                     actors[i].activity = .roaming(target: randomTarget(for: actors[i].theme, in: size), pauseUntil: now + 0.3, celestialGlide: false)
                 }
+
+            case .fleeing(let resistFactor, let lastBubbleAt):
+                let dxToBH = bhCenter.x - actors[i].pos.x
+                let dyToBH = bhCenter.y - actors[i].pos.y
+                let dist = max(1.0, hypot(dxToBH, dyToBH))
+                let invDist = 1.0 / dist
+                let inX = dxToBH * invDist
+                let inY = dyToBH * invDist
+                let tanX = -inY
+                let tanY = inX
+
+                let proximityBoost = max(0.35, min(2.4, Double(outerR / max(dist, 40))))
+                let hpDrain = (4.2 + gravityStrength * 10.5) * proximityBoost * dt / max(0.7, resistFactor)
+                let nextHP = max(0, actors[i].hp - Int(ceil(hpDrain * 0.55)))
+                if tickCount % 4 == 0 { actors[i].hp = nextHP }
+
+                let staminaRatio = max(0.08, Double(actors[i].hp) / Double(max(actors[i].maxHP, 1))) * resistFactor
+                let fleeSpeed = CGFloat(3.4 * staminaRatio)
+                let pullElapsed = max(0.0, worldTime - cosmicPhaseStartTime)
+                let pullSpeed = CGFloat((1.8 + gravityStrength * 5.6 + pullElapsed * 0.24) * (0.65 + 0.75 * Double(outerR / max(dist, 55))))
+                let swirlSpeed = CGFloat(min(3.8, (1.1 + gravityStrength * 2.4) * Double(outerR / max(dist, 70))))
+
+                let targetVx = -inX * fleeSpeed + inX * pullSpeed + tanX * swirlSpeed
+                let targetVy = -inY * fleeSpeed + inY * pullSpeed + tanY * swirlSpeed
+                let velLerp = CGFloat(min(1.0, 0.22 * stepFactor))
+                actors[i].vx += (targetVx - actors[i].vx) * velLerp
+                actors[i].vy += (targetVy - actors[i].vy) * velLerp
+                actors[i].pos.x += actors[i].vx * CGFloat(stepFactor)
+                actors[i].pos.y += actors[i].vy * CGFloat(stepFactor)
+                actors[i].facingLeft = (inX > 0)
+                if actors[i].theme == .zodiacDragon {
+                    actors[i].dragonMotion.posture = .ascendingSwift
+                    actors[i].dragonMotion.speed = 1.0
+                } else {
+                    actors[i].petMotion.posture = .roaming
+                    actors[i].petMotion.speed = 1.0
+                }
+                if tickCount % 9 == 0 {
+                    actors[i].hopOffset = 8
+                }
+                if now - lastBubbleAt >= 2.8 && Double.random(in: 0..<1) < 0.08 {
+                    let panicLines = [
+                        L("快逃呀！", "Run!"),
+                        L("引力太强啦！", "Too strong!"),
+                        L("要被吸进去啦！", "Getting pulled in!"),
+                        L("太极发威了！", "Taiji pull!"),
+                        L("顶不住啦！", "Can't hold on!")
+                    ]
+                    actors[i].bubbleText = panicLines.randomElement()
+                    actors[i].bubbleUntil = now + 1.8
+                    actors[i].activity = .fleeing(resistFactor: resistFactor, lastBubbleAt: now)
+                }
+
+                let shrinkZone = max(bhEventR * 2.6, outerR * 0.44)
+                if dist < shrinkZone {
+                    let t = max(0.0, min(1.0, (dist - bhEventR) / max(1.0, shrinkZone - bhEventR)))
+                    actors[i].visualScale = CGFloat(0.18 + 0.82 * t)
+                    if tickCount % 4 == 0 {
+                        spawnParticle(at: CGPoint(x: actors[i].pos.x, y: actors[i].pos.y - 24), kind: .star)
+                    }
+                } else {
+                    actors[i].visualScale = 1.0
+                }
+
+                if dist <= bhEventR {
+                    actors[i].hp = 0
+                    actors[i].visualScale = 0.0
+                    actors[i].bubbleText = nil
+                    actors[i].activity = .constellation(absorbedAt: now)
+                    absorbedThemes.insert(actors[i].theme)
+                    blackHoleAbsorptionPulse = 1.0
+                    let mansionPt = mansionAnchorPoint(for: actors[i].theme, width: size.width, height: size.height)
+                    let beamColor = actors[i].theme.baguaTrigram.tint
+                    cosmicBeams.append(CosmicBeam(
+                        start: bhCenter,
+                        end: mansionPt,
+                        progress: 0.0,
+                        life: 1.35,
+                        maxLife: 1.35,
+                        color: beamColor,
+                        isRebirth: false
+                    ))
+                    baguaRipples.append(BaguaRipple(
+                        center: bhCenter,
+                        radius: bhEventR * 0.8,
+                        maxRadius: outerR * 0.85,
+                        life: 1.0,
+                        maxLife: 1.0,
+                        color: beamColor,
+                        trigram: actors[i].theme.baguaTrigram
+                    ))
+                    for _ in 0..<6 {
+                        spawnParticle(at: mansionPt, kind: .star)
+                    }
+                }
+
+            case .constellation:
+                actors[i].visualScale = 0.0
+                actors[i].pos = mansionAnchorPoint(for: actors[i].theme, width: size.width, height: size.height)
+
+            case .reborn(let startedAt, let fromPos, let toPos, let duration):
+                let rawT = max(0.0, min(1.0, (now - startedAt) / max(0.1, duration)))
+                let ease = 1.0 - pow(1.0 - rawT, 3.0)
+                actors[i].pos.x = fromPos.x + (toPos.x - fromPos.x) * CGFloat(ease)
+                actors[i].pos.y = fromPos.y + (toPos.y - fromPos.y) * CGFloat(ease)
+                actors[i].visualScale = CGFloat(0.18 + 0.82 * ease)
+                actors[i].hp = min(actors[i].maxHP, max(10, Int(round(rawT * 100.0))))
+                if actors[i].theme == .zodiacDragon {
+                    actors[i].dragonMotion.posture = .ascendingSlow
+                } else {
+                    actors[i].petMotion.posture = .signatureD
+                }
+                if tickCount % 6 == 0 {
+                    spawnParticle(at: CGPoint(x: actors[i].pos.x, y: actors[i].pos.y - 26), kind: .star)
+                }
+                if rawT >= 1.0 {
+                    actors[i].visualScale = 1.0
+                    actors[i].hp = actors[i].maxHP
+                    actors[i].hopOffset = 14
+                    actors[i].cooldownUntil = now + Double.random(in: 3.0...6.0)
+                    let rebirthLines = [
+                        L("鸿蒙重开，归来！", "Reborn in a new cosmos!"),
+                        L("星宿化形，复活！", "Resurrected from stars!"),
+                        L("新纪元开启 ~", "New epoch begins ~"),
+                        L("又活过来啦！", "Back alive!")
+                    ]
+                    actors[i].bubbleText = rebirthLines.randomElement()
+                    actors[i].bubbleUntil = now + 2.8
+                    for _ in 0..<4 {
+                        spawnParticle(at: CGPoint(x: actors[i].pos.x, y: actors[i].pos.y - 40), kind: .star)
+                    }
+                    actors[i].activity = .roaming(target: randomTarget(for: actors[i].theme, in: size), pauseUntil: now + 1.0, celestialGlide: false)
+                }
             }
 
-            // Keep inside cosmic viewport
-            actors[i].pos.x = min(max(actors[i].pos.x, 64), size.width - 64)
-            actors[i].pos.y = min(max(actors[i].pos.y, 92), size.height - 54)
+            if case .constellation = actors[i].activity {} else if case .reborn = actors[i].activity {} else {
+                actors[i].pos.x = min(max(actors[i].pos.x, 64), size.width - 64)
+                actors[i].pos.y = min(max(actors[i].pos.y, 92), size.height - 54)
+            }
         }
 
-        // Update particles
         for idx in particles.indices.reversed() {
             particles[idx].pos.x += particles[idx].vx * CGFloat(stepFactor)
             particles[idx].pos.y += particles[idx].vy * CGFloat(stepFactor)
-            particles[idx].life -= 0.05 * stepFactor
+            particles[idx].life -= 0.042 * stepFactor
             if particles[idx].life <= 0 {
                 particles.remove(at: idx)
             }
         }
 
+        for idx in cosmicBeams.indices.reversed() {
+            cosmicBeams[idx].progress = min(1.0, cosmicBeams[idx].progress + dt * 2.4)
+            cosmicBeams[idx].life -= dt
+            if cosmicBeams[idx].life <= 0 {
+                cosmicBeams.remove(at: idx)
+            }
+        }
+
+        for idx in bigBangShockwaves.indices.reversed() {
+            bigBangShockwaves[idx].radius += (bigBangShockwaves[idx].maxRadius - bigBangShockwaves[idx].radius) * CGFloat(min(1.0, dt * 2.6)) + CGFloat(dt * 120.0)
+            bigBangShockwaves[idx].life -= dt
+            if bigBangShockwaves[idx].life <= 0 {
+                bigBangShockwaves.remove(at: idx)
+            }
+        }
+
         needsDisplay = true
+    }
+
+    private func mansionAnchorPoint(for theme: PixelPetTheme, width w: CGFloat, height h: CGFloat) -> CGPoint {
+        let cx = w * 0.5
+        let cy = h * 0.535
+        let outerR = min(w, h) * 0.39
+        let rotation = worldTime * 0.0056
+        let idx = PixelPetTheme.allCases.firstIndex(of: theme) ?? 0
+        let angle = rotation + (Double(idx) / 12.0) * (.pi * 2.0) - .pi * 0.5
+        let r = outerR * 0.82
+        return CGPoint(x: cx + CGFloat(cos(angle)) * r, y: cy + CGFloat(sin(angle)) * r)
+    }
+
+    private func stepCosmicCycle(dt: Double, stepFactor: Double, now: TimeInterval, size: CGSize) {
+        let elapsed = worldTime - cosmicPhaseStartTime
+        blackHoleAbsorptionPulse = max(0.0, blackHoleAbsorptionPulse - dt * 1.8)
+        bigBangFlashAlpha = max(0.0, bigBangFlashAlpha - CGFloat(dt * 0.85))
+        let bhCenter = CGPoint(x: size.width * 0.5, y: size.height * 0.535)
+        let maxDiag = hypot(size.width, size.height) * 0.65
+
+        switch cosmicPhase {
+        case .calm:
+            blackHoleScale += (1.0 - blackHoleScale) * CGFloat(min(1.0, dt * 3.0))
+            blackHoleSpinAngle += (-0.16 - blackHoleSpinAngle) * min(1.0, dt * 2.0)
+            gravityStrength = 0.0
+            if elapsed >= 22.0 {
+                cosmicPhase = .expanding
+                cosmicPhaseStartTime = worldTime
+            }
+
+        case .expanding:
+            let t = max(0.0, min(1.0, elapsed / 8.5))
+            let smooth = t * t * (3.0 - 2.0 * t)
+            blackHoleScale = CGFloat(1.0 + 1.85 * smooth)
+            gravityStrength = 0.35 * smooth
+            blackHoleSpinAngle += dt * (0.26 + 0.55 * smooth)
+            if tickCount % 90 == 0, let idx = actors.indices.randomElement() {
+                if actors[idx].bubbleText == nil {
+                    actors[idx].bubbleText = [L("归墟在旋转扩大！", "Void is spinning & growing!"), L("黑洞要吞没天地了！", "Black hole is engulfing all!")].randomElement()
+                    actors[idx].bubbleUntil = now + 2.2
+                }
+            }
+            if elapsed >= 8.5 {
+                cosmicPhase = .singularityPull
+                cosmicPhaseStartTime = worldTime
+                for i in actors.indices {
+                    actors[i].hp = actors[i].maxHP
+                    let resist = Double.random(in: 0.78...1.22)
+                    actors[i].activity = .fleeing(resistFactor: resist, lastBubbleAt: now - Double.random(in: 0.5...2.2))
+                    actors[i].bubbleText = [L("太极吞天，快跑！", "Run from Taiji!"), L("引力爆发啦！", "Gravity surge!"), L("快逃呀！", "Flee!")].randomElement()
+                    actors[i].bubbleUntil = now + 2.0
+                }
+            }
+
+        case .singularityPull:
+            let t = max(0.0, min(1.0, elapsed / 9.5))
+            let absorbedFrac = Double(absorbedThemes.count) / Double(max(1, actors.count))
+            let expansionT = max(t, absorbedFrac)
+            blackHoleScale = CGFloat(2.85 + 2.95 * expansionT + blackHoleAbsorptionPulse * 0.18)
+            gravityStrength = 0.35 + 0.65 * expansionT
+            blackHoleSpinAngle += dt * (0.65 + 0.95 * expansionT)
+            var remaining = 0
+            for i in actors.indices {
+                if case .constellation = actors[i].activity { continue }
+                remaining += 1
+                if case .fleeing = actors[i].activity {} else {
+                    actors[i].activity = .fleeing(resistFactor: Double.random(in: 0.85...1.15), lastBubbleAt: now)
+                }
+            }
+            if remaining == 0 {
+                convergenceStartScale = max(5.6, blackHoleScale)
+                cosmicPhase = .convergence
+                cosmicPhaseStartTime = worldTime
+                for theme in PixelPetTheme.allCases {
+                    let mPt = mansionAnchorPoint(for: theme, width: size.width, height: size.height)
+                    cosmicBeams.append(CosmicBeam(
+                        start: mPt,
+                        end: bhCenter,
+                        progress: 0.0,
+                        life: 3.2,
+                        maxLife: 3.2,
+                        color: theme.baguaTrigram.tint,
+                        isRebirth: false
+                    ))
+                }
+            }
+
+        case .convergence:
+            let totalDur = 3.6
+            let holdDur = 1.2
+            if elapsed < holdDur {
+                let ht = elapsed / holdDur
+                blackHoleScale = convergenceStartScale + CGFloat(0.25 * sin(ht * .pi))
+                blackHoleSpinAngle += dt * (1.4 + 0.8 * ht)
+            } else {
+                let ct = max(0.0, min(1.0, (elapsed - holdDur) / (totalDur - holdDur)))
+                let ease = ct * ct
+                blackHoleScale = convergenceStartScale + (0.36 - convergenceStartScale) * CGFloat(ease)
+                blackHoleSpinAngle += dt * (2.2 + 1.8 * ct)
+            }
+            gravityStrength = 1.0
+            if elapsed >= totalDur {
+                cosmicPhase = .bigBang
+                cosmicPhaseStartTime = worldTime
+                bigBangFlashAlpha = 0.92
+                let ringColors: [NSColor] = [
+                    NSColor(calibratedRed: 1.00, green: 0.98, blue: 0.88, alpha: 1.0),
+                    NSColor(calibratedRed: 1.00, green: 0.78, blue: 0.28, alpha: 1.0),
+                    NSColor(calibratedRed: 0.36, green: 0.88, blue: 1.00, alpha: 1.0),
+                    NSColor(calibratedRed: 1.00, green: 0.42, blue: 0.32, alpha: 1.0),
+                    NSColor(calibratedRed: 0.44, green: 0.96, blue: 0.72, alpha: 1.0)
+                ]
+                for (idx, col) in ringColors.enumerated() {
+                    bigBangShockwaves.append(BigBangShockwave(
+                        radius: CGFloat(14 + idx * 14),
+                        maxRadius: maxDiag * CGFloat(1.05 - Double(idx) * 0.06),
+                        thickness: CGFloat(10 - idx),
+                        life: 2.4 + Double(idx) * 0.22,
+                        maxLife: 2.4 + Double(idx) * 0.22,
+                        color: col
+                    ))
+                }
+                for _ in 0..<72 {
+                    let ang = Double.random(in: 0..<(.pi * 2.0))
+                    let spd = CGFloat.random(in: 4.5...16.0)
+                    particles.append(WorldParticle(
+                        pos: bhCenter,
+                        vx: CGFloat(cos(ang)) * spd,
+                        vy: CGFloat(sin(ang)) * spd,
+                        life: Double.random(in: 1.2...2.2),
+                        maxLife: 2.2,
+                        kind: Bool.random() ? .star : .spark
+                    ))
+                }
+                baguaRipples.append(BaguaRipple(
+                    center: bhCenter,
+                    radius: 24,
+                    maxRadius: maxDiag * 0.78,
+                    life: 1.8,
+                    maxLife: 1.8,
+                    color: NSColor(calibratedRed: 1.0, green: 0.90, blue: 0.54, alpha: 1.0),
+                    trigram: .qian
+                ))
+            }
+
+        case .bigBang:
+            let t = max(0.0, min(1.0, elapsed / 2.2))
+            blackHoleScale = CGFloat(0.36 + 0.64 * (1.0 - pow(1.0 - t, 3.0)))
+            blackHoleSpinAngle += (-0.16 - blackHoleSpinAngle) * min(1.0, dt * 2.5)
+            gravityStrength = 0.0
+            if elapsed >= 2.2 {
+                cosmicPhase = .rebirth
+                cosmicPhaseStartTime = worldTime
+                rebirthOrderCursor = 0
+            }
+
+        case .rebirth:
+            blackHoleScale = 1.0
+            blackHoleSpinAngle += (-0.16 - blackHoleSpinAngle) * min(1.0, dt * 2.5)
+            gravityStrength = 0.0
+            let order = PixelPetTheme.allCases
+            let stepInterval: Double = 0.45
+            while rebirthOrderCursor < order.count && elapsed >= Double(rebirthOrderCursor) * stepInterval {
+                let idx = rebirthOrderCursor
+                let theme = order[idx]
+                let sb = Self.stemBranchName(forIndex: idx)
+                let fromPt = mansionAnchorPoint(for: theme, width: size.width, height: size.height)
+                absorbedThemes.remove(theme)
+                baguaRipples.append(BaguaRipple(
+                    center: fromPt,
+                    radius: 14,
+                    maxRadius: 110,
+                    life: 0.95,
+                    maxLife: 0.95,
+                    color: theme.baguaTrigram.tint,
+                    trigram: theme.baguaTrigram
+                ))
+                for _ in 0..<8 {
+                    spawnParticle(at: fromPt, kind: .star)
+                }
+                if let actorIdx = actors.firstIndex(where: { $0.theme == theme }) {
+                    let toPt = randomTarget(for: theme, in: size)
+                    let dur: Double = 1.35
+                    actors[actorIdx].pos = fromPt
+                    actors[actorIdx].visualScale = 0.18
+                    actors[actorIdx].hp = 10
+                    actors[actorIdx].bubbleText = L("「\(sb)·\(theme.starMansionTitle)」解封！", "\(sb) Unsealed!")
+                    actors[actorIdx].bubbleUntil = now + 2.6
+                    actors[actorIdx].activity = .reborn(startedAt: now, fromPos: fromPt, toPos: toPt, duration: dur)
+                    cosmicBeams.append(CosmicBeam(
+                        start: fromPt,
+                        end: toPt,
+                        progress: 0.0,
+                        life: dur + 0.35,
+                        maxLife: dur + 0.35,
+                        color: theme.baguaTrigram.tint,
+                        isRebirth: true
+                    ))
+                }
+                rebirthOrderCursor += 1
+            }
+            if rebirthOrderCursor >= order.count && elapsed >= Double(order.count) * stepInterval + 1.8 {
+                absorbedThemes.removeAll(keepingCapacity: true)
+                cosmicEpoch += 1
+                cosmicPhase = .calm
+                cosmicPhaseStartTime = worldTime
+            }
+        }
     }
 
     private func beginShowcase(for index: Int, now: TimeInterval, showBubble: Bool) {
@@ -1127,9 +1547,30 @@ final class PixelPetWorldCanvasView: NSView {
             onRequestClose()
             return
         }
-        // In manual mode, clicking a zodiac spirit makes it cycle to its next signature posture!
         let now = Date().timeIntervalSince1970
-        if let idx = actors.firstIndex(where: { hypot($0.pos.x - pt.x, $0.pos.y - pt.y) < 52 }) {
+        let bhCenter = CGPoint(x: bounds.width * 0.5, y: bounds.height * 0.535)
+        let bhClickR = max(56.0, min(bounds.width, bounds.height) * 0.11 * blackHoleScale)
+        if hypot(pt.x - bhCenter.x, pt.y - bhCenter.y) <= bhClickR {
+            if cosmicPhase == .calm {
+                cosmicPhase = .expanding
+                cosmicPhaseStartTime = worldTime
+                baguaRipples.append(BaguaRipple(
+                    center: bhCenter,
+                    radius: 20,
+                    maxRadius: 180,
+                    life: 1.1,
+                    maxLife: 1.1,
+                    color: NSColor(calibratedRed: 1.0, green: 0.84, blue: 0.42, alpha: 1.0),
+                    trigram: .qian
+                ))
+                needsDisplay = true
+                return
+            }
+        }
+        if let idx = actors.firstIndex(where: {
+            if case .constellation = $0.activity { return false }
+            return hypot($0.pos.x - pt.x, $0.pos.y - pt.y) < 52
+        }) {
             actors[idx].hopOffset = 14
             beginShowcase(for: idx, now: now, showBubble: true)
             spawnParticle(at: CGPoint(x: actors[idx].pos.x, y: actors[idx].pos.y - 46), kind: .star)
@@ -1174,6 +1615,12 @@ final class PixelPetWorldCanvasView: NSView {
             // 2.3 Expanding Bagua resonance ripples from encounters & clicks
             drawBaguaRipples(ctx: ctx)
 
+            // 2.4 Starlight Ascension & Resurrection Beams
+            drawCosmicBeams(ctx: ctx)
+
+            // 2.45 Pixel-Art Sealed Zodiac Cards (星宿封印卡) rendered crisply above the giant black hole
+            drawSealedZodiacCards(ctx: ctx, width: w, height: h)
+
             // 2.5 Luminous 三合 / 六合 Celestial Harmony Tethers between nearby compatible zodiacs
             drawZodiacHarmonyLinks(ctx: ctx)
 
@@ -1189,6 +1636,9 @@ final class PixelPetWorldCanvasView: NSView {
             for p in particles {
                 drawParticle(p, ctx: ctx)
             }
+
+            // 4.5 Big Bang Pixel Shockwaves & Cosmic Rebirth Flash
+            drawBigBangEffects(ctx: ctx, width: w, height: h)
 
             // 5. Top HUD Bar (Primary Screen, hidden in native macOS Screen Saver / preview)
             if isPrimary && !isScreenSaverMode && !isPreview {
@@ -1474,8 +1924,8 @@ final class PixelPetWorldCanvasView: NSView {
 
     private func drawStarMansionAstrolabe(ctx: CGContext, width w: CGFloat, height h: CGFloat) {
         let cx = w * 0.5
-        let cy = h * 0.52
-        let outerR = min(w, h) * 0.41
+        let cy = h * 0.535
+        let outerR = min(w, h) * 0.39
         let innerR = outerR * 0.64
         let coreR = outerR * 0.25
         guard outerR > 90 else { return }
@@ -1484,7 +1934,7 @@ final class PixelPetWorldCanvasView: NSView {
         let zodiacOrder = PixelPetTheme.allCases
 
         // Determine which zodiac sectors are currently resonating (in signatureE, befriending, or 三合/六合 link)
-        var activeResonance = Set<PixelPetTheme>()
+        var activeResonance = absorbedThemes
         for a in actors {
             if a.petMotion.posture == .signatureE {
                 activeResonance.insert(a.theme)
@@ -1543,14 +1993,17 @@ final class PixelPetWorldCanvasView: NSView {
         ctx.restoreGState()
 
         // --- 1. Central Black Hole Singularity · Taiji Event Horizon · Pixel Accretion Disk ---
-        let hasRipplePulse = !baguaRipples.isEmpty ? 1.0 : 0.0
+        let hasRipplePulse = (!baguaRipples.isEmpty ? 0.8 : 0.0) + blackHoleAbsorptionPulse
         drawBlackHoleSingularity(
             ctx: ctx,
             cx: cx,
             cy: cy,
             coreR: coreR,
-            tilt: -0.16,
-            pulse: hasRipplePulse
+            tilt: blackHoleSpinAngle,
+            pulse: hasRipplePulse,
+            scaleFactor: blackHoleScale,
+            gravity: gravityStrength,
+            isConverging: cosmicPhase == .convergence
         )
 
         // --- 2. Later-Heaven Bagua Octagonal Compass (后天八卦阵盘) ---
@@ -1635,43 +2088,73 @@ final class PixelPetWorldCanvasView: NSView {
             ctx.addLine(to: CGPoint(x: cx + CGFloat(cos(boundaryAngle)) * outerR, y: cy + CGFloat(sin(boundaryAngle)) * outerR))
             ctx.strokePath()
 
+            let isAbsorbed = absorbedThemes.contains(theme)
             let isResonating = activeResonance.contains(theme)
-            let starLineColor = isResonating
-                ? NSColor(calibratedRed: 1.0, green: 0.86, blue: 0.42, alpha: 0.60)
-                : NSColor(calibratedRed: 0.66, green: 0.82, blue: 1.0, alpha: 0.24)
-            let starDotColor = isResonating
-                ? NSColor(calibratedRed: 1.0, green: 0.94, blue: 0.68, alpha: 0.92)
-                : NSColor(calibratedRed: 0.84, green: 0.92, blue: 1.0, alpha: 0.52)
+            let starLineColor = isAbsorbed
+                ? theme.baguaTrigram.tint.withAlphaComponent(0.95)
+                : (isResonating
+                    ? NSColor(calibratedRed: 1.0, green: 0.86, blue: 0.42, alpha: 0.60)
+                    : NSColor(calibratedRed: 0.66, green: 0.82, blue: 1.0, alpha: 0.24))
+            let starDotColor = isAbsorbed
+                ? NSColor(calibratedRed: 1.0, green: 0.98, blue: 0.80, alpha: 1.0)
+                : (isResonating
+                    ? NSColor(calibratedRed: 1.0, green: 0.94, blue: 0.68, alpha: 0.92)
+                    : NSColor(calibratedRed: 0.84, green: 0.92, blue: 1.0, alpha: 0.52))
 
-            // Draw each zodiac's own distinct 28-Mansion constellation asterism (星官星图)
             let asterism = Self.mansionAsterism(for: theme)
             let starPts: [CGPoint] = asterism.stars.map { (dAng, rFactor) in
                 let a = baseAngle + dAng
                 let rr = outerR * rFactor
                 return CGPoint(x: cx + CGFloat(cos(a)) * rr, y: cy + CGFloat(sin(a)) * rr)
             }
-            ctx.setStrokeColor(starLineColor.cgColor)
-            ctx.setLineWidth(isResonating ? 1.25 : 0.80)
-            ctx.beginPath()
-            for (s0, s1) in asterism.edges {
-                guard starPts.indices.contains(s0), starPts.indices.contains(s1) else { continue }
-                ctx.move(to: starPts[s0])
-                ctx.addLine(to: starPts[s1])
-            }
-            ctx.strokePath()
-            ctx.setFillColor(starDotColor.cgColor)
-            for (starIdx, p) in starPts.enumerated() {
-                let isPrimaryStar = (starIdx == 0)
-                let dotR: CGFloat = isResonating ? (isPrimaryStar ? 2.6 : 2.0) : (isPrimaryStar ? 2.0 : 1.4)
-                ctx.fillEllipse(in: CGRect(x: p.x - dotR, y: p.y - dotR, width: dotR * 2, height: dotR * 2))
+
+            if isAbsorbed {
+                let mCenter = CGPoint(x: cx + CGFloat(cos(baseAngle)) * (outerR * 0.82), y: cy + CGFloat(sin(baseAngle)) * (outerR * 0.82))
+                let pulseGlow = CGFloat(0.20 + 0.10 * sin(worldTime * 4.5 + Double(idx)))
+                ctx.setFillColor(theme.baguaTrigram.tint.withAlphaComponent(pulseGlow).cgColor)
+                ctx.fillEllipse(in: CGRect(x: mCenter.x - 34, y: mCenter.y - 34, width: 68, height: 68))
+
+                ctx.saveGState()
+                ctx.setShouldAntialias(false)
+                ctx.setFillColor(starLineColor.cgColor)
+                for (s0, s1) in asterism.edges {
+                    guard starPts.indices.contains(s0), starPts.indices.contains(s1) else { continue }
+                    drawPixelSteppedLine(ctx: ctx, from: starPts[s0], to: starPts[s1], step: 2)
+                }
+                for (starIdx, p) in starPts.enumerated() {
+                    let px = floor(p.x / 2) * 2
+                    let py = floor(p.y / 2) * 2
+                    let arm: CGFloat = (starIdx == 0) ? 6 : 4
+                    ctx.setFillColor(theme.baguaTrigram.tint.withAlphaComponent(0.85).cgColor)
+                    ctx.fill(CGRect(x: px - arm, y: py, width: arm * 2 + 2, height: 2))
+                    ctx.fill(CGRect(x: px, y: py - arm, width: 2, height: arm * 2 + 2))
+                    ctx.setFillColor(starDotColor.cgColor)
+                    ctx.fill(CGRect(x: px - 2, y: py - 2, width: 6, height: 6))
+                }
+                ctx.restoreGState()
+            } else {
+                ctx.setStrokeColor(starLineColor.cgColor)
+                ctx.setLineWidth(isResonating ? 1.25 : 0.80)
+                ctx.beginPath()
+                for (s0, s1) in asterism.edges {
+                    guard starPts.indices.contains(s0), starPts.indices.contains(s1) else { continue }
+                    ctx.move(to: starPts[s0])
+                    ctx.addLine(to: starPts[s1])
+                }
+                ctx.strokePath()
+                ctx.setFillColor(starDotColor.cgColor)
+                for (starIdx, p) in starPts.enumerated() {
+                    let isPrimaryStar = (starIdx == 0)
+                    let dotR: CGFloat = isResonating ? (isPrimaryStar ? 2.6 : 2.0) : (isPrimaryStar ? 2.0 : 1.4)
+                    ctx.fillEllipse(in: CGRect(x: p.x - dotR, y: p.y - dotR, width: dotR * 2, height: dotR * 2))
+                }
             }
 
-            // Classical label: e.g. "子 · 虚日鼠" along the outer ecliptic rim (cached to avoid per-frame CoreText allocations)
-            if !isPreview && outerR >= 180 {
+            if !isPreview && outerR >= 180 && !isAbsorbed {
                 let (attr, sz) = cachedMansionLabel(for: theme, resonating: isResonating)
                 let lr = outerR + 18
-                let lx = cx + CGFloat(cos(baseAngle)) * lr - sz.width * 0.5
-                let ly = cy + CGFloat(sin(baseAngle)) * lr - sz.height * 0.5
+                let lx = floor(cx + CGFloat(cos(baseAngle)) * lr - sz.width * 0.5)
+                let ly = floor(cy + CGFloat(sin(baseAngle)) * lr - sz.height * 0.5)
                 attr.draw(at: NSPoint(x: lx, y: ly))
             }
         }
@@ -1687,21 +2170,25 @@ final class PixelPetWorldCanvasView: NSView {
         cy: CGFloat,
         coreR: CGFloat,
         tilt: Double,
-        pulse: Double
+        pulse: Double,
+        scaleFactor: CGFloat = 1.0,
+        gravity: Double = 0.0,
+        isConverging: Bool = false
     ) {
         let previewScale: CGFloat = isPreview ? max(0.35, min(1.0, bounds.width / 1280.0)) : 1.0
-        let px: CGFloat = max(1.5, floor(3.0 * previewScale))
-        let bhR = coreR * 0.72
+        let dynamicPx: CGFloat = 3.0 + min(4.0, max(0.0, scaleFactor - 1.0) * 0.90)
+        let px: CGFloat = max(1.5, floor(dynamicPx * previewScale))
+        let bhR = coreR * 0.72 * scaleFactor
         let cosT = CGFloat(cos(tilt))
         let sinT = CGFloat(sin(tilt))
-        let diskYScale: CGFloat = 0.22
+        let diskYScale: CGFloat = 0.24
+        let swirlBoost: Double = 1.0 + gravity * 2.2
 
         @inline(__always)
         func snap(_ v: CGFloat) -> CGFloat { floor(v / px) * px }
 
         @inline(__always)
         func plasmaColor(heat: Double, doppler: Double, alpha: Double) -> CGColor {
-            // heat in [0, 1] (1 = inner blazing white-gold, 0 = outer crimson-violet)
             let h = max(0.0, min(1.0, heat + doppler * 0.18))
             let r: CGFloat
             let g: CGFloat
@@ -1723,23 +2210,25 @@ final class PixelPetWorldCanvasView: NSView {
         ctx.saveGState()
         ctx.setShouldAntialias(false)
 
+        let haloSteps = Int(144 + min(116.0, max(0.0, Double(scaleFactor - 1.0)) * 26.0))
+        let diskSteps = Int(168 + min(132.0, max(0.0, Double(scaleFactor - 1.0)) * 30.0))
+
         // 1. Upper & Lower Gravitationally Lensed Einstein Halos (dense, continuous pixel-art plasma arches)
         let lensedBands: [(rMul: CGFloat, heat: Double, speed: Double, freq: Double, alpha: Double)] = [
-            (1.56, 0.20, 0.9, 5.0, 0.34),
-            (1.40, 0.38, 1.3, 4.0, 0.52),
-            (1.26, 0.58, 1.8, 3.0, 0.72),
-            (1.14, 0.80, 2.4, 4.0, 0.88),
-            (1.04, 0.96, 3.0, 2.0, 0.96)
+            (1.56, 0.20, 0.9, 5.0, 0.36),
+            (1.40, 0.38, 1.3, 4.0, 0.54),
+            (1.26, 0.58, 1.8, 3.0, 0.74),
+            (1.14, 0.80, 2.4, 4.0, 0.90),
+            (1.04, 0.96, 3.0, 2.0, 0.98)
         ]
         for band in lensedBands {
             let rr = bhR * band.rMul
-            let steps = 132
-            for s in 0..<steps {
-                let a = (Double(s) / Double(steps)) * (.pi * 2.0)
+            for s in 0..<haloSteps {
+                let a = (Double(s) / Double(haloSteps)) * (.pi * 2.0)
                 let verticalWeight = abs(sin(a))
                 guard verticalWeight > 0.12 else { continue }
-                let swirl = 0.68 + 0.32 * sin(a * band.freq - worldTime * band.speed + Double(band.rMul) * 4.0)
-                let doppler = -cos(a) * 0.72 // Left side approaching -> hotter & brighter
+                let swirl = 0.68 + 0.32 * sin(a * band.freq - worldTime * band.speed * swirlBoost + Double(band.rMul) * 4.0)
+                let doppler = -cos(a) * 0.72
                 let lx = CGFloat(cos(a)) * rr
                 let ly = CGFloat(sin(a)) * rr * (sin(a) < 0 ? 0.96 : 0.88)
                 let rx = cx + lx * cosT - ly * sinT
@@ -1752,23 +2241,22 @@ final class PixelPetWorldCanvasView: NSView {
 
         // 2. Tilted Keplerian Accretion Disk — Back Half (behind event horizon)
         let diskRings: [(rMul: CGFloat, heat: Double, speed: Double, freq: Double, alpha: Double)] = [
-            (3.10, 0.10, 0.45, 6.0, 0.28),
-            (2.76, 0.20, 0.60, 5.0, 0.42),
-            (2.44, 0.32, 0.78, 5.0, 0.56),
-            (2.14, 0.46, 1.00, 4.0, 0.70),
-            (1.86, 0.60, 1.30, 4.0, 0.82),
-            (1.60, 0.74, 1.70, 3.0, 0.90),
-            (1.36, 0.86, 2.20, 3.0, 0.96),
-            (1.16, 0.97, 2.85, 2.0, 1.00)
+            (2.80, 0.10, 0.45, 6.0, 0.30),
+            (2.50, 0.20, 0.60, 5.0, 0.44),
+            (2.22, 0.32, 0.78, 5.0, 0.58),
+            (1.96, 0.46, 1.00, 4.0, 0.72),
+            (1.72, 0.60, 1.30, 4.0, 0.84),
+            (1.50, 0.74, 1.70, 3.0, 0.92),
+            (1.30, 0.86, 2.20, 3.0, 0.96),
+            (1.13, 0.97, 2.85, 2.0, 1.00)
         ]
 
         for ring in diskRings {
             let rr = bhR * ring.rMul
-            let steps = 160
-            for s in 0..<steps {
-                let a = (Double(s) / Double(steps)) * (.pi * 2.0)
-                guard sin(a) < 0.0 else { continue } // Back half only
-                let swirl = 0.66 + 0.34 * sin(a * ring.freq - worldTime * ring.speed + Double(ring.rMul) * 5.0)
+            for s in 0..<diskSteps {
+                let a = (Double(s) / Double(diskSteps)) * (.pi * 2.0)
+                guard sin(a) < 0.0 else { continue }
+                let swirl = 0.66 + 0.34 * sin(a * ring.freq - worldTime * ring.speed * swirlBoost + Double(ring.rMul) * 5.0)
                 let doppler = -cos(a)
                 let lx = CGFloat(cos(a)) * rr
                 let ly = CGFloat(sin(a)) * rr * diskYScale
@@ -1782,44 +2270,43 @@ final class PixelPetWorldCanvasView: NSView {
         // 3. Event Horizon Shadow + Shadow Taiji Singularity Core (黑洞视界 × 归墟太极)
         ctx.saveGState()
         ctx.setShouldAntialias(true)
-        ctx.setFillColor(NSColor(calibratedRed: 0.010, green: 0.012, blue: 0.032, alpha: 0.99).cgColor)
+        ctx.setFillColor(NSColor(calibratedRed: 0.010, green: 0.012, blue: 0.032, alpha: 0.98).cgColor)
         ctx.fillEllipse(in: CGRect(x: cx - bhR, y: cy - bhR, width: bhR * 2, height: bhR * 2))
 
-        // Subtle Shadow Taiji rotating inside the Event Horizon
-        let taijiR = bhR * 0.86
-        let taijiRot = -worldTime * 0.14
+        // Rotating Shadow Taiji inside the Event Horizon (spins faster as gravity rises)
+        let taijiR = bhR * 0.88
+        let taijiRot = -worldTime * (0.16 + gravity * 1.45)
         ctx.saveGState()
         ctx.translateBy(x: cx, y: cy)
         ctx.rotate(by: CGFloat(taijiRot))
-        ctx.setFillColor(NSColor(calibratedRed: 0.11, green: 0.15, blue: 0.34, alpha: 0.56).cgColor)
+        ctx.setFillColor(NSColor(calibratedRed: 0.13, green: 0.18, blue: 0.40, alpha: 0.60).cgColor)
         ctx.beginPath()
         ctx.addArc(center: .zero, radius: taijiR, startAngle: -.pi * 0.5, endAngle: .pi * 0.5, clockwise: false)
         ctx.addArc(center: CGPoint(x: 0, y: taijiR * 0.5), radius: taijiR * 0.5, startAngle: .pi * 0.5, endAngle: -.pi * 0.5, clockwise: true)
         ctx.addArc(center: CGPoint(x: 0, y: -taijiR * 0.5), radius: taijiR * 0.5, startAngle: .pi * 0.5, endAngle: -.pi * 0.5, clockwise: false)
         ctx.closePath()
         ctx.fillPath()
-        let eyeR = max(1.8, taijiR * 0.13)
-        ctx.setFillColor(NSColor(calibratedRed: 1.00, green: 0.86, blue: 0.50, alpha: 0.45).cgColor)
+        let eyeR = max(2.2, taijiR * 0.13)
+        ctx.setFillColor(NSColor(calibratedRed: 1.00, green: 0.86, blue: 0.50, alpha: 0.55).cgColor)
         ctx.fillEllipse(in: CGRect(x: -eyeR, y: taijiR * 0.5 - eyeR, width: eyeR * 2, height: eyeR * 2))
-        ctx.setFillColor(NSColor(calibratedRed: 0.32, green: 0.64, blue: 0.98, alpha: 0.48).cgColor)
+        ctx.setFillColor(NSColor(calibratedRed: 0.32, green: 0.64, blue: 0.98, alpha: 0.58).cgColor)
         ctx.fillEllipse(in: CGRect(x: -eyeR, y: -taijiR * 0.5 - eyeR, width: eyeR * 2, height: eyeR * 2))
         ctx.restoreGState()
 
         // Razor-sharp Photon Ring (光子环)
-        let ringBreath = 0.76 + 0.14 * sin(worldTime * 2.2) + pulse * 0.15
+        let ringBreath = 0.78 + 0.14 * sin(worldTime * 2.6) + pulse * 0.15
         ctx.setStrokeColor(NSColor(calibratedRed: 1.00, green: 0.96, blue: 0.82, alpha: CGFloat(min(1.0, ringBreath))).cgColor)
-        ctx.setLineWidth(max(1.5, px * 0.68))
+        ctx.setLineWidth(max(1.8, px * 0.72))
         ctx.strokeEllipse(in: CGRect(x: cx - bhR, y: cy - bhR, width: bhR * 2, height: bhR * 2))
         ctx.restoreGState()
 
         // 4. Tilted Keplerian Accretion Disk — Front Half (crosses IN FRONT of the Event Horizon!)
         for ring in diskRings {
             let rr = bhR * ring.rMul
-            let steps = 160
-            for s in 0..<steps {
-                let a = (Double(s) / Double(steps)) * (.pi * 2.0)
-                guard sin(a) >= 0.0 else { continue } // Front half only
-                let swirl = 0.68 + 0.32 * sin(a * ring.freq - worldTime * ring.speed + Double(ring.rMul) * 5.0)
+            for s in 0..<diskSteps {
+                let a = (Double(s) / Double(diskSteps)) * (.pi * 2.0)
+                guard sin(a) >= 0.0 else { continue }
+                let swirl = 0.68 + 0.32 * sin(a * ring.freq - worldTime * ring.speed * swirlBoost + Double(ring.rMul) * 5.0)
                 let doppler = -cos(a)
                 let lx = CGFloat(cos(a)) * rr
                 let ly = CGFloat(sin(a)) * rr * diskYScale
@@ -1831,9 +2318,9 @@ final class PixelPetWorldCanvasView: NSView {
         }
 
         // 5. Blazing Equatorial Photon Bridge across the Event Horizon front
-        let bridgeSteps = 72
+        let bridgeSteps = Int(80 + min(64.0, max(0.0, Double(scaleFactor - 1.0)) * 16.0))
         for s in 0...bridgeSteps {
-            let u = (Double(s) / Double(bridgeSteps)) * 2.0 - 1.0 // -1 .. +1
+            let u = (Double(s) / Double(bridgeSteps)) * 2.0 - 1.0
             let lx = CGFloat(u) * bhR * 1.03
             let ly = bhR * diskYScale * 0.48 * CGFloat(sqrt(max(0.0, 1.0 - u * u)))
             let rx = cx + lx * cosT - ly * sinT
@@ -1843,6 +2330,251 @@ final class PixelPetWorldCanvasView: NSView {
             ctx.fill(CGRect(x: snap(rx), y: snap(ry), width: px, height: px))
         }
 
+        // 6. Gravitational Pull Vortex Pixel Streams
+        if gravity > 0.04 {
+            let streamCount = 16
+            let dotsPerStream = 8
+            for s in 0..<streamCount {
+                let baseAng = (Double(s) / Double(streamCount)) * (.pi * 2.0)
+                for d in 0..<dotsPerStream {
+                    let rawU = (Double(d) / Double(dotsPerStream) - worldTime * (0.55 + gravity * 1.05)).truncatingRemainder(dividingBy: 1.0)
+                    let u = rawU < 0 ? rawU + 1.0 : rawU
+                    let r = bhR * CGFloat(1.04 + u * (1.35 + gravity * 0.85))
+                    let ang = baseAng + (1.0 - u) * (2.0 + gravity * 1.4)
+                    let sx = cx + CGFloat(cos(ang)) * r
+                    let sy = cy + CGFloat(sin(ang)) * r * 0.85
+                    let alpha = gravity * (1.0 - u * 0.60) * 0.82
+                    ctx.setFillColor(plasmaColor(heat: 1.0 - u * 0.72, doppler: 0.2, alpha: alpha))
+                    ctx.fill(CGRect(x: snap(sx), y: snap(sy), width: px, height: px))
+                }
+            }
+        }
+
+        // 7. Blinding White-Gold Pixel Star Singularity Core during Convergence before Big Bang
+        if isConverging {
+            let pulseR = bhR * CGFloat(0.95 + 0.16 * sin(worldTime * 16.0))
+            let rayLen = pulseR * 1.65
+            let ringSteps = 48
+            for (ringMul, col) in [(1.05 as CGFloat, NSColor(calibratedRed: 1.0, green: 0.84, blue: 0.36, alpha: 0.72)),
+                                   (0.72 as CGFloat, NSColor(calibratedRed: 1.0, green: 0.96, blue: 0.78, alpha: 0.88))] {
+                ctx.setFillColor(col.cgColor)
+                let rr = pulseR * ringMul
+                for s in 0..<ringSteps {
+                    let a = (Double(s) / Double(ringSteps)) * (.pi * 2.0)
+                    let rx = snap(cx + CGFloat(cos(a)) * rr)
+                    let ry = snap(cy + CGFloat(sin(a)) * rr)
+                    ctx.fill(CGRect(x: rx, y: ry, width: px, height: px))
+                }
+            }
+            ctx.setFillColor(NSColor(calibratedRed: 1.0, green: 0.98, blue: 0.88, alpha: 0.92).cgColor)
+            ctx.fill(CGRect(x: snap(cx - rayLen), y: snap(cy - px), width: snap(rayLen * 2), height: px * 2))
+            ctx.fill(CGRect(x: snap(cx - px), y: snap(cy - rayLen), width: px * 2, height: snap(rayLen * 2)))
+            let diagLen = pulseR * 0.95
+            drawPixelSteppedLine(ctx: ctx, from: CGPoint(x: cx - diagLen, y: cy - diagLen), to: CGPoint(x: cx + diagLen, y: cy + diagLen), step: px)
+            drawPixelSteppedLine(ctx: ctx, from: CGPoint(x: cx - diagLen, y: cy + diagLen), to: CGPoint(x: cx + diagLen, y: cy - diagLen), step: px)
+            let dSteps = max(3, Int((pulseR * 0.40) / px))
+            for dy in -dSteps...dSteps {
+                let span = dSteps - abs(dy)
+                let rowW = CGFloat(span * 2 + 1) * px
+                ctx.setFillColor(NSColor(calibratedRed: 1.0, green: 0.99, blue: 0.94, alpha: 0.96).cgColor)
+                ctx.fill(CGRect(x: snap(cx) - CGFloat(span) * px, y: snap(cy) + CGFloat(dy) * px, width: rowW, height: px))
+            }
+        }
+
+        ctx.restoreGState()
+    }
+
+    private func drawCosmicBeams(ctx: CGContext) {
+        guard !cosmicBeams.isEmpty else { return }
+        ctx.saveGState()
+        ctx.setShouldAntialias(false)
+        for beam in cosmicBeams {
+            let alpha = CGFloat(max(0.0, min(1.0, beam.life / beam.maxLife)))
+            let curEnd = CGPoint(
+                x: beam.start.x + (beam.end.x - beam.start.x) * CGFloat(beam.progress),
+                y: beam.start.y + (beam.end.y - beam.start.y) * CGFloat(beam.progress)
+            )
+            ctx.setFillColor(beam.color.withAlphaComponent(alpha * 0.85).cgColor)
+            drawPixelSteppedLine(ctx: ctx, from: beam.start, to: curEnd, step: 3)
+            let hx = floor(curEnd.x / 3) * 3
+            let hy = floor(curEnd.y / 3) * 3
+            ctx.setFillColor(NSColor.white.withAlphaComponent(alpha).cgColor)
+            ctx.fill(CGRect(x: hx - 3, y: hy - 3, width: 9, height: 9))
+        }
+        ctx.restoreGState()
+    }
+
+    private func drawBigBangEffects(ctx: CGContext, width w: CGFloat, height h: CGFloat) {
+        let cx = w * 0.5
+        let cy = h * 0.535
+        ctx.saveGState()
+        ctx.setShouldAntialias(false)
+        let px: CGFloat = 4
+        for wave in bigBangShockwaves {
+            let alpha = CGFloat(max(0.0, min(1.0, wave.life / wave.maxLife)))
+            let steps = max(72, Int(wave.radius * 0.65))
+            ctx.setFillColor(wave.color.withAlphaComponent(alpha * 0.95).cgColor)
+            for s in 0..<steps {
+                let a = (Double(s) / Double(steps)) * (.pi * 2.0)
+                let rx = floor((cx + CGFloat(cos(a)) * wave.radius) / px) * px
+                let ry = floor((cy + CGFloat(sin(a)) * wave.radius) / px) * px
+                ctx.fill(CGRect(x: rx, y: ry, width: px, height: px))
+                if s % 2 == 0 {
+                    let innerR = max(0, wave.radius - px * 1.4)
+                    let ix = floor((cx + CGFloat(cos(a)) * innerR) / px) * px
+                    let iy = floor((cy + CGFloat(sin(a)) * innerR) / px) * px
+                    ctx.fill(CGRect(x: ix, y: iy, width: px, height: px))
+                }
+            }
+        }
+        if bigBangFlashAlpha > 0.01 {
+            ctx.setFillColor(NSColor(calibratedRed: 1.0, green: 0.98, blue: 0.90, alpha: bigBangFlashAlpha).cgColor)
+            ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+        }
+        ctx.restoreGState()
+    }
+
+    private func drawPixelSteppedLine(ctx: CGContext, from p0: CGPoint, to p1: CGPoint, step: CGFloat) {
+        let dx = p1.x - p0.x
+        let dy = p1.y - p0.y
+        let dist = hypot(dx, dy)
+        let count = max(1, Int(ceil(dist / step)))
+        for i in 0...count {
+            let t = CGFloat(i) / CGFloat(count)
+            let x = floor((p0.x + dx * t) / step) * step
+            let y = floor((p0.y + dy * t) / step) * step
+            ctx.fill(CGRect(x: x, y: y, width: step, height: step))
+        }
+    }
+
+    private func drawPixelFrameBox(ctx: CGContext, rect: CGRect, fill: NSColor, border: NSColor, px: CGFloat = 2) {
+        let x = floor(rect.origin.x)
+        let y = floor(rect.origin.y)
+        let w = ceil(rect.width)
+        let h = ceil(rect.height)
+        ctx.setFillColor(NSColor(calibratedRed: 0.03, green: 0.04, blue: 0.09, alpha: 0.96).cgColor)
+        ctx.fill(CGRect(x: x + px, y: y - px, width: w - px * 2, height: h + px * 2))
+        ctx.fill(CGRect(x: x - px, y: y + px, width: w + px * 2, height: h - px * 2))
+        ctx.setFillColor(border.cgColor)
+        ctx.fill(CGRect(x: x + px, y: y, width: w - px * 2, height: h))
+        ctx.fill(CGRect(x: x, y: y + px, width: w, height: h - px * 2))
+        ctx.setFillColor(fill.cgColor)
+        ctx.fill(CGRect(x: x + px, y: y + px, width: max(0, w - px * 2), height: max(0, h - px * 2)))
+        ctx.setFillColor(NSColor.white.withAlphaComponent(0.14).cgColor)
+        ctx.fill(CGRect(x: x + px, y: y + px, width: max(0, w - px * 2), height: px * 0.5))
+    }
+
+    private func sealedCardSprite(for theme: PixelPetTheme) -> CGImage? {
+        if let cached = sealedCardSpriteCache[theme] { return cached }
+        let grid = PixelPetSpriteComposer.grid(
+            for: theme,
+            state: .idle,
+            frame: 0,
+            phase: 0.0,
+            dragonMotion: (theme == .zodiacDragon) ? DragonMotionState(pitch: 0, speed: 0.2, posture: .coiled, bodyScale: 1.0, lookBack: false, cloudVeil: 0.2) : nil,
+            petMotion: (theme != .zodiacDragon) ? PetMotionState(posture: .roaming, speed: 0.0, breathScale: 1.0) : nil
+        )
+        let built = PixelPetSpriteComposer.makeCGImage(from: grid, theme: theme, facingLeft: false, flipVertically: true)
+        if let built { sealedCardSpriteCache[theme] = built }
+        return built
+    }
+
+    private func drawSealedZodiacCards(ctx: CGContext, width w: CGFloat, height h: CGFloat) {
+        guard !absorbedThemes.isEmpty, !isPreview else { return }
+        let cx = w * 0.5
+        let cy = h * 0.535
+        let outerR = min(w, h) * 0.39
+        guard outerR >= 140 else { return }
+
+        let rotation = worldTime * 0.0056
+        let zodiacOrder = PixelPetTheme.allCases
+        let cardW: CGFloat = 68
+        let cardH: CGFloat = 88
+        let topClearance: CGFloat = (isPrimary && !isScreenSaverMode) ? 70 : 12
+
+        ctx.saveGState()
+        for (idx, theme) in zodiacOrder.enumerated() {
+            guard absorbedThemes.contains(theme) else { continue }
+            let baseAngle = rotation + (Double(idx) / 12.0) * (.pi * 2.0) - .pi * 0.5
+            let cardR = outerR * 0.98
+            let rawX = cx + CGFloat(cos(baseAngle)) * cardR
+            let rawY = cy + CGFloat(sin(baseAngle)) * cardR
+            let cardX = floor(min(max(rawX - cardW * 0.5, 10), w - cardW - 10) / 2.0) * 2.0
+            let cardY = floor(min(max(rawY - cardH * 0.5, topClearance), h - cardH - 10) / 2.0) * 2.0
+            let cardRect = CGRect(x: cardX, y: cardY, width: cardW, height: cardH)
+
+            let isNextUnseal = (cosmicPhase == .rebirth && idx == rebirthOrderCursor)
+            let tint = theme.baguaTrigram.tint
+            let pulse = 0.72 + 0.28 * sin(worldTime * (isNextUnseal ? 10.0 : 4.2) + Double(idx))
+            let borderCol = isNextUnseal
+                ? NSColor(calibratedRed: 1.0, green: 0.94, blue: 0.55, alpha: 1.0)
+                : tint.withAlphaComponent(CGFloat(pulse))
+
+            ctx.setShouldAntialias(false)
+            // Outer mystical card aura
+            ctx.setFillColor(tint.withAlphaComponent(CGFloat(0.18 * pulse)).cgColor)
+            ctx.fill(CGRect(x: cardX - 4, y: cardY - 4, width: cardW + 8, height: cardH + 8))
+
+            // Main 8-bit sealed card body
+            drawPixelFrameBox(
+                ctx: ctx,
+                rect: cardRect,
+                fill: NSColor(calibratedRed: 0.05, green: 0.07, blue: 0.18, alpha: 0.95),
+                border: borderCol,
+                px: 2
+            )
+
+            // 4 golden corner seal studs
+            let goldSeal = NSColor(calibratedRed: 1.0, green: 0.86, blue: 0.42, alpha: 0.96).cgColor
+            ctx.setFillColor(goldSeal)
+            ctx.fill(CGRect(x: cardX + 4, y: cardY + 4, width: 4, height: 4))
+            ctx.fill(CGRect(x: cardX + cardW - 8, y: cardY + 4, width: 4, height: 4))
+            ctx.fill(CGRect(x: cardX + 4, y: cardY + cardH - 8, width: 4, height: 4))
+            ctx.fill(CGRect(x: cardX + cardW - 8, y: cardY + cardH - 8, width: 4, height: 4))
+
+            // Inner portrait recess window
+            let portW: CGFloat = 48
+            let portH: CGFloat = 46
+            let portX = cardX + floor((cardW - portW) * 0.5)
+            let portY = cardY + 20
+            drawPixelFrameBox(
+                ctx: ctx,
+                rect: CGRect(x: portX, y: portY, width: portW, height: portH),
+                fill: NSColor(calibratedRed: 0.09, green: 0.12, blue: 0.28, alpha: 0.94),
+                border: tint.withAlphaComponent(0.55),
+                px: 2
+            )
+
+            // Draw the sealed zodiac pet sprite inside the card portrait
+            if let sprite = sealedCardSprite(for: theme) {
+                ctx.interpolationQuality = .none
+                ctx.draw(sprite, in: CGRect(x: portX + 2, y: portY + 1, width: portW - 4, height: portH - 2))
+            }
+
+            // Mystical diagonal pixel seal chains across corners of the portrait
+            ctx.setFillColor(NSColor(calibratedRed: 1.0, green: 0.88, blue: 0.48, alpha: 0.55).cgColor)
+            drawPixelSteppedLine(ctx: ctx, from: CGPoint(x: portX + 3, y: portY + 10), to: CGPoint(x: portX + 12, y: portY + 3), step: 2)
+            drawPixelSteppedLine(ctx: ctx, from: CGPoint(x: portX + portW - 12, y: portY + portH - 3), to: CGPoint(x: portX + portW - 3, y: portY + portH - 10), step: 2)
+
+            // Top Stem-Branch header (天干地支) & Bottom Star Mansion footer (星宿)
+            ctx.setShouldAntialias(true)
+            let sbText = "\(Self.stemBranchName(forIndex: idx))·封"
+            let sbFont = NSFont.monospacedSystemFont(ofSize: 9.5, weight: .bold)
+            let sbAttr = NSAttributedString(string: sbText, attributes: [
+                .font: sbFont,
+                .foregroundColor: NSColor(calibratedRed: 1.0, green: 0.90, blue: 0.56, alpha: 0.98)
+            ])
+            let sbSz = sbAttr.size()
+            sbAttr.draw(at: NSPoint(x: floor(cardX + (cardW - sbSz.width) * 0.5), y: cardY + 5))
+
+            let mFont = NSFont.monospacedSystemFont(ofSize: 9.5, weight: .bold)
+            let mAttr = NSAttributedString(string: theme.starMansionTitle, attributes: [
+                .font: mFont,
+                .foregroundColor: NSColor(calibratedRed: 0.92, green: 0.96, blue: 1.0, alpha: 0.98)
+            ])
+            let mSz = mAttr.size()
+            mAttr.draw(at: NSPoint(x: floor(cardX + (cardW - mSz.width) * 0.5), y: cardY + cardH - mSz.height - 5))
+        }
         ctx.restoreGState()
     }
 
@@ -1956,7 +2688,11 @@ final class PixelPetWorldCanvasView: NSView {
         ctx.setShouldAntialias(true)
 
         for i in 0..<actors.count {
+            if case .constellation = actors[i].activity { continue }
+            if case .fleeing = actors[i].activity { continue }
             for j in (i + 1)..<actors.count {
+                if case .constellation = actors[j].activity { continue }
+                if case .fleeing = actors[j].activity { continue }
                 let a = actors[i]
                 let b = actors[j]
                 let dist = hypot(a.pos.x - b.pos.x, a.pos.y - b.pos.y)
@@ -2010,6 +2746,9 @@ final class PixelPetWorldCanvasView: NSView {
     }
 
     private func drawActor(_ actor: WorldPetActor, ctx: CGContext) {
+        if case .constellation = actor.activity { return }
+        guard actor.visualScale > 0.05 else { return }
+
         let state: PixelPetState
         switch actor.activity {
         case .roaming(_, let pauseUntil, let celestialGlide):
@@ -2024,11 +2763,13 @@ final class PixelPetWorldCanvasView: NSView {
             state = (actor.theme == .zodiacDragon) ? .happy : .idle
         case .befriending:
             state = (actor.theme == .zodiacDragon) ? .happy : .idle
-        case .victory:
+        case .victory, .reborn:
             state = .happy
         case .dueling:
             state = .cleaningSkill
-        case .resting, .dizzy:
+        case .fleeing:
+            state = .walking
+        case .resting, .dizzy, .constellation:
             state = .sleeping
         }
 
@@ -2062,12 +2803,22 @@ final class PixelPetWorldCanvasView: NSView {
         let previewScale: CGFloat = isPreview ? max(0.32, min(1.0, bounds.width / 1280.0)) : 1.0
         let basePixel: CGFloat = 2.5
         let pixelSize: CGFloat = max(1.0, floor(basePixel * previewScale))
-        let drawW = CGFloat(cols) * pixelSize
-        let drawH = CGFloat(rows) * pixelSize
+        let drawW = floor(CGFloat(cols) * pixelSize * actor.visualScale)
+        let drawH = floor(CGFloat(rows) * pixelSize * actor.visualScale)
         let ox = floor(actor.pos.x - drawW * 0.5)
         let oy = floor(actor.pos.y - drawH - actor.hopOffset)
 
-        // Luminous astral stardust halo beneath each zodiac spirit
+        if case .reborn = actor.activity {
+            ctx.saveGState()
+            ctx.setShouldAntialias(false)
+            let pW = max(16.0, drawW * 0.44)
+            ctx.setFillColor(actor.theme.baguaTrigram.tint.withAlphaComponent(0.28).cgColor)
+            ctx.fill(CGRect(x: floor(actor.pos.x - pW * 0.5), y: oy - 36, width: pW, height: drawH + 40))
+            ctx.setFillColor(NSColor.white.withAlphaComponent(0.45).cgColor)
+            ctx.fill(CGRect(x: floor(actor.pos.x - 4), y: oy - 40, width: 8, height: drawH + 44))
+            ctx.restoreGState()
+        }
+
         let isResonating = (actor.petMotion.posture == .signatureE || actor.petMotion.posture == .signatureD || actor.theme == .zodiacDragon)
         ctx.saveGState()
         ctx.setShouldAntialias(true)
@@ -2078,7 +2829,6 @@ final class PixelPetWorldCanvasView: NSView {
         ctx.fillEllipse(in: CGRect(x: ox + drawW * 0.18, y: actor.pos.y - 10, width: drawW * 0.64, height: 14))
         ctx.restoreGState()
 
-        // Sprite pixels (cached per-actor CGImage blit for effortless ~36 Hz rendering)
         let spriteImage: CGImage?
         if let cached = actorSpriteCache[cacheKey] {
             spriteImage = cached
@@ -2102,41 +2852,95 @@ final class PixelPetWorldCanvasView: NSView {
             ctx.draw(spriteImage, in: CGRect(x: ox, y: oy, width: drawW, height: drawH))
         }
 
-        // Mini Pixel HP Bar during Duels
-        if case .dueling = actor.activity {
-            let barW: CGFloat = 46
-            let barH: CGFloat = 6
-            let bx = floor(actor.pos.x - barW * 0.5)
-            let by = oy - 12
-            ctx.setFillColor(NSColor.black.withAlphaComponent(0.75).cgColor)
-            ctx.fill(CGRect(x: bx - 1, y: by - 1, width: barW + 2, height: barH + 2))
-            let ratio = CGFloat(actor.hp) / CGFloat(max(actor.maxHP, 1))
-            let hpColor: NSColor = ratio > 0.5 ? .systemGreen : (ratio > 0.25 ? .systemYellow : .systemRed)
-            ctx.setFillColor(hpColor.cgColor)
-            ctx.fill(CGRect(x: bx, y: by, width: floor(barW * ratio), height: barH))
+        let showHPBar: Bool
+        let isFleeingBar: Bool
+        switch actor.activity {
+        case .dueling: showHPBar = true; isFleeingBar = false
+        case .fleeing: showHPBar = true; isFleeingBar = true
+        case .reborn:  showHPBar = true; isFleeingBar = false
+        default:       showHPBar = false; isFleeingBar = false
+        }
+        if showHPBar && actor.visualScale > 0.45 {
+            let segs = 10
+            let segW: CGFloat = 4
+            let gap: CGFloat = 1
+            let innerW = CGFloat(segs) * segW + CGFloat(segs - 1) * gap
+            let innerH: CGFloat = 6
+            let bx = floor(actor.pos.x - innerW * 0.5)
+            let by = oy - 14
+            let frameBorder = isFleeingBar
+                ? NSColor(calibratedRed: 1.0, green: 0.72, blue: 0.30, alpha: 0.95)
+                : NSColor(calibratedRed: 0.72, green: 0.84, blue: 1.0, alpha: 0.92)
+            ctx.saveGState()
+            ctx.setShouldAntialias(false)
+            drawPixelFrameBox(
+                ctx: ctx,
+                rect: CGRect(x: bx - 4, y: by - 4, width: innerW + 8, height: innerH + 8),
+                fill: NSColor(calibratedRed: 0.05, green: 0.07, blue: 0.14, alpha: 0.94),
+                border: frameBorder,
+                px: 2
+            )
+            let ratio = max(0.0, min(1.0, CGFloat(actor.hp) / CGFloat(max(actor.maxHP, 1))))
+            let filledSegs = Int(ceil(ratio * CGFloat(segs)))
+            let barColor: NSColor = ratio > 0.5
+                ? NSColor(calibratedRed: 0.24, green: 0.90, blue: 0.48, alpha: 1.0)
+                : (ratio > 0.25
+                    ? NSColor(calibratedRed: 1.00, green: 0.80, blue: 0.22, alpha: 1.0)
+                    : NSColor(calibratedRed: 1.00, green: 0.28, blue: 0.32, alpha: 1.0))
+            let hiColor = NSColor.white.withAlphaComponent(0.42)
+            for s in 0..<segs {
+                let sx = bx + CGFloat(s) * (segW + gap)
+                if s < filledSegs {
+                    ctx.setFillColor(barColor.cgColor)
+                    ctx.fill(CGRect(x: sx, y: by, width: segW, height: innerH))
+                    ctx.setFillColor(hiColor.cgColor)
+                    ctx.fill(CGRect(x: sx, y: by, width: segW, height: 2))
+                } else {
+                    ctx.setFillColor(NSColor(calibratedRed: 0.14, green: 0.18, blue: 0.30, alpha: 0.85).cgColor)
+                    ctx.fill(CGRect(x: sx, y: by, width: segW, height: innerH))
+                }
+            }
+            ctx.restoreGState()
         }
 
-        // Speech Bubble
-        if let text = actor.bubbleText, !text.isEmpty {
-            let attrs: [NSAttributedString.Key: Any] = [
-                .font: NSFont.systemFont(ofSize: 11, weight: .semibold),
-                .foregroundColor: NSColor.white
-            ]
-            let attrStr = NSAttributedString(string: text, attributes: attrs)
-            let ts = attrStr.size()
-            let bw = ceil(ts.width + 14)
-            let bh = ceil(ts.height + 6)
-            let bx = floor(actor.pos.x - bw * 0.5)
-            let by = oy - bh - 14
+        if let text = actor.bubbleText, !text.isEmpty, actor.visualScale > 0.55 {
+            let pixelFont = NSFont.monospacedSystemFont(ofSize: 10.5, weight: .bold)
+            let textColor: NSColor = isFleeingBar
+                ? NSColor(calibratedRed: 1.0, green: 0.92, blue: 0.62, alpha: 1.0)
+                : NSColor(calibratedRed: 0.96, green: 0.98, blue: 1.0, alpha: 1.0)
+            let shadowAttr = NSAttributedString(string: text, attributes: [
+                .font: pixelFont,
+                .foregroundColor: NSColor(calibratedRed: 0.02, green: 0.03, blue: 0.08, alpha: 0.95)
+            ])
+            let mainAttr = NSAttributedString(string: text, attributes: [
+                .font: pixelFont,
+                .foregroundColor: textColor
+            ])
+            let ts = mainAttr.size()
+            let bw = ceil((ts.width + 16) / 2.0) * 2.0
+            let bh = ceil((ts.height + 10) / 2.0) * 2.0
+            let bx = floor((actor.pos.x - bw * 0.5) / 2.0) * 2.0
+            let by = floor((oy - bh - (showHPBar ? 24 : 14)) / 2.0) * 2.0
+            let borderColor: NSColor = isFleeingBar
+                ? NSColor(calibratedRed: 1.0, green: 0.46, blue: 0.34, alpha: 0.96)
+                : NSColor(calibratedRed: 0.62, green: 0.80, blue: 1.0, alpha: 0.90)
+            let fillColor = NSColor(calibratedRed: 0.06, green: 0.09, blue: 0.21, alpha: 0.92)
+
             ctx.saveGState()
+            ctx.setShouldAntialias(false)
+            drawPixelFrameBox(ctx: ctx, rect: CGRect(x: bx, y: by, width: bw, height: bh), fill: fillColor, border: borderColor, px: 2)
+            let tx = floor(actor.pos.x / 2.0) * 2.0
+            ctx.setFillColor(NSColor(calibratedRed: 0.03, green: 0.04, blue: 0.09, alpha: 0.96).cgColor)
+            ctx.fill(CGRect(x: tx - 4, y: by + bh, width: 8, height: 4))
+            ctx.fill(CGRect(x: tx - 2, y: by + bh + 4, width: 4, height: 2))
+            ctx.setFillColor(borderColor.cgColor)
+            ctx.fill(CGRect(x: tx - 2, y: by + bh, width: 4, height: 4))
+            ctx.setFillColor(fillColor.cgColor)
+            ctx.fill(CGRect(x: tx - 2, y: by + bh - 2, width: 4, height: 4))
+
             ctx.setShouldAntialias(true)
-            let path = NSBezierPath(roundedRect: CGRect(x: bx, y: by, width: bw, height: bh), xRadius: 7, yRadius: 7)
-            NSColor(calibratedRed: 0.06, green: 0.09, blue: 0.20, alpha: 0.86).setFill()
-            path.fill()
-            NSColor(calibratedRed: 0.76, green: 0.86, blue: 1.0, alpha: 0.30).setStroke()
-            path.lineWidth = 1
-            path.stroke()
-            attrStr.draw(at: NSPoint(x: bx + 7, y: by + 3))
+            shadowAttr.draw(at: NSPoint(x: bx + 9, y: by + 6))
+            mainAttr.draw(at: NSPoint(x: bx + 8, y: by + 5))
             ctx.restoreGState()
         }
     }
@@ -2166,11 +2970,19 @@ final class PixelPetWorldCanvasView: NSView {
         case .text(let s, let color):
             ctx.saveGState()
             ctx.setShouldAntialias(true)
+            let font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .black)
+            let shadow = NSAttributedString(string: s, attributes: [
+                .font: font,
+                .foregroundColor: NSColor.black.withAlphaComponent(alpha * 0.90)
+            ])
             let str = NSAttributedString(string: s, attributes: [
-                .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .black),
+                .font: font,
                 .foregroundColor: color.withAlphaComponent(alpha)
             ])
-            str.draw(at: NSPoint(x: floor(p.pos.x - 10), y: floor(p.pos.y)))
+            let px = floor(p.pos.x - 10)
+            let py = floor(p.pos.y)
+            shadow.draw(at: NSPoint(x: px + 1, y: py + 1))
+            str.draw(at: NSPoint(x: px, y: py))
             ctx.restoreGState()
         }
     }
@@ -2213,15 +3025,29 @@ final class PixelPetWorldCanvasView: NSView {
     }
 
     private func drawTopHUD(ctx: CGContext) {
-        let hudKey = (actors.count, friendshipEventsCount, playEventsCount, duelEventsCount)
+        let hudStepSlot = (cosmicPhase == .rebirth) ? rebirthOrderCursor : actors.count
+        let hudKey = (hudStepSlot, friendshipEventsCount, playEventsCount, duelEventsCount, cosmicPhase.rawValue, cosmicEpoch)
         if cachedHUDKey == nil || cachedHUDKey! != hudKey || cachedHUDTitle == nil {
             cachedHUDKey = hudKey
+            let phaseName: String
+            switch cosmicPhase {
+            case .calm:            phaseName = L("太平巡游", "Calm Orbit")
+            case .expanding:       phaseName = L("归墟旋涨", "Horizon Expanding")
+            case .singularityPull: phaseName = L("太极吞天", "Singularity Pull")
+            case .convergence:     phaseName = L("十二星宿封印", "Mansions Sealed")
+            case .bigBang:         phaseName = L("鸿蒙大爆炸", "Big Bang")
+            case .rebirth:
+                let curIdx = max(0, min(PixelPetTheme.allCases.count - 1, rebirthOrderCursor - 1))
+                let curTheme = PixelPetTheme.allCases[curIdx]
+                let sb = Self.stemBranchName(forIndex: curIdx)
+                phaseName = L("万象复苏 · \(sb) \(curTheme.starMansionTitle) (\(min(rebirthOrderCursor, 12))/12)", "Rebirth · \(sb) (\(min(rebirthOrderCursor, 12))/12)")
+            }
             let infoText = L(
-                "太极八卦 · 二十八星宿 · \(actors.count) 位生肖星灵漫游中 · 结缘 \(friendshipEventsCount) · 同游 \(playEventsCount) · 切磋 \(duelEventsCount)",
-                "Taiji Bagua · 28 Mansions · \(actors.count) Spirits Active · Friends \(friendshipEventsCount) · Play \(playEventsCount) · Duels \(duelEventsCount)"
+                "第 \(cosmicEpoch) 纪元 · \(phaseName) · 结缘 \(friendshipEventsCount) · 同游 \(playEventsCount) · 切磋 \(duelEventsCount)",
+                "Epoch \(cosmicEpoch) · \(phaseName) · Friends \(friendshipEventsCount) · Play \(playEventsCount) · Duels \(duelEventsCount)"
             )
             let attr = NSAttributedString(string: infoText, attributes: [
-                .font: NSFont.systemFont(ofSize: 12, weight: .semibold),
+                .font: NSFont.monospacedSystemFont(ofSize: 12, weight: .bold),
                 .foregroundColor: NSColor.white.withAlphaComponent(0.94)
             ])
             cachedHUDTitle = (attr, attr.size())
@@ -2229,7 +3055,7 @@ final class PixelPetWorldCanvasView: NSView {
         if cachedHUDHint == nil {
             let hintText = autoTriggered
                 ? L("移动鼠标或按 ESC 退出", "Move mouse or press ESC to exit")
-                : L("点击生肖可切换星宿仪态 · 按 ESC 退出", "Click any zodiac to showcase postures · Press ESC to exit")
+                : L("点击太极可提前触发归墟轮回 · 点击生肖切换仪态 · ESC 退出", "Click Taiji to trigger cosmic cycle · Click zodiac to pose · ESC to exit")
             let attr = NSAttributedString(string: hintText, attributes: [
                 .font: NSFont.systemFont(ofSize: 11, weight: .regular),
                 .foregroundColor: NSColor(calibratedRed: 0.78, green: 0.86, blue: 1.0, alpha: 0.72)
@@ -2251,7 +3077,7 @@ final class PixelPetWorldCanvasView: NSView {
         let pillW = max(titleSize.width, hintSize.width) + 124
         let pillH: CGFloat = 46
         let px = floor((bounds.width - pillW) * 0.5)
-        let py: CGFloat = 22
+        let py: CGFloat = 14
 
         ctx.saveGState()
         ctx.setShouldAntialias(true)
