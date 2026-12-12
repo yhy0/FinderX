@@ -39,6 +39,15 @@ enum AppStorageKeys {
     static let spaceCleanupSectionIndex = "FinderX.SpaceCleanupSectionIndex"
     static let clipboardDrawerPinned = "FinderX.ClipboardDrawerPinned"
     static let desktopBoxCollapsed = "FinderX.DesktopBoxCollapsed"
+
+    // Unified upgrade permission recovery
+    static let previouslyGrantedPermissions = "FinderX.PreviouslyGrantedPermissions"
+    static let lastLaunchedAppVersion = "FinderX.LastLaunchedAppVersion"
+    static let lastLaunchedBuildFingerprint = "FinderX.LastLaunchedBuildFingerprint"
+    static let lastPromptedStaleBuild = "FinderX.LastPromptedStaleBuild"
+
+    // File Dialog Companion
+    static let fileDialogRecentPaths = "FinderX.FileDialogRecentPaths"
 }
 
 enum WorkspaceTabColorTag: String, Codable, CaseIterable {
@@ -175,5 +184,40 @@ enum AppStorage {
     static var desktopBoxCollapsed: Bool {
         get { defaults.bool(forKey: AppStorageKeys.desktopBoxCollapsed) }
         set { defaults.set(newValue, forKey: AppStorageKeys.desktopBoxCollapsed) }
+    }
+
+    static var previouslyGrantedPermissions: Set<String> {
+        get { Set(defaults.stringArray(forKey: AppStorageKeys.previouslyGrantedPermissions) ?? []) }
+        set { defaults.set(Array(newValue).sorted(), forKey: AppStorageKeys.previouslyGrantedPermissions) }
+    }
+
+    static var lastLaunchedAppVersion: String? {
+        get { defaults.string(forKey: AppStorageKeys.lastLaunchedAppVersion) }
+        set { defaults.set(newValue, forKey: AppStorageKeys.lastLaunchedAppVersion) }
+    }
+
+    static var lastLaunchedBuildFingerprint: String? {
+        get { defaults.string(forKey: AppStorageKeys.lastLaunchedBuildFingerprint) }
+        set { defaults.set(newValue, forKey: AppStorageKeys.lastLaunchedBuildFingerprint) }
+    }
+
+    static var lastPromptedStaleBuild: String? {
+        get { defaults.string(forKey: AppStorageKeys.lastPromptedStaleBuild) }
+        set { defaults.set(newValue, forKey: AppStorageKeys.lastPromptedStaleBuild) }
+    }
+
+    static var fileDialogRecentPaths: [String] {
+        get { defaults.stringArray(forKey: AppStorageKeys.fileDialogRecentPaths) ?? [] }
+        set { defaults.set(newValue, forKey: AppStorageKeys.fileDialogRecentPaths) }
+    }
+
+    static func recordFileDialogRecentPath(_ path: String) {
+        let std = URL(fileURLWithPath: path).standardizedFileURL.path
+        var list = fileDialogRecentPaths.filter { $0 != std }
+        list.insert(std, at: 0)
+        if list.count > 12 {
+            list = Array(list.prefix(12))
+        }
+        fileDialogRecentPaths = list
     }
 }

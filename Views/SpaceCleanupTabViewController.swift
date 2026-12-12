@@ -70,7 +70,7 @@ private final class SpaceStatCardView: NSView {
 // MARK: - Full-Width Space & Cleanup Tab ViewController
 
 @MainActor
-final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate {
+final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate, NSSplitViewDelegate {
     let spaceAnalysis = PaneSpaceAnalysis()
     private(set) var currentDirectory: URL
     private var backHistory: [URL] = []
@@ -87,6 +87,8 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         case appUninstaller = 3
         case orphanLeftovers = 4
         case startupItems = 5
+        case petAndWidgets = 6
+        case aiAgents = 7
     }
 
     // Header controls (used in Space Analysis section)
@@ -117,7 +119,9 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
             L("空间分析", "Space Analysis"),
             L("应用卸载", "Uninstall Apps"),
             L("已删应用残留", "Orphan Leftovers"),
-            L("启动项", "Startup Items")
+            L("启动项", "Startup Items"),
+            L("桌宠与小组件", "Pet & Widgets"),
+            L("AI Agent", "AI Agents")
         ]
     }
 
@@ -140,16 +144,22 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
     // Content area (lazily instantiated per section to keep launch/idle memory minimal)
     private let topSection = NSStackView()
     private var junkCleanupView: JunkCleanupView?
+    private let spaceContentContainer = NSView()
     private let contentSplit = NSSplitView()
     private let treemapView = SpaceTreemapView()
+    private let splitRightContainer = NSView()
     private let tableCard = SpaceRoundedCardView(cornerRadius: 10, showsBorder: true)
     private let tableScroll = NSScrollView()
     private let tableView = ContextMenuTableView()
-    private let buildPreviewView = SpaceBuildContentsPreviewView()
+    private let tablePathFooterBar = SpacePathFooterBar()
+    private var tableCardHostConstraints: [NSLayoutConstraint] = []
+    private weak var currentTableHost: NSView?
     private var appUninstallerView: AppUninstallerView?
     private var orphanLeftoversView: OrphanLeftoversView?
     private var startupItemsView: StartupItemsView?
     private var systemStatusView: SystemStatusDashboardView?
+    private var pixelPetStudioView: PixelPetStudioView?
+    private var agentHubView: AgentHubView?
 
     // Contextual action toolbar (positioned above table)
     private let cleanupBar = SpaceRoundedCardView(cornerRadius: 10, showsBorder: true)
@@ -174,6 +184,10 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
     private var buildStatusFilter: BuildStatusFilter = .all
     private var tableSortMode: TableSortMode = .sizeDesc
 
+    // SplitView width management (preserves user-dragged divider width across live scan refreshes)
+    private var isApplyingProgrammaticSplit = false
+    private var userTreemapRatio: CGFloat?
+
     private var activeSection: PrimarySection {
         PrimarySection(rawValue: primaryModeBar.selectedIndex) ?? .systemStatus
     }
@@ -184,6 +198,8 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
     private var isOrphanLeftoversTab: Bool { activeSection == .orphanLeftovers }
     private var isStartupItemsTab: Bool { activeSection == .startupItems }
     private var isSystemStatusTab: Bool { activeSection == .systemStatus }
+    private var isPetAndWidgetsTab: Bool { activeSection == .petAndWidgets }
+    private var isAIAgentsTab: Bool { activeSection == .aiAgents }
 
     private var category: DirectorySpaceReport.Category {
         let idx = max(0, min(categoryBar.selectedIndex, DirectorySpaceReport.Category.allCases.count - 1))
@@ -261,6 +277,14 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
                 v.removeFromSuperview()
                 self.systemStatusView = nil
             }
+            if let v = self.pixelPetStudioView {
+                v.removeFromSuperview()
+                self.pixelPetStudioView = nil
+            }
+            if let v = self.agentHubView, !v.isScanning {
+                v.removeFromSuperview()
+                self.agentHubView = nil
+            }
         }
     }
 
@@ -305,23 +329,90 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
     override func viewDidAppear() {
         super.viewDidAppear()
         DispatchQueue.main.async { [weak self] in
-            self?.ensureBalancedSplitIfNeeded()
+            self?.ensureBalancedSplitIfNeeded(force: false)
         }
     }
 
-    private func ensureBalancedSplitIfNeeded() {
+    private func applySpaceContentLayout(showTreemap: Bool, forceSplitBalance: Bool) {
+        let targetHost: NSView = showTreemap ? splitRightContainer : spaceContentContainer
+        let hostChanged = (currentTableHost !== targetHost)
+
+        if contentSplit.isHidden != !showTreemap {
+            contentSplit.isHidden = !showTreemap
+        }
+
+        if hostChanged {
+            NSLayoutConstraint.deactivate(tableCardHostConstraints)
+            tableCardHostConstraints.removeAll()
+            tableCard.removeFromSuperview()
+            tableCard.translatesAutoresizingMaskIntoConstraints = false
+            targetHost.addSubview(tableCard)
+            tableCardHostConstraints = [
+                tableCard.topAnchor.constraint(equalTo: targetHost.topAnchor),
+                tableCard.bottomAnchor.constraint(equalTo: targetHost.bottomAnchor),
+                tableCard.leadingAnchor.constraint(equalTo: targetHost.leadingAnchor),
+                tableCard.trailingAnchor.constraint(equalTo: targetHost.trailingAnchor)
+            ]
+            NSLayoutConstraint.activate(tableCardHostConstraints)
+            currentTableHost = targetHost
+        }
+
+        if showTreemap && (hostChanged || forceSplitBalance) {
+            spaceContentContainer.layoutSubtreeIfNeeded()
+            ensureBalancedSplitIfNeeded(force: true)
+            DispatchQueue.main.async { [weak self] in
+                self?.ensureBalancedSplitIfNeeded(force: false)
+            }
+        }
+    }
+
+    private func ensureBalancedSplitIfNeeded(force: Bool = false) {
+        guard !spaceContentContainer.isHidden, !contentSplit.isHidden else { return }
         let totalWidth = contentSplit.bounds.width
-        guard totalWidth > 260 else { return }
-        if !treemapView.isHidden {
-            let leftWidth = treemapView.frame.width
-            if leftWidth < 120 || leftWidth > totalWidth - 200 {
-                contentSplit.setPosition(round(totalWidth * 0.46), ofDividerAt: 0)
-            }
-        } else if !buildPreviewView.isHidden {
-            let rightWidth = buildPreviewView.frame.width
-            if rightWidth < 180 || rightWidth > totalWidth - 260 {
-                contentSplit.setPosition(round(totalWidth * 0.62), ofDividerAt: 1)
-            }
+        guard totalWidth > 420 else { return }
+
+        let minLeft: CGFloat = 220
+        let maxLeft = max(minLeft, totalWidth - 340)
+        let leftWidth = treemapView.frame.width
+        let rightWidth = splitRightContainer.frame.width
+        if force || leftWidth < minLeft - 4 || leftWidth > maxLeft + 4 || rightWidth < 340 - 4 {
+            let ratio = userTreemapRatio ?? 0.50
+            let target = min(max(round(totalWidth * ratio), minLeft), maxLeft)
+            isApplyingProgrammaticSplit = true
+            contentSplit.setPosition(target, ofDividerAt: 0)
+            isApplyingProgrammaticSplit = false
+        }
+    }
+
+    // MARK: - NSSplitViewDelegate
+
+    func splitView(_ splitView: NSSplitView, canCollapseSubview subview: NSView) -> Bool {
+        false
+    }
+
+    func splitView(_ splitView: NSSplitView, constrainMinCoordinate proposedMinimumPosition: CGFloat, ofSubviewAt dividerIndex: Int) -> CGFloat {
+        if dividerIndex == 0 {
+            return max(proposedMinimumPosition, 220)
+        }
+        return proposedMinimumPosition
+    }
+
+    func splitView(_ splitView: NSSplitView, constrainMaxCoordinate proposedMaximumPosition: CGFloat, ofSubviewAt dividerIndex: Int) -> CGFloat {
+        let total = splitView.bounds.width
+        if dividerIndex == 0 {
+            return min(proposedMaximumPosition, max(220, total - 340))
+        }
+        return proposedMaximumPosition
+    }
+
+    func splitViewDidResizeSubviews(_ notification: Notification) {
+        guard !isApplyingProgrammaticSplit, !spaceContentContainer.isHidden, !contentSplit.isHidden else { return }
+        let totalWidth = contentSplit.bounds.width
+        guard totalWidth > 420 else { return }
+
+        let w = treemapView.frame.width
+        if w >= 200 && w <= totalWidth - 300 {
+            userTreemapRatio = min(max(w / totalWidth, 0.22), 0.72)
         }
     }
 
@@ -400,10 +491,15 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         primaryRow.orientation = .horizontal
         primaryRow.alignment = .centerY
         primaryRow.spacing = 10
+        primaryRow.setContentHuggingPriority(.required, for: .vertical)
+        primaryRow.setContentCompressionResistancePriority(.required, for: .vertical)
+        primaryRow.heightAnchor.constraint(equalToConstant: 30).isActive = true
 
         // 2. Volume bar
         volumeLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
         volumeLabel.textColor = .secondaryLabelColor
+        volumeLabel.setContentHuggingPriority(.required, for: .vertical)
+        volumeLabel.setContentCompressionResistancePriority(.required, for: .vertical)
         volumeBar.translatesAutoresizingMaskIntoConstraints = false
         volumeBar.heightAnchor.constraint(equalToConstant: 6).isActive = true
 
@@ -411,6 +507,9 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         volumeStack.orientation = .vertical
         volumeStack.alignment = .leading
         volumeStack.spacing = 4
+        volumeStack.setHuggingPriority(.required, for: .vertical)
+        volumeStack.setContentHuggingPriority(.required, for: .vertical)
+        volumeStack.setContentCompressionResistancePriority(.required, for: .vertical)
         volumeLabel.widthAnchor.constraint(equalTo: volumeStack.widthAnchor).isActive = true
         volumeBar.widthAnchor.constraint(equalTo: volumeStack.widthAnchor).isActive = true
 
@@ -499,49 +598,56 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         setupTable()
         tableScroll.translatesAutoresizingMaskIntoConstraints = false
         tableCard.addSubview(tableScroll)
+        tableCard.addSubview(tablePathFooterBar)
         NSLayoutConstraint.activate([
             tableScroll.topAnchor.constraint(equalTo: tableCard.topAnchor),
-            tableScroll.bottomAnchor.constraint(equalTo: tableCard.bottomAnchor),
+            tableScroll.bottomAnchor.constraint(equalTo: tablePathFooterBar.topAnchor),
             tableScroll.leadingAnchor.constraint(equalTo: tableCard.leadingAnchor),
-            tableScroll.trailingAnchor.constraint(equalTo: tableCard.trailingAnchor)
+            tableScroll.trailingAnchor.constraint(equalTo: tableCard.trailingAnchor),
+            tablePathFooterBar.leadingAnchor.constraint(equalTo: tableCard.leadingAnchor),
+            tablePathFooterBar.trailingAnchor.constraint(equalTo: tableCard.trailingAnchor),
+            tablePathFooterBar.bottomAnchor.constraint(equalTo: tableCard.bottomAnchor)
         ])
-        buildPreviewView.isHidden = true
-        buildPreviewView.onDrillDown = { [weak self] url in
-            guard let self else { return }
-            self.categoryBar.select(index: 0, animated: true)
-            self.openDirectory(url)
-        }
-        buildPreviewView.onRevealFile = { [weak self] url in
-            self?.onOpenInWorkspace?(url.deletingLastPathComponent(), [url])
-        }
 
         contentSplit.isVertical = true
         contentSplit.dividerStyle = .thin
+        contentSplit.delegate = self
         contentSplit.addArrangedSubview(treemapView)
-        contentSplit.addArrangedSubview(tableCard)
-        contentSplit.addArrangedSubview(buildPreviewView)
+        contentSplit.addArrangedSubview(splitRightContainer)
         contentSplit.setHoldingPriority(.defaultLow, forSubviewAt: 0)
-        contentSplit.setHoldingPriority(.defaultLow, forSubviewAt: 1)
-        contentSplit.setHoldingPriority(.defaultLow, forSubviewAt: 2)
-        contentSplit.setContentHuggingPriority(.defaultLow, for: .vertical)
-        contentSplit.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
+        contentSplit.setHoldingPriority(.init(260), forSubviewAt: 1)
+        contentSplit.translatesAutoresizingMaskIntoConstraints = false
+        spaceContentContainer.addSubview(contentSplit)
+        NSLayoutConstraint.activate([
+            contentSplit.topAnchor.constraint(equalTo: spaceContentContainer.topAnchor),
+            contentSplit.bottomAnchor.constraint(equalTo: spaceContentContainer.bottomAnchor),
+            contentSplit.leadingAnchor.constraint(equalTo: spaceContentContainer.leadingAnchor),
+            contentSplit.trailingAnchor.constraint(equalTo: spaceContentContainer.trailingAnchor)
+        ])
+        spaceContentContainer.setContentHuggingPriority(.defaultLow, for: .vertical)
+        spaceContentContainer.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
 
         // 8. Contextual Action Bar (positioned directly above the table/treemap split)
         setupCleanupBar()
 
         for v in [primaryRow, volumeStack, headerBar, cardsStack, subModeRow, reasonBanner] {
+            v.setContentHuggingPriority(.required, for: .vertical)
+            v.setContentCompressionResistancePriority(.required, for: .vertical)
             topSection.addArrangedSubview(v)
         }
         topSection.orientation = .vertical
+        topSection.distribution = .fill
         topSection.alignment = .leading
         topSection.spacing = 8
+        topSection.detachesHiddenViews = true
+        topSection.setHuggingPriority(.required, for: .vertical)
         topSection.setContentHuggingPriority(.required, for: .vertical)
         topSection.setContentCompressionResistancePriority(.required, for: .vertical)
         for v in [primaryRow, volumeStack, headerBar, cardsStack, subModeRow, reasonBanner] {
             v.widthAnchor.constraint(equalTo: topSection.widthAnchor).isActive = true
         }
 
-        for v in [topSection, analysisIdleCard, cleanupBar, contentSplit] {
+        for v in [topSection, analysisIdleCard, cleanupBar, spaceContentContainer] {
             v.translatesAutoresizingMaskIntoConstraints = false
             view.addSubview(v)
         }
@@ -561,10 +667,10 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
             cleanupBar.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
             cleanupBar.heightAnchor.constraint(equalToConstant: 38),
 
-            contentSplit.topAnchor.constraint(equalTo: cleanupBar.bottomAnchor, constant: 8),
-            contentSplit.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
-            contentSplit.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
-            contentSplit.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -12)
+            spaceContentContainer.topAnchor.constraint(equalTo: cleanupBar.bottomAnchor, constant: 8),
+            spaceContentContainer.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
+            spaceContentContainer.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
+            spaceContentContainer.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -12)
         ])
 
         // 恢复上次选择的功能分区，仅按需实例化当前激活的那个子视图
@@ -580,12 +686,19 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         case .startupItems:
             let v = ensureStartupItemsView()
             v.ensureLoaded()
+        case .petAndWidgets:
+            _ = ensurePixelPetStudioView()
+        case .aiAgents:
+            let v = ensureAgentHubView()
+            v.ensureLoaded()
         case .spaceAnalysis: break
         }
     }
 
     private func pinSectionView(_ sectionView: NSView) {
         sectionView.translatesAutoresizingMaskIntoConstraints = false
+        sectionView.setContentHuggingPriority(.init(1), for: .vertical)
+        sectionView.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
         view.addSubview(sectionView)
         NSLayoutConstraint.activate([
             sectionView.topAnchor.constraint(equalTo: topSection.bottomAnchor, constant: 8),
@@ -664,6 +777,27 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         v.onOpenInNewTab = { [weak self] dir, sel in self?.onOpenInWorkspace?(dir, sel) }
         pinSectionView(v)
         systemStatusView = v
+        return v
+    }
+
+    @discardableResult
+    private func ensurePixelPetStudioView() -> PixelPetStudioView {
+        if let existing = pixelPetStudioView { return existing }
+        let v = PixelPetStudioView()
+        v.isHidden = !isPetAndWidgetsTab
+        pinSectionView(v)
+        pixelPetStudioView = v
+        return v
+    }
+
+    @discardableResult
+    private func ensureAgentHubView() -> AgentHubView {
+        if let existing = agentHubView { return existing }
+        let v = AgentHubView()
+        v.isHidden = !isAIAgentsTab
+        v.onOpenInNewTab = { [weak self] dir, sel in self?.onOpenInWorkspace?(dir, sel) }
+        pinSectionView(v)
+        agentHubView = v
         return v
     }
 
@@ -1081,6 +1215,18 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
                 "Live per-core CPU, GPU, memory pressure, disk I/O & S.M.A.R.T. health, network, battery health, fan RPM & full process list."
             )
             reasonBanner.textColor = .secondaryLabelColor
+        } else if isPetAndWidgetsTab {
+            reasonBanner.stringValue = L(
+                "自定义像素桌宠、管理桌面液态玻璃小组件，并查看像素风键盘与鼠标热力次数统计。",
+                "Customize pixel pets, manage desktop widgets, and explore the pixel-art keyboard & mouse heatmap."
+            )
+            reasonBanner.textColor = .secondaryLabelColor
+        } else if isAIAgentsTab {
+            reasonBanner.stringValue = L(
+                "按需流式管理 Claude Code / Codex / Cursor / Gemini / Antigravity 的对话用户输入、Skills、CLAUDE.md / AGENTS.md 指令、MCP 与 Artifacts，支持一键软链统一到 ~/.agents。",
+                "On-demand hub for Agent prompts, Skills, CLAUDE.md/AGENTS.md rules, MCP servers, and Artifacts with ~/.agents symlink unification."
+            )
+            reasonBanner.textColor = .secondaryLabelColor
         } else if let feedback = spaceAnalysis.lastTrashFeedback {
             reasonBanner.stringValue = feedback
             reasonBanner.textColor = .controlAccentColor
@@ -1100,12 +1246,15 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         orphanLeftoversView?.isHidden = !isOrphanLeftoversTab
         startupItemsView?.isHidden = !isStartupItemsTab
         systemStatusView?.isHidden = !isSystemStatusTab
+        pixelPetStudioView?.isHidden = !isPetAndWidgetsTab
+        agentHubView?.isHidden = !isAIAgentsTab
 
         let showSpaceIdle = isSpaceAnalysisTab && !hasSpaceDataOrScanning
         let showSpaceContent = isSpaceAnalysisTab && hasSpaceDataOrScanning
-        analysisIdleCard.isHidden = !showSpaceIdle
-        cleanupBar.isHidden = !showSpaceContent
-        contentSplit.isHidden = !showSpaceContent
+        let contentWasHidden = spaceContentContainer.isHidden
+        if analysisIdleCard.isHidden != !showSpaceIdle { analysisIdleCard.isHidden = !showSpaceIdle }
+        if cleanupBar.isHidden != !showSpaceContent { cleanupBar.isHidden = !showSpaceContent }
+        if spaceContentContainer.isHidden != !showSpaceContent { spaceContentContainer.isHidden = !showSpaceContent }
         if !showSpaceContent { return }
 
         // Entries & columns (preserve user selection across live streaming refreshes)
@@ -1167,14 +1316,14 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
             }
         }
 
-        // Toggle Treemap (Directory Breakdown) vs Build Contents Preview (Build Candidates)
+        // Only Directory Breakdown (.children) uses Left Treemap + Right Table split;
+        // all other categories render full-width single-pane tableCard.
         let showTreemap = (category == .children)
-        let showBuildPreview = (category == .buildProducts)
-        treemapView.isHidden = !showTreemap
-        buildPreviewView.isHidden = !showBuildPreview
-        if showTreemap || showBuildPreview { ensureBalancedSplitIfNeeded() }
+        applySpaceContentLayout(showTreemap: showTreemap, forceSplitBalance: contentWasHidden)
         if let checkCol = tableView.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier("check")) {
-            checkCol.isHidden = !isCleanupCategory
+            if checkCol.isHidden != !isCleanupCategory {
+                checkCol.isHidden = !isCleanupCategory
+            }
         }
 
         tableView.reloadData()
@@ -1183,27 +1332,29 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
             if !restoredRows.isEmpty {
                 tableView.selectRowIndexes(IndexSet(restoredRows), byExtendingSelection: false)
             }
-        } else if showBuildPreview && !entries.isEmpty && tableView.selectedRowIndexes.isEmpty {
-            // Auto-select first build candidate so right-side directory contents preview is immediately populated
-            tableView.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
         }
         let selectedURLSet = Set(selectedSpaceEntries.map { $0.url.standardizedFileURL })
         if showTreemap {
             treemapView.update(entries: entries, selectedURLs: selectedURLSet)
         }
-        if showBuildPreview {
-            updateBuildPreview()
-        }
         updateCleanupBar()
+        updateSpacePathFooter()
+    }
+
+    private func updateSpacePathFooter() {
+        if let first = selectedSpaceEntries.first {
+            tablePathFooterBar.setURL(first.url)
+        } else {
+            tablePathFooterBar.setURL(currentDirectory)
+        }
     }
 
     private func updateCleanupBar() {
-
         selectRecommendedButton.isHidden = !isCleanupCategory
         clearChecksButton.isHidden = !isCleanupCategory || checkedURLs.isEmpty
 
         let actionEntries: [DirectorySpaceReport.Entry]
-        if isCleanupCategory && !checkedURLs.isEmpty {
+        if isCleanupCategory {
             actionEntries = entries.filter { checkedURLs.contains($0.url.standardizedFileURL) }
         } else {
             actionEntries = selectedSpaceEntries
@@ -1211,8 +1362,8 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
 
         let totalBytes = actionEntries.compactMap(\.bytes).reduce(0, +)
         if isCleanupCategory {
-            if checkedURLs.isEmpty {
-                cleanupSummaryLabel.stringValue = L("勾选要清理的项目，或点「勾选建议项」自动跳过近期活跃项目", "Check items to clean, or click Select Recommended (skips active projects)")
+            if actionEntries.isEmpty {
+                cleanupSummaryLabel.stringValue = L("未勾选（共 \(entries.count) 项）· 勾选要清理的项目，或点「勾选建议项」", "0 checked (\(entries.count) found) · Check items or click Select Recommended")
             } else {
                 cleanupSummaryLabel.stringValue = L(
                     "已勾选 \(actionEntries.count) 项 · 预计移入废纸篓 \(FileItem.formattedSize(totalBytes))",
@@ -1233,9 +1384,15 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         let hasSelection = !selectedSpaceEntries.isEmpty
         revealButton.isEnabled = hasSelection
         trashCheckedButton.isEnabled = !actionEntries.isEmpty
-        trashCheckedButton.title = actionEntries.count > 1
-            ? L("移到废纸篓 (\(actionEntries.count))", "Move to Trash (\(actionEntries.count))")
-            : L("移到废纸篓", "Move to Trash")
+        if isCleanupCategory {
+            trashCheckedButton.title = actionEntries.isEmpty
+                ? L("移到废纸篓", "Move to Trash")
+                : L("移到废纸篓 (\(actionEntries.count) · \(FileItem.formattedSize(totalBytes)))", "Move to Trash (\(actionEntries.count) · \(FileItem.formattedSize(totalBytes)))")
+        } else {
+            trashCheckedButton.title = actionEntries.count > 1
+                ? L("移到废纸篓 (\(actionEntries.count))", "Move to Trash (\(actionEntries.count))")
+                : L("移到废纸篓", "Move to Trash")
+        }
     }
 
     // MARK: - Actions
@@ -1346,6 +1503,12 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
             let v = ensureStartupItemsView()
             v.ensureLoaded()
             v.applySearchFilter(filterText)
+        } else if isPetAndWidgetsTab {
+            ensurePixelPetStudioView().syncFromSettings()
+        } else if isAIAgentsTab {
+            let v = ensureAgentHubView()
+            v.ensureLoaded()
+            v.applySearchFilter(filterText)
         }
         refreshUI()
         onSelectionChanged?()
@@ -1355,7 +1518,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         case .junkCleanup:
             activeView = ensureJunkCleanupView()
         case .spaceAnalysis:
-            activeView = (spaceAnalysis.report != nil || spaceAnalysis.isScanning) ? contentSplit : analysisIdleCard
+            activeView = (spaceAnalysis.report != nil || spaceAnalysis.isScanning) ? spaceContentContainer : analysisIdleCard
         case .appUninstaller:
             activeView = ensureAppUninstallerView()
         case .orphanLeftovers:
@@ -1364,6 +1527,10 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
             activeView = ensureStartupItemsView()
         case .systemStatus:
             activeView = ensureSystemStatusView()
+        case .petAndWidgets:
+            activeView = ensurePixelPetStudioView()
+        case .aiAgents:
+            activeView = ensureAgentHubView()
         }
         activeView.wantsLayer = true
         activeView.alphaValue = 0.0
@@ -1378,12 +1545,12 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         checkedURLs.removeAll()
         refreshUI()
         onSelectionChanged?()
-        contentSplit.wantsLayer = true
-        contentSplit.alphaValue = 0.0
+        spaceContentContainer.wantsLayer = true
+        spaceContentContainer.alphaValue = 0.0
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = 0.14
             ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            contentSplit.animator().alphaValue = 1.0
+            spaceContentContainer.animator().alphaValue = 1.0
         }
     }
 
@@ -1399,6 +1566,8 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
             startupItemsView?.applySearchFilter(filterText)
         } else if isSystemStatusTab {
             systemStatusView?.applySearchFilter(filterText)
+        } else if isAIAgentsTab {
+            agentHubView?.applySearchFilter(filterText)
         } else {
             refreshUI()
         }
@@ -1425,7 +1594,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
 
     @objc private func trashCheckedAction() {
         let targets: [DirectorySpaceReport.Entry]
-        if isCleanupCategory && !checkedURLs.isEmpty {
+        if isCleanupCategory {
             targets = entries.filter { checkedURLs.contains($0.url.standardizedFileURL) }
         } else {
             targets = selectedSpaceEntries
@@ -1564,7 +1733,6 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         primaryModeBar.updateTitles(Self.primarySectionTitles)
         categoryBar.updateTitles(Self.spaceSubCategoryTitles)
         tableView.rowHeight = max(28, AppSettings.shared.listRowHeight + 2)
-        buildPreviewView.syncRowHeight()
         junkCleanupView?.syncRowHeight()
         appUninstallerView?.syncRowHeight()
         orphanLeftoversView?.syncRowHeight()
@@ -1604,8 +1772,8 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
     func tableViewSelectionDidChange(_ notification: Notification) {
         let urls = Set(selectedSpaceEntries.map { $0.url.standardizedFileURL })
         treemapView.updateSelection(urls)
-        updateBuildPreview()
         updateCleanupBar()
+        updateSpacePathFooter()
         onSelectionChanged?()
     }
 
@@ -1664,7 +1832,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
                 let parentName = entry.url.deletingLastPathComponent().lastPathComponent
                 cell.textField?.stringValue = "\(entry.url.lastPathComponent)  ·  \(parentName)"
             }
-            cell.toolTip = entry.url.path
+            cell.toolTip = nil
             return cell
 
         case "meta":
@@ -1678,7 +1846,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
                 case .idle: color = .systemGreen
                 case .unknown: color = .secondaryLabelColor
                 }
-                badge.configure(text: entry.buildAgeDetailText(), color: color, tooltip: entry.buildAgeTooltipText())
+                badge.configure(text: entry.buildAgeDetailText(), color: color, tooltip: nil)
                 return badge
             }
             let cell = (tableView.makeView(withIdentifier: id, owner: self) as? NSTextField) ?? NSTextField(labelWithString: "")
@@ -1688,7 +1856,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
             if let modified = entry.modified {
                 let days = max(0, Calendar.current.dateComponents([.day], from: modified, to: Date()).day ?? 0)
                 cell.stringValue = "\(FileItem.formattedDate(modified)) · \(DirectorySpaceReport.Entry.formattedDaysAgo(days))"
-                cell.toolTip = L("修改时间：\(FileItem.formattedDate(modified))（距今 \(days) 天）", "Modified: \(FileItem.formattedDate(modified)) (\(days)d ago)")
+                cell.toolTip = nil
                 cell.textColor = .secondaryLabelColor
             } else {
                 cell.stringValue = "—"
@@ -1706,7 +1874,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
             let pct = Double(entry.bytes ?? 0) / Double(total) * 100
             cell.percentLabel.stringValue = pct >= 0.1 ? String(format: "%.1f%%", pct) : "<0.1%"
             cell.bar.fraction = Double(entry.bytes ?? 0) / Double(maximumBytes)
-            cell.toolTip = entry.measuredSize
+            cell.toolTip = nil
             return cell
 
         default:
@@ -1795,279 +1963,6 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         refreshUI()
     }
 
-    private func updateBuildPreview() {
-        guard category == .buildProducts else { return }
-        guard let selected = selectedSpaceEntries.first else {
-            buildPreviewView.showEmpty(message: L("点击左侧构建产物目录，即可查看其内部子项与占用大小", "Select a build candidate to inspect its contents and sizes"))
-            return
-        }
-        if let cachedSub = spaceAnalysis.report?.treeIndex?.report(for: selected.url) {
-            let children = cachedSub.ranking(.children).entries
-            buildPreviewView.display(parent: selected, children: children, totalBytes: max(selected.bytes ?? cachedSub.bytes, 1))
-        } else {
-            // Live fallback while scan is still in progress: list direct children immediately
-            let rawItems = (try? DirectoryReader.items(at: selected.url)) ?? []
-            let fallbackEntries: [DirectorySpaceReport.Entry] = rawItems.map { item in
-                let bytes = item.fileSize ?? FolderSizeCalculator.shared.cachedSize(for: item.url, modifiedAt: item.modificationDate)
-                return DirectorySpaceReport.Entry(
-                    url: item.url,
-                    isDirectory: item.isDirectory,
-                    isPackage: item.isPackage,
-                    modified: item.modificationDate,
-                    identity: nil,
-                    bytes: bytes,
-                    state: bytes == nil ? .partial : .complete
-                )
-            }.sorted { ($0.bytes ?? -1) > ($1.bytes ?? -1) }
-            buildPreviewView.display(parent: selected, children: fallbackEntries, totalBytes: max(selected.bytes ?? 1, 1))
-        }
-    }
-}
-
-// MARK: - Build Candidate Contents Preview Panel
-
-@MainActor
-private final class SpaceBuildContentsPreviewView: NSView, NSTableViewDataSource, NSTableViewDelegate {
-    private let card = SpaceRoundedCardView(cornerRadius: 10, showsBorder: true)
-    private let iconView = NSImageView()
-    private let titleLabel = NSTextField(labelWithString: "")
-    private let metaLabel = NSTextField(labelWithString: "")
-    private let drillButton = SpacePillButton(title: L("深入分析", "Drill Down"), symbol: "arrow.down.right.circle", tone: .accent)
-    private let headerSeparator = NSBox()
-    private let emptyLabel = NSTextField(wrappingLabelWithString: "")
-    private let scrollView = NSScrollView()
-    private let tableView = NSTableView()
-
-    private var parentEntry: DirectorySpaceReport.Entry?
-    private var childEntries: [DirectorySpaceReport.Entry] = []
-    private var totalBytes: Int64 = 1
-    private var maxBytes: Int64 = 1
-
-    var onDrillDown: ((URL) -> Void)?
-    var onRevealFile: ((URL) -> Void)?
-
-    override init(frame: NSRect) {
-        super.init(frame: frame)
-        setup()
-    }
-
-    required init?(coder: NSCoder) { nil }
-
-    func syncRowHeight() {
-        tableView.rowHeight = max(26, AppSettings.shared.listRowHeight)
-    }
-
-    private func setup() {
-        card.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(card)
-        NSLayoutConstraint.activate([
-            card.topAnchor.constraint(equalTo: topAnchor),
-            card.bottomAnchor.constraint(equalTo: bottomAnchor),
-            card.leadingAnchor.constraint(equalTo: leadingAnchor),
-            card.trailingAnchor.constraint(equalTo: trailingAnchor)
-        ])
-
-        iconView.translatesAutoresizingMaskIntoConstraints = false
-        iconView.widthAnchor.constraint(equalToConstant: 22).isActive = true
-        iconView.heightAnchor.constraint(equalToConstant: 22).isActive = true
-
-        titleLabel.font = .systemFont(ofSize: 13, weight: .semibold)
-        titleLabel.lineBreakMode = .byTruncatingMiddle
-        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-
-        metaLabel.font = .systemFont(ofSize: 11)
-        metaLabel.textColor = .secondaryLabelColor
-        metaLabel.lineBreakMode = .byTruncatingMiddle
-        metaLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-
-        drillButton.target = self
-        drillButton.action = #selector(drillDownClicked)
-        drillButton.setContentHuggingPriority(.required, for: .horizontal)
-
-        let textStack = NSStackView(views: [titleLabel, metaLabel])
-        textStack.orientation = .vertical
-        textStack.alignment = .leading
-        textStack.spacing = 2
-
-        let headerStack = NSStackView(views: [iconView, textStack, drillButton])
-        headerStack.orientation = .horizontal
-        headerStack.alignment = .centerY
-        headerStack.spacing = 8
-        headerStack.translatesAutoresizingMaskIntoConstraints = false
-
-        headerSeparator.boxType = .separator
-        headerSeparator.translatesAutoresizingMaskIntoConstraints = false
-
-        let nameCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("childName"))
-        nameCol.title = L("目录内容", "Contents")
-        nameCol.minWidth = 120
-        nameCol.width = 200
-        nameCol.resizingMask = [.autoresizingMask, .userResizingMask]
-
-        let sizeCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("childSize"))
-        sizeCol.title = L("大小", "Size")
-        sizeCol.minWidth = 85
-        sizeCol.width = 110
-        sizeCol.resizingMask = .userResizingMask
-
-        tableView.addTableColumn(nameCol)
-        tableView.addTableColumn(sizeCol)
-        tableView.allowsColumnResizing = true
-        tableView.columnAutoresizingStyle = .firstColumnOnlyAutoresizingStyle
-        tableView.style = .plain
-        tableView.rowHeight = max(26, AppSettings.shared.listRowHeight)
-        tableView.backgroundColor = .clear
-        tableView.cornerView = NSView()
-        tableView.dataSource = self
-        tableView.delegate = self
-        tableView.target = self
-        tableView.doubleAction = #selector(rowDoubleClicked)
-
-        scrollView.documentView = tableView
-        scrollView.drawsBackground = false
-        scrollView.hasVerticalScroller = true
-        scrollView.autohidesScrollers = true
-        scrollView.borderType = .noBorder
-        scrollView.translatesAutoresizingMaskIntoConstraints = false
-
-        emptyLabel.font = .systemFont(ofSize: 12)
-        emptyLabel.textColor = .secondaryLabelColor
-        emptyLabel.alignment = .center
-        emptyLabel.translatesAutoresizingMaskIntoConstraints = false
-
-        card.addSubview(headerStack)
-        card.addSubview(headerSeparator)
-        card.addSubview(scrollView)
-        card.addSubview(emptyLabel)
-
-        NSLayoutConstraint.activate([
-            headerStack.topAnchor.constraint(equalTo: card.topAnchor, constant: 10),
-            headerStack.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 12),
-            headerStack.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -12),
-
-            headerSeparator.topAnchor.constraint(equalTo: headerStack.bottomAnchor, constant: 8),
-            headerSeparator.leadingAnchor.constraint(equalTo: card.leadingAnchor),
-            headerSeparator.trailingAnchor.constraint(equalTo: card.trailingAnchor),
-            headerSeparator.heightAnchor.constraint(equalToConstant: 1),
-
-            scrollView.topAnchor.constraint(equalTo: headerSeparator.bottomAnchor),
-            scrollView.leadingAnchor.constraint(equalTo: card.leadingAnchor),
-            scrollView.trailingAnchor.constraint(equalTo: card.trailingAnchor),
-            scrollView.bottomAnchor.constraint(equalTo: card.bottomAnchor),
-
-            emptyLabel.centerXAnchor.constraint(equalTo: card.centerXAnchor),
-            emptyLabel.centerYAnchor.constraint(equalTo: card.centerYAnchor),
-            emptyLabel.leadingAnchor.constraint(greaterThanOrEqualTo: card.leadingAnchor, constant: 20),
-            emptyLabel.trailingAnchor.constraint(lessThanOrEqualTo: card.trailingAnchor, constant: -20)
-        ])
-    }
-
-    func showEmpty(message: String) {
-        parentEntry = nil
-        childEntries = []
-        iconView.image = NSImage(systemSymbolName: "folder.badge.questionmark", accessibilityDescription: nil)
-        titleLabel.stringValue = L("构建目录内容预览", "Build Folder Contents")
-        metaLabel.stringValue = ""
-        drillButton.isHidden = true
-        emptyLabel.stringValue = message
-        emptyLabel.isHidden = false
-        scrollView.isHidden = true
-        tableView.reloadData()
-    }
-
-    func display(parent: DirectorySpaceReport.Entry, children: [DirectorySpaceReport.Entry], totalBytes: Int64) {
-        self.parentEntry = parent
-        self.childEntries = children
-        self.totalBytes = max(totalBytes, 1)
-        self.maxBytes = max(children.first?.bytes ?? 1, 1)
-
-        iconView.image = NSWorkspace.shared.icon(forFile: parent.url.path)
-        let parentFolder = parent.url.deletingLastPathComponent().lastPathComponent
-        titleLabel.stringValue = "\(parent.url.lastPathComponent)  (\(parentFolder))  ·  \(parent.measuredSize)"
-        titleLabel.toolTip = parent.url.path
-        let ageLine = parent.buildAgeDetailText()
-        metaLabel.stringValue = L("\(ageLine) · 共 \(children.count) 个直接子项", "\(ageLine) · \(children.count) direct items")
-        metaLabel.toolTip = parent.buildAgeTooltipText()
-        drillButton.isHidden = false
-
-        if children.isEmpty {
-            emptyLabel.stringValue = L("该目录为空或暂无可读取子项", "Folder is empty or unreadable")
-            emptyLabel.isHidden = false
-            scrollView.isHidden = true
-        } else {
-            emptyLabel.isHidden = true
-            scrollView.isHidden = false
-        }
-        tableView.reloadData()
-    }
-
-    @objc private func drillDownClicked() {
-        guard let url = parentEntry?.url else { return }
-        onDrillDown?(url)
-    }
-
-    @objc private func rowDoubleClicked() {
-        let row = tableView.clickedRow
-        guard childEntries.indices.contains(row) else { return }
-        let item = childEntries[row]
-        if item.isDirectory && !item.isPackage {
-            onDrillDown?(item.url)
-        } else {
-            onRevealFile?(item.url)
-        }
-    }
-
-    func numberOfRows(in tableView: NSTableView) -> Int { childEntries.count }
-
-    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
-        guard childEntries.indices.contains(row), let id = tableColumn?.identifier else { return nil }
-        let entry = childEntries[row]
-
-        if id.rawValue == "childName" {
-            let cell = (tableView.makeView(withIdentifier: id, owner: self) as? NSTableCellView) ?? {
-                let v = NSTableCellView()
-                v.identifier = id
-                let iv = NSImageView()
-                iv.translatesAutoresizingMaskIntoConstraints = false
-                let tf = NSTextField(labelWithString: "")
-                tf.font = .systemFont(ofSize: 12)
-                tf.lineBreakMode = .byTruncatingMiddle
-                tf.translatesAutoresizingMaskIntoConstraints = false
-                v.addSubview(iv)
-                v.addSubview(tf)
-                v.imageView = iv
-                v.textField = tf
-                NSLayoutConstraint.activate([
-                    iv.leadingAnchor.constraint(equalTo: v.leadingAnchor, constant: 4),
-                    iv.centerYAnchor.constraint(equalTo: v.centerYAnchor),
-                    iv.widthAnchor.constraint(equalToConstant: 15),
-                    iv.heightAnchor.constraint(equalToConstant: 15),
-                    tf.leadingAnchor.constraint(equalTo: iv.trailingAnchor, constant: 6),
-                    tf.trailingAnchor.constraint(equalTo: v.trailingAnchor, constant: -4),
-                    tf.centerYAnchor.constraint(equalTo: v.centerYAnchor)
-                ])
-                return v
-            }()
-            cell.imageView?.image = NSWorkspace.shared.icon(forFile: entry.url.path)
-            cell.textField?.stringValue = entry.url.lastPathComponent
-            cell.toolTip = entry.url.path
-            return cell
-        }
-
-        let cell = (tableView.makeView(withIdentifier: id, owner: self) as? SpaceTabSizeCell) ?? SpaceTabSizeCell()
-        cell.identifier = id
-        if let bytes = entry.bytes {
-            cell.sizeLabel.stringValue = FileItem.formattedSize(bytes)
-            let pct = Double(bytes) / Double(totalBytes) * 100
-            cell.percentLabel.stringValue = pct >= 0.1 ? String(format: "%.1f%%", pct) : "<0.1%"
-            cell.bar.fraction = Double(bytes) / Double(maxBytes)
-        } else {
-            cell.sizeLabel.stringValue = L("—", "—")
-            cell.percentLabel.stringValue = ""
-            cell.bar.fraction = 0
-        }
-        return cell
-    }
 }
 
 private final class SpaceTabSizeCell: NSTableCellView {
@@ -2181,7 +2076,7 @@ private final class SpaceCategoryPillBar: NSView {
 
     override func layout() {
         super.layout()
-        positionIndicator(animated: false)
+        positionIndicator(animated: false, forceStackLayout: false)
     }
 
     override func viewDidChangeEffectiveAppearance() {
@@ -2214,11 +2109,19 @@ private final class SpaceCategoryPillBar: NSView {
         }
     }
 
-    private func positionIndicator(animated: Bool) {
+    private func positionIndicator(animated: Bool, forceStackLayout: Bool = true) {
         guard buttons.indices.contains(selectedIndex) else { return }
-        stack.layoutSubtreeIfNeeded()
-        let targetFrame = stack.convert(buttons[selectedIndex].frame, to: self)
+        if forceStackLayout {
+            stack.layoutSubtreeIfNeeded()
+        }
+        let targetFrame = stack.convert(buttons[selectedIndex].frame, to: self).integral
         guard targetFrame.width > 0 else { return }
+        if abs(indicator.frame.origin.x - targetFrame.origin.x) < 0.5,
+           abs(indicator.frame.origin.y - targetFrame.origin.y) < 0.5,
+           abs(indicator.frame.size.width - targetFrame.size.width) < 0.5,
+           abs(indicator.frame.size.height - targetFrame.size.height) < 0.5 {
+            return
+        }
         if animated && indicator.frame.width > 0 {
             NSAnimationContext.runAnimationGroup { ctx in
                 ctx.duration = 0.20

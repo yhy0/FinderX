@@ -279,6 +279,7 @@ struct SystemTelemetrySnapshot {
     let fanControlMode: FanControlMode
     let fanTargetPercent: Int?
     let fanControlAuthRequired: Bool
+    let fanHelperInstalled: Bool
     let fanControlStatusMessage: String?
     let thermalState: ProcessInfo.ThermalState
 
@@ -386,6 +387,7 @@ final class SystemMonitorService {
     private var isSamplingProcesses = false
     private var latestDiskHealth: DiskHealthSnapshot?
     private var isSamplingDiskHealth = false
+    private var lastLoggedDiskHealthSignature: String?
 
     private var hasFullSubscriber: Bool {
         subscribers.values.contains { $0.mode == .full }
@@ -481,6 +483,7 @@ final class SystemMonitorService {
         fanController.evaluate(
             hasFans: smc.fanCount > 0,
             hardwareManualActive: smc.fans.contains { $0.hardwareMode == 1 },
+            fans: smc.fans,
             cpuTemp: cpuTemp,
             gpuTemp: smc.gpuTempCelsius,
             diskTemp: smc.diskTempCelsius,
@@ -512,10 +515,42 @@ final class SystemMonitorService {
         }
     }
 
-    func authorizeFanControl() {
-        fanController.authorizeHelper { [weak self] _ in
+    static let fanHelperStatusDidChange = Notification.Name("FinderXFanHelperStatusDidChange")
+
+    var isFanHelperInstalled: Bool {
+        fanController.helperInstalled
+    }
+
+    @discardableResult
+    func refreshFanHelperStatus() -> Bool {
+        let installed = fanController.refreshHelperInstalledStatus()
+        if !subscribers.isEmpty {
+            sampleNow()
+        }
+        NotificationCenter.default.post(name: Self.fanHelperStatusDidChange, object: nil)
+        return installed
+    }
+
+    func authorizeFanControl(completion: ((Bool) -> Void)? = nil) {
+        fanController.authorizeHelper { [weak self] ok in
             Task { @MainActor in
-                self?.sampleNow()
+                if let self, !self.subscribers.isEmpty {
+                    self.sampleNow()
+                }
+                NotificationCenter.default.post(name: Self.fanHelperStatusDidChange, object: nil)
+                completion?(ok)
+            }
+        }
+    }
+
+    func uninstallFanHelper(completion: ((Bool) -> Void)? = nil) {
+        fanController.uninstallHelper { [weak self] ok in
+            Task { @MainActor in
+                if let self, !self.subscribers.isEmpty {
+                    self.sampleNow()
+                }
+                NotificationCenter.default.post(name: Self.fanHelperStatusDidChange, object: nil)
+                completion?(ok)
             }
         }
     }
@@ -613,6 +648,7 @@ final class SystemMonitorService {
         fanController.evaluate(
             hasFans: smc.fanCount > 0,
             hardwareManualActive: smc.fans.contains { $0.hardwareMode == 1 },
+            fans: smc.fans,
             cpuTemp: resolvedCPUTemp,
             gpuTemp: smc.gpuTempCelsius,
             diskTemp: smc.diskTempCelsius ?? latestDiskHealth?.temperatureCelsius,
@@ -684,6 +720,7 @@ final class SystemMonitorService {
             fanControlMode: fanController.mode,
             fanTargetPercent: fanController.targetPercent,
             fanControlAuthRequired: fanController.authRequired,
+            fanHelperInstalled: fanController.helperInstalled,
             fanControlStatusMessage: fanController.statusMessage,
             thermalState: thermalState,
             batteryPercent: battery?.percent,
@@ -874,6 +911,7 @@ final class SystemMonitorService {
                         fanControlMode: current.fanControlMode,
                         fanTargetPercent: current.fanTargetPercent,
                         fanControlAuthRequired: current.fanControlAuthRequired,
+                        fanHelperInstalled: current.fanHelperInstalled,
                         fanControlStatusMessage: current.fanControlStatusMessage,
                         thermalState: current.thermalState,
                         batteryPercent: current.batteryPercent,
@@ -912,8 +950,13 @@ final class SystemMonitorService {
                 self.isSamplingDiskHealth = false
                 self.latestDiskHealth = health
                 if let h = health {
-                    DebugLog.info("DiskHealth", "model=\(h.modelName) status=\(h.smartStatus) life=\(h.lifeRemainingPercent.map(String.init) ?? "nil")% source=\(h.dataSource)")
-                } else {
+                    let sig = "\(h.modelName)|\(h.smartStatus)|\(h.lifeRemainingPercent.map(String.init) ?? "nil")|\(h.dataSource)"
+                    if sig != self.lastLoggedDiskHealthSignature {
+                        self.lastLoggedDiskHealthSignature = sig
+                        DebugLog.info("DiskHealth", "model=\(h.modelName) status=\(h.smartStatus) life=\(h.lifeRemainingPercent.map(String.init) ?? "nil")% source=\(h.dataSource)")
+                    }
+                } else if self.lastLoggedDiskHealthSignature != "nil" {
+                    self.lastLoggedDiskHealthSignature = "nil"
                     DebugLog.warn("DiskHealth", "Primary disk health returned nil")
                 }
                 guard let current = self.latest else { return }
@@ -971,6 +1014,7 @@ final class SystemMonitorService {
                     fanControlMode: current.fanControlMode,
                     fanTargetPercent: current.fanTargetPercent,
                     fanControlAuthRequired: current.fanControlAuthRequired,
+                    fanHelperInstalled: current.fanHelperInstalled,
                     fanControlStatusMessage: current.fanControlStatusMessage,
                     thermalState: current.thermalState,
                     batteryPercent: current.batteryPercent,
@@ -1618,9 +1662,13 @@ private final class AppleSMCReader {
 
 @MainActor
 private final class FanControlManager {
+    nonisolated private static let installedHelperPath = "/Library/PrivilegedHelperTools/FinderXFanHelper"
+    nonisolated private static let expectedHelperVersion = "3"
+
     private(set) var mode: FanControlMode
     private(set) var targetPercent: Int?
     private(set) var authRequired = false
+    private(set) var helperInstalled = false
     private(set) var statusMessage: String?
 
     private let isAppleSilicon: Bool
@@ -1633,10 +1681,15 @@ private final class FanControlManager {
     private var isActivelyCooling = false
     private var rampUpStreak = 0
     private var coolDownStreak = 0
+    private var emergencyStreak = 0
     private var needsInitialApply = false
+    private var lastLoggedWriteError: String?
 
-    private static let rampUpTicksRequired = 5   // ~10s 持续高于起转线才唤醒风扇，过滤编译/打开网页的瞬时温升脉冲
-    private static let coolDownTicksRequired = 5 // ~10s 持续回落后再降档或停转
+    private static let rampUpTicksRequired = 8     // ~16s（前台）/ ~32s（后台）持续高于起转线才唤醒风扇，过滤瞬时负载脉冲
+    private static let coolDownTicksRequired = 6   // ~12s 持续回落后再降档或停转
+    private static let emergencyTicksRequired = 2  // 持续 ≥4s 超过 95°C 才触发紧急直通，避免单次瞬时尖峰拉满转速
+    private static let emergencyTempThreshold = 95.0
+    private static let minFractionStep = 0.06      // 6% 调速死区，减少频繁写 SMC 与转速来回拉锯
 
     init() {
         #if arch(arm64)
@@ -1645,6 +1698,7 @@ private final class FanControlManager {
         self.isAppleSilicon = false
         #endif
         self.controlFilePath = "/tmp/finderx_fan_ctrl_\(getuid()).txt"
+        self.helperInstalled = Self.checkPersistentHelperInstalled()
         let savedMode = FanControlMode(rawValue: AppStorage.fanControlModeRaw) ?? .auto
         self.mode = savedMode
         self.needsInitialApply = (savedMode != .auto)
@@ -1653,6 +1707,62 @@ private final class FanControlManager {
             self.statusMessage = L("强力全速降温中", "Max cooling active")
         } else if savedMode == .smartCool {
             self.statusMessage = L("智能控温已恢复", "Smart Cool restored")
+        }
+    }
+
+    /// Verifies that the persistent setuid-root fan helper is installed, root-owned, and matches the current protocol version.
+    nonisolated private static func checkPersistentHelperInstalled() -> Bool {
+        let path = installedHelperPath
+        var st = stat()
+        guard stat(path, &st) == 0 else { return false }
+        guard st.st_uid == 0, (st.st_mode & S_ISUID) != 0, (st.st_mode & S_IXUSR) != 0 else { return false }
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: path)
+        proc.arguments = ["--version"]
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = FileHandle.nullDevice
+        do {
+            try proc.run()
+            proc.waitUntilExit()
+        } catch {
+            return false
+        }
+        guard proc.terminationStatus == 0 else { return false }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        let version = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return version == expectedHelperVersion
+    }
+
+    @discardableResult
+    func refreshHelperInstalledStatus() -> Bool {
+        let installed = Self.checkPersistentHelperInstalled()
+        helperInstalled = installed
+        if installed {
+            authRequired = false
+        }
+        return installed
+    }
+
+    /// Spawns the pre-installed setuid-root helper daemon silently with zero password prompt.
+    private func launchInstalledHelperDaemon(initialCommand: String) -> Bool {
+        let ctrl = controlFilePath
+        try? initialCommand.write(toFile: ctrl, atomically: true, encoding: .utf8)
+        let pid = ProcessInfo.processInfo.processIdentifier
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: Self.installedHelperPath)
+        proc.arguments = ["--daemon", "\(pid)", ctrl]
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        do {
+            try proc.run()
+            helperRunning = true
+            authRequired = false
+            DebugLog.info("FanControl", "Launched persistent fan helper silently (pid=\(proc.processIdentifier))")
+            return true
+        } catch {
+            DebugLog.warn("FanControl", "Failed to launch persistent fan helper: \(error.localizedDescription)")
+            return false
         }
     }
 
@@ -1669,6 +1779,7 @@ private final class FanControlManager {
         isActivelyCooling = false
         rampUpStreak = 0
         coolDownStreak = 0
+        emergencyStreak = 0
         lastAppliedFraction = nil
         needsInitialApply = false
         DebugLog.info("FanControl", "Mode changed to \(newMode.rawValue) (cpuTemp=\(cpuTemp.map { String(format: "%.1f", $0) } ?? "nil"), gpuTemp=\(gpuTemp.map { String(format: "%.1f", $0) } ?? "nil"))")
@@ -1692,6 +1803,7 @@ private final class FanControlManager {
     func evaluate(
         hasFans: Bool,
         hardwareManualActive: Bool = false,
+        fans: [FanUnitTelemetry] = [],
         cpuTemp: Double?,
         gpuTemp: Double?,
         diskTemp: Double?,
@@ -1718,7 +1830,7 @@ private final class FanControlManager {
             return
         }
 
-        // Smart Cool: 施密特回差（65°C 起转 / 58°C 停转回零）+ EMA 平滑 + 持续 10s 驻留防抖（≥88°C 紧急直通）
+        // Smart Cool: Apple Silicon 76°C 起转 / 66°C 停转回零（10°C 施密特回差）+ EMA 平滑 + 持续 16s 防抖（持续 ≥95°C 紧急直通）
         // 注意：固态硬盘温度通常仅 24–40°C，仅在异常过热 (>72°C) 时才纳入峰值保护
         let diskEmergencyTemp: Double? = (diskTemp ?? 0) >= 72.0 ? diskTemp : nil
         let peakTemp = [cpuTemp, gpuTemp, diskEmergencyTemp].compactMap { $0 }.max()
@@ -1726,13 +1838,18 @@ private final class FanControlManager {
         let desiredPct = Int(round(desiredFraction * 100.0))
         targetPercent = desiredPct
 
-        let isEmergency = (peakTemp ?? 0) >= 88.0 || thermalState == .critical
+        if (peakTemp ?? 0) >= Self.emergencyTempThreshold {
+            emergencyStreak += 1
+        } else {
+            emergencyStreak = 0
+        }
+        let isEmergency = emergencyStreak >= Self.emergencyTicksRequired || thermalState == .critical
         let currentApplied = lastAppliedFraction ?? 0.0
         let wantsSilentIdle = desiredFraction <= 0.001 && currentApplied > 0.001
 
         if !effectiveForce && !isEmergency {
             let delta = desiredFraction - currentApplied
-            if !wantsSilentIdle && abs(delta) < 0.035 {
+            if !wantsSilentIdle && abs(delta) < Self.minFractionStep {
                 rampUpStreak = 0
                 coolDownStreak = 0
                 return
@@ -1753,22 +1870,24 @@ private final class FanControlManager {
             coolDownStreak = 0
         }
 
-        // 低于静音阈值（Apple Silicon < 65°C 未触发或已回落至 <= 58°C）：交还 macOS 原生自动控制，保持 0 RPM 完全静音
+        let fansDesc = fans.isEmpty ? "none" : fans.map { "\($0.actualRPM)rpm(m\($0.hardwareMode))" }.joined(separator: "/")
+
+        // 低于静音阈值（Apple Silicon < 76°C 未触发或已回落至 <= 66°C）：交还 macOS 原生自动控制，保持 0 RPM 完全静音
         if desiredFraction <= 0.001 {
             isActivelyCooling = false
             if effectiveForce || currentApplied > 0.001 || hardwareManualActive {
                 lastAppliedFraction = 0.0
                 authRequired = false
-                let thresholdText = isAppleSilicon ? "65°C" : "60°C"
+                let thresholdText = isAppleSilicon ? "76°C" : "68°C"
                 statusMessage = L("低温静音待机中 (<\(thresholdText))", "Silent idle (<\(thresholdText))")
-                DebugLog.info("FanControl", "Smart Cool entered silent idle (peakTemp=\(peakTemp.map { String(format: "%.1f", $0) } ?? "nil")); restoring Auto")
+                DebugLog.info("FanControl", "Smart Cool entered silent idle (peakTemp=\(peakTemp.map { String(format: "%.1f", $0) } ?? "nil"), fans=\(fansDesc)); restoring Auto")
                 restoreAutoAsync()
             }
             return
         }
 
         isActivelyCooling = true
-        DebugLog.info("FanControl", "Smart Cool target=\(desiredPct)% (peakTemp=\(peakTemp.map { String(format: "%.1f", $0) } ?? "nil"), smoothed=\(smoothedTemp.map { String(format: "%.1f", $0) } ?? "nil"))")
+        DebugLog.info("FanControl", "Smart Cool target=\(desiredPct)% (peakTemp=\(peakTemp.map { String(format: "%.1f", $0) } ?? "nil"), smoothed=\(smoothedTemp.map { String(format: "%.1f", $0) } ?? "nil"), fans=\(fansDesc))")
         applyManualFractionAsync(desiredFraction)
     }
 
@@ -1783,13 +1902,11 @@ private final class FanControlManager {
             }
         }
 
-        // 指数移动平均 (EMA, alpha = 0.25) 过滤数秒瞬时结温波动；≥88°C 直接采用瞬时值保护硬件
+        // 指数移动平均 (EMA)：常规 alpha = 0.20 充分滤除瞬时单核冲高；≥95°C 提高响应权重至 0.45，避免单次毛刺污染平滑曲线
         let effectiveTemp: Double
-        if rawTemp >= 88.0 {
-            effectiveTemp = rawTemp
-            smoothedTemp = rawTemp
-        } else if let prev = smoothedTemp {
-            let next = prev * 0.75 + rawTemp * 0.25
+        if let prev = smoothedTemp {
+            let alpha = rawTemp >= Self.emergencyTempThreshold ? 0.45 : 0.20
+            let next = prev * (1.0 - alpha) + rawTemp * alpha
             smoothedTemp = next
             effectiveTemp = next
         } else {
@@ -1798,10 +1915,10 @@ private final class FanControlManager {
         }
 
         if isAppleSilicon {
-            // Apple Silicon (M1–M5)：日常办公/外接 4K 显示器核心温度常在 48–62°C，
-            // 采用 65°C 起转 + 58°C 停转的 7°C 施密特回差，并从 ~2% 最低无感转速平顺线性起步，彻底杜绝低温误转与突兀风噪。
-            let startTemp = 65.0
-            let stopTemp = 58.0
+            // Apple Silicon (M1–M5)：芯片结温在日常轻中度负载下常驻 55–74°C 但机身仍凉爽，macOS 原生通常 78–85°C 才起转。
+            // 采用 76°C 起转 + 66°C 停转的 10°C 施密特回差，确保日常办公完全 0 RPM 静音，持续高负载时平顺介入。
+            let startTemp = 76.0
+            let stopTemp = 66.0
 
             if !isActivelyCooling && effectiveTemp < startTemp {
                 return 0.0
@@ -1811,25 +1928,25 @@ private final class FanControlManager {
             }
 
             switch effectiveTemp {
-            case ..<65:
-                // 回差降温缓冲段 (58–65°C)：维持最低静音微风直至降到 58°C 平顺停转
-                return 0.02 + max(0, effectiveTemp - stopTemp) / (startTemp - stopTemp) * 0.04
-            case 65..<75:
-                // 轻中载起步段：从 6% (~1600 RPM 无感微风) 平滑升至 30% (~2680 RPM)
-                return 0.06 + (effectiveTemp - 65.0) / 10.0 * 0.24
-            case 75..<85:
-                // 持续高负载段：从 30% 升至 68% (~4350 RPM)
-                return 0.30 + (effectiveTemp - 75.0) / 10.0 * 0.38
-            case 85..<94:
-                // 极高负载保护段：从 68% 升至 100% 满速
-                return 0.68 + (effectiveTemp - 85.0) / 9.0 * 0.32
+            case ..<76:
+                // 回差降温缓冲段 (66–76°C)：维持轻柔低速散热直至稳步降到 66°C 停转回零
+                return 0.06 + max(0, effectiveTemp - stopTemp) / (startTemp - stopTemp) * 0.10
+            case 76..<84:
+                // 持续中载起步段：从 16% 平滑升至 38%
+                return 0.16 + (effectiveTemp - 76.0) / 8.0 * 0.22
+            case 84..<92:
+                // 持续高负载段：从 38% 平滑升至 72%
+                return 0.38 + (effectiveTemp - 84.0) / 8.0 * 0.34
+            case 92..<98:
+                // 极高负载保护段：从 72% 升至 100% 满速
+                return 0.72 + (effectiveTemp - 92.0) / 6.0 * 0.28
             default:
                 return 1.0
             }
         } else {
-            // Intel Macs：60°C 起介入，53°C 以下交还系统原生最低怠速
-            let startTemp = 60.0
-            let stopTemp = 53.0
+            // Intel Macs：68°C 起介入，60°C 以下交还系统原生最低怠速
+            let startTemp = 68.0
+            let stopTemp = 60.0
 
             if !isActivelyCooling && effectiveTemp < startTemp {
                 return 0.0
@@ -1839,14 +1956,14 @@ private final class FanControlManager {
             }
 
             switch effectiveTemp {
-            case ..<60:
-                return 0.05 + max(0, effectiveTemp - stopTemp) / (startTemp - stopTemp) * 0.07
-            case 60..<72:
-                return 0.12 + (effectiveTemp - 60.0) / 12.0 * 0.33
-            case 72..<84:
-                return 0.45 + (effectiveTemp - 72.0) / 12.0 * 0.40
-            case 84..<92:
-                return 0.85 + (effectiveTemp - 84.0) / 8.0 * 0.15
+            case ..<68:
+                return 0.06 + max(0, effectiveTemp - stopTemp) / (startTemp - stopTemp) * 0.08
+            case 68..<78:
+                return 0.14 + (effectiveTemp - 68.0) / 10.0 * 0.28
+            case 78..<88:
+                return 0.42 + (effectiveTemp - 78.0) / 10.0 * 0.40
+            case 88..<95:
+                return 0.82 + (effectiveTemp - 88.0) / 7.0 * 0.18
             default:
                 return 1.0
             }
@@ -1854,15 +1971,6 @@ private final class FanControlManager {
     }
 
     func authorizeHelper(completion: @escaping (Bool) -> Void) {
-        guard let helperURL = Bundle.main.url(forResource: "FinderXFanHelper", withExtension: nil, subdirectory: "Helpers")
-                ?? Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/FinderXFanHelper").takeIfExists() else {
-            statusMessage = L("未找到风扇控制助手", "Fan helper not found")
-            completion(false)
-            return
-        }
-
-        let pid = ProcessInfo.processInfo.processIdentifier
-        let ctrl = controlFilePath
         let initialCmd: String
         if mode == .maxCool {
             initialCmd = "set 1.00\n"
@@ -1872,11 +1980,74 @@ private final class FanControlManager {
             // 当前处于低温静音区时，守护进程启动后保持系统自动静音，绝不盲目拉高到 40%
             initialCmd = "auto\n"
         }
-        try? initialCmd.write(toFile: ctrl, atomically: true, encoding: .utf8)
 
-        let shellCmd = "\(shellEscape(helperURL.path)) --daemon \(pid) \(shellEscape(ctrl)) >/dev/null 2>&1 &"
-        let appleScriptSource = "do shell script \"\(appleScriptEscape(shellCmd))\" with administrator privileges"
+        // Already installed persistently? Launch silently with zero password prompt.
+        if Self.checkPersistentHelperInstalled() {
+            helperInstalled = true
+            let ok = launchInstalledHelperDaemon(initialCommand: initialCmd)
+            if ok {
+                statusMessage = mode == .maxCool
+                    ? L("强力全速降温中", "Max cooling active")
+                    : L("智能控温运行中", "Smart Cool active")
+            }
+            completion(ok)
+            return
+        }
 
+        guard let helperURL = Bundle.main.url(forResource: "FinderXFanHelper", withExtension: nil, subdirectory: "Helpers")
+                ?? Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/FinderXFanHelper").takeIfExists() else {
+            statusMessage = L("未找到风扇控制助手", "Fan helper not found")
+            DebugLog.error("FanControl", "FinderXFanHelper binary not found in app bundle")
+            completion(false)
+            return
+        }
+
+        let dst = Self.installedHelperPath
+        let installCmd = "mkdir -p /Library/PrivilegedHelperTools && cp -f \(shellEscape(helperURL.path)) \(shellEscape(dst)) && chown root:wheel \(shellEscape(dst)) && chmod 4755 \(shellEscape(dst))"
+        let appleScriptSource = "do shell script \"\(appleScriptEscape(installCmd))\" with administrator privileges"
+
+        workerQueue.async { [weak self] in
+            var errorInfo: NSDictionary?
+            let script = NSAppleScript(source: appleScriptSource)
+            let result = script?.executeAndReturnError(&errorInfo)
+            let installed = (result != nil && errorInfo == nil) && Self.checkPersistentHelperInstalled()
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if installed {
+                    self.helperInstalled = true
+                    let started = self.launchInstalledHelperDaemon(initialCommand: initialCmd)
+                    if started {
+                        self.statusMessage = self.mode == .maxCool
+                            ? L("已安装控速助手 · 强力全速降温中", "Helper installed · Max cooling")
+                            : L("已安装控速助手 · 智能控温运行中", "Helper installed · Smart Cool active")
+                        DebugLog.info("FanControl", "Persistent fan helper installed to \(dst) and started")
+                    } else {
+                        self.statusMessage = L("助手已安装但启动失败", "Helper installed but failed to start")
+                    }
+                    completion(started)
+                } else {
+                    self.statusMessage = L("授权已取消", "Authorization cancelled")
+                    DebugLog.warn("FanControl", "Persistent helper installation cancelled or failed")
+                    completion(false)
+                }
+            }
+        }
+    }
+
+    func uninstallHelper(completion: @escaping (Bool) -> Void) {
+        if helperRunning {
+            try? "stop\n".write(toFile: controlFilePath, atomically: true, encoding: .utf8)
+            helperRunning = false
+        }
+        mode = .auto
+        AppStorage.fanControlModeRaw = FanControlMode.auto.rawValue
+        targetPercent = nil
+        authRequired = false
+        lastAppliedFraction = nil
+
+        let dst = Self.installedHelperPath
+        let removeCmd = "rm -f \(shellEscape(dst))"
+        let appleScriptSource = "do shell script \"\(appleScriptEscape(removeCmd))\" with administrator privileges"
         workerQueue.async { [weak self] in
             var errorInfo: NSDictionary?
             let script = NSAppleScript(source: appleScriptSource)
@@ -1884,17 +2055,10 @@ private final class FanControlManager {
             let ok = (result != nil && errorInfo == nil)
             DispatchQueue.main.async {
                 guard let self else { return }
-                if ok {
-                    self.helperRunning = true
-                    self.authRequired = false
-                    self.statusMessage = self.mode == .maxCool
-                        ? L("已授权 · 强力全速降温中", "Authorized · Max cooling")
-                        : L("已授权 · 智能控温运行中", "Authorized · Smart Cool active")
-                    DebugLog.info("FanControl", "Helper daemon authorized and started at \(ctrl)")
-                } else {
-                    self.statusMessage = L("授权已取消", "Authorization cancelled")
-                    DebugLog.warn("FanControl", "Helper daemon authorization cancelled or failed")
-                }
+                self.helperInstalled = Self.checkPersistentHelperInstalled()
+                self.statusMessage = ok
+                    ? L("已卸载控速助手并恢复系统温控", "Fan helper uninstalled; macOS Auto restored")
+                    : L("卸载已取消", "Uninstall cancelled")
                 completion(ok)
             }
         }
@@ -1914,10 +2078,20 @@ private final class FanControlManager {
 
     private func applyManualFractionAsync(_ fraction: Double) {
         lastAppliedFraction = fraction
+        let line = String(format: "set %.2f\n", fraction)
         if helperRunning {
-            let line = String(format: "set %.2f\n", fraction)
             try? line.write(toFile: controlFilePath, atomically: true, encoding: .utf8)
             return
+        }
+        // If the persistent setuid helper is already installed, launch it silently without prompting!
+        if helperInstalled || Self.checkPersistentHelperInstalled() {
+            helperInstalled = true
+            if launchInstalledHelperDaemon(initialCommand: line) {
+                statusMessage = mode == .maxCool
+                    ? L("强力全速降温中", "Max cooling active")
+                    : L("智能控温运行中", "Smart Cool active")
+                return
+            }
         }
         guard !isApplying else { return }
         isApplying = true
@@ -1933,12 +2107,18 @@ private final class FanControlManager {
                 self.isApplying = false
                 if ok {
                     self.authRequired = false
+                    self.lastLoggedWriteError = nil
                     self.statusMessage = self.mode == .maxCool
                         ? L("强力全速降温中", "Max cooling active")
                         : L("智能控温运行中", "Smart Cool active")
                 } else {
                     self.authRequired = true
-                    self.statusMessage = L("需要管理员授权以调整风扇转速", "Admin authorization required for fan control")
+                    self.statusMessage = L("需要一次管理员授权安装控速助手", "One-time admin authorization required")
+                    let errKey = "conn=\(conn != 0 ? "ok" : "0") kr=0x\(String(UInt32(bitPattern: kr), radix: 16)) smcRes=0x\(String(smcRes, radix: 16))"
+                    if errKey != self.lastLoggedWriteError {
+                        self.lastLoggedWriteError = errKey
+                        DebugLog.warn("FanControl", "Direct SMC write failed (fraction=\(String(format: "%.2f", fraction)) \(errKey)); persistent helper not yet installed")
+                    }
                 }
             }
         }

@@ -156,15 +156,18 @@ final class ArchivePreviewPanel: NSPanel, NSOutlineViewDataSource, NSOutlineView
         let sizeCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("size"))
         sizeCol.width = 96
         sizeCol.minWidth = 70
+        sizeCol.resizingMask = .userResizingMask
 
         let dateCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("date"))
         dateCol.width = 140
         dateCol.minWidth = 100
+        dateCol.resizingMask = .userResizingMask
 
         outlineView.addTableColumn(nameCol)
         outlineView.addTableColumn(sizeCol)
         outlineView.addTableColumn(dateCol)
         outlineView.outlineTableColumn = nameCol
+        outlineView.columnAutoresizingStyle = .firstColumnOnlyAutoresizingStyle
         outlineView.dataSource = self
         outlineView.delegate = self
         outlineView.rowHeight = AppSettings.shared.listRowHeight

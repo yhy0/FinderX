@@ -693,3 +693,146 @@ final class TelemetrySparklineView: NSView {
         linePath.stroke()
     }
 }
+
+/// 统一的卡片底部路径状态栏（替代列表行悬浮 tooltip，支持单行展示、中段省略、文本选中与一键复制）。
+@MainActor
+final class SpacePathFooterBar: NSView {
+    private let topSeparator = NSBox()
+    private let iconView = NSImageView()
+    private let pathLabel = NSTextField(labelWithString: "")
+    private let copyButton = NSButton()
+    private var currentPath: String?
+    private var resetCopyWorkItem: DispatchWorkItem?
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        setup()
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    private func setup() {
+        wantsLayer = true
+        translatesAutoresizingMaskIntoConstraints = false
+
+        topSeparator.boxType = .separator
+        topSeparator.translatesAutoresizingMaskIntoConstraints = false
+
+        iconView.imageScaling = .scaleProportionallyDown
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+
+        pathLabel.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
+        pathLabel.textColor = .tertiaryLabelColor
+        pathLabel.lineBreakMode = .byTruncatingMiddle
+        pathLabel.usesSingleLineMode = true
+        pathLabel.isSelectable = true
+        pathLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        pathLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        copyButton.bezelStyle = .inline
+        copyButton.isBordered = false
+        copyButton.imagePosition = .imageOnly
+        copyButton.target = self
+        copyButton.action = #selector(copyClicked)
+        copyButton.toolTip = L("复制完整路径", "Copy Full Path")
+        copyButton.isHidden = true
+        copyButton.translatesAutoresizingMaskIntoConstraints = false
+        applyCopyButtonIcon(copied: false)
+
+        addSubview(topSeparator)
+        addSubview(iconView)
+        addSubview(pathLabel)
+        addSubview(copyButton)
+
+        NSLayoutConstraint.activate([
+            heightAnchor.constraint(equalToConstant: 26),
+
+            topSeparator.topAnchor.constraint(equalTo: topAnchor),
+            topSeparator.leadingAnchor.constraint(equalTo: leadingAnchor),
+            topSeparator.trailingAnchor.constraint(equalTo: trailingAnchor),
+            topSeparator.heightAnchor.constraint(equalToConstant: 1),
+
+            iconView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+            iconView.centerYAnchor.constraint(equalTo: centerYAnchor),
+            iconView.widthAnchor.constraint(equalToConstant: 13),
+            iconView.heightAnchor.constraint(equalToConstant: 13),
+
+            pathLabel.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 6),
+            pathLabel.trailingAnchor.constraint(equalTo: copyButton.leadingAnchor, constant: -6),
+            pathLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+
+            copyButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
+            copyButton.centerYAnchor.constraint(equalTo: centerYAnchor),
+            copyButton.widthAnchor.constraint(equalToConstant: 22),
+            copyButton.heightAnchor.constraint(equalToConstant: 20)
+        ])
+
+        setPath(nil)
+        updateAppearance()
+    }
+
+    func setURL(_ url: URL?, placeholder: String = L("选中任意项目可在底部查看完整路径", "Select an item to view its full path")) {
+        guard let url else {
+            setPath(nil, placeholder: placeholder)
+            return
+        }
+        currentPath = url.path
+        iconView.image = NSWorkspace.shared.icon(forFile: url.path)
+        iconView.contentTintColor = nil
+        pathLabel.stringValue = url.path
+        pathLabel.textColor = .secondaryLabelColor
+        copyButton.isHidden = false
+    }
+
+    func setPath(_ path: String?, placeholder: String = L("选中任意项目可在底部查看完整路径", "Select an item to view its full path")) {
+        guard let path, !path.isEmpty else {
+            currentPath = nil
+            let cfg = NSImage.SymbolConfiguration(pointSize: 11, weight: .regular)
+            iconView.image = NSImage(systemSymbolName: "folder", accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
+            iconView.contentTintColor = .tertiaryLabelColor
+            pathLabel.stringValue = placeholder
+            pathLabel.textColor = .tertiaryLabelColor
+            copyButton.isHidden = true
+            return
+        }
+        currentPath = path
+        iconView.image = NSWorkspace.shared.icon(forFile: path)
+        iconView.contentTintColor = nil
+        pathLabel.stringValue = path
+        pathLabel.textColor = .secondaryLabelColor
+        copyButton.isHidden = false
+    }
+
+    @objc private func copyClicked() {
+        guard let path = currentPath, !path.isEmpty else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(path, forType: .string)
+        applyCopyButtonIcon(copied: true)
+        resetCopyWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.applyCopyButtonIcon(copied: false)
+        }
+        resetCopyWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.1, execute: work)
+    }
+
+    private func applyCopyButtonIcon(copied: Bool) {
+        let cfg = NSImage.SymbolConfiguration(pointSize: 10.5, weight: .medium)
+        let symbol = copied ? "checkmark" : "doc.on.doc"
+        copyButton.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
+        copyButton.contentTintColor = copied ? .systemGreen : .secondaryLabelColor
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateAppearance()
+    }
+
+    private func updateAppearance() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(isDark ? 0.035 : 0.025).cgColor
+        }
+    }
+}
+

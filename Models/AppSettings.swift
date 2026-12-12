@@ -165,6 +165,7 @@ final class AppSettings {
         static let calculateFolderSizes = "FinderX.calculateFolderSizes"
         static let openExternalPathsInSinglePane = "FinderX.openExternalPathsInSinglePane"
         static let replacesFinderContextMenu = "FinderX.replacesFinderContextMenu"
+        static let fileDialogCompanionEnabled = "FinderX.fileDialogCompanionEnabled"
         static let showMenuBarIcon = "FinderX.showMenuBarIcon"
         static let hasCompletedOnboarding = "FinderX.hasCompletedOnboarding"
         static let showHiddenFilesGlobal = "FinderX.showHiddenFilesGlobal"
@@ -185,11 +186,25 @@ final class AppSettings {
         static let desktopWidgetsEnabled = "FinderX.desktopWidgetsEnabled"
         static let showSystemMonitorWidget = "FinderX.showSystemMonitorWidget"
         static let showDesktopBoxWidget = "FinderX.showDesktopBoxWidget"
+        static let showProductivityWidget = "FinderX.showProductivityWidget"
         static let desktopWidgetsLocked = "FinderX.desktopWidgetsLocked"
         static let systemMonitorWidgetOrigin = "FinderX.systemMonitorWidgetOrigin"
         static let desktopBoxWidgetOrigin = "FinderX.desktopBoxWidgetOrigin"
+        static let productivityWidgetOrigin = "FinderX.productivityWidgetOrigin"
         static let desktopBoxDirectoryPath = "FinderX.desktopBoxDirectoryPath"
         static let hideNativeDesktopIcons = "FinderX.hideNativeDesktopIcons"
+        static let inputStatsEnabled = "FinderX.inputStatsEnabled"
+        static let llmQuotaEnabled = "FinderX.llmQuotaEnabled"
+        static let openRouterAPIKey = "FinderX.openRouterAPIKey"
+        static let showPixelPet = "FinderX.showPixelPet"
+        static let pixelPetOrigin = "FinderX.pixelPetOrigin"
+        static let pixelPetTheme = "FinderX.pixelPetTheme"
+        static let pixelPetScale = "FinderX.pixelPetScale"
+        static let pixelPetAutoRoam = "FinderX.pixelPetAutoRoam"
+        static let pixelPetAudioRhythm = "FinderX.pixelPetAudioRhythm"
+        static let pixelPetZodiacShichenAutoSwitch = "FinderX.pixelPetZodiacShichenAutoSwitch"
+        static let pixelPetWorldAutoTrigger = "FinderX.pixelPetWorldAutoTrigger"
+        static let pixelPetWorldIdleMinutes = "FinderX.pixelPetWorldIdleMinutes"
         static let clipboardEnabled = "FinderX.clipboardEnabled"
         static let clipboardDirectPaste = "FinderX.clipboardDirectPaste"
         static let clipboardPasteAsPlainText = "FinderX.clipboardPasteAsPlainText"
@@ -221,6 +236,7 @@ final class AppSettings {
             Keys.confirmBeforeTrash: true,
             Keys.calculateFolderSizes: false,
             Keys.openExternalPathsInSinglePane: true,
+            Keys.fileDialogCompanionEnabled: false,
             Keys.showMenuBarIcon: false,
             Keys.hasCompletedOnboarding: false,
             Keys.showHiddenFilesGlobal: true,
@@ -239,8 +255,20 @@ final class AppSettings {
             Keys.desktopWidgetsEnabled: false,
             Keys.showSystemMonitorWidget: true,
             Keys.showDesktopBoxWidget: true,
+            Keys.showProductivityWidget: true,
             Keys.desktopWidgetsLocked: false,
             Keys.hideNativeDesktopIcons: false,
+            Keys.inputStatsEnabled: true,
+            Keys.llmQuotaEnabled: true,
+            Keys.openRouterAPIKey: "",
+            Keys.showPixelPet: false,
+            Keys.pixelPetTheme: PixelPetTheme.zodiacDragon.rawValue,
+            Keys.pixelPetScale: PixelPetScale.medium.rawValue,
+            Keys.pixelPetAutoRoam: true,
+            Keys.pixelPetAudioRhythm: false,
+            Keys.pixelPetZodiacShichenAutoSwitch: false,
+            Keys.pixelPetWorldAutoTrigger: true,
+            Keys.pixelPetWorldIdleMinutes: 3,
             Keys.clipboardEnabled: true,
             Keys.clipboardDirectPaste: true,
             Keys.clipboardPasteAsPlainText: false,
@@ -311,6 +339,14 @@ final class AppSettings {
         get { defaults.bool(forKey: Keys.replacesFinderContextMenu) }
         set {
             defaults.set(newValue, forKey: Keys.replacesFinderContextMenu)
+            notifyChanged()
+        }
+    }
+
+    var fileDialogCompanionEnabled: Bool {
+        get { defaults.bool(forKey: Keys.fileDialogCompanionEnabled) }
+        set {
+            defaults.set(newValue, forKey: Keys.fileDialogCompanionEnabled)
             notifyChanged()
         }
     }
@@ -557,6 +593,29 @@ final class AppSettings {
         }
     }
 
+    var showProductivityWidget: Bool {
+        get { defaults.bool(forKey: Keys.showProductivityWidget) }
+        set {
+            defaults.set(newValue, forKey: Keys.showProductivityWidget)
+            notifyChanged()
+        }
+    }
+
+    var productivityWidgetOrigin: NSPoint? {
+        get {
+            guard let raw = defaults.string(forKey: Keys.productivityWidgetOrigin) else { return nil }
+            let pt = NSPointFromString(raw)
+            return pt == .zero && raw != "{0, 0}" ? nil : pt
+        }
+        set {
+            if let newValue {
+                defaults.set(NSStringFromPoint(newValue), forKey: Keys.productivityWidgetOrigin)
+            } else {
+                defaults.removeObject(forKey: Keys.productivityWidgetOrigin)
+            }
+        }
+    }
+
     var hideNativeDesktopIcons: Bool {
         get { defaults.bool(forKey: Keys.hideNativeDesktopIcons) }
         set {
@@ -565,9 +624,116 @@ final class AppSettings {
         }
     }
 
+    // MARK: - Input Stats, LLM Quota & Pixel Pet Settings
+
+    var inputStatsEnabled: Bool {
+        get { defaults.bool(forKey: Keys.inputStatsEnabled) }
+        set {
+            defaults.set(newValue, forKey: Keys.inputStatsEnabled)
+            notifyChanged()
+        }
+    }
+
+    var llmQuotaEnabled: Bool {
+        get { defaults.bool(forKey: Keys.llmQuotaEnabled) }
+        set {
+            defaults.set(newValue, forKey: Keys.llmQuotaEnabled)
+            notifyChanged()
+        }
+    }
+
+    var openRouterAPIKey: String {
+        get { defaults.string(forKey: Keys.openRouterAPIKey) ?? "" }
+        set {
+            defaults.set(newValue, forKey: Keys.openRouterAPIKey)
+            notifyChanged()
+        }
+    }
+
+    var showPixelPet: Bool {
+        get { defaults.bool(forKey: Keys.showPixelPet) }
+        set {
+            defaults.set(newValue, forKey: Keys.showPixelPet)
+            notifyChanged()
+        }
+    }
+
+    var pixelPetOrigin: NSPoint? {
+        get {
+            guard let raw = defaults.string(forKey: Keys.pixelPetOrigin) else { return nil }
+            let pt = NSPointFromString(raw)
+            return pt == .zero && raw != "{0, 0}" ? nil : pt
+        }
+        set {
+            if let newValue {
+                defaults.set(NSStringFromPoint(newValue), forKey: Keys.pixelPetOrigin)
+            } else {
+                defaults.removeObject(forKey: Keys.pixelPetOrigin)
+            }
+        }
+    }
+
+    var pixelPetTheme: PixelPetTheme {
+        get { PixelPetTheme(rawValue: defaults.string(forKey: Keys.pixelPetTheme) ?? "") ?? .zodiacDragon }
+        set {
+            defaults.set(newValue.rawValue, forKey: Keys.pixelPetTheme)
+            notifyChanged()
+        }
+    }
+
+    var pixelPetScale: PixelPetScale {
+        get { PixelPetScale(rawValue: defaults.integer(forKey: Keys.pixelPetScale)) ?? .medium }
+        set {
+            defaults.set(newValue.rawValue, forKey: Keys.pixelPetScale)
+            notifyChanged()
+        }
+    }
+
+    var pixelPetAutoRoam: Bool {
+        get { defaults.bool(forKey: Keys.pixelPetAutoRoam) }
+        set {
+            defaults.set(newValue, forKey: Keys.pixelPetAutoRoam)
+            notifyChanged()
+        }
+    }
+
+    var pixelPetAudioRhythm: Bool {
+        get { defaults.bool(forKey: Keys.pixelPetAudioRhythm) }
+        set {
+            defaults.set(newValue, forKey: Keys.pixelPetAudioRhythm)
+            notifyChanged()
+        }
+    }
+
+    var pixelPetZodiacShichenAutoSwitch: Bool {
+        get { defaults.bool(forKey: Keys.pixelPetZodiacShichenAutoSwitch) }
+        set {
+            defaults.set(newValue, forKey: Keys.pixelPetZodiacShichenAutoSwitch)
+            notifyChanged()
+        }
+    }
+
+    var pixelPetWorldAutoTrigger: Bool {
+        get { defaults.bool(forKey: Keys.pixelPetWorldAutoTrigger) }
+        set {
+            defaults.set(newValue, forKey: Keys.pixelPetWorldAutoTrigger)
+            notifyChanged()
+        }
+    }
+
+    var pixelPetWorldIdleMinutes: Int {
+        get { max(1, defaults.integer(forKey: Keys.pixelPetWorldIdleMinutes)) }
+        set {
+            defaults.set(max(1, newValue), forKey: Keys.pixelPetWorldIdleMinutes)
+            notifyChanged()
+        }
+    }
+
     func resetDesktopWidgetPositions() {
         defaults.removeObject(forKey: Keys.systemMonitorWidgetOrigin)
         defaults.removeObject(forKey: Keys.desktopBoxWidgetOrigin)
+        defaults.removeObject(forKey: Keys.productivityWidgetOrigin)
+        defaults.removeObject(forKey: Keys.pixelPetOrigin)
         notifyChanged()
     }
 

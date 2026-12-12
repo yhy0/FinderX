@@ -662,6 +662,8 @@ enum DirectorySpaceScanner {
     ) {
         let oldDays = AppSettings.shared.spaceOldFileDays
         let activeDays = AppSettings.shared.spaceActiveProjectDays
+        let startedAt = ProcessInfo.processInfo.systemUptime
+        let startMemMB = DebugLog.isEnabled ? DebugLog.currentFootprintMB() : 0
         DebugLog.info("SpaceScan", "Starting space scan at \(root.path)")
         queue.async {
             let report = scan(root, control: control, oldFileDays: oldDays, activeProjectDays: activeDays, progress: { update in
@@ -669,7 +671,11 @@ enum DirectorySpaceScanner {
             })
             DispatchQueue.main.async {
                 if !control.isCancelled {
-                    DebugLog.info("SpaceScan", "Finished space scan at \(root.path): state=\(report.state), files=\(report.files), bytes=\(report.bytes), errors=\(report.errors)")
+                    if DebugLog.isEnabled {
+                        let elapsedMs = Int((ProcessInfo.processInfo.systemUptime - startedAt) * 1000)
+                        let endMemMB = DebugLog.currentFootprintMB()
+                        DebugLog.info("SpaceScan", "Finished space scan at \(root.path): state=\(report.state), files=\(report.files), bytes=\(report.bytes), errors=\(report.errors), elapsed=\(elapsedMs)ms, mem=\(DebugLog.formatMemDelta(startMB: startMemMB, endMB: endMemMB))")
+                    }
                     completion(report)
                 }
             }

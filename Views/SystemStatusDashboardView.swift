@@ -122,6 +122,8 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
     private let procSeparator = NSBox()
     private let procScroll = NSScrollView()
     private let procTable = ContextMenuTableView()
+    private let procPathFooterBar = SpacePathFooterBar()
+    private var selectedProcessPID: Int32?
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -164,8 +166,10 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
         Self.processIconCache.removeAllObjects()
         allProcesses.removeAll(keepingCapacity: false)
         visibleProcesses.removeAll(keepingCapacity: false)
+        selectedProcessPID = nil
         latestSnapshot = nil
         procTable.reloadData()
+        procPathFooterBar.setPath(nil)
         if let token = telemetryToken {
             SystemMonitorService.shared.unsubscribe(token)
             telemetryToken = nil
@@ -452,9 +456,11 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
         procScroll.borderType = .noBorder
         procScroll.translatesAutoresizingMaskIntoConstraints = false
 
+        procPathFooterBar.translatesAutoresizingMaskIntoConstraints = false
         processCard.addSubview(headerRow)
         processCard.addSubview(procSeparator)
         processCard.addSubview(procScroll)
+        processCard.addSubview(procPathFooterBar)
 
         NSLayoutConstraint.activate([
             headerRow.topAnchor.constraint(equalTo: processCard.topAnchor, constant: 10),
@@ -469,7 +475,11 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
             procScroll.topAnchor.constraint(equalTo: procSeparator.bottomAnchor),
             procScroll.leadingAnchor.constraint(equalTo: processCard.leadingAnchor),
             procScroll.trailingAnchor.constraint(equalTo: processCard.trailingAnchor),
-            procScroll.bottomAnchor.constraint(equalTo: processCard.bottomAnchor)
+            procScroll.bottomAnchor.constraint(equalTo: procPathFooterBar.topAnchor),
+
+            procPathFooterBar.leadingAnchor.constraint(equalTo: processCard.leadingAnchor),
+            procPathFooterBar.trailingAnchor.constraint(equalTo: processCard.trailingAnchor),
+            procPathFooterBar.bottomAnchor.constraint(equalTo: processCard.bottomAnchor)
         ])
     }
 
@@ -627,14 +637,19 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
             }
             fanPctLabel.textColor = s.fanControlMode == .auto ? .secondaryLabelColor : .controlAccentColor
 
-            if s.fanControlAuthRequired {
-                fanFooterLabel.stringValue = L("点击卡片授权控速 · \(s.fanCount) 风扇", "Click to authorize fan control · \(s.fanCount) fans")
-            } else if s.fanControlMode == .smartCool, let targetPct = s.fanTargetPercent {
-                fanFooterLabel.stringValue = L("智能控温 · 目标 \(targetPct)% · 点击切换", "Smart Cool · Target \(targetPct)%")
-            } else if s.fanControlMode == .maxCool {
-                fanFooterLabel.stringValue = L("强力全速降温 · 点击切换", "Max Cooling · Click to switch")
+            if s.fanControlAuthRequired || (s.fanControlMode != .auto && !s.fanHelperInstalled) {
+                fanFooterLabel.textColor = .systemOrange
+                fanFooterLabel.stringValue = L("未安装控速助手 · 点击安装授权", "Fan helper not installed · Click to install")
             } else {
-                fanFooterLabel.stringValue = L("\(s.fanCount) 风扇 · 点击开启智能控温", "\(s.fanCount) fan(s) · Click for Smart Cool")
+                fanFooterLabel.textColor = .secondaryLabelColor
+                if s.fanControlMode == .smartCool, let targetPct = s.fanTargetPercent {
+                    fanFooterLabel.stringValue = L("智能控温 · 目标 \(targetPct)% · 助手就绪", "Smart Cool · Target \(targetPct)% · Helper Ready")
+                } else if s.fanControlMode == .maxCool {
+                    fanFooterLabel.stringValue = L("强力全速降温 · 助手就绪", "Max Cooling · Helper Ready")
+                } else {
+                    let helperTag = s.fanHelperInstalled ? L("助手已安装", "Helper Ready") : L("点击配置", "Click to configure")
+                    fanFooterLabel.stringValue = L("\(s.fanCount) 风扇 · \(helperTag)", "\(s.fanCount) fan(s) · \(helperTag)")
+                }
             }
         } else {
             fanValueLabel.stringValue = L("静音 / 无风扇", "Silent")
@@ -686,6 +701,20 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
             "Processes (\(visibleProcesses.count)/\(allProcesses.count))"
         )
         procTable.reloadData()
+        if let pid = selectedProcessPID, let idx = visibleProcesses.firstIndex(where: { $0.pid == pid }) {
+            procTable.selectRowIndexes(IndexSet(integer: idx), byExtendingSelection: false)
+        }
+        updateProcessPathFooter()
+    }
+
+    private func updateProcessPathFooter() {
+        let row = procTable.selectedRow
+        if visibleProcesses.indices.contains(row) {
+            let proc = visibleProcesses[row]
+            procPathFooterBar.setPath(proc.executablePath)
+        } else {
+            procPathFooterBar.setPath(nil)
+        }
     }
 
     private func updateSortHeaderTitles() {
@@ -754,7 +783,9 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
                 popover.contentSize = size
             }
         }
-        if let snap = latestSnapshot {
+        SystemMonitorService.shared.refreshFanHelperStatus()
+        _ = controller.view
+        if let snap = SystemMonitorService.shared.latest ?? latestSnapshot {
             controller.update(snapshot: snap)
         }
         popover.show(relativeTo: fanCard.bounds, of: fanCard, preferredEdge: .minY)
@@ -844,6 +875,12 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
 
     func numberOfRows(in tableView: NSTableView) -> Int { visibleProcesses.count }
 
+    func tableViewSelectionDidChange(_ notification: Notification) {
+        let row = procTable.selectedRow
+        selectedProcessPID = visibleProcesses.indices.contains(row) ? visibleProcesses[row].pid : nil
+        updateProcessPathFooter()
+    }
+
     func tableView(_ tableView: NSTableView, didClick tableColumn: NSTableColumn) {
         let clicked: SortColumn
         switch tableColumn.identifier.rawValue {
@@ -897,7 +934,7 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
             }()
             cell.imageView?.image = Self.cachedProcessIcon(for: p.revealURL.path)
             cell.textField?.stringValue = p.name
-            cell.toolTip = p.executablePath
+            cell.toolTip = nil
             return cell
 
         case "pMem":
@@ -1076,6 +1113,7 @@ private final class DiskHealthDetailPopoverController: NSViewController {
     }
 
     func update(snapshot: SystemTelemetrySnapshot) {
+        _ = view
         if let dh = snapshot.diskHealth {
             modelLabel.stringValue = dh.modelName
             var subParts: [String] = []
@@ -1198,7 +1236,9 @@ private final class FanControlPopoverController: NSViewController {
     private let authRow = NSStackView()
     private let authHintLabel = NSTextField(wrappingLabelWithString: "")
     private let authButton = SpacePillButton(title: L("授权控速", "Authorize"), symbol: "lock.open.fill", tone: .accent)
+    private let footerRow = NSStackView()
     private let footerNoteLabel = NSTextField(wrappingLabelWithString: "")
+    private let uninstallHelperButton = NSButton(title: L("卸载助手", "Uninstall"), target: nil, action: nil)
 
     var onPreferredSizeChanged: ((NSSize) -> Void)?
     private var fanViews: [(title: NSTextField, rpm: NSTextField, bar: VolumeCapacityBar, meta: NSTextField)] = []
@@ -1255,7 +1295,7 @@ private final class FanControlPopoverController: NSViewController {
 
         authHintLabel.font = .systemFont(ofSize: 10.5)
         authHintLabel.textColor = .systemOrange
-        authHintLabel.stringValue = L("修改硬件风扇转速需要一次管理员授权（退出应用自动恢复系统温控）", "Admin authorization is required once per session (restores Auto on quit)")
+        authHintLabel.stringValue = L("首次控速需一次性管理员授权安装轻量助手（后续重启与更新免弹窗，退出自动恢复系统温控）", "One-time admin authorization installs a lightweight helper (no prompts on future restarts/updates; restores Auto on quit)")
         authButton.target = self
         authButton.action = #selector(authorizeClicked)
 
@@ -1270,7 +1310,23 @@ private final class FanControlPopoverController: NSViewController {
         footerNoteLabel.textColor = .secondaryLabelColor
         footerNoteLabel.stringValue = L("零配置温控：退出 Finder X 时自动交还 macOS 原生温控。", "Zero-config: macOS Auto control is restored automatically on quit.")
 
-        let mainStack = NSStackView(views: [header, modeSwitch, modeDescLabel, sep, fansStack, authRow, footerNoteLabel])
+        uninstallHelperButton.bezelStyle = .inline
+        uninstallHelperButton.controlSize = .mini
+        uninstallHelperButton.font = .systemFont(ofSize: 10)
+        uninstallHelperButton.contentTintColor = .secondaryLabelColor
+        uninstallHelperButton.setContentHuggingPriority(.required, for: .horizontal)
+        uninstallHelperButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+        uninstallHelperButton.target = self
+        uninstallHelperButton.action = #selector(uninstallHelperClicked)
+        uninstallHelperButton.isHidden = true
+
+        footerRow.orientation = .horizontal
+        footerRow.alignment = .centerY
+        footerRow.spacing = 8
+        footerRow.addArrangedSubview(footerNoteLabel)
+        footerRow.addArrangedSubview(uninstallHelperButton)
+
+        let mainStack = NSStackView(views: [header, modeSwitch, modeDescLabel, sep, fansStack, authRow, footerRow])
         mainStack.orientation = .vertical
         mainStack.alignment = .leading
         mainStack.spacing = 10
@@ -1291,6 +1347,7 @@ private final class FanControlPopoverController: NSViewController {
     }
 
     func update(snapshot s: SystemTelemetrySnapshot) {
+        _ = view
         let peakTemp = [s.cpuTempCelsius, s.gpuTempCelsius, s.diskHealth?.temperatureCelsius].compactMap { $0 }.max()
         if let t = peakTemp {
             tempBadgeLabel.stringValue = L(String(format: "峰值 %.0f°C", t), String(format: "Peak %.0f°C", t))
@@ -1311,8 +1368,8 @@ private final class FanControlPopoverController: NSViewController {
             case .smartCool:
                 let targetText = s.fanTargetPercent.map { "\($0)%" } ?? "—"
                 modeDescLabel.stringValue = L(
-                    "智能控温（当前目标 \(targetText)）：<65°C 保持零转静音，≥65°C 持续 10 秒平顺起转，回落 ≤58°C 自动停转（≥88°C 立即满载保护）。",
-                    "Smart Cool (Target \(targetText)): 0 RPM silent <65°C, smooth ramp ≥65°C after 10s, stops ≤58°C (instant ≥88°C)."
+                    "智能控温（当前目标 \(targetText)）：<76°C 保持零转静音，≥76°C 持续 16 秒平顺起转，回落 ≤66°C 自动停转（持续 ≥95°C 紧急保护）。",
+                    "Smart Cool (Target \(targetText)): 0 RPM silent <76°C, smooth ramp ≥76°C after 16s, stops ≤66°C (emergency ≥95°C)."
                 )
             case .maxCool:
                 modeDescLabel.stringValue = L("强力降温：所有风扇以硬件允许的最大转速全速散热。", "Max Cool: Runs all fans at hardware maximum RPM.")
@@ -1337,9 +1394,34 @@ private final class FanControlPopoverController: NSViewController {
             row.meta.stringValue = metaParts.joined(separator: " · ")
         }
 
-        authRow.isHidden = !s.fanControlAuthRequired
+        let needsHelperInstall = s.fanCount > 0 && !s.fanHelperInstalled
+        authRow.isHidden = !needsHelperInstall
+        if needsHelperInstall {
+            if s.fanControlAuthRequired {
+                authHintLabel.stringValue = L(
+                    "SMC 写入失败：尚未安装提权控速助手，请点击右侧一次性安装授权（后续免弹窗）。",
+                    "SMC write failed: Fan helper not installed. Click to authorize & install once."
+                )
+            } else if s.fanControlMode != .auto {
+                authHintLabel.stringValue = L(
+                    "尚未安装控速助手：当前低温待机无需写 SMC，温度达 76°C 时需助手才能接管控速。",
+                    "Fan helper not installed: Silent idle now, but required to control fans at ≥76°C."
+                )
+            } else {
+                authHintLabel.stringValue = L(
+                    "未检测到控速助手：如需启用智能控温或强力降温，可先一次性安装授权。",
+                    "Fan helper not installed. Install once to enable Smart Cool or Max Cool."
+                )
+            }
+        }
+        uninstallHelperButton.isHidden = !s.fanHelperInstalled
+        let helperPrefix = s.fanHelperInstalled ? L("控速助手已安装 · ", "Helper installed · ") : ""
         if let msg = s.fanControlStatusMessage, !msg.isEmpty {
-            footerNoteLabel.stringValue = msg
+            footerNoteLabel.stringValue = s.fanHelperInstalled && !msg.contains("助手") && !msg.contains("Helper")
+                ? (helperPrefix + msg)
+                : msg
+        } else {
+            footerNoteLabel.stringValue = helperPrefix + L("退出 Finder X 时自动交还 macOS 原生温控。", "macOS Auto control is restored automatically on quit.")
         }
         updatePreferredHeight()
     }
@@ -1411,5 +1493,9 @@ private final class FanControlPopoverController: NSViewController {
 
     @objc private func authorizeClicked() {
         SystemMonitorService.shared.authorizeFanControl()
+    }
+
+    @objc private func uninstallHelperClicked() {
+        SystemMonitorService.shared.uninstallFanHelper()
     }
 }

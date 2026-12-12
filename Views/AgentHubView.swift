@@ -1,0 +1,1253 @@
+import AppKit
+import Foundation
+
+// MARK: - AI Agent Hub View (On-Demand Prompts, Skills, Rules, MCP & Artifacts Manager)
+
+@MainActor
+final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSSplitViewDelegate {
+    private enum SubTab: Int, CaseIterable {
+        case prompts = 0
+        case skills = 1
+        case rules = 2
+        case mcp = 3
+        case artifacts = 4
+
+        var title: String {
+            switch self {
+            case .prompts:   return L("对话与用户输入", "User Prompts")
+            case .skills:    return L("Skills 技能", "Skills")
+            case .rules:     return L("指令文件", "Rules (.md)")
+            case .mcp:       return L("MCP 服务", "MCP Servers")
+            case .artifacts: return "Artifacts"
+            }
+        }
+    }
+
+    var onOpenInNewTab: ((URL, [URL]) -> Void)?
+    var onStatusMessage: ((String) -> Void)?
+    private(set) var isScanning = false
+
+    // Toolbar controls
+    private let subTabControl = NSSegmentedControl()
+    private let productFilterPopup = NSPopUpButton()
+    private let primaryActionButton = SpacePillButton(tone: .accent)
+    private let secondaryActionButton = SpacePillButton(tone: .subtle)
+    private let openHubButton = SpacePillButton(title: "~/.agents", symbol: "folder.badge.gearshape", tone: .subtle)
+    private let refreshButton = SpacePillButton(title: L("按需加载", "Load / Refresh"), symbol: "arrow.clockwise", tone: .subtle)
+    private let spinner = NSProgressIndicator()
+    private let statusLabel = NSTextField(labelWithString: "")
+
+    // Master-detail split
+    private let splitView = NSSplitView()
+    private let tableCard = SpaceRoundedCardView(cornerRadius: 10, showsBorder: true)
+    private let tableScroll = NSScrollView()
+    private let tableView = NSTableView()
+
+    private let detailCard = SpaceRoundedCardView(cornerRadius: 10, showsBorder: true)
+    private let detailTitleLabel = NSTextField(labelWithString: "")
+    private let detailMetaLabel = NSTextField(labelWithString: "")
+    private let detailModeTabs = NSSegmentedControl(
+        labels: [L("预览", "Preview"), L("源码", "Source")],
+        trackingMode: .selectOne,
+        target: nil,
+        action: nil
+    )
+    private let detailCopyButton = NSButton()
+    private let detailSaveButton = NSButton()
+    private let detailRevealButton = NSButton()
+    private let detailTextScroll = NSScrollView()
+    private let detailTextView = NSTextView()
+    private var detailWebPreview: HTMLPreviewView?
+    private let detailImageView = NSImageView()
+    private let detailEmptyLabel = NSTextField(wrappingLabelWithString: "")
+
+    // Lazy per-subtab datasets
+    private var loadedTabs: Set<SubTab> = []
+    private var activeSubTab: SubTab = .prompts
+    private var selectedProductFilter: AgentProduct?
+    private var searchFilter: String = ""
+
+    private var allPrompts: [AgentPromptEntry] = []
+    private var filteredPrompts: [AgentPromptEntry] = []
+
+    private var allSkills: [AgentSkillItem] = []
+    private var filteredSkills: [AgentSkillItem] = []
+
+    private var allRules: [AgentRuleFileItem] = []
+    private var filteredRules: [AgentRuleFileItem] = []
+
+    private var allMCP: [AgentMCPServerItem] = []
+    private var filteredMCP: [AgentMCPServerItem] = []
+
+    private var allArtifacts: [AgentArtifactItem] = []
+    private var filteredArtifacts: [AgentArtifactItem] = []
+
+    private var currentEditableFileURL: URL?
+    private var currentRevealFileURL: URL?
+    private var currentDetailLanguage: CodeLanguage?
+    private var currentRenderedFormat: RenderedPreviewFormat?
+    private var currentRenderedFileURL: URL?
+    private var currentRenderedBaseDir: URL?
+    private var detailRenderGeneration: Int = 0
+    private var hasAppliedInitialSplit = false
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        setupUI()
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window != nil {
+            DispatchQueue.main.async { [weak self] in
+                self?.ensureBalancedSplitIfNeeded()
+            }
+        }
+    }
+
+    override func layout() {
+        super.layout()
+        ensureBalancedSplitIfNeeded()
+    }
+
+    private func ensureBalancedSplitIfNeeded() {
+        let w = splitView.bounds.width
+        guard w > 360 else { return }
+        let minLeft: CGFloat = 220
+        let minRight: CGFloat = 300
+        let maxLeft = max(minLeft, w - minRight)
+        let leftW = tableCard.frame.width
+        let rightW = detailCard.frame.width
+        if !hasAppliedInitialSplit || tableCard.isHidden || detailCard.isHidden || leftW < minLeft || rightW < minRight {
+            tableCard.isHidden = false
+            detailCard.isHidden = false
+            let target = min(maxLeft, max(minLeft, round(w * 0.45)))
+            splitView.setPosition(target, ofDividerAt: 0)
+            hasAppliedInitialSplit = true
+        }
+    }
+
+    func ensureLoaded() {
+        DispatchQueue.main.async { [weak self] in
+            self?.ensureBalancedSplitIfNeeded()
+        }
+        if !loadedTabs.contains(activeSubTab) {
+            loadActiveSubTab(force: false)
+        }
+    }
+
+    func applySearchFilter(_ query: String) {
+        searchFilter = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        rebuildFilteredLists()
+    }
+
+    func syncRowHeight() {
+        tableView.rowHeight = max(32, AppSettings.shared.listRowHeight + 6)
+    }
+
+    // MARK: - UI Setup
+
+    private func setupUI() {
+        // 1. Sub-tab switcher
+        subTabControl.segmentCount = SubTab.allCases.count
+        subTabControl.segmentStyle = .texturedRounded
+        subTabControl.controlSize = .regular
+        for tab in SubTab.allCases {
+            subTabControl.setLabel(tab.title, forSegment: tab.rawValue)
+        }
+        subTabControl.selectedSegment = 0
+        subTabControl.target = self
+        subTabControl.action = #selector(subTabChanged)
+
+        // Agent filter popup
+        productFilterPopup.controlSize = .small
+        productFilterPopup.addItem(withTitle: L("全部 Agent", "All Agents"))
+        for prod in AgentProduct.allCases {
+            productFilterPopup.addItem(withTitle: prod.displayName)
+        }
+        productFilterPopup.target = self
+        productFilterPopup.action = #selector(productFilterChanged)
+
+        primaryActionButton.target = self
+        primaryActionButton.action = #selector(primaryActionClicked)
+
+        secondaryActionButton.target = self
+        secondaryActionButton.action = #selector(secondaryActionClicked)
+
+        openHubButton.toolTip = L("在新标签页打开统一管理目录 ~/.agents", "Open ~/.agents hub folder in new tab")
+        openHubButton.target = self
+        openHubButton.action = #selector(openHubFolderClicked)
+
+        refreshButton.target = self
+        refreshButton.action = #selector(refreshClicked)
+
+        spinner.style = .spinning
+        spinner.controlSize = .small
+        spinner.isDisplayedWhenStopped = false
+
+        let topSpacer = NSView()
+        topSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+
+        let toolbarRow1 = NSStackView(views: [subTabControl, topSpacer, productFilterPopup, spinner, refreshButton, openHubButton])
+        toolbarRow1.orientation = .horizontal
+        toolbarRow1.alignment = .centerY
+        toolbarRow1.spacing = 8
+
+        statusLabel.font = .systemFont(ofSize: 11.5, weight: .medium)
+        statusLabel.textColor = .secondaryLabelColor
+        statusLabel.lineBreakMode = .byTruncatingTail
+        statusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        let actionSpacer = NSView()
+        actionSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+
+        let toolbarRow2 = NSStackView(views: [statusLabel, actionSpacer, secondaryActionButton, primaryActionButton])
+        toolbarRow2.orientation = .horizontal
+        toolbarRow2.alignment = .centerY
+        toolbarRow2.spacing = 8
+
+        // 2. Left Table
+        let agentCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("agent"))
+        agentCol.title = "Agent"
+        agentCol.width = 76
+        agentCol.minWidth = 64
+        agentCol.maxWidth = 100
+
+        let titleCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("title"))
+        titleCol.title = L("内容 / 名称", "Content / Name")
+        titleCol.minWidth = 120
+        titleCol.width = 200
+        titleCol.resizingMask = [.autoresizingMask, .userResizingMask]
+
+        let metaCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("meta"))
+        metaCol.title = L("状态 / 时间", "Status / Time")
+        metaCol.minWidth = 80
+        metaCol.width = 110
+        metaCol.resizingMask = .userResizingMask
+
+        tableView.addTableColumn(agentCol)
+        tableView.addTableColumn(titleCol)
+        tableView.addTableColumn(metaCol)
+        tableView.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
+        tableView.style = .plain
+        tableView.rowHeight = max(32, AppSettings.shared.listRowHeight + 6)
+        tableView.backgroundColor = .clear
+        tableView.cornerView = NSView()
+        tableView.dataSource = self
+        tableView.delegate = self
+
+        tableScroll.documentView = tableView
+        tableScroll.drawsBackground = false
+        tableScroll.hasVerticalScroller = true
+        tableScroll.autohidesScrollers = true
+        tableScroll.borderType = .noBorder
+        tableScroll.translatesAutoresizingMaskIntoConstraints = false
+        tableCard.addSubview(tableScroll)
+        NSLayoutConstraint.activate([
+            tableScroll.topAnchor.constraint(equalTo: tableCard.topAnchor),
+            tableScroll.bottomAnchor.constraint(equalTo: tableCard.bottomAnchor),
+            tableScroll.leadingAnchor.constraint(equalTo: tableCard.leadingAnchor),
+            tableScroll.trailingAnchor.constraint(equalTo: tableCard.trailingAnchor)
+        ])
+
+        // 3. Right Detail Card
+        setupDetailCard()
+
+        splitView.isVertical = true
+        splitView.dividerStyle = .thin
+        splitView.delegate = self
+        splitView.addArrangedSubview(tableCard)
+        splitView.addArrangedSubview(detailCard)
+        splitView.setHoldingPriority(.defaultLow, forSubviewAt: 0)
+        splitView.setHoldingPriority(.defaultLow, forSubviewAt: 1)
+        splitView.setContentHuggingPriority(.init(1), for: .vertical)
+        splitView.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
+        tableCard.setContentHuggingPriority(.init(1), for: .vertical)
+        tableCard.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        detailCard.setContentHuggingPriority(.init(1), for: .vertical)
+        detailCard.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        toolbarRow1.setHuggingPriority(.required, for: .vertical)
+        toolbarRow1.setContentHuggingPriority(.required, for: .vertical)
+        toolbarRow1.setContentCompressionResistancePriority(.required, for: .vertical)
+        toolbarRow2.setHuggingPriority(.required, for: .vertical)
+        toolbarRow2.setContentHuggingPriority(.required, for: .vertical)
+        toolbarRow2.setContentCompressionResistancePriority(.required, for: .vertical)
+
+        for v in [toolbarRow1, toolbarRow2, splitView] {
+            v.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(v)
+        }
+
+        NSLayoutConstraint.activate([
+            toolbarRow1.topAnchor.constraint(equalTo: topAnchor),
+            toolbarRow1.leadingAnchor.constraint(equalTo: leadingAnchor),
+            toolbarRow1.trailingAnchor.constraint(equalTo: trailingAnchor),
+
+            toolbarRow2.topAnchor.constraint(equalTo: toolbarRow1.bottomAnchor, constant: 8),
+            toolbarRow2.leadingAnchor.constraint(equalTo: leadingAnchor),
+            toolbarRow2.trailingAnchor.constraint(equalTo: trailingAnchor),
+
+            splitView.topAnchor.constraint(equalTo: toolbarRow2.bottomAnchor, constant: 8),
+            splitView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            splitView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            splitView.bottomAnchor.constraint(equalTo: bottomAnchor)
+        ])
+
+        updateContextualButtons()
+        showDetailEmpty(L("在左侧选择一条记录即可查看详情、编辑指令或一键软链统一到 ~/.agents。",
+                          "Select an item on the left to inspect, edit rules, or symlink to ~/.agents."))
+    }
+
+    private func configureDetailIconButton(_ button: NSButton, symbol: String, toolTip: String, accent: Bool = false, action: Selector) {
+        button.title = ""
+        button.bezelStyle = .texturedRounded
+        button.controlSize = .small
+        button.imagePosition = .imageOnly
+        let cfg = NSImage.SymbolConfiguration(pointSize: 11.5, weight: .medium)
+        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: toolTip)?.withSymbolConfiguration(cfg)
+        if accent {
+            button.contentTintColor = .controlAccentColor
+        }
+        button.toolTip = toolTip
+        button.target = self
+        button.action = action
+        button.translatesAutoresizingMaskIntoConstraints = false
+        button.setContentHuggingPriority(.required, for: .horizontal)
+        button.setContentCompressionResistancePriority(.required, for: .horizontal)
+        NSLayoutConstraint.activate([
+            button.widthAnchor.constraint(equalToConstant: 26),
+            button.heightAnchor.constraint(equalToConstant: 24)
+        ])
+    }
+
+    private func setupDetailCard() {
+        detailTitleLabel.font = .systemFont(ofSize: 13.5, weight: .semibold)
+        detailTitleLabel.lineBreakMode = .byTruncatingMiddle
+        detailTitleLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        detailTitleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        detailTitleLabel.setContentHuggingPriority(.required, for: .vertical)
+        detailTitleLabel.setContentCompressionResistancePriority(.required, for: .vertical)
+
+        detailMetaLabel.font = .monospacedSystemFont(ofSize: 10.5, weight: .regular)
+        detailMetaLabel.textColor = .secondaryLabelColor
+        detailMetaLabel.lineBreakMode = .byTruncatingMiddle
+        detailMetaLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        detailMetaLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        detailMetaLabel.setContentHuggingPriority(.required, for: .vertical)
+        detailMetaLabel.setContentCompressionResistancePriority(.required, for: .vertical)
+
+        detailModeTabs.controlSize = .small
+        detailModeTabs.segmentStyle = .texturedRounded
+        detailModeTabs.target = self
+        detailModeTabs.action = #selector(detailModeChanged)
+        detailModeTabs.isHidden = true
+        detailModeTabs.setContentHuggingPriority(.required, for: .horizontal)
+        detailModeTabs.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        configureDetailIconButton(detailCopyButton, symbol: "doc.on.doc", toolTip: L("复制内容", "Copy Content"), action: #selector(copyDetailClicked))
+        configureDetailIconButton(detailSaveButton, symbol: "square.and.arrow.down", toolTip: L("保存修改", "Save Changes"), accent: true, action: #selector(saveDetailClicked))
+        detailSaveButton.isHidden = true
+        configureDetailIconButton(detailRevealButton, symbol: "plus.rectangle.on.folder", toolTip: L("在新标签页定位", "Reveal in New Tab"), action: #selector(revealDetailClicked))
+
+        let headerContainer = NSView()
+        headerContainer.translatesAutoresizingMaskIntoConstraints = false
+
+        detailTitleLabel.translatesAutoresizingMaskIntoConstraints = false
+        detailMetaLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        let buttonRow = NSStackView(views: [detailModeTabs, detailCopyButton, detailSaveButton, detailRevealButton])
+        buttonRow.orientation = .horizontal
+        buttonRow.alignment = .centerY
+        buttonRow.spacing = 6
+        buttonRow.setHuggingPriority(.required, for: .horizontal)
+        buttonRow.setContentHuggingPriority(.required, for: .horizontal)
+        buttonRow.setContentCompressionResistancePriority(.required, for: .horizontal)
+        buttonRow.translatesAutoresizingMaskIntoConstraints = false
+
+        headerContainer.addSubview(detailTitleLabel)
+        headerContainer.addSubview(detailMetaLabel)
+        headerContainer.addSubview(buttonRow)
+        NSLayoutConstraint.activate([
+            headerContainer.heightAnchor.constraint(greaterThanOrEqualToConstant: 48),
+
+            buttonRow.trailingAnchor.constraint(equalTo: headerContainer.trailingAnchor, constant: -10),
+            buttonRow.centerYAnchor.constraint(equalTo: headerContainer.centerYAnchor),
+
+            detailTitleLabel.topAnchor.constraint(equalTo: headerContainer.topAnchor, constant: 10),
+            detailTitleLabel.leadingAnchor.constraint(equalTo: headerContainer.leadingAnchor, constant: 12),
+            detailTitleLabel.trailingAnchor.constraint(lessThanOrEqualTo: buttonRow.leadingAnchor, constant: -8),
+
+            detailMetaLabel.topAnchor.constraint(equalTo: detailTitleLabel.bottomAnchor, constant: 3),
+            detailMetaLabel.leadingAnchor.constraint(equalTo: detailTitleLabel.leadingAnchor),
+            detailMetaLabel.trailingAnchor.constraint(lessThanOrEqualTo: buttonRow.leadingAnchor, constant: -8),
+            detailMetaLabel.bottomAnchor.constraint(equalTo: headerContainer.bottomAnchor, constant: -8)
+        ])
+
+        let sep = NSBox()
+        sep.boxType = .separator
+        sep.translatesAutoresizingMaskIntoConstraints = false
+
+        detailTextView.isRichText = false
+        detailTextView.isAutomaticQuoteSubstitutionEnabled = false
+        detailTextView.isAutomaticDashSubstitutionEnabled = false
+        detailTextView.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
+        detailTextView.textContainerInset = NSSize(width: 10, height: 10)
+        detailTextView.drawsBackground = false
+        detailTextView.isVerticallyResizable = true
+        detailTextView.isHorizontallyResizable = false
+        detailTextView.autoresizingMask = [.width]
+        detailTextView.minSize = NSSize(width: 0, height: 0)
+        detailTextView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        detailTextView.textContainer?.widthTracksTextView = true
+        detailTextView.textContainer?.containerSize = NSSize(width: 400, height: CGFloat.greatestFiniteMagnitude)
+
+        detailTextScroll.documentView = detailTextView
+        detailTextScroll.drawsBackground = false
+        detailTextScroll.hasVerticalScroller = true
+        detailTextScroll.autohidesScrollers = true
+        detailTextScroll.borderType = .noBorder
+        detailTextScroll.setContentHuggingPriority(.init(1), for: .vertical)
+        detailTextScroll.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
+        detailTextScroll.translatesAutoresizingMaskIntoConstraints = false
+
+        detailImageView.imageScaling = .scaleProportionallyDown
+        detailImageView.isHidden = true
+        detailImageView.setContentHuggingPriority(.init(1), for: .vertical)
+        detailImageView.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
+        detailImageView.translatesAutoresizingMaskIntoConstraints = false
+
+        detailEmptyLabel.font = .systemFont(ofSize: 12)
+        detailEmptyLabel.textColor = .secondaryLabelColor
+        detailEmptyLabel.alignment = .center
+        detailEmptyLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        for v in [headerContainer, sep, detailTextScroll, detailImageView, detailEmptyLabel] {
+            detailCard.addSubview(v)
+        }
+        NSLayoutConstraint.activate([
+            headerContainer.topAnchor.constraint(equalTo: detailCard.topAnchor),
+            headerContainer.leadingAnchor.constraint(equalTo: detailCard.leadingAnchor),
+            headerContainer.trailingAnchor.constraint(equalTo: detailCard.trailingAnchor),
+
+            sep.topAnchor.constraint(equalTo: headerContainer.bottomAnchor),
+            sep.leadingAnchor.constraint(equalTo: detailCard.leadingAnchor),
+            sep.trailingAnchor.constraint(equalTo: detailCard.trailingAnchor),
+            sep.heightAnchor.constraint(equalToConstant: 1),
+
+            detailTextScroll.topAnchor.constraint(equalTo: sep.bottomAnchor),
+            detailTextScroll.leadingAnchor.constraint(equalTo: detailCard.leadingAnchor),
+            detailTextScroll.trailingAnchor.constraint(equalTo: detailCard.trailingAnchor),
+            detailTextScroll.bottomAnchor.constraint(equalTo: detailCard.bottomAnchor),
+
+            detailImageView.topAnchor.constraint(equalTo: sep.bottomAnchor, constant: 12),
+            detailImageView.leadingAnchor.constraint(equalTo: detailCard.leadingAnchor, constant: 12),
+            detailImageView.trailingAnchor.constraint(equalTo: detailCard.trailingAnchor, constant: -12),
+            detailImageView.bottomAnchor.constraint(equalTo: detailCard.bottomAnchor, constant: -12),
+
+            detailEmptyLabel.centerXAnchor.constraint(equalTo: detailCard.centerXAnchor),
+            detailEmptyLabel.centerYAnchor.constraint(equalTo: detailCard.centerYAnchor),
+            detailEmptyLabel.leadingAnchor.constraint(greaterThanOrEqualTo: detailCard.leadingAnchor, constant: 24),
+            detailEmptyLabel.trailingAnchor.constraint(lessThanOrEqualTo: detailCard.trailingAnchor, constant: -24)
+        ])
+    }
+
+    // MARK: - On-Demand Loading
+
+    private func loadActiveSubTab(force: Bool) {
+        let tab = activeSubTab
+        if !force && loadedTabs.contains(tab) {
+            rebuildFilteredLists()
+            return
+        }
+        isScanning = true
+        spinner.startAnimation(nil)
+        statusLabel.stringValue = L("正在按需流式扫描 \(tab.title)…", "Scanning \(tab.title) on demand…")
+        let startedAt = Date()
+
+        Task { [weak self] in
+            switch tab {
+            case .prompts:
+                let items = await AgentHubService.scanUserPrompts()
+                await MainActor.run {
+                    guard let self else { return }
+                    self.allPrompts = items
+                    self.finishLoading(tab: tab, count: items.count, startedAt: startedAt)
+                }
+            case .skills:
+                let items = await AgentHubService.scanSkills()
+                await MainActor.run {
+                    guard let self else { return }
+                    self.allSkills = items
+                    self.finishLoading(tab: tab, count: items.count, startedAt: startedAt)
+                }
+            case .rules:
+                let items = await AgentHubService.scanRuleFiles()
+                await MainActor.run {
+                    guard let self else { return }
+                    self.allRules = items
+                    self.finishLoading(tab: tab, count: items.count, startedAt: startedAt)
+                }
+            case .mcp:
+                let items = await AgentHubService.scanMCPServers()
+                await MainActor.run {
+                    guard let self else { return }
+                    self.allMCP = items
+                    self.finishLoading(tab: tab, count: items.count, startedAt: startedAt)
+                }
+            case .artifacts:
+                let items = await AgentHubService.scanArtifacts()
+                await MainActor.run {
+                    guard let self else { return }
+                    self.allArtifacts = items
+                    self.finishLoading(tab: tab, count: items.count, startedAt: startedAt)
+                }
+            }
+        }
+    }
+
+    private func finishLoading(tab: SubTab, count: Int, startedAt: Date) {
+        let elapsedMs = Int(Date().timeIntervalSince(startedAt) * 1000)
+        DebugLog.info("AgentHub", "Loaded tab=\(tab) count=\(count) elapsed=\(elapsedMs)ms")
+        loadedTabs.insert(tab)
+        isScanning = false
+        spinner.stopAnimation(nil)
+        rebuildFilteredLists()
+        ensureBalancedSplitIfNeeded()
+    }
+
+    // MARK: - NSSplitViewDelegate
+
+    func splitView(_ splitView: NSSplitView, canCollapseSubview subview: NSView) -> Bool {
+        false
+    }
+
+    nonisolated func splitView(_ splitView: NSSplitView, shouldCollapseSubview subview: NSView, forDoubleClickOnDividerAt dividerIndex: Int) -> Bool {
+        false
+    }
+
+    func splitView(_ splitView: NSSplitView, constrainMinCoordinate proposedMinimumPosition: CGFloat, ofSubviewAt dividerIndex: Int) -> CGFloat {
+        220
+    }
+
+    func splitView(_ splitView: NSSplitView, constrainMaxCoordinate proposedMaximumPosition: CGFloat, ofSubviewAt dividerIndex: Int) -> CGFloat {
+        max(240, splitView.bounds.width - 300)
+    }
+
+    private func rebuildFilteredLists() {
+        let q = searchFilter.lowercased()
+        let prod = selectedProductFilter
+
+        switch activeSubTab {
+        case .prompts:
+            filteredPrompts = allPrompts.filter { item in
+                if let prod, item.product != prod { return false }
+                if !q.isEmpty {
+                    return item.promptText.lowercased().contains(q)
+                        || item.projectName.lowercased().contains(q)
+                        || item.product.displayName.lowercased().contains(q)
+                }
+                return true
+            }
+            statusLabel.stringValue = L(
+                "已提取 \(filteredPrompts.count) 条用户输入（仅流式读取，不驻留全量日志）",
+                "\(filteredPrompts.count) user prompts extracted (streamed on demand)"
+            )
+
+        case .skills:
+            filteredSkills = allSkills.filter { item in
+                if let prod, item.product != prod { return false }
+                if !q.isEmpty {
+                    return item.name.lowercased().contains(q)
+                        || item.description.lowercased().contains(q)
+                        || item.product.displayName.lowercased().contains(q)
+                }
+                return true
+            }
+            let linkedCount = filteredSkills.filter(\.isLinkedToHub).count
+            statusLabel.stringValue = L(
+                "共 \(filteredSkills.count) 个 Skill（已软链至 ~/.agents/skills：\(linkedCount)）",
+                "\(filteredSkills.count) skills (\(linkedCount) symlinked to ~/.agents/skills)"
+            )
+
+        case .rules:
+            filteredRules = allRules.filter { item in
+                if let prod, item.product != prod { return false }
+                if !q.isEmpty {
+                    return item.fileName.lowercased().contains(q)
+                        || item.fileURL.path.lowercased().contains(q)
+                        || item.product.displayName.lowercased().contains(q)
+                }
+                return true
+            }
+            statusLabel.stringValue = L(
+                "统一管理 CLAUDE.md / GEMINI.md / AGENTS.md 等全局指令（支持直接编辑与软链到 ~/.agents/AGENTS.md）",
+                "Manage CLAUDE.md / GEMINI.md / AGENTS.md with inline editing & ~/.agents/AGENTS.md symlinking"
+            )
+
+        case .mcp:
+            filteredMCP = allMCP.filter { item in
+                if let prod, item.product != prod { return false }
+                if !q.isEmpty {
+                    return item.name.lowercased().contains(q)
+                        || item.commandOrURL.lowercased().contains(q)
+                        || item.product.displayName.lowercased().contains(q)
+                }
+                return true
+            }
+            statusLabel.stringValue = L(
+                "共发现 \(filteredMCP.count) 个 MCP 服务配置，可一键汇总并软链至 ~/.agents/mcp.json",
+                "\(filteredMCP.count) MCP servers found; consolidate & symlink to ~/.agents/mcp.json"
+            )
+
+        case .artifacts:
+            filteredArtifacts = allArtifacts.filter { item in
+                if let prod, item.product != prod { return false }
+                if !q.isEmpty {
+                    return item.title.lowercased().contains(q)
+                        || item.relativeContext.lowercased().contains(q)
+                        || item.product.displayName.lowercased().contains(q)
+                }
+                return true
+            }
+            let totalBytes = filteredArtifacts.reduce(Int64(0)) { $0 + $1.byteCount }
+            statusLabel.stringValue = L(
+                "共 \(filteredArtifacts.count) 个 Agent Artifacts · 共 \(FileItem.formattedSize(totalBytes))",
+                "\(filteredArtifacts.count) Agent Artifacts · \(FileItem.formattedSize(totalBytes))"
+            )
+        }
+
+        updateContextualButtons()
+        tableView.reloadData()
+        if numberOfRows(in: tableView) > 0 {
+            tableView.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+            updateDetailForSelectedRow()
+        } else {
+            showDetailEmpty(L("当前筛选条件下暂无记录。", "No matching records."))
+        }
+    }
+
+    private func updateContextualButtons() {
+        switch activeSubTab {
+        case .prompts:
+            primaryActionButton.title = L("导出用户输入 (.md)", "Export Prompts (.md)")
+            primaryActionButton.setSymbol("square.and.arrow.up")
+            primaryActionButton.tone = .accent
+            primaryActionButton.isHidden = false
+            secondaryActionButton.isHidden = true
+
+        case .skills:
+            primaryActionButton.title = L("归集所选到 ~/.agents", "Unify to ~/.agents")
+            primaryActionButton.setSymbol("link.badge.plus")
+            primaryActionButton.tone = .accent
+            primaryActionButton.isHidden = false
+
+            secondaryActionButton.title = L("同步所选到全部 Agent", "Sync to All Agents")
+            secondaryActionButton.setSymbol("arrow.triangle.2.circlepath")
+            secondaryActionButton.tone = .subtle
+            secondaryActionButton.isHidden = false
+
+        case .rules:
+            primaryActionButton.title = L("软链到 ~/.agents/AGENTS.md", "Symlink to ~/.agents")
+            primaryActionButton.setSymbol("link")
+            primaryActionButton.tone = .accent
+            primaryActionButton.isHidden = false
+            secondaryActionButton.isHidden = true
+
+        case .mcp:
+            primaryActionButton.title = L("汇总到 ~/.agents/mcp.json", "Consolidate to Hub")
+            primaryActionButton.setSymbol("tray.and.arrow.down")
+            primaryActionButton.tone = .accent
+            primaryActionButton.isHidden = false
+
+            secondaryActionButton.title = L("软链 Cursor / Antigravity MCP", "Symlink Standalone MCP")
+            secondaryActionButton.setSymbol("link")
+            secondaryActionButton.tone = .subtle
+            secondaryActionButton.isHidden = false
+
+        case .artifacts:
+            primaryActionButton.title = L("移到废纸篓", "Move to Trash")
+            primaryActionButton.setSymbol("trash")
+            primaryActionButton.tone = .destructive
+            primaryActionButton.isHidden = false
+            secondaryActionButton.isHidden = true
+        }
+    }
+
+    // MARK: - Actions
+
+    @objc private func subTabChanged() {
+        activeSubTab = SubTab(rawValue: subTabControl.selectedSegment) ?? .prompts
+        updateContextualButtons()
+        loadActiveSubTab(force: false)
+    }
+
+    @objc private func productFilterChanged() {
+        let idx = productFilterPopup.indexOfSelectedItem
+        if idx <= 0 {
+            selectedProductFilter = nil
+        } else if AgentProduct.allCases.indices.contains(idx - 1) {
+            selectedProductFilter = AgentProduct.allCases[idx - 1]
+        }
+        rebuildFilteredLists()
+    }
+
+    @objc private func refreshClicked() {
+        loadActiveSubTab(force: true)
+    }
+
+    @objc private func openHubFolderClicked() {
+        let hub = AgentHubService.hubRootURL
+        try? FileManager.default.createDirectory(at: hub, withIntermediateDirectories: true)
+        onOpenInNewTab?(hub, [])
+    }
+
+    @objc private func primaryActionClicked() {
+        let row = tableView.selectedRow
+        switch activeSubTab {
+        case .prompts:
+            guard !filteredPrompts.isEmpty else { NSSound.beep(); return }
+            let panel = NSSavePanel()
+            panel.nameFieldStringValue = "agent-user-prompts.md"
+            panel.allowedContentTypes = [.plainText]
+            panel.beginSheetModal(for: window ?? NSApp.mainWindow ?? NSWindow()) { [weak self] resp in
+                guard resp == .OK, let url = panel.url, let self else { return }
+                do {
+                    try AgentHubService.exportPromptsMarkdown(self.filteredPrompts, to: url)
+                    self.showFeedback(L("已导出 \(self.filteredPrompts.count) 条用户输入到 \(url.lastPathComponent)", "Exported \(self.filteredPrompts.count) prompts."))
+                } catch {
+                    AlertPresenter.showError(title: L("导出失败", "Export Failed"), error: error, in: self.window)
+                }
+            }
+
+        case .skills:
+            guard filteredSkills.indices.contains(row) else { NSSound.beep(); return }
+            let skill = filteredSkills[row]
+            do {
+                let msg = try AgentHubService.unifySkillToHub(skill)
+                DebugLog.info("AgentHub", "Unified skill=\(skill.name) product=\(skill.product.shortBadge)")
+                showFeedback(msg)
+                loadActiveSubTab(force: true)
+            } catch {
+                DebugLog.error("AgentHub", "Unify skill=\(skill.name) failed: \(error.localizedDescription)")
+                AlertPresenter.showError(title: L("归集软链失败", "Symlink Failed"), error: error, in: window)
+            }
+
+        case .rules:
+            guard filteredRules.indices.contains(row) else { NSSound.beep(); return }
+            let rule = filteredRules[row]
+            do {
+                let msg = try AgentHubService.symlinkRuleToHub(rule)
+                DebugLog.info("AgentHub", "Symlinked rule=\(rule.fileName) product=\(rule.product.shortBadge)")
+                showFeedback(msg)
+                loadActiveSubTab(force: true)
+            } catch {
+                DebugLog.error("AgentHub", "Symlink rule=\(rule.fileName) failed: \(error.localizedDescription)")
+                AlertPresenter.showError(title: L("软链指令文件失败", "Symlink Rule Failed"), error: error, in: window)
+            }
+
+        case .mcp:
+            do {
+                let msg = try AgentHubService.consolidateMCPToHub()
+                DebugLog.info("AgentHub", "Consolidated MCP configs to ~/.agents/mcp.json")
+                showFeedback(msg)
+                loadActiveSubTab(force: true)
+            } catch {
+                DebugLog.error("AgentHub", "Consolidate MCP failed: \(error.localizedDescription)")
+                AlertPresenter.showError(title: L("汇总 MCP 失败", "Consolidate MCP Failed"), error: error, in: window)
+            }
+
+        case .artifacts:
+            guard filteredArtifacts.indices.contains(row) else { NSSound.beep(); return }
+            let item = filteredArtifacts[row]
+            AlertPresenter.confirmTrash(
+                messageText: L("确定要将“\(item.title)”移到废纸篓吗？", "Move “\(item.title)” to Trash?"),
+                informativeText: L("文件将移入系统废纸篓，可在废纸篓中还原。", "Item will be moved to Trash and can be restored."),
+                in: window
+            ) { [weak self] in
+                do {
+                    try FileOperations.moveToTrash(urls: [item.fileURL])
+                    DebugLog.info("AgentHub", "Trashed artifact path=\(item.fileURL.path)")
+                    self?.showFeedback(L("已将 \(item.title) 移到废纸篓", "Moved \(item.title) to Trash"))
+                    self?.loadActiveSubTab(force: true)
+                } catch {
+                    DebugLog.error("AgentHub", "Trash artifact failed path=\(item.fileURL.path) err=\(error.localizedDescription)")
+                    AlertPresenter.showError(title: L("移到废纸篓失败", "Move to Trash Failed"), error: error, in: self?.window)
+                }
+            }
+        }
+    }
+
+    @objc private func secondaryActionClicked() {
+        let row = tableView.selectedRow
+        switch activeSubTab {
+        case .skills:
+            guard filteredSkills.indices.contains(row) else { NSSound.beep(); return }
+            let skill = filteredSkills[row]
+            do {
+                if skill.product != .sharedHub {
+                    _ = try AgentHubService.unifySkillToHub(skill)
+                }
+                let msg = try AgentHubService.linkHubSkillToInstalledAgents(skillName: skill.name)
+                DebugLog.info("AgentHub", "Synced skill=\(skill.name) to installed agents")
+                showFeedback(msg)
+                loadActiveSubTab(force: true)
+            } catch {
+                DebugLog.error("AgentHub", "Sync skill=\(skill.name) failed: \(error.localizedDescription)")
+                AlertPresenter.showError(title: L("同步软链失败", "Sync Failed"), error: error, in: window)
+            }
+
+        case .mcp:
+            do {
+                let msg = try AgentHubService.symlinkStandaloneMCPConfigsToHub()
+                DebugLog.info("AgentHub", "Symlinked standalone MCP configs to hub")
+                showFeedback(msg)
+                loadActiveSubTab(force: true)
+            } catch {
+                DebugLog.error("AgentHub", "Symlink standalone MCP failed: \(error.localizedDescription)")
+                AlertPresenter.showError(title: L("软链 MCP 失败", "Symlink MCP Failed"), error: error, in: window)
+            }
+
+        default:
+            break
+        }
+    }
+
+    @objc private func copyDetailClicked() {
+        let text = detailTextView.string
+        guard !text.isEmpty else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        showFeedback(L("已复制到剪贴板", "Copied to clipboard"))
+    }
+
+    @objc private func saveDetailClicked() {
+        guard let url = currentEditableFileURL else { return }
+        do {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try detailTextView.string.write(to: url, atomically: true, encoding: .utf8)
+            DebugLog.info("AgentHub", "Saved file path=\(url.path) bytes=\(detailTextView.string.utf8.count)")
+            showFeedback(L("已保存 \(url.lastPathComponent)", "Saved \(url.lastPathComponent)"))
+            loadActiveSubTab(force: true)
+        } catch {
+            DebugLog.error("AgentHub", "Save file failed path=\(url.path) err=\(error.localizedDescription)")
+            AlertPresenter.showError(title: L("保存失败", "Save Failed"), error: error, in: window)
+        }
+    }
+
+    @objc private func revealDetailClicked() {
+        guard let url = currentRevealFileURL else { return }
+        let parent = url.deletingLastPathComponent()
+        onOpenInNewTab?(parent, [url])
+    }
+
+    private func showFeedback(_ msg: String) {
+        statusLabel.stringValue = msg
+        onStatusMessage?(msg)
+    }
+
+    // MARK: - Detail Rendering (Reusing Quick Look Markdown / HTML Preview & Syntax Highlighting)
+
+    private func discardDetailWebPreview() {
+        detailWebPreview?.stop()
+        detailWebPreview?.removeFromSuperview()
+        detailWebPreview = nil
+    }
+
+    private func mountDetailWebPreview(format: RenderedPreviewFormat, fileURL: URL?, markdownText: String, baseDir: URL?) {
+        discardDetailWebPreview()
+        let page: HTMLPreviewView
+        if format == .html, let fileURL {
+            page = HTMLPreviewView(
+                file: fileURL,
+                format: .html,
+                loadingText: L("正在加载预览…", "Loading preview…"),
+                failureText: L("无法预览此文档。", "This document couldn’t be previewed.")
+            )
+        } else {
+            page = HTMLPreviewView(
+                markdownText: markdownText,
+                baseDirectory: baseDir,
+                loadingText: L("正在加载预览…", "Loading preview…"),
+                failureText: L("无法预览此文档。", "This document couldn’t be previewed.")
+            )
+        }
+        page.translatesAutoresizingMaskIntoConstraints = false
+        detailCard.addSubview(page)
+        NSLayoutConstraint.activate([
+            page.topAnchor.constraint(equalTo: detailTextScroll.topAnchor),
+            page.leadingAnchor.constraint(equalTo: detailTextScroll.leadingAnchor),
+            page.trailingAnchor.constraint(equalTo: detailTextScroll.trailingAnchor),
+            page.bottomAnchor.constraint(equalTo: detailTextScroll.bottomAnchor)
+        ])
+        detailWebPreview = page
+    }
+
+    @objc private func detailModeChanged() {
+        guard let format = currentRenderedFormat else { return }
+        let showingSource = (detailModeTabs.selectedSegment == 1)
+        if showingSource {
+            detailWebPreview?.isHidden = true
+            detailTextScroll.isHidden = false
+            detailSaveButton.isHidden = (currentEditableFileURL == nil)
+            if let lang = currentDetailLanguage {
+                applySyntaxHighlightingAsync(text: detailTextView.string, language: lang)
+            }
+        } else {
+            detailTextScroll.isHidden = true
+            detailSaveButton.isHidden = true
+            mountDetailWebPreview(
+                format: format,
+                fileURL: currentRenderedFileURL,
+                markdownText: detailTextView.string,
+                baseDir: currentRenderedBaseDir
+            )
+        }
+    }
+
+    private func applySyntaxHighlightingAsync(text: String, language: CodeLanguage) {
+        guard !text.isEmpty, text.utf8.count <= CodeDocument.maximumBytes else { return }
+        detailRenderGeneration &+= 1
+        let gen = detailRenderGeneration
+        let normalized = text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+        let document = CodeDocument(language: language, text: normalized)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let tokens = CodeHighlighter.shared.tokens(for: document)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.detailRenderGeneration == gen else { return }
+                // Avoid clobbering user edits if they already started typing in source view
+                guard self.detailTextView.string == text else { return }
+                let savedSelection = self.detailTextView.selectedRange()
+                CodePreviewText.render(document, tokens: tokens, in: self.detailTextView)
+                if savedSelection.location <= (document.text as NSString).length {
+                    self.detailTextView.setSelectedRange(savedSelection)
+                }
+            }
+        }
+    }
+
+    private func showDetailEmpty(_ message: String) {
+        detailRenderGeneration &+= 1
+        discardDetailWebPreview()
+        currentEditableFileURL = nil
+        currentRevealFileURL = nil
+        currentDetailLanguage = nil
+        currentRenderedFormat = nil
+        currentRenderedFileURL = nil
+        currentRenderedBaseDir = nil
+        detailTitleLabel.stringValue = activeSubTab.title
+        detailMetaLabel.stringValue = ""
+        detailModeTabs.isHidden = true
+        detailCopyButton.isHidden = true
+        detailSaveButton.isHidden = true
+        detailRevealButton.isHidden = true
+        detailTextScroll.isHidden = true
+        detailImageView.isHidden = true
+        detailEmptyLabel.stringValue = message
+        detailEmptyLabel.isHidden = false
+    }
+
+    private func showDetailDocument(
+        title: String,
+        meta: String,
+        content: String,
+        language: CodeLanguage?,
+        renderedFormat: RenderedPreviewFormat?,
+        renderedFileURL: URL? = nil,
+        baseDirectory: URL? = nil,
+        editableURL: URL?,
+        revealURL: URL?
+    ) {
+        detailRenderGeneration &+= 1
+        discardDetailWebPreview()
+        currentEditableFileURL = editableURL
+        currentRevealFileURL = revealURL
+        currentDetailLanguage = language
+        currentRenderedFormat = renderedFormat
+        currentRenderedFileURL = renderedFileURL
+        currentRenderedBaseDir = baseDirectory
+
+        detailTitleLabel.stringValue = title
+        detailMetaLabel.stringValue = meta
+        detailMetaLabel.toolTip = meta
+        detailTextView.textStorage?.setAttributedString(NSAttributedString(string: content, attributes: [
+            .font: NSFont.monospacedSystemFont(ofSize: 12.5, weight: .regular),
+            .foregroundColor: NSColor.textColor
+        ]))
+        detailTextView.isEditable = (editableURL != nil)
+        detailCopyButton.isHidden = content.isEmpty
+        detailRevealButton.isHidden = (revealURL == nil)
+        detailEmptyLabel.isHidden = true
+        detailImageView.isHidden = true
+
+        if let format = renderedFormat {
+            detailModeTabs.setLabel(format == .html ? L("网页", "Page") : L("预览", "Preview"), forSegment: 0)
+            detailModeTabs.setLabel(L("源码", "Source"), forSegment: 1)
+            detailModeTabs.selectedSegment = 0
+            detailModeTabs.isHidden = false
+            detailTextScroll.isHidden = true
+            detailSaveButton.isHidden = true
+            mountDetailWebPreview(format: format, fileURL: renderedFileURL, markdownText: content, baseDir: baseDirectory)
+        } else {
+            detailModeTabs.isHidden = true
+            detailTextScroll.isHidden = false
+            detailSaveButton.isHidden = (editableURL == nil)
+            if let language {
+                applySyntaxHighlightingAsync(text: content, language: language)
+            }
+        }
+    }
+
+    private func showDetailImage(title: String, meta: String, imageURL: URL) {
+        detailRenderGeneration &+= 1
+        discardDetailWebPreview()
+        currentEditableFileURL = nil
+        currentRevealFileURL = imageURL
+        currentDetailLanguage = nil
+        currentRenderedFormat = nil
+        currentRenderedFileURL = nil
+        currentRenderedBaseDir = nil
+        detailTitleLabel.stringValue = title
+        detailMetaLabel.stringValue = meta
+        detailModeTabs.isHidden = true
+        detailCopyButton.isHidden = true
+        detailSaveButton.isHidden = true
+        detailRevealButton.isHidden = false
+        detailEmptyLabel.isHidden = true
+        detailTextScroll.isHidden = true
+        detailImageView.image = NSImage(contentsOf: imageURL)
+        detailImageView.isHidden = false
+    }
+
+    private func updateDetailForSelectedRow() {
+        let row = tableView.selectedRow
+        guard row >= 0 else {
+            showDetailEmpty(L("在左侧选择一条记录查看详情。", "Select an item on the left."))
+            return
+        }
+
+        switch activeSubTab {
+        case .prompts:
+            guard filteredPrompts.indices.contains(row) else { return }
+            let item = filteredPrompts[row]
+            let df = DateFormatter()
+            df.dateFormat = "yyyy-MM-dd HH:mm:ss"
+            showDetailDocument(
+                title: "[\(item.product.displayName)] \(item.projectName)",
+                meta: "\(df.string(from: item.timestamp)) · \(item.sourceFileURL.path)",
+                content: item.promptText,
+                language: .markdown,
+                renderedFormat: .markdown,
+                baseDirectory: item.sourceFileURL.deletingLastPathComponent(),
+                editableURL: nil,
+                revealURL: item.sourceFileURL
+            )
+
+        case .skills:
+            guard filteredSkills.indices.contains(row) else { return }
+            let item = filteredSkills[row]
+            let content: String
+            if let md = item.skillFileURL, let text = try? String(contentsOf: md, encoding: .utf8) {
+                content = text
+            } else {
+                content = L("# \(item.name)\n\n该技能目录暂未包含 SKILL.md，点击右上角「新标签页定位」可直接浏览目录内容。",
+                            "# \(item.name)\n\nNo SKILL.md found in this folder.")
+            }
+            let linkInfo = item.isLinkedToHub
+                ? L("已软链 → ~/.agents/skills/\(item.name)", "Symlinked → ~/.agents/skills/\(item.name)")
+                : (item.symlinkDestination.map { "Symlink → \($0)" } ?? item.directoryURL.path)
+            showDetailDocument(
+                title: "\(item.name) (\(item.product.shortBadge))",
+                meta: linkInfo,
+                content: content,
+                language: .markdown,
+                renderedFormat: .markdown,
+                renderedFileURL: item.skillFileURL,
+                baseDirectory: item.directoryURL,
+                editableURL: item.skillFileURL,
+                revealURL: item.directoryURL
+            )
+
+        case .rules:
+            guard filteredRules.indices.contains(row) else { return }
+            let item = filteredRules[row]
+            let resolvedURL = item.fileURL.resolvingSymlinksInPath()
+            let content = (try? String(contentsOf: resolvedURL, encoding: .utf8))
+                ?? L("# \(item.fileName)\n\n（尚未创建，切至「源码」直接编辑并点击「保存」即可新建，或点击上方按钮软链到 ~/.agents/AGENTS.md）",
+                     "# \(item.fileName)\n\n(Not created yet. Switch to Source to edit & save, or symlink to ~/.agents/AGENTS.md.)")
+            let linkInfo = item.isLinkedToHub
+                ? L("已软链 → ~/.agents/AGENTS.md", "Symlinked → ~/.agents/AGENTS.md")
+                : item.fileURL.path
+            showDetailDocument(
+                title: "\(item.product.displayName) · \(item.fileName)",
+                meta: linkInfo,
+                content: content,
+                language: .markdown,
+                renderedFormat: .markdown,
+                renderedFileURL: item.exists ? resolvedURL : nil,
+                baseDirectory: resolvedURL.deletingLastPathComponent(),
+                editableURL: resolvedURL,
+                revealURL: item.fileURL
+            )
+
+        case .mcp:
+            guard filteredMCP.indices.contains(row) else { return }
+            let item = filteredMCP[row]
+            let editable: URL? = (item.product == .sharedHub) ? item.configFileURL : nil
+            let content: String
+            if item.product == .sharedHub, let full = try? String(contentsOf: item.configFileURL, encoding: .utf8) {
+                content = full
+            } else {
+                content = item.rawJSONPreview
+            }
+            let linkInfo = item.isConfigSymlinkedToHub
+                ? L("配置已软链 → ~/.agents/mcp.json", "Linked → ~/.agents/mcp.json")
+                : item.configFileURL.path
+            showDetailDocument(
+                title: "\(item.name) (\(item.product.shortBadge))",
+                meta: linkInfo,
+                content: content,
+                language: .json,
+                renderedFormat: nil,
+                editableURL: editable,
+                revealURL: item.configFileURL
+            )
+
+        case .artifacts:
+            guard filteredArtifacts.indices.contains(row) else { return }
+            let item = filteredArtifacts[row]
+            let meta = "\(FileItem.formattedSize(item.byteCount)) · \(FileItem.formattedDate(item.modifiedAt)) · \(item.fileURL.path)"
+            if item.isImage {
+                showDetailImage(title: item.title, meta: meta, imageURL: item.fileURL)
+            } else {
+                let text: String
+                if item.byteCount <= 512 * 1024, let s = try? String(contentsOf: item.fileURL, encoding: .utf8) {
+                    text = s
+                } else {
+                    text = L("文件较大或为二进制格式（\(FileItem.formattedSize(item.byteCount))），点击右上角「新标签页定位」查看。",
+                             "Binary or large file (\(FileItem.formattedSize(item.byteCount))). Click Reveal to open.")
+                }
+                let format = RenderedPreviewFormat(file: item.fileURL)
+                let lang = format?.sourceLanguage ?? CodeLanguage(filename: item.fileURL.lastPathComponent)
+                showDetailDocument(
+                    title: item.title,
+                    meta: meta,
+                    content: text,
+                    language: lang,
+                    renderedFormat: format,
+                    renderedFileURL: item.fileURL,
+                    baseDirectory: item.fileURL.deletingLastPathComponent(),
+                    editableURL: nil,
+                    revealURL: item.fileURL
+                )
+            }
+        }
+    }
+
+    // MARK: - NSTableViewDataSource & Delegate
+
+    func numberOfRows(in tableView: NSTableView) -> Int {
+        switch activeSubTab {
+        case .prompts:   return filteredPrompts.count
+        case .skills:    return filteredSkills.count
+        case .rules:     return filteredRules.count
+        case .mcp:       return filteredMCP.count
+        case .artifacts: return filteredArtifacts.count
+        }
+    }
+
+    func tableViewSelectionDidChange(_ notification: Notification) {
+        updateDetailForSelectedRow()
+    }
+
+    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+        guard let id = tableColumn?.identifier else { return nil }
+        let product: AgentProduct
+        let titleText: String
+        let metaText: String
+
+        switch activeSubTab {
+        case .prompts:
+            guard filteredPrompts.indices.contains(row) else { return nil }
+            let item = filteredPrompts[row]
+            product = item.product
+            titleText = item.promptText.replacingOccurrences(of: "\n", with: " ")
+            metaText = "\(item.projectName) · \(FileItem.formattedDate(item.timestamp))"
+        case .skills:
+            guard filteredSkills.indices.contains(row) else { return nil }
+            let item = filteredSkills[row]
+            product = item.product
+            titleText = item.description.isEmpty ? item.name : "\(item.name)  —  \(item.description)"
+            metaText = item.isLinkedToHub ? L("软链 → ~/.agents", "Linked → Hub") : (item.isSymlink ? L("软链接", "Symlink") : L("本地独立", "Local"))
+        case .rules:
+            guard filteredRules.indices.contains(row) else { return nil }
+            let item = filteredRules[row]
+            product = item.product
+            titleText = item.fileName
+            if item.isLinkedToHub {
+                metaText = L("软链 → ~/.agents", "Linked → Hub")
+            } else if item.exists {
+                metaText = FileItem.formattedSize(item.byteCount)
+            } else {
+                metaText = L("未创建", "Not Created")
+            }
+        case .mcp:
+            guard filteredMCP.indices.contains(row) else { return nil }
+            let item = filteredMCP[row]
+            product = item.product
+            titleText = "\(item.name)  ·  \(item.commandOrURL)"
+            metaText = item.isConfigSymlinkedToHub ? L("软链 → ~/.agents", "Linked → Hub") : item.configFileURL.lastPathComponent
+        case .artifacts:
+            guard filteredArtifacts.indices.contains(row) else { return nil }
+            let item = filteredArtifacts[row]
+            product = item.product
+            titleText = "\(item.title)  (\(item.relativeContext))"
+            metaText = "\(FileItem.formattedSize(item.byteCount)) · \(FileItem.formattedDate(item.modifiedAt))"
+        }
+
+        switch id.rawValue {
+        case "agent":
+            let cell = (tableView.makeView(withIdentifier: id, owner: self) as? NSTextField) ?? {
+                let tf = NSTextField(labelWithString: "")
+                tf.identifier = id
+                tf.font = .systemFont(ofSize: 11, weight: .semibold)
+                tf.lineBreakMode = .byTruncatingTail
+                return tf
+            }()
+            cell.stringValue = product.shortBadge
+            cell.textColor = product.tintColor
+            return cell
+
+        case "title":
+            let cell = (tableView.makeView(withIdentifier: id, owner: self) as? NSTextField) ?? {
+                let tf = NSTextField(labelWithString: "")
+                tf.identifier = id
+                tf.font = .systemFont(ofSize: 12)
+                tf.lineBreakMode = .byTruncatingTail
+                return tf
+            }()
+            cell.stringValue = titleText
+            cell.toolTip = titleText
+            return cell
+
+        case "meta":
+            let cell = (tableView.makeView(withIdentifier: id, owner: self) as? NSTextField) ?? {
+                let tf = NSTextField(labelWithString: "")
+                tf.identifier = id
+                tf.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+                tf.textColor = .secondaryLabelColor
+                tf.alignment = .right
+                tf.lineBreakMode = .byTruncatingMiddle
+                return tf
+            }()
+            cell.stringValue = metaText
+            cell.toolTip = metaText
+            return cell
+
+        default:
+            return nil
+        }
+    }
+}

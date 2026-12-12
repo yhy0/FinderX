@@ -54,6 +54,7 @@ final class StartupItemsView: NSView, NSTableViewDataSource, NSTableViewDelegate
     private let tableCard = SpaceRoundedCardView(cornerRadius: 10, showsBorder: true)
     private let scrollView = NSScrollView()
     private let tableView = ContextMenuTableView()
+    private let pathFooterBar = SpacePathFooterBar()
     private let statusOverlay = NSTextField(labelWithString: "")
 
     private var allItems: [StartupItem] = []
@@ -167,6 +168,7 @@ final class StartupItemsView: NSView, NSTableViewDataSource, NSTableViewDelegate
         statusOverlay.translatesAutoresizingMaskIntoConstraints = false
 
         tableCard.addSubview(scrollView)
+        tableCard.addSubview(pathFooterBar)
         tableCard.addSubview(statusOverlay)
         tableCard.translatesAutoresizingMaskIntoConstraints = false
 
@@ -191,7 +193,11 @@ final class StartupItemsView: NSView, NSTableViewDataSource, NSTableViewDelegate
             scrollView.topAnchor.constraint(equalTo: tableCard.topAnchor),
             scrollView.leadingAnchor.constraint(equalTo: tableCard.leadingAnchor),
             scrollView.trailingAnchor.constraint(equalTo: tableCard.trailingAnchor),
-            scrollView.bottomAnchor.constraint(equalTo: tableCard.bottomAnchor),
+            scrollView.bottomAnchor.constraint(equalTo: pathFooterBar.topAnchor),
+
+            pathFooterBar.leadingAnchor.constraint(equalTo: tableCard.leadingAnchor),
+            pathFooterBar.trailingAnchor.constraint(equalTo: tableCard.trailingAnchor),
+            pathFooterBar.bottomAnchor.constraint(equalTo: tableCard.bottomAnchor),
 
             statusOverlay.centerXAnchor.constraint(equalTo: tableCard.centerXAnchor),
             statusOverlay.centerYAnchor.constraint(equalTo: tableCard.centerYAnchor),
@@ -279,6 +285,16 @@ final class StartupItemsView: NSView, NSTableViewDataSource, NSTableViewDelegate
         }
         tableView.reloadData()
         updateActionBar()
+        updatePathFooter()
+    }
+
+    private func updatePathFooter() {
+        let row = tableView.selectedRow
+        if visibleItems.indices.contains(row) {
+            pathFooterBar.setURL(visibleItems[row].itemURL)
+        } else {
+            pathFooterBar.setPath(nil)
+        }
     }
 
     private func updateActionBar() {
@@ -591,6 +607,10 @@ final class StartupItemsView: NSView, NSTableViewDataSource, NSTableViewDelegate
         visibleItems.count
     }
 
+    func tableViewSelectionDidChange(_ notification: Notification) {
+        updatePathFooter()
+    }
+
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         guard visibleItems.indices.contains(row), let colID = tableColumn?.identifier.rawValue else {
             return nil
@@ -605,9 +625,7 @@ final class StartupItemsView: NSView, NSTableViewDataSource, NSTableViewDelegate
             cell.checkbox.action = #selector(rowCheckClicked(_:))
             cell.checkbox.isEnabled = item.canDeleteFile
             cell.checkbox.state = checkedIDs.contains(item.id) ? .on : .off
-            cell.checkbox.toolTip = item.canDeleteFile
-                ? L("勾选后可移到废纸篓", "Select to move to Trash")
-                : L("应用内嵌启动项随宿主应用一并管理", "Embedded inside host app bundle")
+            cell.checkbox.toolTip = nil
             return cell
 
         case "name":
@@ -623,7 +641,7 @@ final class StartupItemsView: NSView, NSTableViewDataSource, NSTableViewDelegate
                 c.identifier = id
                 return c
             }()
-            cell.configure(text: item.scope.title, color: item.scope.badgeColor, tooltip: item.itemURL.path)
+            cell.configure(text: item.scope.title, color: item.scope.badgeColor, tooltip: nil)
             return cell
 
         case "trigger":
@@ -631,7 +649,7 @@ final class StartupItemsView: NSView, NSTableViewDataSource, NSTableViewDelegate
             let cell = (tableView.makeView(withIdentifier: id, owner: nil) as? StartupTextCell) ?? StartupTextCell(identifier: id)
             cell.label.stringValue = item.triggerSummary
             cell.label.textColor = .secondaryLabelColor
-            cell.toolTip = item.triggerSummary
+            cell.toolTip = nil
             return cell
 
         case "target":
@@ -640,7 +658,7 @@ final class StartupItemsView: NSView, NSTableViewDataSource, NSTableViewDelegate
             cell.label.stringValue = item.commandSummary
             cell.label.font = .monospacedSystemFont(ofSize: max(10.5, AppSettings.shared.fontSize - 1.5), weight: .regular)
             cell.label.textColor = item.state.isBroken ? .systemRed : .secondaryLabelColor
-            cell.toolTip = L("执行命令：\(item.commandSummary)\n配置文件：\(item.itemURL.path)", "Command: \(item.commandSummary)\nConfig: \(item.itemURL.path)")
+            cell.toolTip = nil
             return cell
 
         case "status":
@@ -650,12 +668,7 @@ final class StartupItemsView: NSView, NSTableViewDataSource, NSTableViewDelegate
                 c.identifier = id
                 return c
             }()
-            let tooltip: String? = switch item.state {
-            case .running(let pid, _): "PID: \(pid)"
-            case .broken: L("目标可执行程序已不存在，建议清理此残留启动项", "Target executable no longer exists; safe to clean up")
-            default: item.itemURL.path
-            }
-            cell.configure(text: item.state.badgeText, color: item.state.badgeColor, tooltip: tooltip)
+            cell.configure(text: item.state.badgeText, color: item.state.badgeColor, tooltip: nil)
             return cell
 
         case "toggle":
@@ -799,6 +812,6 @@ private final class StartupNameCell: NSTableCellView {
         iconView.contentTintColor = item.state.isBroken ? .systemRed : nil
         primaryLabel.stringValue = item.displayName
         secondaryLabel.stringValue = item.label
-        toolTip = "\(item.displayName)\n\(item.label)\n\(item.itemURL.path)"
+        toolTip = nil
     }
 }

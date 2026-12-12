@@ -59,6 +59,8 @@ final class ClipboardDatabase: @unchecked Sendable {
         var handle: OpaquePointer?
         let flags = SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX
         guard sqlite3_open_v2(databaseURL.path, &handle, flags, nil) == SQLITE_OK, let handle else {
+            let errMsg = handle.flatMap { sqlite3_errmsg($0) }.map { String(cString: $0) } ?? "unknown"
+            DebugLog.error("Clipboard", "Failed to open SQLite DB at \(databaseURL.path): \(errMsg)")
             if let handle { sqlite3_close(handle) }
             return
         }
@@ -169,6 +171,7 @@ final class ClipboardDatabase: @unchecked Sendable {
                         filePath = dest.path
                         savedFilePath = dest.path
                     } catch {
+                        DebugLog.error("Clipboard", "Failed to write blob \(dest.lastPathComponent): \(error.localizedDescription)")
                         return nil
                     }
                 } else {

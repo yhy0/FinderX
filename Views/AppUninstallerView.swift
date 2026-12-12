@@ -5,7 +5,7 @@ import QuartzCore
 // MARK: - App Uninstaller View (Pearcleaner & Mole Inspired)
 
 @MainActor
-final class AppUninstallerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
+final class AppUninstallerView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSSplitViewDelegate {
     var onOpenInNewTab: ((URL, [URL]) -> Void)?
     var onTrashCompleted: ((String) -> Void)?
 
@@ -25,6 +25,7 @@ final class AppUninstallerView: NSView, NSTableViewDataSource, NSTableViewDelega
     private let rightSeparator = NSBox()
     private let rightScroll = NSScrollView()
     private let assocTable = NSTableView()
+    private let pathFooterBar = SpacePathFooterBar()
     private let rightEmptyLabel = NSTextField(wrappingLabelWithString: "")
     private let loadingLabel = NSTextField(labelWithString: "")
 
@@ -46,9 +47,23 @@ final class AppUninstallerView: NSView, NSTableViewDataSource, NSTableViewDelega
 
     required init?(coder: NSCoder) { nil }
 
+    private var hasAppliedInitialSplit = false
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window != nil {
+            DispatchQueue.main.async { [weak self] in
+                self?.ensureBalancedSplitIfNeeded()
+            }
+        }
+    }
+
     func ensureLoaded() {
         if !hasLoadedOnce && scanControl == nil {
             rescan()
+        }
+        DispatchQueue.main.async { [weak self] in
+            self?.ensureBalancedSplitIfNeeded()
         }
     }
 
@@ -61,6 +76,8 @@ final class AppUninstallerView: NSView, NSTableViewDataSource, NSTableViewDelega
             loadingLabel.isHidden = false
         }
         updateAppsColumnHeader(done: 0, total: 0, scanning: true)
+        let startedAt = ProcessInfo.processInfo.systemUptime
+        let startMemMB = DebugLog.isEnabled ? DebugLog.currentFootprintMB() : 0
         AppUninstallerScanner.scanInstalledApps(control: control, progress: { [weak self] done, total, partialApps in
             guard let self, self.scanControl === control else { return }
             self.updateAppsColumnHeader(done: done, total: total, scanning: true)
@@ -80,6 +97,11 @@ final class AppUninstallerView: NSView, NSTableViewDataSource, NSTableViewDelega
             self.hasLoadedOnce = true
             self.loadingLabel.isHidden = true
             self.allApps = apps
+            if DebugLog.isEnabled {
+                let elapsedMs = Int((ProcessInfo.processInfo.systemUptime - startedAt) * 1000)
+                let endMemMB = DebugLog.currentFootprintMB()
+                DebugLog.info("AppUninstaller", "Scanned installed apps: count=\(apps.count), elapsed=\(elapsedMs)ms, mem=\(DebugLog.formatMemDelta(startMB: startMemMB, endMB: endMemMB))")
+            }
             self.updateAppsColumnHeader(done: apps.count, total: apps.count, scanning: false)
             self.applyFilter(preservingSelection: true)
             if let pending = self.pendingFocusAppURL {
@@ -210,15 +232,8 @@ final class AppUninstallerView: NSView, NSTableViewDataSource, NSTableViewDelega
         }
 
         appIconView.image = NSWorkspace.shared.icon(forFile: app.url.path)
-        let verStr = app.version.map { " v\($0)" } ?? ""
-        appTitleLabel.stringValue = "\(app.name)\(verStr)  ·  \(FileItem.formattedSize(app.totalBytes))"
         let assocCount = max(0, app.associatedItems.count - 1)
-        let bid = app.bundleID ?? app.url.path
-        appMetaLabel.stringValue = L(
-            "\(bid) · 本体 \(FileItem.formattedSize(app.appBytes)) + \(assocCount) 项关联数据 (\(FileItem.formattedSize(app.associatedBytes)))",
-            "\(bid) · App \(FileItem.formattedSize(app.appBytes)) + \(assocCount) related (\(FileItem.formattedSize(app.associatedBytes)))"
-        )
-        appMetaLabel.toolTip = app.url.path
+        appMetaLabel.toolTip = nil
 
         selectAllBtn.isHidden = false
         selectLeftoversOnlyBtn.isHidden = (assocCount == 0)
@@ -228,12 +243,53 @@ final class AppUninstallerView: NSView, NSTableViewDataSource, NSTableViewDelega
         rightEmptyLabel.isHidden = true
         assocTable.reloadData()
         updateUninstallButton()
+        updatePathFooter()
+    }
+
+    private func updatePathFooter() {
+        guard let app = selectedApp else {
+            pathFooterBar.setPath(nil)
+            return
+        }
+        let row = assocTable.selectedRow
+        if app.associatedItems.indices.contains(row) {
+            pathFooterBar.setURL(app.associatedItems[row].url)
+        } else {
+            pathFooterBar.setURL(app.url)
+        }
     }
 
     private func updateUninstallButton() {
         guard let app = selectedApp else { return }
         let checked = app.associatedItems.filter { checkedItemIDs.contains($0.id) }
         let totalBytes = checked.reduce(Int64(0)) { $0 + $1.bytes }
+        let verStr = app.version.map { " v\($0)" } ?? ""
+        let bid = app.bundleID ?? app.url.lastPathComponent
+        let checkedBundleBytes = checked.filter { $0.category == .appBundle }.reduce(Int64(0)) { $0 + $1.bytes }
+        let checkedAssoc = checked.filter { $0.category != .appBundle }
+        let checkedAssocBytes = checkedAssoc.reduce(Int64(0)) { $0 + $1.bytes }
+
+        if checked.isEmpty {
+            appTitleLabel.stringValue = "\(app.name)\(verStr)  ·  \(L("未勾选", "None Selected"))"
+            appMetaLabel.stringValue = L(
+                "\(bid) · 未勾选任何项（共 \(app.associatedItems.count) 项）",
+                "\(bid) · 0 of \(app.associatedItems.count) selected"
+            )
+        } else {
+            appTitleLabel.stringValue = "\(app.name)\(verStr)  ·  \(L("已选", "Selected")) \(FileItem.formattedSize(totalBytes))"
+            if checkedBundleBytes > 0 {
+                appMetaLabel.stringValue = L(
+                    "\(bid) · 已选本体 \(FileItem.formattedSize(checkedBundleBytes)) + \(checkedAssoc.count) 项关联数据 (\(FileItem.formattedSize(checkedAssocBytes)))",
+                    "\(bid) · Selected App \(FileItem.formattedSize(checkedBundleBytes)) + \(checkedAssoc.count) related (\(FileItem.formattedSize(checkedAssocBytes)))"
+                )
+            } else {
+                appMetaLabel.stringValue = L(
+                    "\(bid) · 已选 \(checkedAssoc.count) 项关联数据 (\(FileItem.formattedSize(checkedAssocBytes)))",
+                    "\(bid) · \(checkedAssoc.count) related selected (\(FileItem.formattedSize(checkedAssocBytes)))"
+                )
+            }
+        }
+
         uninstallBtn.isEnabled = !checked.isEmpty
         if checked.isEmpty {
             uninstallBtn.title = L("移到废纸篓", "Move to Trash")
@@ -401,6 +457,7 @@ final class AppUninstallerView: NSView, NSTableViewDataSource, NSTableViewDelega
         rightCard.addSubview(headerContainer)
         rightCard.addSubview(rightSeparator)
         rightCard.addSubview(rightScroll)
+        rightCard.addSubview(pathFooterBar)
         rightCard.addSubview(rightEmptyLabel)
 
         NSLayoutConstraint.activate([
@@ -416,7 +473,11 @@ final class AppUninstallerView: NSView, NSTableViewDataSource, NSTableViewDelega
             rightScroll.topAnchor.constraint(equalTo: rightSeparator.bottomAnchor),
             rightScroll.leadingAnchor.constraint(equalTo: rightCard.leadingAnchor),
             rightScroll.trailingAnchor.constraint(equalTo: rightCard.trailingAnchor),
-            rightScroll.bottomAnchor.constraint(equalTo: rightCard.bottomAnchor),
+            rightScroll.bottomAnchor.constraint(equalTo: pathFooterBar.topAnchor),
+
+            pathFooterBar.leadingAnchor.constraint(equalTo: rightCard.leadingAnchor),
+            pathFooterBar.trailingAnchor.constraint(equalTo: rightCard.trailingAnchor),
+            pathFooterBar.bottomAnchor.constraint(equalTo: rightCard.bottomAnchor),
 
             rightEmptyLabel.centerXAnchor.constraint(equalTo: rightCard.centerXAnchor),
             rightEmptyLabel.centerYAnchor.constraint(equalTo: rightCard.centerYAnchor),
@@ -424,8 +485,12 @@ final class AppUninstallerView: NSView, NSTableViewDataSource, NSTableViewDelega
             rightEmptyLabel.trailingAnchor.constraint(lessThanOrEqualTo: rightCard.trailingAnchor, constant: -24)
         ])
 
+        leftCard.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        rightCard.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
         splitView.isVertical = true
         splitView.dividerStyle = .thin
+        splitView.delegate = self
         splitView.addArrangedSubview(leftCard)
         splitView.addArrangedSubview(rightCard)
         splitView.setHoldingPriority(.defaultLow, forSubviewAt: 0)
@@ -445,10 +510,35 @@ final class AppUninstallerView: NSView, NSTableViewDataSource, NSTableViewDelega
 
     override func layout() {
         super.layout()
+        ensureBalancedSplitIfNeeded()
+    }
+
+    private func ensureBalancedSplitIfNeeded() {
         let w = splitView.bounds.width
-        if w > 300 && (leftCard.frame.width < 180 || leftCard.frame.width > w - 260) {
+        guard w > 300 else { return }
+        if !hasAppliedInitialSplit || leftCard.isHidden || splitView.isSubviewCollapsed(leftCard) || leftCard.frame.width < 180 || leftCard.frame.width > w - 260 {
+            hasAppliedInitialSplit = true
+            leftCard.isHidden = false
             splitView.setPosition(round(w * 0.36), ofDividerAt: 0)
         }
+    }
+
+    // MARK: - NSSplitViewDelegate
+
+    func splitView(_ splitView: NSSplitView, canCollapseSubview subview: NSView) -> Bool {
+        false
+    }
+
+    nonisolated func splitView(_ splitView: NSSplitView, shouldCollapseSubview subview: NSView, forDoubleClickOnDividerAt dividerIndex: Int) -> Bool {
+        false
+    }
+
+    func splitView(_ splitView: NSSplitView, constrainMinCoordinate proposedMinimumPosition: CGFloat, ofSubviewAt dividerIndex: Int) -> CGFloat {
+        200
+    }
+
+    func splitView(_ splitView: NSSplitView, constrainMaxCoordinate proposedMaximumPosition: CGFloat, ofSubviewAt dividerIndex: Int) -> CGFloat {
+        max(220, splitView.bounds.width - 300)
     }
 
     // MARK: - Actions
@@ -526,6 +616,7 @@ final class AppUninstallerView: NSView, NSTableViewDataSource, NSTableViewDelega
             }
             let batch = targets.map { AlertPresenter.TrashBatchItem(id: $0.id, url: $0.url, bytes: $0.bytes) }
             let outcome = AlertPresenter.moveBatchToTrash(batch, in: self.window)
+            DebugLog.info("AppUninstaller", "\(includesBundle ? "Uninstall" : "Clean") app=\(app.name) requested=\(targets.count) removed=\(outcome.removedIDs.count) bytes=\(outcome.removedBytes)")
             if includesBundle && outcome.removedIDs.contains(app.id) {
                 self.allApps.removeAll { $0.id == app.id }
                 self.selectedApp = nil
@@ -553,8 +644,12 @@ final class AppUninstallerView: NSView, NSTableViewDataSource, NSTableViewDelega
     }
 
     func tableViewSelectionDidChange(_ notification: Notification) {
-        guard let tv = notification.object as? NSTableView, tv === appsTable else { return }
-        selectAppRow(appsTable.selectedRow)
+        guard let tv = notification.object as? NSTableView else { return }
+        if tv === appsTable {
+            selectAppRow(appsTable.selectedRow)
+        } else if tv === assocTable {
+            updatePathFooter()
+        }
     }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
@@ -591,7 +686,7 @@ final class AppUninstallerView: NSView, NSTableViewDataSource, NSTableViewDelega
                 cell.imageView?.image = NSWorkspace.shared.icon(forFile: app.url.path)
                 let extra = max(0, app.associatedItems.count - 1)
                 cell.textField?.stringValue = extra > 0 ? "\(app.name)  (\(extra))" : app.name
-                cell.toolTip = "\(app.url.path)\n\(app.bundleID ?? "")"
+                cell.toolTip = nil
                 return cell
             } else {
                 let tf = (tableView.makeView(withIdentifier: id, owner: self) as? NSTextField) ?? NSTextField(labelWithString: "")
@@ -653,7 +748,7 @@ final class AppUninstallerView: NSView, NSTableViewDataSource, NSTableViewDelega
             }()
             cell.imageView?.image = NSWorkspace.shared.icon(forFile: item.url.path)
             cell.textField?.stringValue = item.url.lastPathComponent
-            cell.toolTip = item.url.path
+            cell.toolTip = nil
             return cell
 
         case "assocCat":
@@ -667,7 +762,7 @@ final class AppUninstallerView: NSView, NSTableViewDataSource, NSTableViewDelega
             case .launchAgents: color = .systemPurple
             default: color = .systemTeal
             }
-            badge.configure(text: item.category.title, color: color, tooltip: item.url.path)
+            badge.configure(text: item.category.title, color: color, tooltip: nil)
             return badge
 
         case "assocSize":

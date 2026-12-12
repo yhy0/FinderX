@@ -234,9 +234,15 @@ enum StartupItemsScanner {
     // MARK: - 启用 / 停用控制
 
     static func setEnabled(_ item: StartupItem, enabled: Bool) throws {
+        DebugLog.info("StartupItems", "Setting label=\(item.label) scope=\(item.scope) enabled=\(enabled)")
         let uid = getuid()
         if item.scope == .systemDaemon || (item.scope == .appEmbedded && item.itemURL.path.contains("/LaunchDaemons/")) {
-            try toggleSystemDaemonWithAdmin(item: item, enabled: enabled)
+            do {
+                try toggleSystemDaemonWithAdmin(item: item, enabled: enabled)
+            } catch {
+                DebugLog.error("StartupItems", "Admin toggle failed label=\(item.label) err=\(error.localizedDescription)")
+                throw error
+            }
             return
         }
 
@@ -256,6 +262,7 @@ enum StartupItemsScanner {
                 _ = runCommand("/bin/launchctl", arguments: ["bootout", serviceTarget])
                 let dis = runCommand("/bin/launchctl", arguments: ["disable", serviceTarget])
                 if dis.exitCode != 0 {
+                    DebugLog.error("StartupItems", "launchctl disable failed label=\(item.label) code=\(dis.exitCode) stderr=\(dis.stderr)")
                     throw NSError(
                         domain: "FinderX.StartupItems",
                         code: Int(dis.exitCode),
@@ -271,6 +278,7 @@ enum StartupItemsScanner {
                 _ = runCommand("/bin/launchctl", arguments: ["kill", "SIGTERM", serviceTarget])
             }
             if res.exitCode != 0 {
+                DebugLog.warn("StartupItems", "launchctl \(action) embedded item failed label=\(item.label) code=\(res.exitCode) stderr=\(res.stderr)")
                 throw NSError(
                     domain: "FinderX.StartupItems",
                     code: Int(res.exitCode),
@@ -315,6 +323,7 @@ enum StartupItemsScanner {
             removedCount += adminItems.count
         }
 
+        DebugLog.info("StartupItems", "Moved \(removedCount) startup item(s) to Trash (normal=\(normalItems.count), admin=\(adminItems.count))")
         return removedCount
     }
 
