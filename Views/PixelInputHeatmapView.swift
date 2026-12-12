@@ -26,6 +26,9 @@ final class PixelInputHeatmapView: NSView {
     private let permissionButton = SpacePillButton(title: L("开启键鼠监听权限", "Enable Input Permission"), symbol: "lock.open", tone: .accent)
     private let resetTodayButton = SpacePillButton(title: L("重置今日", "Reset Today"), symbol: "arrow.counterclockwise", tone: .subtle)
 
+    // Secure Input lock warning banner
+    private let secureInputBanner = SecureInputWarningBanner()
+
     // Summary cards
     private let keystrokesCard = InputMetricCard(title: L("按键总次数", "Keystrokes"))
     private let clicksCard = InputMetricCard(title: L("鼠标点击", "Mouse Clicks"))
@@ -102,6 +105,7 @@ final class PixelInputHeatmapView: NSView {
         rootStack.orientation = .vertical
         rootStack.alignment = .leading
         rootStack.spacing = 12
+        rootStack.detachesHiddenViews = true
         rootStack.edgeInsets = NSEdgeInsets(top: 4, left: 0, bottom: 20, right: 4)
         rootStack.translatesAutoresizingMaskIntoConstraints = false
         documentView.addSubview(rootStack)
@@ -124,6 +128,14 @@ final class PixelInputHeatmapView: NSView {
         let toolbar = buildToolbar()
         rootStack.addArrangedSubview(toolbar)
         toolbar.widthAnchor.constraint(equalTo: rootStack.widthAnchor).isActive = true
+
+        // 1b. Secure Input Warning Banner (visible only when macOS Secure Input is locked)
+        secureInputBanner.isHidden = true
+        secureInputBanner.onRecheck = { [weak self] in
+            self?.recheckSecureInputClicked()
+        }
+        rootStack.addArrangedSubview(secureInputBanner)
+        secureInputBanner.widthAnchor.constraint(equalTo: rootStack.widthAnchor).isActive = true
 
         // 2. 4 Summary Metric Cards
         let metricsRow = NSStackView(views: [keystrokesCard, clicksCard, scrollCard, distanceCard])
@@ -370,6 +382,14 @@ final class PixelInputHeatmapView: NSView {
             permissionBadge.stringValue = L("需要辅助功能 / 输入监控权限以统计全局按键", "Grant Accessibility / Input Monitoring for global keystrokes")
         }
 
+        // Secure Input lock warning banner
+        if let lock = snapshot.secureInputLock {
+            secureInputBanner.update(lock: lock)
+            secureInputBanner.isHidden = false
+        } else {
+            secureInputBanner.isHidden = true
+        }
+
         // Top Key info
         let sortedKeys = agg.keyCodeCounts.sorted { $0.value > $1.value }
         let topKeySummary: String
@@ -580,6 +600,10 @@ final class PixelInputHeatmapView: NSView {
         GlobalInputStatsService.shared.resetTodayStats()
     }
 
+    private func recheckSecureInputClicked() {
+        GlobalInputStatsService.shared.refreshStatus()
+    }
+
     static func formatCount(_ count: Int) -> String {
         if count >= 10_000 {
             return String(format: "%.1fk", Double(count) / 1000.0)
@@ -603,6 +627,115 @@ final class PixelInputHeatmapView: NSView {
             return String(format: "%.2f km", meters / 1000.0)
         }
         return String(format: "%.1f m", meters)
+    }
+}
+
+// MARK: - Secure Input Warning Banner
+
+@MainActor
+private final class SecureInputWarningBanner: NSView {
+    var onRecheck: (() -> Void)?
+
+    private let iconView = NSImageView()
+    private let titleLabel = NSTextField(labelWithString: "")
+    private let detailLabel = NSTextField(wrappingLabelWithString: "")
+    private let recheckButton = SpacePillButton(title: L("重新检测", "Re-check"), symbol: "arrow.clockwise", tone: .subtle)
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.cornerRadius = 10
+        layer?.borderWidth = 1
+
+        if let img = NSImage(systemSymbolName: "lock.shield.fill", accessibilityDescription: nil) {
+            let cfg = NSImage.SymbolConfiguration(pointSize: 16, weight: .semibold)
+            iconView.image = img.withSymbolConfiguration(cfg)
+            iconView.contentTintColor = .systemOrange
+        }
+        iconView.setContentHuggingPriority(.required, for: .horizontal)
+        iconView.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        titleLabel.font = .systemFont(ofSize: 12, weight: .semibold)
+        titleLabel.textColor = .labelColor
+        titleLabel.lineBreakMode = .byTruncatingTail
+
+        detailLabel.font = .systemFont(ofSize: 11)
+        detailLabel.textColor = .secondaryLabelColor
+        detailLabel.maximumNumberOfLines = 3
+
+        let textStack = NSStackView(views: [titleLabel, detailLabel])
+        textStack.orientation = .vertical
+        textStack.alignment = .leading
+        textStack.spacing = 3
+        textStack.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        textStack.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        recheckButton.target = self
+        recheckButton.action = #selector(recheckTapped)
+        recheckButton.setContentHuggingPriority(.required, for: .horizontal)
+        recheckButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        let row = NSStackView(views: [iconView, textStack, recheckButton])
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 10
+        row.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(row)
+
+        NSLayoutConstraint.activate([
+            row.topAnchor.constraint(equalTo: topAnchor, constant: 10),
+            row.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -10),
+            row.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
+            row.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12)
+        ])
+        updateColors()
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    func update(lock: SecureInputLockInfo) {
+        if lock.isLoginWindow {
+            titleLabel.stringValue = L(
+                "系统安全输入已锁定（loginwindow）· 普通按键暂不可统计",
+                "macOS Secure Input Locked (loginwindow) · Normal Keystrokes Paused"
+            )
+            detailLabel.stringValue = L(
+                "macOS 锁屏/解锁后 loginwindow 未释放安全输入锁，系统会拦截所有普通按键（修饰键与鼠标不受影响）。按 ⌃⌘Q 锁屏再解锁一次即可恢复。",
+                "macOS loginwindow did not release Secure Input after unlock, blocking normal keyDown events (modifiers & mouse still work). Press ⌃⌘Q to lock and unlock once to recover."
+            )
+        } else {
+            let procLabel: String
+            if let pid = lock.pid {
+                procLabel = "\(lock.displayProcessName), PID \(pid)"
+            } else {
+                procLabel = lock.displayProcessName
+            }
+            titleLabel.stringValue = L(
+                "系统安全输入已锁定（\(procLabel)）· 普通按键暂不可统计",
+                "macOS Secure Input Locked (\(procLabel)) · Normal Keystrokes Paused"
+            )
+            detailLabel.stringValue = L(
+                "该进程开启了系统级「安全键盘输入」，macOS 会阻止普通按键被统计。请退出密码输入框、关闭该应用的「安全键盘输入」选项，或重启该应用后恢复。",
+                "This process enabled macOS Secure Keyboard Entry, blocking normal keystroke counting. Leave the password field, disable Secure Keyboard Entry in that app, or relaunch it to recover."
+            )
+        }
+    }
+
+    @objc private func recheckTapped() {
+        onRecheck?()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateColors()
+    }
+
+    private func updateColors() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            layer?.backgroundColor = NSColor.systemOrange.withAlphaComponent(isDark ? 0.14 : 0.10).cgColor
+            layer?.borderColor = NSColor.systemOrange.withAlphaComponent(isDark ? 0.45 : 0.40).cgColor
+        }
     }
 }
 
