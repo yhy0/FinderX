@@ -42,6 +42,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "unknown"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "unknown"
+        DebugLog.info("Lifecycle", "Finder X launched (v\(ver) build=\(build), macOS \(ProcessInfo.processInfo.operatingSystemVersionString))")
+        DebugLog.syncRuntimeMonitoring()
         NotificationCenter.default.addObserver(
             self, selector: #selector(settingsDidChange), name: .appSettingsDidChange, object: nil
         )
@@ -62,6 +66,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             self?.openFinderMenuPane(directory: directory, selecting: selection)
         }
         FinderRightClickMenu.shared.refresh()
+        FileDialogCompanionService.shared.syncRunningState()
         DesktopWidgetsController.shared.onOpenSpaceCleanup = { [weak self] url in
             guard let self else { return }
             self.showMainWorkspace()
@@ -75,10 +80,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             _ = self?.openFinderMenuPane(directory: dir, selecting: sel)
         }
         syncClipboardRuntime()
+        GlobalInputStatsService.shared.syncRunningState()
+        LLMQuotaService.shared.syncRunningState()
         SystemMonitorService.shared.activateSavedFanControlIfNeeded()
         updateStatusItemVisibility()
         AppUpdater.shared.start()
         installMemoryPressureResponder()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+            PermissionManager.checkAndPromptIfStaleAfterUpgrade()
+        }
     }
 
     private func installMemoryPressureResponder() {
@@ -117,7 +127,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     private var hasActiveBackgroundCapability: Bool {
         let s = AppSettings.shared
-        return s.clipboardEnabled || s.desktopWidgetsEnabled || s.showMenuBarIcon || s.replacesFinderContextMenu
+        return s.clipboardEnabled || s.desktopWidgetsEnabled || s.showPixelPet || s.showMenuBarIcon || s.replacesFinderContextMenu || s.fileDialogCompanionEnabled
     }
 
     private func isLaunchedAsLoginItemEvent() -> Bool {
@@ -147,6 +157,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         applyAppearance()
         updateStatusItemVisibility()
         syncClipboardRuntime()
+        GlobalInputStatsService.shared.syncRunningState()
+        LLMQuotaService.shared.syncRunningState()
+        FileDialogCompanionService.shared.syncRunningState()
+        DebugLog.syncRuntimeMonitoring()
         if AppSettings.shared.language != appliedMenuLanguage {
             appliedMenuLanguage = AppSettings.shared.language
             setupMainMenu()
@@ -209,7 +223,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     func applicationDidBecomeActive(_ notification: Notification) {
         backgroundReclaimWork?.cancel()
         backgroundReclaimWork = nil
+        PermissionManager.recordGrantedPermissionsSnapshot()
         FinderRightClickMenu.shared.refresh()
+        FileDialogCompanionService.shared.syncRunningState()
         AppUpdater.shared.checkIfDue()
     }
 
@@ -229,15 +245,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        DebugLog.info("Lifecycle", "Finder X terminating")
+        DebugLog.stopRuntimeMonitoring()
         mainWindowController?.tabHostVC.persistSession()
         if let statusItem {
             NSStatusBar.system.removeStatusItem(statusItem)
             self.statusItem = nil
         }
+        DesktopWidgetsController.shared.hideAll(restoreDesktopIconsSync: true)
         ClipboardMonitorService.shared.stopListening()
+        GlobalInputStatsService.shared.shutdownForTermination()
+        LLMQuotaService.shared.stop()
         GlobalHotKeyService.shared.shutdown()
         FinderRightClickMenu.shared.stop()
-        DesktopWidgetsController.shared.hideAll(restoreDesktopIconsSync: true)
+        FileDialogCompanionService.shared.stop()
         AppUpdater.shared.shutdown()
         memoryPressureSource?.cancel()
         memoryPressureSource = nil
@@ -245,9 +266,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         !AppSettings.shared.replacesFinderContextMenu
+            && !AppSettings.shared.fileDialogCompanionEnabled
             && !AppSettings.shared.showMenuBarIcon
             && !AppSettings.shared.desktopWidgetsEnabled
+            && !AppSettings.shared.showPixelPet
             && !AppSettings.shared.clipboardEnabled
+    }
+
+    /// Returns all currently open directory URLs in Finder X (active pane first, then workspace/folder tabs and single-pane windows).
+    func openWorkspaceDirectoryURLs() -> [URL] {
+        var result: [URL] = []
+        var seen = Set<String>()
+        func append(_ url: URL) {
+            let std = url.standardizedFileURL
+            if seen.insert(std.path).inserted {
+                result.append(std)
+            }
+        }
+        if let tabHost = mainWindowController?.tabHostVC {
+            for url in tabHost.allOpenDirectoryURLs() {
+                append(url)
+            }
+        }
+        for single in singlePaneWindows {
+            append(single.pane.currentDirectory)
+        }
+        return result
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -334,6 +378,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         widgetsToggle.state = AppSettings.shared.desktopWidgetsEnabled ? .on : .off
         menu.addItem(widgetsToggle)
 
+        let petToggle = NSMenuItem(title: L("显示像素桌宠", "Show Pixel Pet"), action: #selector(menuTogglePixelPet), keyEquivalent: "")
+        petToggle.target = self
+        petToggle.state = AppSettings.shared.showPixelPet ? .on : .off
+        menu.addItem(petToggle)
+
         menu.addItem(.separator())
 
         let settings = NSMenuItem(title: L("设置…", "Settings…"), action: #selector(menuOpenSettings), keyEquivalent: "")
@@ -358,6 +407,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     @objc private func menuToggleDesktopWidgets() {
         AppSettings.shared.desktopWidgetsEnabled.toggle()
+    }
+
+    @objc private func menuTogglePixelPet() {
+        AppSettings.shared.showPixelPet.toggle()
     }
 
     @objc private func menuToggleClipboardDrawer() {

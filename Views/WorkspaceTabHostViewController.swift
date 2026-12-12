@@ -323,7 +323,7 @@ final class WorkspaceTabHostViewController: NSViewController {
 
         var symbol: String {
             switch self {
-            case .space: return "chart.bar.xaxis"
+            case .space: return "sparkles"
             case .workspace: return "rectangle.split.2x2"
             case .folder: return "folder.fill"
             }
@@ -369,10 +369,8 @@ final class WorkspaceTabHostViewController: NSViewController {
                 return custom
             }
             switch kind {
-            case .space(let vc):
-                let dir = vc.currentDirectory
-                let name = dir.path == "/" ? "Macintosh HD" : dir.lastPathComponent
-                return L("空间与清理 · \(name)", "Space & Cleanup · \(name)")
+            case .space:
+                return "Finder X"
             case .workspace:
                 return defaultNumber <= 1
                     ? L("工作区", "Workspace")
@@ -453,6 +451,35 @@ final class WorkspaceTabHostViewController: NSViewController {
         activeEntry.displayTitle
     }
 
+    /// Returns all currently open directory URLs across the active pane, active workspace, and other tabs (deduplicated, active first).
+    func allOpenDirectoryURLs() -> [URL] {
+        var result: [URL] = []
+        var seen = Set<String>()
+        func append(_ url: URL) {
+            let std = url.standardizedFileURL
+            if seen.insert(std.path).inserted {
+                result.append(std)
+            }
+        }
+        append(activeFilePane.currentDirectory)
+        for pane in activeWorkspaceGrid.panes {
+            append(pane.currentDirectory)
+        }
+        for entry in tabs {
+            switch entry.kind {
+            case .workspace(let grid):
+                for pane in grid.panes {
+                    append(pane.currentDirectory)
+                }
+            case .folder(let pane):
+                append(pane.currentDirectory)
+            case .space:
+                break
+            }
+        }
+        return result
+    }
+
     var onTabChanged: (() -> Void)?
     var onSpaceSelectionChanged: (() -> Void)?
     var onSpaceDirectoryChanged: ((URL) -> Void)?
@@ -501,7 +528,7 @@ final class WorkspaceTabHostViewController: NSViewController {
 
     override func viewDidLayout() {
         super.viewDidLayout()
-        positionActiveIndicator(animated: false)
+        positionActiveIndicator(animated: false, forceStripLayout: false)
     }
 
     deinit {
@@ -1222,9 +1249,9 @@ final class WorkspaceTabHostViewController: NSViewController {
         menu.addItem(newWS)
 
         if spaceTabVC == nil {
-            let openSpace = NSMenuItem(title: L("打开「空间与清理」标签页", "Open “Space & Cleanup” Tab"), action: #selector(menuOpenSpaceTabAction), keyEquivalent: "")
+            let openSpace = NSMenuItem(title: L("打开「Finder X」标签页", "Open “Finder X” Tab"), action: #selector(menuOpenSpaceTabAction), keyEquivalent: "")
             openSpace.target = self
-            openSpace.image = NSImage(systemSymbolName: "chart.bar.xaxis", accessibilityDescription: nil)
+            openSpace.image = NSImage(systemSymbolName: "sparkles", accessibilityDescription: nil)
             menu.addItem(openSpace)
         }
 
@@ -1234,7 +1261,7 @@ final class WorkspaceTabHostViewController: NSViewController {
         menu.addItem(header)
 
         for entry in tabs {
-            let pinPrefix = entry.isPinned ? "📌 " : ""
+            let pinPrefix = entry.isPinned ? L("[固定] ", "[Pinned] ") : ""
             let item = NSMenuItem(title: "\(pinPrefix)\(entry.displayTitle)", action: #selector(menuSelectTabAction(_:)), keyEquivalent: "")
             item.target = self
             item.representedObject = entry.id
@@ -1428,26 +1455,37 @@ final class WorkspaceTabHostViewController: NSViewController {
         }
     }
 
-    private func positionActiveIndicator(animated: Bool) {
-        tabStripContent.layoutSubtreeIfNeeded()
+    private func positionActiveIndicator(animated: Bool, forceStripLayout: Bool = true) {
+        if forceStripLayout {
+            tabStripContent.layoutSubtreeIfNeeded()
+        }
         let targetPill = activeEntry.pill!
-        let targetFrame = tabStack.convert(targetPill.frame, to: tabStripContent)
+        let targetFrame = tabStack.convert(targetPill.frame, to: tabStripContent).integral
         guard targetFrame.width > 0 else { return }
 
-        if animated && activeIndicator.frame.width > 0 {
-            NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0.22
-                ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
-                activeIndicator.animator().frame = targetFrame
+        let frameUnchanged = abs(activeIndicator.frame.origin.x - targetFrame.origin.x) < 0.5
+            && abs(activeIndicator.frame.origin.y - targetFrame.origin.y) < 0.5
+            && abs(activeIndicator.frame.size.width - targetFrame.size.width) < 0.5
+            && abs(activeIndicator.frame.size.height - targetFrame.size.height) < 0.5
+
+        if !frameUnchanged {
+            if animated && activeIndicator.frame.width > 0 {
+                NSAnimationContext.runAnimationGroup { ctx in
+                    ctx.duration = 0.22
+                    ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+                    activeIndicator.animator().frame = targetFrame
+                }
+            } else {
+                activeIndicator.frame = targetFrame
             }
-        } else {
-            activeIndicator.frame = targetFrame
         }
 
-        // Scroll active pill into visible area if needed
-        let visibleRect = tabStripScroll.contentView.documentVisibleRect
-        if !visibleRect.contains(targetFrame) {
-            tabStripContent.scrollToVisible(targetFrame.insetBy(dx: -12, dy: 0))
+        // Scroll active pill into visible area if needed (only on explicit selection/layout changes)
+        if forceStripLayout {
+            let visibleRect = tabStripScroll.contentView.documentVisibleRect
+            if !visibleRect.contains(targetFrame) {
+                tabStripContent.scrollToVisible(targetFrame.insetBy(dx: -12, dy: 0))
+            }
         }
     }
 

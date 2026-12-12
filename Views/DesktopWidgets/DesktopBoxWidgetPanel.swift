@@ -162,16 +162,20 @@ final class DesktopBoxWidgetPanel: DesktopWidgetBasePanel, NSTableViewDataSource
         filterSegment.translatesAutoresizingMaskIntoConstraints = false
 
         let nameCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("name"))
-        nameCol.width = 210
+        nameCol.width = 214
         nameCol.minWidth = 120
         nameCol.resizingMask = .autoresizingMask
 
         let sizeCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("size"))
-        sizeCol.width = 66
-        sizeCol.minWidth = 50
+        sizeCol.width = 70
+        sizeCol.minWidth = 58
+        sizeCol.maxWidth = 78
+        sizeCol.resizingMask = []
 
         tableView.addTableColumn(nameCol)
         tableView.addTableColumn(sizeCol)
+        tableView.columnAutoresizingStyle = .firstColumnOnlyAutoresizingStyle
+        tableView.intercellSpacing = NSSize(width: 4, height: 0)
         tableView.headerView = nil
         tableView.style = .plain
         tableView.selectionHighlightStyle = .none
@@ -185,6 +189,7 @@ final class DesktopBoxWidgetPanel: DesktopWidgetBasePanel, NSTableViewDataSource
         scrollView.documentView = tableView
         scrollView.drawsBackground = false
         scrollView.hasVerticalScroller = true
+        scrollView.hasHorizontalScroller = false
         scrollView.autohidesScrollers = true
         scrollView.borderType = .noBorder
         scrollView.translatesAutoresizingMaskIntoConstraints = false
@@ -480,15 +485,25 @@ final class DesktopBoxWidgetPanel: DesktopWidgetBasePanel, NSTableViewDataSource
             return cell
         }
 
-        let cell = (tableView.makeView(withIdentifier: id, owner: self) as? NSTextField) ?? {
+        let cell = (tableView.makeView(withIdentifier: id, owner: self) as? NSTableCellView) ?? {
+            let v = NSTableCellView()
+            v.identifier = id
             let tf = NSTextField(labelWithString: "")
-            tf.identifier = id
             tf.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
             tf.textColor = .secondaryLabelColor
             tf.alignment = .right
-            return tf
+            tf.lineBreakMode = .byClipping
+            tf.translatesAutoresizingMaskIntoConstraints = false
+            v.addSubview(tf)
+            v.textField = tf
+            NSLayoutConstraint.activate([
+                tf.leadingAnchor.constraint(equalTo: v.leadingAnchor, constant: 2),
+                tf.trailingAnchor.constraint(equalTo: v.trailingAnchor, constant: -4),
+                tf.centerYAnchor.constraint(equalTo: v.centerYAnchor)
+            ])
+            return v
         }()
-        cell.stringValue = item.isDirectory && !item.isPackage ? "—" : FileItem.formattedSize(item.fileSize)
+        cell.textField?.stringValue = item.isDirectory && !item.isPackage ? "—" : FileItem.formattedSize(item.fileSize)
         return cell
     }
 }

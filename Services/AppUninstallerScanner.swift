@@ -284,7 +284,7 @@ enum AppUninstallerScanner {
             var completed = 0
             var lastEmitTime: TimeInterval = 0
             let nextIndex = LockedCounter()
-            let workerCount = min(max(1, total), max(2, min(ProcessInfo.processInfo.activeProcessorCount / 2, 4)))
+            let workerCount = min(max(1, total), min(max(4, ProcessInfo.processInfo.activeProcessorCount), 8))
 
             let runWorker = {
                 while !control.isCancelled {
@@ -302,7 +302,7 @@ enum AppUninstallerScanner {
                     results[idx] = info
                     completed += 1
                     let now = ProcessInfo.processInfo.systemUptime
-                    if completed == total || completed == 1 || now - lastEmitTime >= 0.16 {
+                    if completed == total || completed == 1 || now - lastEmitTime >= 0.25 {
                         lastEmitTime = now
                         let partial = results.compactMap { $0 }.sorted { $0.totalBytes > $1.totalBytes }
                         snapshotToEmit = (completed, partial)
@@ -447,7 +447,7 @@ enum AppUninstallerScanner {
             var done = 0
             var lastEmitTime: TimeInterval = 0
             let nextIndex = LockedCounter()
-            let workerCount = min(max(1, total), max(2, min(ProcessInfo.processInfo.activeProcessorCount / 2, 4)))
+            let workerCount = min(max(1, total), min(max(4, ProcessInfo.processInfo.activeProcessorCount), 8))
 
             let runWorker = {
                 while !control.isCancelled {
@@ -469,7 +469,7 @@ enum AppUninstallerScanner {
                     measured[idx] = item
                     done += 1
                     let now = ProcessInfo.processInfo.systemUptime
-                    if done == total || done == 1 || now - lastEmitTime >= 0.16 {
+                    if done == total || done == 1 || now - lastEmitTime >= 0.25 {
                         lastEmitTime = now
                         let partial = measured.compactMap { $0 }
                             .filter { $0.bytes > 0 || $0.isDirectory }
@@ -904,6 +904,6 @@ enum AppUninstallerScanner {
             }
             return 0
         }
-        return DirectorySpaceScanner.scan(url, control: control, entryLimit: 50_000, detailed: false).bytes
+        return DirectorySpaceScanner.scan(url, control: control, entryLimit: 25_000, detailed: false).bytes
     }
 }

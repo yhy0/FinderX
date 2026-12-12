@@ -25,6 +25,7 @@ final class OrphanLeftoversView: NSView, NSTableViewDataSource, NSTableViewDeleg
     private let tableCard = SpaceRoundedCardView(cornerRadius: 10, showsBorder: true)
     private let scrollView = NSScrollView()
     private let tableView = ContextMenuTableView()
+    private let pathFooterBar = SpacePathFooterBar()
     private let statusOverlay = NSTextField(labelWithString: "")
     private let startScanButton = SpacePillButton(title: L("开始扫描已删应用残留", "Start Leftover Scan"), symbol: "magnifyingglass", tone: .accent)
 
@@ -131,6 +132,16 @@ final class OrphanLeftoversView: NSView, NSTableViewDataSource, NSTableViewDeleg
         }
         tableView.reloadData()
         updateActionBar()
+        updatePathFooter()
+    }
+
+    private func updatePathFooter() {
+        let row = tableView.selectedRow
+        if visibleItems.indices.contains(row) {
+            pathFooterBar.setURL(visibleItems[row].url)
+        } else {
+            pathFooterBar.setURL(nil)
+        }
     }
 
     private func updateActionBar() {
@@ -141,36 +152,33 @@ final class OrphanLeftoversView: NSView, NSTableViewDataSource, NSTableViewDeleg
         }
 
         let checkedItems = visibleItems.filter { checkedIDs.contains($0.id) }
+        let checkedBytes = checkedItems.reduce(Int64(0)) { $0 + $1.bytes }
         let selectedRowItems = tableView.selectedRowIndexes.compactMap { visibleItems.indices.contains($0) ? visibleItems[$0] : nil }
-        let actionTargets = checkedItems.isEmpty ? selectedRowItems : checkedItems
-        let totalBytes = actionTargets.reduce(Int64(0)) { $0 + $1.bytes }
 
         clearBtn.isHidden = checkedItems.isEmpty
         revealBtn.isEnabled = !selectedRowItems.isEmpty
-        trashBtn.isEnabled = !actionTargets.isEmpty
-        trashBtn.title = actionTargets.count > 1
-            ? L("移到废纸篓 (\(actionTargets.count))", "Move to Trash (\(actionTargets.count))")
+        trashBtn.isEnabled = !checkedItems.isEmpty
+        trashBtn.title = !checkedItems.isEmpty
+            ? L("移到废纸篓 (\(checkedItems.count) · \(FileItem.formattedSize(checkedBytes)))", "Move to Trash (\(checkedItems.count) · \(FileItem.formattedSize(checkedBytes)))")
             : L("移到废纸篓", "Move to Trash")
 
         if isScanning {
-            let allBytes = visibleItems.reduce(Int64(0)) { $0 + $1.bytes }
             let progressPart = scanTotalCount > 0 ? " (\(scanDoneCount)/\(scanTotalCount))" : ""
             summaryLabel.stringValue = L(
-                "正在扫描残留\(progressPart) · 已实时发现 \(visibleItems.count) 项 · 合计 \(FileItem.formattedSize(allBytes))",
-                "Scanning leftovers\(progressPart) · \(visibleItems.count) found · \(FileItem.formattedSize(allBytes))"
+                "正在扫描残留\(progressPart) · 已发现 \(visibleItems.count) 项 · 已勾选 \(checkedItems.count) 项 (\(FileItem.formattedSize(checkedBytes)))",
+                "Scanning leftovers\(progressPart) · \(visibleItems.count) found · \(checkedItems.count) checked (\(FileItem.formattedSize(checkedBytes)))"
             )
         } else if !checkedItems.isEmpty {
             summaryLabel.stringValue = L(
-                "已勾选 \(checkedItems.count) 项 · 约 \(FileItem.formattedSize(totalBytes))（主目录隐藏项需手动核对勾选）",
-                "\(checkedItems.count) checked · ~\(FileItem.formattedSize(totalBytes)) (hidden home items require manual check)"
+                "已勾选 \(checkedItems.count) 项 · 预计释放 \(FileItem.formattedSize(checkedBytes))（主目录隐藏项需手动核对勾选）",
+                "\(checkedItems.count) checked · ~\(FileItem.formattedSize(checkedBytes)) (hidden home items require manual check)"
             )
         } else {
             let libCount = visibleItems.filter { $0.group == .library }.count
             let hiddenCount = visibleItems.filter { $0.group == .homeHidden }.count
-            let allBytes = visibleItems.reduce(Int64(0)) { $0 + $1.bytes }
             summaryLabel.stringValue = L(
-                "共 \(visibleItems.count) 项（Library \(libCount) · 主目录隐藏 \(hiddenCount)）· 合计 \(FileItem.formattedSize(allBytes)) · 右键可忽略",
-                "\(visibleItems.count) items (Library \(libCount) · Hidden \(hiddenCount)) · \(FileItem.formattedSize(allBytes)) · Right-click to ignore"
+                "已勾选 0 项 · 0 B（共 \(visibleItems.count) 项：Library \(libCount) · 主目录隐藏 \(hiddenCount) · 右键可忽略）",
+                "0 checked · 0 B (\(visibleItems.count) total: Library \(libCount) · Hidden \(hiddenCount) · Right-click to ignore)"
             )
         }
     }
@@ -273,14 +281,19 @@ final class OrphanLeftoversView: NSView, NSTableViewDataSource, NSTableViewDeleg
         startScanButton.action = #selector(startScanClicked)
         startScanButton.translatesAutoresizingMaskIntoConstraints = false
 
+        pathFooterBar.translatesAutoresizingMaskIntoConstraints = false
         tableCard.addSubview(scrollView)
+        tableCard.addSubview(pathFooterBar)
         tableCard.addSubview(statusOverlay)
         tableCard.addSubview(startScanButton)
         NSLayoutConstraint.activate([
             scrollView.topAnchor.constraint(equalTo: tableCard.topAnchor),
-            scrollView.bottomAnchor.constraint(equalTo: tableCard.bottomAnchor),
+            scrollView.bottomAnchor.constraint(equalTo: pathFooterBar.topAnchor),
             scrollView.leadingAnchor.constraint(equalTo: tableCard.leadingAnchor),
             scrollView.trailingAnchor.constraint(equalTo: tableCard.trailingAnchor),
+            pathFooterBar.leadingAnchor.constraint(equalTo: tableCard.leadingAnchor),
+            pathFooterBar.trailingAnchor.constraint(equalTo: tableCard.trailingAnchor),
+            pathFooterBar.bottomAnchor.constraint(equalTo: tableCard.bottomAnchor),
             statusOverlay.centerXAnchor.constraint(equalTo: tableCard.centerXAnchor),
             statusOverlay.centerYAnchor.constraint(equalTo: tableCard.centerYAnchor, constant: -14),
             startScanButton.centerXAnchor.constraint(equalTo: tableCard.centerXAnchor),
@@ -422,10 +435,7 @@ final class OrphanLeftoversView: NSView, NSTableViewDataSource, NSTableViewDeleg
 
     @objc private func trashAction() {
         let checked = visibleItems.filter { checkedIDs.contains($0.id) }
-        let targets = checked.isEmpty
-            ? tableView.selectedRowIndexes.compactMap { visibleItems.indices.contains($0) ? visibleItems[$0] : nil }
-            : checked
-        trashItems(targets)
+        trashItems(checked)
     }
 
     private func trashItems(_ targets: [OrphanLeftoverItem]) {
@@ -471,6 +481,7 @@ final class OrphanLeftoversView: NSView, NSTableViewDataSource, NSTableViewDeleg
 
     func tableViewSelectionDidChange(_ notification: Notification) {
         updateActionBar()
+        updatePathFooter()
     }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
@@ -523,7 +534,7 @@ final class OrphanLeftoversView: NSView, NSTableViewDataSource, NSTableViewDeleg
             }()
             cell.imageView?.image = NSWorkspace.shared.icon(forFile: item.url.path)
             cell.textField?.stringValue = item.name
-            cell.toolTip = item.url.path
+            cell.toolTip = nil
             return cell
 
         case "orphanGroup":
@@ -531,7 +542,7 @@ final class OrphanLeftoversView: NSView, NSTableViewDataSource, NSTableViewDeleg
             let badge = (tableView.makeView(withIdentifier: badgeID, owner: self) as? SpaceStatusBadgeCell) ?? SpaceStatusBadgeCell()
             badge.identifier = badgeID
             let color: NSColor = (item.group == .homeHidden) ? .systemOrange : .systemTeal
-            badge.configure(text: item.locationLabel, color: color, tooltip: item.url.path)
+            badge.configure(text: item.locationLabel, color: color, tooltip: nil)
             return badge
 
         case "orphanAge":

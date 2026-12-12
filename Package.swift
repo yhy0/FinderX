@@ -36,7 +36,9 @@ let package = Package(
             resources: [.copy("Resources/CodeHighlight"), .copy("Resources/Markdown")],
             linkerSettings: [
                 .linkedFramework("AppKit"),
+                .linkedFramework("AudioToolbox"),
                 .linkedFramework("Carbon"),
+                .linkedFramework("CoreAudio"),
                 .linkedFramework("CoreServices"),
                 .linkedFramework("FinderSync"),
                 .linkedFramework("IOKit"),

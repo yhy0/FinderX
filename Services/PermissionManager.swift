@@ -2,14 +2,47 @@ import AppKit
 import ApplicationServices
 import FinderSync
 import Foundation
+import Security
 import ServiceManagement
 
 /// Finder X 统一系统权限检测与系统设置深链跳转入口。
-enum PermissionKind {
+enum PermissionKind: String, CaseIterable {
     case fullDiskAccess
     case accessibility
+    case inputMonitoring
     case automation
     case finderSync
+
+    var displayName: String {
+        switch self {
+        case .fullDiskAccess: return L("完全磁盘访问", "Full Disk Access")
+        case .accessibility: return L("辅助功能", "Accessibility")
+        case .inputMonitoring: return L("输入监控", "Input Monitoring")
+        case .automation: return L("自动化（访达）", "Automation (Finder)")
+        case .finderSync: return L("访达扩展", "Finder Extension")
+        }
+    }
+
+    var featureSummary: String {
+        switch self {
+        case .fullDiskAccess: return L("空间清理深度扫描与缓存分析", "Deep space cleanup & cache scanning")
+        case .accessibility: return L("剪贴板直接粘贴、自定义访达右键菜单与文件选择器增强条", "Clipboard direct paste, Finder context menu & file dialog bar")
+        case .inputMonitoring: return L("全局键鼠次数统计与像素桌宠联动", "Global input stats & pixel pet reactions")
+        case .automation: return L("访达简介、废纸篓与当前路径识别", "Finder Get Info, Trash & active folder detection")
+        case .finderSync: return L("访达右键集成菜单项", "Finder right-click menu items")
+        }
+    }
+
+    /// Corresponding `tccutil` service identifier, if managed by macOS TCC.
+    var tccService: String? {
+        switch self {
+        case .fullDiskAccess: return "SystemPolicyAllFiles"
+        case .accessibility: return "Accessibility"
+        case .inputMonitoring: return "ListenEvent"
+        case .automation: return "AppleEvents"
+        case .finderSync: return nil
+        }
+    }
 
     var settingsURL: URL? {
         let raw: String
@@ -18,6 +51,8 @@ enum PermissionKind {
             raw = "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"
         case .accessibility:
             raw = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+        case .inputMonitoring:
+            raw = "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent"
         case .automation:
             raw = "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation"
         case .finderSync:
@@ -43,6 +78,9 @@ enum PermissionManager {
         case .accessibility:
             return AXIsProcessTrusted()
 
+        case .inputMonitoring:
+            return CGPreflightListenEventAccess()
+
         case .automation:
             return finderAutomationStatus(prompt: false) == noErr
 
@@ -57,6 +95,11 @@ enum PermissionManager {
         return AXIsProcessTrustedWithOptions(options)
     }
 
+    @discardableResult
+    static func requestInputMonitoringPrompt() -> Bool {
+        CGRequestListenEventAccess()
+    }
+
     static func finderAutomationStatus(prompt: Bool) -> OSStatus {
         let finder = NSAppleEventDescriptor(bundleIdentifier: "com.apple.finder")
         return AEDeterminePermissionToAutomateTarget(finder.aeDesc, typeWildCard, typeWildCard, prompt)
@@ -69,6 +112,188 @@ enum PermissionManager {
         }
         if let url = kind.settingsURL {
             NSWorkspace.shared.open(url)
+        }
+    }
+
+    // MARK: - Unified Ad-Hoc Upgrade Permission Recovery
+
+    /// Returns `true` if the running binary is ad-hoc signed (no persistent certificate chain).
+    static func isAdHocSigned() -> Bool {
+        var code: SecCode?
+        guard SecCodeCopySelf([], &code) == errSecSuccess, let selfCode = code else { return true }
+        var staticCode: SecStaticCode?
+        guard SecCodeCopyStaticCode(selfCode, [], &staticCode) == errSecSuccess, let sCode = staticCode else { return true }
+        var infoCF: CFDictionary?
+        guard SecCodeCopySigningInformation(sCode, SecCSFlags(rawValue: kSecCSSigningInformation), &infoCF) == errSecSuccess,
+              let info = infoCF as? [String: Any] else {
+            return true
+        }
+        let certs = info[kSecCodeInfoCertificates as String] as? [Any]
+        return certs == nil || certs!.isEmpty
+    }
+
+    static func currentAppVersion() -> String {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev"
+    }
+
+    /// Unique fingerprint of the current installed binary (version + executable mtime).
+    static func currentBuildFingerprint() -> String {
+        let version = currentAppVersion()
+        let execPath = Bundle.main.executablePath ?? ""
+        let mtime: Int = {
+            guard !execPath.isEmpty,
+                  let attrs = try? FileManager.default.attributesOfItem(atPath: execPath),
+                  let date = attrs[.modificationDate] as? Date else {
+                return 0
+            }
+            return Int(date.timeIntervalSince1970)
+        }()
+        return "\(version)-\(mtime)"
+    }
+
+    /// Records every permission currently granted so future ad-hoc upgrades can detect regressions.
+    @MainActor
+    static func recordGrantedPermissionsSnapshot() {
+        var recorded = AppStorage.previouslyGrantedPermissions
+        for kind in PermissionKind.allCases {
+            if isGranted(kind) {
+                recorded.insert(kind.rawValue)
+            }
+        }
+        if GlobalInputStatsService.shared.isMonitoring {
+            recorded.insert(PermissionKind.inputMonitoring.rawValue)
+        }
+        if recorded != AppStorage.previouslyGrantedPermissions {
+            AppStorage.previouslyGrantedPermissions = recorded
+        }
+    }
+
+    /// Returns permissions that were previously granted on an earlier build but are now inactive.
+    @MainActor
+    static func stalePermissions() -> [PermissionKind] {
+        let previous = AppStorage.previouslyGrantedPermissions
+        guard !previous.isEmpty else { return [] }
+
+        let inputTapActive = GlobalInputStatsService.shared.isMonitoring
+        var stale: [PermissionKind] = []
+
+        for kind in PermissionKind.allCases where previous.contains(kind.rawValue) {
+            switch kind {
+            case .accessibility:
+                if !isGranted(.accessibility) { stale.append(.accessibility) }
+            case .inputMonitoring:
+                // If Accessibility already powers the active CGEventTap, don't false-alarm on Input Monitoring.
+                if !isGranted(.inputMonitoring) && !inputTapActive {
+                    stale.append(.inputMonitoring)
+                }
+            case .fullDiskAccess:
+                if !isGranted(.fullDiskAccess) { stale.append(.fullDiskAccess) }
+            case .automation:
+                let status = finderAutomationStatus(prompt: false)
+                // Ignore procNotFound (-600) when Finder isn't running; flag only real denial/stale states.
+                if status != noErr && status != OSStatus(procNotFound) {
+                    stale.append(.automation)
+                }
+            case .finderSync:
+                if !isGranted(.finderSync) { stale.append(.finderSync) }
+            }
+        }
+        return stale
+    }
+
+    /// Clears stale TCC entries for the specified permissions off the main thread, re-triggers
+    /// system prompts where applicable, and opens the highest-priority System Settings pane.
+    static func resetStalePermissionsAndOpenSettings(
+        for kinds: [PermissionKind],
+        completion: (@MainActor () -> Void)? = nil
+    ) {
+        let targetKinds = kinds.isEmpty ? [.accessibility, .inputMonitoring] : kinds
+        let bundleID = Bundle.main.bundleIdentifier ?? AppSettings.bundleIdentifier
+        var seenServices = Set<String>()
+        let services = targetKinds.compactMap(\.tccService).filter { seenServices.insert($0).inserted }
+
+        Task.detached(priority: .userInitiated) {
+            for service in services {
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
+                proc.arguments = ["reset", service, bundleID]
+                proc.standardOutput = Pipe()
+                proc.standardError = Pipe()
+                try? proc.run()
+                proc.waitUntilExit()
+            }
+            await MainActor.run {
+                if targetKinds.contains(.accessibility) {
+                    _ = requestAccessibilityPrompt()
+                }
+                if targetKinds.contains(.inputMonitoring) {
+                    _ = requestInputMonitoringPrompt()
+                }
+                if targetKinds.contains(.automation) {
+                    _ = finderAutomationStatus(prompt: true)
+                }
+
+                let preferredOrder: [PermissionKind] = [.accessibility, .inputMonitoring, .fullDiskAccess, .automation, .finderSync]
+                if let primary = preferredOrder.first(where: { targetKinds.contains($0) }) {
+                    openSettings(for: primary)
+                }
+                completion?()
+            }
+        }
+    }
+
+    /// Detects when an ad-hoc-signed Finder X has been upgraded/rebuilt and any previously granted
+    /// macOS permissions went stale, then offers a single unified one-click reset & settings jump
+    /// at most once per build.
+    @MainActor
+    static func checkAndPromptIfStaleAfterUpgrade() {
+        let currentVersion = currentAppVersion()
+        let currentBuild = currentBuildFingerprint()
+        let previousVersion = AppStorage.lastLaunchedAppVersion
+        let previousBuild = AppStorage.lastLaunchedBuildFingerprint
+
+        // Snapshot any permissions that are currently healthy.
+        recordGrantedPermissionsSnapshot()
+
+        let buildChanged = (previousBuild != nil && previousBuild != currentBuild)
+            || (previousVersion != nil && previousVersion != currentVersion)
+
+        AppStorage.lastLaunchedAppVersion = currentVersion
+        AppStorage.lastLaunchedBuildFingerprint = currentBuild
+
+        guard isAdHocSigned(),
+              buildChanged,
+              AppStorage.lastPromptedStaleBuild != currentBuild else {
+            return
+        }
+
+        let stale = stalePermissions()
+        guard !stale.isEmpty else { return }
+
+        AppStorage.lastPromptedStaleBuild = currentBuild
+
+        let bulletLines = stale.map { "• \($0.displayName)（\($0.featureSummary)）" }.joined(separator: "\n")
+        let fdaHint = stale.contains(.fullDiskAccess)
+            ? L("\n\n提示：「完全磁盘访问」受系统保护，若开关仍显示开启，请在系统设置中先关闭再重新开启。", "\n\nNote: Full Disk Access is system-protected; if its toggle still looks ON, turn it OFF and back ON in System Settings.")
+            : ""
+
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.icon = NSApp.applicationIconImage
+        alert.messageText = L("检测到 Finder X 已更新，以下权限需重新生效", "Finder X Was Updated — Refresh Permissions")
+        alert.informativeText = L(
+            "开源社区版采用本地签名，版本更新后 macOS 会使旧版权限缓存失效（即使系统设置中的开关仍显示开启）。本次受影响的权限：\n\n\(bulletLines)\(fdaHint)\n\n点击下方按钮将自动清理旧记录并打开系统设置，重新勾选 Finder X 即可恢复。",
+            "Community builds use ad-hoc signing, so macOS invalidates cached permissions after an update even when toggles look ON. Affected permissions:\n\n\(bulletLines)\(fdaHint)\n\nClick below to clear stale TCC records and open System Settings to re-enable Finder X."
+        )
+        alert.addButton(withTitle: L("一键清理旧记录并前往设置", "Clear Stale Entries & Open Settings"))
+        alert.addButton(withTitle: L("稍后再说", "Later"))
+
+        if alert.runModal() == .alertFirstButtonReturn {
+            resetStalePermissionsAndOpenSettings(for: stale) {
+                FinderRightClickMenu.shared.refresh()
+                GlobalInputStatsService.shared.syncRunningState()
+            }
         }
     }
 }

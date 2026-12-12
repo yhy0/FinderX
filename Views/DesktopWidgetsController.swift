@@ -12,6 +12,9 @@ final class DesktopWidgetsController {
 
     private var monitorPanel: SystemMonitorWidgetPanel?
     private var boxPanel: DesktopBoxWidgetPanel?
+    private var productivityPanel: ProductivityWidgetPanel?
+    private var pixelPetPanel: PixelPetPanel?
+    private var screenReconcileWorkItem: DispatchWorkItem?
 
     private init() {
         NotificationCenter.default.addObserver(
@@ -31,8 +34,24 @@ final class DesktopWidgetsController {
 
     func refresh() {
         let s = AppSettings.shared
+
+        // Pixel Pet floats independently of the desktop cards master switch
+        if s.showPixelPet {
+            if pixelPetPanel == nil {
+                pixelPetPanel = PixelPetPanel()
+            }
+            pixelPetPanel?.applySettings()
+            pixelPetPanel?.orderFront(nil)
+        } else {
+            pixelPetPanel?.stopAndClose()
+            pixelPetPanel = nil
+        }
+
+        // Sync full-screen Pixel Pet World idle screensaver watcher
+        PixelPetWorldController.shared.syncIdleWatcher()
+
         guard s.desktopWidgetsEnabled else {
-            hideAll()
+            hideDesktopCards()
             return
         }
 
@@ -71,13 +90,28 @@ final class DesktopWidgetsController {
             boxPanel?.stopAndClose()
             boxPanel = nil
         }
+
+        if s.showProductivityWidget {
+            if productivityPanel == nil {
+                productivityPanel = ProductivityWidgetPanel()
+            }
+            productivityPanel?.applySettings()
+            productivityPanel?.orderFront(nil)
+        } else {
+            productivityPanel?.stopAndClose()
+            productivityPanel = nil
+        }
+
+        resolveOverlappingCardWidgets()
     }
 
-    func hideAll(restoreDesktopIconsSync: Bool = false) {
+    private func hideDesktopCards(restoreDesktopIconsSync: Bool = false) {
         monitorPanel?.stopAndClose()
         monitorPanel = nil
         boxPanel?.stopAndClose()
         boxPanel = nil
+        productivityPanel?.stopAndClose()
+        productivityPanel = nil
         if restoreDesktopIconsSync {
             NativeDesktopIconsController.restoreIfHiddenSync()
         } else {
@@ -85,10 +119,20 @@ final class DesktopWidgetsController {
         }
     }
 
+    func hideAll(restoreDesktopIconsSync: Bool = false) {
+        hideDesktopCards(restoreDesktopIconsSync: restoreDesktopIconsSync)
+        pixelPetPanel?.stopAndClose()
+        pixelPetPanel = nil
+        PixelPetWorldController.shared.dismiss()
+    }
+
     func resetPositions() {
         AppSettings.shared.resetDesktopWidgetPositions()
         monitorPanel?.resetToDefaultPosition()
         boxPanel?.resetToDefaultPosition()
+        productivityPanel?.resetToDefaultPosition()
+        resolveOverlappingCardWidgets()
+        pixelPetPanel?.resetToDefaultPosition()
     }
 
     @objc private func settingsDidChange() {
@@ -96,8 +140,158 @@ final class DesktopWidgetsController {
     }
 
     @objc private func screenParametersDidChange() {
+        reconcileWidgetsForCurrentScreens()
+        // Re-check shortly after display reconfiguration settles (macOS may finish updating visibleFrame asynchronously).
+        screenReconcileWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.reconcileWidgetsForCurrentScreens()
+            }
+        }
+        screenReconcileWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
+    }
+
+    private func reconcileWidgetsForCurrentScreens() {
         monitorPanel?.ensureVisibleOnCurrentScreens()
         boxPanel?.ensureVisibleOnCurrentScreens()
+        productivityPanel?.ensureVisibleOnCurrentScreens()
+        resolveOverlappingCardWidgets()
+        pixelPetPanel?.ensureVisibleOnCurrentScreens()
+    }
+
+    /// Detects overlapping desktop card widgets (e.g., when an external display is unplugged and its widgets
+    /// fall back onto the main screen) and nudges the colliding widgets into nearby non-overlapping positions
+    /// without overwriting their saved external-display coordinates.
+    func resolveOverlappingCardWidgets() {
+        let panels: [DesktopWidgetBasePanel] = [monitorPanel, boxPanel, productivityPanel]
+            .compactMap { $0 }
+            .filter { $0.isVisible }
+        guard panels.count >= 2 else { return }
+
+        // Keep widgets that are still on their original saved screen anchored first;
+        // widgets that fell back from a disconnected display yield first.
+        let ordered = panels.enumerated().sorted { lhs, rhs in
+            if lhs.element.isUsingFallbackPosition != rhs.element.isUsingFallbackPosition {
+                return !lhs.element.isUsingFallbackPosition
+            }
+            return lhs.offset < rhs.offset
+        }.map(\.element)
+
+        var placedFrames: [NSRect] = []
+        for panel in ordered {
+            let current = panel.frame
+            let collides = placedFrames.contains { $0.intersects(current) }
+            if !collides {
+                placedFrames.append(current)
+                continue
+            }
+            let targetVisible = (DesktopWidgetBasePanel.bestScreen(containing: current) ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
+                ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+            let newOrigin = Self.findNonOverlappingOrigin(for: current, within: targetVisible, avoiding: placedFrames)
+            panel.setFrameOrigin(newOrigin)
+            placedFrames.append(NSRect(origin: newOrigin, size: current.size))
+        }
+    }
+
+    private static func findNonOverlappingOrigin(for rect: NSRect, within visible: NSRect, avoiding obstacles: [NSRect]) -> NSPoint {
+        let size = rect.size
+        let gap: CGFloat = 14
+        let margin: CGFloat = 12
+        let expandedObstacles = obstacles.map { $0.insetBy(dx: -gap * 0.5, dy: -gap * 0.5) }
+
+        func clamp(_ pt: NSPoint) -> NSPoint {
+            DesktopWidgetBasePanel.clampedOrigin(for: pt, size: size, within: visible)
+        }
+
+        func overlapArea(at origin: NSPoint, padded: Bool) -> CGFloat {
+            let candidate = NSRect(origin: origin, size: size)
+            let rects = padded ? expandedObstacles : obstacles
+            return rects.reduce(CGFloat(0)) { acc, obs in
+                let inter = candidate.intersection(obs)
+                return inter.isNull ? acc : acc + inter.width * inter.height
+            }
+        }
+
+        func distanceSq(_ a: NSPoint, _ b: NSPoint) -> CGFloat {
+            let dx = a.x - b.x
+            let dy = a.y - b.y
+            return dx * dx + dy * dy
+        }
+
+        // 1. Clean edge-aligned candidates around every obstacle (left, below, above, right)
+        var candidates: [NSPoint] = []
+        for obs in obstacles {
+            candidates.append(clamp(NSPoint(x: obs.minX - size.width - gap, y: obs.maxY - size.height)))
+            candidates.append(clamp(NSPoint(x: obs.minX - size.width - gap, y: obs.minY)))
+            candidates.append(clamp(NSPoint(x: obs.minX, y: obs.minY - size.height - gap)))
+            candidates.append(clamp(NSPoint(x: obs.maxX - size.width, y: obs.minY - size.height - gap)))
+            candidates.append(clamp(NSPoint(x: obs.minX, y: obs.maxY + gap)))
+            candidates.append(clamp(NSPoint(x: obs.maxX - size.width, y: obs.maxY + gap)))
+            candidates.append(clamp(NSPoint(x: obs.maxX + gap, y: obs.maxY - size.height)))
+            candidates.append(clamp(NSPoint(x: obs.maxX + gap, y: obs.minY)))
+        }
+
+        // 2. Neat screen-edge anchors (top-right, bottom-right, top-left, bottom-left)
+        candidates.append(clamp(NSPoint(x: visible.maxX - size.width - margin, y: visible.maxY - size.height - margin)))
+        candidates.append(clamp(NSPoint(x: visible.maxX - size.width - margin, y: visible.minY + margin)))
+        candidates.append(clamp(NSPoint(x: visible.minX + margin, y: visible.maxY - size.height - margin)))
+        candidates.append(clamp(NSPoint(x: visible.minX + margin, y: visible.minY + margin)))
+
+        // Prefer zero-overlap candidates with comfortable spacing, closest to desired origin
+        let cleanSpaced = candidates.filter { overlapArea(at: $0, padded: true) == 0 }
+        if let best = cleanSpaced.min(by: { distanceSq($0, rect.origin) < distanceSq($1, rect.origin) }) {
+            return best
+        }
+
+        // 3. Coarse grid search across the visible frame (right-to-left, top-to-bottom)
+        let minX = visible.minX + margin
+        let maxX = max(minX, visible.maxX - size.width - margin)
+        let minY = visible.minY + margin
+        let maxY = max(minY, visible.maxY - size.height - margin)
+        let stepX: CGFloat = 32
+        let stepY: CGFloat = 32
+
+        var bestSpaced: (origin: NSPoint, dist: CGFloat)?
+        var bestExact: (origin: NSPoint, dist: CGFloat)?
+        var bestMinimalOverlap: (origin: NSPoint, area: CGFloat, dist: CGFloat)?
+
+        var x = maxX
+        while x >= minX - 0.5 {
+            let cx = max(minX, x)
+            var y = maxY
+            while y >= minY - 0.5 {
+                let cy = max(minY, y)
+                let pt = NSPoint(x: cx, y: cy)
+                let d = distanceSq(pt, rect.origin)
+                let paddedOverlap = overlapArea(at: pt, padded: true)
+                if paddedOverlap == 0 {
+                    if bestSpaced == nil || d < bestSpaced!.dist {
+                        bestSpaced = (pt, d)
+                    }
+                } else {
+                    let exactOverlap = overlapArea(at: pt, padded: false)
+                    if exactOverlap == 0 {
+                        if bestExact == nil || d < bestExact!.dist {
+                            bestExact = (pt, d)
+                        }
+                    } else if bestMinimalOverlap == nil
+                        || exactOverlap < bestMinimalOverlap!.area - 1
+                        || (abs(exactOverlap - bestMinimalOverlap!.area) <= 1 && d < bestMinimalOverlap!.dist) {
+                        bestMinimalOverlap = (pt, exactOverlap, d)
+                    }
+                }
+                if y <= minY { break }
+                y = max(minY, y - stepY)
+            }
+            if x <= minX { break }
+            x = max(minX, x - stepX)
+        }
+
+        if let bestSpaced { return bestSpaced.origin }
+        if let bestExact { return bestExact.origin }
+        if let bestMinimalOverlap { return bestMinimalOverlap.origin }
+        return clamp(rect.origin)
     }
 }
 
@@ -112,6 +306,7 @@ class DesktopWidgetBasePanel: NSPanel {
     private var fallbackVisualEffect: NSVisualEffectView?
     private var dragStartMouseLocation: NSPoint?
     private var dragStartWindowOrigin: NSPoint?
+    private(set) var isUsingFallbackPosition = false
     private static let widgetCornerRadius: CGFloat = 22
 
     init(size: NSSize) {
@@ -225,10 +420,12 @@ class DesktopWidgetBasePanel: NSPanel {
             let candidate = NSRect(origin: saved, size: size)
             if let screen = Self.bestScreen(containing: candidate) {
                 let clamped = Self.clampedOrigin(for: saved, size: size, within: screen.visibleFrame)
+                isUsingFallbackPosition = false
                 setFrameOrigin(clamped)
                 return
             }
         }
+        isUsingFallbackPosition = (savedOrigin != nil)
         let fallback = fallbackOrigin()
         if let primary = NSScreen.main ?? NSScreen.screens.first {
             setFrameOrigin(Self.clampedOrigin(for: fallback, size: size, within: primary.visibleFrame))
@@ -237,7 +434,7 @@ class DesktopWidgetBasePanel: NSPanel {
         }
     }
 
-    private static func bestScreen(containing rect: NSRect) -> NSScreen? {
+    static func bestScreen(containing rect: NSRect) -> NSScreen? {
         let minVisibleWidth = min(64, rect.width * 0.4)
         let minVisibleHeight = min(44, rect.height * 0.4)
         var best: (screen: NSScreen, area: CGFloat)?
@@ -252,7 +449,7 @@ class DesktopWidgetBasePanel: NSPanel {
         return best?.screen
     }
 
-    private static func clampedOrigin(for origin: NSPoint, size: NSSize, within visible: NSRect) -> NSPoint {
+    static func clampedOrigin(for origin: NSPoint, size: NSSize, within visible: NSRect) -> NSPoint {
         let margin: CGFloat = 12
         let minX = visible.minX + margin
         let maxX = max(minX, visible.maxX - size.width - margin)
@@ -314,6 +511,7 @@ class DesktopWidgetBasePanel: NSPanel {
         if dragStartMouseLocation != nil {
             dragStartMouseLocation = nil
             dragStartWindowOrigin = nil
+            isUsingFallbackPosition = false
             saveOrigin(frame.origin)
             return
         }

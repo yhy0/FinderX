@@ -1,29 +1,293 @@
 import AppKit
 import Foundation
 
-// MARK: - Junk Cleanup View (Active Scan Trigger + Category/Detail Split)
+// MARK: - Cleanup History Line/Area Chart (Native AppKit)
 
 @MainActor
-final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate {
+private final class JunkCleanupTrendChartView: NSView {
+    var records: [JunkCleanupRecord] = [] {
+        didSet {
+            hoveredIndex = nil
+            needsDisplay = true
+        }
+    }
+
+    private var hoveredIndex: Int? {
+        didSet { if oldValue != hoveredIndex { needsDisplay = true } }
+    }
+    private var pointCoords: [NSPoint] = []
+    private var trackingRef: NSTrackingArea?
+
+    private static let shortDateFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.dateFormat = "MM/dd"
+        return df
+    }()
+
+    private static let detailDateFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.dateFormat = "yyyy-MM-dd HH:mm"
+        return df
+    }()
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingRef { removeTrackingArea(existing) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingRef = area
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        guard !pointCoords.isEmpty else {
+            hoveredIndex = nil
+            return
+        }
+        let loc = convert(event.locationInWindow, from: nil)
+        var bestIdx: Int?
+        var bestDist: CGFloat = 28
+        for (idx, pt) in pointCoords.enumerated() {
+            let d = hypot(loc.x - pt.x, loc.y - pt.y)
+            if d < bestDist {
+                bestDist = d
+                bestIdx = idx
+            }
+        }
+        hoveredIndex = bestIdx
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        hoveredIndex = nil
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        pointCoords = []
+        let displayRecords = Array(records.suffix(20))
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+
+        let leftInset: CGFloat = 56
+        let rightInset: CGFloat = 14
+        let topInset: CGFloat = 14
+        let bottomInset: CGFloat = 22
+        let plotRect = NSRect(
+            x: bounds.minX + leftInset,
+            y: bounds.minY + bottomInset,
+            width: max(40, bounds.width - leftInset - rightInset),
+            height: max(30, bounds.height - topInset - bottomInset)
+        )
+
+        let gridColor = NSColor.separatorColor.withAlphaComponent(isDark ? 0.34 : 0.28)
+        let axisTextAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 9.5, weight: .regular),
+            .foregroundColor: NSColor.secondaryLabelColor
+        ]
+
+        // Empty state
+        if displayRecords.isEmpty {
+            let dashed = NSBezierPath()
+            dashed.move(to: NSPoint(x: plotRect.minX, y: plotRect.midY))
+            dashed.line(to: NSPoint(x: plotRect.maxX, y: plotRect.midY))
+            dashed.setLineDash([4, 4], count: 2, phase: 0)
+            dashed.lineWidth = 1
+            gridColor.setStroke()
+            dashed.stroke()
+
+            let placeholder = L("完成首次清理后，将在这里自动绘制每次释放空间的趋势折线图", "Your cleanup trend chart will appear here after your first cleanup")
+            let phAttrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: 11.5, weight: .regular),
+                .foregroundColor: NSColor.tertiaryLabelColor
+            ]
+            let sz = (placeholder as NSString).size(withAttributes: phAttrs)
+            let pt = NSPoint(x: bounds.midX - sz.width / 2, y: bounds.midY - sz.height / 2)
+            (placeholder as NSString).draw(at: pt, withAttributes: phAttrs)
+            return
+        }
+
+        let maxBytes = max(displayRecords.map(\.freedBytes).max() ?? 1, 1024 * 1024)
+        let ceiling = Double(maxBytes) * 1.15
+
+        // Horizontal guide lines (0%, 50%, 100%)
+        for frac in [0.0, 0.5, 1.0] {
+            let y = plotRect.minY + CGFloat(frac) * plotRect.height
+            let line = NSBezierPath()
+            line.move(to: NSPoint(x: plotRect.minX, y: y))
+            line.line(to: NSPoint(x: plotRect.maxX, y: y))
+            line.lineWidth = 0.75
+            gridColor.setStroke()
+            line.stroke()
+
+            let valBytes = Int64(ceiling * frac)
+            let labelStr = frac == 0 ? "0" : FileItem.formattedSize(valBytes)
+            let sz = (labelStr as NSString).size(withAttributes: axisTextAttrs)
+            (labelStr as NSString).draw(
+                at: NSPoint(x: plotRect.minX - sz.width - 8, y: y - sz.height / 2),
+                withAttributes: axisTextAttrs
+            )
+        }
+
+        // Compute point coordinates
+        var pts: [NSPoint] = []
+        if displayRecords.count == 1 {
+            let norm = min(1.0, max(0.0, Double(displayRecords[0].freedBytes) / ceiling))
+            pts.append(NSPoint(x: plotRect.midX, y: plotRect.minY + CGFloat(norm) * plotRect.height))
+        } else {
+            let stepX = plotRect.width / CGFloat(displayRecords.count - 1)
+            for (idx, rec) in displayRecords.enumerated() {
+                let x = plotRect.minX + CGFloat(idx) * stepX
+                let norm = min(1.0, max(0.0, Double(rec.freedBytes) / ceiling))
+                let y = plotRect.minY + CGFloat(norm) * plotRect.height
+                pts.append(NSPoint(x: x, y: y))
+            }
+        }
+        pointCoords = pts
+
+        let accent = NSColor.controlAccentColor
+
+        if pts.count >= 2 {
+            let linePath = NSBezierPath()
+            let fillPath = NSBezierPath()
+            linePath.move(to: pts[0])
+            fillPath.move(to: NSPoint(x: pts[0].x, y: plotRect.minY))
+            fillPath.line(to: pts[0])
+
+            for i in 1..<pts.count {
+                let prev = pts[i - 1]
+                let curr = pts[i]
+                let midX = (prev.x + curr.x) / 2
+                let cp1 = NSPoint(x: midX, y: prev.y)
+                let cp2 = NSPoint(x: midX, y: curr.y)
+                linePath.curve(to: curr, controlPoint1: cp1, controlPoint2: cp2)
+                fillPath.curve(to: curr, controlPoint1: cp1, controlPoint2: cp2)
+            }
+            fillPath.line(to: NSPoint(x: pts.last!.x, y: plotRect.minY))
+            fillPath.close()
+
+            let grad = NSGradient(
+                starting: accent.withAlphaComponent(isDark ? 0.34 : 0.24),
+                ending: accent.withAlphaComponent(0.02)
+            )
+            grad?.draw(in: fillPath, angle: 270)
+
+            accent.withAlphaComponent(0.95).setStroke()
+            linePath.lineWidth = 2.0
+            linePath.lineCapStyle = .round
+            linePath.lineJoinStyle = .round
+            linePath.stroke()
+        } else if let single = pts.first {
+            // Single record subtle vertical stem
+            let stem = NSBezierPath()
+            stem.move(to: NSPoint(x: single.x, y: plotRect.minY))
+            stem.line(to: single)
+            stem.lineWidth = 2.0
+            accent.withAlphaComponent(0.45).setStroke()
+            stem.stroke()
+        }
+
+        // Data point dots
+        for (idx, pt) in pts.enumerated() {
+            let isHovered = (hoveredIndex == idx)
+            let radius: CGFloat = isHovered ? 5.0 : 3.2
+            if isHovered {
+                accent.withAlphaComponent(0.22).setFill()
+                NSBezierPath(ovalIn: NSRect(x: pt.x - 9, y: pt.y - 9, width: 18, height: 18)).fill()
+            }
+            let dotRect = NSRect(x: pt.x - radius, y: pt.y - radius, width: radius * 2, height: radius * 2)
+            accent.setFill()
+            NSBezierPath(ovalIn: dotRect).fill()
+
+            (isDark ? NSColor.windowBackgroundColor : NSColor.white).setStroke()
+            let ring = NSBezierPath(ovalIn: dotRect)
+            ring.lineWidth = 1.2
+            ring.stroke()
+        }
+
+        // X-axis date labels (first, middle, last)
+        let labelIndices: [Int]
+        if displayRecords.count <= 3 {
+            labelIndices = Array(displayRecords.indices)
+        } else {
+            labelIndices = [0, displayRecords.count / 2, displayRecords.count - 1]
+        }
+        for idx in labelIndices {
+            let dateStr = Self.shortDateFormatter.string(from: displayRecords[idx].timestamp)
+            let sz = (dateStr as NSString).size(withAttributes: axisTextAttrs)
+            let x = min(max(plotRect.minX, pts[idx].x - sz.width / 2), plotRect.maxX - sz.width)
+            (dateStr as NSString).draw(at: NSPoint(x: x, y: bounds.minY + 4), withAttributes: axisTextAttrs)
+        }
+
+        // Hover tooltip pill
+        if let hIdx = hoveredIndex, displayRecords.indices.contains(hIdx) {
+            let rec = displayRecords[hIdx]
+            let pt = pts[hIdx]
+            let tipText = "\(Self.detailDateFormatter.string(from: rec.timestamp)) · \(FileItem.formattedSize(rec.freedBytes)) (\(rec.itemCount)\(L("项", " items")))"
+            let tipAttrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .medium),
+                .foregroundColor: NSColor.labelColor
+            ]
+            let textSize = (tipText as NSString).size(withAttributes: tipAttrs)
+            let padX: CGFloat = 8
+            let padY: CGFloat = 4
+            let boxW = textSize.width + padX * 2
+            let boxH = textSize.height + padY * 2
+            var boxX = pt.x - boxW / 2
+            boxX = min(max(bounds.minX + 6, boxX), bounds.maxX - boxW - 6)
+            var boxY = pt.y + 10
+            if boxY + boxH > bounds.maxY - 2 {
+                boxY = max(plotRect.minY + 4, pt.y - boxH - 10)
+            }
+            let tipRect = NSRect(x: boxX, y: boxY, width: boxW, height: boxH)
+            let bg = (isDark ? NSColor.controlBackgroundColor : NSColor.windowBackgroundColor).withAlphaComponent(0.95)
+            bg.setFill()
+            NSBezierPath(roundedRect: tipRect, xRadius: 6, yRadius: 6).fill()
+            NSColor.separatorColor.withAlphaComponent(0.75).setStroke()
+            let border = NSBezierPath(roundedRect: tipRect, xRadius: 6, yRadius: 6)
+            border.lineWidth = 0.8
+            border.stroke()
+            (tipText as NSString).draw(at: NSPoint(x: tipRect.minX + padX, y: tipRect.minY + padY), withAttributes: tipAttrs)
+        }
+    }
+}
+
+// MARK: - Junk Cleanup View (Active Scan Trigger + History Chart + Category/Detail Split)
+
+@MainActor
+final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSSplitViewDelegate {
     var onOpenInNewTab: ((URL, [URL]) -> Void)?
     var onCleanupCompleted: ((String) -> Void)?
     var onStateChanged: (() -> Void)?
 
-    // Idle / Scanning landing card
+    // Idle / Overview landing card
     private let landingCard = SpaceRoundedCardView(cornerRadius: 12, showsBorder: true)
     private let landingIcon = NSImageView()
     private let landingTitle = NSTextField(labelWithString: "")
     private let landingSubtitle = NSTextField(wrappingLabelWithString: "")
-    private let landingPillsStack = NSStackView()
-    private let landingSpinner = NSProgressIndicator()
-    private let landingProgressLabel = NSTextField(labelWithString: "")
+    private let landingPillsGrid = NSStackView()
     private let startScanButton = SpacePillButton(title: L("开始扫描垃圾", "Start Junk Scan"), symbol: "sparkles", tone: .accent)
-    private let cancelScanButton = SpacePillButton(title: L("取消扫描", "Cancel"), symbol: "xmark", tone: .subtle)
+
+    // History & Trend Stats Card inside Landing View
+    private let historyCard = SpaceRoundedCardView(cornerRadius: 10, showsBorder: true)
+    private let totalFreedValueLabel = NSTextField(labelWithString: "0 B")
+    private let totalCleanupsValueLabel = NSTextField(labelWithString: "0")
+    private let lastCleanupValueLabel = NSTextField(labelWithString: "—")
+    private let insightBadge = SpaceStatusBadgeCell()
+    private let insightMessageLabel = NSTextField(wrappingLabelWithString: "")
+    private let trendChartView = JunkCleanupTrendChartView()
 
     // Results layout
     private let resultsContainer = NSView()
     private let actionBar = SpaceRoundedCardView(cornerRadius: 10, showsBorder: true)
     private let summaryLabel = NSTextField(labelWithString: "")
+    private let backToOverviewBtn = SpacePillButton(title: L("清理趋势", "Overview"), symbol: "chart.xyaxis.line", tone: .subtle)
     private let selectSafeBtn = SpacePillButton(title: L("勾选安全项", "Select Safe"), symbol: "checkmark.shield", tone: .accent)
     private let clearChecksBtn = SpacePillButton(title: L("清空勾选", "Clear"), symbol: "xmark.circle", tone: .subtle)
     private let rescanBtn = SpacePillButton(title: L("重新扫描", "Rescan"), symbol: "arrow.clockwise", tone: .subtle)
@@ -41,6 +305,7 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate 
     private let rightScroll = NSScrollView()
     private let itemsTable = ContextMenuTableView()
     private let rightEmptyLabel = NSTextField(wrappingLabelWithString: "")
+    private let pathFooterBar = SpacePathFooterBar()
 
     private(set) var report: JunkScanReport?
     private var categories: [JunkCategorySummary] = []
@@ -51,12 +316,27 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate 
     private var scanningCategoryTitle: String = ""
     private var filterText = ""
     private var scanControl: FileOperationCancellation?
+    private var cleanControl: FileOperationCancellation?
+    private var showingOverviewOverride = false
+
+    // Live cleaning progress overlay
+    private let cleaningBackdrop = NSView()
+    private let cleaningCard = SpaceRoundedCardView(cornerRadius: 14, showsBorder: true)
+    private let cleaningSpinner = NSProgressIndicator()
+    private let cleaningDoneIcon = NSImageView()
+    private let cleaningTitleLabel = NSTextField(labelWithString: "")
+    private let cleaningProgressBar = NSProgressIndicator()
+    private let cleaningStatsLabel = NSTextField(labelWithString: "")
+    private let cleaningCurrentLabel = NSTextField(labelWithString: "")
+    private let cleaningCancelBtn = SpacePillButton(title: L("取消清理", "Cancel"), symbol: "xmark", tone: .subtle)
 
     var isScanning: Bool { scanControl != nil }
+    var isCleaning: Bool { cleanControl != nil }
 
     override init(frame: NSRect) {
         super.init(frame: frame)
         setupUI()
+        refreshHistoryDashboard()
         refreshStateVisibility()
     }
 
@@ -66,10 +346,11 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate 
         scanControl?.cancel()
         let control = FileOperationCancellation()
         scanControl = control
+        showingOverviewOverride = false
         userTouchedIDs.removeAll()
         checkedItemIDs.removeAll()
         scanningCategoryTitle = JunkCategory.appCaches.title
-        // Immediately show the live two-pane results UI with all categories instead of blocking on a spinner card!
+        // Immediately show the live two-pane results UI with all categories instead of blocking on a spinner card
         let initialEmpty = JunkScanReport(
             categories: JunkCategory.allCases.map { JunkCategorySummary(category: $0, items: []) },
             skippedRunningApps: [],
@@ -84,6 +365,7 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate 
         self.refreshStateVisibility()
         self.updateSummaryBar()
         self.onStateChanged?()
+        NotificationCenter.default.post(name: .finderXPetSkillScanningStarted, object: nil)
 
         JunkCleanupScanner.startScan(control: control, progress: { [weak self] cat, liveReport in
             guard let self, self.scanControl === control else { return }
@@ -96,6 +378,8 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate 
             self.applyLiveReport(finalReport, isFinal: true)
             self.refreshStateVisibility()
             self.onStateChanged?()
+            let foundBytes = finalReport.categories.reduce(Int64(0)) { $0 + $1.totalBytes }
+            NotificationCenter.default.post(name: .finderXPetSkillScanningFinished, object: nil, userInfo: ["foundBytes": foundBytes])
         })
     }
 
@@ -128,6 +412,7 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate 
         refreshStateVisibility()
         updateSummaryBar()
         onStateChanged?()
+        NotificationCenter.default.post(name: .finderXPetSkillScanningFinished, object: nil)
     }
 
     func applySearchFilter(_ text: String) {
@@ -160,74 +445,172 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate 
     }
 
     private func setupLandingCard() {
-        let cfg = NSImage.SymbolConfiguration(pointSize: 34, weight: .regular)
+        let cfg = NSImage.SymbolConfiguration(pointSize: 28, weight: .regular)
         landingIcon.image = NSImage(systemSymbolName: "sparkles.rectangle.stack", accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
         landingIcon.contentTintColor = .controlAccentColor
 
         landingTitle.stringValue = L("主动垃圾扫描与安全清理", "On-Demand Junk Scan & Safe Cleanup")
-        landingTitle.font = .systemFont(ofSize: 18, weight: .semibold)
+        landingTitle.font = .systemFont(ofSize: 17, weight: .semibold)
         landingTitle.alignment = .center
 
         landingSubtitle.stringValue = L(
-            "参考 Mole 安全边界，按已知规则定向检测应用缓存、浏览器缓存、系统日志、开发者工具与 AI 工具缓存。\n所有受保护的系统与凭证路径自动跳过，普通项目默认移入废纸篓可随时还原。",
-            "Rule-based targeted scan for app caches, browser caches, logs, developer & AI tool caches.\nSystem & credential paths are protected; items move to Trash safely by default."
+            "融合安全缓存清理与项目构建产物扫描，默认仅勾选安全可重建缓存；构建产物、大模型与废纸篓由你自主核对勾选。",
+            "Combines safe cache cleanup and project build artifact scanning. Only rebuildable safe caches are checked by default."
         )
-        landingSubtitle.font = .systemFont(ofSize: 12.5)
+        landingSubtitle.font = .systemFont(ofSize: 12)
         landingSubtitle.textColor = .secondaryLabelColor
         landingSubtitle.alignment = .center
-        landingSubtitle.maximumNumberOfLines = 3
+        landingSubtitle.maximumNumberOfLines = 2
 
-        landingPillsStack.orientation = .horizontal
-        landingPillsStack.alignment = .centerY
-        landingPillsStack.spacing = 8
-        for cat in JunkCategory.allCases {
-            let pill = makeCategoryPreviewPill(cat)
-            landingPillsStack.addArrangedSubview(pill)
-        }
-
-        landingSpinner.style = .spinning
-        landingSpinner.controlSize = .regular
-        landingSpinner.isDisplayedWhenStopped = false
-
-        landingProgressLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
-        landingProgressLabel.textColor = .secondaryLabelColor
-        landingProgressLabel.alignment = .center
+        // 2 balanced rows of 4 pills so all 8 categories stay neatly centered without horizontal overflow
+        landingPillsGrid.orientation = .vertical
+        landingPillsGrid.alignment = .centerX
+        landingPillsGrid.spacing = 6
+        let allCats = JunkCategory.allCases
+        let splitIdx = (allCats.count + 1) / 2
+        let row1 = NSStackView(views: allCats.prefix(splitIdx).map { makeCategoryPreviewPill($0) })
+        row1.orientation = .horizontal
+        row1.alignment = .centerY
+        row1.spacing = 7
+        let row2 = NSStackView(views: allCats.dropFirst(splitIdx).map { makeCategoryPreviewPill($0) })
+        row2.orientation = .horizontal
+        row2.alignment = .centerY
+        row2.spacing = 7
+        landingPillsGrid.addArrangedSubview(row1)
+        landingPillsGrid.addArrangedSubview(row2)
 
         startScanButton.target = self
         startScanButton.action = #selector(startScanClicked)
-        cancelScanButton.target = self
-        cancelScanButton.action = #selector(cancelScanClicked)
 
-        let buttonRow = NSStackView(views: [startScanButton, cancelScanButton])
-        buttonRow.orientation = .horizontal
-        buttonRow.alignment = .centerY
-        buttonRow.spacing = 10
+        setupHistoryCard()
 
-        let centerStack = NSStackView(views: [
+        let mainStack = NSStackView(views: [
             landingIcon,
             landingTitle,
             landingSubtitle,
-            landingPillsStack,
-            landingSpinner,
-            landingProgressLabel,
-            buttonRow
+            landingPillsGrid,
+            startScanButton,
+            historyCard
         ])
-        centerStack.orientation = .vertical
-        centerStack.alignment = .centerX
-        centerStack.spacing = 12
-        centerStack.setCustomSpacing(6, after: landingTitle)
-        centerStack.setCustomSpacing(16, after: landingSubtitle)
-        centerStack.setCustomSpacing(16, after: landingPillsStack)
-        centerStack.translatesAutoresizingMaskIntoConstraints = false
+        mainStack.orientation = .vertical
+        mainStack.alignment = .centerX
+        mainStack.spacing = 10
+        mainStack.setCustomSpacing(4, after: landingTitle)
+        mainStack.setCustomSpacing(12, after: landingSubtitle)
+        mainStack.setCustomSpacing(12, after: landingPillsGrid)
+        mainStack.setCustomSpacing(16, after: startScanButton)
+        mainStack.translatesAutoresizingMaskIntoConstraints = false
 
-        landingCard.addSubview(centerStack)
+        let preferredHistoryWidth = historyCard.widthAnchor.constraint(equalTo: landingCard.widthAnchor, multiplier: 0.86)
+        preferredHistoryWidth.priority = NSLayoutConstraint.Priority(450)
+        let minHistoryWidth = historyCard.widthAnchor.constraint(greaterThanOrEqualToConstant: 440)
+        minHistoryWidth.priority = NSLayoutConstraint.Priority(460)
+
+        landingCard.addSubview(mainStack)
         NSLayoutConstraint.activate([
-            centerStack.centerXAnchor.constraint(equalTo: landingCard.centerXAnchor),
-            centerStack.centerYAnchor.constraint(equalTo: landingCard.centerYAnchor),
-            centerStack.leadingAnchor.constraint(greaterThanOrEqualTo: landingCard.leadingAnchor, constant: 32),
-            centerStack.trailingAnchor.constraint(lessThanOrEqualTo: landingCard.trailingAnchor, constant: -32),
-            landingSubtitle.widthAnchor.constraint(lessThanOrEqualToConstant: 560)
+            mainStack.centerXAnchor.constraint(equalTo: landingCard.centerXAnchor),
+            mainStack.centerYAnchor.constraint(equalTo: landingCard.centerYAnchor),
+            mainStack.leadingAnchor.constraint(greaterThanOrEqualTo: landingCard.leadingAnchor, constant: 24),
+            mainStack.trailingAnchor.constraint(lessThanOrEqualTo: landingCard.trailingAnchor, constant: -24),
+            landingSubtitle.widthAnchor.constraint(lessThanOrEqualToConstant: 580),
+            preferredHistoryWidth,
+            historyCard.widthAnchor.constraint(lessThanOrEqualToConstant: 760),
+            minHistoryWidth
         ])
+    }
+
+    private func setupHistoryCard() {
+        historyCard.translatesAutoresizingMaskIntoConstraints = false
+
+        let headerTitle = NSTextField(labelWithString: L("清理战绩与趋势", "Cleanup Stats & Trend"))
+        headerTitle.font = .systemFont(ofSize: 12.5, weight: .semibold)
+        headerTitle.textColor = .labelColor
+
+        let kpi1 = makeKPIColumn(title: L("累计释放空间", "Total Reclaimed"), valueLabel: totalFreedValueLabel)
+        let kpi2 = makeKPIColumn(title: L("累计清理", "Cleanups"), valueLabel: totalCleanupsValueLabel)
+        let kpi3 = makeKPIColumn(title: L("最近一次", "Last Cleanup"), valueLabel: lastCleanupValueLabel)
+
+        let kpiRow = NSStackView(views: [kpi1, kpi2, kpi3])
+        kpiRow.orientation = .horizontal
+        kpiRow.distribution = .fillEqually
+        kpiRow.alignment = .centerY
+        kpiRow.spacing = 12
+
+        insightMessageLabel.font = .systemFont(ofSize: 11.5)
+        insightMessageLabel.textColor = .secondaryLabelColor
+        insightMessageLabel.maximumNumberOfLines = 2
+        insightMessageLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        let insightRow = NSStackView(views: [insightBadge, insightMessageLabel])
+        insightRow.orientation = .horizontal
+        insightRow.alignment = .centerY
+        insightRow.spacing = 8
+
+        trendChartView.translatesAutoresizingMaskIntoConstraints = false
+
+        let sep = NSBox()
+        sep.boxType = .separator
+
+        let vStack = NSStackView(views: [headerTitle, kpiRow, insightRow, sep, trendChartView])
+        vStack.orientation = .vertical
+        vStack.alignment = .leading
+        vStack.spacing = 8
+        vStack.translatesAutoresizingMaskIntoConstraints = false
+
+        historyCard.addSubview(vStack)
+        NSLayoutConstraint.activate([
+            vStack.topAnchor.constraint(equalTo: historyCard.topAnchor, constant: 12),
+            vStack.bottomAnchor.constraint(equalTo: historyCard.bottomAnchor, constant: -12),
+            vStack.leadingAnchor.constraint(equalTo: historyCard.leadingAnchor, constant: 14),
+            vStack.trailingAnchor.constraint(equalTo: historyCard.trailingAnchor, constant: -14),
+
+            kpiRow.widthAnchor.constraint(equalTo: vStack.widthAnchor),
+            insightRow.widthAnchor.constraint(equalTo: vStack.widthAnchor),
+            sep.widthAnchor.constraint(equalTo: vStack.widthAnchor),
+            trendChartView.widthAnchor.constraint(equalTo: vStack.widthAnchor),
+            trendChartView.heightAnchor.constraint(equalToConstant: 112)
+        ])
+    }
+
+    private func makeKPIColumn(title: String, valueLabel: NSTextField) -> NSView {
+        let titleLbl = NSTextField(labelWithString: title)
+        titleLbl.font = .systemFont(ofSize: 10.5, weight: .medium)
+        titleLbl.textColor = .secondaryLabelColor
+
+        valueLabel.font = .monospacedDigitSystemFont(ofSize: 14, weight: .semibold)
+        valueLabel.textColor = .labelColor
+        valueLabel.lineBreakMode = .byTruncatingTail
+
+        let s = NSStackView(views: [titleLbl, valueLabel])
+        s.orientation = .vertical
+        s.alignment = .leading
+        s.spacing = 2
+        return s
+    }
+
+    func refreshHistoryDashboard() {
+        let records = JunkCleanupHistoryStore.shared.loadRecords()
+        let totalBytes = records.reduce(Int64(0)) { $0 + $1.freedBytes }
+        let totalItems = records.reduce(0) { $0 + $1.itemCount }
+
+        totalFreedValueLabel.stringValue = totalBytes > 0 ? FileItem.formattedSize(totalBytes) : "0 B"
+        totalCleanupsValueLabel.stringValue = records.isEmpty
+            ? L("0 次", "0")
+            : L("\(records.count) 次 · \(totalItems) 项", "\(records.count) runs · \(totalItems) items")
+
+        if let last = records.last {
+            let rel = RelativeDateTimeFormatter()
+            rel.unitsStyle = .short
+            let whenText = rel.localizedString(for: last.timestamp, relativeTo: Date())
+            lastCleanupValueLabel.stringValue = "\(FileItem.formattedSize(last.freedBytes)) · \(whenText)"
+        } else {
+            lastCleanupValueLabel.stringValue = "—"
+        }
+
+        let insight = JunkCleanupHistoryStore.insight(for: records)
+        insightBadge.configure(text: insight.badgeTitle, color: insight.accentColor, tooltip: nil)
+        insightMessageLabel.stringValue = insight.message
+        trendChartView.records = records
     }
 
     private func makeCategoryPreviewPill(_ cat: JunkCategory) -> NSView {
@@ -248,8 +631,8 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate 
         h.translatesAutoresizingMaskIntoConstraints = false
         pill.addSubview(h)
         NSLayoutConstraint.activate([
-            h.topAnchor.constraint(equalTo: pill.topAnchor, constant: 5),
-            h.bottomAnchor.constraint(equalTo: pill.bottomAnchor, constant: -5),
+            h.topAnchor.constraint(equalTo: pill.topAnchor, constant: 4),
+            h.bottomAnchor.constraint(equalTo: pill.bottomAnchor, constant: -4),
             h.leadingAnchor.constraint(equalTo: pill.leadingAnchor, constant: 8),
             h.trailingAnchor.constraint(equalTo: pill.trailingAnchor, constant: -8)
         ])
@@ -263,6 +646,8 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate 
         summaryLabel.lineBreakMode = .byTruncatingTail
         summaryLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
+        backToOverviewBtn.target = self
+        backToOverviewBtn.action = #selector(backToOverviewClicked)
         selectSafeBtn.target = self
         selectSafeBtn.action = #selector(selectSafeItems)
         clearChecksBtn.target = self
@@ -274,7 +659,7 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate 
 
         let spacer = NSView()
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        let barStack = NSStackView(views: [summaryLabel, spacer, selectSafeBtn, clearChecksBtn, rescanBtn, cleanSelectedBtn])
+        let barStack = NSStackView(views: [summaryLabel, spacer, backToOverviewBtn, selectSafeBtn, clearChecksBtn, rescanBtn, cleanSelectedBtn])
         barStack.orientation = .horizontal
         barStack.alignment = .centerY
         barStack.spacing = 6
@@ -300,7 +685,7 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate 
         catNameCol.resizingMask = [.autoresizingMask, .userResizingMask]
 
         let catSizeCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("catSize"))
-        catSizeCol.title = L("可释放", "Reclaimable")
+        catSizeCol.title = L("扫描大小", "Scanned")
         catSizeCol.minWidth = 80
         catSizeCol.width = 96
         catSizeCol.resizingMask = .userResizingMask
@@ -405,6 +790,7 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate 
         rightCard.addSubview(rightSeparator)
         rightCard.addSubview(rightScroll)
         rightCard.addSubview(rightEmptyLabel)
+        rightCard.addSubview(pathFooterBar)
         NSLayoutConstraint.activate([
             rightHeader.topAnchor.constraint(equalTo: rightCard.topAnchor, constant: 10),
             rightHeader.leadingAnchor.constraint(equalTo: rightCard.leadingAnchor, constant: 12),
@@ -418,7 +804,11 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate 
             rightScroll.topAnchor.constraint(equalTo: rightSeparator.bottomAnchor),
             rightScroll.leadingAnchor.constraint(equalTo: rightCard.leadingAnchor),
             rightScroll.trailingAnchor.constraint(equalTo: rightCard.trailingAnchor),
-            rightScroll.bottomAnchor.constraint(equalTo: rightCard.bottomAnchor),
+            rightScroll.bottomAnchor.constraint(equalTo: pathFooterBar.topAnchor),
+
+            pathFooterBar.leadingAnchor.constraint(equalTo: rightCard.leadingAnchor),
+            pathFooterBar.trailingAnchor.constraint(equalTo: rightCard.trailingAnchor),
+            pathFooterBar.bottomAnchor.constraint(equalTo: rightCard.bottomAnchor),
 
             rightEmptyLabel.centerXAnchor.constraint(equalTo: rightCard.centerXAnchor),
             rightEmptyLabel.centerYAnchor.constraint(equalTo: rightCard.centerYAnchor),
@@ -426,8 +816,12 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate 
             rightEmptyLabel.trailingAnchor.constraint(lessThanOrEqualTo: rightCard.trailingAnchor, constant: -24)
         ])
 
+        leftCard.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        rightCard.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
         splitView.isVertical = true
         splitView.dividerStyle = .thin
+        splitView.delegate = self
         splitView.addArrangedSubview(leftCard)
         splitView.addArrangedSubview(rightCard)
         splitView.setHoldingPriority(.defaultLow, forSubviewAt: 0)
@@ -448,32 +842,177 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate 
             splitView.trailingAnchor.constraint(equalTo: resultsContainer.trailingAnchor),
             splitView.bottomAnchor.constraint(equalTo: resultsContainer.bottomAnchor)
         ])
+
+        setupCleaningOverlay()
+    }
+
+    private func setupCleaningOverlay() {
+        cleaningBackdrop.wantsLayer = true
+        cleaningBackdrop.layer?.backgroundColor = NSColor.windowBackgroundColor.withAlphaComponent(0.52).cgColor
+        cleaningBackdrop.isHidden = true
+        cleaningBackdrop.alphaValue = 0
+        cleaningBackdrop.translatesAutoresizingMaskIntoConstraints = false
+
+        cleaningCard.translatesAutoresizingMaskIntoConstraints = false
+        cleaningCard.wantsLayer = true
+        cleaningCard.shadow = {
+            let s = NSShadow()
+            s.shadowBlurRadius = 20
+            s.shadowOffset = NSSize(width: 0, height: -4)
+            s.shadowColor = NSColor.black.withAlphaComponent(0.2)
+            return s
+        }()
+
+        cleaningSpinner.style = .spinning
+        cleaningSpinner.controlSize = .regular
+        cleaningSpinner.isDisplayedWhenStopped = false
+        cleaningSpinner.translatesAutoresizingMaskIntoConstraints = false
+
+        let doneCfg = NSImage.SymbolConfiguration(pointSize: 22, weight: .semibold)
+        cleaningDoneIcon.image = NSImage(systemSymbolName: "checkmark.circle.fill", accessibilityDescription: nil)?.withSymbolConfiguration(doneCfg)
+        cleaningDoneIcon.contentTintColor = .systemGreen
+        cleaningDoneIcon.isHidden = true
+        cleaningDoneIcon.translatesAutoresizingMaskIntoConstraints = false
+
+        cleaningTitleLabel.font = .systemFont(ofSize: 15, weight: .semibold)
+        cleaningTitleLabel.textColor = .labelColor
+        cleaningTitleLabel.alignment = .center
+
+        cleaningProgressBar.style = .bar
+        cleaningProgressBar.isIndeterminate = false
+        cleaningProgressBar.minValue = 0
+        cleaningProgressBar.maxValue = 100
+        cleaningProgressBar.doubleValue = 0
+        cleaningProgressBar.translatesAutoresizingMaskIntoConstraints = false
+
+        cleaningStatsLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+        cleaningStatsLabel.textColor = .secondaryLabelColor
+        cleaningStatsLabel.alignment = .center
+
+        cleaningCurrentLabel.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
+        cleaningCurrentLabel.textColor = .tertiaryLabelColor
+        cleaningCurrentLabel.alignment = .center
+        cleaningCurrentLabel.lineBreakMode = .byTruncatingMiddle
+        cleaningCurrentLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        cleaningCancelBtn.target = self
+        cleaningCancelBtn.action = #selector(cancelCleaningClicked)
+
+        let iconBox = NSView()
+        iconBox.translatesAutoresizingMaskIntoConstraints = false
+        iconBox.addSubview(cleaningSpinner)
+        iconBox.addSubview(cleaningDoneIcon)
+        NSLayoutConstraint.activate([
+            iconBox.widthAnchor.constraint(equalToConstant: 32),
+            iconBox.heightAnchor.constraint(equalToConstant: 32),
+            cleaningSpinner.centerXAnchor.constraint(equalTo: iconBox.centerXAnchor),
+            cleaningSpinner.centerYAnchor.constraint(equalTo: iconBox.centerYAnchor),
+            cleaningDoneIcon.centerXAnchor.constraint(equalTo: iconBox.centerXAnchor),
+            cleaningDoneIcon.centerYAnchor.constraint(equalTo: iconBox.centerYAnchor)
+        ])
+
+        let stack = NSStackView(views: [
+            iconBox,
+            cleaningTitleLabel,
+            cleaningProgressBar,
+            cleaningStatsLabel,
+            cleaningCurrentLabel,
+            cleaningCancelBtn
+        ])
+        stack.orientation = .vertical
+        stack.alignment = .centerX
+        stack.spacing = 8
+        stack.setCustomSpacing(12, after: cleaningTitleLabel)
+        stack.setCustomSpacing(12, after: cleaningCurrentLabel)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+
+        cleaningCard.addSubview(stack)
+        cleaningBackdrop.addSubview(cleaningCard)
+        resultsContainer.addSubview(cleaningBackdrop)
+
+        NSLayoutConstraint.activate([
+            cleaningBackdrop.topAnchor.constraint(equalTo: resultsContainer.topAnchor),
+            cleaningBackdrop.bottomAnchor.constraint(equalTo: resultsContainer.bottomAnchor),
+            cleaningBackdrop.leadingAnchor.constraint(equalTo: resultsContainer.leadingAnchor),
+            cleaningBackdrop.trailingAnchor.constraint(equalTo: resultsContainer.trailingAnchor),
+
+            cleaningCard.centerXAnchor.constraint(equalTo: cleaningBackdrop.centerXAnchor),
+            cleaningCard.centerYAnchor.constraint(equalTo: cleaningBackdrop.centerYAnchor),
+            cleaningCard.widthAnchor.constraint(equalToConstant: 420),
+
+            stack.topAnchor.constraint(equalTo: cleaningCard.topAnchor, constant: 20),
+            stack.bottomAnchor.constraint(equalTo: cleaningCard.bottomAnchor, constant: -18),
+            stack.leadingAnchor.constraint(equalTo: cleaningCard.leadingAnchor, constant: 22),
+            stack.trailingAnchor.constraint(equalTo: cleaningCard.trailingAnchor, constant: -22),
+
+            cleaningProgressBar.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            cleaningCurrentLabel.widthAnchor.constraint(equalTo: stack.widthAnchor)
+        ])
     }
 
     override func layout() {
         super.layout()
         let w = splitView.bounds.width
-        if w > 300 && (leftCard.frame.width < 200 || leftCard.frame.width > w - 260) {
+        if w > 300 && (leftCard.isHidden || splitView.isSubviewCollapsed(leftCard) || leftCard.frame.width < 200 || leftCard.frame.width > w - 260) {
+            leftCard.isHidden = false
             splitView.setPosition(round(w * 0.36), ofDividerAt: 0)
         }
     }
 
-    private func refreshStateVisibility() {
-        let hasReport = (report != nil)
-        landingCard.isHidden = hasReport
-        resultsContainer.isHidden = !hasReport
+    func splitView(_ splitView: NSSplitView, canCollapseSubview subview: NSView) -> Bool {
+        false
+    }
 
-        landingSpinner.isHidden = true
-        landingProgressLabel.isHidden = true
-        startScanButton.isHidden = false
-        cancelScanButton.isHidden = true
+    nonisolated func splitView(_ splitView: NSSplitView, shouldCollapseSubview subview: NSView, forDoubleClickOnDividerAt dividerIndex: Int) -> Bool {
+        false
+    }
+
+    func splitView(_ splitView: NSSplitView, constrainMinCoordinate proposedMinimumPosition: CGFloat, ofSubviewAt dividerIndex: Int) -> CGFloat {
+        200
+    }
+
+    func splitView(_ splitView: NSSplitView, constrainMaxCoordinate proposedMaximumPosition: CGFloat, ofSubviewAt dividerIndex: Int) -> CGFloat {
+        max(220, splitView.bounds.width - 300)
+    }
+
+    private func refreshStateVisibility() {
+        let showResults = (report != nil) && !showingOverviewOverride
+        landingCard.isHidden = showResults
+        resultsContainer.isHidden = !showResults
+
+        if !showResults {
+            refreshHistoryDashboard()
+        }
 
         if isScanning {
             rescanBtn.title = L("取消扫描", "Cancel")
             rescanBtn.setSymbol("xmark")
+            backToOverviewBtn.isEnabled = false
         } else {
             rescanBtn.title = L("重新扫描", "Rescan")
             rescanBtn.setSymbol("arrow.clockwise")
+            backToOverviewBtn.isEnabled = true
+        }
+    }
+
+    private func updateRightHeader() {
+        let summary = categories.first(where: { $0.category == selectedCategory })
+        let checkedInCat = (summary?.items ?? []).filter { checkedItemIDs.contains($0.id) }
+        let checkedBytes = checkedInCat.reduce(Int64(0)) { $0 + $1.bytes }
+        if checkedInCat.isEmpty {
+            rightTitleLabel.stringValue = "\(selectedCategory.title)  ·  \(L("未勾选", "None Selected"))"
+        } else {
+            rightTitleLabel.stringValue = "\(selectedCategory.title)  ·  \(L("已选", "Selected")) \(FileItem.formattedSize(checkedBytes))"
+        }
+        rightSubtitleLabel.stringValue = selectedCategory.subtitle
+    }
+
+    private func updatePathFooter() {
+        let row = itemsTable.selectedRow
+        if visibleItems.indices.contains(row) {
+            pathFooterBar.setURL(visibleItems[row].url)
+        } else {
+            pathFooterBar.setPath(nil)
         }
     }
 
@@ -489,11 +1028,10 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate 
                     || $0.detail.localizedCaseInsensitiveContains(filterText)
             }
         }
-        rightTitleLabel.stringValue = "\(selectedCategory.title)  ·  \(FileItem.formattedSize(summary?.totalBytes ?? 0))"
-        rightSubtitleLabel.stringValue = selectedCategory.subtitle
+        updateRightHeader()
         if visibleItems.isEmpty {
             if isScanning {
-                rightEmptyLabel.stringValue = L("正在检测此分类缓存与日志…", "Scanning items in this category…")
+                rightEmptyLabel.stringValue = L("正在检测此分类缓存与产物…", "Scanning items in this category…")
             } else {
                 rightEmptyLabel.stringValue = raw.isEmpty
                     ? L("此分类下未发现可清理项目，非常干净", "No cleanable items found in this category")
@@ -506,13 +1044,13 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate 
             rightScroll.isHidden = false
         }
         itemsTable.reloadData()
+        updatePathFooter()
     }
 
     private func updateSummaryBar() {
         let allItems = categories.flatMap(\.items)
         let checked = allItems.filter { checkedItemIDs.contains($0.id) }
         let checkedBytes = checked.reduce(Int64(0)) { $0 + $1.bytes }
-        let totalBytes = allItems.reduce(Int64(0)) { $0 + $1.bytes }
 
         let skippedApps = report?.skippedRunningApps ?? []
         let skippedSuffix: String
@@ -526,26 +1064,31 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate 
 
         if isScanning {
             summaryLabel.stringValue = L(
-                "正在扫描：\(scanningCategoryTitle) · 已发现 \(allItems.count) 项（\(FileItem.formattedSize(totalBytes))）\(skippedSuffix)",
-                "Scanning: \(scanningCategoryTitle) · Found \(allItems.count) items (\(FileItem.formattedSize(totalBytes)))\(skippedSuffix)"
+                "正在扫描：\(scanningCategoryTitle) · 已发现 \(allItems.count) 项 · 已勾选 \(checked.count) 项（\(FileItem.formattedSize(checkedBytes))）\(skippedSuffix)",
+                "Scanning: \(scanningCategoryTitle) · Found \(allItems.count) · \(checked.count) selected (\(FileItem.formattedSize(checkedBytes)))\(skippedSuffix)"
             )
         } else if checked.isEmpty {
             summaryLabel.stringValue = L(
-                "共发现 \(allItems.count) 项（\(FileItem.formattedSize(totalBytes))）· 请勾选要清理的项目\(skippedSuffix)",
-                "Found \(allItems.count) items (\(FileItem.formattedSize(totalBytes))) · Check items to clean\(skippedSuffix)"
+                "未勾选（共发现 \(allItems.count) 项）· 请勾选要清理的项目\(skippedSuffix)",
+                "0 selected (\(allItems.count) found) · Check items to clean\(skippedSuffix)"
             )
         } else {
             summaryLabel.stringValue = L(
-                "已勾选 \(checked.count) 项 · 预计释放 \(FileItem.formattedSize(checkedBytes))（总发现 \(FileItem.formattedSize(totalBytes))）\(skippedSuffix)",
-                "\(checked.count) selected · ~\(FileItem.formattedSize(checkedBytes)) to free (of \(FileItem.formattedSize(totalBytes)))\(skippedSuffix)"
+                "已勾选 \(checked.count) 项 · 预计释放 \(FileItem.formattedSize(checkedBytes))\(skippedSuffix)",
+                "\(checked.count) selected · ~\(FileItem.formattedSize(checkedBytes)) to free\(skippedSuffix)"
             )
         }
-        clearChecksBtn.isHidden = checked.isEmpty || isScanning
-        selectSafeBtn.isEnabled = !isScanning
-        cleanSelectedBtn.isEnabled = !checked.isEmpty && !isScanning
-        cleanSelectedBtn.title = checked.isEmpty
-            ? L("清理所选", "Clean Selected")
-            : L("清理所选 (\(checked.count) · \(FileItem.formattedSize(checkedBytes)))", "Clean (\(checked.count) · \(FileItem.formattedSize(checkedBytes)))")
+        let busy = isScanning || isCleaning
+        clearChecksBtn.isHidden = checked.isEmpty || busy
+        selectSafeBtn.isEnabled = !busy
+        rescanBtn.isEnabled = !isCleaning
+        backToOverviewBtn.isEnabled = !busy
+        cleanSelectedBtn.isEnabled = !checked.isEmpty && !busy
+        cleanSelectedBtn.title = isCleaning
+            ? L("清理中…", "Cleaning…")
+            : (checked.isEmpty
+                ? L("清理所选", "Clean Selected")
+                : L("清理所选 (\(checked.count) · \(FileItem.formattedSize(checkedBytes)))", "Clean (\(checked.count) · \(FileItem.formattedSize(checkedBytes)))"))
     }
 
     // MARK: - Actions
@@ -558,8 +1101,10 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate 
         }
     }
 
-    @objc private func cancelScanClicked() {
-        stopScan()
+    @objc private func backToOverviewClicked() {
+        guard !isScanning else { return }
+        showingOverviewOverride = true
+        refreshStateVisibility()
     }
 
     @objc private func selectSafeItems() {
@@ -568,6 +1113,7 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate 
         )
         categoryTable.reloadData()
         itemsTable.reloadData()
+        updateRightHeader()
         updateSummaryBar()
     }
 
@@ -575,6 +1121,7 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate 
         checkedItemIDs.removeAll()
         categoryTable.reloadData()
         itemsTable.reloadData()
+        updateRightHeader()
         updateSummaryBar()
     }
 
@@ -593,7 +1140,9 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate 
                 checkedItemIDs.remove(item.id)
             }
         }
+        categoryTable.reloadData()
         itemsTable.reloadData()
+        updateRightHeader()
         updateSummaryBar()
     }
 
@@ -608,6 +1157,7 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate 
             checkedItemIDs.remove(id)
         }
         categoryTable.reloadData()
+        updateRightHeader()
         updateSummaryBar()
     }
 
@@ -660,24 +1210,96 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate 
         updateSummaryBar()
     }
 
+    @objc private func cancelCleaningClicked() {
+        cleanControl?.cancel()
+        cleaningCancelBtn.isEnabled = false
+        cleaningTitleLabel.stringValue = L("正在停止清理…", "Stopping Cleanup…")
+    }
+
+    private func showCleaningOverlay(totalCount: Int, totalBytes: Int64) {
+        cleaningDoneIcon.isHidden = true
+        cleaningSpinner.isHidden = false
+        cleaningSpinner.startAnimation(nil)
+        cleaningTitleLabel.stringValue = L("正在清理垃圾…", "Cleaning Selected Junk…")
+        cleaningProgressBar.isIndeterminate = false
+        cleaningProgressBar.doubleValue = 0
+        cleaningStatsLabel.stringValue = L(
+            "0 / \(totalCount) 项 · 已释放 0 B / \(FileItem.formattedSize(totalBytes))",
+            "0 / \(totalCount) items · 0 B / \(FileItem.formattedSize(totalBytes)) freed"
+        )
+        cleaningCurrentLabel.stringValue = L("正在准备清理任务…", "Preparing cleanup…")
+        cleaningCancelBtn.isHidden = false
+        cleaningCancelBtn.isEnabled = true
+
+        cleaningBackdrop.isHidden = false
+        cleaningBackdrop.alphaValue = 0
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.18
+            cleaningBackdrop.animator().alphaValue = 1
+        }
+    }
+
+    private func updateCleaningOverlay(doneCount: Int, totalCount: Int, freedBytes: Int64, totalBytes: Int64, currentName: String) {
+        let pct = totalCount > 0 ? (Double(doneCount) / Double(totalCount)) * 100.0 : 0
+        cleaningProgressBar.doubleValue = min(100, max(0, pct))
+        cleaningStatsLabel.stringValue = L(
+            "\(doneCount) / \(totalCount) 项 · 已释放 \(FileItem.formattedSize(freedBytes)) / \(FileItem.formattedSize(totalBytes))",
+            "\(doneCount) / \(totalCount) items · \(FileItem.formattedSize(freedBytes)) / \(FileItem.formattedSize(totalBytes)) freed"
+        )
+        cleaningCurrentLabel.stringValue = L("正在处理：\(currentName)", "Cleaning: \(currentName)")
+        summaryLabel.stringValue = L(
+            "正在清理 (\(doneCount)/\(totalCount)) · 已释放 \(FileItem.formattedSize(freedBytes))…",
+            "Cleaning (\(doneCount)/\(totalCount)) · \(FileItem.formattedSize(freedBytes)) freed…"
+        )
+    }
+
+    private func finishCleaningOverlay(freedBytes: Int64, removedCount: Int, cancelled: Bool, completion: @escaping () -> Void) {
+        cleaningSpinner.stopAnimation(nil)
+        cleaningSpinner.isHidden = true
+        cleaningDoneIcon.isHidden = false
+        cleaningCancelBtn.isHidden = true
+        cleaningProgressBar.doubleValue = 100
+        cleaningTitleLabel.stringValue = cancelled
+            ? L("已取消清理", "Cleanup Cancelled")
+            : L("清理完成", "Cleanup Complete")
+        cleaningStatsLabel.stringValue = L(
+            "已处理 \(removedCount) 项 · 释放 \(FileItem.formattedSize(freedBytes))",
+            "Processed \(removedCount) item(s) · Freed \(FileItem.formattedSize(freedBytes))"
+        )
+        cleaningCurrentLabel.stringValue = ""
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.65) { [weak self] in
+            guard let self else { return }
+            NSAnimationContext.runAnimationGroup({ ctx in
+                ctx.duration = 0.22
+                self.cleaningBackdrop.animator().alphaValue = 0
+            }, completionHandler: { [weak self] in
+                Task { @MainActor [weak self] in
+                    self?.cleaningBackdrop.isHidden = true
+                    completion()
+                }
+            })
+        }
+    }
+
     @objc private func cleanSelectedItems() {
+        guard !isCleaning && !isScanning else { return }
         let targets = categories.flatMap(\.items).filter { checkedItemIDs.contains($0.id) }
         guard !targets.isEmpty else { return }
 
         let totalBytes = targets.reduce(Int64(0)) { $0 + $1.bytes }
         let hasDirectEmpty = targets.contains { $0.emptiesContentsDirectly }
-        let trashTargets = targets.filter { !$0.emptiesContentsDirectly }
-        let directEmptyTargets = targets.filter { $0.emptiesContentsDirectly }
+        let hasTrashTargets = targets.contains { !$0.emptiesContentsDirectly }
 
         let messageText = L(
             "确定要清理所选的 \(targets.count) 项垃圾吗？",
             "Clean \(targets.count) selected junk item(s)?"
         )
         let informativeText: String
-        if hasDirectEmpty && !trashTargets.isEmpty {
+        if hasDirectEmpty && hasTrashTargets {
             informativeText = L(
-                "预计释放约 \(FileItem.formattedSize(totalBytes))。普通缓存与日志将移入废纸篓（可还原），系统废纸篓将被永久清空。",
-                "About \(FileItem.formattedSize(totalBytes)) will be freed. Caches & logs move to Trash; Trash contents will be permanently emptied."
+                "预计释放约 \(FileItem.formattedSize(totalBytes))。普通缓存与构建产物将移入废纸篓（可还原），系统废纸篓将被永久清空。",
+                "About \(FileItem.formattedSize(totalBytes)) will be freed. Caches & artifacts move to Trash; Trash contents will be permanently emptied."
             )
         } else if hasDirectEmpty {
             informativeText = L(
@@ -698,55 +1320,222 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate 
             alwaysConfirm: hasDirectEmpty
         ) { [weak self] in
             guard let self else { return }
+            self.runAsyncCleanup(targets: targets, totalBytes: totalBytes)
+        }
+    }
+
+    private func runAsyncCleanup(targets: [JunkItem], totalBytes: Int64) {
+        let control = FileOperationCancellation()
+        cleanControl = control
+        updateSummaryBar()
+        showCleaningOverlay(totalCount: targets.count, totalBytes: totalBytes)
+        let startedAt = Date()
+        let startMemMB = DebugLog.isEnabled ? DebugLog.currentFootprintMB() : 0
+        DebugLog.info("JunkClean", "Starting async cleanup: items=\(targets.count), totalBytes=\(totalBytes)")
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let fm = FileManager()
             var removedIDs = Set<String>()
+            var partialUpdates: [String: (remainingBytes: Int64, remainingFiles: Int)] = [:]
+            var categoryFreed: [JunkCategory: Int64] = [:]
             var freedBytes: Int64 = 0
+            var errors: [String] = []
+            var affectedDirs = Set<URL>()
+            let totalCount = targets.count
 
-            if !trashTargets.isEmpty {
-                let batch = trashTargets.map { AlertPresenter.TrashBatchItem(id: $0.id, url: $0.url, bytes: $0.bytes) }
-                let outcome = AlertPresenter.moveBatchToTrash(batch, in: self.window)
-                removedIDs.formUnion(outcome.removedIDs)
-                freedBytes += outcome.removedBytes
-            }
+            for (idx, item) in targets.enumerated() {
+                if control.isCancelled { break }
+                let currentName = item.name
+                let doneBefore = idx
+                let freedBefore = freedBytes
+                DispatchQueue.main.async { [weak self] in
+                    self?.updateCleaningOverlay(
+                        doneCount: doneBefore,
+                        totalCount: totalCount,
+                        freedBytes: freedBefore,
+                        totalBytes: totalBytes,
+                        currentName: currentName
+                    )
+                }
 
-            for item in directEmptyTargets {
-                if Self.emptyDirectoryContents(at: item.url) {
-                    removedIDs.insert(item.id)
-                    freedBytes += item.bytes
+                if item.emptiesContentsDirectly {
+                    let res = Self.emptyDirectoryContents(at: item.url, fm: fm, control: control)
+                    if res.failedCount == 0 && !control.isCancelled && (res.deletedCount > 0 || res.wasEmpty) {
+                        removedIDs.insert(item.id)
+                        let freed = max(0, item.bytes)
+                        freedBytes += freed
+                        categoryFreed[item.category, default: 0] += freed
+                        affectedDirs.insert(item.url)
+                    } else if res.deletedCount > 0 {
+                        let actualFreed = min(max(0, item.bytes), res.freedBytes)
+                        freedBytes += actualFreed
+                        categoryFreed[item.category, default: 0] += actualFreed
+                        partialUpdates[item.id] = (
+                            remainingBytes: max(0, item.bytes - actualFreed),
+                            remainingFiles: max(1, res.failedCount)
+                        )
+                        affectedDirs.insert(item.url)
+                        if res.failedCount > 0 && !control.isCancelled {
+                            errors.append("\(item.name): \(L("已删除 \(res.deletedCount) 项，仍有 \(res.failedCount) 项无法删除", "Deleted \(res.deletedCount), \(res.failedCount) item(s) couldn’t be removed"))")
+                        }
+                    } else if !control.isCancelled {
+                        errors.append("\(item.name): \(L("无法清空目录内容", "Couldn’t empty folder"))")
+                    }
+                } else {
+                    do {
+                        try fm.trashItem(at: item.url, resultingItemURL: nil)
+                        removedIDs.insert(item.id)
+                        let freed = max(0, item.bytes)
+                        freedBytes += freed
+                        categoryFreed[item.category, default: 0] += freed
+                        affectedDirs.insert(item.url.deletingLastPathComponent())
+                    } catch {
+                        errors.append("\(item.url.lastPathComponent): \(error.localizedDescription)")
+                    }
+                }
+
+                let doneAfter = idx + 1
+                let freedAfter = freedBytes
+                DispatchQueue.main.async { [weak self] in
+                    self?.updateCleaningOverlay(
+                        doneCount: doneAfter,
+                        totalCount: totalCount,
+                        freedBytes: freedAfter,
+                        totalBytes: totalBytes,
+                        currentName: currentName
+                    )
                 }
             }
 
-            if !removedIDs.isEmpty {
-                self.checkedItemIDs.subtract(removedIDs)
-                for i in self.categories.indices {
-                    self.categories[i].items.removeAll { removedIDs.contains($0.id) }
+            let wasCancelled = control.isCancelled
+            let elapsedMs = Int(Date().timeIntervalSince(startedAt) * 1000)
+            if DebugLog.isEnabled {
+                let endMemMB = DebugLog.currentFootprintMB()
+                DebugLog.info("JunkClean", "Finished async cleanup: removed=\(removedIDs.count)/\(totalCount), partial=\(partialUpdates.count), freedBytes=\(freedBytes), errors=\(errors.count), cancelled=\(wasCancelled), elapsed=\(elapsedMs)ms, mem=\(DebugLog.formatMemDelta(startMB: startMemMB, endMB: endMemMB))")
+            }
+
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.cleanControl = nil
+                for dir in affectedDirs {
+                    FileOperations.notifyChange(in: dir)
                 }
-                self.rebuildVisibleItems()
-                self.categoryTable.reloadData()
-                self.updateSummaryBar()
-                let msg = L(
-                    "垃圾清理完成：已处理 \(removedIDs.count) 项（约 \(FileItem.formattedSize(freedBytes))）",
-                    "Cleanup complete: processed \(removedIDs.count) item(s) (~\(FileItem.formattedSize(freedBytes)))"
-                )
-                self.onCleanupCompleted?(msg)
+
+                let processedCount = removedIDs.count + partialUpdates.count
+                if processedCount > 0 {
+                    JunkCleanupHistoryStore.shared.recordCleanup(
+                        freedBytes: freedBytes,
+                        itemCount: processedCount,
+                        categoryBreakdown: categoryFreed
+                    )
+                    self.refreshHistoryDashboard()
+
+                    self.checkedItemIDs.subtract(removedIDs)
+                    for i in self.categories.indices {
+                        self.categories[i].items.removeAll { removedIDs.contains($0.id) }
+                        for j in self.categories[i].items.indices {
+                            let existing = self.categories[i].items[j]
+                            if let upd = partialUpdates[existing.id] {
+                                self.categories[i].items[j] = JunkItem(
+                                    id: existing.id,
+                                    category: existing.category,
+                                    name: existing.name,
+                                    detail: existing.detail,
+                                    url: existing.url,
+                                    bytes: upd.remainingBytes,
+                                    fileCount: upd.remainingFiles,
+                                    safety: existing.safety,
+                                    defaultSelected: existing.defaultSelected,
+                                    emptiesContentsDirectly: existing.emptiesContentsDirectly,
+                                    modified: existing.modified
+                                )
+                            }
+                        }
+                    }
+                    self.rebuildVisibleItems()
+                    self.categoryTable.reloadData()
+                    self.updateSummaryBar()
+                    let msg = L(
+                        "垃圾清理完成：已处理 \(processedCount) 项（约 \(FileItem.formattedSize(freedBytes))）",
+                        "Cleanup complete: processed \(processedCount) item(s) (~\(FileItem.formattedSize(freedBytes)))"
+                    )
+                    NotificationCenter.default.post(
+                        name: .finderXPetSkillCleaningExecuted,
+                        object: nil,
+                        userInfo: ["freedBytes": freedBytes, "itemCount": processedCount]
+                    )
+                    self.onCleanupCompleted?(msg)
+                } else {
+                    self.updateSummaryBar()
+                }
+
+                self.finishCleaningOverlay(freedBytes: freedBytes, removedCount: processedCount, cancelled: wasCancelled) { [weak self] in
+                    guard let self, !errors.isEmpty else { return }
+                    AlertPresenter.showWarning(
+                        title: L("部分项目无法完全清理", "Some Items Couldn’t Be Fully Cleaned"),
+                        message: errors.prefix(5).joined(separator: "\n"),
+                        in: self.window
+                    )
+                }
             }
         }
     }
 
-    private static func emptyDirectoryContents(at directoryURL: URL) -> Bool {
-        guard let children = try? FileManager.default.contentsOfDirectory(
+    private struct EmptyDirectoryResult {
+        let deletedCount: Int
+        let failedCount: Int
+        let freedBytes: Int64
+        let wasEmpty: Bool
+    }
+
+    nonisolated private static func emptyDirectoryContents(at directoryURL: URL, fm: FileManager, control: FileOperationCancellation) -> EmptyDirectoryResult {
+        guard let children = try? fm.contentsOfDirectory(
             at: directoryURL,
-            includingPropertiesForKeys: nil,
+            includingPropertiesForKeys: [.totalFileAllocatedSizeKey, .fileSizeKey, .isDirectoryKey],
             options: []
         ) else {
-            return false
+            return EmptyDirectoryResult(deletedCount: 0, failedCount: 1, freedBytes: 0, wasEmpty: false)
         }
-        var succeededAny = children.isEmpty
+        if children.isEmpty {
+            return EmptyDirectoryResult(deletedCount: 0, failedCount: 0, freedBytes: 0, wasEmpty: true)
+        }
+        var deletedCount = 0
+        var failedCount = 0
+        var freedBytes: Int64 = 0
         for child in children {
-            if (try? FileManager.default.removeItem(at: child)) != nil {
-                succeededAny = true
+            if control.isCancelled { break }
+            let childBytes = approximateByteSize(of: child, fm: fm)
+            do {
+                try fm.removeItem(at: child)
+                deletedCount += 1
+                freedBytes += childBytes
+            } catch {
+                failedCount += 1
             }
         }
-        return succeededAny
+        return EmptyDirectoryResult(
+            deletedCount: deletedCount,
+            failedCount: failedCount,
+            freedBytes: freedBytes,
+            wasEmpty: false
+        )
+    }
+
+    nonisolated private static func approximateByteSize(of url: URL, fm: FileManager) -> Int64 {
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey, .totalFileAllocatedSizeKey, .fileSizeKey]
+        guard let vals = try? url.resourceValues(forKeys: keys) else { return 0 }
+        if vals.isSymbolicLink == true || vals.isDirectory != true {
+            return Int64(vals.totalFileAllocatedSize ?? vals.fileSize ?? 0)
+        }
+        var total: Int64 = 0
+        if let enumerator = fm.enumerator(at: url, includingPropertiesForKeys: Array(keys), options: []) {
+            for case let fileURL as URL in enumerator {
+                if let fVals = try? fileURL.resourceValues(forKeys: keys), fVals.isDirectory != true {
+                    total += Int64(fVals.totalFileAllocatedSize ?? fVals.fileSize ?? 0)
+                }
+            }
+        }
+        return total
     }
 
     // MARK: - NSTableViewDataSource & Delegate
@@ -757,11 +1546,15 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate 
     }
 
     func tableViewSelectionDidChange(_ notification: Notification) {
-        guard let tv = notification.object as? NSTableView, tv === categoryTable else { return }
-        let row = categoryTable.selectedRow
-        guard categories.indices.contains(row) else { return }
-        selectedCategory = categories[row].category
-        rebuildVisibleItems()
+        guard let tv = notification.object as? NSTableView else { return }
+        if tv === categoryTable {
+            let row = categoryTable.selectedRow
+            guard categories.indices.contains(row) else { return }
+            selectedCategory = categories[row].category
+            rebuildVisibleItems()
+        } else if tv === itemsTable {
+            updatePathFooter()
+        }
     }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
@@ -835,22 +1628,29 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate 
                 }()
                 let cfg = NSImage.SymbolConfiguration(pointSize: 13, weight: .medium)
                 cell.imageView?.image = NSImage(systemSymbolName: summary.category.symbolName, accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
-                cell.imageView?.contentTintColor = summary.items.isEmpty ? .tertiaryLabelColor : .controlAccentColor
+                let checkedInCat = summary.items.filter { checkedItemIDs.contains($0.id) }
+                let checkedFiles = checkedInCat.reduce(0) { $0 + $1.fileCount }
+                cell.imageView?.contentTintColor = checkedInCat.isEmpty ? .tertiaryLabelColor : .controlAccentColor
                 cell.textField?.stringValue = summary.category.title
                 if let subLbl = cell.viewWithTag(202) as? NSTextField {
-                    subLbl.stringValue = summary.items.isEmpty
-                        ? L("无残留项", "Clean")
-                        : L("\(summary.items.count) 项 · \(summary.totalFiles) 个文件", "\(summary.items.count) items · \(summary.totalFiles) files")
+                    if summary.items.isEmpty {
+                        subLbl.stringValue = L("无残留项", "Clean")
+                    } else if checkedInCat.isEmpty {
+                        subLbl.stringValue = L("未勾选（共 \(summary.items.count) 项）", "0/\(summary.items.count) selected")
+                    } else {
+                        subLbl.stringValue = L("已勾选 \(checkedInCat.count)/\(summary.items.count) 项 · \(checkedFiles) 个文件", "\(checkedInCat.count)/\(summary.items.count) selected · \(checkedFiles) files")
+                    }
                 }
                 return cell
 
             case "catSize":
+                let scannedBytes = summary.totalBytes
                 let tf = (tableView.makeView(withIdentifier: id, owner: self) as? NSTextField) ?? NSTextField(labelWithString: "")
                 tf.identifier = id
                 tf.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .semibold)
                 tf.alignment = .right
-                tf.textColor = summary.totalBytes > 0 ? .labelColor : .tertiaryLabelColor
-                tf.stringValue = summary.totalBytes > 0 ? FileItem.formattedSize(summary.totalBytes) : "0 B"
+                tf.textColor = scannedBytes > 0 ? .labelColor : .tertiaryLabelColor
+                tf.stringValue = scannedBytes > 0 ? FileItem.formattedSize(scannedBytes) : "0 B"
                 return tf
 
             default:
@@ -907,7 +1707,7 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate 
             }()
             cell.imageView?.image = NSWorkspace.shared.icon(forFile: item.url.path)
             cell.textField?.stringValue = "\(item.name)  ·  \(item.detail)"
-            cell.toolTip = item.url.path
+            cell.toolTip = nil
             return cell
 
         case "itemSafety":
@@ -915,7 +1715,7 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate 
             let badge = (tableView.makeView(withIdentifier: badgeID, owner: self) as? SpaceStatusBadgeCell) ?? SpaceStatusBadgeCell()
             badge.identifier = badgeID
             let color: NSColor = (item.safety == .safe) ? .systemGreen : .systemOrange
-            badge.configure(text: item.safety.badgeText, color: color, tooltip: item.detail)
+            badge.configure(text: item.safety.badgeText, color: color, tooltip: nil)
             return badge
 
         case "itemSize":
@@ -925,7 +1725,7 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate 
             tf.alignment = .right
             tf.textColor = .labelColor
             tf.stringValue = FileItem.formattedSize(item.bytes)
-            tf.toolTip = L("\(item.fileCount) 个文件", "\(item.fileCount) files")
+            tf.toolTip = nil
             return tf
 
         default:

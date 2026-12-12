@@ -1,19 +1,66 @@
 #include "smc_bridge.h"
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <signal.h>
 #include <sys/stat.h>
+#include <unistd.h>
+
+#define FX_FAN_HELPER_VERSION "3"
 
 static void print_usage(void) {
     fprintf(stderr, "Usage: FinderXFanHelper --daemon <parent_pid> <control_file>\n");
+    fprintf(stderr, "       FinderXFanHelper --version\n");
+}
+
+static int is_valid_control_path_for_uid(const char *path, uid_t caller_uid) {
+    if (!path || path[0] == '\0') return 0;
+    char expected[64];
+    snprintf(expected, sizeof(expected), "/tmp/finderx_fan_ctrl_%u.txt", (unsigned int)caller_uid);
+    return strcmp(path, expected) == 0;
+}
+
+static FILE *open_verified_control_file(const char *path, uid_t owner_uid) {
+    int fd = open(path, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) return NULL;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != owner_uid) {
+        close(fd);
+        return NULL;
+    }
+    FILE *f = fdopen(fd, "r");
+    if (!f) {
+        close(fd);
+        return NULL;
+    }
+    return f;
+}
+
+static void unlink_verified_control_file(const char *path, uid_t owner_uid) {
+    struct stat st;
+    if (lstat(path, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == owner_uid) {
+        unlink(path);
+    }
 }
 
 int main(int argc, char *argv[]) {
+    if (argc == 2 && strcmp(argv[1], "--version") == 0) {
+        puts(FX_FAN_HELPER_VERSION);
+        return 0;
+    }
+
     if (argc == 4 && strcmp(argv[1], "--daemon") == 0) {
         pid_t parent_pid = (pid_t)atoi(argv[2]);
         const char *ctrl_path = argv[3];
-        if (parent_pid <= 1 || !ctrl_path || ctrl_path[0] == '\0') {
+        uid_t caller_uid = getuid();
+        if (parent_pid <= 1 || !is_valid_control_path_for_uid(ctrl_path, caller_uid)) {
             return 2;
+        }
+
+        // Elevate real UID when invoked via setuid-root installed helper
+        if (geteuid() == 0 && caller_uid != 0) {
+            (void)setuid(0);
         }
 
         io_connect_t conn = fx_smc_open();
@@ -30,11 +77,11 @@ int main(int argc, char *argv[]) {
                 if (last_mode == 1) {
                     fx_smc_restore_all_fans_auto(conn, NULL, NULL);
                 }
-                unlink(ctrl_path);
+                unlink_verified_control_file(ctrl_path, caller_uid);
                 break;
             }
 
-            FILE *f = fopen(ctrl_path, "r");
+            FILE *f = open_verified_control_file(ctrl_path, caller_uid);
             if (f) {
                 char buf[64];
                 memset(buf, 0, sizeof(buf));
@@ -44,7 +91,7 @@ int main(int argc, char *argv[]) {
                         if (last_mode == 1) {
                             fx_smc_restore_all_fans_auto(conn, NULL, NULL);
                         }
-                        unlink(ctrl_path);
+                        unlink_verified_control_file(ctrl_path, caller_uid);
                         break;
                     } else if (strncmp(buf, "auto", 4) == 0) {
                         if (last_mode != 0) {

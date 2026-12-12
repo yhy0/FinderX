@@ -3,11 +3,19 @@ import UniformTypeIdentifiers
 
 enum MarkdownPreview {
     static func page(for url: URL) -> String? {
-        guard let document = try? CodeDocument.read(url, language: .markdown),
-              let content = CodeHighlighter.shared.markdownHTML(
-                for: document.text, readImage: MarkdownImages(directory: url.deletingLastPathComponent()).read
-              )
-        else { return nil }
+        guard let document = try? CodeDocument.read(url, language: .markdown) else { return nil }
+        return page(forMarkdown: document.text, baseDirectory: url.deletingLastPathComponent())
+    }
+
+    static func page(forMarkdown text: String, baseDirectory: URL? = nil) -> String? {
+        let reader: @convention(block) (String) -> String?
+        if let dir = baseDirectory {
+            let images = MarkdownImages(directory: dir)
+            reader = { images.read($0) }
+        } else {
+            reader = { _ in nil }
+        }
+        guard let content = CodeHighlighter.shared.markdownHTML(for: text, readImage: reader) else { return nil }
         return """
             <!doctype html>
             <html>
@@ -17,6 +25,7 @@ enum MarkdownPreview {
               <meta name="viewport" content="width=device-width, initial-scale=1">
               <style>
                 :root { color-scheme: light dark; --rule: #8886; --muted: #8882; }
+                html, body { background: transparent; }
                 body { font: 14px/1.6 -apple-system, system-ui, sans-serif; padding: 22px 26px;
                        margin: auto; max-width: 860px; overflow-wrap: anywhere; }
                 h1, h2, h3, h4, h5, h6 { line-height: 1.3; margin: 1.45em 0 .5em; }

@@ -195,7 +195,7 @@ final class SystemMonitorWidgetPanel: DesktopWidgetBasePanel {
         healthBadgeLabel.textColor = .systemGreen
 
         configureMiniButton(lockButton, symbol: "lock.open", tooltip: L("锁定 / 解锁位置", "Lock / Unlock Position"), action: #selector(toggleLock))
-        configureMiniButton(spaceButton, symbol: "chart.bar.xaxis", tooltip: L("打开空间与清理", "Open Space & Cleanup"), action: #selector(openSpaceClicked))
+        configureMiniButton(spaceButton, symbol: "sparkles", tooltip: L("打开 Finder X 中心", "Open Finder X Hub"), action: #selector(openSpaceClicked))
 
         let headerSpacer = NSView()
         headerSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
@@ -1035,16 +1035,20 @@ private final class SystemDetailPopoverPanel: DesktopWidgetBasePanel, NSTableVie
         summaryLabel.translatesAutoresizingMaskIntoConstraints = false
 
         let nameCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("procName"))
-        nameCol.width = 230
-        nameCol.minWidth = 148
+        nameCol.width = 236
+        nameCol.minWidth = 140
         nameCol.resizingMask = .autoresizingMask
 
         let valCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("procVal"))
-        valCol.width = 98
-        valCol.minWidth = 84
+        valCol.width = 84
+        valCol.minWidth = 76
+        valCol.maxWidth = 90
+        valCol.resizingMask = []
 
         tableView.addTableColumn(nameCol)
         tableView.addTableColumn(valCol)
+        tableView.columnAutoresizingStyle = .firstColumnOnlyAutoresizingStyle
+        tableView.intercellSpacing = NSSize(width: 4, height: 0)
         tableView.headerView = nil
         tableView.style = .plain
         tableView.selectionHighlightStyle = .none
@@ -1058,6 +1062,7 @@ private final class SystemDetailPopoverPanel: DesktopWidgetBasePanel, NSTableVie
         scrollView.documentView = tableView
         scrollView.drawsBackground = false
         scrollView.hasVerticalScroller = true
+        scrollView.hasHorizontalScroller = false
         scrollView.autohidesScrollers = true
         scrollView.borderType = .noBorder
         scrollView.translatesAutoresizingMaskIntoConstraints = false
@@ -1278,15 +1283,25 @@ private final class SystemDetailPopoverPanel: DesktopWidgetBasePanel, NSTableVie
             return cell
         }
 
-        let cell = (tableView.makeView(withIdentifier: id, owner: self) as? NSTextField) ?? {
+        let cell = (tableView.makeView(withIdentifier: id, owner: self) as? NSTableCellView) ?? {
+            let v = NSTableCellView()
+            v.identifier = id
             let tf = NSTextField(labelWithString: "")
-            tf.identifier = id
             tf.font = .monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
             tf.textColor = .secondaryLabelColor
             tf.alignment = .right
-            return tf
+            tf.lineBreakMode = .byClipping
+            tf.translatesAutoresizingMaskIntoConstraints = false
+            v.addSubview(tf)
+            v.textField = tf
+            NSLayoutConstraint.activate([
+                tf.leadingAnchor.constraint(equalTo: v.leadingAnchor, constant: 2),
+                tf.trailingAnchor.constraint(equalTo: v.trailingAnchor, constant: -4),
+                tf.centerYAnchor.constraint(equalTo: v.centerYAnchor)
+            ])
+            return v
         }()
-        cell.stringValue = mode == .cpu
+        cell.textField?.stringValue = mode == .cpu
             ? String(format: "%.1f%%", p.cpuPercent)
             : SystemTelemetrySnapshot.formatMemoryBytes(p.memoryBytes)
         return cell

@@ -62,16 +62,21 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private let finderRightClickSwitch = NSSwitch()
     private let finderRightClickStatus = NSTextField(wrappingLabelWithString: "")
     private let finderRightClickPermission = NSButton()
+    private let fileDialogCompanionSwitch = NSSwitch()
+    private let fileDialogCompanionStatus = NSTextField(wrappingLabelWithString: "")
+    private let fileDialogCompanionPermission = NSButton()
     private let finderSyncStatus = NSTextField(wrappingLabelWithString: "")
     private let finderSyncButton = NSButton()
-    private let desktopWidgetsSwitch = NSSwitch()
-    private let systemMonitorWidgetSwitch = NSSwitch()
-    private let desktopBoxWidgetSwitch = NSSwitch()
-    private let hideNativeDesktopIconsSwitch = NSSwitch()
-    private let lockDesktopWidgetsSwitch = NSSwitch()
+
     private var changingFolderHandler = false
     private let fdaStatusIcon = NSImageView()
     private let fdaStatusLabel = NSTextField(labelWithString: "")
+    private let fanHelperStatusIcon = NSImageView()
+    private let fanHelperStatusLabel = NSTextField(labelWithString: "")
+    private let fanHelperDescLabel = NSTextField(wrappingLabelWithString: "")
+    private let fanHelperActionBtn = NSButton()
+    private let fanHelperRefreshBtn = NSButton()
+    private var isUpdatingFanHelper = false
     private let debugLoggingSwitch = NSSwitch()
 
     private init() {
@@ -95,6 +100,12 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         )
         NotificationCenter.default.addObserver(
             self, selector: #selector(updateFinderRightClickStatus), name: FinderRightClickMenu.statusDidChange, object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(updateFileDialogCompanionStatus), name: FileDialogCompanionService.statusDidChange, object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(refreshFanHelperStatus), name: SystemMonitorService.fanHelperStatusDidChange, object: nil
         )
     }
 
@@ -407,6 +418,25 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         rightClickRow.widthAnchor.constraint(equalTo: rightClickControls.widthAnchor).isActive = true
         finderRightClickStatus.widthAnchor.constraint(lessThanOrEqualTo: rightClickControls.widthAnchor).isActive = true
 
+        fileDialogCompanionSwitch.target = self
+        fileDialogCompanionSwitch.action = #selector(fileDialogCompanionChanged)
+        fileDialogCompanionPermission.target = self
+        fileDialogCompanionPermission.action = #selector(requestFileDialogCompanionPermission)
+        fileDialogCompanionPermission.bezelStyle = .rounded
+        fileDialogCompanionStatus.font = .systemFont(ofSize: 11)
+        fileDialogCompanionStatus.textColor = .secondaryLabelColor
+        let fileDialogRow = makeRow(
+            title: L("文件选择器伴随增强条（输入路径直达 / 快速跳转）", "File Dialog Companion Bar (Path Input & Quick Jump)"),
+            subtitle: L("在其他 App 弹出系统「打开 / 存储」文件选择窗口时，自动贴靠悬浮条，支持直接输入或粘贴路径定位、一键跳转 Finder X 已打开目录、收藏与最近路径。", "Attaches a floating bar to macOS Open/Save panels for typing/pasting paths, jumping to open Finder X folders, favorites, and recent paths."),
+            control: fileDialogCompanionSwitch
+        )
+        let fileDialogControls = NSStackView(views: [fileDialogRow, fileDialogCompanionStatus, fileDialogCompanionPermission])
+        fileDialogControls.orientation = .vertical
+        fileDialogControls.alignment = .leading
+        fileDialogControls.spacing = 8
+        fileDialogRow.widthAnchor.constraint(equalTo: fileDialogControls.widthAnchor).isActive = true
+        fileDialogCompanionStatus.widthAnchor.constraint(lessThanOrEqualTo: fileDialogControls.widthAnchor).isActive = true
+
         let onboardingButton = NSButton(title: L("打开新手引导…", "Open Setup Guide…"), target: self, action: #selector(openOnboardingAction))
         onboardingButton.bezelStyle = .rounded
 
@@ -456,6 +486,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
                     control: folderHandlerButton),
             finderSyncControls,
             rightClickControls,
+            fileDialogControls,
             makeRow(title: L("显示菜单栏常驻图标", "Show Menu Bar Icon"), subtitle: L("在顶部菜单栏保留 Finder X 快捷入口，关闭主窗口后仍可快速唤起", "Keep a Finder X quick-access menu in the macOS menu bar"), control: menuBarIconSwitch),
             makeRow(title: L("外部路径使用独立单分区窗口", "Open External Paths in Single-Pane Window"), subtitle: L("从其他 App 定位文件/目录时弹出独立单分区窗口并高亮目标，不覆盖主窗口布局", "Reveals external paths in a single-pane window without changing main panes"), control: singlePaneExternalSwitch),
             makeRow(title: L("首次使用引导", "Setup Guide"), subtitle: L("检查权限、默认文件管理器与外部窗口设置", "Review permissions, default file manager, and external window settings"), control: onboardingButton),
@@ -506,63 +537,48 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         fdaTopRow.widthAnchor.constraint(equalTo: fdaContent.widthAnchor).isActive = true
         fdaDesc.widthAnchor.constraint(equalTo: fdaContent.widthAnchor).isActive = true
 
-        let permCard = makeCard(rows: [fdaContent])
+        fanHelperStatusIcon.translatesAutoresizingMaskIntoConstraints = false
+        fanHelperStatusIcon.widthAnchor.constraint(equalToConstant: 18).isActive = true
+        fanHelperStatusIcon.heightAnchor.constraint(equalToConstant: 18).isActive = true
+        fanHelperStatusLabel.font = .systemFont(ofSize: 13, weight: .semibold)
+
+        let fanHelperBadge = NSStackView(views: [fanHelperStatusIcon, fanHelperStatusLabel])
+        fanHelperBadge.orientation = .horizontal
+        fanHelperBadge.alignment = .centerY
+        fanHelperBadge.spacing = 6
+
+        fanHelperRefreshBtn.title = L("重新检测", "Re-check")
+        fanHelperRefreshBtn.bezelStyle = .rounded
+        fanHelperRefreshBtn.target = self
+        fanHelperRefreshBtn.action = #selector(refreshFanHelperStatus)
+
+        fanHelperActionBtn.bezelStyle = .rounded
+        fanHelperActionBtn.target = self
+        fanHelperActionBtn.action = #selector(fanHelperActionClicked)
+
+        let fanHelperButtons = NSStackView(views: [fanHelperRefreshBtn, fanHelperActionBtn])
+        fanHelperButtons.orientation = .horizontal
+        fanHelperButtons.spacing = 8
+
+        let fanHelperTopRow = NSStackView(views: [fanHelperBadge, NSView(), fanHelperButtons])
+        fanHelperTopRow.orientation = .horizontal
+        fanHelperTopRow.alignment = .centerY
+
+        fanHelperDescLabel.font = .systemFont(ofSize: 12)
+        fanHelperDescLabel.textColor = .secondaryLabelColor
+
+        let fanHelperContent = NSStackView(views: [fanHelperTopRow, fanHelperDescLabel])
+        fanHelperContent.orientation = .vertical
+        fanHelperContent.alignment = .leading
+        fanHelperContent.spacing = 10
+        fanHelperTopRow.widthAnchor.constraint(equalTo: fanHelperContent.widthAnchor).isActive = true
+        fanHelperDescLabel.widthAnchor.constraint(equalTo: fanHelperContent.widthAnchor).isActive = true
+
+        let permCard = makeCard(rows: [fdaContent, fanHelperContent])
         system.addArrangedSubview(permCard)
         permCard.widthAnchor.constraint(equalTo: system.widthAnchor, constant: -44).isActive = true
 
-        // 8. Finder X 桌面小组件
-        system.addArrangedSubview(makeSectionHeader(L("Finder X 桌面小组件", "Finder X Desktop Widgets")))
-
-        desktopWidgetsSwitch.target = self
-        desktopWidgetsSwitch.action = #selector(desktopWidgetsChanged)
-        systemMonitorWidgetSwitch.target = self
-        systemMonitorWidgetSwitch.action = #selector(systemMonitorWidgetChanged)
-        desktopBoxWidgetSwitch.target = self
-        desktopBoxWidgetSwitch.action = #selector(desktopBoxWidgetChanged)
-        hideNativeDesktopIconsSwitch.target = self
-        hideNativeDesktopIconsSwitch.action = #selector(hideNativeDesktopIconsChanged)
-        lockDesktopWidgetsSwitch.target = self
-        lockDesktopWidgetsSwitch.action = #selector(lockDesktopWidgetsChanged)
-
-        let resetWidgetsBtn = NSButton(title: L("重置位置", "Reset Positions"), target: self, action: #selector(resetDesktopWidgetPositionsClicked))
-        resetWidgetsBtn.bezelStyle = .rounded
-
-        let widgetsCard = makeCard(rows: [
-            makeRow(
-                title: L("开启 Finder X 桌面小组件", "Enable Finder X Desktop Widgets"),
-                subtitle: L("在桌面壁纸上贴放原生液态玻璃小组件，拖动标题栏即可调整位置", "Pins native Liquid Glass cards on your desktop; drag headers to move"),
-                control: desktopWidgetsSwitch
-            ),
-            makeRow(
-                title: L("系统状态卡片（CPU / 内存 / Swap / 磁盘 / 温度与 Top 进程）", "System Status Card (CPU / RAM / Swap / Disk / Thermal & Top)"),
-                subtitle: L("每 2 秒低功耗刷新，点击磁盘条直达空间与清理", "Low-overhead 2s refresh; click Disk to open Space & Cleanup"),
-                control: systemMonitorWidgetSwitch
-            ),
-            makeRow(
-                title: L("桌面文件收纳盒（含一键按类型整理）", "Desktop Organizer Box (One-Click Tidy)"),
-                subtitle: L("可折叠收纳卡片，支持分类筛选、拖入文件、按类型整理并一键撤销", "Collapsible glass box with filters, drag-and-drop, and undoable category tidy"),
-                control: desktopBoxWidgetSwitch
-            ),
-            makeRow(
-                title: L("隐藏原生桌面图标", "Hide Native Desktop Icons"),
-                subtitle: L("配合桌面收纳盒保持桌面清爽；关闭小组件或退出 Finder X 时自动恢复显示", "Keeps your desktop clean while using the box; automatically restored on disable or quit"),
-                control: hideNativeDesktopIconsSwitch
-            ),
-            makeRow(
-                title: L("锁定小组件位置", "Lock Widget Positions"),
-                subtitle: L("防止在桌面上误拖动小组件", "Prevents accidental dragging on the desktop"),
-                control: lockDesktopWidgetsSwitch
-            ),
-            makeRow(
-                title: L("小组件布局", "Widget Layout"),
-                subtitle: L("将桌面小组件恢复到屏幕右上角默认排布", "Restore widgets to default top-right desktop positions"),
-                control: resetWidgetsBtn
-            )
-        ])
-        system.addArrangedSubview(widgetsCard)
-        widgetsCard.widthAnchor.constraint(equalTo: system.widthAnchor, constant: -44).isActive = true
-
-        // 9. 开发与调试
+        // 8. 开发与调试
         system.addArrangedSubview(makeSectionHeader(L("开发与调试", "Developer & Debug")))
 
         debugLoggingSwitch.target = self
@@ -574,7 +590,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         let debugCard = makeCard(rows: [
             makeRow(
                 title: L("开启开发调试日志", "Enable Debug Logging"),
-                subtitle: L("记录风扇控温、磁盘健康、空间/垃圾扫描、文件传输与快捷键等关键事件到 ~/Library/Logs/FinderX/finderx-debug.log", "Logs fan control, disk health, scans, file transfers, and hotkeys to ~/Library/Logs/FinderX/finderx-debug.log"),
+                subtitle: L("记录应用自身资源心跳、主线程卡顿、桌宠渲染耗时、扫描内存增量及风扇实际转速到 ~/Library/Logs/FinderX/finderx-debug.log（单文件 50 MB 轮转，关闭零开销）", "Logs self-perf heartbeat, main-thread stalls, pet render time, scan memory delta, and fan RPM to ~/Library/Logs/FinderX/finderx-debug.log (50 MB rotation, zero overhead when off)"),
                 control: debugLoggingSwitch
             ),
             makeRow(
@@ -802,20 +818,14 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         autoTryPasswordBookSwitch.state = ArchivePasswords.autoTryPasswordBook ? .on : .off
         autoSaveDecryptionPasswordSwitch.state = ArchivePasswords.autoSaveDecryptionPassword ? .on : .off
         updateFinderRightClickStatus()
+        updateFileDialogCompanionStatus()
         finderSyncStatus.stringValue = PermissionManager.isGranted(.finderSync)
             ? L("状态：已在系统设置中启用", "Status: Enabled in System Settings")
             : L("状态：未启用（点击右侧按钮在「登录项与扩展 → 文件提供程序 / 访达」中勾选 Finder X 右键扩展）", "Status: Disabled (enable “Finder X Finder Extension” in System Settings)")
-        desktopWidgetsSwitch.state = s.desktopWidgetsEnabled ? .on : .off
-        systemMonitorWidgetSwitch.state = s.showSystemMonitorWidget ? .on : .off
-        desktopBoxWidgetSwitch.state = s.showDesktopBoxWidget ? .on : .off
-        hideNativeDesktopIconsSwitch.state = s.hideNativeDesktopIcons ? .on : .off
-        lockDesktopWidgetsSwitch.state = s.desktopWidgetsLocked ? .on : .off
-        systemMonitorWidgetSwitch.isEnabled = s.desktopWidgetsEnabled
-        desktopBoxWidgetSwitch.isEnabled = s.desktopWidgetsEnabled
-        hideNativeDesktopIconsSwitch.isEnabled = s.desktopWidgetsEnabled && s.showDesktopBoxWidget
-        lockDesktopWidgetsSwitch.isEnabled = s.desktopWidgetsEnabled
+
         debugLoggingSwitch.state = s.debugLoggingEnabled ? .on : .off
         refreshFDAStatus()
+        refreshFanHelperStatus()
     }
 
     private func updateFontPreview() {
@@ -1052,40 +1062,42 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         }
     }
 
+    @objc private func fileDialogCompanionChanged() {
+        let enabled = fileDialogCompanionSwitch.state == .on
+        AppSettings.shared.fileDialogCompanionEnabled = enabled
+        if enabled && !PermissionManager.isGranted(.accessibility) {
+            _ = PermissionManager.requestAccessibilityPrompt()
+        }
+        FileDialogCompanionService.shared.syncRunningState()
+        updateFileDialogCompanionStatus()
+    }
+
+    @objc private func updateFileDialogCompanionStatus() {
+        let enabled = AppSettings.shared.fileDialogCompanionEnabled
+        fileDialogCompanionSwitch.state = enabled ? .on : .off
+        fileDialogCompanionStatus.isHidden = !enabled
+        fileDialogCompanionPermission.isHidden = true
+        guard enabled else { return }
+        if !PermissionManager.isGranted(.accessibility) {
+            fileDialogCompanionStatus.stringValue = L("开启文件选择器增强条需要辅助功能权限。", "Accessibility access is required to detect Open/Save dialogs and navigate paths.")
+            fileDialogCompanionPermission.title = L("打开辅助功能设置", "Open Accessibility Settings")
+            fileDialogCompanionPermission.isHidden = false
+        } else if FileDialogCompanionService.shared.isRunning {
+            fileDialogCompanionStatus.stringValue = L("已启用", "Enabled")
+        } else {
+            fileDialogCompanionStatus.stringValue = L("正在监听系统文件选择窗口…", "Listening for system Open/Save dialogs…")
+        }
+    }
+
+    @objc private func requestFileDialogCompanionPermission() {
+        PermissionManager.openSettings(for: .accessibility)
+    }
+
     @objc private func openFinderSyncSettings() {
         PermissionManager.openSettings(for: .finderSync)
     }
 
-    @objc private func desktopWidgetsChanged() {
-        let enabled = (desktopWidgetsSwitch.state == .on)
-        AppSettings.shared.desktopWidgetsEnabled = enabled
-        systemMonitorWidgetSwitch.isEnabled = enabled
-        desktopBoxWidgetSwitch.isEnabled = enabled
-        hideNativeDesktopIconsSwitch.isEnabled = enabled && AppSettings.shared.showDesktopBoxWidget
-        lockDesktopWidgetsSwitch.isEnabled = enabled
-    }
 
-    @objc private func systemMonitorWidgetChanged() {
-        AppSettings.shared.showSystemMonitorWidget = (systemMonitorWidgetSwitch.state == .on)
-    }
-
-    @objc private func desktopBoxWidgetChanged() {
-        let enabled = (desktopBoxWidgetSwitch.state == .on)
-        AppSettings.shared.showDesktopBoxWidget = enabled
-        hideNativeDesktopIconsSwitch.isEnabled = AppSettings.shared.desktopWidgetsEnabled && enabled
-    }
-
-    @objc private func hideNativeDesktopIconsChanged() {
-        AppSettings.shared.hideNativeDesktopIcons = (hideNativeDesktopIconsSwitch.state == .on)
-    }
-
-    @objc private func lockDesktopWidgetsChanged() {
-        AppSettings.shared.desktopWidgetsLocked = (lockDesktopWidgetsSwitch.state == .on)
-    }
-
-    @objc private func resetDesktopWidgetPositionsClicked() {
-        DesktopWidgetsController.shared.resetPositions()
-    }
 
     @objc private func openOnboardingAction() {
         OnboardingWindowController.shared.present()
@@ -1122,6 +1134,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     @objc private func debugLoggingChanged() {
         let enabled = (debugLoggingSwitch.state == .on)
         AppSettings.shared.debugLoggingEnabled = enabled
+        DebugLog.syncRuntimeMonitoring()
         if enabled {
             DebugLog.info("Settings", "Debug logging enabled by user")
         }
@@ -1151,6 +1164,52 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             fdaStatusIcon.image = NSImage(systemSymbolName: "exclamationmark.circle.fill", accessibilityDescription: "Not Granted")
             fdaStatusIcon.contentTintColor = .systemOrange
             fdaStatusLabel.stringValue = L("完全磁盘访问权限（未授权）", "Full Disk Access (Not Granted)")
+        }
+    }
+
+    @objc private func refreshFanHelperStatus() {
+        let installed = SystemMonitorService.shared.refreshFanHelperStatus()
+        fanHelperRefreshBtn.isEnabled = !isUpdatingFanHelper
+        fanHelperActionBtn.isEnabled = !isUpdatingFanHelper
+        if installed {
+            fanHelperStatusIcon.image = NSImage(systemSymbolName: "checkmark.circle.fill", accessibilityDescription: "Installed")
+            fanHelperStatusIcon.contentTintColor = .systemGreen
+            fanHelperStatusLabel.stringValue = L("风扇控速助手（已安装）", "Fan Control Helper (Installed)")
+            fanHelperActionBtn.title = L("卸载助手…", "Uninstall Helper…")
+            fanHelperDescLabel.stringValue = L(
+                "已安装持久化提权助手（/Library/PrivilegedHelperTools/FinderXFanHelper），智能控温与强力降温可自动写入 SMC 调节风扇转速，无需重复输入密码。",
+                "Persistent privileged helper is installed at /Library/PrivilegedHelperTools/FinderXFanHelper. Smart Cool and Max Cool can write SMC fan speed automatically without repeated password prompts."
+            )
+        } else {
+            fanHelperStatusIcon.image = NSImage(systemSymbolName: "exclamationmark.circle.fill", accessibilityDescription: "Not Installed")
+            fanHelperStatusIcon.contentTintColor = .systemOrange
+            fanHelperStatusLabel.stringValue = L("风扇控速助手（未安装）", "Fan Control Helper (Not Installed)")
+            fanHelperActionBtn.title = L("安装控速助手…", "Install Helper…")
+            fanHelperDescLabel.stringValue = L(
+                "macOS 修改风扇转速需要写入 Apple SMC（仅 root 可写）。安装一次轻量化控速助手后，智能控温在升温超过 76°C 时即可自动起转风扇，不再提示授权失败。",
+                "Controlling Mac fan speed requires root SMC write access. Install the lightweight privileged helper once so Smart Cool can ramp fans automatically above 76°C."
+            )
+        }
+    }
+
+    @objc private func fanHelperActionClicked() {
+        guard !isUpdatingFanHelper else { return }
+        let installed = SystemMonitorService.shared.isFanHelperInstalled
+        isUpdatingFanHelper = true
+        fanHelperActionBtn.isEnabled = false
+        fanHelperRefreshBtn.isEnabled = false
+        if installed {
+            SystemMonitorService.shared.uninstallFanHelper { [weak self] _ in
+                guard let self else { return }
+                self.isUpdatingFanHelper = false
+                self.refreshFanHelperStatus()
+            }
+        } else {
+            SystemMonitorService.shared.authorizeFanControl { [weak self] _ in
+                guard let self else { return }
+                self.isUpdatingFanHelper = false
+                self.refreshFanHelperStatus()
+            }
         }
     }
 }

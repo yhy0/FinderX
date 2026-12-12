@@ -32,19 +32,49 @@ final class HTMLPreviewView: NSView, WKNavigationDelegate {
         )
     }
 
-    private let file: URL
+    private let file: URL?
+    private let baseDirectory: URL?
     private let format: RenderedPreviewFormat
     private let webView: WKWebView
     private let status: NSTextField
     private let failureText: String
     private var loading: Task<Void, Never>?
 
-    init(
+    convenience init(
         file: URL, format: RenderedPreviewFormat,
         loadingText: String, failureText: String
     ) {
-        let document = file.standardizedFileURL
-        self.file = document
+        self.init(
+            file: file.standardizedFileURL,
+            markdownText: nil,
+            baseDirectory: file.standardizedFileURL.deletingLastPathComponent(),
+            format: format,
+            loadingText: loadingText,
+            failureText: failureText
+        )
+    }
+
+    convenience init(
+        markdownText: String, baseDirectory: URL?,
+        loadingText: String, failureText: String
+    ) {
+        self.init(
+            file: nil,
+            markdownText: markdownText,
+            baseDirectory: baseDirectory?.standardizedFileURL,
+            format: .markdown,
+            loadingText: loadingText,
+            failureText: failureText
+        )
+    }
+
+    private init(
+        file: URL?, markdownText: String?, baseDirectory: URL?,
+        format: RenderedPreviewFormat,
+        loadingText: String, failureText: String
+    ) {
+        self.file = file
+        self.baseDirectory = baseDirectory
         self.format = format
         self.failureText = failureText
         status = NSTextField(wrappingLabelWithString: loadingText)
@@ -55,6 +85,10 @@ final class HTMLPreviewView: NSView, WKNavigationDelegate {
         super.init(frame: .zero)
         webView.navigationDelegate = self
         webView.setAccessibilityLabel(format == .markdown ? "Markdown" : "HTML")
+        if format == .markdown {
+            webView.setValue(false, forKey: "drawsBackground")
+            webView.underPageBackgroundColor = .clear
+        }
         status.alignment = .center
         status.textColor = .secondaryLabelColor
         webView.isHidden = true
@@ -74,9 +108,13 @@ final class HTMLPreviewView: NSView, WKNavigationDelegate {
         ])
 
         loading = Task { [weak self] in
-            let directory = document.deletingLastPathComponent()
             switch format {
             case .html:
+                guard let document = file else {
+                    self?.showFailure()
+                    return
+                }
+                let directory = document.deletingLastPathComponent()
                 let rules = await Self.localOnly.value
                 guard !Task.isCancelled else { return }
                 guard let rules else {
@@ -86,13 +124,24 @@ final class HTMLPreviewView: NSView, WKNavigationDelegate {
                 self?.webView.configuration.userContentController.add(rules)
                 self?.webView.loadFileURL(document, allowingReadAccessTo: directory)
             case .markdown:
-                let html = await Task.detached(priority: .userInitiated) { MarkdownPreview.page(for: document) }.value
+                let html: String?
+                if let text = markdownText {
+                    html = await Task.detached(priority: .userInitiated) {
+                        MarkdownPreview.page(forMarkdown: text, baseDirectory: baseDirectory)
+                    }.value
+                } else if let document = file {
+                    html = await Task.detached(priority: .userInitiated) {
+                        MarkdownPreview.page(for: document)
+                    }.value
+                } else {
+                    html = nil
+                }
                 guard !Task.isCancelled, let self else { return }
                 guard let html else {
                     showFailure()
                     return
                 }
-                webView.loadHTMLString(html, baseURL: directory)
+                webView.loadHTMLString(html, baseURL: baseDirectory)
             }
         }
     }
@@ -113,8 +162,21 @@ final class HTMLPreviewView: NSView, WKNavigationDelegate {
         decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
     ) {
         let target = navigationAction.request.url
-        let pageURL = format == .markdown ? file.deletingLastPathComponent() : file
-        let samePage = target?.isFileURL == true && target?.standardizedFileURL.path == pageURL.path
+        if format == .markdown {
+            if let dir = baseDirectory {
+                let samePage = target?.isFileURL == true && target?.standardizedFileURL.path == dir.path
+                decisionHandler(samePage && navigationAction.targetFrame?.isMainFrame == true ? .allow : .cancel)
+            } else {
+                let isBlank = target == nil || target?.absoluteString == "about:blank"
+                decisionHandler(isBlank && navigationAction.targetFrame?.isMainFrame == true ? .allow : .cancel)
+            }
+            return
+        }
+        guard let file else {
+            decisionHandler(.cancel)
+            return
+        }
+        let samePage = target?.isFileURL == true && target?.standardizedFileURL.path == file.path
         decisionHandler(samePage && navigationAction.targetFrame?.isMainFrame == true ? .allow : .cancel)
     }
 
