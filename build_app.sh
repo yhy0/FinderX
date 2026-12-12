@@ -278,6 +278,7 @@ if [[ "$SIGNING_IDENTITY" != "-" ]]; then
         SIGNING_OPTIONS+=(--timestamp)
     fi
 fi
+codesign "${SIGNING_OPTIONS[@]}" "$STAGE_BUNDLE/Contents/Helpers/FinderXFanHelper"
 codesign "${SIGNING_OPTIONS[@]}" --entitlements "$QL_SOURCE/Preview.entitlements" "$QL_BUNDLE"
 codesign "${SIGNING_OPTIONS[@]}" --entitlements "$QL_SOURCE/Preview.entitlements" "$MD_BUNDLE"
 codesign "${SIGNING_OPTIONS[@]}" --entitlements "$FS_SOURCE/FinderSync.entitlements" "$FS_BUNDLE"
