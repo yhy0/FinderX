@@ -2,12 +2,14 @@ import AppKit
 import Foundation
 
 enum WorkspaceLayout: Int, CaseIterable {
+    case one = 1
     case two = 2
     case three
     case four
 
     var title: String {
         switch self {
+        case .one: return L("一分区", "One Pane")
         case .two: return L("二分区", "Two Panes")
         case .three: return L("三分区", "Three Panes")
         case .four: return L("四分区", "Four Panes")
@@ -16,6 +18,8 @@ enum WorkspaceLayout: Int, CaseIterable {
 
     func image() -> NSImage? {
         switch self {
+        case .one:
+            return NSImage(systemSymbolName: "rectangle", accessibilityDescription: title)
         case .two:
             return NSImage(systemSymbolName: "rectangle.split.2x1", accessibilityDescription: title)
         case .three:
@@ -40,6 +44,7 @@ enum WorkspaceLayout: Int, CaseIterable {
     }
 
     var paneTitles: [String] {
+        if self == .one { return [L("主分区", "Main Pane")] }
         if self == .two { return [L("左分区", "Left Pane"), L("右分区", "Right Pane")] }
         return [L("左上分区", "Top Left"), L("右上分区", "Top Right")]
             + (self == .three ? [L("下分区", "Bottom Pane")] : [L("左下分区", "Bottom Left"), L("右下分区", "Bottom Right")])
@@ -198,9 +203,9 @@ final class QuadGridViewController: NSViewController {
         ])
     }
 
-    /// 仅按需实例化当前布局所需的面板数量（2 / 3 / 4），避免创建从未显示的隐藏面板。
+    /// 仅按需实例化当前布局所需的面板数量（1 / 2 / 3 / 4），避免创建从未显示的隐藏面板。
     private func ensurePanesLoaded(upTo requiredCount: Int) {
-        let target = min(4, max(2, requiredCount))
+        let target = min(4, max(1, requiredCount))
         while panes.count < target {
             let idx = panes.count
             let initialURL = idx < savedPaneURLs.count
@@ -275,13 +280,17 @@ final class QuadGridViewController: NSViewController {
     }
 
     private func updateVisiblePanes() {
+        if panes.count > 1 {
+            panes[1].view.isHidden = layout == .one
+        }
         if panes.count > 3 {
             panes[3].view.isHidden = layout != .four
         }
-        bottomRowSplit.isHidden = layout == .two
+        bottomRowSplit.isHidden = layout.rawValue <= 2
         for pane in panes {
             pane.setUpdatesPaused(!isTabActive || pane.paneIndex >= layout.rawValue)
         }
+        topRowSplit.adjustSubviews()
         bottomRowSplit.adjustSubviews()
         verticalSplit.adjustSubviews()
     }
@@ -307,8 +316,8 @@ final class QuadGridViewController: NSViewController {
         let totalWidth = verticalSplit.bounds.width
         guard totalHeight > 100, totalWidth > 100 else { return }
 
-        if layout != .two { verticalSplit.setPosition(totalHeight / 2, ofDividerAt: 0) }
-        topRowSplit.setPosition(totalWidth / 2, ofDividerAt: 0)
+        if layout.rawValue >= 3 { verticalSplit.setPosition(totalHeight / 2, ofDividerAt: 0) }
+        if layout.rawValue >= 2 && panes.count > 1 { topRowSplit.setPosition(totalWidth / 2, ofDividerAt: 0) }
         if layout == .four && panes.count > 3 { bottomRowSplit.setPosition(totalWidth / 2, ofDividerAt: 0) }
     }
 

@@ -25,8 +25,8 @@ enum FileWindowSizing {
             columns = 1
             rows = 1
         case .workspace(let workspace):
-            columns = 2
-            rows = workspace == .two ? 1 : 2
+            columns = workspace == .one ? 1 : 2
+            rows = workspace.rawValue <= 2 ? 1 : 2
         }
         let singlePane = columns == 1
         let usable = visible.insetBy(dx: min(24, visible.width * 0.04), dy: min(20, visible.height * 0.04))
