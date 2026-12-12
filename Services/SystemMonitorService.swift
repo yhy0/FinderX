@@ -523,11 +523,14 @@ final class SystemMonitorService {
 
     @discardableResult
     func refreshFanHelperStatus() -> Bool {
+        let previous = fanController.helperInstalled
         let installed = fanController.refreshHelperInstalledStatus()
         if !subscribers.isEmpty {
             sampleNow()
         }
-        NotificationCenter.default.post(name: Self.fanHelperStatusDidChange, object: nil)
+        if installed != previous {
+            NotificationCenter.default.post(name: Self.fanHelperStatusDidChange, object: nil)
+        }
         return installed
     }
 

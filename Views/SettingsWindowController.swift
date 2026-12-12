@@ -105,7 +105,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             self, selector: #selector(updateFileDialogCompanionStatus), name: FileDialogCompanionService.statusDidChange, object: nil
         )
         NotificationCenter.default.addObserver(
-            self, selector: #selector(refreshFanHelperStatus), name: SystemMonitorService.fanHelperStatusDidChange, object: nil
+            self, selector: #selector(updateFanHelperStatusUI), name: SystemMonitorService.fanHelperStatusDidChange, object: nil
         )
     }
 
@@ -825,7 +825,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
 
         debugLoggingSwitch.state = s.debugLoggingEnabled ? .on : .off
         refreshFDAStatus()
-        refreshFanHelperStatus()
+        updateFanHelperStatusUI()
     }
 
     private func updateFontPreview() {
@@ -1168,7 +1168,12 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     }
 
     @objc private func refreshFanHelperStatus() {
-        let installed = SystemMonitorService.shared.refreshFanHelperStatus()
+        _ = SystemMonitorService.shared.refreshFanHelperStatus()
+        updateFanHelperStatusUI()
+    }
+
+    @objc private func updateFanHelperStatusUI() {
+        let installed = SystemMonitorService.shared.isFanHelperInstalled
         fanHelperRefreshBtn.isEnabled = !isUpdatingFanHelper
         fanHelperActionBtn.isEnabled = !isUpdatingFanHelper
         if installed {
@@ -1202,13 +1207,13 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             SystemMonitorService.shared.uninstallFanHelper { [weak self] _ in
                 guard let self else { return }
                 self.isUpdatingFanHelper = false
-                self.refreshFanHelperStatus()
+                self.updateFanHelperStatusUI()
             }
         } else {
             SystemMonitorService.shared.authorizeFanControl { [weak self] _ in
                 guard let self else { return }
                 self.isUpdatingFanHelper = false
-                self.refreshFanHelperStatus()
+                self.updateFanHelperStatusUI()
             }
         }
     }
