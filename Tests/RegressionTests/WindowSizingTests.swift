@@ -35,6 +35,15 @@ final class WindowSizingTests: XCTestCase {
     }
 
     @MainActor
+    func testOnePaneWorkspaceMatchesSinglePaneDimensions() {
+        let screen = CGRect(x: 0, y: 48, width: 2560, height: 1440)
+        let onePaneWorkspace = FileWindowSizing.initialFrame(in: screen, layout: .workspace(.one), rowHeight: 23)
+        let singlePane = FileWindowSizing.initialFrame(in: screen, layout: .singlePane, rowHeight: 23)
+
+        XCTAssertEqual(onePaneWorkspace.size, singlePane.size)
+    }
+
+    @MainActor
     func testExternalWindowFitsOnePaneAndKeepsCascadeOnDisplay() {
         let screen = CGRect(x: -1200, y: 32, width: 1200, height: 720)
         let single = FileWindowSizing.initialFrame(in: screen, layout: .singlePane, rowHeight: 23)

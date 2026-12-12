@@ -34,6 +34,86 @@ enum PixelPetState: Equatable {
     case stageEntrance(progress: Double)
 }
 
+// MARK: - Later-Heaven Bagua (后天八卦) & 12-Branch Cosmology
+
+enum BaguaTrigram: Int, CaseIterable {
+    case kan = 0   // 坎 ☵ 水 (子)
+    case gen = 1   // 艮 ☶ 山 (丑寅)
+    case zhen = 2  // 震 ☳ 雷 (卯)
+    case xun = 3   // 巽 ☴ 风 (辰巳)
+    case li = 4    // 离 ☲ 火 (午)
+    case kun = 5   // 坤 ☷ 地 (未申)
+    case dui = 6   // 兑 ☱ 泽 (酉)
+    case qian = 7  // 乾 ☰ 天 (戌亥)
+
+    var name: String {
+        switch self {
+        case .kan:  return "坎"
+        case .gen:  return "艮"
+        case .zhen: return "震"
+        case .xun:  return "巽"
+        case .li:   return "离"
+        case .kun:  return "坤"
+        case .dui:  return "兑"
+        case .qian: return "乾"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .kan:  return "☵"
+        case .gen:  return "☶"
+        case .zhen: return "☳"
+        case .xun:  return "☴"
+        case .li:   return "☲"
+        case .kun:  return "☷"
+        case .dui:  return "☱"
+        case .qian: return "☰"
+        }
+    }
+
+    /// Three Yao lines from bottom (inner) to top (outer): true = Yang (solid), false = Yin (broken).
+    var yaoLines: [Bool] {
+        switch self {
+        case .kan:  return [false, true, false]
+        case .gen:  return [false, false, true]
+        case .zhen: return [true, false, false]
+        case .xun:  return [false, true, true]
+        case .li:   return [true, false, true]
+        case .kun:  return [false, false, false]
+        case .dui:  return [true, true, false]
+        case .qian: return [true, true, true]
+        }
+    }
+
+    /// Center position in the 12-Earthly-Branch circle (0 = 子, 3 = 卯, 6 = 午, 9 = 酉).
+    var branchSectorCenter: Double {
+        switch self {
+        case .kan:  return 0.0
+        case .gen:  return 1.5
+        case .zhen: return 3.0
+        case .xun:  return 4.5
+        case .li:   return 6.0
+        case .kun:  return 7.5
+        case .dui:  return 9.0
+        case .qian: return 10.5
+        }
+    }
+
+    var tint: NSColor {
+        switch self {
+        case .kan:  return NSColor(calibratedRed: 0.36, green: 0.80, blue: 1.00, alpha: 1.0)
+        case .gen:  return NSColor(calibratedRed: 0.90, green: 0.78, blue: 0.54, alpha: 1.0)
+        case .zhen: return NSColor(calibratedRed: 0.42, green: 0.92, blue: 0.68, alpha: 1.0)
+        case .xun:  return NSColor(calibratedRed: 0.48, green: 0.94, blue: 0.82, alpha: 1.0)
+        case .li:   return NSColor(calibratedRed: 1.00, green: 0.58, blue: 0.36, alpha: 1.0)
+        case .kun:  return NSColor(calibratedRed: 0.96, green: 0.84, blue: 0.52, alpha: 1.0)
+        case .dui:  return NSColor(calibratedRed: 0.96, green: 0.95, blue: 0.84, alpha: 1.0)
+        case .qian: return NSColor(calibratedRed: 1.00, green: 0.88, blue: 0.44, alpha: 1.0)
+        }
+    }
+}
+
 // MARK: - Pixel Pet Themes (12 Chinese Zodiac)
 
 enum PixelPetCategory {
@@ -99,18 +179,18 @@ enum PixelPetTheme: String, CaseIterable {
 
     var skillTitle: String {
         switch self {
-        case .zodiacRat:     return L("灵巧清扫", "Nimble Sweep")
-        case .zodiacOx:      return L("雷蹄镇尘", "Thunder Clear")
-        case .zodiacTiger:   return L("虎啸净化", "Tiger Purify")
-        case .zodiacRabbit:  return L("星跃除尘", "Star Hop Clean")
-        case .zodiacDragon:  return L("兴云净世", "Cloud Purify")
-        case .zodiacSnake:   return L("翠鳞涤净", "Jade Cleanse")
-        case .zodiacHorse:   return L("疾风扫荡", "Gale Sweep")
-        case .zodiacGoat:    return L("云絮拂尘", "Cloud Dust")
-        case .zodiacMonkey:  return L("金箍清场", "Staff Clear")
-        case .zodiacRooster: return L("晨鸣破霾", "Dawn Clear")
-        case .zodiacDog:     return L("忠犬巡清", "Guard Sweep")
-        case .zodiacPig:     return L("福气净空", "Lucky Clean")
+        case .zodiacRat:     return L("子夜初萌", "Midnight Sprout")
+        case .zodiacOx:      return L("坤厚载物", "Earthly Grace")
+        case .zodiacTiger:   return L("虎啸风生", "Roaring Gale")
+        case .zodiacRabbit:  return L("动如脱兔", "Swift as Hare")
+        case .zodiacDragon:  return L("飞龙在天", "Dragon Soaring")
+        case .zodiacSnake:   return L("腾蛇游雾", "Mist Serpent")
+        case .zodiacHorse:   return L("天马行空", "Skyward Steed")
+        case .zodiacGoat:    return L("三阳开泰", "Auspicious Dawn")
+        case .zodiacMonkey:  return L("灵台方寸", "Mindful Spirit")
+        case .zodiacRooster: return L("闻鸡起舞", "Dawn Awakening")
+        case .zodiacDog:     return L("黄耳传书", "Faithful Herald")
+        case .zodiacPig:     return L("丰年瑞兆", "Harvest Blessing")
         }
     }
 
@@ -146,6 +226,20 @@ enum PixelPetTheme: String, CaseIterable {
         case .zodiacRooster: return L("昴日鸡", "Mao · Rooster")
         case .zodiacDog:     return L("娄金狗", "Lou · Dog")
         case .zodiacPig:     return L("室火猪", "Shi · Pig")
+        }
+    }
+
+    /// Later-Heaven Bagua (后天八卦) palace governing this zodiac's Earthly Branch.
+    var baguaTrigram: BaguaTrigram {
+        switch self {
+        case .zodiacRat:                  return .kan
+        case .zodiacOx, .zodiacTiger:     return .gen
+        case .zodiacRabbit:               return .zhen
+        case .zodiacDragon, .zodiacSnake: return .xun
+        case .zodiacHorse:                return .li
+        case .zodiacGoat, .zodiacMonkey:  return .kun
+        case .zodiacRooster:              return .dui
+        case .zodiacDog, .zodiacPig:      return .qian
         }
     }
 
@@ -236,16 +330,16 @@ enum PixelPetTheme: String, CaseIterable {
             colors["F"] = NSColor(calibratedRed: 0.96, green: 0.86, blue: 0.72, alpha: 0.46) // autumn wind mist
 
         case .zodiacRabbit:
-            colors["O"] = NSColor(calibratedRed: 0.30, green: 0.26, blue: 0.34, alpha: 1)
+            colors["O"] = NSColor(calibratedRed: 0.23, green: 0.18, blue: 0.29, alpha: 1)
             colors["L"] = NSColor(calibratedRed: 1.00, green: 1.00, blue: 1.00, alpha: 1)
             colors["B"] = NSColor(calibratedRed: 0.97, green: 0.96, blue: 0.99, alpha: 1)
-            colors["M"] = NSColor(calibratedRed: 0.86, green: 0.84, blue: 0.91, alpha: 1)
+            colors["M"] = NSColor(calibratedRed: 0.85, green: 0.82, blue: 0.91, alpha: 1)
             colors["S"] = NSColor(calibratedRed: 0.96, green: 0.52, blue: 0.16, alpha: 1) // carrot orange
             colors["W"] = NSColor(calibratedRed: 1.00, green: 1.00, blue: 1.00, alpha: 1)
-            colors["P"] = NSColor(calibratedRed: 0.99, green: 0.65, blue: 0.76, alpha: 1)
-            colors["E"] = NSColor(calibratedRed: 0.82, green: 0.19, blue: 0.32, alpha: 1)
-            colors["N"] = NSColor(calibratedRed: 0.80, green: 0.82, blue: 0.96, alpha: 0.56) // lunar silver mist
-            colors["F"] = NSColor(calibratedRed: 0.98, green: 0.94, blue: 0.84, alpha: 0.48) // osmanthus moon-silk
+            colors["P"] = NSColor(calibratedRed: 0.99, green: 0.62, blue: 0.74, alpha: 1)
+            colors["E"] = NSColor(calibratedRed: 0.80, green: 0.16, blue: 0.30, alpha: 1)
+            colors["N"] = NSColor(calibratedRed: 0.80, green: 0.82, blue: 0.96, alpha: 0.42) // lunar silver mist
+            colors["F"] = NSColor(calibratedRed: 0.98, green: 0.94, blue: 0.84, alpha: 0.35) // osmanthus moon-silk
 
         case .zodiacDragon:
             colors["O"] = NSColor(calibratedRed: 0.04, green: 0.15, blue: 0.10, alpha: 1)
