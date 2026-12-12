@@ -7,7 +7,17 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#define FX_FAN_HELPER_VERSION "3"
+#define FX_FAN_HELPER_VERSION "4"
+
+static int has_any_manual_fan(io_connect_t conn) {
+    FXSMCFanSnapshot snap = fx_smc_read_fans(conn);
+    for (int i = 0; i < snap.fanCount; i++) {
+        if (snap.fans[i].mode == 1) {
+            return 1;
+        }
+    }
+    return 0;
+}
 
 static void print_usage(void) {
     fprintf(stderr, "Usage: FinderXFanHelper --daemon <parent_pid> <control_file>\n");
@@ -74,7 +84,7 @@ int main(int argc, char *argv[]) {
         while (1) {
             // Auto-restore and exit if Finder X exits or crashes
             if (kill(parent_pid, 0) != 0) {
-                if (last_mode == 1) {
+                if (last_mode == 1 || has_any_manual_fan(conn)) {
                     fx_smc_restore_all_fans_auto(conn, NULL, NULL);
                 }
                 unlink_verified_control_file(ctrl_path, caller_uid);
@@ -88,16 +98,17 @@ int main(int argc, char *argv[]) {
                 if (fgets(buf, sizeof(buf), f) != NULL) {
                     if (strncmp(buf, "stop", 4) == 0) {
                         fclose(f);
-                        if (last_mode == 1) {
+                        if (last_mode == 1 || has_any_manual_fan(conn)) {
                             fx_smc_restore_all_fans_auto(conn, NULL, NULL);
                         }
                         unlink_verified_control_file(ctrl_path, caller_uid);
                         break;
                     } else if (strncmp(buf, "auto", 4) == 0) {
-                        if (last_mode != 0) {
-                            fx_smc_restore_all_fans_auto(conn, NULL, NULL);
-                            last_mode = 0;
-                            last_applied_fraction = -1.0;
+                        if (last_mode != 0 || has_any_manual_fan(conn)) {
+                            if (fx_smc_restore_all_fans_auto(conn, NULL, NULL)) {
+                                last_mode = 0;
+                                last_applied_fraction = -1.0;
+                            }
                         }
                     } else if (strncmp(buf, "set ", 4) == 0) {
                         double frac = atof(buf + 4);
