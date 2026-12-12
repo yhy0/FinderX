@@ -1,6 +1,9 @@
 import AppKit
 import ApplicationServices
+import Carbon.HIToolbox
+import Darwin
 import Foundation
+import IOKit
 
 // MARK: - Live Pulse & Snapshot Models
 
@@ -39,9 +42,23 @@ struct KeyCategoryStat: Equatable {
     let count: Int
 }
 
+struct SecureInputLockInfo: Equatable {
+    let pid: pid_t?
+    let processName: String?
+    let isLoginWindow: Bool
+
+    var displayProcessName: String {
+        if let processName, !processName.isEmpty {
+            return processName
+        }
+        return L("未知进程", "Unknown Process")
+    }
+}
+
 struct InputStatsSnapshot: Equatable {
     let isMonitoring: Bool
     let hasPermission: Bool
+    let secureInputLock: SecureInputLockInfo?
     let today: DailyInputRecord
     let recentDays: [DailyInputRecord] // Up to 7 most recent days including today (oldest -> newest)
     let keysPerMinute: Int
@@ -317,6 +334,7 @@ final class GlobalInputStatsService {
     private var isDirty = false
     private var wantsRunning = false
     private var isTerminating = false
+    private var lastLoggedSecureInputLock: SecureInputLockInfo?
 
     private static let dateFormatter: DateFormatter = {
         let df = DateFormatter()
@@ -648,6 +666,72 @@ final class GlobalInputStatsService {
         publishSnapshot()
     }
 
+    func refreshStatus() {
+        if wantsRunning {
+            startIfPermitted()
+        }
+        publishSnapshot()
+    }
+
+    /// Detects whether macOS Secure Event Input is currently active (blocking normal `keyDown` events)
+    /// and identifies the locking process via `IOConsoleUsers` (`kCGSSessionSecureInputPID`).
+    private func detectSecureInputLock() -> SecureInputLockInfo? {
+        let root = IORegistryGetRootEntry(kIOMainPortDefault)
+        if root != 0 {
+            defer { IOObjectRelease(root) }
+            if let users = IORegistryEntryCreateCFProperty(
+                root,
+                "IOConsoleUsers" as CFString,
+                kCFAllocatorDefault,
+                0
+            )?.takeRetainedValue() as? [[String: Any]] {
+                let currentUID = Int(getuid())
+                let orderedUsers = users.sorted { lhs, rhs in
+                    let lMatch = (lhs["kCGSessionUserIDKey"] as? Int) == currentUID
+                    let rMatch = (rhs["kCGSessionUserIDKey"] as? Int) == currentUID
+                    if lMatch != rMatch { return lMatch }
+                    let lOnConsole = (lhs["kCGSSessionOnConsoleKey"] as? Bool) ?? false
+                    let rOnConsole = (rhs["kCGSSessionOnConsoleKey"] as? Bool) ?? false
+                    return lOnConsole && !rOnConsole
+                }
+                for user in orderedUsers {
+                    if let rawPID = (user["kCGSSessionSecureInputPID"] as? NSNumber)?.int32Value, rawPID > 0 {
+                        return Self.makeSecureInputLockInfo(pid: pid_t(rawPID))
+                    }
+                }
+            }
+        }
+
+        if IsSecureEventInputEnabled() {
+            return SecureInputLockInfo(pid: nil, processName: nil, isLoginWindow: false)
+        }
+        return nil
+    }
+
+    private static func makeSecureInputLockInfo(pid: pid_t) -> SecureInputLockInfo {
+        var pathBuf = [CChar](repeating: 0, count: 4096)
+        let pathLen = proc_pidpath(pid, &pathBuf, UInt32(pathBuf.count))
+        let executableName: String? = pathLen > 0
+            ? (String(cString: pathBuf) as NSString).lastPathComponent
+            : nil
+
+        let runningApp = NSRunningApplication(processIdentifier: pid)
+        let localizedName = runningApp?.localizedName
+        let bundleID = runningApp?.bundleIdentifier
+        let isLoginWindow = (executableName?.lowercased() == "loginwindow")
+            || (bundleID == "com.apple.loginwindow")
+
+        let resolvedName: String? = isLoginWindow
+            ? "loginwindow"
+            : (localizedName?.isEmpty == false ? localizedName : executableName)
+
+        return SecureInputLockInfo(
+            pid: pid,
+            processName: resolvedName,
+            isLoginWindow: isLoginWindow
+        )
+    }
+
     // MARK: - Event Handling
 
     private func handleEvent(type: CGEventType, keyCode: UInt16, isAutoRepeat: Bool) {
@@ -811,9 +895,21 @@ final class GlobalInputStatsService {
             }
         }
 
+        let secureInputLock = detectSecureInputLock()
+        if secureInputLock != lastLoggedSecureInputLock {
+            lastLoggedSecureInputLock = secureInputLock
+            if let lock = secureInputLock {
+                let pidText = lock.pid.map { String($0) } ?? "unknown"
+                DebugLog.warn("InputStats", "Secure Event Input is locked by \(lock.displayProcessName) (pid=\(pidText)); normal keyDown events are blocked by macOS")
+            } else {
+                DebugLog.info("InputStats", "Secure Event Input lock cleared; normal keyDown monitoring resumed")
+            }
+        }
+
         return InputStatsSnapshot(
             isMonitoring: isMonitoring,
             hasPermission: hasAccessibilityPermission,
+            secureInputLock: secureInputLock,
             today: today,
             recentDays: recent,
             keysPerMinute: currentKeysPerMinute(now: now.timeIntervalSince1970),
