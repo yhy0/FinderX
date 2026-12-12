@@ -1368,8 +1368,8 @@ private final class FanControlPopoverController: NSViewController {
             case .smartCool:
                 let targetText = s.fanTargetPercent.map { "\($0)%" } ?? "—"
                 modeDescLabel.stringValue = L(
-                    "智能控温（当前目标 \(targetText)）：<76°C 保持零转静音，≥76°C 持续 16 秒平顺起转，回落 ≤66°C 自动停转（持续 ≥95°C 紧急保护）。",
-                    "Smart Cool (Target \(targetText)): 0 RPM silent <76°C, smooth ramp ≥76°C after 16s, stops ≤66°C (emergency ≥95°C)."
+                    "智能控温（当前目标 \(targetText)）：<76°C 保持零转静音，≥76°C 持续 14 秒平顺起转，回落 ≤68°C 自动交还系统（持续 ≥95°C 紧急保护）。",
+                    "Smart Cool (Target \(targetText)): Silent <76°C, smooth ramp ≥76°C after 14s, restores Auto ≤68°C (emergency ≥95°C)."
                 )
             case .maxCool:
                 modeDescLabel.stringValue = L("强力降温：所有风扇以硬件允许的最大转速全速散热。", "Max Cool: Runs all fans at hardware maximum RPM.")

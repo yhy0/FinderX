@@ -322,11 +322,22 @@ static inline int fx_smc_restore_all_fans_auto(io_connect_t conn, int32_t *outKR
             anySuccess = 1;
         }
     }
-    fx_smc_write_key(conn, "Ftst", 0.0, NULL, NULL);
+    int ftstOK = fx_smc_write_key(conn, "Ftst", 0.0, NULL, NULL);
+
+    // On M3/M4/M5, if any fan is still reported in manual mode after clearing Ftst, re-write FnMd = 0 once.
+    FXSMCFanSnapshot verify = fx_smc_read_fans(conn);
+    for (int i = 0; i < verify.fanCount; i++) {
+        if (verify.fans[i].mode == 1) {
+            char kMd[5] = { 'F', (char)('0' + i), 'M', 'd', 0 };
+            if (fx_smc_write_key(conn, kMd, 0.0, &kr, &smcRes)) {
+                anySuccess = 1;
+            }
+        }
+    }
 
     if (outKR) *outKR = kr;
     if (outRes) *outRes = smcRes;
-    return anySuccess;
+    return anySuccess || ftstOK;
 }
 
 #endif /* FX_SMC_BRIDGE_H */

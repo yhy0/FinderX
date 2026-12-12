@@ -1666,7 +1666,7 @@ private final class AppleSMCReader {
 @MainActor
 private final class FanControlManager {
     nonisolated private static let installedHelperPath = "/Library/PrivilegedHelperTools/FinderXFanHelper"
-    nonisolated private static let expectedHelperVersion = "3"
+    nonisolated private static let expectedHelperVersion = "4"
 
     private(set) var mode: FanControlMode
     private(set) var targetPercent: Int?
@@ -1682,17 +1682,18 @@ private final class FanControlManager {
     private var lastAppliedFraction: Double?
     private var smoothedTemp: Double?
     private var isActivelyCooling = false
-    private var rampUpStreak = 0
-    private var coolDownStreak = 0
-    private var emergencyStreak = 0
+    private var rampUpSince: TimeInterval?
+    private var coolDownSince: TimeInterval?
+    private var emergencySince: TimeInterval?
     private var needsInitialApply = false
     private var lastLoggedWriteError: String?
 
-    private static let rampUpTicksRequired = 8     // ~16s（前台）/ ~32s（后台）持续高于起转线才唤醒风扇，过滤瞬时负载脉冲
-    private static let coolDownTicksRequired = 6   // ~12s 持续回落后再降档或停转
-    private static let emergencyTicksRequired = 2  // 持续 ≥4s 超过 95°C 才触发紧急直通，避免单次瞬时尖峰拉满转速
+    private static let rampUpHoldSeconds: TimeInterval = 14.0     // 持续 ≥14s 高于起转线才唤醒风扇（前后台一致），过滤瞬时负载脉冲
+    private static let coolDownHoldSeconds: TimeInterval = 7.0    // 持续 ≥7s 回落后再降档或交还系统，退载干脆不拖尾
+    private static let emergencyHoldSeconds: TimeInterval = 4.0   // 持续 ≥4s 超过 95°C 才触发紧急快升，避免单次瞬时尖峰拉满转速
     private static let emergencyTempThreshold = 95.0
-    private static let minFractionStep = 0.06      // 6% 调速死区，减少频繁写 SMC 与转速来回拉锯
+    private static let minFractionStep = 0.06                     // 常规 6% 调速死区，减少频繁写 SMC 与转速来回拉锯
+    private static let emergencyMinFractionStep = 0.03            // 紧急区 3% 升速死区，避免 95–98°C 时每 2s 高频重复写 SMC
 
     init() {
         #if arch(arm64)
@@ -1780,9 +1781,9 @@ private final class FanControlManager {
         AppStorage.fanControlModeRaw = newMode.rawValue
         smoothedTemp = nil
         isActivelyCooling = false
-        rampUpStreak = 0
-        coolDownStreak = 0
-        emergencyStreak = 0
+        rampUpSince = nil
+        coolDownSince = nil
+        emergencySince = nil
         lastAppliedFraction = nil
         needsInitialApply = false
         DebugLog.info("FanControl", "Mode changed to \(newMode.rawValue) (cpuTemp=\(cpuTemp.map { String(format: "%.1f", $0) } ?? "nil"), gpuTemp=\(gpuTemp.map { String(format: "%.1f", $0) } ?? "nil"))")
@@ -1833,7 +1834,7 @@ private final class FanControlManager {
             return
         }
 
-        // Smart Cool: Apple Silicon 76°C 起转 / 66°C 停转回零（10°C 施密特回差）+ EMA 平滑 + 持续 16s 防抖（持续 ≥95°C 紧急直通）
+        // Smart Cool: Apple Silicon 76°C 起转 / 68°C 停转回自动（8°C 施密特回差）+ 非对称 EMA 平滑 + 按秒防抖（持续 ≥95°C 紧急快升）
         // 注意：固态硬盘温度通常仅 24–40°C，仅在异常过热 (>72°C) 时才纳入峰值保护
         let diskEmergencyTemp: Double? = (diskTemp ?? 0) >= 72.0 ? diskTemp : nil
         let peakTemp = [cpuTemp, gpuTemp, diskEmergencyTemp].compactMap { $0 }.max()
@@ -1841,41 +1842,55 @@ private final class FanControlManager {
         let desiredPct = Int(round(desiredFraction * 100.0))
         targetPercent = desiredPct
 
+        let now = ProcessInfo.processInfo.systemUptime
         if (peakTemp ?? 0) >= Self.emergencyTempThreshold {
-            emergencyStreak += 1
+            if emergencySince == nil { emergencySince = now }
         } else {
-            emergencyStreak = 0
+            emergencySince = nil
         }
-        let isEmergency = emergencyStreak >= Self.emergencyTicksRequired || thermalState == .critical
+        let isEmergency = (emergencySince.map { now - $0 >= Self.emergencyHoldSeconds } ?? false) || thermalState == .critical
         let currentApplied = lastAppliedFraction ?? 0.0
-        let wantsSilentIdle = desiredFraction <= 0.001 && currentApplied > 0.001
+        let wantsSilentIdle = desiredFraction <= 0.001 && (currentApplied > 0.001 || hardwareManualActive)
+        let delta = desiredFraction - currentApplied
 
-        if !effectiveForce && !isEmergency {
-            let delta = desiredFraction - currentApplied
-            if !wantsSilentIdle && abs(delta) < Self.minFractionStep {
-                rampUpStreak = 0
-                coolDownStreak = 0
-                return
-            }
-            if delta > 0 {
-                rampUpStreak += 1
-                coolDownStreak = 0
-                guard rampUpStreak >= Self.rampUpTicksRequired else { return }
-                rampUpStreak = 0
+        if !effectiveForce {
+            if isEmergency && delta > 0 {
+                // 紧急区只快升、不抖动：绕过 14s 起转等待，但仍保留 3% 死区（或首次触顶 100%）
+                let reachingFull = desiredFraction >= 0.999 && currentApplied < 0.999
+                guard delta >= Self.emergencyMinFractionStep || reachingFull else {
+                    rampUpSince = nil
+                    coolDownSince = nil
+                    return
+                }
+                rampUpSince = nil
+                coolDownSince = nil
             } else {
-                coolDownStreak += 1
-                rampUpStreak = 0
-                guard coolDownStreak >= Self.coolDownTicksRequired else { return }
-                coolDownStreak = 0
+                // 常规升/降速与紧急区降温均走死区 + 按秒防抖，避免高温小幅波动时反复降档拉锯
+                if !wantsSilentIdle && abs(delta) < Self.minFractionStep {
+                    rampUpSince = nil
+                    coolDownSince = nil
+                    return
+                }
+                if delta > 0 {
+                    coolDownSince = nil
+                    if rampUpSince == nil { rampUpSince = now }
+                    guard let since = rampUpSince, now - since >= Self.rampUpHoldSeconds else { return }
+                    rampUpSince = nil
+                } else {
+                    rampUpSince = nil
+                    if coolDownSince == nil { coolDownSince = now }
+                    guard let since = coolDownSince, now - since >= Self.coolDownHoldSeconds else { return }
+                    coolDownSince = nil
+                }
             }
         } else {
-            rampUpStreak = 0
-            coolDownStreak = 0
+            rampUpSince = nil
+            coolDownSince = nil
         }
 
         let fansDesc = fans.isEmpty ? "none" : fans.map { "\($0.actualRPM)rpm(m\($0.hardwareMode))" }.joined(separator: "/")
 
-        // 低于静音阈值（Apple Silicon < 76°C 未触发或已回落至 <= 66°C）：交还 macOS 原生自动控制，保持 0 RPM 完全静音
+        // 低于静音阈值（Apple Silicon < 76°C 未触发或已回落至 <= 68°C）：交还 macOS 原生自动控制
         if desiredFraction <= 0.001 {
             isActivelyCooling = false
             if effectiveForce || currentApplied > 0.001 || hardwareManualActive {
@@ -1905,10 +1920,17 @@ private final class FanControlManager {
             }
         }
 
-        // 指数移动平均 (EMA)：常规 alpha = 0.20 充分滤除瞬时单核冲高；≥95°C 提高响应权重至 0.45，避免单次毛刺污染平滑曲线
+        // 非对称指数移动平均 (EMA)：升温 alpha = 0.20 过滤瞬时脉冲；降温 alpha = 0.35 快速跟进退载；≥95°C 提高至 0.45
         let effectiveTemp: Double
         if let prev = smoothedTemp {
-            let alpha = rawTemp >= Self.emergencyTempThreshold ? 0.45 : 0.20
+            let alpha: Double
+            if rawTemp >= Self.emergencyTempThreshold {
+                alpha = 0.45
+            } else if rawTemp < prev {
+                alpha = 0.35
+            } else {
+                alpha = 0.20
+            }
             let next = prev * (1.0 - alpha) + rawTemp * alpha
             smoothedTemp = next
             effectiveTemp = next
@@ -1919,9 +1941,9 @@ private final class FanControlManager {
 
         if isAppleSilicon {
             // Apple Silicon (M1–M5)：芯片结温在日常轻中度负载下常驻 55–74°C 但机身仍凉爽，macOS 原生通常 78–85°C 才起转。
-            // 采用 76°C 起转 + 66°C 停转的 10°C 施密特回差，确保日常办公完全 0 RPM 静音，持续高负载时平顺介入。
+            // 采用 76°C 起转 + 68°C 停转的 8°C 施密特回差，兼顾日常静音与满载退载后干脆回落。
             let startTemp = 76.0
-            let stopTemp = 66.0
+            let stopTemp = 68.0
 
             if !isActivelyCooling && effectiveTemp < startTemp {
                 return 0.0
@@ -1932,7 +1954,7 @@ private final class FanControlManager {
 
             switch effectiveTemp {
             case ..<76:
-                // 回差降温缓冲段 (66–76°C)：维持轻柔低速散热直至稳步降到 66°C 停转回零
+                // 回差降温缓冲段 (68–76°C)：维持轻柔低速散热直至稳步降到 68°C 交还系统
                 return 0.06 + max(0, effectiveTemp - stopTemp) / (startTemp - stopTemp) * 0.10
             case 76..<84:
                 // 持续中载起步段：从 16% 平滑升至 38%
@@ -1940,9 +1962,9 @@ private final class FanControlManager {
             case 84..<92:
                 // 持续高负载段：从 38% 平滑升至 72%
                 return 0.38 + (effectiveTemp - 84.0) / 8.0 * 0.34
-            case 92..<98:
-                // 极高负载保护段：从 72% 升至 100% 满速
-                return 0.72 + (effectiveTemp - 92.0) / 6.0 * 0.28
+            case 92..<96:
+                // 极高负载保护段：从 72% 升至 100% 满速（≥96°C 直接锁定 100%，避免 96–98°C 之间反复抖动）
+                return 0.72 + (effectiveTemp - 92.0) / 4.0 * 0.28
             default:
                 return 1.0
             }
@@ -2128,9 +2150,19 @@ private final class FanControlManager {
     }
 
     private func restoreAutoAsync() {
-        if helperRunning || FileManager.default.fileExists(atPath: controlFilePath) {
+        if helperRunning {
             try? "auto\n".write(toFile: controlFilePath, atomically: true, encoding: .utf8)
-            if helperRunning { return }
+            return
+        }
+        // 若持久化 setuid-root 助手已安装，优先拉起它静默恢复系统自动温控，避免非 root 进程直写 SMC 静默失败
+        if helperInstalled || Self.checkPersistentHelperInstalled() {
+            helperInstalled = true
+            if launchInstalledHelperDaemon(initialCommand: "auto\n") {
+                return
+            }
+        }
+        if FileManager.default.fileExists(atPath: controlFilePath) {
+            try? "auto\n".write(toFile: controlFilePath, atomically: true, encoding: .utf8)
         }
         workerQueue.async {
             let conn = fx_smc_open()
