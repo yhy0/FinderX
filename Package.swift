@@ -26,9 +26,13 @@ let package = Package(
                 "Resources/AppIcon.png",
                 "Resources/Preview.png",
                 "Resources/Preview-Clipboard.jpg",
+                "Resources/Preview-InputHeatmap.jpg",
+                "Resources/Preview-JunkCleaner.jpg",
+                "Resources/Preview-PixelPet.jpg",
                 "Resources/Preview-SystemStatus.jpg",
                 "Resources/FinderX.entitlements",
                 "Resources/zh_CN.lproj",
+                "docs",
                 "Tests",
                 "Extensions",
                 "Finder X.app"
