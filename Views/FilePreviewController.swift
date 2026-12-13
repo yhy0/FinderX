@@ -17,6 +17,13 @@ struct PreviewSelection: Equatable {
         return (file, format)
     }
 
+    var archiveFile: URL? {
+        guard urls.count == 1, let file = urls.first,
+              LibArchiveEngine.isSupportedArchiveExtension(for: file)
+        else { return nil }
+        return file
+    }
+
     func shouldClose(previous: Self, isVisible: Bool) -> Bool {
         isVisible && self == previous
     }
@@ -41,17 +48,44 @@ final class FilePreviewController: NSObject, @preconcurrency QLPreviewPanelDataS
     func isPreviewWindow(_ window: NSWindow?, openedFrom source: NSWindow) -> Bool {
         guard sourceWindow === source, let window else { return false }
         if let codePanel, window === codePanel { return true }
+        if window === ArchivePreviewPanel.shared { return true }
         return (window as? QLPreviewPanel)?.dataSource === self
     }
 
-    func toggle(_ urls: [URL], relativeTo window: NSWindow?) {
+    func closeEntryPreviewIfOwned(by window: NSWindow) {
+        guard sourceWindow === window else { return }
+        generation += 1
+        codePanel?.orderOut(nil)
+        codePanel = nil
+        CodeHighlighter.shared.releaseIdleContext()
+        if QLPreviewPanel.sharedPreviewPanelExists(),
+           let native = QLPreviewPanel.shared(),
+           native.isVisible,
+           native.dataSource === self {
+            native.orderOut(nil)
+        }
+        selection = PreviewSelection([])
+        sourceWindow = nil
+    }
+
+    func toggle(
+        _ urls: [URL],
+        relativeTo window: NSWindow?,
+        onExtractAll: ((URL, String?) -> Void)? = nil,
+        onExtractSelected: ((URL, Set<String>, String?) -> Void)? = nil
+    ) {
         let next = PreviewSelection(urls)
         guard !next.urls.isEmpty else { return }
 
+        let fromArchivePanel = (window === ArchivePreviewPanel.shared)
         let native = QLPreviewPanel.sharedPreviewPanelExists() ? QLPreviewPanel.shared() : nil
         let nativeVisible = native?.isVisible == true && native?.dataSource === self
         let codeVisible = codePanel?.isVisible == true
-        let shouldClose = next.shouldClose(previous: selection, isVisible: codeVisible || nativeVisible)
+        let archiveVisible = ArchivePreviewPanel.shared.isVisible
+        let anyRelevantVisible = fromArchivePanel
+            ? (codeVisible || nativeVisible)
+            : (codeVisible || nativeVisible || archiveVisible)
+        let shouldClose = next.shouldClose(previous: selection, isVisible: anyRelevantVisible)
         generation += 1
 
         if shouldClose {
@@ -59,13 +93,26 @@ final class FilePreviewController: NSObject, @preconcurrency QLPreviewPanelDataS
             codePanel = nil
             CodeHighlighter.shared.releaseIdleContext()
             if nativeVisible { native?.orderOut(nil) }
+            if archiveVisible && !fromArchivePanel { ArchivePreviewPanel.shared.orderOut(nil) }
             return
         }
 
         selection = next
         sourceWindow = window
-        if let (file, format) = next.renderedDocument {
+        if let archive = next.archiveFile, LibArchiveEngine.canRead(archive) {
+            codePanel?.orderOut(nil)
+            codePanel = nil
+            CodeHighlighter.shared.releaseIdleContext()
             if nativeVisible { native?.orderOut(nil) }
+            ArchivePreviewPanel.shared.present(
+                archiveURL: archive,
+                relativeTo: window,
+                onExtractAll: onExtractAll,
+                onExtractSelected: onExtractSelected
+            )
+        } else if let (file, format) = next.renderedDocument {
+            if nativeVisible { native?.orderOut(nil) }
+            if archiveVisible && !fromArchivePanel { ArchivePreviewPanel.shared.orderOut(nil) }
             let panel = ensureCodePanel()
             panel.showRenderedPreview(file, format: format) { [weak self] in
                 self?.loadSource(from: file, language: format.sourceLanguage, usesSystemFallback: false)
@@ -73,11 +120,13 @@ final class FilePreviewController: NSObject, @preconcurrency QLPreviewPanelDataS
             presentCodePanel(for: file, relativeTo: window)
         } else if let file = next.urls.first, let language = next.codeLanguage {
             if nativeVisible { native?.orderOut(nil) }
+            if archiveVisible && !fromArchivePanel { ArchivePreviewPanel.shared.orderOut(nil) }
             let panel = ensureCodePanel()
             panel.showLoading(language: language)
             presentCodePanel(for: file, relativeTo: window)
             loadSource(from: file, language: language, usesSystemFallback: true)
         } else {
+            if archiveVisible && !fromArchivePanel { ArchivePreviewPanel.shared.orderOut(nil) }
             showSystemPreview()
         }
     }

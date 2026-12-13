@@ -33,8 +33,13 @@ enum LibArchiveEngine {
     private static let errorDomain = "FinderX.LibArchive"
     static let passwordErrorCode = 401
 
+    static func isSupportedArchiveExtension(for url: URL) -> Bool {
+        guard !url.hasDirectoryPath else { return false }
+        return readableExtensions.contains(url.pathExtension.lowercased())
+    }
+
     static func canRead(_ url: URL) -> Bool {
-        guard readableExtensions.contains(url.pathExtension.lowercased()) else { return false }
+        guard isSupportedArchiveExtension(for: url) else { return false }
         let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
         return (attrs?[.type] as? FileAttributeType) == .typeRegular
     }
@@ -544,6 +549,237 @@ enum LibArchiveEngine {
             if let mtime { attrs[.modificationDate] = mtime }
             if let perm { attrs[.posixPermissions] = perm | 0o200 }
             if !attrs.isEmpty { try? fm.setAttributes(attrs, ofItemAtPath: dirURL.path) }
+        }
+
+        return extractedCount
+    }
+
+    // MARK: - On-Demand Single Entry Extraction (Drag-Out / File Promise)
+
+    /// Extracts a single file or subfolder from an archive directly to `destinationURL`,
+    /// stripping any ancestor path components inside the archive.
+    static func extractItem(
+        archiveURL: URL,
+        entryPath: String,
+        isDirectory: Bool,
+        to destinationURL: URL,
+        candidatePasswords: [String] = [],
+        progress: Progress = Progress()
+    ) throws -> LibArchiveExtractionResult {
+        let normalizedTarget = displayEntryPath(entryPath)
+        try validateSafeRelativePath(normalizedTarget)
+
+        let attempts: [String?] = candidatePasswords.isEmpty ? [nil] : candidatePasswords.map { Optional($0) } + [nil]
+        var seen = Set<String>()
+        let uniqueAttempts = attempts.filter { seen.insert($0 ?? "\0").inserted }
+        var lastPasswordError: Error?
+
+        let fm = FileManager.default
+        for candidate in uniqueAttempts {
+            if progress.isCancelled { throw CocoaError(.userCancelled) }
+            if fm.fileExists(atPath: destinationURL.path) {
+                try? fm.removeItem(at: destinationURL)
+            }
+            do {
+                let count = try extractItemOnce(
+                    archiveURL: archiveURL,
+                    entryPath: normalizedTarget,
+                    isDirectory: isDirectory,
+                    to: destinationURL,
+                    password: candidate,
+                    progress: progress
+                )
+                return LibArchiveExtractionResult(extractedCount: count, matchedPassword: candidate)
+            } catch {
+                try? fm.removeItem(at: destinationURL)
+                if isPasswordError(error) {
+                    lastPasswordError = error
+                    continue
+                }
+                throw error
+            }
+        }
+        throw lastPasswordError ?? makeError(L("无法提取：密码错误或需要密码。", "Extraction failed: wrong or missing password."), isPassword: true)
+    }
+
+    private static func extractItemOnce(
+        archiveURL: URL,
+        entryPath: String,
+        isDirectory targetIsDirectory: Bool,
+        to destinationURL: URL,
+        password: String?,
+        progress: Progress
+    ) throws -> Int {
+        guard let reader = archive_read_new() else {
+            throw makeError(L("无法初始化系统归档读取器。", "Could not initialize system archive reader."))
+        }
+        defer { _ = archive_read_free(reader) }
+
+        try check(archive_read_support_filter_all(reader), reader)
+        try check(archive_read_support_format_all(reader), reader)
+        if rawExtensions.contains(archiveURL.pathExtension.lowercased()) {
+            try check(archive_read_support_format_raw(reader), reader)
+        }
+        if let password, !password.isEmpty {
+            try check(archive_read_add_passphrase(reader, password), reader)
+        }
+        try check(archive_read_open_filename(reader, archiveURL.path, 65_536), reader)
+
+        let fm = FileManager.default
+        let parentDir = destinationURL.deletingLastPathComponent()
+        try fm.createDirectory(at: parentDir, withIntermediateDirectories: true)
+
+        let resolvedDest: URL
+        if targetIsDirectory {
+            try fm.createDirectory(at: destinationURL, withIntermediateDirectories: true)
+            resolvedDest = destinationURL.resolvingSymlinksInPath().standardizedFileURL
+        } else {
+            resolvedDest = destinationURL.standardizedFileURL
+        }
+        let destPrefix = resolvedDest.path.hasSuffix("/") ? resolvedDest.path : resolvedDest.path + "/"
+        let folderPrefix = entryPath + "/"
+
+        var extractedCount = 0
+        var directoryMetadata: [(URL, Date?, Int?)] = []
+        var entryPtr: OpaquePointer?
+
+        while true {
+            if progress.isCancelled { throw CocoaError(.userCancelled) }
+            let status = archive_read_next_header(reader, &entryPtr)
+            if status == 1 { break } // ARCHIVE_EOF
+            try check(status, reader)
+            guard let entry = entryPtr else { continue }
+
+            let rawPath = archive_entry_pathname(entry).map { String(cString: $0) } ?? ""
+            let isRawFormat = archive_format(reader) == ARCHIVE_FORMAT_RAW
+            let cleanPath: String
+            if isRawFormat && (rawPath.isEmpty || rawPath == "data") {
+                cleanPath = archiveURL.deletingPathExtension().lastPathComponent
+            } else {
+                cleanPath = displayEntryPath(rawPath)
+            }
+            guard !cleanPath.isEmpty, cleanPath != "." else {
+                _ = archive_read_data_skip(reader)
+                continue
+            }
+
+            let targetURL: URL
+            if !targetIsDirectory {
+                guard cleanPath == entryPath else {
+                    _ = archive_read_data_skip(reader)
+                    continue
+                }
+                targetURL = resolvedDest
+            } else {
+                if cleanPath == entryPath {
+                    let mtime: Date? = archive_entry_mtime_is_set(entry) != 0
+                        ? Date(timeIntervalSince1970: TimeInterval(archive_entry_mtime(entry)))
+                        : nil
+                    let perm = Int(archive_entry_perm(entry) & 0o777)
+                    directoryMetadata.append((resolvedDest, mtime, perm > 0 ? perm : nil))
+                    extractedCount += 1
+                    _ = archive_read_data_skip(reader)
+                    continue
+                }
+                guard cleanPath.hasPrefix(folderPrefix) else {
+                    _ = archive_read_data_skip(reader)
+                    continue
+                }
+                let subRelative = String(cleanPath.dropFirst(folderPrefix.count))
+                guard !subRelative.isEmpty else {
+                    _ = archive_read_data_skip(reader)
+                    continue
+                }
+                try validateSafeRelativePath(subRelative)
+                let candidateURL = resolvedDest.appendingPathComponent(subRelative).standardizedFileURL
+                guard candidateURL.path.hasPrefix(destPrefix) else {
+                    throw makeError(L("出于安全考虑，已拒绝越界路径：\(cleanPath)", "Refused out-of-bounds archive path: \(cleanPath)"))
+                }
+                targetURL = candidateURL
+            }
+
+            if archive_entry_hardlink(entry) != nil {
+                throw makeError(L("出于安全考虑，已拒绝包含硬链接的归档。", "Refused archive containing hard links for security."))
+            }
+
+            let fileType = archive_entry_filetype(entry)
+            let isDirEntry = (fileType == 0o040000) || rawPath.hasSuffix("/")
+            let mtime: Date? = archive_entry_mtime_is_set(entry) != 0
+                ? Date(timeIntervalSince1970: TimeInterval(archive_entry_mtime(entry)))
+                : nil
+            let perm = Int(archive_entry_perm(entry) & 0o777)
+
+            if isDirEntry {
+                try fm.createDirectory(at: targetURL, withIntermediateDirectories: true)
+                directoryMetadata.append((targetURL, mtime, perm > 0 ? perm : nil))
+                extractedCount += 1
+                _ = archive_read_data_skip(reader)
+                continue
+            }
+
+            try fm.createDirectory(at: targetURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+
+            if fileType == 0o120000 { // Symlink
+                let linkTarget = archive_entry_symlink(entry).map { String(cString: $0) } ?? ""
+                if targetIsDirectory {
+                    try validateSafeSymlink(targetURL: targetURL, linkDestination: linkTarget, rootPrefix: destPrefix)
+                    try fm.createSymbolicLink(atPath: targetURL.path, withDestinationPath: linkTarget)
+                    extractedCount += 1
+                } else {
+                    throw makeError(L("出于安全考虑，已拒绝单独提取符号链接。", "Refused to extract standalone symbolic link for security."))
+                }
+                _ = archive_read_data_skip(reader)
+                continue
+            }
+
+            guard fileType == 0o100000 || fileType == 0 else {
+                throw makeError(L("出于安全考虑，已拒绝包含设备或特殊文件的归档。", "Refused archive containing special or device files."))
+            }
+
+            let fd = open(targetURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o644)
+            guard fd >= 0 else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+            defer { close(fd) }
+
+            var buffer = [UInt8](repeating: 0, count: 65_536)
+            while true {
+                if progress.isCancelled { throw CocoaError(.userCancelled) }
+                let readCount = archive_read_data(reader, &buffer, buffer.count)
+                if readCount == 0 { break }
+                if readCount < 0 {
+                    try check(Int32(readCount), reader)
+                }
+                var offset = 0
+                while offset < readCount {
+                    let wrote = buffer.withUnsafeBytes { ptr in
+                        write(fd, ptr.baseAddress!.advanced(by: offset), readCount - offset)
+                    }
+                    if wrote < 0 {
+                        throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+                    }
+                    offset += wrote
+                }
+            }
+
+            var attrs: [FileAttributeKey: Any] = [:]
+            if let mtime { attrs[.modificationDate] = mtime }
+            if perm > 0 { attrs[.posixPermissions] = perm }
+            if !attrs.isEmpty { try? fm.setAttributes(attrs, ofItemAtPath: targetURL.path) }
+            extractedCount += 1
+
+            if !targetIsDirectory { break }
+        }
+
+        for (dirURL, mtime, perm) in directoryMetadata.sorted(by: { $0.0.path.count > $1.0.path.count }) {
+            var attrs: [FileAttributeKey: Any] = [:]
+            if let mtime { attrs[.modificationDate] = mtime }
+            if let perm { attrs[.posixPermissions] = perm | 0o200 }
+            if !attrs.isEmpty { try? fm.setAttributes(attrs, ofItemAtPath: dirURL.path) }
+        }
+
+        guard extractedCount > 0 else {
+            throw makeError(L("未在归档中找到目标项目：\(entryPath)", "Target entry not found in archive: \(entryPath)"))
         }
 
         return extractedCount

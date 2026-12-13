@@ -163,13 +163,18 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
             titleLabel.toolTip = dir.path
             navSegmented.setEnabled(false, forSegment: 0)
             navSegmented.setEnabled(false, forSegment: 1)
+        } else if tabHostVC.isDiffTabActive {
+            titleLabel.stringValue = tabHostVC.activeTabDisplayTitle
+            titleLabel.toolTip = L("目录对比与增量同步", "Folder Diff & Incremental Sync")
+            navSegmented.setEnabled(false, forSegment: 0)
+            navSegmented.setEnabled(false, forSegment: 1)
         } else {
             syncToolbarWithActivePane(tabHostVC.activeFilePane)
         }
     }
 
     private func syncToolbarWithActivePane(_ pane: FilePaneViewController) {
-        guard !tabHostVC.isSpaceTabActive else { return }
+        guard !tabHostVC.isSpaceTabActive, !tabHostVC.isDiffTabActive else { return }
         if tabHostVC.activeFolderTabPane != nil, pane !== tabHostVC.activeFolderTabPane { return }
         titleLabel.stringValue = pane.paneMode.displayTitle
         titleLabel.toolTip = pane.currentDirectory.path
@@ -472,6 +477,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         let equalize = NSMenuItem(title: L("均分当前布局", "Equalize Current Layout"), action: #selector(equalSplitAction), keyEquivalent: "")
         equalize.target = self
         menu.addItem(equalize)
+        menu.addItem(.separator())
+        let diffItem = NSMenuItem(title: L("对比当前分区目录…", "Compare Workspace Folders…"), action: #selector(openFolderDiffAction), keyEquivalent: "")
+        diffItem.target = self
+        diffItem.image = NSImage(systemSymbolName: "arrow.left.arrow.right.square", accessibilityDescription: nil)
+        menu.addItem(diffItem)
         return menu
     }
 
@@ -574,6 +584,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
 
     @objc func equalSplitAction() {
         quadGridVC.resetEqualSplits()
+    }
+
+    @objc func openFolderDiffAction() {
+        tabHostVC.openDiffTabFromWorkspacePanes()
     }
 
     @objc func refreshAllAction() {

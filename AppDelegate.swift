@@ -79,6 +79,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         ClipboardDrawerController.shared.onRevealFileInFinderX = { [weak self] dir, sel in
             _ = self?.openFinderMenuPane(directory: dir, selecting: sel)
         }
+        FileShelfController.shared.onRevealInFinderX = { [weak self] dir, sel in
+            _ = self?.openFinderMenuPane(directory: dir, selecting: sel)
+        }
         syncClipboardRuntime()
         GlobalInputStatsService.shared.syncRunningState()
         LLMQuotaService.shared.syncRunningState()
@@ -362,6 +365,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         clipItem.target = self
         menu.addItem(clipItem)
 
+        let shelfCount = FileShelfService.shared.count
+        let shelfTitle = shelfCount > 0
+            ? L("文件暂存架 (\(shelfCount) 项)", "File Shelf (\(shelfCount))")
+            : L("文件暂存架", "File Shelf")
+        let shelfItem = NSMenuItem(title: shelfTitle, action: #selector(menuToggleFileShelf), keyEquivalent: "")
+        shelfItem.target = self
+        shelfItem.state = FileShelfController.shared.isVisible ? .on : .off
+        menu.addItem(shelfItem)
+
+        let diffMenuItem = NSMenuItem(title: L("目录对比与同步…", "Folder Diff & Sync…"), action: #selector(menuOpenFolderDiff), keyEquivalent: "")
+        diffMenuItem.target = self
+        menu.addItem(diffMenuItem)
+
         let pauseTitle = ClipboardMonitorService.shared.isPaused
             ? L("恢复剪贴板监听", "Resume Clipboard Monitoring")
             : L("暂停剪贴板监听", "Pause Clipboard Monitoring")
@@ -415,6 +431,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     @objc private func menuToggleClipboardDrawer() {
         ClipboardDrawerController.shared.toggle()
+    }
+
+    @objc private func menuToggleFileShelf() {
+        FileShelfController.shared.toggle()
+    }
+
+    @objc private func menuOpenFolderDiff() {
+        openFolderDiff()
+    }
+
+    func openFolderDiff(left: URL? = nil, right: URL? = nil) {
+        showMainWorkspace()
+        let tabHost = mainWorkspace().tabHostVC
+        if let left, let right {
+            tabHost.openDiffTab(leftURL: left, rightURL: right)
+        } else {
+            tabHost.openDiffTabFromWorkspacePanes(preferredLeft: left)
+        }
     }
 
     @objc private func menuToggleClipboardPause() {
@@ -743,6 +777,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         viewMenu.addItem(withTitle: L("显示/隐藏侧边栏", "Show/Hide Sidebar"), action: #selector(menuToggleSidebar), keyEquivalent: "s")
         let inspectorItem = viewMenu.addItem(withTitle: L("显示/隐藏检查器", "Show/Hide Inspector"), action: #selector(menuToggleInspector), keyEquivalent: "i")
         inspectorItem.keyEquivalentModifierMask = [.command, .option]
+        viewMenu.addItem(withTitle: L("显示/隐藏文件暂存架", "Show/Hide File Shelf"), action: #selector(menuToggleFileShelf), keyEquivalent: "")
+        viewMenu.addItem(withTitle: L("目录对比与同步…", "Folder Diff & Sync…"), action: #selector(menuOpenFolderDiff), keyEquivalent: "")
         viewMenu.addItem(.separator())
         viewMenu.addItem(withTitle: L("列表视图", "List View"), action: #selector(menuListView), keyEquivalent: "1")
         viewMenu.addItem(withTitle: L("缩略图视图", "Thumbnails View"), action: #selector(menuThumbnailsView), keyEquivalent: "2")

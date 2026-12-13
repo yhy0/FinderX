@@ -79,6 +79,7 @@ struct PersistedTabItem: Codable {
         case space
         case workspace
         case folder
+        case diff
     }
 
     var id: UUID
@@ -94,6 +95,10 @@ struct PersistedTabItem: Codable {
 
     // Space / Folder state
     var directoryPath: String?
+
+    // Diff state
+    var diffLeftPath: String?
+    var diffRightPath: String?
 }
 
 struct PersistedTabSession: Codable {

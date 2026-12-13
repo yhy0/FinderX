@@ -23,7 +23,25 @@ enum FileActions {
     end showInfo
     """)
 
-    static func open(_ items: [FileItem], navigate: (URL) -> Void) {
+    static func shouldPreviewArchiveOnOpen(
+        _ item: FileItem,
+        settings: ArchiveSettings = ArchiveSettings.load(.extract)
+    ) -> Bool {
+        guard settings.flags.includes(.previewOnOpen),
+              !item.isNavigableFolder,
+              !item.isDirectory else { return false }
+        return LibArchiveEngine.canRead(item.url)
+    }
+
+    static func open(
+        _ items: [FileItem],
+        navigate: (URL) -> Void,
+        previewArchive: ((FileItem) -> Void)? = nil
+    ) {
+        if items.count == 1, let single = items.first, let previewArchive, shouldPreviewArchiveOnOpen(single) {
+            previewArchive(single)
+            return
+        }
         for item in items {
             if item.isNavigableFolder { navigate(item.url) }
             else { NSWorkspace.shared.open(item.url) }

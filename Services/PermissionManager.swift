@@ -62,7 +62,62 @@ enum PermissionKind: String, CaseIterable {
     }
 }
 
+struct PermissionFeatureUsage {
+    let name: String
+    let isEnabled: Bool
+    let isCore: Bool
+
+    init(name: String, isEnabled: Bool, isCore: Bool = false) {
+        self.name = name
+        self.isEnabled = isEnabled
+        self.isCore = isCore
+    }
+}
+
 enum PermissionManager {
+    @MainActor
+    static func dependentFeatures(for kind: PermissionKind) -> [PermissionFeatureUsage] {
+        let s = AppSettings.shared
+        switch kind {
+        case .fullDiskAccess:
+            return [
+                PermissionFeatureUsage(name: L("隐私目录与访达收藏同步", "Protected Folders & Finder Sync"), isEnabled: true, isCore: true),
+                PermissionFeatureUsage(name: L("空间分析与垃圾深度清理", "Space & Junk Deep Scan"), isEnabled: true, isCore: true),
+                PermissionFeatureUsage(name: L("应用卸载与残留扫描", "App Uninstaller & Leftovers"), isEnabled: true, isCore: true)
+            ]
+        case .accessibility:
+            return [
+                PermissionFeatureUsage(name: L("自定义访达右键菜单", "Finder Context Menu"), isEnabled: s.replacesFinderContextMenu),
+                PermissionFeatureUsage(name: L("文件选择器增强条", "File Dialog Companion Bar"), isEnabled: s.fileDialogCompanionEnabled),
+                PermissionFeatureUsage(name: L("剪贴板直接粘贴", "Clipboard Direct Paste"), isEnabled: s.clipboardEnabled && s.clipboardDirectPaste)
+            ]
+        case .inputMonitoring:
+            return [
+                PermissionFeatureUsage(name: L("键鼠输入热力图", "Input Heatmap & Stats"), isEnabled: s.inputStatsEnabled),
+                PermissionFeatureUsage(name: L("像素桌宠打字联动", "Pixel Pet Typing Reactions"), isEnabled: s.showPixelPet)
+            ]
+        case .automation:
+            return [
+                PermissionFeatureUsage(name: L("访达隐藏路径栏识别", "Finder Path Detection"), isEnabled: s.replacesFinderContextMenu),
+                PermissionFeatureUsage(name: L("访达简介与废纸篓调用", "Finder Get Info & Trash"), isEnabled: true, isCore: true)
+            ]
+        case .finderSync:
+            return [
+                PermissionFeatureUsage(name: L("访达原生右键扩展菜单", "Finder Native Right-Click Items"), isEnabled: true, isCore: true)
+            ]
+        }
+    }
+
+    /// Returns true when the permission is granted in macOS, has toggleable dependent features,
+    /// and every dependent feature is currently turned off in Finder X.
+    @MainActor
+    static func isGrantedButCurrentlyUnused(_ kind: PermissionKind) -> Bool {
+        guard isGranted(kind) else { return false }
+        let deps = dependentFeatures(for: kind)
+        guard !deps.isEmpty, deps.allSatisfy({ !$0.isCore }) else { return false }
+        return deps.allSatisfy { !$0.isEnabled }
+    }
+
     static func isGranted(_ kind: PermissionKind) -> Bool {
         switch kind {
         case .fullDiskAccess:

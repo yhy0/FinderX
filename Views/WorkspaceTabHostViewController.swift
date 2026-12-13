@@ -320,12 +320,14 @@ final class WorkspaceTabHostViewController: NSViewController {
         case space(SpaceCleanupTabViewController)
         case workspace(QuadGridViewController)
         case folder(FilePaneViewController)
+        case diff(DirectoryDiffTabViewController)
 
         var symbol: String {
             switch self {
             case .space: return "sparkles"
             case .workspace: return "rectangle.split.2x2"
             case .folder: return "folder.fill"
+            case .diff: return "arrow.left.arrow.right.square"
             }
         }
 
@@ -334,6 +336,7 @@ final class WorkspaceTabHostViewController: NSViewController {
             case .space(let vc): return vc
             case .workspace(let vc): return vc
             case .folder(let vc): return vc
+            case .diff(let vc): return vc
             }
         }
     }
@@ -378,6 +381,8 @@ final class WorkspaceTabHostViewController: NSViewController {
             case .folder(let pane):
                 let url = pane.currentDirectory
                 return url.path == "/" ? "Macintosh HD" : url.lastPathComponent
+            case .diff(let vc):
+                return "\(vc.leftURL.lastPathComponent) ⇄ \(vc.rightURL.lastPathComponent)"
             }
         }
 
@@ -393,6 +398,11 @@ final class WorkspaceTabHostViewController: NSViewController {
 
         var isFolder: Bool {
             if case .folder = kind { return true }
+            return false
+        }
+
+        var isDiff: Bool {
+            if case .diff = kind { return true }
             return false
         }
     }
@@ -437,6 +447,10 @@ final class WorkspaceTabHostViewController: NSViewController {
         activeEntry.isSpace
     }
 
+    var isDiffTabActive: Bool {
+        activeEntry.isDiff
+    }
+
     var activeFolderTabPane: FilePaneViewController? {
         if case .folder(let pane) = activeEntry.kind { return pane }
         return nil
@@ -473,7 +487,7 @@ final class WorkspaceTabHostViewController: NSViewController {
                 }
             case .folder(let pane):
                 append(pane.currentDirectory)
-            case .space:
+            case .space, .diff:
                 break
             }
         }
@@ -495,6 +509,7 @@ final class WorkspaceTabHostViewController: NSViewController {
     private let activeIndicator = NSView()
     private let tabStack = NSStackView()
     private let trailingControls = NSStackView()
+    private let shelfBadgeButton = FileShelfBadgeButton()
     private let addWorkspaceButton = NSButton()
     private let tabManagerButton = NSButton()
     private let tabBarSeparator = NSBox()
@@ -600,6 +615,21 @@ final class WorkspaceTabHostViewController: NSViewController {
                     )
                     entry.pill = makePill(for: entry)
                     tabs.append(entry)
+
+                case .diff:
+                    let home = FileManager.default.homeDirectoryForCurrentUser
+                    let left = validatedDirectory(path: item.diffLeftPath, fallback: home)
+                    let right = validatedDirectory(path: item.diffRightPath, fallback: home.appendingPathComponent("Desktop"))
+                    let vc = makeDiffViewController(leftURL: left, rightURL: right)
+                    let entry = TabEntry(
+                        id: item.id,
+                        kind: .diff(vc),
+                        customTitle: item.customTitle,
+                        colorTag: item.colorTag,
+                        isPinned: item.isPinned
+                    )
+                    entry.pill = makePill(for: entry)
+                    tabs.append(entry)
                 }
             }
             nextWorkspaceNumber = wsCounter
@@ -687,6 +717,16 @@ final class WorkspaceTabHostViewController: NSViewController {
                     isPinned: entry.isPinned,
                     directoryPath: pane.currentDirectory.path
                 )
+            case .diff(let vc):
+                return PersistedTabItem(
+                    id: entry.id,
+                    kind: .diff,
+                    customTitle: entry.customTitle,
+                    colorTag: entry.colorTag,
+                    isPinned: entry.isPinned,
+                    diffLeftPath: vc.leftURL.path,
+                    diffRightPath: vc.rightURL.path
+                )
             }
         }
         AppStorage.workspaceTabSession = PersistedTabSession(tabs: items, activeTabID: activeTabID)
@@ -707,6 +747,8 @@ final class WorkspaceTabHostViewController: NSViewController {
                 pane.setUpdatesPaused(true)
             case .space(let vc):
                 vc.setTabActive(false)
+            case .diff(let vc):
+                vc.stopComparison()
             }
         }
     }
@@ -959,6 +1001,57 @@ final class WorkspaceTabHostViewController: NSViewController {
         spaceTabVC?.openAppUninstaller(selecting: appURL)
     }
 
+    private func makeDiffViewController(leftURL: URL, rightURL: URL) -> DirectoryDiffTabViewController {
+        let vc = DirectoryDiffTabViewController(leftURL: leftURL, rightURL: rightURL)
+        vc.openWorkspaceDirectoriesProvider = { [weak self] in
+            self?.allOpenDirectoryURLs() ?? []
+        }
+        vc.onDirectoriesChanged = { [weak self] _, _ in
+            self?.refreshTabPills()
+            self?.onTabChanged?()
+            self?.persistSession()
+        }
+        vc.onRevealInFinderX = { [weak self] dir, sel in
+            self?.openFolderTab(for: dir, selecting: sel)
+        }
+        return vc
+    }
+
+    func openDiffTab(leftURL: URL, rightURL: URL) {
+        let l = leftURL.standardizedFileURL
+        let r = rightURL.standardizedFileURL
+        if let existing = tabs.first(where: { entry in
+            if case .diff(let vc) = entry.kind {
+                return vc.leftURL == l && vc.rightURL == r
+            }
+            return false
+        }), case .diff(let vc) = existing.kind {
+            switchTo(existing.id)
+            vc.runComparison()
+            return
+        }
+
+        let vc = makeDiffViewController(leftURL: l, rightURL: r)
+        let entry = TabEntry(kind: .diff(vc))
+        entry.pill = makePill(for: entry)
+        tabs.append(entry)
+        if isViewLoaded {
+            attachTabViewIfNeeded(entry)
+            rebuildTabStackOrder()
+            refreshTabPills()
+        }
+        switchTo(entry.id)
+        persistSession()
+    }
+
+    func openDiffTabFromWorkspacePanes(preferredLeft: URL? = nil) {
+        let openDirs = allOpenDirectoryURLs()
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let left = preferredLeft?.standardizedFileURL ?? openDirs.first ?? home
+        let right = openDirs.first(where: { $0 != left }) ?? (left == home ? home.appendingPathComponent("Desktop") : home)
+        openDiffTab(leftURL: left, rightURL: right)
+    }
+
     func openFolderTab(for directory: URL, selecting selection: [URL] = []) {
         let target = directory.standardizedFileURL
         if let existing = tabs.first(where: { entry in
@@ -1055,6 +1148,8 @@ final class WorkspaceTabHostViewController: NSViewController {
             grid.setTabActive(false)
         case .folder(let pane):
             pane.setUpdatesPaused(true)
+        case .diff(let vc):
+            vc.stopComparison()
         }
         let childVC = entry.kind.viewController
         if childVC.isViewLoaded {
@@ -1248,6 +1343,11 @@ final class WorkspaceTabHostViewController: NSViewController {
         newWS.image = NSImage(systemSymbolName: "plus.rectangle.on.rectangle", accessibilityDescription: nil)
         menu.addItem(newWS)
 
+        let newDiff = NSMenuItem(title: L("新建目录对比与同步标签页", "New Folder Diff & Sync Tab"), action: #selector(menuOpenDiffTabAction), keyEquivalent: "")
+        newDiff.target = self
+        newDiff.image = NSImage(systemSymbolName: "arrow.left.arrow.right.square", accessibilityDescription: nil)
+        menu.addItem(newDiff)
+
         if spaceTabVC == nil {
             let openSpace = NSMenuItem(title: L("打开「Finder X」标签页", "Open “Finder X” Tab"), action: #selector(menuOpenSpaceTabAction), keyEquivalent: "")
             openSpace.target = self
@@ -1287,6 +1387,7 @@ final class WorkspaceTabHostViewController: NSViewController {
     }
 
     @objc private func menuNewWorkspaceAction() { createNewWorkspaceTab() }
+    @objc private func menuOpenDiffTabAction() { openDiffTabFromWorkspacePanes() }
     @objc private func menuOpenSpaceTabAction() { showSpaceTab(for: FileManager.default.homeDirectoryForCurrentUser, activate: true) }
     @objc private func menuSelectTabAction(_ sender: NSMenuItem) {
         guard let id = sender.representedObject as? UUID else { return }
@@ -1394,10 +1495,13 @@ final class WorkspaceTabHostViewController: NSViewController {
         tabManagerButton.widthAnchor.constraint(equalToConstant: 24).isActive = true
         tabManagerButton.heightAnchor.constraint(equalToConstant: 24).isActive = true
 
+        shelfBadgeButton.onToggle = { FileShelfController.shared.toggle() }
+
         trailingControls.orientation = .horizontal
         trailingControls.alignment = .centerY
         trailingControls.spacing = 4
         trailingControls.translatesAutoresizingMaskIntoConstraints = false
+        trailingControls.addArrangedSubview(shelfBadgeButton)
         trailingControls.addArrangedSubview(addWorkspaceButton)
         trailingControls.addArrangedSubview(tabManagerButton)
         tabBar.addSubview(trailingControls)
@@ -1506,6 +1610,8 @@ final class WorkspaceTabHostViewController: NSViewController {
                 grid.setTabActive(isCurrent)
             case .folder(let pane):
                 pane.setUpdatesPaused(!isCurrent)
+            case .diff:
+                break
             }
         }
 
@@ -1536,6 +1642,7 @@ final class WorkspaceTabHostViewController: NSViewController {
 
     @objc private func settingsDidChange() {
         backdrop.applyCurrentSettings()
+        shelfBadgeButton.refreshState()
         addWorkspaceButton.toolTip = L("新建工作区标签页", "New Workspace Tab")
         tabManagerButton.toolTip = L("管理标签页（切换、重命名、固定与颜色标记）", "Manage Tabs (Switch, Rename, Pin & Color Tags)")
         refreshTabPills()

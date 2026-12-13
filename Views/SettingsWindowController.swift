@@ -43,7 +43,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private var fontFamilies: [String] = []
 
     private lazy var compressionOptions = ArchiveOptionsView(action: .compress, settings: ArchiveSettings.load(.compress), isPreferences: true)
-    private lazy var extractionOptions = ArchiveOptionsView(action: .extract, settings: ArchiveSettings.load(.extract))
+    private lazy var extractionOptions = ArchiveOptionsView(action: .extract, settings: ArchiveSettings.load(.extract), isPreferences: true)
     private lazy var clipboardSettingsView = ClipboardSettingsView()
     private var clipboardTabIndex: Int = 5
 
@@ -69,8 +69,15 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private let finderSyncButton = NSButton()
 
     private var changingFolderHandler = false
-    private let fdaStatusIcon = NSImageView()
-    private let fdaStatusLabel = NSTextField(labelWithString: "")
+    private struct PermissionRowRefs {
+        let kind: PermissionKind
+        let statusIcon: NSImageView
+        let titleLabel: NSTextField
+        let featuresLabel: NSTextField
+        let unusedHintLabel: NSTextField
+        let actionButton: NSButton
+    }
+    private var permissionRows: [PermissionRowRefs] = []
     private let fanHelperStatusIcon = NSImageView()
     private let fanHelperStatusLabel = NSTextField(labelWithString: "")
     private let fanHelperDescLabel = NSTextField(wrappingLabelWithString: "")
@@ -106,6 +113,9 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         )
         NotificationCenter.default.addObserver(
             self, selector: #selector(updateFanHelperStatusUI), name: SystemMonitorService.fanHelperStatusDidChange, object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(refreshAllPermissionsStatus), name: NSApplication.didBecomeActiveNotification, object: nil
         )
     }
 
@@ -495,47 +505,74 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         system.addArrangedSubview(takeoverCard)
         takeoverCard.widthAnchor.constraint(equalTo: system.widthAnchor, constant: -44).isActive = true
 
-        // 7. 权限
-        system.addArrangedSubview(makeSectionHeader(L("权限", "Permissions")))
+        // 7. 权限与功能映射
+        let permHeaderTitle = makeSectionHeader(L("权限与功能映射", "Permissions & Feature Mapping"))
+        let refreshAllPermBtn = NSButton(title: L("刷新全部状态", "Refresh All"), target: self, action: #selector(refreshAllPermissionsStatus))
+        refreshAllPermBtn.bezelStyle = .rounded
+        refreshAllPermBtn.controlSize = .small
+        let permHeaderRow = NSStackView(views: [permHeaderTitle, NSView(), refreshAllPermBtn])
+        permHeaderRow.orientation = .horizontal
+        permHeaderRow.alignment = .centerY
+        system.addArrangedSubview(permHeaderRow)
+        permHeaderRow.widthAnchor.constraint(equalTo: system.widthAnchor, constant: -44).isActive = true
 
-        fdaStatusIcon.translatesAutoresizingMaskIntoConstraints = false
-        fdaStatusIcon.widthAnchor.constraint(equalToConstant: 18).isActive = true
-        fdaStatusIcon.heightAnchor.constraint(equalToConstant: 18).isActive = true
+        permissionRows.removeAll()
+        var permCardRows: [NSView] = []
+        for (index, kind) in PermissionKind.allCases.enumerated() {
+            let icon = NSImageView()
+            icon.translatesAutoresizingMaskIntoConstraints = false
+            icon.widthAnchor.constraint(equalToConstant: 16).isActive = true
+            icon.heightAnchor.constraint(equalToConstant: 16).isActive = true
 
-        fdaStatusLabel.font = .systemFont(ofSize: 13, weight: .semibold)
+            let titleLbl = NSTextField(labelWithString: kind.displayName)
+            titleLbl.font = .systemFont(ofSize: 13, weight: .semibold)
 
-        let fdaBadge = NSStackView(views: [fdaStatusIcon, fdaStatusLabel])
-        fdaBadge.orientation = .horizontal
-        fdaBadge.alignment = .centerY
-        fdaBadge.spacing = 6
+            let badgeStack = NSStackView(views: [icon, titleLbl])
+            badgeStack.orientation = .horizontal
+            badgeStack.alignment = .centerY
+            badgeStack.spacing = 6
 
-        let openFdaBtn = NSButton(title: L("前往系统设置授权...", "Open System Settings..."), target: self, action: #selector(openFDASettings))
-        openFdaBtn.bezelStyle = .rounded
+            let actionBtn = NSButton(
+                title: kind == .finderSync ? L("扩展设置…", "Extensions…") : L("前往设置…", "Settings…"),
+                target: self,
+                action: #selector(openPermissionSettingsClicked(_:))
+            )
+            actionBtn.bezelStyle = .rounded
+            actionBtn.controlSize = .small
+            actionBtn.tag = index
 
-        let refreshFdaBtn = NSButton(title: L("刷新状态", "Refresh"), target: self, action: #selector(refreshFDAStatus))
-        refreshFdaBtn.bezelStyle = .rounded
+            let topRow = NSStackView(views: [badgeStack, NSView(), actionBtn])
+            topRow.orientation = .horizontal
+            topRow.alignment = .centerY
 
-        let fdaButtons = NSStackView(views: [refreshFdaBtn, openFdaBtn])
-        fdaButtons.orientation = .horizontal
-        fdaButtons.spacing = 8
+            let featuresLbl = NSTextField(wrappingLabelWithString: "")
+            featuresLbl.font = .systemFont(ofSize: 11.5)
+            featuresLbl.textColor = .secondaryLabelColor
 
-        let fdaTopRow = NSStackView(views: [fdaBadge, NSView(), fdaButtons])
-        fdaTopRow.orientation = .horizontal
-        fdaTopRow.alignment = .centerY
+            let unusedLbl = NSTextField(wrappingLabelWithString: "")
+            unusedLbl.font = .systemFont(ofSize: 11, weight: .medium)
+            unusedLbl.textColor = .systemOrange
+            unusedLbl.isHidden = true
 
-        let fdaDesc = NSTextField(wrappingLabelWithString: L(
-            "如果您想通过 Finder X 完整管理隐私目录（如桌面、文稿、可移动卷宗、访达个人收藏与标签配置等），请在系统设置 → 隐私与安全性 →「完全磁盘访问权限」中添加并勾选 Finder X.app。",
-            "To access protected folders (Desktop, Documents, external volumes, Finder favorites & tags), enable Finder X.app in System Settings → Privacy & Security → Full Disk Access."
-        ))
-        fdaDesc.font = .systemFont(ofSize: 12)
-        fdaDesc.textColor = .secondaryLabelColor
+            let rowStack = NSStackView(views: [topRow, featuresLbl, unusedLbl])
+            rowStack.orientation = .vertical
+            rowStack.alignment = .leading
+            rowStack.spacing = 5
+            rowStack.detachesHiddenViews = true
+            topRow.widthAnchor.constraint(equalTo: rowStack.widthAnchor).isActive = true
+            featuresLbl.widthAnchor.constraint(equalTo: rowStack.widthAnchor).isActive = true
+            unusedLbl.widthAnchor.constraint(equalTo: rowStack.widthAnchor).isActive = true
 
-        let fdaContent = NSStackView(views: [fdaTopRow, fdaDesc])
-        fdaContent.orientation = .vertical
-        fdaContent.alignment = .leading
-        fdaContent.spacing = 10
-        fdaTopRow.widthAnchor.constraint(equalTo: fdaContent.widthAnchor).isActive = true
-        fdaDesc.widthAnchor.constraint(equalTo: fdaContent.widthAnchor).isActive = true
+            permissionRows.append(PermissionRowRefs(
+                kind: kind,
+                statusIcon: icon,
+                titleLabel: titleLbl,
+                featuresLabel: featuresLbl,
+                unusedHintLabel: unusedLbl,
+                actionButton: actionBtn
+            ))
+            permCardRows.append(rowStack)
+        }
 
         fanHelperStatusIcon.translatesAutoresizingMaskIntoConstraints = false
         fanHelperStatusIcon.widthAnchor.constraint(equalToConstant: 18).isActive = true
@@ -574,7 +611,8 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         fanHelperTopRow.widthAnchor.constraint(equalTo: fanHelperContent.widthAnchor).isActive = true
         fanHelperDescLabel.widthAnchor.constraint(equalTo: fanHelperContent.widthAnchor).isActive = true
 
-        let permCard = makeCard(rows: [fdaContent, fanHelperContent])
+        permCardRows.append(fanHelperContent)
+        let permCard = makeCard(rows: permCardRows)
         system.addArrangedSubview(permCard)
         permCard.widthAnchor.constraint(equalTo: system.widthAnchor, constant: -44).isActive = true
 
@@ -824,7 +862,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             : L("状态：未启用（点击右侧按钮在「登录项与扩展 → 文件提供程序 / 访达」中勾选 Finder X 右键扩展）", "Status: Disabled (enable “Finder X Finder Extension” in System Settings)")
 
         debugLoggingSwitch.state = s.debugLoggingEnabled ? .on : .off
-        refreshFDAStatus()
+        refreshAllPermissionsStatus()
         updateFanHelperStatusUI()
     }
 
@@ -838,6 +876,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         if let index = AppAppearance.allCases.firstIndex(of: AppSettings.shared.appearance) {
             appearancePopup.selectItem(at: index)
         }
+        refreshAllPermissionsStatus()
     }
 
     @objc private func appearanceChanged() {
@@ -1150,20 +1189,70 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         }
     }
 
-    @objc private func openFDASettings() {
-        PermissionManager.openSettings(for: .fullDiskAccess)
+    @objc private func openPermissionSettingsClicked(_ sender: NSButton) {
+        let kinds = PermissionKind.allCases
+        guard kinds.indices.contains(sender.tag) else { return }
+        PermissionManager.openSettings(for: kinds[sender.tag])
     }
 
-    @objc private func refreshFDAStatus() {
-        let granted = PermissionManager.isGranted(.fullDiskAccess)
-        if granted {
-            fdaStatusIcon.image = NSImage(systemSymbolName: "checkmark.circle.fill", accessibilityDescription: "Granted")
-            fdaStatusIcon.contentTintColor = .systemGreen
-            fdaStatusLabel.stringValue = L("完全磁盘访问权限（已授权）", "Full Disk Access (Granted)")
-        } else {
-            fdaStatusIcon.image = NSImage(systemSymbolName: "exclamationmark.circle.fill", accessibilityDescription: "Not Granted")
-            fdaStatusIcon.contentTintColor = .systemOrange
-            fdaStatusLabel.stringValue = L("完全磁盘访问权限（未授权）", "Full Disk Access (Not Granted)")
+    @objc private func refreshAllPermissionsStatus() {
+        for row in permissionRows {
+            let granted = PermissionManager.isGranted(row.kind)
+            let deps = PermissionManager.dependentFeatures(for: row.kind)
+            let unused = PermissionManager.isGrantedButCurrentlyUnused(row.kind)
+            let anyEnabled = deps.contains { $0.isEnabled }
+
+            if granted {
+                row.statusIcon.image = NSImage(systemSymbolName: unused ? "checkmark.circle" : "checkmark.circle.fill", accessibilityDescription: "Granted")
+                row.statusIcon.contentTintColor = unused ? .secondaryLabelColor : .systemGreen
+                let stateText = unused
+                    ? L("已授权 · 当前闲置", "Granted · Idle")
+                    : L("已授权", "Granted")
+                row.titleLabel.stringValue = "\(row.kind.displayName)（\(stateText)）"
+            } else if anyEnabled {
+                row.statusIcon.image = NSImage(systemSymbolName: "exclamationmark.circle.fill", accessibilityDescription: "Not Granted")
+                row.statusIcon.contentTintColor = .systemOrange
+                row.titleLabel.stringValue = "\(row.kind.displayName)（\(L("未授权", "Not Granted"))）"
+            } else {
+                row.statusIcon.image = NSImage(systemSymbolName: "minus.circle", accessibilityDescription: "Optional")
+                row.statusIcon.contentTintColor = .tertiaryLabelColor
+                row.titleLabel.stringValue = "\(row.kind.displayName)（\(L("未启用相关功能", "Not Needed"))）"
+            }
+
+            let attr = NSMutableAttributedString(
+                string: L("依赖功能：", "Used by: "),
+                attributes: [.font: NSFont.systemFont(ofSize: 11.5), .foregroundColor: NSColor.secondaryLabelColor]
+            )
+            for (i, dep) in deps.enumerated() {
+                if i > 0 {
+                    attr.append(NSAttributedString(
+                        string: "   ",
+                        attributes: [.font: NSFont.systemFont(ofSize: 11.5), .foregroundColor: NSColor.tertiaryLabelColor]
+                    ))
+                }
+                let dot = dep.isEnabled ? "● " : "○ "
+                let dotColor: NSColor = dep.isEnabled ? .systemGreen : .tertiaryLabelColor
+                let nameColor: NSColor = dep.isEnabled ? .labelColor : .tertiaryLabelColor
+                attr.append(NSAttributedString(
+                    string: dot,
+                    attributes: [.font: NSFont.systemFont(ofSize: 10.5), .foregroundColor: dotColor]
+                ))
+                attr.append(NSAttributedString(
+                    string: dep.name,
+                    attributes: [.font: NSFont.systemFont(ofSize: 11.5, weight: dep.isEnabled ? .medium : .regular), .foregroundColor: nameColor]
+                ))
+            }
+            row.featuresLabel.attributedStringValue = attr
+
+            if unused {
+                row.unusedHintLabel.stringValue = L(
+                    "提示：依赖此权限的功能当前均已关闭，你可以在系统设置中安全收回该权限。",
+                    "Tip: All features using this permission are currently off. You can safely revoke it in System Settings."
+                )
+                row.unusedHintLabel.isHidden = false
+            } else {
+                row.unusedHintLabel.isHidden = true
+            }
         }
     }
 

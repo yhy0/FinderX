@@ -129,7 +129,9 @@ final class PaneThumbnailsView: NSScrollView, NSCollectionViewDataSource, NSColl
         collection.dataSource = self
         collection.delegate = self
         collection.register(ThumbnailCell.self, forItemWithIdentifier: ThumbnailCell.identifier)
-        collection.registerForDraggedTypes([.fileURL])
+        collection.registerForDraggedTypes(
+            [.fileURL] + NSFilePromiseReceiver.readableDraggedTypes.map { NSPasteboard.PasteboardType($0) }
+        )
         collection.setDraggingSourceOperationMask([.move, .copy], forLocal: true)
         collection.setDraggingSourceOperationMask([.copy], forLocal: false)
         collection.onOpen = { [weak self] path in

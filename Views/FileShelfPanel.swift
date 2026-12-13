@@ -1,0 +1,879 @@
+import AppKit
+import Foundation
+
+// MARK: - Top-Right Workspace Badge Button (Click to Toggle + Direct Drop Target)
+
+@MainActor
+final class FileShelfBadgeButton: NSView {
+    var onToggle: (() -> Void)?
+
+    private let iconView = NSImageView()
+    private let countLabel = NSTextField(labelWithString: "")
+    private let stack = NSStackView()
+    private var isHovered = false { didSet { updateAppearance() } }
+    private var isDragTargeted = false { didSet { updateAppearance() } }
+    private var trackingRef: NSTrackingArea?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.cornerRadius = 6
+        layer?.borderWidth = 0.8
+        translatesAutoresizingMaskIntoConstraints = false
+        registerForDraggedTypes([.fileURL])
+
+        let cfg = NSImage.SymbolConfiguration(pointSize: 11.5, weight: .semibold)
+        iconView.image = NSImage(systemSymbolName: "tray.and.arrow.down", accessibilityDescription: L("文件暂存架", "File Shelf"))?.withSymbolConfiguration(cfg)
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        iconView.widthAnchor.constraint(equalToConstant: 14).isActive = true
+        iconView.heightAnchor.constraint(equalToConstant: 14).isActive = true
+
+        countLabel.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .semibold)
+        countLabel.isHidden = true
+
+        stack.orientation = .horizontal
+        stack.alignment = .centerY
+        stack.spacing = 4
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.addArrangedSubview(iconView)
+        stack.addArrangedSubview(countLabel)
+        addSubview(stack)
+
+        NSLayoutConstraint.activate([
+            heightAnchor.constraint(equalToConstant: 24),
+            stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
+            stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
+            stack.centerYAnchor.constraint(equalTo: centerYAnchor)
+        ])
+
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(shelfDidChange), name: .fileShelfDidChange, object: nil
+        )
+        refreshState()
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+    }
+
+    @objc private func shelfDidChange() {
+        refreshState()
+    }
+
+    func refreshState() {
+        let count = FileShelfService.shared.count
+        let cfg = NSImage.SymbolConfiguration(pointSize: 11.5, weight: .semibold)
+        let symbol = count > 0 ? "tray.full.fill" : "tray.and.arrow.down"
+        iconView.image = NSImage(systemSymbolName: symbol, accessibilityDescription: L("文件暂存架", "File Shelf"))?.withSymbolConfiguration(cfg)
+        countLabel.stringValue = "\(count)"
+        countLabel.isHidden = (count == 0)
+        toolTip = count > 0
+            ? L("文件暂存架（\(count) 项）· 点击展开或直接拖入文件", "File Shelf (\(count) items) · Click to toggle or drop files here")
+            : L("文件暂存架 · 点击打开或直接拖入文件跨应用暂存", "File Shelf · Click to open or drop files here")
+        updateAppearance()
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        onToggle?()
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingRef { removeTrackingArea(existing) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingRef = area
+    }
+
+    override func mouseEntered(with event: NSEvent) { isHovered = true }
+    override func mouseExited(with event: NSEvent) { isHovered = false }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateAppearance()
+    }
+
+    private func updateAppearance() {
+        let hasItems = FileShelfService.shared.count > 0
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            if isDragTargeted {
+                layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.28).cgColor
+                layer?.borderColor = NSColor.controlAccentColor.cgColor
+                iconView.contentTintColor = .controlAccentColor
+                countLabel.textColor = .controlAccentColor
+            } else if hasItems {
+                layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(isHovered ? 0.22 : (isDark ? 0.16 : 0.12)).cgColor
+                layer?.borderColor = NSColor.controlAccentColor.withAlphaComponent(0.45).cgColor
+                iconView.contentTintColor = .controlAccentColor
+                countLabel.textColor = .controlAccentColor
+            } else if isHovered {
+                layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(isDark ? 0.10 : 0.06).cgColor
+                layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.35).cgColor
+                iconView.contentTintColor = .labelColor
+                countLabel.textColor = .labelColor
+            } else {
+                layer?.backgroundColor = NSColor.clear.cgColor
+                layer?.borderColor = NSColor.clear.cgColor
+                iconView.contentTintColor = .secondaryLabelColor
+                countLabel.textColor = .secondaryLabelColor
+            }
+        }
+    }
+
+    // MARK: - NSDraggingDestination
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard extractDroppedURLs(from: sender.draggingPasteboard).isEmpty == false else { return [] }
+        isDragTargeted = true
+        return .copy
+    }
+
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+        isDragTargeted = false
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        isDragTargeted = false
+        let urls = extractDroppedURLs(from: sender.draggingPasteboard)
+        guard !urls.isEmpty else { return false }
+        FileShelfService.shared.add(urls: urls)
+        FileShelfController.shared.show()
+        return true
+    }
+
+    private func extractDroppedURLs(from pb: NSPasteboard) -> [URL] {
+        let opts: [NSPasteboard.ReadingOptionKey: Any] = [.urlReadingFileURLsOnly: true]
+        return (pb.readObjects(forClasses: [NSURL.self], options: opts) as? [URL]) ?? []
+    }
+}
+
+// MARK: - Draggable "Drag All" Grip View
+
+@MainActor
+private final class ShelfDragAllGripView: NSView, NSDraggingSource {
+    var urlsProvider: (() -> [URL])?
+
+    private let iconView = NSImageView()
+    private let titleLabel = NSTextField(labelWithString: L("拖出全部", "Drag All"))
+    private var isHovered = false { didSet { updateStyle() } }
+    private var trackingRef: NSTrackingArea?
+    private var mouseDownPoint: NSPoint?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.cornerRadius = 6
+        layer?.borderWidth = 0.8
+        translatesAutoresizingMaskIntoConstraints = false
+
+        let cfg = NSImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
+        iconView.image = NSImage(systemSymbolName: "hand.draw", accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
+        iconView.contentTintColor = .controlAccentColor
+
+        titleLabel.font = .systemFont(ofSize: 11, weight: .semibold)
+        titleLabel.textColor = .controlAccentColor
+
+        let row = NSStackView(views: [iconView, titleLabel])
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 4
+        row.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(row)
+
+        NSLayoutConstraint.activate([
+            heightAnchor.constraint(equalToConstant: 24),
+            row.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
+            row.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
+            row.centerYAnchor.constraint(equalTo: centerYAnchor)
+        ])
+
+        toolTip = L("按住此处即可将暂存架内所有文件一次性拖入其他应用", "Drag from here to drop all staged files into another app")
+        updateStyle()
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingRef { removeTrackingArea(existing) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingRef = area
+    }
+
+    override func mouseEntered(with event: NSEvent) { isHovered = true }
+    override func mouseExited(with event: NSEvent) { isHovered = false }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateStyle()
+    }
+
+    private func updateStyle() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(isHovered ? 0.22 : 0.13).cgColor
+            layer?.borderColor = NSColor.controlAccentColor.withAlphaComponent(0.45).cgColor
+        }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        mouseDownPoint = convert(event.locationInWindow, from: nil)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        if let start = mouseDownPoint {
+            let current = convert(event.locationInWindow, from: nil)
+            if hypot(current.x - start.x, current.y - start.y) < 3 { return }
+        }
+        guard let urls = urlsProvider?(), !urls.isEmpty else { return }
+        mouseDownPoint = nil
+        let items: [NSDraggingItem] = urls.enumerated().map { idx, url in
+            let dragItem = NSDraggingItem(pasteboardWriter: url as NSURL)
+            let icon = NSWorkspace.shared.icon(forFile: url.path)
+            icon.size = NSSize(width: 36, height: 36)
+            let offset = CGFloat(min(idx, 5) * 4)
+            dragItem.setDraggingFrame(NSRect(x: offset, y: offset, width: 36, height: 36), contents: icon)
+            return dragItem
+        }
+        beginDraggingSession(with: items, event: event, source: self)
+    }
+
+    func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
+        context == .outsideApplication ? [.copy, .link] : [.copy]
+    }
+}
+
+// MARK: - Drop Container View for Floating Panel
+
+@MainActor
+private final class ShelfDropContainerView: NSView {
+    var onFilesDropped: (([URL]) -> Void)?
+    var onDragStateChanged: ((Bool) -> Void)?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        registerForDraggedTypes([.fileURL])
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard !extractURLs(from: sender.draggingPasteboard).isEmpty else { return [] }
+        onDragStateChanged?(true)
+        return .copy
+    }
+
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+        onDragStateChanged?(false)
+    }
+
+    override func draggingEnded(_ sender: NSDraggingInfo) {
+        onDragStateChanged?(false)
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        onDragStateChanged?(false)
+        let urls = extractURLs(from: sender.draggingPasteboard)
+        guard !urls.isEmpty else { return false }
+        onFilesDropped?(urls)
+        return true
+    }
+
+    private func extractURLs(from pb: NSPasteboard) -> [URL] {
+        let opts: [NSPasteboard.ReadingOptionKey: Any] = [.urlReadingFileURLsOnly: true]
+        return (pb.readObjects(forClasses: [NSURL.self], options: opts) as? [URL]) ?? []
+    }
+}
+
+// MARK: - Floating Cross-App File Shelf Controller
+
+@MainActor
+final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate {
+    static let shared = FileShelfController()
+
+    var onRevealInFinderX: ((URL, [URL]) -> Void)?
+
+    private let frameStorageKey = "FinderX.FileShelfPanelFrame.v1"
+    private var panel: NSPanel?
+    private let glassBackdrop = GlassSurfaceView()
+    private let headerIcon = NSImageView()
+    private let titleLabel = NSTextField(labelWithString: L("文件暂存架", "File Shelf"))
+    private let countBadge = NSTextField(labelWithString: "")
+    private let closeButton = NSButton()
+
+    private let scrollView = NSScrollView()
+    private let tableView = ContextMenuTableView()
+    private let emptyZone = NSView()
+    private let emptyIcon = NSImageView()
+    private let emptyTitle = NSTextField(labelWithString: "")
+    private let emptySubtitle = NSTextField(wrappingLabelWithString: "")
+
+    private let dragAllGrip = ShelfDragAllGripView()
+    private let copyAllButton = SpacePillButton(title: L("复制全部", "Copy All"), symbol: "doc.on.doc", tone: .subtle)
+    private let clearButton = SpacePillButton(title: L("清空", "Clear"), symbol: "trash", tone: .subtle)
+
+    private static let iconCache: NSCache<NSString, NSImage> = {
+        let c = NSCache<NSString, NSImage>()
+        c.countLimit = 80
+        return c
+    }()
+
+    private override init() {
+        super.init()
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(shelfDidChange), name: .fileShelfDidChange, object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(settingsDidChange), name: .appSettingsDidChange, object: nil
+        )
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+    }
+
+    var isVisible: Bool {
+        panel?.isVisible ?? false
+    }
+
+    func toggle() {
+        if isVisible {
+            hide()
+        } else {
+            show()
+        }
+    }
+
+    func show() {
+        ensurePanel()
+        FileShelfService.shared.pruneMissingFiles()
+        reloadData()
+        glassBackdrop.applyCurrentSettings()
+        panel?.orderFrontRegardless()
+    }
+
+    func hide() {
+        panel?.orderOut(nil)
+    }
+
+    func addAndShow(urls: [URL]) {
+        FileShelfService.shared.add(urls: urls)
+        show()
+    }
+
+    // MARK: - Panel Setup
+
+    private func ensurePanel() {
+        guard panel == nil else { return }
+
+        let initialRect = restoredOrDefaultFrame()
+        let p = NSPanel(
+            contentRect: initialRect,
+            styleMask: [.borderless, .nonactivatingPanel, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        p.level = .floating
+        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        p.isOpaque = false
+        p.backgroundColor = .clear
+        p.hasShadow = true
+        p.isMovableByWindowBackground = true
+        p.hidesOnDeactivate = false
+        p.becomesKeyOnlyIfNeeded = true
+        p.minSize = NSSize(width: 280, height: 220)
+        p.maxSize = NSSize(width: 520, height: 760)
+        p.delegate = self
+
+        let root = ShelfDropContainerView(frame: NSRect(origin: .zero, size: initialRect.size))
+        root.wantsLayer = true
+        root.onFilesDropped = { [weak self] urls in
+            FileShelfService.shared.add(urls: urls)
+            self?.reloadData()
+        }
+        root.onDragStateChanged = { [weak self] targeted in
+            self?.updateDropHighlight(targeted)
+        }
+        p.contentView = root
+
+        glassBackdrop.translatesAutoresizingMaskIntoConstraints = false
+        glassBackdrop.wantsLayer = true
+        glassBackdrop.layer?.cornerRadius = 14
+        glassBackdrop.layer?.masksToBounds = true
+        glassBackdrop.layer?.borderWidth = 1.0
+        glassBackdrop.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.38).cgColor
+        root.addSubview(glassBackdrop)
+
+        // Header
+        let iconCfg = NSImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
+        headerIcon.image = NSImage(systemSymbolName: "tray.full.fill", accessibilityDescription: nil)?.withSymbolConfiguration(iconCfg)
+        headerIcon.contentTintColor = .controlAccentColor
+
+        titleLabel.font = .systemFont(ofSize: 13, weight: .semibold)
+        titleLabel.textColor = .labelColor
+
+        countBadge.font = .monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
+        countBadge.textColor = .secondaryLabelColor
+
+        closeButton.image = NSImage(systemSymbolName: "xmark.circle.fill", accessibilityDescription: L("关闭", "Close"))
+        closeButton.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 14, weight: .regular)
+        closeButton.bezelStyle = .inline
+        closeButton.isBordered = false
+        closeButton.contentTintColor = .secondaryLabelColor
+        closeButton.target = self
+        closeButton.action = #selector(closeClicked)
+
+        let hSpacer = NSView()
+        hSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let headerRow = NSStackView(views: [headerIcon, titleLabel, countBadge, hSpacer, closeButton])
+        headerRow.orientation = .horizontal
+        headerRow.alignment = .centerY
+        headerRow.spacing = 6
+        headerRow.translatesAutoresizingMaskIntoConstraints = false
+
+        let topSep = NSBox()
+        topSep.boxType = .separator
+        topSep.translatesAutoresizingMaskIntoConstraints = false
+
+        // Table View (Supports Drag-Out of single or multiple selected files)
+        let col = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("shelfItem"))
+        col.resizingMask = .autoresizingMask
+        tableView.addTableColumn(col)
+        tableView.headerView = nil
+        tableView.rowHeight = 42
+        tableView.backgroundColor = .clear
+        tableView.allowsMultipleSelection = true
+        tableView.setDraggingSourceOperationMask([.copy, .link], forLocal: false)
+        tableView.setDraggingSourceOperationMask([.copy], forLocal: true)
+        tableView.dataSource = self
+        tableView.delegate = self
+        tableView.doubleAction = #selector(tableDoubleClicked)
+        tableView.target = self
+        tableView.menuProvider = { [weak self] row in
+            self?.buildContextMenu(forRow: row)
+        }
+
+        scrollView.documentView = tableView
+        scrollView.drawsBackground = false
+        scrollView.hasVerticalScroller = true
+        scrollView.autohidesScrollers = true
+        scrollView.borderType = .noBorder
+        scrollView.translatesAutoresizingMaskIntoConstraints = false
+
+        // Empty drop zone
+        emptyZone.translatesAutoresizingMaskIntoConstraints = false
+        let emptyCfg = NSImage.SymbolConfiguration(pointSize: 28, weight: .light)
+        emptyIcon.image = NSImage(systemSymbolName: "tray.and.arrow.down", accessibilityDescription: nil)?.withSymbolConfiguration(emptyCfg)
+        emptyIcon.contentTintColor = .tertiaryLabelColor
+
+        emptyTitle.stringValue = L("拖入任意文件或文件夹", "Drop Files or Folders Here")
+        emptyTitle.font = .systemFont(ofSize: 13, weight: .medium)
+        emptyTitle.textColor = .secondaryLabelColor
+        emptyTitle.alignment = .center
+
+        emptySubtitle.stringValue = L("跨应用常驻悬浮 · 可直接拖出到浏览器、微信、邮件或 Finder X 其他分区", "Stays floating across apps · Drag items out to Chrome, Mail, WeChat, or Finder X")
+        emptySubtitle.font = .systemFont(ofSize: 11)
+        emptySubtitle.textColor = .tertiaryLabelColor
+        emptySubtitle.alignment = .center
+        emptySubtitle.preferredMaxLayoutWidth = 230
+
+        let emptyStack = NSStackView(views: [emptyIcon, emptyTitle, emptySubtitle])
+        emptyStack.orientation = .vertical
+        emptyStack.alignment = .centerX
+        emptyStack.spacing = 6
+        emptyStack.translatesAutoresizingMaskIntoConstraints = false
+        emptyZone.addSubview(emptyStack)
+
+        // Bottom Bar
+        let bottomSep = NSBox()
+        bottomSep.boxType = .separator
+        bottomSep.translatesAutoresizingMaskIntoConstraints = false
+
+        dragAllGrip.urlsProvider = {
+            FileShelfService.shared.items.map(\.url).filter { FileManager.default.fileExists(atPath: $0.path) }
+        }
+        copyAllButton.target = self
+        copyAllButton.action = #selector(copyAllClicked)
+        clearButton.target = self
+        clearButton.action = #selector(clearClicked)
+
+        let bSpacer = NSView()
+        bSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let footerRow = NSStackView(views: [dragAllGrip, bSpacer, copyAllButton, clearButton])
+        footerRow.orientation = .horizontal
+        footerRow.alignment = .centerY
+        footerRow.spacing = 6
+        footerRow.translatesAutoresizingMaskIntoConstraints = false
+
+        root.addSubview(headerRow)
+        root.addSubview(topSep)
+        root.addSubview(scrollView)
+        root.addSubview(emptyZone)
+        root.addSubview(bottomSep)
+        root.addSubview(footerRow)
+
+        NSLayoutConstraint.activate([
+            glassBackdrop.topAnchor.constraint(equalTo: root.topAnchor),
+            glassBackdrop.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+            glassBackdrop.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            glassBackdrop.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+
+            headerRow.topAnchor.constraint(equalTo: root.topAnchor, constant: 10),
+            headerRow.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 12),
+            headerRow.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -10),
+
+            topSep.topAnchor.constraint(equalTo: headerRow.bottomAnchor, constant: 8),
+            topSep.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            topSep.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            topSep.heightAnchor.constraint(equalToConstant: 1),
+
+            scrollView.topAnchor.constraint(equalTo: topSep.bottomAnchor),
+            scrollView.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            scrollView.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            scrollView.bottomAnchor.constraint(equalTo: bottomSep.topAnchor),
+
+            emptyZone.topAnchor.constraint(equalTo: topSep.bottomAnchor),
+            emptyZone.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            emptyZone.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            emptyZone.bottomAnchor.constraint(equalTo: bottomSep.topAnchor),
+
+            emptyStack.centerXAnchor.constraint(equalTo: emptyZone.centerXAnchor),
+            emptyStack.centerYAnchor.constraint(equalTo: emptyZone.centerYAnchor),
+            emptyStack.leadingAnchor.constraint(greaterThanOrEqualTo: emptyZone.leadingAnchor, constant: 16),
+            emptyStack.trailingAnchor.constraint(lessThanOrEqualTo: emptyZone.trailingAnchor, constant: -16),
+
+            bottomSep.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            bottomSep.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            bottomSep.bottomAnchor.constraint(equalTo: footerRow.topAnchor, constant: -8),
+            bottomSep.heightAnchor.constraint(equalToConstant: 1),
+
+            footerRow.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 10),
+            footerRow.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -10),
+            footerRow.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -10)
+        ])
+
+        self.panel = p
+    }
+
+    private func restoredOrDefaultFrame() -> NSRect {
+        if let str = UserDefaults.standard.string(forKey: frameStorageKey) {
+            let rect = NSRectFromString(str)
+            let isVisibleOnAnyScreen = NSScreen.screens.contains { screen in
+                let overlap = screen.visibleFrame.intersection(rect)
+                return !overlap.isNull && overlap.width >= 60 && overlap.height >= 40
+            }
+            if rect.width >= 260 && rect.height >= 200 && isVisibleOnAnyScreen {
+                return rect
+            }
+        }
+        let screen = NSApp.keyWindow?.screen ?? NSScreen.main ?? NSScreen.screens.first
+        let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let width: CGFloat = 316
+        let height: CGFloat = 380
+        let x = visible.maxX - width - 22
+        let y = visible.maxY - height - 64
+        return NSRect(x: round(x), y: round(y), width: width, height: height)
+    }
+
+    func windowDidMove(_ notification: Notification) {
+        savePanelFrame()
+    }
+
+    func windowDidResize(_ notification: Notification) {
+        savePanelFrame()
+    }
+
+    private func savePanelFrame() {
+        guard let frame = panel?.frame else { return }
+        UserDefaults.standard.set(NSStringFromRect(frame), forKey: frameStorageKey)
+    }
+
+    private func updateDropHighlight(_ targeted: Bool) {
+        if targeted {
+            glassBackdrop.layer?.borderColor = NSColor.controlAccentColor.cgColor
+            glassBackdrop.layer?.borderWidth = 2.0
+        } else {
+            glassBackdrop.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.38).cgColor
+            glassBackdrop.layer?.borderWidth = 1.0
+        }
+    }
+
+    // MARK: - Reload & State
+
+    @objc private func shelfDidChange() {
+        reloadData()
+    }
+
+    @objc private func settingsDidChange() {
+        glassBackdrop.applyCurrentSettings()
+        titleLabel.stringValue = L("文件暂存架", "File Shelf")
+        emptyTitle.stringValue = L("拖入任意文件或文件夹", "Drop Files or Folders Here")
+        emptySubtitle.stringValue = L("跨应用常驻悬浮 · 可直接拖出到浏览器、微信、邮件或 Finder X 其他分区", "Stays floating across apps · Drag items out to Chrome, Mail, WeChat, or Finder X")
+        reloadData()
+    }
+
+    private func reloadData() {
+        let items = FileShelfService.shared.items
+        countBadge.stringValue = items.isEmpty ? "" : "(\(items.count))"
+        emptyZone.isHidden = !items.isEmpty
+        scrollView.isHidden = items.isEmpty
+        dragAllGrip.isHidden = items.isEmpty
+        copyAllButton.isEnabled = !items.isEmpty
+        clearButton.isEnabled = !items.isEmpty
+        tableView.reloadData()
+    }
+
+    private static func cachedIcon(for path: String) -> NSImage {
+        let key = path as NSString
+        if let cached = iconCache.object(forKey: key) { return cached }
+        let raw = NSWorkspace.shared.icon(forFile: path)
+        let img = NSImage(size: NSSize(width: 24, height: 24))
+        img.lockFocus()
+        raw.draw(in: NSRect(x: 0, y: 0, width: 24, height: 24), from: .zero, operation: .copy, fraction: 1.0)
+        img.unlockFocus()
+        iconCache.setObject(img, forKey: key)
+        return img
+    }
+
+    // MARK: - Actions
+
+    @objc private func closeClicked() {
+        hide()
+    }
+
+    @objc private func copyAllClicked() {
+        FileShelfService.shared.copyAllToPasteboard()
+    }
+
+    @objc private func clearClicked() {
+        let hasPinned = FileShelfService.shared.items.contains(where: \.isPinned)
+        let hasUnpinned = FileShelfService.shared.items.contains { !$0.isPinned }
+        if hasPinned && hasUnpinned {
+            FileShelfService.shared.clearUnpinned()
+        } else {
+            FileShelfService.shared.clearAll()
+        }
+    }
+
+    @objc private func tableDoubleClicked() {
+        let row = tableView.clickedRow
+        let items = FileShelfService.shared.items
+        guard items.indices.contains(row) else { return }
+        let url = items[row].url
+        if let onRevealInFinderX {
+            onRevealInFinderX(url.deletingLastPathComponent(), [url])
+        } else {
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+        }
+    }
+
+    @objc private func inlinePinClicked(_ sender: NSButton) {
+        let row = tableView.row(for: sender)
+        let items = FileShelfService.shared.items
+        guard items.indices.contains(row) else { return }
+        FileShelfService.shared.togglePin(id: items[row].id)
+    }
+
+    @objc private func inlineRemoveClicked(_ sender: NSButton) {
+        let row = tableView.row(for: sender)
+        let items = FileShelfService.shared.items
+        guard items.indices.contains(row) else { return }
+        FileShelfService.shared.remove(id: items[row].id)
+    }
+
+    private func buildContextMenu(forRow row: Int) -> NSMenu? {
+        let items = FileShelfService.shared.items
+        guard items.indices.contains(row) else { return nil }
+        let item = items[row]
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+
+        let reveal = NSMenuItem(title: L("在 Finder X 中定位", "Reveal in Finder X"), action: #selector(ctxReveal(_:)), keyEquivalent: "")
+        reveal.target = self
+        reveal.representedObject = item
+        menu.addItem(reveal)
+
+        let openItem = NSMenuItem(title: L("打开", "Open"), action: #selector(ctxOpen(_:)), keyEquivalent: "")
+        openItem.target = self
+        openItem.representedObject = item
+        menu.addItem(openItem)
+
+        menu.addItem(.separator())
+
+        let copyFile = NSMenuItem(title: L("复制文件", "Copy File"), action: #selector(ctxCopyFile(_:)), keyEquivalent: "")
+        copyFile.target = self
+        copyFile.representedObject = item
+        menu.addItem(copyFile)
+
+        let copyPath = NSMenuItem(title: L("复制路径", "Copy Path"), action: #selector(ctxCopyPath(_:)), keyEquivalent: "")
+        copyPath.target = self
+        copyPath.representedObject = item
+        menu.addItem(copyPath)
+
+        menu.addItem(.separator())
+
+        let pin = NSMenuItem(title: item.isPinned ? L("取消固定", "Unpin") : L("固定（清空时保留）", "Pin (Keep on Clear)"), action: #selector(ctxTogglePin(_:)), keyEquivalent: "")
+        pin.target = self
+        pin.representedObject = item
+        menu.addItem(pin)
+
+        let remove = NSMenuItem(title: L("从暂存架移除", "Remove from Shelf"), action: #selector(ctxRemove(_:)), keyEquivalent: "")
+        remove.target = self
+        remove.representedObject = item
+        menu.addItem(remove)
+
+        return menu
+    }
+
+    @objc private func ctxReveal(_ sender: NSMenuItem) {
+        guard let item = sender.representedObject as? FileShelfItem else { return }
+        if let onRevealInFinderX {
+            onRevealInFinderX(item.url.deletingLastPathComponent(), [item.url])
+        } else {
+            NSWorkspace.shared.activateFileViewerSelecting([item.url])
+        }
+    }
+
+    @objc private func ctxOpen(_ sender: NSMenuItem) {
+        guard let item = sender.representedObject as? FileShelfItem else { return }
+        NSWorkspace.shared.open(item.url)
+    }
+
+    @objc private func ctxCopyFile(_ sender: NSMenuItem) {
+        guard let item = sender.representedObject as? FileShelfItem else { return }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.writeObjects([item.url as NSURL])
+    }
+
+    @objc private func ctxCopyPath(_ sender: NSMenuItem) {
+        guard let item = sender.representedObject as? FileShelfItem else { return }
+        FileOperations.copyPathsToPasteboard([item.url], namesOnly: false)
+    }
+
+    @objc private func ctxTogglePin(_ sender: NSMenuItem) {
+        guard let item = sender.representedObject as? FileShelfItem else { return }
+        FileShelfService.shared.togglePin(id: item.id)
+    }
+
+    @objc private func ctxRemove(_ sender: NSMenuItem) {
+        guard let item = sender.representedObject as? FileShelfItem else { return }
+        FileShelfService.shared.remove(id: item.id)
+    }
+
+    // MARK: - NSTableViewDataSource & Delegate (including Drag-Out)
+
+    func numberOfRows(in tableView: NSTableView) -> Int {
+        FileShelfService.shared.items.count
+    }
+
+    func tableView(_ tableView: NSTableView, pasteboardWriterForRow row: Int) -> NSPasteboardWriting? {
+        let items = FileShelfService.shared.items
+        guard items.indices.contains(row) else { return nil }
+        return items[row].url as NSURL
+    }
+
+    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+        let items = FileShelfService.shared.items
+        guard items.indices.contains(row), let id = tableColumn?.identifier else { return nil }
+        let item = items[row]
+
+        let cell = (tableView.makeView(withIdentifier: id, owner: self) as? ShelfItemCellView) ?? {
+            let v = ShelfItemCellView()
+            v.identifier = id
+            v.pinButton.target = self
+            v.pinButton.action = #selector(inlinePinClicked(_:))
+            v.removeButton.target = self
+            v.removeButton.action = #selector(inlineRemoveClicked(_:))
+            return v
+        }()
+
+        cell.iconView.image = Self.cachedIcon(for: item.path)
+        cell.nameLabel.stringValue = item.fileName
+        cell.metaLabel.stringValue = "\(item.parentDisplayName) · \(item.fileSizeText)"
+        cell.pinButton.image = NSImage(
+            systemSymbolName: item.isPinned ? "pin.fill" : "pin",
+            accessibilityDescription: L("固定", "Pin")
+        )
+        cell.pinButton.contentTintColor = item.isPinned ? .controlAccentColor : .tertiaryLabelColor
+        cell.toolTip = item.path
+        return cell
+    }
+}
+
+@MainActor
+private final class ShelfItemCellView: NSTableCellView {
+    let iconView = NSImageView()
+    let nameLabel = NSTextField(labelWithString: "")
+    let metaLabel = NSTextField(labelWithString: "")
+    let pinButton = NSButton()
+    let removeButton = NSButton()
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        iconView.widthAnchor.constraint(equalToConstant: 24).isActive = true
+        iconView.heightAnchor.constraint(equalToConstant: 24).isActive = true
+
+        nameLabel.font = .systemFont(ofSize: 12, weight: .medium)
+        nameLabel.textColor = .labelColor
+        nameLabel.lineBreakMode = .byTruncatingMiddle
+
+        metaLabel.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
+        metaLabel.textColor = .secondaryLabelColor
+        metaLabel.lineBreakMode = .byTruncatingTail
+
+        let textStack = NSStackView(views: [nameLabel, metaLabel])
+        textStack.orientation = .vertical
+        textStack.alignment = .leading
+        textStack.spacing = 1
+        textStack.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        let btnCfg = NSImage.SymbolConfiguration(pointSize: 10.5, weight: .semibold)
+        pinButton.bezelStyle = .inline
+        pinButton.isBordered = false
+        pinButton.symbolConfiguration = btnCfg
+        pinButton.toolTip = L("固定/取消固定", "Pin / Unpin")
+        pinButton.translatesAutoresizingMaskIntoConstraints = false
+        pinButton.widthAnchor.constraint(equalToConstant: 20).isActive = true
+        pinButton.heightAnchor.constraint(equalToConstant: 20).isActive = true
+
+        removeButton.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: L("移除", "Remove"))?.withSymbolConfiguration(btnCfg)
+        removeButton.bezelStyle = .inline
+        removeButton.isBordered = false
+        removeButton.contentTintColor = .tertiaryLabelColor
+        removeButton.toolTip = L("从暂存架移除", "Remove")
+        removeButton.translatesAutoresizingMaskIntoConstraints = false
+        removeButton.widthAnchor.constraint(equalToConstant: 20).isActive = true
+        removeButton.heightAnchor.constraint(equalToConstant: 20).isActive = true
+
+        let row = NSStackView(views: [iconView, textStack, pinButton, removeButton])
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 8
+        row.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(row)
+
+        NSLayoutConstraint.activate([
+            row.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+            row.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
+            row.centerYAnchor.constraint(equalTo: centerYAnchor)
+        ])
+    }
+
+    required init?(coder: NSCoder) { nil }
+}

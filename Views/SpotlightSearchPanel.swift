@@ -831,10 +831,16 @@ final class SpotlightSearchPanel: NSPanel,
     }
 
     @objc private func ctxOpen() {
-        FileActions.open(selectedResults()) { url in
-            orderOut(nil)
-            onNavigateToURL?(url, true)
-        }
+        FileActions.open(
+            selectedResults(),
+            navigate: { url in
+                orderOut(nil)
+                onNavigateToURL?(url, true)
+            },
+            previewArchive: { archive in
+                ArchivePreviewPanel.shared.present(archiveURL: archive.url, relativeTo: self)
+            }
+        )
     }
 
     @objc private func ctxCopyPath() {

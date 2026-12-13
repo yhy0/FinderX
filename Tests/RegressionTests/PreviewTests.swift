@@ -38,6 +38,22 @@ final class PreviewTests: XCTestCase {
         }
     }
 
+    func testArchiveSelectionDetectsSupportedSingleArchiveFilesOnly() {
+        let zip = URL(fileURLWithPath: "/fixtures/release.ZIP")
+        let tarGz = URL(fileURLWithPath: "/fixtures/source.tar.gz")
+        let sevenZ = URL(fileURLWithPath: "/fixtures/assets.7z")
+        let rar = URL(fileURLWithPath: "/fixtures/backup.rar")
+        let folder = URL(fileURLWithPath: "/fixtures/folder.zip", isDirectory: true)
+        let plain = URL(fileURLWithPath: "/fixtures/notes.txt")
+
+        for archive in [zip, tarGz, sevenZ, rar] {
+            XCTAssertEqual(PreviewSelection([archive]).archiveFile, archive)
+        }
+        XCTAssertNil(PreviewSelection([folder]).archiveFile)
+        XCTAssertNil(PreviewSelection([plain]).archiveFile)
+        XCTAssertNil(PreviewSelection([zip, tarGz]).archiveFile)
+    }
+
     func testMarkdownRendersTablesAndHighlightsCodeWithoutRawHTML() throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".md")
         defer { try? FileManager.default.removeItem(at: url) }
