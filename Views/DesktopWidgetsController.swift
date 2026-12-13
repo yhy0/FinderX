@@ -47,9 +47,6 @@ final class DesktopWidgetsController {
             pixelPetPanel = nil
         }
 
-        // Sync full-screen Pixel Pet World idle screensaver watcher
-        PixelPetWorldController.shared.syncIdleWatcher()
-
         guard s.desktopWidgetsEnabled else {
             hideDesktopCards()
             return

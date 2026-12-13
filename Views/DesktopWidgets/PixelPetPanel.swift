@@ -1749,7 +1749,7 @@ final class PixelPetPanel: NSPanel {
     }
 
     @objc private func openPetWorldClicked() {
-        PixelPetWorldController.shared.show(autoTriggered: false)
+        PixelPetWorldController.shared.show()
     }
 
     @objc private func toggleFileShelfClicked() {
