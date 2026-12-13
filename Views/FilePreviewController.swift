@@ -52,6 +52,18 @@ final class FilePreviewController: NSObject, @preconcurrency QLPreviewPanelDataS
         return (window as? QLPreviewPanel)?.dataSource === self
     }
 
+    func hasVisibleEntryPreview(ownedBy window: NSWindow) -> Bool {
+        guard sourceWindow === window else { return false }
+        if codePanel?.isVisible == true { return true }
+        if QLPreviewPanel.sharedPreviewPanelExists(),
+           let native = QLPreviewPanel.shared(),
+           native.isVisible,
+           native.dataSource === self {
+            return true
+        }
+        return false
+    }
+
     func closeEntryPreviewIfOwned(by window: NSWindow) {
         guard sourceWindow === window else { return }
         generation += 1

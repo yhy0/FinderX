@@ -162,18 +162,39 @@ final class ArchivePreviewPanel: NSPanel,
         if event.type == .keyDown,
            event.modifierFlags.intersection([.command, .option, .shift, .control]).isEmpty {
             if event.keyCode == 53 {
-                orderOut(nil)
+                if FilePreviewController.shared.hasVisibleEntryPreview(ownedBy: self) {
+                    FilePreviewController.shared.closeEntryPreviewIfOwned(by: self)
+                } else {
+                    orderOut(nil)
+                }
                 return
             }
             if event.keyCode == 49 {
                 let isEditingText = (firstResponder is NSTextView) || (firstResponder === searchField)
                 if !isEditingText {
-                    orderOut(nil)
+                    handleSpaceKey()
                     return
                 }
             }
         }
         super.sendEvent(event)
+    }
+
+    private func handleSpaceKey() {
+        let row = outlineView.selectedRow
+        guard row >= 0, let node = outlineView.item(atRow: row) as? ArchiveTreeNode else {
+            orderOut(nil)
+            return
+        }
+        if node.isDirectory {
+            if outlineView.isItemExpanded(node) {
+                outlineView.collapseItem(node)
+            } else {
+                outlineView.expandItem(node)
+            }
+            return
+        }
+        quickLookEntry(node)
     }
 
     private func setupUI() {
@@ -352,7 +373,7 @@ final class ArchivePreviewPanel: NSPanel,
                     self.unlockButton.isHidden = !(inspection.hasEncryptedEntries && self.currentPassword == nil)
                     self.statusLabel.stringValue = self.allRootNodes.isEmpty
                         ? ""
-                        : L("双击文件可快速预览，或直接拖拽到桌面/文件夹按需提取", "Double-click a file to quick look, or drag items out to extract")
+                        : L("选中文件按空格或双击可快速预览，Esc 关闭，或直接拖拽按需提取", "Press Space or double-click a file to preview, Esc to close, or drag out to extract")
                     self.updateFooterButtons()
 
                 case .failure(let error):
