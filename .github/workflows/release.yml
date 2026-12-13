@@ -186,16 +186,23 @@ jobs:
           (dist / "FinderX-update.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
           PY
 
-      - name: Create GitHub Release
+      - name: Create or Update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.meta.outputs.tag }}
           NOTES: ${{ runner.temp }}/FinderX-release-notes.md
         run: |
-          gh release create "${TAG}" \
-            dist/* \
-            --title "Finder X ${TAG}" \
-            --notes-file "$NOTES"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release edit "${TAG}" \
+              --title "Finder X ${TAG}" \
+              --notes-file "$NOTES"
+            gh release upload "${TAG}" dist/* --clobber
+          else
+            gh release create "${TAG}" \
+              dist/* \
+              --title "Finder X ${TAG}" \
+              --notes-file "$NOTES"
+          fi
 
       - name: Remove release keychain
         if: always()
