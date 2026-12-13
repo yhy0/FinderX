@@ -29,8 +29,6 @@ final class PixelPetStudioView: NSView {
     private let audioRhythmSwitch = NSSwitch()
     private let shichenAutoSwitch = NSSwitch()
     private let shichenStatusLabel = NSTextField(labelWithString: "")
-    private let petWorldAutoSwitch = NSSwitch()
-    private let petWorldIdlePopup = NSPopUpButton()
     private var themeCards: [PixelPetTheme: PetCharacterCardView] = [:]
 
     // Tab 2: Widgets
@@ -313,30 +311,21 @@ final class PixelPetStudioView: NSView {
         hDivider.translatesAutoresizingMaskIntoConstraints = false
         hDivider.heightAnchor.constraint(equalToConstant: 1).isActive = true
 
-        petWorldAutoSwitch.controlSize = .small
-        petWorldAutoSwitch.target = self
-        petWorldAutoSwitch.action = #selector(petWorldAutoChanged)
-        let worldAutoLbl = NSTextField(labelWithString: L("空闲自动进入桌宠世界（全员玩耍 / 交友 / 对战）", "Auto-launch Pet World on Idle (Play / Friends / Duels)"))
-        worldAutoLbl.font = .systemFont(ofSize: 12)
-        worldAutoLbl.textColor = .secondaryLabelColor
-        worldAutoLbl.toolTip = L("macOS 系统密码锁屏界面由系统隔离，开启后会在进入锁屏前空闲指定时间时自动展开全屏桌宠世界", "macOS isolates the system password lock screen; launches full-screen Pet World automatically after idle before lock")
+        let worldTitleLbl = NSTextField(labelWithString: L("桌宠世界屏保", "Pet World Screen Saver"))
+        worldTitleLbl.font = .systemFont(ofSize: 12, weight: .medium)
+        worldTitleLbl.textColor = .labelColor
 
-        petWorldIdlePopup.controlSize = .small
-        petWorldIdlePopup.font = .systemFont(ofSize: 11.5)
-        petWorldIdlePopup.removeAllItems()
-        for mins in [1, 3, 5, 10] {
-            petWorldIdlePopup.addItem(withTitle: L("空闲 \(mins) 分钟", "Idle \(mins) min"))
-            petWorldIdlePopup.lastItem?.tag = mins
-        }
-        petWorldIdlePopup.target = self
-        petWorldIdlePopup.action = #selector(petWorldIdleChanged)
+        let worldHintLbl = NSTextField(labelWithString: L("安装为系统屏保后，空闲触发与密码锁屏由 macOS 原生安全接管", "Install as a native macOS Screen Saver so idle & lock-screen security are handled by macOS"))
+        worldHintLbl.font = .systemFont(ofSize: 11.5)
+        worldHintLbl.textColor = .secondaryLabelColor
 
-        let installSaverBtn = SpacePillButton(title: L("安装为系统屏保", "Install Screen Saver"), symbol: "display", tone: .subtle)
-        installSaverBtn.toolTip = L("将「桌宠世界」安装到 macOS 系统屏幕保护程序，可在系统设置中选择", "Install Pet World as a native macOS Screen Saver in System Settings")
+        let installSaverBtn = SpacePillButton(title: L("安装为系统屏保", "Install Screen Saver"), symbol: "display", tone: .accent)
+        installSaverBtn.toolTip = L("将「桌宠世界」安装到 macOS 系统屏幕保护程序，在系统设置中选择后即可安全自动触发并锁屏", "Install Pet World as a native macOS Screen Saver in System Settings for secure idle & lock screen")
         installSaverBtn.target = self
         installSaverBtn.action = #selector(installPetWorldScreenSaverClicked)
 
-        let openWorldBtn = SpacePillButton(title: L("进入桌宠世界", "Pet World"), symbol: "moon.stars", tone: .accent)
+        let openWorldBtn = SpacePillButton(title: L("进入桌宠世界（观赏）", "Pet World (Showcase)"), symbol: "moon.stars", tone: .subtle)
+        openWorldBtn.toolTip = L("手动进入全屏桌宠世界观赏模式（不会锁定电脑）", "Manually open full-screen Pet World showcase (does not lock your Mac)")
         openWorldBtn.target = self
         openWorldBtn.action = #selector(openPetWorldClicked)
 
@@ -344,8 +333,9 @@ final class PixelPetStudioView: NSView {
         worldSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
         let worldRow = NSStackView(views: [
-            petWorldAutoSwitch, worldAutoLbl,
-            petWorldIdlePopup,
+            worldTitleLbl,
+            makeVerticalDivider(),
+            worldHintLbl,
             worldSpacer,
             installSaverBtn,
             openWorldBtn
@@ -508,11 +498,7 @@ final class PixelPetStudioView: NSView {
             "当前：\(curShichen.name)（\(curShichen.rangeText)）· 值班 \(curShichen.theme.title)",
             "Now: \(curShichen.name) (\(curShichen.rangeText)) · \(curShichen.theme.title)"
         )
-        petWorldAutoSwitch.state = s.pixelPetWorldAutoTrigger ? .on : .off
-        petWorldIdlePopup.isEnabled = s.pixelPetWorldAutoTrigger
-        if !petWorldIdlePopup.selectItem(withTag: s.pixelPetWorldIdleMinutes) {
-            petWorldIdlePopup.selectItem(withTag: 3)
-        }
+
         for (theme, card) in themeCards {
             card.isSelected = (theme == s.pixelPetTheme)
         }
@@ -583,21 +569,8 @@ final class PixelPetStudioView: NSView {
         }
     }
 
-    @objc private func petWorldAutoChanged() {
-        AppSettings.shared.pixelPetWorldAutoTrigger = (petWorldAutoSwitch.state == .on)
-        petWorldIdlePopup.isEnabled = AppSettings.shared.pixelPetWorldAutoTrigger
-        PixelPetWorldController.shared.syncIdleWatcher()
-    }
-
-    @objc private func petWorldIdleChanged() {
-        if let tag = petWorldIdlePopup.selectedItem?.tag, tag >= 1 {
-            AppSettings.shared.pixelPetWorldIdleMinutes = tag
-            PixelPetWorldController.shared.syncIdleWatcher()
-        }
-    }
-
     @objc private func openPetWorldClicked() {
-        PixelPetWorldController.shared.show(autoTriggered: false)
+        PixelPetWorldController.shared.show()
     }
 
     @objc private func installPetWorldScreenSaverClicked() {

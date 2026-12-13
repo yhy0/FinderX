@@ -10,73 +10,23 @@ final class PixelPetWorldController {
     static let shared = PixelPetWorldController()
 
     private var windows: [PixelPetWorldWindow] = []
-    private var idleCheckTimer: Timer?
     private var localKeyMonitor: Any?
-    private var localMouseMonitor: Any?
-    private var isScreenHardLocked = false
     private var isShowing = false
-    private var isAutoTriggeredMode = false
-    private var openedAt: TimeInterval = 0
-    private var initialMouseLocation: NSPoint = .zero
-    private var lastAutoDismissedAt: TimeInterval = 0
 
     private init() {
         let dnc = DistributedNotificationCenter.default()
         dnc.addObserver(self, selector: #selector(handleScreenLocked), name: NSNotification.Name("com.apple.screenIsLocked"), object: nil)
-        dnc.addObserver(self, selector: #selector(handleScreenUnlocked), name: NSNotification.Name("com.apple.screenIsUnlocked"), object: nil)
         let wnc = NSWorkspace.shared.notificationCenter
         wnc.addObserver(self, selector: #selector(handleScreenLocked), name: NSWorkspace.screensDidSleepNotification, object: nil)
         wnc.addObserver(self, selector: #selector(handleScreenLocked), name: NSWorkspace.willSleepNotification, object: nil)
-        wnc.addObserver(self, selector: #selector(handleScreenUnlocked), name: NSWorkspace.screensDidWakeNotification, object: nil)
-        wnc.addObserver(self, selector: #selector(handleScreenUnlocked), name: NSWorkspace.didWakeNotification, object: nil)
     }
 
-    func syncIdleWatcher() {
-        let s = AppSettings.shared
-        let shouldWatch = s.showPixelPet && s.pixelPetWorldAutoTrigger
-        if shouldWatch {
-            if idleCheckTimer == nil {
-                let timer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
-                    Task { @MainActor [weak self] in
-                        self?.checkSystemIdleForAutoWorld()
-                    }
-                }
-                timer.tolerance = 0.5
-                idleCheckTimer = timer
-            }
-        } else {
-            idleCheckTimer?.invalidate()
-            idleCheckTimer = nil
-        }
-    }
-
-    private func checkSystemIdleForAutoWorld() {
-        let s = AppSettings.shared
-        guard s.showPixelPet, s.pixelPetWorldAutoTrigger, !isShowing, !isScreenHardLocked else { return }
-        let now = Date().timeIntervalSince1970
-        // Cooldown after user just dismissed so it doesn't immediately pop back up
-        guard now - lastAutoDismissedAt > 15.0 else { return }
-        let thresholdSeconds = Double(max(1, s.pixelPetWorldIdleMinutes)) * 60.0
-        let idle = Self.systemIdleSeconds()
-        if idle >= thresholdSeconds {
-            show(autoTriggered: true)
-        }
-    }
-
-    private static func systemIdleSeconds() -> Double {
-        let anyEvent = CGEventType(rawValue: UInt32.max)!
-        return CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: anyEvent)
-    }
-
-    func show(autoTriggered: Bool = false) {
+    func show() {
         if isShowing { return }
         let screens = NSScreen.screens
         guard !screens.isEmpty else { return }
 
         isShowing = true
-        isAutoTriggeredMode = autoTriggered
-        openedAt = Date().timeIntervalSince1970
-        initialMouseLocation = NSEvent.mouseLocation
 
         let primary = NSScreen.main ?? screens[0]
         for screen in screens {
@@ -88,7 +38,6 @@ final class PixelPetWorldController {
                 screen: screen,
                 themes: themes,
                 isPrimary: isPrimary,
-                autoTriggered: autoTriggered,
                 onRequestClose: { [weak self] in
                     self?.dismiss()
                 }
@@ -102,17 +51,14 @@ final class PixelPetWorldController {
             windows.append(win)
         }
 
-        if !autoTriggered {
-            windows.first?.makeKey()
-        }
+        windows.first?.makeKey()
         installDismissMonitors()
-        DebugLog.info("PetWorld", "Opened Pixel Pet World (auto=\(autoTriggered), screens=\(screens.count))")
+        DebugLog.info("PetWorld", "Opened Pixel Pet World showcase (screens=\(screens.count))")
     }
 
     func dismiss() {
         guard isShowing else { return }
         isShowing = false
-        lastAutoDismissedAt = Date().timeIntervalSince1970
         removeDismissMonitors()
         let toClose = windows
         windows.removeAll()
@@ -127,47 +73,22 @@ final class PixelPetWorldController {
         removeDismissMonitors()
         localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { [weak self] event in
             guard let self, self.isShowing else { return event }
-            if self.isAutoTriggeredMode || event.keyCode == 53 /* ESC */ || event.keyCode == 49 /* Space */ {
+            if event.keyCode == 53 /* ESC */ || event.keyCode == 49 /* Space */ {
                 self.dismiss()
                 return nil
             }
             return event
         }
-        if isAutoTriggeredMode {
-            localMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDown, .rightMouseDown, .keyDown]) { [weak self] event in
-                let eventType = event.type
-                Task { @MainActor [weak self] in
-                    guard let self, self.isShowing else { return }
-                    let now = Date().timeIntervalSince1970
-                    guard now - self.openedAt >= 0.8 else { return }
-                    if eventType == .mouseMoved {
-                        let loc = NSEvent.mouseLocation
-                        if hypot(loc.x - self.initialMouseLocation.x, loc.y - self.initialMouseLocation.y) > 32 {
-                            self.dismiss()
-                        }
-                    } else {
-                        self.dismiss()
-                    }
-                }
-            }
-        }
     }
 
     private func removeDismissMonitors() {
         if let m = localKeyMonitor { NSEvent.removeMonitor(m); localKeyMonitor = nil }
-        if let m = localMouseMonitor { NSEvent.removeMonitor(m); localMouseMonitor = nil }
     }
 
     @objc private func handleScreenLocked() {
-        isScreenHardLocked = true
         if isShowing {
             dismiss()
         }
-    }
-
-    @objc private func handleScreenUnlocked() {
-        isScreenHardLocked = false
-        lastAutoDismissedAt = Date().timeIntervalSince1970
     }
 
     /// Installs the bundled native macOS `.saver` module (`FinderXPetWorld.saver`) into `~/Library/Screen Savers/`
@@ -212,8 +133,8 @@ final class PixelPetWorldController {
             alert.alertStyle = .informational
             alert.messageText = L("已安装「桌宠世界」系统屏保", "Installed Pet World Screen Saver")
             alert.informativeText = L(
-                "已安装到 ~/Library/Screen Savers/FinderXPetWorld.saver，并已为你打开“系统设置 → 屏幕保护程序”，下滑选择「Finder X 桌宠世界」即可生效。",
-                "Installed to ~/Library/Screen Savers/FinderXPetWorld.saver and opened System Settings → Screen Saver. Select 'Finder X 桌宠世界' to activate."
+                "已安装到 ~/Library/Screen Savers/FinderXPetWorld.saver，并已为你打开“系统设置 → 屏幕保护程序”，下滑选择「Finder X 桌宠世界」即可生效。空闲触发与锁屏密码均由 macOS 系统原生接管，确保离席安全。",
+                "Installed to ~/Library/Screen Savers/FinderXPetWorld.saver and opened System Settings → Screen Saver. Select 'Finder X 桌宠世界' to activate. Idle timing and lock-screen password protection are managed natively by macOS."
             )
             alert.runModal()
         } catch {
@@ -236,14 +157,12 @@ private final class PixelPetWorldWindow: NSWindow {
         screen: NSScreen,
         themes: [PixelPetTheme],
         isPrimary: Bool,
-        autoTriggered: Bool,
         onRequestClose: @escaping () -> Void
     ) {
         self.worldView = PixelPetWorldCanvasView(
             frame: NSRect(origin: .zero, size: screen.frame.size),
             themes: themes,
             isPrimary: isPrimary,
-            autoTriggered: autoTriggered,
             onRequestClose: onRequestClose
         )
         super.init(
@@ -427,7 +346,6 @@ final class PixelPetWorldCanvasView: NSView {
 
     private let themes: [PixelPetTheme]
     private let isPrimary: Bool
-    private let autoTriggered: Bool
     private let isScreenSaverMode: Bool
     private let isPreview: Bool
     private let onRequestClose: () -> Void
@@ -490,14 +408,12 @@ final class PixelPetWorldCanvasView: NSView {
         frame: NSRect,
         themes: [PixelPetTheme],
         isPrimary: Bool,
-        autoTriggered: Bool,
         isScreenSaverMode: Bool = false,
         isPreview: Bool = false,
         onRequestClose: @escaping () -> Void
     ) {
         self.themes = themes
         self.isPrimary = isPrimary
-        self.autoTriggered = autoTriggered
         self.isScreenSaverMode = isScreenSaverMode
         self.isPreview = isPreview
         self.onRequestClose = onRequestClose
@@ -1543,7 +1459,7 @@ final class PixelPetWorldCanvasView: NSView {
 
     override func mouseDown(with event: NSEvent) {
         let pt = convert(event.locationInWindow, from: nil)
-        if autoTriggered || exitButtonRect.contains(pt) {
+        if exitButtonRect.contains(pt) {
             onRequestClose()
             return
         }
@@ -3053,9 +2969,10 @@ final class PixelPetWorldCanvasView: NSView {
             cachedHUDTitle = (attr, attr.size())
         }
         if cachedHUDHint == nil {
-            let hintText = autoTriggered
-                ? L("移动鼠标或按 ESC 退出", "Move mouse or press ESC to exit")
-                : L("点击太极可提前触发归墟轮回 · 点击生肖切换仪态 · ESC 退出", "Click Taiji to trigger cosmic cycle · Click zodiac to pose · ESC to exit")
+            let hintText = L(
+                "观赏模式（未锁屏）· 点击太极触发归墟轮回 · 点击生肖切换仪态 · ESC 退出",
+                "Showcase Mode (Unlocked) · Click Taiji for cosmic cycle · Click zodiac to pose · ESC to exit"
+            )
             let attr = NSAttributedString(string: hintText, attributes: [
                 .font: NSFont.systemFont(ofSize: 11, weight: .regular),
                 .foregroundColor: NSColor(calibratedRed: 0.78, green: 0.86, blue: 1.0, alpha: 0.72)

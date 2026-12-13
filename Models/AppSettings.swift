@@ -204,8 +204,6 @@ final class AppSettings {
         static let pixelPetAutoRoam = "FinderX.pixelPetAutoRoam"
         static let pixelPetAudioRhythm = "FinderX.pixelPetAudioRhythm"
         static let pixelPetZodiacShichenAutoSwitch = "FinderX.pixelPetZodiacShichenAutoSwitch"
-        static let pixelPetWorldAutoTrigger = "FinderX.pixelPetWorldAutoTrigger"
-        static let pixelPetWorldIdleMinutes = "FinderX.pixelPetWorldIdleMinutes"
         static let clipboardEnabled = "FinderX.clipboardEnabled"
         static let clipboardDirectPaste = "FinderX.clipboardDirectPaste"
         static let clipboardPasteAsPlainText = "FinderX.clipboardPasteAsPlainText"
@@ -268,8 +266,6 @@ final class AppSettings {
             Keys.pixelPetAutoRoam: true,
             Keys.pixelPetAudioRhythm: false,
             Keys.pixelPetZodiacShichenAutoSwitch: false,
-            Keys.pixelPetWorldAutoTrigger: true,
-            Keys.pixelPetWorldIdleMinutes: 3,
             Keys.clipboardEnabled: true,
             Keys.clipboardDirectPaste: true,
             Keys.clipboardPasteAsPlainText: false,
@@ -732,22 +728,6 @@ final class AppSettings {
         get { defaults.bool(forKey: Keys.pixelPetZodiacShichenAutoSwitch) }
         set {
             defaults.set(newValue, forKey: Keys.pixelPetZodiacShichenAutoSwitch)
-            notifyChanged()
-        }
-    }
-
-    var pixelPetWorldAutoTrigger: Bool {
-        get { defaults.bool(forKey: Keys.pixelPetWorldAutoTrigger) }
-        set {
-            defaults.set(newValue, forKey: Keys.pixelPetWorldAutoTrigger)
-            notifyChanged()
-        }
-    }
-
-    var pixelPetWorldIdleMinutes: Int {
-        get { max(1, defaults.integer(forKey: Keys.pixelPetWorldIdleMinutes)) }
-        set {
-            defaults.set(max(1, newValue), forKey: Keys.pixelPetWorldIdleMinutes)
             notifyChanged()
         }
     }

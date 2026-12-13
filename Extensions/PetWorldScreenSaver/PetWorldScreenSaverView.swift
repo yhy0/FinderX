@@ -36,7 +36,6 @@ final class FinderXPetWorldScreenSaverView: ScreenSaverView {
             frame: bounds,
             themes: themes,
             isPrimary: true,
-            autoTriggered: true,
             isScreenSaverMode: true,
             isPreview: isPreview,
             onRequestClose: {}
