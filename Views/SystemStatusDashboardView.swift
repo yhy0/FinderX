@@ -50,17 +50,34 @@ private final class PerCoreCPUBarsView: NSView {
 final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableViewDelegate {
     var onOpenInNewTab: ((URL, [URL]) -> Void)?
 
+    private enum TableMode: Int {
+        case processes = 0
+        case ports = 1
+    }
+
     private enum SortColumn: String {
         case name, memory, cpu, pid
     }
 
+    private enum PortSortColumn: String {
+        case port, process, address, user, pid
+    }
+
     private var telemetryToken: UUID?
     private var latestSnapshot: SystemTelemetrySnapshot?
+    private var tableMode: TableMode = .processes
     private var allProcesses: [SystemProcessUsage] = []
     private var visibleProcesses: [SystemProcessUsage] = []
+    private var allPorts: [ListeningPortEntry] = []
+    private var visiblePorts: [ListeningPortEntry] = []
+    private var isFetchingPorts = false
+    private var portsFetchTask: Task<Void, Never>?
+    private var portsRefreshTimer: Timer?
     private var filterText = ""
     private var sortColumn: SortColumn = AppStorage.processSortColumnRaw.flatMap(SortColumn.init(rawValue:)) ?? .cpu
     private var sortAscending = AppStorage.processSortAscending ?? false
+    private var portSortColumn: PortSortColumn = .port
+    private var portSortAscending = true
     private var diskHealthPopover: NSPopover?
     private var diskHealthController: DiskHealthDetailPopoverController?
     private var fanControlPopover: NSPopover?
@@ -115,15 +132,20 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
     private let fanBar = VolumeCapacityBar()
     private let fanFooterLabel = NSTextField(labelWithString: "")
 
-    // Process Table Card
+    // Process & Listening Ports Table Card
     private let processCard = SpaceRoundedCardView(cornerRadius: 10, showsBorder: true)
+    private let modeSegment = NSSegmentedControl()
     private let procHeaderLabel = NSTextField(labelWithString: "")
     private let activityBtn = SpacePillButton(title: L("活动监视器", "Activity Monitor"), symbol: "waveform.path.ecg", tone: .subtle)
+    private let portsRefreshBtn = SpacePillButton(title: L("刷新端口", "Refresh"), symbol: "arrow.clockwise", tone: .subtle)
     private let procSeparator = NSBox()
     private let procScroll = NSScrollView()
     private let procTable = ContextMenuTableView()
+    private let portsScroll = NSScrollView()
+    private let portsTable = ContextMenuTableView()
     private let procPathFooterBar = SpacePathFooterBar()
     private var selectedProcessPID: Int32?
+    private var selectedPortID: String?
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -138,6 +160,10 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
             self?.render(snap)
         }
         SystemMonitorService.shared.refreshProcessesNow()
+        if tableMode == .ports {
+            refreshPortsNow()
+            startPortsAutoRefreshIfNeeded()
+        }
     }
 
     private static let processIconCache: NSCache<NSString, NSImage> = {
@@ -163,12 +189,21 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
     func stopMonitoring() {
         diskHealthPopover?.performClose(nil)
         fanControlPopover?.performClose(nil)
+        portsRefreshTimer?.invalidate()
+        portsRefreshTimer = nil
+        portsFetchTask?.cancel()
+        portsFetchTask = nil
+        isFetchingPorts = false
         Self.processIconCache.removeAllObjects()
         allProcesses.removeAll(keepingCapacity: false)
         visibleProcesses.removeAll(keepingCapacity: false)
+        allPorts.removeAll(keepingCapacity: false)
+        visiblePorts.removeAll(keepingCapacity: false)
         selectedProcessPID = nil
+        selectedPortID = nil
         latestSnapshot = nil
         procTable.reloadData()
+        portsTable.reloadData()
         procPathFooterBar.setPath(nil)
         if let token = telemetryToken {
             SystemMonitorService.shared.unsubscribe(token)
@@ -179,10 +214,13 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
     func applySearchFilter(_ text: String) {
         filterText = text
         rebuildVisibleProcesses()
+        rebuildVisiblePorts()
     }
 
     func syncRowHeight() {
-        procTable.rowHeight = max(26, AppSettings.shared.listRowHeight + 2)
+        let h = max(26, AppSettings.shared.listRowHeight + 2)
+        procTable.rowHeight = h
+        portsTable.rowHeight = h
     }
 
     // MARK: - UI Setup
@@ -389,15 +427,29 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
     }
 
     private func setupProcessCard() {
-        procHeaderLabel.font = .systemFont(ofSize: 12.5, weight: .semibold)
-        procHeaderLabel.stringValue = L("进程列表", "Processes")
+        modeSegment.segmentStyle = .texturedRounded
+        modeSegment.controlSize = .small
+        modeSegment.segmentCount = 2
+        modeSegment.setLabel(L("进程列表", "Processes"), forSegment: 0)
+        modeSegment.setLabel(L("监听端口", "Listening Ports"), forSegment: 1)
+        modeSegment.selectedSegment = 0
+        modeSegment.target = self
+        modeSegment.action = #selector(tableModeChanged)
+
+        procHeaderLabel.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
+        procHeaderLabel.textColor = .secondaryLabelColor
+        procHeaderLabel.stringValue = ""
 
         activityBtn.target = self
         activityBtn.action = #selector(openActivityMonitorClicked)
 
+        portsRefreshBtn.target = self
+        portsRefreshBtn.action = #selector(refreshPortsClicked)
+        portsRefreshBtn.isHidden = true
+
         let spacer = NSView()
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        let headerRow = NSStackView(views: [procHeaderLabel, spacer, activityBtn])
+        let headerRow = NSStackView(views: [modeSegment, procHeaderLabel, spacer, portsRefreshBtn, activityBtn])
         headerRow.orientation = .horizontal
         headerRow.alignment = .centerY
         headerRow.spacing = 8
@@ -406,6 +458,7 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
         procSeparator.boxType = .separator
         procSeparator.translatesAutoresizingMaskIntoConstraints = false
 
+        // Processes table
         let nameCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("pName"))
         nameCol.title = L("进程名称", "Process Name")
         nameCol.minWidth = 200
@@ -430,6 +483,7 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
         pidCol.width = 76
         pidCol.resizingMask = .userResizingMask
 
+        let rowH = max(26, AppSettings.shared.listRowHeight + 2)
         procTable.addTableColumn(nameCol)
         procTable.addTableColumn(memCol)
         procTable.addTableColumn(cpuCol)
@@ -437,7 +491,7 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
         procTable.allowsColumnResizing = true
         procTable.columnAutoresizingStyle = .firstColumnOnlyAutoresizingStyle
         procTable.style = .plain
-        procTable.rowHeight = max(26, AppSettings.shared.listRowHeight + 2)
+        procTable.rowHeight = rowH
         procTable.backgroundColor = .clear
         procTable.cornerView = NSView()
         procTable.dataSource = self
@@ -447,7 +501,57 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
             return self.buildProcessContextMenu(for: self.visibleProcesses[row])
         }
 
+        // Listening Ports table
+        let ptPortCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("ptPort"))
+        ptPortCol.title = L("端口", "Port")
+        ptPortCol.minWidth = 76
+        ptPortCol.width = 96
+        ptPortCol.resizingMask = .userResizingMask
+
+        let ptProcCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("ptProc"))
+        ptProcCol.title = L("进程名称", "Process Name")
+        ptProcCol.minWidth = 170
+        ptProcCol.width = 240
+        ptProcCol.resizingMask = [.autoresizingMask, .userResizingMask]
+
+        let ptAddrCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("ptAddr"))
+        ptAddrCol.title = L("监听地址", "Bind Address")
+        ptAddrCol.minWidth = 120
+        ptAddrCol.width = 160
+        ptAddrCol.resizingMask = .userResizingMask
+
+        let ptUserCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("ptUser"))
+        ptUserCol.title = L("用户", "User")
+        ptUserCol.minWidth = 72
+        ptUserCol.width = 90
+        ptUserCol.resizingMask = .userResizingMask
+
+        let ptPIDCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("ptPID"))
+        ptPIDCol.title = "PID"
+        ptPIDCol.minWidth = 64
+        ptPIDCol.width = 76
+        ptPIDCol.resizingMask = .userResizingMask
+
+        portsTable.addTableColumn(ptPortCol)
+        portsTable.addTableColumn(ptProcCol)
+        portsTable.addTableColumn(ptAddrCol)
+        portsTable.addTableColumn(ptUserCol)
+        portsTable.addTableColumn(ptPIDCol)
+        portsTable.allowsColumnResizing = true
+        portsTable.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
+        portsTable.style = .plain
+        portsTable.rowHeight = rowH
+        portsTable.backgroundColor = .clear
+        portsTable.cornerView = NSView()
+        portsTable.dataSource = self
+        portsTable.delegate = self
+        portsTable.menuProvider = { [weak self] row in
+            guard let self, self.visiblePorts.indices.contains(row) else { return nil }
+            return self.buildPortContextMenu(for: self.visiblePorts[row])
+        }
+
         updateSortHeaderTitles()
+        updatePortSortHeaderTitles()
 
         procScroll.documentView = procTable
         procScroll.drawsBackground = false
@@ -456,10 +560,19 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
         procScroll.borderType = .noBorder
         procScroll.translatesAutoresizingMaskIntoConstraints = false
 
+        portsScroll.documentView = portsTable
+        portsScroll.drawsBackground = false
+        portsScroll.hasVerticalScroller = true
+        portsScroll.autohidesScrollers = true
+        portsScroll.borderType = .noBorder
+        portsScroll.translatesAutoresizingMaskIntoConstraints = false
+        portsScroll.isHidden = true
+
         procPathFooterBar.translatesAutoresizingMaskIntoConstraints = false
         processCard.addSubview(headerRow)
         processCard.addSubview(procSeparator)
         processCard.addSubview(procScroll)
+        processCard.addSubview(portsScroll)
         processCard.addSubview(procPathFooterBar)
 
         NSLayoutConstraint.activate([
@@ -476,6 +589,11 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
             procScroll.leadingAnchor.constraint(equalTo: processCard.leadingAnchor),
             procScroll.trailingAnchor.constraint(equalTo: processCard.trailingAnchor),
             procScroll.bottomAnchor.constraint(equalTo: procPathFooterBar.topAnchor),
+
+            portsScroll.topAnchor.constraint(equalTo: procSeparator.bottomAnchor),
+            portsScroll.leadingAnchor.constraint(equalTo: processCard.leadingAnchor),
+            portsScroll.trailingAnchor.constraint(equalTo: processCard.trailingAnchor),
+            portsScroll.bottomAnchor.constraint(equalTo: procPathFooterBar.topAnchor),
 
             procPathFooterBar.leadingAnchor.constraint(equalTo: processCard.leadingAnchor),
             procPathFooterBar.trailingAnchor.constraint(equalTo: processCard.trailingAnchor),
@@ -713,24 +831,93 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
             list.sort { sortAscending ? ($0.pid < $1.pid) : ($0.pid > $1.pid) }
         }
         visibleProcesses = list
-        procHeaderLabel.stringValue = L(
-            "进程列表 (\(visibleProcesses.count)/\(allProcesses.count))",
-            "Processes (\(visibleProcesses.count)/\(allProcesses.count))"
-        )
+        updateTableHeaderCount()
         procTable.reloadData()
         if let pid = selectedProcessPID, let idx = visibleProcesses.firstIndex(where: { $0.pid == pid }) {
             procTable.selectRowIndexes(IndexSet(integer: idx), byExtendingSelection: false)
         }
-        updateProcessPathFooter()
+        if tableMode == .processes {
+            updateProcessPathFooter()
+        }
+    }
+
+    private func rebuildVisiblePorts() {
+        var list = allPorts
+        if !filterText.isEmpty {
+            list = list.filter {
+                "\($0.port)".contains(filterText)
+                    || $0.endpointDisplay.localizedCaseInsensitiveContains(filterText)
+                    || $0.processName.localizedCaseInsensitiveContains(filterText)
+                    || $0.userName.localizedCaseInsensitiveContains(filterText)
+                    || "\($0.pid)".contains(filterText)
+                    || $0.executablePath.localizedCaseInsensitiveContains(filterText)
+            }
+        }
+        switch portSortColumn {
+        case .port:
+            list.sort { portSortAscending ? ($0.port < $1.port) : ($0.port > $1.port) }
+        case .process:
+            list.sort {
+                let cmp = $0.processName.localizedStandardCompare($1.processName)
+                return portSortAscending ? (cmp == .orderedAscending) : (cmp == .orderedDescending)
+            }
+        case .address:
+            list.sort {
+                let cmp = $0.endpointDisplay.localizedStandardCompare($1.endpointDisplay)
+                return portSortAscending ? (cmp == .orderedAscending) : (cmp == .orderedDescending)
+            }
+        case .user:
+            list.sort {
+                let cmp = $0.userName.localizedStandardCompare($1.userName)
+                return portSortAscending ? (cmp == .orderedAscending) : (cmp == .orderedDescending)
+            }
+        case .pid:
+            list.sort { portSortAscending ? ($0.pid < $1.pid) : ($0.pid > $1.pid) }
+        }
+        visiblePorts = list
+        updateTableHeaderCount()
+        portsTable.reloadData()
+        if let id = selectedPortID, let idx = visiblePorts.firstIndex(where: { $0.id == id }) {
+            portsTable.selectRowIndexes(IndexSet(integer: idx), byExtendingSelection: false)
+        }
+        if tableMode == .ports {
+            updateProcessPathFooter()
+        }
+    }
+
+    private func updateTableHeaderCount() {
+        switch tableMode {
+        case .processes:
+            procHeaderLabel.stringValue = "(\(visibleProcesses.count)/\(allProcesses.count))"
+        case .ports:
+            if isFetchingPorts && allPorts.isEmpty {
+                procHeaderLabel.stringValue = L("正在扫描监听端口…", "Scanning ports…")
+            } else {
+                procHeaderLabel.stringValue = L(
+                    "\(visiblePorts.count)/\(allPorts.count) 个 TCP 监听",
+                    "\(visiblePorts.count)/\(allPorts.count) TCP listening"
+                )
+            }
+        }
     }
 
     private func updateProcessPathFooter() {
-        let row = procTable.selectedRow
-        if visibleProcesses.indices.contains(row) {
-            let proc = visibleProcesses[row]
-            procPathFooterBar.setPath(proc.executablePath)
-        } else {
-            procPathFooterBar.setPath(nil)
+        switch tableMode {
+        case .processes:
+            let row = procTable.selectedRow
+            if visibleProcesses.indices.contains(row) {
+                procPathFooterBar.setPath(visibleProcesses[row].executablePath)
+            } else {
+                procPathFooterBar.setPath(nil)
+            }
+        case .ports:
+            let row = portsTable.selectedRow
+            if visiblePorts.indices.contains(row) {
+                let entry = visiblePorts[row]
+                procPathFooterBar.setPath(entry.executablePath.isEmpty ? entry.endpointDisplay : entry.executablePath)
+            } else {
+                procPathFooterBar.setPath(nil)
+            }
         }
     }
 
@@ -749,7 +936,73 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
         }
     }
 
+    private func updatePortSortHeaderTitles() {
+        let arrow = portSortAscending ? " ↑" : " ↓"
+        let specs: [(id: String, col: PortSortColumn, base: String)] = [
+            ("ptPort", .port, L("端口", "Port")),
+            ("ptProc", .process, L("进程名称", "Process Name")),
+            ("ptAddr", .address, L("监听地址", "Bind Address")),
+            ("ptUser", .user, L("用户", "User")),
+            ("ptPID", .pid, "PID")
+        ]
+        for spec in specs {
+            if let tc = portsTable.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier(spec.id)) {
+                tc.title = (portSortColumn == spec.col) ? (spec.base + arrow) : spec.base
+            }
+        }
+    }
+
+    private func refreshPortsNow() {
+        portsFetchTask?.cancel()
+        isFetchingPorts = true
+        updateTableHeaderCount()
+        portsFetchTask = Task { [weak self] in
+            let entries = await PortManagerService.fetchListeningPorts()
+            guard !Task.isCancelled, let self else { return }
+            self.isFetchingPorts = false
+            self.allPorts = entries
+            self.rebuildVisiblePorts()
+        }
+    }
+
+    private func startPortsAutoRefreshIfNeeded() {
+        portsRefreshTimer?.invalidate()
+        guard tableMode == .ports else {
+            portsRefreshTimer = nil
+            return
+        }
+        portsRefreshTimer = Timer.scheduledTimer(withTimeInterval: 4.0, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.tableMode == .ports, !self.isFetchingPorts else { return }
+                self.refreshPortsNow()
+            }
+        }
+    }
+
     // MARK: - Actions & Context Menu
+
+    @objc private func tableModeChanged() {
+        let newMode = TableMode(rawValue: modeSegment.selectedSegment) ?? .processes
+        guard newMode != tableMode else { return }
+        tableMode = newMode
+        procScroll.isHidden = (tableMode != .processes)
+        portsScroll.isHidden = (tableMode != .ports)
+        activityBtn.isHidden = (tableMode != .processes)
+        portsRefreshBtn.isHidden = (tableMode != .ports)
+        updateTableHeaderCount()
+        updateProcessPathFooter()
+        if tableMode == .ports {
+            refreshPortsNow()
+            startPortsAutoRefreshIfNeeded()
+        } else {
+            portsRefreshTimer?.invalidate()
+            portsRefreshTimer = nil
+        }
+    }
+
+    @objc private func refreshPortsClicked() {
+        refreshPortsNow()
+    }
 
     @objc private func openActivityMonitorClicked() {
         SystemMonitorService.openActivityMonitor()
@@ -891,17 +1144,155 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
         }
     }
 
+    private func buildPortContextMenu(for entry: ListeningPortEntry) -> NSMenu {
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+
+        let copyEndpoint = NSMenuItem(title: L("复制地址 (\(entry.endpointDisplay))", "Copy Address (\(entry.endpointDisplay))"), action: #selector(contextCopyPortEndpoint(_:)), keyEquivalent: "")
+        copyEndpoint.target = self
+        copyEndpoint.representedObject = entry
+        menu.addItem(copyEndpoint)
+
+        let copyPort = NSMenuItem(title: L("复制端口号 (\(entry.port))", "Copy Port (\(entry.port))"), action: #selector(contextCopyPortNumber(_:)), keyEquivalent: "")
+        copyPort.target = self
+        copyPort.representedObject = entry
+        menu.addItem(copyPort)
+
+        let reveal = NSMenuItem(title: L("在新标签页中定位程序", "Reveal Executable in New Tab"), action: #selector(contextRevealPort(_:)), keyEquivalent: "")
+        reveal.target = self
+        reveal.representedObject = entry
+        menu.addItem(reveal)
+
+        let copyPID = NSMenuItem(title: L("复制 PID (\(entry.pid))", "Copy PID (\(entry.pid))"), action: #selector(contextCopyPortPID(_:)), keyEquivalent: "")
+        copyPID.target = self
+        copyPID.representedObject = entry
+        menu.addItem(copyPID)
+
+        if !entry.executablePath.isEmpty {
+            let copyPath = NSMenuItem(title: L("复制可执行文件路径", "Copy Executable Path"), action: #selector(contextCopyPortPath(_:)), keyEquivalent: "")
+            copyPath.target = self
+            copyPath.representedObject = entry
+            menu.addItem(copyPath)
+        }
+
+        menu.addItem(.separator())
+        if entry.isSystemCritical {
+            let locked = NSMenuItem(title: L("系统核心进程（已保护）", "System Critical Process (Protected)"), action: nil, keyEquivalent: "")
+            locked.isEnabled = false
+            menu.addItem(locked)
+        } else {
+            let quit = NSMenuItem(title: L("退出占用进程 (释放 :\(entry.port))", "Quit Process (Free :\(entry.port))"), action: #selector(contextQuitPort(_:)), keyEquivalent: "")
+            quit.target = self
+            quit.representedObject = entry
+            menu.addItem(quit)
+
+            let force = NSMenuItem(title: L("强制结束…", "Force Quit…"), action: #selector(contextForceQuitPort(_:)), keyEquivalent: "")
+            force.target = self
+            force.representedObject = entry
+            menu.addItem(force)
+        }
+        return menu
+    }
+
+    @objc private func contextCopyPortEndpoint(_ sender: NSMenuItem) {
+        guard let entry = sender.representedObject as? ListeningPortEntry else { return }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(entry.endpointDisplay, forType: .string)
+    }
+
+    @objc private func contextCopyPortNumber(_ sender: NSMenuItem) {
+        guard let entry = sender.representedObject as? ListeningPortEntry else { return }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString("\(entry.port)", forType: .string)
+    }
+
+    @objc private func contextRevealPort(_ sender: NSMenuItem) {
+        guard let entry = sender.representedObject as? ListeningPortEntry else { return }
+        let url = entry.revealURL.standardizedFileURL
+        onOpenInNewTab?(url.deletingLastPathComponent(), [url])
+    }
+
+    @objc private func contextCopyPortPID(_ sender: NSMenuItem) {
+        guard let entry = sender.representedObject as? ListeningPortEntry else { return }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString("\(entry.pid)", forType: .string)
+    }
+
+    @objc private func contextCopyPortPath(_ sender: NSMenuItem) {
+        guard let entry = sender.representedObject as? ListeningPortEntry else { return }
+        let targetURL = entry.executablePath.isEmpty ? entry.revealURL : URL(fileURLWithPath: entry.executablePath)
+        FileOperations.copyPathsToPasteboard([targetURL], namesOnly: false)
+    }
+
+    @objc private func contextQuitPort(_ sender: NSMenuItem) {
+        guard let entry = sender.representedObject as? ListeningPortEntry else { return }
+        PortManagerService.terminateProcess(pid: entry.pid, force: false)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+            self?.refreshPortsNow()
+        }
+    }
+
+    @objc private func contextForceQuitPort(_ sender: NSMenuItem) {
+        guard let entry = sender.representedObject as? ListeningPortEntry else { return }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = L("确定强制结束占用端口 :\(entry.port) 的进程“\(entry.processName)”？", "Force Quit “\(entry.processName)” on :\(entry.port)?")
+        alert.informativeText = L("PID \(entry.pid) 将立即终止，监听端口 :\(entry.port) 会随之释放。", "PID \(entry.pid) will terminate immediately and release port :\(entry.port).")
+        alert.addButton(withTitle: L("强制结束", "Force Quit"))
+        alert.addButton(withTitle: L("取消", "Cancel"))
+        if alert.runModal() == .alertFirstButtonReturn {
+            PortManagerService.terminateProcess(pid: entry.pid, force: true)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                self?.refreshPortsNow()
+            }
+        }
+    }
+
     // MARK: - NSTableViewDataSource & Delegate
 
-    func numberOfRows(in tableView: NSTableView) -> Int { visibleProcesses.count }
+    func numberOfRows(in tableView: NSTableView) -> Int {
+        if tableView === portsTable {
+            return visiblePorts.count
+        }
+        return visibleProcesses.count
+    }
 
     func tableViewSelectionDidChange(_ notification: Notification) {
-        let row = procTable.selectedRow
-        selectedProcessPID = visibleProcesses.indices.contains(row) ? visibleProcesses[row].pid : nil
+        if let tv = notification.object as? NSTableView, tv === portsTable {
+            let row = portsTable.selectedRow
+            selectedPortID = visiblePorts.indices.contains(row) ? visiblePorts[row].id : nil
+        } else {
+            let row = procTable.selectedRow
+            selectedProcessPID = visibleProcesses.indices.contains(row) ? visibleProcesses[row].pid : nil
+        }
         updateProcessPathFooter()
     }
 
     func tableView(_ tableView: NSTableView, didClick tableColumn: NSTableColumn) {
+        if tableView === portsTable {
+            let clicked: PortSortColumn
+            switch tableColumn.identifier.rawValue {
+            case "ptPort": clicked = .port
+            case "ptProc": clicked = .process
+            case "ptAddr": clicked = .address
+            case "ptUser": clicked = .user
+            case "ptPID": clicked = .pid
+            default: return
+            }
+            if portSortColumn == clicked {
+                portSortAscending.toggle()
+            } else {
+                portSortColumn = clicked
+                portSortAscending = true
+            }
+            updatePortSortHeaderTitles()
+            rebuildVisiblePorts()
+            return
+        }
+
         let clicked: SortColumn
         switch tableColumn.identifier.rawValue {
         case "pName": clicked = .name
@@ -923,7 +1314,84 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
     }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
-        guard visibleProcesses.indices.contains(row), let id = tableColumn?.identifier else { return nil }
+        guard let id = tableColumn?.identifier else { return nil }
+
+        if tableView === portsTable {
+            guard visiblePorts.indices.contains(row) else { return nil }
+            let entry = visiblePorts[row]
+            switch id.rawValue {
+            case "ptPort":
+                let tf = (tableView.makeView(withIdentifier: id, owner: self) as? NSTextField) ?? NSTextField(labelWithString: "")
+                tf.identifier = id
+                tf.font = .monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
+                tf.alignment = .left
+                tf.textColor = entry.port < 1024 ? .systemOrange : .controlAccentColor
+                tf.stringValue = ":\(entry.port)"
+                return tf
+
+            case "ptProc":
+                let cell = (tableView.makeView(withIdentifier: id, owner: self) as? NSTableCellView) ?? {
+                    let v = NSTableCellView()
+                    v.identifier = id
+                    let iv = NSImageView()
+                    iv.translatesAutoresizingMaskIntoConstraints = false
+                    let tf = NSTextField(labelWithString: "")
+                    tf.font = .systemFont(ofSize: 12, weight: .medium)
+                    tf.lineBreakMode = .byTruncatingMiddle
+                    tf.translatesAutoresizingMaskIntoConstraints = false
+                    v.addSubview(iv)
+                    v.addSubview(tf)
+                    v.imageView = iv
+                    v.textField = tf
+                    NSLayoutConstraint.activate([
+                        iv.leadingAnchor.constraint(equalTo: v.leadingAnchor, constant: 4),
+                        iv.centerYAnchor.constraint(equalTo: v.centerYAnchor),
+                        iv.widthAnchor.constraint(equalToConstant: 16),
+                        iv.heightAnchor.constraint(equalToConstant: 16),
+                        tf.leadingAnchor.constraint(equalTo: iv.trailingAnchor, constant: 6),
+                        tf.trailingAnchor.constraint(equalTo: v.trailingAnchor, constant: -4),
+                        tf.centerYAnchor.constraint(equalTo: v.centerYAnchor)
+                    ])
+                    return v
+                }()
+                cell.imageView?.image = Self.cachedProcessIcon(for: entry.revealURL.path)
+                cell.textField?.stringValue = entry.processName
+                cell.toolTip = entry.executablePath.isEmpty ? nil : entry.executablePath
+                return cell
+
+            case "ptAddr":
+                let tf = (tableView.makeView(withIdentifier: id, owner: self) as? NSTextField) ?? NSTextField(labelWithString: "")
+                tf.identifier = id
+                tf.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .regular)
+                tf.lineBreakMode = .byTruncatingTail
+                tf.textColor = .secondaryLabelColor
+                tf.stringValue = "\(entry.protocolName)  \(entry.endpointDisplay)"
+                return tf
+
+            case "ptUser":
+                let tf = (tableView.makeView(withIdentifier: id, owner: self) as? NSTextField) ?? NSTextField(labelWithString: "")
+                tf.identifier = id
+                tf.font = .systemFont(ofSize: 11.5)
+                tf.lineBreakMode = .byTruncatingTail
+                tf.textColor = .secondaryLabelColor
+                tf.stringValue = entry.userName
+                return tf
+
+            case "ptPID":
+                let tf = (tableView.makeView(withIdentifier: id, owner: self) as? NSTextField) ?? NSTextField(labelWithString: "")
+                tf.identifier = id
+                tf.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+                tf.alignment = .right
+                tf.textColor = .secondaryLabelColor
+                tf.stringValue = "\(entry.pid)"
+                return tf
+
+            default:
+                return nil
+            }
+        }
+
+        guard visibleProcesses.indices.contains(row) else { return nil }
         let p = visibleProcesses[row]
 
         switch id.rawValue {

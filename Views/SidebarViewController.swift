@@ -623,11 +623,20 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
                         errAlert.alertStyle = .warning
                         errAlert.icon = NSApp.applicationIconImage
                         errAlert.messageText = L("无法推出“\(name)”", "Couldn’t Eject “\(name)”")
-                        errAlert.informativeText = error.localizedDescription
+                        errAlert.informativeText = error.localizedDescription + "\n\n" + L(
+                            "可以立即扫描占用此卷宗的进程并一键解锁推出。",
+                            "You can inspect which processes are locking this volume and unlock & eject it."
+                        )
+                        errAlert.addButton(withTitle: L("查看占用并解锁…", "Inspect Locks & Unlock…"))
+                        errAlert.addButton(withTitle: L("取消", "Cancel"))
+                        let handleErr: (NSApplication.ModalResponse) -> Void = { [weak self] resp in
+                            guard let self, resp == .alertFirstButtonReturn else { return }
+                            self.openVolumeLockInspector(url: url, name: name)
+                        }
                         if let window = self.view.window {
-                            errAlert.beginSheetModal(for: window, completionHandler: nil)
+                            errAlert.beginSheetModal(for: window, completionHandler: handleErr)
                         } else {
-                            errAlert.runModal()
+                            handleErr(errAlert.runModal())
                         }
                     }
                 }
@@ -1253,6 +1262,15 @@ extension SidebarViewController: NSMenuDelegate {
             ejectItem.target = self
             ejectItem.representedObject = (url, title)
             menu.addItem(ejectItem)
+
+            let inspectLockItem = NSMenuItem(
+                title: L("查看占用进程 / 解锁推出…", "Inspect Locks / Unlock & Eject…"),
+                action: #selector(contextInspectVolumeLocks(_:)),
+                keyEquivalent: ""
+            )
+            inspectLockItem.target = self
+            inspectLockItem.representedObject = (url, title)
+            menu.addItem(inspectLockItem)
         }
 
         if isFavorite {
@@ -1309,6 +1327,22 @@ extension SidebarViewController: NSMenuDelegate {
     @objc private func contextEjectVolume(_ sender: NSMenuItem) {
         guard let payload = sender.representedObject as? (URL, String) else { return }
         ejectVolume(at: payload.0, name: payload.1)
+    }
+
+    @objc private func contextInspectVolumeLocks(_ sender: NSMenuItem) {
+        guard let payload = sender.representedObject as? (URL, String) else { return }
+        openVolumeLockInspector(url: payload.0, name: payload.1)
+    }
+
+    private func openVolumeLockInspector(url: URL, name: String) {
+        FileLockInspectorWindowController.present(
+            for: .volume(url: url, name: name),
+            relativeTo: view.window,
+            onWillEjectVolume: onWillEjectVolume,
+            onDidEjectVolume: { [weak self] in
+                self?.reloadLocations()
+            }
+        )
     }
 
     @objc private func contextResetFinderFavorites() {

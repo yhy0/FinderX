@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import UniformTypeIdentifiers
 
 private final class ArchiveTreeNode: NSObject {
     let path: String
@@ -29,18 +30,41 @@ private final class ArchiveTreeNode: NSObject {
     }
 }
 
+private struct ArchiveDragPayload: Sendable {
+    let archiveURL: URL
+    let entryPath: String
+    let name: String
+    let isDirectory: Bool
+    let password: String?
+}
+
 @MainActor
-final class ArchivePreviewPanel: NSPanel, NSOutlineViewDataSource, NSOutlineViewDelegate, NSSearchFieldDelegate {
+final class ArchivePreviewPanel: NSPanel,
+                                 NSOutlineViewDataSource,
+                                 NSOutlineViewDelegate,
+                                 NSSearchFieldDelegate,
+                                 NSFilePromiseProviderDelegate {
     static let shared = ArchivePreviewPanel()
 
-    private var currentArchiveURL: URL?
+    private(set) var currentArchiveURL: URL?
     private var currentPassword: String?
     private var inspectionGeneration: UInt64 = 0
+    private var quickLookGeneration: UInt64 = 0
+    private var tempPreviewRoot: URL?
+    private var cachedPreviewFiles: [String: URL] = [:]
     private var allRootNodes: [ArchiveTreeNode] = []
     private var visibleRootNodes: [ArchiveTreeNode] = []
 
     private var onExtractAll: ((URL, String?) -> Void)?
     private var onExtractSelected: ((URL, Set<String>, String?) -> Void)?
+
+    private let dragExtractionQueue: OperationQueue = {
+        let queue = OperationQueue()
+        queue.name = "FinderX.ArchiveDragExtraction"
+        queue.maxConcurrentOperationCount = 2
+        queue.qualityOfService = .userInitiated
+        return queue
+    }()
 
     private let titleLabel = NSTextField(labelWithString: "")
     private let summaryLabel = NSTextField(labelWithString: "")
@@ -54,7 +78,6 @@ final class ArchivePreviewPanel: NSPanel, NSOutlineViewDataSource, NSOutlineView
     private let statusLabel = NSTextField(labelWithString: "")
     private let extractSelectedButton = NSButton()
     private let extractAllButton = NSButton()
-
 
     private init() {
         super.init(
@@ -74,9 +97,11 @@ final class ArchivePreviewPanel: NSPanel, NSOutlineViewDataSource, NSOutlineView
 
     func present(
         archiveURL: URL,
-        onExtractAll: @escaping (URL, String?) -> Void,
-        onExtractSelected: @escaping (URL, Set<String>, String?) -> Void
+        relativeTo parentWindow: NSWindow? = nil,
+        onExtractAll: ((URL, String?) -> Void)? = nil,
+        onExtractSelected: ((URL, Set<String>, String?) -> Void)? = nil
     ) {
+        cleanupTempPreviewDirectory()
         self.currentArchiveURL = archiveURL
         self.currentPassword = nil
         self.onExtractAll = onExtractAll
@@ -92,14 +117,63 @@ final class ArchivePreviewPanel: NSPanel, NSOutlineViewDataSource, NSOutlineView
         outlineView.reloadData()
         updateFooterButtons()
 
-        center()
+        if !isVisible {
+            if let parentWindow {
+                let x = parentWindow.frame.midX - frame.width / 2
+                let y = parentWindow.frame.midY - frame.height / 2
+                setFrameOrigin(NSPoint(x: x, y: y))
+            } else {
+                center()
+            }
+        }
         makeKeyAndOrderFront(nil)
+        makeFirstResponder(outlineView)
         NSApp.activate(ignoringOtherApps: true)
         startInspection(for: archiveURL, explicitPassword: nil)
     }
 
+    private func cleanupTempPreviewDirectory() {
+        quickLookGeneration &+= 1
+        FilePreviewController.shared.closeEntryPreviewIfOwned(by: self)
+        cachedPreviewFiles.removeAll()
+        if let root = tempPreviewRoot {
+            tempPreviewRoot = nil
+            DispatchQueue.global(qos: .utility).async {
+                try? FileManager.default.removeItem(at: root)
+            }
+        }
+    }
+
+    override func orderOut(_ sender: Any?) {
+        cleanupTempPreviewDirectory()
+        super.orderOut(sender)
+    }
+
+    override func close() {
+        cleanupTempPreviewDirectory()
+        super.close()
+    }
+
     override func cancelOperation(_ sender: Any?) {
-        close()
+        orderOut(nil)
+    }
+
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .keyDown,
+           event.modifierFlags.intersection([.command, .option, .shift, .control]).isEmpty {
+            if event.keyCode == 53 {
+                orderOut(nil)
+                return
+            }
+            if event.keyCode == 49 {
+                let isEditingText = (firstResponder is NSTextView) || (firstResponder === searchField)
+                if !isEditingText {
+                    orderOut(nil)
+                    return
+                }
+            }
+        }
+        super.sendEvent(event)
     }
 
     private func setupUI() {
@@ -170,10 +244,14 @@ final class ArchivePreviewPanel: NSPanel, NSOutlineViewDataSource, NSOutlineView
         outlineView.columnAutoresizingStyle = .firstColumnOnlyAutoresizingStyle
         outlineView.dataSource = self
         outlineView.delegate = self
+        outlineView.target = self
+        outlineView.doubleAction = #selector(handleDoubleClick)
         outlineView.rowHeight = AppSettings.shared.listRowHeight
         outlineView.backgroundColor = .clear
         outlineView.allowsMultipleSelection = true
         outlineView.usesAlternatingRowBackgroundColors = false
+        outlineView.setDraggingSourceOperationMask(.copy, forLocal: true)
+        outlineView.setDraggingSourceOperationMask(.copy, forLocal: false)
 
         scrollView.documentView = outlineView
         scrollView.drawsBackground = false
@@ -272,7 +350,9 @@ final class ArchivePreviewPanel: NSPanel, NSOutlineViewDataSource, NSOutlineView
                         : ""
                     self.summaryLabel.stringValue = "\(inspection.formatName) · \(inspection.entries.count) \(L("项", "items")) · \(sizeText)\(encSuffix)"
                     self.unlockButton.isHidden = !(inspection.hasEncryptedEntries && self.currentPassword == nil)
-                    self.statusLabel.stringValue = ""
+                    self.statusLabel.stringValue = self.allRootNodes.isEmpty
+                        ? ""
+                        : L("双击文件可快速预览，或直接拖拽到桌面/文件夹按需提取", "Double-click a file to quick look, or drag items out to extract")
                     self.updateFooterButtons()
 
                 case .failure(let error):
@@ -421,11 +501,99 @@ final class ArchivePreviewPanel: NSPanel, NSOutlineViewDataSource, NSOutlineView
         promptForPassword(retryMessage: nil)
     }
 
+    @objc private func handleDoubleClick() {
+        let row = outlineView.clickedRow
+        guard row >= 0, let node = outlineView.item(atRow: row) as? ArchiveTreeNode else { return }
+        if node.isDirectory {
+            if outlineView.isItemExpanded(node) {
+                outlineView.collapseItem(node)
+            } else {
+                outlineView.expandItem(node)
+            }
+            return
+        }
+        quickLookEntry(node)
+    }
+
+    private func quickLookEntry(_ node: ArchiveTreeNode) {
+        guard let archiveURL = currentArchiveURL else { return }
+        if let cached = cachedPreviewFiles[node.path],
+           FileManager.default.fileExists(atPath: cached.path) {
+            FilePreviewController.shared.toggle([cached], relativeTo: self)
+            return
+        }
+
+        let root: URL
+        if let existing = tempPreviewRoot {
+            root = existing
+        } else {
+            let created = FileManager.default.temporaryDirectory
+                .appendingPathComponent("FinderX-ArchivePreview-\(UUID().uuidString)", isDirectory: true)
+            try? FileManager.default.createDirectory(at: created, withIntermediateDirectories: true)
+            tempPreviewRoot = created
+            root = created
+        }
+
+        let itemDir = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let destinationURL = itemDir.appendingPathComponent(node.name)
+        quickLookGeneration &+= 1
+        let generation = quickLookGeneration
+        let password = currentPassword
+        let entryPath = node.path
+        let entryName = node.name
+
+        spinner.startAnimation(nil)
+        statusLabel.stringValue = L("正在提取以预览：\(entryName)…", "Extracting to preview: \(entryName)…")
+
+        let autoTry = ArchivePasswords.autoTryPasswordBook
+        let book = autoTry ? ((try? ArchivePasswords.readBook(.decryption)) ?? []) : []
+        let candidates = ArchivePasswords.candidatePasswords(prioritized: password, book: book, autoTryBook: autoTry)
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result = Result {
+                try LibArchiveEngine.extractItem(
+                    archiveURL: archiveURL,
+                    entryPath: entryPath,
+                    isDirectory: false,
+                    to: destinationURL,
+                    candidatePasswords: candidates
+                )
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.quickLookGeneration == generation else { return }
+                self.spinner.stopAnimation(nil)
+                switch result {
+                case .success(let extracted):
+                    if let matched = extracted.matchedPassword, !matched.isEmpty {
+                        self.currentPassword = matched
+                        self.unlockButton.isHidden = true
+                    }
+                    self.cachedPreviewFiles[entryPath] = destinationURL
+                    self.statusLabel.stringValue = L("正在预览：\(entryName)", "Previewing: \(entryName)")
+                    FilePreviewController.shared.toggle([destinationURL], relativeTo: self)
+                case .failure(let error):
+                    try? FileManager.default.removeItem(at: itemDir)
+                    if LibArchiveEngine.isPasswordError(error) {
+                        self.unlockButton.isHidden = false
+                        self.statusLabel.stringValue = error.localizedDescription
+                        self.promptForPassword(retryMessage: error.localizedDescription)
+                    } else {
+                        self.statusLabel.stringValue = L("无法预览 \(entryName)：\(error.localizedDescription)", "Couldn’t preview \(entryName): \(error.localizedDescription)")
+                    }
+                }
+            }
+        }
+    }
+
     @objc private func extractAllClicked() {
         guard let url = currentArchiveURL else { return }
         let pw = currentPassword
-        close()
-        onExtractAll?(url, pw)
+        if let onExtractAll {
+            orderOut(nil)
+            onExtractAll(url, pw)
+        } else {
+            runFallbackExtract(archiveURL: url, selectedPaths: nil, password: pw)
+        }
     }
 
     @objc private func extractSelectedClicked() {
@@ -438,8 +606,95 @@ final class ArchivePreviewPanel: NSPanel, NSOutlineViewDataSource, NSOutlineView
         }
         guard !paths.isEmpty else { return }
         let pw = currentPassword
-        close()
-        onExtractSelected?(url, paths, pw)
+        if let onExtractSelected {
+            orderOut(nil)
+            onExtractSelected(url, paths, pw)
+        } else {
+            runFallbackExtract(archiveURL: url, selectedPaths: paths, password: pw)
+        }
+    }
+
+    private func runFallbackExtract(archiveURL: URL, selectedPaths: Set<String>?, password: String?) {
+        let picker = NSOpenPanel()
+        picker.title = L("选择解压目标文件夹", "Choose Extraction Folder")
+        picker.canChooseFiles = false
+        picker.canChooseDirectories = true
+        picker.canCreateDirectories = true
+        picker.directoryURL = archiveURL.deletingLastPathComponent()
+        picker.beginSheetModal(for: self) { [weak self] response in
+            guard let self, response == .OK, let destination = picker.url else { return }
+            let settings = ArchiveSettings.load(.extract)
+            let request = ArchiveRequest(
+                action: .extract,
+                sources: [archiveURL],
+                directory: destination,
+                settings: settings,
+                archiveName: ArchiveFormat.extractedFolderName(for: archiveURL),
+                password: password,
+                selectedEntryPaths: selectedPaths
+            )
+            self.spinner.startAnimation(nil)
+            self.statusLabel.stringValue = L("正在解压…", "Extracting…")
+            FileOperations.runArchive(request, onActivity: { _ in }) { [weak self] result in
+                guard let self else { return }
+                self.spinner.stopAnimation(nil)
+                switch result {
+                case .success(let urls):
+                    if let first = urls.first {
+                        self.statusLabel.stringValue = L("已解压到：\(first.lastPathComponent)", "Extracted to: \(first.lastPathComponent)")
+                        if settings.flags.includes(.openResult) {
+                            NSWorkspace.shared.activateFileViewerSelecting(urls)
+                        }
+                    }
+                case .failure(let error):
+                    self.statusLabel.stringValue = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    // MARK: - NSFilePromiseProviderDelegate (On-Demand Drag Out)
+
+    nonisolated func operationQueue(for filePromiseProvider: NSFilePromiseProvider) -> OperationQueue {
+        MainActor.assumeIsolated { self.dragExtractionQueue }
+    }
+
+    nonisolated func filePromiseProvider(_ filePromiseProvider: NSFilePromiseProvider, fileNameForType fileType: String) -> String {
+        guard let payload = filePromiseProvider.userInfo as? ArchiveDragPayload else { return "extracted" }
+        return payload.name
+    }
+
+    nonisolated func filePromiseProvider(
+        _ filePromiseProvider: NSFilePromiseProvider,
+        writePromiseTo url: URL,
+        completionHandler: @escaping (Error?) -> Void
+    ) {
+        guard let payload = filePromiseProvider.userInfo as? ArchiveDragPayload else {
+            completionHandler(CocoaError(.fileNoSuchFile))
+            return
+        }
+        let autoTry = ArchivePasswords.autoTryPasswordBook
+        let book = autoTry ? ((try? ArchivePasswords.readBook(.decryption)) ?? []) : []
+        let candidates = ArchivePasswords.candidatePasswords(prioritized: payload.password, book: book, autoTryBook: autoTry)
+
+        do {
+            _ = try LibArchiveEngine.extractItem(
+                archiveURL: payload.archiveURL,
+                entryPath: payload.entryPath,
+                isDirectory: payload.isDirectory,
+                to: url,
+                candidatePasswords: candidates
+            )
+            DispatchQueue.main.async { [weak self] in
+                self?.statusLabel.stringValue = L("已提取：\(payload.name)", "Extracted: \(payload.name)")
+            }
+            completionHandler(nil)
+        } catch {
+            DispatchQueue.main.async { [weak self] in
+                self?.statusLabel.stringValue = error.localizedDescription
+            }
+            completionHandler(error)
+        }
     }
 
     // MARK: - NSOutlineViewDataSource & Delegate
@@ -461,6 +716,26 @@ final class ArchivePreviewPanel: NSPanel, NSOutlineViewDataSource, NSOutlineView
     func outlineView(_ outlineView: NSOutlineView, isItemExpandable item: Any) -> Bool {
         guard let node = item as? ArchiveTreeNode else { return false }
         return node.isDirectory && !node.children.isEmpty
+    }
+
+    func outlineView(_ outlineView: NSOutlineView, pasteboardWriterForItem item: Any) -> NSPasteboardWriting? {
+        guard let node = item as? ArchiveTreeNode, let archiveURL = currentArchiveURL else { return nil }
+        let fileType: UTType
+        if node.isDirectory {
+            fileType = .folder
+        } else {
+            let ext = (node.name as NSString).pathExtension
+            fileType = (!ext.isEmpty ? UTType(filenameExtension: ext) : nil) ?? .data
+        }
+        let provider = NSFilePromiseProvider(fileType: fileType.identifier, delegate: self)
+        provider.userInfo = ArchiveDragPayload(
+            archiveURL: archiveURL,
+            entryPath: node.path,
+            name: node.name,
+            isDirectory: node.isDirectory,
+            password: currentPassword
+        )
+        return provider
     }
 
     func outlineViewSelectionDidChange(_ notification: Notification) {
@@ -506,9 +781,17 @@ final class ArchivePreviewPanel: NSPanel, NSOutlineViewDataSource, NSOutlineView
             let prefix = node.isEncrypted ? "🔒 " : ""
             cell.textField?.stringValue = prefix + node.name
             cell.textField?.font = .systemFont(ofSize: 12)
-            let symbol = node.isDirectory ? "folder.fill" : "doc"
-            cell.imageView?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
-            cell.imageView?.contentTintColor = node.isDirectory ? .controlAccentColor : .secondaryLabelColor
+            if node.isDirectory {
+                cell.imageView?.image = NSImage(systemSymbolName: "folder.fill", accessibilityDescription: nil)
+                cell.imageView?.contentTintColor = .controlAccentColor
+            } else {
+                let ext = (node.name as NSString).pathExtension
+                let type = (!ext.isEmpty ? UTType(filenameExtension: ext) : nil) ?? .data
+                let icon = NSWorkspace.shared.icon(for: type)
+                icon.size = NSSize(width: 16, height: 16)
+                cell.imageView?.image = icon
+                cell.imageView?.contentTintColor = nil
+            }
         case "size":
             cell.textField?.stringValue = FileItem.formattedSize(node.size)
             cell.textField?.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)

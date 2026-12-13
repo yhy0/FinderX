@@ -3,6 +3,9 @@ import Foundation
 
 @MainActor
 func fileDropOperation(_ info: NSDraggingInfo) -> NSDragOperation {
+    if info.draggingPasteboard.canReadObject(forClasses: [NSFilePromiseReceiver.self], options: nil) {
+        return .copy
+    }
     let allowed = info.draggingSourceOperationMask
     // External sources receive the final drag operation before a queued transfer completes.
     if info.draggingSource != nil, !NSEvent.modifierFlags.contains(.option), allowed.contains(.move) {
@@ -524,7 +527,9 @@ final class FilePaneViewController: NSViewController,
         outlineView.delegate = self
         outlineView.target = self
         outlineView.doubleAction = #selector(handleDoubleClick)
-        outlineView.registerForDraggedTypes([.fileURL])
+        outlineView.registerForDraggedTypes(
+            [.fileURL] + NSFilePromiseReceiver.readableDraggedTypes.map { NSPasteboard.PasteboardType($0) }
+        )
         outlineView.setDraggingSourceOperationMask([.move, .copy, .link, .generic], forLocal: true)
         outlineView.setDraggingSourceOperationMask([.copy, .move, .link, .generic], forLocal: false)
 
@@ -1386,7 +1391,9 @@ final class FilePaneViewController: NSViewController,
     // MARK: - ContextMenuActionHandler
 
     func openItems(_ items: [FileItem]) {
-        FileActions.open(items, navigate: navigate(to:))
+        FileActions.open(items, navigate: navigate(to:)) { [weak self] archive in
+            self?.previewArchive(archive)
+        }
     }
 
     func openItem(_ item: FileItem, withApplication appURL: URL) {
@@ -1395,7 +1402,18 @@ final class FilePaneViewController: NSViewController,
     }
 
     func quickLookItems(_ items: [FileItem]) {
-        FilePreviewController.shared.toggle(items.map(\.url), relativeTo: view.window)
+        FilePreviewController.shared.toggle(
+            items.map(\.url),
+            relativeTo: view.window,
+            onExtractAll: { [weak self] url, password in
+                guard let self, let target = FileItem(url: url) else { return }
+                self.presentArchiveSheet(for: .extract, items: [target], initialPassword: password)
+            },
+            onExtractSelected: { [weak self] url, selectedPaths, password in
+                guard let self, let target = FileItem(url: url) else { return }
+                self.presentArchiveSheet(for: .extract, items: [target], initialPassword: password, selectedEntryPaths: selectedPaths)
+            }
+        )
     }
 
     func cutItems(_ items: [FileItem]) {
@@ -1645,6 +1663,7 @@ final class FilePaneViewController: NSViewController,
     func previewArchive(_ item: FileItem) {
         ArchivePreviewPanel.shared.present(
             archiveURL: item.url,
+            relativeTo: view.window,
             onExtractAll: { [weak self] url, password in
                 guard let self, let target = FileItem(url: url) else { return }
                 self.presentArchiveSheet(for: .extract, items: [target], initialPassword: password)
@@ -2010,17 +2029,56 @@ final class FilePaneViewController: NSViewController,
         return acceptFileDrop(info, in: node?.item.isNavigableFolder == true ? node?.item.url : nil)
     }
 
+    private static let promiseDropQueue: OperationQueue = {
+        let queue = OperationQueue()
+        queue.name = "FinderX.FilePromiseDrop"
+        queue.maxConcurrentOperationCount = 2
+        queue.qualityOfService = .userInitiated
+        return queue
+    }()
+
     private func acceptFileDrop(_ info: NSDraggingInfo, in target: URL?) -> Bool {
+        let destination = target ?? currentDirectory
         let options: [NSPasteboard.ReadingOptionKey: Any] = [.urlReadingFileURLsOnly: true]
-        guard let urls = info.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: options) as? [URL],
-              !urls.isEmpty else {
-            return false
+        if let urls = info.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: options) as? [URL],
+           !urls.isEmpty {
+            let operation = fileDropOperation(info)
+            guard !operation.isEmpty else { return false }
+            return startTransfer(FileTransferRequest(urls: urls, destination: destination, copy: operation == .copy))
         }
 
-        let destination = target ?? currentDirectory
-        let operation = fileDropOperation(info)
-        guard !operation.isEmpty else { return false }
-        return startTransfer(FileTransferRequest(urls: urls, destination: destination, copy: operation == .copy))
+        if let receivers = info.draggingPasteboard.readObjects(forClasses: [NSFilePromiseReceiver.self], options: nil) as? [NSFilePromiseReceiver],
+           !receivers.isEmpty {
+            let group = DispatchGroup()
+            let lock = NSLock()
+            var extractedURLs: [URL] = []
+            var firstError: Error?
+            for receiver in receivers {
+                group.enter()
+                receiver.receivePromisedFiles(atDestination: destination, options: [:], operationQueue: Self.promiseDropQueue) { fileURL, error in
+                    lock.lock()
+                    if let error {
+                        if firstError == nil { firstError = error }
+                    } else {
+                        extractedURLs.append(fileURL)
+                    }
+                    lock.unlock()
+                    group.leave()
+                }
+            }
+            group.notify(queue: .main) { [weak self] in
+                guard let self else { return }
+                if !extractedURLs.isEmpty {
+                    self.refreshAfterTransfer(extractedURLs, in: destination)
+                    self.showStatusToast(L("已提取 \(extractedURLs.count) 项", "Extracted \(extractedURLs.count) item(s)"))
+                } else if let error = firstError {
+                    self.showErrorAlert(title: L("提取文件失败", "Couldn’t Extract Files"), error: error)
+                }
+            }
+            return true
+        }
+
+        return false
     }
 
     // MARK: - NSOutlineViewDelegate

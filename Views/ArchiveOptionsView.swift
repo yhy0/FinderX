@@ -40,7 +40,12 @@ final class ArchiveOptionsView: NSStackView {
             setCustomSpacing(14, after: formatRow)
         }
 
-        let flags = isPreferences && action == .compress ? action.flags + [.showQuickCompress] : action.flags
+        let flags: [ArchiveFlag]
+        if isPreferences {
+            flags = action == .compress ? action.flags + [.showQuickCompress] : action.flags + [.previewOnOpen]
+        } else {
+            flags = action.flags
+        }
         for flag in flags {
             let checkbox = NSButton(checkboxWithTitle: flag.title, target: self, action: #selector(controlChanged))
             checkbox.tag = flag.rawValue

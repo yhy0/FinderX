@@ -73,6 +73,7 @@ enum ArchiveFlag: Int {
     case trashSource
     case showQuickCompress
     case respectGitIgnore
+    case previewOnOpen
 
     var title: String {
         switch self {
@@ -88,6 +89,7 @@ enum ArchiveFlag: Int {
         case .trashSource: return L("完成后将源项目移到废纸篓", "Move the original items to Trash when finished")
         case .respectGitIgnore: return L("按 .gitignore 规则排除项目", "Exclude items according to .gitignore")
         case .showQuickCompress: return L("在右键菜单显示「快速压缩」", "Show Quick Compress in the contextual menu")
+        case .previewOnOpen: return L("双击或打开压缩包时免解压预览内容", "Preview archive contents on open instead of extracting")
         }
     }
 }
@@ -116,14 +118,14 @@ struct ArchiveSettings: Codable {
     var format: ArchiveFormat = .zip
     var level: ArchiveCompressionLevel = .balanced
     var flags: ArchiveFlags
-    var flagsVersion: Int? = 1
+    var flagsVersion: Int? = 2
 
     static func defaults(for action: ArchiveAction) -> Self {
         switch action {
         case .compress:
             return Self(flags: [ArchiveFlags(.omitOriginalExtension), ArchiveFlags(.selectResult), ArchiveFlags(.respectGitIgnore)])
         case .extract:
-            return Self(flags: [ArchiveFlags(.skipTemporary), ArchiveFlags(.closeOnSuccess)])
+            return Self(flags: [ArchiveFlags(.skipTemporary), ArchiveFlags(.closeOnSuccess), ArchiveFlags(.previewOnOpen)])
         }
     }
 
@@ -136,9 +138,13 @@ struct ArchiveSettings: Codable {
               var settings = try? PropertyListDecoder().decode(Self.self, from: data) else {
             return defaults(for: action)
         }
-        if settings.flagsVersion == nil {
+        let version = settings.flagsVersion ?? 0
+        if version < 1 {
             if action == .compress { settings.flags.insert(ArchiveFlags(.respectGitIgnore)) }
-            settings.flagsVersion = 1
+        }
+        if version < 2 {
+            if action == .extract { settings.flags.insert(ArchiveFlags(.previewOnOpen)) }
+            settings.flagsVersion = 2
         }
         return settings
     }

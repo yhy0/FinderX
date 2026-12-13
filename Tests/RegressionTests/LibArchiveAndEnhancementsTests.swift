@@ -9,7 +9,7 @@ final class LibArchiveAndEnhancementsTests: XCTestCase {
         return dir
     }
 
-    func testEncryptedZipRoundTripInspectAndPartialExtract() throws {
+    func testEncryptedZipRoundTripInspectAndPartialExtract() async throws {
         let root = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: root) }
 
@@ -69,6 +69,40 @@ final class LibArchiveAndEnhancementsTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: partialOut.appendingPathComponent("payload/a.txt").path))
         let extractedText = try String(contentsOf: partialOut.appendingPathComponent("payload/nested/b.txt"), encoding: .utf8)
         XCTAssertEqual(extractedText, "nested secret")
+
+        // On-demand single file drag-out extraction strips ancestor archive folders
+        let draggedFile = root.appendingPathComponent("b.txt")
+        let fileDragResult = try LibArchiveEngine.extractItem(
+            archiveURL: archiveURL,
+            entryPath: "payload/nested/b.txt",
+            isDirectory: false,
+            to: draggedFile,
+            candidatePasswords: ["wrong-1", "correct-password-123"]
+        )
+        XCTAssertEqual(fileDragResult.extractedCount, 1)
+        XCTAssertEqual(try String(contentsOf: draggedFile, encoding: .utf8), "nested secret")
+
+        // On-demand subfolder drag-out extraction strips outer folder prefix
+        let draggedFolder = root.appendingPathComponent("nested", isDirectory: true)
+        let folderDragResult = try LibArchiveEngine.extractItem(
+            archiveURL: archiveURL,
+            entryPath: "payload/nested",
+            isDirectory: true,
+            to: draggedFolder,
+            candidatePasswords: ["correct-password-123"]
+        )
+        XCTAssertGreaterThanOrEqual(folderDragResult.extractedCount, 1)
+        XCTAssertEqual(try String(contentsOf: draggedFolder.appendingPathComponent("b.txt"), encoding: .utf8), "nested secret")
+
+        // Open-interception policy respects previewOnOpen setting
+        let archiveItem = try XCTUnwrap(FileItem(url: archiveURL))
+        let previewEnabled = ArchiveSettings.defaults(for: .extract)
+        XCTAssertTrue(previewEnabled.flags.includes(.previewOnOpen))
+        XCTAssertTrue(await MainActor.run { FileActions.shouldPreviewArchiveOnOpen(archiveItem, settings: previewEnabled) })
+
+        var previewDisabled = previewEnabled
+        previewDisabled.flags.set(.previewOnOpen, enabled: false)
+        XCTAssertFalse(await MainActor.run { FileActions.shouldPreviewArchiveOnOpen(archiveItem, settings: previewDisabled) })
     }
 
     func testUnsafeArchivePathsAreRejected() {

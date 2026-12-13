@@ -30,8 +30,19 @@ protocol ContextMenuActionHandler: AnyObject {
 extension ContextMenuActionHandler {
     func previewArchive(_ item: FileItem) {}
     func uninstallApp(_ item: FileItem) {}
+    func inspectFileLocks(for url: URL) {
+        FileLockInspectorWindowController.present(for: .fileOrFolder(url), relativeTo: NSApp.keyWindow)
+    }
     func toggleFavoriteFolder(_ url: URL) {
         SidebarViewController.toggleFavorite(url)
+    }
+    func addToFileShelf(_ items: [FileItem]) {
+        FileShelfController.shared.addAndShow(urls: items.map(\.url))
+    }
+    func performMediaQuickAction(_ action: MediaQuickAction, on items: [FileItem]) {
+        MediaQuickActionService.run(action: action, on: items.map(\.url)) { [weak self] _ in
+            (self as? WorkspaceContextMenuActionHandler)?.refreshDirectory()
+        }
     }
 }
 
@@ -184,6 +195,61 @@ final class ContextMenuBuilder {
             menu.addItem(item)
         }
 
+        menu.addItem(makeItem(
+            title: items.count > 1
+                ? L("加入文件暂存架 (\(items.count) 项)", "Add to File Shelf (\(items.count) items)")
+                : L("加入文件暂存架", "Add to File Shelf"),
+            symbol: "tray.and.arrow.down",
+            action: #selector(MenuActionProxy.addToFileShelfAction),
+            target: target
+        ))
+
+        if items.count == 2 {
+            let bothFolders = items.allSatisfy(\.isNavigableFolder)
+            let bothFiles = items.allSatisfy { !$0.isDirectory }
+            if bothFolders {
+                menu.addItem(makeItem(
+                    title: L("对比这两个文件夹…", "Compare These Two Folders…"),
+                    symbol: "arrow.left.arrow.right.square",
+                    action: #selector(MenuActionProxy.compareTwoFoldersAction),
+                    target: target
+                ))
+            } else if bothFiles {
+                menu.addItem(makeItem(
+                    title: L("并排对比这两个文件…", "Compare These Two Files…"),
+                    symbol: "doc.text.magnifyingglass",
+                    action: #selector(MenuActionProxy.compareTwoFilesAction),
+                    target: target
+                ))
+            }
+        }
+
+        let mediaGroups = MediaQuickActionService.availableActions(for: items.map(\.url))
+        if !mediaGroups.isEmpty {
+            let mediaParent = makeItem(
+                title: L("媒体轻处理", "Quick Media"),
+                symbol: "wand.and.stars",
+                action: nil,
+                target: nil
+            )
+            let mediaSubmenu = NSMenu()
+            for (groupIdx, group) in mediaGroups.enumerated() {
+                if groupIdx > 0 { mediaSubmenu.addItem(.separator()) }
+                for action in group {
+                    let actItem = makeItem(
+                        title: action.menuTitle,
+                        symbol: action.symbolName,
+                        action: #selector(MenuActionProxy.mediaQuickAction(_:)),
+                        target: target
+                    )
+                    actItem.representedObject = action
+                    mediaSubmenu.addItem(actItem)
+                }
+            }
+            mediaParent.submenu = mediaSubmenu
+            menu.addItem(mediaParent)
+        }
+
         menu.addItem(.separator())
 
         let info = makeItem(
@@ -274,6 +340,17 @@ final class ContextMenuBuilder {
             )
             favItem.representedObject = single.url
             menu.addItem(favItem)
+        }
+
+        if let single {
+            let lockItem = makeItem(
+                title: L("查看占用进程…", "Inspect Locking Processes…"),
+                symbol: "lock.open.trianglebadge.exclamationmark",
+                action: #selector(MenuActionProxy.inspectLocksAction(_:)),
+                target: target
+            )
+            lockItem.representedObject = single.url
+            menu.addItem(lockItem)
         }
 
         menu.addItem(.separator())
@@ -393,6 +470,13 @@ final class ContextMenuBuilder {
             title: target.openInFinderX == nil ? L("在访达中打开", "Open in Finder") : L("在 Finder X 中打开", "Open in Finder X"),
             symbol: "magnifyingglass.circle",
             action: #selector(MenuActionProxy.revealCurrentDirInFinderAction),
+            target: target
+        ))
+
+        menu.addItem(makeItem(
+            title: L("目录对比与同步…", "Folder Diff & Sync…"),
+            symbol: "arrow.left.arrow.right.square",
+            action: #selector(MenuActionProxy.compareCurrentDirAction),
             target: target
         ))
 
@@ -645,6 +729,29 @@ private final class MenuActionProxy: NSObject {
     @objc func uninstallAppAction(_ sender: NSMenuItem) {
         guard let item = sender.representedObject as? FileItem else { return }
         handler?.uninstallApp(item)
+    }
+    @objc func inspectLocksAction(_ sender: NSMenuItem) {
+        guard let url = sender.representedObject as? URL else { return }
+        handler?.inspectFileLocks(for: url)
+    }
+    @objc func addToFileShelfAction() {
+        handler?.addToFileShelf(items)
+    }
+    @objc func mediaQuickAction(_ sender: NSMenuItem) {
+        guard let action = sender.representedObject as? MediaQuickAction else { return }
+        handler?.performMediaQuickAction(action, on: items)
+    }
+    @objc func compareTwoFoldersAction() {
+        guard items.count == 2 else { return }
+        AppDelegate.shared?.openFolderDiff(left: items[0].url, right: items[1].url)
+    }
+    @objc func compareTwoFilesAction() {
+        guard items.count == 2 else { return }
+        FileDiffWindowController.present(leftURL: items[0].url, rightURL: items[1].url)
+    }
+    @objc func compareCurrentDirAction() {
+        guard let dir = handler?.currentDirectory else { return }
+        AppDelegate.shared?.openFolderDiff(left: dir, right: nil)
     }
     @objc func trashAction() { handler?.moveToTrashItems(items) }
     @objc func deletePermanentlyAction() { handler?.deletePermanentlyItems(items) }
