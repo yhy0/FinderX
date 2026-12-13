@@ -628,12 +628,18 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
             } else {
                 fanValueLabel.stringValue = "\(rpm) RPM"
             }
+            let peakTemp = [s.cpuTempCelsius, s.gpuTempCelsius, (s.diskHealth?.temperatureCelsius ?? 0) >= 72 ? s.diskHealth?.temperatureCelsius : nil].compactMap { $0 }.max()
             if let pct = s.fanPercent {
-                fanPctLabel.stringValue = "\(s.fanControlMode.shortBadge) · \(pct)%"
                 fanBar.fraction = Double(pct) / 100.0
             } else {
-                fanPctLabel.stringValue = "\(s.fanControlMode.shortBadge)"
                 fanBar.fraction = min(1.0, Double(rpm) / 6000.0)
+            }
+            if let t = peakTemp {
+                fanPctLabel.stringValue = String(format: "%@ · %.0f°C", s.fanControlMode.shortBadge, t)
+            } else if let pct = s.fanPercent {
+                fanPctLabel.stringValue = "\(s.fanControlMode.shortBadge) · \(pct)%"
+            } else {
+                fanPctLabel.stringValue = "\(s.fanControlMode.shortBadge)"
             }
             fanPctLabel.textColor = s.fanControlMode == .auto ? .secondaryLabelColor : .controlAccentColor
 
@@ -642,8 +648,19 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
                 fanFooterLabel.stringValue = L("未安装控速助手 · 点击安装授权", "Fan helper not installed · Click to install")
             } else {
                 fanFooterLabel.textColor = .secondaryLabelColor
-                if s.fanControlMode == .smartCool, let targetPct = s.fanTargetPercent {
-                    fanFooterLabel.stringValue = L("智能控温 · 目标 \(targetPct)% · 助手就绪", "Smart Cool · Target \(targetPct)% · Helper Ready")
+                if s.fanControlMode == .smartCool {
+                    let hasIdleFloor = s.fans.contains { $0.minRPM > 0 }
+                    if let targetPct = s.fanTargetPercent, targetPct > 0 {
+                        if let tgRPM = s.fans.first?.targetRPM, tgRPM > 0 {
+                            fanFooterLabel.stringValue = L("目标转速 \(tgRPM) RPM · 助手就绪", "Target \(tgRPM) RPM · Helper Ready")
+                        } else {
+                            fanFooterLabel.stringValue = L("目标转速 \(targetPct)% · 助手就绪", "Target \(targetPct)% · Helper Ready")
+                        }
+                    } else {
+                        fanFooterLabel.stringValue = hasIdleFloor
+                            ? L("低温静音怠速 · 助手就绪", "Quiet Idle · Helper Ready")
+                            : L("低温零转静音 · 助手就绪", "Silent Idle · Helper Ready")
+                    }
                 } else if s.fanControlMode == .maxCool {
                     fanFooterLabel.stringValue = L("强力全速降温 · 助手就绪", "Max Cooling · Helper Ready")
                 } else {
@@ -787,6 +804,9 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
         _ = controller.view
         if let snap = SystemMonitorService.shared.latest ?? latestSnapshot {
             controller.update(snapshot: snap)
+        }
+        if controller.preferredContentSize.height > 80 {
+            popover.contentSize = controller.preferredContentSize
         }
         popover.show(relativeTo: fanCard.bounds, of: fanCard, preferredEdge: .minY)
     }
@@ -1233,6 +1253,7 @@ private final class FanControlPopoverController: NSViewController {
     private let modeSwitch = NSSegmentedControl()
     private let modeDescLabel = NSTextField(wrappingLabelWithString: "")
     private let fansStack = NSStackView()
+    private let mainStack = NSStackView()
     private let authRow = NSStackView()
     private let authHintLabel = NSTextField(wrappingLabelWithString: "")
     private let authButton = SpacePillButton(title: L("授权控速", "Authorize"), symbol: "lock.open.fill", tone: .accent)
@@ -1242,13 +1263,20 @@ private final class FanControlPopoverController: NSViewController {
 
     var onPreferredSizeChanged: ((NSSize) -> Void)?
     private var fanViews: [(title: NSTextField, rpm: NSTextField, bar: VolumeCapacityBar, meta: NSTextField)] = []
+    private var authRowWidthConstraint: NSLayoutConstraint?
     private var lastFittedHeight: CGFloat = 0
 
     override func loadView() {
-        let root = NSView(frame: NSRect(x: 0, y: 0, width: 344, height: 220))
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: 344, height: 180))
         root.translatesAutoresizingMaskIntoConstraints = false
         self.view = root
         setupUI()
+    }
+
+    override func viewDidAppear() {
+        super.viewDidAppear()
+        lastFittedHeight = 0
+        updatePreferredHeight()
     }
 
     private func setupUI() {
@@ -1285,6 +1313,7 @@ private final class FanControlPopoverController: NSViewController {
 
         modeDescLabel.font = .systemFont(ofSize: 11)
         modeDescLabel.textColor = .secondaryLabelColor
+        modeDescLabel.preferredMaxLayoutWidth = 312
 
         let sep = NSBox()
         sep.boxType = .separator
@@ -1295,19 +1324,22 @@ private final class FanControlPopoverController: NSViewController {
 
         authHintLabel.font = .systemFont(ofSize: 10.5)
         authHintLabel.textColor = .systemOrange
+        authHintLabel.preferredMaxLayoutWidth = 212
         authHintLabel.stringValue = L("首次控速需一次性管理员授权安装轻量助手（后续重启与更新免弹窗，退出自动恢复系统温控）", "One-time admin authorization installs a lightweight helper (no prompts on future restarts/updates; restores Auto on quit)")
         authButton.target = self
         authButton.action = #selector(authorizeClicked)
+        authButton.setContentHuggingPriority(.required, for: .horizontal)
+        authButton.setContentCompressionResistancePriority(.required, for: .horizontal)
 
         authRow.orientation = .horizontal
         authRow.alignment = .centerY
         authRow.spacing = 8
         authRow.addArrangedSubview(authHintLabel)
         authRow.addArrangedSubview(authButton)
-        authRow.isHidden = true
 
         footerNoteLabel.font = .systemFont(ofSize: 10.5)
         footerNoteLabel.textColor = .secondaryLabelColor
+        footerNoteLabel.preferredMaxLayoutWidth = 240
         footerNoteLabel.stringValue = L("零配置温控：退出 Finder X 时自动交还 macOS 原生温控。", "Zero-config: macOS Auto control is restored automatically on quit.")
 
         uninstallHelperButton.bezelStyle = .inline
@@ -1326,12 +1358,15 @@ private final class FanControlPopoverController: NSViewController {
         footerRow.addArrangedSubview(footerNoteLabel)
         footerRow.addArrangedSubview(uninstallHelperButton)
 
-        let mainStack = NSStackView(views: [header, modeSwitch, modeDescLabel, sep, fansStack, authRow, footerRow])
         mainStack.orientation = .vertical
         mainStack.alignment = .leading
         mainStack.spacing = 10
         mainStack.detachesHiddenViews = true
+        mainStack.setHuggingPriority(.required, for: .vertical)
         mainStack.translatesAutoresizingMaskIntoConstraints = false
+        for v in [header, modeSwitch, modeDescLabel, sep, fansStack, footerRow] {
+            mainStack.addArrangedSubview(v)
+        }
         view.addSubview(mainStack)
 
         NSLayoutConstraint.activate([
@@ -1348,9 +1383,10 @@ private final class FanControlPopoverController: NSViewController {
 
     func update(snapshot s: SystemTelemetrySnapshot) {
         _ = view
-        let peakTemp = [s.cpuTempCelsius, s.gpuTempCelsius, s.diskHealth?.temperatureCelsius].compactMap { $0 }.max()
+        let diskTempForPeak: Double? = (s.diskHealth?.temperatureCelsius ?? 0) >= 72 ? s.diskHealth?.temperatureCelsius : nil
+        let peakTemp = [s.cpuTempCelsius, s.gpuTempCelsius, diskTempForPeak].compactMap { $0 }.max()
         if let t = peakTemp {
-            tempBadgeLabel.stringValue = L(String(format: "峰值 %.0f°C", t), String(format: "Peak %.0f°C", t))
+            tempBadgeLabel.stringValue = L(String(format: "当前 %.0f°C", t), String(format: "Now %.0f°C", t))
             tempBadgeLabel.textColor = t >= 80 ? .systemRed : (t >= 65 ? .systemOrange : .secondaryLabelColor)
         } else {
             tempBadgeLabel.stringValue = ""
@@ -1366,10 +1402,26 @@ private final class FanControlPopoverController: NSViewController {
             case .auto:
                 modeDescLabel.stringValue = L("系统自动：完全交由 macOS 原生温控策略调度。", "Auto: Managed natively by macOS thermal daemon.")
             case .smartCool:
-                let targetText = s.fanTargetPercent.map { "\($0)%" } ?? "—"
+                let hasIdleFloor = s.fans.contains { $0.minRPM > 0 }
+                let idlePhrase = hasIdleFloor
+                    ? L("保持最低怠速静音", "quiet min-RPM idle")
+                    : L("保持零转静音", "0 RPM silent")
+                let livePrefix: String
+                if let t = peakTemp {
+                    let tStr = String(format: "%.0f°C", t)
+                    if let targetPct = s.fanTargetPercent, targetPct > 0 {
+                        livePrefix = L("当前 \(tStr)（控温中，目标转速 \(targetPct)%）", "Now \(tStr) (cooling, target \(targetPct)%)")
+                    } else {
+                        livePrefix = L("当前 \(tStr)（低温待机）", "Now \(tStr) (quiet idle)")
+                    }
+                } else if let targetPct = s.fanTargetPercent, targetPct > 0 {
+                    livePrefix = L("控温中（目标转速 \(targetPct)%）", "Cooling (target \(targetPct)%)")
+                } else {
+                    livePrefix = L("低温待机", "Quiet idle")
+                }
                 modeDescLabel.stringValue = L(
-                    "智能控温（当前目标 \(targetText)）：<76°C 保持零转静音，≥76°C 持续 14 秒平顺起转，回落 ≤68°C 自动交还系统（持续 ≥95°C 紧急保护）。",
-                    "Smart Cool (Target \(targetText)): Silent <76°C, smooth ramp ≥76°C after 14s, restores Auto ≤68°C (emergency ≥95°C)."
+                    "智能控温 · \(livePrefix)：<76°C \(idlePhrase)，≥76°C 持续 14 秒平顺起转，回落 ≤68°C 自动交还系统（持续 ≥95°C 紧急保护）。",
+                    "Smart Cool · \(livePrefix): \(idlePhrase) <76°C, smooth ramp ≥76°C after 14s, restores Auto ≤68°C (emergency ≥95°C)."
                 )
             case .maxCool:
                 modeDescLabel.stringValue = L("强力降温：所有风扇以硬件允许的最大转速全速散热。", "Max Cool: Runs all fans at hardware maximum RPM.")
@@ -1380,8 +1432,8 @@ private final class FanControlPopoverController: NSViewController {
         for (idx, unit) in s.fans.enumerated() where fanViews.indices.contains(idx) {
             let row = fanViews[idx]
             row.title.stringValue = L("风扇 \(idx + 1)", "Fan \(idx + 1)")
-            let pct: Double = unit.maxRPM > 0 ? min(1.0, max(0.0, Double(unit.actualRPM) / Double(unit.maxRPM))) : 0
-            let pctInt = Int(round(pct * 100))
+            let pct = unit.loadFraction
+            let pctInt = unit.loadPercent
             row.rpm.stringValue = "\(unit.actualRPM) RPM (\(pctInt)%)"
             row.bar.fraction = pct
             var metaParts: [String] = []
@@ -1395,7 +1447,7 @@ private final class FanControlPopoverController: NSViewController {
         }
 
         let needsHelperInstall = s.fanCount > 0 && !s.fanHelperInstalled
-        authRow.isHidden = !needsHelperInstall
+        setAuthRowVisible(needsHelperInstall)
         if needsHelperInstall {
             if s.fanControlAuthRequired {
                 authHintLabel.stringValue = L(
@@ -1415,6 +1467,7 @@ private final class FanControlPopoverController: NSViewController {
             }
         }
         uninstallHelperButton.isHidden = !s.fanHelperInstalled
+        footerNoteLabel.preferredMaxLayoutWidth = s.fanHelperInstalled ? 236 : 312
         let helperPrefix = s.fanHelperInstalled ? L("控速助手已安装 · ", "Helper installed · ") : ""
         if let msg = s.fanControlStatusMessage, !msg.isEmpty {
             footerNoteLabel.stringValue = s.fanHelperInstalled && !msg.contains("助手") && !msg.contains("Helper")
@@ -1424,6 +1477,26 @@ private final class FanControlPopoverController: NSViewController {
             footerNoteLabel.stringValue = helperPrefix + L("退出 Finder X 时自动交还 macOS 原生温控。", "macOS Auto control is restored automatically on quit.")
         }
         updatePreferredHeight()
+    }
+
+    private func setAuthRowVisible(_ visible: Bool) {
+        let isCurrentlyAttached = mainStack.arrangedSubviews.contains(authRow)
+        if visible {
+            guard !isCurrentlyAttached else { return }
+            let insertIdx = mainStack.arrangedSubviews.firstIndex(of: footerRow) ?? mainStack.arrangedSubviews.count
+            mainStack.insertArrangedSubview(authRow, at: insertIdx)
+            let c = authRow.widthAnchor.constraint(equalTo: mainStack.widthAnchor)
+            c.isActive = true
+            authRowWidthConstraint = c
+            lastFittedHeight = 0
+        } else {
+            guard isCurrentlyAttached else { return }
+            authRowWidthConstraint?.isActive = false
+            authRowWidthConstraint = nil
+            mainStack.removeArrangedSubview(authRow)
+            authRow.removeFromSuperview()
+            lastFittedHeight = 0
+        }
     }
 
     private func updatePreferredHeight() {
