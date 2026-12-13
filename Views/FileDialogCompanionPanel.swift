@@ -27,6 +27,7 @@ final class FileDialogCompanionPanel: NSPanel, NSTextFieldDelegate {
 
     private var overflowDirectories: [URL] = []
     private var lastRenderedDirPaths: [String] = []
+    private(set) var isPresentingMenu = false
 
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
@@ -292,6 +293,12 @@ final class FileDialogCompanionPanel: NSPanel, NSTextFieldDelegate {
         }
     }
 
+    func prepareForTargetFocus() {
+        if firstResponder != nil {
+            makeFirstResponder(nil)
+        }
+    }
+
     // MARK: - Actions
 
     @objc private func goClicked() {
@@ -328,7 +335,7 @@ final class FileDialogCompanionPanel: NSPanel, NSTextFieldDelegate {
             item.image = icon
             menu.addItem(item)
         }
-        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.maxY + 4), in: sender)
+        presentMenu(menu, relativeTo: sender)
     }
 
     @objc private func showFavoritesMenu(_ sender: NSButton) {
@@ -349,7 +356,7 @@ final class FileDialogCompanionPanel: NSPanel, NSTextFieldDelegate {
                 menu.addItem(item)
             }
         }
-        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.maxY + 4), in: sender)
+        presentMenu(menu, relativeTo: sender)
     }
 
     @objc private func showRecentsMenu(_ sender: NSButton) {
@@ -375,6 +382,12 @@ final class FileDialogCompanionPanel: NSPanel, NSTextFieldDelegate {
             clear.target = self
             menu.addItem(clear)
         }
+        presentMenu(menu, relativeTo: sender)
+    }
+
+    private func presentMenu(_ menu: NSMenu, relativeTo sender: NSButton) {
+        isPresentingMenu = true
+        defer { isPresentingMenu = false }
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.maxY + 4), in: sender)
     }
 

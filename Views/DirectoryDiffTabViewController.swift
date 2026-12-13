@@ -30,17 +30,21 @@ final class DirectoryDiffTabViewController: NSViewController, NSTableViewDataSou
     }
 
     private enum ColID {
-        static let path = NSUserInterfaceItemIdentifier("diffPath")
-        static let leftMeta = NSUserInterfaceItemIdentifier("diffLeftMeta")
-        static let status = NSUserInterfaceItemIdentifier("diffStatus")
-        static let rightMeta = NSUserInterfaceItemIdentifier("diffRightMeta")
-        static let actions = NSUserInterfaceItemIdentifier("diffActions")
+        static let leftSide = NSUserInterfaceItemIdentifier("diffLeftSide")
+        static let centerStatus = NSUserInterfaceItemIdentifier("diffCenterStatus")
+        static let rightSide = NSUserInterfaceItemIdentifier("diffRightSide")
     }
 
-    private let leftPathButton = SpacePillButton(title: "", symbol: "folder.fill", tone: .subtle)
+    private let leftSideLabel = NSTextField(labelWithString: L("左", "L"))
+    private let leftBreadcrumbBar = BreadcrumbBarView()
+    private let leftPickerButton = SpacePillButton(title: "", symbol: "chevron.down", tone: .subtle)
+    private let leftPathContainer = NSView()
     private let swapButton = SpacePillButton(title: "", symbol: "arrow.left.arrow.right", tone: .subtle)
-    private let rightPathButton = SpacePillButton(title: "", symbol: "folder.fill", tone: .subtle)
-    private let compareButton = SpacePillButton(title: L("重新对比", "Compare"), symbol: "arrow.clockwise", tone: .accent)
+    private let rightSideLabel = NSTextField(labelWithString: L("右", "R"))
+    private let rightBreadcrumbBar = BreadcrumbBarView()
+    private let rightPickerButton = SpacePillButton(title: "", symbol: "chevron.down", tone: .subtle)
+    private let rightPathContainer = NSView()
+    private let compareButton = SpacePillButton(title: L("开始对比", "Start Compare"), symbol: "play.fill", tone: .accent)
 
     private let filterSegmented = NSSegmentedControl()
     private let hashCheckbox = NSButton(checkboxWithTitle: L("内容校验 (SHA-256)", "Content Hash"), target: nil, action: nil)
@@ -50,6 +54,7 @@ final class DirectoryDiffTabViewController: NSViewController, NSTableViewDataSou
 
     private let summaryLabel = NSTextField(labelWithString: "")
     private let spinner = NSProgressIndicator()
+    private let scanMotion = ScanMotionController()
 
     private let tableCard = SpaceRoundedCardView(cornerRadius: 10, showsBorder: true)
     private let scrollView = NSScrollView()
@@ -67,6 +72,7 @@ final class DirectoryDiffTabViewController: NSViewController, NSTableViewDataSou
     private var summary: DirectoryDiffSummary?
     private var filteredEntries: [DirectoryDiffEntry] = []
     private var scanTask: Task<Void, Never>?
+    private var isScanning = false
     private var isSyncing = false
 
     private static let byteFormatter: ByteCountFormatter = {
@@ -107,49 +113,143 @@ final class DirectoryDiffTabViewController: NSViewController, NSTableViewDataSou
         setupUI()
         updatePathButtons()
         updateSyncModeHint()
+        enterIdleState(message: nil)
         NotificationCenter.default.addObserver(
             self, selector: #selector(settingsDidChange), name: .appSettingsDidChange, object: nil
         )
-        runComparison()
+    }
+
+    override func viewDidLayout() {
+        super.viewDidLayout()
+        resizeSplitColumns()
     }
 
     func updateFolders(left: URL, right: URL) {
         self.leftURL = left.standardizedFileURL
         self.rightURL = right.standardizedFileURL
         if isViewLoaded {
+            stopComparison(silent: true)
             updatePathButtons()
-            runComparison()
+            enterIdleState(message: L("目录已更新，点击「开始对比」开始扫描差异", "Folders updated — click Start Compare to scan"))
         }
         onDirectoriesChanged?(leftURL, rightURL)
     }
 
-    func stopComparison() {
+    func stopComparison(silent: Bool = false) {
+        let wasScanning = isScanning
         scanTask?.cancel()
         scanTask = nil
+        isScanning = false
+        if isViewLoaded {
+            scanMotion.cancelScan()
+            updateCompareButtonState()
+            syncExecuteButton.isEnabled = (summary?.totalDiffCount ?? 0) > 0 && !isSyncing
+            if !silent && wasScanning {
+                summaryLabel.textColor = .secondaryLabelColor
+                summaryLabel.stringValue = L("已停止对比，点击「开始对比」可重新扫描", "Comparison stopped — click Start Compare to rescan")
+                if filteredEntries.isEmpty {
+                    emptyStateLabel.stringValue = L("已停止对比，点击上方「开始对比」开始扫描差异", "Comparison stopped — click Start Compare above")
+                    emptyStateLabel.isHidden = false
+                }
+            }
+        }
     }
 
     // MARK: - UI Setup
 
+    private func configurePathContainer(
+        container: NSView,
+        badgeLabel: NSTextField,
+        breadcrumb: BreadcrumbBarView,
+        pickerButton: SpacePillButton,
+        pickerAction: Selector,
+        onNavigate: @escaping (URL) -> Void
+    ) {
+        container.translatesAutoresizingMaskIntoConstraints = false
+        container.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        container.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        badgeLabel.font = .systemFont(ofSize: 11, weight: .semibold)
+        badgeLabel.textColor = .secondaryLabelColor
+        badgeLabel.alignment = .center
+        badgeLabel.translatesAutoresizingMaskIntoConstraints = false
+        badgeLabel.setContentHuggingPriority(.required, for: .horizontal)
+        badgeLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        breadcrumb.setActive(true)
+        breadcrumb.onNavigate = onNavigate
+        breadcrumb.translatesAutoresizingMaskIntoConstraints = false
+        breadcrumb.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        breadcrumb.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        pickerButton.target = self
+        pickerButton.action = pickerAction
+        pickerButton.toolTip = L("选择文件夹或工作区已打开的目录", "Choose Folder or Open Workspace Folder")
+        pickerButton.translatesAutoresizingMaskIntoConstraints = false
+        pickerButton.setContentHuggingPriority(.required, for: .horizontal)
+        pickerButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        container.addSubview(badgeLabel)
+        container.addSubview(breadcrumb)
+        container.addSubview(pickerButton)
+
+        NSLayoutConstraint.activate([
+            container.heightAnchor.constraint(equalToConstant: 28),
+            badgeLabel.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 2),
+            badgeLabel.centerYAnchor.constraint(equalTo: container.centerYAnchor),
+            badgeLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 16),
+
+            breadcrumb.leadingAnchor.constraint(equalTo: badgeLabel.trailingAnchor, constant: 5),
+            breadcrumb.trailingAnchor.constraint(equalTo: pickerButton.leadingAnchor, constant: -5),
+            breadcrumb.topAnchor.constraint(equalTo: container.topAnchor),
+            breadcrumb.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+
+            pickerButton.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            pickerButton.centerYAnchor.constraint(equalTo: container.centerYAnchor),
+            pickerButton.widthAnchor.constraint(equalToConstant: 28),
+            pickerButton.heightAnchor.constraint(equalToConstant: 26)
+        ])
+    }
+
     private func setupUI() {
-        // 1. Top Folder Pickers Row
-        leftPathButton.target = self
-        leftPathButton.action = #selector(leftFolderMenuAction(_:))
-        leftPathButton.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        // 1. Top Folder Pickers Row (Editable Workspace-Style Left / Swap / Right / Start Compare)
+        configurePathContainer(
+            container: leftPathContainer,
+            badgeLabel: leftSideLabel,
+            breadcrumb: leftBreadcrumbBar,
+            pickerButton: leftPickerButton,
+            pickerAction: #selector(leftFolderMenuAction(_:))
+        ) { [weak self] url in
+            self?.setLeftFolder(url)
+        }
 
         swapButton.target = self
         swapButton.action = #selector(swapFoldersAction)
         swapButton.toolTip = L("互换左右目录", "Swap Left & Right Folders")
+        swapButton.translatesAutoresizingMaskIntoConstraints = false
+        swapButton.setContentHuggingPriority(.required, for: .horizontal)
+        swapButton.setContentCompressionResistancePriority(.required, for: .horizontal)
 
-        rightPathButton.target = self
-        rightPathButton.action = #selector(rightFolderMenuAction(_:))
-        rightPathButton.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        configurePathContainer(
+            container: rightPathContainer,
+            badgeLabel: rightSideLabel,
+            breadcrumb: rightBreadcrumbBar,
+            pickerButton: rightPickerButton,
+            pickerAction: #selector(rightFolderMenuAction(_:))
+        ) { [weak self] url in
+            self?.setRightFolder(url)
+        }
 
         compareButton.target = self
         compareButton.action = #selector(compareAction)
+        compareButton.translatesAutoresizingMaskIntoConstraints = false
+        compareButton.setContentHuggingPriority(.required, for: .horizontal)
+        compareButton.setContentCompressionResistancePriority(.required, for: .horizontal)
 
-        let pathRow = NSStackView(views: [leftPathButton, swapButton, rightPathButton, compareButton])
+        let pathRow = NSStackView(views: [leftPathContainer, swapButton, rightPathContainer, compareButton])
         pathRow.orientation = .horizontal
         pathRow.alignment = .centerY
+        pathRow.distribution = .fill
         pathRow.spacing = 8
         pathRow.translatesAutoresizingMaskIntoConstraints = false
 
@@ -202,6 +302,7 @@ final class DirectoryDiffTabViewController: NSViewController, NSTableViewDataSou
 
         summaryLabel.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
         summaryLabel.textColor = .secondaryLabelColor
+        summaryLabel.lineBreakMode = .byTruncatingMiddle
         summaryLabel.stringValue = L("准备对比…", "Ready to compare…")
 
         let summaryRow = NSStackView(views: [spinner, summaryLabel])
@@ -210,44 +311,37 @@ final class DirectoryDiffTabViewController: NSViewController, NSTableViewDataSou
         summaryRow.spacing = 6
         summaryRow.translatesAutoresizingMaskIntoConstraints = false
 
-        // 4. Main Comparison Table inside Rounded Card
+        // 4. Main Split Comparison Table inside Rounded Card (Left | Center Status & Actions | Right)
         tableCard.translatesAutoresizingMaskIntoConstraints = false
 
-        let pathCol = NSTableColumn(identifier: ColID.path)
-        pathCol.title = L("相对路径", "Relative Path")
-        pathCol.width = 320
-        pathCol.minWidth = 180
-        pathCol.resizingMask = .autoresizingMask
+        let leftCol = NSTableColumn(identifier: ColID.leftSide)
+        leftCol.title = L("左侧目录", "Left Folder")
+        leftCol.width = 360
+        leftCol.minWidth = 180
+        leftCol.resizingMask = .userResizingMask
 
-        let leftCol = NSTableColumn(identifier: ColID.leftMeta)
-        leftCol.title = L("左侧", "Left")
-        leftCol.width = 165
-        leftCol.minWidth = 120
+        let centerCol = NSTableColumn(identifier: ColID.centerStatus)
+        centerCol.title = L("差异状态 & 快捷操作", "Status & Sync")
+        centerCol.width = 166
+        centerCol.minWidth = 152
+        centerCol.maxWidth = 190
+        centerCol.resizingMask = .userResizingMask
 
-        let statusCol = NSTableColumn(identifier: ColID.status)
-        statusCol.title = L("状态", "Status")
-        statusCol.width = 96
-        statusCol.minWidth = 84
+        let rightCol = NSTableColumn(identifier: ColID.rightSide)
+        rightCol.title = L("右侧目录", "Right Folder")
+        rightCol.width = 360
+        rightCol.minWidth = 180
+        rightCol.resizingMask = .userResizingMask
 
-        let rightCol = NSTableColumn(identifier: ColID.rightMeta)
-        rightCol.title = L("右侧", "Right")
-        rightCol.width = 165
-        rightCol.minWidth = 120
-
-        let actCol = NSTableColumn(identifier: ColID.actions)
-        actCol.title = L("快捷同步", "Quick Action")
-        actCol.width = 120
-        actCol.minWidth = 104
-
-        tableView.addTableColumn(pathCol)
         tableView.addTableColumn(leftCol)
-        tableView.addTableColumn(statusCol)
+        tableView.addTableColumn(centerCol)
         tableView.addTableColumn(rightCol)
-        tableView.addTableColumn(actCol)
-        tableView.rowHeight = 28
-        tableView.usesAlternatingRowBackgroundColors = true
+        tableView.rowHeight = 38
+        tableView.usesAlternatingRowBackgroundColors = false
+        tableView.gridStyleMask = [.solidVerticalGridLineMask, .solidHorizontalGridLineMask]
+        tableView.gridColor = NSColor.separatorColor.withAlphaComponent(0.28)
         tableView.backgroundColor = .clear
-        tableView.columnAutoresizingStyle = .firstColumnOnlyAutoresizingStyle
+        tableView.columnAutoresizingStyle = .noColumnAutoresizing
         tableView.dataSource = self
         tableView.delegate = self
         tableView.doubleAction = #selector(tableDoubleClicked)
@@ -272,6 +366,9 @@ final class DirectoryDiffTabViewController: NSViewController, NSTableViewDataSou
         tableCard.addSubview(scrollView)
         tableCard.addSubview(emptyStateLabel)
         tableCard.addSubview(pathFooter)
+        scanMotion.bindSpinner(spinner)
+        scanMotion.attachProgressBar(to: tableCard, edge: .top, height: 3)
+        scanMotion.attachAura(to: tableCard, height: 42)
 
         // 5. Bottom Sync Bar
         syncModePopup.controlSize = .small
@@ -309,7 +406,10 @@ final class DirectoryDiffTabViewController: NSViewController, NSTableViewDataSou
             pathRow.topAnchor.constraint(equalTo: view.topAnchor, constant: 12),
             pathRow.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 14),
             pathRow.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -14),
-            leftPathButton.widthAnchor.constraint(equalTo: rightPathButton.widthAnchor),
+            swapButton.widthAnchor.constraint(equalToConstant: 32),
+            swapButton.heightAnchor.constraint(equalToConstant: 28),
+            compareButton.heightAnchor.constraint(equalToConstant: 28),
+            leftPathContainer.widthAnchor.constraint(equalTo: rightPathContainer.widthAnchor),
 
             filterRow.topAnchor.constraint(equalTo: pathRow.bottomAnchor, constant: 10),
             filterRow.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 14),
@@ -342,11 +442,55 @@ final class DirectoryDiffTabViewController: NSViewController, NSTableViewDataSou
         ])
     }
 
+    private func resizeSplitColumns() {
+        let totalWidth = scrollView.contentView.bounds.width
+        guard totalWidth > 360 else { return }
+        let centerWidth: CGFloat = 166
+        let spacing: CGFloat = 6
+        let sideWidth = max(180, floor((totalWidth - centerWidth - spacing) * 0.5))
+        tableView.tableColumn(withIdentifier: ColID.leftSide)?.width = sideWidth
+        tableView.tableColumn(withIdentifier: ColID.centerStatus)?.width = centerWidth
+        tableView.tableColumn(withIdentifier: ColID.rightSide)?.width = sideWidth
+    }
+
     private func updatePathButtons() {
-        leftPathButton.title = L("左：", "L: ") + leftURL.lastPathComponent
-        leftPathButton.toolTip = leftURL.path
-        rightPathButton.title = L("右：", "R: ") + rightURL.lastPathComponent
-        rightPathButton.toolTip = rightURL.path
+        leftBreadcrumbBar.update(url: leftURL)
+        rightBreadcrumbBar.update(url: rightURL)
+        tableView.tableColumn(withIdentifier: ColID.leftSide)?.title = L("左侧：", "Left: ") + leftURL.lastPathComponent
+        tableView.tableColumn(withIdentifier: ColID.rightSide)?.title = L("右侧：", "Right: ") + rightURL.lastPathComponent
+    }
+
+    private func updateCompareButtonState() {
+        if isScanning {
+            compareButton.title = L("停止对比", "Stop")
+            compareButton.setSymbol("stop.fill")
+            compareButton.tone = .subtle
+            compareButton.isEnabled = true
+        } else if summary != nil {
+            compareButton.title = L("重新对比", "Recompare")
+            compareButton.setSymbol("arrow.clockwise")
+            compareButton.tone = .accent
+            compareButton.isEnabled = !isSyncing
+        } else {
+            compareButton.title = L("开始对比", "Start Compare")
+            compareButton.setSymbol("play.fill")
+            compareButton.tone = .accent
+            compareButton.isEnabled = !isSyncing
+        }
+    }
+
+    private func enterIdleState(message: String?) {
+        summary = nil
+        filteredEntries = []
+        tableView.reloadData()
+        pathFooter.setURL(nil)
+        scanMotion.cancelScan()
+        syncExecuteButton.isEnabled = false
+        summaryLabel.textColor = .secondaryLabelColor
+        summaryLabel.stringValue = message ?? L("已就绪：确认左右目录路径后，点击「开始对比」", "Ready: confirm Left & Right paths, then click Start Compare")
+        emptyStateLabel.stringValue = L("确认上方左右目录路径（可点击路径空白处直接输入）后，点击「开始对比」开始扫描差异", "Confirm Left & Right paths above (click path bar to type), then click Start Compare")
+        emptyStateLabel.isHidden = false
+        updateCompareButtonState()
     }
 
     private func updateSyncModeHint() {
@@ -354,27 +498,38 @@ final class DirectoryDiffTabViewController: NSViewController, NSTableViewDataSou
         syncHintLabel.stringValue = mode.detailDescription
     }
 
-    // MARK: - Comparison & Filtering
+    // MARK: - Comparison & Real-Time Streaming
 
     func runComparison() {
         scanTask?.cancel()
-        spinner.isHidden = false
-        spinner.startAnimation(nil)
-        compareButton.isEnabled = false
+        isScanning = true
+        scanMotion.beginScan(indeterminate: true)
+        updateCompareButtonState()
         syncExecuteButton.isEnabled = false
-        summaryLabel.stringValue = L("正在扫描并对比目录…", "Scanning & comparing directories…")
+        emptyStateLabel.isHidden = true
+        summaryLabel.textColor = .secondaryLabelColor
+        summaryLabel.stringValue = L("正在扫描左侧目录…", "Scanning left folder…")
 
         let l = leftURL
         let r = rightURL
         let opts = options
+        let onProgress: @Sendable (DirectoryDiffProgress) -> Void = { [weak self] progress in
+            guard let self else { return }
+            Task { @MainActor in
+                guard self.isScanning else { return }
+                self.handleLiveProgress(progress)
+            }
+        }
 
         scanTask = Task { [weak self] in
-            let result = await DirectoryDiffService.compare(leftRoot: l, rightRoot: r, options: opts)
+            let result = await DirectoryDiffService.compare(leftRoot: l, rightRoot: r, options: opts) { progress in
+                onProgress(progress)
+            }
             guard !Task.isCancelled, let self else { return }
+            self.isScanning = false
             self.summary = result
-            self.spinner.stopAnimation(nil)
-            self.spinner.isHidden = true
-            self.compareButton.isEnabled = true
+            self.scanMotion.finishScan()
+            self.updateCompareButtonState()
             self.syncExecuteButton.isEnabled = result.totalDiffCount > 0 && !self.isSyncing
 
             let ms = String(format: "%.2fs", result.elapsedSeconds)
@@ -395,13 +550,45 @@ final class DirectoryDiffTabViewController: NSViewController, NSTableViewDataSou
         }
     }
 
-    private func applyFilterAndReload() {
+    private func handleLiveProgress(_ progress: DirectoryDiffProgress) {
+        let tail = progress.currentPath.map { " · \($0)" } ?? ""
+        switch progress.phase {
+        case .scanningLeft:
+            scanMotion.updateProgress(fraction: nil)
+            summaryLabel.stringValue = L(
+                "正在扫描左侧（已发现 \(progress.leftScannedCount) 项）\(tail)",
+                "Scanning Left (\(progress.leftScannedCount) items)\(tail)"
+            )
+        case .scanningRight:
+            scanMotion.updateProgress(fraction: nil)
+            summaryLabel.stringValue = L(
+                "正在扫描右侧并实时比对（左 \(progress.leftScannedCount) · 右 \(progress.rightScannedCount)）\(tail)",
+                "Scanning Right & diffing live (L \(progress.leftScannedCount) · R \(progress.rightScannedCount))\(tail)"
+            )
+        case .comparing:
+            if progress.totalToCompare > 0 {
+                let frac = min(0.98, max(0.05, Double(progress.comparedCount) / Double(progress.totalToCompare)))
+                scanMotion.updateProgress(fraction: frac)
+            }
+            summaryLabel.stringValue = L(
+                "正在逐项比对差异（\(progress.comparedCount) / \(progress.totalToCompare)）\(tail)",
+                "Comparing items (\(progress.comparedCount) / \(progress.totalToCompare))\(tail)"
+            )
+        }
+        if let partial = progress.partialSummary {
+            self.summary = partial
+            self.applyFilterAndReload(preserveScroll: true)
+        }
+    }
+
+    private func applyFilterAndReload(preserveScroll: Bool = false) {
         guard let summary else {
             filteredEntries = []
             tableView.reloadData()
             return
         }
 
+        let prevScrollOrigin = scrollView.contentView.bounds.origin
         let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         filteredEntries = summary.entries.filter { entry in
             switch filterMode {
@@ -422,8 +609,8 @@ final class DirectoryDiffTabViewController: NSViewController, NSTableViewDataSou
             return true
         }
 
-        emptyStateLabel.isHidden = !filteredEntries.isEmpty
-        if filteredEntries.isEmpty {
+        emptyStateLabel.isHidden = !filteredEntries.isEmpty || isScanning
+        if filteredEntries.isEmpty && !isScanning {
             if summary.totalDiffCount == 0 && filterMode != .allIncludingSame {
                 emptyStateLabel.stringValue = L("两个目录没有任何差异，已完全一致", "No differences found — folders are identical")
             } else {
@@ -431,22 +618,52 @@ final class DirectoryDiffTabViewController: NSViewController, NSTableViewDataSou
             }
         }
         tableView.reloadData()
-        pathFooter.setURL(nil)
+        if preserveScroll {
+            scrollView.contentView.scroll(to: prevScrollOrigin)
+            scrollView.reflectScrolledClipView(scrollView.contentView)
+        } else {
+            pathFooter.setURL(nil)
+        }
     }
 
     // MARK: - Actions
 
     @objc private func compareAction() {
-        runComparison()
+        if isScanning {
+            stopComparison()
+        } else {
+            runComparison()
+        }
+    }
+
+    private func setLeftFolder(_ url: URL) {
+        let target = url.standardizedFileURL
+        guard target != leftURL else { return }
+        leftURL = target
+        stopComparison(silent: true)
+        updatePathButtons()
+        onDirectoriesChanged?(leftURL, rightURL)
+        enterIdleState(message: L("左侧目录已更新，点击「开始对比」开始扫描差异", "Left folder updated — click Start Compare to scan"))
+    }
+
+    private func setRightFolder(_ url: URL) {
+        let target = url.standardizedFileURL
+        guard target != rightURL else { return }
+        rightURL = target
+        stopComparison(silent: true)
+        updatePathButtons()
+        onDirectoriesChanged?(leftURL, rightURL)
+        enterIdleState(message: L("右侧目录已更新，点击「开始对比」开始扫描差异", "Right folder updated — click Start Compare to scan"))
     }
 
     @objc private func swapFoldersAction() {
         let oldLeft = leftURL
         leftURL = rightURL
         rightURL = oldLeft
+        stopComparison(silent: true)
         updatePathButtons()
         onDirectoriesChanged?(leftURL, rightURL)
-        runComparison()
+        enterIdleState(message: L("已互换左右目录，点击「开始对比」开始扫描差异", "Swapped Left & Right folders — click Start Compare to scan"))
     }
 
     @objc private func leftFolderMenuAction(_ sender: NSButton) {
@@ -494,18 +711,12 @@ final class DirectoryDiffTabViewController: NSViewController, NSTableViewDataSou
 
     @objc private func pickLeftOpenDir(_ sender: NSMenuItem) {
         guard let url = sender.representedObject as? URL else { return }
-        leftURL = url.standardizedFileURL
-        updatePathButtons()
-        onDirectoriesChanged?(leftURL, rightURL)
-        runComparison()
+        setLeftFolder(url)
     }
 
     @objc private func pickRightOpenDir(_ sender: NSMenuItem) {
         guard let url = sender.representedObject as? URL else { return }
-        rightURL = url.standardizedFileURL
-        updatePathButtons()
-        onDirectoriesChanged?(leftURL, rightURL)
-        runComparison()
+        setRightFolder(url)
     }
 
     private func chooseFolder(isLeft: Bool) {
@@ -518,13 +729,10 @@ final class DirectoryDiffTabViewController: NSViewController, NSTableViewDataSou
         let handler: (NSApplication.ModalResponse) -> Void = { [weak self] resp in
             guard resp == .OK, let url = panel.url, let self else { return }
             if isLeft {
-                self.leftURL = url.standardizedFileURL
+                self.setLeftFolder(url)
             } else {
-                self.rightURL = url.standardizedFileURL
+                self.setRightFolder(url)
             }
-            self.updatePathButtons()
-            self.onDirectoriesChanged?(self.leftURL, self.rightURL)
-            self.runComparison()
         }
         if let win = view.window {
             panel.beginSheetModal(for: win, completionHandler: handler)
@@ -542,7 +750,10 @@ final class DirectoryDiffTabViewController: NSViewController, NSTableViewDataSou
         options.compareContentHash = (hashCheckbox.state == .on)
         options.ignoreCommonNoise = (noiseCheckbox.state == .on)
         options.includeHiddenFiles = (hiddenCheckbox.state == .on)
-        runComparison()
+        if summary != nil || isScanning {
+            stopComparison(silent: true)
+            enterIdleState(message: L("对比选项已变更，点击「开始对比」按新选项扫描", "Options changed — click Start Compare to rescan"))
+        }
     }
 
     @objc private func syncModeChanged() {
@@ -624,8 +835,7 @@ final class DirectoryDiffTabViewController: NSViewController, NSTableViewDataSou
         isSyncing = true
         syncExecuteButton.isEnabled = false
         compareButton.isEnabled = false
-        spinner.isHidden = false
-        spinner.startAnimation(nil)
+        scanMotion.beginScan(indeterminate: true)
         summaryLabel.stringValue = L("正在同步 \(plan.operations.count) 项…", "Syncing \(plan.operations.count) item(s)…")
 
         Task { [weak self] in
@@ -700,7 +910,7 @@ final class DirectoryDiffTabViewController: NSViewController, NSTableViewDataSou
         menu.autoenablesItems = false
 
         if !entry.isDirectory, entry.leftURL != nil, entry.rightURL != nil {
-            let diffItem = NSMenuItem(title: L("并排查看文件差异…", "Compare Files Side-by-Side…"), action: #selector(ctxDiff(_:)), keyEquivalent: "")
+            let diffItem = NSMenuItem(title: L("查看文件 Git Diff / 并排差异…", "Compare Files (Git Diff / Side-by-Side)…"), action: #selector(ctxDiff(_:)), keyEquivalent: "")
             diffItem.target = self
             diffItem.representedObject = entry
             menu.addItem(diffItem)
@@ -763,7 +973,13 @@ final class DirectoryDiffTabViewController: NSViewController, NSTableViewDataSou
     }
 
     @objc private func settingsDidChange() {
-        compareButton.title = L("重新对比", "Compare")
+        leftSideLabel.stringValue = L("左", "L")
+        rightSideLabel.stringValue = L("右", "R")
+        leftPickerButton.toolTip = L("选择文件夹或工作区已打开的目录", "Choose Folder or Open Workspace Folder")
+        rightPickerButton.toolTip = L("选择文件夹或工作区已打开的目录", "Choose Folder or Open Workspace Folder")
+        leftBreadcrumbBar.refreshLocalization()
+        rightBreadcrumbBar.refreshLocalization()
+        updateCompareButtonState()
         hashCheckbox.title = L("内容校验 (SHA-256)", "Content Hash")
         noiseCheckbox.title = L("忽略 .git / node_modules", "Ignore .git / node_modules")
         hiddenCheckbox.title = L("含隐藏文件", "Hidden Files")
@@ -783,6 +999,14 @@ final class DirectoryDiffTabViewController: NSViewController, NSTableViewDataSou
         filteredEntries.count
     }
 
+    func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
+        let rv = SplitDiffRowView()
+        if filteredEntries.indices.contains(row) {
+            rv.status = filteredEntries[row].status
+        }
+        return rv
+    }
+
     func tableViewSelectionDidChange(_ notification: Notification) {
         let row = tableView.selectedRow
         guard filteredEntries.indices.contains(row) else {
@@ -798,37 +1022,28 @@ final class DirectoryDiffTabViewController: NSViewController, NSTableViewDataSou
         let entry = filteredEntries[row]
 
         switch id {
-        case ColID.path:
-            let cell = (tableView.makeView(withIdentifier: id, owner: self) as? DiffPathCellView) ?? {
-                let v = DiffPathCellView()
+        case ColID.leftSide:
+            let cell = (tableView.makeView(withIdentifier: id, owner: self) as? DiffSplitSideCellView) ?? {
+                let v = DiffSplitSideCellView()
                 v.identifier = id
                 return v
             }()
-            let symbol = entry.isDirectory ? "folder.fill" : "doc.text"
-            cell.iconView.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
-            cell.iconView.contentTintColor = entry.isDirectory ? .controlAccentColor : .secondaryLabelColor
-            cell.pathLabel.stringValue = entry.relativePath
-            cell.toolTip = entry.relativePath
+            cell.configure(
+                exists: entry.leftURL != nil,
+                relativePath: entry.relativePath,
+                isDirectory: entry.leftIsDirectory,
+                size: entry.leftSize,
+                date: entry.leftModified,
+                highlightColor: sideTintColor(for: entry.status, isLeft: true),
+                byteFormatter: Self.byteFormatter,
+                dateFormatter: Self.dateFormatter
+            )
+            cell.toolTip = entry.leftURL?.path ?? L("左侧不存在此项", "Missing on Left")
             return cell
 
-        case ColID.leftMeta:
-            return makeMetaCell(tableView: tableView, id: id, size: entry.leftSize, date: entry.leftModified, isDir: entry.isDirectory, exists: entry.leftURL != nil)
-
-        case ColID.rightMeta:
-            return makeMetaCell(tableView: tableView, id: id, size: entry.rightSize, date: entry.rightModified, isDir: entry.isDirectory, exists: entry.rightURL != nil)
-
-        case ColID.status:
-            let cell = (tableView.makeView(withIdentifier: id, owner: self) as? SpaceStatusBadgeCell) ?? {
-                let v = SpaceStatusBadgeCell()
-                v.identifier = id
-                return v
-            }()
-            cell.configure(text: entry.status.badgeText, color: badgeColor(for: entry.status), tooltip: nil)
-            return cell
-
-        case ColID.actions:
-            let cell = (tableView.makeView(withIdentifier: id, owner: self) as? DiffQuickActionsCellView) ?? {
-                let v = DiffQuickActionsCellView()
+        case ColID.centerStatus:
+            let cell = (tableView.makeView(withIdentifier: id, owner: self) as? DiffCenterStatusCellView) ?? {
+                let v = DiffCenterStatusCellView()
                 v.identifier = id
                 v.toRightButton.target = self
                 v.toRightButton.action = #selector(inlineCopyToRightClicked(_:))
@@ -838,9 +1053,32 @@ final class DirectoryDiffTabViewController: NSViewController, NSTableViewDataSou
                 v.diffButton.action = #selector(inlineDiffClicked(_:))
                 return v
             }()
-            cell.toRightButton.isHidden = (entry.leftURL == nil || entry.status == .same)
-            cell.toLeftButton.isHidden = (entry.rightURL == nil || entry.status == .same)
-            cell.diffButton.isHidden = (entry.isDirectory || entry.leftURL == nil || entry.rightURL == nil)
+            cell.configure(
+                badgeText: entry.status.badgeText,
+                badgeColor: badgeColor(for: entry.status),
+                canCopyToRight: entry.leftURL != nil && entry.status != .same,
+                canCopyToLeft: entry.rightURL != nil && entry.status != .same,
+                canDiff: !entry.isDirectory && entry.leftURL != nil && entry.rightURL != nil
+            )
+            return cell
+
+        case ColID.rightSide:
+            let cell = (tableView.makeView(withIdentifier: id, owner: self) as? DiffSplitSideCellView) ?? {
+                let v = DiffSplitSideCellView()
+                v.identifier = id
+                return v
+            }()
+            cell.configure(
+                exists: entry.rightURL != nil,
+                relativePath: entry.relativePath,
+                isDirectory: entry.rightIsDirectory,
+                size: entry.rightSize,
+                date: entry.rightModified,
+                highlightColor: sideTintColor(for: entry.status, isLeft: false),
+                byteFormatter: Self.byteFormatter,
+                dateFormatter: Self.dateFormatter
+            )
+            cell.toolTip = entry.rightURL?.path ?? L("右侧不存在此项", "Missing on Right")
             return cell
 
         default:
@@ -848,34 +1086,21 @@ final class DirectoryDiffTabViewController: NSViewController, NSTableViewDataSou
         }
     }
 
-    private func makeMetaCell(tableView: NSTableView, id: NSUserInterfaceItemIdentifier, size: Int64?, date: Date?, isDir: Bool, exists: Bool) -> NSView {
-        let cell = (tableView.makeView(withIdentifier: id, owner: self) as? NSTableCellView) ?? {
-            let v = NSTableCellView()
-            v.identifier = id
-            let tf = NSTextField(labelWithString: "")
-            tf.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
-            tf.lineBreakMode = .byTruncatingTail
-            tf.translatesAutoresizingMaskIntoConstraints = false
-            v.textField = tf
-            v.addSubview(tf)
-            NSLayoutConstraint.activate([
-                tf.leadingAnchor.constraint(equalTo: v.leadingAnchor, constant: 4),
-                tf.trailingAnchor.constraint(equalTo: v.trailingAnchor, constant: -4),
-                tf.centerYAnchor.constraint(equalTo: v.centerYAnchor)
-            ])
-            return v
-        }()
-
-        if !exists {
-            cell.textField?.stringValue = "—"
-            cell.textField?.textColor = .tertiaryLabelColor
-        } else {
-            let sizePart = isDir ? L("文件夹", "Folder") : Self.byteFormatter.string(fromByteCount: size ?? 0)
-            let datePart = date.map { Self.dateFormatter.string(from: $0) } ?? ""
-            cell.textField?.stringValue = datePart.isEmpty ? sizePart : "\(sizePart) · \(datePart)"
-            cell.textField?.textColor = .secondaryLabelColor
+    private func sideTintColor(for status: DiffEntryStatus, isLeft: Bool) -> NSColor? {
+        switch status {
+        case .leftOnly:
+            return isLeft ? NSColor.systemBlue.withAlphaComponent(0.08) : nil
+        case .rightOnly:
+            return isLeft ? nil : NSColor.systemPurple.withAlphaComponent(0.08)
+        case .leftNewer:
+            return isLeft ? NSColor.systemGreen.withAlphaComponent(0.09) : NSColor.systemOrange.withAlphaComponent(0.06)
+        case .rightNewer:
+            return isLeft ? NSColor.systemOrange.withAlphaComponent(0.06) : NSColor.systemGreen.withAlphaComponent(0.09)
+        case .different:
+            return NSColor.systemRed.withAlphaComponent(0.07)
+        case .same:
+            return nil
         }
-        return cell
     }
 
     private func badgeColor(for status: DiffEntryStatus) -> NSColor {
@@ -890,80 +1115,177 @@ final class DirectoryDiffTabViewController: NSViewController, NSTableViewDataSou
     }
 }
 
-// MARK: - Table Cell Subviews
+// MARK: - Split Table Row & Cell Subviews
+
+private final class SplitDiffRowView: NSTableRowView {
+    var status: DiffEntryStatus = .same
+
+    override func drawBackground(in dirtyRect: NSRect) {
+        if isSelected {
+            super.drawBackground(in: dirtyRect)
+            return
+        }
+        // Subtle zebra tint for identical rows; differences get side-specific cell tints
+        if status == .same {
+            NSColor.clear.setFill()
+            bounds.fill()
+        }
+    }
+}
 
 @MainActor
-private final class DiffPathCellView: NSTableCellView {
-    let iconView = NSImageView()
-    let pathLabel = NSTextField(labelWithString: "")
+private final class DiffSplitSideCellView: NSTableCellView {
+    private let iconView = NSImageView()
+    private let pathLabel = NSTextField(labelWithString: "")
+    private let metaLabel = NSTextField(labelWithString: "")
+    private let missingLabel = NSTextField(labelWithString: "—")
+    private let contentStack = NSStackView()
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
-        iconView.translatesAutoresizingMaskIntoConstraints = false
-        iconView.widthAnchor.constraint(equalToConstant: 14).isActive = true
-        iconView.heightAnchor.constraint(equalToConstant: 14).isActive = true
+        wantsLayer = true
 
-        pathLabel.font = .systemFont(ofSize: 12, weight: .regular)
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        iconView.widthAnchor.constraint(equalToConstant: 16).isActive = true
+        iconView.heightAnchor.constraint(equalToConstant: 16).isActive = true
+
+        pathLabel.font = .systemFont(ofSize: 12, weight: .medium)
         pathLabel.textColor = .labelColor
         pathLabel.lineBreakMode = .byTruncatingMiddle
 
-        let row = NSStackView(views: [iconView, pathLabel])
-        row.orientation = .horizontal
-        row.alignment = .centerY
-        row.spacing = 6
-        row.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(row)
+        metaLabel.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
+        metaLabel.textColor = .secondaryLabelColor
+        metaLabel.lineBreakMode = .byTruncatingTail
+
+        let textStack = NSStackView(views: [pathLabel, metaLabel])
+        textStack.orientation = .vertical
+        textStack.alignment = .leading
+        textStack.spacing = 1
+        textStack.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        contentStack.orientation = .horizontal
+        contentStack.alignment = .centerY
+        contentStack.spacing = 7
+        contentStack.translatesAutoresizingMaskIntoConstraints = false
+        contentStack.addArrangedSubview(iconView)
+        contentStack.addArrangedSubview(textStack)
+        addSubview(contentStack)
+
+        missingLabel.font = .systemFont(ofSize: 12, weight: .regular)
+        missingLabel.textColor = .tertiaryLabelColor
+        missingLabel.alignment = .center
+        missingLabel.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(missingLabel)
 
         NSLayoutConstraint.activate([
-            row.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
-            row.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
-            row.centerYAnchor.constraint(equalTo: centerYAnchor)
+            contentStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
+            contentStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
+            contentStack.centerYAnchor.constraint(equalTo: centerYAnchor),
+
+            missingLabel.centerXAnchor.constraint(equalTo: centerXAnchor),
+            missingLabel.centerYAnchor.constraint(equalTo: centerYAnchor)
         ])
     }
 
     required init?(coder: NSCoder) { nil }
+
+    func configure(
+        exists: Bool,
+        relativePath: String,
+        isDirectory: Bool,
+        size: Int64?,
+        date: Date?,
+        highlightColor: NSColor?,
+        byteFormatter: ByteCountFormatter,
+        dateFormatter: DateFormatter
+    ) {
+        layer?.backgroundColor = highlightColor?.cgColor ?? NSColor.clear.cgColor
+        contentStack.isHidden = !exists
+        missingLabel.isHidden = exists
+        guard exists else { return }
+
+        let symbol = isDirectory ? "folder.fill" : "doc.text"
+        iconView.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+        iconView.contentTintColor = isDirectory ? .controlAccentColor : .secondaryLabelColor
+        pathLabel.stringValue = relativePath
+        let sizePart = isDirectory ? L("文件夹", "Folder") : byteFormatter.string(fromByteCount: size ?? 0)
+        let datePart = date.map { dateFormatter.string(from: $0) } ?? ""
+        metaLabel.stringValue = datePart.isEmpty ? sizePart : "\(sizePart) · \(datePart)"
+    }
 }
 
 @MainActor
-private final class DiffQuickActionsCellView: NSTableCellView {
+private final class DiffCenterStatusCellView: NSTableCellView {
+    private let badgePill = NSView()
+    private let badgeLabel = NSTextField(labelWithString: "")
     let toRightButton = NSButton()
     let toLeftButton = NSButton()
     let diffButton = NSButton()
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
-        let cfg = NSImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
 
-        toRightButton.image = NSImage(systemSymbolName: "arrow.right.circle", accessibilityDescription: L("复制到右侧", "Copy to Right"))?.withSymbolConfiguration(cfg)
+        badgePill.wantsLayer = true
+        badgePill.layer?.cornerRadius = 5
+        badgePill.layer?.cornerCurve = .continuous
+        badgePill.translatesAutoresizingMaskIntoConstraints = false
+
+        badgeLabel.font = .systemFont(ofSize: 10.5, weight: .semibold)
+        badgeLabel.alignment = .center
+        badgeLabel.translatesAutoresizingMaskIntoConstraints = false
+        badgePill.addSubview(badgeLabel)
+
+        let cfg = NSImage.SymbolConfiguration(pointSize: 11.5, weight: .semibold)
+
+        toRightButton.image = NSImage(systemSymbolName: "arrow.right.circle.fill", accessibilityDescription: L("复制到右侧", "Copy to Right"))?.withSymbolConfiguration(cfg)
         toRightButton.bezelStyle = .inline
         toRightButton.isBordered = false
         toRightButton.contentTintColor = .controlAccentColor
         toRightButton.toolTip = L("复制到右侧 (→)", "Copy to Right (→)")
 
-        toLeftButton.image = NSImage(systemSymbolName: "arrow.left.circle", accessibilityDescription: L("复制到左侧", "Copy to Left"))?.withSymbolConfiguration(cfg)
+        toLeftButton.image = NSImage(systemSymbolName: "arrow.left.circle.fill", accessibilityDescription: L("复制到左侧", "Copy to Left"))?.withSymbolConfiguration(cfg)
         toLeftButton.bezelStyle = .inline
         toLeftButton.isBordered = false
         toLeftButton.contentTintColor = .systemOrange
         toLeftButton.toolTip = L("复制到左侧 (←)", "Copy to Left (←)")
 
-        diffButton.image = NSImage(systemSymbolName: "doc.text.magnifyingglass", accessibilityDescription: L("查看差异", "Diff"))?.withSymbolConfiguration(cfg)
+        diffButton.image = NSImage(systemSymbolName: "doc.text.magnifyingglass", accessibilityDescription: L("查看 Git Diff", "Git Diff"))?.withSymbolConfiguration(cfg)
         diffButton.bezelStyle = .inline
         diffButton.isBordered = false
         diffButton.contentTintColor = .secondaryLabelColor
-        diffButton.toolTip = L("并排查看文件内容差异", "Compare File Contents Side-by-Side")
+        diffButton.toolTip = L("查看文件 Git Diff / 并排差异", "Compare File Contents (Git Diff)")
 
-        let row = NSStackView(views: [toRightButton, toLeftButton, diffButton])
-        row.orientation = .horizontal
-        row.alignment = .centerY
-        row.spacing = 6
-        row.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(row)
+        let actionsStack = NSStackView(views: [toRightButton, diffButton, toLeftButton])
+        actionsStack.orientation = .horizontal
+        actionsStack.alignment = .centerY
+        actionsStack.spacing = 6
+
+        let stack = NSStackView(views: [badgePill, actionsStack])
+        stack.orientation = .vertical
+        stack.alignment = .centerX
+        stack.spacing = 2
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(stack)
 
         NSLayoutConstraint.activate([
-            row.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
-            row.centerYAnchor.constraint(equalTo: centerYAnchor)
+            badgeLabel.topAnchor.constraint(equalTo: badgePill.topAnchor, constant: 1.5),
+            badgeLabel.bottomAnchor.constraint(equalTo: badgePill.bottomAnchor, constant: -1.5),
+            badgeLabel.leadingAnchor.constraint(equalTo: badgePill.leadingAnchor, constant: 6),
+            badgeLabel.trailingAnchor.constraint(equalTo: badgePill.trailingAnchor, constant: -6),
+
+            stack.centerXAnchor.constraint(equalTo: centerXAnchor),
+            stack.centerYAnchor.constraint(equalTo: centerYAnchor)
         ])
     }
 
     required init?(coder: NSCoder) { nil }
+
+    func configure(badgeText: String, badgeColor: NSColor, canCopyToRight: Bool, canCopyToLeft: Bool, canDiff: Bool) {
+        badgeLabel.stringValue = badgeText
+        badgeLabel.textColor = badgeColor
+        badgePill.layer?.backgroundColor = badgeColor.withAlphaComponent(0.14).cgColor
+        toRightButton.isHidden = !canCopyToRight
+        toLeftButton.isHidden = !canCopyToLeft
+        diffButton.isHidden = !canDiff
+    }
 }

@@ -882,6 +882,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     @objc private func appearanceChanged() {
         let index = appearancePopup.indexOfSelectedItem
         guard AppAppearance.allCases.indices.contains(index) else { return }
+        AppearanceTransitionAnimator.setNextOrigin(NSEvent.mouseLocation)
         AppSettings.shared.appearance = AppAppearance.allCases[index]
     }
 

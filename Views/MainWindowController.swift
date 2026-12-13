@@ -14,14 +14,19 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
     private let titleLabel = NSTextField(labelWithString: "Finder X")
     private var layoutToolbarItem: NSMenuToolbarItem?
     private var hiddenToolbarItem: NSToolbarItem?
+    private var copyPathToolbarItem: NSToolbarItem?
+    private var copyPathResetWorkItem: DispatchWorkItem?
     private var languageToolbarItem: NSToolbarItem?
     private var appearanceToolbarItem: NSToolbarItem?
+    private let fileShelfBadgeButton = FileShelfBadgeButton()
+    private var fileShelfToolbarItem: NSToolbarItem?
 
     private enum ToolbarID {
         static let inspector = NSToolbarItem.Identifier("inspector")
         static let toggleSidebar = NSToolbarItem.Identifier("toggleSidebar")
         static let navHistory = NSToolbarItem.Identifier("navHistory")
         static let activeTitle = NSToolbarItem.Identifier("activeTitle")
+        static let fileShelf = NSToolbarItem.Identifier("fileShelf")
         static let toggleHiddenGlobal = NSToolbarItem.Identifier("toggleHiddenGlobal")
         static let copyPath = NSToolbarItem.Identifier("copyPath")
         static let openTerminal = NSToolbarItem.Identifier("openTerminal")
@@ -193,7 +198,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
     }
 
     private func setupToolbar() {
-        let toolbar = NSToolbar(identifier: "FinderXToolbarV6")
+        let toolbar = NSToolbar(identifier: "FinderXToolbarV7")
         toolbar.delegate = self
         toolbar.displayMode = .iconOnly
         toolbar.allowsUserCustomization = true
@@ -222,6 +227,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         updateLanguageToolbarItem()
         updateAppearanceToolbarItem()
         updateGlobalHiddenToolbarIcon()
+        fileShelfToolbarItem?.label = L("文件暂存架", "File Shelf")
+        fileShelfBadgeButton.refreshState()
     }
 
     private func updateAppearanceToolbarItem() {
@@ -254,6 +261,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
             ToolbarID.navHistory,
             ToolbarID.activeTitle,
             .flexibleSpace,
+            ToolbarID.fileShelf,
+            .space,
             ToolbarID.newFolder,
             ToolbarID.copyPath,
             ToolbarID.trashSelected,
@@ -279,7 +288,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         if #available(macOS 26, *) {
             item.isBordered = itemIdentifier != ToolbarID.activeTitle
         }
-        if itemIdentifier == ToolbarID.navHistory || itemIdentifier == ToolbarID.spotlightSearch {
+        if itemIdentifier == ToolbarID.navHistory || itemIdentifier == ToolbarID.spotlightSearch || itemIdentifier == ToolbarID.fileShelf {
             item.visibilityPriority = .high
         }
         return item
@@ -301,6 +310,16 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         case ToolbarID.activeTitle:
             return WindowChromeHelper.makeTitleToolbarItem(id: itemIdentifier, label: titleLabel, maxWidth: 190)
 
+        case ToolbarID.fileShelf:
+            let item = NSToolbarItem(itemIdentifier: itemIdentifier)
+            item.label = L("文件暂存架", "File Shelf")
+            item.paletteLabel = item.label
+            fileShelfBadgeButton.onToggle = { FileShelfController.shared.toggle() }
+            fileShelfBadgeButton.refreshState()
+            item.view = fileShelfBadgeButton
+            fileShelfToolbarItem = item
+            return item
+
         case ToolbarID.toggleHiddenGlobal:
             let item = NSToolbarItem(itemIdentifier: itemIdentifier)
             item.label = L("隐藏文件", "Hidden Files")
@@ -311,11 +330,13 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
             return item
 
         case ToolbarID.copyPath:
-            return WindowChromeHelper.makeButtonToolbarItem(
+            let item = WindowChromeHelper.makeButtonToolbarItem(
                 id: itemIdentifier, label: L("复制路径", "Copy Path"),
                 toolTip: L("复制选中项或当前目录路径 (⌥⌘C)", "Copy Selected or Current Path (⌥⌘C)"),
                 symbol: "link", target: self, action: #selector(copyPathAction)
             )
+            copyPathToolbarItem = item
+            return item
 
         case ToolbarID.openTerminal:
             return WindowChromeHelper.makeButtonToolbarItem(
@@ -429,6 +450,18 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         let selected = pane.selectedFileItems()
         let urls = selected.isEmpty ? [pane.currentDirectory] : selected.map { $0.url }
         pane.copyPaths(urls, namesOnly: false)
+        flashCopyPathFeedback()
+    }
+
+    private func flashCopyPathFeedback() {
+        guard let item = copyPathToolbarItem else { return }
+        copyPathResetWorkItem?.cancel()
+        item.image = NSImage(systemSymbolName: "checkmark", accessibilityDescription: L("已复制路径", "Path Copied"))
+        let reset = DispatchWorkItem { [weak self] in
+            self?.copyPathToolbarItem?.image = NSImage(systemSymbolName: "link", accessibilityDescription: L("复制路径", "Copy Path"))
+        }
+        copyPathResetWorkItem = reset
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0, execute: reset)
     }
 
     @objc func newFolderAction() {
@@ -492,6 +525,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
     }
 
     @objc private func toggleAppearanceAction() {
+        AppearanceTransitionAnimator.setNextOrigin(NSEvent.mouseLocation)
         switch AppSettings.shared.appearance {
         case .system:
             AppSettings.shared.appearance = .light

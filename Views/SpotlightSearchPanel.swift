@@ -11,6 +11,43 @@ struct SearchScopeOption {
 private final class SpotlightResultsTableView: NSTableView {
     var tagColorForRow: ((Int) -> NSColor?)?
 
+    private var hoveredRow: Int = -1 {
+        didSet {
+            guard oldValue != hoveredRow else { return }
+            if oldValue >= 0, oldValue < numberOfRows { setNeedsDisplay(rect(ofRow: oldValue)) }
+            if hoveredRow >= 0, hoveredRow < numberOfRows { setNeedsDisplay(rect(ofRow: hoveredRow)) }
+        }
+    }
+    private var hoverTrackingArea: NSTrackingArea?
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = hoverTrackingArea { removeTrackingArea(existing) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        hoverTrackingArea = area
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        let r = row(at: pt)
+        hoveredRow = (r >= 0 && r < numberOfRows) ? r : -1
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        hoveredRow = -1
+    }
+
+    override func reloadData() {
+        hoveredRow = -1
+        super.reloadData()
+    }
+
     override func drawBackground(inClipRect clipRect: NSRect) {
         super.drawBackground(inClipRect: clipRect)
         let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
@@ -22,14 +59,22 @@ private final class SpotlightResultsTableView: NSTableView {
         guard visibleRows.location != NSNotFound else { return }
         for row in visibleRows.location..<NSMaxRange(visibleRows) {
             if selectedRowIndexes.contains(row) { continue }
-            let pillRect = rect(ofRow: row).insetBy(dx: 8, dy: 1)
+            let pillRect = rect(ofRow: row).insetBy(dx: 4, dy: 1)
             guard pillRect.intersects(clipRect), pillRect.width > 0, pillRect.height > 0 else { continue }
+            let path = NSBezierPath(roundedRect: pillRect, xRadius: 6, yRadius: 6)
             if let tagColor = tagColorForRow?(row) {
-                tagColor.withAlphaComponent(isDark ? 0.14 : 0.10).setFill()
-                NSBezierPath(roundedRect: pillRect, xRadius: 6, yRadius: 6).fill()
+                let alpha: CGFloat = (row == hoveredRow) ? (isDark ? 0.22 : 0.16) : (isDark ? 0.14 : 0.10)
+                tagColor.withAlphaComponent(alpha).setFill()
+                path.fill()
+            } else if row == hoveredRow {
+                let hoverFill = isDark
+                    ? NSColor.white.withAlphaComponent(isLiquidGlass ? 0.10 : 0.085)
+                    : NSColor.black.withAlphaComponent(isLiquidGlass ? 0.055 : 0.06)
+                hoverFill.setFill()
+                path.fill()
             } else if !row.isMultiple(of: 2) {
                 zebraColor.setFill()
-                NSBezierPath(roundedRect: pillRect, xRadius: 6, yRadius: 6).fill()
+                path.fill()
             }
         }
     }
@@ -59,7 +104,7 @@ final class SpotlightSearchPanel: NSPanel,
     private var hasMoreResults = false
     private var unreadableFolders = 0
 
-    private let backdrop = GlassSurfaceView()
+    private let backdrop = GlassSurfaceView(role: .floatingPanel, cornerRadius: 0)
     private let searchField = FinderSearchField(style: .hero)
     private let scopePopup = NSPopUpButton()
     private let nameCheck = NSButton(checkboxWithTitle: "名称", target: nil, action: nil)
@@ -165,6 +210,7 @@ final class SpotlightSearchPanel: NSPanel,
         }
 
         makeKeyAndOrderFront(nil)
+        FinderMotion.presentPanelSpring(backdrop, scaleFrom: 0.97, yOffset: 6)
         makeFirstResponder(searchField)
         searchField.selectText(nil)
         monitorOutsideClicks()
@@ -253,8 +299,7 @@ final class SpotlightSearchPanel: NSPanel,
         emptyLabel.textColor = .secondaryLabelColor
         emptyLabel.alignment = .center
 
-        let topDivider = NSBox()
-        topDivider.boxType = .separator
+        let topDivider = SoftSeparatorView(axis: .horizontal)
 
         // Results Table
         let cols: [(String, CGFloat, CGFloat)] = [
@@ -309,19 +354,20 @@ final class SpotlightSearchPanel: NSPanel,
         moreButton.isHidden = true
         let footer = NSStackView(views: [scanButton, moreButton])
         footer.spacing = 8
+        let content = backdrop.contentContainer
         for view in [searchField, scopePopup, filters, statusLabel, topDivider, scrollView, emptyLabel, footer] {
             view.translatesAutoresizingMaskIntoConstraints = false
-            backdrop.addSubview(view)
+            content.addSubview(view)
         }
         let titlebarGuide = contentLayoutGuide as? NSLayoutGuide
 
         NSLayoutConstraint.activate([
-            searchField.topAnchor.constraint(equalTo: titlebarGuide?.topAnchor ?? backdrop.safeAreaLayoutGuide.topAnchor, constant: 12),
-            searchField.leadingAnchor.constraint(equalTo: backdrop.leadingAnchor, constant: 20),
+            searchField.topAnchor.constraint(equalTo: titlebarGuide?.topAnchor ?? content.safeAreaLayoutGuide.topAnchor, constant: 12),
+            searchField.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 20),
             searchField.trailingAnchor.constraint(equalTo: scopePopup.leadingAnchor, constant: -10),
 
             scopePopup.centerYAnchor.constraint(equalTo: searchField.centerYAnchor),
-            scopePopup.trailingAnchor.constraint(equalTo: backdrop.trailingAnchor, constant: -20),
+            scopePopup.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -20),
             scopePopup.widthAnchor.constraint(lessThanOrEqualToConstant: 220),
 
             filters.topAnchor.constraint(equalTo: searchField.bottomAnchor, constant: 10),
@@ -331,16 +377,16 @@ final class SpotlightSearchPanel: NSPanel,
             statusLabel.trailingAnchor.constraint(equalTo: scopePopup.trailingAnchor),
 
             topDivider.topAnchor.constraint(equalTo: filters.bottomAnchor, constant: 10),
-            topDivider.leadingAnchor.constraint(equalTo: backdrop.leadingAnchor),
-            topDivider.trailingAnchor.constraint(equalTo: backdrop.trailingAnchor),
+            topDivider.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            topDivider.trailingAnchor.constraint(equalTo: content.trailingAnchor),
             topDivider.heightAnchor.constraint(equalToConstant: 1),
 
             scrollView.topAnchor.constraint(equalTo: topDivider.bottomAnchor),
-            scrollView.leadingAnchor.constraint(equalTo: backdrop.leadingAnchor),
-            scrollView.trailingAnchor.constraint(equalTo: backdrop.trailingAnchor),
+            scrollView.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            scrollView.trailingAnchor.constraint(equalTo: content.trailingAnchor),
             scrollView.bottomAnchor.constraint(equalTo: footer.topAnchor, constant: -6),
             footer.leadingAnchor.constraint(equalTo: searchField.leadingAnchor),
-            footer.bottomAnchor.constraint(equalTo: backdrop.bottomAnchor, constant: -8),
+            footer.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -8),
 
             emptyLabel.centerXAnchor.constraint(equalTo: scrollView.centerXAnchor),
             emptyLabel.centerYAnchor.constraint(equalTo: scrollView.centerYAnchor)
@@ -706,6 +752,10 @@ final class SpotlightSearchPanel: NSPanel,
 
     func numberOfRows(in tableView: NSTableView) -> Int {
         results.count
+    }
+
+    func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
+        GlassListRowView()
     }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {

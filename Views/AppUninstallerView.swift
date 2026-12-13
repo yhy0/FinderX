@@ -27,7 +27,8 @@ final class AppUninstallerView: NSView, NSTableViewDataSource, NSTableViewDelega
     private let assocTable = NSTableView()
     private let pathFooterBar = SpacePathFooterBar()
     private let rightEmptyLabel = NSTextField(wrappingLabelWithString: "")
-    private let loadingLabel = NSTextField(labelWithString: "")
+    private let loadingOverlay = ScanProgressOverlayView()
+    private let scanMotion = ScanMotionController()
 
     private var allApps: [InstalledAppInfo] = []
     private var visibleApps: [InstalledAppInfo] = []
@@ -71,31 +72,37 @@ final class AppUninstallerView: NSView, NSTableViewDataSource, NSTableViewDelega
         scanControl?.cancel()
         let control = FileOperationCancellation()
         scanControl = control
-        if visibleApps.isEmpty {
-            loadingLabel.stringValue = L("正在读取已安装应用…", "Reading installed apps…")
-            loadingLabel.isHidden = false
-        }
+        scanMotion.beginScan(
+            indeterminate: true,
+            emptyMessage: L("正在读取已安装应用…", "Reading installed apps…"),
+            showEmptyOverlay: visibleApps.isEmpty
+        )
         updateAppsColumnHeader(done: 0, total: 0, scanning: true)
         let startedAt = ProcessInfo.processInfo.systemUptime
         let startMemMB = DebugLog.isEnabled ? DebugLog.currentFootprintMB() : 0
         AppUninstallerScanner.scanInstalledApps(control: control, progress: { [weak self] done, total, partialApps in
             guard let self, self.scanControl === control else { return }
             self.updateAppsColumnHeader(done: done, total: total, scanning: true)
+            let frac: Double? = total > 0 ? min(0.98, max(0.05, Double(done) / Double(total))) : nil
             if !partialApps.isEmpty {
-                self.loadingLabel.isHidden = true
+                self.scanMotion.hideEmptyOverlay()
+                self.scanMotion.updateProgress(fraction: frac)
                 self.allApps = partialApps
                 self.applyFilter(preservingSelection: true)
                 if let pending = self.pendingFocusAppURL {
                     self.selectApp(at: pending)
                 }
             } else {
-                self.loadingLabel.stringValue = L("正在分析应用关联目录… (\(done)/\(total))", "Analyzing app leftovers… (\(done)/\(total))")
+                self.scanMotion.updateProgress(
+                    fraction: frac,
+                    emptyMessage: L("正在分析应用关联目录… (\(done)/\(total))", "Analyzing app leftovers… (\(done)/\(total))")
+                )
             }
         }, completion: { [weak self] apps in
             guard let self, self.scanControl === control else { return }
             self.scanControl = nil
             self.hasLoadedOnce = true
-            self.loadingLabel.isHidden = true
+            self.scanMotion.finishScan()
             self.allApps = apps
             if DebugLog.isEnabled {
                 let elapsedMs = Int((ProcessInfo.processInfo.systemUptime - startedAt) * 1000)
@@ -130,7 +137,7 @@ final class AppUninstallerView: NSView, NSTableViewDataSource, NSTableViewDelega
     func stopScan() {
         scanControl?.cancel()
         scanControl = nil
-        loadingLabel.isHidden = true
+        scanMotion.cancelScan()
         updateAppsColumnHeader(done: allApps.count, total: allApps.count, scanning: false)
     }
 
@@ -334,22 +341,22 @@ final class AppUninstallerView: NSView, NSTableViewDataSource, NSTableViewDelega
         leftScroll.borderType = .noBorder
         leftScroll.translatesAutoresizingMaskIntoConstraints = false
 
-        loadingLabel.font = .systemFont(ofSize: 11.5, weight: .medium)
-        loadingLabel.textColor = .secondaryLabelColor
-        loadingLabel.alignment = .center
-        loadingLabel.isHidden = true
-        loadingLabel.translatesAutoresizingMaskIntoConstraints = false
+        loadingOverlay.isHidden = true
 
         leftCard.addSubview(leftScroll)
-        leftCard.addSubview(loadingLabel)
+        leftCard.addSubview(loadingOverlay)
         NSLayoutConstraint.activate([
             leftScroll.topAnchor.constraint(equalTo: leftCard.topAnchor),
             leftScroll.bottomAnchor.constraint(equalTo: leftCard.bottomAnchor),
             leftScroll.leadingAnchor.constraint(equalTo: leftCard.leadingAnchor),
             leftScroll.trailingAnchor.constraint(equalTo: leftCard.trailingAnchor),
-            loadingLabel.centerXAnchor.constraint(equalTo: leftCard.centerXAnchor),
-            loadingLabel.centerYAnchor.constraint(equalTo: leftCard.centerYAnchor)
+            loadingOverlay.centerXAnchor.constraint(equalTo: leftCard.centerXAnchor),
+            loadingOverlay.centerYAnchor.constraint(equalTo: leftCard.centerYAnchor),
+            loadingOverlay.leadingAnchor.constraint(greaterThanOrEqualTo: leftCard.leadingAnchor, constant: 16),
+            loadingOverlay.trailingAnchor.constraint(lessThanOrEqualTo: leftCard.trailingAnchor, constant: -16),
         ])
+        scanMotion.bindEmptyOverlay(loadingOverlay)
+        scanMotion.attachProgressBar(to: leftCard, edge: .top, height: 3)
 
         // Right detail card
         appIconView.translatesAutoresizingMaskIntoConstraints = false
@@ -504,6 +511,7 @@ final class AppUninstallerView: NSView, NSTableViewDataSource, NSTableViewDelega
             splitView.leadingAnchor.constraint(equalTo: leadingAnchor),
             splitView.trailingAnchor.constraint(equalTo: trailingAnchor)
         ])
+        scanMotion.attachAura(to: self, height: 42)
 
         refreshDetailPanel()
     }

@@ -56,6 +56,9 @@ final class StartupItemsView: NSView, NSTableViewDataSource, NSTableViewDelegate
     private let tableView = ContextMenuTableView()
     private let pathFooterBar = SpacePathFooterBar()
     private let statusOverlay = NSTextField(labelWithString: "")
+    private let scanSpinner = NSProgressIndicator()
+    private let scanOverlay = ScanProgressOverlayView()
+    private let scanMotion = ScanMotionController()
 
     private var allItems: [StartupItem] = []
     private var visibleItems: [StartupItem] = []
@@ -89,9 +92,13 @@ final class StartupItemsView: NSView, NSTableViewDataSource, NSTableViewDelegate
         guard !isScanning else { return }
         isScanning = true
         if !hasLoadedOnce {
-            statusOverlay.stringValue = L("正在扫描系统启动项与后台服务…", "Scanning startup items & background services…")
-            statusOverlay.isHidden = false
+            statusOverlay.isHidden = true
         }
+        scanMotion.beginScan(
+            indeterminate: true,
+            emptyMessage: L("正在扫描系统启动项与后台服务…", "Scanning startup items & background services…"),
+            showEmptyOverlay: !hasLoadedOnce
+        )
         updateActionBar()
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -100,6 +107,7 @@ final class StartupItemsView: NSView, NSTableViewDataSource, NSTableViewDelegate
                 guard let self else { return }
                 self.isScanning = false
                 self.hasLoadedOnce = true
+                self.scanMotion.finishScan()
                 self.allItems = scanned
                 let validIDs = Set(scanned.map(\.id))
                 self.checkedIDs = self.checkedIDs.intersection(validIDs)
@@ -143,8 +151,9 @@ final class StartupItemsView: NSView, NSTableViewDataSource, NSTableViewDelegate
         trashBtn.target = self
         trashBtn.action = #selector(trashCheckedClicked)
 
+        scanMotion.bindSpinner(scanSpinner)
         let barStack = NSStackView(views: [
-            summaryLabel, NSView(), filterBtn, selectBrokenBtn, clearChecksBtn, sysSettingsBtn, refreshBtn, trashBtn
+            scanSpinner, summaryLabel, NSView(), filterBtn, selectBrokenBtn, clearChecksBtn, sysSettingsBtn, refreshBtn, trashBtn
         ])
         barStack.orientation = .horizontal
         barStack.alignment = .centerY
@@ -152,6 +161,7 @@ final class StartupItemsView: NSView, NSTableViewDataSource, NSTableViewDelegate
         barStack.translatesAutoresizingMaskIntoConstraints = false
         actionBar.addSubview(barStack)
         actionBar.translatesAutoresizingMaskIntoConstraints = false
+        scanMotion.attachProgressBar(to: actionBar, edge: .bottom, height: 3)
 
         setupTable()
 
@@ -167,9 +177,11 @@ final class StartupItemsView: NSView, NSTableViewDataSource, NSTableViewDelegate
         statusOverlay.alignment = .center
         statusOverlay.translatesAutoresizingMaskIntoConstraints = false
 
+        scanOverlay.isHidden = true
         tableCard.addSubview(scrollView)
         tableCard.addSubview(pathFooterBar)
         tableCard.addSubview(statusOverlay)
+        tableCard.addSubview(scanOverlay)
         tableCard.translatesAutoresizingMaskIntoConstraints = false
 
         addSubview(actionBar)
@@ -201,7 +213,14 @@ final class StartupItemsView: NSView, NSTableViewDataSource, NSTableViewDelegate
 
             statusOverlay.centerXAnchor.constraint(equalTo: tableCard.centerXAnchor),
             statusOverlay.centerYAnchor.constraint(equalTo: tableCard.centerYAnchor),
+
+            scanOverlay.centerXAnchor.constraint(equalTo: tableCard.centerXAnchor),
+            scanOverlay.centerYAnchor.constraint(equalTo: tableCard.centerYAnchor),
+            scanOverlay.leadingAnchor.constraint(greaterThanOrEqualTo: tableCard.leadingAnchor, constant: 24),
+            scanOverlay.trailingAnchor.constraint(lessThanOrEqualTo: tableCard.trailingAnchor, constant: -24),
         ])
+        scanMotion.bindEmptyOverlay(scanOverlay)
+        scanMotion.attachAura(to: tableCard, height: 42)
 
         updateActionBar()
     }

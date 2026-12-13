@@ -14,8 +14,66 @@ final class VolumeCapacityBar: NSView {
     }
 
     var semanticMode: SemanticMode = .usage { didSet { if oldValue != semanticMode { needsDisplay = true } } }
-    var fraction: Double = 0 { didSet { needsDisplay = true } }
+    var fraction: Double = 0 {
+        didSet {
+            let delta = abs(fraction - oldValue)
+            needsDisplay = true
+            if delta >= 0.12 && fraction > 0.01 {
+                wake()
+            }
+        }
+    }
     var isEmphasized: Bool = false { didSet { if oldValue != isEmphasized { needsDisplay = true } } }
+
+    private let sweepLayer = CAGradientLayer()
+    private var didInstallSweep = false
+
+    func wake() {
+        guard !FinderMotion.shouldReduceMotion, bounds.width > 12, fraction > 0.01 else { return }
+        wantsLayer = true
+        guard let root = layer else { return }
+        if !didInstallSweep {
+            didInstallSweep = true
+            root.masksToBounds = true
+            sweepLayer.startPoint = CGPoint(x: 0, y: 0.5)
+            sweepLayer.endPoint = CGPoint(x: 1, y: 0.5)
+            sweepLayer.locations = [0.0, 0.35, 0.5, 0.65, 1.0]
+            sweepLayer.colors = [
+                NSColor.white.withAlphaComponent(0).cgColor,
+                NSColor.white.withAlphaComponent(0.24).cgColor,
+                NSColor.white.withAlphaComponent(0.68).cgColor,
+                NSColor.white.withAlphaComponent(0.24).cgColor,
+                NSColor.white.withAlphaComponent(0).cgColor
+            ]
+            sweepLayer.opacity = 0
+            root.addSublayer(sweepLayer)
+        }
+        root.cornerRadius = bounds.height / 2
+        let fillW = max(bounds.height, bounds.width * CGFloat(min(1, max(0, fraction))))
+        let sweepW = max(24, fillW * 0.45)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        sweepLayer.frame = CGRect(x: -sweepW, y: 0, width: sweepW, height: bounds.height)
+        CATransaction.commit()
+
+        let move = CABasicAnimation(keyPath: "position.x")
+        move.fromValue = -sweepW * 0.5
+        move.toValue = fillW + sweepW * 0.5
+        move.duration = 0.56
+        move.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+
+        let fade = CAKeyframeAnimation(keyPath: "opacity")
+        fade.values = [0.0, 0.85, 0.65, 0.0]
+        fade.keyTimes = [0.0, 0.24, 0.72, 1.0]
+        fade.duration = 0.56
+
+        let group = CAAnimationGroup()
+        group.animations = [move, fade]
+        group.duration = 0.56
+        group.isRemovedOnCompletion = true
+        sweepLayer.removeAnimation(forKey: "finderMotion.volumeWake")
+        sweepLayer.add(group, forKey: "finderMotion.volumeWake")
+    }
 
     override func draw(_ dirtyRect: NSRect) {
         let radius = bounds.height / 2
@@ -52,8 +110,16 @@ final class VolumeCapacityBar: NSView {
                 color = clamped >= 0.90 ? .systemOrange : .controlAccentColor
             }
         }
+        let fillPath = NSBezierPath(roundedRect: fill, xRadius: radius, yRadius: radius)
         color.setFill()
-        NSBezierPath(roundedRect: fill, xRadius: radius, yRadius: radius).fill()
+        fillPath.fill()
+
+        NSGraphicsContext.saveGraphicsState()
+        fillPath.addClip()
+        let specRect = NSRect(x: fill.minX, y: fill.midY, width: fill.width, height: fill.height * 0.5)
+        NSGradient(starting: NSColor.white.withAlphaComponent(0.32), ending: NSColor.white.withAlphaComponent(0.0))?
+            .draw(in: specRect, angle: 270)
+        NSGraphicsContext.restoreGraphicsState()
     }
 }
 
@@ -68,6 +134,7 @@ final class SpaceRoundedCardView: NSView {
         super.init(frame: .zero)
         wantsLayer = true
         layer?.cornerRadius = cornerRadius
+        layer?.cornerCurve = .continuous
         layer?.masksToBounds = true
         layer?.borderWidth = showsBorder ? 1 : 0
         updateColors()
@@ -114,6 +181,7 @@ final class SpacePillButton: NSButton {
 
     override var title: String {
         didSet {
+            updateImagePosition()
             updateStyle()
             invalidateIntrinsicContentSize()
         }
@@ -124,15 +192,18 @@ final class SpacePillButton: NSButton {
         super.init(frame: .zero)
         self.isBordered = false
         self.bezelStyle = .inline
+        self.alignment = .center
         self.font = .systemFont(ofSize: 11.5, weight: .medium)
-        self.imagePosition = symbol != nil ? .imageLeading : .noImage
         self.imageHugsTitle = true
         self.wantsLayer = true
         self.layer?.cornerRadius = 7
+        self.layer?.cornerCurve = .continuous
         self.layer?.borderWidth = 1
         self.title = title
         if let symbol {
             setSymbol(symbol)
+        } else {
+            updateImagePosition()
         }
         self.translatesAutoresizingMaskIntoConstraints = false
         self.heightAnchor.constraint(equalToConstant: 26).isActive = true
@@ -144,12 +215,25 @@ final class SpacePillButton: NSButton {
     func setSymbol(_ name: String) {
         let cfg = NSImage.SymbolConfiguration(pointSize: 11, weight: .medium)
         self.image = NSImage(systemSymbolName: name, accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
-        self.imagePosition = .imageLeading
+        updateImagePosition()
         updateStyle()
+    }
+
+    private func updateImagePosition() {
+        if image == nil {
+            self.imagePosition = .noImage
+        } else if title.isEmpty {
+            self.imagePosition = .imageOnly
+        } else {
+            self.imagePosition = .imageLeading
+        }
     }
 
     override var intrinsicContentSize: NSSize {
         let base = super.intrinsicContentSize
+        if image != nil && title.isEmpty {
+            return NSSize(width: max(base.width + 12, 30), height: 26)
+        }
         let horizontalPad: CGFloat = (image != nil) ? 18 : 16
         return NSSize(width: max(base.width + horizontalPad, 30), height: 26)
     }
@@ -169,6 +253,16 @@ final class SpacePillButton: NSButton {
 
     override func mouseEntered(with event: NSEvent) { isHovered = true }
     override func mouseExited(with event: NSEvent) { isHovered = false }
+
+    override func mouseDown(with event: NSEvent) {
+        guard isEnabled else {
+            super.mouseDown(with: event)
+            return
+        }
+        FinderMotion.animatePressDown(self, scale: 0.965)
+        super.mouseDown(with: event)
+        FinderMotion.animatePressUp(self)
+    }
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
@@ -243,6 +337,13 @@ final class SpaceStatusBadgeCell: NSTableCellView {
 
         pill.addSubview(label)
         addSubview(pill)
+        let tightTrailing = pill.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -2)
+        tightTrailing.priority = .defaultHigh
+        let tightTop = pill.topAnchor.constraint(equalTo: topAnchor, constant: 1)
+        tightTop.priority = .defaultHigh
+        let tightBottom = pill.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -1)
+        tightBottom.priority = .defaultHigh
+
         NSLayoutConstraint.activate([
             label.leadingAnchor.constraint(equalTo: pill.leadingAnchor, constant: 6),
             label.trailingAnchor.constraint(equalTo: pill.trailingAnchor, constant: -6),
@@ -251,6 +352,11 @@ final class SpaceStatusBadgeCell: NSTableCellView {
 
             pill.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 2),
             pill.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -2),
+            tightTrailing,
+            pill.topAnchor.constraint(greaterThanOrEqualTo: topAnchor, constant: 1),
+            pill.bottomAnchor.constraint(lessThanOrEqualTo: bottomAnchor, constant: -1),
+            tightTop,
+            tightBottom,
             pill.centerYAnchor.constraint(equalTo: centerYAnchor)
         ])
     }
@@ -464,6 +570,8 @@ final class FinderSearchField: NSSearchField {
     }
 
     private let style: Style
+    private let topSpecularLayer = CAGradientLayer()
+    private var rimGlintView: GlassRimGlintView?
     private var isHovered = false {
         didSet { if oldValue != isHovered { updateChrome(animated: true) } }
     }
@@ -505,6 +613,29 @@ final class FinderSearchField: NSSearchField {
         layer?.cornerRadius = style.cornerRadius
         layer?.cornerCurve = .continuous
         layer?.borderWidth = 1
+        layer?.masksToBounds = false
+
+        topSpecularLayer.startPoint = CGPoint(x: 0, y: 0.5)
+        topSpecularLayer.endPoint = CGPoint(x: 1, y: 0.5)
+        topSpecularLayer.locations = [0.0, 0.18, 0.82, 1.0]
+        layer?.addSublayer(topSpecularLayer)
+
+        if style == .hero {
+            let glint = GlassRimGlintView(
+                cornerRadius: style.cornerRadius,
+                lineWidth: 1.5,
+                glowRadius: 120
+            )
+            glint.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(glint)
+            NSLayoutConstraint.activate([
+                glint.topAnchor.constraint(equalTo: topAnchor),
+                glint.bottomAnchor.constraint(equalTo: bottomAnchor),
+                glint.leadingAnchor.constraint(equalTo: leadingAnchor),
+                glint.trailingAnchor.constraint(equalTo: trailingAnchor)
+            ])
+            rimGlintView = glint
+        }
 
         if let cell = self.cell as? FinderSearchFieldCell {
             cell.horizontalPadding = style.horizontalPadding
@@ -535,6 +666,20 @@ final class FinderSearchField: NSSearchField {
         var sz = super.intrinsicContentSize
         sz.height = style.height
         return sz
+    }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        let inset = min(max(6, style.cornerRadius * 0.7), bounds.width * 0.25)
+        topSpecularLayer.frame = CGRect(
+            x: inset,
+            y: max(0, bounds.height - 1),
+            width: max(0, bounds.width - inset * 2),
+            height: 1
+        )
+        CATransaction.commit()
     }
 
     override func becomeFirstResponder() -> Bool {
@@ -575,29 +720,49 @@ final class FinderSearchField: NSSearchField {
             let bg: NSColor
             let border: NSColor
             let borderW: CGFloat
+            let specAlpha: CGFloat
+            let shadowOpacity: Float
 
             if isFocused {
                 bg = isDark
-                    ? NSColor.controlBackgroundColor.withAlphaComponent(0.75)
+                    ? NSColor.controlBackgroundColor.withAlphaComponent(0.76)
                     : NSColor.textBackgroundColor.withAlphaComponent(0.95)
-                border = NSColor.controlAccentColor.withAlphaComponent(isDark ? 0.85 : 0.78)
-                borderW = 1.5
+                border = NSColor.controlAccentColor.withAlphaComponent(isDark ? 0.88 : 0.82)
+                borderW = 1.4
+                specAlpha = isDark ? 0.34 : 0.65
+                shadowOpacity = isDark ? 0.34 : 0.22
             } else if isHovered {
-                bg = NSColor.labelColor.withAlphaComponent(isDark ? 0.11 : 0.075)
-                border = NSColor.separatorColor.withAlphaComponent(isDark ? 0.68 : 0.58)
+                bg = NSColor.labelColor.withAlphaComponent(isDark ? 0.11 : 0.072)
+                border = isDark
+                    ? NSColor.white.withAlphaComponent(0.24)
+                    : NSColor.black.withAlphaComponent(0.18)
                 borderW = 1.0
+                specAlpha = isDark ? 0.24 : 0.55
+                shadowOpacity = 0.0
             } else {
-                bg = NSColor.labelColor.withAlphaComponent(isDark ? 0.08 : 0.05)
-                border = NSColor.separatorColor.withAlphaComponent(isDark ? 0.48 : 0.40)
+                bg = NSColor.labelColor.withAlphaComponent(isDark ? 0.075 : 0.048)
+                border = isDark
+                    ? NSColor.white.withAlphaComponent(0.14)
+                    : NSColor.black.withAlphaComponent(0.11)
                 borderW = 1.0
+                specAlpha = isDark ? 0.16 : 0.42
+                shadowOpacity = 0.0
             }
 
+            let specClear = NSColor.white.withAlphaComponent(0).cgColor
+            let specMid = NSColor.white.withAlphaComponent(specAlpha).cgColor
+
             CATransaction.begin()
-            CATransaction.setAnimationDuration(animated ? 0.14 : 0.0)
+            CATransaction.setAnimationDuration(animated ? 0.15 : 0.0)
             CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeOut))
             layer?.backgroundColor = bg.cgColor
             layer?.borderColor = border.cgColor
             layer?.borderWidth = borderW
+            layer?.shadowColor = NSColor.controlAccentColor.cgColor
+            layer?.shadowRadius = style == .hero ? 7 : 4.5
+            layer?.shadowOffset = .zero
+            layer?.shadowOpacity = shadowOpacity
+            topSpecularLayer.colors = [specClear, specMid, specMid, specClear]
             CATransaction.commit()
         }
     }
@@ -638,6 +803,70 @@ final class ContextMenuTableView: NSTableView {
             selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
         }
         return menuProvider?(row)
+    }
+}
+
+/// 支持右键点击自动聚焦行并弹出上下文菜单、以及自定义快捷键回调的通用树形大纲视图。
+final class ContextMenuOutlineView: NSOutlineView {
+    var onKeyDown: ((NSEvent) -> Bool)?
+    var menuProvider: ((Int) -> NSMenu?)?
+
+    override func keyDown(with event: NSEvent) {
+        if onKeyDown?(event) != true {
+            super.keyDown(with: event)
+        }
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        window?.makeFirstResponder(self)
+        let row = row(at: convert(event.locationInWindow, from: nil))
+        if row >= 0, !selectedRowIndexes.contains(row) {
+            selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+        }
+        return menuProvider?(row)
+    }
+}
+
+/// Rounded-capsule list row view that harmonizes selection pills with Finder X's rounded zebra/tag rows
+/// and adds a restrained optical top-edge highlight on emphasized selections.
+final class GlassListRowView: NSTableRowView {
+    override func drawSelection(in dirtyRect: NSRect) {
+        guard selectionHighlightStyle != .none else { return }
+        let pillRect = bounds.insetBy(dx: 4, dy: 1)
+        guard pillRect.width > 0, pillRect.height > 0 else { return }
+        let cornerRadius: CGFloat = 6
+        let path = NSBezierPath(roundedRect: pillRect, xRadius: cornerRadius, yRadius: cornerRadius)
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+
+        if isEmphasized {
+            let base = NSColor.controlAccentColor
+            let topColor = base.blended(withFraction: isDark ? 0.12 : 0.08, of: .white) ?? base
+            let bottomColor = base.blended(withFraction: isDark ? 0.06 : 0.04, of: .black) ?? base
+            if let gradient = NSGradient(starting: topColor.withAlphaComponent(isDark ? 0.88 : 0.92), ending: bottomColor.withAlphaComponent(isDark ? 0.84 : 0.90)) {
+                gradient.draw(in: path, angle: 90)
+            } else {
+                base.withAlphaComponent(0.88).setFill()
+                path.fill()
+            }
+
+            NSGraphicsContext.saveGraphicsState()
+            path.addClip()
+            let specRect = NSRect(x: pillRect.minX + 6, y: pillRect.minY + 0.5, width: max(0, pillRect.width - 12), height: 1.0)
+            let specColor = NSColor.white.withAlphaComponent(isDark ? 0.28 : 0.36)
+            if let specGradient = NSGradient(colorsAndLocations: (specColor.withAlphaComponent(0), 0.0), (specColor, 0.2), (specColor, 0.8), (specColor.withAlphaComponent(0), 1.0)) {
+                specGradient.draw(in: specRect, angle: 0)
+            }
+            NSGraphicsContext.restoreGraphicsState()
+        } else {
+            let fill = isDark ? NSColor.white.withAlphaComponent(0.13) : NSColor.black.withAlphaComponent(0.08)
+            fill.setFill()
+            path.fill()
+
+            let border = isDark ? NSColor.white.withAlphaComponent(0.16) : NSColor.black.withAlphaComponent(0.10)
+            border.setStroke()
+            path.lineWidth = 0.75
+            path.stroke()
+        }
     }
 }
 
@@ -697,7 +926,7 @@ final class TelemetrySparklineView: NSView {
 /// 统一的卡片底部路径状态栏（替代列表行悬浮 tooltip，支持单行展示、中段省略、文本选中与一键复制）。
 @MainActor
 final class SpacePathFooterBar: NSView {
-    private let topSeparator = NSBox()
+    private let topSeparator = SoftSeparatorView(axis: .horizontal)
     private let iconView = NSImageView()
     private let pathLabel = NSTextField(labelWithString: "")
     private let copyButton = NSButton()
@@ -715,7 +944,6 @@ final class SpacePathFooterBar: NSView {
         wantsLayer = true
         translatesAutoresizingMaskIntoConstraints = false
 
-        topSeparator.boxType = .separator
         topSeparator.translatesAutoresizingMaskIntoConstraints = false
 
         iconView.imageScaling = .scaleProportionallyDown
@@ -808,6 +1036,7 @@ final class SpacePathFooterBar: NSView {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(path, forType: .string)
         applyCopyButtonIcon(copied: true)
+        FinderMotion.triggerSymbolFeedback(on: copyButton, kind: .pop)
         resetCopyWorkItem?.cancel()
         let work = DispatchWorkItem { [weak self] in
             self?.applyCopyButtonIcon(copied: false)
@@ -832,6 +1061,220 @@ final class SpacePathFooterBar: NSView {
         effectiveAppearance.performAsCurrentDrawingAppearance {
             let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
             layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(isDark ? 0.035 : 0.025).cgColor
+        }
+    }
+}
+
+// MARK: - Spacedrive-Style Category Switcher
+
+@MainActor
+private final class SpaceCategoryPillItemView: NSView {
+    let index: Int
+    var onClick: ((Int) -> Void)?
+
+    private let titleLabel = NSTextField(labelWithString: "")
+    private var isHovered = false {
+        didSet { if oldValue != isHovered { updateTextStyle() } }
+    }
+    private var isSelectedItem = false
+    private var trackingRef: NSTrackingArea?
+
+    init(title: String, index: Int) {
+        self.index = index
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        wantsLayer = true
+        layer?.cornerRadius = 6
+
+        titleLabel.stringValue = title
+        titleLabel.alignment = .center
+        titleLabel.lineBreakMode = .byClipping
+        titleLabel.usesSingleLineMode = true
+        titleLabel.setContentHuggingPriority(.required, for: .horizontal)
+        titleLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(titleLabel)
+
+        NSLayoutConstraint.activate([
+            heightAnchor.constraint(equalToConstant: 24),
+            titleLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 11),
+            titleLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -11),
+            titleLabel.centerYAnchor.constraint(equalTo: centerYAnchor)
+        ])
+
+        updateTextStyle()
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    func setTitle(_ title: String) {
+        titleLabel.stringValue = title
+    }
+
+    func setSelected(_ selected: Bool) {
+        isSelectedItem = selected
+        updateTextStyle()
+    }
+
+    func updateTextStyle() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let color: NSColor
+            if isSelectedItem {
+                color = .white
+            } else if isHovered {
+                color = .labelColor
+            } else {
+                color = .secondaryLabelColor
+            }
+            let weight: NSFont.Weight = isSelectedItem ? .semibold : .medium
+            titleLabel.font = .systemFont(ofSize: 11.5, weight: weight)
+            titleLabel.textColor = color
+        }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        onClick?(index)
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingRef { removeTrackingArea(existing) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingRef = area
+    }
+
+    override func mouseEntered(with event: NSEvent) { isHovered = true }
+    override func mouseExited(with event: NSEvent) { isHovered = false }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateTextStyle()
+    }
+}
+
+/// Spacedrive-style category switcher with a smooth sliding active pill indicator.
+@MainActor
+final class SpaceCategoryPillBar: NSView {
+    private let indicator = NSView()
+    private let stack = NSStackView()
+    private var itemViews: [SpaceCategoryPillItemView] = []
+    private(set) var selectedIndex: Int = 0
+    var onSelect: ((Int) -> Void)?
+
+    init(titles: [String]) {
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.cornerRadius = 8
+        layer?.cornerCurve = .continuous
+        layer?.borderWidth = 1
+        translatesAutoresizingMaskIntoConstraints = false
+
+        indicator.wantsLayer = true
+        indicator.layer?.cornerRadius = 6
+        indicator.layer?.cornerCurve = .continuous
+        indicator.layer?.borderWidth = 0.75
+        addSubview(indicator)
+
+        stack.orientation = .horizontal
+        stack.alignment = .centerY
+        stack.spacing = 2
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(stack)
+
+        NSLayoutConstraint.activate([
+            heightAnchor.constraint(equalToConstant: 30),
+            stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 3),
+            stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -3),
+            stack.topAnchor.constraint(equalTo: topAnchor, constant: 3),
+            stack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -3)
+        ])
+
+        for (idx, title) in titles.enumerated() {
+            let item = SpaceCategoryPillItemView(title: title, index: idx)
+            item.onClick = { [weak self] clickedIdx in
+                guard let self, clickedIdx != self.selectedIndex else { return }
+                self.select(index: clickedIdx, animated: true)
+                self.onSelect?(clickedIdx)
+            }
+            itemViews.append(item)
+            stack.addArrangedSubview(item)
+        }
+
+        updateAppearance()
+        updateButtonStyles()
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    func updateTitles(_ titles: [String]) {
+        for (idx, title) in titles.enumerated() where itemViews.indices.contains(idx) {
+            itemViews[idx].setTitle(title)
+        }
+        updateButtonStyles()
+        needsLayout = true
+    }
+
+    func select(index: Int, animated: Bool) {
+        guard itemViews.indices.contains(index) else { return }
+        selectedIndex = index
+        updateButtonStyles()
+        positionIndicator(animated: animated)
+    }
+
+    override func layout() {
+        super.layout()
+        positionIndicator(animated: false, forceStackLayout: false)
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateAppearance()
+        updateButtonStyles()
+    }
+
+    private func updateAppearance() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(isDark ? 0.06 : 0.045).cgColor
+            layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.45).cgColor
+            indicator.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(isDark ? 0.88 : 0.92).cgColor
+            indicator.layer?.borderColor = NSColor.controlAccentColor.cgColor
+        }
+    }
+
+    private func updateButtonStyles() {
+        for (idx, item) in itemViews.enumerated() {
+            item.setSelected(idx == selectedIndex)
+        }
+    }
+
+    private func positionIndicator(animated: Bool, forceStackLayout: Bool = true) {
+        guard itemViews.indices.contains(selectedIndex) else { return }
+        if forceStackLayout {
+            stack.layoutSubtreeIfNeeded()
+        }
+        let targetFrame = stack.convert(itemViews[selectedIndex].frame, to: self).integral
+        guard targetFrame.width > 0 else { return }
+        if abs(indicator.frame.origin.x - targetFrame.origin.x) < 0.5,
+           abs(indicator.frame.origin.y - targetFrame.origin.y) < 0.5,
+           abs(indicator.frame.size.width - targetFrame.size.width) < 0.5,
+           abs(indicator.frame.size.height - targetFrame.size.height) < 0.5 {
+            return
+        }
+        if animated && indicator.frame.width > 0 {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.20
+                ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+                indicator.animator().frame = targetFrame
+            }
+        } else {
+            indicator.frame = targetFrame
         }
     }
 }

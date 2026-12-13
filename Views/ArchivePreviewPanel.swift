@@ -58,7 +58,7 @@ final class ArchivePreviewPanel: NSPanel,
     private var onExtractAll: ((URL, String?) -> Void)?
     private var onExtractSelected: ((URL, Set<String>, String?) -> Void)?
 
-    private let dragExtractionQueue: OperationQueue = {
+    nonisolated private static let dragExtractionQueue: OperationQueue = {
         let queue = OperationQueue()
         queue.name = "FinderX.ArchiveDragExtraction"
         queue.maxConcurrentOperationCount = 2
@@ -656,7 +656,7 @@ final class ArchivePreviewPanel: NSPanel,
     // MARK: - NSFilePromiseProviderDelegate (On-Demand Drag Out)
 
     nonisolated func operationQueue(for filePromiseProvider: NSFilePromiseProvider) -> OperationQueue {
-        MainActor.assumeIsolated { self.dragExtractionQueue }
+        Self.dragExtractionQueue
     }
 
     nonisolated func filePromiseProvider(_ filePromiseProvider: NSFilePromiseProvider, fileNameForType fileType: String) -> String {

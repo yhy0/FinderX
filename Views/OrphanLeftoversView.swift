@@ -28,6 +28,9 @@ final class OrphanLeftoversView: NSView, NSTableViewDataSource, NSTableViewDeleg
     private let pathFooterBar = SpacePathFooterBar()
     private let statusOverlay = NSTextField(labelWithString: "")
     private let startScanButton = SpacePillButton(title: L("开始扫描已删应用残留", "Start Leftover Scan"), symbol: "magnifyingglass", tone: .accent)
+    private let scanSpinner = NSProgressIndicator()
+    private let scanOverlay = ScanProgressOverlayView()
+    private let scanMotion = ScanMotionController()
 
     private var allItems: [OrphanLeftoverItem] = []
     private var visibleItems: [OrphanLeftoverItem] = []
@@ -56,7 +59,7 @@ final class OrphanLeftoversView: NSView, NSTableViewDataSource, NSTableViewDeleg
 
     private func updateIdleOverlay() {
         let showIdle = !hasLoadedOnce && !isScanning
-        statusOverlay.isHidden = !showIdle && !visibleItems.isEmpty
+        statusOverlay.isHidden = !showIdle && (!visibleItems.isEmpty || isScanning)
         startScanButton.isHidden = !showIdle
         if showIdle {
             statusOverlay.stringValue = L(
@@ -75,20 +78,36 @@ final class OrphanLeftoversView: NSView, NSTableViewDataSource, NSTableViewDeleg
         allItems = []
         checkedIDs.removeAll()
         startScanButton.isHidden = true
-        statusOverlay.stringValue = L("正在检索已删除应用的残留目录…", "Discovering orphaned leftover folders…")
-        statusOverlay.isHidden = false
+        statusOverlay.isHidden = true
+        scanMotion.beginScan(
+            indeterminate: true,
+            emptyMessage: L("正在检索已删除应用的残留目录…", "Discovering orphaned leftover folders…"),
+            showEmptyOverlay: true
+        )
         applyFilter()
         let ignored = Set(AppSettings.shared.ignoredOrphanPaths)
         AppUninstallerScanner.scanOrphanLeftovers(ignoredPaths: ignored, control: control, progress: { [weak self] done, total, partialItems in
             guard let self, self.scanControl === control else { return }
             self.scanDoneCount = done
             self.scanTotalCount = total
+            let frac: Double? = total > 0 ? min(0.98, max(0.05, Double(done) / Double(total))) : nil
+            if !partialItems.isEmpty {
+                self.scanMotion.hideEmptyOverlay()
+                self.scanMotion.updateProgress(fraction: frac)
+            } else {
+                let progressPart = total > 0 ? " (\(done)/\(total))" : ""
+                self.scanMotion.updateProgress(
+                    fraction: frac,
+                    emptyMessage: L("正在扫描已删除应用的残留目录\(progressPart)…", "Scanning orphaned leftovers\(progressPart)…")
+                )
+            }
             self.allItems = partialItems
             self.applyFilter()
         }, completion: { [weak self] items in
             guard let self, self.scanControl === control else { return }
             self.scanControl = nil
             self.hasLoadedOnce = true
+            self.scanMotion.finishScan()
             self.allItems = items
             self.applyFilter()
         })
@@ -97,6 +116,7 @@ final class OrphanLeftoversView: NSView, NSTableViewDataSource, NSTableViewDeleg
     func stopScan() {
         scanControl?.cancel()
         scanControl = nil
+        scanMotion.cancelScan()
         updateIdleOverlay()
         updateActionBar()
     }
@@ -126,7 +146,7 @@ final class OrphanLeftoversView: NSView, NSTableViewDataSource, NSTableViewDeleg
             }
         }
         visibleItems = list
-        statusOverlay.isHidden = !visibleItems.isEmpty
+        statusOverlay.isHidden = !visibleItems.isEmpty || isScanning
         if visibleItems.isEmpty && !isScanning {
             statusOverlay.stringValue = L("未发现疑似孤立残留（已自动保护系统与常用开发工具目录）", "No orphaned leftovers found (system & developer tools protected)")
         }
@@ -202,7 +222,8 @@ final class OrphanLeftoversView: NSView, NSTableViewDataSource, NSTableViewDeleg
 
         let spacer = NSView()
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        let barStack = NSStackView(views: [summaryLabel, spacer, groupFilterBtn, selectLibraryBtn, clearBtn, revealBtn, trashBtn])
+        scanMotion.bindSpinner(scanSpinner)
+        let barStack = NSStackView(views: [scanSpinner, summaryLabel, spacer, groupFilterBtn, selectLibraryBtn, clearBtn, revealBtn, trashBtn])
         barStack.orientation = .horizontal
         barStack.alignment = .centerY
         barStack.spacing = 6
@@ -213,6 +234,7 @@ final class OrphanLeftoversView: NSView, NSTableViewDataSource, NSTableViewDeleg
             barStack.trailingAnchor.constraint(equalTo: actionBar.trailingAnchor, constant: -10),
             barStack.centerYAnchor.constraint(equalTo: actionBar.centerYAnchor)
         ])
+        scanMotion.attachProgressBar(to: actionBar, edge: .bottom, height: 3)
 
         let checkCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("orphanCheck"))
         checkCol.title = ""
@@ -281,11 +303,13 @@ final class OrphanLeftoversView: NSView, NSTableViewDataSource, NSTableViewDeleg
         startScanButton.action = #selector(startScanClicked)
         startScanButton.translatesAutoresizingMaskIntoConstraints = false
 
+        scanOverlay.isHidden = true
         pathFooterBar.translatesAutoresizingMaskIntoConstraints = false
         tableCard.addSubview(scrollView)
         tableCard.addSubview(pathFooterBar)
         tableCard.addSubview(statusOverlay)
         tableCard.addSubview(startScanButton)
+        tableCard.addSubview(scanOverlay)
         NSLayoutConstraint.activate([
             scrollView.topAnchor.constraint(equalTo: tableCard.topAnchor),
             scrollView.bottomAnchor.constraint(equalTo: pathFooterBar.topAnchor),
@@ -297,8 +321,14 @@ final class OrphanLeftoversView: NSView, NSTableViewDataSource, NSTableViewDeleg
             statusOverlay.centerXAnchor.constraint(equalTo: tableCard.centerXAnchor),
             statusOverlay.centerYAnchor.constraint(equalTo: tableCard.centerYAnchor, constant: -14),
             startScanButton.centerXAnchor.constraint(equalTo: tableCard.centerXAnchor),
-            startScanButton.topAnchor.constraint(equalTo: statusOverlay.bottomAnchor, constant: 12)
+            startScanButton.topAnchor.constraint(equalTo: statusOverlay.bottomAnchor, constant: 12),
+            scanOverlay.centerXAnchor.constraint(equalTo: tableCard.centerXAnchor),
+            scanOverlay.centerYAnchor.constraint(equalTo: tableCard.centerYAnchor),
+            scanOverlay.leadingAnchor.constraint(greaterThanOrEqualTo: tableCard.leadingAnchor, constant: 24),
+            scanOverlay.trailingAnchor.constraint(lessThanOrEqualTo: tableCard.trailingAnchor, constant: -24),
         ])
+        scanMotion.bindEmptyOverlay(scanOverlay)
+        scanMotion.attachAura(to: tableCard, height: 42)
         updateIdleOverlay()
 
         actionBar.translatesAutoresizingMaskIntoConstraints = false

@@ -10,7 +10,8 @@ final class ArchiveOperationSheet: NSObject {
     private let passwordBookButton = NSButton()
     private let passwordHint = NSTextField(labelWithString: "")
     private let optionsView: ArchiveOptionsView
-    private let progressBar = NSProgressIndicator()
+    private let progressBar = CrystalProgressBarView()
+    private let auraView = SemanticAuraView()
     private let status = NSTextField(wrappingLabelWithString: "")
     private let cancelButton = NSButton()
     private let actionButton = NSButton()
@@ -140,10 +141,9 @@ final class ArchiveOperationSheet: NSObject {
         let divider = NSBox()
         divider.boxType = .separator
 
-        progressBar.style = .bar
-        progressBar.isIndeterminate = true
-        progressBar.isDisplayedWhenStopped = false
-        progressBar.controlSize = .small
+        progressBar.translatesAutoresizingMaskIntoConstraints = false
+        progressBar.heightAnchor.constraint(equalToConstant: 6).isActive = true
+        progressBar.isHidden = true
         progressBar.setAccessibilityLabel(L("归档操作进度", "Archive Progress"))
         status.font = .systemFont(ofSize: 11)
         status.textColor = .secondaryLabelColor
@@ -168,11 +168,18 @@ final class ArchiveOperationSheet: NSObject {
         buttons.spacing = 8
         buttons.alignment = .centerY
 
+        auraView.translatesAutoresizingMaskIntoConstraints = false
+        content.addSubview(auraView)
         for subview in [header, form, divider, optionsView, activity, buttons] {
             subview.translatesAutoresizingMaskIntoConstraints = false
             content.addSubview(subview)
         }
         NSLayoutConstraint.activate([
+            auraView.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            auraView.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            auraView.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+            auraView.heightAnchor.constraint(equalToConstant: 56),
+
             header.topAnchor.constraint(equalTo: content.topAnchor, constant: 22),
             header.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 28),
             header.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -28),
@@ -448,8 +455,23 @@ final class ArchiveOperationSheet: NSObject {
     }
 
     private func didComplete(_ request: ArchiveRequest, urls: [URL]) {
+        auraView.setState(.completed)
+        progressBar.isHidden = false
+        progressBar.isIndeterminate = false
+        progressBar.fraction = 1.0
+        progressBar.wake()
         if action == .compress || request.settings.flags.includes(.closeOnSuccess) {
-            finish()
+            actionButton.isEnabled = false
+            cancelButton.isEnabled = false
+            didSucceed?(request, urls)
+            if FinderMotion.shouldReduceMotion {
+                finish()
+            } else {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.42) { [weak self] in
+                    self?.finish()
+                }
+            }
+            return
         } else {
             completed = true
             directoryField.isEnabled = false
@@ -483,9 +505,13 @@ final class ArchiveOperationSheet: NSObject {
         optionsView.setEnabled(!running)
         actionButton.isEnabled = !running
         cancelButton.isEnabled = true
-        if running { progressBar.startAnimation(nil) }
-        else {
-            progressBar.stopAnimation(nil)
+        if running {
+            progressBar.isHidden = false
+            progressBar.isIndeterminate = true
+            auraView.setState(.running)
+        } else {
+            progressBar.isIndeterminate = false
+            progressBar.isHidden = true
             applyOptionState()
         }
     }
@@ -495,6 +521,7 @@ final class ArchiveOperationSheet: NSObject {
     }
 
     private func showStatusError(_ detail: String) {
+        auraView.setState(.error)
         status.textColor = .systemRed
         status.toolTip = detail
         status.stringValue = detail

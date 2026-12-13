@@ -70,7 +70,8 @@ private final class WorkspaceTabPillView: NSView, NSTextFieldDelegate {
         self.canClose = canClose
         super.init(frame: .zero)
         wantsLayer = true
-        layer?.cornerRadius = 7
+        layer?.cornerRadius = 8
+        layer?.cornerCurve = .continuous
         layer?.borderWidth = 0.85
         translatesAutoresizingMaskIntoConstraints = false
 
@@ -233,6 +234,7 @@ private final class WorkspaceTabPillView: NSView, NSTextFieldDelegate {
             super.mouseDown(with: event)
             return
         }
+        FinderMotion.animateTapPop(self, scale: 0.96)
         if event.clickCount == 2 {
             onSelect?()
             onRename?()
@@ -507,12 +509,12 @@ final class WorkspaceTabHostViewController: NSViewController {
     private let tabStripScroll = NSScrollView()
     private let tabStripContent = NSView()
     private let activeIndicator = NSView()
+    private let activeIndicatorSpecular = CAGradientLayer()
     private let tabStack = NSStackView()
     private let trailingControls = NSStackView()
-    private let shelfBadgeButton = FileShelfBadgeButton()
     private let addWorkspaceButton = NSButton()
     private let tabManagerButton = NSButton()
-    private let tabBarSeparator = NSBox()
+    private let tabBarSeparator = SoftSeparatorView(axis: .horizontal)
 
     private let contentContainer = NSView()
 
@@ -910,6 +912,7 @@ final class WorkspaceTabHostViewController: NSViewController {
     // MARK: - Public Tab Actions
 
     @objc func createNewWorkspaceTab() {
+        FinderMotion.triggerSymbolFeedback(on: addWorkspaceButton, kind: .bounce)
         let basePaths = activeWorkspaceGrid.panes.isEmpty ? nil : activeWorkspaceGrid.currentPanePaths
         let grid = makeWorkspaceGrid(
             initialLayout: activeWorkspaceGrid.layout,
@@ -1025,9 +1028,8 @@ final class WorkspaceTabHostViewController: NSViewController {
                 return vc.leftURL == l && vc.rightURL == r
             }
             return false
-        }), case .diff(let vc) = existing.kind {
+        }) {
             switchTo(existing.id)
-            vc.runComparison()
             return
         }
 
@@ -1336,6 +1338,7 @@ final class WorkspaceTabHostViewController: NSViewController {
     }
 
     @objc private func showTabManagerMenu(_ sender: NSButton) {
+        FinderMotion.triggerSymbolFeedback(on: sender, kind: .bounce)
         let menu = NSMenu()
 
         let newWS = NSMenuItem(title: L("新建工作区标签页", "New Workspace Tab"), action: #selector(menuNewWorkspaceAction), keyEquivalent: "")
@@ -1436,7 +1439,6 @@ final class WorkspaceTabHostViewController: NSViewController {
         backdrop.translatesAutoresizingMaskIntoConstraints = false
         tabBar.translatesAutoresizingMaskIntoConstraints = false
         tabBar.wantsLayer = true
-        tabBarSeparator.boxType = .separator
         tabBarSeparator.translatesAutoresizingMaskIntoConstraints = false
         contentContainer.translatesAutoresizingMaskIntoConstraints = false
         contentContainer.wantsLayer = true
@@ -1449,9 +1451,15 @@ final class WorkspaceTabHostViewController: NSViewController {
         attachTabViewIfNeeded(activeEntry)
 
         activeIndicator.wantsLayer = true
-        activeIndicator.layer?.cornerRadius = 7
-        activeIndicator.layer?.borderWidth = 1
+        activeIndicator.layer?.cornerRadius = 8
+        activeIndicator.layer?.cornerCurve = .continuous
+        activeIndicator.layer?.borderWidth = 0.85
+        activeIndicator.layer?.masksToBounds = false
         activeIndicator.frame = .zero
+        activeIndicatorSpecular.startPoint = CGPoint(x: 0, y: 0.5)
+        activeIndicatorSpecular.endPoint = CGPoint(x: 1, y: 0.5)
+        activeIndicatorSpecular.locations = [0.0, 0.2, 0.8, 1.0]
+        activeIndicator.layer?.addSublayer(activeIndicatorSpecular)
 
         tabStack.orientation = .horizontal
         tabStack.alignment = .centerY
@@ -1495,13 +1503,10 @@ final class WorkspaceTabHostViewController: NSViewController {
         tabManagerButton.widthAnchor.constraint(equalToConstant: 24).isActive = true
         tabManagerButton.heightAnchor.constraint(equalToConstant: 24).isActive = true
 
-        shelfBadgeButton.onToggle = { FileShelfController.shared.toggle() }
-
         trailingControls.orientation = .horizontal
         trailingControls.alignment = .centerY
         trailingControls.spacing = 4
         trailingControls.translatesAutoresizingMaskIntoConstraints = false
-        trailingControls.addArrangedSubview(shelfBadgeButton)
         trailingControls.addArrangedSubview(addWorkspaceButton)
         trailingControls.addArrangedSubview(tabManagerButton)
         tabBar.addSubview(trailingControls)
@@ -1554,8 +1559,19 @@ final class WorkspaceTabHostViewController: NSViewController {
         view.effectiveAppearance.performAsCurrentDrawingAppearance {
             let isDark = view.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
             let tint = activeEntry.colorTag.nsColor ?? .controlAccentColor
-            activeIndicator.layer?.backgroundColor = tint.withAlphaComponent(isDark ? 0.28 : 0.16).cgColor
-            activeIndicator.layer?.borderColor = tint.withAlphaComponent(isDark ? 0.58 : 0.38).cgColor
+            activeIndicator.layer?.backgroundColor = tint.withAlphaComponent(isDark ? 0.26 : 0.15).cgColor
+            activeIndicator.layer?.borderColor = tint.withAlphaComponent(isDark ? 0.54 : 0.34).cgColor
+            activeIndicator.layer?.shadowColor = NSColor.black.cgColor
+            activeIndicator.layer?.shadowOpacity = isDark ? 0.22 : 0.08
+            activeIndicator.layer?.shadowRadius = 4
+            activeIndicator.layer?.shadowOffset = CGSize(width: 0, height: -1)
+
+            let specClear = NSColor.white.withAlphaComponent(0).cgColor
+            let specMid = NSColor.white.withAlphaComponent(isDark ? 0.36 : 0.65).cgColor
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            activeIndicatorSpecular.colors = [specClear, specMid, specMid, specClear]
+            CATransaction.commit()
         }
     }
 
@@ -1572,16 +1588,39 @@ final class WorkspaceTabHostViewController: NSViewController {
             && abs(activeIndicator.frame.size.width - targetFrame.size.width) < 0.5
             && abs(activeIndicator.frame.size.height - targetFrame.size.height) < 0.5
 
+        let updateSpecular = { [weak self] in
+            guard let self else { return }
+            let inset: CGFloat = 6
+            self.activeIndicatorSpecular.frame = CGRect(
+                x: inset,
+                y: max(0, targetFrame.height - 1),
+                width: max(0, targetFrame.width - inset * 2),
+                height: 1
+            )
+        }
+
         if !frameUnchanged {
-            if animated && activeIndicator.frame.width > 0 {
-                NSAnimationContext.runAnimationGroup { ctx in
-                    ctx.duration = 0.22
-                    ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
-                    activeIndicator.animator().frame = targetFrame
-                }
+            let oldFrame = activeIndicator.frame
+            if animated && oldFrame.width > 0 {
+                FinderMotion.animateIndicatorFrame(
+                    activeIndicator,
+                    from: oldFrame,
+                    to: targetFrame,
+                    preset: .indicator,
+                    onLayout: updateSpecular
+                )
             } else {
                 activeIndicator.frame = targetFrame
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                updateSpecular()
+                CATransaction.commit()
             }
+        } else {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            updateSpecular()
+            CATransaction.commit()
         }
 
         // Scroll active pill into visible area if needed (only on explicit selection/layout changes)
@@ -1616,18 +1655,19 @@ final class WorkspaceTabHostViewController: NSViewController {
         }
 
         let incomingView = activeEntry.kind.viewController.view
-        if animateContentTransition {
+        if animateContentTransition && !FinderMotion.shouldReduceMotion {
             incomingView.alphaValue = 0.0
             incomingView.layer?.removeAllAnimations()
-            let slide = CABasicAnimation(keyPath: "transform.translation.y")
-            slide.fromValue = -4.0
-            slide.toValue = 0.0
-            slide.duration = 0.20
-            slide.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+            let slide = FinderMotion.makeSpring(
+                keyPath: "transform.translation.y",
+                preset: .snappy,
+                from: -5.0,
+                to: 0.0
+            )
             incomingView.layer?.add(slide, forKey: "tabSlide")
 
             NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0.18
+                ctx.duration = 0.16
                 ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
                 incomingView.animator().alphaValue = 1.0
             }
@@ -1642,7 +1682,6 @@ final class WorkspaceTabHostViewController: NSViewController {
 
     @objc private func settingsDidChange() {
         backdrop.applyCurrentSettings()
-        shelfBadgeButton.refreshState()
         addWorkspaceButton.toolTip = L("新建工作区标签页", "New Workspace Tab")
         tabManagerButton.toolTip = L("管理标签页（切换、重命名、固定与颜色标记）", "Manage Tabs (Switch, Rename, Pin & Color Tags)")
         refreshTabPills()

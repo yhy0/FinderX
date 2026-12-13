@@ -12,6 +12,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     private var effectiveAppearanceObservation: NSKeyValueObservation?
     private var backgroundReclaimWork: DispatchWorkItem?
     private var registeredClipboardHotKey: ClipboardShortcut?
+    private var hasFinishedLaunching = false
+    private var lastAppliedEffectiveDark: Bool?
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         Self.shared = self
@@ -82,6 +84,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         FileShelfController.shared.onRevealInFinderX = { [weak self] dir, sel in
             _ = self?.openFinderMenuPane(directory: dir, selecting: sel)
         }
+        FileShelfController.shared.startGlobalTriggers()
+        let shelfHotKey = ClipboardShortcut(
+            modifiersRawValue: NSEvent.ModifierFlags([.option, .shift]).rawValue,
+            keyCode: 1,
+            displayKey: "S"
+        )
+        _ = GlobalHotKeyService.shared.register(key: "file_shelf", shortcut: shelfHotKey) {
+            FileShelfController.shared.toggle()
+        }
         syncClipboardRuntime()
         GlobalInputStatsService.shared.syncRunningState()
         LLMQuotaService.shared.syncRunningState()
@@ -89,6 +100,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         updateStatusItemVisibility()
         AppUpdater.shared.start()
         installMemoryPressureResponder()
+        hasFinishedLaunching = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
             PermissionManager.checkAndPromptIfStaleAfterUpgrade()
         }
@@ -190,25 +202,57 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         }
     }
 
-    @objc private func applyAppearance() {
-        let name = AppSettings.shared.appearance.appearanceName
-        let desired = name.flatMap { NSAppearance(named: $0) }
-        if NSApp.appearance?.name != name {
-            NSApp.appearance = desired
+    private func resolvedEffectiveDark(for appearance: AppAppearance) -> Bool {
+        switch appearance {
+        case .dark: return true
+        case .light: return false
+        case .system: return UserDefaults.standard.string(forKey: "AppleInterfaceStyle") == "Dark"
         }
-        refreshAllWindowsAppearance()
-        NotificationCenter.default.post(name: .appEffectiveAppearanceDidChange, object: nil)
+    }
+
+    @objc private func applyAppearance() {
+        let mode = AppSettings.shared.appearance
+        let name = mode.appearanceName
+        let desired = name.flatMap { NSAppearance(named: $0) }
+        let wasDark = lastAppliedEffectiveDark ?? (NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua)
+        let willBeDark = resolvedEffectiveDark(for: mode)
+
+        let performApply = {
+            if NSApp.appearance?.name != name {
+                NSApp.appearance = desired
+            }
+            self.lastAppliedEffectiveDark = willBeDark
+            self.refreshAllWindowsAppearance()
+            NotificationCenter.default.post(name: .appEffectiveAppearanceDidChange, object: nil)
+        }
+
+        if hasFinishedLaunching && wasDark != willBeDark {
+            AppearanceTransitionAnimator.transition(toDark: willBeDark, applyChanges: performApply)
+        } else {
+            AppearanceTransitionAnimator.clearPendingOrigin()
+            performApply()
+        }
     }
 
     @objc private func systemThemeDidChange() {
         guard AppSettings.shared.appearance == .system else { return }
         DispatchQueue.main.async { [weak self] in
             guard let self, AppSettings.shared.appearance == .system else { return }
-            if NSApp.appearance != nil {
-                NSApp.appearance = nil
+            let wasDark = self.lastAppliedEffectiveDark ?? (NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua)
+            let willBeDark = self.resolvedEffectiveDark(for: .system)
+            let performApply = {
+                if NSApp.appearance != nil {
+                    NSApp.appearance = nil
+                }
+                self.lastAppliedEffectiveDark = willBeDark
+                self.refreshAllWindowsAppearance()
+                NotificationCenter.default.post(name: .appEffectiveAppearanceDidChange, object: nil)
             }
-            self.refreshAllWindowsAppearance()
-            NotificationCenter.default.post(name: .appEffectiveAppearanceDidChange, object: nil)
+            if self.hasFinishedLaunching && wasDark != willBeDark {
+                AppearanceTransitionAnimator.transition(toDark: willBeDark, applyChanges: performApply)
+            } else {
+                performApply()
+            }
         }
     }
 
@@ -259,6 +303,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         ClipboardMonitorService.shared.stopListening()
         GlobalInputStatsService.shared.shutdownForTermination()
         LLMQuotaService.shared.stop()
+        FileShelfController.shared.stopGlobalTriggers()
         GlobalHotKeyService.shared.shutdown()
         FinderRightClickMenu.shared.stop()
         FileDialogCompanionService.shared.stop()
@@ -367,8 +412,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
         let shelfCount = FileShelfService.shared.count
         let shelfTitle = shelfCount > 0
-            ? L("文件暂存架 (\(shelfCount) 项)", "File Shelf (\(shelfCount))")
-            : L("文件暂存架", "File Shelf")
+            ? L("文件暂存架 (\(shelfCount) 项 · ⌥⇧S)", "File Shelf (\(shelfCount) · ⌥⇧S)")
+            : L("文件暂存架 (⌥⇧S)", "File Shelf (⌥⇧S)")
         let shelfItem = NSMenuItem(title: shelfTitle, action: #selector(menuToggleFileShelf), keyEquivalent: "")
         shelfItem.target = self
         shelfItem.state = FileShelfController.shared.isVisible ? .on : .off
@@ -777,7 +822,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         viewMenu.addItem(withTitle: L("显示/隐藏侧边栏", "Show/Hide Sidebar"), action: #selector(menuToggleSidebar), keyEquivalent: "s")
         let inspectorItem = viewMenu.addItem(withTitle: L("显示/隐藏检查器", "Show/Hide Inspector"), action: #selector(menuToggleInspector), keyEquivalent: "i")
         inspectorItem.keyEquivalentModifierMask = [.command, .option]
-        viewMenu.addItem(withTitle: L("显示/隐藏文件暂存架", "Show/Hide File Shelf"), action: #selector(menuToggleFileShelf), keyEquivalent: "")
+        let shelfMenuItem = viewMenu.addItem(withTitle: L("显示/隐藏文件暂存架", "Show/Hide File Shelf"), action: #selector(menuToggleFileShelf), keyEquivalent: "s")
+        shelfMenuItem.keyEquivalentModifierMask = [.option, .shift]
         viewMenu.addItem(withTitle: L("目录对比与同步…", "Folder Diff & Sync…"), action: #selector(menuOpenFolderDiff), keyEquivalent: "")
         viewMenu.addItem(.separator())
         viewMenu.addItem(withTitle: L("列表视图", "List View"), action: #selector(menuListView), keyEquivalent: "1")

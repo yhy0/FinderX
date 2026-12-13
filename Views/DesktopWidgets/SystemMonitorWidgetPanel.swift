@@ -443,9 +443,11 @@ final class SystemMonitorWidgetPanel: DesktopWidgetBasePanel {
     @objc private func toggleLock() {
         AppSettings.shared.desktopWidgetsLocked.toggle()
         updateLockIcon()
+        FinderMotion.triggerSymbolFeedback(on: lockButton, kind: .pop)
     }
 
     @objc private func openSpaceClicked() {
+        FinderMotion.triggerSymbolFeedback(on: spaceButton, kind: .bounce)
         onOpenSpaceCleanup?()
     }
 
@@ -829,13 +831,9 @@ private final class SystemDetailPopoverPanel: DesktopWidgetBasePanel, NSTableVie
         }
         let y = max(screenFrame.minY + 12, min(anchor.frame.maxY - frame.height, screenFrame.maxY - frame.height - 12))
         setFrameOrigin(NSPoint(x: x, y: y))
-        alphaValue = 0
+        alphaValue = 1
         orderFront(nil)
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.16
-            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            animator().alphaValue = 1
-        }
+        FinderMotion.presentPanelSpring(widgetContentView, scaleFrom: 0.97, yOffset: 4)
         installOutsideClickMonitors(anchor: anchor)
     }
 

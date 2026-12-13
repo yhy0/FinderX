@@ -183,6 +183,7 @@ final class AppSettings {
         static let thumbnailItemSize = "FinderX.thumbnailItemSize"
         static let ignoredOrphanPaths = "FinderX.ignoredOrphanPaths"
         static let ignoredJunkPaths = "FinderX.ignoredJunkPaths"
+        static let customPurgePaths = "FinderX.customPurgePaths"
         static let desktopWidgetsEnabled = "FinderX.desktopWidgetsEnabled"
         static let showSystemMonitorWidget = "FinderX.showSystemMonitorWidget"
         static let showDesktopBoxWidget = "FinderX.showDesktopBoxWidget"
@@ -515,6 +516,28 @@ final class AppSettings {
     func removeIgnoredJunkPath(_ path: String) {
         let std = URL(fileURLWithPath: path).standardizedFileURL.path
         ignoredJunkPaths = ignoredJunkPaths.filter { $0 != std }
+    }
+
+    var customPurgePaths: [String] {
+        get { defaults.stringArray(forKey: Keys.customPurgePaths) ?? [] }
+        set {
+            defaults.set(newValue, forKey: Keys.customPurgePaths)
+            notifyChanged()
+        }
+    }
+
+    func addCustomPurgePath(_ path: String) {
+        let std = URL(fileURLWithPath: path).standardizedFileURL.path
+        var current = customPurgePaths
+        if !current.contains(std) {
+            current.append(std)
+            customPurgePaths = current
+        }
+    }
+
+    func removeCustomPurgePath(_ path: String) {
+        let std = URL(fileURLWithPath: path).standardizedFileURL.path
+        customPurgePaths = customPurgePaths.filter { $0 != std }
     }
 
     var desktopWidgetsEnabled: Bool {

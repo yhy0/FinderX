@@ -204,7 +204,23 @@ final class ContextMenuBuilder {
             target: target
         ))
 
-        if items.count == 2 {
+        if let single {
+            if single.isNavigableFolder {
+                menu.addItem(makeItem(
+                    title: L("与其他文件夹对比…", "Compare With Another Folder…"),
+                    symbol: "arrow.left.arrow.right.square",
+                    action: #selector(MenuActionProxy.compareSingleFolderAction),
+                    target: target
+                ))
+            } else if !single.isDirectory {
+                menu.addItem(makeItem(
+                    title: L("与其他文件对比…", "Compare With Another File…"),
+                    symbol: "doc.text.magnifyingglass",
+                    action: #selector(MenuActionProxy.compareSingleFileAction),
+                    target: target
+                ))
+            }
+        } else if items.count == 2 {
             let bothFolders = items.allSatisfy(\.isNavigableFolder)
             let bothFiles = items.allSatisfy { !$0.isDirectory }
             if bothFolders {
@@ -740,6 +756,32 @@ private final class MenuActionProxy: NSObject {
     @objc func mediaQuickAction(_ sender: NSMenuItem) {
         guard let action = sender.representedObject as? MediaQuickAction else { return }
         handler?.performMediaQuickAction(action, on: items)
+    }
+    @objc func compareSingleFolderAction() {
+        guard let left = items.first?.url else { return }
+        let panel = NSOpenPanel()
+        panel.title = L("选择要与「\(left.lastPathComponent)」对比的目标文件夹", "Choose Folder to Compare With “\(left.lastPathComponent)”")
+        panel.prompt = L("开始对比", "Compare")
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.directoryURL = left.deletingLastPathComponent()
+        if panel.runModal() == .OK, let right = panel.url {
+            AppDelegate.shared?.openFolderDiff(left: left, right: right)
+        }
+    }
+    @objc func compareSingleFileAction() {
+        guard let left = items.first?.url else { return }
+        let panel = NSOpenPanel()
+        panel.title = L("选择要与「\(left.lastPathComponent)」对比的目标文件", "Choose File to Compare With “\(left.lastPathComponent)”")
+        panel.prompt = L("开始对比", "Compare")
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        panel.allowsMultipleSelection = false
+        panel.directoryURL = left.deletingLastPathComponent()
+        if panel.runModal() == .OK, let right = panel.url {
+            FileDiffWindowController.present(leftURL: left, rightURL: right)
+        }
     }
     @objc func compareTwoFoldersAction() {
         guard items.count == 2 else { return }
