@@ -4,7 +4,7 @@ import Foundation
 
 // MARK: - Mole-Inspired Junk Cleanup Models
 
-enum JunkCategory: String, CaseIterable, Hashable {
+enum JunkCategory: String, CaseIterable, Hashable, Sendable {
     case appCaches
     case browserCaches
     case systemLogs
@@ -62,7 +62,7 @@ enum JunkCategory: String, CaseIterable, Hashable {
     }
 }
 
-enum JunkSafetyLevel: Equatable {
+enum JunkSafetyLevel: Equatable, Sendable {
     case safe
     case review
 
@@ -74,7 +74,7 @@ enum JunkSafetyLevel: Equatable {
     }
 }
 
-enum JunkItemTagStyle: Equatable, Hashable {
+enum JunkItemTagStyle: Equatable, Hashable, Sendable {
     case llm
     case vlm
     case embedding
@@ -100,7 +100,7 @@ enum JunkItemTagStyle: Equatable, Hashable {
     }
 }
 
-enum JunkCleanupStrategy: Equatable, Hashable {
+enum JunkCleanupStrategy: Equatable, Hashable, Sendable {
     case trashURL
     case emptyDirectoryContents
     case ollamaManifest(manifestURL: URL, modelsRootURL: URL)
@@ -108,7 +108,7 @@ enum JunkCleanupStrategy: Equatable, Hashable {
     case huggingFaceOrphanBlobs(hubRootURL: URL)
 }
 
-struct JunkItem: Identifiable, Hashable {
+struct JunkItem: Identifiable, Hashable, Sendable {
     let id: String
     let category: JunkCategory
     let name: String
@@ -175,7 +175,7 @@ struct JunkItem: Identifiable, Hashable {
     }
 }
 
-struct JunkCategorySummary {
+struct JunkCategorySummary: Sendable {
     let category: JunkCategory
     var items: [JunkItem]
 
@@ -183,7 +183,7 @@ struct JunkCategorySummary {
     var totalFiles: Int { items.reduce(0) { $0 + $1.fileCount } }
 }
 
-struct JunkScanReport {
+struct JunkScanReport: Sendable {
     let categories: [JunkCategorySummary]
     let skippedRunningApps: [String]
     let scannedAt: Date

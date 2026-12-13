@@ -98,11 +98,18 @@ final class LibArchiveAndEnhancementsTests: XCTestCase {
         let archiveItem = try XCTUnwrap(FileItem(url: archiveURL))
         let previewEnabled = ArchiveSettings.defaults(for: .extract)
         XCTAssertTrue(previewEnabled.flags.includes(.previewOnOpen))
-        XCTAssertTrue(await MainActor.run { FileActions.shouldPreviewArchiveOnOpen(archiveItem, settings: previewEnabled) })
+        let shouldPreviewEnabled = await MainActor.run {
+            FileActions.shouldPreviewArchiveOnOpen(archiveItem, settings: previewEnabled)
+        }
+        XCTAssertTrue(shouldPreviewEnabled)
 
-        var previewDisabled = previewEnabled
-        previewDisabled.flags.set(.previewOnOpen, enabled: false)
-        XCTAssertFalse(await MainActor.run { FileActions.shouldPreviewArchiveOnOpen(archiveItem, settings: previewDisabled) })
+        var previewDisabledMutable = previewEnabled
+        previewDisabledMutable.flags.set(.previewOnOpen, enabled: false)
+        let previewDisabled = previewDisabledMutable
+        let shouldPreviewDisabled = await MainActor.run {
+            FileActions.shouldPreviewArchiveOnOpen(archiveItem, settings: previewDisabled)
+        }
+        XCTAssertFalse(shouldPreviewDisabled)
     }
 
     func testUnsafeArchivePathsAreRejected() {
