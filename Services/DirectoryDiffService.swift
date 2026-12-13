@@ -57,7 +57,7 @@ struct DirectoryDiffEntry: Identifiable {
     let status: DiffEntryStatus
 }
 
-struct DirectoryDiffSummary {
+struct DirectoryDiffSummary: Sendable {
     let entries: [DirectoryDiffEntry]
     let leftOnlyCount: Int
     let rightOnlyCount: Int
@@ -66,6 +66,21 @@ struct DirectoryDiffSummary {
     let elapsedSeconds: TimeInterval
 
     var totalDiffCount: Int { leftOnlyCount + rightOnlyCount + differentCount }
+}
+
+struct DirectoryDiffProgress: Sendable {
+    enum Phase: Sendable {
+        case scanningLeft
+        case scanningRight
+        case comparing
+    }
+    let phase: Phase
+    let leftScannedCount: Int
+    let rightScannedCount: Int
+    let comparedCount: Int
+    let totalToCompare: Int
+    let currentPath: String?
+    let partialSummary: DirectoryDiffSummary?
 }
 
 enum DirectorySyncMode: Int, CaseIterable {
@@ -148,14 +163,15 @@ enum DirectoryDiffService {
         ".DS_Store", ".git", ".svn", ".hg", "node_modules", ".build", "DerivedData", "__pycache__", ".Trash"
     ]
 
-    /// Compares two directory trees off the main thread.
+    /// Compares two directory trees off the main thread, streaming live progress snapshots during scan & compare.
     static func compare(
         leftRoot: URL,
         rightRoot: URL,
-        options: DirectoryDiffOptions
+        options: DirectoryDiffOptions,
+        onProgress: (@Sendable (DirectoryDiffProgress) -> Void)? = nil
     ) async -> DirectoryDiffSummary {
         await Task.detached(priority: .userInitiated) {
-            compareSync(leftRoot: leftRoot, rightRoot: rightRoot, options: options)
+            compareSync(leftRoot: leftRoot, rightRoot: rightRoot, options: options, onProgress: onProgress)
         }.value
     }
 
@@ -169,24 +185,90 @@ enum DirectoryDiffService {
     private static func compareSync(
         leftRoot: URL,
         rightRoot: URL,
-        options: DirectoryDiffOptions
+        options: DirectoryDiffOptions,
+        onProgress: (@Sendable (DirectoryDiffProgress) -> Void)?
     ) -> DirectoryDiffSummary {
         let start = Date()
-        let leftMap = scanTree(root: leftRoot, options: options)
-        let rightMap = scanTree(root: rightRoot, options: options)
+        var lastEmit = CFAbsoluteTimeGetCurrent()
+
+        let leftMap = scanTree(root: leftRoot, options: options) { count, relPath, partialMap in
+            guard let onProgress else { return }
+            let now = CFAbsoluteTimeGetCurrent()
+            if now - lastEmit >= 0.14 {
+                lastEmit = now
+                let previewEntries = partialMap.prefix(400).map { key, l in
+                    DirectoryDiffEntry(
+                        relativePath: key,
+                        isDirectory: l.isDirectory,
+                        leftIsDirectory: l.isDirectory,
+                        rightIsDirectory: false,
+                        leftURL: l.url,
+                        rightURL: nil,
+                        leftSize: l.isDirectory ? 0 : l.size,
+                        rightSize: nil,
+                        leftModified: l.modified,
+                        rightModified: nil,
+                        status: .leftOnly
+                    )
+                }.sorted { $0.relativePath.localizedStandardCompare($1.relativePath) == .orderedAscending }
+                let preview = DirectoryDiffSummary(
+                    entries: previewEntries,
+                    leftOnlyCount: partialMap.count,
+                    rightOnlyCount: 0,
+                    differentCount: 0,
+                    sameCount: 0,
+                    elapsedSeconds: Date().timeIntervalSince(start)
+                )
+                onProgress(DirectoryDiffProgress(
+                    phase: .scanningLeft,
+                    leftScannedCount: count,
+                    rightScannedCount: 0,
+                    comparedCount: 0,
+                    totalToCompare: 0,
+                    currentPath: relPath,
+                    partialSummary: preview
+                ))
+            }
+        }
+
+        if Task.isCancelled {
+            return DirectoryDiffSummary(entries: [], leftOnlyCount: 0, rightOnlyCount: 0, differentCount: 0, sameCount: 0, elapsedSeconds: Date().timeIntervalSince(start))
+        }
+
+        let rightMap = scanTree(root: rightRoot, options: options) { count, relPath, partialRight in
+            guard let onProgress else { return }
+            let now = CFAbsoluteTimeGetCurrent()
+            if now - lastEmit >= 0.16 {
+                lastEmit = now
+                let preview = buildQuickSnapshot(leftMap: leftMap, rightMap: partialRight, start: start, maxEntries: 600)
+                onProgress(DirectoryDiffProgress(
+                    phase: .scanningRight,
+                    leftScannedCount: leftMap.count,
+                    rightScannedCount: count,
+                    comparedCount: 0,
+                    totalToCompare: leftMap.count + count,
+                    currentPath: relPath,
+                    partialSummary: preview
+                ))
+            }
+        }
 
         var allKeys = Set(leftMap.keys)
         allKeys.formUnion(rightMap.keys)
+        let totalKeys = allKeys.count
 
         var entries: [DirectoryDiffEntry] = []
-        entries.reserveCapacity(allKeys.count)
+        entries.reserveCapacity(totalKeys)
 
         var leftOnlyCount = 0
         var rightOnlyCount = 0
         var differentCount = 0
         var sameCount = 0
+        var compared = 0
 
         for relPath in allKeys {
+            if Task.isCancelled { break }
+            compared += 1
             let l = leftMap[relPath]
             let r = rightMap[relPath]
             let status: DiffEntryStatus
@@ -225,6 +307,36 @@ enum DirectoryDiffService {
                 rightModified: r?.modified,
                 status: status
             ))
+
+            if let onProgress {
+                let now = CFAbsoluteTimeGetCurrent()
+                if now - lastEmit >= 0.16 {
+                    lastEmit = now
+                    let partialSorted = entries.sorted { a, b in
+                        if a.status.sortPriority != b.status.sortPriority {
+                            return a.status.sortPriority < b.status.sortPriority
+                        }
+                        return a.relativePath.localizedStandardCompare(b.relativePath) == .orderedAscending
+                    }
+                    let snap = DirectoryDiffSummary(
+                        entries: partialSorted,
+                        leftOnlyCount: leftOnlyCount,
+                        rightOnlyCount: rightOnlyCount,
+                        differentCount: differentCount,
+                        sameCount: sameCount,
+                        elapsedSeconds: Date().timeIntervalSince(start)
+                    )
+                    onProgress(DirectoryDiffProgress(
+                        phase: .comparing,
+                        leftScannedCount: leftMap.count,
+                        rightScannedCount: rightMap.count,
+                        comparedCount: compared,
+                        totalToCompare: totalKeys,
+                        currentPath: relPath,
+                        partialSummary: snap
+                    ))
+                }
+            }
         }
 
         entries.sort { a, b in
@@ -244,7 +356,81 @@ enum DirectoryDiffService {
         )
     }
 
-    private static func scanTree(root: URL, options: DirectoryDiffOptions) -> [String: ScannedMeta] {
+    private static func buildQuickSnapshot(
+        leftMap: [String: ScannedMeta],
+        rightMap: [String: ScannedMeta],
+        start: Date,
+        maxEntries: Int
+    ) -> DirectoryDiffSummary {
+        var keys = Set(leftMap.keys)
+        keys.formUnion(rightMap.keys)
+        var entries: [DirectoryDiffEntry] = []
+        entries.reserveCapacity(min(keys.count, maxEntries))
+        var leftOnly = 0
+        var rightOnly = 0
+        var diff = 0
+        var same = 0
+
+        for relPath in keys {
+            let l = leftMap[relPath]
+            let r = rightMap[relPath]
+            let status: DiffEntryStatus
+            if let l, let r {
+                if l.isDirectory && r.isDirectory {
+                    status = .same
+                } else if l.isDirectory != r.isDirectory {
+                    status = .different
+                } else {
+                    status = compareFiles(left: l, right: r, compareHash: false)
+                }
+            } else if l != nil {
+                status = .leftOnly
+            } else {
+                status = .rightOnly
+            }
+            switch status {
+            case .leftOnly: leftOnly += 1
+            case .rightOnly: rightOnly += 1
+            case .leftNewer, .rightNewer, .different: diff += 1
+            case .same: same += 1
+            }
+            if entries.count < maxEntries {
+                entries.append(DirectoryDiffEntry(
+                    relativePath: relPath,
+                    isDirectory: (l?.isDirectory ?? false) || (r?.isDirectory ?? false),
+                    leftIsDirectory: l?.isDirectory ?? false,
+                    rightIsDirectory: r?.isDirectory ?? false,
+                    leftURL: l?.url,
+                    rightURL: r?.url,
+                    leftSize: l.map { $0.isDirectory ? 0 : $0.size },
+                    rightSize: r.map { $0.isDirectory ? 0 : $0.size },
+                    leftModified: l?.modified,
+                    rightModified: r?.modified,
+                    status: status
+                ))
+            }
+        }
+        entries.sort { a, b in
+            if a.status.sortPriority != b.status.sortPriority {
+                return a.status.sortPriority < b.status.sortPriority
+            }
+            return a.relativePath.localizedStandardCompare(b.relativePath) == .orderedAscending
+        }
+        return DirectoryDiffSummary(
+            entries: entries,
+            leftOnlyCount: leftOnly,
+            rightOnlyCount: rightOnly,
+            differentCount: diff,
+            sameCount: same,
+            elapsedSeconds: Date().timeIntervalSince(start)
+        )
+    }
+
+    private static func scanTree(
+        root: URL,
+        options: DirectoryDiffOptions,
+        onItem: ((Int, String, [String: ScannedMeta]) -> Void)? = nil
+    ) -> [String: ScannedMeta] {
         let fm = FileManager.default
         let resolvedRoot = root.resolvingSymlinksInPath().standardizedFileURL
         let rootPath = resolvedRoot.path
@@ -262,6 +448,7 @@ enum DirectoryDiffService {
 
         var map: [String: ScannedMeta] = [:]
         while let obj = enumerator.nextObject() as? URL {
+            if Task.isCancelled { break }
             let name = obj.lastPathComponent
             if options.ignoreCommonNoise && noiseNames.contains(name) {
                 enumerator.skipDescendants()
@@ -279,6 +466,7 @@ enum DirectoryDiffService {
                 size: Int64(vals?.fileSize ?? 0),
                 modified: vals?.contentModificationDate
             )
+            onItem?(map.count, relPath, map)
         }
         return map
     }

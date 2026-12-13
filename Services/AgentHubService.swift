@@ -711,7 +711,7 @@ enum AgentHubService {
         }
 
         let outObj: [String: Any] = ["mcpServers": merged]
-        let outData = try JSONSerialization.data(withJSONObject: outObj, options: [.prettyPrinted, .sortedKeys])
+        let outData = try JSONSerialization.data(withJSONObject: outObj, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
         try outData.write(to: hubMCPFileURL, options: .atomic)
         return L("已汇总共 \(merged.count) 个 MCP 服务到 ~/.agents/mcp.json（新增 \(addedCount) 个）。",
                  "Consolidated \(merged.count) MCP servers into ~/.agents/mcp.json (\(addedCount) added).")
@@ -882,7 +882,7 @@ enum AgentHubService {
 
     private static func prettyJSONString(_ obj: Any) -> String {
         guard JSONSerialization.isValidJSONObject(obj),
-              let data = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]),
+              let data = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]),
               let str = String(data: data, encoding: .utf8) else {
             return ""
         }

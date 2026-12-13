@@ -28,13 +28,14 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
     private(set) var isScanning = false
 
     // Toolbar controls
-    private let subTabControl = NSSegmentedControl()
+    private let subTabBar = SpaceCategoryPillBar(titles: SubTab.allCases.map(\.title))
     private let productFilterPopup = NSPopUpButton()
     private let primaryActionButton = SpacePillButton(tone: .accent)
     private let secondaryActionButton = SpacePillButton(tone: .subtle)
     private let openHubButton = SpacePillButton(title: "~/.agents", symbol: "folder.badge.gearshape", tone: .subtle)
     private let refreshButton = SpacePillButton(title: L("按需加载", "Load / Refresh"), symbol: "arrow.clockwise", tone: .subtle)
     private let spinner = NSProgressIndicator()
+    private let scanMotion = ScanMotionController()
     private let statusLabel = NSTextField(labelWithString: "")
 
     // Master-detail split
@@ -144,22 +145,17 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
     }
 
     func syncRowHeight() {
+        subTabBar.updateTitles(SubTab.allCases.map(\.title))
         tableView.rowHeight = max(32, AppSettings.shared.listRowHeight + 6)
     }
 
     // MARK: - UI Setup
 
     private func setupUI() {
-        // 1. Sub-tab switcher
-        subTabControl.segmentCount = SubTab.allCases.count
-        subTabControl.segmentStyle = .texturedRounded
-        subTabControl.controlSize = .regular
-        for tab in SubTab.allCases {
-            subTabControl.setLabel(tab.title, forSegment: tab.rawValue)
+        // 1. Sub-tab switcher (reusing unified Spacedrive-style pill bar)
+        subTabBar.onSelect = { [weak self] idx in
+            self?.subTabSelected(idx)
         }
-        subTabControl.selectedSegment = 0
-        subTabControl.target = self
-        subTabControl.action = #selector(subTabChanged)
 
         // Agent filter popup
         productFilterPopup.controlSize = .small
@@ -190,7 +186,7 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         let topSpacer = NSView()
         topSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
-        let toolbarRow1 = NSStackView(views: [subTabControl, topSpacer, productFilterPopup, spinner, refreshButton, openHubButton])
+        let toolbarRow1 = NSStackView(views: [subTabBar, topSpacer, productFilterPopup, spinner, refreshButton, openHubButton])
         toolbarRow1.orientation = .horizontal
         toolbarRow1.alignment = .centerY
         toolbarRow1.spacing = 8
@@ -211,20 +207,20 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         // 2. Left Table
         let agentCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("agent"))
         agentCol.title = "Agent"
-        agentCol.width = 76
-        agentCol.minWidth = 64
-        agentCol.maxWidth = 100
+        agentCol.width = 84
+        agentCol.minWidth = 74
+        agentCol.maxWidth = 112
 
         let titleCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("title"))
         titleCol.title = L("内容 / 名称", "Content / Name")
-        titleCol.minWidth = 120
-        titleCol.width = 200
+        titleCol.minWidth = 140
+        titleCol.width = 210
         titleCol.resizingMask = [.autoresizingMask, .userResizingMask]
 
         let metaCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("meta"))
         metaCol.title = L("状态 / 时间", "Status / Time")
-        metaCol.minWidth = 80
-        metaCol.width = 110
+        metaCol.minWidth = 96
+        metaCol.width = 136
         metaCol.resizingMask = .userResizingMask
 
         tableView.addTableColumn(agentCol)
@@ -232,6 +228,7 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         tableView.addTableColumn(metaCol)
         tableView.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
         tableView.style = .plain
+        tableView.intercellSpacing = NSSize(width: 8, height: 2)
         tableView.rowHeight = max(32, AppSettings.shared.listRowHeight + 6)
         tableView.backgroundColor = .clear
         tableView.cornerView = NSView()
@@ -251,6 +248,9 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
             tableScroll.leadingAnchor.constraint(equalTo: tableCard.leadingAnchor),
             tableScroll.trailingAnchor.constraint(equalTo: tableCard.trailingAnchor)
         ])
+        scanMotion.bindSpinner(spinner)
+        scanMotion.attachProgressBar(to: tableCard, edge: .top, height: 3)
+        scanMotion.attachAura(to: tableCard, height: 38)
 
         // 3. Right Detail Card
         setupDetailCard()
@@ -463,7 +463,7 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
             return
         }
         isScanning = true
-        spinner.startAnimation(nil)
+        scanMotion.beginScan(indeterminate: true)
         statusLabel.stringValue = L("正在按需流式扫描 \(tab.title)…", "Scanning \(tab.title) on demand…")
         let startedAt = Date()
 
@@ -513,7 +513,7 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         DebugLog.info("AgentHub", "Loaded tab=\(tab) count=\(count) elapsed=\(elapsedMs)ms")
         loadedTabs.insert(tab)
         isScanning = false
-        spinner.stopAnimation(nil)
+        scanMotion.finishScan()
         rebuildFilteredLists()
         ensureBalancedSplitIfNeeded()
     }
@@ -678,8 +678,8 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
 
     // MARK: - Actions
 
-    @objc private func subTabChanged() {
-        activeSubTab = SubTab(rawValue: subTabControl.selectedSegment) ?? .prompts
+    private func subTabSelected(_ index: Int) {
+        activeSubTab = SubTab(rawValue: index) ?? .prompts
         updateContextualButtons()
         loadActiveSubTab(force: false)
     }
@@ -1162,6 +1162,10 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         updateDetailForSelectedRow()
     }
 
+    func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
+        GlassListRowView()
+    }
+
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         guard let id = tableColumn?.identifier else { return nil }
         let product: AgentProduct
@@ -1209,45 +1213,102 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
 
         switch id.rawValue {
         case "agent":
-            let cell = (tableView.makeView(withIdentifier: id, owner: self) as? NSTextField) ?? {
-                let tf = NSTextField(labelWithString: "")
-                tf.identifier = id
-                tf.font = .systemFont(ofSize: 11, weight: .semibold)
-                tf.lineBreakMode = .byTruncatingTail
-                return tf
+            let cell = (tableView.makeView(withIdentifier: id, owner: self) as? SpaceStatusBadgeCell) ?? {
+                let badge = SpaceStatusBadgeCell()
+                badge.identifier = id
+                return badge
             }()
-            cell.stringValue = product.shortBadge
-            cell.textColor = product.tintColor
+            cell.configure(text: product.shortBadge, color: product.tintColor, tooltip: product.displayName)
             return cell
 
         case "title":
-            let cell = (tableView.makeView(withIdentifier: id, owner: self) as? NSTextField) ?? {
-                let tf = NSTextField(labelWithString: "")
-                tf.identifier = id
-                tf.font = .systemFont(ofSize: 12)
-                tf.lineBreakMode = .byTruncatingTail
-                return tf
+            let cell = (tableView.makeView(withIdentifier: id, owner: self) as? AgentTableTextCell) ?? {
+                let v = AgentTableTextCell(
+                    font: .systemFont(ofSize: 12.5, weight: .regular),
+                    normalColor: .labelColor,
+                    emphasizedColor: .white,
+                    alignment: .left,
+                    lineBreakMode: .byTruncatingTail,
+                    leadingInset: 2,
+                    trailingInset: 4
+                )
+                v.identifier = id
+                return v
             }()
-            cell.stringValue = titleText
-            cell.toolTip = titleText
+            cell.setText(titleText, toolTip: titleText)
             return cell
 
         case "meta":
-            let cell = (tableView.makeView(withIdentifier: id, owner: self) as? NSTextField) ?? {
-                let tf = NSTextField(labelWithString: "")
-                tf.identifier = id
-                tf.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
-                tf.textColor = .secondaryLabelColor
-                tf.alignment = .right
-                tf.lineBreakMode = .byTruncatingMiddle
-                return tf
+            let cell = (tableView.makeView(withIdentifier: id, owner: self) as? AgentTableTextCell) ?? {
+                let v = AgentTableTextCell(
+                    font: .monospacedDigitSystemFont(ofSize: 11, weight: .regular),
+                    normalColor: .secondaryLabelColor,
+                    emphasizedColor: NSColor.white.withAlphaComponent(0.86),
+                    alignment: .right,
+                    lineBreakMode: .byTruncatingMiddle,
+                    leadingInset: 2,
+                    trailingInset: 6
+                )
+                v.identifier = id
+                return v
             }()
-            cell.stringValue = metaText
-            cell.toolTip = metaText
+            cell.setText(metaText, toolTip: metaText)
             return cell
 
         default:
             return nil
         }
+    }
+}
+
+@MainActor
+private final class AgentTableTextCell: NSTableCellView {
+    private let label = NSTextField(labelWithString: "")
+    private let normalColor: NSColor
+    private let emphasizedColor: NSColor
+
+    override var backgroundStyle: NSView.BackgroundStyle {
+        didSet { updateTextColor() }
+    }
+
+    init(
+        font: NSFont,
+        normalColor: NSColor,
+        emphasizedColor: NSColor,
+        alignment: NSTextAlignment,
+        lineBreakMode: NSLineBreakMode,
+        leadingInset: CGFloat,
+        trailingInset: CGFloat
+    ) {
+        self.normalColor = normalColor
+        self.emphasizedColor = emphasizedColor
+        super.init(frame: .zero)
+
+        label.font = font
+        label.alignment = alignment
+        label.lineBreakMode = lineBreakMode
+        label.usesSingleLineMode = true
+        label.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(label)
+        textField = label
+
+        NSLayoutConstraint.activate([
+            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: leadingInset),
+            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -trailingInset),
+            label.centerYAnchor.constraint(equalTo: centerYAnchor)
+        ])
+        updateTextColor()
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    func setText(_ text: String, toolTip: String?) {
+        label.stringValue = text
+        self.toolTip = toolTip
+        updateTextColor()
+    }
+
+    private func updateTextColor() {
+        label.textColor = (backgroundStyle == .emphasized) ? emphasizedColor : normalColor
     }
 }

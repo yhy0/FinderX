@@ -283,8 +283,8 @@ private enum MediaMetadataLoader {
 
 @MainActor
 private final class InspectorContentView: NSView {
-    private let backdrop = GlassSurfaceView()
-    private let divider = NSBox()
+    private let backdrop = GlassSurfaceView(role: .sidebar)
+    private let divider = SoftSeparatorView(axis: .vertical)
     private let scroll = NSScrollView()
     private let document = FlippedDocumentView()
     private let stack = NSStackView()
@@ -318,7 +318,6 @@ private final class InspectorContentView: NSView {
 
     override init(frame: CGRect) {
         super.init(frame: frame)
-        divider.boxType = .separator
 
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true

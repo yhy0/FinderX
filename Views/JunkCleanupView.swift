@@ -258,10 +258,233 @@ private final class JunkCleanupTrendChartView: NSView {
     }
 }
 
-// MARK: - Junk Cleanup View (Active Scan Trigger + History Chart + Category/Detail Split)
+// MARK: - Outline Tree Node (In-Place Drill-Down)
 
 @MainActor
-final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSSplitViewDelegate {
+private final class JunkTreeNode: NSObject {
+    var item: JunkItem
+    weak var parent: JunkTreeNode?
+    var children: [JunkTreeNode]
+    var isLoaded: Bool
+    var isLoading: Bool
+    let isPlaceholder: Bool
+
+    init(item: JunkItem, parent: JunkTreeNode? = nil, isPlaceholder: Bool = false) {
+        self.item = item
+        self.parent = parent
+        self.isPlaceholder = isPlaceholder
+        self.isLoading = false
+        self.children = []
+        self.isLoaded = !item.children.isEmpty || !item.isExpandable || isPlaceholder
+        super.init()
+        if !item.children.isEmpty {
+            self.children = item.children.map { JunkTreeNode(item: $0, parent: self) }
+        }
+    }
+
+    static func loadingPlaceholder(parent: JunkTreeNode) -> JunkTreeNode {
+        let placeholderItem = JunkItem(
+            id: "__loading__::\(parent.item.id)",
+            category: parent.item.category,
+            name: L("正在读取子项…", "Loading items…"),
+            detail: "",
+            url: parent.item.url,
+            bytes: 0,
+            fileCount: 0,
+            safety: parent.item.safety,
+            defaultSelected: false,
+            emptiesContentsDirectly: false,
+            modified: nil
+        )
+        return JunkTreeNode(item: placeholderItem, parent: parent, isPlaceholder: true)
+    }
+}
+
+@MainActor
+private final class JunkCenteredTextCellView: NSTableCellView {
+    let label = NSTextField(labelWithString: "")
+    private var normalColor: NSColor = .labelColor
+
+    override var backgroundStyle: NSView.BackgroundStyle {
+        didSet { updateColor() }
+    }
+
+    init(alignment: NSTextAlignment = .right, font: NSFont = .monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)) {
+        super.init(frame: .zero)
+        label.font = font
+        label.alignment = alignment
+        label.maximumNumberOfLines = 1
+        label.usesSingleLineMode = true
+        label.cell?.wraps = false
+        label.cell?.isScrollable = false
+        label.cell?.truncatesLastVisibleLine = true
+        label.lineBreakMode = .byTruncatingTail
+        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        label.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(label)
+        textField = label
+        NSLayoutConstraint.activate([
+            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
+            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+            label.centerYAnchor.constraint(equalTo: centerYAnchor)
+        ])
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    func configure(text: String, color: NSColor) {
+        normalColor = color
+        label.stringValue = text
+        updateColor()
+    }
+
+    private func updateColor() {
+        label.textColor = (backgroundStyle == .emphasized) ? .white : normalColor
+    }
+}
+
+@MainActor
+private final class JunkCategoryNameCellView: NSTableCellView {
+    let subtitleLabel = NSTextField(labelWithString: "")
+    private var normalIconTint: NSColor = .tertiaryLabelColor
+    private var normalSubtitleColor: NSColor = .secondaryLabelColor
+
+    override var backgroundStyle: NSView.BackgroundStyle {
+        didSet { updateColors() }
+    }
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        let iv = NSImageView()
+        iv.translatesAutoresizingMaskIntoConstraints = false
+
+        let titleLbl = NSTextField(labelWithString: "")
+        titleLbl.font = .systemFont(ofSize: 12.5, weight: .medium)
+        titleLbl.maximumNumberOfLines = 1
+        titleLbl.usesSingleLineMode = true
+        titleLbl.cell?.wraps = false
+        titleLbl.cell?.isScrollable = false
+        titleLbl.cell?.truncatesLastVisibleLine = true
+        titleLbl.lineBreakMode = .byTruncatingTail
+        titleLbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        subtitleLabel.font = .systemFont(ofSize: 10.5)
+        subtitleLabel.maximumNumberOfLines = 1
+        subtitleLabel.usesSingleLineMode = true
+        subtitleLabel.cell?.wraps = false
+        subtitleLabel.cell?.isScrollable = false
+        subtitleLabel.cell?.truncatesLastVisibleLine = true
+        subtitleLabel.lineBreakMode = .byTruncatingTail
+        subtitleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        let textStack = NSStackView(views: [titleLbl, subtitleLabel])
+        textStack.orientation = .vertical
+        textStack.alignment = .leading
+        textStack.spacing = 3
+        textStack.translatesAutoresizingMaskIntoConstraints = false
+
+        addSubview(iv)
+        addSubview(textStack)
+        imageView = iv
+        textField = titleLbl
+
+        NSLayoutConstraint.activate([
+            iv.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
+            iv.centerYAnchor.constraint(equalTo: centerYAnchor),
+            iv.widthAnchor.constraint(equalToConstant: 18),
+            iv.heightAnchor.constraint(equalToConstant: 18),
+            textStack.leadingAnchor.constraint(equalTo: iv.trailingAnchor, constant: 8),
+            textStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
+            textStack.centerYAnchor.constraint(equalTo: centerYAnchor)
+        ])
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    func configure(icon: NSImage?, iconTint: NSColor, title: String, subtitle: String, subtitleColor: NSColor) {
+        normalIconTint = iconTint
+        normalSubtitleColor = subtitleColor
+        imageView?.image = icon
+        textField?.stringValue = title
+        subtitleLabel.stringValue = subtitle
+        updateColors()
+    }
+
+    private func updateColors() {
+        let isEmphasized = (backgroundStyle == .emphasized)
+        imageView?.contentTintColor = isEmphasized ? .white : normalIconTint
+        textField?.textColor = isEmphasized ? .white : .labelColor
+        subtitleLabel.textColor = isEmphasized ? NSColor.white.withAlphaComponent(0.84) : normalSubtitleColor
+    }
+}
+
+@MainActor
+private final class JunkItemNameCellView: NSTableCellView {
+    let tagBadge = SpaceStatusBadgeCell()
+    private var primaryName: String = ""
+    private var detailText: String = ""
+    private var isPlaceholderRow: Bool = false
+
+    private static let singleLineParagraph: NSParagraphStyle = {
+        let p = NSMutableParagraphStyle()
+        p.lineBreakMode = .byTruncatingTail
+        p.alignment = .left
+        return p
+    }()
+
+    override var backgroundStyle: NSView.BackgroundStyle {
+        didSet {
+            tagBadge.backgroundStyle = backgroundStyle
+            applyAttributedTitle()
+        }
+    }
+
+    func configureText(name: String, detail: String, isPlaceholder: Bool) {
+        primaryName = name
+        detailText = detail
+        isPlaceholderRow = isPlaceholder
+        applyAttributedTitle()
+    }
+
+    private func applyAttributedTitle() {
+        let isEmphasized = (backgroundStyle == .emphasized)
+        if isPlaceholderRow {
+            textField?.attributedStringValue = NSAttributedString(
+                string: primaryName,
+                attributes: [
+                    .font: NSFont.systemFont(ofSize: 11.5, weight: .regular),
+                    .foregroundColor: isEmphasized ? NSColor.white.withAlphaComponent(0.8) : NSColor.tertiaryLabelColor,
+                    .paragraphStyle: Self.singleLineParagraph
+                ]
+            )
+            return
+        }
+        let titleAttr = NSMutableAttributedString(
+            string: primaryName,
+            attributes: [
+                .font: NSFont.systemFont(ofSize: 12, weight: .medium),
+                .foregroundColor: isEmphasized ? NSColor.white : NSColor.labelColor,
+                .paragraphStyle: Self.singleLineParagraph
+            ]
+        )
+        if !detailText.isEmpty {
+            titleAttr.append(NSAttributedString(
+                string: "  ·  \(detailText)",
+                attributes: [
+                    .font: NSFont.systemFont(ofSize: 11.5, weight: .regular),
+                    .foregroundColor: isEmphasized ? NSColor.white.withAlphaComponent(0.8) : NSColor.secondaryLabelColor,
+                    .paragraphStyle: Self.singleLineParagraph
+                ]
+            ))
+        }
+        textField?.attributedStringValue = titleAttr
+    }
+}
+
+// MARK: - Junk Cleanup View (Active Scan Trigger + History Chart + Category/Detail Tree Split)
+
+@MainActor
+final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSOutlineViewDataSource, NSOutlineViewDelegate, NSSplitViewDelegate {
     var onOpenInNewTab: ((URL, [URL]) -> Void)?
     var onCleanupCompleted: ((String) -> Void)?
     var onStateChanged: (() -> Void)?
@@ -286,7 +509,10 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
     // Results layout
     private let resultsContainer = NSView()
     private let actionBar = SpaceRoundedCardView(cornerRadius: 10, showsBorder: true)
+    private let scanSpinner = NSProgressIndicator()
     private let summaryLabel = NSTextField(labelWithString: "")
+    private let scanProgressBar = CrystalProgressBarView()
+    private let scanAuraView = SemanticAuraView()
     private let backToOverviewBtn = SpacePillButton(title: L("清理趋势", "Overview"), symbol: "chart.xyaxis.line", tone: .subtle)
     private let selectSafeBtn = SpacePillButton(title: L("勾选安全项", "Select Safe"), symbol: "checkmark.shield", tone: .accent)
     private let clearChecksBtn = SpacePillButton(title: L("清空勾选", "Clear"), symbol: "xmark.circle", tone: .subtle)
@@ -301,19 +527,31 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
     private let rightCard = SpaceRoundedCardView(cornerRadius: 10, showsBorder: true)
     private let rightTitleLabel = NSTextField(labelWithString: "")
     private let rightSubtitleLabel = NSTextField(labelWithString: "")
+    private let managePurgePathsBtn = SpacePillButton(title: L("扫描路径", "Scan Paths"), symbol: "folder.badge.plus", tone: .subtle)
     private let rightSeparator = NSBox()
     private let rightScroll = NSScrollView()
-    private let itemsTable = ContextMenuTableView()
+    private let itemsOutline = ContextMenuOutlineView()
+    private let rightEmptyStack = NSStackView()
+    private let rightScanSpinner = NSProgressIndicator()
     private let rightEmptyLabel = NSTextField(wrappingLabelWithString: "")
+    private let rightScanBar = CrystalProgressBarView()
     private let pathFooterBar = SpacePathFooterBar()
 
     private(set) var report: JunkScanReport?
     private var categories: [JunkCategorySummary] = []
+    private var categoryNodes: [JunkCategory: [JunkTreeNode]] = [:]
     private var selectedCategory: JunkCategory = .appCaches
-    private var visibleItems: [JunkItem] = []
+    private var visibleRootNodes: [JunkTreeNode] = []
+    private var filteredChildrenByNodeID: [String: [JunkTreeNode]] = [:]
+    /// Effective selected target IDs. Invariant: an ancestor and its descendant are never both in `checkedItemIDs`.
     private var checkedItemIDs: Set<String> = []
     private var userTouchedIDs: Set<String> = []
+    private var childLoadControls: [String: FileOperationCancellation] = [:]
     private var scanningCategoryTitle: String = ""
+    private var activeScanningCategory: JunkCategory?
+    private var visitedCategories: Set<JunkCategory> = []
+    private var scanFraction: Double = 0
+    private var scanProgressFadeWorkItem: DispatchWorkItem?
     private var filterText = ""
     private var scanControl: FileOperationCancellation?
     private var cleanControl: FileOperationCancellation?
@@ -325,7 +563,7 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
     private let cleaningSpinner = NSProgressIndicator()
     private let cleaningDoneIcon = NSImageView()
     private let cleaningTitleLabel = NSTextField(labelWithString: "")
-    private let cleaningProgressBar = NSProgressIndicator()
+    private let cleaningProgressBar = CrystalProgressBarView()
     private let cleaningStatsLabel = NSTextField(labelWithString: "")
     private let cleaningCurrentLabel = NSTextField(labelWithString: "")
     private let cleaningCancelBtn = SpacePillButton(title: L("取消清理", "Cancel"), symbol: "xmark", tone: .subtle)
@@ -344,13 +582,20 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
 
     func startScan() {
         scanControl?.cancel()
+        cancelAllChildLoads()
+        scanProgressFadeWorkItem?.cancel()
+        scanProgressFadeWorkItem = nil
         let control = FileOperationCancellation()
         scanControl = control
         showingOverviewOverride = false
         userTouchedIDs.removeAll()
         checkedItemIDs.removeAll()
+        categoryNodes.removeAll()
+        visitedCategories.removeAll()
+        activeScanningCategory = .appCaches
+        scanFraction = 0
         scanningCategoryTitle = JunkCategory.appCaches.title
-        // Immediately show the live two-pane results UI with all categories instead of blocking on a spinner card
+
         let initialEmpty = JunkScanReport(
             categories: JunkCategory.allCases.map { JunkCategorySummary(category: $0, items: []) },
             skippedRunningApps: [],
@@ -359,7 +604,8 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         self.report = initialEmpty
         self.categories = initialEmpty.categories
         self.selectedCategory = .appCaches
-        self.rebuildVisibleItems()
+        self.beginScanProgressVisuals()
+        self.rebuildVisibleNodes()
         self.categoryTable.reloadData()
         self.categoryTable.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
         self.refreshStateVisibility()
@@ -369,12 +615,36 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
 
         JunkCleanupScanner.startScan(control: control, progress: { [weak self] cat, liveReport in
             guard let self, self.scanControl === control else { return }
+            self.activeScanningCategory = cat
+            self.visitedCategories.insert(cat)
             self.scanningCategoryTitle = cat.title
             self.applyLiveReport(liveReport, isFinal: false)
+        }, progressFraction: { [weak self] fraction, cat in
+            guard let self, self.scanControl === control else { return }
+            self.scanFraction = fraction
+            if let cat {
+                self.activeScanningCategory = cat
+                self.visitedCategories.insert(cat)
+                self.scanningCategoryTitle = cat.title
+            }
+            self.scanProgressBar.isIndeterminate = false
+            self.scanProgressBar.fraction = fraction
+            if !self.rightScanBar.isHidden {
+                self.rightScanBar.isIndeterminate = false
+                self.rightScanBar.fraction = fraction
+            }
+            self.categoryTable.reloadData()
+            if let row = self.categories.firstIndex(where: { $0.category == self.selectedCategory }) {
+                self.categoryTable.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            }
+            self.updateSummaryBar()
         }, completion: { [weak self] finalReport in
             guard let self, self.scanControl === control else { return }
             self.scanControl = nil
             self.scanningCategoryTitle = ""
+            self.activeScanningCategory = nil
+            self.scanFraction = 1.0
+            self.finishScanProgressVisuals(completed: true)
             self.applyLiveReport(finalReport, isFinal: true)
             self.refreshStateVisibility()
             self.onStateChanged?()
@@ -383,20 +653,98 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         })
     }
 
+    private func cancelAllChildLoads() {
+        for (_, ctrl) in childLoadControls {
+            ctrl.cancel()
+        }
+        childLoadControls.removeAll()
+    }
+
+    private func beginScanProgressVisuals() {
+        scanProgressFadeWorkItem?.cancel()
+        scanProgressFadeWorkItem = nil
+        scanSpinner.isHidden = false
+        scanSpinner.startAnimation(nil)
+        scanProgressBar.tintColor = .controlAccentColor
+        scanProgressBar.isHidden = false
+        scanProgressBar.alphaValue = 1.0
+        scanProgressBar.fraction = 0
+        scanProgressBar.isIndeterminate = true
+        scanAuraView.setState(.running)
+    }
+
+    private func finishScanProgressVisuals(completed: Bool) {
+        scanProgressFadeWorkItem?.cancel()
+        scanProgressFadeWorkItem = nil
+        scanSpinner.stopAnimation(nil)
+        scanSpinner.isHidden = true
+
+        if completed {
+            scanAuraView.setState(.completed)
+            scanProgressBar.isIndeterminate = false
+            scanProgressBar.fraction = 1.0
+            scanProgressBar.wake()
+            if FinderMotion.shouldReduceMotion {
+                scanProgressBar.isHidden = true
+                scanProgressBar.alphaValue = 0
+            } else {
+                let work = DispatchWorkItem { [weak self] in
+                    guard let self, !self.isScanning else { return }
+                    NSAnimationContext.runAnimationGroup({ ctx in
+                        ctx.duration = 0.28
+                        self.scanProgressBar.animator().alphaValue = 0
+                    }, completionHandler: { [weak self] in
+                        Task { @MainActor [weak self] in
+                            guard let self, !self.isScanning else { return }
+                            self.scanProgressBar.isHidden = true
+                        }
+                    })
+                }
+                scanProgressFadeWorkItem = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.55, execute: work)
+            }
+        } else {
+            scanAuraView.setState(.idle)
+            scanProgressBar.isIndeterminate = false
+            scanProgressBar.isHidden = true
+            scanProgressBar.alphaValue = 0
+        }
+    }
+
     private func applyLiveReport(_ liveReport: JunkScanReport, isFinal: Bool) {
         self.report = liveReport
         self.categories = liveReport.categories
-        for item in liveReport.categories.flatMap(\.items) {
-            if item.defaultSelected && !userTouchedIDs.contains(item.id) {
-                checkedItemIDs.insert(item.id)
+
+        for summary in liveReport.categories {
+            var existingByID: [String: JunkTreeNode] = [:]
+            for existing in categoryNodes[summary.category] ?? [] {
+                existingByID[existing.item.id] = existing
             }
+            var updatedNodes: [JunkTreeNode] = []
+            for item in summary.items {
+                if item.defaultSelected && !userTouchedIDs.contains(item.id) {
+                    checkedItemIDs.insert(item.id)
+                }
+                if let existing = existingByID[item.id] {
+                    existing.item = item
+                    if !item.children.isEmpty && existing.children.isEmpty {
+                        existing.children = item.children.map { JunkTreeNode(item: $0, parent: existing) }
+                        existing.isLoaded = true
+                    }
+                    updatedNodes.append(existing)
+                } else {
+                    updatedNodes.append(JunkTreeNode(item: item, parent: nil))
+                }
+            }
+            categoryNodes[summary.category] = updatedNodes
         }
+
         if !isFinal,
            (categories.first(where: { $0.category == selectedCategory })?.items.isEmpty ?? true),
            let firstNonEmpty = categories.first(where: { !$0.items.isEmpty }) {
             selectedCategory = firstNonEmpty.category
         }
-        rebuildVisibleItems()
+        rebuildVisibleNodes()
         categoryTable.reloadData()
         if let row = categories.firstIndex(where: { $0.category == selectedCategory }) {
             categoryTable.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
@@ -409,6 +757,11 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         control.cancel()
         scanControl = nil
         scanningCategoryTitle = ""
+        activeScanningCategory = nil
+        scanFraction = 0
+        finishScanProgressVisuals(completed: false)
+        rebuildVisibleNodes()
+        categoryTable.reloadData()
         refreshStateVisibility()
         updateSummaryBar()
         onStateChanged?()
@@ -417,13 +770,127 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
 
     func applySearchFilter(_ text: String) {
         filterText = text
-        rebuildVisibleItems()
-        itemsTable.reloadData()
+        rebuildVisibleNodes()
     }
 
     func syncRowHeight() {
-        categoryTable.rowHeight = max(44, AppSettings.shared.listRowHeight + 16)
-        itemsTable.rowHeight = max(30, AppSettings.shared.listRowHeight + 4)
+        categoryTable.rowHeight = max(46, AppSettings.shared.listRowHeight + 18)
+        itemsOutline.rowHeight = max(32, AppSettings.shared.listRowHeight + 6)
+    }
+
+    // MARK: - Tri-State Tree Selection Helpers
+
+    private func isNodeEffectivelyChecked(_ node: JunkTreeNode) -> Bool {
+        if node.isPlaceholder { return false }
+        var cur: JunkTreeNode? = node
+        while let n = cur {
+            if checkedItemIDs.contains(n.item.id) { return true }
+            cur = n.parent
+        }
+        return false
+    }
+
+    private func hasAnyCheckedDescendant(_ node: JunkTreeNode) -> Bool {
+        for child in node.children where !child.isPlaceholder {
+            if checkedItemIDs.contains(child.item.id) || hasAnyCheckedDescendant(child) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func checkState(for node: JunkTreeNode) -> NSControl.StateValue {
+        if node.isPlaceholder { return .off }
+        if isNodeEffectivelyChecked(node) { return .on }
+        if hasAnyCheckedDescendant(node) { return .mixed }
+        return .off
+    }
+
+    private func removeDescendantChecks(under node: JunkTreeNode) {
+        for child in node.children where !child.isPlaceholder {
+            checkedItemIDs.remove(child.item.id)
+            removeDescendantChecks(under: child)
+        }
+    }
+
+    private func promoteAncestorsIfComplete(from node: JunkTreeNode?) {
+        var cur = node
+        while let parent = cur {
+            let realChildren = parent.children.filter { !$0.isPlaceholder }
+            if parent.isLoaded && !realChildren.isEmpty && realChildren.allSatisfy({ checkedItemIDs.contains($0.item.id) }) {
+                for child in realChildren {
+                    checkedItemIDs.remove(child.item.id)
+                }
+                checkedItemIDs.insert(parent.item.id)
+                cur = parent.parent
+            } else {
+                break
+            }
+        }
+    }
+
+    private func setNode(_ node: JunkTreeNode, checked: Bool) {
+        guard !node.isPlaceholder else { return }
+        userTouchedIDs.insert(node.item.id)
+        if checked {
+            removeDescendantChecks(under: node)
+            checkedItemIDs.insert(node.item.id)
+            promoteAncestorsIfComplete(from: node.parent)
+        } else {
+            if checkedItemIDs.contains(node.item.id) {
+                checkedItemIDs.remove(node.item.id)
+                removeDescendantChecks(under: node)
+            } else if isNodeEffectivelyChecked(node) {
+                // Split down from the checked ancestor so all sibling branches remain checked except `node`.
+                var chain: [JunkTreeNode] = [node]
+                var cur = node.parent
+                while let p = cur {
+                    chain.append(p)
+                    if checkedItemIDs.contains(p.item.id) { break }
+                    cur = p.parent
+                }
+                if let checkedAncestor = chain.last, checkedItemIDs.contains(checkedAncestor.item.id) {
+                    checkedItemIDs.remove(checkedAncestor.item.id)
+                    // Walk top-down from checkedAncestor to node's parent
+                    for i in stride(from: chain.count - 1, through: 1, by: -1) {
+                        let parentNode = chain[i]
+                        let excludedChild = chain[i - 1]
+                        for sibling in parentNode.children where !sibling.isPlaceholder && sibling !== excludedChild {
+                            checkedItemIDs.insert(sibling.item.id)
+                        }
+                    }
+                }
+            } else {
+                // Was `.mixed` -> uncheck all descendants
+                removeDescendantChecks(under: node)
+            }
+        }
+    }
+
+    private func collectCheckedNodes(in nodes: [JunkTreeNode]) -> [JunkTreeNode] {
+        var result: [JunkTreeNode] = []
+        func walk(_ list: [JunkTreeNode]) {
+            for node in list where !node.isPlaceholder {
+                if checkedItemIDs.contains(node.item.id) {
+                    result.append(node)
+                } else if !node.children.isEmpty {
+                    walk(node.children)
+                }
+            }
+        }
+        walk(nodes)
+        return result
+    }
+
+    private func selectedEffectiveNodes(for category: JunkCategory? = nil) -> [JunkTreeNode] {
+        if let category {
+            return collectCheckedNodes(in: categoryNodes[category] ?? [])
+        }
+        var all: [JunkTreeNode] = []
+        for cat in JunkCategory.allCases {
+            all.append(contentsOf: collectCheckedNodes(in: categoryNodes[cat] ?? []))
+        }
+        return all
     }
 
     // MARK: - UI Construction
@@ -454,15 +921,14 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         landingTitle.alignment = .center
 
         landingSubtitle.stringValue = L(
-            "融合安全缓存清理与项目构建产物扫描，默认仅勾选安全可重建缓存；构建产物、大模型与废纸篓由你自主核对勾选。",
-            "Combines safe cache cleanup and project build artifact scanning. Only rebuildable safe caches are checked by default."
+            "融合安全缓存清理、项目构建产物扫描与本地 AI 模型分类；支持在右侧直接展开下钻，按模型或子目录精准勾选。",
+            "Combines safe cache cleanup, project build artifact scanning, and local AI model classification with in-place drill-down."
         )
         landingSubtitle.font = .systemFont(ofSize: 12)
         landingSubtitle.textColor = .secondaryLabelColor
         landingSubtitle.alignment = .center
         landingSubtitle.maximumNumberOfLines = 2
 
-        // 2 balanced rows of 4 pills so all 8 categories stay neatly centered without horizontal overflow
         landingPillsGrid.orientation = .vertical
         landingPillsGrid.alignment = .centerX
         landingPillsGrid.spacing = 6
@@ -641,10 +1107,21 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
 
     private func setupResultsContainer() {
         // Action bar
+        scanSpinner.style = .spinning
+        scanSpinner.controlSize = .small
+        scanSpinner.isDisplayedWhenStopped = false
+        scanSpinner.isHidden = true
+        scanSpinner.translatesAutoresizingMaskIntoConstraints = false
+
         summaryLabel.font = .systemFont(ofSize: 12, weight: .medium)
         summaryLabel.textColor = .secondaryLabelColor
         summaryLabel.lineBreakMode = .byTruncatingTail
         summaryLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        scanProgressBar.tintColor = .controlAccentColor
+        scanProgressBar.isHidden = true
+        scanProgressBar.alphaValue = 0
+        scanProgressBar.translatesAutoresizingMaskIntoConstraints = false
 
         backToOverviewBtn.target = self
         backToOverviewBtn.action = #selector(backToOverviewClicked)
@@ -659,16 +1136,22 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
 
         let spacer = NSView()
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        let barStack = NSStackView(views: [summaryLabel, spacer, backToOverviewBtn, selectSafeBtn, clearChecksBtn, rescanBtn, cleanSelectedBtn])
+        let barStack = NSStackView(views: [scanSpinner, summaryLabel, spacer, backToOverviewBtn, selectSafeBtn, clearChecksBtn, rescanBtn, cleanSelectedBtn])
         barStack.orientation = .horizontal
         barStack.alignment = .centerY
         barStack.spacing = 6
         barStack.translatesAutoresizingMaskIntoConstraints = false
         actionBar.addSubview(barStack)
+        actionBar.addSubview(scanProgressBar)
         NSLayoutConstraint.activate([
             barStack.leadingAnchor.constraint(equalTo: actionBar.leadingAnchor, constant: 10),
             barStack.trailingAnchor.constraint(equalTo: actionBar.trailingAnchor, constant: -10),
-            barStack.centerYAnchor.constraint(equalTo: actionBar.centerYAnchor)
+            barStack.centerYAnchor.constraint(equalTo: actionBar.centerYAnchor),
+
+            scanProgressBar.leadingAnchor.constraint(equalTo: actionBar.leadingAnchor, constant: 10),
+            scanProgressBar.trailingAnchor.constraint(equalTo: actionBar.trailingAnchor, constant: -10),
+            scanProgressBar.bottomAnchor.constraint(equalTo: actionBar.bottomAnchor, constant: -1),
+            scanProgressBar.heightAnchor.constraint(equalToConstant: 3)
         ])
 
         // Left categories table
@@ -677,16 +1160,17 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         catCheckCol.width = 28
         catCheckCol.minWidth = 28
         catCheckCol.maxWidth = 28
+        catCheckCol.resizingMask = []
 
         let catNameCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("catName"))
         catNameCol.title = L("清理分类", "Categories")
-        catNameCol.minWidth = 150
-        catNameCol.width = 210
+        catNameCol.minWidth = 140
+        catNameCol.width = 220
         catNameCol.resizingMask = [.autoresizingMask, .userResizingMask]
 
         let catSizeCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("catSize"))
         catSizeCol.title = L("扫描大小", "Scanned")
-        catSizeCol.minWidth = 80
+        catSizeCol.minWidth = 84
         catSizeCol.width = 96
         catSizeCol.resizingMask = .userResizingMask
 
@@ -694,9 +1178,10 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         categoryTable.addTableColumn(catNameCol)
         categoryTable.addTableColumn(catSizeCol)
         categoryTable.allowsColumnResizing = true
-        categoryTable.columnAutoresizingStyle = .firstColumnOnlyAutoresizingStyle
+        categoryTable.columnAutoresizingStyle = .sequentialColumnAutoresizingStyle
+        categoryTable.intercellSpacing = NSSize(width: 6, height: 2)
         categoryTable.style = .plain
-        categoryTable.rowHeight = max(44, AppSettings.shared.listRowHeight + 16)
+        categoryTable.rowHeight = max(46, AppSettings.shared.listRowHeight + 18)
         categoryTable.backgroundColor = .clear
         categoryTable.cornerView = NSView()
         categoryTable.dataSource = self
@@ -716,80 +1201,119 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
             leftScroll.trailingAnchor.constraint(equalTo: leftCard.trailingAnchor)
         ])
 
-        // Right detail table
+        // Right detail header
         rightTitleLabel.font = .systemFont(ofSize: 13.5, weight: .semibold)
         rightSubtitleLabel.font = .systemFont(ofSize: 11)
         rightSubtitleLabel.textColor = .secondaryLabelColor
         rightSubtitleLabel.lineBreakMode = .byTruncatingTail
+        rightSubtitleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-        let rightHeader = NSStackView(views: [rightTitleLabel, rightSubtitleLabel])
-        rightHeader.orientation = .vertical
-        rightHeader.alignment = .leading
-        rightHeader.spacing = 2
+        let rightHeaderTitles = NSStackView(views: [rightTitleLabel, rightSubtitleLabel])
+        rightHeaderTitles.orientation = .vertical
+        rightHeaderTitles.alignment = .leading
+        rightHeaderTitles.spacing = 2
+        rightHeaderTitles.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        managePurgePathsBtn.target = self
+        managePurgePathsBtn.action = #selector(managePurgePathsClicked(_:))
+        managePurgePathsBtn.isHidden = true
+        managePurgePathsBtn.setContentHuggingPriority(.required, for: .horizontal)
+        managePurgePathsBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        let headerSpacer = NSView()
+        headerSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let rightHeader = NSStackView(views: [rightHeaderTitles, headerSpacer, managePurgePathsBtn])
+        rightHeader.orientation = .horizontal
+        rightHeader.alignment = .centerY
+        rightHeader.spacing = 8
         rightHeader.translatesAutoresizingMaskIntoConstraints = false
 
         rightSeparator.boxType = .separator
         rightSeparator.translatesAutoresizingMaskIntoConstraints = false
 
+        // Right detail outline view (in-place expandable tree)
         let itemCheckCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("itemCheck"))
         itemCheckCol.title = ""
         itemCheckCol.width = 28
         itemCheckCol.minWidth = 28
         itemCheckCol.maxWidth = 28
+        itemCheckCol.resizingMask = []
 
         let itemNameCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("itemName"))
-        itemNameCol.title = L("具体项目与路径", "Item & Path")
+        itemNameCol.title = L("具体项目与路径（双击展开，⌘+双击新标签打开）", "Item & Path (Double-click to expand, ⌘+Double-click for new tab)")
         itemNameCol.minWidth = 200
-        itemNameCol.width = 300
+        itemNameCol.width = 360
         itemNameCol.resizingMask = [.autoresizingMask, .userResizingMask]
 
         let itemSafetyCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("itemSafety"))
         itemSafetyCol.title = L("级别", "Safety")
-        itemSafetyCol.minWidth = 78
-        itemSafetyCol.width = 86
+        itemSafetyCol.minWidth = 76
+        itemSafetyCol.width = 84
         itemSafetyCol.resizingMask = .userResizingMask
 
         let itemSizeCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("itemSize"))
         itemSizeCol.title = L("占用大小", "Size")
-        itemSizeCol.minWidth = 84
+        itemSizeCol.minWidth = 86
         itemSizeCol.width = 96
         itemSizeCol.resizingMask = .userResizingMask
 
-        itemsTable.addTableColumn(itemCheckCol)
-        itemsTable.addTableColumn(itemNameCol)
-        itemsTable.addTableColumn(itemSafetyCol)
-        itemsTable.addTableColumn(itemSizeCol)
-        itemsTable.allowsColumnResizing = true
-        itemsTable.columnAutoresizingStyle = .firstColumnOnlyAutoresizingStyle
-        itemsTable.style = .plain
-        itemsTable.rowHeight = max(30, AppSettings.shared.listRowHeight + 4)
-        itemsTable.backgroundColor = .clear
-        itemsTable.cornerView = NSView()
-        itemsTable.dataSource = self
-        itemsTable.delegate = self
-        itemsTable.target = self
-        itemsTable.doubleAction = #selector(itemDoubleClicked)
-        itemsTable.menuProvider = { [weak self] row in
-            guard let self, self.visibleItems.indices.contains(row) else { return nil }
-            return self.buildItemContextMenu(for: self.visibleItems[row])
+        itemsOutline.addTableColumn(itemCheckCol)
+        itemsOutline.addTableColumn(itemNameCol)
+        itemsOutline.addTableColumn(itemSafetyCol)
+        itemsOutline.addTableColumn(itemSizeCol)
+        itemsOutline.outlineTableColumn = itemNameCol
+        itemsOutline.indentationPerLevel = 16
+        itemsOutline.autoresizesOutlineColumn = true
+        itemsOutline.allowsColumnResizing = true
+        itemsOutline.columnAutoresizingStyle = .sequentialColumnAutoresizingStyle
+        itemsOutline.intercellSpacing = NSSize(width: 6, height: 2)
+        itemsOutline.style = .plain
+        itemsOutline.rowHeight = max(32, AppSettings.shared.listRowHeight + 6)
+        itemsOutline.backgroundColor = .clear
+        itemsOutline.cornerView = NSView()
+        itemsOutline.dataSource = self
+        itemsOutline.delegate = self
+        itemsOutline.target = self
+        itemsOutline.doubleAction = #selector(itemDoubleClicked)
+        itemsOutline.menuProvider = { [weak self] row in
+            guard let self, let node = self.itemsOutline.item(atRow: row) as? JunkTreeNode, !node.isPlaceholder else { return nil }
+            return self.buildItemContextMenu(for: node)
         }
 
-        rightScroll.documentView = itemsTable
+        rightScroll.documentView = itemsOutline
         rightScroll.drawsBackground = false
         rightScroll.hasVerticalScroller = true
         rightScroll.autohidesScrollers = true
         rightScroll.borderType = .noBorder
         rightScroll.translatesAutoresizingMaskIntoConstraints = false
 
+        rightScanSpinner.style = .spinning
+        rightScanSpinner.controlSize = .small
+        rightScanSpinner.isDisplayedWhenStopped = false
+        rightScanSpinner.isHidden = true
+        rightScanSpinner.translatesAutoresizingMaskIntoConstraints = false
+
         rightEmptyLabel.font = .systemFont(ofSize: 12)
         rightEmptyLabel.textColor = .secondaryLabelColor
         rightEmptyLabel.alignment = .center
         rightEmptyLabel.translatesAutoresizingMaskIntoConstraints = false
 
+        rightScanBar.tintColor = .controlAccentColor
+        rightScanBar.isHidden = true
+        rightScanBar.translatesAutoresizingMaskIntoConstraints = false
+
+        rightEmptyStack.orientation = .vertical
+        rightEmptyStack.alignment = .centerX
+        rightEmptyStack.spacing = 10
+        rightEmptyStack.addArrangedSubview(rightScanSpinner)
+        rightEmptyStack.addArrangedSubview(rightEmptyLabel)
+        rightEmptyStack.addArrangedSubview(rightScanBar)
+        rightEmptyStack.translatesAutoresizingMaskIntoConstraints = false
+
         rightCard.addSubview(rightHeader)
         rightCard.addSubview(rightSeparator)
         rightCard.addSubview(rightScroll)
-        rightCard.addSubview(rightEmptyLabel)
+        rightCard.addSubview(rightEmptyStack)
         rightCard.addSubview(pathFooterBar)
         NSLayoutConstraint.activate([
             rightHeader.topAnchor.constraint(equalTo: rightCard.topAnchor, constant: 10),
@@ -810,10 +1334,12 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
             pathFooterBar.trailingAnchor.constraint(equalTo: rightCard.trailingAnchor),
             pathFooterBar.bottomAnchor.constraint(equalTo: rightCard.bottomAnchor),
 
-            rightEmptyLabel.centerXAnchor.constraint(equalTo: rightCard.centerXAnchor),
-            rightEmptyLabel.centerYAnchor.constraint(equalTo: rightCard.centerYAnchor),
-            rightEmptyLabel.leadingAnchor.constraint(greaterThanOrEqualTo: rightCard.leadingAnchor, constant: 24),
-            rightEmptyLabel.trailingAnchor.constraint(lessThanOrEqualTo: rightCard.trailingAnchor, constant: -24)
+            rightEmptyStack.centerXAnchor.constraint(equalTo: rightCard.centerXAnchor),
+            rightEmptyStack.centerYAnchor.constraint(equalTo: rightCard.centerYAnchor),
+            rightEmptyStack.leadingAnchor.constraint(greaterThanOrEqualTo: rightCard.leadingAnchor, constant: 24),
+            rightEmptyStack.trailingAnchor.constraint(lessThanOrEqualTo: rightCard.trailingAnchor, constant: -24),
+            rightScanBar.widthAnchor.constraint(equalToConstant: 180),
+            rightScanBar.heightAnchor.constraint(equalToConstant: 4)
         ])
 
         leftCard.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -827,7 +1353,7 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         splitView.setHoldingPriority(.defaultLow, forSubviewAt: 0)
         splitView.setHoldingPriority(.defaultLow, forSubviewAt: 1)
 
-        for v in [actionBar, splitView] {
+        for v in [actionBar, splitView, scanAuraView] {
             v.translatesAutoresizingMaskIntoConstraints = false
             resultsContainer.addSubview(v)
         }
@@ -835,12 +1361,17 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
             actionBar.topAnchor.constraint(equalTo: resultsContainer.topAnchor),
             actionBar.leadingAnchor.constraint(equalTo: resultsContainer.leadingAnchor),
             actionBar.trailingAnchor.constraint(equalTo: resultsContainer.trailingAnchor),
-            actionBar.heightAnchor.constraint(equalToConstant: 38),
+            actionBar.heightAnchor.constraint(equalToConstant: 40),
 
             splitView.topAnchor.constraint(equalTo: actionBar.bottomAnchor, constant: 8),
             splitView.leadingAnchor.constraint(equalTo: resultsContainer.leadingAnchor),
             splitView.trailingAnchor.constraint(equalTo: resultsContainer.trailingAnchor),
-            splitView.bottomAnchor.constraint(equalTo: resultsContainer.bottomAnchor)
+            splitView.bottomAnchor.constraint(equalTo: resultsContainer.bottomAnchor),
+
+            scanAuraView.leadingAnchor.constraint(equalTo: resultsContainer.leadingAnchor),
+            scanAuraView.trailingAnchor.constraint(equalTo: resultsContainer.trailingAnchor),
+            scanAuraView.bottomAnchor.constraint(equalTo: resultsContainer.bottomAnchor),
+            scanAuraView.heightAnchor.constraint(equalToConstant: 44)
         ])
 
         setupCleaningOverlay()
@@ -878,11 +1409,9 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         cleaningTitleLabel.textColor = .labelColor
         cleaningTitleLabel.alignment = .center
 
-        cleaningProgressBar.style = .bar
+        cleaningProgressBar.tintColor = .controlAccentColor
         cleaningProgressBar.isIndeterminate = false
-        cleaningProgressBar.minValue = 0
-        cleaningProgressBar.maxValue = 100
-        cleaningProgressBar.doubleValue = 0
+        cleaningProgressBar.fraction = 0
         cleaningProgressBar.translatesAutoresizingMaskIntoConstraints = false
 
         cleaningStatsLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
@@ -946,6 +1475,7 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
             stack.trailingAnchor.constraint(equalTo: cleaningCard.trailingAnchor, constant: -22),
 
             cleaningProgressBar.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            cleaningProgressBar.heightAnchor.constraint(equalToConstant: 7),
             cleaningCurrentLabel.widthAnchor.constraint(equalTo: stack.widthAnchor)
         ])
     }
@@ -996,61 +1526,102 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
     }
 
     private func updateRightHeader() {
-        let summary = categories.first(where: { $0.category == selectedCategory })
-        let checkedInCat = (summary?.items ?? []).filter { checkedItemIDs.contains($0.id) }
-        let checkedBytes = checkedInCat.reduce(Int64(0)) { $0 + $1.bytes }
+        let checkedInCat = selectedEffectiveNodes(for: selectedCategory)
+        let checkedBytes = checkedInCat.reduce(Int64(0)) { $0 + $1.item.bytes }
         if checkedInCat.isEmpty {
             rightTitleLabel.stringValue = "\(selectedCategory.title)  ·  \(L("未勾选", "None Selected"))"
         } else {
             rightTitleLabel.stringValue = "\(selectedCategory.title)  ·  \(L("已选", "Selected")) \(FileItem.formattedSize(checkedBytes))"
         }
         rightSubtitleLabel.stringValue = selectedCategory.subtitle
+        managePurgePathsBtn.isHidden = (selectedCategory != .projectArtifacts)
     }
 
     private func updatePathFooter() {
-        let row = itemsTable.selectedRow
-        if visibleItems.indices.contains(row) {
-            pathFooterBar.setURL(visibleItems[row].url)
+        let row = itemsOutline.selectedRow
+        if let node = itemsOutline.item(atRow: row) as? JunkTreeNode, !node.isPlaceholder {
+            pathFooterBar.setURL(node.item.url)
         } else {
             pathFooterBar.setPath(nil)
         }
     }
 
-    private func rebuildVisibleItems() {
-        let summary = categories.first(where: { $0.category == selectedCategory })
-        let raw = summary?.items ?? []
+    private func nodeMatchesFilter(_ item: JunkItem, query: String) -> Bool {
+        if item.name.localizedCaseInsensitiveContains(query) { return true }
+        if item.url.path.localizedCaseInsensitiveContains(query) { return true }
+        if item.detail.localizedCaseInsensitiveContains(query) { return true }
+        if let tag = item.tagText, tag.localizedCaseInsensitiveContains(query) { return true }
+        return false
+    }
+
+    private func rebuildVisibleNodes() {
+        let rawRoots = categoryNodes[selectedCategory] ?? []
+        filteredChildrenByNodeID.removeAll()
+        var nodesToAutoExpand: [JunkTreeNode] = []
+
         if filterText.isEmpty {
-            visibleItems = raw
+            visibleRootNodes = rawRoots
         } else {
-            visibleItems = raw.filter {
-                $0.name.localizedCaseInsensitiveContains(filterText)
-                    || $0.url.path.localizedCaseInsensitiveContains(filterText)
-                    || $0.detail.localizedCaseInsensitiveContains(filterText)
+            let query = filterText
+            var matchedRoots: [JunkTreeNode] = []
+            for root in rawRoots {
+                let rootMatches = nodeMatchesFilter(root.item, query: query)
+                let matchingChildren = root.children.filter { !$0.isPlaceholder && nodeMatchesFilter($0.item, query: query) }
+                if rootMatches {
+                    matchedRoots.append(root)
+                } else if !matchingChildren.isEmpty {
+                    matchedRoots.append(root)
+                    filteredChildrenByNodeID[root.item.id] = matchingChildren
+                    nodesToAutoExpand.append(root)
+                }
             }
+            visibleRootNodes = matchedRoots
         }
+
         updateRightHeader()
-        if visibleItems.isEmpty {
+        if visibleRootNodes.isEmpty {
             if isScanning {
                 rightEmptyLabel.stringValue = L("正在检测此分类缓存与产物…", "Scanning items in this category…")
+                rightScanSpinner.isHidden = false
+                rightScanSpinner.startAnimation(nil)
+                rightScanBar.isHidden = false
+                if scanFraction > 0.001 {
+                    rightScanBar.isIndeterminate = false
+                    rightScanBar.fraction = scanFraction
+                } else {
+                    rightScanBar.isIndeterminate = true
+                }
             } else {
-                rightEmptyLabel.stringValue = raw.isEmpty
+                rightEmptyLabel.stringValue = rawRoots.isEmpty
                     ? L("此分类下未发现可清理项目，非常干净", "No cleanable items found in this category")
                     : L("没有匹配筛选条件的项目", "No items match your filter")
+                rightScanSpinner.stopAnimation(nil)
+                rightScanSpinner.isHidden = true
+                rightScanBar.isIndeterminate = false
+                rightScanBar.isHidden = true
             }
-            rightEmptyLabel.isHidden = false
+            rightEmptyStack.isHidden = false
             rightScroll.isHidden = true
         } else {
-            rightEmptyLabel.isHidden = true
+            rightScanSpinner.stopAnimation(nil)
+            rightScanSpinner.isHidden = true
+            rightScanBar.isIndeterminate = false
+            rightScanBar.isHidden = true
+            rightEmptyStack.isHidden = true
             rightScroll.isHidden = false
         }
-        itemsTable.reloadData()
+
+        itemsOutline.reloadData()
+        for node in nodesToAutoExpand {
+            itemsOutline.expandItem(node)
+        }
         updatePathFooter()
     }
 
     private func updateSummaryBar() {
-        let allItems = categories.flatMap(\.items)
-        let checked = allItems.filter { checkedItemIDs.contains($0.id) }
-        let checkedBytes = checked.reduce(Int64(0)) { $0 + $1.bytes }
+        let allRootCount = categories.reduce(0) { $0 + $1.items.count }
+        let checkedNodes = selectedEffectiveNodes()
+        let checkedBytes = checkedNodes.reduce(Int64(0)) { $0 + $1.item.bytes }
 
         let skippedApps = report?.skippedRunningApps ?? []
         let skippedSuffix: String
@@ -1064,31 +1635,31 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
 
         if isScanning {
             summaryLabel.stringValue = L(
-                "正在扫描：\(scanningCategoryTitle) · 已发现 \(allItems.count) 项 · 已勾选 \(checked.count) 项（\(FileItem.formattedSize(checkedBytes))）\(skippedSuffix)",
-                "Scanning: \(scanningCategoryTitle) · Found \(allItems.count) · \(checked.count) selected (\(FileItem.formattedSize(checkedBytes)))\(skippedSuffix)"
+                "正在扫描：\(scanningCategoryTitle) · 已发现 \(allRootCount) 项 · 已勾选 \(checkedNodes.count) 项（\(FileItem.formattedSize(checkedBytes))）\(skippedSuffix)",
+                "Scanning: \(scanningCategoryTitle) · Found \(allRootCount) · \(checkedNodes.count) selected (\(FileItem.formattedSize(checkedBytes)))\(skippedSuffix)"
             )
-        } else if checked.isEmpty {
+        } else if checkedNodes.isEmpty {
             summaryLabel.stringValue = L(
-                "未勾选（共发现 \(allItems.count) 项）· 请勾选要清理的项目\(skippedSuffix)",
-                "0 selected (\(allItems.count) found) · Check items to clean\(skippedSuffix)"
+                "未勾选（共发现 \(allRootCount) 项）· 请勾选要清理的项目\(skippedSuffix)",
+                "0 selected (\(allRootCount) found) · Check items to clean\(skippedSuffix)"
             )
         } else {
             summaryLabel.stringValue = L(
-                "已勾选 \(checked.count) 项 · 预计释放 \(FileItem.formattedSize(checkedBytes))\(skippedSuffix)",
-                "\(checked.count) selected · ~\(FileItem.formattedSize(checkedBytes)) to free\(skippedSuffix)"
+                "已勾选 \(checkedNodes.count) 项 · 预计释放 \(FileItem.formattedSize(checkedBytes))\(skippedSuffix)",
+                "\(checkedNodes.count) selected · ~\(FileItem.formattedSize(checkedBytes)) to free\(skippedSuffix)"
             )
         }
         let busy = isScanning || isCleaning
-        clearChecksBtn.isHidden = checked.isEmpty || busy
+        clearChecksBtn.isHidden = checkedNodes.isEmpty || busy
         selectSafeBtn.isEnabled = !busy
         rescanBtn.isEnabled = !isCleaning
         backToOverviewBtn.isEnabled = !busy
-        cleanSelectedBtn.isEnabled = !checked.isEmpty && !busy
+        cleanSelectedBtn.isEnabled = !checkedNodes.isEmpty && !busy
         cleanSelectedBtn.title = isCleaning
             ? L("清理中…", "Cleaning…")
-            : (checked.isEmpty
+            : (checkedNodes.isEmpty
                 ? L("清理所选", "Clean Selected")
-                : L("清理所选 (\(checked.count) · \(FileItem.formattedSize(checkedBytes)))", "Clean (\(checked.count) · \(FileItem.formattedSize(checkedBytes)))"))
+                : L("清理所选 (\(checkedNodes.count) · \(FileItem.formattedSize(checkedBytes)))", "Clean (\(checkedNodes.count) · \(FileItem.formattedSize(checkedBytes)))"))
     }
 
     // MARK: - Actions
@@ -1108,11 +1679,14 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
     }
 
     @objc private func selectSafeItems() {
-        checkedItemIDs = Set(
-            categories.flatMap(\.items).filter { $0.safety == .safe }.map(\.id)
-        )
+        checkedItemIDs.removeAll()
+        for cat in JunkCategory.allCases {
+            for node in categoryNodes[cat] ?? [] where node.item.safety == .safe {
+                checkedItemIDs.insert(node.item.id)
+            }
+        }
         categoryTable.reloadData()
-        itemsTable.reloadData()
+        itemsOutline.reloadData()
         updateRightHeader()
         updateSummaryBar()
     }
@@ -1120,7 +1694,7 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
     @objc private func clearAllChecks() {
         checkedItemIDs.removeAll()
         categoryTable.reloadData()
-        itemsTable.reloadData()
+        itemsOutline.reloadData()
         updateRightHeader()
         updateSummaryBar()
     }
@@ -1128,84 +1702,202 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
     @objc private func categoryCheckToggled(_ sender: NSButton) {
         let row = categoryTable.row(for: sender)
         guard categories.indices.contains(row) else { return }
-        let items = categories[row].items
-        if sender.state == .on {
-            for item in items {
-                userTouchedIDs.insert(item.id)
-                checkedItemIDs.insert(item.id)
-            }
-        } else {
-            for item in items {
-                userTouchedIDs.insert(item.id)
-                checkedItemIDs.remove(item.id)
-            }
+        let cat = categories[row].category
+        let roots = categoryNodes[cat] ?? []
+        let shouldCheck = (sender.state == .on)
+        for root in roots {
+            setNode(root, checked: shouldCheck)
         }
         categoryTable.reloadData()
-        itemsTable.reloadData()
+        itemsOutline.reloadData()
         updateRightHeader()
         updateSummaryBar()
     }
 
     @objc private func itemCheckToggled(_ sender: NSButton) {
-        let row = itemsTable.row(for: sender)
-        guard visibleItems.indices.contains(row) else { return }
-        let id = visibleItems[row].id
-        userTouchedIDs.insert(id)
-        if sender.state == .on {
-            checkedItemIDs.insert(id)
-        } else {
-            checkedItemIDs.remove(id)
-        }
+        let row = itemsOutline.row(for: sender)
+        guard let node = itemsOutline.item(atRow: row) as? JunkTreeNode, !node.isPlaceholder else { return }
+        let currentState = checkState(for: node)
+        let nextChecked = (currentState != .on)
+        setNode(node, checked: nextChecked)
+        itemsOutline.reloadData()
         categoryTable.reloadData()
         updateRightHeader()
         updateSummaryBar()
     }
 
     @objc private func itemDoubleClicked() {
-        let row = itemsTable.clickedRow
-        guard visibleItems.indices.contains(row) else { return }
-        let url = visibleItems[row].url
-        onOpenInNewTab?(url.deletingLastPathComponent(), [url])
+        let row = itemsOutline.clickedRow
+        guard let node = itemsOutline.item(atRow: row) as? JunkTreeNode, !node.isPlaceholder else { return }
+        let openInTabRequested = NSEvent.modifierFlags.contains(.command)
+        if openInTabRequested || !node.item.isExpandable {
+            onOpenInNewTab?(node.item.url.deletingLastPathComponent(), [node.item.url])
+            return
+        }
+        if itemsOutline.isItemExpanded(node) {
+            itemsOutline.collapseItem(node)
+        } else {
+            itemsOutline.expandItem(node)
+        }
     }
 
-    private func buildItemContextMenu(for item: JunkItem) -> NSMenu {
+    @objc private func managePurgePathsClicked(_ sender: NSButton) {
         let menu = NSMenu()
+        let effectiveRoots = JunkCleanupScanner.discoverPurgeSearchRoots()
+        let infoHeader = NSMenuItem(
+            title: L("当前已扫描 \(effectiveRoots.count) 个项目根目录（自动发现 + 自定义）", "Scanning \(effectiveRoots.count) project roots (auto + custom)"),
+            action: nil,
+            keyEquivalent: ""
+        )
+        infoHeader.isEnabled = false
+        menu.addItem(infoHeader)
+
+        let addItem = NSMenuItem(
+            title: L("添加自定义项目目录…", "Add Custom Project Folder…"),
+            action: #selector(addCustomPurgePathAction),
+            keyEquivalent: ""
+        )
+        addItem.target = self
+        menu.addItem(addItem)
+
+        let customPaths = AppSettings.shared.customPurgePaths
+        if !customPaths.isEmpty {
+            menu.addItem(.separator())
+            let customHeader = NSMenuItem(
+                title: L("自定义目录（点击移除）", "Custom Folders (Click to Remove)"),
+                action: nil,
+                keyEquivalent: ""
+            )
+            customHeader.isEnabled = false
+            menu.addItem(customHeader)
+            for path in customPaths {
+                let shortPath = (path as NSString).abbreviatingWithTildeInPath
+                let item = NSMenuItem(
+                    title: "✕  \(shortPath)",
+                    action: #selector(removeCustomPurgePathAction(_:)),
+                    keyEquivalent: ""
+                )
+                item.target = self
+                item.representedObject = path
+                menu.addItem(item)
+            }
+        }
+
+        if !effectiveRoots.isEmpty {
+            menu.addItem(.separator())
+            let previewHeader = NSMenuItem(
+                title: L("已生效的根目录预览", "Active Root Preview"),
+                action: nil,
+                keyEquivalent: ""
+            )
+            previewHeader.isEnabled = false
+            menu.addItem(previewHeader)
+            for root in effectiveRoots.prefix(10) {
+                let shortRoot = (root as NSString).abbreviatingWithTildeInPath
+                let rItem = NSMenuItem(title: "  \(shortRoot)", action: nil, keyEquivalent: "")
+                rItem.isEnabled = false
+                menu.addItem(rItem)
+            }
+        }
+
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 4), in: sender)
+    }
+
+    @objc private func addCustomPurgePathAction() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = true
+        panel.prompt = L("添加扫描目录", "Add Scan Folder")
+        panel.message = L("选择包含代码仓库的目录，用于扫描可清理的项目构建产物", "Choose folders containing code repositories to scan for build artifacts")
+        let handler: (NSApplication.ModalResponse) -> Void = { [weak self] resp in
+            guard let self, resp == .OK else { return }
+            for url in panel.urls {
+                AppSettings.shared.addCustomPurgePath(url.path)
+            }
+            if !self.isScanning && !self.isCleaning {
+                self.startScan()
+            }
+        }
+        if let win = window {
+            panel.beginSheetModal(for: win, completionHandler: handler)
+        } else {
+            handler(panel.runModal())
+        }
+    }
+
+    @objc private func removeCustomPurgePathAction(_ sender: NSMenuItem) {
+        guard let path = sender.representedObject as? String else { return }
+        AppSettings.shared.removeCustomPurgePath(path)
+        if !isScanning && !isCleaning {
+            startScan()
+        }
+    }
+
+    private func buildItemContextMenu(for node: JunkTreeNode) -> NSMenu {
+        let menu = NSMenu()
+        if node.item.isExpandable {
+            let expanded = itemsOutline.isItemExpanded(node)
+            let toggle = NSMenuItem(
+                title: expanded ? L("折叠子项", "Collapse") : L("展开子项", "Expand"),
+                action: #selector(contextToggleExpand(_:)),
+                keyEquivalent: ""
+            )
+            toggle.target = self
+            toggle.representedObject = node
+            menu.addItem(toggle)
+            menu.addItem(.separator())
+        }
+
         let reveal = NSMenuItem(title: L("在新标签页中定位", "Reveal in New Tab"), action: #selector(contextReveal(_:)), keyEquivalent: "")
         reveal.target = self
-        reveal.representedObject = item
+        reveal.representedObject = node
         menu.addItem(reveal)
 
         let copyPath = NSMenuItem(title: L("复制路径", "Copy Path"), action: #selector(contextCopyPath(_:)), keyEquivalent: "")
         copyPath.target = self
-        copyPath.representedObject = item
+        copyPath.representedObject = node
         menu.addItem(copyPath)
 
-        menu.addItem(.separator())
-        let ignore = NSMenuItem(title: L("加入白名单（不再扫描）", "Add to Whitelist (Ignore)"), action: #selector(contextIgnore(_:)), keyEquivalent: "")
-        ignore.target = self
-        ignore.representedObject = item
-        menu.addItem(ignore)
+        if node.parent == nil {
+            menu.addItem(.separator())
+            let ignore = NSMenuItem(title: L("加入白名单（不再扫描）", "Add to Whitelist (Ignore)"), action: #selector(contextIgnore(_:)), keyEquivalent: "")
+            ignore.target = self
+            ignore.representedObject = node
+            menu.addItem(ignore)
+        }
         return menu
     }
 
+    @objc private func contextToggleExpand(_ sender: NSMenuItem) {
+        guard let node = sender.representedObject as? JunkTreeNode else { return }
+        if itemsOutline.isItemExpanded(node) {
+            itemsOutline.collapseItem(node)
+        } else {
+            itemsOutline.expandItem(node)
+        }
+    }
+
     @objc private func contextReveal(_ sender: NSMenuItem) {
-        guard let item = sender.representedObject as? JunkItem else { return }
-        onOpenInNewTab?(item.url.deletingLastPathComponent(), [item.url])
+        guard let node = sender.representedObject as? JunkTreeNode else { return }
+        onOpenInNewTab?(node.item.url.deletingLastPathComponent(), [node.item.url])
     }
 
     @objc private func contextCopyPath(_ sender: NSMenuItem) {
-        guard let item = sender.representedObject as? JunkItem else { return }
-        FileOperations.copyPathsToPasteboard([item.url], namesOnly: false)
+        guard let node = sender.representedObject as? JunkTreeNode else { return }
+        FileOperations.copyPathsToPasteboard([node.item.url], namesOnly: false)
     }
 
     @objc private func contextIgnore(_ sender: NSMenuItem) {
-        guard let item = sender.representedObject as? JunkItem else { return }
+        guard let node = sender.representedObject as? JunkTreeNode else { return }
+        let item = node.item
         AppSettings.shared.addIgnoredJunkPath(item.url.path)
-        checkedItemIDs.remove(item.id)
+        setNode(node, checked: false)
         for i in categories.indices {
             categories[i].items.removeAll { $0.id == item.id }
         }
-        rebuildVisibleItems()
+        categoryNodes[item.category]?.removeAll { $0.item.id == item.id }
+        rebuildVisibleNodes()
         categoryTable.reloadData()
         updateSummaryBar()
     }
@@ -1222,7 +1914,8 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         cleaningSpinner.startAnimation(nil)
         cleaningTitleLabel.stringValue = L("正在清理垃圾…", "Cleaning Selected Junk…")
         cleaningProgressBar.isIndeterminate = false
-        cleaningProgressBar.doubleValue = 0
+        cleaningProgressBar.fraction = 0
+        scanAuraView.setState(.running)
         cleaningStatsLabel.stringValue = L(
             "0 / \(totalCount) 项 · 已释放 0 B / \(FileItem.formattedSize(totalBytes))",
             "0 / \(totalCount) items · 0 B / \(FileItem.formattedSize(totalBytes)) freed"
@@ -1240,8 +1933,8 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
     }
 
     private func updateCleaningOverlay(doneCount: Int, totalCount: Int, freedBytes: Int64, totalBytes: Int64, currentName: String) {
-        let pct = totalCount > 0 ? (Double(doneCount) / Double(totalCount)) * 100.0 : 0
-        cleaningProgressBar.doubleValue = min(100, max(0, pct))
+        let frac = totalCount > 0 ? Double(doneCount) / Double(totalCount) : 0
+        cleaningProgressBar.fraction = min(1.0, max(0.0, frac))
         cleaningStatsLabel.stringValue = L(
             "\(doneCount) / \(totalCount) 项 · 已释放 \(FileItem.formattedSize(freedBytes)) / \(FileItem.formattedSize(totalBytes))",
             "\(doneCount) / \(totalCount) items · \(FileItem.formattedSize(freedBytes)) / \(FileItem.formattedSize(totalBytes)) freed"
@@ -1258,7 +1951,9 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         cleaningSpinner.isHidden = true
         cleaningDoneIcon.isHidden = false
         cleaningCancelBtn.isHidden = true
-        cleaningProgressBar.doubleValue = 100
+        cleaningProgressBar.fraction = 1.0
+        cleaningProgressBar.wake()
+        scanAuraView.setState(cancelled ? .idle : .completed)
         cleaningTitleLabel.stringValue = cancelled
             ? L("已取消清理", "Cleanup Cancelled")
             : L("清理完成", "Cleanup Complete")
@@ -1284,27 +1979,39 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
 
     @objc private func cleanSelectedItems() {
         guard !isCleaning && !isScanning else { return }
-        let targets = categories.flatMap(\.items).filter { checkedItemIDs.contains($0.id) }
+        let targetNodes = selectedEffectiveNodes()
+        let targets = targetNodes.map(\.item)
         guard !targets.isEmpty else { return }
 
         let totalBytes = targets.reduce(Int64(0)) { $0 + $1.bytes }
-        let hasDirectEmpty = targets.contains { $0.emptiesContentsDirectly }
-        let hasTrashTargets = targets.contains { !$0.emptiesContentsDirectly }
+        let hasDirectEmpty = targets.contains { $0.cleanupStrategy == .emptyDirectoryContents }
+        let hasSharedBlobReclaim = targets.contains {
+            switch $0.cleanupStrategy {
+            case .ollamaManifest, .huggingFaceRepo, .huggingFaceOrphanBlobs: return true
+            default: return false
+            }
+        }
+        let hasTrashTargets = targets.contains { $0.cleanupStrategy == .trashURL }
 
         let messageText = L(
             "确定要清理所选的 \(targets.count) 项垃圾吗？",
             "Clean \(targets.count) selected junk item(s)?"
         )
         let informativeText: String
-        if hasDirectEmpty && hasTrashTargets {
+        if hasDirectEmpty && (hasTrashTargets || hasSharedBlobReclaim) {
             informativeText = L(
-                "预计释放约 \(FileItem.formattedSize(totalBytes))。普通缓存与构建产物将移入废纸篓（可还原），系统废纸篓将被永久清空。",
-                "About \(FileItem.formattedSize(totalBytes)) will be freed. Caches & artifacts move to Trash; Trash contents will be permanently emptied."
+                "预计释放约 \(FileItem.formattedSize(totalBytes))。普通缓存、构建产物与模型（含未被引用的共享权重块）将移入废纸篓（可还原），系统废纸篓将被永久清空。",
+                "About \(FileItem.formattedSize(totalBytes)) will be freed. Caches, artifacts & models move to Trash; Trash contents will be permanently emptied."
             )
         } else if hasDirectEmpty {
             informativeText = L(
                 "预计释放约 \(FileItem.formattedSize(totalBytes))。系统废纸篓中的文件将被永久清空，无法撤销。",
                 "About \(FileItem.formattedSize(totalBytes)) will be freed. Files in Trash will be permanently deleted."
+            )
+        } else if hasSharedBlobReclaim {
+            informativeText = L(
+                "预计释放约 \(FileItem.formattedSize(totalBytes))。所选模型及其不再被其他模型引用的共享权重块将安全移入废纸篓，不影响其他共用权重的模型。",
+                "About \(FileItem.formattedSize(totalBytes)) will be freed. Selected models and their unreferenced shared blobs move to Trash safely."
             )
         } else {
             informativeText = L(
@@ -1358,7 +2065,8 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
                     )
                 }
 
-                if item.emptiesContentsDirectly {
+                switch item.cleanupStrategy {
+                case .emptyDirectoryContents:
                     let res = Self.emptyDirectoryContents(at: item.url, fm: fm, control: control)
                     if res.failedCount == 0 && !control.isCancelled && (res.deletedCount > 0 || res.wasEmpty) {
                         removedIDs.insert(item.id)
@@ -1381,7 +2089,55 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
                     } else if !control.isCancelled {
                         errors.append("\(item.name): \(L("无法清空目录内容", "Couldn’t empty folder"))")
                     }
-                } else {
+
+                case .ollamaManifest(let manifestURL, let modelsRootURL):
+                    do {
+                        let reclaimed = try JunkCleanupScanner.cleanOllamaModel(
+                            manifestURL: manifestURL,
+                            modelsRootURL: modelsRootURL,
+                            fm: fm
+                        )
+                        removedIDs.insert(item.id)
+                        let freed = reclaimed > 0 ? reclaimed : max(0, item.bytes)
+                        freedBytes += freed
+                        categoryFreed[item.category, default: 0] += freed
+                        affectedDirs.insert(modelsRootURL)
+                    } catch {
+                        errors.append("\(item.name): \(error.localizedDescription)")
+                    }
+
+                case .huggingFaceRepo(let repoURL, let hubRootURL):
+                    do {
+                        let reclaimed = try JunkCleanupScanner.cleanHuggingFaceRepo(
+                            repoURL: repoURL,
+                            hubRootURL: hubRootURL,
+                            fm: fm
+                        )
+                        removedIDs.insert(item.id)
+                        let freed = reclaimed > 0 ? reclaimed : max(0, item.bytes)
+                        freedBytes += freed
+                        categoryFreed[item.category, default: 0] += freed
+                        affectedDirs.insert(hubRootURL)
+                    } catch {
+                        errors.append("\(item.name): \(error.localizedDescription)")
+                    }
+
+                case .huggingFaceOrphanBlobs(let hubRootURL):
+                    do {
+                        let reclaimed = try JunkCleanupScanner.cleanHuggingFaceOrphanBlobs(
+                            hubRootURL: hubRootURL,
+                            fm: fm
+                        )
+                        removedIDs.insert(item.id)
+                        let freed = reclaimed > 0 ? reclaimed : max(0, item.bytes)
+                        freedBytes += freed
+                        categoryFreed[item.category, default: 0] += freed
+                        affectedDirs.insert(hubRootURL)
+                    } catch {
+                        errors.append("\(item.name): \(error.localizedDescription)")
+                    }
+
+                case .trashURL:
                     do {
                         try fm.trashItem(at: item.url, resultingItemURL: nil)
                         removedIDs.insert(item.id)
@@ -1429,30 +2185,9 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
                         categoryBreakdown: categoryFreed
                     )
                     self.refreshHistoryDashboard()
+                    self.applyCleanupResultsToTree(removedIDs: removedIDs, partialUpdates: partialUpdates)
 
-                    self.checkedItemIDs.subtract(removedIDs)
-                    for i in self.categories.indices {
-                        self.categories[i].items.removeAll { removedIDs.contains($0.id) }
-                        for j in self.categories[i].items.indices {
-                            let existing = self.categories[i].items[j]
-                            if let upd = partialUpdates[existing.id] {
-                                self.categories[i].items[j] = JunkItem(
-                                    id: existing.id,
-                                    category: existing.category,
-                                    name: existing.name,
-                                    detail: existing.detail,
-                                    url: existing.url,
-                                    bytes: upd.remainingBytes,
-                                    fileCount: upd.remainingFiles,
-                                    safety: existing.safety,
-                                    defaultSelected: existing.defaultSelected,
-                                    emptiesContentsDirectly: existing.emptiesContentsDirectly,
-                                    modified: existing.modified
-                                )
-                            }
-                        }
-                    }
-                    self.rebuildVisibleItems()
+                    self.rebuildVisibleNodes()
                     self.categoryTable.reloadData()
                     self.updateSummaryBar()
                     let msg = L(
@@ -1478,6 +2213,95 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
                     )
                 }
             }
+        }
+    }
+
+    private func applyCleanupResultsToTree(
+        removedIDs: Set<String>,
+        partialUpdates: [String: (remainingBytes: Int64, remainingFiles: Int)]
+    ) {
+        checkedItemIDs.subtract(removedIDs)
+
+        func prune(_ nodes: inout [JunkTreeNode]) -> (removedBytes: Int64, removedFiles: Int) {
+            var deltaBytes: Int64 = 0
+            var deltaFiles = 0
+            var kept: [JunkTreeNode] = []
+
+            for node in nodes {
+                if removedIDs.contains(node.item.id) {
+                    deltaBytes += max(0, node.item.bytes)
+                    deltaFiles += max(0, node.item.fileCount)
+                    continue
+                }
+                if let upd = partialUpdates[node.item.id] {
+                    let oldB = node.item.bytes
+                    let oldF = node.item.fileCount
+                    node.item = JunkItem(
+                        id: node.item.id,
+                        category: node.item.category,
+                        name: node.item.name,
+                        detail: node.item.detail,
+                        url: node.item.url,
+                        bytes: upd.remainingBytes,
+                        fileCount: upd.remainingFiles,
+                        safety: node.item.safety,
+                        defaultSelected: node.item.defaultSelected,
+                        emptiesContentsDirectly: node.item.emptiesContentsDirectly,
+                        modified: node.item.modified,
+                        tagText: node.item.tagText,
+                        tagStyle: node.item.tagStyle,
+                        isDirectory: node.item.isDirectory,
+                        isExpandable: node.item.isExpandable,
+                        children: node.item.children,
+                        cleanupStrategy: node.item.cleanupStrategy
+                    )
+                    deltaBytes += max(0, oldB - upd.remainingBytes)
+                    deltaFiles += max(0, oldF - upd.remainingFiles)
+                }
+                if !node.children.isEmpty {
+                    let childDelta = prune(&node.children)
+                    if childDelta.removedBytes > 0 || childDelta.removedFiles > 0 {
+                        let newBytes = max(0, node.item.bytes - childDelta.removedBytes)
+                        let newFiles = max(0, node.item.fileCount - childDelta.removedFiles)
+                        node.item = JunkItem(
+                            id: node.item.id,
+                            category: node.item.category,
+                            name: node.item.name,
+                            detail: node.item.detail,
+                            url: node.item.url,
+                            bytes: newBytes,
+                            fileCount: newFiles,
+                            safety: node.item.safety,
+                            defaultSelected: node.item.defaultSelected,
+                            emptiesContentsDirectly: node.item.emptiesContentsDirectly,
+                            modified: node.item.modified,
+                            tagText: node.item.tagText,
+                            tagStyle: node.item.tagStyle,
+                            isDirectory: node.item.isDirectory,
+                            isExpandable: node.item.isExpandable && (!node.isLoaded || !node.children.isEmpty),
+                            children: node.children.map(\.item),
+                            cleanupStrategy: node.item.cleanupStrategy
+                        )
+                        deltaBytes += childDelta.removedBytes
+                        deltaFiles += childDelta.removedFiles
+                        if node.isLoaded && node.children.isEmpty && newBytes == 0 {
+                            checkedItemIDs.remove(node.item.id)
+                            continue
+                        }
+                    }
+                }
+                kept.append(node)
+            }
+            nodes = kept
+            return (deltaBytes, deltaFiles)
+        }
+
+        for i in categories.indices {
+            let cat = categories[i].category
+            var roots = categoryNodes[cat] ?? []
+            _ = prune(&roots)
+            categoryNodes[cat] = roots
+            categories[i].items = roots.map(\.item)
         }
     }
 
@@ -1538,135 +2362,36 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         return total
     }
 
-    // MARK: - NSTableViewDataSource & Delegate
+    // MARK: - Left Category NSTableViewDataSource & Delegate
 
     func numberOfRows(in tableView: NSTableView) -> Int {
         if tableView === categoryTable { return categories.count }
-        return visibleItems.count
+        return 0
     }
 
     func tableViewSelectionDidChange(_ notification: Notification) {
-        guard let tv = notification.object as? NSTableView else { return }
-        if tv === categoryTable {
-            let row = categoryTable.selectedRow
-            guard categories.indices.contains(row) else { return }
-            selectedCategory = categories[row].category
-            rebuildVisibleItems()
-        } else if tv === itemsTable {
-            updatePathFooter()
-        }
+        guard let tv = notification.object as? NSTableView, tv === categoryTable else { return }
+        let row = categoryTable.selectedRow
+        guard categories.indices.contains(row) else { return }
+        selectedCategory = categories[row].category
+        rebuildVisibleNodes()
     }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
-        guard let id = tableColumn?.identifier else { return nil }
-
-        if tableView === categoryTable {
-            guard categories.indices.contains(row) else { return nil }
-            let summary = categories[row]
-            switch id.rawValue {
-            case "catCheck":
-                let cell = (tableView.makeView(withIdentifier: id, owner: self) as? NSTableCellView) ?? {
-                    let v = NSTableCellView()
-                    v.identifier = id
-                    let cb = NSButton(checkboxWithTitle: "", target: self, action: #selector(categoryCheckToggled(_:)))
-                    cb.allowsMixedState = true
-                    cb.translatesAutoresizingMaskIntoConstraints = false
-                    v.addSubview(cb)
-                    NSLayoutConstraint.activate([
-                        cb.centerXAnchor.constraint(equalTo: v.centerXAnchor),
-                        cb.centerYAnchor.constraint(equalTo: v.centerYAnchor)
-                    ])
-                    return v
-                }()
-                if let cb = cell.subviews.first as? NSButton {
-                    let total = summary.items.count
-                    let checkedCount = summary.items.filter { checkedItemIDs.contains($0.id) }.count
-                    cb.isEnabled = total > 0
-                    if total == 0 || checkedCount == 0 {
-                        cb.state = .off
-                    } else if checkedCount == total {
-                        cb.state = .on
-                    } else {
-                        cb.state = .mixed
-                    }
-                }
-                return cell
-
-            case "catName":
-                let cell = (tableView.makeView(withIdentifier: id, owner: self) as? NSTableCellView) ?? {
-                    let v = NSTableCellView()
-                    v.identifier = id
-                    let iv = NSImageView()
-                    iv.translatesAutoresizingMaskIntoConstraints = false
-                    let titleLbl = NSTextField(labelWithString: "")
-                    titleLbl.font = .systemFont(ofSize: 12.5, weight: .medium)
-                    titleLbl.lineBreakMode = .byTruncatingTail
-                    let subLbl = NSTextField(labelWithString: "")
-                    subLbl.font = .systemFont(ofSize: 10.5)
-                    subLbl.textColor = .secondaryLabelColor
-                    subLbl.lineBreakMode = .byTruncatingTail
-                    subLbl.tag = 202
-                    let textStack = NSStackView(views: [titleLbl, subLbl])
-                    textStack.orientation = .vertical
-                    textStack.alignment = .leading
-                    textStack.spacing = 1
-                    textStack.translatesAutoresizingMaskIntoConstraints = false
-                    v.addSubview(iv)
-                    v.addSubview(textStack)
-                    v.imageView = iv
-                    v.textField = titleLbl
-                    NSLayoutConstraint.activate([
-                        iv.leadingAnchor.constraint(equalTo: v.leadingAnchor, constant: 4),
-                        iv.centerYAnchor.constraint(equalTo: v.centerYAnchor),
-                        iv.widthAnchor.constraint(equalToConstant: 18),
-                        iv.heightAnchor.constraint(equalToConstant: 18),
-                        textStack.leadingAnchor.constraint(equalTo: iv.trailingAnchor, constant: 8),
-                        textStack.trailingAnchor.constraint(equalTo: v.trailingAnchor, constant: -4),
-                        textStack.centerYAnchor.constraint(equalTo: v.centerYAnchor)
-                    ])
-                    return v
-                }()
-                let cfg = NSImage.SymbolConfiguration(pointSize: 13, weight: .medium)
-                cell.imageView?.image = NSImage(systemSymbolName: summary.category.symbolName, accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
-                let checkedInCat = summary.items.filter { checkedItemIDs.contains($0.id) }
-                let checkedFiles = checkedInCat.reduce(0) { $0 + $1.fileCount }
-                cell.imageView?.contentTintColor = checkedInCat.isEmpty ? .tertiaryLabelColor : .controlAccentColor
-                cell.textField?.stringValue = summary.category.title
-                if let subLbl = cell.viewWithTag(202) as? NSTextField {
-                    if summary.items.isEmpty {
-                        subLbl.stringValue = L("无残留项", "Clean")
-                    } else if checkedInCat.isEmpty {
-                        subLbl.stringValue = L("未勾选（共 \(summary.items.count) 项）", "0/\(summary.items.count) selected")
-                    } else {
-                        subLbl.stringValue = L("已勾选 \(checkedInCat.count)/\(summary.items.count) 项 · \(checkedFiles) 个文件", "\(checkedInCat.count)/\(summary.items.count) selected · \(checkedFiles) files")
-                    }
-                }
-                return cell
-
-            case "catSize":
-                let scannedBytes = summary.totalBytes
-                let tf = (tableView.makeView(withIdentifier: id, owner: self) as? NSTextField) ?? NSTextField(labelWithString: "")
-                tf.identifier = id
-                tf.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .semibold)
-                tf.alignment = .right
-                tf.textColor = scannedBytes > 0 ? .labelColor : .tertiaryLabelColor
-                tf.stringValue = scannedBytes > 0 ? FileItem.formattedSize(scannedBytes) : "0 B"
-                return tf
-
-            default:
-                return nil
-            }
+        guard tableView === categoryTable, let id = tableColumn?.identifier, categories.indices.contains(row) else {
+            return nil
         }
+        let summary = categories[row]
+        let roots = categoryNodes[summary.category] ?? []
+        let checkedInCat = selectedEffectiveNodes(for: summary.category)
 
-        // Detail items table
-        guard visibleItems.indices.contains(row) else { return nil }
-        let item = visibleItems[row]
         switch id.rawValue {
-        case "itemCheck":
+        case "catCheck":
             let cell = (tableView.makeView(withIdentifier: id, owner: self) as? NSTableCellView) ?? {
                 let v = NSTableCellView()
                 v.identifier = id
-                let cb = NSButton(checkboxWithTitle: "", target: self, action: #selector(itemCheckToggled(_:)))
+                let cb = NSButton(checkboxWithTitle: "", target: self, action: #selector(categoryCheckToggled(_:)))
+                cb.allowsMixedState = true
                 cb.translatesAutoresizingMaskIntoConstraints = false
                 v.addSubview(cb)
                 NSLayoutConstraint.activate([
@@ -1676,57 +2401,284 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
                 return v
             }()
             if let cb = cell.subviews.first as? NSButton {
-                cb.state = checkedItemIDs.contains(item.id) ? .on : .off
+                let total = roots.count
+                cb.isEnabled = total > 0
+                if total == 0 || checkedInCat.isEmpty {
+                    cb.state = .off
+                } else if roots.allSatisfy({ checkState(for: $0) == .on }) {
+                    cb.state = .on
+                } else {
+                    cb.state = .mixed
+                }
+            }
+            return cell
+
+        case "catName":
+            let cell = (tableView.makeView(withIdentifier: id, owner: self) as? JunkCategoryNameCellView) ?? {
+                let v = JunkCategoryNameCellView()
+                v.identifier = id
+                return v
+            }()
+            let cfg = NSImage.SymbolConfiguration(pointSize: 13, weight: .medium)
+            let icon = NSImage(systemSymbolName: summary.category.symbolName, accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
+            let checkedBytes = checkedInCat.reduce(Int64(0)) { $0 + $1.item.bytes }
+            let isActiveScanCat = isScanning && (summary.category == activeScanningCategory)
+            let isQueuedScanCat = isScanning && summary.items.isEmpty && !visitedCategories.contains(summary.category) && !isActiveScanCat
+            let iconTint: NSColor = (isActiveScanCat || !checkedInCat.isEmpty) ? .controlAccentColor : .tertiaryLabelColor
+
+            let subtitleText: String
+            let subtitleColor: NSColor
+            if isActiveScanCat {
+                subtitleColor = .controlAccentColor
+                subtitleText = summary.items.isEmpty
+                    ? L("正在扫描…", "Scanning…")
+                    : L("正在扫描 · 已发现 \(summary.items.count) 项", "Scanning · \(summary.items.count) found")
+            } else if isQueuedScanCat {
+                subtitleColor = .tertiaryLabelColor
+                subtitleText = L("等待扫描…", "Queued…")
+            } else {
+                subtitleColor = .secondaryLabelColor
+                if summary.items.isEmpty {
+                    subtitleText = L("无残留项", "Clean")
+                } else if checkedInCat.isEmpty {
+                    subtitleText = L("未勾选（共 \(summary.items.count) 项）", "0/\(summary.items.count) selected")
+                } else {
+                    subtitleText = L("已勾选 \(checkedInCat.count) 项 · \(FileItem.formattedSize(checkedBytes))", "\(checkedInCat.count) selected · \(FileItem.formattedSize(checkedBytes))")
+                }
+            }
+            cell.configure(
+                icon: icon,
+                iconTint: iconTint,
+                title: summary.category.title,
+                subtitle: subtitleText,
+                subtitleColor: subtitleColor
+            )
+            return cell
+
+        case "catSize":
+            let scannedBytes = summary.totalBytes
+            let isActiveScanCat = isScanning && (summary.category == activeScanningCategory)
+            let isQueuedScanCat = isScanning && summary.items.isEmpty && !visitedCategories.contains(summary.category) && !isActiveScanCat
+            let cell = (tableView.makeView(withIdentifier: id, owner: self) as? JunkCenteredTextCellView) ?? {
+                let v = JunkCenteredTextCellView(
+                    alignment: .right,
+                    font: .monospacedDigitSystemFont(ofSize: 11.5, weight: .semibold)
+                )
+                v.identifier = id
+                return v
+            }()
+            if scannedBytes > 0 {
+                cell.configure(text: FileItem.formattedSize(scannedBytes), color: .labelColor)
+            } else if isActiveScanCat {
+                cell.configure(text: L("扫描中…", "Scanning…"), color: .controlAccentColor)
+            } else if isQueuedScanCat {
+                cell.configure(text: "—", color: .tertiaryLabelColor)
+            } else {
+                cell.configure(text: "0 B", color: .tertiaryLabelColor)
+            }
+            return cell
+
+        default:
+            return nil
+        }
+    }
+
+    // MARK: - Right Detail NSOutlineViewDataSource & Delegate
+
+    private func displayedChildren(of node: JunkTreeNode) -> [JunkTreeNode] {
+        if let filtered = filteredChildrenByNodeID[node.item.id] {
+            return filtered
+        }
+        return node.children
+    }
+
+    func outlineView(_ outlineView: NSOutlineView, numberOfChildrenOfItem item: Any?) -> Int {
+        guard outlineView === itemsOutline else { return 0 }
+        guard let node = item as? JunkTreeNode else {
+            return visibleRootNodes.count
+        }
+        return displayedChildren(of: node).count
+    }
+
+    func outlineView(_ outlineView: NSOutlineView, child index: Int, ofItem item: Any?) -> Any {
+        guard let node = item as? JunkTreeNode else {
+            return visibleRootNodes[index]
+        }
+        return displayedChildren(of: node)[index]
+    }
+
+    func outlineView(_ outlineView: NSOutlineView, isItemExpandable item: Any) -> Bool {
+        guard let node = item as? JunkTreeNode, !node.isPlaceholder else { return false }
+        if let filtered = filteredChildrenByNodeID[node.item.id] {
+            return !filtered.isEmpty
+        }
+        if node.isLoaded {
+            return !node.children.isEmpty
+        }
+        return node.item.isExpandable
+    }
+
+    func outlineViewItemWillExpand(_ notification: Notification) {
+        guard let node = notification.userInfo?["NSObject"] as? JunkTreeNode else { return }
+        guard !node.isPlaceholder, !node.isLoaded, !node.isLoading, node.item.isExpandable else { return }
+
+        node.isLoading = true
+        node.children = [JunkTreeNode.loadingPlaceholder(parent: node)]
+        let loadControl = FileOperationCancellation()
+        childLoadControls[node.item.id]?.cancel()
+        childLoadControls[node.item.id] = loadControl
+
+        let targetItem = node.item
+        JunkCleanupScanner.loadChildren(for: targetItem, control: loadControl) { [weak self, weak node] loadedItems in
+            guard let self, let node else { return }
+            self.childLoadControls.removeValue(forKey: targetItem.id)
+            node.isLoading = false
+            node.isLoaded = true
+            node.children = loadedItems.map { JunkTreeNode(item: $0, parent: node) }
+            node.item.children = loadedItems
+            self.itemsOutline.reloadItem(node, reloadChildren: true)
+            self.categoryTable.reloadData()
+            self.updateRightHeader()
+            self.updateSummaryBar()
+        }
+    }
+
+    func outlineViewSelectionDidChange(_ notification: Notification) {
+        updatePathFooter()
+    }
+
+    func outlineView(_ outlineView: NSOutlineView, viewFor tableColumn: NSTableColumn?, item: Any) -> NSView? {
+        guard outlineView === itemsOutline,
+              let id = tableColumn?.identifier,
+              let node = item as? JunkTreeNode else {
+            return nil
+        }
+
+        let junkItem = node.item
+
+        switch id.rawValue {
+        case "itemCheck":
+            let cell = (outlineView.makeView(withIdentifier: id, owner: self) as? NSTableCellView) ?? {
+                let v = NSTableCellView()
+                v.identifier = id
+                let cb = NSButton(checkboxWithTitle: "", target: self, action: #selector(itemCheckToggled(_:)))
+                cb.allowsMixedState = true
+                cb.translatesAutoresizingMaskIntoConstraints = false
+                v.addSubview(cb)
+                NSLayoutConstraint.activate([
+                    cb.centerXAnchor.constraint(equalTo: v.centerXAnchor),
+                    cb.centerYAnchor.constraint(equalTo: v.centerYAnchor)
+                ])
+                return v
+            }()
+            if let cb = cell.subviews.first as? NSButton {
+                cb.isHidden = node.isPlaceholder
+                cb.state = checkState(for: node)
             }
             return cell
 
         case "itemName":
-            let cell = (tableView.makeView(withIdentifier: id, owner: self) as? NSTableCellView) ?? {
-                let v = NSTableCellView()
+            let cell = (outlineView.makeView(withIdentifier: id, owner: self) as? JunkItemNameCellView) ?? {
+                let v = JunkItemNameCellView()
                 v.identifier = id
                 let iv = NSImageView()
                 iv.translatesAutoresizingMaskIntoConstraints = false
+                iv.setContentHuggingPriority(.required, for: .horizontal)
+                iv.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+                let tagBadge = v.tagBadge
+                tagBadge.setContentHuggingPriority(.required, for: .horizontal)
+                tagBadge.setContentCompressionResistancePriority(.required, for: .horizontal)
+
                 let tf = NSTextField(labelWithString: "")
                 tf.font = .systemFont(ofSize: 12, weight: .medium)
-                tf.lineBreakMode = .byTruncatingMiddle
+                tf.alignment = .left
+                tf.maximumNumberOfLines = 1
+                tf.usesSingleLineMode = true
+                tf.cell?.wraps = false
+                tf.cell?.isScrollable = false
+                tf.cell?.truncatesLastVisibleLine = true
+                tf.lineBreakMode = .byTruncatingTail
+                tf.setContentHuggingPriority(.defaultLow, for: .horizontal)
+                tf.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
                 tf.translatesAutoresizingMaskIntoConstraints = false
-                v.addSubview(iv)
-                v.addSubview(tf)
+
+                let hStack = NSStackView(views: [iv, tagBadge, tf])
+                hStack.orientation = .horizontal
+                hStack.alignment = .centerY
+                hStack.spacing = 6
+                hStack.translatesAutoresizingMaskIntoConstraints = false
+                v.addSubview(hStack)
                 v.imageView = iv
                 v.textField = tf
                 NSLayoutConstraint.activate([
-                    iv.leadingAnchor.constraint(equalTo: v.leadingAnchor, constant: 4),
-                    iv.centerYAnchor.constraint(equalTo: v.centerYAnchor),
                     iv.widthAnchor.constraint(equalToConstant: 16),
                     iv.heightAnchor.constraint(equalToConstant: 16),
-                    tf.leadingAnchor.constraint(equalTo: iv.trailingAnchor, constant: 6),
-                    tf.trailingAnchor.constraint(equalTo: v.trailingAnchor, constant: -4),
-                    tf.centerYAnchor.constraint(equalTo: v.centerYAnchor)
+                    hStack.leadingAnchor.constraint(equalTo: v.leadingAnchor, constant: 2),
+                    hStack.trailingAnchor.constraint(equalTo: v.trailingAnchor, constant: -6),
+                    hStack.centerYAnchor.constraint(equalTo: v.centerYAnchor)
                 ])
                 return v
             }()
-            cell.imageView?.image = NSWorkspace.shared.icon(forFile: item.url.path)
-            cell.textField?.stringValue = "\(item.name)  ·  \(item.detail)"
-            cell.toolTip = nil
+
+            let tagBadge = cell.tagBadge
+            if node.isPlaceholder {
+                let cfg = NSImage.SymbolConfiguration(pointSize: 12, weight: .regular)
+                cell.imageView?.image = NSImage(systemSymbolName: "clock.arrow.circlepath", accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
+                cell.imageView?.contentTintColor = NSColor.tertiaryLabelColor
+                tagBadge.isHidden = true
+                cell.configureText(name: junkItem.name, detail: "", isPlaceholder: true)
+                return cell
+            }
+
+            if case .ollamaManifest = junkItem.cleanupStrategy {
+                let cfg = NSImage.SymbolConfiguration(pointSize: 13, weight: .medium)
+                cell.imageView?.image = NSImage(systemSymbolName: "cube.box", accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
+                cell.imageView?.contentTintColor = junkItem.tagStyle?.color ?? NSColor.secondaryLabelColor
+            } else {
+                cell.imageView?.contentTintColor = nil
+                cell.imageView?.image = NSWorkspace.shared.icon(forFile: junkItem.url.path)
+            }
+
+            if let tagText = junkItem.tagText, !tagText.isEmpty {
+                tagBadge.isHidden = false
+                tagBadge.configure(text: tagText, color: junkItem.tagStyle?.color ?? NSColor.secondaryLabelColor, tooltip: nil)
+            } else {
+                tagBadge.isHidden = true
+            }
+
+            cell.configureText(name: junkItem.name, detail: junkItem.detail, isPlaceholder: false)
+            cell.toolTip = junkItem.url.path
             return cell
 
         case "itemSafety":
             let badgeID = NSUserInterfaceItemIdentifier("itemSafetyBadge")
-            let badge = (tableView.makeView(withIdentifier: badgeID, owner: self) as? SpaceStatusBadgeCell) ?? SpaceStatusBadgeCell()
+            let badge = (outlineView.makeView(withIdentifier: badgeID, owner: self) as? SpaceStatusBadgeCell) ?? SpaceStatusBadgeCell()
             badge.identifier = badgeID
-            let color: NSColor = (item.safety == .safe) ? .systemGreen : .systemOrange
-            badge.configure(text: item.safety.badgeText, color: color, tooltip: nil)
+            if node.isPlaceholder {
+                badge.isHidden = true
+            } else {
+                badge.isHidden = false
+                let color: NSColor = (junkItem.safety == .safe) ? .systemGreen : .systemOrange
+                badge.configure(text: junkItem.safety.badgeText, color: color, tooltip: nil)
+            }
             return badge
 
         case "itemSize":
-            let tf = (tableView.makeView(withIdentifier: id, owner: self) as? NSTextField) ?? NSTextField(labelWithString: "")
-            tf.identifier = id
-            tf.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
-            tf.alignment = .right
-            tf.textColor = .labelColor
-            tf.stringValue = FileItem.formattedSize(item.bytes)
-            tf.toolTip = nil
-            return tf
+            let cell = (outlineView.makeView(withIdentifier: id, owner: self) as? JunkCenteredTextCellView) ?? {
+                let v = JunkCenteredTextCellView(
+                    alignment: .right,
+                    font: .monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
+                )
+                v.identifier = id
+                return v
+            }()
+            cell.configure(
+                text: node.isPlaceholder ? "" : FileItem.formattedSize(junkItem.bytes),
+                color: node.isPlaceholder ? .tertiaryLabelColor : .labelColor
+            )
+            cell.toolTip = nil
+            return cell
 
         default:
             return nil

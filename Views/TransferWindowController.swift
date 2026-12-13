@@ -9,7 +9,7 @@ final class TransferWindowController: NSWindowController {
         let total: Int
         let title: String
         let detail = NSTextField(wrappingLabelWithString: "")
-        let meter = NSProgressIndicator()
+        let meter = CrystalProgressBarView()
         let cancel = NSButton(title: L("取消", "Cancel"), target: nil, action: nil)
         private(set) var finished = false
         var conflictChoice: FileConflictChoice?
@@ -40,9 +40,9 @@ final class TransferWindowController: NSWindowController {
             detail.font = .systemFont(ofSize: 11)
             detail.textColor = .secondaryLabelColor
             detail.isSelectable = true
-            meter.controlSize = .small
+            meter.translatesAutoresizingMaskIntoConstraints = false
+            meter.heightAnchor.constraint(equalToConstant: 6).isActive = true
             meter.isIndeterminate = true
-            meter.startAnimation(nil)
             meter.setAccessibilityLabel(title)
 
             for view in [header, meter, detail] {
@@ -67,19 +67,34 @@ final class TransferWindowController: NSWindowController {
                 let size = FileItem.formattedSize(total)
                 detail.stringValue = "\(count) · \(progress.currentFile) · \(bytes) / \(size)"
                 meter.isIndeterminate = false
-                meter.doubleValue = 100 * Double(progress.bytes) / Double(total)
+                meter.fraction = Double(progress.bytes) / Double(total)
             } else {
                 detail.stringValue = "\(count) · \(progress.currentFile)"
                 meter.isIndeterminate = true
-                meter.startAnimation(nil)
             }
         }
 
         func finish(_ result: Result<FileTransferReport, Error>) {
             finished = true
             cancel.isHidden = true
-            meter.stopAnimation(nil)
-            meter.isHidden = true
+            meter.isIndeterminate = false
+
+            let isSuccess: Bool
+            if case .success = result {
+                isSuccess = true
+            } else {
+                isSuccess = false
+            }
+
+            if isSuccess && !FinderMotion.shouldReduceMotion {
+                meter.fraction = 1.0
+                meter.wake()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.55) { [weak self] in
+                    self?.meter.isHidden = true
+                }
+            } else {
+                meter.isHidden = true
+            }
 
             let report: FileTransferReport
             var message: [String] = []
@@ -110,6 +125,7 @@ final class TransferWindowController: NSWindowController {
 
     private let list = NSStackView()
     private let empty = NSTextField(labelWithString: L("暂无传输任务", "No transfers"))
+    private let auraView = SemanticAuraView()
     private var rows: [Row] = []
 
     private init() {
@@ -123,13 +139,19 @@ final class TransferWindowController: NSWindowController {
         panel.center()
         super.init(window: panel)
 
+        let root = NSView()
         let scroll = NSScrollView()
+        scroll.translatesAutoresizingMaskIntoConstraints = false
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
         scroll.drawsBackground = false
         let document = NSView()
         scroll.documentView = document
-        panel.contentView = scroll
+
+        auraView.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(scroll)
+        root.addSubview(auraView)
+        panel.contentView = root
 
         list.orientation = .vertical
         list.alignment = .leading
@@ -137,6 +159,16 @@ final class TransferWindowController: NSWindowController {
         list.translatesAutoresizingMaskIntoConstraints = false
         document.addSubview(list)
         NSLayoutConstraint.activate([
+            scroll.topAnchor.constraint(equalTo: root.topAnchor),
+            scroll.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+            scroll.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+
+            auraView.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            auraView.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            auraView.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+            auraView.heightAnchor.constraint(equalToConstant: 54),
+
             document.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor),
             list.leadingAnchor.constraint(equalTo: document.leadingAnchor, constant: 16),
             list.trailingAnchor.constraint(equalTo: document.trailingAnchor, constant: -16),
@@ -154,6 +186,7 @@ final class TransferWindowController: NSWindowController {
         rows.insert(row, at: 0)
         list.insertArrangedSubview(row, at: 0)
         row.widthAnchor.constraint(equalTo: list.widthAnchor).isActive = true
+        auraView.setState(.running)
         prune()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self, weak row] in
             guard let self, let row, !row.finished, NSApp.isActive, self.window?.isVisible == false else { return }
@@ -164,8 +197,16 @@ final class TransferWindowController: NSWindowController {
     func complete(_ row: Row, result: Result<FileTransferReport, Error>) {
         row.finish(result)
         prune()
+        let hasActive = rows.contains { !$0.finished }
         if case .failure(let error) = result, (error as? FileTransferFailure)?.isCancelled != true {
+            auraView.setState(.error)
             window?.orderFront(nil)
+        } else if hasActive {
+            auraView.setState(.running)
+        } else if case .failure = result {
+            auraView.setState(.idle)
+        } else {
+            auraView.setState(.completed)
         }
     }
 

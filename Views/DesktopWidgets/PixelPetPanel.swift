@@ -127,6 +127,7 @@ final class PixelPetPanel: NSPanel {
     private var lastShichenCheckTime: TimeInterval = 0
 
     // Dragging & pendulum swing physics
+    static var isDraggingAnyPet: Bool = false
     private var dragStartMouse: NSPoint?
     private var dragStartOrigin: NSPoint?
     private var lastDragMouseX: CGFloat = 0
@@ -327,6 +328,9 @@ final class PixelPetPanel: NSPanel {
     }
 
     func stopAndClose() {
+        if dragStartMouse != nil {
+            Self.isDraggingAnyPet = false
+        }
         NotificationCenter.default.removeObserver(self)
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         animationTimer?.invalidate()
@@ -1500,6 +1504,7 @@ final class PixelPetPanel: NSPanel {
         dragSwing = 0
         dragSwingVelocity = 0
         didDrag = false
+        Self.isDraggingAnyPet = true
         canvasView.isDragging = true
         NSCursor.closedHand.set()
         canvasView.renderState(.dragging(swing: 0), frameIndex: frameIndex, facingLeft: facingLeft, phase: flightPhase, dragonMotion: dragonMotion, petMotion: petMotion)
@@ -1531,6 +1536,7 @@ final class PixelPetPanel: NSPanel {
         dragSwing = 0
         dragSwingVelocity = 0
         didDrag = false
+        Self.isDraggingAnyPet = false
         canvasView.isDragging = false
         if frame.contains(NSEvent.mouseLocation) {
             NSCursor.openHand.set()
@@ -1558,6 +1564,18 @@ final class PixelPetPanel: NSPanel {
                 }
             }
             AppSettings.shared.pixelPetOrigin = frame.origin
+        } else if event.clickCount == 2 && event.modifierFlags.contains(.option) {
+            // Require Option + Double-click to toggle the cross-app File Shelf (prevents accidental triggers when petting).
+            let now = Date().timeIntervalSince1970
+            lastInteractionTime = now
+            happyUntil = now + 1.5
+            FileShelfController.shared.toggle()
+            let opened = FileShelfController.shared.isVisible
+            showBubble(
+                opened ? L("已打开文件暂存架", "File Shelf opened") : L("已收起文件暂存架", "File Shelf hidden"),
+                duration: 2.0
+            )
+            canvasView.renderState(.happy, frameIndex: frameIndex, facingLeft: facingLeft, phase: flightPhase, dragonMotion: dragonMotion, petMotion: petMotion)
         } else {
             // Pet the companion!
             let now = Date().timeIntervalSince1970
@@ -1651,6 +1669,15 @@ final class PixelPetPanel: NSPanel {
         worldItem.target = self
         menu.addItem(worldItem)
 
+        let shelfCount = FileShelfService.shared.count
+        let shelfTitle = shelfCount > 0
+            ? L("打开/收起文件暂存架 (\(shelfCount) 项 · ⌥+双击桌宠)", "Toggle File Shelf (\(shelfCount) · ⌥+Double-Click Pet)")
+            : L("打开/收起文件暂存架（⌥+双击桌宠）", "Toggle File Shelf (⌥+Double-Click Pet)")
+        let shelfItem = NSMenuItem(title: shelfTitle, action: #selector(toggleFileShelfClicked), keyEquivalent: "")
+        shelfItem.target = self
+        shelfItem.state = FileShelfController.shared.isVisible ? .on : .off
+        menu.addItem(shelfItem)
+
         let showStatsItem = NSMenuItem(title: L("显示键鼠与 AI 额度卡片", "Show Input & AI Widget"), action: #selector(toggleProductivityWidget), keyEquivalent: "")
         showStatsItem.target = self
         showStatsItem.state = (AppSettings.shared.desktopWidgetsEnabled && AppSettings.shared.showProductivityWidget) ? .on : .off
@@ -1723,6 +1750,10 @@ final class PixelPetPanel: NSPanel {
 
     @objc private func openPetWorldClicked() {
         PixelPetWorldController.shared.show(autoTriggered: false)
+    }
+
+    @objc private func toggleFileShelfClicked() {
+        FileShelfController.shared.toggle()
     }
 
     @objc private func toggleProductivityWidget() {

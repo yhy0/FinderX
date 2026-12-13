@@ -42,7 +42,7 @@ enum JunkCategory: String, CaseIterable, Hashable {
         case .aiToolCaches:
             return L("Claude Code / Codex / Cursor 等客户端缓存、旧 CLI 版本与日志（严格保护记忆、技能与配置）", "Client caches, old CLI versions & logs (memories, skills, and configs protected)")
         case .largeCaches:
-            return L("Hugging Face / Ollama 模型缓存与 iOS 模拟器数据（默认不勾选，请按需核对）", "Hugging Face / Ollama models & iOS Simulator data (unchecked by default)")
+            return L("Hugging Face / Ollama / LM Studio / ModelScope / PyTorch 模型缓存与 iOS 模拟器（可展开按模型单独勾选）", "Hugging Face, Ollama, LM Studio, ModelScope, PyTorch models & iOS Simulators (expandable per model)")
         case .trashAndInstallers:
             return L("废纸篓内容与下载/桌面目录中超过设定天数的 DMG/PKG 安装包", "Trash contents and old DMG/PKG installers in Downloads & Desktop")
         }
@@ -74,6 +74,40 @@ enum JunkSafetyLevel: Equatable {
     }
 }
 
+enum JunkItemTagStyle: Equatable, Hashable {
+    case llm
+    case vlm
+    case embedding
+    case diffusion
+    case audio
+    case dataset
+    case modelOther
+    case simulator
+    case info
+
+    var color: NSColor {
+        switch self {
+        case .llm: return .systemPurple
+        case .vlm: return .systemIndigo
+        case .embedding: return .systemTeal
+        case .diffusion: return .systemPink
+        case .audio: return .systemOrange
+        case .dataset: return .systemBlue
+        case .modelOther: return .secondaryLabelColor
+        case .simulator: return .systemCyan
+        case .info: return .secondaryLabelColor
+        }
+    }
+}
+
+enum JunkCleanupStrategy: Equatable, Hashable {
+    case trashURL
+    case emptyDirectoryContents
+    case ollamaManifest(manifestURL: URL, modelsRootURL: URL)
+    case huggingFaceRepo(repoURL: URL, hubRootURL: URL)
+    case huggingFaceOrphanBlobs(hubRootURL: URL)
+}
+
 struct JunkItem: Identifiable, Hashable {
     let id: String
     let category: JunkCategory
@@ -87,6 +121,50 @@ struct JunkItem: Identifiable, Hashable {
     /// When true, cleaning empties children inside this directory (e.g. ~/.Trash) rather than moving the directory itself to Trash.
     let emptiesContentsDirectly: Bool
     let modified: Date?
+    let tagText: String?
+    let tagStyle: JunkItemTagStyle?
+    let isDirectory: Bool
+    let isExpandable: Bool
+    var children: [JunkItem]
+    let cleanupStrategy: JunkCleanupStrategy
+
+    init(
+        id: String,
+        category: JunkCategory,
+        name: String,
+        detail: String,
+        url: URL,
+        bytes: Int64,
+        fileCount: Int,
+        safety: JunkSafetyLevel,
+        defaultSelected: Bool,
+        emptiesContentsDirectly: Bool,
+        modified: Date?,
+        tagText: String? = nil,
+        tagStyle: JunkItemTagStyle? = nil,
+        isDirectory: Bool = false,
+        isExpandable: Bool = false,
+        children: [JunkItem] = [],
+        cleanupStrategy: JunkCleanupStrategy? = nil
+    ) {
+        self.id = id
+        self.category = category
+        self.name = name
+        self.detail = detail
+        self.url = url
+        self.bytes = bytes
+        self.fileCount = fileCount
+        self.safety = safety
+        self.defaultSelected = defaultSelected
+        self.emptiesContentsDirectly = emptiesContentsDirectly
+        self.modified = modified
+        self.tagText = tagText
+        self.tagStyle = tagStyle
+        self.isDirectory = isDirectory
+        self.isExpandable = isExpandable
+        self.children = children
+        self.cleanupStrategy = cleanupStrategy ?? (emptiesContentsDirectly ? .emptyDirectoryContents : .trashURL)
+    }
 
     func hash(into hasher: inout Hasher) {
         hasher.combine(id)
@@ -484,6 +562,28 @@ enum JunkCleanupScanner {
         ".git"
     ]
 
+    private enum JunkSubItemParserKind {
+        case none
+        case huggingFace
+        case ollama
+        case lmStudio
+        case modelScope
+        case pytorch
+        case iosSimulator
+    }
+
+    /// Rebuildable compiler and index output directories inside a SwiftPM scratch root (.build).
+    private static let swiftPMBuildOutputDirs: [String] = [
+        "out",
+        "index-build",
+        "arm64-apple-macosx",
+        "x86_64-apple-macosx",
+        "aarch64-unknown-linux-gnu",
+        "x86_64-unknown-linux-gnu"
+    ]
+
+    private static let cacheDirTagSignature = "Signature: 8a477f597d28d172789f06886806bc55"
+
     private struct CandidateSpec {
         let category: JunkCategory
         let name: String
@@ -495,6 +595,37 @@ enum JunkCleanupScanner {
         let minimumBytes: Int64
         /// Optional running-app match tokens; if any matches a currently running app, skip this candidate safely.
         let runningGuardTokens: [String]
+        let parserKind: JunkSubItemParserKind
+        let tagText: String?
+        let tagStyle: JunkItemTagStyle?
+
+        init(
+            category: JunkCategory,
+            name: String,
+            detail: String,
+            path: String,
+            safety: JunkSafetyLevel,
+            defaultSelected: Bool,
+            emptiesContentsDirectly: Bool,
+            minimumBytes: Int64,
+            runningGuardTokens: [String],
+            parserKind: JunkSubItemParserKind = .none,
+            tagText: String? = nil,
+            tagStyle: JunkItemTagStyle? = nil
+        ) {
+            self.category = category
+            self.name = name
+            self.detail = detail
+            self.path = path
+            self.safety = safety
+            self.defaultSelected = defaultSelected
+            self.emptiesContentsDirectly = emptiesContentsDirectly
+            self.minimumBytes = minimumBytes
+            self.runningGuardTokens = runningGuardTokens
+            self.parserKind = parserKind
+            self.tagText = tagText
+            self.tagStyle = tagStyle
+        }
     }
 
     private struct RunningAppSnapshot {
@@ -561,6 +692,7 @@ enum JunkCleanupScanner {
     static func startScan(
         control: FileOperationCancellation,
         progress: @escaping @MainActor (JunkCategory, JunkScanReport) -> Void,
+        progressFraction: (@MainActor (Double, JunkCategory?) -> Void)? = nil,
         completion: @escaping @MainActor (JunkScanReport) -> Void
     ) {
         let oldDays = AppSettings.shared.spaceOldFileDays
@@ -581,6 +713,14 @@ enum JunkCleanupScanner {
                     DispatchQueue.main.async {
                         if !control.isCancelled {
                             progress(cat, snapshot)
+                        }
+                    }
+                },
+                progressFraction: { fraction, cat in
+                    guard let progressFraction else { return }
+                    DispatchQueue.main.async {
+                        if !control.isCancelled {
+                            progressFraction(fraction, cat)
                         }
                     }
                 }
@@ -609,7 +749,8 @@ enum JunkCleanupScanner {
             ignoredPaths: ignoredSet,
             runningApps: running,
             control: FileOperationCancellation(),
-            progress: { _, _ in }
+            progress: { _, _ in },
+            progressFraction: nil
         )
     }
 
@@ -639,7 +780,8 @@ enum JunkCleanupScanner {
         ignoredPaths: Set<String>,
         runningApps: RunningAppSnapshot,
         control: FileOperationCancellation,
-        progress: (JunkCategory, JunkScanReport) -> Void
+        progress: (JunkCategory, JunkScanReport) -> Void,
+        progressFraction: ((Double, JunkCategory?) -> Void)?
     ) -> JunkScanReport {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         let buildResult = buildCandidateSpecs(
@@ -652,9 +794,16 @@ enum JunkCleanupScanner {
         let specs = buildResult.specs
         let skippedNames = buildResult.skippedRunningApps
 
+        if !control.isCancelled {
+            progressFraction?(0.10, specs.first?.category)
+        }
+
         var collected: [JunkItem] = []
         let lock = NSLock()
         var lastEmitTime: TimeInterval = 0
+        var lastFractionEmitTime: TimeInterval = 0
+        var processedCount = 0
+        let totalSpecs = max(1, specs.count)
 
         let workerCount = min(max(2, ProcessInfo.processInfo.activeProcessorCount / 2), 4)
         let nextIndex = AtomicIndex()
@@ -665,6 +814,21 @@ enum JunkCleanupScanner {
                 guard idx < specs.count else { break }
                 let spec = specs[idx]
                 autoreleasepool {
+                    defer {
+                        var fractionToEmit: Double?
+                        lock.lock()
+                        processedCount += 1
+                        let now = ProcessInfo.processInfo.systemUptime
+                        if processedCount == totalSpecs || now - lastFractionEmitTime >= 0.09 {
+                            lastFractionEmitTime = now
+                            fractionToEmit = 0.10 + 0.88 * (Double(processedCount) / Double(totalSpecs))
+                        }
+                        lock.unlock()
+                        if let fractionToEmit, !control.isCancelled {
+                            progressFraction?(fractionToEmit, spec.category)
+                        }
+                    }
+
                     guard !isProtectedPath(spec.path) else { return }
                     let stdPath = URL(fileURLWithPath: spec.path).standardizedFileURL.path
                     guard !ignoredPaths.contains(stdPath) else { return }
@@ -674,9 +838,20 @@ enum JunkCleanupScanner {
                     let modeType = st.st_mode & S_IFMT
                     if modeType == S_IFLNK { return }
 
-                    let bytes: Int64
-                    let files: Int
-                    if modeType == S_IFDIR {
+                    let isDir = (modeType == S_IFDIR)
+                    var bytes: Int64 = 0
+                    var files = 0
+                    var parsedChildren: [JunkItem] = []
+                    var resolvedDetail = spec.detail
+
+                    if isDir {
+                        if spec.parserKind != .none {
+                            let parsed = parseSemanticChildren(kind: spec.parserKind, rootPath: stdPath, spec: spec, control: control)
+                            parsedChildren = parsed.children
+                            if let summaryNote = parsed.summaryNote {
+                                resolvedDetail = summaryNote
+                            }
+                        }
                         let measured = measureDirectory(path: stdPath, control: control)
                         bytes = measured.bytes
                         files = measured.files
@@ -693,14 +868,19 @@ enum JunkCleanupScanner {
                         id: stdPath,
                         category: spec.category,
                         name: spec.name,
-                        detail: spec.detail,
+                        detail: resolvedDetail,
                         url: URL(fileURLWithPath: stdPath),
                         bytes: bytes,
                         fileCount: files,
                         safety: spec.safety,
                         defaultSelected: spec.defaultSelected,
                         emptiesContentsDirectly: spec.emptiesContentsDirectly,
-                        modified: modified
+                        modified: modified,
+                        tagText: spec.tagText,
+                        tagStyle: spec.tagStyle,
+                        isDirectory: isDir,
+                        isExpandable: isDir && (files > 0 || !parsedChildren.isEmpty),
+                        children: parsedChildren
                     )
                     var snapshotToEmit: JunkScanReport?
                     lock.lock()
@@ -1020,10 +1200,19 @@ enum JunkCleanupScanner {
         }
 
         // 5. Large Model & Simulator Caches (Mole Large Files — ALWAYS .review & unchecked by default!)
-        let largeTargets: [(name: String, detail: String, relPath: String, guards: [String])] = [
-            ("Hugging Face Cache", L("本地 Hugging Face 模型与数据集缓存（请确认不再使用后清理）", "Local Hugging Face model cache (review before removing)"), ".cache/huggingface", []),
-            ("Ollama Models", L("本地 Ollama 大模型权重目录（请确认不再使用后清理）", "Local Ollama LLM models (review before removing)"), ".ollama/models", ["ollama"]),
-            ("iOS Simulator Devices", L("Xcode iOS 模拟器设备数据（可按需清理旧设备）", "Xcode iOS Simulator device data"), "Library/Developer/CoreSimulator/Devices", ["com.apple.iphonesimulator", "simulator"])
+        let largeTargets: [(name: String, detail: String, relPath: String, guards: [String], parser: JunkSubItemParserKind, minBytes: Int64)] = [
+            ("Hugging Face Cache", L("本地 Hugging Face 模型与数据集缓存（展开可按模型勾选）", "Local Hugging Face models & datasets (expand to select individually)"), ".cache/huggingface", [], .huggingFace, 10 * 1024 * 1024),
+            ("Ollama Models", L("本地 Ollama 大模型权重目录（展开可按模型安全清理）", "Local Ollama models (expand to remove per model)"), ".ollama/models", ["ollama"], .ollama, 10 * 1024 * 1024),
+            ("LM Studio Models", L("本地 LM Studio GGUF / MLX 模型目录（展开可按模型勾选）", "Local LM Studio GGUF / MLX models"), ".lmstudio/models", ["lm studio", "lmstudio"], .lmStudio, 10 * 1024 * 1024),
+            ("LM Studio Cache Models", L("本地 LM Studio 缓存模型目录（~/.cache/lm-studio/models）", "Local LM Studio cached models"), ".cache/lm-studio/models", ["lm studio", "lmstudio"], .lmStudio, 10 * 1024 * 1024),
+            ("ModelScope Cache", L("本地魔搭 ModelScope 模型缓存（展开可按模型勾选）", "Local ModelScope model cache"), ".cache/modelscope", [], .modelScope, 10 * 1024 * 1024),
+            ("PyTorch Cache", L("本地 PyTorch / TorchHub 权重缓存", "Local PyTorch / TorchHub checkpoints"), ".cache/torch", [], .pytorch, 10 * 1024 * 1024),
+            ("Whisper Models", L("本地 Whisper 语音模型缓存", "Local Whisper speech model cache"), ".cache/whisper", [], .none, 10 * 1024 * 1024),
+            ("MLX Cache", L("本地 Apple MLX 模型缓存", "Local Apple MLX model cache"), ".cache/mlx", [], .none, 10 * 1024 * 1024),
+            ("iOS Simulator Devices", L("Xcode iOS 模拟器设备数据（展开可按机型与系统版本勾选）", "Xcode iOS Simulator devices (expand per device)"), "Library/Developer/CoreSimulator/Devices", ["com.apple.iphonesimulator", "simulator"], .iosSimulator, 50 * 1024 * 1024),
+            ("iOS Device Backups", L("iPhone / iPad 本地整机备份（请确认无需恢复后再清理）", "Local iPhone / iPad backups (review before removing)"), "Library/Application Support/MobileSync/Backup", [], .none, 50 * 1024 * 1024),
+            ("iPhone Software Updates", L("历史下载的 iOS 固件包（.ipsw，升级完成后可清理）", "Cached iOS IPSW firmware updates"), "Library/iTunes/iPhone Software Updates", [], .none, 50 * 1024 * 1024),
+            ("iPad Software Updates", L("历史下载的 iPadOS 固件包（.ipsw，升级完成后可清理）", "Cached iPadOS IPSW firmware updates"), "Library/iTunes/iPad Software Updates", [], .none, 50 * 1024 * 1024)
         ]
         for lg in largeTargets {
             appendSpec(CandidateSpec(
@@ -1034,8 +1223,31 @@ enum JunkCleanupScanner {
                 safety: .review,
                 defaultSelected: false,
                 emptiesContentsDirectly: false,
-                minimumBytes: 50 * 1024 * 1024,
-                runningGuardTokens: lg.guards
+                minimumBytes: lg.minBytes,
+                runningGuardTokens: lg.guards,
+                parserKind: lg.parser
+            ))
+        }
+
+        // Additional user-space Virtualization & Office caches (Mole Virtualization / Cloud & Office parity)
+        let extraSafeCaches: [(category: JunkCategory, name: String, detail: String, relPath: String, guards: [String])] = [
+            (.developerCaches, "OrbStack Cache", L("OrbStack 容器与虚拟机缓存", "OrbStack container & VM cache"), "Library/Caches/dev.kdrag0n.MacVirt", ["orbstack", "dev.kdrag0n.macvirt"]),
+            (.developerCaches, "UTM Cache", L("UTM 虚拟机临时缓存", "UTM VM cache"), "Library/Caches/com.utmapp.UTM", ["utm", "com.utmapp.utm"]),
+            (.appCaches, "Microsoft Word Cache", L("Office Word 临时缓存", "Microsoft Word cache"), "Library/Containers/com.microsoft.Word/Data/Library/Caches", ["com.microsoft.word", "microsoft word"]),
+            (.appCaches, "Microsoft Excel Cache", L("Office Excel 临时缓存", "Microsoft Excel cache"), "Library/Containers/com.microsoft.Excel/Data/Library/Caches", ["com.microsoft.excel", "microsoft excel"]),
+            (.appCaches, "Microsoft PowerPoint Cache", L("Office PowerPoint 临时缓存", "Microsoft PowerPoint cache"), "Library/Containers/com.microsoft.Powerpoint/Data/Library/Caches", ["com.microsoft.powerpoint", "microsoft powerpoint"])
+        ]
+        for ex in extraSafeCaches {
+            appendSpec(CandidateSpec(
+                category: ex.category,
+                name: ex.name,
+                detail: ex.detail,
+                path: "\(home)/\(ex.relPath)",
+                safety: .safe,
+                defaultSelected: true,
+                emptiesContentsDirectly: false,
+                minimumBytes: 256 * 1024,
+                runningGuardTokens: ex.guards
             ))
         }
 
@@ -1279,12 +1491,57 @@ enum JunkCleanupScanner {
         guard !searchRoots.isEmpty else { return [] }
 
         let launchAgentProtectedPaths = collectLaunchAgentReferencedPaths(home: home)
+        let activeProcessCommands = captureActiveProcessCommands()
+        let gitBinary = resolveRealGitBinary()
         let xcodeDerivedDataPrefix = "\(home)/Library/Developer/Xcode/DerivedData".lowercased()
         let nowSec = Date().timeIntervalSince1970
         let minAgeDays = 7
 
         var results: [CandidateSpec] = []
         let maxDepth = 5
+
+        func appendPurgeArtifact(
+            fullPath: String,
+            displayName: String,
+            parentDir: String,
+            parentEntries: [ChildEntry],
+            artifactMtime: Int
+        ) {
+            let latestMtime = latestProjectActivityTimestamp(
+                parentDir: parentDir,
+                parentEntries: parentEntries,
+                artifactPath: fullPath,
+                artifactMtime: artifactMtime
+            )
+            let daysAgo = max(0, Int((nowSec - TimeInterval(latestMtime)) / 86400.0))
+            let detail: String
+            let tagText: String
+            let tagStyle: JunkItemTagStyle
+            if daysAgo < minAgeDays {
+                let whenText = daysAgo == 0 ? L("今天", "today") : L("\(daysAgo) 天前", "\(daysAgo)d ago")
+                detail = L("近期活跃（\(whenText)）· 清理后需重新构建", "Active (\(whenText)) · rebuild required")
+                tagText = L("活跃", "Active")
+                tagStyle = .audio
+            } else {
+                detail = L("闲置 \(daysAgo) 天 · 项目构建产物，可重新构建", "Idle \(daysAgo)d · rebuildable project artifact")
+                tagText = L("闲置 \(daysAgo) 天", "Idle \(daysAgo)d")
+                tagStyle = .embedding
+            }
+
+            results.append(CandidateSpec(
+                category: .projectArtifacts,
+                name: displayName,
+                detail: detail,
+                path: fullPath,
+                safety: .review,
+                defaultSelected: false,
+                emptiesContentsDirectly: false,
+                minimumBytes: 1 * 1024 * 1024,
+                runningGuardTokens: [],
+                tagText: tagText,
+                tagStyle: tagStyle
+            ))
+        }
 
         for root in searchRoots {
             guard !control.isCancelled else { break }
@@ -1312,42 +1569,50 @@ enum JunkCleanupScanner {
                         if fullPath.lowercased().hasPrefix(xcodeDerivedDataPrefix) {
                             continue
                         }
+
+                        // SwiftPM .build granular handling (Mole parity): if .build holds checkouts/repositories/workspace-state.json,
+                        // emit only rebuildable compiler/index output subdirectories so package checkouts stay intact.
+                        if name == ".build" && isSwiftPMPackagedScratchDir(fullPath) {
+                            let parentName = (dirPath as NSString).lastPathComponent
+                            for outputName in swiftPMBuildOutputDirs {
+                                let outPath = "\(fullPath)/\(outputName)"
+                                var outSt = stat()
+                                guard lstat(outPath, &outSt) == 0,
+                                      (outSt.st_mode & S_IFMT) == S_IFDIR else { continue }
+                                guard !isArtifactInUseByRunningProcess(artifactPath: outPath, parentProjectPath: dirPath, activeCommands: activeProcessCommands) else {
+                                    continue
+                                }
+                                appendPurgeArtifact(
+                                    fullPath: outPath,
+                                    displayName: "\(parentName) / .build/\(outputName)",
+                                    parentDir: dirPath,
+                                    parentEntries: children,
+                                    artifactMtime: outSt.st_mtimespec.tv_sec
+                                )
+                            }
+                            continue
+                        }
+
                         guard isSafePurgeArtifact(
                             artifactPath: fullPath,
                             artifactName: name,
+                            parentDir: dirPath,
                             parentChildNames: childNamesSet,
-                            launchAgentProtectedPaths: launchAgentProtectedPaths
+                            launchAgentProtectedPaths: launchAgentProtectedPaths,
+                            activeProcessCommands: activeProcessCommands,
+                            gitBinary: gitBinary
                         ) else {
                             continue
                         }
 
-                        let latestMtime = latestProjectActivityTimestamp(
+                        let parentName = (dirPath as NSString).lastPathComponent
+                        appendPurgeArtifact(
+                            fullPath: fullPath,
+                            displayName: "\(parentName) / \(name)",
                             parentDir: dirPath,
                             parentEntries: children,
                             artifactMtime: child.mtimeSec
                         )
-                        let daysAgo = max(0, Int((nowSec - TimeInterval(latestMtime)) / 86400.0))
-                        let parentName = (dirPath as NSString).lastPathComponent
-                        let displayName = "\(parentName) / \(name)"
-                        let detail: String
-                        if daysAgo < minAgeDays {
-                            let whenText = daysAgo == 0 ? L("今天", "today") : L("\(daysAgo) 天前", "\(daysAgo)d ago")
-                            detail = L("近期活跃（\(whenText)）· 清理后需重新构建", "Active (\(whenText)) · rebuild required")
-                        } else {
-                            detail = L("闲置 \(daysAgo) 天 · 项目构建产物，可重新构建", "Idle \(daysAgo)d · rebuildable project artifact")
-                        }
-
-                        results.append(CandidateSpec(
-                            category: .projectArtifacts,
-                            name: displayName,
-                            detail: detail,
-                            path: fullPath,
-                            safety: .review,
-                            defaultSelected: false,
-                            emptiesContentsDirectly: false,
-                            minimumBytes: 1 * 1024 * 1024,
-                            runningGuardTokens: []
-                        ))
                         continue
                     }
 
@@ -1366,7 +1631,8 @@ enum JunkCleanupScanner {
         return results
     }
 
-    private static func discoverPurgeSearchRoots(home: String) -> [String] {
+    /// Returns all effective project purge search roots (well-known + auto-discovered $HOME containers + Mole config + FinderX custom paths).
+    static func discoverPurgeSearchRoots(home: String = FileManager.default.homeDirectoryForCurrentUser.path) -> [String] {
         var rawCandidates: [String] = [
             "\(home)/www",
             "\(home)/dev",
@@ -1386,6 +1652,25 @@ enum JunkCleanupScanner {
             "\(home)/.t3/worktrees"
         ]
 
+        // Auto-discover top-level project container directories under $HOME (Mole `discover_project_dirs` parity)
+        let skippedHomeContainers: Set<String> = [
+            "library", "applications", "movies", "music", "pictures", "public",
+            "downloads", "desktop", "documents", "dropbox", "onedrive", "google drive",
+            "icloud drive", "creative cloud files", "box", "mega"
+        ]
+        for entry in listImmediateChildEntries(at: home) where entry.isDirectory && !entry.isSymlink {
+            let name = entry.name
+            if name.hasPrefix(".") { continue }
+            let lower = name.lowercased()
+            if skippedHomeContainers.contains(lower) { continue }
+            if purgeTargetNames.contains(name) { continue }
+            let candidatePath = "\(home)/\(name)"
+            if isCloudSyncPath(candidatePath) { continue }
+            if directoryContainsProjectIndicator(at: candidatePath, maxDepth: 2) {
+                rawCandidates.append(candidatePath)
+            }
+        }
+
         // Read optional Mole user-configured purge paths (~/.config/mole/purge_paths)
         let moleConfigPath = "\(home)/.config/mole/purge_paths"
         if let content = try? String(contentsOfFile: moleConfigPath, encoding: .utf8) {
@@ -1395,6 +1680,13 @@ enum JunkCleanupScanner {
                 let expanded = (trimmed as NSString).expandingTildeInPath
                 rawCandidates.append(expanded)
             }
+        }
+
+        // Read FinderX user-configured custom purge paths
+        for custom in AppSettings.shared.customPurgePaths {
+            let trimmed = custom.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            rawCandidates.append((trimmed as NSString).expandingTildeInPath)
         }
 
         // Canonicalize, verify existence as directory, skip cloud sync roots, deduplicate & remove nested roots
@@ -1427,6 +1719,44 @@ enum JunkCleanupScanner {
         return pruned
     }
 
+    private static func directoryContainsProjectIndicator(at rootPath: String, maxDepth: Int) -> Bool {
+        var queue: [(path: String, depth: Int)] = [(rootPath, 0)]
+        var visitedCount = 0
+        while !queue.isEmpty && visitedCount < 160 {
+            let (dir, depth) = queue.removeFirst()
+            visitedCount += 1
+            let children = listImmediateChildEntries(at: dir)
+            for child in children {
+                if purgeProjectIndicators.contains(child.name) {
+                    return true
+                }
+            }
+            guard depth < maxDepth else { continue }
+            for child in children where child.isDirectory && !child.isSymlink {
+                if child.name.hasPrefix(".") || purgeTargetNames.contains(child.name) { continue }
+                let childPath = "\(dir)/\(child.name)"
+                if isCloudSyncPath(childPath) { continue }
+                queue.append((childPath, depth + 1))
+            }
+        }
+        return false
+    }
+
+    private static func isSwiftPMPackagedScratchDir(_ buildPath: String) -> Bool {
+        let names = Set(listImmediateChildNames(at: buildPath))
+        return names.contains("checkouts") || names.contains("repositories") || names.contains("workspace-state.json")
+    }
+
+    private static func hasVerifiedBuildCacheDirTag(at dirPath: String) -> Bool {
+        let tagPath = "\(dirPath)/CACHEDIR.TAG"
+        guard let fh = FileHandle(forReadingAtPath: tagPath) else { return false }
+        defer { try? fh.close() }
+        guard let data = try? fh.read(upToCount: 1024),
+              let content = String(data: data, encoding: .utf8) else { return false }
+        guard content.hasPrefix(cacheDirTagSignature) else { return false }
+        return content.contains("created by cargo") || content.contains("Swift Package Manager") || purgeTargetNames.contains((dirPath as NSString).lastPathComponent)
+    }
+
     private static func isCloudSyncPath(_ path: String) -> Bool {
         let lower = path.lowercased()
         return lower.contains("/library/cloudstorage")
@@ -1439,8 +1769,11 @@ enum JunkCleanupScanner {
     private static func isSafePurgeArtifact(
         artifactPath: String,
         artifactName: String,
+        parentDir: String,
         parentChildNames: Set<String>,
-        launchAgentProtectedPaths: [String]
+        launchAgentProtectedPaths: [String],
+        activeProcessCommands: [String],
+        gitBinary: String?
     ) -> Bool {
         // 1. vendor: ONLY allow for PHP Composer projects (protect Go/Rails/unknown vendor)
         if artifactName == "vendor" {
@@ -1457,12 +1790,13 @@ enum JunkCleanupScanner {
             guard binChildren.contains("Debug") || binChildren.contains("Release") else { return false }
         }
 
-        // 3. Context-guarded names (build/target/dist/coverage/obj): require project indicator in parent
+        // 3. Context-guarded names (build/target/dist/coverage/obj): require project indicator in parent or verified CACHEDIR.TAG
         if contextGuardedPurgeTargets.contains(artifactName) {
             let hasIndicator = !parentChildNames.isDisjoint(with: purgeProjectIndicators)
                 || parentChildNames.contains {
                     $0.hasSuffix(".xcodeproj") || $0.hasSuffix(".xcworkspace") || $0.hasSuffix(".csproj")
                 }
+                || hasVerifiedBuildCacheDirTag(at: artifactPath)
             guard hasIndicator else { return false }
         }
 
@@ -1488,7 +1822,125 @@ enum JunkCleanupScanner {
             }
         }
 
+        // 6. Protect artifacts whose parent project or artifact path is actively used by a running process (Mole in-use guard)
+        if isArtifactInUseByRunningProcess(artifactPath: artifactPath, parentProjectPath: parentDir, activeCommands: activeProcessCommands) {
+            return false
+        }
+
+        // 7. Git tracked-files protection (Mole `mole_path_has_git_tracked_files` parity):
+        // Never offer ambiguous artifact directories if Git tracks files inside them.
+        if let gitBinary,
+           (contextGuardedPurgeTargets.contains(artifactName) || artifactName == "vendor" || artifactName == "bin") {
+            if pathHasGitTrackedFiles(artifactPath: artifactPath, gitBinary: gitBinary) {
+                return false
+            }
+        }
+
         return true
+    }
+
+    private static func captureActiveProcessCommands() -> [String] {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/ps")
+        proc.arguments = ["-axo", "command="]
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = FileHandle.nullDevice
+        do {
+            try proc.run()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            proc.waitUntilExit()
+            guard let text = String(data: data, encoding: .utf8) else { return [] }
+            return text.components(separatedBy: .newlines).compactMap { line in
+                let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty ? nil : trimmed.lowercased()
+            }
+        } catch {
+            return []
+        }
+    }
+
+    private static func isArtifactInUseByRunningProcess(
+        artifactPath: String,
+        parentProjectPath: String,
+        activeCommands: [String]
+    ) -> Bool {
+        guard !activeCommands.isEmpty else { return false }
+        let lowerArtifact = artifactPath.lowercased()
+        let artifactName = (lowerArtifact as NSString).lastPathComponent
+        let lowerParent = parentProjectPath.lowercased()
+
+        for cmd in activeCommands {
+            if cmd.contains(lowerArtifact) {
+                return true
+            }
+            if (artifactName == "node_modules" || artifactName == ".venv" || artifactName == "venv" || artifactName == ".build"),
+               lowerParent.count >= 8,
+               cmd.contains(lowerParent + "/") {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Resolves a real git binary without invoking Apple's /usr/bin/git shim when CLT is absent.
+    private static func resolveRealGitBinary() -> String? {
+        let candidates = [
+            "/opt/homebrew/bin/git",
+            "/usr/local/bin/git",
+            "/Library/Developer/CommandLineTools/usr/bin/git",
+            "/Applications/Xcode.app/Contents/Developer/usr/bin/git"
+        ]
+        for path in candidates where FileManager.default.isExecutableFile(atPath: path) {
+            return path
+        }
+        return nil
+    }
+
+    private static func findGitRepoRoot(for path: String) -> String? {
+        var current = (path as NSString).standardizingPath
+        let fm = FileManager.default
+        while current != "/" && !current.isEmpty {
+            let dotGit = "\(current)/.git"
+            if fm.fileExists(atPath: dotGit) {
+                return current
+            }
+            let next = (current as NSString).deletingLastPathComponent
+            if next == current { break }
+            current = next
+        }
+        return nil
+    }
+
+    private static func pathHasGitTrackedFiles(artifactPath: String, gitBinary: String) -> Bool {
+        let physical = URL(fileURLWithPath: artifactPath).resolvingSymlinksInPath().standardizedFileURL.path
+        guard let repoRoot = findGitRepoRoot(for: physical) else { return false }
+        guard physical.hasPrefix(repoRoot + "/") else { return false }
+        let rel = String(physical.dropFirst(repoRoot.count + 1))
+        guard !rel.isEmpty else { return false }
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: gitBinary)
+        proc.arguments = [
+            "-c", "core.fsmonitor=false",
+            "-C", repoRoot,
+            "ls-files", "--", ":(top,literal,icase)\(rel)"
+        ]
+        var env = ProcessInfo.processInfo.environment
+        env["GIT_OPTIONAL_LOCKS"] = "0"
+        proc.environment = env
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = FileHandle.nullDevice
+        do {
+            try proc.run()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            proc.waitUntilExit()
+            guard proc.terminationStatus == 0 else { return false }
+            return !data.isEmpty
+        } catch {
+            return false
+        }
     }
 
     private static func collectLaunchAgentReferencedPaths(home: String) -> [String] {
@@ -1551,6 +2003,7 @@ enum JunkCleanupScanner {
     private static func latestProjectActivityTimestamp(
         parentDir: String,
         parentEntries: [ChildEntry],
+        artifactPath: String,
         artifactMtime: Int
     ) -> Int {
         var latest = artifactMtime
@@ -1560,7 +2013,1070 @@ enum JunkCleanupScanner {
                 latest = entry.mtimeSec
             }
         }
+        // Bounded deep check inside the artifact directory (up to 64 immediate/level-2 entries) for recent build output
+        var inspected = 0
+        for child in listImmediateChildEntries(at: artifactPath) {
+            if child.mtimeSec > latest { latest = child.mtimeSec }
+            inspected += 1
+            if inspected >= 64 { break }
+        }
         return latest
+    }
+
+    // MARK: - Semantic AI Model & Simulator Parsers
+
+    private static func parseSemanticChildren(
+        kind: JunkSubItemParserKind,
+        rootPath: String,
+        spec: CandidateSpec,
+        control: FileOperationCancellation
+    ) -> (children: [JunkItem], summaryNote: String?) {
+        switch kind {
+        case .none:
+            return ([], nil)
+        case .huggingFace:
+            return parseHuggingFaceChildren(rootPath: rootPath, spec: spec, control: control)
+        case .ollama:
+            return parseOllamaChildren(rootPath: rootPath, spec: spec, control: control)
+        case .lmStudio:
+            return parseLMStudioChildren(rootPath: rootPath, spec: spec, control: control)
+        case .modelScope:
+            return parseModelScopeChildren(rootPath: rootPath, spec: spec, control: control)
+        case .pytorch:
+            return parsePyTorchChildren(rootPath: rootPath, spec: spec, control: control)
+        case .iosSimulator:
+            return parseIOSSimulatorChildren(rootPath: rootPath, spec: spec, control: control)
+        }
+    }
+
+    private static func formatIdleDaysHint(from mtimeSec: Int) -> String {
+        let nowSec = Int(Date().timeIntervalSince1970)
+        let days = max(0, (nowSec - mtimeSec) / 86400)
+        if days == 0 { return L("今天使用过", "Used today") }
+        if days < 7 { return L("\(days) 天前使用", "Used \(days)d ago") }
+        return L("闲置 \(days) 天", "Idle \(days)d")
+    }
+
+    private static func classifyModelFromDirectory(
+        snapshotDir: String?,
+        repoName: String
+    ) -> (tag: String, style: JunkItemTagStyle, typeDesc: String) {
+        let lowerRepo = repoName.lowercased()
+        let quantSuffix = extractQuantizationHint(from: repoName)
+
+        func withQuant(_ base: String) -> String {
+            guard let q = quantSuffix else { return base }
+            return "\(base) · \(q)"
+        }
+
+        if let dir = snapshotDir {
+            let fm = FileManager.default
+            if fm.fileExists(atPath: "\(dir)/model_index.json") {
+                return (withQuant(L("图像/视频生成", "Diffusion")), .diffusion, L("Diffusers 生成模型", "Diffusers generative model"))
+            }
+            if fm.fileExists(atPath: "\(dir)/modules.json") || fm.fileExists(atPath: "\(dir)/config_sentence_transformers.json") {
+                return (withQuant("Embedding"), .embedding, L("文本向量模型", "Sentence embedding model"))
+            }
+            let configPath = "\(dir)/config.json"
+            if let data = try? Data(contentsOf: URL(fileURLWithPath: configPath)),
+               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                let modelType = (json["model_type"] as? String ?? "").lowercased()
+                let archs = (json["architectures"] as? [String] ?? []).joined(separator: " ").lowercased()
+                let combined = "\(modelType) \(archs) \(lowerRepo)"
+
+                if combined.contains("vl") && (combined.contains("qwen") || combined.contains("intern") || combined.contains("minicpm") || combined.contains("glm"))
+                    || combined.contains("llava") || combined.contains("pixtral") || combined.contains("paligemma")
+                    || combined.contains("idefics") || combined.contains("florence") || combined.contains("vision2seq")
+                    || combined.contains("conditionalgeneration") && combined.contains("vision")
+                    || combined.contains("clip") || combined.contains("siglip") || combined.contains("blip")
+                    || combined.contains("sam") || combined.contains("yolo") || combined.contains("dinov2") {
+                    return (withQuant(L("多模态 VLM", "VLM")), .vlm, L("视觉/多模态模型", "Vision / multimodal model"))
+                }
+                if combined.contains("whisper") || combined.contains("wav2vec") || combined.contains("hubert")
+                    || combined.contains("bark") || combined.contains("speech") || combined.contains("audio")
+                    || combined.contains("tts") || combined.contains("asr") || combined.contains("cosyvoice")
+                    || combined.contains("kokoro") || combined.contains("sensevoice") {
+                    return (withQuant(L("语音模型", "Audio")), .audio, L("语音识别 / 合成模型", "Speech ASR / TTS model"))
+                }
+                if combined.contains("rerank") || combined.contains("bge") || combined.contains("gte-")
+                    || combined.contains("e5-") || combined.contains("nomic-embed") || combined.contains("m3e")
+                    || combined.contains("embedding") || combined.contains("sequenceclassification") {
+                    return (withQuant("Embedding"), .embedding, L("向量 / 重排模型", "Embedding / rerank model"))
+                }
+                if combined.contains("causallm") || combined.contains("llama") || combined.contains("qwen")
+                    || combined.contains("mistral") || combined.contains("mixtral") || combined.contains("gemma")
+                    || combined.contains("deepseek") || combined.contains("phi") || combined.contains("gpt")
+                    || combined.contains("chatglm") || combined.contains("baichuan") || combined.contains("internlm")
+                    || combined.contains("starcoder") || combined.contains("olmo") || combined.contains("cohere") {
+                    return (withQuant("LLM"), .llm, L("大语言模型", "Large language model"))
+                }
+            }
+        }
+
+        // Fallback heuristic from repo/file name
+        if lowerRepo.contains("flux") || lowerRepo.contains("sdxl") || lowerRepo.contains("stable-diffusion")
+            || lowerRepo.contains("controlnet") || lowerRepo.contains("lora") || lowerRepo.contains("wan2")
+            || lowerRepo.contains("cogvideo") || lowerRepo.contains("hunyuanvideo") || lowerRepo.contains("vae") {
+            return (withQuant(L("图像/视频生成", "Diffusion")), .diffusion, L("图像 / 视频生成模型", "Image / video diffusion model"))
+        }
+        if lowerRepo.contains("whisper") || lowerRepo.contains("tts") || lowerRepo.contains("asr")
+            || lowerRepo.contains("bark") || lowerRepo.contains("cosyvoice") || lowerRepo.contains("kokoro")
+            || lowerRepo.contains("sensevoice") || lowerRepo.contains("funasr") || lowerRepo.contains("wav2vec") {
+            return (withQuant(L("语音模型", "Audio")), .audio, L("语音模型", "Audio / speech model"))
+        }
+        if lowerRepo.contains("embed") || lowerRepo.contains("bge") || lowerRepo.contains("rerank")
+            || lowerRepo.contains("m3e") || lowerRepo.contains("gte") || lowerRepo.contains("e5") {
+            return (withQuant("Embedding"), .embedding, L("向量 / 重排模型", "Embedding / rerank model"))
+        }
+        if lowerRepo.contains("-vl") || lowerRepo.contains("vl-") || lowerRepo.contains("llava")
+            || lowerRepo.contains("vision") || lowerRepo.contains("clip") || lowerRepo.contains("siglip")
+            || lowerRepo.contains("ocr") || lowerRepo.contains("moondream") {
+            return (withQuant(L("多模态 VLM", "VLM")), .vlm, L("视觉 / 多模态模型", "Vision / multimodal model"))
+        }
+        if lowerRepo.contains("llama") || lowerRepo.contains("qwen") || lowerRepo.contains("deepseek")
+            || lowerRepo.contains("mistral") || lowerRepo.contains("gemma") || lowerRepo.contains("phi")
+            || lowerRepo.contains("glm") || lowerRepo.contains("yi-") || lowerRepo.contains("coder")
+            || lowerRepo.contains("instruct") || lowerRepo.contains("chat") {
+            return (withQuant("LLM"), .llm, L("大语言模型", "Large language model"))
+        }
+
+        return (withQuant(L("模型", "Model")), .modelOther, L("本地 AI 模型", "Local AI model"))
+    }
+
+    private static func extractQuantizationHint(from text: String) -> String? {
+        let patterns = [
+            "Q2_K", "Q3_K_S", "Q3_K_M", "Q3_K_L",
+            "Q4_0", "Q4_K_S", "Q4_K_M", "IQ4_XS", "IQ4_NL",
+            "Q5_0", "Q5_K_S", "Q5_K_M",
+            "Q6_K", "Q8_0", "FP8", "FP16", "BF16", "F16",
+            "AWQ", "GPTQ", "EXL2", "4bit", "8bit", "6bit", "3bit", "MLX"
+        ]
+        let upper = text.uppercased()
+        for pat in patterns {
+            if upper.contains(pat.uppercased()) {
+                return pat
+            }
+        }
+        return nil
+    }
+
+    private static func latestSnapshotDir(inside hfRepoDir: String) -> String? {
+        let snapshotsPath = "\(hfRepoDir)/snapshots"
+        let snaps = listImmediateChildEntries(at: snapshotsPath).filter { $0.isDirectory && !$0.isSymlink }
+        guard let newest = snaps.max(by: { $0.mtimeSec < $1.mtimeSec }) else { return nil }
+        return "\(snapshotsPath)/\(newest.name)"
+    }
+
+    private static func isHuggingFaceRepoDirName(_ name: String) -> Bool {
+        name.hasPrefix("models--") || name.hasPrefix("datasets--") || name.hasPrefix("spaces--") || name.hasPrefix("kernels--")
+    }
+
+    private static func resolveRealPath(_ path: String) -> String? {
+        guard let ptr = realpath(path, nil) else { return nil }
+        defer { free(ptr) }
+        return String(cString: ptr)
+    }
+
+    /// Collects resolved paths inside `sharedBlobsRealPrefix` (i.e. `<hub>/blobs/`) referenced by symlinks under a HF repo.
+    private static func collectHuggingFaceSharedBlobs(
+        inRepo repoPath: String,
+        sharedBlobsRealPrefix: String,
+        control: FileOperationCancellation?
+    ) -> Set<String> {
+        var referenced = Set<String>()
+        var stack: [String] = ["\(repoPath)/snapshots", "\(repoPath)/blobs"]
+
+        while !stack.isEmpty {
+            if control?.isCancelled == true { break }
+            let current = stack.removeLast()
+            guard let dir = opendir(current) else { continue }
+            let fd = dirfd(dir)
+            while let ent = readdir(dir) {
+                if control?.isCancelled == true { break }
+                let name = withUnsafePointer(to: &ent.pointee.d_name) { ptr in
+                    ptr.withMemoryRebound(to: CChar.self, capacity: Int(ent.pointee.d_namlen) + 1) { String(cString: $0) }
+                }
+                if name == "." || name == ".." { continue }
+                let fullPath = "\(current)/\(name)"
+                var st = stat()
+                guard fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW) == 0 else { continue }
+                let modeType = st.st_mode & S_IFMT
+                if modeType == S_IFLNK {
+                    if let target = resolveRealPath(fullPath), target.hasPrefix(sharedBlobsRealPrefix) {
+                        referenced.insert(target)
+                    }
+                } else if modeType == S_IFDIR {
+                    stack.append(fullPath)
+                }
+            }
+            closedir(dir)
+        }
+        return referenced
+    }
+
+    /// Measures a directory while following symlinks to regular files (deduplicated by resolved path), used for HF snapshots drill-down.
+    private static func measureDirectoryFollowingSymlinks(path: String, control: FileOperationCancellation) -> (bytes: Int64, files: Int) {
+        var totalBytes: Int64 = 0
+        var totalFiles = 0
+        var seenTargets = Set<String>()
+        var stack: [String] = [path]
+
+        while !stack.isEmpty && !control.isCancelled {
+            let current = stack.removeLast()
+            guard let dir = opendir(current) else { continue }
+            let fd = dirfd(dir)
+            while !control.isCancelled, let ent = readdir(dir) {
+                let name = withUnsafePointer(to: &ent.pointee.d_name) { ptr in
+                    ptr.withMemoryRebound(to: CChar.self, capacity: Int(ent.pointee.d_namlen) + 1) { String(cString: $0) }
+                }
+                if name == "." || name == ".." { continue }
+                let fullPath = current == "/" ? "/" + name : current + "/" + name
+                var st = stat()
+                if fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW) != 0 { continue }
+                let modeType = st.st_mode & S_IFMT
+                if modeType == S_IFLNK {
+                    guard let target = resolveRealPath(fullPath) else { continue }
+                    var targetSt = stat()
+                    guard stat(target, &targetSt) == 0, (targetSt.st_mode & S_IFMT) == S_IFREG else { continue }
+                    if seenTargets.insert(target).inserted {
+                        totalBytes += Int64(targetSt.st_blocks) * 512
+                        totalFiles += 1
+                    }
+                } else if modeType == S_IFDIR {
+                    stack.append(fullPath)
+                } else if modeType == S_IFREG {
+                    if seenTargets.insert(fullPath).inserted {
+                        totalBytes += Int64(st.st_blocks) * 512
+                        totalFiles += 1
+                    }
+                }
+            }
+            closedir(dir)
+        }
+        return (totalBytes, totalFiles)
+    }
+
+    private static func parseHuggingFaceChildren(
+        rootPath: String,
+        spec: CandidateSpec,
+        control: FileOperationCancellation
+    ) -> (children: [JunkItem], summaryNote: String?) {
+        var items: [JunkItem] = []
+        var modelCount = 0
+        var datasetCount = 0
+
+        let hubPath = "\(rootPath)/hub"
+        let hubURL = URL(fileURLWithPath: hubPath)
+        let sharedBlobsPath = "\(hubPath)/blobs"
+        let sharedBlobsRealPath: String? = {
+            var st = stat()
+            guard stat(sharedBlobsPath, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else { return nil }
+            return resolveRealPath(sharedBlobsPath)
+        }()
+        let sharedBlobsRealPrefix = sharedBlobsRealPath.map { $0.hasSuffix("/") ? $0 : $0 + "/" }
+
+        // Pre-pass: collect repo metadata & shared blob references so we can detect cross-repo sharing and orphan blobs.
+        struct HFRepoCandidate {
+            let entry: ChildEntry
+            let fullPath: String
+            let localBytes: Int64
+            let localFiles: Int
+            let sharedBlobs: Set<String>
+            let sharedBytes: Int64
+        }
+
+        var repoCandidates: [HFRepoCandidate] = []
+        var sharedBlobRefCounts: [String: Int] = [:]
+        var sharedBlobSizeCache: [String: Int64] = [:]
+
+        let hubEntries = listImmediateChildEntries(at: hubPath)
+        for entry in hubEntries {
+            guard !control.isCancelled else { break }
+            guard entry.isDirectory && !entry.isSymlink else { continue }
+            let name = entry.name
+            let fullPath = "\(hubPath)/\(name)"
+
+            if isHuggingFaceRepoDirName(name) {
+                let measured = measureDirectory(path: fullPath, control: control)
+                var referencedShared = Set<String>()
+                var sharedBytes: Int64 = 0
+                if let prefix = sharedBlobsRealPrefix {
+                    referencedShared = collectHuggingFaceSharedBlobs(inRepo: fullPath, sharedBlobsRealPrefix: prefix, control: control)
+                    for blobPath in referencedShared {
+                        sharedBlobRefCounts[blobPath, default: 0] += 1
+                        if let cached = sharedBlobSizeCache[blobPath] {
+                            sharedBytes += cached
+                        } else {
+                            var st = stat()
+                            let sz: Int64 = (lstat(blobPath, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG) ? Int64(st.st_blocks) * 512 : 0
+                            sharedBlobSizeCache[blobPath] = sz
+                            sharedBytes += sz
+                        }
+                    }
+                }
+                guard measured.bytes + sharedBytes > 0 else { continue }
+                repoCandidates.append(HFRepoCandidate(
+                    entry: entry,
+                    fullPath: fullPath,
+                    localBytes: measured.bytes,
+                    localFiles: measured.files,
+                    sharedBlobs: referencedShared,
+                    sharedBytes: sharedBytes
+                ))
+            } else if name != "blobs" && name != ".locks" {
+                // Surface any unexpected large folder inside hub/ so nothing goes unaccounted for
+                let measured = measureDirectory(path: fullPath, control: control)
+                guard measured.bytes >= 10 * 1024 * 1024 else { continue }
+                items.append(JunkItem(
+                    id: fullPath,
+                    category: spec.category,
+                    name: "hub/\(name)",
+                    detail: L("Hugging Face Hub 其他缓存目录", "Other Hugging Face Hub cache folder"),
+                    url: URL(fileURLWithPath: fullPath),
+                    bytes: measured.bytes,
+                    fileCount: measured.files,
+                    safety: .review,
+                    defaultSelected: false,
+                    emptiesContentsDirectly: false,
+                    modified: Date(timeIntervalSince1970: TimeInterval(entry.mtimeSec)),
+                    tagText: L("缓存", "Cache"),
+                    tagStyle: .info,
+                    isDirectory: true,
+                    isExpandable: true
+                ))
+            }
+        }
+
+        for cand in repoCandidates {
+            let name = cand.entry.name
+            let fullPath = cand.fullPath
+            let parts = name.components(separatedBy: "--")
+            let kindPrefix = parts.first ?? "models"
+            let repoDisplay: String
+            if parts.count >= 3 {
+                repoDisplay = "\(parts[1])/\(parts.dropFirst(2).joined(separator: "/"))"
+            } else if parts.count == 2 {
+                repoDisplay = parts[1]
+            } else {
+                repoDisplay = name
+            }
+
+            // Use most recent mtime across repo dir, refs, and snapshots
+            var latestMtime = cand.entry.mtimeSec
+            for sub in listImmediateChildEntries(at: "\(fullPath)/snapshots") where sub.mtimeSec > latestMtime {
+                latestMtime = sub.mtimeSec
+            }
+            for sub in listImmediateChildEntries(at: "\(fullPath)/refs") where sub.mtimeSec > latestMtime {
+                latestMtime = sub.mtimeSec
+            }
+            let idleText = formatIdleDaysHint(from: latestMtime)
+
+            let hasCrossRepoShared = cand.sharedBlobs.contains { (sharedBlobRefCounts[$0] ?? 0) > 1 }
+            let sharedHint: String
+            if hasCrossRepoShared {
+                sharedHint = L(" · 含共用权重（删时自动保留其他模型所需块）", " · shares blobs (other models stay safe)")
+            } else if cand.sharedBytes > 0 {
+                sharedHint = L(" · 含共享池权重（清理时一并回收）", " · includes hub/blobs weights")
+            } else {
+                sharedHint = ""
+            }
+
+            let tagText: String
+            let tagStyle: JunkItemTagStyle
+            let detail: String
+
+            if kindPrefix == "datasets" {
+                datasetCount += 1
+                tagText = L("数据集", "Dataset")
+                tagStyle = .dataset
+                detail = "\(idleText) · Hugging Face \(L("数据集", "Dataset"))\(sharedHint)"
+            } else if kindPrefix == "spaces" {
+                tagText = "Space"
+                tagStyle = .info
+                detail = "\(idleText) · Hugging Face Space\(sharedHint)"
+            } else if kindPrefix == "kernels" {
+                tagText = "Kernel"
+                tagStyle = .info
+                detail = "\(idleText) · Hugging Face Kernel\(sharedHint)"
+            } else {
+                modelCount += 1
+                let snapDir = latestSnapshotDir(inside: fullPath)
+                let cls = classifyModelFromDirectory(snapshotDir: snapDir, repoName: repoDisplay)
+                tagText = cls.tag
+                tagStyle = cls.style
+                detail = "\(idleText) · \(cls.typeDesc)\(sharedHint)"
+            }
+
+            let repoURL = URL(fileURLWithPath: fullPath)
+            let strategy: JunkCleanupStrategy = (sharedBlobsRealPath != nil)
+                ? .huggingFaceRepo(repoURL: repoURL, hubRootURL: hubURL)
+                : .trashURL
+
+            items.append(JunkItem(
+                id: fullPath,
+                category: spec.category,
+                name: repoDisplay,
+                detail: detail,
+                url: repoURL,
+                bytes: cand.localBytes + cand.sharedBytes,
+                fileCount: cand.localFiles + cand.sharedBlobs.count,
+                safety: .review,
+                defaultSelected: false,
+                emptiesContentsDirectly: false,
+                modified: Date(timeIntervalSince1970: TimeInterval(latestMtime)),
+                tagText: tagText,
+                tagStyle: tagStyle,
+                isDirectory: true,
+                isExpandable: true,
+                cleanupStrategy: strategy
+            ))
+        }
+
+        // Surface any unreferenced orphan blobs inside hub/blobs/ (e.g. from previously deleted repos or aborted downloads)
+        if let sharedBlobsDir = sharedBlobsRealPath {
+            var orphanBytes: Int64 = 0
+            var orphanCount = 0
+            var latestOrphanMtime = 0
+            var stack: [String] = [sharedBlobsDir]
+            while !stack.isEmpty && !control.isCancelled {
+                let current = stack.removeLast()
+                guard let dir = opendir(current) else { continue }
+                let fd = dirfd(dir)
+                while !control.isCancelled, let ent = readdir(dir) {
+                    let name = withUnsafePointer(to: &ent.pointee.d_name) { ptr in
+                        ptr.withMemoryRebound(to: CChar.self, capacity: Int(ent.pointee.d_namlen) + 1) { String(cString: $0) }
+                    }
+                    if name == "." || name == ".." || name.hasPrefix(".") || name == "CACHEDIR.TAG" { continue }
+                    let fullPath = "\(current)/\(name)"
+                    var st = stat()
+                    guard fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW) == 0 else { continue }
+                    let modeType = st.st_mode & S_IFMT
+                    if modeType == S_IFDIR {
+                        stack.append(fullPath)
+                    } else if modeType == S_IFREG {
+                        if sharedBlobRefCounts[fullPath] == nil {
+                            orphanBytes += Int64(st.st_blocks) * 512
+                            orphanCount += 1
+                            if st.st_mtimespec.tv_sec > latestOrphanMtime {
+                                latestOrphanMtime = st.st_mtimespec.tv_sec
+                            }
+                        }
+                    }
+                }
+                closedir(dir)
+            }
+            if orphanBytes >= 1 * 1024 * 1024 {
+                items.append(JunkItem(
+                    id: "hf-orphan-blobs::\(sharedBlobsPath)",
+                    category: spec.category,
+                    name: L("未被引用的共享权重 (hub/blobs)", "Unreferenced Shared Blobs (hub/blobs)"),
+                    detail: L("\(orphanCount) 个孤立权重文件，未被任何现有模型引用，可安全回收", "\(orphanCount) orphan blob(s) not referenced by any local model"),
+                    url: URL(fileURLWithPath: sharedBlobsPath),
+                    bytes: orphanBytes,
+                    fileCount: orphanCount,
+                    safety: .review,
+                    defaultSelected: false,
+                    emptiesContentsDirectly: false,
+                    modified: latestOrphanMtime > 0 ? Date(timeIntervalSince1970: TimeInterval(latestOrphanMtime)) : nil,
+                    tagText: L("孤立权重", "Orphan Blobs"),
+                    tagStyle: .info,
+                    isDirectory: false,
+                    isExpandable: false,
+                    cleanupStrategy: .huggingFaceOrphanBlobs(hubRootURL: hubURL)
+                ))
+            }
+        }
+
+        // Also surface non-hub significant subdirectories (e.g. xet/, datasets/, transformers/) if >= 10 MB
+        for entry in listImmediateChildEntries(at: rootPath) {
+            guard !control.isCancelled else { break }
+            guard entry.isDirectory && !entry.isSymlink && entry.name != "hub" else { continue }
+            let fullPath = "\(rootPath)/\(entry.name)"
+            let measured = measureDirectory(path: fullPath, control: control)
+            guard measured.bytes >= 10 * 1024 * 1024 else { continue }
+            items.append(JunkItem(
+                id: fullPath,
+                category: spec.category,
+                name: entry.name,
+                detail: L("Hugging Face 辅助缓存目录", "Hugging Face auxiliary cache"),
+                url: URL(fileURLWithPath: fullPath),
+                bytes: measured.bytes,
+                fileCount: measured.files,
+                safety: .review,
+                defaultSelected: false,
+                emptiesContentsDirectly: false,
+                modified: Date(timeIntervalSince1970: TimeInterval(entry.mtimeSec)),
+                tagText: L("缓存", "Cache"),
+                tagStyle: .info,
+                isDirectory: true,
+                isExpandable: true
+            ))
+        }
+
+        items.sort { $0.bytes > $1.bytes }
+        var noteParts: [String] = []
+        if modelCount > 0 { noteParts.append(L("\(modelCount) 个模型", "\(modelCount) models")) }
+        if datasetCount > 0 { noteParts.append(L("\(datasetCount) 个数据集", "\(datasetCount) datasets")) }
+        let summary = noteParts.isEmpty
+            ? spec.detail
+            : L("已识别 \(noteParts.joined(separator: "、")) · 展开可按模型勾选清理", "Detected \(noteParts.joined(separator: ", ")) · expand to select per model")
+        return (items, summary)
+    }
+
+    /// Safely removes a Hugging Face repo folder and trashes any blobs in `<hub>/blobs/` no longer referenced by remaining repos.
+    nonisolated static func cleanHuggingFaceRepo(repoURL: URL, hubRootURL: URL, fm: FileManager) throws -> Int64 {
+        let sharedBlobsPath = hubRootURL.appendingPathComponent("blobs", isDirectory: true).path
+        let sharedBlobsRealPath = resolveRealPath(sharedBlobsPath)
+        let sharedBlobsRealPrefix = sharedBlobsRealPath.map { $0.hasSuffix("/") ? $0 : $0 + "/" }
+
+        let localSize = measureDirectory(path: repoURL.path, control: FileOperationCancellation()).bytes
+        let targetBlobs: Set<String>
+        if let prefix = sharedBlobsRealPrefix {
+            targetBlobs = collectHuggingFaceSharedBlobs(inRepo: repoURL.path, sharedBlobsRealPrefix: prefix, control: nil)
+        } else {
+            targetBlobs = []
+        }
+
+        try fm.trashItem(at: repoURL, resultingItemURL: nil)
+        var reclaimedBytes = localSize
+
+        guard let prefix = sharedBlobsRealPrefix, !targetBlobs.isEmpty else {
+            return reclaimedBytes
+        }
+
+        var stillReferenced = Set<String>()
+        for entry in listImmediateChildEntries(at: hubRootURL.path) where entry.isDirectory && !entry.isSymlink {
+            guard isHuggingFaceRepoDirName(entry.name) else { continue }
+            let otherRepoPath = hubRootURL.appendingPathComponent(entry.name).path
+            stillReferenced.formUnion(collectHuggingFaceSharedBlobs(inRepo: otherRepoPath, sharedBlobsRealPrefix: prefix, control: nil))
+        }
+
+        for blobPath in targetBlobs where !stillReferenced.contains(blobPath) {
+            var st = stat()
+            if lstat(blobPath, &st) == 0 {
+                let sz = Int64(st.st_blocks) * 512
+                if (try? fm.trashItem(at: URL(fileURLWithPath: blobPath), resultingItemURL: nil)) != nil {
+                    reclaimedBytes += sz
+                }
+            }
+        }
+        return reclaimedBytes
+    }
+
+    /// Safely trashes all unreferenced orphan blobs inside `<hub>/blobs/` while preserving every blob referenced by any repo.
+    nonisolated static func cleanHuggingFaceOrphanBlobs(hubRootURL: URL, fm: FileManager) throws -> Int64 {
+        let sharedBlobsPath = hubRootURL.appendingPathComponent("blobs", isDirectory: true).path
+        guard let sharedBlobsDir = resolveRealPath(sharedBlobsPath) else { return 0 }
+        let prefix = sharedBlobsDir.hasSuffix("/") ? sharedBlobsDir : sharedBlobsDir + "/"
+
+        var stillReferenced = Set<String>()
+        for entry in listImmediateChildEntries(at: hubRootURL.path) where entry.isDirectory && !entry.isSymlink {
+            guard isHuggingFaceRepoDirName(entry.name) else { continue }
+            let repoPath = hubRootURL.appendingPathComponent(entry.name).path
+            stillReferenced.formUnion(collectHuggingFaceSharedBlobs(inRepo: repoPath, sharedBlobsRealPrefix: prefix, control: nil))
+        }
+
+        var reclaimedBytes: Int64 = 0
+        var stack: [String] = [sharedBlobsDir]
+        while !stack.isEmpty {
+            let current = stack.removeLast()
+            guard let dir = opendir(current) else { continue }
+            let fd = dirfd(dir)
+            while let ent = readdir(dir) {
+                let name = withUnsafePointer(to: &ent.pointee.d_name) { ptr in
+                    ptr.withMemoryRebound(to: CChar.self, capacity: Int(ent.pointee.d_namlen) + 1) { String(cString: $0) }
+                }
+                if name == "." || name == ".." || name.hasPrefix(".") || name == "CACHEDIR.TAG" { continue }
+                let fullPath = "\(current)/\(name)"
+                var st = stat()
+                guard fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW) == 0 else { continue }
+                let modeType = st.st_mode & S_IFMT
+                if modeType == S_IFDIR {
+                    stack.append(fullPath)
+                } else if modeType == S_IFREG, !stillReferenced.contains(fullPath) {
+                    let sz = Int64(st.st_blocks) * 512
+                    if (try? fm.trashItem(at: URL(fileURLWithPath: fullPath), resultingItemURL: nil)) != nil {
+                        reclaimedBytes += sz
+                    }
+                }
+            }
+            closedir(dir)
+        }
+        return reclaimedBytes
+    }
+
+    private static func parseOllamaChildren(
+        rootPath: String,
+        spec: CandidateSpec,
+        control: FileOperationCancellation
+    ) -> (children: [JunkItem], summaryNote: String?) {
+        let manifestsRoot = "\(rootPath)/manifests"
+        let blobsRoot = "\(rootPath)/blobs"
+        let modelsRootURL = URL(fileURLWithPath: rootPath)
+        var items: [JunkItem] = []
+
+        var stack: [String] = [manifestsRoot]
+        while !stack.isEmpty && !control.isCancelled {
+            let dir = stack.removeLast()
+            for entry in listImmediateChildEntries(at: dir) {
+                let fullPath = "\(dir)/\(entry.name)"
+                if entry.isDirectory && !entry.isSymlink {
+                    stack.append(fullPath)
+                } else if !entry.isDirectory && !entry.isSymlink {
+                    // Relative path like registry.ollama.ai/library/qwen2.5/14b
+                    let rel = String(fullPath.dropFirst(manifestsRoot.count + 1))
+                    let comps = rel.split(separator: "/").map(String.init)
+                    guard comps.count >= 2 else { continue }
+                    let tag = comps.last ?? "latest"
+                    let modelName: String
+                    if comps.count >= 4 && comps[1] == "library" {
+                        modelName = comps[2]
+                    } else if comps.count >= 3 {
+                        modelName = comps.dropFirst().dropLast().joined(separator: "/")
+                    } else {
+                        modelName = comps[0]
+                    }
+                    let displayName = "\(modelName):\(tag)"
+
+                    guard let data = try? Data(contentsOf: URL(fileURLWithPath: fullPath)),
+                          let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
+
+                    var digests: [String] = []
+                    var fallbackBytes: Int64 = 0
+                    if let cfg = json["config"] as? [String: Any] {
+                        if let d = cfg["digest"] as? String { digests.append(d) }
+                        if let sz = cfg["size"] as? NSNumber { fallbackBytes += sz.int64Value }
+                    }
+                    if let layers = json["layers"] as? [[String: Any]] {
+                        for layer in layers {
+                            if let d = layer["digest"] as? String { digests.append(d) }
+                            if let sz = layer["size"] as? NSNumber { fallbackBytes += sz.int64Value }
+                        }
+                    }
+
+                    var actualBytes: Int64 = 0
+                    var blobFiles = 1
+                    for digest in Set(digests) {
+                        let blobName = digest.replacingOccurrences(of: ":", with: "-")
+                        let blobPath = "\(blobsRoot)/\(blobName)"
+                        var st = stat()
+                        if lstat(blobPath, &st) == 0 {
+                            actualBytes += Int64(st.st_blocks) * 512
+                            blobFiles += 1
+                        }
+                    }
+                    let totalBytes = actualBytes > 0 ? actualBytes : fallbackBytes
+                    let cls = classifyModelFromDirectory(snapshotDir: nil, repoName: displayName)
+                    let idleText = formatIdleDaysHint(from: entry.mtimeSec)
+                    let manifestURL = URL(fileURLWithPath: fullPath)
+
+                    items.append(JunkItem(
+                        id: "ollama::\(fullPath)",
+                        category: spec.category,
+                        name: displayName,
+                        detail: "\(idleText) · Ollama \(cls.typeDesc)（\(L("清理时自动回收孤立权重", "auto-reclaims unused blobs"))）",
+                        url: manifestURL,
+                        bytes: totalBytes,
+                        fileCount: blobFiles,
+                        safety: .review,
+                        defaultSelected: false,
+                        emptiesContentsDirectly: false,
+                        modified: Date(timeIntervalSince1970: TimeInterval(entry.mtimeSec)),
+                        tagText: cls.tag,
+                        tagStyle: cls.style,
+                        isDirectory: false,
+                        isExpandable: false,
+                        cleanupStrategy: .ollamaManifest(manifestURL: manifestURL, modelsRootURL: modelsRootURL)
+                    ))
+                }
+            }
+        }
+
+        items.sort { $0.bytes > $1.bytes }
+        let summary = items.isEmpty
+            ? spec.detail
+            : L("已识别 \(items.count) 个 Ollama 模型 · 展开可单独清理并回收权重", "Detected \(items.count) Ollama models · expand to remove individually")
+        return (items, summary)
+    }
+
+    /// Safely removes an Ollama model manifest and moves any newly unreferenced blobs to Trash.
+    nonisolated static func cleanOllamaModel(manifestURL: URL, modelsRootURL: URL, fm: FileManager) throws -> Int64 {
+        let blobsDir = modelsRootURL.appendingPathComponent("blobs", isDirectory: true)
+        let manifestsDir = modelsRootURL.appendingPathComponent("manifests", isDirectory: true)
+
+        func collectDigests(fromManifest fileURL: URL) -> Set<String> {
+            guard let data = try? Data(contentsOf: fileURL),
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [] }
+            var set = Set<String>()
+            if let cfg = json["config"] as? [String: Any], let d = cfg["digest"] as? String {
+                set.insert(d.replacingOccurrences(of: ":", with: "-"))
+            }
+            if let layers = json["layers"] as? [[String: Any]] {
+                for l in layers {
+                    if let d = l["digest"] as? String {
+                        set.insert(d.replacingOccurrences(of: ":", with: "-"))
+                    }
+                }
+            }
+            return set
+        }
+
+        let targetDigests = collectDigests(fromManifest: manifestURL)
+        try fm.trashItem(at: manifestURL, resultingItemURL: nil)
+
+        // Collect all digests still referenced by any remaining manifest
+        var stillReferenced = Set<String>()
+        if let enumerator = fm.enumerator(at: manifestsDir, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles]) {
+            for case let fileURL as URL in enumerator {
+                if (try? fileURL.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true {
+                    stillReferenced.formUnion(collectDigests(fromManifest: fileURL))
+                }
+            }
+        }
+
+        var reclaimedBytes: Int64 = 0
+        for blobName in targetDigests where !stillReferenced.contains(blobName) {
+            let blobURL = blobsDir.appendingPathComponent(blobName)
+            var st = stat()
+            if lstat(blobURL.path, &st) == 0 {
+                let sz = Int64(st.st_blocks) * 512
+                if (try? fm.trashItem(at: blobURL, resultingItemURL: nil)) != nil {
+                    reclaimedBytes += sz
+                }
+            }
+        }
+        return reclaimedBytes
+    }
+
+    private static func parseLMStudioChildren(
+        rootPath: String,
+        spec: CandidateSpec,
+        control: FileOperationCancellation
+    ) -> (children: [JunkItem], summaryNote: String?) {
+        var items: [JunkItem] = []
+
+        func scanDir(_ dirPath: String, depth: Int) {
+            guard depth <= 3, !control.isCancelled else { return }
+            let entries = listImmediateChildEntries(at: dirPath)
+            let namesSet = Set(entries.map(\.name))
+
+            // If this folder is a self-contained MLX/Transformers model folder (config.json + safetensors)
+            if depth >= 1 && namesSet.contains("config.json") && entries.contains(where: { $0.name.hasSuffix(".safetensors") }) {
+                let measured = measureDirectory(path: dirPath, control: control)
+                guard measured.bytes > 0 else { return }
+                let rel = String(dirPath.dropFirst(rootPath.count + 1))
+                let cls = classifyModelFromDirectory(snapshotDir: dirPath, repoName: rel)
+                var st = stat()
+                let mtime = (lstat(dirPath, &st) == 0) ? st.st_mtimespec.tv_sec : Int(Date().timeIntervalSince1970)
+                items.append(JunkItem(
+                    id: dirPath,
+                    category: spec.category,
+                    name: rel,
+                    detail: "\(formatIdleDaysHint(from: mtime)) · LM Studio \(cls.typeDesc)",
+                    url: URL(fileURLWithPath: dirPath),
+                    bytes: measured.bytes,
+                    fileCount: measured.files,
+                    safety: .review,
+                    defaultSelected: false,
+                    emptiesContentsDirectly: false,
+                    modified: Date(timeIntervalSince1970: TimeInterval(mtime)),
+                    tagText: cls.tag,
+                    tagStyle: cls.style,
+                    isDirectory: true,
+                    isExpandable: true
+                ))
+                return
+            }
+
+            for entry in entries {
+                guard !control.isCancelled else { break }
+                let fullPath = "\(dirPath)/\(entry.name)"
+                if entry.isDirectory && !entry.isSymlink {
+                    scanDir(fullPath, depth: depth + 1)
+                } else if !entry.isDirectory && !entry.isSymlink && entry.name.lowercased().hasSuffix(".gguf") {
+                    var st = stat()
+                    guard lstat(fullPath, &st) == 0 else { continue }
+                    let bytes = Int64(st.st_blocks) * 512
+                    let relParent = (dirPath.count > rootPath.count) ? String(dirPath.dropFirst(rootPath.count + 1)) : ""
+                    let displayName = relParent.isEmpty ? entry.name : "\(relParent)/\(entry.name)"
+                    let cls = classifyModelFromDirectory(snapshotDir: nil, repoName: displayName)
+                    items.append(JunkItem(
+                        id: fullPath,
+                        category: spec.category,
+                        name: entry.name,
+                        detail: "\(formatIdleDaysHint(from: entry.mtimeSec)) · GGUF \(relParent.isEmpty ? "" : "(\(relParent))")",
+                        url: URL(fileURLWithPath: fullPath),
+                        bytes: bytes,
+                        fileCount: 1,
+                        safety: .review,
+                        defaultSelected: false,
+                        emptiesContentsDirectly: false,
+                        modified: Date(timeIntervalSince1970: TimeInterval(entry.mtimeSec)),
+                        tagText: cls.tag,
+                        tagStyle: cls.style,
+                        isDirectory: false,
+                        isExpandable: false
+                    ))
+                }
+            }
+        }
+
+        scanDir(rootPath, depth: 0)
+        items.sort { $0.bytes > $1.bytes }
+        let summary = items.isEmpty
+            ? spec.detail
+            : L("已识别 \(items.count) 个 LM Studio 模型 · 展开可按模型勾选", "Detected \(items.count) LM Studio models · expand to select per model")
+        return (items, summary)
+    }
+
+    private static func parseModelScopeChildren(
+        rootPath: String,
+        spec: CandidateSpec,
+        control: FileOperationCancellation
+    ) -> (children: [JunkItem], summaryNote: String?) {
+        var items: [JunkItem] = []
+        let candidates = ["\(rootPath)/hub/models", "\(rootPath)/hub"]
+        var visited = Set<String>()
+
+        for base in candidates {
+            for orgEntry in listImmediateChildEntries(at: base) where orgEntry.isDirectory && !orgEntry.isSymlink {
+                guard !control.isCancelled else { break }
+                if orgEntry.name == "models" || orgEntry.name.hasPrefix(".") { continue }
+                let orgPath = "\(base)/\(orgEntry.name)"
+                for repoEntry in listImmediateChildEntries(at: orgPath) where repoEntry.isDirectory && !repoEntry.isSymlink {
+                    guard !control.isCancelled else { break }
+                    let repoPath = "\(orgPath)/\(repoEntry.name)"
+                    guard visited.insert(repoPath.lowercased()).inserted else { continue }
+                    let measured = measureDirectory(path: repoPath, control: control)
+                    guard measured.bytes >= 1 * 1024 * 1024 else { continue }
+                    let displayName = "\(orgEntry.name)/\(repoEntry.name)"
+                    let cls = classifyModelFromDirectory(snapshotDir: repoPath, repoName: displayName)
+                    items.append(JunkItem(
+                        id: repoPath,
+                        category: spec.category,
+                        name: displayName,
+                        detail: "\(formatIdleDaysHint(from: repoEntry.mtimeSec)) · ModelScope \(cls.typeDesc)",
+                        url: URL(fileURLWithPath: repoPath),
+                        bytes: measured.bytes,
+                        fileCount: measured.files,
+                        safety: .review,
+                        defaultSelected: false,
+                        emptiesContentsDirectly: false,
+                        modified: Date(timeIntervalSince1970: TimeInterval(repoEntry.mtimeSec)),
+                        tagText: cls.tag,
+                        tagStyle: cls.style,
+                        isDirectory: true,
+                        isExpandable: true
+                    ))
+                }
+            }
+        }
+
+        items.sort { $0.bytes > $1.bytes }
+        let summary = items.isEmpty
+            ? spec.detail
+            : L("已识别 \(items.count) 个 ModelScope 模型 · 展开可按模型勾选", "Detected \(items.count) ModelScope models · expand to select per model")
+        return (items, summary)
+    }
+
+    private static func parsePyTorchChildren(
+        rootPath: String,
+        spec: CandidateSpec,
+        control: FileOperationCancellation
+    ) -> (children: [JunkItem], summaryNote: String?) {
+        var items: [JunkItem] = []
+        let ckptDir = "\(rootPath)/hub/checkpoints"
+        for entry in listImmediateChildEntries(at: ckptDir) {
+            guard !control.isCancelled else { break }
+            let fullPath = "\(ckptDir)/\(entry.name)"
+            let bytes: Int64
+            let files: Int
+            if entry.isDirectory && !entry.isSymlink {
+                let m = measureDirectory(path: fullPath, control: control)
+                bytes = m.bytes; files = m.files
+            } else if !entry.isSymlink {
+                var st = stat()
+                guard lstat(fullPath, &st) == 0 else { continue }
+                bytes = Int64(st.st_blocks) * 512; files = 1
+            } else {
+                continue
+            }
+            guard bytes >= 1024 * 1024 else { continue }
+            let cls = classifyModelFromDirectory(snapshotDir: nil, repoName: entry.name)
+            items.append(JunkItem(
+                id: fullPath,
+                category: spec.category,
+                name: entry.name,
+                detail: "\(formatIdleDaysHint(from: entry.mtimeSec)) · PyTorch Checkpoint",
+                url: URL(fileURLWithPath: fullPath),
+                bytes: bytes,
+                fileCount: files,
+                safety: .review,
+                defaultSelected: false,
+                emptiesContentsDirectly: false,
+                modified: Date(timeIntervalSince1970: TimeInterval(entry.mtimeSec)),
+                tagText: cls.style == .modelOther ? "PyTorch" : cls.tag,
+                tagStyle: cls.style,
+                isDirectory: entry.isDirectory,
+                isExpandable: entry.isDirectory
+            ))
+        }
+
+        items.sort { $0.bytes > $1.bytes }
+        let summary = items.isEmpty
+            ? spec.detail
+            : L("已识别 \(items.count) 个 PyTorch 权重文件 · 展开可单独勾选", "Detected \(items.count) PyTorch checkpoints · expand to select individually")
+        return (items, summary)
+    }
+
+    private static func parseIOSSimulatorChildren(
+        rootPath: String,
+        spec: CandidateSpec,
+        control: FileOperationCancellation
+    ) -> (children: [JunkItem], summaryNote: String?) {
+        var items: [JunkItem] = []
+        for entry in listImmediateChildEntries(at: rootPath) where entry.isDirectory && !entry.isSymlink {
+            guard !control.isCancelled else { break }
+            let deviceDir = "\(rootPath)/\(entry.name)"
+            let plistPath = "\(deviceDir)/device.plist"
+            guard let data = try? Data(contentsOf: URL(fileURLWithPath: plistPath)),
+                  let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else {
+                continue
+            }
+            let measured = measureDirectory(path: deviceDir, control: control)
+            guard measured.bytes >= 1 * 1024 * 1024 else { continue }
+
+            let deviceName = (plist["name"] as? String) ?? entry.name
+            let rawRuntime = (plist["runtime"] as? String) ?? ""
+            let osLabel: String
+            if let range = rawRuntime.range(of: "SimRuntime.") {
+                let tail = String(rawRuntime[range.upperBound...])
+                let parts = tail.split(separator: "-")
+                if parts.count >= 3 {
+                    osLabel = "\(parts[0]) \(parts[1]).\(parts[2])"
+                } else {
+                    osLabel = tail.replacingOccurrences(of: "-", with: " ")
+                }
+            } else {
+                osLabel = "Simulator"
+            }
+
+            let stateNum = (plist["state"] as? Int) ?? 1
+            let stateText = (stateNum == 3) ? L("运行中", "Booted") : L("已关机", "Shutdown")
+            let bootInfo: String
+            if let lastBooted = plist["lastBootedAt"] as? Date {
+                let days = max(0, Calendar.current.dateComponents([.day], from: lastBooted, to: Date()).day ?? 0)
+                bootInfo = days == 0 ? L("今天启动过", "Booted today") : L("上次启动 \(days) 天前", "Last booted \(days)d ago")
+            } else {
+                bootInfo = L("从未启动", "Never booted")
+            }
+
+            items.append(JunkItem(
+                id: deviceDir,
+                category: spec.category,
+                name: deviceName,
+                detail: "\(stateText) · \(bootInfo) · \(entry.name.prefix(8))",
+                url: URL(fileURLWithPath: deviceDir),
+                bytes: measured.bytes,
+                fileCount: measured.files,
+                safety: .review,
+                defaultSelected: false,
+                emptiesContentsDirectly: false,
+                modified: (plist["lastBootedAt"] as? Date) ?? Date(timeIntervalSince1970: TimeInterval(entry.mtimeSec)),
+                tagText: osLabel,
+                tagStyle: .simulator,
+                isDirectory: true,
+                isExpandable: true
+            ))
+        }
+
+        items.sort { $0.bytes > $1.bytes }
+        let summary = items.isEmpty
+            ? spec.detail
+            : L("共 \(items.count) 台模拟器设备 · 展开可按机型与系统版本勾选", "\(items.count) simulator devices · expand to select per device")
+        return (items, summary)
+    }
+
+    // MARK: - On-Demand Generic Directory Child Loading (In-Place Drill-Down)
+
+    static func loadChildren(
+        for parent: JunkItem,
+        control: FileOperationCancellation,
+        completion: @escaping @MainActor ([JunkItem]) -> Void
+    ) {
+        if !parent.children.isEmpty {
+            DispatchQueue.main.async { completion(parent.children) }
+            return
+        }
+        let parentPath = parent.url.path
+        let isHFSnapshotTree = parentPath.contains("/huggingface/hub/")
+        queue.async {
+            let entries = listImmediateChildEntries(at: parentPath)
+            var result: [JunkItem] = []
+            for entry in entries {
+                if control.isCancelled { break }
+                let fullPath = parentPath == "/" ? "/\(entry.name)" : "\(parentPath)/\(entry.name)"
+                let bytes: Int64
+                let files: Int
+                var isLinkedBlob = false
+                if entry.isSymlink {
+                    guard isHFSnapshotTree, parentPath.contains("/snapshots") else { continue }
+                    guard let target = resolveRealPath(fullPath) else { continue }
+                    var targetSt = stat()
+                    guard stat(target, &targetSt) == 0, (targetSt.st_mode & S_IFMT) == S_IFREG else { continue }
+                    bytes = Int64(targetSt.st_blocks) * 512
+                    files = 1
+                    isLinkedBlob = true
+                } else if entry.isDirectory {
+                    let measured = (isHFSnapshotTree && (entry.name == "snapshots" || parentPath.contains("/snapshots")))
+                        ? measureDirectoryFollowingSymlinks(path: fullPath, control: control)
+                        : measureDirectory(path: fullPath, control: control)
+                    bytes = measured.bytes
+                    files = measured.files
+                } else {
+                    var st = stat()
+                    guard lstat(fullPath, &st) == 0 else { continue }
+                    bytes = Int64(st.st_blocks) * 512
+                    files = 1
+                }
+                guard bytes > 0 else { continue }
+                let modified = Date(timeIntervalSince1970: TimeInterval(entry.mtimeSec))
+                let detail: String
+                if isLinkedBlob {
+                    detail = L("权重文件链接 · \(formatIdleDaysHint(from: entry.mtimeSec))", "Linked weight file · \(formatIdleDaysHint(from: entry.mtimeSec))")
+                } else if entry.isDirectory {
+                    detail = L("\(files) 个文件 · \(formatIdleDaysHint(from: entry.mtimeSec))", "\(files) files · \(formatIdleDaysHint(from: entry.mtimeSec))")
+                } else {
+                    detail = formatIdleDaysHint(from: entry.mtimeSec)
+                }
+                result.append(JunkItem(
+                    id: fullPath,
+                    category: parent.category,
+                    name: entry.name,
+                    detail: detail,
+                    url: URL(fileURLWithPath: fullPath),
+                    bytes: bytes,
+                    fileCount: files,
+                    safety: parent.safety,
+                    defaultSelected: false,
+                    emptiesContentsDirectly: false,
+                    modified: modified,
+                    isDirectory: entry.isDirectory,
+                    isExpandable: entry.isDirectory && files > 0
+                ))
+            }
+            result.sort {
+                if $0.bytes == $1.bytes {
+                    return $0.name.localizedStandardCompare($1.name) == .orderedAscending
+                }
+                return $0.bytes > $1.bytes
+            }
+            DispatchQueue.main.async {
+                if !control.isCancelled {
+                    completion(result)
+                }
+            }
+        }
     }
 
     /// Returns stale versioned CLI release paths in `versionsDir`, always keeping the active symlink target and the newest 1 version.

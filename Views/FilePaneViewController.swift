@@ -33,6 +33,47 @@ final class FileOutlineView: NSOutlineView {
     var contextMenuProvider: ((_ clickedRow: Int) -> NSMenu?)?
     var keyDownHandler: ((_ event: NSEvent) -> Bool)?
 
+    private var hoveredRow: Int = -1 {
+        didSet {
+            guard oldValue != hoveredRow else { return }
+            if oldValue >= 0, oldValue < numberOfRows {
+                setNeedsDisplay(rect(ofRow: oldValue))
+            }
+            if hoveredRow >= 0, hoveredRow < numberOfRows {
+                setNeedsDisplay(rect(ofRow: hoveredRow))
+            }
+        }
+    }
+    private var hoverTrackingArea: NSTrackingArea?
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = hoverTrackingArea { removeTrackingArea(existing) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        hoverTrackingArea = area
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        let r = row(at: pt)
+        hoveredRow = (r >= 0 && r < numberOfRows) ? r : -1
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        hoveredRow = -1
+    }
+
+    override func reloadData() {
+        hoveredRow = -1
+        super.reloadData()
+    }
+
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
         needsDisplay = true
@@ -57,14 +98,22 @@ final class FileOutlineView: NSOutlineView {
         super.mouseDown(with: event)
     }
 
+    override func frameOfOutlineCell(atRow row: Int) -> NSRect {
+        var rect = super.frameOfOutlineCell(atRow: row)
+        if rect.width > 0 {
+            rect.origin.x += 4
+        }
+        return rect
+    }
+
     override func drawBackground(inClipRect clipRect: NSRect) {
         super.drawBackground(inClipRect: clipRect)
         let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         let isLiquidGlass = AppSettings.shared.backgroundMaterial == .liquidGlass
         let zebraColor: NSColor = isDark
             ? NSColor.white.withAlphaComponent(isLiquidGlass ? 0.052 : 0.042)
-            : NSColor.black.withAlphaComponent(isLiquidGlass ? 0.038 : 0.046)
-        let horizontalInset: CGFloat = 8
+            : NSColor.black.withAlphaComponent(isLiquidGlass ? 0.032 : 0.040)
+        let horizontalInset: CGFloat = 4
         let verticalInset: CGFloat = 1
         let cornerRadius: CGFloat = 6
 
@@ -88,15 +137,29 @@ final class FileOutlineView: NSOutlineView {
 
             let pillRect = rowRect.insetBy(dx: horizontalInset, dy: verticalInset)
             guard pillRect.width > 0, pillRect.height > 0 else { continue }
+            let path = NSBezierPath(roundedRect: pillRect, xRadius: cornerRadius, yRadius: cornerRadius)
 
             if row < existingRows,
                let node = item(atRow: row) as? FileNode,
                let tagColor = FinderTagStore.primaryColor(for: node.item.tagNames) {
-                tagColor.withAlphaComponent(isDark ? 0.14 : 0.10).setFill()
-                NSBezierPath(roundedRect: pillRect, xRadius: cornerRadius, yRadius: cornerRadius).fill()
+                let alpha: CGFloat = (row == hoveredRow) ? (isDark ? 0.22 : 0.16) : (isDark ? 0.14 : 0.10)
+                tagColor.withAlphaComponent(alpha).setFill()
+                path.fill()
+            } else if row < existingRows && row == hoveredRow {
+                let hoverFill = isDark
+                    ? NSColor.white.withAlphaComponent(isLiquidGlass ? 0.10 : 0.085)
+                    : NSColor.black.withAlphaComponent(isLiquidGlass ? 0.055 : 0.06)
+                hoverFill.setFill()
+                path.fill()
+                let hoverBorder = isDark
+                    ? NSColor.white.withAlphaComponent(0.12)
+                    : NSColor.black.withAlphaComponent(0.08)
+                hoverBorder.setStroke()
+                path.lineWidth = 0.6
+                path.stroke()
             } else if !row.isMultiple(of: 2) {
                 zebraColor.setFill()
-                NSBezierPath(roundedRect: pillRect, xRadius: cornerRadius, yRadius: cornerRadius).fill()
+                path.fill()
             }
         }
     }
@@ -130,13 +193,42 @@ final class FileOutlineView: NSOutlineView {
 }
 
 private final class PaneFocusBorder: NSView {
+    private let rimGlint = GlassRimGlintView(
+        cornerRadius: 8,
+        lineWidth: 1.6,
+        glowRadius: 150
+    )
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        rimGlint.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(rimGlint)
+        NSLayoutConstraint.activate([
+            rimGlint.topAnchor.constraint(equalTo: topAnchor),
+            rimGlint.bottomAnchor.constraint(equalTo: bottomAnchor),
+            rimGlint.leadingAnchor.constraint(equalTo: leadingAnchor),
+            rimGlint.trailingAnchor.constraint(equalTo: trailingAnchor)
+        ])
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override var isHidden: Bool {
+        didSet {
+            rimGlint.isGlintEnabled = !isHidden
+        }
+    }
+
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
     override func draw(_ dirtyRect: NSRect) {
-        let frame = bounds.insetBy(dx: 0.75, dy: 0.75)
-        let outline = NSBezierPath(roundedRect: frame, xRadius: 6, yRadius: 6)
-        outline.lineWidth = 1.5
-        NSColor.controlAccentColor.setStroke()
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let frame = bounds.insetBy(dx: 0.5, dy: 0.5)
+        let outline = NSBezierPath(roundedRect: frame, xRadius: 8, yRadius: 8)
+        outline.lineWidth = 1.0
+        NSColor.controlAccentColor.withAlphaComponent(isDark ? 0.50 : 0.38).setStroke()
         outline.stroke()
     }
 }
@@ -266,12 +358,12 @@ final class FilePaneViewController: NSViewController,
     private let browsingButton = NSButton()
     private let spaceButton = NSButton()
     private let filterField = FinderSearchField(style: .inline)
-    private let navSeparator = NSBox()
+    private let navSeparator = SoftSeparatorView(axis: .horizontal)
 
     private let scrollView = NSScrollView()
     private let outlineView = FileOutlineView()
 
-    private let statusSeparator = NSBox()
+    private let statusSeparator = SoftSeparatorView(axis: .horizontal)
     private let statusBar = NSView()
     private let hiddenToggleButton = NSButton()
     private let statusLabel = NSTextField(labelWithString: "")
@@ -361,7 +453,6 @@ final class FilePaneViewController: NSViewController,
         navBar.addSubview(browsingButton)
         navBar.addSubview(moreButton)
 
-        navSeparator.boxType = .separator
         navSeparator.translatesAutoresizingMaskIntoConstraints = false
 
         scrollView.documentView = outlineView
@@ -372,7 +463,6 @@ final class FilePaneViewController: NSViewController,
         scrollView.borderType = .noBorder
         scrollView.translatesAutoresizingMaskIntoConstraints = false
 
-        statusSeparator.boxType = .separator
         statusSeparator.translatesAutoresizingMaskIntoConstraints = false
 
         statusBar.translatesAutoresizingMaskIntoConstraints = false
@@ -628,9 +718,12 @@ final class FilePaneViewController: NSViewController,
     }
 
     private func updateActiveAppearance() {
-        navBar.fillColor = (isActivePane && showsFocusBorder) ? NSColor.controlAccentColor.withAlphaComponent(0.10) : .clear
+        let isDark = view.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        navBar.fillColor = (isActivePane && showsFocusBorder)
+            ? NSColor.controlAccentColor.withAlphaComponent(isDark ? 0.08 : 0.055)
+            : .clear
         focusBorder.isHidden = !isActivePane || !showsFocusBorder
-        let opacity: CGFloat = isActivePane ? 1.0 : 0.80
+        let opacity: CGFloat = isActivePane ? 1.0 : 0.88
         navBar.alphaValue = opacity
         scrollView.alphaValue = opacity
         thumbnails?.alphaValue = opacity
@@ -2082,6 +2175,10 @@ final class FilePaneViewController: NSViewController,
     }
 
     // MARK: - NSOutlineViewDelegate
+
+    func outlineView(_ outlineView: NSOutlineView, rowViewForItem item: Any) -> NSTableRowView? {
+        GlassListRowView()
+    }
 
     func outlineViewSelectionDidChange(_ notification: Notification) {
         if browsingMode == .list { browsingSelectionChanged() }

@@ -1,7 +1,7 @@
 import AppKit
 import Foundation
 
-/// Beyond Compare-style side-by-side file diff window (supports line-level text diff & binary checksum comparison).
+/// Git Diff (Unified) & Side-by-Side file diff window (supports line-level + inline text diff & binary checksum comparison).
 @MainActor
 final class FileDiffWindowController: NSWindowController, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate {
     private static var openControllers: [FileDiffWindowController] = []
@@ -14,15 +14,37 @@ final class FileDiffWindowController: NSWindowController, NSWindowDelegate, NSTa
         NSApp.activate(ignoringOtherApps: true)
     }
 
+    private enum DisplayMode: Int {
+        case unifiedGit = 0
+        case sideBySide = 1
+    }
+
+    private enum UnifiedLineKind {
+        case hunkHeader
+        case context
+        case removed
+        case added
+    }
+
+    private struct UnifiedLine {
+        let leftLineNumber: Int?
+        let rightLineNumber: Int?
+        let prefix: String
+        let text: String
+        let kind: UnifiedLineKind
+        let pairedOtherText: String?
+    }
+
     private let leftURL: URL
     private let rightURL: URL
     private let onCopied: (() -> Void)?
 
     private let backdrop = GlassSurfaceView()
+    private let modeSegmented = NSSegmentedControl()
     private let leftPathLabel = NSTextField(labelWithString: "")
     private let rightPathLabel = NSTextField(labelWithString: "")
     private let statsLabel = NSTextField(labelWithString: "")
-    private let onlyDiffsCheckbox = NSButton(checkboxWithTitle: L("仅显示差异行", "Diffs Only"), target: nil, action: nil)
+    private let onlyDiffsCheckbox = NSButton(checkboxWithTitle: L("仅显示差异块", "Changed Hunks Only"), target: nil, action: nil)
     private let prevDiffButton = SpacePillButton(title: L("上一处", "Prev"), symbol: "chevron.up", tone: .subtle)
     private let nextDiffButton = SpacePillButton(title: L("下一处", "Next"), symbol: "chevron.down", tone: .subtle)
     private let copyLeftToRightButton = SpacePillButton(title: L("左 → 右覆盖", "Copy L → R"), symbol: "arrow.right", tone: .subtle)
@@ -35,8 +57,10 @@ final class FileDiffWindowController: NSWindowController, NSWindowDelegate, NSTa
     private let binaryDetailLabel = NSTextField(wrappingLabelWithString: "")
     private let loadingSpinner = NSProgressIndicator()
 
+    private var displayMode: DisplayMode = .unifiedGit
     private var allRows: [FileDiffRow] = []
-    private var visibleRows: [FileDiffRow] = []
+    private var visibleSideRows: [FileDiffRow] = []
+    private var visibleUnifiedLines: [UnifiedLine] = []
     private var diffRowIndices: [Int] = []
     private var currentDiffCursor: Int = -1
 
@@ -45,6 +69,10 @@ final class FileDiffWindowController: NSWindowController, NSWindowDelegate, NSTa
         static let leftText = NSUserInterfaceItemIdentifier("leftText")
         static let rightLine = NSUserInterfaceItemIdentifier("rightLine")
         static let rightText = NSUserInterfaceItemIdentifier("rightText")
+        static let gitOldLine = NSUserInterfaceItemIdentifier("gitOldLine")
+        static let gitNewLine = NSUserInterfaceItemIdentifier("gitNewLine")
+        static let gitMarker = NSUserInterfaceItemIdentifier("gitMarker")
+        static let gitCode = NSUserInterfaceItemIdentifier("gitCode")
     }
 
     private init(leftURL: URL, rightURL: URL, onCopied: (() -> Void)?) {
@@ -53,19 +81,20 @@ final class FileDiffWindowController: NSWindowController, NSWindowDelegate, NSTa
         self.onCopied = onCopied
 
         let win = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 1080, height: 680),
+            contentRect: NSRect(x: 0, y: 0, width: 1100, height: 700),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
         win.title = "\(leftURL.lastPathComponent) ⇄ \(rightURL.lastPathComponent)"
-        win.minSize = NSSize(width: 760, height: 420)
+        win.minSize = NSSize(width: 780, height: 440)
         win.isOpaque = false
         win.backgroundColor = .clear
         win.center()
         super.init(window: win)
         win.delegate = self
         setupUI()
+        rebuildTableColumns()
         runDiff()
     }
 
@@ -82,12 +111,23 @@ final class FileDiffWindowController: NSWindowController, NSWindowDelegate, NSTa
         backdrop.translatesAutoresizingMaskIntoConstraints = false
         contentView.addSubview(backdrop)
 
+        // Display mode switcher: Git Diff (Unified) vs Side-by-Side
+        modeSegmented.segmentStyle = .rounded
+        modeSegmented.controlSize = .small
+        modeSegmented.segmentCount = 2
+        modeSegmented.setLabel(L("Git Diff", "Git Diff"), forSegment: DisplayMode.unifiedGit.rawValue)
+        modeSegmented.setLabel(L("并排对比", "Side-by-Side"), forSegment: DisplayMode.sideBySide.rawValue)
+        modeSegmented.selectedSegment = DisplayMode.unifiedGit.rawValue
+        modeSegmented.target = self
+        modeSegmented.action = #selector(modeChanged)
+
         // Header controls bar
         statsLabel.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .semibold)
         statsLabel.textColor = .secondaryLabelColor
         statsLabel.stringValue = L("正在对比…", "Comparing…")
 
         onlyDiffsCheckbox.font = .systemFont(ofSize: 11.5)
+        onlyDiffsCheckbox.state = .on
         onlyDiffsCheckbox.target = self
         onlyDiffsCheckbox.action = #selector(filterToggled)
 
@@ -104,6 +144,7 @@ final class FileDiffWindowController: NSWindowController, NSWindowDelegate, NSTa
         topSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
         let toolbarRow = NSStackView(views: [
+            modeSegmented,
             statsLabel,
             onlyDiffsCheckbox,
             prevDiffButton,
@@ -117,18 +158,18 @@ final class FileDiffWindowController: NSWindowController, NSWindowDelegate, NSTa
         toolbarRow.spacing = 8
         toolbarRow.translatesAutoresizingMaskIntoConstraints = false
 
-        // Left / Right file path headers
+        // Left / Right file path headers (Git --- / +++ style)
         leftPathLabel.font = .monospacedSystemFont(ofSize: 11, weight: .medium)
-        leftPathLabel.textColor = .secondaryLabelColor
+        leftPathLabel.textColor = .systemRed
         leftPathLabel.lineBreakMode = .byTruncatingMiddle
-        leftPathLabel.stringValue = L("左：", "L: ") + leftURL.path
+        leftPathLabel.stringValue = "--- a/" + leftURL.path
         leftPathLabel.toolTip = leftURL.path
         leftPathLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         rightPathLabel.font = .monospacedSystemFont(ofSize: 11, weight: .medium)
-        rightPathLabel.textColor = .secondaryLabelColor
+        rightPathLabel.textColor = .systemGreen
         rightPathLabel.lineBreakMode = .byTruncatingMiddle
-        rightPathLabel.stringValue = L("右：", "R: ") + rightURL.path
+        rightPathLabel.stringValue = "+++ b/" + rightURL.path
         rightPathLabel.toolTip = rightURL.path
         rightPathLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
@@ -142,41 +183,12 @@ final class FileDiffWindowController: NSWindowController, NSWindowDelegate, NSTa
         sep.boxType = .separator
         sep.translatesAutoresizingMaskIntoConstraints = false
 
-        // Side-by-side table
-        let lNumCol = NSTableColumn(identifier: ColID.leftLine)
-        lNumCol.width = 44
-        lNumCol.minWidth = 38
-        lNumCol.maxWidth = 60
-        lNumCol.title = "#"
-
-        let lTextCol = NSTableColumn(identifier: ColID.leftText)
-        lTextCol.width = 460
-        lTextCol.minWidth = 180
-        lTextCol.resizingMask = .autoresizingMask
-        lTextCol.title = L("左侧文件", "Left File")
-
-        let rNumCol = NSTableColumn(identifier: ColID.rightLine)
-        rNumCol.width = 44
-        rNumCol.minWidth = 38
-        rNumCol.maxWidth = 60
-        rNumCol.title = "#"
-
-        let rTextCol = NSTableColumn(identifier: ColID.rightText)
-        rTextCol.width = 460
-        rTextCol.minWidth = 180
-        rTextCol.resizingMask = .autoresizingMask
-        rTextCol.title = L("右侧文件", "Right File")
-
-        tableView.addTableColumn(lNumCol)
-        tableView.addTableColumn(lTextCol)
-        tableView.addTableColumn(rNumCol)
-        tableView.addTableColumn(rTextCol)
         tableView.usesAlternatingRowBackgroundColors = false
         tableView.gridStyleMask = [.solidVerticalGridLineMask]
+        tableView.gridColor = NSColor.separatorColor.withAlphaComponent(0.22)
         tableView.rowHeight = 20
         tableView.intercellSpacing = NSSize(width: 0, height: 0)
         tableView.backgroundColor = .clear
-        tableView.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
         tableView.dataSource = self
         tableView.delegate = self
 
@@ -259,6 +271,75 @@ final class FileDiffWindowController: NSWindowController, NSWindowDelegate, NSTa
         ])
     }
 
+    private func rebuildTableColumns() {
+        for col in tableView.tableColumns {
+            tableView.removeTableColumn(col)
+        }
+        switch displayMode {
+        case .unifiedGit:
+            let oldCol = NSTableColumn(identifier: ColID.gitOldLine)
+            oldCol.width = 48
+            oldCol.minWidth = 42
+            oldCol.maxWidth = 64
+            oldCol.title = L("左#", "Old")
+
+            let newCol = NSTableColumn(identifier: ColID.gitNewLine)
+            newCol.width = 48
+            newCol.minWidth = 42
+            newCol.maxWidth = 64
+            newCol.title = L("右#", "New")
+
+            let markerCol = NSTableColumn(identifier: ColID.gitMarker)
+            markerCol.width = 22
+            markerCol.minWidth = 20
+            markerCol.maxWidth = 26
+            markerCol.title = ""
+
+            let codeCol = NSTableColumn(identifier: ColID.gitCode)
+            codeCol.width = 940
+            codeCol.minWidth = 300
+            codeCol.resizingMask = .autoresizingMask
+            codeCol.title = L("Git Diff 变更内容", "Git Diff")
+
+            tableView.addTableColumn(oldCol)
+            tableView.addTableColumn(newCol)
+            tableView.addTableColumn(markerCol)
+            tableView.addTableColumn(codeCol)
+            tableView.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
+
+        case .sideBySide:
+            let lNumCol = NSTableColumn(identifier: ColID.leftLine)
+            lNumCol.width = 44
+            lNumCol.minWidth = 38
+            lNumCol.maxWidth = 60
+            lNumCol.title = "#"
+
+            let lTextCol = NSTableColumn(identifier: ColID.leftText)
+            lTextCol.width = 460
+            lTextCol.minWidth = 180
+            lTextCol.resizingMask = .autoresizingMask
+            lTextCol.title = L("左侧文件 (-)", "Left File (-)")
+
+            let rNumCol = NSTableColumn(identifier: ColID.rightLine)
+            rNumCol.width = 44
+            rNumCol.minWidth = 38
+            rNumCol.maxWidth = 60
+            rNumCol.title = "#"
+
+            let rTextCol = NSTableColumn(identifier: ColID.rightText)
+            rTextCol.width = 460
+            rTextCol.minWidth = 180
+            rTextCol.resizingMask = .autoresizingMask
+            rTextCol.title = L("右侧文件 (+)", "Right File (+)")
+
+            tableView.addTableColumn(lNumCol)
+            tableView.addTableColumn(lTextCol)
+            tableView.addTableColumn(rNumCol)
+            tableView.addTableColumn(rTextCol)
+            tableView.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
+        }
+    }
+
     private func runDiff() {
         loadingSpinner.isHidden = false
         loadingSpinner.startAnimation(nil)
@@ -279,24 +360,28 @@ final class FileDiffWindowController: NSWindowController, NSWindowDelegate, NSTa
                 if totalDiff == 0 {
                     statsLabel.stringValue = L("文件内容完全一致（\(rows.count) 行）", "Identical (\(rows.count) lines)")
                     statsLabel.textColor = .systemGreen
+                    onlyDiffsCheckbox.state = .off
                 } else {
                     statsLabel.stringValue = L(
-                        "+\(added) 新增 · -\(removed) 删除 · ~\(modified) 修改",
-                        "+\(added) added · -\(removed) removed · ~\(modified) modified"
+                        "+\(added + modified)  -\(removed + modified)（共 \(rows.count) 行）",
+                        "+\(added + modified)  -\(removed + modified) (\(rows.count) lines)"
                     )
                     statsLabel.textColor = .labelColor
                 }
                 scrollView.isHidden = false
                 binaryCard.isHidden = true
                 onlyDiffsCheckbox.isEnabled = true
+                modeSegmented.isEnabled = true
                 applyRowFilter()
 
             case .binary(let lSize, let rSize, let lHash, let rHash, let identical):
                 allRows = []
-                visibleRows = []
+                visibleSideRows = []
+                visibleUnifiedLines = []
                 scrollView.isHidden = true
                 binaryCard.isHidden = false
                 onlyDiffsCheckbox.isEnabled = false
+                modeSegmented.isEnabled = false
                 prevDiffButton.isEnabled = false
                 nextDiffButton.isEnabled = false
                 statsLabel.stringValue = identical ? L("二进制内容一致", "Binary Identical") : L("二进制内容不同", "Binary Different")
@@ -316,10 +401,12 @@ final class FileDiffWindowController: NSWindowController, NSWindowDelegate, NSTa
 
             case .tooLarge(let lSize, let rSize):
                 allRows = []
-                visibleRows = []
+                visibleSideRows = []
+                visibleUnifiedLines = []
                 scrollView.isHidden = true
                 binaryCard.isHidden = false
                 onlyDiffsCheckbox.isEnabled = false
+                modeSegmented.isEnabled = false
                 prevDiffButton.isEnabled = false
                 nextDiffButton.isEnabled = false
                 statsLabel.stringValue = L("文件超过 2 MB，跳过逐行对比", "File > 2 MB, line diff skipped")
@@ -334,19 +421,36 @@ final class FileDiffWindowController: NSWindowController, NSWindowDelegate, NSTa
         }
     }
 
+    @objc private func modeChanged() {
+        displayMode = DisplayMode(rawValue: modeSegmented.selectedSegment) ?? .unifiedGit
+        rebuildTableColumns()
+        applyRowFilter()
+    }
+
     @objc private func filterToggled() {
         applyRowFilter()
     }
 
     private func applyRowFilter() {
-        if onlyDiffsCheckbox.state == .on {
-            visibleRows = allRows.filter { $0.kind != .equal }
-        } else {
-            visibleRows = allRows
+        let onlyDiffs = (onlyDiffsCheckbox.state == .on)
+
+        switch displayMode {
+        case .unifiedGit:
+            visibleUnifiedLines = buildUnifiedGitLines(from: allRows, hunksOnly: onlyDiffs, contextLines: 3)
+            diffRowIndices = visibleUnifiedLines.enumerated().compactMap { idx, line in
+                (line.kind == .added || line.kind == .removed) ? idx : nil
+            }
+        case .sideBySide:
+            if onlyDiffs {
+                visibleSideRows = allRows.filter { $0.kind != .equal }
+            } else {
+                visibleSideRows = allRows
+            }
+            diffRowIndices = visibleSideRows.enumerated().compactMap { idx, row in
+                row.kind == .equal ? nil : idx
+            }
         }
-        diffRowIndices = visibleRows.enumerated().compactMap { idx, row in
-            row.kind == .equal ? nil : idx
-        }
+
         currentDiffCursor = -1
         prevDiffButton.isEnabled = !diffRowIndices.isEmpty
         nextDiffButton.isEnabled = !diffRowIndices.isEmpty
@@ -354,6 +458,166 @@ final class FileDiffWindowController: NSWindowController, NSWindowDelegate, NSTa
         if let first = diffRowIndices.first {
             tableView.scrollRowToVisible(max(0, first - 2))
         }
+    }
+
+    /// Converts aligned rows into authentic `git diff -U3` hunks with `@@ -oldStart,oldCount +newStart,newCount @@` headers.
+    private func buildUnifiedGitLines(from rows: [FileDiffRow], hunksOnly: Bool, contextLines: Int) -> [UnifiedLine] {
+        guard !rows.isEmpty else { return [] }
+
+        if !hunksOnly {
+            return expandRowsToUnified(rows[0..<rows.count])
+        }
+
+        // Collect contiguous changed row index ranges and expand each by `contextLines`
+        var ranges: [Range<Int>] = []
+        var i = 0
+        while i < rows.count {
+            if rows[i].kind != .equal {
+                let start = max(0, i - contextLines)
+                var end = i + 1
+                while end < rows.count && rows[end].kind != .equal {
+                    end += 1
+                }
+                let expandedEnd = min(rows.count, end + contextLines)
+                if let last = ranges.last, start <= last.upperBound {
+                    ranges[ranges.count - 1] = last.lowerBound..<max(last.upperBound, expandedEnd)
+                } else {
+                    ranges.append(start..<expandedEnd)
+                }
+                i = end
+            } else {
+                i += 1
+            }
+        }
+
+        if ranges.isEmpty {
+            return expandRowsToUnified(rows[0..<rows.count])
+        }
+
+        var result: [UnifiedLine] = []
+        for range in ranges {
+            let slice = rows[range]
+            let hunkLines = expandRowsToUnified(slice)
+            let oldNumbers = hunkLines.compactMap(\.leftLineNumber)
+            let newNumbers = hunkLines.compactMap(\.rightLineNumber)
+            let oldStart = oldNumbers.first ?? 0
+            let newStart = newNumbers.first ?? 0
+            let headerText = "@@ -\(oldStart),\(oldNumbers.count) +\(newStart),\(newNumbers.count) @@"
+            result.append(UnifiedLine(
+                leftLineNumber: nil,
+                rightLineNumber: nil,
+                prefix: "@",
+                text: headerText,
+                kind: .hunkHeader,
+                pairedOtherText: nil
+            ))
+            result.append(contentsOf: hunkLines)
+        }
+        return result
+    }
+
+    private func expandRowsToUnified(_ slice: ArraySlice<FileDiffRow>) -> [UnifiedLine] {
+        var lines: [UnifiedLine] = []
+        var idx = slice.startIndex
+        while idx < slice.endIndex {
+            let row = slice[idx]
+            switch row.kind {
+            case .equal:
+                lines.append(UnifiedLine(
+                    leftLineNumber: row.leftLineNumber,
+                    rightLineNumber: row.rightLineNumber,
+                    prefix: " ",
+                    text: row.leftText,
+                    kind: .context,
+                    pairedOtherText: nil
+                ))
+                idx = slice.index(after: idx)
+
+            case .removed, .added, .modified:
+                // Group adjacent change rows so all `-` lines appear cleanly before `+` lines (just like git diff)
+                var removedBatch: [UnifiedLine] = []
+                var addedBatch: [UnifiedLine] = []
+                while idx < slice.endIndex && slice[idx].kind != .equal {
+                    let r = slice[idx]
+                    switch r.kind {
+                    case .removed:
+                        removedBatch.append(UnifiedLine(
+                            leftLineNumber: r.leftLineNumber,
+                            rightLineNumber: nil,
+                            prefix: "-",
+                            text: r.leftText,
+                            kind: .removed,
+                            pairedOtherText: nil
+                        ))
+                    case .added:
+                        addedBatch.append(UnifiedLine(
+                            leftLineNumber: nil,
+                            rightLineNumber: r.rightLineNumber,
+                            prefix: "+",
+                            text: r.rightText,
+                            kind: .added,
+                            pairedOtherText: nil
+                        ))
+                    case .modified:
+                        removedBatch.append(UnifiedLine(
+                            leftLineNumber: r.leftLineNumber,
+                            rightLineNumber: nil,
+                            prefix: "-",
+                            text: r.leftText,
+                            kind: .removed,
+                            pairedOtherText: r.rightText
+                        ))
+                        addedBatch.append(UnifiedLine(
+                            leftLineNumber: nil,
+                            rightLineNumber: r.rightLineNumber,
+                            prefix: "+",
+                            text: r.rightText,
+                            kind: .added,
+                            pairedOtherText: r.leftText
+                        ))
+                    case .equal:
+                        break
+                    }
+                    idx = slice.index(after: idx)
+                }
+                lines.append(contentsOf: removedBatch)
+                lines.append(contentsOf: addedBatch)
+            }
+        }
+        return lines
+    }
+
+    /// Highlights the changed middle segment between two paired lines using common-prefix & common-suffix slicing.
+    private func inlineHighlightedText(_ text: String, comparedTo other: String?, highlightColor: NSColor, baseColor: NSColor) -> NSAttributedString {
+        let font = NSFont.monospacedSystemFont(ofSize: 11.5, weight: .regular)
+        let attr = NSMutableAttributedString(string: text, attributes: [
+            .font: font,
+            .foregroundColor: baseColor
+        ])
+        guard let other, !text.isEmpty, text != other else { return attr }
+
+        let aChars = Array(text)
+        let bChars = Array(other)
+        var prefixLen = 0
+        let minLen = min(aChars.count, bChars.count)
+        while prefixLen < minLen && aChars[prefixLen] == bChars[prefixLen] {
+            prefixLen += 1
+        }
+        var suffixLen = 0
+        while suffixLen < (minLen - prefixLen)
+            && aChars[aChars.count - 1 - suffixLen] == bChars[bChars.count - 1 - suffixLen] {
+            suffixLen += 1
+        }
+
+        let diffStart = prefixLen
+        let diffEnd = aChars.count - suffixLen
+        if diffEnd > diffStart {
+            let startIdx = text.index(text.startIndex, offsetBy: diffStart)
+            let endIdx = text.index(text.startIndex, offsetBy: diffEnd)
+            let nsRange = NSRange(startIdx..<endIdx, in: text)
+            attr.addAttribute(.backgroundColor, value: highlightColor, range: nsRange)
+        }
+        return attr
     }
 
     @objc private func jumpToPrevDiff() {
@@ -422,20 +686,39 @@ final class FileDiffWindowController: NSWindowController, NSWindowDelegate, NSTa
     // MARK: - NSTableViewDataSource & Delegate
 
     func numberOfRows(in tableView: NSTableView) -> Int {
-        visibleRows.count
+        switch displayMode {
+        case .unifiedGit: return visibleUnifiedLines.count
+        case .sideBySide: return visibleSideRows.count
+        }
     }
 
     func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
         let rv = DiffColorRowView()
-        if visibleRows.indices.contains(row) {
-            rv.diffKind = visibleRows[row].kind
+        switch displayMode {
+        case .unifiedGit:
+            if visibleUnifiedLines.indices.contains(row) {
+                switch visibleUnifiedLines[row].kind {
+                case .hunkHeader: rv.fillColor = NSColor.controlAccentColor.withAlphaComponent(0.11)
+                case .context: rv.fillColor = nil
+                case .removed: rv.fillColor = NSColor.systemRed.withAlphaComponent(0.14)
+                case .added: rv.fillColor = NSColor.systemGreen.withAlphaComponent(0.14)
+                }
+            }
+        case .sideBySide:
+            if visibleSideRows.indices.contains(row) {
+                switch visibleSideRows[row].kind {
+                case .equal: rv.fillColor = nil
+                case .added: rv.fillColor = NSColor.systemGreen.withAlphaComponent(0.14)
+                case .removed: rv.fillColor = NSColor.systemRed.withAlphaComponent(0.14)
+                case .modified: rv.fillColor = NSColor.systemOrange.withAlphaComponent(0.11)
+                }
+            }
         }
         return rv
     }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
-        guard visibleRows.indices.contains(row), let id = tableColumn?.identifier else { return nil }
-        let item = visibleRows[row]
+        guard let id = tableColumn?.identifier else { return nil }
 
         let cell = (tableView.makeView(withIdentifier: id, owner: self) as? NSTableCellView) ?? {
             let v = NSTableCellView()
@@ -455,51 +738,133 @@ final class FileDiffWindowController: NSWindowController, NSWindowDelegate, NSTa
         }()
 
         guard let tf = cell.textField else { return cell }
-        switch id {
-        case ColID.leftLine:
-            tf.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
-            tf.alignment = .right
-            tf.textColor = .tertiaryLabelColor
-            tf.stringValue = item.leftLineNumber.map(String.init) ?? ""
 
-        case ColID.rightLine:
-            tf.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
-            tf.alignment = .right
-            tf.textColor = .tertiaryLabelColor
-            tf.stringValue = item.rightLineNumber.map(String.init) ?? ""
+        switch displayMode {
+        case .unifiedGit:
+            guard visibleUnifiedLines.indices.contains(row) else { return nil }
+            let line = visibleUnifiedLines[row]
+            switch id {
+            case ColID.gitOldLine:
+                tf.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
+                tf.alignment = .right
+                tf.textColor = .tertiaryLabelColor
+                tf.stringValue = line.leftLineNumber.map(String.init) ?? ""
 
-        case ColID.leftText:
-            tf.font = .monospacedSystemFont(ofSize: 11.5, weight: .regular)
-            tf.alignment = .left
-            tf.textColor = item.kind == .removed ? .systemRed : .labelColor
-            tf.stringValue = item.leftText
+            case ColID.gitNewLine:
+                tf.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
+                tf.alignment = .right
+                tf.textColor = .tertiaryLabelColor
+                tf.stringValue = line.rightLineNumber.map(String.init) ?? ""
 
-        case ColID.rightText:
-            tf.font = .monospacedSystemFont(ofSize: 11.5, weight: .regular)
-            tf.alignment = .left
-            tf.textColor = item.kind == .added ? .systemGreen : .labelColor
-            tf.stringValue = item.rightText
+            case ColID.gitMarker:
+                tf.font = .monospacedSystemFont(ofSize: 11.5, weight: .bold)
+                tf.alignment = .center
+                switch line.kind {
+                case .added:
+                    tf.textColor = .systemGreen
+                    tf.stringValue = "+"
+                case .removed:
+                    tf.textColor = .systemRed
+                    tf.stringValue = "-"
+                case .hunkHeader:
+                    tf.textColor = .controlAccentColor
+                    tf.stringValue = "@"
+                case .context:
+                    tf.textColor = .tertiaryLabelColor
+                    tf.stringValue = ""
+                }
 
-        default:
-            break
+            case ColID.gitCode:
+                tf.alignment = .left
+                switch line.kind {
+                case .hunkHeader:
+                    tf.font = .monospacedSystemFont(ofSize: 11, weight: .semibold)
+                    tf.textColor = .controlAccentColor
+                    tf.stringValue = line.text
+                case .context:
+                    tf.font = .monospacedSystemFont(ofSize: 11.5, weight: .regular)
+                    tf.textColor = .labelColor
+                    tf.stringValue = line.text
+                case .removed:
+                    tf.attributedStringValue = inlineHighlightedText(
+                        line.text,
+                        comparedTo: line.pairedOtherText,
+                        highlightColor: NSColor.systemRed.withAlphaComponent(0.32),
+                        baseColor: .labelColor
+                    )
+                case .added:
+                    tf.attributedStringValue = inlineHighlightedText(
+                        line.text,
+                        comparedTo: line.pairedOtherText,
+                        highlightColor: NSColor.systemGreen.withAlphaComponent(0.32),
+                        baseColor: .labelColor
+                    )
+                }
+
+            default:
+                break
+            }
+
+        case .sideBySide:
+            guard visibleSideRows.indices.contains(row) else { return nil }
+            let item = visibleSideRows[row]
+            switch id {
+            case ColID.leftLine:
+                tf.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
+                tf.alignment = .right
+                tf.textColor = .tertiaryLabelColor
+                tf.stringValue = item.leftLineNumber.map(String.init) ?? ""
+
+            case ColID.rightLine:
+                tf.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
+                tf.alignment = .right
+                tf.textColor = .tertiaryLabelColor
+                tf.stringValue = item.rightLineNumber.map(String.init) ?? ""
+
+            case ColID.leftText:
+                tf.alignment = .left
+                if item.kind == .modified {
+                    tf.attributedStringValue = inlineHighlightedText(
+                        item.leftText,
+                        comparedTo: item.rightText,
+                        highlightColor: NSColor.systemRed.withAlphaComponent(0.30),
+                        baseColor: .labelColor
+                    )
+                } else {
+                    tf.font = .monospacedSystemFont(ofSize: 11.5, weight: .regular)
+                    tf.textColor = item.kind == .removed ? .systemRed : .labelColor
+                    tf.stringValue = item.leftText
+                }
+
+            case ColID.rightText:
+                tf.alignment = .left
+                if item.kind == .modified {
+                    tf.attributedStringValue = inlineHighlightedText(
+                        item.rightText,
+                        comparedTo: item.leftText,
+                        highlightColor: NSColor.systemGreen.withAlphaComponent(0.30),
+                        baseColor: .labelColor
+                    )
+                } else {
+                    tf.font = .monospacedSystemFont(ofSize: 11.5, weight: .regular)
+                    tf.textColor = item.kind == .added ? .systemGreen : .labelColor
+                    tf.stringValue = item.rightText
+                }
+
+            default:
+                break
+            }
         }
         return cell
     }
 }
 
 private final class DiffColorRowView: NSTableRowView {
-    var diffKind: FileDiffRowKind = .equal
+    var fillColor: NSColor?
 
     override func drawBackground(in dirtyRect: NSRect) {
-        let color: NSColor?
-        switch diffKind {
-        case .equal: color = nil
-        case .added: color = NSColor.systemGreen.withAlphaComponent(0.14)
-        case .removed: color = NSColor.systemRed.withAlphaComponent(0.14)
-        case .modified: color = NSColor.systemOrange.withAlphaComponent(0.15)
-        }
-        if let color {
-            color.setFill()
+        if let fillColor {
+            fillColor.setFill()
             bounds.fill()
         }
     }

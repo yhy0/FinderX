@@ -101,6 +101,8 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
     private let openInWorkspaceButton = SpacePillButton(tone: .subtle)
     private let scanButton = SpacePillButton(tone: .accent)
     private let spinner = NSProgressIndicator()
+    private let spaceScanMotion = ScanMotionController()
+    private var wasSpaceScanning = false
     private var mountedVolumes: [(name: String, url: URL)] = []
 
     // Overview strip
@@ -290,6 +292,8 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
 
     func stopAllScans() {
         spaceAnalysis.stop()
+        wasSpaceScanning = false
+        spaceScanMotion.cancelScan()
         junkCleanupView?.stopScan()
         appUninstallerView?.stopScan()
         orphanLeftoversView?.stopScan()
@@ -1015,6 +1019,9 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
             barStack.trailingAnchor.constraint(equalTo: cleanupBar.trailingAnchor, constant: -10),
             barStack.centerYAnchor.constraint(equalTo: cleanupBar.centerYAnchor)
         ])
+        spaceScanMotion.bindSpinner(spinner)
+        spaceScanMotion.attachProgressBar(to: cleanupBar, edge: .bottom, height: 3)
+        spaceScanMotion.attachAura(to: spaceContentContainer, height: 44)
     }
 
     private func configureIconBtn(_ btn: NSButton, symbol: String, tooltip: String, action: Selector) {
@@ -1103,8 +1110,19 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         subModeRow.isHidden = !(isSpaceAnalysisTab && hasSpaceDataOrScanning)
 
         // Scanning vs completed vs idle state for Space Analysis
+        let isSpaceScanningNow = (spaceAnalysis.progress != nil)
+        if isSpaceScanningNow && !wasSpaceScanning {
+            spaceScanMotion.beginScan(indeterminate: true)
+        } else if !isSpaceScanningNow && wasSpaceScanning {
+            if spaceAnalysis.report != nil {
+                spaceScanMotion.finishScan()
+            } else {
+                spaceScanMotion.cancelScan()
+            }
+        }
+        wasSpaceScanning = isSpaceScanningNow
+
         if let progress = spaceAnalysis.progress {
-            spinner.startAnimation(nil)
             scanButton.title = L("取消", "Cancel")
             scanButton.setSymbol("xmark")
             scanButton.tone = .subtle
@@ -1140,7 +1158,6 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
                     "Scanning folder space across CPU cores…\n\(progress.files) files read · \(FileItem.formattedSize(progress.bytes))")
         } else {
             treemapView.scanningStatusText = nil
-            spinner.stopAnimation(nil)
             if let report = spaceAnalysis.report {
                 scanButton.title = L("重新分析", "Rescan")
                 scanButton.setSymbol("arrow.clockwise")
@@ -1738,6 +1755,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         orphanLeftoversView?.syncRowHeight()
         startupItemsView?.syncRowHeight()
         systemStatusView?.syncRowHeight()
+        agentHubView?.syncRowHeight()
         refreshUI()
     }
 
@@ -2001,143 +2019,6 @@ private final class SpaceTabSizeCell: NSTableCellView {
     required init?(coder: NSCoder) { nil }
 }
 
-// MARK: - Spacedrive-Style Category Switcher
 
-/// Spacedrive-style category switcher with a smooth sliding active pill indicator.
-@MainActor
-private final class SpaceCategoryPillBar: NSView {
-    private let indicator = NSView()
-    private let stack = NSStackView()
-    private var buttons: [NSButton] = []
-    private(set) var selectedIndex: Int = 0
-    var onSelect: ((Int) -> Void)?
-
-    init(titles: [String]) {
-        super.init(frame: .zero)
-        wantsLayer = true
-        layer?.cornerRadius = 8
-        layer?.borderWidth = 1
-        translatesAutoresizingMaskIntoConstraints = false
-
-        indicator.wantsLayer = true
-        indicator.layer?.cornerRadius = 6
-        indicator.layer?.borderWidth = 0.75
-        addSubview(indicator)
-
-        stack.orientation = .horizontal
-        stack.alignment = .centerY
-        stack.spacing = 2
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(stack)
-
-        NSLayoutConstraint.activate([
-            heightAnchor.constraint(equalToConstant: 30),
-            stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 3),
-            stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -3),
-            stack.topAnchor.constraint(equalTo: topAnchor, constant: 3),
-            stack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -3)
-        ])
-
-        for (idx, title) in titles.enumerated() {
-            let btn = NSButton()
-            btn.title = title
-            btn.tag = idx
-            btn.isBordered = false
-            btn.bezelStyle = .inline
-            btn.font = .systemFont(ofSize: 12, weight: .medium)
-            btn.target = self
-            btn.action = #selector(itemClicked(_:))
-            btn.translatesAutoresizingMaskIntoConstraints = false
-            btn.heightAnchor.constraint(equalToConstant: 24).isActive = true
-            buttons.append(btn)
-            stack.addArrangedSubview(btn)
-        }
-
-        updateAppearance()
-        updateButtonStyles()
-    }
-
-    required init?(coder: NSCoder) { nil }
-
-    func updateTitles(_ titles: [String]) {
-        for (idx, title) in titles.enumerated() where buttons.indices.contains(idx) {
-            buttons[idx].title = title
-        }
-        updateButtonStyles()
-        needsLayout = true
-    }
-
-    func select(index: Int, animated: Bool) {
-        guard buttons.indices.contains(index) else { return }
-        selectedIndex = index
-        updateButtonStyles()
-        positionIndicator(animated: animated)
-    }
-
-    override func layout() {
-        super.layout()
-        positionIndicator(animated: false, forceStackLayout: false)
-    }
-
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        updateAppearance()
-        updateButtonStyles()
-    }
-
-    private func updateAppearance() {
-        effectiveAppearance.performAsCurrentDrawingAppearance {
-            let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(isDark ? 0.06 : 0.045).cgColor
-            layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.45).cgColor
-            indicator.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(isDark ? 0.88 : 0.92).cgColor
-            indicator.layer?.borderColor = NSColor.controlAccentColor.cgColor
-        }
-    }
-
-    private func updateButtonStyles() {
-        effectiveAppearance.performAsCurrentDrawingAppearance {
-            for (idx, btn) in buttons.enumerated() {
-                let isSelected = (idx == selectedIndex)
-                let color: NSColor = isSelected ? .white : .secondaryLabelColor
-                let weight: NSFont.Weight = isSelected ? .semibold : .medium
-                btn.attributedTitle = NSAttributedString(string: "  \(btn.title.trimmingCharacters(in: .whitespaces))  ", attributes: [
-                    .font: NSFont.systemFont(ofSize: 11.5, weight: weight),
-                    .foregroundColor: color
-                ])
-            }
-        }
-    }
-
-    private func positionIndicator(animated: Bool, forceStackLayout: Bool = true) {
-        guard buttons.indices.contains(selectedIndex) else { return }
-        if forceStackLayout {
-            stack.layoutSubtreeIfNeeded()
-        }
-        let targetFrame = stack.convert(buttons[selectedIndex].frame, to: self).integral
-        guard targetFrame.width > 0 else { return }
-        if abs(indicator.frame.origin.x - targetFrame.origin.x) < 0.5,
-           abs(indicator.frame.origin.y - targetFrame.origin.y) < 0.5,
-           abs(indicator.frame.size.width - targetFrame.size.width) < 0.5,
-           abs(indicator.frame.size.height - targetFrame.size.height) < 0.5 {
-            return
-        }
-        if animated && indicator.frame.width > 0 {
-            NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0.20
-                ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
-                indicator.animator().frame = targetFrame
-            }
-        } else {
-            indicator.frame = targetFrame
-        }
-    }
-
-    @objc private func itemClicked(_ sender: NSButton) {
-        guard sender.tag != selectedIndex else { return }
-        select(index: sender.tag, animated: true)
-        onSelect?(sender.tag)
-    }
-}
 
 

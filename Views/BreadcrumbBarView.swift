@@ -37,7 +37,9 @@ final class BreadcrumbBarView: NSView, NSTextFieldDelegate {
         emptySpaceButton.isBordered = false
         emptySpaceButton.refusesFirstResponder = true
         emptySpaceButton.wantsLayer = true
-        emptySpaceButton.layer?.cornerRadius = 5
+        emptySpaceButton.layer?.cornerRadius = 6
+        emptySpaceButton.layer?.cornerCurve = .continuous
+        emptySpaceButton.layer?.borderWidth = 0.5
         emptySpaceButton.target = self
         emptySpaceButton.action = #selector(emptySpaceClicked)
         emptySpaceButton.toolTip = L("点击此处输入或修改路径 (⌘L)", "Click here to edit path (⌘L)")
@@ -103,7 +105,14 @@ final class BreadcrumbBarView: NSView, NSTextFieldDelegate {
 
     private func updateActiveAppearance() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            emptySpaceButton.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(isActivePane ? 0.08 : 0.05).cgColor
+            let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            if isDark {
+                emptySpaceButton.layer?.backgroundColor = NSColor.white.withAlphaComponent(isActivePane ? 0.08 : 0.045).cgColor
+                emptySpaceButton.layer?.borderColor = NSColor.white.withAlphaComponent(isActivePane ? 0.12 : 0.07).cgColor
+            } else {
+                emptySpaceButton.layer?.backgroundColor = NSColor.white.withAlphaComponent(isActivePane ? 0.52 : 0.30).cgColor
+                emptySpaceButton.layer?.borderColor = NSColor.black.withAlphaComponent(isActivePane ? 0.08 : 0.05).cgColor
+            }
         }
     }
 

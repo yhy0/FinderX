@@ -211,7 +211,7 @@ private final class ClipboardCardItem: NSCollectionViewItem {
     private let fileSubLabel = NSTextField(wrappingLabelWithString: "")
 
     // Footer
-    private let footerSep = NSBox()
+    private let footerSep = SoftSeparatorView(axis: .horizontal)
     private let kindPill = NSTextField(labelWithString: "")
     private let footerLabel = NSTextField(labelWithString: "")
     private let shortcutPill = NSTextField(labelWithString: "")
@@ -386,7 +386,6 @@ private final class ClipboardCardItem: NSCollectionViewItem {
         ])
 
         // Footer
-        footerSep.boxType = .separator
         footerSep.translatesAutoresizingMaskIntoConstraints = false
         cardSurfaceView.addSubview(footerSep)
 
@@ -574,6 +573,7 @@ private final class ClipboardCardItem: NSCollectionViewItem {
     }
 
     @objc private func pinClicked() {
+        FinderMotion.triggerSymbolFeedback(on: pinButton, kind: .pop)
         onTogglePin?()
     }
 }
@@ -770,14 +770,11 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
 
     private func applyContainerCorners(floatingAboveDock: Bool) {
         guard let contentContainer else { return }
-        if floatingAboveDock {
-            contentContainer.layer?.maskedCorners = [
-                .layerMinXMinYCorner, .layerMaxXMinYCorner,
-                .layerMinXMaxYCorner, .layerMaxXMaxYCorner
-            ]
-        } else {
-            contentContainer.layer?.maskedCorners = [.layerMinXMaxYCorner, .layerMaxXMaxYCorner]
-        }
+        let corners: CACornerMask = floatingAboveDock
+            ? [.layerMinXMinYCorner, .layerMaxXMinYCorner, .layerMinXMaxYCorner, .layerMaxXMaxYCorner]
+            : [.layerMinXMaxYCorner, .layerMaxXMaxYCorner]
+        contentContainer.layer?.maskedCorners = corners
+        glassBackdrop?.setCornerRadius(18, maskedCorners: corners)
     }
 
     @objc private func screenParametersDidChange() {
@@ -821,17 +818,42 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
 
         targetVisible = true
         panel.setFrame(layout.frame, display: false)
-        contentContainer.setFrameOrigin(NSPoint(x: 0, y: -layout.frame.height))
         panel.alphaValue = 0.0
         panel.orderFrontRegardless()
         panel.makeKey()
         panel.makeFirstResponder(collectionView)
 
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.20
-            ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
-            contentContainer.animator().setFrameOrigin(.zero)
-            panel.animator().alphaValue = 1.0
+        if FinderMotion.shouldReduceMotion {
+            contentContainer.setFrameOrigin(.zero)
+            panel.alphaValue = 1.0
+        } else {
+            contentContainer.setFrameOrigin(.zero)
+            contentContainer.wantsLayer = true
+            if let layer = contentContainer.layer {
+                let slide = FinderMotion.makeSpring(
+                    keyPath: "transform.translation.y",
+                    preset: .gentle,
+                    from: -layout.frame.height * 0.42,
+                    to: 0
+                )
+                layer.add(slide, forKey: "finderMotion.drawerSlide")
+            }
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.18
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                panel.animator().alphaValue = 1.0
+            }
+            collectionView.layoutSubtreeIfNeeded()
+            let visibleViews = collectionView.visibleItems()
+                .sorted { $0.view.frame.minX < $1.view.frame.minX }
+                .map(\.view)
+            FinderMotion.staggerEntrance(
+                visibleViews,
+                stepDelay: 0.022,
+                maxTotalDelay: 0.16,
+                yOffset: 8,
+                preset: .snappy
+            )
         }
 
         installOutsideClickMonitor()
@@ -919,7 +941,11 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
         container.layer?.masksToBounds = true
         host.addSubview(container)
 
-        let glass = GlassSurfaceView()
+        let glass = GlassSurfaceView(
+            role: .floatingPanel,
+            cornerRadius: 18,
+            maskedCorners: [.layerMinXMaxYCorner, .layerMaxXMaxYCorner]
+        )
         glass.translatesAutoresizingMaskIntoConstraints = false
         container.addSubview(glass)
         NSLayoutConstraint.activate([
@@ -929,10 +955,11 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
             glass.trailingAnchor.constraint(equalTo: container.trailingAnchor)
         ])
 
-        let topBorder = NSBox()
-        topBorder.boxType = .separator
+        let glassContent = glass.contentContainer
+
+        let topBorder = SoftSeparatorView(axis: .horizontal)
         topBorder.translatesAutoresizingMaskIntoConstraints = false
-        container.addSubview(topBorder)
+        glassContent.addSubview(topBorder)
 
         // Header Bar
         let icon = NSImageView(image: NSImage(systemSymbolName: "doc.on.clipboard.fill", accessibilityDescription: nil) ?? NSImage())
@@ -1014,7 +1041,7 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
         topRow.alignment = .centerY
         topRow.spacing = 8
         topRow.translatesAutoresizingMaskIntoConstraints = false
-        container.addSubview(topRow)
+        glassContent.addSubview(topRow)
 
         // CollectionView
         let layout = NSCollectionViewFlowLayout()
@@ -1047,29 +1074,29 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
         NotificationCenter.default.addObserver(
             self, selector: #selector(scrollBoundsDidChange), name: NSView.boundsDidChangeNotification, object: scrollView.contentView
         )
-        container.addSubview(scrollView)
+        glassContent.addSubview(scrollView)
 
         emptyLabel.font = .systemFont(ofSize: 13, weight: .medium)
         emptyLabel.textColor = .secondaryLabelColor
         emptyLabel.alignment = .center
         emptyLabel.translatesAutoresizingMaskIntoConstraints = false
         emptyLabel.isHidden = true
-        container.addSubview(emptyLabel)
+        glassContent.addSubview(emptyLabel)
 
         NSLayoutConstraint.activate([
-            topBorder.topAnchor.constraint(equalTo: container.topAnchor),
-            topBorder.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-            topBorder.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            topBorder.topAnchor.constraint(equalTo: glassContent.topAnchor),
+            topBorder.leadingAnchor.constraint(equalTo: glassContent.leadingAnchor),
+            topBorder.trailingAnchor.constraint(equalTo: glassContent.trailingAnchor),
             topBorder.heightAnchor.constraint(equalToConstant: 1),
 
-            topRow.topAnchor.constraint(equalTo: container.topAnchor, constant: 12),
-            topRow.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 16),
-            topRow.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -14),
+            topRow.topAnchor.constraint(equalTo: glassContent.topAnchor, constant: 12),
+            topRow.leadingAnchor.constraint(equalTo: glassContent.leadingAnchor, constant: 16),
+            topRow.trailingAnchor.constraint(equalTo: glassContent.trailingAnchor, constant: -14),
 
             scrollView.topAnchor.constraint(equalTo: topRow.bottomAnchor, constant: 10),
-            scrollView.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-            scrollView.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-            scrollView.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -8),
+            scrollView.leadingAnchor.constraint(equalTo: glassContent.leadingAnchor),
+            scrollView.trailingAnchor.constraint(equalTo: glassContent.trailingAnchor),
+            scrollView.bottomAnchor.constraint(equalTo: glassContent.bottomAnchor, constant: -8),
 
             emptyLabel.centerXAnchor.constraint(equalTo: scrollView.centerXAnchor),
             emptyLabel.centerYAnchor.constraint(equalTo: scrollView.centerYAnchor)
