@@ -219,6 +219,19 @@ struct FanUnitTelemetry: Equatable {
     let maxRPM: Int
     let targetRPM: Int?
     let hardwareMode: Int32 // 0 = auto, 1 = manual, 3 = system thermalmonitord, -1 = unknown
+
+    /// Normalized fan load in 0...1 across the hardware's effective RPM range (minRPM...maxRPM).
+    var loadFraction: Double {
+        guard maxRPM > 0, actualRPM > 0 else { return 0 }
+        if maxRPM > minRPM && minRPM > 0 {
+            return min(1.0, max(0.0, Double(actualRPM - minRPM) / Double(maxRPM - minRPM)))
+        }
+        return min(1.0, max(0.0, Double(actualRPM) / Double(maxRPM)))
+    }
+
+    var loadPercent: Int {
+        Int(round(loadFraction * 100.0))
+    }
 }
 
 struct SystemTelemetrySnapshot {
@@ -1642,15 +1655,7 @@ private final class AppleSMCReader {
         let fanRPM = primaryFan?.actualRPM
         let fanMinRPM = primaryFan.flatMap { $0.minRPM > 0 ? $0.minRPM : nil }
         let fanMaxRPM = primaryFan.flatMap { $0.maxRPM > 0 ? $0.maxRPM : nil }
-        let fanPercent: Int? = {
-            guard let rpm = fanRPM, let maxR = fanMaxRPM, maxR > 0 else { return nil }
-            let minR = fanMinRPM ?? 0
-            if rpm <= 0 { return 0 }
-            if maxR > minR && minR > 0 {
-                return min(100, max(0, Int(round(Double(rpm - minR) / Double(maxR - minR) * 100.0))))
-            }
-            return min(100, max(0, Int(round(Double(rpm) / Double(maxR) * 100.0))))
-        }()
+        let fanPercent: Int? = primaryFan.flatMap { $0.maxRPM > 0 ? $0.loadPercent : nil }
 
         return (cpuTemp, gpuTemp, diskTemp, fanRPM, fanMinRPM, fanMaxRPM, fanPercent, fanCount, parsedFans)
     }
