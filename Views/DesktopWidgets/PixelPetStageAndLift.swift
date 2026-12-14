@@ -138,6 +138,24 @@ extension PixelPetTheme {
         case .zodiacPig:     return prefix + L("红灯元宝福猪降！", "Lucky Piggy bounces in!")
         }
     }
+
+    /// Poetic bubble shown when the pet uses its signature zodiac skill to cross between displays.
+    var screenCrossingBubble: String {
+        switch self {
+        case .zodiacRat:     return L("遁地打洞跨屏去 ~", "Burrowing across screens ~")
+        case .zodiacOx:      return L("雷蹄踏尘越屏来！", "Charging across screens!")
+        case .zodiacTiger:   return L("虎啸裂风跃屏去！", "Tiger wind-leap across!")
+        case .zodiacRabbit:  return L("踏月逐桂越屏去 ~", "Moon-leaping across ~")
+        case .zodiacDragon:  return L("破云掣电跨屏腾霄！", "Parting clouds across displays!")
+        case .zodiacSnake:   return L("乘青雾游屏而过 ~", "Gliding in jade mist ~")
+        case .zodiacHorse:   return L("赤焰踏风疾驰跨屏！", "Flaming gallop across!")
+        case .zodiacGoat:    return L("御祥云轻跃过屏 ~", "Floating on clouds across ~")
+        case .zodiacMonkey:  return L("筋斗云十万八千里！", "Somersault Cloud across!")
+        case .zodiacRooster: return L("振金羽乘霞跨屏去！", "Gliding on dawn rays!")
+        case .zodiacDog:     return L("踏星逐影奔屏去 ~", "Dashing across with stars ~")
+        case .zodiacPig:     return L("乘福云滚元宝过屏 ~", "Rolling on lucky clouds ~")
+        }
+    }
 }
 
 // MARK: - 1. Picked-Up / Dangling ("被拎起") 64x64 High-Precision Procedural Composer

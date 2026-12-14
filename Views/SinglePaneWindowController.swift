@@ -278,7 +278,7 @@ final class SinglePaneWindowController: NSWindowController, NSWindowDelegate, NS
 
         case ToolbarID.newFolder:
             return WindowChromeHelper.makeButtonToolbarItem(
-                id: itemIdentifier, label: L("新建", "New Folder"), toolTip: L("新建文件夹 (⌘N)", "New Folder (⌘N)"),
+                id: itemIdentifier, label: L("新建", "New Folder"), toolTip: L("新建文件夹 (⇧⌘N)", "New Folder (⇧⌘N)"),
                 symbol: "folder.badge.plus", target: self, action: #selector(newFolderAction)
             )
 
@@ -298,14 +298,14 @@ final class SinglePaneWindowController: NSWindowController, NSWindowDelegate, NS
 
         case ToolbarID.openTerminal:
             return WindowChromeHelper.makeButtonToolbarItem(
-                id: itemIdentifier, label: L("终端", "Terminal"), toolTip: L("在终端中打开当前目录 (⌘T)", "Open in Terminal (⌘T)"),
+                id: itemIdentifier, label: L("终端", "Terminal"), toolTip: L("在终端中打开当前目录 (⌃⌘T)", "Open in Terminal (⌃⌘T)"),
                 symbol: "terminal", target: self, action: #selector(openTerminalAction)
             )
 
         case ToolbarID.openEditor:
             return WindowChromeHelper.makeButtonToolbarItem(
                 id: itemIdentifier, label: L("在编辑器打开", "Open in Editor"),
-                toolTip: L("在编辑器中打开选中项或当前目录 (⌘E)", "Open in Editor (⌘E)"),
+                toolTip: L("在编辑器中打开选中项或当前目录 (⌥⌘E)", "Open in Editor (⌥⌘E)"),
                 symbol: "square.and.pencil", target: self, action: #selector(openEditorAction)
             )
 

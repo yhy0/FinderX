@@ -1229,7 +1229,26 @@ final class SpaceCategoryPillBar: NSView {
 
     override func layout() {
         super.layout()
-        positionIndicator(animated: false, forceStackLayout: false)
+        positionIndicator(animated: false, forceStackLayout: true)
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        guard window != nil else { return }
+        updateAppearance()
+        updateButtonStyles()
+        positionIndicator(animated: false, forceStackLayout: true)
+        DispatchQueue.main.async { [weak self] in
+            self?.positionIndicator(animated: false, forceStackLayout: true)
+        }
+    }
+
+    override var isHidden: Bool {
+        didSet {
+            if !isHidden {
+                positionIndicator(animated: false, forceStackLayout: true)
+            }
+        }
     }
 
     override func viewDidChangeEffectiveAppearance() {

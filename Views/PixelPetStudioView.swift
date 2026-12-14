@@ -24,6 +24,8 @@ final class PixelPetStudioView: NSView {
     private let petDocumentView = FlippedDocumentView()
     private let petStack = NSStackView()
     private let showPetSwitch = NSSwitch()
+    private let styleSegmented = NSSegmentedControl()
+    private let dragonExpressionSegmented = NSSegmentedControl()
     private let scaleSegmented = NSSegmentedControl()
     private let autoRoamSwitch = NSSwitch()
     private let audioRhythmSwitch = NSSwitch()
@@ -344,7 +346,15 @@ final class PixelPetStudioView: NSView {
         worldRow.alignment = .centerY
         worldRow.spacing = 10
 
-        let outer = NSStackView(views: [row, hDivider1, shichenRow, hDivider, worldRow])
+        let styleRow = makeStyleRow()
+        let expressionRow = makeDragonExpressionRow()
+        let hDividerStyle = NSView()
+        hDividerStyle.wantsLayer = true
+        hDividerStyle.layer?.backgroundColor = NSColor.separatorColor.withAlphaComponent(0.35).cgColor
+        hDividerStyle.translatesAutoresizingMaskIntoConstraints = false
+        hDividerStyle.heightAnchor.constraint(equalToConstant: 1).isActive = true
+
+        let outer = NSStackView(views: [row, hDividerStyle, styleRow, expressionRow, hDivider1, shichenRow, hDivider, worldRow])
         outer.orientation = .vertical
         outer.alignment = .leading
         outer.spacing = 10
@@ -357,12 +367,84 @@ final class PixelPetStudioView: NSView {
             outer.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 14),
             outer.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -14),
             row.widthAnchor.constraint(equalTo: outer.widthAnchor),
+            hDividerStyle.widthAnchor.constraint(equalTo: outer.widthAnchor),
+            styleRow.widthAnchor.constraint(equalTo: outer.widthAnchor),
+            expressionRow.widthAnchor.constraint(equalTo: outer.widthAnchor),
             hDivider1.widthAnchor.constraint(equalTo: outer.widthAnchor),
             shichenRow.widthAnchor.constraint(equalTo: outer.widthAnchor),
             hDivider.widthAnchor.constraint(equalTo: outer.widthAnchor),
             worldRow.widthAnchor.constraint(equalTo: outer.widthAnchor)
         ])
         return card
+    }
+
+    private func makeStyleRow() -> NSView {
+        let styleLbl = NSTextField(labelWithString: L("画风材质", "Visual Style"))
+        styleLbl.font = .systemFont(ofSize: 12, weight: .medium)
+        styleLbl.textColor = .labelColor
+
+        let styles = PetVisualStyle.storybookCases
+        styleSegmented.segmentCount = styles.count
+        styleSegmented.trackingMode = .selectOne
+        styleSegmented.controlSize = .small
+        for (idx, st) in styles.enumerated() {
+            styleSegmented.setLabel(st.shortTitle, forSegment: idx)
+        }
+        styleSegmented.target = self
+        styleSegmented.action = #selector(visualStyleChanged)
+
+        let styleHint = NSTextField(labelWithString: L("十二生肖全员工笔绘本：层叠彩纸 · 水墨绘本 · 宣纸影戏实时切换", "All 12 Zodiacs: Layered Papercut · Ink Wash · Shadow Play"))
+        styleHint.font = .systemFont(ofSize: 11.5)
+        styleHint.textColor = .secondaryLabelColor
+
+        let spacer = NSView()
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+
+        let styleRow = NSStackView(views: [
+            styleLbl,
+            styleSegmented,
+            makeVerticalDivider(),
+            styleHint,
+            spacer
+        ])
+        styleRow.orientation = .horizontal
+        styleRow.alignment = .centerY
+        styleRow.spacing = 10
+        return styleRow
+    }
+
+    private func makeDragonExpressionRow() -> NSView {
+        let exprLbl = NSTextField(labelWithString: L("生肖神色", "Zodiac Mood"))
+        exprLbl.font = .systemFont(ofSize: 12, weight: .medium)
+        exprLbl.textColor = .labelColor
+
+        dragonExpressionSegmented.segmentCount = DragonExpressionMode.allCases.count
+        dragonExpressionSegmented.trackingMode = .selectOne
+        dragonExpressionSegmented.controlSize = .small
+        for (idx, mode) in DragonExpressionMode.allCases.enumerated() {
+            dragonExpressionSegmented.setLabel(mode.shortTitle, forSegment: idx)
+        }
+        dragonExpressionSegmented.target = self
+        dragonExpressionSegmented.action = #selector(dragonExpressionChanged)
+
+        let exprHint = NSTextField(labelWithString: L("全生肖通用：随姿态自动流转，或锁定威严 · 愤怒 · 神性 · 顽皮 · 可爱", "All 12 Zodiacs: auto-match posture or lock any of the 5 moods"))
+        exprHint.font = .systemFont(ofSize: 11.5)
+        exprHint.textColor = .secondaryLabelColor
+
+        let spacer = NSView()
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+
+        let exprRow = NSStackView(views: [
+            exprLbl,
+            dragonExpressionSegmented,
+            makeVerticalDivider(),
+            exprHint,
+            spacer
+        ])
+        exprRow.orientation = .horizontal
+        exprRow.alignment = .centerY
+        exprRow.spacing = 10
+        return exprRow
     }
 
     private func makeVerticalDivider() -> NSView {
@@ -487,6 +569,12 @@ final class PixelPetStudioView: NSView {
     @objc func syncFromSettings() {
         let s = AppSettings.shared
         showPetSwitch.state = s.showPixelPet ? .on : .off
+        if let styleIdx = PetVisualStyle.storybookCases.firstIndex(of: s.pixelPetVisualStyle.effectiveStorybookStyle) {
+            styleSegmented.selectedSegment = styleIdx
+        }
+        if let exprIdx = DragonExpressionMode.allCases.firstIndex(of: s.dragonExpressionMode) {
+            dragonExpressionSegmented.selectedSegment = exprIdx
+        }
         if let sIdx = PixelPetScale.allCases.firstIndex(of: s.pixelPetScale) {
             scaleSegmented.selectedSegment = sIdx
         }
@@ -501,6 +589,7 @@ final class PixelPetStudioView: NSView {
 
         for (theme, card) in themeCards {
             card.isSelected = (theme == s.pixelPetTheme)
+            card.updateVisualStyle(s.pixelPetVisualStyle)
         }
 
         desktopWidgetsSwitch.state = s.desktopWidgetsEnabled ? .on : .off
@@ -544,6 +633,42 @@ final class PixelPetStudioView: NSView {
             AppSettings.shared.showPixelPet = true
         }
         NotificationCenter.default.post(name: .finderXPetPreviewStageTransition, object: nil)
+    }
+
+    @objc private func visualStyleChanged() {
+        let idx = styleSegmented.selectedSegment
+        let styles = PetVisualStyle.storybookCases
+        guard styles.indices.contains(idx) else { return }
+        AppSettings.shared.pixelPetVisualStyle = styles[idx]
+        if !AppSettings.shared.showPixelPet {
+            AppSettings.shared.showPixelPet = true
+        }
+    }
+
+    @objc private func dragonExpressionChanged() {
+        let idx = dragonExpressionSegmented.selectedSegment
+        guard DragonExpressionMode.allCases.indices.contains(idx) else { return }
+        AppSettings.shared.dragonExpressionMode = DragonExpressionMode.allCases[idx]
+        if AppSettings.shared.pixelPetVisualStyle == .classicPixel {
+            AppSettings.shared.pixelPetVisualStyle = .layeredPaper
+        }
+        if !AppSettings.shared.showPixelPet {
+            AppSettings.shared.showPixelPet = true
+        }
+    }
+
+    @objc private func quickSelectDragonClicked() {
+        if AppSettings.shared.pixelPetVisualStyle == .classicPixel {
+            AppSettings.shared.pixelPetVisualStyle = .layeredPaper
+        }
+        selectTheme(.zodiacDragon)
+    }
+
+    @objc private func quickSelectRabbitClicked() {
+        if AppSettings.shared.pixelPetVisualStyle == .classicPixel {
+            AppSettings.shared.pixelPetVisualStyle = .layeredPaper
+        }
+        selectTheme(.zodiacRabbit)
     }
 
     @objc private func showPetChanged() {
@@ -770,6 +895,7 @@ private final class PetCharacterCardView: NSView {
     private var trackingAreaRef: NSTrackingArea?
 
     private let spriteImageView = NSImageView()
+    private let sealBadge = NSTextField(labelWithString: "")
     private let nameLabel = NSTextField(labelWithString: "")
     private let skillLabel = NSTextField(labelWithString: "")
 
@@ -777,15 +903,25 @@ private final class PetCharacterCardView: NSView {
         self.theme = theme
         super.init(frame: .zero)
         wantsLayer = true
-        layer?.cornerRadius = 10
+        layer?.cornerRadius = 11
         layer?.borderWidth = 1.25
         translatesAutoresizingMaskIntoConstraints = false
 
-        spriteImageView.image = PixelPetSpriteComposer.thumbnailImage(for: theme, size: NSSize(width: 60, height: 38))
+        sealBadge.stringValue = theme.earthlyBranch
+        sealBadge.font = .systemFont(ofSize: 9.5, weight: .bold)
+        sealBadge.textColor = NSColor(calibratedRed: 0.99, green: 0.96, blue: 0.88, alpha: 1.0)
+        sealBadge.alignment = .center
+        sealBadge.wantsLayer = true
+        sealBadge.layer?.backgroundColor = NSColor(calibratedRed: 0.78, green: 0.27, blue: 0.17, alpha: 0.90).cgColor
+        sealBadge.layer?.cornerRadius = 4
+        sealBadge.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(sealBadge)
+
+        spriteImageView.image = StorybookPetRenderer.thumbnailImage(for: theme, style: .layeredPaper, size: NSSize(width: 68, height: 46))
         spriteImageView.imageScaling = .scaleProportionallyDown
         spriteImageView.translatesAutoresizingMaskIntoConstraints = false
-        spriteImageView.widthAnchor.constraint(equalToConstant: 60).isActive = true
-        spriteImageView.heightAnchor.constraint(equalToConstant: 38).isActive = true
+        spriteImageView.widthAnchor.constraint(equalToConstant: 68).isActive = true
+        spriteImageView.heightAnchor.constraint(equalToConstant: 46).isActive = true
 
         nameLabel.stringValue = theme.title
         nameLabel.font = .systemFont(ofSize: 12, weight: .semibold)
@@ -801,14 +937,18 @@ private final class PetCharacterCardView: NSView {
         let stack = NSStackView(views: [spriteImageView, nameLabel, skillLabel])
         stack.orientation = .vertical
         stack.alignment = .centerX
-        stack.spacing = 3
+        stack.spacing = 2
         stack.translatesAutoresizingMaskIntoConstraints = false
         addSubview(stack)
 
         NSLayoutConstraint.activate([
-            heightAnchor.constraint(equalToConstant: 86),
+            heightAnchor.constraint(equalToConstant: 96),
+            sealBadge.topAnchor.constraint(equalTo: topAnchor, constant: 6),
+            sealBadge.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
+            sealBadge.widthAnchor.constraint(equalToConstant: 18),
+            sealBadge.heightAnchor.constraint(equalToConstant: 18),
             stack.centerXAnchor.constraint(equalTo: centerXAnchor),
-            stack.centerYAnchor.constraint(equalTo: centerYAnchor),
+            stack.centerYAnchor.constraint(equalTo: centerYAnchor, constant: 2),
             stack.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: 6),
             stack.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -6)
         ])
@@ -817,6 +957,14 @@ private final class PetCharacterCardView: NSView {
     }
 
     required init?(coder: NSCoder) { nil }
+
+    func updateVisualStyle(_ style: PetVisualStyle) {
+        spriteImageView.image = StorybookPetRenderer.thumbnailImage(
+            for: theme,
+            style: style.effectiveStorybookStyle,
+            size: NSSize(width: 68, height: 46)
+        )
+    }
 
     override func mouseDown(with event: NSEvent) {
         onSelect?(theme)
@@ -846,17 +994,29 @@ private final class PetCharacterCardView: NSView {
     private func updateAppearance() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
             let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            let gold = NSColor(calibratedRed: 0.78, green: 0.62, blue: 0.30, alpha: 1.0)
             if isSelected {
-                layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(isDark ? 0.24 : 0.14).cgColor
-                layer?.borderColor = NSColor.controlAccentColor.cgColor
-                nameLabel.textColor = .controlAccentColor
+                layer?.backgroundColor = isDark
+                    ? NSColor(calibratedRed: 0.14, green: 0.23, blue: 0.23, alpha: 0.92).cgColor
+                    : NSColor(calibratedRed: 0.97, green: 0.94, blue: 0.85, alpha: 0.98).cgColor
+                layer?.borderColor = gold.cgColor
+                layer?.borderWidth = 1.6
+                nameLabel.textColor = isDark
+                    ? NSColor(calibratedRed: 0.96, green: 0.84, blue: 0.54, alpha: 1.0)
+                    : NSColor(calibratedRed: 0.15, green: 0.28, blue: 0.28, alpha: 1.0)
             } else if isHovered {
-                layer?.backgroundColor = NSColor.controlBackgroundColor.withAlphaComponent(isDark ? 0.60 : 0.85).cgColor
-                layer?.borderColor = NSColor.separatorColor.cgColor
+                layer?.backgroundColor = isDark
+                    ? NSColor(calibratedRed: 0.12, green: 0.18, blue: 0.19, alpha: 0.78).cgColor
+                    : NSColor(calibratedRed: 0.98, green: 0.96, blue: 0.90, alpha: 0.92).cgColor
+                layer?.borderColor = gold.withAlphaComponent(0.68).cgColor
+                layer?.borderWidth = 1.25
                 nameLabel.textColor = .labelColor
             } else {
-                layer?.backgroundColor = NSColor.controlBackgroundColor.withAlphaComponent(isDark ? 0.36 : 0.58).cgColor
-                layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.55).cgColor
+                layer?.backgroundColor = isDark
+                    ? NSColor(calibratedRed: 0.10, green: 0.15, blue: 0.16, alpha: 0.52).cgColor
+                    : NSColor(calibratedRed: 0.98, green: 0.96, blue: 0.90, alpha: 0.68).cgColor
+                layer?.borderColor = gold.withAlphaComponent(isDark ? 0.32 : 0.42).cgColor
+                layer?.borderWidth = 1.0
                 nameLabel.textColor = .labelColor
             }
         }

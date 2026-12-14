@@ -119,6 +119,150 @@ final class LibArchiveAndEnhancementsTests: XCTestCase {
         XCTAssertNoThrow(try LibArchiveEngine.validateSafeRelativePath("folder/sub/file.txt"))
     }
 
+    func testLegacyGB18030ZipInspectExtractAndSingleItemExtract() throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let gb18030Encoding = String.Encoding(
+            rawValue: CFStringConvertEncodingToNSStringEncoding(
+                CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)
+            )
+        )
+
+        // Unit check for decoder helper (UTF-8 vs GB18030)
+        let utf8Sample = Array("搜一搜公众号物料/测试.pdf".utf8)
+        XCTAssertEqual(LibArchiveEngine.decodeArchivePathBytes(utf8Sample), "搜一搜公众号物料/测试.pdf")
+        let gbkName1 = "搜一搜公众号推广物料-pdf/搜一搜示例.txt"
+        let gbkName2 = "字体（编辑前请安装字体）/说明.txt"
+        let gbkBytes1 = Array(try XCTUnwrap(gbkName1.data(using: gb18030Encoding)))
+        let gbkBytes2 = Array(try XCTUnwrap(gbkName2.data(using: gb18030Encoding)))
+        XCTAssertNil(String(bytes: gbkBytes1, encoding: .utf8))
+        XCTAssertEqual(LibArchiveEngine.decodeArchivePathBytes(gbkBytes1), gbkName1)
+        XCTAssertEqual(LibArchiveEngine.decodeArchivePathBytes(gbkBytes2), gbkName2)
+
+        // Build a minimal valid ZIP (stored, general purpose bit 11 = 0) with raw GB18030 filenames
+        let zipURL = root.appendingPathComponent("windows_gbk.zip")
+        try makeStoredZip(
+            entries: [
+                (nameBytes: gbkBytes1, data: Data("hello gbk 1".utf8)),
+                (nameBytes: gbkBytes2, data: Data("hello gbk 2".utf8))
+            ],
+            to: zipURL
+        )
+
+        // 1. Inspect should decode Chinese names cleanly without EILSEQ / mojibake
+        let inspection = try LibArchiveEngine.inspect(archiveURL: zipURL)
+        let inspectedPaths = Set(inspection.entries.map(\.path))
+        XCTAssertEqual(inspectedPaths, [gbkName1, gbkName2])
+
+        // 2. Full extract should write valid UTF-8 paths onto APFS
+        let outDir = root.appendingPathComponent("out", isDirectory: true)
+        try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+        let extractResult = try LibArchiveEngine.extract(archiveURL: zipURL, to: outDir)
+        XCTAssertEqual(extractResult.extractedCount, 2)
+        XCTAssertEqual(
+            try String(contentsOf: outDir.appendingPathComponent(gbkName1), encoding: .utf8),
+            "hello gbk 1"
+        )
+        XCTAssertEqual(
+            try String(contentsOf: outDir.appendingPathComponent(gbkName2), encoding: .utf8),
+            "hello gbk 2"
+        )
+
+        // 3. Single-item drag-out extract should match decoded Chinese entryPath
+        let singleOut = root.appendingPathComponent("说明.txt")
+        let itemResult = try LibArchiveEngine.extractItem(
+            archiveURL: zipURL,
+            entryPath: gbkName2,
+            isDirectory: false,
+            to: singleOut
+        )
+        XCTAssertEqual(itemResult.extractedCount, 1)
+        XCTAssertEqual(try String(contentsOf: singleOut, encoding: .utf8), "hello gbk 2")
+    }
+
+    private func makeStoredZip(entries: [(nameBytes: [UInt8], data: Data)], to url: URL) throws {
+        func appendLE16(_ data: inout Data, _ value: UInt16) {
+            var v = value.littleEndian
+            withUnsafeBytes(of: &v) { data.append(contentsOf: $0) }
+        }
+        func appendLE32(_ data: inout Data, _ value: UInt32) {
+            var v = value.littleEndian
+            withUnsafeBytes(of: &v) { data.append(contentsOf: $0) }
+        }
+        func crc32(_ bytes: Data) -> UInt32 {
+            var crc: UInt32 = 0xFFFF_FFFF
+            for b in bytes {
+                crc ^= UInt32(b)
+                for _ in 0..<8 {
+                    crc = (crc & 1) != 0 ? (crc >> 1) ^ 0xEDB8_8320 : (crc >> 1)
+                }
+            }
+            return ~crc
+        }
+
+        var archive = Data()
+        var centralDir = Data()
+
+        for entry in entries {
+            let localOffset = UInt32(archive.count)
+            let crc = crc32(entry.data)
+            let size = UInt32(entry.data.count)
+            let nameLen = UInt16(entry.nameBytes.count)
+
+            // Local file header (flag = 0x0000: UTF-8 bit 11 intentionally unset)
+            appendLE32(&archive, 0x0403_4B50)
+            appendLE16(&archive, 20)
+            appendLE16(&archive, 0)
+            appendLE16(&archive, 0) // store
+            appendLE16(&archive, 0)
+            appendLE16(&archive, 0)
+            appendLE32(&archive, crc)
+            appendLE32(&archive, size)
+            appendLE32(&archive, size)
+            appendLE16(&archive, nameLen)
+            appendLE16(&archive, 0)
+            archive.append(contentsOf: entry.nameBytes)
+            archive.append(entry.data)
+
+            // Central directory header
+            appendLE32(&centralDir, 0x0201_4B50)
+            appendLE16(&centralDir, 20)
+            appendLE16(&centralDir, 20)
+            appendLE16(&centralDir, 0)
+            appendLE16(&centralDir, 0)
+            appendLE16(&centralDir, 0)
+            appendLE16(&centralDir, 0)
+            appendLE32(&centralDir, crc)
+            appendLE32(&centralDir, size)
+            appendLE32(&centralDir, size)
+            appendLE16(&centralDir, nameLen)
+            appendLE16(&centralDir, 0)
+            appendLE16(&centralDir, 0)
+            appendLE16(&centralDir, 0)
+            appendLE16(&centralDir, 0)
+            appendLE32(&centralDir, 0)
+            appendLE32(&centralDir, localOffset)
+            centralDir.append(contentsOf: entry.nameBytes)
+        }
+
+        let cdOffset = UInt32(archive.count)
+        let cdSize = UInt32(centralDir.count)
+        archive.append(centralDir)
+
+        // End of central directory
+        appendLE32(&archive, 0x0605_4B50)
+        appendLE16(&archive, 0)
+        appendLE16(&archive, 0)
+        appendLE16(&archive, UInt16(entries.count))
+        appendLE16(&archive, UInt16(entries.count))
+        appendLE32(&archive, cdSize)
+        appendLE32(&archive, cdOffset)
+        appendLE16(&archive, 0)
+
+        try archive.write(to: url)
+    }
+
     func testPasswordListParsingAndCandidateOrdering() {
         let parsed = ArchivePasswords.parsePasswordList(from: "  alpha \n\nbeta\nalpha\n gamma ")
         XCTAssertEqual(parsed, ["alpha", "beta", "gamma"])

@@ -174,7 +174,7 @@ private final class PixelPetWorldWindow: NSWindow {
         level = .screenSaver
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
         isOpaque = true
-        backgroundColor = NSColor(calibratedRed: 0.020, green: 0.028, blue: 0.095, alpha: 1.0)
+        backgroundColor = NSColor(calibratedRed: 0.949, green: 0.918, blue: 0.827, alpha: 1.0)
         hasShadow = false
         ignoresMouseEvents = false
         isReleasedWhenClosed = false
@@ -389,6 +389,7 @@ final class PixelPetWorldCanvasView: NSView {
     private var exitButtonRect: CGRect = .zero
     private var cachedBackdropImage: CGImage?
     private var cachedBackdropSize: CGSize = .zero
+    private var cachedBackdropStyle: PetVisualStyle?
     private var isGeneratingBackdrop: Bool = false
     private var actorSpriteCache: [ActorSpriteCacheKey: CGImage] = [:]
     private var sealedCardSpriteCache: [PixelPetTheme: CGImage] = [:]
@@ -1336,13 +1337,13 @@ final class PixelPetWorldCanvasView: NSView {
             ([.zodiacHorse, .zodiacGoat], L("午未六合", "Horse·Goat Harmony"))
         ]
         for (set, label) in sixHarmonies where pair == set {
-            return (label, NSColor(calibratedRed: 1.0, green: 0.85, blue: 0.40, alpha: 1.0), true)
+            return (label, NSColor(calibratedRed: 0.72, green: 0.51, blue: 0.16, alpha: 1.0), true)
         }
         let threeHarmonies: [(Set<PixelPetTheme>, String, NSColor)] = [
-            ([.zodiacMonkey, .zodiacRat, .zodiacDragon], L("申子辰 · 三合水局", "Water Trine"), NSColor(calibratedRed: 0.36, green: 0.86, blue: 1.0, alpha: 1.0)),
-            ([.zodiacTiger, .zodiacHorse, .zodiacDog], L("寅午戌 · 三合火局", "Fire Trine"), NSColor(calibratedRed: 1.0, green: 0.56, blue: 0.34, alpha: 1.0)),
-            ([.zodiacSnake, .zodiacRooster, .zodiacOx], L("巳酉丑 · 三合金局", "Metal Trine"), NSColor(calibratedRed: 0.98, green: 0.94, blue: 0.72, alpha: 1.0)),
-            ([.zodiacPig, .zodiacRabbit, .zodiacGoat], L("亥卯未 · 三合木局", "Wood Trine"), NSColor(calibratedRed: 0.42, green: 0.92, blue: 0.68, alpha: 1.0))
+            ([.zodiacMonkey, .zodiacRat, .zodiacDragon], L("申子辰 · 三合水局", "Water Trine"), NSColor(calibratedRed: 0.16, green: 0.44, blue: 0.50, alpha: 1.0)),
+            ([.zodiacTiger, .zodiacHorse, .zodiacDog], L("寅午戌 · 三合火局", "Fire Trine"), NSColor(calibratedRed: 0.76, green: 0.27, blue: 0.19, alpha: 1.0)),
+            ([.zodiacSnake, .zodiacRooster, .zodiacOx], L("巳酉丑 · 三合金局", "Metal Trine"), NSColor(calibratedRed: 0.66, green: 0.49, blue: 0.20, alpha: 1.0)),
+            ([.zodiacPig, .zodiacRabbit, .zodiacGoat], L("亥卯未 · 三合木局", "Wood Trine"), NSColor(calibratedRed: 0.18, green: 0.48, blue: 0.35, alpha: 1.0))
         ]
         for (set, label, color) in threeHarmonies where set.contains(a) && set.contains(b) {
             return (label, color, false)
@@ -1504,7 +1505,43 @@ final class PixelPetWorldCanvasView: NSView {
         }
     }
 
-    // MARK: - Cosmic 28-Mansion Universe Renderer
+    // MARK: - Gongbi Xuan-Paper Blue-Green Landscape Scroll & 12-Shichen Celestial Astrolabe Renderer
+
+    private var activeStorybookStyle: PetVisualStyle {
+        #if !PET_WORLD_SCREENSAVER
+        return AppSettings.shared.pixelPetVisualStyle.effectiveStorybookStyle
+        #else
+        return .layeredPaper
+        #endif
+    }
+
+    private var activeExpressionMode: DragonExpressionMode {
+        #if !PET_WORLD_SCREENSAVER
+        return AppSettings.shared.dragonExpressionMode
+        #else
+        return .auto
+        #endif
+    }
+
+    private func isDarkShadowScroll(_ style: PetVisualStyle) -> Bool {
+        style == .shadowPlay
+    }
+
+    private func mineralTint(_ base: NSColor, darkScroll: Bool, alpha: CGFloat = 1.0) -> NSColor {
+        let c = base.usingColorSpace(.deviceRGB) ?? base
+        if darkScroll {
+            let r = min(1.0, c.redComponent * 0.85 + 0.18)
+            let g = min(1.0, c.greenComponent * 0.82 + 0.14)
+            let b = min(1.0, c.blueComponent * 0.75 + 0.08)
+            return NSColor(calibratedRed: r, green: g, blue: b, alpha: alpha)
+        } else {
+            // Deepen pastel/neon tints toward pine-ink so they read crisply on warm Xuan paper
+            let r = c.redComponent * 0.62 + 0.08
+            let g = c.greenComponent * 0.60 + 0.11
+            let b = c.blueComponent * 0.58 + 0.11
+            return NSColor(calibratedRed: r, green: g, blue: b, alpha: alpha)
+        }
+    }
 
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
@@ -1518,45 +1555,46 @@ final class PixelPetWorldCanvasView: NSView {
         #endif
         autoreleasepool {
             ctx.saveGState()
+            ctx.setShouldAntialias(true)
+            ctx.setAllowsAntialiasing(true)
+            ctx.interpolationQuality = .high
 
             let w = bounds.width
             let h = bounds.height
 
-            // 1. Deep Vast Cosmic Space Gradient + Flowing Aurora + Fireflies
+            // 1. Xuan-Paper Gongbi Blue-Green Landscape Scroll + Drifting Auspicious Clouds & Gold-Leaf Motes
             drawCosmicBackdrop(ctx: ctx, width: w, height: h)
 
-            // 2. Rotating Taiji · Later-Heaven Bagua · Four Symbols · 28 Lunar Mansions Star Chart
+            // 2. Rotating Antique-Gold & Pine-Ink Taiji · Later-Heaven Bagua · Four Symbols · 28 Lunar Mansions Astrolabe
             drawStarMansionAstrolabe(ctx: ctx, width: w, height: h)
 
-            // 2.3 Expanding Bagua resonance ripples from encounters & clicks
+            // 2.3 Expanding Bagua ink-gold resonance ripples from encounters & clicks
             drawBaguaRipples(ctx: ctx)
 
-            // 2.4 Starlight Ascension & Resurrection Beams
+            // 2.4 Golden-Cinnabar Ascension & Rebirth Brush Beams
             drawCosmicBeams(ctx: ctx)
 
-            // 2.45 Pixel-Art Sealed Zodiac Cards (星宿封印卡) rendered crisply above the giant black hole
+            // 2.45 Xuan-Paper & Cinnabar Sealed Zodiac Talisman Cards (宣纸朱砂星宿封印签)
             drawSealedZodiacCards(ctx: ctx, width: w, height: h)
 
-            // 2.5 Luminous 三合 / 六合 Celestial Harmony Tethers between nearby compatible zodiacs
+            // 2.5 Mineral-Pigment 三合 / 六合 Celestial Harmony Tethers
             drawZodiacHarmonyLinks(ctx: ctx)
 
-            // 3. Draw All 12 Zodiac Spirits (sorted back-to-front by Y, crisp pixel rendering)
-            ctx.setShouldAntialias(false)
-            ctx.interpolationQuality = .none
+            // 3. Draw All 12 Gongbi Storybook Zodiac Spirits (sorted back-to-front by Y, razor-sharp vector art)
             let sortedActors = actors.sorted { $0.pos.y < $1.pos.y }
             for actor in sortedActors {
                 drawActor(actor, ctx: ctx)
             }
 
-            // 4. Draw Particles (hearts, battle sparks, stars, damage numbers)
+            // 4. Draw Smooth Vector Particles (cinnabar hearts, gold-leaf stars, sparks, floating calligraphy numbers)
             for p in particles {
                 drawParticle(p, ctx: ctx)
             }
 
-            // 4.5 Big Bang Pixel Shockwaves & Cosmic Rebirth Flash
+            // 4.5 Golden Lotus & Ink-Wash Rebirth Shockwaves
             drawBigBangEffects(ctx: ctx, width: w, height: h)
 
-            // 5. Top HUD Bar (Primary Screen, hidden in native macOS Screen Saver / preview)
+            // 5. Floating Xuan-Paper Top Scroll HUD (Primary Screen, hidden in native macOS Screen Saver / preview)
             if isPrimary && !isScreenSaverMode && !isPreview {
                 drawTopHUD(ctx: ctx)
             }
@@ -1579,24 +1617,21 @@ final class PixelPetWorldCanvasView: NSView {
     private func pregenerateBackdropIfNeeded(width w: CGFloat, height h: CGFloat) {
         let targetSize = CGSize(width: max(1, floor(w)), height: max(1, floor(h)))
         guard targetSize.width > 10, targetSize.height > 10 else { return }
-        if cachedBackdropImage != nil && cachedBackdropSize == targetSize { return }
-        if isGeneratingBackdrop && cachedBackdropSize == targetSize { return }
+        let style = activeStorybookStyle
+        if cachedBackdropImage != nil && cachedBackdropSize == targetSize && cachedBackdropStyle == style { return }
+        if isGeneratingBackdrop && cachedBackdropSize == targetSize && cachedBackdropStyle == style { return }
         isGeneratingBackdrop = true
         cachedBackdropSize = targetSize
-        let specs: [NebulaSpec] = nebulae.map { neb in
-            let c = neb.color.usingColorSpace(.deviceRGB) ?? neb.color
-            return NebulaSpec(
-                xFrac: neb.xFrac, yFrac: neb.yFrac, rxFrac: neb.rxFrac, ryFrac: neb.ryFrac,
-                r: c.redComponent, g: c.greenComponent, b: c.blueComponent, a: c.alphaComponent
-            )
-        }
+        cachedBackdropStyle = style
+        let isDark = isDarkShadowScroll(style)
+        let isInk = (style == .inkStorybook)
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let img = Self.renderOpaqueBackdropImage(targetSize: targetSize, nebulae: specs)
+            let img = Self.renderOpaqueBackdropImage(targetSize: targetSize, isDarkShadow: isDark, isInkWash: isInk)
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.isGeneratingBackdrop = false
                 guard self.timer != nil || self.isScreenSaverMode else { return }
-                if self.cachedBackdropSize == targetSize {
+                if self.cachedBackdropSize == targetSize && self.cachedBackdropStyle == style {
                     self.cachedBackdropImage = img
                     self.needsDisplay = true
                 }
@@ -1604,235 +1639,379 @@ final class PixelPetWorldCanvasView: NSView {
         }
     }
 
-    private nonisolated static func renderOpaqueBackdropImage(targetSize: CGSize, nebulae: [NebulaSpec]) -> CGImage? {
-        // Render a true pixel-art (0.25x scale, 4x4 Bayer ordered dither) deep-space & gravitational lensing backdrop
-        let bw = max(120, Int(ceil(targetSize.width * 0.25)))
-        let bh = max(80, Int(ceil(targetSize.height * 0.25)))
-        var pixels = [UInt32](repeating: 0xFF140604, count: bw * bh)
+    /// Renders a high-DPI Xuan-paper Gongbi Blue-Green Landscape Scroll (宣纸青绿山水长卷) with layered mineral peaks,
+    /// warm auspicious sun/moon disc, delicate golden scroll frame, and authentic fibrous Xuan-paper grain.
+    private nonisolated static func renderOpaqueBackdropImage(
+        targetSize: CGSize,
+        isDarkShadow: Bool,
+        isInkWash: Bool
+    ) -> CGImage? {
+        let maxW: CGFloat = 1600
+        let scale = min(1.0, maxW / max(1, targetSize.width))
+        let bw = max(320, Int(ceil(targetSize.width * scale)))
+        let bh = max(200, Int(ceil(targetSize.height * scale)))
+        let w = CGFloat(bw)
+        let h = CGFloat(bh)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
 
-        // 4x4 Bayer matrix normalized to [-0.5, +0.5]
-        let bayer4: [Double] = [
-            -0.46875,  0.03125, -0.34375,  0.15625,
-             0.28125, -0.21875,  0.40625, -0.09375,
-            -0.28125,  0.21875, -0.40625,  0.09375,
-             0.46875, -0.03125,  0.34375, -0.15625
-        ]
+        guard let ctx = CGContext(
+            data: nil,
+            width: bw,
+            height: bh,
+            bitsPerComponent: 8,
+            bytesPerRow: bw * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
 
-        let fw = Double(bw)
-        let fh = Double(bh)
-        let bhCenterX = fw * 0.5
-        let bhCenterY = fh * 0.48 // Matches flipped view cy = 0.52 * h
-        let minDim = min(fw, fh)
-        let tiltCos = cos(-0.16)
-        let tiltSin = sin(-0.16)
+        // Flip to match top-left origin coordinate space (y=0 at top, y=h at bottom)
+        ctx.translateBy(x: 0, y: h)
+        ctx.scaleBy(x: 1, y: -1)
+        ctx.setShouldAntialias(true)
+        ctx.interpolationQuality = .high
 
-        @inline(__always)
-        func packABGR(_ r: Int, _ g: Int, _ b: Int) -> UInt32 {
-            let rr = UInt32(max(0, min(255, r)))
-            let gg = UInt32(max(0, min(255, g)))
-            let bb = UInt32(max(0, min(255, b)))
-            return 0xFF000000 | (bb << 16) | (gg << 8) | rr
+        func rgba(_ r: CGFloat, _ g: CGFloat, _ b: CGFloat, _ a: CGFloat = 1.0) -> CGColor {
+            CGColor(colorSpace: colorSpace, components: [r, g, b, a])!
         }
 
-        for py in 0..<bh {
-            let fy = Double(py)
-            let dy = (fy - bhCenterY) / minDim
-            let bayerRow = (py & 3) * 4
+        // 1. Base Xuan-Paper Sky & Parchment Wash
+        let skyColors: [CGColor]
+        if isDarkShadow {
+            skyColors = [
+                rgba(0.11, 0.08, 0.06, 1.0),
+                rgba(0.18, 0.12, 0.08, 1.0),
+                rgba(0.24, 0.16, 0.10, 1.0),
+                rgba(0.14, 0.10, 0.07, 1.0)
+            ]
+        } else if isInkWash {
+            skyColors = [
+                rgba(0.86, 0.87, 0.84, 1.0),
+                rgba(0.95, 0.93, 0.87, 1.0),
+                rgba(0.93, 0.90, 0.82, 1.0),
+                rgba(0.87, 0.83, 0.73, 1.0)
+            ]
+        } else {
+            // Signature 弋书大世界 celadon-mist top -> warm Xuan-paper ivory center -> aged parchment ochre base
+            skyColors = [
+                rgba(0.76, 0.85, 0.81, 1.0),
+                rgba(0.94, 0.92, 0.83, 1.0),
+                rgba(0.96, 0.93, 0.84, 1.0),
+                rgba(0.88, 0.83, 0.69, 1.0)
+            ]
+        }
+        if let grad = CGGradient(colorsSpace: colorSpace, colors: skyColors as CFArray, locations: [0.0, 0.34, 0.72, 1.0]) {
+            ctx.drawLinearGradient(grad, start: CGPoint(x: w * 0.5, y: 0), end: CGPoint(x: w * 0.5, y: h), options: [])
+        }
 
-            for px in 0..<bw {
-                let fx = Double(px)
-                let dx = (fx - bhCenterX) / minDim
-                let dither = bayer4[bayerRow + (px & 3)]
+        // Soft warm center radial radiance behind the astrolabe
+        let radialColors: [CGColor] = isDarkShadow
+            ? [rgba(0.88, 0.60, 0.25, 0.20), rgba(0.24, 0.14, 0.06, 0.0)]
+            : [rgba(0.99, 0.96, 0.88, 0.48), rgba(0.94, 0.89, 0.76, 0.0)]
+        if let rGrad = CGGradient(colorsSpace: colorSpace, colors: radialColors as CFArray, locations: [0.0, 1.0]) {
+            let c = CGPoint(x: w * 0.5, y: h * 0.50)
+            ctx.drawRadialGradient(rGrad, startCenter: c, startRadius: 10, endCenter: c, endRadius: min(w, h) * 0.58, options: [])
+        }
 
-                // Tilted coordinates for subtle cosmic dust & accretion glow alignment
-                let tx = dx * tiltCos - dy * tiltSin
-                let ty = dx * tiltSin + dy * tiltCos
+        // 2. Auspicious Vermilion-Ochre Sun / Lantern Moon Disc (echoing the reference composition)
+        let sunX = w * 0.81
+        let sunY = h * 0.21
+        let sunR = min(w, h) * 0.082
+        let sunHaloColors: [CGColor] = isDarkShadow
+            ? [rgba(0.94, 0.64, 0.26, 0.30), rgba(0.94, 0.64, 0.26, 0.0)]
+            : [rgba(0.90, 0.56, 0.30, 0.26), rgba(0.90, 0.56, 0.30, 0.0)]
+        if let halo = CGGradient(colorsSpace: colorSpace, colors: sunHaloColors as CFArray, locations: [0.0, 1.0]) {
+            ctx.drawRadialGradient(halo, startCenter: CGPoint(x: sunX, y: sunY), startRadius: sunR * 0.6, endCenter: CGPoint(x: sunX, y: sunY), endRadius: sunR * 2.5, options: [])
+        }
+        ctx.saveGState()
+        ctx.addEllipse(in: CGRect(x: sunX - sunR, y: sunY - sunR, width: sunR * 2, height: sunR * 2))
+        ctx.clip()
+        let sunFill: [CGColor] = isDarkShadow
+            ? [rgba(0.96, 0.74, 0.34, 0.88), rgba(0.78, 0.42, 0.16, 0.84)]
+            : [rgba(0.92, 0.64, 0.38, 0.72), rgba(0.84, 0.48, 0.28, 0.62)]
+        if let sGrad = CGGradient(colorsSpace: colorSpace, colors: sunFill as CFArray, locations: [0.0, 1.0]) {
+            ctx.drawLinearGradient(sGrad, start: CGPoint(x: sunX, y: sunY - sunR), end: CGPoint(x: sunX, y: sunY + sunR), options: [])
+        }
+        ctx.restoreGState()
 
-                let rDist = hypot(dx, dy)
-                let diskDist = hypot(tx * 0.72, ty * 2.8)
+        // 3. Three Layered Gongbi Blue-Green Landscape Mountain Ranges (青绿远山 / 中峰 / 近岫)
+        func drawMountainRange(
+            baseYFrac: CGFloat,
+            ampFrac: CGFloat,
+            freq1: Double,
+            freq2: Double,
+            phase: Double,
+            topColor: CGColor,
+            bottomColor: CGColor,
+            rimColor: CGColor?
+        ) {
+            let path = CGMutablePath()
+            let steps = 96
+            path.move(to: CGPoint(x: 0, y: h))
+            for i in 0...steps {
+                let t = Double(i) / Double(steps)
+                let x = CGFloat(t) * w
+                // Compose organic gongbi mountain peaks with gentle central valley dip for astrolabe breathing room
+                let valleyDip = 0.55 + 0.45 * pow(abs(t - 0.5) * 2.0, 1.35)
+                let ridge = (
+                    0.50 * sin(t * .pi * freq1 + phase) +
+                    0.30 * sin(t * .pi * freq2 + phase * 1.7 + 0.8) +
+                    0.20 * cos(t * .pi * (freq1 + freq2) * 0.75 - phase)
+                ) * 0.5 + 0.5
+                let y = h * baseYFrac - h * ampFrac * CGFloat(ridge * valleyDip)
+                path.addLine(to: CGPoint(x: x, y: y))
+            }
+            path.addLine(to: CGPoint(x: w, y: h))
+            path.closeSubpath()
 
-                // Procedural multi-octave trigonometric cosmic nebula clouds (no external assets)
-                let n1 = sin(fx * 0.038 + cos(fy * 0.032) * 1.8) * cos(fy * 0.044 - sin(fx * 0.025) * 1.4)
-                let n2 = sin((fx + fy) * 0.065 + 1.3) * 0.5 + cos((fx - fy) * 0.052) * 0.5
-                let cloud = max(0.0, (n1 * 0.6 + n2 * 0.4) * 0.5 + 0.5)
+            ctx.saveGState()
+            ctx.addPath(path)
+            ctx.clip()
+            if let mGrad = CGGradient(colorsSpace: colorSpace, colors: [topColor, bottomColor] as CFArray, locations: [0.0, 1.0]) {
+                ctx.drawLinearGradient(
+                    mGrad,
+                    start: CGPoint(x: 0, y: h * (baseYFrac - ampFrac)),
+                    end: CGPoint(x: 0, y: h),
+                    options: []
+                )
+            }
+            ctx.restoreGState()
 
-                // Left-lower sapphire/cyan cosmic dust vs. right-upper crimson/amber cosmic dust
-                let coolSide = max(0.0, min(1.0, 0.55 - dx * 0.85 - dy * 0.35))
-                let warmSide = max(0.0, min(1.0, 0.55 + dx * 0.85 + dy * 0.25))
-
-                // Gravitational lensing outer Einstein glow around black hole
-                let haloGlow = exp(-pow(max(0.0, rDist - 0.14) / 0.16, 2.0)) * 0.65
-                let diskGlow = exp(-pow(max(0.0, diskDist - 0.12) / 0.14, 2.0)) * 0.85
-                let shadowMask = min(1.0, max(0.0, (rDist - 0.072) / 0.055))
-
-                var rVal = 5.0 + cloud * 12.0
-                var gVal = 7.0 + cloud * 14.0
-                var bVal = 20.0 + cloud * 32.0
-
-                // Cool sapphire-teal nebula wisps
-                let coolStr = pow(cloud, 1.8) * coolSide * 0.85
-                rVal += coolStr * 14.0
-                gVal += coolStr * 46.0
-                bVal += coolStr * 92.0
-
-                // Warm crimson-violet nebula wisps
-                let warmStr = pow(cloud, 1.7) * warmSide * 0.85
-                rVal += warmStr * 74.0
-                gVal += warmStr * 20.0
-                bVal += warmStr * 52.0
-
-                // Relativistic amber-gold gravitational lensing halo
-                let dopplerBoost = 1.0 - max(-0.35, min(0.35, tx * 1.4))
-                let relGlow = (haloGlow * 0.55 + diskGlow * 0.75) * shadowMask * dopplerBoost
-                rVal += relGlow * 145.0
-                gVal += relGlow * 82.0
-                bVal += relGlow * 28.0
-
-                // Quantize with 4x4 Bayer dithering into crisp pixel-art color steps (step = 10)
-                let step = 10.0
-                let qr = Int(floor((rVal + dither * step) / step) * step)
-                let qg = Int(floor((gVal + dither * step) / step) * step)
-                let qb = Int(floor((bVal + dither * step) / step) * step)
-
-                pixels[py * bw + px] = packABGR(qr, qg, qb)
+            if let rimColor {
+                let rimPath = CGMutablePath()
+                for i in 0...steps {
+                    let t = Double(i) / Double(steps)
+                    let x = CGFloat(t) * w
+                    let valleyDip = 0.55 + 0.45 * pow(abs(t - 0.5) * 2.0, 1.35)
+                    let ridge = (
+                        0.50 * sin(t * .pi * freq1 + phase) +
+                        0.30 * sin(t * .pi * freq2 + phase * 1.7 + 0.8) +
+                        0.20 * cos(t * .pi * (freq1 + freq2) * 0.75 - phase)
+                    ) * 0.5 + 0.5
+                    let y = h * baseYFrac - h * ampFrac * CGFloat(ridge * valleyDip)
+                    if i == 0 { rimPath.move(to: CGPoint(x: x, y: y)) } else { rimPath.addLine(to: CGPoint(x: x, y: y)) }
+                }
+                ctx.saveGState()
+                ctx.addPath(rimPath)
+                ctx.setStrokeColor(rimColor)
+                ctx.setLineWidth(max(1.2, w * 0.0014))
+                ctx.strokePath()
+                ctx.restoreGState()
             }
         }
 
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
-        return pixels.withUnsafeMutableBytes { rawBuf in
-            guard let ctx = CGContext(
-                data: rawBuf.baseAddress,
-                width: bw,
-                height: bh,
-                bitsPerComponent: 8,
-                bytesPerRow: bw * 4,
-                space: colorSpace,
-                bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
-            ) else { return nil }
-            return ctx.makeImage()
+        if isDarkShadow {
+            drawMountainRange(
+                baseYFrac: 0.74, ampFrac: 0.22, freq1: 2.6, freq2: 5.4, phase: 0.5,
+                topColor: rgba(0.32, 0.22, 0.14, 0.45), bottomColor: rgba(0.16, 0.11, 0.07, 0.15), rimColor: rgba(0.86, 0.64, 0.30, 0.28)
+            )
+            drawMountainRange(
+                baseYFrac: 0.83, ampFrac: 0.20, freq1: 3.2, freq2: 6.8, phase: 2.1,
+                topColor: rgba(0.24, 0.16, 0.10, 0.65), bottomColor: rgba(0.12, 0.08, 0.05, 0.30), rimColor: rgba(0.92, 0.68, 0.32, 0.36)
+            )
+            drawMountainRange(
+                baseYFrac: 0.91, ampFrac: 0.16, freq1: 2.4, freq2: 5.1, phase: 4.0,
+                topColor: rgba(0.15, 0.10, 0.07, 0.82), bottomColor: rgba(0.09, 0.06, 0.04, 0.88), rimColor: rgba(0.88, 0.62, 0.26, 0.30)
+            )
+        } else if isInkWash {
+            drawMountainRange(
+                baseYFrac: 0.74, ampFrac: 0.22, freq1: 2.6, freq2: 5.4, phase: 0.5,
+                topColor: rgba(0.56, 0.62, 0.61, 0.34), bottomColor: rgba(0.91, 0.88, 0.80, 0.08), rimColor: rgba(0.42, 0.48, 0.47, 0.22)
+            )
+            drawMountainRange(
+                baseYFrac: 0.83, ampFrac: 0.20, freq1: 3.2, freq2: 6.8, phase: 2.1,
+                topColor: rgba(0.38, 0.45, 0.45, 0.44), bottomColor: rgba(0.86, 0.82, 0.72, 0.14), rimColor: rgba(0.76, 0.62, 0.34, 0.30)
+            )
+            drawMountainRange(
+                baseYFrac: 0.92, ampFrac: 0.15, freq1: 2.4, freq2: 5.1, phase: 4.0,
+                topColor: rgba(0.24, 0.31, 0.32, 0.54), bottomColor: rgba(0.84, 0.79, 0.67, 0.25), rimColor: rgba(0.78, 0.64, 0.36, 0.28)
+            )
+        } else {
+            // Far celadon mist peaks
+            drawMountainRange(
+                baseYFrac: 0.74, ampFrac: 0.22, freq1: 2.6, freq2: 5.4, phase: 0.5,
+                topColor: rgba(0.49, 0.68, 0.64, 0.36), bottomColor: rgba(0.93, 0.90, 0.80, 0.08), rimColor: rgba(0.76, 0.63, 0.34, 0.26)
+            )
+            // Mid malachite-teal mineral ridges
+            drawMountainRange(
+                baseYFrac: 0.83, ampFrac: 0.20, freq1: 3.2, freq2: 6.8, phase: 2.1,
+                topColor: rgba(0.27, 0.49, 0.49, 0.52), bottomColor: rgba(0.86, 0.83, 0.71, 0.16), rimColor: rgba(0.82, 0.66, 0.32, 0.38)
+            )
+            // Near pine-jade foothills
+            drawMountainRange(
+                baseYFrac: 0.92, ampFrac: 0.15, freq1: 2.4, freq2: 5.1, phase: 4.0,
+                topColor: rgba(0.17, 0.36, 0.38, 0.62), bottomColor: rgba(0.84, 0.79, 0.65, 0.24), rimColor: rgba(0.84, 0.67, 0.34, 0.32)
+            )
         }
+
+        // 4. Soft Golden Valley Mist Wash across lower horizon
+        let mistColors: [CGColor] = isDarkShadow
+            ? [rgba(0.28, 0.18, 0.10, 0.0), rgba(0.28, 0.18, 0.10, 0.28), rgba(0.14, 0.09, 0.06, 0.0)]
+            : [rgba(0.96, 0.93, 0.84, 0.0), rgba(0.96, 0.93, 0.84, 0.58), rgba(0.92, 0.87, 0.74, 0.18)]
+        if let mistGrad = CGGradient(colorsSpace: colorSpace, colors: mistColors as CFArray, locations: [0.0, 0.52, 1.0]) {
+            ctx.drawLinearGradient(mistGrad, start: CGPoint(x: 0, y: h * 0.68), end: CGPoint(x: 0, y: h), options: [])
+        }
+
+        // 5. Delicate Antique-Gold Scroll Framing Border (画卷金边)
+        let inset = max(12, min(w, h) * 0.018)
+        let outerFrame = CGRect(x: inset, y: inset, width: w - inset * 2, height: h - inset * 2)
+        let innerFrame = outerFrame.insetBy(dx: 5, dy: 5)
+        let frameCol = isDarkShadow ? rgba(0.86, 0.66, 0.30, 0.30) : rgba(0.72, 0.55, 0.26, 0.34)
+        ctx.setStrokeColor(frameCol)
+        ctx.setLineWidth(1.2)
+        ctx.stroke(outerFrame)
+        ctx.setStrokeColor(isDarkShadow ? rgba(0.86, 0.66, 0.30, 0.18) : rgba(0.72, 0.55, 0.26, 0.18))
+        ctx.setLineWidth(0.75)
+        ctx.stroke(innerFrame)
+
+        // 6. Fibrous Xuan-Paper Grain Overlay across entire scroll
+        if let grain = XuanPaperTexture.sharedGrainImage {
+            ctx.saveGState()
+            ctx.setAlpha(isDarkShadow ? 0.26 : 0.42)
+            ctx.setBlendMode(isDarkShadow ? .softLight : .multiply)
+            let tileSide: CGFloat = 256
+            var ty: CGFloat = 0
+            while ty < h {
+                var tx: CGFloat = 0
+                while tx < w {
+                    ctx.draw(grain, in: CGRect(x: tx, y: ty, width: tileSide, height: tileSide))
+                    tx += tileSide
+                }
+                ty += tileSide
+            }
+            ctx.restoreGState()
+        }
+
+        return ctx.makeImage()
     }
 
     private func drawCosmicBackdrop(ctx: CGContext, width w: CGFloat, height h: CGFloat) {
+        let style = activeStorybookStyle
+        let darkScroll = isDarkShadowScroll(style)
         let targetSize = CGSize(width: max(1, floor(w)), height: max(1, floor(h)))
-        if let backdrop = cachedBackdropImage, cachedBackdropSize == targetSize {
+        if let backdrop = cachedBackdropImage, cachedBackdropSize == targetSize, cachedBackdropStyle == style {
             ctx.saveGState()
-            ctx.interpolationQuality = .none
+            ctx.interpolationQuality = .high
+            // Flip CTM back to bottom-up for CGImage drawing inside isFlipped NSView
+            ctx.translateBy(x: 0, y: h)
+            ctx.scaleBy(x: 1, y: -1)
             ctx.draw(backdrop, in: CGRect(x: 0, y: 0, width: w, height: h))
             ctx.restoreGState()
         } else {
             pregenerateBackdropIfNeeded(width: w, height: h)
-            ctx.setFillColor(NSColor(calibratedRed: 0.020, green: 0.028, blue: 0.080, alpha: 1.0).cgColor)
+            let fallback = darkScroll
+                ? NSColor(calibratedRed: 0.15, green: 0.10, blue: 0.07, alpha: 1.0)
+                : NSColor(calibratedRed: 0.94, green: 0.91, blue: 0.82, alpha: 1.0)
+            ctx.setFillColor(fallback.cgColor)
             ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
         }
 
-        // Dynamic cyclic celestial mood overlay (天象流转：玄夜星河 -> 紫微极光 -> 沧溟碧落 -> 朱雀绯霞)
-        let moodPalettes: [(CGFloat, CGFloat, CGFloat)] = [
-            (0.06, 0.14, 0.42),
-            (0.26, 0.10, 0.46),
-            (0.06, 0.30, 0.38),
-            (0.34, 0.14, 0.28)
-        ]
-        let moodPos = (worldTime * 0.065).truncatingRemainder(dividingBy: Double(moodPalettes.count))
-        let m0 = Int(floor(moodPos)) % moodPalettes.count
-        let m1 = (m0 + 1) % moodPalettes.count
-        let mFrac = CGFloat(moodPos - floor(moodPos))
-        let mr = moodPalettes[m0].0 + (moodPalettes[m1].0 - moodPalettes[m0].0) * mFrac
-        let mg = moodPalettes[m0].1 + (moodPalettes[m1].1 - moodPalettes[m0].1) * mFrac
-        let mb = moodPalettes[m0].2 + (moodPalettes[m1].2 - moodPalettes[m0].2) * mFrac
+        // Gentle drifting ink-gold atmospheric wash (四时气韵流转)
         let colorSpace = CGColorSpaceCreateDeviceRGB()
-        let moodColors = [
-            CGColor(colorSpace: colorSpace, components: [mr, mg, mb, 0.20])!,
-            CGColor(colorSpace: colorSpace, components: [mr * 0.5, mg * 0.5, mb * 0.5, 0.0])!
+        let tintCol: [CGFloat] = darkScroll
+            ? [0.88, 0.62, 0.24, 0.08]
+            : [0.30, 0.56, 0.52, 0.055]
+        let washColors = [
+            CGColor(colorSpace: colorSpace, components: tintCol)!,
+            CGColor(colorSpace: colorSpace, components: [tintCol[0], tintCol[1], tintCol[2], 0.0])!
         ] as CFArray
-        if let moodGrad = CGGradient(colorsSpace: colorSpace, colors: moodColors, locations: [0.0, 1.0]) {
-            let driftX = w * (0.5 + 0.18 * CGFloat(cos(worldTime * 0.18)))
-            let driftY = h * (0.48 + 0.14 * CGFloat(sin(worldTime * 0.14)))
-            ctx.drawRadialGradient(moodGrad, startCenter: CGPoint(x: driftX, y: driftY), startRadius: 10, endCenter: CGPoint(x: driftX, y: driftY), endRadius: max(w, h) * 0.65, options: [])
+        if let washGrad = CGGradient(colorsSpace: colorSpace, colors: washColors, locations: [0.0, 1.0]) {
+            let driftX = w * (0.5 + 0.16 * CGFloat(cos(worldTime * 0.14)))
+            let driftY = h * (0.44 + 0.10 * CGFloat(sin(worldTime * 0.11)))
+            ctx.drawRadialGradient(washGrad, startCenter: CGPoint(x: driftX, y: driftY), startRadius: 10, endCenter: CGPoint(x: driftX, y: driftY), endRadius: max(w, h) * 0.55, options: [])
         }
 
-        // Flowing Milky Way & Aurora ribbons (星汉极光带)
+        // Drifting Xuan-Paper Auspicious Clouds (流动宣纸祥云)
+        ctx.saveGState()
+        let cloudScaleBase = max(0.55, min(1.35, min(w, h) / 760.0))
+        let cloudDefs: [(x0: CGFloat, yFrac: CGFloat, speed: Double, scale: CGFloat, alpha: CGFloat)] = [
+            (0.14, 0.16, 4.8, 1.15, 0.72),
+            (0.46, 0.12, 3.2, 0.88, 0.58),
+            (0.80, 0.23, 4.1, 1.22, 0.76),
+            (0.24, 0.76, 5.4, 1.05, 0.64),
+            (0.74, 0.81, 3.9, 1.18, 0.68),
+            (0.52, 0.88, 4.6, 0.92, 0.54)
+        ]
+        for c in cloudDefs {
+            let span = w + 260
+            let rawX = (c.x0 * w + CGFloat(worldTime * c.speed)).truncatingRemainder(dividingBy: span)
+            let cx = rawX < -130 ? rawX + span : (rawX > w + 130 ? rawX - span : rawX)
+            let cy = c.yFrac * h + CGFloat(sin(worldTime * 0.35 + Double(c.x0) * 6.0)) * 5.0
+            StorybookPetRenderer.drawXuanCloud(
+                ctx,
+                cx: cx,
+                cy: cy,
+                scale: c.scale * cloudScaleBase,
+                style: style,
+                alpha: darkScroll ? c.alpha * 0.55 : c.alpha
+            )
+        }
+        ctx.restoreGState()
+
+        // Delicate horizontal golden scroll cloud-lines (工笔金线云丝)
         ctx.saveGState()
         ctx.setShouldAntialias(true)
         ctx.setLineCap(.round)
-        let ribbonConfigs: [(yBase: CGFloat, amp: CGFloat, freq: CGFloat, speed: Double, r: CGFloat, g: CGFloat, b: CGFloat)] = [
-            (0.32, 34, 2.2, 0.35, 0.34, 0.64, 1.00),
-            (0.52, 42, 1.8, 0.27, 0.54, 0.42, 0.96),
-            (0.70, 28, 2.5, 0.41, 0.24, 0.80, 0.82)
-        ]
-        for rc in ribbonConfigs {
+        let ribbonColor = darkScroll
+            ? NSColor(calibratedRed: 0.92, green: 0.70, blue: 0.32, alpha: 0.09)
+            : NSColor(calibratedRed: 0.74, green: 0.57, blue: 0.26, alpha: 0.11)
+        ctx.setStrokeColor(ribbonColor.cgColor)
+        ctx.setLineWidth(1.4)
+        for idx in 0..<3 {
+            let yBase = h * (0.24 + CGFloat(idx) * 0.27)
             let path = CGMutablePath()
-            let steps = 18
+            let steps = 20
             for sIdx in 0...steps {
                 let t = CGFloat(sIdx) / CGFloat(steps)
                 let px = t * w
-                let diagY = h * (rc.yBase + (0.5 - t) * 0.22)
-                let wave = sin(Double(t) * Double(rc.freq) * .pi * 2.0 + worldTime * rc.speed) * Double(rc.amp)
-                let pt = CGPoint(x: px, y: diagY + CGFloat(wave))
+                let wave = sin(Double(t) * .pi * 2.4 + worldTime * (0.24 + Double(idx) * 0.06) + Double(idx)) * 12.0
+                let pt = CGPoint(x: px, y: yBase + CGFloat(wave))
                 if sIdx == 0 { path.move(to: pt) } else { path.addLine(to: pt) }
             }
             ctx.addPath(path)
-            ctx.setStrokeColor(NSColor(calibratedRed: rc.r, green: rc.g, blue: rc.b, alpha: 0.045).cgColor)
-            ctx.setLineWidth(26)
-            ctx.strokePath()
-            ctx.addPath(path)
-            ctx.setStrokeColor(NSColor(calibratedRed: rc.r, green: rc.g, blue: rc.b, alpha: 0.065).cgColor)
-            ctx.setLineWidth(8)
             ctx.strokePath()
         }
         ctx.restoreGState()
 
-        // Multi-tier twinkling starfield with gentle parallax drift (crisp pixel stars + 4-point cross stars)
-        ctx.saveGState()
-        ctx.setShouldAntialias(false)
-        for s in stars {
-            let twinkle = 0.32 + 0.68 * (0.5 + 0.5 * sin(worldTime * (s.speed * 12.5) + s.phase))
-            let rawX = (s.xFrac * w + CGFloat(worldTime * s.speed * 22.0)).truncatingRemainder(dividingBy: max(1, w))
-            let sx = floor(rawX < 0 ? rawX + w : rawX)
-            let sy = floor(s.yFrac * h)
-            ctx.setFillColor(s.tint.withAlphaComponent(CGFloat(twinkle)).cgColor)
-            ctx.fill(CGRect(x: sx, y: sy, width: s.size, height: s.size))
-            if s.isCross && twinkle > 0.62 {
-                ctx.setFillColor(s.tint.withAlphaComponent(CGFloat(twinkle * 0.55)).cgColor)
-                ctx.fill(CGRect(x: sx - s.size, y: sy + floor(s.size * 0.33), width: s.size * 3, height: 1))
-                ctx.fill(CGRect(x: sx + floor(s.size * 0.33), y: sy - s.size, width: 1, height: s.size * 3))
-            }
-        }
-        ctx.restoreGState()
-
-        // Luminous floating stardust fireflies (星尘流萤)
+        // Floating Gold-Leaf Dust Motes (浮金微尘 — replaces pixel stars & fireflies)
         if !fireflies.isEmpty {
             ctx.saveGState()
             ctx.setShouldAntialias(true)
+            let goldCore = darkScroll
+                ? NSColor(calibratedRed: 1.00, green: 0.84, blue: 0.44, alpha: 1.0)
+                : NSColor(calibratedRed: 0.80, green: 0.60, blue: 0.22, alpha: 1.0)
             for f in fireflies {
-                let pulse = 0.35 + 0.65 * (0.5 + 0.5 * sin(worldTime * 2.1 + f.phase))
+                let pulse = 0.28 + 0.72 * (0.5 + 0.5 * sin(worldTime * 1.9 + f.phase))
                 let fx = f.xFrac * w
                 let fy = f.yFrac * h
-                let glowR = f.radius * 3.0
-                ctx.setFillColor(f.tint.withAlphaComponent(CGFloat(pulse * 0.16)).cgColor)
+                let glowR = f.radius * 2.6
+                ctx.setFillColor(goldCore.withAlphaComponent(CGFloat(pulse * (darkScroll ? 0.22 : 0.16))).cgColor)
                 ctx.fillEllipse(in: CGRect(x: fx - glowR, y: fy - glowR, width: glowR * 2, height: glowR * 2))
-                ctx.setFillColor(f.tint.withAlphaComponent(CGFloat(pulse * 0.85)).cgColor)
+                ctx.setFillColor(goldCore.withAlphaComponent(CGFloat(pulse * (darkScroll ? 0.82 : 0.62))).cgColor)
                 ctx.fillEllipse(in: CGRect(x: fx - f.radius * 0.5, y: fy - f.radius * 0.5, width: f.radius, height: f.radius))
             }
             ctx.restoreGState()
         }
 
-        // Shooting stars (流星划空)
+        // Graceful Golden Brush Comets (流金星迹)
         if !shootingStars.isEmpty {
             ctx.saveGState()
             ctx.setShouldAntialias(true)
+            ctx.setLineCap(.round)
+            let cometCol = darkScroll
+                ? NSColor(calibratedRed: 1.0, green: 0.86, blue: 0.48, alpha: 1.0)
+                : NSColor(calibratedRed: 0.78, green: 0.56, blue: 0.20, alpha: 1.0)
             for m in shootingStars {
                 let alpha = CGFloat(max(0, min(1, m.life / m.maxLife)))
                 let tailX = m.x - m.vx * 5.2
                 let tailY = m.y - m.vy * 5.2
-                ctx.setStrokeColor(NSColor(calibratedRed: 0.85, green: 0.94, blue: 1.0, alpha: alpha * 0.78).cgColor)
-                ctx.setLineWidth(2.0)
+                ctx.setStrokeColor(cometCol.withAlphaComponent(alpha * 0.70).cgColor)
+                ctx.setLineWidth(1.8)
                 ctx.beginPath()
                 ctx.move(to: CGPoint(x: tailX, y: tailY))
                 ctx.addLine(to: CGPoint(x: m.x, y: m.y))
                 ctx.strokePath()
-                ctx.setFillColor(NSColor.white.withAlphaComponent(alpha).cgColor)
-                ctx.fillEllipse(in: CGRect(x: m.x - 2, y: m.y - 2, width: 4, height: 4))
+                ctx.setFillColor(NSColor(calibratedRed: 1.0, green: 0.95, blue: 0.78, alpha: alpha).cgColor)
+                ctx.fillEllipse(in: CGRect(x: m.x - 2.2, y: m.y - 2.2, width: 4.4, height: 4.4))
             }
             ctx.restoreGState()
         }
@@ -1846,10 +2025,22 @@ final class PixelPetWorldCanvasView: NSView {
         let coreR = outerR * 0.25
         guard outerR > 90 else { return }
 
+        let style = activeStorybookStyle
+        let darkScroll = isDarkShadowScroll(style)
         let rotation = worldTime * 0.0056
         let zodiacOrder = PixelPetTheme.allCases
 
-        // Determine which zodiac sectors are currently resonating (in signatureE, befriending, or 三合/六合 link)
+        let inkLine = darkScroll
+            ? NSColor(calibratedRed: 0.90, green: 0.74, blue: 0.42, alpha: 0.24)
+            : NSColor(calibratedRed: 0.16, green: 0.30, blue: 0.32, alpha: 0.20)
+        let goldDash = darkScroll
+            ? NSColor(calibratedRed: 0.96, green: 0.78, blue: 0.38, alpha: 0.32)
+            : NSColor(calibratedRed: 0.72, green: 0.54, blue: 0.22, alpha: 0.34)
+        let octLine = darkScroll
+            ? NSColor(calibratedRed: 0.92, green: 0.76, blue: 0.40, alpha: 0.28)
+            : NSColor(calibratedRed: 0.68, green: 0.50, blue: 0.20, alpha: 0.30)
+
+        // Determine which zodiac sectors are currently resonating
         var activeResonance = absorbedThemes
         for a in actors {
             if a.petMotion.posture == .signatureE {
@@ -1878,37 +2069,45 @@ final class PixelPetWorldCanvasView: NSView {
         ctx.saveGState()
         ctx.setShouldAntialias(true)
 
+        // Subtle parchment medallion wash inside astrolabe
+        let discFill = darkScroll
+            ? NSColor(calibratedRed: 0.16, green: 0.11, blue: 0.07, alpha: 0.24)
+            : NSColor(calibratedRed: 0.98, green: 0.95, blue: 0.87, alpha: 0.32)
+        ctx.setFillColor(discFill.cgColor)
+        ctx.fillEllipse(in: CGRect(x: cx - outerR, y: cy - outerR, width: outerR * 2, height: outerR * 2))
+
         // Concentric celestial ecliptic & equatorial rings (黄道圈 / 赤道圈)
-        ctx.setStrokeColor(NSColor(calibratedRed: 0.74, green: 0.82, blue: 1.0, alpha: 0.12).cgColor)
-        ctx.setLineWidth(1.0)
+        ctx.setStrokeColor(inkLine.cgColor)
+        ctx.setLineWidth(1.15)
         ctx.strokeEllipse(in: CGRect(x: cx - outerR, y: cy - outerR, width: outerR * 2, height: outerR * 2))
         ctx.strokeEllipse(in: CGRect(x: cx - innerR, y: cy - innerR, width: innerR * 2, height: innerR * 2))
 
-        // Four Symbols outer quadrant arcs (四象星域：玄武/青龙/朱雀/白虎)
+        // Four Symbols outer quadrant mineral arcs (四象星域：玄武/青龙/朱雀/白虎)
         let fourSymbols: [(start: Double, end: Double, color: NSColor)] = [
-            (-.pi * 0.75, -.pi * 0.25, NSColor(calibratedRed: 0.36, green: 0.70, blue: 1.00, alpha: 0.22)),
-            (-.pi * 0.25,  .pi * 0.25, NSColor(calibratedRed: 0.36, green: 0.92, blue: 0.68, alpha: 0.22)),
-            ( .pi * 0.25,  .pi * 0.75, NSColor(calibratedRed: 1.00, green: 0.56, blue: 0.40, alpha: 0.22)),
-            ( .pi * 0.75,  .pi * 1.25, NSColor(calibratedRed: 0.90, green: 0.94, blue: 1.00, alpha: 0.22))
+            (-.pi * 0.75, -.pi * 0.25, NSColor(calibratedRed: 0.18, green: 0.42, blue: 0.56, alpha: 0.42)),
+            (-.pi * 0.25,  .pi * 0.25, NSColor(calibratedRed: 0.18, green: 0.50, blue: 0.42, alpha: 0.42)),
+            ( .pi * 0.25,  .pi * 0.75, NSColor(calibratedRed: 0.76, green: 0.30, blue: 0.22, alpha: 0.42)),
+            ( .pi * 0.75,  .pi * 1.25, NSColor(calibratedRed: 0.68, green: 0.52, blue: 0.24, alpha: 0.42))
         ]
         let quadR = outerR * 1.028
         for q in fourSymbols {
             ctx.setStrokeColor(q.color.cgColor)
-            ctx.setLineWidth(1.8)
+            ctx.setLineWidth(2.0)
             ctx.beginPath()
             ctx.addArc(center: CGPoint(x: cx, y: cy), radius: quadR, startAngle: CGFloat(rotation + q.start + 0.04), endAngle: CGFloat(rotation + q.end - 0.04), clockwise: false)
             ctx.strokePath()
         }
 
         ctx.saveGState()
-        ctx.setLineDash(phase: CGFloat(worldTime * 2.5), lengths: [4, 6])
-        ctx.setStrokeColor(NSColor(calibratedRed: 0.98, green: 0.84, blue: 0.48, alpha: 0.14).cgColor)
+        ctx.setLineDash(phase: CGFloat(worldTime * 2.5), lengths: [5, 6])
+        ctx.setStrokeColor(goldDash.cgColor)
+        ctx.setLineWidth(1.0)
         ctx.strokeEllipse(in: CGRect(x: cx - coreR, y: cy - coreR, width: coreR * 2, height: coreR * 2))
         let midR = (outerR + innerR) * 0.5
         ctx.strokeEllipse(in: CGRect(x: cx - midR, y: cy - midR, width: midR * 2, height: midR * 2))
         ctx.restoreGState()
 
-        // --- 1. Central Black Hole Singularity · Taiji Event Horizon · Pixel Accretion Disk ---
+        // --- 1. Central Gongbi Ink-Gold Taiji Astrolabe Core (水墨太极归墟星核) ---
         let hasRipplePulse = (!baguaRipples.isEmpty ? 0.8 : 0.0) + blackHoleAbsorptionPulse
         drawBlackHoleSingularity(
             ctx: ctx,
@@ -1924,8 +2123,8 @@ final class PixelPetWorldCanvasView: NSView {
 
         // --- 2. Later-Heaven Bagua Octagonal Compass (后天八卦阵盘) ---
         let octR = innerR * 0.95
-        ctx.setStrokeColor(NSColor(calibratedRed: 0.86, green: 0.78, blue: 0.56, alpha: 0.16).cgColor)
-        ctx.setLineWidth(0.95)
+        ctx.setStrokeColor(octLine.cgColor)
+        ctx.setLineWidth(1.05)
         ctx.beginPath()
         for v in 0..<8 {
             let va = rotation + (Double(v) / 8.0) * (.pi * 2.0) - .pi * 0.5 + (.pi / 8.0)
@@ -1938,7 +2137,7 @@ final class PixelPetWorldCanvasView: NSView {
         let yaoCenterR = (coreR * 1.15 + innerR * 0.86) * 0.5
         let yaoSpacing = max(3.6, (innerR - coreR) * 0.11)
         let yaoHalfW = max(7.0, outerR * 0.044)
-        let yaoThick = max(1.6, outerR * 0.0085)
+        let yaoThick = max(1.8, outerR * 0.0085)
         for trigram in BaguaTrigram.allCases {
             let trigramAngle = rotation + (trigram.branchSectorCenter / 12.0) * (.pi * 2.0) - .pi * 0.5
             let isActive = activeBagua.contains(trigram)
@@ -1947,10 +2146,11 @@ final class PixelPetWorldCanvasView: NSView {
             let ny = CGFloat(sin(trigramAngle))
             let tx = -ny
             let ty = nx
+            let mTint = mineralTint(trigram.tint, darkScroll: darkScroll)
 
             if isActive {
                 let rayAlpha: CGFloat = isCurrentShichen ? 0.16 : 0.24
-                ctx.setStrokeColor(trigram.tint.withAlphaComponent(rayAlpha).cgColor)
+                ctx.setStrokeColor(mTint.withAlphaComponent(rayAlpha).cgColor)
                 ctx.setLineWidth(isCurrentShichen ? 1.4 : 2.0)
                 ctx.beginPath()
                 ctx.move(to: CGPoint(x: cx + nx * (coreR * 1.05), y: cy + ny * (coreR * 1.05)))
@@ -1959,8 +2159,10 @@ final class PixelPetWorldCanvasView: NSView {
             }
 
             let barColor = isActive
-                ? trigram.tint.withAlphaComponent(0.75)
-                : NSColor(calibratedRed: 0.76, green: 0.84, blue: 1.0, alpha: 0.26)
+                ? mTint.withAlphaComponent(0.82)
+                : (darkScroll
+                    ? NSColor(calibratedRed: 0.88, green: 0.74, blue: 0.44, alpha: 0.34)
+                    : NSColor(calibratedRed: 0.18, green: 0.32, blue: 0.34, alpha: 0.34))
             ctx.setStrokeColor(barColor.cgColor)
             ctx.setLineWidth(yaoThick)
             ctx.setLineCap(.round)
@@ -1991,14 +2193,14 @@ final class PixelPetWorldCanvasView: NSView {
             }
         }
 
-        // --- 3. 12 Earthly Branches sectors + mini 28-Mansion constellation asterisms ---
+        // --- 3. 12 Earthly Branches sectors + 28-Mansion constellation asterisms ---
         for (idx, theme) in zodiacOrder.enumerated() {
             let baseAngle = rotation + (Double(idx) / 12.0) * (.pi * 2.0) - .pi * 0.5
             let boundaryAngle = baseAngle - (.pi / 12.0)
 
             // Radial sector divider line
-            ctx.setStrokeColor(NSColor(calibratedRed: 0.72, green: 0.80, blue: 1.0, alpha: 0.08).cgColor)
-            ctx.setLineWidth(0.8)
+            ctx.setStrokeColor(inkLine.withAlphaComponent(0.14).cgColor)
+            ctx.setLineWidth(0.85)
             ctx.beginPath()
             ctx.move(to: CGPoint(x: cx + CGFloat(cos(boundaryAngle)) * innerR, y: cy + CGFloat(sin(boundaryAngle)) * innerR))
             ctx.addLine(to: CGPoint(x: cx + CGFloat(cos(boundaryAngle)) * outerR, y: cy + CGFloat(sin(boundaryAngle)) * outerR))
@@ -2006,16 +2208,25 @@ final class PixelPetWorldCanvasView: NSView {
 
             let isAbsorbed = absorbedThemes.contains(theme)
             let isResonating = activeResonance.contains(theme)
-            let starLineColor = isAbsorbed
-                ? theme.baguaTrigram.tint.withAlphaComponent(0.95)
-                : (isResonating
-                    ? NSColor(calibratedRed: 1.0, green: 0.86, blue: 0.42, alpha: 0.60)
-                    : NSColor(calibratedRed: 0.66, green: 0.82, blue: 1.0, alpha: 0.24))
-            let starDotColor = isAbsorbed
-                ? NSColor(calibratedRed: 1.0, green: 0.98, blue: 0.80, alpha: 1.0)
-                : (isResonating
-                    ? NSColor(calibratedRed: 1.0, green: 0.94, blue: 0.68, alpha: 0.92)
-                    : NSColor(calibratedRed: 0.84, green: 0.92, blue: 1.0, alpha: 0.52))
+            let mTint = mineralTint(theme.baguaTrigram.tint, darkScroll: darkScroll)
+            let starLineColor: NSColor
+            let starDotColor: NSColor
+            if isAbsorbed {
+                starLineColor = NSColor(calibratedRed: 0.76, green: 0.28, blue: 0.20, alpha: 0.88)
+                starDotColor = NSColor(calibratedRed: 0.84, green: 0.62, blue: 0.22, alpha: 1.0)
+            } else if isResonating {
+                starLineColor = darkScroll
+                    ? NSColor(calibratedRed: 0.98, green: 0.82, blue: 0.40, alpha: 0.72)
+                    : NSColor(calibratedRed: 0.72, green: 0.50, blue: 0.16, alpha: 0.65)
+                starDotColor = NSColor(calibratedRed: 0.76, green: 0.28, blue: 0.20, alpha: 0.90)
+            } else {
+                starLineColor = darkScroll
+                    ? NSColor(calibratedRed: 0.88, green: 0.74, blue: 0.44, alpha: 0.28)
+                    : NSColor(calibratedRed: 0.18, green: 0.34, blue: 0.36, alpha: 0.26)
+                starDotColor = darkScroll
+                    ? NSColor(calibratedRed: 0.96, green: 0.84, blue: 0.54, alpha: 0.58)
+                    : NSColor(calibratedRed: 0.66, green: 0.48, blue: 0.20, alpha: 0.58)
+            }
 
             let asterism = Self.mansionAsterism(for: theme)
             let starPts: [CGPoint] = asterism.stars.map { (dAng, rFactor) in
@@ -2026,43 +2237,30 @@ final class PixelPetWorldCanvasView: NSView {
 
             if isAbsorbed {
                 let mCenter = CGPoint(x: cx + CGFloat(cos(baseAngle)) * (outerR * 0.82), y: cy + CGFloat(sin(baseAngle)) * (outerR * 0.82))
-                let pulseGlow = CGFloat(0.20 + 0.10 * sin(worldTime * 4.5 + Double(idx)))
-                ctx.setFillColor(theme.baguaTrigram.tint.withAlphaComponent(pulseGlow).cgColor)
-                ctx.fillEllipse(in: CGRect(x: mCenter.x - 34, y: mCenter.y - 34, width: 68, height: 68))
+                let pulseGlow = CGFloat(0.18 + 0.08 * sin(worldTime * 4.5 + Double(idx)))
+                ctx.setFillColor(mTint.withAlphaComponent(pulseGlow).cgColor)
+                ctx.fillEllipse(in: CGRect(x: mCenter.x - 32, y: mCenter.y - 32, width: 64, height: 64))
+            }
 
-                ctx.saveGState()
-                ctx.setShouldAntialias(false)
-                ctx.setFillColor(starLineColor.cgColor)
-                for (s0, s1) in asterism.edges {
-                    guard starPts.indices.contains(s0), starPts.indices.contains(s1) else { continue }
-                    drawPixelSteppedLine(ctx: ctx, from: starPts[s0], to: starPts[s1], step: 2)
-                }
-                for (starIdx, p) in starPts.enumerated() {
-                    let px = floor(p.x / 2) * 2
-                    let py = floor(p.y / 2) * 2
-                    let arm: CGFloat = (starIdx == 0) ? 6 : 4
-                    ctx.setFillColor(theme.baguaTrigram.tint.withAlphaComponent(0.85).cgColor)
-                    ctx.fill(CGRect(x: px - arm, y: py, width: arm * 2 + 2, height: 2))
-                    ctx.fill(CGRect(x: px, y: py - arm, width: 2, height: arm * 2 + 2))
-                    ctx.setFillColor(starDotColor.cgColor)
-                    ctx.fill(CGRect(x: px - 2, y: py - 2, width: 6, height: 6))
-                }
-                ctx.restoreGState()
-            } else {
-                ctx.setStrokeColor(starLineColor.cgColor)
-                ctx.setLineWidth(isResonating ? 1.25 : 0.80)
-                ctx.beginPath()
-                for (s0, s1) in asterism.edges {
-                    guard starPts.indices.contains(s0), starPts.indices.contains(s1) else { continue }
-                    ctx.move(to: starPts[s0])
-                    ctx.addLine(to: starPts[s1])
-                }
-                ctx.strokePath()
+            ctx.setStrokeColor(starLineColor.cgColor)
+            ctx.setLineWidth(isAbsorbed ? 1.8 : (isResonating ? 1.3 : 0.85))
+            ctx.beginPath()
+            for (s0, s1) in asterism.edges {
+                guard starPts.indices.contains(s0), starPts.indices.contains(s1) else { continue }
+                ctx.move(to: starPts[s0])
+                ctx.addLine(to: starPts[s1])
+            }
+            ctx.strokePath()
+
+            for (starIdx, p) in starPts.enumerated() {
+                let isPrimaryStar = (starIdx == 0)
+                let dotR: CGFloat = isAbsorbed ? (isPrimaryStar ? 3.4 : 2.5) : (isResonating ? (isPrimaryStar ? 2.8 : 2.1) : (isPrimaryStar ? 2.1 : 1.5))
                 ctx.setFillColor(starDotColor.cgColor)
-                for (starIdx, p) in starPts.enumerated() {
-                    let isPrimaryStar = (starIdx == 0)
-                    let dotR: CGFloat = isResonating ? (isPrimaryStar ? 2.6 : 2.0) : (isPrimaryStar ? 2.0 : 1.4)
-                    ctx.fillEllipse(in: CGRect(x: p.x - dotR, y: p.y - dotR, width: dotR * 2, height: dotR * 2))
+                ctx.fillEllipse(in: CGRect(x: p.x - dotR, y: p.y - dotR, width: dotR * 2, height: dotR * 2))
+                if isAbsorbed && isPrimaryStar {
+                    ctx.setStrokeColor(starDotColor.withAlphaComponent(0.65).cgColor)
+                    ctx.setLineWidth(1.0)
+                    ctx.strokeEllipse(in: CGRect(x: p.x - dotR * 2.0, y: p.y - dotR * 2.0, width: dotR * 4.0, height: dotR * 4.0))
                 }
             }
 
@@ -2078,8 +2276,8 @@ final class PixelPetWorldCanvasView: NSView {
         ctx.restoreGState()
     }
 
-    /// Renders a pixel-art relativistic Black Hole Singularity with a Shadow Taiji event horizon,
-    /// blazing photon ring, upper/lower gravitationally lensed Einstein halos, and a tilted Keplerian accretion disk.
+    /// Renders a smooth Gongbi Ink-Wash & Antique-Gold Taiji Celestial Core (水墨太极归墟星核),
+    /// expanding into swirling golden ink-wash vortex ribbons during cosmic singularity phases.
     private func drawBlackHoleSingularity(
         ctx: CGContext,
         cx: CGFloat,
@@ -2091,231 +2289,119 @@ final class PixelPetWorldCanvasView: NSView {
         gravity: Double = 0.0,
         isConverging: Bool = false
     ) {
-        let previewScale: CGFloat = isPreview ? max(0.35, min(1.0, bounds.width / 1280.0)) : 1.0
-        let dynamicPx: CGFloat = 3.0 + min(4.0, max(0.0, scaleFactor - 1.0) * 0.90)
-        let px: CGFloat = max(1.5, floor(dynamicPx * previewScale))
-        let bhR = coreR * 0.72 * scaleFactor
-        let cosT = CGFloat(cos(tilt))
-        let sinT = CGFloat(sin(tilt))
-        let diskYScale: CGFloat = 0.24
-        let swirlBoost: Double = 1.0 + gravity * 2.2
+        let darkScroll = isDarkShadowScroll(activeStorybookStyle)
+        let r = coreR * 0.66 * scaleFactor
+        guard r > 4 else { return }
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
 
-        @inline(__always)
-        func snap(_ v: CGFloat) -> CGFloat { floor(v / px) * px }
-
-        @inline(__always)
-        func plasmaColor(heat: Double, doppler: Double, alpha: Double) -> CGColor {
-            let h = max(0.0, min(1.0, heat + doppler * 0.18))
-            let r: CGFloat
-            let g: CGFloat
-            let b: CGFloat
-            if h > 0.80 {
-                r = 1.00; g = 0.96; b = 0.84
-            } else if h > 0.58 {
-                r = 1.00; g = 0.82; b = 0.40
-            } else if h > 0.36 {
-                r = 0.98; g = 0.52; b = 0.14
-            } else if h > 0.18 {
-                r = 0.82; g = 0.20; b = 0.18
-            } else {
-                r = 0.48; g = 0.12; b = 0.34
-            }
-            return NSColor(calibratedRed: r, green: g, blue: b, alpha: CGFloat(max(0.0, min(1.0, alpha)))).cgColor
-        }
-
-        ctx.saveGState()
-        ctx.setShouldAntialias(false)
-
-        let haloSteps = Int(144 + min(116.0, max(0.0, Double(scaleFactor - 1.0)) * 26.0))
-        let diskSteps = Int(168 + min(132.0, max(0.0, Double(scaleFactor - 1.0)) * 30.0))
-
-        // 1. Upper & Lower Gravitationally Lensed Einstein Halos (dense, continuous pixel-art plasma arches)
-        let lensedBands: [(rMul: CGFloat, heat: Double, speed: Double, freq: Double, alpha: Double)] = [
-            (1.56, 0.20, 0.9, 5.0, 0.36),
-            (1.40, 0.38, 1.3, 4.0, 0.54),
-            (1.26, 0.58, 1.8, 3.0, 0.74),
-            (1.14, 0.80, 2.4, 4.0, 0.90),
-            (1.04, 0.96, 3.0, 2.0, 0.98)
-        ]
-        for band in lensedBands {
-            let rr = bhR * band.rMul
-            for s in 0..<haloSteps {
-                let a = (Double(s) / Double(haloSteps)) * (.pi * 2.0)
-                let verticalWeight = abs(sin(a))
-                guard verticalWeight > 0.12 else { continue }
-                let swirl = 0.68 + 0.32 * sin(a * band.freq - worldTime * band.speed * swirlBoost + Double(band.rMul) * 4.0)
-                let doppler = -cos(a) * 0.72
-                let lx = CGFloat(cos(a)) * rr
-                let ly = CGFloat(sin(a)) * rr * (sin(a) < 0 ? 0.96 : 0.88)
-                let rx = cx + lx * cosT - ly * sinT
-                let ry = cy + lx * sinT + ly * cosT
-                let blockAlpha = band.alpha * (0.50 + 0.50 * verticalWeight) * swirl
-                ctx.setFillColor(plasmaColor(heat: band.heat, doppler: doppler, alpha: blockAlpha))
-                ctx.fill(CGRect(x: snap(rx), y: snap(ry), width: px, height: px))
-            }
-        }
-
-        // 2. Tilted Keplerian Accretion Disk — Back Half (behind event horizon)
-        let diskRings: [(rMul: CGFloat, heat: Double, speed: Double, freq: Double, alpha: Double)] = [
-            (2.80, 0.10, 0.45, 6.0, 0.30),
-            (2.50, 0.20, 0.60, 5.0, 0.44),
-            (2.22, 0.32, 0.78, 5.0, 0.58),
-            (1.96, 0.46, 1.00, 4.0, 0.72),
-            (1.72, 0.60, 1.30, 4.0, 0.84),
-            (1.50, 0.74, 1.70, 3.0, 0.92),
-            (1.30, 0.86, 2.20, 3.0, 0.96),
-            (1.13, 0.97, 2.85, 2.0, 1.00)
-        ]
-
-        for ring in diskRings {
-            let rr = bhR * ring.rMul
-            for s in 0..<diskSteps {
-                let a = (Double(s) / Double(diskSteps)) * (.pi * 2.0)
-                guard sin(a) < 0.0 else { continue }
-                let swirl = 0.66 + 0.34 * sin(a * ring.freq - worldTime * ring.speed * swirlBoost + Double(ring.rMul) * 5.0)
-                let doppler = -cos(a)
-                let lx = CGFloat(cos(a)) * rr
-                let ly = CGFloat(sin(a)) * rr * diskYScale
-                let rx = cx + lx * cosT - ly * sinT
-                let ry = cy + lx * sinT + ly * cosT
-                ctx.setFillColor(plasmaColor(heat: ring.heat, doppler: doppler, alpha: ring.alpha * swirl))
-                ctx.fill(CGRect(x: snap(rx), y: snap(ry), width: px, height: px))
-            }
-        }
-
-        // 3. Event Horizon Shadow + Shadow Taiji Singularity Core (黑洞视界 × 归墟太极)
         ctx.saveGState()
         ctx.setShouldAntialias(true)
-        ctx.setFillColor(NSColor(calibratedRed: 0.010, green: 0.012, blue: 0.032, alpha: 0.98).cgColor)
-        ctx.fillEllipse(in: CGRect(x: cx - bhR, y: cy - bhR, width: bhR * 2, height: bhR * 2))
 
-        // Rotating Shadow Taiji inside the Event Horizon (spins faster as gravity rises)
-        let taijiR = bhR * 0.88
-        let taijiRot = -worldTime * (0.16 + gravity * 1.45)
+        // 1. Outer soft ink-gold aura halo
+        let haloR = r * (1.85 + CGFloat(min(0.6, pulse * 0.2 + gravity * 0.35)))
+        let haloColors: [CGColor] = darkScroll
+            ? [
+                CGColor(colorSpace: colorSpace, components: [0.94, 0.72, 0.30, 0.28])!,
+                CGColor(colorSpace: colorSpace, components: [0.76, 0.36, 0.16, 0.10])!,
+                CGColor(colorSpace: colorSpace, components: [0.76, 0.36, 0.16, 0.0])!
+            ]
+            : [
+                CGColor(colorSpace: colorSpace, components: [0.78, 0.60, 0.26, 0.24])!,
+                CGColor(colorSpace: colorSpace, components: [0.18, 0.36, 0.38, 0.10])!,
+                CGColor(colorSpace: colorSpace, components: [0.18, 0.36, 0.38, 0.0])!
+            ]
+        if let hGrad = CGGradient(colorsSpace: colorSpace, colors: haloColors as CFArray, locations: [0.0, 0.52, 1.0]) {
+            ctx.drawRadialGradient(hGrad, startCenter: CGPoint(x: cx, y: cy), startRadius: r * 0.5, endCenter: CGPoint(x: cx, y: cy), endRadius: haloR, options: [])
+        }
+
+        // 2. Rotating Antique-Gold & Pine-Ink Taiji Medallion (工笔太极阴阳鱼)
         ctx.saveGState()
         ctx.translateBy(x: cx, y: cy)
-        ctx.rotate(by: CGFloat(taijiRot))
-        ctx.setFillColor(NSColor(calibratedRed: 0.13, green: 0.18, blue: 0.40, alpha: 0.60).cgColor)
-        ctx.beginPath()
-        ctx.addArc(center: .zero, radius: taijiR, startAngle: -.pi * 0.5, endAngle: .pi * 0.5, clockwise: false)
-        ctx.addArc(center: CGPoint(x: 0, y: taijiR * 0.5), radius: taijiR * 0.5, startAngle: .pi * 0.5, endAngle: -.pi * 0.5, clockwise: true)
-        ctx.addArc(center: CGPoint(x: 0, y: -taijiR * 0.5), radius: taijiR * 0.5, startAngle: .pi * 0.5, endAngle: -.pi * 0.5, clockwise: false)
-        ctx.closePath()
+        ctx.rotate(by: CGFloat(tilt + worldTime * (0.28 + gravity * 1.4)))
+
+        let yangFill = darkScroll
+            ? NSColor(calibratedRed: 0.94, green: 0.86, blue: 0.68, alpha: 0.92).cgColor
+            : NSColor(calibratedRed: 0.97, green: 0.94, blue: 0.85, alpha: 0.94).cgColor
+        let yinFill = darkScroll
+            ? NSColor(calibratedRed: 0.14, green: 0.22, blue: 0.24, alpha: 0.94).cgColor
+            : NSColor(calibratedRed: 0.16, green: 0.31, blue: 0.33, alpha: 0.88).cgColor
+        let goldRim = NSColor(calibratedRed: 0.78, green: 0.58, blue: 0.24, alpha: 0.92).cgColor
+
+        // Outer circle base (Yang half)
+        ctx.setFillColor(yangFill)
+        ctx.fillEllipse(in: CGRect(x: -r, y: -r, width: r * 2, height: r * 2))
+
+        // Yin S-curve half
+        let yinPath = CGMutablePath()
+        yinPath.addArc(center: .zero, radius: r, startAngle: -.pi * 0.5, endAngle: .pi * 0.5, clockwise: false)
+        yinPath.addArc(center: CGPoint(x: 0, y: r * 0.5), radius: r * 0.5, startAngle: .pi * 0.5, endAngle: -.pi * 0.5, clockwise: true)
+        yinPath.addArc(center: CGPoint(x: 0, y: -r * 0.5), radius: r * 0.5, startAngle: .pi * 0.5, endAngle: -.pi * 0.5, clockwise: false)
+        yinPath.closeSubpath()
+        ctx.addPath(yinPath)
+        ctx.setFillColor(yinFill)
         ctx.fillPath()
-        let eyeR = max(2.2, taijiR * 0.13)
-        ctx.setFillColor(NSColor(calibratedRed: 1.00, green: 0.86, blue: 0.50, alpha: 0.55).cgColor)
-        ctx.fillEllipse(in: CGRect(x: -eyeR, y: taijiR * 0.5 - eyeR, width: eyeR * 2, height: eyeR * 2))
-        ctx.setFillColor(NSColor(calibratedRed: 0.32, green: 0.64, blue: 0.98, alpha: 0.58).cgColor)
-        ctx.fillEllipse(in: CGRect(x: -eyeR, y: -taijiR * 0.5 - eyeR, width: eyeR * 2, height: eyeR * 2))
+
+        // Yin & Yang eyes
+        let eyeR = r * 0.15
+        ctx.setFillColor(yangFill)
+        ctx.fillEllipse(in: CGRect(x: -eyeR, y: -r * 0.5 - eyeR, width: eyeR * 2, height: eyeR * 2))
+        ctx.setFillColor(yinFill)
+        ctx.fillEllipse(in: CGRect(x: -eyeR, y: r * 0.5 - eyeR, width: eyeR * 2, height: eyeR * 2))
+
+        // Double antique-gold astrolabe rim
+        ctx.setStrokeColor(goldRim)
+        ctx.setLineWidth(max(1.5, r * 0.045))
+        ctx.strokeEllipse(in: CGRect(x: -r, y: -r, width: r * 2, height: r * 2))
+
+        let outerRingR = r * 1.14
+        ctx.setStrokeColor(NSColor(calibratedRed: 0.78, green: 0.58, blue: 0.24, alpha: 0.55).cgColor)
+        ctx.setLineWidth(1.1)
+        ctx.strokeEllipse(in: CGRect(x: -outerRingR, y: -outerRingR, width: outerRingR * 2, height: outerRingR * 2))
+
+        // 12 compass tick marks around outer ring
+        for t in 0..<12 {
+            let a = (Double(t) / 12.0) * (.pi * 2.0)
+            let p0 = CGPoint(x: CGFloat(cos(a)) * (r * 1.06), y: CGFloat(sin(a)) * (r * 1.06))
+            let p1 = CGPoint(x: CGFloat(cos(a)) * (r * 1.22), y: CGFloat(sin(a)) * (r * 1.22))
+            ctx.beginPath()
+            ctx.move(to: p0)
+            ctx.addLine(to: p1)
+            ctx.strokePath()
+        }
+
         ctx.restoreGState()
-
-        // Razor-sharp Photon Ring (光子环)
-        let ringBreath = 0.78 + 0.14 * sin(worldTime * 2.6) + pulse * 0.15
-        ctx.setStrokeColor(NSColor(calibratedRed: 1.00, green: 0.96, blue: 0.82, alpha: CGFloat(min(1.0, ringBreath))).cgColor)
-        ctx.setLineWidth(max(1.8, px * 0.72))
-        ctx.strokeEllipse(in: CGRect(x: cx - bhR, y: cy - bhR, width: bhR * 2, height: bhR * 2))
-        ctx.restoreGState()
-
-        // 4. Tilted Keplerian Accretion Disk — Front Half (crosses IN FRONT of the Event Horizon!)
-        for ring in diskRings {
-            let rr = bhR * ring.rMul
-            for s in 0..<diskSteps {
-                let a = (Double(s) / Double(diskSteps)) * (.pi * 2.0)
-                guard sin(a) >= 0.0 else { continue }
-                let swirl = 0.68 + 0.32 * sin(a * ring.freq - worldTime * ring.speed * swirlBoost + Double(ring.rMul) * 5.0)
-                let doppler = -cos(a)
-                let lx = CGFloat(cos(a)) * rr
-                let ly = CGFloat(sin(a)) * rr * diskYScale
-                let rx = cx + lx * cosT - ly * sinT
-                let ry = cy + lx * sinT + ly * cosT
-                ctx.setFillColor(plasmaColor(heat: ring.heat, doppler: doppler, alpha: ring.alpha * swirl))
-                ctx.fill(CGRect(x: snap(rx), y: snap(ry), width: px, height: px))
-            }
-        }
-
-        // 5. Blazing Equatorial Photon Bridge across the Event Horizon front
-        let bridgeSteps = Int(80 + min(64.0, max(0.0, Double(scaleFactor - 1.0)) * 16.0))
-        for s in 0...bridgeSteps {
-            let u = (Double(s) / Double(bridgeSteps)) * 2.0 - 1.0
-            let lx = CGFloat(u) * bhR * 1.03
-            let ly = bhR * diskYScale * 0.48 * CGFloat(sqrt(max(0.0, 1.0 - u * u)))
-            let rx = cx + lx * cosT - ly * sinT
-            let ry = cy + lx * sinT + ly * cosT
-            let doppler = -u * 0.7
-            ctx.setFillColor(plasmaColor(heat: 0.92, doppler: doppler, alpha: 0.94))
-            ctx.fill(CGRect(x: snap(rx), y: snap(ry), width: px, height: px))
-        }
-
-        // 6. Gravitational Pull Vortex Pixel Streams
-        if gravity > 0.04 {
-            let streamCount = 16
-            let dotsPerStream = 8
-            for s in 0..<streamCount {
-                let baseAng = (Double(s) / Double(streamCount)) * (.pi * 2.0)
-                for d in 0..<dotsPerStream {
-                    let rawU = (Double(d) / Double(dotsPerStream) - worldTime * (0.55 + gravity * 1.05)).truncatingRemainder(dividingBy: 1.0)
-                    let u = rawU < 0 ? rawU + 1.0 : rawU
-                    let r = bhR * CGFloat(1.04 + u * (1.35 + gravity * 0.85))
-                    let ang = baseAng + (1.0 - u) * (2.0 + gravity * 1.4)
-                    let sx = cx + CGFloat(cos(ang)) * r
-                    let sy = cy + CGFloat(sin(ang)) * r * 0.85
-                    let alpha = gravity * (1.0 - u * 0.60) * 0.82
-                    ctx.setFillColor(plasmaColor(heat: 1.0 - u * 0.72, doppler: 0.2, alpha: alpha))
-                    ctx.fill(CGRect(x: snap(sx), y: snap(sy), width: px, height: px))
-                }
-            }
-        }
-
-        // 7. Blinding White-Gold Pixel Star Singularity Core during Convergence before Big Bang
-        if isConverging {
-            let pulseR = bhR * CGFloat(0.95 + 0.16 * sin(worldTime * 16.0))
-            let rayLen = pulseR * 1.65
-            let ringSteps = 48
-            for (ringMul, col) in [(1.05 as CGFloat, NSColor(calibratedRed: 1.0, green: 0.84, blue: 0.36, alpha: 0.72)),
-                                   (0.72 as CGFloat, NSColor(calibratedRed: 1.0, green: 0.96, blue: 0.78, alpha: 0.88))] {
-                ctx.setFillColor(col.cgColor)
-                let rr = pulseR * ringMul
-                for s in 0..<ringSteps {
-                    let a = (Double(s) / Double(ringSteps)) * (.pi * 2.0)
-                    let rx = snap(cx + CGFloat(cos(a)) * rr)
-                    let ry = snap(cy + CGFloat(sin(a)) * rr)
-                    ctx.fill(CGRect(x: rx, y: ry, width: px, height: px))
-                }
-            }
-            ctx.setFillColor(NSColor(calibratedRed: 1.0, green: 0.98, blue: 0.88, alpha: 0.92).cgColor)
-            ctx.fill(CGRect(x: snap(cx - rayLen), y: snap(cy - px), width: snap(rayLen * 2), height: px * 2))
-            ctx.fill(CGRect(x: snap(cx - px), y: snap(cy - rayLen), width: px * 2, height: snap(rayLen * 2)))
-            let diagLen = pulseR * 0.95
-            drawPixelSteppedLine(ctx: ctx, from: CGPoint(x: cx - diagLen, y: cy - diagLen), to: CGPoint(x: cx + diagLen, y: cy + diagLen), step: px)
-            drawPixelSteppedLine(ctx: ctx, from: CGPoint(x: cx - diagLen, y: cy + diagLen), to: CGPoint(x: cx + diagLen, y: cy - diagLen), step: px)
-            let dSteps = max(3, Int((pulseR * 0.40) / px))
-            for dy in -dSteps...dSteps {
-                let span = dSteps - abs(dy)
-                let rowW = CGFloat(span * 2 + 1) * px
-                ctx.setFillColor(NSColor(calibratedRed: 1.0, green: 0.99, blue: 0.94, alpha: 0.96).cgColor)
-                ctx.fill(CGRect(x: snap(cx) - CGFloat(span) * px, y: snap(cy) + CGFloat(dy) * px, width: rowW, height: px))
-            }
-        }
-
         ctx.restoreGState()
     }
 
     private func drawCosmicBeams(ctx: CGContext) {
         guard !cosmicBeams.isEmpty else { return }
+        let darkScroll = isDarkShadowScroll(activeStorybookStyle)
         ctx.saveGState()
-        ctx.setShouldAntialias(false)
+        ctx.setShouldAntialias(true)
+        ctx.setLineCap(.round)
         for beam in cosmicBeams {
             let alpha = CGFloat(max(0.0, min(1.0, beam.life / beam.maxLife)))
             let curEnd = CGPoint(
                 x: beam.start.x + (beam.end.x - beam.start.x) * CGFloat(beam.progress),
                 y: beam.start.y + (beam.end.y - beam.start.y) * CGFloat(beam.progress)
             )
-            ctx.setFillColor(beam.color.withAlphaComponent(alpha * 0.85).cgColor)
-            drawPixelSteppedLine(ctx: ctx, from: beam.start, to: curEnd, step: 3)
-            let hx = floor(curEnd.x / 3) * 3
-            let hy = floor(curEnd.y / 3) * 3
-            ctx.setFillColor(NSColor.white.withAlphaComponent(alpha).cgColor)
-            ctx.fill(CGRect(x: hx - 3, y: hy - 3, width: 9, height: 9))
+            let bCol = mineralTint(beam.color, darkScroll: darkScroll)
+            ctx.setStrokeColor(bCol.withAlphaComponent(alpha * 0.30).cgColor)
+            ctx.setLineWidth(7.0)
+            ctx.beginPath()
+            ctx.move(to: beam.start)
+            ctx.addLine(to: curEnd)
+            ctx.strokePath()
+
+            ctx.setStrokeColor(NSColor(calibratedRed: 0.86, green: 0.64, blue: 0.24, alpha: alpha * 0.90).cgColor)
+            ctx.setLineWidth(2.2)
+            ctx.beginPath()
+            ctx.move(to: beam.start)
+            ctx.addLine(to: curEnd)
+            ctx.strokePath()
+
+            ctx.setFillColor(NSColor(calibratedRed: 1.0, green: 0.96, blue: 0.82, alpha: alpha).cgColor)
+            ctx.fillEllipse(in: CGRect(x: curEnd.x - 4.5, y: curEnd.y - 4.5, width: 9, height: 9))
         }
         ctx.restoreGState()
     }
@@ -2323,76 +2409,26 @@ final class PixelPetWorldCanvasView: NSView {
     private func drawBigBangEffects(ctx: CGContext, width w: CGFloat, height h: CGFloat) {
         let cx = w * 0.5
         let cy = h * 0.535
+        let darkScroll = isDarkShadowScroll(activeStorybookStyle)
         ctx.saveGState()
-        ctx.setShouldAntialias(false)
-        let px: CGFloat = 4
+        ctx.setShouldAntialias(true)
         for wave in bigBangShockwaves {
             let alpha = CGFloat(max(0.0, min(1.0, wave.life / wave.maxLife)))
-            let steps = max(72, Int(wave.radius * 0.65))
-            ctx.setFillColor(wave.color.withAlphaComponent(alpha * 0.95).cgColor)
-            for s in 0..<steps {
-                let a = (Double(s) / Double(steps)) * (.pi * 2.0)
-                let rx = floor((cx + CGFloat(cos(a)) * wave.radius) / px) * px
-                let ry = floor((cy + CGFloat(sin(a)) * wave.radius) / px) * px
-                ctx.fill(CGRect(x: rx, y: ry, width: px, height: px))
-                if s % 2 == 0 {
-                    let innerR = max(0, wave.radius - px * 1.4)
-                    let ix = floor((cx + CGFloat(cos(a)) * innerR) / px) * px
-                    let iy = floor((cy + CGFloat(sin(a)) * innerR) / px) * px
-                    ctx.fill(CGRect(x: ix, y: iy, width: px, height: px))
-                }
-            }
+            let col = mineralTint(wave.color, darkScroll: darkScroll)
+            ctx.setStrokeColor(col.withAlphaComponent(alpha * 0.55).cgColor)
+            ctx.setLineWidth(max(2.5, wave.thickness * 0.7))
+            ctx.strokeEllipse(in: CGRect(x: cx - wave.radius, y: cy - wave.radius, width: wave.radius * 2, height: wave.radius * 2))
+
+            let innerR = max(0, wave.radius - 7)
+            ctx.setStrokeColor(NSColor(calibratedRed: 0.88, green: 0.68, blue: 0.28, alpha: alpha * 0.85).cgColor)
+            ctx.setLineWidth(1.6)
+            ctx.strokeEllipse(in: CGRect(x: cx - innerR, y: cy - innerR, width: innerR * 2, height: innerR * 2))
         }
         if bigBangFlashAlpha > 0.01 {
-            ctx.setFillColor(NSColor(calibratedRed: 1.0, green: 0.98, blue: 0.90, alpha: bigBangFlashAlpha).cgColor)
+            ctx.setFillColor(NSColor(calibratedRed: 0.99, green: 0.96, blue: 0.86, alpha: bigBangFlashAlpha).cgColor)
             ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
         }
         ctx.restoreGState()
-    }
-
-    private func drawPixelSteppedLine(ctx: CGContext, from p0: CGPoint, to p1: CGPoint, step: CGFloat) {
-        let dx = p1.x - p0.x
-        let dy = p1.y - p0.y
-        let dist = hypot(dx, dy)
-        let count = max(1, Int(ceil(dist / step)))
-        for i in 0...count {
-            let t = CGFloat(i) / CGFloat(count)
-            let x = floor((p0.x + dx * t) / step) * step
-            let y = floor((p0.y + dy * t) / step) * step
-            ctx.fill(CGRect(x: x, y: y, width: step, height: step))
-        }
-    }
-
-    private func drawPixelFrameBox(ctx: CGContext, rect: CGRect, fill: NSColor, border: NSColor, px: CGFloat = 2) {
-        let x = floor(rect.origin.x)
-        let y = floor(rect.origin.y)
-        let w = ceil(rect.width)
-        let h = ceil(rect.height)
-        ctx.setFillColor(NSColor(calibratedRed: 0.03, green: 0.04, blue: 0.09, alpha: 0.96).cgColor)
-        ctx.fill(CGRect(x: x + px, y: y - px, width: w - px * 2, height: h + px * 2))
-        ctx.fill(CGRect(x: x - px, y: y + px, width: w + px * 2, height: h - px * 2))
-        ctx.setFillColor(border.cgColor)
-        ctx.fill(CGRect(x: x + px, y: y, width: w - px * 2, height: h))
-        ctx.fill(CGRect(x: x, y: y + px, width: w, height: h - px * 2))
-        ctx.setFillColor(fill.cgColor)
-        ctx.fill(CGRect(x: x + px, y: y + px, width: max(0, w - px * 2), height: max(0, h - px * 2)))
-        ctx.setFillColor(NSColor.white.withAlphaComponent(0.14).cgColor)
-        ctx.fill(CGRect(x: x + px, y: y + px, width: max(0, w - px * 2), height: px * 0.5))
-    }
-
-    private func sealedCardSprite(for theme: PixelPetTheme) -> CGImage? {
-        if let cached = sealedCardSpriteCache[theme] { return cached }
-        let grid = PixelPetSpriteComposer.grid(
-            for: theme,
-            state: .idle,
-            frame: 0,
-            phase: 0.0,
-            dragonMotion: (theme == .zodiacDragon) ? DragonMotionState(pitch: 0, speed: 0.2, posture: .coiled, bodyScale: 1.0, lookBack: false, cloudVeil: 0.2) : nil,
-            petMotion: (theme != .zodiacDragon) ? PetMotionState(posture: .roaming, speed: 0.0, breathScale: 1.0) : nil
-        )
-        let built = PixelPetSpriteComposer.makeCGImage(from: grid, theme: theme, facingLeft: false, flipVertically: true)
-        if let built { sealedCardSpriteCache[theme] = built }
-        return built
     }
 
     private func drawSealedZodiacCards(ctx: CGContext, width w: CGFloat, height h: CGFloat) {
@@ -2402,91 +2438,92 @@ final class PixelPetWorldCanvasView: NSView {
         let outerR = min(w, h) * 0.39
         guard outerR >= 140 else { return }
 
+        let style = activeStorybookStyle
+        let darkScroll = isDarkShadowScroll(style)
         let rotation = worldTime * 0.0056
         let zodiacOrder = PixelPetTheme.allCases
-        let cardW: CGFloat = 68
-        let cardH: CGFloat = 88
-        let topClearance: CGFloat = (isPrimary && !isScreenSaverMode) ? 70 : 12
+        let cardW: CGFloat = 76
+        let cardH: CGFloat = 96
+        let topClearance: CGFloat = (isPrimary && !isScreenSaverMode) ? 72 : 12
 
         ctx.saveGState()
+        ctx.setShouldAntialias(true)
         for (idx, theme) in zodiacOrder.enumerated() {
             guard absorbedThemes.contains(theme) else { continue }
             let baseAngle = rotation + (Double(idx) / 12.0) * (.pi * 2.0) - .pi * 0.5
             let cardR = outerR * 0.98
             let rawX = cx + CGFloat(cos(baseAngle)) * cardR
             let rawY = cy + CGFloat(sin(baseAngle)) * cardR
-            let cardX = floor(min(max(rawX - cardW * 0.5, 10), w - cardW - 10) / 2.0) * 2.0
-            let cardY = floor(min(max(rawY - cardH * 0.5, topClearance), h - cardH - 10) / 2.0) * 2.0
+            let cardX = floor(min(max(rawX - cardW * 0.5, 10), w - cardW - 10))
+            let cardY = floor(min(max(rawY - cardH * 0.5, topClearance), h - cardH - 10))
             let cardRect = CGRect(x: cardX, y: cardY, width: cardW, height: cardH)
 
             let isNextUnseal = (cosmicPhase == .rebirth && idx == rebirthOrderCursor)
-            let tint = theme.baguaTrigram.tint
-            let pulse = 0.72 + 0.28 * sin(worldTime * (isNextUnseal ? 10.0 : 4.2) + Double(idx))
+            let pulse = 0.76 + 0.24 * sin(worldTime * (isNextUnseal ? 9.0 : 3.8) + Double(idx))
+
+            // Xuan-paper talisman card body with soft elevation shadow
+            ctx.saveGState()
+            ctx.setShadow(offset: CGSize(width: 0, height: -2), blur: 8, color: NSColor(calibratedRed: 0.14, green: 0.18, blue: 0.16, alpha: 0.24).cgColor)
+            let cardPath = NSBezierPath(roundedRect: cardRect, xRadius: 8, yRadius: 8)
+            let fillCol = darkScroll
+                ? NSColor(calibratedRed: 0.20, green: 0.14, blue: 0.09, alpha: 0.96)
+                : NSColor(calibratedRed: 0.98, green: 0.95, blue: 0.88, alpha: 0.97)
+            fillCol.setFill()
+            cardPath.fill()
+            ctx.restoreGState()
+
             let borderCol = isNextUnseal
-                ? NSColor(calibratedRed: 1.0, green: 0.94, blue: 0.55, alpha: 1.0)
-                : tint.withAlphaComponent(CGFloat(pulse))
+                ? NSColor(calibratedRed: 0.82, green: 0.30, blue: 0.22, alpha: 1.0)
+                : NSColor(calibratedRed: 0.76, green: 0.58, blue: 0.26, alpha: CGFloat(pulse))
+            let outerBorder = NSBezierPath(roundedRect: cardRect.insetBy(dx: 0.75, dy: 0.75), xRadius: 8, yRadius: 8)
+            borderCol.setStroke()
+            outerBorder.lineWidth = isNextUnseal ? 2.0 : 1.3
+            outerBorder.stroke()
 
-            ctx.setShouldAntialias(false)
-            // Outer mystical card aura
-            ctx.setFillColor(tint.withAlphaComponent(CGFloat(0.18 * pulse)).cgColor)
-            ctx.fill(CGRect(x: cardX - 4, y: cardY - 4, width: cardW + 8, height: cardH + 8))
+            let innerBorder = NSBezierPath(roundedRect: cardRect.insetBy(dx: 3.5, dy: 3.5), xRadius: 5, yRadius: 5)
+            NSColor(calibratedRed: 0.76, green: 0.58, blue: 0.26, alpha: 0.34).setStroke()
+            innerBorder.lineWidth = 0.75
+            innerBorder.stroke()
 
-            // Main 8-bit sealed card body
-            drawPixelFrameBox(
-                ctx: ctx,
-                rect: cardRect,
-                fill: NSColor(calibratedRed: 0.05, green: 0.07, blue: 0.18, alpha: 0.95),
-                border: borderCol,
-                px: 2
+            // Portrait recess & native Gongbi zodiac portrait
+            let portRect = CGRect(x: cardX + 7, y: cardY + 21, width: cardW - 14, height: 52)
+            let portBg = NSBezierPath(roundedRect: portRect, xRadius: 5, yRadius: 5)
+            (darkScroll
+                ? NSColor(calibratedRed: 0.14, green: 0.10, blue: 0.07, alpha: 0.85)
+                : NSColor(calibratedRed: 0.93, green: 0.89, blue: 0.79, alpha: 0.80)).setFill()
+            portBg.fill()
+
+            ctx.saveGState()
+            ctx.addPath(CGPath(roundedRect: portRect, cornerWidth: 5, cornerHeight: 5, transform: nil))
+            ctx.clip()
+            StorybookPetRenderer.draw(
+                in: ctx,
+                rect: portRect.insetBy(dx: -2, dy: -1),
+                theme: theme,
+                style: style,
+                state: .idle,
+                facingLeft: false,
+                phase: 0.0,
+                dragonMotion: DragonMotionState(pitch: 0, speed: 0.1, posture: .coiled, bodyScale: 1.0, lookBack: false, cloudVeil: 0.2),
+                petMotion: PetMotionState(posture: .roaming, speed: 0.0, breathScale: 1.0),
+                dragonExpressionMode: activeExpressionMode
             )
+            ctx.restoreGState()
 
-            // 4 golden corner seal studs
-            let goldSeal = NSColor(calibratedRed: 1.0, green: 0.86, blue: 0.42, alpha: 0.96).cgColor
-            ctx.setFillColor(goldSeal)
-            ctx.fill(CGRect(x: cardX + 4, y: cardY + 4, width: 4, height: 4))
-            ctx.fill(CGRect(x: cardX + cardW - 8, y: cardY + 4, width: 4, height: 4))
-            ctx.fill(CGRect(x: cardX + 4, y: cardY + cardH - 8, width: 4, height: 4))
-            ctx.fill(CGRect(x: cardX + cardW - 8, y: cardY + cardH - 8, width: 4, height: 4))
-
-            // Inner portrait recess window
-            let portW: CGFloat = 48
-            let portH: CGFloat = 46
-            let portX = cardX + floor((cardW - portW) * 0.5)
-            let portY = cardY + 20
-            drawPixelFrameBox(
-                ctx: ctx,
-                rect: CGRect(x: portX, y: portY, width: portW, height: portH),
-                fill: NSColor(calibratedRed: 0.09, green: 0.12, blue: 0.28, alpha: 0.94),
-                border: tint.withAlphaComponent(0.55),
-                px: 2
-            )
-
-            // Draw the sealed zodiac pet sprite inside the card portrait
-            if let sprite = sealedCardSprite(for: theme) {
-                ctx.interpolationQuality = .none
-                ctx.draw(sprite, in: CGRect(x: portX + 2, y: portY + 1, width: portW - 4, height: portH - 2))
-            }
-
-            // Mystical diagonal pixel seal chains across corners of the portrait
-            ctx.setFillColor(NSColor(calibratedRed: 1.0, green: 0.88, blue: 0.48, alpha: 0.55).cgColor)
-            drawPixelSteppedLine(ctx: ctx, from: CGPoint(x: portX + 3, y: portY + 10), to: CGPoint(x: portX + 12, y: portY + 3), step: 2)
-            drawPixelSteppedLine(ctx: ctx, from: CGPoint(x: portX + portW - 12, y: portY + portH - 3), to: CGPoint(x: portX + portW - 3, y: portY + portH - 10), step: 2)
-
-            // Top Stem-Branch header (天干地支) & Bottom Star Mansion footer (星宿)
-            ctx.setShouldAntialias(true)
+            // Top cinnabar Stem-Branch header (天干地支·封) & Bottom pine-ink Star Mansion footer
             let sbText = "\(Self.stemBranchName(forIndex: idx))·封"
-            let sbFont = NSFont.monospacedSystemFont(ofSize: 9.5, weight: .bold)
             let sbAttr = NSAttributedString(string: sbText, attributes: [
-                .font: sbFont,
-                .foregroundColor: NSColor(calibratedRed: 1.0, green: 0.90, blue: 0.56, alpha: 0.98)
+                .font: NSFont.systemFont(ofSize: 9.5, weight: .bold),
+                .foregroundColor: NSColor(calibratedRed: 0.74, green: 0.25, blue: 0.18, alpha: 0.96)
             ])
             let sbSz = sbAttr.size()
             sbAttr.draw(at: NSPoint(x: floor(cardX + (cardW - sbSz.width) * 0.5), y: cardY + 5))
 
-            let mFont = NSFont.monospacedSystemFont(ofSize: 9.5, weight: .bold)
             let mAttr = NSAttributedString(string: theme.starMansionTitle, attributes: [
-                .font: mFont,
-                .foregroundColor: NSColor(calibratedRed: 0.92, green: 0.96, blue: 1.0, alpha: 0.98)
+                .font: NSFont.systemFont(ofSize: 9.5, weight: .semibold),
+                .foregroundColor: darkScroll
+                    ? NSColor(calibratedRed: 0.95, green: 0.88, blue: 0.72, alpha: 0.95)
+                    : NSColor(calibratedRed: 0.14, green: 0.25, blue: 0.26, alpha: 0.95)
             ])
             let mSz = mAttr.size()
             mAttr.draw(at: NSPoint(x: floor(cardX + (cardW - mSz.width) * 0.5), y: cardY + cardH - mSz.height - 5))
@@ -2496,11 +2533,13 @@ final class PixelPetWorldCanvasView: NSView {
 
     private func drawBaguaRipples(ctx: CGContext) {
         guard !baguaRipples.isEmpty else { return }
+        let darkScroll = isDarkShadowScroll(activeStorybookStyle)
         ctx.saveGState()
         ctx.setShouldAntialias(true)
         for r in baguaRipples {
             let alpha = CGFloat(max(0, min(1, r.life / r.maxLife)))
-            ctx.setStrokeColor(r.color.withAlphaComponent(alpha * 0.55).cgColor)
+            let col = mineralTint(r.color, darkScroll: darkScroll)
+            ctx.setStrokeColor(col.withAlphaComponent(alpha * 0.55).cgColor)
             ctx.setLineWidth(1.6)
             ctx.beginPath()
             for v in 0..<8 {
@@ -2511,7 +2550,7 @@ final class PixelPetWorldCanvasView: NSView {
             ctx.closePath()
             ctx.strokePath()
             let innerR = r.radius * 0.72
-            ctx.setStrokeColor(r.color.withAlphaComponent(alpha * 0.35).cgColor)
+            ctx.setStrokeColor(NSColor(calibratedRed: 0.78, green: 0.58, blue: 0.24, alpha: alpha * 0.42).cgColor)
             ctx.setLineWidth(1.0)
             ctx.strokeEllipse(in: CGRect(x: r.center.x - innerR, y: r.center.y - innerR, width: innerR * 2, height: innerR * 2))
         }
@@ -2519,87 +2558,39 @@ final class PixelPetWorldCanvasView: NSView {
     }
 
     /// Distinct historically-inspired 28-Mansion constellation asterisms (星官连线) for each of the 12 zodiac sectors.
-    /// Coordinates are `(dAngle, radiusFactor)` relative to the sector center angle & `outerR` (`innerR = 0.64 * outerR`).
     private static func mansionAsterism(for theme: PixelPetTheme) -> (stars: [(Double, CGFloat)], edges: [(Int, Int)]) {
         switch theme {
         case .zodiacRat:
-            // 虚日鼠 (虚宿)：南北双星主柱 + 两侧星点
-            return (
-                stars: [(0.00, 0.89), (0.00, 0.74), (-0.12, 0.82), (0.12, 0.80)],
-                edges: [(0, 1), (0, 2), (1, 3)]
-            )
+            return (stars: [(0.00, 0.89), (0.00, 0.74), (-0.12, 0.82), (0.12, 0.80)], edges: [(0, 1), (0, 2), (1, 3)])
         case .zodiacOx:
-            // 牛金牛 (牛宿 / 牵牛)：经典六星牛首双角 Y 形星阵
-            return (
-                stars: [(0.00, 0.82), (-0.07, 0.74), (0.07, 0.74), (-0.14, 0.90), (0.14, 0.90), (0.00, 0.93)],
-                edges: [(0, 1), (0, 2), (1, 2), (0, 3), (0, 4), (0, 5)]
-            )
+            return (stars: [(0.00, 0.82), (-0.07, 0.74), (0.07, 0.74), (-0.14, 0.90), (0.14, 0.90), (0.00, 0.93)], edges: [(0, 1), (0, 2), (1, 2), (0, 3), (0, 4), (0, 5)])
         case .zodiacTiger:
-            // 尾火虎 (尾宿)：标志性 7 星弯曲长尾钩（如天蝎尾钩）
-            return (
-                stars: [(-0.14, 0.89), (-0.08, 0.81), (-0.01, 0.74), (0.06, 0.73), (0.13, 0.77), (0.15, 0.85), (0.09, 0.90)],
-                edges: [(0, 1), (1, 2), (2, 3), (3, 4), (4, 5), (5, 6)]
-            )
+            return (stars: [(-0.14, 0.89), (-0.08, 0.81), (-0.01, 0.74), (0.06, 0.73), (0.13, 0.77), (0.15, 0.85), (0.09, 0.90)], edges: [(0, 1), (1, 2), (2, 3), (3, 4), (4, 5), (5, 6)])
         case .zodiacRabbit:
-            // 房日兔 (房宿 / 天驷)：四星微弧并列成拱
-            return (
-                stars: [(-0.14, 0.77), (-0.05, 0.85), (0.05, 0.86), (0.14, 0.79)],
-                edges: [(0, 1), (1, 2), (2, 3)]
-            )
+            return (stars: [(-0.14, 0.77), (-0.05, 0.85), (0.05, 0.86), (0.14, 0.79)], edges: [(0, 1), (1, 2), (2, 3)])
         case .zodiacDragon:
-            // 亢金龙 (亢宿)：四星舒展龙颈弓弧 + 中央亢星
-            return (
-                stars: [(0.00, 0.82), (-0.13, 0.90), (-0.06, 0.74), (0.07, 0.75), (0.14, 0.89)],
-                edges: [(1, 2), (2, 0), (0, 3), (3, 4)]
-            )
+            return (stars: [(0.00, 0.82), (-0.13, 0.90), (-0.06, 0.74), (0.07, 0.75), (0.14, 0.89)], edges: [(1, 2), (2, 0), (0, 3), (3, 4)])
         case .zodiacSnake:
-            // 翼火蛇 (翼宿)：六星展翼人字双翅星阵
-            return (
-                stars: [(0.00, 0.76), (-0.09, 0.82), (-0.16, 0.91), (0.09, 0.82), (0.16, 0.91), (0.00, 0.89)],
-                edges: [(0, 1), (1, 2), (0, 3), (3, 4), (0, 5), (1, 5), (3, 5)]
-            )
+            return (stars: [(0.00, 0.76), (-0.09, 0.82), (-0.16, 0.91), (0.09, 0.82), (0.16, 0.91), (0.00, 0.89)], edges: [(0, 1), (1, 2), (0, 3), (3, 4), (0, 5), (1, 5), (3, 5)])
         case .zodiacHorse:
-            // 星日马 (星宿 / 七星)：星宿一主星领衔环首长颈钩
-            return (
-                stars: [(0.00, 0.82), (-0.11, 0.87), (-0.15, 0.78), (-0.06, 0.73), (0.08, 0.76), (0.15, 0.86)],
-                edges: [(0, 1), (1, 2), (2, 3), (3, 0), (0, 4), (4, 5)]
-            )
+            return (stars: [(0.00, 0.82), (-0.11, 0.87), (-0.15, 0.78), (-0.06, 0.73), (0.08, 0.76), (0.15, 0.86)], edges: [(0, 1), (1, 2), (2, 3), (3, 0), (0, 4), (4, 5)])
         case .zodiacGoat:
-            // 鬼金羊 (鬼宿 / 舆鬼)：经典四星菱形方舆 + 中央积尸气星团
-            return (
-                stars: [(0.00, 0.82), (0.00, 0.92), (0.11, 0.82), (0.00, 0.72), (-0.11, 0.82)],
-                edges: [(1, 2), (2, 3), (3, 4), (4, 1)]
-            )
+            return (stars: [(0.00, 0.82), (0.00, 0.92), (0.11, 0.82), (0.00, 0.72), (-0.11, 0.82)], edges: [(1, 2), (2, 3), (3, 4), (4, 1)])
         case .zodiacMonkey:
-            // 觜火猴 (觜宿 / 觜觿)：紧凑锐利的三星等腰三角（猎户座头部）
-            return (
-                stars: [(0.00, 0.90), (-0.09, 0.75), (0.09, 0.75)],
-                edges: [(0, 1), (1, 2), (2, 0)]
-            )
+            return (stars: [(0.00, 0.90), (-0.09, 0.75), (0.09, 0.75)], edges: [(0, 1), (1, 2), (2, 0)])
         case .zodiacRooster:
-            // 昴日鸡 (昴宿 / 七姐妹星团)：标志性七星迷你小斗星团
-            return (
-                stars: [(0.02, 0.83), (-0.13, 0.88), (-0.06, 0.86), (0.06, 0.90), (0.13, 0.86), (0.11, 0.77), (0.03, 0.76)],
-                edges: [(1, 2), (2, 0), (0, 3), (3, 4), (4, 5), (5, 6), (6, 0)]
-            )
+            return (stars: [(0.02, 0.83), (-0.13, 0.88), (-0.06, 0.86), (0.06, 0.90), (0.13, 0.86), (0.11, 0.77), (0.03, 0.76)], edges: [(1, 2), (2, 0), (0, 3), (3, 4), (4, 5), (5, 6), (6, 0)])
         case .zodiacDog:
-            // 娄金狗 (娄宿)：白羊座经典三星钝角折线
-            return (
-                stars: [(0.02, 0.87), (-0.13, 0.78), (0.14, 0.76)],
-                edges: [(1, 0), (0, 2)]
-            )
+            return (stars: [(0.02, 0.87), (-0.13, 0.78), (0.14, 0.76)], edges: [(1, 0), (0, 2)])
         case .zodiacPig:
-            // 室火猪 (室宿 / 营室)：飞马座四边形大宫室 + 离宫侧星
-            return (
-                stars: [(-0.08, 0.89), (0.08, 0.89), (0.08, 0.74), (-0.08, 0.74), (0.15, 0.82)],
-                edges: [(0, 1), (1, 2), (2, 3), (3, 0), (1, 4)]
-            )
+            return (stars: [(-0.08, 0.89), (0.08, 0.89), (0.08, 0.74), (-0.08, 0.74), (0.15, 0.82)], edges: [(0, 1), (1, 2), (2, 3), (3, 0), (1, 4)])
         }
     }
 
     private func drawZodiacHarmonyLinks(ctx: CGContext) {
         guard actors.count >= 2 else { return }
         let maxDist: CGFloat = 235
+        let darkScroll = isDarkShadowScroll(activeStorybookStyle)
         ctx.saveGState()
         ctx.setShouldAntialias(true)
 
@@ -2615,45 +2606,57 @@ final class PixelPetWorldCanvasView: NSView {
                 guard dist < maxDist, let harmony = Self.zodiacHarmony(between: a.theme, and: b.theme) else { continue }
 
                 let fade = max(0.0, min(1.0, (maxDist - dist) / (maxDist * 0.55)))
-                let p0 = CGPoint(x: a.pos.x, y: a.pos.y - 34)
-                let p1 = CGPoint(x: b.pos.x, y: b.pos.y - 34)
+                let p0 = CGPoint(x: a.pos.x, y: a.pos.y - 42)
+                let p1 = CGPoint(x: b.pos.x, y: b.pos.y - 42)
+                let lineCol = darkScroll
+                    ? harmony.color.blended(withFraction: 0.35, of: .white) ?? harmony.color
+                    : harmony.color
 
-                // Soft outer astral glow tether
-                ctx.setStrokeColor(harmony.color.withAlphaComponent(fade * 0.20).cgColor)
+                // Soft mineral ink aura
+                ctx.setStrokeColor(lineCol.withAlphaComponent(fade * 0.22).cgColor)
                 ctx.setLineWidth(harmony.isSixHarmony ? 5.0 : 4.0)
                 ctx.beginPath()
                 ctx.move(to: p0)
                 ctx.addLine(to: p1)
                 ctx.strokePath()
 
-                // Crisp inner dashed starlight line
+                // Crisp dashed gold-silk tether
                 ctx.saveGState()
                 ctx.setLineDash(phase: -CGFloat(worldTime * 8.75), lengths: [5, 5])
-                ctx.setStrokeColor(harmony.color.withAlphaComponent(fade * 0.65).cgColor)
-                ctx.setLineWidth(harmony.isSixHarmony ? 1.6 : 1.25)
+                ctx.setStrokeColor(lineCol.withAlphaComponent(fade * 0.72).cgColor)
+                ctx.setLineWidth(harmony.isSixHarmony ? 1.7 : 1.3)
                 ctx.beginPath()
                 ctx.move(to: p0)
                 ctx.addLine(to: p1)
                 ctx.strokePath()
                 ctx.restoreGState()
 
-                // Traveling stardust beads along the constellation tether
+                // Traveling gold-leaf beads
                 for k in 0..<2 {
                     let u = CGFloat((worldTime * 0.275 + Double(k) * 0.5).truncatingRemainder(dividingBy: 1.0))
                     let bx = p0.x + (p1.x - p0.x) * u
                     let by = p0.y + (p1.y - p0.y) * u
-                    ctx.setFillColor(NSColor.white.withAlphaComponent(fade * 0.90).cgColor)
-                    ctx.fillEllipse(in: CGRect(x: bx - 2.0, y: by - 2.0, width: 4.0, height: 4.0))
+                    ctx.setFillColor(NSColor(calibratedRed: 0.92, green: 0.72, blue: 0.28, alpha: fade * 0.92).cgColor)
+                    ctx.fillEllipse(in: CGRect(x: bx - 2.3, y: by - 2.3, width: 4.6, height: 4.6))
                 }
 
-                // Subtle midpoint harmony tag when close (hidden in tiny screensaver preview)
-                if !isPreview && dist < 185 && fade > 0.35 {
-                    let mid = CGPoint(x: (p0.x + p1.x) * 0.5, y: (p0.y + p1.y) * 0.5 - 10)
+                // Xuan-paper midpoint pill badge for 三合 / 六合
+                if !isPreview && dist < 195 && fade > 0.35 {
+                    let mid = CGPoint(x: (p0.x + p1.x) * 0.5, y: (p0.y + p1.y) * 0.5 - 12)
                     let attr = NSAttributedString(string: harmony.label, attributes: [
                         .font: NSFont.systemFont(ofSize: 9.5, weight: .semibold),
-                        .foregroundColor: harmony.color.withAlphaComponent(fade * 0.88)
+                        .foregroundColor: lineCol.withAlphaComponent(fade * 0.95)
                     ])
                     let sz = attr.size()
+                    let tagRect = CGRect(x: mid.x - sz.width * 0.5 - 6, y: mid.y - sz.height * 0.5 - 2, width: sz.width + 12, height: sz.height + 4)
+                    let pill = NSBezierPath(roundedRect: tagRect, xRadius: tagRect.height * 0.5, yRadius: tagRect.height * 0.5)
+                    (darkScroll
+                        ? NSColor(calibratedRed: 0.18, green: 0.12, blue: 0.08, alpha: fade * 0.88)
+                        : NSColor(calibratedRed: 0.98, green: 0.95, blue: 0.88, alpha: fade * 0.90)).setFill()
+                    pill.fill()
+                    lineCol.withAlphaComponent(fade * 0.45).setStroke()
+                    pill.lineWidth = 0.8
+                    pill.stroke()
                     attr.draw(at: NSPoint(x: mid.x - sz.width * 0.5, y: mid.y - sz.height * 0.5))
                 }
             }
@@ -2675,10 +2678,8 @@ final class PixelPetWorldCanvasView: NSView {
             }
         case .showcasing:
             state = .idle
-        case .playing:
-            state = (actor.theme == .zodiacDragon) ? .happy : .idle
-        case .befriending:
-            state = (actor.theme == .zodiacDragon) ? .happy : .idle
+        case .playing, .befriending:
+            state = .happy
         case .victory, .reborn:
             state = .happy
         case .dueling:
@@ -2689,85 +2690,66 @@ final class PixelPetWorldCanvasView: NSView {
             state = .sleeping
         }
 
-        let stateRaw: Int
-        switch state {
-        case .idle: stateRaw = 0
-        case .walking: stateRaw = 1
-        case .happy: stateRaw = 2
-        case .cleaningSkill: stateRaw = 3
-        case .sleeping: stateRaw = 4
-        default: stateRaw = 0
-        }
-        let wrappedPhase = actor.animPhase.truncatingRemainder(dividingBy: .pi * 2.0)
-        let positivePhase = wrappedPhase < 0 ? wrappedPhase + (.pi * 2.0) : wrappedPhase
-        let phaseBucket = Int(positivePhase / 0.06)
-        let postureTag = (actor.theme == .zodiacDragon) ? actor.dragonMotion.posture.rawValue : actor.petMotion.posture.rawValue
-        let pitchBucket = (actor.theme == .zodiacDragon) ? Int(round(actor.dragonMotion.pitch * 12.0)) : 0
-        let lookBack = (actor.theme == .zodiacDragon) ? actor.dragonMotion.lookBack : false
-        let cacheKey = ActorSpriteCacheKey(
-            theme: actor.theme,
-            facingLeft: actor.facingLeft,
-            stateRaw: stateRaw,
-            postureTag: postureTag,
-            phaseBucket: phaseBucket,
-            lookBack: lookBack,
-            pitchBucket: pitchBucket
-        )
-
-        let cols = 64
-        let rows = 64
+        let style = activeStorybookStyle
+        let darkScroll = isDarkShadowScroll(style)
         let previewScale: CGFloat = isPreview ? max(0.32, min(1.0, bounds.width / 1280.0)) : 1.0
-        let basePixel: CGFloat = 2.5
-        let pixelSize: CGFloat = max(1.0, floor(basePixel * previewScale))
-        let drawW = floor(CGFloat(cols) * pixelSize * actor.visualScale)
-        let drawH = floor(CGFloat(rows) * pixelSize * actor.visualScale)
+
+        // Aspect-matched logical bounding box so full bodies, dragon tails, antlers & rooster plumes never clip
+        let baseW: CGFloat
+        let baseH: CGFloat
+        switch actor.theme {
+        case .zodiacDragon:
+            baseW = 212; baseH = 172
+        case .zodiacSnake, .zodiacHorse, .zodiacTiger, .zodiacRooster:
+            baseW = 186; baseH = 166
+        default:
+            baseW = 176; baseH = 166
+        }
+        let drawW = floor(baseW * previewScale * actor.visualScale)
+        let drawH = floor(baseH * previewScale * actor.visualScale)
         let ox = floor(actor.pos.x - drawW * 0.5)
         let oy = floor(actor.pos.y - drawH - actor.hopOffset)
 
+        // Golden-cinnabar rebirth pillar
         if case .reborn = actor.activity {
             ctx.saveGState()
-            ctx.setShouldAntialias(false)
-            let pW = max(16.0, drawW * 0.44)
-            ctx.setFillColor(actor.theme.baguaTrigram.tint.withAlphaComponent(0.28).cgColor)
-            ctx.fill(CGRect(x: floor(actor.pos.x - pW * 0.5), y: oy - 36, width: pW, height: drawH + 40))
-            ctx.setFillColor(NSColor.white.withAlphaComponent(0.45).cgColor)
-            ctx.fill(CGRect(x: floor(actor.pos.x - 4), y: oy - 40, width: 8, height: drawH + 44))
+            ctx.setShouldAntialias(true)
+            let pW = max(18.0, drawW * 0.36)
+            ctx.setFillColor(NSColor(calibratedRed: 0.86, green: 0.64, blue: 0.24, alpha: 0.22).cgColor)
+            ctx.fill(CGRect(x: actor.pos.x - pW * 0.5, y: oy - 36, width: pW, height: drawH + 40))
+            ctx.setFillColor(NSColor(calibratedRed: 1.0, green: 0.95, blue: 0.80, alpha: 0.38).cgColor)
+            ctx.fill(CGRect(x: actor.pos.x - 4, y: oy - 40, width: 8, height: drawH + 44))
             ctx.restoreGState()
         }
 
+        // Soft ink-wash contact shadow (warm antique-gold glow when resonating)
         let isResonating = (actor.petMotion.posture == .signatureE || actor.petMotion.posture == .signatureD || actor.theme == .zodiacDragon)
         ctx.saveGState()
         ctx.setShouldAntialias(true)
-        let haloColor = isResonating
-            ? NSColor(calibratedRed: 0.48, green: 0.76, blue: 1.0, alpha: 0.16)
-            : NSColor(calibratedRed: 0.60, green: 0.72, blue: 1.0, alpha: 0.10)
-        ctx.setFillColor(haloColor.cgColor)
-        ctx.fillEllipse(in: CGRect(x: ox + drawW * 0.18, y: actor.pos.y - 10, width: drawW * 0.64, height: 14))
+        let shadowCol = isResonating
+            ? NSColor(calibratedRed: 0.78, green: 0.58, blue: 0.22, alpha: darkScroll ? 0.24 : 0.18)
+            : (darkScroll
+                ? NSColor(calibratedRed: 0.04, green: 0.02, blue: 0.01, alpha: 0.32)
+                : NSColor(calibratedRed: 0.16, green: 0.27, blue: 0.28, alpha: 0.14))
+        ctx.setFillColor(shadowCol.cgColor)
+        ctx.fillEllipse(in: CGRect(x: ox + drawW * 0.22, y: actor.pos.y - 12, width: drawW * 0.56, height: 13))
         ctx.restoreGState()
 
-        let spriteImage: CGImage?
-        if let cached = actorSpriteCache[cacheKey] {
-            spriteImage = cached
-        } else {
-            let grid = PixelPetSpriteComposer.grid(
-                for: actor.theme,
-                state: state,
-                frame: actor.animFrame,
-                phase: Double(phaseBucket) * 0.06,
-                dragonMotion: (actor.theme == .zodiacDragon) ? actor.dragonMotion : nil,
-                petMotion: (actor.theme != .zodiacDragon) ? actor.petMotion : nil
-            )
-            let built = PixelPetSpriteComposer.makeCGImage(from: grid, theme: actor.theme, facingLeft: actor.facingLeft, flipVertically: true)
-            if actorSpriteCache.count > 720 {
-                actorSpriteCache.removeAll(keepingCapacity: true)
-            }
-            if let built { actorSpriteCache[cacheKey] = built }
-            spriteImage = built
-        }
-        if let spriteImage {
-            ctx.draw(spriteImage, in: CGRect(x: ox, y: oy, width: drawW, height: drawH))
-        }
+        // Render full-body Gongbi vector zodiac directly via StorybookPetRenderer
+        StorybookPetRenderer.draw(
+            in: ctx,
+            rect: CGRect(x: ox, y: oy, width: drawW, height: drawH),
+            theme: actor.theme,
+            style: style,
+            state: state,
+            facingLeft: actor.facingLeft,
+            phase: actor.animPhase,
+            dragonMotion: actor.dragonMotion,
+            petMotion: actor.petMotion,
+            dragonExpressionMode: activeExpressionMode
+        )
 
+        // Refined Xuan-paper stamina / HP capsule bar (during dueling / fleeing / reborn)
         let showHPBar: Bool
         let isFleeingBar: Bool
         switch actor.activity {
@@ -2777,181 +2759,204 @@ final class PixelPetWorldCanvasView: NSView {
         default:       showHPBar = false; isFleeingBar = false
         }
         if showHPBar && actor.visualScale > 0.45 {
-            let segs = 10
-            let segW: CGFloat = 4
-            let gap: CGFloat = 1
-            let innerW = CGFloat(segs) * segW + CGFloat(segs - 1) * gap
-            let innerH: CGFloat = 6
-            let bx = floor(actor.pos.x - innerW * 0.5)
-            let by = oy - 14
-            let frameBorder = isFleeingBar
-                ? NSColor(calibratedRed: 1.0, green: 0.72, blue: 0.30, alpha: 0.95)
-                : NSColor(calibratedRed: 0.72, green: 0.84, blue: 1.0, alpha: 0.92)
-            ctx.saveGState()
-            ctx.setShouldAntialias(false)
-            drawPixelFrameBox(
-                ctx: ctx,
-                rect: CGRect(x: bx - 4, y: by - 4, width: innerW + 8, height: innerH + 8),
-                fill: NSColor(calibratedRed: 0.05, green: 0.07, blue: 0.14, alpha: 0.94),
-                border: frameBorder,
-                px: 2
-            )
+            let barW: CGFloat = 58
+            let barH: CGFloat = 7
+            let bx = floor(actor.pos.x - barW * 0.5)
+            let by = oy - 12
+            let outerRect = CGRect(x: bx - 2, y: by - 2, width: barW + 4, height: barH + 4)
             let ratio = max(0.0, min(1.0, CGFloat(actor.hp) / CGFloat(max(actor.maxHP, 1))))
-            let filledSegs = Int(ceil(ratio * CGFloat(segs)))
-            let barColor: NSColor = ratio > 0.5
-                ? NSColor(calibratedRed: 0.24, green: 0.90, blue: 0.48, alpha: 1.0)
+            let fillCol: NSColor = ratio > 0.5
+                ? NSColor(calibratedRed: 0.20, green: 0.54, blue: 0.44, alpha: 1.0)
                 : (ratio > 0.25
-                    ? NSColor(calibratedRed: 1.00, green: 0.80, blue: 0.22, alpha: 1.0)
-                    : NSColor(calibratedRed: 1.00, green: 0.28, blue: 0.32, alpha: 1.0))
-            let hiColor = NSColor.white.withAlphaComponent(0.42)
-            for s in 0..<segs {
-                let sx = bx + CGFloat(s) * (segW + gap)
-                if s < filledSegs {
-                    ctx.setFillColor(barColor.cgColor)
-                    ctx.fill(CGRect(x: sx, y: by, width: segW, height: innerH))
-                    ctx.setFillColor(hiColor.cgColor)
-                    ctx.fill(CGRect(x: sx, y: by, width: segW, height: 2))
-                } else {
-                    ctx.setFillColor(NSColor(calibratedRed: 0.14, green: 0.18, blue: 0.30, alpha: 0.85).cgColor)
-                    ctx.fill(CGRect(x: sx, y: by, width: segW, height: innerH))
-                }
+                    ? NSColor(calibratedRed: 0.82, green: 0.58, blue: 0.20, alpha: 1.0)
+                    : NSColor(calibratedRed: 0.76, green: 0.25, blue: 0.20, alpha: 1.0))
+
+            ctx.saveGState()
+            ctx.setShouldAntialias(true)
+            let capsule = NSBezierPath(roundedRect: outerRect, xRadius: outerRect.height * 0.5, yRadius: outerRect.height * 0.5)
+            (darkScroll
+                ? NSColor(calibratedRed: 0.18, green: 0.12, blue: 0.08, alpha: 0.92)
+                : NSColor(calibratedRed: 0.98, green: 0.95, blue: 0.87, alpha: 0.94)).setFill()
+            capsule.fill()
+            (isFleeingBar
+                ? NSColor(calibratedRed: 0.78, green: 0.28, blue: 0.20, alpha: 0.90)
+                : NSColor(calibratedRed: 0.76, green: 0.58, blue: 0.26, alpha: 0.88)).setStroke()
+            capsule.lineWidth = 1.0
+            capsule.stroke()
+
+            if ratio > 0.01 {
+                let innerRect = CGRect(x: bx, y: by, width: max(4, barW * ratio), height: barH)
+                let fillPath = NSBezierPath(roundedRect: innerRect, xRadius: barH * 0.5, yRadius: barH * 0.5)
+                fillCol.setFill()
+                fillPath.fill()
             }
             ctx.restoreGState()
         }
 
+        // Warm Xuan-Paper Speech Bubble (宣纸描金气泡)
         if let text = actor.bubbleText, !text.isEmpty, actor.visualScale > 0.55 {
-            let pixelFont = NSFont.monospacedSystemFont(ofSize: 10.5, weight: .bold)
-            let textColor: NSColor = isFleeingBar
-                ? NSColor(calibratedRed: 1.0, green: 0.92, blue: 0.62, alpha: 1.0)
-                : NSColor(calibratedRed: 0.96, green: 0.98, blue: 1.0, alpha: 1.0)
-            let shadowAttr = NSAttributedString(string: text, attributes: [
-                .font: pixelFont,
-                .foregroundColor: NSColor(calibratedRed: 0.02, green: 0.03, blue: 0.08, alpha: 0.95)
-            ])
-            let mainAttr = NSAttributedString(string: text, attributes: [
-                .font: pixelFont,
+            let font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+            let textColor: NSColor
+            if isFleeingBar {
+                textColor = darkScroll
+                    ? NSColor(calibratedRed: 1.0, green: 0.80, blue: 0.48, alpha: 1.0)
+                    : NSColor(calibratedRed: 0.72, green: 0.22, blue: 0.16, alpha: 1.0)
+            } else {
+                textColor = darkScroll
+                    ? NSColor(calibratedRed: 0.96, green: 0.91, blue: 0.78, alpha: 1.0)
+                    : NSColor(calibratedRed: 0.13, green: 0.22, blue: 0.24, alpha: 1.0)
+            }
+            let attr = NSAttributedString(string: text, attributes: [
+                .font: font,
                 .foregroundColor: textColor
             ])
-            let ts = mainAttr.size()
-            let bw = ceil((ts.width + 16) / 2.0) * 2.0
-            let bh = ceil((ts.height + 10) / 2.0) * 2.0
-            let bx = floor((actor.pos.x - bw * 0.5) / 2.0) * 2.0
-            let by = floor((oy - bh - (showHPBar ? 24 : 14)) / 2.0) * 2.0
-            let borderColor: NSColor = isFleeingBar
-                ? NSColor(calibratedRed: 1.0, green: 0.46, blue: 0.34, alpha: 0.96)
-                : NSColor(calibratedRed: 0.62, green: 0.80, blue: 1.0, alpha: 0.90)
-            let fillColor = NSColor(calibratedRed: 0.06, green: 0.09, blue: 0.21, alpha: 0.92)
+            let ts = attr.size()
+            let bw = ceil(ts.width + 20)
+            let bh = ceil(ts.height + 10)
+            let bx = floor(actor.pos.x - bw * 0.5)
+            let by = floor(oy - bh - (showHPBar ? 22 : 10))
+            let rect = CGRect(x: bx, y: by, width: bw, height: bh)
+            let fillCol = darkScroll
+                ? NSColor(calibratedRed: 0.18, green: 0.12, blue: 0.08, alpha: 0.94)
+                : NSColor(calibratedRed: 0.99, green: 0.96, blue: 0.90, alpha: 0.96)
+            let borderCol = isFleeingBar
+                ? NSColor(calibratedRed: 0.78, green: 0.28, blue: 0.20, alpha: 0.92)
+                : NSColor(calibratedRed: 0.78, green: 0.62, blue: 0.30, alpha: 0.92)
 
             ctx.saveGState()
-            ctx.setShouldAntialias(false)
-            drawPixelFrameBox(ctx: ctx, rect: CGRect(x: bx, y: by, width: bw, height: bh), fill: fillColor, border: borderColor, px: 2)
-            let tx = floor(actor.pos.x / 2.0) * 2.0
-            ctx.setFillColor(NSColor(calibratedRed: 0.03, green: 0.04, blue: 0.09, alpha: 0.96).cgColor)
-            ctx.fill(CGRect(x: tx - 4, y: by + bh, width: 8, height: 4))
-            ctx.fill(CGRect(x: tx - 2, y: by + bh + 4, width: 4, height: 2))
-            ctx.setFillColor(borderColor.cgColor)
-            ctx.fill(CGRect(x: tx - 2, y: by + bh, width: 4, height: 4))
-            ctx.setFillColor(fillColor.cgColor)
-            ctx.fill(CGRect(x: tx - 2, y: by + bh - 2, width: 4, height: 4))
-
             ctx.setShouldAntialias(true)
-            shadowAttr.draw(at: NSPoint(x: bx + 9, y: by + 6))
-            mainAttr.draw(at: NSPoint(x: bx + 8, y: by + 5))
+            ctx.setShadow(offset: CGSize(width: 0, height: -2), blur: 6, color: NSColor(calibratedRed: 0.14, green: 0.18, blue: 0.16, alpha: 0.18).cgColor)
+            let pill = NSBezierPath(roundedRect: rect, xRadius: bh * 0.46, yRadius: bh * 0.46)
+            fillCol.setFill()
+            pill.fill()
+            ctx.restoreGState()
+
+            ctx.saveGState()
+            ctx.setShouldAntialias(true)
+            borderCol.setStroke()
+            pill.lineWidth = 1.15
+            pill.stroke()
+
+            // Subtle pointer tail
+            let tx = floor(actor.pos.x)
+            let tail = NSBezierPath()
+            tail.move(to: CGPoint(x: tx - 4.5, y: by + bh - 0.5))
+            tail.line(to: CGPoint(x: tx, y: by + bh + 5.0))
+            tail.line(to: CGPoint(x: tx + 4.5, y: by + bh - 0.5))
+            fillCol.setFill()
+            tail.fill()
+            borderCol.setStroke()
+            tail.lineWidth = 1.0
+            tail.stroke()
+
+            attr.draw(at: NSPoint(x: bx + 10, y: by + 5))
             ctx.restoreGState()
         }
     }
 
     private func drawParticle(_ p: WorldParticle, ctx: CGContext) {
         let alpha = CGFloat(max(0, min(1, p.life / p.maxLife)))
+        let darkScroll = isDarkShadowScroll(activeStorybookStyle)
+        ctx.saveGState()
+        ctx.setShouldAntialias(true)
         switch p.kind {
         case .heart:
-            let bmp = [".X.X.", "XXXXX", "XXXXX", ".XXX.", "..X.."]
-            ctx.setFillColor(NSColor(calibratedRed: 1.0, green: 0.32, blue: 0.54, alpha: alpha).cgColor)
-            for (r, row) in bmp.enumerated() {
-                for (c, ch) in row.enumerated() where ch == "X" {
-                    ctx.fill(CGRect(x: floor(p.pos.x) + CGFloat(c) * 2, y: floor(p.pos.y) + CGFloat(r) * 2, width: 2, height: 2))
-                }
-            }
+            let cx = p.pos.x
+            let cy = p.pos.y
+            let s: CGFloat = 5.5
+            let heart = CGMutablePath()
+            heart.move(to: CGPoint(x: cx, y: cy + s * 0.85))
+            heart.addCurve(to: CGPoint(x: cx - s, y: cy - s * 0.15), control1: CGPoint(x: cx - s * 0.95, y: cy + s * 0.35), control2: CGPoint(x: cx - s, y: cy + s * 0.05))
+            heart.addArc(center: CGPoint(x: cx - s * 0.5, y: cy - s * 0.25), radius: s * 0.5, startAngle: .pi, endAngle: 0, clockwise: false)
+            heart.addArc(center: CGPoint(x: cx + s * 0.5, y: cy - s * 0.25), radius: s * 0.5, startAngle: .pi, endAngle: 0, clockwise: false)
+            heart.addCurve(to: CGPoint(x: cx, y: cy + s * 0.85), control1: CGPoint(x: cx + s, y: cy + s * 0.05), control2: CGPoint(x: cx + s * 0.95, y: cy + s * 0.35))
+            heart.closeSubpath()
+            ctx.addPath(heart)
+            ctx.setFillColor(NSColor(calibratedRed: 0.82, green: 0.26, blue: 0.24, alpha: alpha).cgColor)
+            ctx.fillPath()
         case .star:
-            let bmp = ["..X..", "XXXXX", ".XXX.", "X...X"]
-            ctx.setFillColor(NSColor(calibratedRed: 1.0, green: 0.88, blue: 0.34, alpha: alpha).cgColor)
-            for (r, row) in bmp.enumerated() {
-                for (c, ch) in row.enumerated() where ch == "X" {
-                    ctx.fill(CGRect(x: floor(p.pos.x) + CGFloat(c) * 2, y: floor(p.pos.y) + CGFloat(r) * 2, width: 2, height: 2))
-                }
+            let cx = p.pos.x
+            let cy = p.pos.y
+            let rOut: CGFloat = 5.5
+            let rIn: CGFloat = 2.0
+            let star = CGMutablePath()
+            for i in 0..<8 {
+                let a = (Double(i) / 8.0) * (.pi * 2.0) - .pi * 0.5
+                let rr = (i % 2 == 0) ? rOut : rIn
+                let pt = CGPoint(x: cx + CGFloat(cos(a)) * rr, y: cy + CGFloat(sin(a)) * rr)
+                if i == 0 { star.move(to: pt) } else { star.addLine(to: pt) }
             }
+            star.closeSubpath()
+            ctx.addPath(star)
+            ctx.setFillColor(NSColor(calibratedRed: 0.84, green: 0.62, blue: 0.20, alpha: alpha).cgColor)
+            ctx.fillPath()
         case .spark:
-            ctx.setFillColor(NSColor(calibratedRed: 1.0, green: 0.72, blue: 0.24, alpha: alpha).cgColor)
-            ctx.fill(CGRect(x: floor(p.pos.x), y: floor(p.pos.y), width: 4, height: 4))
+            ctx.setFillColor(NSColor(calibratedRed: 0.86, green: 0.52, blue: 0.20, alpha: alpha).cgColor)
+            ctx.fillEllipse(in: CGRect(x: p.pos.x - 2.5, y: p.pos.y - 2.5, width: 5, height: 5))
         case .text(let s, let color):
-            ctx.saveGState()
-            ctx.setShouldAntialias(true)
-            let font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .black)
-            let shadow = NSAttributedString(string: s, attributes: [
-                .font: font,
-                .foregroundColor: NSColor.black.withAlphaComponent(alpha * 0.90)
-            ])
-            let str = NSAttributedString(string: s, attributes: [
-                .font: font,
-                .foregroundColor: color.withAlphaComponent(alpha)
-            ])
+            let font = NSFont.systemFont(ofSize: 12, weight: .bold)
+            let inkCol = mineralTint(color, darkScroll: darkScroll, alpha: alpha)
+            let haloCol = darkScroll
+                ? NSColor.black.withAlphaComponent(alpha * 0.80)
+                : NSColor(calibratedRed: 0.99, green: 0.96, blue: 0.88, alpha: alpha * 0.92)
+            let shadow = NSAttributedString(string: s, attributes: [.font: font, .foregroundColor: haloCol])
+            let str = NSAttributedString(string: s, attributes: [.font: font, .foregroundColor: inkCol])
             let px = floor(p.pos.x - 10)
             let py = floor(p.pos.y)
             shadow.draw(at: NSPoint(x: px + 1, y: py + 1))
             str.draw(at: NSPoint(x: px, y: py))
-            ctx.restoreGState()
         }
+        ctx.restoreGState()
     }
 
     private func cachedMansionLabel(for theme: PixelPetTheme, resonating: Bool) -> (NSAttributedString, CGSize) {
-        if resonating, let cached = cachedMansionResonantLabels[theme] { return cached }
-        if !resonating, let cached = cachedMansionNormalLabels[theme] { return cached }
+        let darkScroll = isDarkShadowScroll(activeStorybookStyle)
         let label = "\(theme.earthlyBranch) · \(theme.starMansionTitle)"
-        let labelColor = resonating
-            ? NSColor(calibratedRed: 1.0, green: 0.88, blue: 0.48, alpha: 0.72)
-            : NSColor(calibratedRed: 0.78, green: 0.86, blue: 1.0, alpha: 0.28)
+        let labelColor: NSColor
+        if resonating {
+            labelColor = darkScroll
+                ? NSColor(calibratedRed: 1.0, green: 0.84, blue: 0.44, alpha: 0.92)
+                : NSColor(calibratedRed: 0.74, green: 0.26, blue: 0.18, alpha: 0.90)
+        } else {
+            labelColor = darkScroll
+                ? NSColor(calibratedRed: 0.92, green: 0.84, blue: 0.66, alpha: 0.58)
+                : NSColor(calibratedRed: 0.16, green: 0.30, blue: 0.32, alpha: 0.62)
+        }
         let attr = NSAttributedString(string: label, attributes: [
-            .font: NSFont.systemFont(ofSize: 10.5, weight: resonating ? .semibold : .medium),
+            .font: NSFont.systemFont(ofSize: 10.5, weight: resonating ? .bold : .medium),
             .foregroundColor: labelColor
         ])
-        let entry = (attr, attr.size())
-        if resonating {
-            cachedMansionResonantLabels[theme] = entry
-        } else {
-            cachedMansionNormalLabels[theme] = entry
-        }
-        return entry
+        return (attr, attr.size())
     }
 
     private func cachedBaguaLabel(for trigram: BaguaTrigram, active: Bool) -> (NSAttributedString, CGSize) {
-        if active, let cached = cachedBaguaActiveLabels[trigram] { return cached }
-        if !active, let cached = cachedBaguaNormalLabels[trigram] { return cached }
-        let color = active ? trigram.tint.withAlphaComponent(0.88) : NSColor(calibratedRed: 0.78, green: 0.86, blue: 1.0, alpha: 0.34)
+        let darkScroll = isDarkShadowScroll(activeStorybookStyle)
+        let color = active
+            ? mineralTint(trigram.tint, darkScroll: darkScroll, alpha: 0.92)
+            : (darkScroll
+                ? NSColor(calibratedRed: 0.90, green: 0.80, blue: 0.58, alpha: 0.52)
+                : NSColor(calibratedRed: 0.22, green: 0.36, blue: 0.38, alpha: 0.54))
         let attr = NSAttributedString(string: trigram.name, attributes: [
             .font: NSFont.systemFont(ofSize: 9.5, weight: active ? .bold : .medium),
             .foregroundColor: color
         ])
-        let entry = (attr, attr.size())
-        if active {
-            cachedBaguaActiveLabels[trigram] = entry
-        } else {
-            cachedBaguaNormalLabels[trigram] = entry
-        }
-        return entry
+        return (attr, attr.size())
     }
 
     private func drawTopHUD(ctx: CGContext) {
+        let darkScroll = isDarkShadowScroll(activeStorybookStyle)
         let hudStepSlot = (cosmicPhase == .rebirth) ? rebirthOrderCursor : actors.count
-        let hudKey = (hudStepSlot, friendshipEventsCount, playEventsCount, duelEventsCount, cosmicPhase.rawValue, cosmicEpoch)
+        let styleRaw = activeStorybookStyle.rawValue.hashValue
+        let hudKey = (hudStepSlot, friendshipEventsCount, playEventsCount, duelEventsCount, cosmicPhase.rawValue, cosmicEpoch ^ styleRaw)
         if cachedHUDKey == nil || cachedHUDKey! != hudKey || cachedHUDTitle == nil {
             cachedHUDKey = hudKey
             let phaseName: String
             switch cosmicPhase {
-            case .calm:            phaseName = L("太平巡游", "Calm Orbit")
+            case .calm:            phaseName = L("青绿巡游", "Calm Orbit")
             case .expanding:       phaseName = L("归墟旋涨", "Horizon Expanding")
-            case .singularityPull: phaseName = L("太极吞天", "Singularity Pull")
+            case .singularityPull: phaseName = L("太极归元", "Singularity Pull")
             case .convergence:     phaseName = L("十二星宿封印", "Mansions Sealed")
-            case .bigBang:         phaseName = L("鸿蒙大爆炸", "Big Bang")
+            case .bigBang:         phaseName = L("鸿蒙初开", "Big Bang")
             case .rebirth:
                 let curIdx = max(0, min(PixelPetTheme.allCases.count - 1, rebirthOrderCursor - 1))
                 let curTheme = PixelPetTheme.allCases[curIdx]
@@ -2962,29 +2967,33 @@ final class PixelPetWorldCanvasView: NSView {
                 "第 \(cosmicEpoch) 纪元 · \(phaseName) · 结缘 \(friendshipEventsCount) · 同游 \(playEventsCount) · 切磋 \(duelEventsCount)",
                 "Epoch \(cosmicEpoch) · \(phaseName) · Friends \(friendshipEventsCount) · Play \(playEventsCount) · Duels \(duelEventsCount)"
             )
+            let titleCol = darkScroll
+                ? NSColor(calibratedRed: 0.96, green: 0.90, blue: 0.76, alpha: 0.96)
+                : NSColor(calibratedRed: 0.13, green: 0.23, blue: 0.25, alpha: 0.96)
             let attr = NSAttributedString(string: infoText, attributes: [
-                .font: NSFont.monospacedSystemFont(ofSize: 12, weight: .bold),
-                .foregroundColor: NSColor.white.withAlphaComponent(0.94)
+                .font: NSFont.systemFont(ofSize: 12.5, weight: .bold),
+                .foregroundColor: titleCol
             ])
             cachedHUDTitle = (attr, attr.size())
-        }
-        if cachedHUDHint == nil {
+
             let hintText = L(
-                "观赏模式（未锁屏）· 点击太极触发归墟轮回 · 点击生肖切换仪态 · ESC 退出",
-                "Showcase Mode (Unlocked) · Click Taiji for cosmic cycle · Click zodiac to pose · ESC to exit"
+                "宣纸青绿画卷（未锁屏）· 点击太极触发归墟轮回 · 点击生肖切换仪态 · ESC 退出",
+                "Gongbi Scroll (Unlocked) · Click Taiji for cycle · Click zodiac to pose · ESC to exit"
             )
-            let attr = NSAttributedString(string: hintText, attributes: [
+            let hintCol = darkScroll
+                ? NSColor(calibratedRed: 0.86, green: 0.76, blue: 0.56, alpha: 0.78)
+                : NSColor(calibratedRed: 0.34, green: 0.42, blue: 0.40, alpha: 0.82)
+            let hAttr = NSAttributedString(string: hintText, attributes: [
                 .font: NSFont.systemFont(ofSize: 11, weight: .regular),
-                .foregroundColor: NSColor(calibratedRed: 0.78, green: 0.86, blue: 1.0, alpha: 0.72)
+                .foregroundColor: hintCol
             ])
-            cachedHUDHint = (attr, attr.size())
-        }
-        if cachedHUDExit == nil {
-            let attr = NSAttributedString(string: L("退出", "Exit"), attributes: [
+            cachedHUDHint = (hAttr, hAttr.size())
+
+            let eAttr = NSAttributedString(string: L("退出", "Exit"), attributes: [
                 .font: NSFont.systemFont(ofSize: 11.5, weight: .semibold),
-                .foregroundColor: NSColor.white
+                .foregroundColor: NSColor(calibratedRed: 0.99, green: 0.96, blue: 0.90, alpha: 1.0)
             ])
-            cachedHUDExit = (attr, attr.size())
+            cachedHUDExit = (eAttr, eAttr.size())
         }
 
         guard let (titleAttr, titleSize) = cachedHUDTitle,
@@ -2992,30 +3001,39 @@ final class PixelPetWorldCanvasView: NSView {
               let (exitStr, es) = cachedHUDExit else { return }
 
         let pillW = max(titleSize.width, hintSize.width) + 124
-        let pillH: CGFloat = 46
+        let pillH: CGFloat = 48
         let px = floor((bounds.width - pillW) * 0.5)
         let py: CGFloat = 14
+        let pillRect = CGRect(x: px, y: py, width: pillW, height: pillH)
 
         ctx.saveGState()
         ctx.setShouldAntialias(true)
-        let pill = NSBezierPath(roundedRect: CGRect(x: px, y: py, width: pillW, height: pillH), xRadius: 14, yRadius: 14)
-        NSColor(calibratedRed: 0.05, green: 0.07, blue: 0.16, alpha: 0.78).setFill()
+        ctx.setShadow(offset: CGSize(width: 0, height: -2), blur: 10, color: NSColor(calibratedRed: 0.14, green: 0.18, blue: 0.16, alpha: 0.16).cgColor)
+        let pill = NSBezierPath(roundedRect: pillRect, xRadius: 14, yRadius: 14)
+        let fillCol = darkScroll
+            ? NSColor(calibratedRed: 0.18, green: 0.12, blue: 0.08, alpha: 0.90)
+            : NSColor(calibratedRed: 0.985, green: 0.960, blue: 0.895, alpha: 0.92)
+        fillCol.setFill()
         pill.fill()
-        NSColor(calibratedRed: 0.74, green: 0.84, blue: 1.0, alpha: 0.24).setStroke()
-        pill.lineWidth = 1
+        ctx.restoreGState()
+
+        ctx.saveGState()
+        ctx.setShouldAntialias(true)
+        NSColor(calibratedRed: 0.77, green: 0.62, blue: 0.32, alpha: 0.72).setStroke()
+        pill.lineWidth = 1.15
         pill.stroke()
 
-        titleAttr.draw(at: NSPoint(x: px + 16, y: py + 7))
-        hintAttr.draw(at: NSPoint(x: px + 16, y: py + 25))
+        titleAttr.draw(at: NSPoint(x: px + 18, y: py + 7))
+        hintAttr.draw(at: NSPoint(x: px + 18, y: py + 26))
 
-        // Exit button pill inside HUD
-        let btnW: CGFloat = 68
+        // Cinnabar-seal Exit button pill inside HUD
+        let btnW: CGFloat = 66
         let btnH: CGFloat = 26
-        let bx = px + pillW - btnW - 12
+        let bx = px + pillW - btnW - 14
         let by = py + floor((pillH - btnH) * 0.5)
         exitButtonRect = CGRect(x: bx, y: by, width: btnW, height: btnH)
         let btnPath = NSBezierPath(roundedRect: exitButtonRect, xRadius: 8, yRadius: 8)
-        NSColor.white.withAlphaComponent(0.16).setFill()
+        NSColor(calibratedRed: 0.73, green: 0.27, blue: 0.21, alpha: 0.92).setFill()
         btnPath.fill()
         exitStr.draw(at: NSPoint(x: bx + (btnW - es.width) * 0.5, y: by + (btnH - es.height) * 0.5))
         ctx.restoreGState()

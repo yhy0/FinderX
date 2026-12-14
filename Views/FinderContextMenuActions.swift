@@ -40,8 +40,13 @@ final class FinderContextMenuActions: ContextMenuActionHandler {
 
     func createNewItem(template: NewFileTemplate, in directory: URL) {
         DispatchQueue.main.async {
-            NSApp.activate(ignoringOtherApps: true)
-            _ = FileActions.promptToCreateItem(template: template, in: directory)
+            do {
+                let created = try FileOperations.createItem(template: template, in: directory)
+                NSWorkspace.shared.activateFileViewerSelecting([created])
+            } catch {
+                NSApp.activate(ignoringOtherApps: true)
+                AlertPresenter.showError(title: L("新建失败", "Couldn’t Create Item"), error: error, in: nil)
+            }
         }
     }
 

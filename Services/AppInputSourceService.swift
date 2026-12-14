@@ -239,7 +239,125 @@ final class AppInputSourceService {
 
     private init() {}
 
+    // MARK: - Built-in Default Presets
+
+    enum DefaultInputSourcePreference: Sendable {
+        case ascii
+        case chinese
+    }
+
+    struct BuiltInPresetApp: Sendable {
+        let bundleIdentifier: String
+        let fallbackName: String
+        let preference: DefaultInputSourcePreference
+    }
+
+    nonisolated static let builtInPresetApps: [BuiltInPresetApp] = [
+        // Dev & Terminal apps -> English / ASCII
+        BuiltInPresetApp(bundleIdentifier: "com.apple.Terminal", fallbackName: "Terminal", preference: .ascii),
+        BuiltInPresetApp(bundleIdentifier: "com.googlecode.iterm2", fallbackName: "iTerm2", preference: .ascii),
+        BuiltInPresetApp(bundleIdentifier: "com.mitchellh.ghostty", fallbackName: "Ghostty", preference: .ascii),
+        BuiltInPresetApp(bundleIdentifier: "dev.warp.Warp-Stable", fallbackName: "Warp", preference: .ascii),
+        BuiltInPresetApp(bundleIdentifier: "com.microsoft.VSCode", fallbackName: "Visual Studio Code", preference: .ascii),
+        BuiltInPresetApp(bundleIdentifier: "com.todesktop.230313mzl4w4u92", fallbackName: "Cursor", preference: .ascii),
+        BuiltInPresetApp(bundleIdentifier: "com.apple.dt.Xcode", fallbackName: "Xcode", preference: .ascii),
+        // Chat & Notes apps -> Chinese / Non-ASCII
+        BuiltInPresetApp(bundleIdentifier: "com.tencent.xinWeChat", fallbackName: "WeChat", preference: .chinese),
+        BuiltInPresetApp(bundleIdentifier: "com.tencent.qq", fallbackName: "QQ", preference: .chinese),
+        BuiltInPresetApp(bundleIdentifier: "com.electron.lark", fallbackName: "Feishu", preference: .chinese),
+        BuiltInPresetApp(bundleIdentifier: "com.bytedance.lark", fallbackName: "Lark", preference: .chinese),
+        BuiltInPresetApp(bundleIdentifier: "com.alibaba.DingTalkMac", fallbackName: "DingTalk", preference: .chinese),
+        BuiltInPresetApp(bundleIdentifier: "com.apple.MobileSMS", fallbackName: "Messages", preference: .chinese),
+        BuiltInPresetApp(bundleIdentifier: "com.apple.Notes", fallbackName: "Notes", preference: .chinese)
+    ]
+
+    nonisolated static func buildDefaultRules(
+        availableSources: [SystemInputSource],
+        installedApps: [String: (name: String, path: String?)]
+    ) -> [AppInputSourceRule] {
+        let preferredASCII: SystemInputSource? =
+            availableSources.first(where: { $0.id.caseInsensitiveCompare("com.apple.keylayout.ABC") == .orderedSame })
+            ?? availableSources.first(where: { $0.id.caseInsensitiveCompare("com.apple.keylayout.US") == .orderedSame })
+            ?? availableSources.first(where: { $0.isASCII })
+
+        let preferredChinese: SystemInputSource? =
+            availableSources.first(where: { src in
+                guard !src.isASCII else { return false }
+                if src.shortBadge == "拼" { return true }
+                let lowerID = src.id.lowercased()
+                let lowerName = src.localizedName.lowercased()
+                return lowerID.contains("scim")
+                    || lowerID.contains("pinyin")
+                    || lowerID.contains("sogou")
+                    || lowerID.contains("wetype")
+                    || lowerID.contains("rime")
+                    || lowerName.contains("拼音")
+                    || lowerName.contains("搜狗")
+                    || lowerName.contains("微信输入法")
+            })
+            ?? availableSources.first(where: { !$0.isASCII })
+
+        var rules: [AppInputSourceRule] = []
+        var seen = Set<String>()
+        for preset in builtInPresetApps {
+            let key = preset.bundleIdentifier.lowercased()
+            guard let installed = installedApps[key], seen.insert(key).inserted else { continue }
+            let targetSource: SystemInputSource?
+            switch preset.preference {
+            case .ascii:
+                targetSource = preferredASCII
+            case .chinese:
+                targetSource = preferredChinese
+            }
+            guard let source = targetSource else { continue }
+            let displayName = installed.name.isEmpty ? preset.fallbackName : installed.name
+            rules.append(AppInputSourceRule(
+                bundleIdentifier: preset.bundleIdentifier,
+                appName: displayName,
+                appPath: installed.path,
+                inputSourceID: source.id,
+                inputSourceName: source.localizedName
+            ))
+        }
+        return rules
+    }
+
+    func builtInDefaultRules() -> [AppInputSourceRule] {
+        var installed: [String: (name: String, path: String?)] = [:]
+        for preset in Self.builtInPresetApps {
+            guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: preset.bundleIdentifier) else {
+                continue
+            }
+            let bundle = Bundle(url: url)
+            let name = (bundle?.localizedInfoDictionary?["CFBundleDisplayName"] as? String)
+                ?? (bundle?.localizedInfoDictionary?["CFBundleName"] as? String)
+                ?? (bundle?.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
+                ?? (bundle?.object(forInfoDictionaryKey: "CFBundleName") as? String)
+                ?? FileManager.default.displayName(atPath: url.path)
+            installed[preset.bundleIdentifier.lowercased()] = (name: name, path: url.path)
+        }
+        return Self.buildDefaultRules(availableSources: availableInputSources(), installedApps: installed)
+    }
+
+    func seedDefaultRulesIfNeeded() {
+        guard !AppSettings.shared.hasSeededDefaultInputSourceRules else { return }
+        AppSettings.shared.hasSeededDefaultInputSourceRules = true
+        guard AppSettings.shared.appInputSourceRules.isEmpty else { return }
+        let defaults = builtInDefaultRules()
+        if !defaults.isEmpty {
+            AppSettings.shared.appInputSourceRules = defaults
+            DebugLog.info("InputSource", "Seeded \(defaults.count) built-in default input source rules")
+        }
+    }
+
+    func restoreDefaultRules() {
+        AppSettings.shared.hasSeededDefaultInputSourceRules = true
+        let defaults = builtInDefaultRules()
+        AppSettings.shared.appInputSourceRules = defaults
+    }
+
     func syncRunningState() {
+        seedDefaultRulesIfNeeded()
         let enabled = AppSettings.shared.appInputSourceAutoSwitchEnabled
         guard enabled else {
             stop()

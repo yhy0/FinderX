@@ -172,7 +172,7 @@ enum DockClickDecisionPolicy {
     ) -> Result<DockMouseDownRecord, DockClickIgnoreReason> {
         guard config.isEnabled else { return .failure(.disabled) }
         guard modifiers.intersection(.anyBlocking).isEmpty else { return .failure(.modifierHeld) }
-        guard clickCount == 1 else { return .failure(.notSingleClick) }
+        guard clickCount >= 1 else { return .failure(.notSingleClick) }
         guard let dockItem, dockItem.isApplicationDockItem else { return .failure(.notDockApplicationItem) }
         guard dockItem.isRunning else { return .failure(.appNotRunning) }
 
@@ -190,9 +190,10 @@ enum DockClickDecisionPolicy {
            config.excludedBundleIdentifiers.contains(where: { $0.lowercased() == bundleID }) {
             return .failure(.excludedApp)
         }
-        guard !resolvedTarget.isHidden else { return .failure(.appAlreadyHidden) }
 
         if isFrontmostMatch && hasVisibleWindow {
+            guard clickCount == 1 else { return .failure(.notSingleClick) }
+            guard !resolvedTarget.isHidden else { return .failure(.appAlreadyHidden) }
             return .success(DockMouseDownRecord(
                 location: location,
                 timestamp: timestamp,
@@ -212,6 +213,7 @@ enum DockClickDecisionPolicy {
             ))
         }
 
+        guard !resolvedTarget.isHidden else { return .failure(.appAlreadyHidden) }
         return isFrontmostMatch ? .failure(.noVisibleWindow) : .failure(.notFrontmostApp)
     }
 
@@ -393,6 +395,11 @@ private final class DockAXInspector {
     }
 }
 
+private struct DockAppWindowState {
+    let hasVisibleStandardWindow: Bool
+    let hasMinimizedStandardWindow: Bool
+}
+
 @MainActor
 private enum DockWindowActionExecutor {
     private static let fullScreenAttribute = "AXFullScreen"
@@ -424,74 +431,24 @@ private enum DockWindowActionExecutor {
         return false
     }
 
-    static func hasMinimizedWindow(for pid: pid_t) -> Bool {
+    /// Combines AX window inspection with current-Space CGWindow visibility so helper/ghost
+    /// layer-0 windows (common in Finder, Chrome, Electron, WeChat, etc.) never mask the fact
+    /// that all real user windows are minimized.
+    static func windowState(for pid: pid_t, cachedMinimizedWindows: [AXUIElement] = []) -> DockAppWindowState {
+        let hasOnScreenCGWindow = hasVisibleWindowOnCurrentSpace(for: pid)
+        let hasCachedMinimized = cachedMinimizedWindows.contains { copyBool(kAXMinimizedAttribute, from: $0) == true }
+
         let appElement = AXUIElementCreateApplication(pid)
         var windowsRef: CFTypeRef?
         let status = AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &windowsRef)
         guard status == .success, let windows = windowsRef as? [AXUIElement] else {
-            return false
-        }
-        for window in windows {
-            if let subrole = copyString(kAXSubroleAttribute, from: window),
-               !minimizableSubroles.contains(subrole) {
-                continue
-            }
-            if copyBool(kAXMinimizedAttribute, from: window) == true {
-                return true
-            }
-        }
-        return false
-    }
-
-    static func perform(_ behavior: DockClickBehavior, on app: NSRunningApplication, fallbackToHide: Bool) {
-        guard hasVisibleWindowOnCurrentSpace(for: app.processIdentifier) else { return }
-        switch behavior {
-        case .hideApplication:
-            _ = app.hide()
-        case .minimizeWindows:
-            minimizeVisibleWindows(of: app, fallbackToHide: fallbackToHide)
-        }
-    }
-
-    static func restoreMinimizedWindows(of app: NSRunningApplication) {
-        if app.isHidden {
-            _ = app.unhide()
-        }
-        let appElement = AXUIElementCreateApplication(app.processIdentifier)
-        var windowsRef: CFTypeRef?
-        let status = AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &windowsRef)
-        guard status == .success, let windows = windowsRef as? [AXUIElement], !windows.isEmpty else {
-            _ = app.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
-            return
+            return DockAppWindowState(
+                hasVisibleStandardWindow: hasOnScreenCGWindow && !hasCachedMinimized,
+                hasMinimizedStandardWindow: hasCachedMinimized
+            )
         }
 
-        var restoredWindows: [AXUIElement] = []
-        for window in windows {
-            if let subrole = copyString(kAXSubroleAttribute, from: window),
-               !minimizableSubroles.contains(subrole) {
-                continue
-            }
-            guard copyBool(kAXMinimizedAttribute, from: window) == true else { continue }
-            if AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanFalse) == .success {
-                restoredWindows.append(window)
-            }
-        }
-
-        _ = app.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
-        for window in restoredWindows {
-            _ = AXUIElementPerformAction(window, kAXRaiseAction as CFString)
-        }
-    }
-
-    private static func minimizeVisibleWindows(of app: NSRunningApplication, fallbackToHide: Bool) {
-        let appElement = AXUIElementCreateApplication(app.processIdentifier)
-        var windowsRef: CFTypeRef?
-        let status = AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &windowsRef)
-        guard status == .success, let windows = windowsRef as? [AXUIElement], !windows.isEmpty else {
-            if fallbackToHide { _ = app.hide() }
-            return
-        }
-
+        var visibleCount = 0
         var minimizedCount = 0
         var fullscreenCount = 0
 
@@ -501,6 +458,158 @@ private enum DockWindowActionExecutor {
                 continue
             }
             if copyBool(kAXMinimizedAttribute, from: window) == true {
+                minimizedCount += 1
+                continue
+            }
+            if copyBool(fullScreenAttribute, from: window) == true {
+                fullscreenCount += 1
+                continue
+            }
+            if let size = copySize(kAXSizeAttribute, from: window), (size.width <= 1 || size.height <= 1) {
+                continue
+            }
+            visibleCount += 1
+        }
+
+        if hasCachedMinimized {
+            minimizedCount = max(minimizedCount, 1)
+        }
+
+        let hasVisibleStandard = (visibleCount > 0 || fullscreenCount > 0) && hasOnScreenCGWindow
+        return DockAppWindowState(
+            hasVisibleStandardWindow: hasVisibleStandard,
+            hasMinimizedStandardWindow: minimizedCount > 0
+        )
+    }
+
+    /// Detects macOS Stage Manager ("台前调度"). When Stage Manager is active, `AXMinimized = true`
+    /// tucks windows into Stage Manager's left strip without reporting `AXMinimized == true` and leaves
+    /// the app frontmost, so clicking the Dock icon again triggers a native Stage Manager restore that
+    /// collides with a second minimize ("pops briefly then disappears"). Using `app.hide()` avoids this
+    /// completely and lets Dock + Stage Manager restore the stage natively on the next click.
+    static var isStageManagerEnabled: Bool {
+        if let value = CFPreferencesCopyAppValue("GloballyEnabled" as CFString, "com.apple.WindowManager" as CFString) as? NSNumber {
+            return value.boolValue
+        }
+        return false
+    }
+
+    @discardableResult
+    static func perform(
+        _ behavior: DockClickBehavior,
+        on app: NSRunningApplication,
+        fallbackToHide: Bool,
+        cachedMinimizedWindows: [AXUIElement] = []
+    ) -> [AXUIElement] {
+        let state = windowState(for: app.processIdentifier, cachedMinimizedWindows: cachedMinimizedWindows)
+        guard state.hasVisibleStandardWindow else { return [] }
+        let effectiveBehavior: DockClickBehavior
+        if behavior == .minimizeWindows && isStageManagerEnabled {
+            effectiveBehavior = .hideApplication
+            DebugLog.info("DockClick", "Stage Manager active: using hide() for \(app.localizedName ?? "unknown") so next Dock click restores natively")
+        } else {
+            effectiveBehavior = behavior
+        }
+        switch effectiveBehavior {
+        case .hideApplication:
+            _ = app.hide()
+            return []
+        case .minimizeWindows:
+            return minimizeVisibleWindows(of: app, fallbackToHide: fallbackToHide)
+        }
+    }
+
+    @discardableResult
+    static func restoreMinimizedWindows(
+        of app: NSRunningApplication,
+        cachedWindows: [AXUIElement] = []
+    ) -> [AXUIElement] {
+        if app.isHidden {
+            _ = app.unhide()
+        }
+        let appElement = AXUIElementCreateApplication(app.processIdentifier)
+        var candidates: [AXUIElement] = []
+
+        var windowsRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &windowsRef) == .success,
+           let axWindows = windowsRef as? [AXUIElement] {
+            for window in axWindows {
+                if let subrole = copyString(kAXSubroleAttribute, from: window),
+                   !minimizableSubroles.contains(subrole) {
+                    continue
+                }
+                if copyBool(kAXMinimizedAttribute, from: window) == true {
+                    candidates.append(window)
+                }
+            }
+        }
+
+        for cached in cachedWindows {
+            let alreadyIncluded = candidates.contains { CFEqual($0, cached) }
+            if !alreadyIncluded, copyBool(kAXMinimizedAttribute, from: cached) == true {
+                candidates.append(cached)
+            }
+        }
+
+        var restoredWindows: [AXUIElement] = []
+        for window in candidates {
+            if AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanFalse) == .success {
+                restoredWindows.append(window)
+            }
+        }
+
+        _ = AXUIElementSetAttributeValue(appElement, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+        _ = app.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
+
+        for (index, window) in restoredWindows.enumerated() {
+            if index == 0 {
+                _ = AXUIElementSetAttributeValue(window, kAXMainAttribute as CFString, kCFBooleanTrue)
+            }
+            _ = AXUIElementPerformAction(window, kAXRaiseAction as CFString)
+        }
+
+        if restoredWindows.isEmpty, let bundleURL = app.bundleURL {
+            let openConfig = NSWorkspace.OpenConfiguration()
+            openConfig.activates = true
+            NSWorkspace.shared.openApplication(at: bundleURL, configuration: openConfig, completionHandler: nil)
+        }
+
+        return restoredWindows
+    }
+
+    static func raiseRestoredWindows(_ windows: [AXUIElement], of app: NSRunningApplication) {
+        guard !app.isTerminated else { return }
+        let appElement = AXUIElementCreateApplication(app.processIdentifier)
+        _ = AXUIElementSetAttributeValue(appElement, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+        _ = app.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
+        for (index, window) in windows.enumerated() {
+            if index == 0 {
+                _ = AXUIElementSetAttributeValue(window, kAXMainAttribute as CFString, kCFBooleanTrue)
+            }
+            _ = AXUIElementPerformAction(window, kAXRaiseAction as CFString)
+        }
+    }
+
+    private static func minimizeVisibleWindows(of app: NSRunningApplication, fallbackToHide: Bool) -> [AXUIElement] {
+        let appElement = AXUIElementCreateApplication(app.processIdentifier)
+        var windowsRef: CFTypeRef?
+        let status = AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &windowsRef)
+        guard status == .success, let windows = windowsRef as? [AXUIElement], !windows.isEmpty else {
+            if fallbackToHide { _ = app.hide() }
+            return []
+        }
+
+        var minimizedWindows: [AXUIElement] = []
+        var alreadyMinimizedCount = 0
+        var fullscreenCount = 0
+
+        for window in windows {
+            if let subrole = copyString(kAXSubroleAttribute, from: window),
+               !minimizableSubroles.contains(subrole) {
+                continue
+            }
+            if copyBool(kAXMinimizedAttribute, from: window) == true {
+                alreadyMinimizedCount += 1
                 continue
             }
             if copyBool(fullScreenAttribute, from: window) == true {
@@ -514,13 +623,15 @@ private enum DockWindowActionExecutor {
                 continue
             }
             if AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanTrue) == .success {
-                minimizedCount += 1
+                minimizedWindows.append(window)
             }
         }
 
-        if minimizedCount == 0 && fullscreenCount == 0 && fallbackToHide {
+        if minimizedWindows.isEmpty && fullscreenCount == 0 && alreadyMinimizedCount == 0 && fallbackToHide {
             _ = app.hide()
         }
+
+        return minimizedWindows
     }
 
     private static func copyString(_ attribute: String, from element: AXUIElement) -> String? {
@@ -533,6 +644,18 @@ private enum DockWindowActionExecutor {
         var value: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success else { return nil }
         return (value as? NSNumber)?.boolValue
+    }
+
+    private static func copySize(_ attribute: String, from element: AXUIElement) -> CGSize? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success,
+              let value,
+              CFGetTypeID(value) == AXValueGetTypeID() else {
+            return nil
+        }
+        var size = CGSize.zero
+        guard AXValueGetValue(value as! AXValue, .cgSize, &size) else { return nil }
+        return size
     }
 }
 
@@ -554,6 +677,7 @@ final class DockClickMinimizeService {
     private var wakeObserver: NSObjectProtocol?
     private var pendingDownRecord: DockMouseDownRecord?
     private var lastTriggeredByPID: [pid_t: LastTriggerRecord] = [:]
+    private var minimizedWindowsByPID: [pid_t: [AXUIElement]] = [:]
     private var pendingActionTask: Task<Void, Never>?
 
     private(set) var isRunning = false {
@@ -584,6 +708,7 @@ final class DockClickMinimizeService {
         pendingActionTask?.cancel()
         pendingActionTask = nil
         pendingDownRecord = nil
+        minimizedWindowsByPID.removeAll()
         if let wakeObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
             self.wakeObserver = nil
@@ -733,14 +858,12 @@ final class DockClickMinimizeService {
             clickedApp = runningAppSnapshot(matching: dockItem)
         }
 
-        let hasVisibleWindow = clickedApp.map {
-            DockWindowActionExecutor.hasVisibleWindowOnCurrentSpace(for: $0.processIdentifier)
-        } ?? false
-        let hasMinimizedWindow = (!hasVisibleWindow && clickedApp != nil)
-            ? DockWindowActionExecutor.hasMinimizedWindow(for: clickedApp!.processIdentifier)
-            : false
+        let windowState: DockAppWindowState = clickedApp.map { app in
+            let cached = minimizedWindowsByPID[app.processIdentifier] ?? []
+            return DockWindowActionExecutor.windowState(for: app.processIdentifier, cachedMinimizedWindows: cached)
+        } ?? DockAppWindowState(hasVisibleStandardWindow: false, hasMinimizedStandardWindow: false)
 
-        if case .success(let record) = DockClickDecisionPolicy.evaluateMouseDown(
+        let result = DockClickDecisionPolicy.evaluateMouseDown(
             location: location,
             timestamp: ProcessInfo.processInfo.systemUptime,
             clickCount: clickCount,
@@ -748,11 +871,25 @@ final class DockClickMinimizeService {
             dockItem: dockItem,
             frontmostApp: frontmost,
             clickedApp: clickedApp,
-            hasVisibleWindow: hasVisibleWindow,
-            hasMinimizedWindow: hasMinimizedWindow,
+            hasVisibleWindow: windowState.hasVisibleStandardWindow,
+            hasMinimizedWindow: windowState.hasMinimizedStandardWindow,
             config: config
-        ) {
+        )
+
+        switch result {
+        case .success(let record):
             pendingDownRecord = record
+            DebugLog.info(
+                "DockClick",
+                "mouseDown accepted: app=\(record.targetApp.localizedName ?? record.targetApp.bundleIdentifier ?? "unknown"), intent=\(record.intent), visible=\(windowState.hasVisibleStandardWindow), minimized=\(windowState.hasMinimizedStandardWindow)"
+            )
+        case .failure(let reason):
+            if reason != .notFrontmostApp {
+                DebugLog.info(
+                    "DockClick",
+                    "mouseDown ignored: app=\(clickedApp?.localizedName ?? dockItem.title ?? "unknown"), reason=\(reason.rawValue), visible=\(windowState.hasVisibleStandardWindow), minimized=\(windowState.hasMinimizedStandardWindow)"
+                )
+            }
         }
     }
 
@@ -783,8 +920,8 @@ final class DockClickMinimizeService {
         case .restoreMinimized(let target):
             lastTriggeredByPID[target.processIdentifier] = LastTriggerRecord(timestamp: upTimestamp, intent: .restoreMinimized)
             scheduleRestoreMinimizedAction(for: target)
-        case .ignore:
-            break
+        case .ignore(let reason):
+            DebugLog.info("DockClick", "mouseUp ignored: app=\(downRecord.targetApp.localizedName ?? "unknown"), reason=\(reason.rawValue)")
         }
     }
 
@@ -796,12 +933,21 @@ final class DockClickMinimizeService {
         pendingActionTask?.cancel()
         pendingActionTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 45_000_000)
-            guard !Task.isCancelled, self != nil else { return }
+            guard !Task.isCancelled, let self else { return }
             guard let frontmost = NSWorkspace.shared.frontmostApplication,
                   frontmost.processIdentifier == target.processIdentifier else {
                 return
             }
-            DockWindowActionExecutor.perform(behavior, on: frontmost, fallbackToHide: fallbackToHide)
+            let cached = self.minimizedWindowsByPID[target.processIdentifier] ?? []
+            let minimized = DockWindowActionExecutor.perform(
+                behavior,
+                on: frontmost,
+                fallbackToHide: fallbackToHide,
+                cachedMinimizedWindows: cached
+            )
+            if !minimized.isEmpty {
+                self.minimizedWindowsByPID[target.processIdentifier] = minimized
+            }
         }
     }
 
@@ -809,15 +955,26 @@ final class DockClickMinimizeService {
         pendingActionTask?.cancel()
         pendingActionTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 45_000_000)
-            guard !Task.isCancelled, self != nil else { return }
+            guard !Task.isCancelled, let self else { return }
             guard let app = NSRunningApplication(processIdentifier: target.processIdentifier), !app.isTerminated else {
+                self.minimizedWindowsByPID.removeValue(forKey: target.processIdentifier)
                 return
             }
-            // If macOS Dock already restored a window natively, avoid interfering.
-            guard !DockWindowActionExecutor.hasVisibleWindowOnCurrentSpace(for: app.processIdentifier) else {
+            let cached = self.minimizedWindowsByPID[target.processIdentifier] ?? []
+            let state = DockWindowActionExecutor.windowState(for: app.processIdentifier, cachedMinimizedWindows: cached)
+            // If macOS Dock already restored a standard window natively, avoid interfering.
+            guard !state.hasVisibleStandardWindow else {
+                self.minimizedWindowsByPID.removeValue(forKey: target.processIdentifier)
                 return
             }
-            DockWindowActionExecutor.restoreMinimizedWindows(of: app)
+            let restored = DockWindowActionExecutor.restoreMinimizedWindows(of: app, cachedWindows: cached)
+            self.minimizedWindowsByPID.removeValue(forKey: target.processIdentifier)
+            DebugLog.info("DockClick", "restoreMinimized executed: app=\(app.localizedName ?? "unknown"), restoredCount=\(restored.count)")
+            if !restored.isEmpty {
+                try? await Task.sleep(nanoseconds: 90_000_000)
+                guard !Task.isCancelled else { return }
+                DockWindowActionExecutor.raiseRestoredWindows(restored, of: app)
+            }
         }
     }
 

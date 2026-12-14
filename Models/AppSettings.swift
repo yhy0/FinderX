@@ -204,6 +204,8 @@ final class AppSettings {
         static let pixelPetAutoRoam = "FinderX.pixelPetAutoRoam"
         static let pixelPetAudioRhythm = "FinderX.pixelPetAudioRhythm"
         static let pixelPetZodiacShichenAutoSwitch = "FinderX.pixelPetZodiacShichenAutoSwitch"
+        static let pixelPetVisualStyle = "FinderX.pixelPetVisualStyle"
+        static let dragonExpressionMode = "FinderX.dragonExpressionMode"
         static let clipboardEnabled = "FinderX.clipboardEnabled"
         static let clipboardDirectPaste = "FinderX.clipboardDirectPaste"
         static let clipboardPasteAsPlainText = "FinderX.clipboardPasteAsPlainText"
@@ -224,6 +226,7 @@ final class AppSettings {
         static let appInputSourceShowIndicator = "FinderX.appInputSourceShowIndicator"
         static let appInputSourceIndicatorPosition = "FinderX.appInputSourceIndicatorPosition"
         static let appInputSourceRules = "FinderX.appInputSourceRules"
+        static let hasSeededDefaultInputSourceRules = "FinderX.hasSeededDefaultInputSourceRules"
         static let debugLoggingEnabled = "FinderX.debugLoggingEnabled"
     }
 
@@ -274,6 +277,8 @@ final class AppSettings {
             Keys.pixelPetAutoRoam: true,
             Keys.pixelPetAudioRhythm: false,
             Keys.pixelPetZodiacShichenAutoSwitch: false,
+            Keys.pixelPetVisualStyle: PetVisualStyle.layeredPaper.rawValue,
+            Keys.dragonExpressionMode: DragonExpressionMode.auto.rawValue,
             Keys.clipboardEnabled: true,
             Keys.clipboardDirectPaste: true,
             Keys.clipboardPasteAsPlainText: false,
@@ -284,12 +289,13 @@ final class AppSettings {
             Keys.clipboardShowDuringScreenShare: true,
             Keys.clipboardSoundEnabled: false,
             Keys.clipboardQuickPasteModifier: 0,
-            Keys.dockClickMinimizeEnabled: false,
+            Keys.dockClickMinimizeEnabled: true,
             Keys.dockClickBehavior: DockClickBehavior.minimizeWindows.rawValue,
             Keys.dockClickFallbackToHide: true,
-            Keys.appInputSourceAutoSwitchEnabled: false,
+            Keys.appInputSourceAutoSwitchEnabled: true,
             Keys.appInputSourceShowIndicator: true,
             Keys.appInputSourceIndicatorPosition: InputSourceIndicatorPosition.topCenter.rawValue,
+            Keys.hasSeededDefaultInputSourceRules: false,
             Keys.debugLoggingEnabled: false
         ])
     }
@@ -746,6 +752,22 @@ final class AppSettings {
         }
     }
 
+    var pixelPetVisualStyle: PetVisualStyle {
+        get { PetVisualStyle(rawValue: defaults.string(forKey: Keys.pixelPetVisualStyle) ?? "") ?? .layeredPaper }
+        set {
+            defaults.set(newValue.rawValue, forKey: Keys.pixelPetVisualStyle)
+            notifyChanged()
+        }
+    }
+
+    var dragonExpressionMode: DragonExpressionMode {
+        get { DragonExpressionMode(rawValue: defaults.string(forKey: Keys.dragonExpressionMode) ?? "") ?? .auto }
+        set {
+            defaults.set(newValue.rawValue, forKey: Keys.dragonExpressionMode)
+            notifyChanged()
+        }
+    }
+
     func resetDesktopWidgetPositions() {
         defaults.removeObject(forKey: Keys.systemMonitorWidgetOrigin)
         defaults.removeObject(forKey: Keys.desktopBoxWidgetOrigin)
@@ -951,6 +973,11 @@ final class AppSettings {
             }
             notifyChanged()
         }
+    }
+
+    var hasSeededDefaultInputSourceRules: Bool {
+        get { defaults.bool(forKey: Keys.hasSeededDefaultInputSourceRules) }
+        set { defaults.set(newValue, forKey: Keys.hasSeededDefaultInputSourceRules) }
     }
 
     var debugLoggingEnabled: Bool {
