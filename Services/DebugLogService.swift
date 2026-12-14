@@ -124,6 +124,54 @@ enum DebugLog {
 
 // MARK: - Self-Performance Heartbeat, Main-Thread Stall Watchdog & Render Frame Telemetry
 
+/// Pure state helper for deciding whether a main-thread stall probe should be suppressed
+/// (e.g. during modal dialogs, menu/drag tracking, system sleep, or the post-wake grace window).
+struct MainThreadWatchdogSuppressionState {
+    var isSystemAsleep: Bool = false
+    var suppressUntilUptime: TimeInterval = 0
+    var modalRunLoopDepth: Int = 0
+    var trackingRunLoopDepth: Int = 0
+
+    func shouldSuppress(at uptime: TimeInterval) -> Bool {
+        isSystemAsleep
+            || uptime < suppressUntilUptime
+            || modalRunLoopDepth > 0
+            || trackingRunLoopDepth > 0
+    }
+
+    mutating func markSleepOrSessionResigned() {
+        isSystemAsleep = true
+    }
+
+    mutating func markWakeOrSessionActive(at uptime: TimeInterval, graceSeconds: TimeInterval = 6.0) {
+        isSystemAsleep = false
+        suppressUntilUptime = max(suppressUntilUptime, uptime + graceSeconds)
+    }
+
+    mutating func enterModalMode() {
+        modalRunLoopDepth += 1
+    }
+
+    mutating func exitModalMode() {
+        modalRunLoopDepth = max(0, modalRunLoopDepth - 1)
+    }
+
+    mutating func enterTrackingMode() {
+        trackingRunLoopDepth += 1
+    }
+
+    mutating func exitTrackingMode() {
+        trackingRunLoopDepth = max(0, trackingRunLoopDepth - 1)
+    }
+
+    mutating func reset() {
+        isSystemAsleep = false
+        suppressUntilUptime = 0
+        modalRunLoopDepth = 0
+        trackingRunLoopDepth = 0
+    }
+}
+
 private final class DebugSelfTelemetry: @unchecked Sendable {
     static let shared = DebugSelfTelemetry()
 
@@ -134,6 +182,10 @@ private final class DebugSelfTelemetry: @unchecked Sendable {
     private var heartbeatTimer: DispatchSourceTimer?
     private var watchdogTimer: DispatchSourceTimer?
     private var isRunning = false
+    private var suppression = MainThreadWatchdogSuppressionState()
+    private var workspaceObservers: [NSObjectProtocol] = []
+    private var modalRunLoopObserver: CFRunLoopObserver?
+    private var trackingRunLoopObserver: CFRunLoopObserver?
 
     private var prevCPUTicks: UInt64 = 0
     private var prevCPUTimeNs: UInt64 = 0
@@ -174,8 +226,11 @@ private final class DebugSelfTelemetry: @unchecked Sendable {
             return
         }
         isRunning = true
+        suppression.reset()
         resetAccumulatorsLocked()
         lock.unlock()
+
+        installWatchdogEnvironmentObservers()
 
         // Initialize baseline CPU ticks so the first 60s heartbeat reports accurate CPU%
         if let sample = readOwnTaskInfo() {
@@ -220,11 +275,123 @@ private final class DebugSelfTelemetry: @unchecked Sendable {
         isRunning = false
         prevCPUTicks = 0
         prevCPUTimeNs = 0
+        suppression.reset()
         resetAccumulatorsLocked()
         lock.unlock()
 
         hb?.cancel()
         wd?.cancel()
+        removeWatchdogEnvironmentObservers()
+    }
+
+    private func installWatchdogEnvironmentObservers() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let active = self.isRunning
+            let alreadyInstalled = !self.workspaceObservers.isEmpty || self.modalRunLoopObserver != nil
+            self.lock.unlock()
+            guard active, !alreadyInstalled else { return }
+
+            let nc = NSWorkspace.shared.notificationCenter
+            var tokens: [NSObjectProtocol] = []
+            for sleepName in [NSWorkspace.willSleepNotification, NSWorkspace.sessionDidResignActiveNotification] {
+                let tok = nc.addObserver(forName: sleepName, object: nil, queue: nil) { [weak self] _ in
+                    guard let self else { return }
+                    self.lock.lock()
+                    self.suppression.markSleepOrSessionResigned()
+                    self.lock.unlock()
+                }
+                tokens.append(tok)
+            }
+            for wakeName in [NSWorkspace.didWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification] {
+                let tok = nc.addObserver(forName: wakeName, object: nil, queue: nil) { [weak self] _ in
+                    guard let self else { return }
+                    let now = ProcessInfo.processInfo.systemUptime
+                    self.lock.lock()
+                    self.suppression.markWakeOrSessionActive(at: now, graceSeconds: 6.0)
+                    self.lock.unlock()
+                }
+                tokens.append(tok)
+            }
+
+            let activities: CFRunLoopActivity = [.entry, .exit]
+            let modalObs = CFRunLoopObserverCreateWithHandler(kCFAllocatorDefault, activities.rawValue, true, 0) { [weak self] _, activity in
+                guard let self else { return }
+                self.lock.lock()
+                if activity.contains(.entry) {
+                    self.suppression.enterModalMode()
+                } else if activity.contains(.exit) {
+                    self.suppression.exitModalMode()
+                }
+                self.lock.unlock()
+            }
+            let trackingObs = CFRunLoopObserverCreateWithHandler(kCFAllocatorDefault, activities.rawValue, true, 0) { [weak self] _, activity in
+                guard let self else { return }
+                self.lock.lock()
+                if activity.contains(.entry) {
+                    self.suppression.enterTrackingMode()
+                } else if activity.contains(.exit) {
+                    self.suppression.exitTrackingMode()
+                }
+                self.lock.unlock()
+            }
+
+            let mainRL = CFRunLoopGetMain()
+            if let modalObs {
+                CFRunLoopAddObserver(mainRL, modalObs, CFRunLoopMode(RunLoop.Mode.modalPanel.rawValue as CFString))
+            }
+            if let trackingObs {
+                CFRunLoopAddObserver(mainRL, trackingObs, CFRunLoopMode(RunLoop.Mode.eventTracking.rawValue as CFString))
+            }
+
+            self.lock.lock()
+            if self.isRunning {
+                self.workspaceObservers = tokens
+                self.modalRunLoopObserver = modalObs
+                self.trackingRunLoopObserver = trackingObs
+                self.lock.unlock()
+            } else {
+                self.lock.unlock()
+                for tok in tokens { nc.removeObserver(tok) }
+                if let modalObs {
+                    CFRunLoopRemoveObserver(mainRL, modalObs, CFRunLoopMode(RunLoop.Mode.modalPanel.rawValue as CFString))
+                    CFRunLoopObserverInvalidate(modalObs)
+                }
+                if let trackingObs {
+                    CFRunLoopRemoveObserver(mainRL, trackingObs, CFRunLoopMode(RunLoop.Mode.eventTracking.rawValue as CFString))
+                    CFRunLoopObserverInvalidate(trackingObs)
+                }
+            }
+        }
+    }
+
+    private func removeWatchdogEnvironmentObservers() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let tokens = self.workspaceObservers
+            let modalObs = self.modalRunLoopObserver
+            let trackingObs = self.trackingRunLoopObserver
+            self.workspaceObservers = []
+            self.modalRunLoopObserver = nil
+            self.trackingRunLoopObserver = nil
+            self.lock.unlock()
+
+            let nc = NSWorkspace.shared.notificationCenter
+            for tok in tokens {
+                nc.removeObserver(tok)
+            }
+            let mainRL = CFRunLoopGetMain()
+            if let modalObs {
+                CFRunLoopRemoveObserver(mainRL, modalObs, CFRunLoopMode(RunLoop.Mode.modalPanel.rawValue as CFString))
+                CFRunLoopObserverInvalidate(modalObs)
+            }
+            if let trackingObs {
+                CFRunLoopRemoveObserver(mainRL, trackingObs, CFRunLoopMode(RunLoop.Mode.eventTracking.rawValue as CFString))
+                CFRunLoopObserverInvalidate(trackingObs)
+            }
+        }
     }
 
     func recordPetFrame(ms: Double) {
@@ -361,6 +528,12 @@ private final class DebugSelfTelemetry: @unchecked Sendable {
             return
         }
 
+        let probeStartUptime = ProcessInfo.processInfo.systemUptime
+        lock.lock()
+        let suppressedBefore = suppression.shouldSuppress(at: probeStartUptime)
+        lock.unlock()
+        if suppressedBefore { return }
+
         let sem = DispatchSemaphore(value: 0)
         let start = CFAbsoluteTimeGetCurrent()
         DispatchQueue.main.async {
@@ -376,14 +549,23 @@ private final class DebugSelfTelemetry: @unchecked Sendable {
             let now = ProcessInfo.processInfo.systemUptime
             var shouldLog = false
             lock.lock()
-            if now - lastStallLogUptime >= 5.0 {
+            let suppressedAfter = suppression.shouldSuppress(at: now)
+            if !suppressedAfter, now - lastStallLogUptime >= 5.0 {
                 lastStallLogUptime = now
                 shouldLog = true
             }
             lock.unlock()
 
             if shouldLog {
-                let suffix = recovered ? "" : " (still blocked >10s)"
+                let activeScans = HeavyScanCoordinator.shared.activeScanDescriptions
+                var details: [String] = []
+                if !recovered {
+                    details.append("still blocked >10s")
+                }
+                if !activeScans.isEmpty {
+                    details.append("scans=\(activeScans.joined(separator: ","))")
+                }
+                let suffix = details.isEmpty ? "" : " (\(details.joined(separator: "; ")))"
                 DebugLog.warn("MainThread", "Main thread stall: \(stallMs)ms\(suffix)")
             }
         }

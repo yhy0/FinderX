@@ -45,6 +45,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private lazy var compressionOptions = ArchiveOptionsView(action: .compress, settings: ArchiveSettings.load(.compress), isPreferences: true)
     private lazy var extractionOptions = ArchiveOptionsView(action: .extract, settings: ArchiveSettings.load(.extract), isPreferences: true)
     private lazy var clipboardSettingsView = ClipboardSettingsView()
+    private lazy var systemEnhancementsView = SystemEnhancementsSettingsView()
     private var clipboardTabIndex: Int = 5
 
     // Archive Password Book
@@ -505,6 +506,9 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         system.addArrangedSubview(takeoverCard)
         takeoverCard.widthAnchor.constraint(equalTo: system.widthAnchor, constant: -44).isActive = true
 
+        system.addArrangedSubview(systemEnhancementsView)
+        systemEnhancementsView.widthAnchor.constraint(equalTo: system.widthAnchor, constant: -44).isActive = true
+
         // 7. 权限与功能映射
         let permHeaderTitle = makeSectionHeader(L("权限与功能映射", "Permissions & Feature Mapping"))
         let refreshAllPermBtn = NSButton(title: L("刷新全部状态", "Refresh All"), target: self, action: #selector(refreshAllPermissionsStatus))
@@ -778,6 +782,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         compressionOptions.settings = ArchiveSettings.load(.compress)
         extractionOptions.settings = ArchiveSettings.load(.extract)
         clipboardSettingsView.syncFromSettings()
+        systemEnhancementsView.syncFromSettings()
 
         // Appearance
         syncAppearance()

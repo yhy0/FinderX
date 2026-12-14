@@ -26,7 +26,7 @@ enum PermissionKind: String, CaseIterable {
     var featureSummary: String {
         switch self {
         case .fullDiskAccess: return L("空间清理深度扫描与缓存分析", "Deep space cleanup & cache scanning")
-        case .accessibility: return L("剪贴板直接粘贴、自定义访达右键菜单与文件选择器增强条", "Clipboard direct paste, Finder context menu & file dialog bar")
+        case .accessibility: return L("剪贴板直接粘贴、自定义访达右键菜单、文件选择器增强条与 Dock 再次点击收起", "Clipboard direct paste, Finder context menu, file dialog bar & Dock click minimize")
         case .inputMonitoring: return L("全局键鼠次数统计与像素桌宠联动", "Global input stats & pixel pet reactions")
         case .automation: return L("访达简介、废纸篓与当前路径识别", "Finder Get Info, Trash & active folder detection")
         case .finderSync: return L("访达右键集成菜单项", "Finder right-click menu items")
@@ -89,6 +89,7 @@ enum PermissionManager {
             return [
                 PermissionFeatureUsage(name: L("自定义访达右键菜单", "Finder Context Menu"), isEnabled: s.replacesFinderContextMenu),
                 PermissionFeatureUsage(name: L("文件选择器增强条", "File Dialog Companion Bar"), isEnabled: s.fileDialogCompanionEnabled),
+                PermissionFeatureUsage(name: L("Dock 再次点击收起", "Dock Click to Minimize"), isEnabled: s.dockClickMinimizeEnabled),
                 PermissionFeatureUsage(name: L("剪贴板直接粘贴", "Clipboard Direct Paste"), isEnabled: s.clipboardEnabled && s.clipboardDirectPaste)
             ]
         case .inputMonitoring:
@@ -347,6 +348,7 @@ enum PermissionManager {
         if alert.runModal() == .alertFirstButtonReturn {
             resetStalePermissionsAndOpenSettings(for: stale) {
                 FinderRightClickMenu.shared.refresh()
+                DockClickMinimizeService.shared.syncRunningState()
                 GlobalInputStatsService.shared.syncRunningState()
             }
         }

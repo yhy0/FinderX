@@ -37,6 +37,9 @@ final class FilePreviewController: NSObject, @preconcurrency QLPreviewPanelDataS
     private var generation = 0
     private weak var sourceWindow: NSWindow?
     private var codePanel: CodePreviewPanel?
+    private var activeSourceFile: (url: URL, language: CodeLanguage)?
+    private var loadedSourceDocument: CodeDocument?
+    private var isLoadingMoreSource = false
 
     private func ensureCodePanel() -> CodePreviewPanel {
         if let codePanel { return codePanel }
@@ -67,6 +70,7 @@ final class FilePreviewController: NSObject, @preconcurrency QLPreviewPanelDataS
     func closeEntryPreviewIfOwned(by window: NSWindow) {
         guard sourceWindow === window else { return }
         generation += 1
+        resetSourceStreamingState()
         codePanel?.orderOut(nil)
         codePanel = nil
         CodeHighlighter.shared.releaseIdleContext()
@@ -78,6 +82,12 @@ final class FilePreviewController: NSObject, @preconcurrency QLPreviewPanelDataS
         }
         selection = PreviewSelection([])
         sourceWindow = nil
+    }
+
+    private func resetSourceStreamingState() {
+        activeSourceFile = nil
+        loadedSourceDocument = nil
+        isLoadingMoreSource = false
     }
 
     func toggle(
@@ -99,6 +109,7 @@ final class FilePreviewController: NSObject, @preconcurrency QLPreviewPanelDataS
             : (codeVisible || nativeVisible || archiveVisible)
         let shouldClose = next.shouldClose(previous: selection, isVisible: anyRelevantVisible)
         generation += 1
+        resetSourceStreamingState()
 
         if shouldClose {
             codePanel?.orderOut(nil)
@@ -126,6 +137,9 @@ final class FilePreviewController: NSObject, @preconcurrency QLPreviewPanelDataS
             if nativeVisible { native?.orderOut(nil) }
             if archiveVisible && !fromArchivePanel { ArchivePreviewPanel.shared.orderOut(nil) }
             let panel = ensureCodePanel()
+            panel.onLoadMoreSource = { [weak self] in
+                self?.loadMoreSource()
+            }
             panel.showRenderedPreview(file, format: format) { [weak self] in
                 self?.loadSource(from: file, language: format.sourceLanguage, usesSystemFallback: false)
             }
@@ -134,6 +148,9 @@ final class FilePreviewController: NSObject, @preconcurrency QLPreviewPanelDataS
             if nativeVisible { native?.orderOut(nil) }
             if archiveVisible && !fromArchivePanel { ArchivePreviewPanel.shared.orderOut(nil) }
             let panel = ensureCodePanel()
+            panel.onLoadMoreSource = { [weak self] in
+                self?.loadMoreSource()
+            }
             panel.showLoading(language: language)
             presentCodePanel(for: file, relativeTo: window)
             loadSource(from: file, language: language, usesSystemFallback: true)
@@ -160,12 +177,16 @@ final class FilePreviewController: NSObject, @preconcurrency QLPreviewPanelDataS
 
     private func loadSource(from file: URL, language: CodeLanguage, usesSystemFallback: Bool) {
         let request = generation
+        activeSourceFile = (file, language)
+        loadedSourceDocument = nil
+        isLoadingMoreSource = false
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let document = try? CodeDocument.read(file, language: language)
             let tokens = document.map { CodeHighlighter.shared.tokens(for: $0) } ?? []
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.generation == request, let panel = self.codePanel, panel.isVisible else { return }
                 if let document {
+                    self.loadedSourceDocument = document
                     panel.render(document, tokens: tokens)
                 } else if usesSystemFallback {
                     self.showSystemPreview()
@@ -176,7 +197,32 @@ final class FilePreviewController: NSObject, @preconcurrency QLPreviewPanelDataS
         }
     }
 
+    private func loadMoreSource() {
+        guard !isLoadingMoreSource,
+              let target = activeSourceFile,
+              let current = loadedSourceDocument,
+              current.isTruncated else { return }
+        let request = generation
+        let offset = UInt64(current.loadedBytes)
+        isLoadingMoreSource = true
+        codePanel?.setLoadMoreBusy(true)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let chunk = try? CodeDocument.read(target.url, language: target.language, offset: offset)
+            let tokens = chunk.map { CodeHighlighter.shared.tokens(for: $0) } ?? []
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.generation == request, let panel = self.codePanel, panel.isVisible else { return }
+                self.isLoadingMoreSource = false
+                panel.setLoadMoreBusy(false)
+                guard let chunk else { return }
+                let merged = current.appending(chunk)
+                self.loadedSourceDocument = merged
+                panel.append(chunk, mergedDocument: merged, tokens: tokens)
+            }
+        }
+    }
+
     private func showSystemPreview() {
+        resetSourceStreamingState()
         codePanel?.orderOut(nil)
         codePanel = nil
         CodeHighlighter.shared.releaseIdleContext()
@@ -197,15 +243,22 @@ final class FilePreviewController: NSObject, @preconcurrency QLPreviewPanelDataS
 
 private final class CodePreviewPanel: NSPanel {
     private let summary = NSTextField(labelWithString: "")
-    private let renderedTools = NSView()
     private let tabs = NSSegmentedControl(labels: [L("网页", "Page"), L("源码", "Source")],
                                           trackingMode: .selectOne, target: nil, action: nil)
+    private let loadMoreButton = NSButton(title: L("加载更多", "Load More"), target: nil, action: nil)
     private let browserButton = NSButton(title: L("在浏览器打开", "Open in Browser"), target: nil, action: nil)
     private let scroll = NSTextView.scrollableTextView()
     private var textView: NSTextView { scroll.documentView as! NSTextView }
     private var webPage: HTMLPreviewView?
     private var htmlFile: URL?
+    private var renderedFormat: RenderedPreviewFormat?
     private var loadRenderedSource: (() -> Void)?
+    private var renderedSummaryText: String = ""
+    private var renderedIsTruncated: Bool = false
+    private var sourceSummaryText: String = ""
+    private var sourceIsTruncated: Bool = false
+
+    var onLoadMoreSource: (() -> Void)?
 
     init() {
         super.init(
@@ -218,23 +271,39 @@ private final class CodePreviewPanel: NSPanel {
 
         let content = NSView()
         contentView = content
-        let header = NSStackView(views: [summary, renderedTools])
-        header.orientation = .horizontal
-        header.alignment = .centerY
+
         summary.font = .systemFont(ofSize: 12, weight: .medium)
         summary.textColor = .secondaryLabelColor
-        renderedTools.isHidden = true
+        summary.lineBreakMode = .byTruncatingMiddle
+        summary.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        tabs.isHidden = true
         tabs.target = self
         tabs.action = #selector(changeRenderedView)
         tabs.setAccessibilityLabel(L("预览模式", "Preview Mode"))
+        tabs.setContentHuggingPriority(.required, for: .horizontal)
+
+        loadMoreButton.isHidden = true
+        loadMoreButton.target = self
+        loadMoreButton.action = #selector(loadMoreClicked)
+        loadMoreButton.bezelStyle = .inline
+        loadMoreButton.setContentHuggingPriority(.required, for: .horizontal)
+
+        browserButton.isHidden = true
         browserButton.target = self
         browserButton.action = #selector(openInBrowser)
         browserButton.bezelStyle = .inline
         browserButton.setContentHuggingPriority(.required, for: .horizontal)
-        for view in [tabs, browserButton] {
-            view.translatesAutoresizingMaskIntoConstraints = false
-            renderedTools.addSubview(view)
-        }
+
+        let spacer = NSView()
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        spacer.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        let header = NSStackView(views: [tabs, summary, spacer, loadMoreButton, browserButton])
+        header.orientation = .horizontal
+        header.alignment = .centerY
+        header.spacing = 10
+
         let divider = NSBox()
         divider.boxType = .separator
         CodePreviewText.configure(textView)
@@ -246,12 +315,6 @@ private final class CodePreviewPanel: NSPanel {
             content.addSubview(view)
         }
         NSLayoutConstraint.activate([
-            tabs.leadingAnchor.constraint(equalTo: renderedTools.leadingAnchor),
-            tabs.topAnchor.constraint(equalTo: renderedTools.topAnchor),
-            tabs.bottomAnchor.constraint(equalTo: renderedTools.bottomAnchor),
-            browserButton.leadingAnchor.constraint(greaterThanOrEqualTo: tabs.trailingAnchor, constant: 12),
-            browserButton.trailingAnchor.constraint(equalTo: renderedTools.trailingAnchor),
-            browserButton.centerYAnchor.constraint(equalTo: tabs.centerYAnchor),
             header.topAnchor.constraint(equalTo: content.topAnchor, constant: 10),
             header.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 16),
             header.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -16),
@@ -268,27 +331,52 @@ private final class CodePreviewPanel: NSPanel {
 
     func showLoading(language: CodeLanguage) {
         discardRenderedPreview()
-        summary.stringValue = L("正在读取 \(language.title)…", "Reading \(language.title)…")
+        sourceSummaryText = L("正在读取 \(language.title)…", "Reading \(language.title)…")
+        sourceIsTruncated = false
+        syncHeaderState()
         textView.string = ""
     }
 
     func showRenderedPreview(_ file: URL, format: RenderedPreviewFormat, loadSource: @escaping () -> Void) {
         discardRenderedPreview()
         guard let contentView else { return }
+        renderedFormat = format
         htmlFile = format == .html ? file : nil
         loadRenderedSource = loadSource
-        summary.isHidden = true
-        renderedTools.isHidden = false
+        renderedSummaryText = format.displayTitle
+        renderedIsTruncated = false
+        sourceSummaryText = L("正在读取源码…", "Reading source…")
+        sourceIsTruncated = false
+
+        tabs.isHidden = false
         browserButton.isHidden = format != .html
         tabs.setLabel(format == .html ? L("网页", "Page") : L("预览", "Preview"), forSegment: 0)
         tabs.selectedSegment = 0
         scroll.isHidden = true
         textView.string = L("正在读取源码…", "Reading source…")
+        syncHeaderState()
 
         let page = HTMLPreviewView(
             file: file, format: format,
             loadingText: L("正在加载预览…", "Loading preview…"),
-            failureText: L("无法预览此文档。", "This document couldn’t be previewed.")
+            failureText: L("无法预览此文档。", "This document couldn’t be previewed."),
+            onStreamStateChanged: { [weak self] doc, recordCount in
+                guard let self else { return }
+                self.renderedIsTruncated = doc.isTruncated
+                if let recordCount {
+                    self.renderedSummaryText = doc.isTruncated
+                        ? L("\(format.displayTitle) · \(recordCount) 条 · \(doc.formattedByteProgress)",
+                            "\(format.displayTitle) · \(recordCount) records · \(doc.formattedByteProgress)")
+                        : L("\(format.displayTitle) · \(recordCount) 条",
+                            "\(format.displayTitle) · \(recordCount) records")
+                } else {
+                    self.renderedSummaryText = doc.isTruncated
+                        ? "\(format.displayTitle) · \(doc.formattedByteProgress)"
+                        : format.displayTitle
+                }
+                self.setLoadMoreBusy(false)
+                self.syncHeaderState()
+            }
         )
         page.translatesAutoresizingMaskIntoConstraints = false
         contentView.addSubview(page)
@@ -303,23 +391,68 @@ private final class CodePreviewPanel: NSPanel {
     }
 
     func render(_ document: CodeDocument, tokens: [CodeToken]) {
-        summary.stringValue = document.language.title
+        sourceSummaryText = sourceSummary(for: document)
+        sourceIsTruncated = document.isTruncated
+        syncHeaderState()
         CodePreviewText.render(document, tokens: tokens, in: textView)
     }
 
+    func append(_ chunk: CodeDocument, mergedDocument: CodeDocument, tokens: [CodeToken]) {
+        sourceSummaryText = sourceSummary(for: mergedDocument)
+        sourceIsTruncated = mergedDocument.isTruncated
+        syncHeaderState()
+        CodePreviewText.append(chunk, tokens: tokens, in: textView)
+    }
+
+    func setLoadMoreBusy(_ busy: Bool) {
+        loadMoreButton.isEnabled = !busy
+        loadMoreButton.title = busy ? L("加载中…", "Loading…") : L("加载更多", "Load More")
+    }
+
     func showUnavailableSource() {
-        textView.string = L("源码无法读取，或超过预览的 256 KB 上限。",
-                            "The source could not be read or exceeds the 256 KB preview limit.")
+        sourceSummaryText = L("无法读取源码", "Source Unavailable")
+        sourceIsTruncated = false
+        syncHeaderState()
+        textView.string = L("源码无法读取（可能是二进制文件或非 UTF-8 编码）。",
+                            "The source could not be read (it may be binary or non-UTF-8).")
+    }
+
+    private func sourceSummary(for document: CodeDocument) -> String {
+        document.isTruncated
+            ? "\(document.language.title) · \(document.formattedByteProgress)"
+            : document.language.title
+    }
+
+    private func syncHeaderState() {
+        let showingRendered = webPage != nil && tabs.selectedSegment == 0
+        if showingRendered {
+            summary.stringValue = renderedSummaryText
+            loadMoreButton.isHidden = !renderedIsTruncated
+        } else {
+            summary.stringValue = sourceSummaryText
+            loadMoreButton.isHidden = !sourceIsTruncated
+        }
     }
 
     @objc private func changeRenderedView() {
         let showingSource = tabs.selectedSegment == 1
         webPage?.isHidden = showingSource
         scroll.isHidden = !showingSource
+        syncHeaderState()
         if showingSource {
             let load = loadRenderedSource
             loadRenderedSource = nil
             load?()
+        }
+    }
+
+    @objc private func loadMoreClicked() {
+        let showingRendered = webPage != nil && tabs.selectedSegment == 0
+        if showingRendered {
+            setLoadMoreBusy(true)
+            webPage?.loadMore()
+        } else {
+            onLoadMoreSource?()
         }
     }
 
@@ -340,9 +473,16 @@ private final class CodePreviewPanel: NSPanel {
         webPage?.removeFromSuperview()
         webPage = nil
         htmlFile = nil
+        renderedFormat = nil
         loadRenderedSource = nil
-        renderedTools.isHidden = true
-        summary.isHidden = false
+        renderedSummaryText = ""
+        renderedIsTruncated = false
+        sourceSummaryText = ""
+        sourceIsTruncated = false
+        tabs.isHidden = true
+        browserButton.isHidden = true
+        loadMoreButton.isHidden = true
+        setLoadMoreBusy(false)
         scroll.isHidden = false
         makeFirstResponder(textView)
     }
@@ -369,5 +509,4 @@ private final class CodePreviewPanel: NSPanel {
             super.sendEvent(event)
         }
     }
-
 }

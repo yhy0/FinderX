@@ -69,6 +69,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         }
         FinderRightClickMenu.shared.refresh()
         FileDialogCompanionService.shared.syncRunningState()
+        DockClickMinimizeService.shared.syncRunningState()
+        AppInputSourceService.shared.syncRunningState()
         DesktopWidgetsController.shared.onOpenSpaceCleanup = { [weak self] url in
             guard let self else { return }
             self.showMainWorkspace()
@@ -142,7 +144,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     private var hasActiveBackgroundCapability: Bool {
         let s = AppSettings.shared
-        return s.clipboardEnabled || s.desktopWidgetsEnabled || s.showPixelPet || s.showMenuBarIcon || s.replacesFinderContextMenu || s.fileDialogCompanionEnabled
+        return s.clipboardEnabled || s.desktopWidgetsEnabled || s.showPixelPet || s.showMenuBarIcon || s.replacesFinderContextMenu || s.fileDialogCompanionEnabled || s.dockClickMinimizeEnabled || s.appInputSourceAutoSwitchEnabled
     }
 
     private func isLaunchedAsLoginItemEvent() -> Bool {
@@ -175,6 +177,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         GlobalInputStatsService.shared.syncRunningState()
         LLMQuotaService.shared.syncRunningState()
         FileDialogCompanionService.shared.syncRunningState()
+        DockClickMinimizeService.shared.syncRunningState()
+        AppInputSourceService.shared.syncRunningState()
         DebugLog.syncRuntimeMonitoring()
         if AppSettings.shared.language != appliedMenuLanguage {
             appliedMenuLanguage = AppSettings.shared.language
@@ -273,6 +277,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         PermissionManager.recordGrantedPermissionsSnapshot()
         FinderRightClickMenu.shared.refresh()
         FileDialogCompanionService.shared.syncRunningState()
+        DockClickMinimizeService.shared.syncRunningState()
+        AppInputSourceService.shared.syncRunningState()
         AppUpdater.shared.checkIfDue()
     }
 
@@ -307,6 +313,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         GlobalHotKeyService.shared.shutdown()
         FinderRightClickMenu.shared.stop()
         FileDialogCompanionService.shared.stop()
+        DockClickMinimizeService.shared.stop()
+        AppInputSourceService.shared.stop()
         AppUpdater.shared.shutdown()
         memoryPressureSource?.cancel()
         memoryPressureSource = nil
@@ -315,6 +323,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         !AppSettings.shared.replacesFinderContextMenu
             && !AppSettings.shared.fileDialogCompanionEnabled
+            && !AppSettings.shared.dockClickMinimizeEnabled
+            && !AppSettings.shared.appInputSourceAutoSwitchEnabled
             && !AppSettings.shared.showMenuBarIcon
             && !AppSettings.shared.desktopWidgetsEnabled
             && !AppSettings.shared.showPixelPet

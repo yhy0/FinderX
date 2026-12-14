@@ -24,6 +24,10 @@ final class GlobalHotKeyService {
 
     private var lastTriggerAt: [String: TimeInterval] = [:]
     private var wakeObservers: [NSObjectProtocol] = []
+    private var pendingWakeReregisterWorkItem: DispatchWorkItem?
+    private var lastWakeReregisterUptime: TimeInterval = 0
+    private static let wakeReregisterDebounceSeconds: TimeInterval = 1.5
+    private static let wakeReregisterCooldownSeconds: TimeInterval = 5.0
 
     private init() {
         installEventHandler()
@@ -73,6 +77,8 @@ final class GlobalHotKeyService {
     }
 
     func shutdown() {
+        pendingWakeReregisterWorkItem?.cancel()
+        pendingWakeReregisterWorkItem = nil
         unregisterAll()
         for token in wakeObservers {
             NSWorkspace.shared.notificationCenter.removeObserver(token)
@@ -150,11 +156,34 @@ final class GlobalHotKeyService {
         for name in [NSWorkspace.didWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification] {
             let token = nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor in
-                    self?.reregisterAll()
+                    self?.scheduleWakeReregistration()
                 }
             }
             wakeObservers.append(token)
         }
+    }
+
+    private func scheduleWakeReregistration() {
+        guard !registrations.isEmpty else { return }
+        pendingWakeReregisterWorkItem?.cancel()
+        let workItem = DispatchWorkItem { [weak self] in
+            Task { @MainActor in
+                self?.reregisterAllIfNeeded()
+            }
+        }
+        pendingWakeReregisterWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.wakeReregisterDebounceSeconds, execute: workItem)
+    }
+
+    private func reregisterAllIfNeeded() {
+        pendingWakeReregisterWorkItem = nil
+        guard !registrations.isEmpty else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if lastWakeReregisterUptime > 0, now - lastWakeReregisterUptime < Self.wakeReregisterCooldownSeconds {
+            return
+        }
+        lastWakeReregisterUptime = now
+        reregisterAll()
     }
 
     private func reregisterAll() {

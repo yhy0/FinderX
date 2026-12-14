@@ -20,6 +20,33 @@
     <string>0.6.0</string>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
+    <key>UTImportedTypeDeclarations</key>
+    <array>
+        <dict>
+            <key>UTTypeConformsTo</key>
+            <array>
+                <string>public.plain-text</string>
+                <string>public.text</string>
+            </array>
+            <key>UTTypeDescription</key>
+            <string>JSON Lines Document</string>
+            <key>UTTypeIdentifier</key>
+            <string>com.local.FinderX.jsonl</string>
+            <key>UTTypeTagSpecification</key>
+            <dict>
+                <key>public.filename-extension</key>
+                <array>
+                    <string>jsonl</string>
+                    <string>ndjson</string>
+                </array>
+                <key>public.mime-type</key>
+                <array>
+                    <string>application/x-ndjson</string>
+                    <string>application/jsonl</string>
+                </array>
+            </dict>
+        </dict>
+    </array>
     <key>NSExtension</key>
     <dict>
         <key>NSExtensionPointIdentifier</key>
@@ -38,6 +65,8 @@
                 <string>com.adobe.jsx</string>
                 <string>public.tsx</string>
                 <string>public.shell-script</string>
+                <string>public.json</string>
+                <string>com.local.FinderX.jsonl</string>
                 <string>public.c-source</string>
                 <string>public.c-header</string>
                 <string>public.c-plus-plus-source</string>

@@ -4,17 +4,33 @@ import WebKit
 enum RenderedPreviewFormat {
     case html
     case markdown
+    case jsonl
 
     init?(file: URL) {
         guard file.isFileURL, !file.hasDirectoryPath else { return nil }
         switch file.pathExtension.lowercased() {
         case "html", "htm", "xhtml": self = .html
         case "md", "markdown": self = .markdown
+        case "jsonl", "ndjson": self = .jsonl
         default: return nil
         }
     }
 
-    var sourceLanguage: CodeLanguage { self == .markdown ? .markdown : .xml }
+    var sourceLanguage: CodeLanguage {
+        switch self {
+        case .markdown: return .markdown
+        case .jsonl: return .json
+        case .html: return .xml
+        }
+    }
+
+    var displayTitle: String {
+        switch self {
+        case .html: return "HTML"
+        case .markdown: return "Markdown"
+        case .jsonl: return "JSONL"
+        }
+    }
 }
 
 @MainActor
@@ -39,10 +55,16 @@ final class HTMLPreviewView: NSView, WKNavigationDelegate {
     private let status: NSTextField
     private let failureText: String
     private var loading: Task<Void, Never>?
+    private var markdownDocument: CodeDocument?
+    private var jsonlState: JSONLPreviewState?
+    private var isLoadingMore = false
+
+    var onStreamStateChanged: ((CodeDocument, Int?) -> Void)?
 
     convenience init(
         file: URL, format: RenderedPreviewFormat,
-        loadingText: String, failureText: String
+        loadingText: String, failureText: String,
+        onStreamStateChanged: ((CodeDocument, Int?) -> Void)? = nil
     ) {
         self.init(
             file: file.standardizedFileURL,
@@ -50,7 +72,8 @@ final class HTMLPreviewView: NSView, WKNavigationDelegate {
             baseDirectory: file.standardizedFileURL.deletingLastPathComponent(),
             format: format,
             loadingText: loadingText,
-            failureText: failureText
+            failureText: failureText,
+            onStreamStateChanged: onStreamStateChanged
         )
     }
 
@@ -64,19 +87,22 @@ final class HTMLPreviewView: NSView, WKNavigationDelegate {
             baseDirectory: baseDirectory?.standardizedFileURL,
             format: .markdown,
             loadingText: loadingText,
-            failureText: failureText
+            failureText: failureText,
+            onStreamStateChanged: nil
         )
     }
 
     private init(
         file: URL?, markdownText: String?, baseDirectory: URL?,
         format: RenderedPreviewFormat,
-        loadingText: String, failureText: String
+        loadingText: String, failureText: String,
+        onStreamStateChanged: ((CodeDocument, Int?) -> Void)?
     ) {
         self.file = file
         self.baseDirectory = baseDirectory
         self.format = format
         self.failureText = failureText
+        self.onStreamStateChanged = onStreamStateChanged
         status = NSTextField(wrappingLabelWithString: loadingText)
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .nonPersistent()
@@ -84,8 +110,8 @@ final class HTMLPreviewView: NSView, WKNavigationDelegate {
         webView = WKWebView(frame: .zero, configuration: configuration)
         super.init(frame: .zero)
         webView.navigationDelegate = self
-        webView.setAccessibilityLabel(format == .markdown ? "Markdown" : "HTML")
-        if format == .markdown {
+        webView.setAccessibilityLabel(format.displayTitle)
+        if format != .html {
             webView.setValue(false, forKey: "drawsBackground")
             webView.underPageBackgroundColor = .clear
         }
@@ -124,33 +150,107 @@ final class HTMLPreviewView: NSView, WKNavigationDelegate {
                 self?.webView.configuration.userContentController.add(rules)
                 self?.webView.loadFileURL(document, allowingReadAccessTo: directory)
             case .markdown:
-                let html: String?
+                let result: (html: String, doc: CodeDocument?)?
                 if let text = markdownText {
-                    html = await Task.detached(priority: .userInitiated) {
-                        MarkdownPreview.page(forMarkdown: text, baseDirectory: baseDirectory)
+                    result = await Task.detached(priority: .userInitiated) {
+                        guard let html = MarkdownPreview.page(forMarkdown: text, baseDirectory: baseDirectory) else { return nil }
+                        return (html, nil)
                     }.value
-                } else if let document = file {
-                    html = await Task.detached(priority: .userInitiated) {
-                        MarkdownPreview.page(for: document)
+                } else if let documentURL = file {
+                    result = await Task.detached(priority: .userInitiated) {
+                        guard let doc = try? CodeDocument.read(documentURL, language: .markdown),
+                              let html = MarkdownPreview.page(for: doc, baseDirectory: baseDirectory)
+                        else { return nil }
+                        return (html, doc)
                     }.value
                 } else {
-                    html = nil
+                    result = nil
                 }
                 guard !Task.isCancelled, let self else { return }
-                guard let html else {
+                guard let result else {
                     showFailure()
                     return
                 }
-                webView.loadHTMLString(html, baseURL: baseDirectory)
+                markdownDocument = result.doc
+                if let doc = result.doc {
+                    onStreamStateChanged?(doc, nil)
+                }
+                webView.loadHTMLString(result.html, baseURL: baseDirectory)
+            case .jsonl:
+                guard let documentURL = file else {
+                    self?.showFailure()
+                    return
+                }
+                let result: (html: String, state: JSONLPreviewState)? = await Task.detached(priority: .userInitiated) {
+                    guard let state = JSONLPreview.loadInitial(from: documentURL) else { return nil }
+                    return (JSONLPreview.renderHTML(for: state), state)
+                }.value
+                guard !Task.isCancelled, let self else { return }
+                guard let result else {
+                    showFailure()
+                    return
+                }
+                jsonlState = result.state
+                onStreamStateChanged?(result.state.document, result.state.records.count)
+                webView.loadHTMLString(result.html, baseURL: nil)
             }
         }
     }
 
     required init?(coder: NSCoder) { nil }
 
+    func loadMore() {
+        guard !isLoadingMore, let documentURL = file else { return }
+        switch format {
+        case .html:
+            return
+        case .markdown:
+            guard let current = markdownDocument, current.isTruncated else { return }
+            isLoadingMore = true
+            let baseDir = baseDirectory
+            loading = Task { [weak self] in
+                let result: (html: String, doc: CodeDocument)? = await Task.detached(priority: .userInitiated) {
+                    guard let next = try? CodeDocument.read(
+                        documentURL,
+                        language: .markdown,
+                        offset: UInt64(current.loadedBytes)
+                    ) else { return nil }
+                    let merged = current.appending(next)
+                    guard let html = MarkdownPreview.page(for: merged, baseDirectory: baseDir) else { return nil }
+                    return (html, merged)
+                }.value
+                guard !Task.isCancelled, let self else { return }
+                isLoadingMore = false
+                guard let result else { return }
+                markdownDocument = result.doc
+                onStreamStateChanged?(result.doc, nil)
+                webView.loadHTMLString(result.html, baseURL: baseDir)
+            }
+        case .jsonl:
+            guard let current = jsonlState, current.document.isTruncated else { return }
+            isLoadingMore = true
+            loading = Task { [weak self] in
+                let result: (html: String, state: JSONLPreviewState)? = await Task.detached(priority: .userInitiated) {
+                    guard let nextState = JSONLPreview.loadMore(from: documentURL, state: current) else { return nil }
+                    return (JSONLPreview.renderHTML(for: nextState), nextState)
+                }.value
+                guard !Task.isCancelled, let self else { return }
+                isLoadingMore = false
+                guard let result else { return }
+                jsonlState = result.state
+                onStreamStateChanged?(result.state.document, result.state.records.count)
+                webView.loadHTMLString(result.html, baseURL: nil)
+            }
+        }
+    }
+
     func stop() {
         loading?.cancel()
         loading = nil
+        isLoadingMore = false
+        markdownDocument = nil
+        jsonlState = nil
+        onStreamStateChanged = nil
         webView.navigationDelegate = nil
         webView.stopLoading()
         webView.configuration.userContentController.removeAllContentRuleLists()
@@ -162,8 +262,8 @@ final class HTMLPreviewView: NSView, WKNavigationDelegate {
         decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
     ) {
         let target = navigationAction.request.url
-        if format == .markdown {
-            if let dir = baseDirectory {
+        if format == .markdown || format == .jsonl {
+            if format == .markdown, let dir = baseDirectory {
                 let samePage = target?.isFileURL == true && target?.standardizedFileURL.path == dir.path
                 decisionHandler(samePage && navigationAction.targetFrame?.isMainFrame == true ? .allow : .cancel)
             } else {
