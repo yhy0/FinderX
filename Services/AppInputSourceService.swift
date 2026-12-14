@@ -36,9 +36,6 @@ struct SystemInputSource: Identifiable, Hashable, Sendable {
     var shortBadge: String {
         let lower = id.lowercased()
         let nameLower = localizedName.lowercased()
-        if lower.contains("abc") || lower.contains(".us") || nameLower == "abc" || nameLower.contains("u.s.") {
-            return "EN"
-        }
         if lower.contains("pinyin") || lower.contains("shuangpin") || lower.contains("wubi") || lower.contains("scim") || nameLower.contains("拼音") || nameLower.contains("简体") {
             return "拼"
         }
@@ -51,7 +48,7 @@ struct SystemInputSource: Identifiable, Hashable, Sendable {
         if lower.contains("korean") || lower.contains("hangul") || nameLower.contains("한국어") {
             return "한"
         }
-        if isASCII {
+        if lower.contains(".abc") || lower.contains(".us") || nameLower == "abc" || nameLower.contains("u.s.") || isASCII {
             return "EN"
         }
         return String(localizedName.prefix(2))
