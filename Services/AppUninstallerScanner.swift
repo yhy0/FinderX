@@ -244,85 +244,88 @@ enum AppUninstallerScanner {
         completion: @escaping @MainActor ([InstalledAppInfo]) -> Void
     ) {
         queue.async {
-            let fm = FileManager.default
-            let home = fm.homeDirectoryForCurrentUser
-            let appDirs = [
-                URL(fileURLWithPath: "/Applications", isDirectory: true),
-                home.appendingPathComponent("Applications", isDirectory: true)
-            ]
+            let sorted = HeavyScanCoordinator.shared.run(name: "AppUninstaller", control: control) { () -> [InstalledAppInfo] in
+                let fm = FileManager.default
+                let home = fm.homeDirectoryForCurrentUser
+                let appDirs = [
+                    URL(fileURLWithPath: "/Applications", isDirectory: true),
+                    home.appendingPathComponent("Applications", isDirectory: true)
+                ]
 
-            var appURLs: [URL] = []
-            for dir in appDirs {
-                guard let children = try? fm.contentsOfDirectory(
-                    at: dir, includingPropertiesForKeys: [.isDirectoryKey, .contentModificationDateKey],
-                    options: [.skipsHiddenFiles]
-                ) else { continue }
-                for child in children {
-                    if child.pathExtension.lowercased() == "app" {
-                        appURLs.append(child.standardizedFileURL)
-                    } else if (try? child.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
-                        // Scan 1 level deep for vendor folders like /Applications/Setapp or /Applications/Utilities
-                        if let nested = try? fm.contentsOfDirectory(
-                            at: child, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]
-                        ) {
-                            for sub in nested where sub.pathExtension.lowercased() == "app" {
-                                appURLs.append(sub.standardizedFileURL)
+                var appURLs: [URL] = []
+                for dir in appDirs {
+                    guard let children = try? fm.contentsOfDirectory(
+                        at: dir, includingPropertiesForKeys: [.isDirectoryKey, .contentModificationDateKey],
+                        options: [.skipsHiddenFiles]
+                    ) else { continue }
+                    for child in children {
+                        if child.pathExtension.lowercased() == "app" {
+                            appURLs.append(child.standardizedFileURL)
+                        } else if (try? child.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
+                            // Scan 1 level deep for vendor folders like /Applications/Setapp or /Applications/Utilities
+                            if let nested = try? fm.contentsOfDirectory(
+                                at: child, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]
+                            ) {
+                                for sub in nested where sub.pathExtension.lowercased() == "app" {
+                                    appURLs.append(sub.standardizedFileURL)
+                                }
                             }
                         }
                     }
                 }
-            }
 
-            // Pre-list ~/Library targets & ~/.xxx once (avoids repeating readdir per app!)
-            let libraryCatalog = buildLibraryCatalog(home: home)
-            let homeHiddenEntries = listHomeHiddenEntries(home: home)
-            let total = appURLs.count
-            DispatchQueue.main.async { if !control.isCancelled { progress(0, total, []) } }
+                // Pre-list ~/Library targets & ~/.xxx once (avoids repeating readdir per app!)
+                let libraryCatalog = buildLibraryCatalog(home: home)
+                let homeHiddenEntries = listHomeHiddenEntries(home: home)
+                let total = appURLs.count
+                DispatchQueue.main.async { if !control.isCancelled { progress(0, total, []) } }
 
-            var results = [InstalledAppInfo?](repeating: nil, count: total)
-            let lock = NSLock()
-            var completed = 0
-            var lastEmitTime: TimeInterval = 0
-            let nextIndex = LockedCounter()
-            let workerCount = min(max(1, total), min(max(4, ProcessInfo.processInfo.activeProcessorCount), 8))
+                var results = [InstalledAppInfo?](repeating: nil, count: total)
+                let lock = NSLock()
+                var completed = 0
+                var lastEmitTime: TimeInterval = 0
+                let nextIndex = LockedCounter()
+                let workerCount = HeavyScanCoordinator.recommendedWorkerCount(itemCount: total, maxWorkers: 4)
 
-            let runWorker = {
-                while !control.isCancelled {
-                    let idx = nextIndex.next()
-                    guard idx < total else { break }
-                    let appURL = appURLs[idx]
-                    let info = inspectApp(
-                        at: appURL,
-                        libraryCatalog: libraryCatalog,
-                        homeHiddenEntries: homeHiddenEntries,
-                        control: control
-                    )
-                    var snapshotToEmit: (Int, [InstalledAppInfo])?
-                    lock.lock()
-                    results[idx] = info
-                    completed += 1
-                    let now = ProcessInfo.processInfo.systemUptime
-                    if completed == total || completed == 1 || now - lastEmitTime >= 0.25 {
-                        lastEmitTime = now
-                        let partial = results.compactMap { $0 }.sorted { $0.totalBytes > $1.totalBytes }
-                        snapshotToEmit = (completed, partial)
-                    }
-                    lock.unlock()
-                    if let (done, partial) = snapshotToEmit {
-                        DispatchQueue.main.async {
-                            if !control.isCancelled { progress(done, total, partial) }
+                let runWorker = {
+                    while !control.isCancelled {
+                        let idx = nextIndex.next()
+                        guard idx < total else { break }
+                        let appURL = appURLs[idx]
+                        let info = inspectApp(
+                            at: appURL,
+                            libraryCatalog: libraryCatalog,
+                            homeHiddenEntries: homeHiddenEntries,
+                            control: control
+                        )
+                        var snapshotToEmit: (Int, [InstalledAppInfo])?
+                        lock.lock()
+                        results[idx] = info
+                        completed += 1
+                        let now = ProcessInfo.processInfo.systemUptime
+                        if completed == total || completed == 1 || now - lastEmitTime >= 0.25 {
+                            lastEmitTime = now
+                            let partial = results.compactMap { $0 }.sorted { $0.totalBytes > $1.totalBytes }
+                            snapshotToEmit = (completed, partial)
+                        }
+                        lock.unlock()
+                        if let (done, partial) = snapshotToEmit {
+                            DispatchQueue.main.async {
+                                if !control.isCancelled { progress(done, total, partial) }
+                            }
                         }
                     }
                 }
-            }
 
-            if workerCount <= 1 {
-                runWorker()
-            } else {
-                DispatchQueue.concurrentPerform(iterations: workerCount) { _ in runWorker() }
-            }
+                if workerCount <= 1 {
+                    runWorker()
+                } else {
+                    DispatchQueue.concurrentPerform(iterations: workerCount) { _ in runWorker() }
+                }
 
-            let sorted = results.compactMap { $0 }.sorted { $0.totalBytes > $1.totalBytes }
+                return results.compactMap { $0 }.sorted { $0.totalBytes > $1.totalBytes }
+            }
+            guard let sorted else { return }
             DispatchQueue.main.async {
                 if !control.isCancelled { completion(sorted) }
             }
@@ -355,6 +358,7 @@ enum AppUninstallerScanner {
         completion: @escaping @MainActor ([OrphanLeftoverItem]) -> Void
     ) {
         queue.async {
+            let finalItems = HeavyScanCoordinator.shared.run(name: "OrphanLeftovers", control: control) { () -> [OrphanLeftoverItem] in
             let fm = FileManager.default
             let home = fm.homeDirectoryForCurrentUser
 
@@ -447,7 +451,7 @@ enum AppUninstallerScanner {
             var done = 0
             var lastEmitTime: TimeInterval = 0
             let nextIndex = LockedCounter()
-            let workerCount = min(max(1, total), min(max(4, ProcessInfo.processInfo.activeProcessorCount), 8))
+            let workerCount = HeavyScanCoordinator.recommendedWorkerCount(itemCount: total, maxWorkers: 4)
 
             let runWorker = {
                 while !control.isCancelled {
@@ -492,10 +496,11 @@ enum AppUninstallerScanner {
             }
 
             // Filter out 0-byte / tiny (< 4 KB) empty stubs so only meaningful leftovers surface cleanly.
-            let finalItems = measured.compactMap { $0 }
+            return measured.compactMap { $0 }
                 .filter { $0.bytes >= 4096 }
                 .sorted { $0.bytes > $1.bytes }
-
+            }
+            guard let finalItems else { return }
             DispatchQueue.main.async {
                 if !control.isCancelled { completion(finalItems) }
             }

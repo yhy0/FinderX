@@ -216,6 +216,14 @@ final class AppSettings {
         static let clipboardQuickPasteModifier = "FinderX.clipboardQuickPasteModifier"
         static let clipboardHotKey = "FinderX.clipboardHotKey"
         static let clipboardIgnoredApps = "FinderX.clipboardIgnoredApps"
+        static let dockClickMinimizeEnabled = "FinderX.dockClickMinimizeEnabled"
+        static let dockClickBehavior = "FinderX.dockClickBehavior"
+        static let dockClickFallbackToHide = "FinderX.dockClickFallbackToHide"
+        static let dockClickExcludedApps = "FinderX.dockClickExcludedApps"
+        static let appInputSourceAutoSwitchEnabled = "FinderX.appInputSourceAutoSwitchEnabled"
+        static let appInputSourceShowIndicator = "FinderX.appInputSourceShowIndicator"
+        static let appInputSourceIndicatorPosition = "FinderX.appInputSourceIndicatorPosition"
+        static let appInputSourceRules = "FinderX.appInputSourceRules"
         static let debugLoggingEnabled = "FinderX.debugLoggingEnabled"
     }
 
@@ -270,12 +278,18 @@ final class AppSettings {
             Keys.clipboardDirectPaste: true,
             Keys.clipboardPasteAsPlainText: false,
             Keys.clipboardRemoveTrailingNewline: false,
-            Keys.clipboardRetentionDays: 30,
+            Keys.clipboardRetentionDays: ClipboardRetentionOption.forever.rawValue,
             Keys.clipboardIgnoreSensitive: true,
             Keys.clipboardIgnoreEphemeral: true,
             Keys.clipboardShowDuringScreenShare: true,
             Keys.clipboardSoundEnabled: false,
             Keys.clipboardQuickPasteModifier: 0,
+            Keys.dockClickMinimizeEnabled: false,
+            Keys.dockClickBehavior: DockClickBehavior.minimizeWindows.rawValue,
+            Keys.dockClickFallbackToHide: true,
+            Keys.appInputSourceAutoSwitchEnabled: false,
+            Keys.appInputSourceShowIndicator: true,
+            Keys.appInputSourceIndicatorPosition: InputSourceIndicatorPosition.topCenter.rawValue,
             Keys.debugLoggingEnabled: false
         ])
     }
@@ -776,7 +790,7 @@ final class AppSettings {
 
     var clipboardRetentionDays: Int {
         get {
-            guard defaults.object(forKey: Keys.clipboardRetentionDays) != nil else { return 30 }
+            guard defaults.object(forKey: Keys.clipboardRetentionDays) != nil else { return ClipboardRetentionOption.forever.rawValue }
             return max(0, defaults.integer(forKey: Keys.clipboardRetentionDays))
         }
         set {
@@ -852,6 +866,88 @@ final class AppSettings {
         set {
             if let data = try? JSONEncoder().encode(newValue) {
                 defaults.set(data, forKey: Keys.clipboardIgnoredApps)
+            }
+            notifyChanged()
+        }
+    }
+
+    // MARK: - Dock Click Minimize & Per-App Input Source Settings
+
+    var dockClickMinimizeEnabled: Bool {
+        get { defaults.bool(forKey: Keys.dockClickMinimizeEnabled) }
+        set {
+            defaults.set(newValue, forKey: Keys.dockClickMinimizeEnabled)
+            notifyChanged()
+        }
+    }
+
+    var dockClickBehavior: DockClickBehavior {
+        get { DockClickBehavior(rawValue: defaults.string(forKey: Keys.dockClickBehavior) ?? "") ?? .minimizeWindows }
+        set {
+            defaults.set(newValue.rawValue, forKey: Keys.dockClickBehavior)
+            notifyChanged()
+        }
+    }
+
+    var dockClickFallbackToHide: Bool {
+        get { defaults.bool(forKey: Keys.dockClickFallbackToHide) }
+        set {
+            defaults.set(newValue, forKey: Keys.dockClickFallbackToHide)
+            notifyChanged()
+        }
+    }
+
+    var dockClickExcludedApps: [DockClickExcludedApp] {
+        get {
+            guard let data = defaults.data(forKey: Keys.dockClickExcludedApps),
+                  let decoded = try? JSONDecoder().decode([DockClickExcludedApp].self, from: data) else {
+                return []
+            }
+            return decoded
+        }
+        set {
+            if let data = try? JSONEncoder().encode(newValue) {
+                defaults.set(data, forKey: Keys.dockClickExcludedApps)
+            }
+            notifyChanged()
+        }
+    }
+
+    var appInputSourceAutoSwitchEnabled: Bool {
+        get { defaults.bool(forKey: Keys.appInputSourceAutoSwitchEnabled) }
+        set {
+            defaults.set(newValue, forKey: Keys.appInputSourceAutoSwitchEnabled)
+            notifyChanged()
+        }
+    }
+
+    var appInputSourceShowIndicator: Bool {
+        get { defaults.bool(forKey: Keys.appInputSourceShowIndicator) }
+        set {
+            defaults.set(newValue, forKey: Keys.appInputSourceShowIndicator)
+            notifyChanged()
+        }
+    }
+
+    var appInputSourceIndicatorPosition: InputSourceIndicatorPosition {
+        get { InputSourceIndicatorPosition(rawValue: defaults.string(forKey: Keys.appInputSourceIndicatorPosition) ?? "") ?? .topCenter }
+        set {
+            defaults.set(newValue.rawValue, forKey: Keys.appInputSourceIndicatorPosition)
+            notifyChanged()
+        }
+    }
+
+    var appInputSourceRules: [AppInputSourceRule] {
+        get {
+            guard let data = defaults.data(forKey: Keys.appInputSourceRules),
+                  let decoded = try? JSONDecoder().decode([AppInputSourceRule].self, from: data) else {
+                return []
+            }
+            return decoded
+        }
+        set {
+            if let data = try? JSONEncoder().encode(newValue) {
+                defaults.set(data, forKey: Keys.appInputSourceRules)
             }
             notifyChanged()
         }

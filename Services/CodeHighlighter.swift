@@ -46,20 +46,128 @@ enum CodeLanguage: String {
 
 struct CodeDocument {
     static let maximumBytes = 256 * 1024
+    static let defaultChunkBytes = maximumBytes
+
     let language: CodeLanguage
     let text: String
+    let totalBytes: Int64
+    let loadedBytes: Int64
+    let isTruncated: Bool
 
-    static func read(_ url: URL, language: CodeLanguage) throws -> Self? {
+    init(
+        language: CodeLanguage,
+        text: String,
+        totalBytes: Int64? = nil,
+        loadedBytes: Int64? = nil,
+        isTruncated: Bool = false
+    ) {
+        let utf8Count = Int64(text.utf8.count)
+        self.language = language
+        self.text = text
+        self.totalBytes = totalBytes ?? utf8Count
+        self.loadedBytes = loadedBytes ?? utf8Count
+        self.isTruncated = isTruncated
+    }
+
+    var formattedByteProgress: String {
+        let loaded = ByteCountFormatter.string(fromByteCount: loadedBytes, countStyle: .file)
+        let total = ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file)
+        return isTruncated ? "\(loaded) / \(total)" : total
+    }
+
+    func appending(_ next: CodeDocument) -> CodeDocument {
+        CodeDocument(
+            language: language,
+            text: text + next.text,
+            totalBytes: next.totalBytes,
+            loadedBytes: next.loadedBytes,
+            isTruncated: next.isTruncated
+        )
+    }
+
+    static func read(
+        _ url: URL,
+        language: CodeLanguage,
+        maxBytes: Int = defaultChunkBytes,
+        offset: UInt64 = 0,
+        alignToNewline: Bool = true
+    ) throws -> Self? {
+        guard maxBytes > 0 else { return nil }
         let attributes = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
-        guard attributes.isRegularFile == true, (attributes.fileSize ?? 0) <= maximumBytes else { return nil }
+        guard attributes.isRegularFile == true else { return nil }
+        let totalBytes = Int64(max(0, attributes.fileSize ?? 0))
+        if offset >= UInt64(totalBytes) {
+            return Self(
+                language: language,
+                text: "",
+                totalBytes: totalBytes,
+                loadedBytes: totalBytes,
+                isTruncated: false
+            )
+        }
+
         let file = try FileHandle(forReadingFrom: url)
         defer { try? file.close() }
-        let bytes = try file.read(upToCount: maximumBytes + 1) ?? Data()
-        guard bytes.count <= maximumBytes, !bytes.contains(0),
-              let text = String(data: bytes, encoding: .utf8) else { return nil }
+        if offset > 0 {
+            try file.seek(toOffset: offset)
+        }
+        let raw = try file.read(upToCount: maxBytes) ?? Data()
+        guard !raw.contains(0) else { return nil }
+
+        let reachedEOF = Int64(offset) + Int64(raw.count) >= totalBytes
+        var slice = raw
+
+        if !reachedEOF {
+            slice = trimIncompleteTrailingUTF8(slice)
+            if alignToNewline, let lastNewline = slice.lastIndex(of: 0x0A) {
+                let alignedEnd = slice.index(after: lastNewline)
+                if alignedEnd > slice.startIndex {
+                    slice = slice[..<alignedEnd]
+                }
+            }
+        }
+
+        guard let text = String(data: slice, encoding: .utf8) else { return nil }
         // XML 1.0 does not preserve literal CRs in character data.
         let normalized = text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
-        return Self(language: language, text: normalized)
+        let nextLoadedBytes = min(totalBytes, Int64(offset) + Int64(slice.count))
+        return Self(
+            language: language,
+            text: normalized,
+            totalBytes: totalBytes,
+            loadedBytes: nextLoadedBytes,
+            isTruncated: nextLoadedBytes < totalBytes
+        )
+    }
+
+    /// Trims at most 3 trailing bytes if a multi-byte UTF-8 sequence was cut at a chunk boundary.
+    private static func trimIncompleteTrailingUTF8(_ data: Data) -> Data {
+        guard !data.isEmpty else { return data }
+        let count = data.count
+        let inspectCount = min(4, count)
+        var startIdx = count - 1
+        var continuations = 0
+        while startIdx >= count - inspectCount {
+            let byte = data[data.index(data.startIndex, offsetBy: startIdx)]
+            if (byte & 0xC0) == 0x80 {
+                continuations += 1
+                startIdx -= 1
+            } else {
+                let expectedLength: Int
+                if (byte & 0x80) == 0x00 { expectedLength = 1 }
+                else if (byte & 0xE0) == 0xC0 { expectedLength = 2 }
+                else if (byte & 0xF0) == 0xE0 { expectedLength = 3 }
+                else if (byte & 0xF8) == 0xF0 { expectedLength = 4 }
+                else { return data }
+
+                let actualLength = 1 + continuations
+                if actualLength < expectedLength {
+                    return data.prefix(startIdx)
+                }
+                return data
+            }
+        }
+        return data
     }
 }
 

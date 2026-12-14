@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import QuartzCore
 
 // MARK: - Per-Core CPU Bar Chart View (Mole-Inspired)
 
@@ -50,9 +51,16 @@ private final class PerCoreCPUBarsView: NSView {
 final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableViewDelegate {
     var onOpenInNewTab: ((URL, [URL]) -> Void)?
 
-    private enum TableMode: Int {
+    private enum TableMode: Int, CaseIterable {
         case processes = 0
         case ports = 1
+
+        var title: String {
+            switch self {
+            case .processes: return L("进程列表", "Processes")
+            case .ports: return L("监听端口", "Listening Ports")
+            }
+        }
     }
 
     private enum SortColumn: String {
@@ -70,7 +78,10 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
     private var visibleProcesses: [SystemProcessUsage] = []
     private var allPorts: [ListeningPortEntry] = []
     private var visiblePorts: [ListeningPortEntry] = []
+    private var processesNeedsRebuild = false
+    private var portsNeedsRebuild = false
     private var isFetchingPorts = false
+    private var lastPortsFetchAt: Date?
     private var portsFetchTask: Task<Void, Never>?
     private var portsRefreshTimer: Timer?
     private var filterText = ""
@@ -134,7 +145,7 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
 
     // Process & Listening Ports Table Card
     private let processCard = SpaceRoundedCardView(cornerRadius: 10, showsBorder: true)
-    private let modeSegment = NSSegmentedControl()
+    private let modeTabBar = SpaceCategoryPillBar(titles: TableMode.allCases.map(\.title))
     private let procHeaderLabel = NSTextField(labelWithString: "")
     private let activityBtn = SpacePillButton(title: L("活动监视器", "Activity Monitor"), symbol: "waveform.path.ecg", tone: .subtle)
     private let portsRefreshBtn = SpacePillButton(title: L("刷新端口", "Refresh"), symbol: "arrow.clockwise", tone: .subtle)
@@ -189,11 +200,10 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
     func stopMonitoring() {
         diskHealthPopover?.performClose(nil)
         fanControlPopover?.performClose(nil)
-        portsRefreshTimer?.invalidate()
-        portsRefreshTimer = nil
-        portsFetchTask?.cancel()
-        portsFetchTask = nil
-        isFetchingPorts = false
+        stopPortsPolling(cancelInFlight: true)
+        lastPortsFetchAt = nil
+        processesNeedsRebuild = false
+        portsNeedsRebuild = false
         Self.processIconCache.removeAllObjects()
         allProcesses.removeAll(keepingCapacity: false)
         visibleProcesses.removeAll(keepingCapacity: false)
@@ -213,14 +223,24 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
 
     func applySearchFilter(_ text: String) {
         filterText = text
-        rebuildVisibleProcesses()
-        rebuildVisiblePorts()
+        switch tableMode {
+        case .processes:
+            rebuildVisibleProcesses()
+            portsNeedsRebuild = true
+        case .ports:
+            rebuildVisiblePorts()
+            processesNeedsRebuild = true
+        }
     }
 
     func syncRowHeight() {
+        modeTabBar.updateTitles(TableMode.allCases.map(\.title))
         let h = max(26, AppSettings.shared.listRowHeight + 2)
         procTable.rowHeight = h
         portsTable.rowHeight = h
+        updateSortHeaderTitles()
+        updatePortSortHeaderTitles()
+        updateTableHeaderCount()
     }
 
     // MARK: - UI Setup
@@ -427,14 +447,10 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
     }
 
     private func setupProcessCard() {
-        modeSegment.segmentStyle = .texturedRounded
-        modeSegment.controlSize = .small
-        modeSegment.segmentCount = 2
-        modeSegment.setLabel(L("进程列表", "Processes"), forSegment: 0)
-        modeSegment.setLabel(L("监听端口", "Listening Ports"), forSegment: 1)
-        modeSegment.selectedSegment = 0
-        modeSegment.target = self
-        modeSegment.action = #selector(tableModeChanged)
+        modeTabBar.onSelect = { [weak self] idx in
+            guard let mode = TableMode(rawValue: idx) else { return }
+            self?.switchTableMode(mode, animated: true)
+        }
 
         procHeaderLabel.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
         procHeaderLabel.textColor = .secondaryLabelColor
@@ -445,11 +461,10 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
 
         portsRefreshBtn.target = self
         portsRefreshBtn.action = #selector(refreshPortsClicked)
-        portsRefreshBtn.isHidden = true
 
         let spacer = NSView()
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        let headerRow = NSStackView(views: [modeSegment, procHeaderLabel, spacer, portsRefreshBtn, activityBtn])
+        let headerRow = NSStackView(views: [modeTabBar, procHeaderLabel, spacer, portsRefreshBtn, activityBtn])
         headerRow.orientation = .horizontal
         headerRow.alignment = .centerY
         headerRow.spacing = 8
@@ -566,7 +581,6 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
         portsScroll.autohidesScrollers = true
         portsScroll.borderType = .noBorder
         portsScroll.translatesAutoresizingMaskIntoConstraints = false
-        portsScroll.isHidden = true
 
         procPathFooterBar.translatesAutoresizingMaskIntoConstraints = false
         processCard.addSubview(headerRow)
@@ -599,6 +613,8 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
             procPathFooterBar.trailingAnchor.constraint(equalTo: processCard.trailingAnchor),
             procPathFooterBar.bottomAnchor.constraint(equalTo: processCard.bottomAnchor)
         ])
+
+        switchTableMode(.processes, animated: false)
     }
 
     // MARK: - Render Live Telemetry
@@ -805,10 +821,15 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
 
         // Processes
         allProcesses = s.allProcesses
-        rebuildVisibleProcesses()
+        if tableMode == .processes {
+            rebuildVisibleProcesses()
+        } else {
+            processesNeedsRebuild = true
+        }
     }
 
     private func rebuildVisibleProcesses() {
+        processesNeedsRebuild = false
         var list = allProcesses
         if !filterText.isEmpty {
             list = list.filter {
@@ -831,17 +852,18 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
             list.sort { sortAscending ? ($0.pid < $1.pid) : ($0.pid > $1.pid) }
         }
         visibleProcesses = list
-        updateTableHeaderCount()
         procTable.reloadData()
         if let pid = selectedProcessPID, let idx = visibleProcesses.firstIndex(where: { $0.pid == pid }) {
             procTable.selectRowIndexes(IndexSet(integer: idx), byExtendingSelection: false)
         }
         if tableMode == .processes {
+            updateTableHeaderCount()
             updateProcessPathFooter()
         }
     }
 
     private func rebuildVisiblePorts() {
+        portsNeedsRebuild = false
         var list = allPorts
         if !filterText.isEmpty {
             list = list.filter {
@@ -875,12 +897,12 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
             list.sort { portSortAscending ? ($0.pid < $1.pid) : ($0.pid > $1.pid) }
         }
         visiblePorts = list
-        updateTableHeaderCount()
         portsTable.reloadData()
         if let id = selectedPortID, let idx = visiblePorts.firstIndex(where: { $0.id == id }) {
             portsTable.selectRowIndexes(IndexSet(integer: idx), byExtendingSelection: false)
         }
         if tableMode == .ports {
+            updateTableHeaderCount()
             updateProcessPathFooter()
         }
     }
@@ -955,25 +977,42 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
     private func refreshPortsNow() {
         portsFetchTask?.cancel()
         isFetchingPorts = true
-        updateTableHeaderCount()
+        if tableMode == .ports {
+            updateTableHeaderCount()
+        }
         portsFetchTask = Task { [weak self] in
             let entries = await PortManagerService.fetchListeningPorts()
             guard !Task.isCancelled, let self else { return }
             self.isFetchingPorts = false
+            self.lastPortsFetchAt = Date()
             self.allPorts = entries
-            self.rebuildVisiblePorts()
+            if self.tableMode == .ports {
+                self.rebuildVisiblePorts()
+            } else {
+                self.portsNeedsRebuild = true
+            }
+        }
+    }
+
+    private func stopPortsPolling(cancelInFlight: Bool) {
+        portsRefreshTimer?.invalidate()
+        portsRefreshTimer = nil
+        if cancelInFlight {
+            portsFetchTask?.cancel()
+            portsFetchTask = nil
+            isFetchingPorts = false
         }
     }
 
     private func startPortsAutoRefreshIfNeeded() {
         portsRefreshTimer?.invalidate()
-        guard tableMode == .ports else {
+        guard tableMode == .ports, telemetryToken != nil else {
             portsRefreshTimer = nil
             return
         }
         portsRefreshTimer = Timer.scheduledTimer(withTimeInterval: 4.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self, self.tableMode == .ports, !self.isFetchingPorts else { return }
+                guard let self, self.tableMode == .ports, self.telemetryToken != nil, !self.isFetchingPorts else { return }
                 self.refreshPortsNow()
             }
         }
@@ -981,22 +1020,49 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
 
     // MARK: - Actions & Context Menu
 
-    @objc private func tableModeChanged() {
-        let newMode = TableMode(rawValue: modeSegment.selectedSegment) ?? .processes
-        guard newMode != tableMode else { return }
-        tableMode = newMode
-        procScroll.isHidden = (tableMode != .processes)
-        portsScroll.isHidden = (tableMode != .ports)
-        activityBtn.isHidden = (tableMode != .processes)
-        portsRefreshBtn.isHidden = (tableMode != .ports)
+    private func switchTableMode(_ mode: TableMode, animated: Bool) {
+        let changed = (mode != tableMode)
+        tableMode = mode
+        if modeTabBar.selectedIndex != mode.rawValue {
+            modeTabBar.select(index: mode.rawValue, animated: animated)
+        }
+
+        let isProcesses = (mode == .processes)
+        procScroll.isHidden = !isProcesses
+        portsScroll.isHidden = isProcesses
+        activityBtn.isHidden = !isProcesses
+        portsRefreshBtn.isHidden = isProcesses
+
+        if isProcesses {
+            stopPortsPolling(cancelInFlight: true)
+            if processesNeedsRebuild {
+                rebuildVisibleProcesses()
+            }
+        } else {
+            if portsNeedsRebuild {
+                rebuildVisiblePorts()
+            }
+            if telemetryToken != nil {
+                let isStale = allPorts.isEmpty || (lastPortsFetchAt.map { Date().timeIntervalSince($0) >= 3.0 } ?? true)
+                if isStale && !isFetchingPorts {
+                    refreshPortsNow()
+                }
+                startPortsAutoRefreshIfNeeded()
+            }
+        }
+
         updateTableHeaderCount()
         updateProcessPathFooter()
-        if tableMode == .ports {
-            refreshPortsNow()
-            startPortsAutoRefreshIfNeeded()
-        } else {
-            portsRefreshTimer?.invalidate()
-            portsRefreshTimer = nil
+
+        if changed && animated && !FinderMotion.shouldReduceMotion {
+            let activeScroll = isProcesses ? procScroll : portsScroll
+            activeScroll.wantsLayer = true
+            activeScroll.alphaValue = 0
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.14
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                activeScroll.animator().alphaValue = 1
+            }
         }
     }
 

@@ -125,7 +125,7 @@ else
     strip -x "$STAGE_BUNDLE/Contents/Helpers/FinderXFanHelper"
 fi
 compile_binary "$QL_BUNDLE/Contents/MacOS/$QL_NAME" -module-name "$QL_NAME" "${EXTENSION_ARGS[@]}" \
-    "$PROJECT_DIR/Views/CodePreviewText.swift" "$QL_SOURCE/PreviewViewController.swift"
+    "$PROJECT_DIR/Services/JSONLPreview.swift" "$PROJECT_DIR/Views/CodePreviewText.swift" "$QL_SOURCE/PreviewViewController.swift"
 compile_binary "$MD_BUNDLE/Contents/MacOS/$MD_NAME" -module-name "$MD_NAME" "${EXTENSION_ARGS[@]}" \
     "$PROJECT_DIR/Services/MarkdownPreview.swift" "$MD_SOURCE/PreviewProvider.swift"
 compile_binary "$FS_BUNDLE/Contents/MacOS/$FS_NAME" -module-name "$FS_NAME" \
@@ -241,6 +241,33 @@ ${ICON_PLIST_ENTRY}
             <array>
                 <string>public.folder</string>
             </array>
+        </dict>
+    </array>
+    <key>UTImportedTypeDeclarations</key>
+    <array>
+        <dict>
+            <key>UTTypeConformsTo</key>
+            <array>
+                <string>public.plain-text</string>
+                <string>public.text</string>
+            </array>
+            <key>UTTypeDescription</key>
+            <string>JSON Lines Document</string>
+            <key>UTTypeIdentifier</key>
+            <string>com.local.FinderX.jsonl</string>
+            <key>UTTypeTagSpecification</key>
+            <dict>
+                <key>public.filename-extension</key>
+                <array>
+                    <string>jsonl</string>
+                    <string>ndjson</string>
+                </array>
+                <key>public.mime-type</key>
+                <array>
+                    <string>application/x-ndjson</string>
+                    <string>application/jsonl</string>
+                </array>
+            </dict>
         </dict>
     </array>
 </dict>

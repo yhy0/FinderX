@@ -122,12 +122,68 @@ final class PreviewTests: XCTestCase {
         }
     }
 
-    func testCodeReadIsBoundedAndRejectsBinaryFiles() throws {
+    func testCodeReadStreamsLargeFilesCleanlyAndRejectsBinaryFiles() throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: url) }
-        try Data(repeating: 65, count: CodeDocument.maximumBytes + 1).write(to: url)
-        XCTAssertNil(try CodeDocument.read(url, language: .swift))
+
+        // Large UTF-8 file with multi-byte characters and newlines streams in bounded chunks.
+        let line = "let greeting = \"你好世界👋\"\n"
+        let repeated = String(repeating: line, count: 12_000) // > 256 KB
+        try Data(repeated.utf8).write(to: url)
+
+        let first = try XCTUnwrap(try CodeDocument.read(url, language: .swift))
+        XCTAssertTrue(first.isTruncated)
+        XCTAssertLessThanOrEqual(first.loadedBytes, Int64(CodeDocument.defaultChunkBytes))
+        XCTAssertEqual(first.totalBytes, Int64(repeated.utf8.count))
+        XCTAssertTrue(first.text.hasSuffix("\n"))
+
+        let second = try XCTUnwrap(try CodeDocument.read(url, language: .swift, offset: UInt64(first.loadedBytes)))
+        let merged = first.appending(second)
+        XCTAssertEqual(merged.loadedBytes, second.loadedBytes)
+        XCTAssertTrue(merged.text.hasPrefix(first.text))
+
+        // Binary files containing NUL bytes are still rejected.
         try Data([65, 0, 66]).write(to: url)
         XCTAssertNil(try CodeDocument.read(url, language: .swift))
+    }
+
+    func testJSONLUsesRenderedPreviewAndStreamsAcrossChunks() throws {
+        for ext in ["jsonl", "NDJSON"] {
+            let file = URL(fileURLWithPath: "/fixtures/session.\(ext)")
+            XCTAssertEqual(PreviewSelection([file]).renderedDocument?.format, .jsonl)
+            XCTAssertEqual(PreviewSelection([file]).codeLanguage, .json)
+            XCTAssertNil(PreviewSelection([file, file]).renderedDocument)
+        }
+
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".jsonl")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let sample = """
+            {"role":"user","type":"message","text":"hello <world>"}
+            not valid json line
+            [1, 2, 3]
+            {"role":"assistant","status":"ok","tokens":42}
+            """
+        try Data(sample.utf8).write(to: url)
+
+        let first = try XCTUnwrap(JSONLPreview.loadInitial(from: url, maxBytes: 80))
+        XCTAssertTrue(first.document.isTruncated)
+        XCTAssertEqual(first.records.count, 2)
+        XCTAssertEqual(first.records[0].lineNumber, 1)
+        XCTAssertEqual(first.records[0].summaryChips.first?.key, "role")
+        XCTAssertEqual(first.records[0].summaryChips.first?.value, "user")
+        XCTAssertTrue(first.records[1].kind.isInvalid)
+
+        let full = try XCTUnwrap(JSONLPreview.loadMore(from: url, state: first, maxBytes: 4096))
+        XCTAssertFalse(full.document.isTruncated)
+        XCTAssertEqual(full.records.count, 4)
+        XCTAssertEqual(full.records[2].lineNumber, 3)
+        XCTAssertEqual(full.records[3].lineNumber, 4)
+        XCTAssertEqual(full.invalidCount, 1)
+
+        let html = JSONLPreview.renderHTML(for: full)
+        XCTAssertTrue(html.contains("#1"))
+        XCTAssertTrue(html.contains("&lt;world&gt;"))
+        XCTAssertTrue(html.contains("Invalid JSON"))
+        XCTAssertTrue(html.contains("4 条记录"))
     }
 }

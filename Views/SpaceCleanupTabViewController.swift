@@ -241,10 +241,53 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         if active {
             idleReclaimTask?.cancel()
             idleReclaimTask = nil
-            if isSystemStatusTab { ensureSystemStatusView().startMonitoring() }
+            if isViewLoaded {
+                activateCurrentSectionView()
+                refreshUI()
+            }
         } else {
             systemStatusView?.stopMonitoring()
             scheduleIdleMemoryReclaim()
+        }
+    }
+
+    private func activateCurrentSectionView() {
+        switch activeSection {
+        case .systemStatus:
+            let v = ensureSystemStatusView()
+            v.alphaValue = 1.0
+            if isTabActive { v.startMonitoring() }
+            v.applySearchFilter(filterText)
+        case .junkCleanup:
+            let v = ensureJunkCleanupView()
+            v.alphaValue = 1.0
+            v.applySearchFilter(filterText)
+        case .appUninstaller:
+            let v = ensureAppUninstallerView()
+            v.alphaValue = 1.0
+            v.ensureLoaded()
+            v.applySearchFilter(filterText)
+        case .orphanLeftovers:
+            let v = ensureOrphanLeftoversView()
+            v.alphaValue = 1.0
+            v.ensureLoaded()
+            v.applySearchFilter(filterText)
+        case .startupItems:
+            let v = ensureStartupItemsView()
+            v.alphaValue = 1.0
+            v.ensureLoaded()
+            v.applySearchFilter(filterText)
+        case .petAndWidgets:
+            let v = ensurePixelPetStudioView()
+            v.alphaValue = 1.0
+            v.syncFromSettings()
+        case .aiAgents:
+            let v = ensureAgentHubView()
+            v.alphaValue = 1.0
+            v.ensureLoaded()
+            v.applySearchFilter(filterText)
+        case .spaceAnalysis:
+            break
         }
     }
 
@@ -682,21 +725,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         if savedIdx >= 0 && savedIdx < Self.primarySectionTitles.count {
             primaryModeBar.select(index: savedIdx, animated: false)
         }
-        switch activeSection {
-        case .systemStatus: _ = ensureSystemStatusView()
-        case .junkCleanup: _ = ensureJunkCleanupView()
-        case .appUninstaller: _ = ensureAppUninstallerView()
-        case .orphanLeftovers: _ = ensureOrphanLeftoversView()
-        case .startupItems:
-            let v = ensureStartupItemsView()
-            v.ensureLoaded()
-        case .petAndWidgets:
-            _ = ensurePixelPetStudioView()
-        case .aiAgents:
-            let v = ensureAgentHubView()
-            v.ensureLoaded()
-        case .spaceAnalysis: break
-        }
+        activateCurrentSectionView()
     }
 
     private func pinSectionView(_ sectionView: NSView) {

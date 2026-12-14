@@ -4,10 +4,17 @@ import UniformTypeIdentifiers
 enum MarkdownPreview {
     static func page(for url: URL) -> String? {
         guard let document = try? CodeDocument.read(url, language: .markdown) else { return nil }
-        return page(forMarkdown: document.text, baseDirectory: url.deletingLastPathComponent())
+        return page(for: document, baseDirectory: url.deletingLastPathComponent())
     }
 
-    static func page(forMarkdown text: String, baseDirectory: URL? = nil) -> String? {
+    static func page(for document: CodeDocument, baseDirectory: URL? = nil) -> String? {
+        let notice = document.isTruncated
+            ? "<div class=\"stream-notice\">已流式加载 \(document.formattedByteProgress)，点击顶部「加载更多」继续读取。</div>"
+            : ""
+        return page(forMarkdown: document.text, baseDirectory: baseDirectory, footerHTML: notice)
+    }
+
+    static func page(forMarkdown text: String, baseDirectory: URL? = nil, footerHTML: String = "") -> String? {
         let reader: @convention(block) (String) -> String?
         if let dir = baseDirectory {
             let images = MarkdownImages(directory: dir)
@@ -44,6 +51,8 @@ enum MarkdownPreview {
                 table { display: block; overflow-x: auto; border-collapse: collapse; }
                 th, td { padding: 5px 10px; border: 1px solid var(--rule); }
                 thead, tr:nth-child(even) { background: var(--muted); }
+                .stream-notice { margin-top: 18px; padding: 10px 14px; text-align: center; font-size: 12px;
+                                 color: #888; border: 1px dashed var(--rule); border-radius: 8px; }
                 .hljs-keyword, .hljs-selector-tag, .hljs-title { color: #8747ae; }
                 .hljs-string, .hljs-regexp { color: #a12637; }
                 .hljs-comment { color: #667267; }
@@ -58,7 +67,7 @@ enum MarkdownPreview {
                 }
               </style>
             </head>
-            <body>\(content)</body>
+            <body>\(content)\(footerHTML)</body>
             </html>
             """
     }

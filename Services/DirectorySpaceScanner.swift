@@ -666,9 +666,12 @@ enum DirectorySpaceScanner {
         let startMemMB = DebugLog.isEnabled ? DebugLog.currentFootprintMB() : 0
         DebugLog.info("SpaceScan", "Starting space scan at \(root.path)")
         queue.async {
-            let report = scan(root, control: control, oldFileDays: oldDays, activeProjectDays: activeDays, progress: { update in
-                DispatchQueue.main.async { if !control.isCancelled { progress(update) } }
-            })
+            let report = HeavyScanCoordinator.shared.run(name: "SpaceScan(\(root.path))", control: control) {
+                scan(root, control: control, oldFileDays: oldDays, activeProjectDays: activeDays, progress: { update in
+                    DispatchQueue.main.async { if !control.isCancelled { progress(update) } }
+                })
+            }
+            guard let report else { return }
             DispatchQueue.main.async {
                 if !control.isCancelled {
                     if DebugLog.isEnabled {

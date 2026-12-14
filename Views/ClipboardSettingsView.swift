@@ -372,8 +372,8 @@ final class ClipboardSettingsView: NSView {
 
         if let idx = ClipboardRetentionOption.allCases.firstIndex(where: { $0.rawValue == s.clipboardRetentionDays }) {
             retentionPopup.selectItem(at: idx)
-        } else {
-            retentionPopup.selectItem(at: 2)
+        } else if let foreverIdx = ClipboardRetentionOption.allCases.firstIndex(of: .forever) {
+            retentionPopup.selectItem(at: foreverIdx)
         }
 
         rebuildIgnoredAppsList()

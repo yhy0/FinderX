@@ -704,27 +704,30 @@ enum JunkCleanupScanner {
         let startMemMB = DebugLog.isEnabled ? DebugLog.currentFootprintMB() : 0
         DebugLog.info("JunkScan", "Starting junk scan (oldFileDays=\(oldDays), ignored=\(ignoredSet.count))")
         queue.async {
-            let report = scanSync(
-                oldFileDays: oldDays,
-                ignoredPaths: ignoredSet,
-                runningApps: running,
-                control: control,
-                progress: { cat, snapshot in
-                    DispatchQueue.main.async {
-                        if !control.isCancelled {
-                            progress(cat, snapshot)
+            let report = HeavyScanCoordinator.shared.run(name: "JunkScan", control: control) {
+                scanSync(
+                    oldFileDays: oldDays,
+                    ignoredPaths: ignoredSet,
+                    runningApps: running,
+                    control: control,
+                    progress: { cat, snapshot in
+                        DispatchQueue.main.async {
+                            if !control.isCancelled {
+                                progress(cat, snapshot)
+                            }
+                        }
+                    },
+                    progressFraction: { fraction, cat in
+                        guard let progressFraction else { return }
+                        DispatchQueue.main.async {
+                            if !control.isCancelled {
+                                progressFraction(fraction, cat)
+                            }
                         }
                     }
-                },
-                progressFraction: { fraction, cat in
-                    guard let progressFraction else { return }
-                    DispatchQueue.main.async {
-                        if !control.isCancelled {
-                            progressFraction(fraction, cat)
-                        }
-                    }
-                }
-            )
+                )
+            }
+            guard let report else { return }
             DispatchQueue.main.async {
                 if !control.isCancelled {
                     if DebugLog.isEnabled {
