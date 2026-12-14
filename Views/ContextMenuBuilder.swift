@@ -325,7 +325,8 @@ final class ContextMenuBuilder {
             symbol: "square.and.pencil",
             action: #selector(MenuActionProxy.openEditorItemsAction),
             target: target,
-            keyEquivalent: "e"
+            keyEquivalent: "e",
+            modifiers: [.command, .option]
         ))
 
         menu.addItem(makeItem(
@@ -479,7 +480,8 @@ final class ContextMenuBuilder {
             symbol: "square.and.pencil",
             action: #selector(MenuActionProxy.openEditorCurrentDirAction),
             target: target,
-            keyEquivalent: "e"
+            keyEquivalent: "e",
+            modifiers: [.command, .option]
         ))
 
         menu.addItem(makeItem(

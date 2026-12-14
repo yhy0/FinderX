@@ -158,6 +158,10 @@ final class SystemEnhancementsSettingsView: NSView {
         positionControls.alignment = .centerY
         positionControls.spacing = 8
 
+        let restoreDefaultsBtn = NSButton(title: L("恢复默认预设", "Restore Defaults"), target: self, action: #selector(restoreDefaultInputRulesClicked))
+        restoreDefaultsBtn.bezelStyle = .rounded
+        restoreDefaultsBtn.controlSize = .small
+
         let addRunningBtn = NSButton(title: L("从运行中应用添加…", "Add Running App…"), target: self, action: #selector(showRunningAppsMenu(_:)))
         addRunningBtn.bezelStyle = .rounded
         addRunningBtn.controlSize = .small
@@ -166,7 +170,7 @@ final class SystemEnhancementsSettingsView: NSView {
         addCustomBtn.bezelStyle = .rounded
         addCustomBtn.controlSize = .small
 
-        let addButtons = NSStackView(views: [addRunningBtn, addCustomBtn])
+        let addButtons = NSStackView(views: [restoreDefaultsBtn, addRunningBtn, addCustomBtn])
         addButtons.orientation = .horizontal
         addButtons.alignment = .centerY
         addButtons.spacing = 6
@@ -213,6 +217,7 @@ final class SystemEnhancementsSettingsView: NSView {
     // MARK: - Sync
 
     @objc func syncFromSettings() {
+        AppInputSourceService.shared.seedDefaultRulesIfNeeded()
         let s = AppSettings.shared
         cachedInputSources = AppInputSourceService.shared.availableInputSources()
 
@@ -435,6 +440,12 @@ final class SystemEnhancementsSettingsView: NSView {
 
     @objc private func previewIndicatorClicked() {
         AppInputSourceService.shared.previewIndicator()
+    }
+
+    @objc private func restoreDefaultInputRulesClicked() {
+        cachedInputSources = AppInputSourceService.shared.availableInputSources()
+        AppInputSourceService.shared.restoreDefaultRules()
+        rebuildInputRulesList()
     }
 
     @objc private func showRunningAppsMenu(_ sender: NSButton) {

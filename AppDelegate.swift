@@ -791,18 +791,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         appMenuItem.submenu = appMenu
         mainMenu.addItem(appMenuItem)
 
-        // File Menu
+        // File Menu (aligned with native macOS Finder shortcuts)
         let fileMenuItem = NSMenuItem()
         let fileMenu = NSMenu(title: L("文件", "File"))
-        fileMenu.addItem(withTitle: L("新建文件夹", "New Folder"), action: #selector(menuNewFolder), keyEquivalent: "n")
-        fileMenu.addItem(withTitle: L("新建文本文档 (.txt)", "New Plain Text (.txt)"), action: #selector(menuNewTextFile), keyEquivalent: "")
+        fileMenu.addItem(withTitle: L("新建窗口", "New Window"), action: #selector(menuNewWindow), keyEquivalent: "n")
+        fileMenu.addItem(withTitle: L("新建标签页", "New Tab"), action: #selector(menuNewTab), keyEquivalent: "t")
+        let newFolderItem = fileMenu.addItem(withTitle: L("新建文件夹", "New Folder"), action: #selector(menuNewFolder), keyEquivalent: "n")
+        newFolderItem.keyEquivalentModifierMask = [.command, .shift]
+        let newTextItem = fileMenu.addItem(withTitle: L("新建文本文档 (.txt)", "New Plain Text (.txt)"), action: #selector(menuNewTextFile), keyEquivalent: "n")
+        newTextItem.keyEquivalentModifierMask = [.command, .option]
         fileMenu.addItem(.separator())
+        fileMenu.addItem(withTitle: L("打开", "Open"), action: #selector(menuOpenSelected), keyEquivalent: "o")
         let spotlightItem = fileMenu.addItem(withTitle: L("聚焦搜索…", "Spotlight Search…"), action: #selector(menuSpotlightSearch), keyEquivalent: "f")
         spotlightItem.keyEquivalentModifierMask = [.command, .shift]
         fileMenu.addItem(withTitle: L("显示简介", "Get Info"), action: #selector(FileOutlineView.showInformation(_:)), keyEquivalent: "i")
         fileMenu.addItem(withTitle: L("刷新当前分区", "Refresh Current Pane"), action: #selector(menuRefresh), keyEquivalent: "r")
-        fileMenu.addItem(withTitle: L("在终端中打开", "Open in Terminal"), action: #selector(menuOpenTerminal), keyEquivalent: "t")
-        fileMenu.addItem(withTitle: L("在编辑器打开", "Open in Editor"), action: #selector(menuOpenEditor), keyEquivalent: "e")
+        let openTerminalItem = fileMenu.addItem(withTitle: L("在终端中打开", "Open in Terminal"), action: #selector(menuOpenTerminal), keyEquivalent: "t")
+        openTerminalItem.keyEquivalentModifierMask = [.command, .control]
+        let openEditorItem = fileMenu.addItem(withTitle: L("在编辑器打开", "Open in Editor"), action: #selector(menuOpenEditor), keyEquivalent: "e")
+        openEditorItem.keyEquivalentModifierMask = [.command, .option]
         fileMenu.addItem(.separator())
         let transfers = fileMenu.addItem(withTitle: L("文件传输…", "File Transfers…"), action: #selector(menuFileTransfers), keyEquivalent: "")
         transfers.target = self
@@ -829,7 +836,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         // View Menu
         let viewMenuItem = NSMenuItem()
         let viewMenu = NSMenu(title: L("显示", "View"))
-        viewMenu.addItem(withTitle: L("显示/隐藏侧边栏", "Show/Hide Sidebar"), action: #selector(menuToggleSidebar), keyEquivalent: "s")
+        let sidebarItem = viewMenu.addItem(withTitle: L("显示/隐藏侧边栏", "Show/Hide Sidebar"), action: #selector(menuToggleSidebar), keyEquivalent: "s")
+        sidebarItem.keyEquivalentModifierMask = [.command, .option]
         let inspectorItem = viewMenu.addItem(withTitle: L("显示/隐藏检查器", "Show/Hide Inspector"), action: #selector(menuToggleInspector), keyEquivalent: "i")
         inspectorItem.keyEquivalentModifierMask = [.command, .option]
         let shelfMenuItem = viewMenu.addItem(withTitle: L("显示/隐藏文件暂存架", "Show/Hide File Shelf"), action: #selector(menuToggleFileShelf), keyEquivalent: "s")
@@ -857,7 +865,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         goMenu.addItem(withTitle: L("后退", "Back"), action: #selector(menuGoBack), keyEquivalent: "[")
         goMenu.addItem(withTitle: L("前进", "Forward"), action: #selector(menuGoForward), keyEquivalent: "]")
         goMenu.addItem(withTitle: L("上级目录", "Enclosing Folder"), action: #selector(menuGoUp), keyEquivalent: String(UnicodeScalar(NSUpArrowFunctionKey)!))
-        goMenu.addItem(withTitle: L("编辑路径栏", "Edit Location"), action: #selector(menuEditPath), keyEquivalent: "l")
+        let goToFolderItem = goMenu.addItem(withTitle: L("前往文件夹…", "Go to Folder…"), action: #selector(menuEditPath), keyEquivalent: "g")
+        goToFolderItem.keyEquivalentModifierMask = [.command, .shift]
         goMenuItem.submenu = goMenu
         mainMenu.addItem(goMenuItem)
 
@@ -906,6 +915,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     @objc private func menuOpenSettings() {
         SettingsWindowController.shared.showSettings()
+    }
+
+    @objc private func menuNewWindow() {
+        let directory = activePane?.currentDirectory ?? FileManager.default.homeDirectoryForCurrentUser
+        _ = openSinglePaneWindow(directory: directory, selecting: [])
+    }
+
+    @objc private func menuNewTab() {
+        showMainWorkspace()
+        mainWorkspace().tabHostVC.createNewWorkspaceTab()
+    }
+
+    @objc private func menuOpenSelected() {
+        guard let pane = activePane else { return }
+        let items = pane.selectedFileItems()
+        if !items.isEmpty {
+            pane.openItems(items)
+        }
     }
 
     @objc private func menuNewFolder() {

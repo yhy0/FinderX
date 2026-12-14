@@ -1707,7 +1707,11 @@ private final class FanControlManager {
         self.isAppleSilicon = false
         #endif
         self.controlFilePath = "/tmp/finderx_fan_ctrl_\(getuid()).txt"
-        self.helperInstalled = Self.checkPersistentHelperInstalled()
+        // Never spawn a subprocess / call Process.waitUntilExit() inside singleton init on the main thread:
+        // NSConcreteTask.waitUntilExit pumps the main RunLoop, allowing AppKit window restoration to re-enter
+        // SystemMonitorService.shared while its dispatch_once is still in progress (recursive lock SIGTRAP).
+        let hasBinary = Self.hasPersistentHelperBinary()
+        self.helperInstalled = hasBinary
         let savedMode = FanControlMode(rawValue: AppStorage.fanControlModeRaw) ?? .auto
         self.mode = savedMode
         self.needsInitialApply = (savedMode != .auto)
@@ -1717,30 +1721,51 @@ private final class FanControlManager {
         } else if savedMode == .smartCool {
             self.statusMessage = L("智能控温已恢复", "Smart Cool restored")
         }
+        if hasBinary {
+            refreshHelperInstalledStatusAsync()
+        }
+    }
+
+    /// Fast, non-blocking filesystem check for the persistent setuid-root fan helper binary.
+    nonisolated private static func hasPersistentHelperBinary() -> Bool {
+        let path = installedHelperPath
+        var st = stat()
+        guard stat(path, &st) == 0 else { return false }
+        return st.st_uid == 0 && (st.st_mode & S_ISUID) != 0 && (st.st_mode & S_IXUSR) != 0
     }
 
     /// Verifies that the persistent setuid-root fan helper is installed, root-owned, and matches the current protocol version.
     nonisolated private static func checkPersistentHelperInstalled() -> Bool {
-        let path = installedHelperPath
-        var st = stat()
-        guard stat(path, &st) == 0 else { return false }
-        guard st.st_uid == 0, (st.st_mode & S_ISUID) != 0, (st.st_mode & S_IXUSR) != 0 else { return false }
+        guard hasPersistentHelperBinary() else { return false }
         let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: path)
+        proc.executableURL = URL(fileURLWithPath: installedHelperPath)
         proc.arguments = ["--version"]
         let pipe = Pipe()
         proc.standardOutput = pipe
         proc.standardError = FileHandle.nullDevice
         do {
             try proc.run()
-            proc.waitUntilExit()
         } catch {
             return false
         }
-        guard proc.terminationStatus == 0 else { return false }
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        proc.waitUntilExit()
+        guard proc.terminationStatus == 0 else { return false }
         let version = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
         return version == expectedHelperVersion
+    }
+
+    private func refreshHelperInstalledStatusAsync() {
+        workerQueue.async { [weak self] in
+            let installed = Self.checkPersistentHelperInstalled()
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.helperInstalled = installed
+                if installed {
+                    self.authRequired = false
+                }
+            }
+        }
     }
 
     @discardableResult

@@ -189,6 +189,49 @@ final class SystemEnhancementsTests: XCTestCase {
             config: config
         )
         XCTAssertEqual(backgroundRestoreUp, .restoreMinimized(target: safariApp))
+
+        // Rapid second click (clickCount == 2) on a minimized frontmost app should still restore
+        let rapidSecondClickDown = DockClickDecisionPolicy.evaluateMouseDown(
+            location: CGPoint(x: 500, y: 1060),
+            timestamp: 202.0,
+            clickCount: 2,
+            modifiers: [],
+            dockItem: safariDockItem,
+            frontmostApp: safariApp,
+            clickedApp: safariApp,
+            hasVisibleWindow: false,
+            hasMinimizedWindow: true,
+            config: config
+        )
+        guard case .success(let rapidSecondRecord) = rapidSecondClickDown else {
+            return XCTFail("Expected clickCount == 2 to still allow restoring minimized windows")
+        }
+        XCTAssertEqual(rapidSecondRecord.intent, .restoreMinimized)
+
+        // Hidden app that also has minimized windows should still restore
+        let hiddenSafariApp = DockRunningAppSnapshot(
+            processIdentifier: 4242,
+            bundleIdentifier: "com.apple.Safari",
+            bundleURL: safariApp.bundleURL,
+            localizedName: "Safari 浏览器",
+            isHidden: true
+        )
+        let hiddenMinimizedDown = DockClickDecisionPolicy.evaluateMouseDown(
+            location: CGPoint(x: 500, y: 1060),
+            timestamp: 203.0,
+            clickCount: 1,
+            modifiers: [],
+            dockItem: safariDockItem,
+            frontmostApp: otherFrontmostApp,
+            clickedApp: hiddenSafariApp,
+            hasVisibleWindow: false,
+            hasMinimizedWindow: true,
+            config: config
+        )
+        guard case .success(let hiddenMinimizedRecord) = hiddenMinimizedDown else {
+            return XCTFail("Expected hidden app with minimized windows to restore")
+        }
+        XCTAssertEqual(hiddenMinimizedRecord.intent, .restoreMinimized)
     }
 
     func testInputSourceShortBadges() {
@@ -200,5 +243,34 @@ final class SystemEnhancementsTests: XCTestCase {
             SystemInputSource(id: "com.apple.inputmethod.SCIM.ITABC", localizedName: "简体拼音", isASCII: false).shortBadge,
             "拼"
         )
+    }
+
+    func testBuiltInDefaultInputSourceRules() {
+        let abc = SystemInputSource(id: "com.apple.keylayout.ABC", localizedName: "ABC", isASCII: true)
+        let pinyin = SystemInputSource(id: "com.apple.inputmethod.SCIM.ITABC", localizedName: "简体拼音", isASCII: false)
+        let installed: [String: (name: String, path: String?)] = [
+            "com.apple.terminal": (name: "终端", path: "/System/Applications/Utilities/Terminal.app"),
+            "com.microsoft.vscode": (name: "Visual Studio Code", path: "/Applications/Visual Studio Code.app"),
+            "com.tencent.xinwechat": (name: "微信", path: "/Applications/WeChat.app"),
+            "com.apple.notes": (name: "备忘录", path: "/System/Applications/Notes.app")
+        ]
+
+        let rules = AppInputSourceService.buildDefaultRules(
+            availableSources: [pinyin, abc],
+            installedApps: installed
+        )
+        XCTAssertEqual(rules.count, 4)
+        XCTAssertEqual(rules.first(where: { $0.id == "com.apple.terminal" })?.inputSourceID, abc.id)
+        XCTAssertEqual(rules.first(where: { $0.id == "com.microsoft.vscode" })?.inputSourceID, abc.id)
+        XCTAssertEqual(rules.first(where: { $0.id == "com.tencent.xinwechat" })?.inputSourceID, pinyin.id)
+        XCTAssertEqual(rules.first(where: { $0.id == "com.apple.notes" })?.inputSourceID, pinyin.id)
+
+        // When only ASCII input sources exist, Chinese-preferred apps are skipped
+        let asciiOnlyRules = AppInputSourceService.buildDefaultRules(
+            availableSources: [abc],
+            installedApps: installed
+        )
+        XCTAssertEqual(asciiOnlyRules.count, 2)
+        XCTAssertTrue(asciiOnlyRules.allSatisfy { $0.inputSourceID == abc.id })
     }
 }

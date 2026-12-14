@@ -73,6 +73,12 @@ final class PixelPetPanel: NSPanel {
     private var latestAudioBeat: AudioBeatSnapshot = .silent
     private var audioPermissionNotified: Bool = false
     private var lastAudioBeatCount: UInt64 = 0
+    private var lastMusicPhraseCount: UInt64 = 0
+    private var lastMusicMood: AudioMusicMood = .calm
+    private var musicPostureSwitchAt: TimeInterval = 0
+    private var musicBubbleAt: TimeInterval = 0
+    private var wasAudioDancing: Bool = false
+    private var musicPostureCursor: Int = 0
 
     private var petState: PixelPetState = .idle
     private var frameIndex: Int = 0
@@ -145,7 +151,7 @@ final class PixelPetPanel: NSPanel {
             }
         }
         let initialTheme = AppSettings.shared.pixelPetTheme
-        let size = Self.panelSize(for: AppSettings.shared.pixelPetScale, theme: initialTheme)
+        let size = Self.panelSize(for: AppSettings.shared.pixelPetScale, theme: initialTheme, style: AppSettings.shared.pixelPetVisualStyle)
         super.init(
             contentRect: NSRect(origin: .zero, size: size),
             styleMask: [.borderless, .nonactivatingPanel],
@@ -171,15 +177,26 @@ final class PixelPetPanel: NSPanel {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
 
-    private static func panelSize(for scale: PixelPetScale, theme: PixelPetTheme) -> NSSize {
-        // Unified 64x64 procedural canvas sizing across all 12 Chinese Zodiacs (2pt / 3pt / 4pt per pixel)
+    private static func panelSize(for scale: PixelPetScale, theme: PixelPetTheme, style: PetVisualStyle) -> NSSize {
+        // Aspect-matched panoramic Storybook canvas sizing across all 12 Chinese Zodiacs so tails, manes & plumes never clip.
         let canvasSide: CGFloat
         switch scale {
         case .small:  canvasSide = 136
         case .medium: canvasSide = 200
         case .large:  canvasSide = 264
         }
-        return NSSize(width: canvasSide, height: canvasSide + bubbleTopPadding + 8)
+        let (wRatio, hRatio): (CGFloat, CGFloat)
+        switch theme {
+        case .zodiacDragon:
+            (wRatio, hRatio) = (1.42, 1.08)
+        case .zodiacSnake, .zodiacHorse, .zodiacTiger, .zodiacRooster:
+            (wRatio, hRatio) = (1.26, 1.08)
+        default:
+            (wRatio, hRatio) = (1.18, 1.08)
+        }
+        let canvasWidth: CGFloat = round(canvasSide * wRatio)
+        let canvasHeight: CGFloat = round(canvasSide * hRatio)
+        return NSSize(width: canvasWidth, height: canvasHeight + bubbleTopPadding + 8)
     }
 
     private func setupUI() {
@@ -241,15 +258,17 @@ final class PixelPetPanel: NSPanel {
             beginStageTransition(to: desiredTheme, forShichen: s.pixelPetZodiacShichenAutoSwitch)
         } else {
             canvasView.theme = activeDisplayTheme
-            resizePanelPreservingAnchor(for: s.pixelPetScale, theme: activeDisplayTheme)
+            resizePanelPreservingAnchor(for: s.pixelPetScale, theme: activeDisplayTheme, style: s.pixelPetVisualStyle)
         }
+        canvasView.visualStyle = s.pixelPetVisualStyle
+        canvasView.dragonExpressionMode = s.dragonExpressionMode
         syncAudioRhythmSubscription()
         startAnimationLoopIfNeeded()
         canvasView.needsDisplay = true
     }
 
-    private func resizePanelPreservingAnchor(for scale: PixelPetScale, theme: PixelPetTheme) {
-        let targetSize = Self.panelSize(for: scale, theme: theme)
+    private func resizePanelPreservingAnchor(for scale: PixelPetScale, theme: PixelPetTheme, style: PetVisualStyle) {
+        let targetSize = Self.panelSize(for: scale, theme: theme, style: style)
         guard frame.size != targetSize else { return }
         let oldCenterX = frame.midX
         let oldBottomY = frame.minY
@@ -305,7 +324,7 @@ final class PixelPetPanel: NSPanel {
             if p >= 1.0 {
                 activeDisplayTheme = toTheme
                 canvasView.theme = toTheme
-                resizePanelPreservingAnchor(for: AppSettings.shared.pixelPetScale, theme: toTheme)
+                resizePanelPreservingAnchor(for: AppSettings.shared.pixelPetScale, theme: toTheme, style: AppSettings.shared.pixelPetVisualStyle)
                 stageTransition = .entering(theme: toTheme, startedAt: now, duration: 1.15, forShichen: forShichen)
                 showBubble(toTheme.stageEntranceBubble(forShichen: forShichen), duration: 3.4)
                 petState = .stageEntrance(progress: 0.0)
@@ -715,7 +734,10 @@ final class PixelPetPanel: NSPanel {
             }
             latestAudioBeat = .silent
             audioPermissionNotified = false
-            canvasView.updateAudioRhythm(active: false, level: 0, pulse: 0, beatCount: 0)
+            wasAudioDancing = false
+            lastMusicPhraseCount = 0
+            lastMusicMood = .calm
+            canvasView.updateAudioRhythm(active: false, snapshot: .silent)
         }
     }
 
@@ -749,9 +771,15 @@ final class PixelPetPanel: NSPanel {
     private func updateBubbleAppearance() {
         bubbleContainer.effectiveAppearance.performAsCurrentDrawingAppearance {
             let isDark = bubbleContainer.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            bubbleContainer.layer?.backgroundColor = NSColor.windowBackgroundColor.withAlphaComponent(isDark ? 0.90 : 0.94).cgColor
-            bubbleContainer.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(isDark ? 0.65 : 0.55).cgColor
-            bubbleLabel.textColor = .labelColor
+            bubbleContainer.layer?.cornerRadius = 10
+            bubbleContainer.layer?.borderWidth = 1.0
+            bubbleContainer.layer?.backgroundColor = isDark
+                ? NSColor(calibratedRed: 0.11, green: 0.17, blue: 0.18, alpha: 0.94).cgColor
+                : NSColor(calibratedRed: 0.98, green: 0.96, blue: 0.90, alpha: 0.96).cgColor
+            bubbleContainer.layer?.borderColor = NSColor(calibratedRed: 0.78, green: 0.63, blue: 0.34, alpha: isDark ? 0.68 : 0.78).cgColor
+            bubbleLabel.textColor = isDark
+                ? NSColor(calibratedRed: 0.96, green: 0.93, blue: 0.84, alpha: 1.0)
+                : NSColor(calibratedRed: 0.14, green: 0.21, blue: 0.22, alpha: 1.0)
         }
     }
 
@@ -808,14 +836,14 @@ final class PixelPetPanel: NSPanel {
 
         let isDragon = (activeDisplayTheme == .zodiacDragon)
         let audioDancing = AppSettings.shared.pixelPetAudioRhythm && latestAudioBeat.isActive
-        canvasView.updateAudioRhythm(
-            active: audioDancing,
-            level: latestAudioBeat.level,
-            pulse: latestAudioBeat.beatPulse,
-            beatCount: latestAudioBeat.beatCount
-        )
+        canvasView.updateAudioRhythm(active: audioDancing, snapshot: audioDancing ? latestAudioBeat : .silent)
         if audioDancing {
-            flightPhase += latestAudioBeat.beatPulse * (isDragon ? 0.055 : 0.065)
+            let bpmFactor = latestAudioBeat.bpm > 0 ? min(1.55, max(0.75, latestAudioBeat.bpm / 112.0)) : 1.0
+            let pulseBoost = latestAudioBeat.beatPulse * (isDragon ? 0.070 : 0.082)
+            let melodyBoost = latestAudioBeat.melodyLift * 0.028
+            flightPhase += (pulseBoost + melodyBoost) * bpmFactor
+        } else {
+            wasAudioDancing = false
         }
 
         if !bubbleContainer.isHidden && now >= bubbleUntil {
@@ -911,6 +939,9 @@ final class PixelPetPanel: NSPanel {
         if isDragon {
             updateAdaptiveCadence(for: (effectiveAutoRoam || audioDancing) ? 0.0625 : 0.125)
             stepDragonChoreography(now: now, autoRoam: effectiveAutoRoam)
+            if audioDancing {
+                stepAudioChoreography(now: now, isDragon: true, isStationary: !effectiveAutoRoam || dragonHoverMode)
+            }
             canvasView.renderState(petState, frameIndex: frameIndex, facingLeft: facingLeft, phase: flightPhase, dragonMotion: dragonMotion, petMotion: petMotion)
             return
         }
@@ -919,10 +950,14 @@ final class PixelPetPanel: NSPanel {
         if effectiveAutoRoam {
             if now < roamPauseUntil {
                 updateAdaptiveCadence(for: audioDancing ? 0.0625 : 0.125)
-                petState = audioDancing ? .happy : .idle
+                petState = .idle
                 flightPhase += 0.075 * dtScale
                 petMotion.speed = smoothLerp(petMotion.speed, 0.0, t: 0.12)
-                stepSpeciesPostureCycle(now: now)
+                if audioDancing {
+                    stepAudioChoreography(now: now, isDragon: false, isStationary: true)
+                } else {
+                    stepSpeciesPostureCycle(now: now)
+                }
                 canvasView.renderState(petState, frameIndex: frameIndex, facingLeft: facingLeft, phase: flightPhase, dragonMotion: dragonMotion, petMotion: petMotion)
             } else {
                 updateAdaptiveCadence(for: 0.0625)
@@ -931,16 +966,90 @@ final class PixelPetPanel: NSPanel {
                 petMotion.speed = smoothLerp(petMotion.speed, 0.75, t: 0.12)
                 flightPhase += 0.105 * dtScale
                 stepPerimeterRoam(now: now)
+                if audioDancing {
+                    stepAudioChoreography(now: now, isDragon: false, isStationary: false)
+                }
                 canvasView.renderState(petState, frameIndex: frameIndex, facingLeft: facingLeft, phase: flightPhase, dragonMotion: dragonMotion, petMotion: petMotion)
             }
         } else {
             updateAdaptiveCadence(for: audioDancing ? 0.0625 : 0.125)
-            petState = audioDancing ? .happy : .idle
+            petState = .idle
             flightPhase += 0.075 * dtScale
             petMotion.speed = 0.0
-            stepSpeciesPostureCycle(now: now)
+            if audioDancing {
+                stepAudioChoreography(now: now, isDragon: false, isStationary: true)
+            } else {
+                stepSpeciesPostureCycle(now: now)
+            }
             canvasView.renderState(petState, frameIndex: frameIndex, facingLeft: facingLeft, phase: flightPhase, dragonMotion: dragonMotion, petMotion: petMotion)
         }
+    }
+
+    // MARK: - Live Music Mood & Phrase Posture Choreography
+
+    private func stepAudioChoreography(now: TimeInterval, isDragon: Bool, isStationary: Bool) {
+        let snap = latestAudioBeat
+        let mood = snap.mood
+        let justStarted = !wasAudioDancing
+        let moodChanged = (mood != lastMusicMood)
+        let phraseChanged = (snap.phraseCount != lastMusicPhraseCount)
+
+        wasAudioDancing = true
+        lastMusicPhraseCount = snap.phraseCount
+
+        // Respect minimum posture hold time except on first onset or sudden intense drop
+        let minHold: TimeInterval = (mood == .intense && moodChanged) ? 0.6 : 1.8
+        let shouldSwitchPosture = justStarted || ((moodChanged || phraseChanged) && (now - musicPostureSwitchAt >= minHold))
+
+        if shouldSwitchPosture {
+            musicPostureSwitchAt = now
+            musicPostureCursor &+= 1
+
+            if isDragon {
+                let pool: [DragonPosture]
+                switch mood {
+                case .intense:  pool = [.ascendingSwift, .emergingWaves]
+                case .ethereal: pool = [.cloudVeiled, .coiled]
+                case .bright:   pool = [.glidingPearl, .cloudPeek]
+                case .groove:   pool = [.walkingStride, .glidingPearl]
+                case .calm:     pool = [.coiled, .ascendingSlow]
+                }
+                let nextPosture = pool[musicPostureCursor % pool.count]
+                dragonMotion.posture = nextPosture
+                dragonMotion.lookBack = (nextPosture == .cloudPeek)
+                dragonTargetScale = (mood == .intense) ? 1.05 : ((nextPosture == .coiled) ? 0.90 : 1.02)
+                dragonPhaseUntil = max(dragonPhaseUntil, now + 4.5)
+            } else if isStationary {
+                let pool: [PetActionPosture]
+                switch mood {
+                case .intense:  pool = [.signatureD, .signatureC]
+                case .ethereal: pool = [.signatureE, .signatureB]
+                case .bright:   pool = [.signatureB, .signatureC]
+                case .groove:   pool = [.signatureA, .signatureC]
+                case .calm:     pool = [.idle, .signatureA]
+                }
+                petMotion.posture = pool[musicPostureCursor % pool.count]
+                petPostureUntil = max(petPostureUntil, now + 4.5)
+            }
+
+            // Rhythmic turn-around on musical phrase boundaries when stationary during energetic sections
+            if isStationary && phraseChanged && (mood == .groove || mood == .bright || mood == .intense) {
+                if musicPostureCursor % 2 == 0 {
+                    facingLeft.toggle()
+                }
+            }
+        }
+
+        // Subtle, rate-limited mood & tempo bubble on notable mood transitions
+        if (justStarted || moodChanged) && (now - musicBubbleAt >= 9.0) {
+            musicBubbleAt = now
+            if snap.bpm >= 60 {
+                showBubble("\(mood.bubbleTitle) · \(Int(round(snap.bpm))) BPM", duration: 2.6)
+            } else {
+                showBubble(mood.bubbleTitle, duration: 2.4)
+            }
+        }
+        lastMusicMood = mood
     }
 
     // MARK: - Unified Multi-Screen Exploration & Edge-Peeking Choreography (All 16 Pets)
@@ -1054,10 +1163,8 @@ final class PixelPetPanel: NSPanel {
 
             if now >= until {
                 if let portal = nextPortal {
-                    explorePhase = .crossing(portal: portal, startOrigin: frame.origin, startedAt: now, duration: isDragon ? 1.15 : 0.95)
-                    if isDragon {
-                        showBubble(L("跨屏腾云 ~", "Crossing displays ~"), duration: 2.0)
-                    }
+                    explorePhase = .crossing(portal: portal, startOrigin: frame.origin, startedAt: now, duration: isDragon ? 1.35 : 1.25)
+                    showBubble(activeDisplayTheme.screenCrossingBubble, duration: 2.2)
                 } else {
                     explorePhase = .none
                     roamPauseUntil = now + 0.6
@@ -1075,16 +1182,16 @@ final class PixelPetPanel: NSPanel {
             let dx = portal.landingOrigin.x - startOrigin.x
             let dy = portal.landingOrigin.y - startOrigin.y
             if dx < -1 { facingLeft = true } else if dx > 1 { facingLeft = false }
-            petState = .walking
-            flightPhase += 0.10
+            petState = .crossingScreen(progress: t)
+            flightPhase += 0.12
             if isDragon {
                 let absVx = max(abs(Double(dx)), 10.0)
                 let rawPitch = atan2(-Double(dy), absVx)
                 dragonMotion.pitch = smoothLerp(dragonMotion.pitch, rawPitch, t: 0.15)
-                dragonMotion.posture = (rawPitch < -0.3) ? .ascendingSlow : ((rawPitch > 0.3) ? .descending : .glidingPearl)
+                dragonMotion.posture = (rawPitch < -0.25) ? .ascendingSwift : ((rawPitch > 0.25) ? .descending : .glidingPearl)
                 dragonMotion.lookBack = false
             } else {
-                petMotion.posture = .roaming
+                petMotion.posture = .signatureD
             }
 
             if t >= 1.0 {
@@ -1605,11 +1712,37 @@ final class PixelPetPanel: NSPanel {
         menu.addItem(header)
         menu.addItem(.separator())
 
+        let currentStyle = AppSettings.shared.pixelPetVisualStyle.effectiveStorybookStyle
+        let styleItem = NSMenuItem(title: L("画风材质（工笔绘本）", "Visual Style (Storybook)"), action: nil, keyEquivalent: "")
+        let styleMenu = NSMenu()
+        for style in PetVisualStyle.storybookCases {
+            let item = NSMenuItem(title: style.title, action: #selector(selectVisualStyle(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = style.rawValue
+            item.state = (currentStyle == style) ? .on : .off
+            styleMenu.addItem(item)
+        }
+        styleItem.submenu = styleMenu
+        menu.addItem(styleItem)
+
+        let currentExpr = AppSettings.shared.dragonExpressionMode
+        let exprItem = NSMenuItem(title: L("生肖神色（表情与眼神）", "Zodiac Expression"), action: nil, keyEquivalent: "")
+        let exprMenu = NSMenu()
+        for mode in DragonExpressionMode.allCases {
+            let item = NSMenuItem(title: mode.title, action: #selector(selectDragonExpressionMode(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = mode.rawValue
+            item.state = (currentExpr == mode) ? .on : .off
+            exprMenu.addItem(item)
+        }
+        exprItem.submenu = exprMenu
+        menu.addItem(exprItem)
+
         let zodiacItem = NSMenuItem(title: L("十二生肖形象", "Chinese Zodiac"), action: nil, keyEquivalent: "")
         let zodiacMenu = NSMenu()
         for theme in PixelPetTheme.zodiacCases {
             let item = NSMenuItem(title: theme.title, action: #selector(selectTheme(_:)), keyEquivalent: "")
-            item.image = PixelPetSpriteComposer.thumbnailImage(for: theme)
+            item.image = StorybookPetRenderer.thumbnailImage(for: theme, style: currentStyle, size: NSSize(width: 28, height: 20))
             item.target = self
             item.representedObject = theme.rawValue
             item.state = (AppSettings.shared.pixelPetTheme == theme) ? .on : .off
@@ -1684,7 +1817,7 @@ final class PixelPetPanel: NSPanel {
         menu.addItem(showStatsItem)
 
         menu.addItem(.separator())
-        let hideItem = NSMenuItem(title: L("隐藏像素桌宠", "Hide Pixel Pet"), action: #selector(hidePetClicked), keyEquivalent: "")
+        let hideItem = NSMenuItem(title: L("隐藏国风桌宠", "Hide Desktop Pet"), action: #selector(hidePetClicked), keyEquivalent: "")
         hideItem.target = self
         menu.addItem(hideItem)
 
@@ -1708,6 +1841,21 @@ final class PixelPetPanel: NSPanel {
 
     @objc private func previewStageTransitionClicked() {
         handlePreviewStageTransition()
+    }
+
+    @objc private func selectVisualStyle(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String, let style = PetVisualStyle(rawValue: raw) else { return }
+        AppSettings.shared.pixelPetVisualStyle = style.effectiveStorybookStyle
+        showBubble(style.effectiveStorybookStyle.bubbleAnnouncement, duration: 2.4)
+    }
+
+    @objc private func selectDragonExpressionMode(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String, let mode = DragonExpressionMode(rawValue: raw) else { return }
+        AppSettings.shared.dragonExpressionMode = mode
+        if AppSettings.shared.pixelPetVisualStyle == .classicPixel {
+            AppSettings.shared.pixelPetVisualStyle = .layeredPaper
+        }
+        showBubble(mode.bubbleAnnouncement, duration: 2.4)
     }
 
     @objc private func selectTheme(_ sender: NSMenuItem) {
@@ -1774,6 +1922,8 @@ final class PixelPetPanel: NSPanel {
 
 private final class PixelPetCanvasView: NSView {
     var theme: PixelPetTheme = .zodiacDragon
+    var visualStyle: PetVisualStyle = AppSettings.shared.pixelPetVisualStyle
+    var dragonExpressionMode: DragonExpressionMode = AppSettings.shared.dragonExpressionMode
     var isDragging: Bool = false {
         didSet {
             window?.invalidateCursorRects(for: self)
@@ -1792,6 +1942,11 @@ private final class PixelPetCanvasView: NSView {
     private var audioLevel: Double = 0.0
     private var audioPulse: Double = 0.0
     private var audioBeatCount: UInt64 = 0
+    private var audioMood: AudioMusicMood = .calm
+    private var audioBass: Double = 0.0
+    private var audioMid: Double = 0.0
+    private var audioTreble: Double = 0.0
+    private var audioMelodyLift: Double = 0.0
     private var rhythmAnimTick: Int = 0
 
     override var isFlipped: Bool { true }
@@ -1830,13 +1985,27 @@ private final class PixelPetCanvasView: NSView {
         (isDragging ? NSCursor.closedHand : NSCursor.openHand).set()
     }
 
-    func updateAudioRhythm(active: Bool, level: Double, pulse: Double, beatCount: UInt64) {
+    func updateAudioRhythm(active: Bool, snapshot: AudioBeatSnapshot) {
         audioActive = active
-        audioLevel = level
-        audioPulse = pulse
-        audioBeatCount = beatCount
         if active {
+            audioLevel = snapshot.level
+            audioPulse = snapshot.beatPulse
+            audioBeatCount = snapshot.beatCount
+            audioMood = snapshot.mood
+            audioBass = snapshot.bassLevel
+            audioMid = snapshot.midLevel
+            audioTreble = snapshot.trebleLevel
+            audioMelodyLift = snapshot.melodyLift
             rhythmAnimTick &+= 1
+        } else {
+            audioLevel = 0
+            audioPulse = 0
+            audioBeatCount = 0
+            audioMood = .calm
+            audioBass = 0
+            audioMid = 0
+            audioTreble = 0
+            audioMelodyLift = 0
         }
     }
 
@@ -1865,6 +2034,33 @@ private final class PixelPetCanvasView: NSView {
                 DebugLog.recordPetFrame(ms: (CFAbsoluteTimeGetCurrent() - perfStart) * 1000.0)
             }
         }
+
+        // High-resolution vector Storybook / Papercut / Shadow-Play renderer for supported zodiacs
+        if StorybookPetRenderer.shouldUseStorybook(for: theme, style: visualStyle) {
+            StorybookPetRenderer.draw(
+                in: ctx,
+                rect: bounds,
+                theme: theme,
+                style: visualStyle,
+                state: state,
+                facingLeft: facingLeft,
+                phase: phase,
+                dragonMotion: dragonMotion,
+                petMotion: petMotion,
+                dragonExpressionMode: dragonExpressionMode,
+                audioActive: audioActive,
+                audioLevel: audioLevel,
+                audioPulse: audioPulse,
+                audioBeatCount: audioBeatCount,
+                audioMood: audioMood,
+                audioBass: audioBass,
+                audioMid: audioMid,
+                audioTreble: audioTreble,
+                audioMelodyLift: audioMelodyLift
+            )
+            return
+        }
+
         ctx.saveGState()
         ctx.setShouldAntialias(false)
         ctx.interpolationQuality = .none
@@ -1901,7 +2097,7 @@ private final class PixelPetCanvasView: NSView {
         // Soft contact shadow underneath grounded 64x64 pets (hidden while lifted or transitioning)
         let isAirborneState: Bool
         switch state {
-        case .dragging, .stageExit, .stageEntrance: isAirborneState = true
+        case .dragging, .stageExit, .stageEntrance, .crossingScreen: isAirborneState = true
         default: isAirborneState = false
         }
         if theme != .zodiacDragon && !isAirborneState {

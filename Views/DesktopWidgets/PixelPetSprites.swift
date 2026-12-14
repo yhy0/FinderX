@@ -32,6 +32,7 @@ enum PixelPetState: Equatable {
     case dragging(swing: Double)
     case stageExit(progress: Double)
     case stageEntrance(progress: Double)
+    case crossingScreen(progress: Double)
 }
 
 // MARK: - Later-Heaven Bagua (后天八卦) & 12-Branch Cosmology

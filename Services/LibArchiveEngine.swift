@@ -67,15 +67,19 @@ enum LibArchiveEngine {
         ])
     }
 
-    private static func check(_ code: Int32, _ archive: OpaquePointer) throws {
-        guard code >= 0 else {
-            let detail = archive_error_string(archive).map { String(cString: $0) } ?? L("未知归档错误", "Unknown archive error")
-            let isPw = isPasswordDetail(detail)
-            let message = isPw
-                ? L("密码不正确或需要解压密码：\(detail)", "Incorrect or missing archive password: \(detail)")
-                : L("归档操作失败：\(detail)", "Archive operation failed: \(detail)")
-            throw makeError(message, isPassword: isPw)
+    private static let archiveEOF: Int32 = 1
+    private static let archiveWarn: Int32 = -20
+
+    private static func check(_ code: Int32, _ archive: OpaquePointer, allowWarning: Bool = false) throws {
+        if code >= 0 || (allowWarning && code == archiveWarn) {
+            return
         }
+        let detail = archive_error_string(archive).map { String(cString: $0) } ?? L("未知归档错误", "Unknown archive error")
+        let isPw = isPasswordDetail(detail)
+        let message = isPw
+            ? L("密码不正确或需要解压密码：\(detail)", "Incorrect or missing archive password: \(detail)")
+            : L("归档操作失败：\(detail)", "Archive operation failed: \(detail)")
+        throw makeError(message, isPassword: isPw)
     }
 
     private static func isPasswordDetail(_ detail: String) -> Bool {
@@ -85,6 +89,79 @@ enum LibArchiveEngine {
             "bad password", "password required", "decryption failed"
         ]
         return markers.contains { lower.contains($0) }
+    }
+
+    private static func configureReader(
+        _ reader: OpaquePointer,
+        archiveURL: URL,
+        password: String?
+    ) throws {
+        try check(archive_read_support_filter_all(reader), reader)
+        try check(archive_read_support_format_all(reader), reader)
+        if rawExtensions.contains(archiveURL.pathExtension.lowercased()) {
+            try check(archive_read_support_format_raw(reader), reader)
+        }
+        // Preserve raw legacy filename bytes (e.g. Windows GBK/GB18030 ZIPs without UTF-8 flag)
+        // so libarchive does not fail locale conversion; we decode UTF-8 / legacy encodings explicitly.
+        _ = archive_read_set_options(reader, "hdrcharset=BINARY")
+        if let password, !password.isEmpty {
+            try check(archive_read_add_passphrase(reader, password), reader)
+        }
+        try check(archive_read_open_filename(reader, archiveURL.path, 65_536), reader)
+    }
+
+    static func decodeArchivePathBytes(_ bytes: [UInt8]) -> String {
+        guard !bytes.isEmpty else { return "" }
+        // 1. Strict UTF-8 first (covers ASCII, macOS/Linux ZIPs, UTF-8 ZIPs missing bit 11, 7z, RAR, PAX)
+        if let utf8 = String(bytes: bytes, encoding: .utf8) {
+            return utf8
+        }
+        // 2. Prioritized fallback encodings for legacy non-UTF-8 archives (Windows Chinese/CJK/Western ZIPs)
+        let cfFallbacks: [CFStringEncodings] = [
+            .GB_18030_2000,   // Simplified Chinese (superset of GBK & GB2312)
+            .big5,            // Traditional Chinese
+            .dosJapanese,     // Shift-JIS / CP932
+            .dosKorean        // EUC-KR / CP949
+        ]
+        var fallbackEncodings = cfFallbacks.map {
+            String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding($0.rawValue)))
+        }
+        fallbackEncodings.append(.windowsCP1252)
+        for encoding in fallbackEncodings {
+            if let decoded = String(bytes: bytes, encoding: encoding) {
+                return decoded
+            }
+        }
+        // 3. Lossless fallback guaranteeing valid UTF-8 for APFS/HFS+
+        return String(bytes: bytes, encoding: .isoLatin1) ?? String(decoding: bytes, as: UTF8.self)
+    }
+
+    private static func rawBytes(from cString: UnsafePointer<CChar>?) -> [UInt8]? {
+        guard let cString else { return nil }
+        let length = strlen(cString)
+        guard length > 0 else { return [] }
+        return Array(UnsafeBufferPointer(
+            start: UnsafeRawPointer(cString).assumingMemoryBound(to: UInt8.self),
+            count: length
+        ))
+    }
+
+    private static func entryPathname(_ entry: OpaquePointer) -> String {
+        if let utf8Bytes = rawBytes(from: archive_entry_pathname_utf8(entry)), !utf8Bytes.isEmpty,
+           let validUTF8 = String(bytes: utf8Bytes, encoding: .utf8) {
+            return validUTF8
+        }
+        guard let bytes = rawBytes(from: archive_entry_pathname(entry)) else { return "" }
+        return decodeArchivePathBytes(bytes)
+    }
+
+    private static func entrySymlink(_ entry: OpaquePointer) -> String {
+        if let utf8Bytes = rawBytes(from: archive_entry_symlink_utf8(entry)), !utf8Bytes.isEmpty,
+           let validUTF8 = String(bytes: utf8Bytes, encoding: .utf8) {
+            return validUTF8
+        }
+        guard let bytes = rawBytes(from: archive_entry_symlink(entry)) else { return "" }
+        return decodeArchivePathBytes(bytes)
     }
 
     static func displayEntryPath(_ rawName: String) -> String {
@@ -121,15 +198,7 @@ enum LibArchiveEngine {
             throw makeError(L("无法初始化系统归档读取器。", "Could not initialize system archive reader."))
         }
         defer { _ = archive_read_free(reader) }
-        try check(archive_read_support_filter_all(reader), reader)
-        try check(archive_read_support_format_all(reader), reader)
-        if rawExtensions.contains(archiveURL.pathExtension.lowercased()) {
-            try check(archive_read_support_format_raw(reader), reader)
-        }
-        if let password, !password.isEmpty {
-            try check(archive_read_add_passphrase(reader, password), reader)
-        }
-        try check(archive_read_open_filename(reader, archiveURL.path, 65_536), reader)
+        try configureReader(reader, archiveURL: archiveURL, password: password)
 
         var entries: [ArchiveEntryInfo] = []
         var totalSize: Int64 = 0
@@ -140,15 +209,15 @@ enum LibArchiveEngine {
 
         while true {
             let status = archive_read_next_header(reader, &entryPtr)
-            if status == 1 { break } // ARCHIVE_EOF
-            try check(status, reader)
+            if status == archiveEOF { break }
+            try check(status, reader, allowWarning: true)
             guard let entry = entryPtr else { continue }
 
             if let rawFmt = archive_format_name(reader) {
                 formatName = String(cString: rawFmt)
             }
 
-            let rawPath = archive_entry_pathname(entry).map { String(cString: $0) } ?? ""
+            let rawPath = entryPathname(entry)
             let isRawFormat = archive_format(reader) == ARCHIVE_FORMAT_RAW
             let cleanPath: String
             if isRawFormat && (rawPath.isEmpty || rawPath == "data") {
@@ -417,15 +486,7 @@ enum LibArchiveEngine {
         }
         defer { _ = archive_read_free(reader) }
 
-        try check(archive_read_support_filter_all(reader), reader)
-        try check(archive_read_support_format_all(reader), reader)
-        if rawExtensions.contains(archiveURL.pathExtension.lowercased()) {
-            try check(archive_read_support_format_raw(reader), reader)
-        }
-        if let password, !password.isEmpty {
-            try check(archive_read_add_passphrase(reader, password), reader)
-        }
-        try check(archive_read_open_filename(reader, archiveURL.path, 65_536), reader)
+        try configureReader(reader, archiveURL: archiveURL, password: password)
 
         let fm = FileManager.default
         let resolvedDest = destinationDirectory.resolvingSymlinksInPath().standardizedFileURL
@@ -437,8 +498,8 @@ enum LibArchiveEngine {
         while true {
             if progress.isCancelled { throw CocoaError(.userCancelled) }
             let status = archive_read_next_header(reader, &entryPtr)
-            if status == 1 { break } // ARCHIVE_EOF
-            try check(status, reader)
+            if status == archiveEOF { break }
+            try check(status, reader, allowWarning: true)
             guard let entry = entryPtr else { continue }
 
             // Reject hardlinks for security
@@ -446,7 +507,7 @@ enum LibArchiveEngine {
                 throw makeError(L("出于安全考虑，已拒绝包含硬链接的归档。", "Refused archive containing hard links for security."))
             }
 
-            let rawPath = archive_entry_pathname(entry).map { String(cString: $0) } ?? ""
+            let rawPath = entryPathname(entry)
             let isRawFormat = archive_format(reader) == ARCHIVE_FORMAT_RAW
             let cleanPath: String
             if isRawFormat && (rawPath.isEmpty || rawPath == "data") {
@@ -497,7 +558,7 @@ enum LibArchiveEngine {
             try fm.createDirectory(at: targetURL.deletingLastPathComponent(), withIntermediateDirectories: true)
 
             if fileType == 0o120000 { // Symlink
-                let linkTarget = archive_entry_symlink(entry).map { String(cString: $0) } ?? ""
+                let linkTarget = entrySymlink(entry)
                 try validateSafeSymlink(targetURL: targetURL, linkDestination: linkTarget, rootPrefix: destPrefix)
                 try fm.createSymbolicLink(atPath: targetURL.path, withDestinationPath: linkTarget)
                 extractedCount += 1
@@ -615,15 +676,7 @@ enum LibArchiveEngine {
         }
         defer { _ = archive_read_free(reader) }
 
-        try check(archive_read_support_filter_all(reader), reader)
-        try check(archive_read_support_format_all(reader), reader)
-        if rawExtensions.contains(archiveURL.pathExtension.lowercased()) {
-            try check(archive_read_support_format_raw(reader), reader)
-        }
-        if let password, !password.isEmpty {
-            try check(archive_read_add_passphrase(reader, password), reader)
-        }
-        try check(archive_read_open_filename(reader, archiveURL.path, 65_536), reader)
+        try configureReader(reader, archiveURL: archiveURL, password: password)
 
         let fm = FileManager.default
         let parentDir = destinationURL.deletingLastPathComponent()
@@ -646,11 +699,11 @@ enum LibArchiveEngine {
         while true {
             if progress.isCancelled { throw CocoaError(.userCancelled) }
             let status = archive_read_next_header(reader, &entryPtr)
-            if status == 1 { break } // ARCHIVE_EOF
-            try check(status, reader)
+            if status == archiveEOF { break }
+            try check(status, reader, allowWarning: true)
             guard let entry = entryPtr else { continue }
 
-            let rawPath = archive_entry_pathname(entry).map { String(cString: $0) } ?? ""
+            let rawPath = entryPathname(entry)
             let isRawFormat = archive_format(reader) == ARCHIVE_FORMAT_RAW
             let cleanPath: String
             if isRawFormat && (rawPath.isEmpty || rawPath == "data") {
@@ -720,7 +773,7 @@ enum LibArchiveEngine {
             try fm.createDirectory(at: targetURL.deletingLastPathComponent(), withIntermediateDirectories: true)
 
             if fileType == 0o120000 { // Symlink
-                let linkTarget = archive_entry_symlink(entry).map { String(cString: $0) } ?? ""
+                let linkTarget = entrySymlink(entry)
                 if targetIsDirectory {
                     try validateSafeSymlink(targetURL: targetURL, linkDestination: linkTarget, rootPrefix: destPrefix)
                     try fm.createSymbolicLink(atPath: targetURL.path, withDestinationPath: linkTarget)

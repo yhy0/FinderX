@@ -12,7 +12,7 @@ SDK_PATH="$(xcrun --show-sdk-path)"
 ARCH="$(uname -m)"
 EXACT_TAG="$(git -C "$PROJECT_DIR" describe --tags --exact-match --match 'v[0-9]*' 2>/dev/null || true)"
 APP_VERSION="${APP_VERSION:-${EXACT_TAG#v}}"
-APP_VERSION="${APP_VERSION:-0.6.0}"
+APP_VERSION="${APP_VERSION:-0.6.5}"
 UNIVERSAL="${UNIVERSAL:-0}"
 ICON_SRC="$PROJECT_DIR/Resources/AppIcon.png"
 QL_NAME="FinderXQuickLookPreview"
@@ -137,6 +137,9 @@ compile_binary "$SAVER_BUNDLE/Contents/MacOS/$SAVER_NAME" -module-name FinderXPe
     "$SAVER_SOURCE/PetWorldScreenSaverView.swift" \
     "$PROJECT_DIR/Views/DesktopWidgets/PixelPetSprites.swift" \
     "$PROJECT_DIR/Views/DesktopWidgets/PixelPetProceduralAnimals.swift" \
+    "$PROJECT_DIR/Views/DesktopWidgets/StorybookPetRenderer.swift" \
+    "$PROJECT_DIR/Views/DesktopWidgets/StorybookZodiacAnimals.swift" \
+    "$PROJECT_DIR/Views/DesktopWidgets/StorybookZodiacVFX.swift" \
     "$PROJECT_DIR/Views/DesktopWidgets/PixelPetWorldWindow.swift"
 
 # Generate multi-resolution macOS .icns from Resources/AppIcon.png if present

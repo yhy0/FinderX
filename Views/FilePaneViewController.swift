@@ -321,6 +321,7 @@ final class FilePaneViewController: NSViewController,
     private var isLoadingDirectory = false
     private var pendingSelection: [URL]?
     private var pendingExpansion: [URL] = []
+    private var pendingRenameURL: URL?
     private var virtualQuery: NSMetadataQuery?
     private var statusToastTimer: Timer?
     private var batchRenameSheet: BatchRenameSheet?
@@ -1074,6 +1075,7 @@ final class FilePaneViewController: NSViewController,
         removeDirectoryObservation()
         pendingSelection = nil
         pendingExpansion = []
+        pendingRenameURL = nil
         directoryError = nil
         isLoadingDirectory = false
         chooseFolderButton.isHidden = true
@@ -1157,6 +1159,13 @@ final class FilePaneViewController: NSViewController,
             thumbnails?.display(visible.map(\.item), selection: thumbnailSelection, scrollToSelection: selection != nil)
         }
         browsingSelectionChanged()
+        if let renameURL = pendingRenameURL,
+           let node = rootNodes.first(where: { $0.item.url.standardizedFileURL == renameURL }) {
+            pendingRenameURL = nil
+            DispatchQueue.main.async { [weak self] in
+                self?.renameItem(node.item)
+            }
+        }
     }
 
     @objc private func chooseDirectory() {
@@ -1448,6 +1457,13 @@ final class FilePaneViewController: NSViewController,
             goUp()
             return true
         }
+        if keyCode == 125 && flags == .command {
+            let items = selectedFileItems()
+            if !items.isEmpty {
+                openItems(items)
+                return true
+            }
+        }
         if flags == .command && chars == "[" {
             goBack()
             return true
@@ -1458,6 +1474,12 @@ final class FilePaneViewController: NSViewController,
         }
         if flags == .command {
             switch chars {
+            case "o":
+                let items = selectedFileItems()
+                if !items.isEmpty {
+                    openItems(items)
+                    return true
+                }
             case "r":
                 refreshDirectory()
                 return true
@@ -1467,15 +1489,27 @@ final class FilePaneViewController: NSViewController,
             case "l":
                 beginEditingPathBar()
                 return true
+            default:
+                break
+            }
+        }
+        if flags == [.command, .shift] {
+            switch chars {
             case "n":
                 createNewItem(template: .folder, in: currentDirectory)
+                return true
+            case "g":
+                beginEditingPathBar()
+                return true
+            case ".":
+                toggleHiddenFiles()
                 return true
             default:
                 break
             }
         }
-        if flags == [.command, .shift] && chars == "." {
-            toggleHiddenFiles()
+        if flags == [.command, .option] && chars == "n" {
+            createNewItem(template: .plainText, in: currentDirectory)
             return true
         }
         return false
@@ -1586,9 +1620,24 @@ final class FilePaneViewController: NSViewController,
     }
 
     func createNewItem(template: NewFileTemplate, in directory: URL) {
-        if let created = FileActions.promptToCreateItem(template: template, in: directory),
-           directory.standardizedFileURL == currentDirectory {
-            reloadFilesFromDisk(selecting: [created])
+        do {
+            let created = try FileOperations.createItem(template: template, in: directory)
+            if directory.standardizedFileURL == currentDirectory {
+                if browsingMode == .thumbnails {
+                    setBrowsingMode(.list)
+                }
+                if !filterText.isEmpty,
+                   !created.lastPathComponent.lowercased().contains(filterText.lowercased()) {
+                    clearFilterField()
+                }
+                pendingRenameURL = created.standardizedFileURL
+                reloadFilesFromDisk(selecting: [created])
+            } else {
+                reloadFilesFromDisk()
+                showStatusToast(L("已创建：\(created.lastPathComponent)", "Created: \(created.lastPathComponent)"))
+            }
+        } catch {
+            showErrorAlert(title: L("新建失败", "Couldn’t Create Item"), error: error)
         }
     }
 

@@ -17,39 +17,106 @@ struct AudioBeatSnapshot: Sendable {
     let isActive: Bool
     /// Normalized overall loudness (0.0 ... 1.0)
     let level: Double
-    /// Normalized low-frequency (kick/bass) energy (0.0 ... 1.0)
+    /// Normalized low-frequency (kick/bass, <180 Hz) energy (0.0 ... 1.0)
     let bassLevel: Double
+    /// Normalized mid-frequency (vocals/melody, 180...1800 Hz) energy (0.0 ... 1.0)
+    let midLevel: Double
+    /// Normalized high-frequency (treble/sparkle, >1800 Hz) energy (0.0 ... 1.0)
+    let trebleLevel: Double
+    /// Normalized melodic contour / upward spectral lift (0.0 ... 1.0)
+    let melodyLift: Double
+    /// Estimated live tempo in beats per minute (0 when indeterminate, else 60...190)
+    let bpm: Double
+    /// Real-time musical mood classification with hysteresis
+    let mood: AudioMusicMood
     /// Decaying beat impulse (0.0 ... 1.0), spikes on detected rhythm hits
     let beatPulse: Double
     /// Monotonically increasing count of detected beats in this session
     let beatCount: UInt64
+    /// Monotonically increasing musical phrase counter (advances every 8 beats or on strong drops)
+    let phraseCount: UInt64
     let status: AudioBeatStatus
+
+    init(
+        isActive: Bool,
+        level: Double,
+        bassLevel: Double,
+        midLevel: Double = 0,
+        trebleLevel: Double = 0,
+        melodyLift: Double = 0,
+        bpm: Double = 0,
+        mood: AudioMusicMood = .calm,
+        beatPulse: Double,
+        beatCount: UInt64,
+        phraseCount: UInt64 = 0,
+        status: AudioBeatStatus
+    ) {
+        self.isActive = isActive
+        self.level = level
+        self.bassLevel = bassLevel
+        self.midLevel = midLevel
+        self.trebleLevel = trebleLevel
+        self.melodyLift = melodyLift
+        self.bpm = bpm
+        self.mood = mood
+        self.beatPulse = beatPulse
+        self.beatCount = beatCount
+        self.phraseCount = phraseCount
+        self.status = status
+    }
 
     static let silent = AudioBeatSnapshot(
         isActive: false,
         level: 0,
         bassLevel: 0,
+        midLevel: 0,
+        trebleLevel: 0,
+        melodyLift: 0,
+        bpm: 0,
+        mood: .calm,
         beatPulse: 0,
         beatCount: 0,
+        phraseCount: 0,
         status: .idle
     )
 }
 
-// MARK: - Lightweight Real-Time Beat Detector (Pure In-Memory, Zero Recording)
+// MARK: - Lightweight Real-Time 3-Band Rhythm & Melody Analyzer (Pure In-Memory, Zero Recording, Zero Heap Alloc)
 
 private final class AudioBeatAnalyzer: @unchecked Sendable {
     private var sampleRate: Double = 48_000.0
-    private var lowPassState: Float = 0
+    private var lp180State: Float = 0
+    private var lp1800State: Float = 0
+
     private var avgBassEnergy: Double = 0.012
+    private var avgMidEnergy: Double = 0.010
     private var avgLevel: Double = 0.012
+    private var prevMelodicRms: Double = 0
+
     private var smoothedLevel: Double = 0
     private var smoothedBass: Double = 0
+    private var smoothedMid: Double = 0
+    private var smoothedTreble: Double = 0
+    private var smoothedMelodyLift: Double = 0
+
     private var beatPulse: Double = 0
     private var beatCount: UInt64 = 0
+    private var phraseCount: UInt64 = 0
     private var lastBeatTime: TimeInterval = 0
     private var lastSoundTime: TimeInterval = 0
     private var lastEmitTime: TimeInterval = 0
     private var wasActiveOnLastEmit: Bool = false
+
+    // Fixed 8-slot IBI ring buffer (zero heap allocation on audio IOProc queue)
+    private var ibi0: Double = 0, ibi1: Double = 0, ibi2: Double = 0, ibi3: Double = 0
+    private var ibi4: Double = 0, ibi5: Double = 0, ibi6: Double = 0, ibi7: Double = 0
+    private var ibiWriteIdx: Int = 0
+    private var ibiCount: Int = 0
+    private var smoothedBpm: Double = 0
+
+    // Mood state with hysteresis
+    private var currentMood: AudioMusicMood = .calm
+    private var lastMoodChangeTime: TimeInterval = 0
 
     func configure(sampleRate: Double) {
         if sampleRate >= 8_000 && sampleRate <= 384_000 {
@@ -58,17 +125,79 @@ private final class AudioBeatAnalyzer: @unchecked Sendable {
     }
 
     func reset() {
-        lowPassState = 0
+        lp180State = 0
+        lp1800State = 0
         avgBassEnergy = 0.012
+        avgMidEnergy = 0.010
         avgLevel = 0.012
+        prevMelodicRms = 0
         smoothedLevel = 0
         smoothedBass = 0
+        smoothedMid = 0
+        smoothedTreble = 0
+        smoothedMelodyLift = 0
         beatPulse = 0
         beatCount = 0
+        phraseCount = 0
         lastBeatTime = 0
         lastSoundTime = 0
         lastEmitTime = 0
         wasActiveOnLastEmit = false
+        ibi0 = 0; ibi1 = 0; ibi2 = 0; ibi3 = 0
+        ibi4 = 0; ibi5 = 0; ibi6 = 0; ibi7 = 0
+        ibiWriteIdx = 0
+        ibiCount = 0
+        smoothedBpm = 0
+        currentMood = .calm
+        lastMoodChangeTime = 0
+    }
+
+    private func pushIBI(_ interval: Double) {
+        switch ibiWriteIdx {
+        case 0: ibi0 = interval
+        case 1: ibi1 = interval
+        case 2: ibi2 = interval
+        case 3: ibi3 = interval
+        case 4: ibi4 = interval
+        case 5: ibi5 = interval
+        case 6: ibi6 = interval
+        default: ibi7 = interval
+        }
+        ibiWriteIdx = (ibiWriteIdx + 1) & 7
+        if ibiCount < 8 { ibiCount += 1 }
+    }
+
+    private func estimateBpm() -> Double {
+        guard ibiCount >= 3 else { return smoothedBpm }
+        var sum: Double = 0
+        var minV: Double = 10.0
+        var maxV: Double = 0.0
+        for i in 0..<ibiCount {
+            let v: Double
+            switch i {
+            case 0: v = ibi0
+            case 1: v = ibi1
+            case 2: v = ibi2
+            case 3: v = ibi3
+            case 4: v = ibi4
+            case 5: v = ibi5
+            case 6: v = ibi6
+            default: v = ibi7
+            }
+            sum += v
+            if v < minV { minV = v }
+            if v > maxV { maxV = v }
+        }
+        // Trimmed mean (drop highest & lowest outlier once >= 5 samples)
+        let avgIbi: Double = (ibiCount >= 5)
+            ? (sum - minV - maxV) / Double(ibiCount - 2)
+            : sum / Double(ibiCount)
+        guard avgIbi > 0.24 else { return smoothedBpm }
+        var rawBpm = 60.0 / avgIbi
+        while rawBpm < 68.0 { rawBpm *= 2.0 }
+        while rawBpm > 188.0 { rawBpm *= 0.5 }
+        let clamped = min(190.0, max(60.0, rawBpm))
+        return smoothedBpm == 0 ? clamped : (smoothedBpm * 0.72 + clamped * 0.28)
     }
 
     /// Processes a Core Audio input buffer list in-place (zero heap allocations) and returns a throttled snapshot (~20 Hz).
@@ -76,8 +205,11 @@ private final class AudioBeatAnalyzer: @unchecked Sendable {
         let abl = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: bufferList))
         var sumSq: Double = 0
         var bassSumSq: Double = 0
+        var midSumSq: Double = 0
+        var trebleSumSq: Double = 0
         var sampleCount: Int = 0
-        var lp = lowPassState
+        var lp180 = lp180State
+        var lp1800 = lp1800State
 
         for buf in abl {
             guard let raw = buf.mData, buf.mDataByteSize >= MemoryLayout<Float>.size else { continue }
@@ -87,13 +219,15 @@ private final class AudioBeatAnalyzer: @unchecked Sendable {
             guard frames > 0 else { continue }
             let ptr = raw.assumingMemoryBound(to: Float.self)
 
-            // Downsample stride for ultra-low CPU (< 0.1%) while preserving beat envelope accuracy
+            // Downsample stride for ultra-low CPU (< 0.12%) while preserving 3-band envelope accuracy
             let step = frames > 512 ? 2 : 1
-            // First-order IIR low-pass (~180 Hz cutoff) adapted to actual stream sample rate and stride
             let effectiveRate = sampleRate / Double(step)
-            let rc = 1.0 / (2.0 * Double.pi * 180.0)
             let dt = 1.0 / max(1_000.0, effectiveRate)
-            let lpAlpha = Float(min(0.85, max(0.005, dt / (rc + dt))))
+            let rc180 = 1.0 / (2.0 * Double.pi * 180.0)
+            let rc1800 = 1.0 / (2.0 * Double.pi * 1800.0)
+            let a180 = Float(min(0.85, max(0.005, dt / (rc180 + dt))))
+            let a1800 = Float(min(0.92, max(0.02, dt / (rc1800 + dt))))
+
             var f = 0
             while f < frames {
                 var mono: Float = 0
@@ -105,19 +239,30 @@ private final class AudioBeatAnalyzer: @unchecked Sendable {
                 let d = Double(mono)
                 sumSq += d * d
 
-                lp += lpAlpha * (mono - lp)
-                let ld = Double(lp)
-                bassSumSq += ld * ld
+                lp180 += a180 * (mono - lp180)
+                lp1800 += a1800 * (mono - lp1800)
+
+                let bass = Double(lp180)
+                let mid = Double(lp1800 - lp180)
+                let high = Double(mono - lp1800)
+
+                bassSumSq += bass * bass
+                midSumSq += mid * mid
+                trebleSumSq += high * high
 
                 sampleCount += 1
                 f += step
             }
         }
-        lowPassState = lp
+        lp180State = lp180
+        lp1800State = lp1800
 
         guard sampleCount > 0 else { return nil }
-        let rms = sqrt(sumSq / Double(sampleCount))
-        let bassRms = sqrt(bassSumSq / Double(sampleCount))
+        let invN = 1.0 / Double(sampleCount)
+        let rms = sqrt(sumSq * invN)
+        let bassRms = sqrt(bassSumSq * invN)
+        let midRms = sqrt(midSumSq * invN)
+        let trebleRms = sqrt(trebleSumSq * invN)
 
         // Noise floor gate: ignore silence / idle DAC noise
         let soundDetected = rms > 0.0045
@@ -126,16 +271,37 @@ private final class AudioBeatAnalyzer: @unchecked Sendable {
         }
         let isActive = (now - lastSoundTime) < 2.4
 
+        // Reset tempo buffer after prolonged silence so the next song locks cleanly
+        if !isActive {
+            ibiCount = 0
+            ibiWriteIdx = 0
+            smoothedBpm = 0
+        }
+
         // Adaptive moving averages so both quiet acoustic tracks and loud EDM hit beats accurately
         avgLevel = avgLevel * 0.965 + max(rms, 0.004) * 0.035
         avgBassEnergy = avgBassEnergy * 0.94 + max(bassRms, 0.004) * 0.06
+        avgMidEnergy = avgMidEnergy * 0.945 + max(midRms, 0.0035) * 0.055
 
         // Normalize into perceptual 0...1 range
         let normLevel = min(1.0, max(0.0, pow(rms * 5.2, 0.72)))
         let normBass = min(1.0, max(0.0, pow(bassRms * 6.8, 0.75)))
+        let normMid = min(1.0, max(0.0, pow(midRms * 7.8, 0.75)))
+        let normTreble = min(1.0, max(0.0, pow(trebleRms * 10.5, 0.78)))
 
         smoothedLevel = smoothedLevel * 0.65 + normLevel * 0.35
         smoothedBass = smoothedBass * 0.60 + normBass * 0.40
+        smoothedMid = smoothedMid * 0.62 + normMid * 0.38
+        smoothedTreble = smoothedTreble * 0.58 + normTreble * 0.42
+
+        // Melodic contour / upward spectral lift (bright vocals, piano, guitar & synth leads)
+        let melodicRms = midRms + trebleRms * 1.35
+        let positiveFlux = max(0.0, melodicRms - prevMelodicRms)
+        prevMelodicRms = prevMelodicRms * 0.72 + melodicRms * 0.28
+        let fluxBoost = min(1.0, positiveFlux * 24.0)
+        let brightness = min(1.0, smoothedMid * 0.48 + smoothedTreble * 0.72)
+        let rawMelodyLift = min(1.0, brightness * 0.70 + fluxBoost * 0.48)
+        smoothedMelodyLift = smoothedMelodyLift * 0.68 + rawMelodyLift * 0.32
 
         // Exponential decay on beat pulse
         beatPulse *= 0.80
@@ -143,17 +309,63 @@ private final class AudioBeatAnalyzer: @unchecked Sendable {
 
         // Beat onset detection (minimum 0.21s refractory period -> up to ~285 BPM)
         if soundDetected && (now - lastBeatTime) >= 0.21 {
-            let bassSpike = bassRms > max(0.011, avgBassEnergy * 1.36)
-            let broadSpike = rms > max(0.016, avgLevel * 1.48)
-            if bassSpike || broadSpike {
-                let ratio = bassSpike
-                    ? (bassRms / max(avgBassEnergy, 0.008))
-                    : (rms / max(avgLevel, 0.008))
-                let intensity = min(1.0, max(0.42, (ratio - 1.15) * 0.85))
+            let bassSpike = bassRms > max(0.011, avgBassEnergy * 1.34)
+            let broadSpike = rms > max(0.016, avgLevel * 1.46)
+            let melodicSpike = midRms > max(0.012, avgMidEnergy * 1.48) && trebleRms > 0.005
+            if bassSpike || broadSpike || melodicSpike {
+                let ratio: Double
+                if bassSpike {
+                    ratio = bassRms / max(avgBassEnergy, 0.008)
+                } else if broadSpike {
+                    ratio = rms / max(avgLevel, 0.008)
+                } else {
+                    ratio = midRms / max(avgMidEnergy, 0.008)
+                }
+                let intensity = min(1.0, max(0.40, (ratio - 1.12) * 0.85))
                 beatPulse = max(beatPulse, intensity)
+
+                let ibi = now - lastBeatTime
+                if lastBeatTime > 0 && ibi >= 0.26 && ibi <= 1.05 {
+                    pushIBI(ibi)
+                    smoothedBpm = estimateBpm()
+                }
+
                 beatCount &+= 1
+                if beatCount % 8 == 0 {
+                    phraseCount &+= 1
+                }
                 lastBeatTime = now
             }
+        }
+
+        // Real-time musical mood classification with hysteresis (instant jump on intense drops)
+        if isActive {
+            let candidateMood: AudioMusicMood
+            if (smoothedBass > 0.52 && smoothedLevel > 0.48) || (smoothedBpm >= 126 && smoothedLevel > 0.44) {
+                candidateMood = .intense
+            } else if (smoothedMid + smoothedTreble) > (smoothedBass * 1.42 + 0.14)
+                && smoothedBass < 0.35
+                && (smoothedBpm == 0 || smoothedBpm < 112) {
+                candidateMood = .ethereal
+            } else if (smoothedTreble > 0.36 || smoothedMelodyLift > 0.54)
+                && (smoothedBpm >= 102 || smoothedLevel > 0.34) {
+                candidateMood = .bright
+            } else if smoothedBass > 0.28 || beatPulse > 0.30 || smoothedBpm >= 86 {
+                candidateMood = .groove
+            } else {
+                candidateMood = .calm
+            }
+
+            if candidateMood != currentMood {
+                let isStrongDrop = (candidateMood == .intense && (now - lastMoodChangeTime) >= 0.9)
+                if isStrongDrop || (now - lastMoodChangeTime) >= 2.2 {
+                    currentMood = candidateMood
+                    lastMoodChangeTime = now
+                    phraseCount &+= 1
+                }
+            }
+        } else {
+            currentMood = .calm
         }
 
         // Suppress continuous MainActor wakeups during silence: emit once on active -> silent transition, then stay quiet.
@@ -170,8 +382,14 @@ private final class AudioBeatAnalyzer: @unchecked Sendable {
             isActive: isActive,
             level: isActive ? smoothedLevel : 0,
             bassLevel: isActive ? smoothedBass : 0,
+            midLevel: isActive ? smoothedMid : 0,
+            trebleLevel: isActive ? smoothedTreble : 0,
+            melodyLift: isActive ? smoothedMelodyLift : 0,
+            bpm: isActive ? smoothedBpm : 0,
+            mood: isActive ? currentMood : .calm,
             beatPulse: isActive ? beatPulse : 0,
             beatCount: beatCount,
+            phraseCount: phraseCount,
             status: .running
         )
     }

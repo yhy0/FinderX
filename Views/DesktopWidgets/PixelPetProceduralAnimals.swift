@@ -226,7 +226,7 @@ enum ProceduralPetComposer {
         case .cleaningSkill: f.cleaning = true
         case .peeking(let edge, let look):
             f.peekingEdge = edge; f.peekLook = look
-        case .dragging, .stageExit, .stageEntrance:
+        case .dragging, .stageExit, .stageEntrance, .crossingScreen:
             break
         }
         return f
