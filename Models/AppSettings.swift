@@ -202,6 +202,7 @@ final class AppSettings {
         static let pixelPetTheme = "FinderX.pixelPetTheme"
         static let pixelPetScale = "FinderX.pixelPetScale"
         static let pixelPetAutoRoam = "FinderX.pixelPetAutoRoam"
+        static let pixelPetAvoidCursor = "FinderX.pixelPetAvoidCursor"
         static let pixelPetAudioRhythm = "FinderX.pixelPetAudioRhythm"
         static let pixelPetZodiacShichenAutoSwitch = "FinderX.pixelPetZodiacShichenAutoSwitch"
         static let pixelPetVisualStyle = "FinderX.pixelPetVisualStyle"
@@ -275,6 +276,7 @@ final class AppSettings {
             Keys.pixelPetTheme: PixelPetTheme.zodiacDragon.rawValue,
             Keys.pixelPetScale: PixelPetScale.medium.rawValue,
             Keys.pixelPetAutoRoam: true,
+            Keys.pixelPetAvoidCursor: true,
             Keys.pixelPetAudioRhythm: false,
             Keys.pixelPetZodiacShichenAutoSwitch: false,
             Keys.pixelPetVisualStyle: PetVisualStyle.layeredPaper.rawValue,
@@ -732,6 +734,14 @@ final class AppSettings {
         get { defaults.bool(forKey: Keys.pixelPetAutoRoam) }
         set {
             defaults.set(newValue, forKey: Keys.pixelPetAutoRoam)
+            notifyChanged()
+        }
+    }
+
+    var pixelPetAvoidCursor: Bool {
+        get { defaults.bool(forKey: Keys.pixelPetAvoidCursor) }
+        set {
+            defaults.set(newValue, forKey: Keys.pixelPetAvoidCursor)
             notifyChanged()
         }
     }

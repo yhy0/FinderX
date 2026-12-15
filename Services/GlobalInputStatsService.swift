@@ -767,6 +767,7 @@ final class GlobalInputStatsService {
             record.leftClicks += 1
             recordsByDate[key] = record
             isDirty = true
+            recordAvoidancePointerEvent(timestamp: nowTs, isClick: true)
             emitPulse(InputPulseEvent(
                 kind: .mouseClick(isRight: false),
                 timestamp: nowTs,
@@ -777,6 +778,7 @@ final class GlobalInputStatsService {
             record.rightClicks += 1
             recordsByDate[key] = record
             isDirty = true
+            recordAvoidancePointerEvent(timestamp: nowTs, isClick: true)
             emitPulse(InputPulseEvent(
                 kind: .mouseClick(isRight: true),
                 timestamp: nowTs,
@@ -790,6 +792,7 @@ final class GlobalInputStatsService {
             record.scrollEvents += 1
             recordsByDate[key] = record
             isDirty = true
+            recordAvoidancePointerEvent(timestamp: nowTs, isClick: false)
             emitPulse(InputPulseEvent(
                 kind: .scroll,
                 timestamp: nowTs,
@@ -804,6 +807,10 @@ final class GlobalInputStatsService {
     /// Lightweight cursor travel sampling (~6.6 Hz via `NSEvent.mouseLocation`, zero event-tap cost).
     private func sampleMouseDistance() {
         let loc = NSEvent.mouseLocation
+        let nowTs = Date().timeIntervalSince1970
+        if let screenFrame = screenFrameContaining(point: loc) {
+            PetCursorAvoidanceEngine.shared.recordCursorSample(point: loc, timestamp: nowTs, screenFrame: screenFrame)
+        }
         if let prev = lastMousePoint {
             let dx = Double(loc.x - prev.x)
             let dy = Double(loc.y - prev.y)
@@ -818,6 +825,20 @@ final class GlobalInputStatsService {
             }
         }
         lastMousePoint = loc
+    }
+
+    private func recordAvoidancePointerEvent(timestamp: TimeInterval, isClick: Bool) {
+        let loc = NSEvent.mouseLocation
+        if let screenFrame = screenFrameContaining(point: loc) {
+            PetCursorAvoidanceEngine.shared.recordClickOrScroll(point: loc, timestamp: timestamp, screenFrame: screenFrame, isClick: isClick)
+        }
+    }
+
+    private func screenFrameContaining(point: CGPoint) -> CGRect? {
+        if let exact = NSScreen.screens.first(where: { $0.frame.contains(point) }) {
+            return exact.frame
+        }
+        return (NSScreen.main ?? NSScreen.screens.first)?.frame
     }
 
     private func emitPulse(_ pulse: InputPulseEvent) {

@@ -28,6 +28,7 @@ final class PixelPetStudioView: NSView {
     private let dragonExpressionSegmented = NSSegmentedControl()
     private let scaleSegmented = NSSegmentedControl()
     private let autoRoamSwitch = NSSwitch()
+    private let avoidCursorSwitch = NSSwitch()
     private let audioRhythmSwitch = NSSwitch()
     private let shichenAutoSwitch = NSSwitch()
     private let shichenStatusLabel = NSTextField(labelWithString: "")
@@ -234,6 +235,18 @@ final class PixelPetStudioView: NSView {
         roamLbl.font = .systemFont(ofSize: 12)
         roamLbl.textColor = .secondaryLabelColor
 
+        avoidCursorSwitch.controlSize = .small
+        avoidCursorSwitch.target = self
+        avoidCursorSwitch.action = #selector(avoidCursorChanged)
+        avoidCursorSwitch.toolTip = L(
+            "结合鼠标轨迹预测与屏幕活跃热力图，自动让桌宠沿屏幕边缘避开工作视线；缓慢靠近抚摸或拖拽时不会逃跑",
+            "Uses cursor trajectory prediction and an active-zone heatmap to glide along screen edges away from your workspace; stays put when you slowly approach to pet or drag"
+        )
+        let avoidLbl = NSTextField(labelWithString: L("智能避让", "Avoid Cursor"))
+        avoidLbl.font = .systemFont(ofSize: 12)
+        avoidLbl.textColor = .secondaryLabelColor
+        avoidLbl.toolTip = avoidCursorSwitch.toolTip
+
         audioRhythmSwitch.controlSize = .small
         audioRhythmSwitch.target = self
         audioRhythmSwitch.action = #selector(audioRhythmChanged)
@@ -263,6 +276,8 @@ final class PixelPetStudioView: NSView {
             sizeLbl, scaleSegmented,
             makeVerticalDivider(),
             autoRoamSwitch, roamLbl,
+            makeVerticalDivider(),
+            avoidCursorSwitch, avoidLbl,
             makeVerticalDivider(),
             audioRhythmSwitch, audioLbl,
             spacer,
@@ -579,6 +594,7 @@ final class PixelPetStudioView: NSView {
             scaleSegmented.selectedSegment = sIdx
         }
         autoRoamSwitch.state = s.pixelPetAutoRoam ? .on : .off
+        avoidCursorSwitch.state = s.pixelPetAvoidCursor ? .on : .off
         audioRhythmSwitch.state = (s.pixelPetAudioRhythm && SystemAudioBeatService.isSupportedOnCurrentOS) ? .on : .off
         shichenAutoSwitch.state = s.pixelPetZodiacShichenAutoSwitch ? .on : .off
         let curShichen = ChineseShichen.current()
@@ -684,6 +700,10 @@ final class PixelPetStudioView: NSView {
 
     @objc private func autoRoamChanged() {
         AppSettings.shared.pixelPetAutoRoam = (autoRoamSwitch.state == .on)
+    }
+
+    @objc private func avoidCursorChanged() {
+        AppSettings.shared.pixelPetAvoidCursor = (avoidCursorSwitch.state == .on)
     }
 
     @objc private func audioRhythmChanged() {
