@@ -12,7 +12,11 @@ enum FinderMenuTarget {
     }
 
     private static let fileViews: Set<String> = ["IconView", "ListView", "ColumnView", "GalleryView"]
-    private static let system = AXUIElementCreateSystemWide()
+    private static let system: AXUIElement = {
+        let el = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(el, 0.25)
+        return el
+    }()
     private static let finderFolder = NSAppleScript(source: """
         with timeout of 1 second
             tell application id "com.apple.finder" to return POSIX path of (target of front Finder window as alias)
@@ -99,9 +103,12 @@ enum FinderMenuTarget {
     }
 
     private static func isFront(_ window: AXUIElement) -> Bool {
-        guard let app = NSWorkspace.shared.frontmostApplication, app.bundleIdentifier == bundleID,
-              let focused = axElement(AXUIElementCreateApplication(app.processIdentifier), kAXFocusedWindowAttribute)
-        else { return false }
+        guard let app = NSWorkspace.shared.frontmostApplication, app.bundleIdentifier == bundleID else {
+            return false
+        }
+        let appEl = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(appEl, 0.25)
+        guard let focused = axElement(appEl, kAXFocusedWindowAttribute) else { return false }
         return CFEqual(focused, window)
     }
 

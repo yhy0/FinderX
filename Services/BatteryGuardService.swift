@@ -1,0 +1,539 @@
+import AppKit
+import Foundation
+import IOKit
+import IOKit.ps
+import IOKit.pwr_mgt
+import UserNotifications
+
+// MARK: - Pure Testable Policy
+
+struct BatteryGuardDecision: Equatable, Sendable {
+    /// Whether the app should hold a `PreventUserIdleSystemSleep` IOPMAssertion.
+    let shouldHoldSleepAssertion: Bool
+    /// True when Keep-Awake was suppressed because battery dropped to/below the safety threshold on battery power.
+    let isLowBatteryProtectionActive: Bool
+    /// Desired SMC charge-inhibit transition: `true` = stop charging, `false` = resume charging, `nil` = keep current state.
+    let nextChargeInhibit: Bool?
+}
+
+enum BatteryGuardPolicy {
+    /// Hysteresis deadband below the target charge limit before resuming charging (prevents micro-cycling).
+    static let sailingDeadbandPercent = 5
+
+    static func evaluate(
+        hasBattery: Bool,
+        onBattery: Bool,
+        capacity: Int,
+        keepAwakeEnabled: Bool,
+        lowProtectionEnabled: Bool,
+        lowProtectionThreshold: Int,
+        chargeLimitEnabled: Bool,
+        chargeLimitPercent: Int,
+        currentlyInhibitingCharge: Bool
+    ) -> BatteryGuardDecision {
+        let clampedLow = max(5, min(60, lowProtectionThreshold))
+        let clampedLimit = max(50, min(95, chargeLimitPercent))
+
+        let lowBatteryTriggered = hasBattery && lowProtectionEnabled && onBattery && (capacity <= clampedLow)
+        let shouldHoldSleep = keepAwakeEnabled && !lowBatteryTriggered
+
+        let nextInhibit: Bool?
+        if !hasBattery || !chargeLimitEnabled || onBattery {
+            nextInhibit = currentlyInhibitingCharge ? false : nil
+        } else {
+            let resumeThreshold = max(20, clampedLimit - sailingDeadbandPercent)
+            if capacity >= clampedLimit && !currentlyInhibitingCharge {
+                nextInhibit = true
+            } else if capacity <= resumeThreshold && currentlyInhibitingCharge {
+                nextInhibit = false
+            } else {
+                nextInhibit = nil
+            }
+        }
+
+        return BatteryGuardDecision(
+            shouldHoldSleepAssertion: shouldHoldSleep,
+            isLowBatteryProtectionActive: lowBatteryTriggered,
+            nextChargeInhibit: nextInhibit
+        )
+    }
+}
+
+// MARK: - Live Snapshot & Service
+
+struct BatteryGuardStatus: Equatable, Sendable {
+    let hasBattery: Bool
+    let capacity: Int
+    let isOnBattery: Bool
+    let isCharging: Bool
+    let isCharged: Bool
+    let adapterWatts: Int
+    let timeRemainingMinutes: Int
+    let isSleepAssertionActive: Bool
+    let isLowBatteryProtectionActive: Bool
+    let isSMCChargeInhibited: Bool
+    let smcHelperSupportsChargeControl: Bool
+    let nativeChargeLimitPercent: Int?
+    let chargeLimitSummary: String
+}
+
+private func finderXBatteryPowerSourceCallback(context: UnsafeMutableRawPointer?) {
+    guard let context else { return }
+    let service = Unmanaged<BatteryGuardService>.fromOpaque(context).takeUnretainedValue()
+    DispatchQueue.main.async {
+        service.handlePowerSourceChanged()
+    }
+}
+
+@MainActor
+final class BatteryGuardService {
+    static let shared = BatteryGuardService()
+    static let stateDidChangeNotification = Notification.Name("FinderX.batteryGuardStateDidChange")
+
+    nonisolated private static let helperPath = "/Library/PrivilegedHelperTools/FinderXFanHelper"
+
+    private var runLoopSource: CFRunLoopSource?
+    private var pollTimer: Timer?
+    private var sleepAssertionID: IOPMAssertionID = 0
+    private var settingsObserver: NSObjectProtocol?
+    private var helperObserver: NSObjectProtocol?
+
+    private let workerQueue = DispatchQueue(label: "com.local.finderx.batteryguard", qos: .utility)
+
+    private var hasBattery = false
+    private var capacity = 100
+    private var isOnBattery = false
+    private var isCharging = false
+    private var isCharged = false
+    private var adapterWatts = 0
+    private var timeRemainingMinutes = -1
+
+    private var lastPowerOnBattery: Bool?
+    private var wasLowBatteryProtectionActive = false
+    private var isSMCChargeInhibited = false
+    private var isApplyingSMC = false
+    private var smcHelperSupportsChargeControl = false
+    private var nativeChargeLimitPercent: Int?
+
+    private(set) var currentStatus = BatteryGuardStatus(
+        hasBattery: false,
+        capacity: 100,
+        isOnBattery: false,
+        isCharging: false,
+        isCharged: false,
+        adapterWatts: 0,
+        timeRemainingMinutes: -1,
+        isSleepAssertionActive: false,
+        isLowBatteryProtectionActive: false,
+        isSMCChargeInhibited: false,
+        smcHelperSupportsChargeControl: false,
+        nativeChargeLimitPercent: nil,
+        chargeLimitSummary: ""
+    )
+
+    private init() {}
+
+    func start() {
+        guard runLoopSource == nil else { return }
+
+        let context = Unmanaged.passUnretained(self).toOpaque()
+        if let source = IOPSNotificationCreateRunLoopSource(finderXBatteryPowerSourceCallback, context)?.takeRetainedValue() {
+            runLoopSource = source
+            CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        }
+
+        settingsObserver = NotificationCenter.default.addObserver(
+            forName: .appSettingsDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.evaluateNow(allowNotifications: false)
+            }
+        }
+
+        helperObserver = NotificationCenter.default.addObserver(
+            forName: SystemMonitorService.fanHelperStatusDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.refreshHelperCapabilityAsync()
+            }
+        }
+
+        readPowerSourceSnapshot()
+        lastPowerOnBattery = isOnBattery
+        refreshNativeChargeLimit()
+        refreshHelperCapabilityAsync()
+        evaluateNow(allowNotifications: false)
+
+        pollTimer?.invalidate()
+        pollTimer = Timer.scheduledTimer(withTimeInterval: 15.0, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                self?.readPowerSourceSnapshot()
+                self?.refreshNativeChargeLimit()
+                self?.evaluateNow(allowNotifications: false)
+            }
+        }
+    }
+
+    func stop() {
+        if let source = runLoopSource {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+            runLoopSource = nil
+        }
+        pollTimer?.invalidate()
+        pollTimer = nil
+        if let settingsObserver {
+            NotificationCenter.default.removeObserver(settingsObserver)
+            self.settingsObserver = nil
+        }
+        if let helperObserver {
+            NotificationCenter.default.removeObserver(helperObserver)
+            self.helperObserver = nil
+        }
+        releaseSleepAssertion()
+    }
+
+    func refreshNow() {
+        readPowerSourceSnapshot()
+        refreshNativeChargeLimit()
+        refreshHelperCapabilityAsync()
+        evaluateNow(allowNotifications: false)
+    }
+
+    func handlePowerSourceChanged() {
+        readPowerSourceSnapshot()
+        refreshNativeChargeLimit()
+        evaluateNow(allowNotifications: true)
+    }
+
+    // MARK: - Evaluation
+
+    private func evaluateNow(allowNotifications: Bool) {
+        let s = AppSettings.shared
+        let decision = BatteryGuardPolicy.evaluate(
+            hasBattery: hasBattery,
+            onBattery: isOnBattery,
+            capacity: capacity,
+            keepAwakeEnabled: s.batteryKeepAwakeEnabled,
+            lowProtectionEnabled: s.batteryLowProtectionEnabled,
+            lowProtectionThreshold: s.batteryLowProtectionThreshold,
+            chargeLimitEnabled: s.batteryChargeLimitEnabled,
+            chargeLimitPercent: s.batteryChargeLimitPercent,
+            currentlyInhibitingCharge: isSMCChargeInhibited
+        )
+
+        // 1. Sleep assertion management
+        if decision.shouldHoldSleepAssertion {
+            acquireSleepAssertion()
+        } else {
+            releaseSleepAssertion()
+        }
+
+        // 2. Power transition & low-battery alerts
+        if allowNotifications && s.batteryPowerAlertsEnabled && hasBattery {
+            if let prev = lastPowerOnBattery, prev != isOnBattery {
+                if isOnBattery {
+                    let estText: String
+                    if timeRemainingMinutes > 0 {
+                        let h = timeRemainingMinutes / 60
+                        let m = timeRemainingMinutes % 60
+                        let dur = h > 0 ? L("\(h)小时\(m)分钟", "\(h)h \(m)m") : L("\(m)分钟", "\(m)m")
+                        estText = L("，预计续航约 \(dur)", ", est. \(dur) remaining")
+                    } else {
+                        estText = ""
+                    }
+                    postSystemNotification(
+                        id: "finderx.power.disconnect",
+                        title: L("外部电源已断开", "AC Power Disconnected"),
+                        body: L("已切换至电池供电，当前电量 \(capacity)%\(estText)。", "Switched to battery power (\(capacity)%\(estText)).")
+                    )
+                } else {
+                    let adp = adapterWatts > 0 ? L("（\(adapterWatts)W 适配器）", " (\(adapterWatts)W adapter)") : ""
+                    postSystemNotification(
+                        id: "finderx.power.restore",
+                        title: L("外部电源已恢复", "AC Power Restored"),
+                        body: L("已恢复交流供电\(adp)，当前电量 \(capacity)%。", "Back on AC power\(adp), battery at \(capacity)%.")
+                    )
+                }
+            }
+
+            if decision.isLowBatteryProtectionActive && !wasLowBatteryProtectionActive && s.batteryKeepAwakeEnabled {
+                postSystemNotification(
+                    id: "finderx.power.lowprotect",
+                    title: L("低电量保护已触发", "Low Battery Protection Active"),
+                    body: L(
+                        "电池电量降至 \(capacity)%（≤ \(s.batteryLowProtectionThreshold)%），Finder X 已自动释放防休眠，避免过度放电损坏电池。",
+                        "Battery dropped to \(capacity)% (≤ \(s.batteryLowProtectionThreshold)%). Keep-Awake has been released to protect battery health."
+                    )
+                )
+            }
+        }
+        lastPowerOnBattery = isOnBattery
+        wasLowBatteryProtectionActive = decision.isLowBatteryProtectionActive
+
+        // 3. SMC Charge Limit (Sailing Mode)
+        if let desiredInhibit = decision.nextChargeInhibit {
+            applyChargeInhibitAsync(desiredInhibit)
+        }
+
+        publishStatus(lowProtectionActive: decision.isLowBatteryProtectionActive)
+    }
+
+    private func publishStatus(lowProtectionActive: Bool) {
+        let s = AppSettings.shared
+        let summary: String
+        if !hasBattery {
+            summary = L("台式机（无内置电池）", "Desktop (No internal battery)")
+        } else if s.batteryChargeLimitEnabled {
+            if isSMCChargeInhibited {
+                summary = L("已停充守护（上限 \(s.batteryChargeLimitPercent)%）", "Charging paused (limit \(s.batteryChargeLimitPercent)%)")
+            } else if smcHelperSupportsChargeControl {
+                summary = L("Sailing 守护中（上限 \(s.batteryChargeLimitPercent)%）", "Sailing guard active (limit \(s.batteryChargeLimitPercent)%)")
+            } else {
+                summary = L("需安装/更新特权助手以启用硬件限充", "Install/update privileged helper for SMC limit")
+            }
+        } else if let native = nativeChargeLimitPercent {
+            summary = L("macOS 原生限充（\(native)%）", "macOS Native Limit (\(native)%)")
+        } else {
+            summary = L("未开启限充", "Charge limit off")
+        }
+
+        let next = BatteryGuardStatus(
+            hasBattery: hasBattery,
+            capacity: capacity,
+            isOnBattery: isOnBattery,
+            isCharging: isCharging,
+            isCharged: isCharged,
+            adapterWatts: adapterWatts,
+            timeRemainingMinutes: timeRemainingMinutes,
+            isSleepAssertionActive: sleepAssertionID != 0,
+            isLowBatteryProtectionActive: lowProtectionActive,
+            isSMCChargeInhibited: isSMCChargeInhibited,
+            smcHelperSupportsChargeControl: smcHelperSupportsChargeControl,
+            nativeChargeLimitPercent: nativeChargeLimitPercent,
+            chargeLimitSummary: summary
+        )
+        if next != currentStatus {
+            currentStatus = next
+            NotificationCenter.default.post(name: Self.stateDidChangeNotification, object: self)
+        }
+    }
+
+    // MARK: - IOPM Sleep Assertion
+
+    private func acquireSleepAssertion() {
+        guard sleepAssertionID == 0 else { return }
+        var id: IOPMAssertionID = 0
+        let reason = "Finder X: Smart Battery Guard Keep-Awake" as CFString
+        let kr = IOPMAssertionCreateWithName(
+            kIOPMAssertionTypePreventUserIdleSystemSleep as CFString,
+            IOPMAssertionLevel(kIOPMAssertionLevelOn),
+            reason,
+            &id
+        )
+        if kr == kIOReturnSuccess {
+            sleepAssertionID = id
+            DebugLog.info("BatteryGuard", "Acquired keep-awake sleep assertion id=\(id)")
+        } else {
+            DebugLog.error("BatteryGuard", "Failed to acquire sleep assertion kr=\(kr)")
+        }
+    }
+
+    private func releaseSleepAssertion() {
+        guard sleepAssertionID != 0 else { return }
+        let id = sleepAssertionID
+        IOPMAssertionRelease(id)
+        sleepAssertionID = 0
+        DebugLog.info("BatteryGuard", "Released keep-awake sleep assertion id=\(id)")
+    }
+
+    // MARK: - SMC Charge Inhibit via FinderXFanHelper
+
+    private func refreshHelperCapabilityAsync() {
+        workerQueue.async { [weak self] in
+            let supported = Self.checkHelperSupportsChargeControl()
+            DispatchQueue.main.async {
+                guard let self else { return }
+                let changed = (self.smcHelperSupportsChargeControl != supported)
+                self.smcHelperSupportsChargeControl = supported
+                if changed {
+                    self.evaluateNow(allowNotifications: false)
+                }
+            }
+        }
+    }
+
+    nonisolated private static func checkHelperSupportsChargeControl() -> Bool {
+        var st = stat()
+        guard stat(helperPath, &st) == 0,
+              st.st_uid == 0,
+              (st.st_mode & S_ISUID) != 0,
+              (st.st_mode & S_IXUSR) != 0 else {
+            return false
+        }
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: helperPath)
+        proc.arguments = ["--version"]
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = FileHandle.nullDevice
+        do {
+            try proc.run()
+        } catch {
+            return false
+        }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        proc.waitUntilExit()
+        guard proc.terminationStatus == 0,
+              let verStr = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let ver = Int(verStr) else {
+            return false
+        }
+        return ver >= 5
+    }
+
+    private func applyChargeInhibitAsync(_ inhibit: Bool) {
+        guard smcHelperSupportsChargeControl, !isApplyingSMC else { return }
+        isApplyingSMC = true
+        let limitPercent = AppSettings.shared.batteryChargeLimitPercent
+        workerQueue.async { [weak self] in
+            let ok = Self.runHelperChargeInhibit(inhibit: inhibit, fallbackIntelLimit: inhibit ? limitPercent : 100)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.isApplyingSMC = false
+                if ok {
+                    self.isSMCChargeInhibited = inhibit
+                    DebugLog.info("BatteryGuard", "SMC charge inhibit set to \(inhibit) (cap=\(self.capacity)%, limit=\(limitPercent)%)")
+                } else {
+                    DebugLog.error("BatteryGuard", "SMC charge inhibit failed (target=\(inhibit))")
+                }
+                self.publishStatus(lowProtectionActive: self.wasLowBatteryProtectionActive)
+            }
+        }
+    }
+
+    nonisolated private static func runHelperChargeInhibit(inhibit: Bool, fallbackIntelLimit: Int) -> Bool {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: helperPath)
+        proc.arguments = ["--charge-inhibit", inhibit ? "1" : "0"]
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        do {
+            try proc.run()
+            proc.waitUntilExit()
+            if proc.terminationStatus == 0 {
+                return true
+            }
+        } catch {
+            return false
+        }
+
+        // Intel fallback via BCLM
+        let intelProc = Process()
+        intelProc.executableURL = URL(fileURLWithPath: helperPath)
+        intelProc.arguments = ["--charge-limit", "\(max(20, min(100, fallbackIntelLimit)))"]
+        intelProc.standardOutput = FileHandle.nullDevice
+        intelProc.standardError = FileHandle.nullDevice
+        do {
+            try intelProc.run()
+            intelProc.waitUntilExit()
+            return intelProc.terminationStatus == 0
+        } catch {
+            return false
+        }
+    }
+
+    // MARK: - Power Source & Native Limit Readers
+
+    private func readPowerSourceSnapshot() {
+        guard let snapshot = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+              let sources = IOPSCopyPowerSourcesList(snapshot)?.takeRetainedValue() as? [CFTypeRef] else {
+            hasBattery = false
+            isOnBattery = false
+            return
+        }
+
+        var found = false
+        for source in sources {
+            guard let info = IOPSGetPowerSourceDescription(snapshot, source)?.takeUnretainedValue() as? [String: Any] else {
+                continue
+            }
+            let type = info[kIOPSTypeKey] as? String ?? ""
+            if type == kIOPSInternalBatteryType {
+                found = true
+                hasBattery = true
+                let state = info[kIOPSPowerSourceStateKey] as? String ?? kIOPSACPowerValue
+                isOnBattery = (state == kIOPSBatteryPowerValue)
+                capacity = info[kIOPSCurrentCapacityKey] as? Int ?? 100
+                isCharging = info[kIOPSIsChargingKey] as? Bool ?? false
+                isCharged = info[kIOPSIsChargedKey] as? Bool ?? false
+                if isOnBattery, let tte = info[kIOPSTimeToEmptyKey] as? Int, tte > 0 && tte < 60000 {
+                    timeRemainingMinutes = tte
+                } else {
+                    timeRemainingMinutes = -1
+                }
+                break
+            }
+        }
+
+        if !found {
+            hasBattery = false
+            isOnBattery = false
+            capacity = 100
+            isCharging = false
+            isCharged = false
+            timeRemainingMinutes = -1
+        }
+
+        if let adapterDetails = IOPSCopyExternalPowerAdapterDetails()?.takeRetainedValue() as? [String: Any],
+           let watts = adapterDetails[kIOPSPowerAdapterWattsKey] as? Int {
+            adapterWatts = watts
+        } else if isOnBattery {
+            adapterWatts = 0
+        }
+    }
+
+    private func refreshNativeChargeLimit() {
+        let path = "/Library/Preferences/com.apple.powerd.charging.plist"
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+              let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
+              let policiesData = plist["policies"] as? Data,
+              let rawPlist = try? PropertyListSerialization.propertyList(from: policiesData, options: [], format: nil) as? [String: Any],
+              let objects = rawPlist["$objects"] as? [Any] else {
+            nativeChargeLimitPercent = nil
+            return
+        }
+
+        for item in objects {
+            guard let dict = item as? [String: Any],
+                  let limit = dict["soclimit"] as? Int else { continue }
+            let terminated = (dict["terminated"] as? Bool) ?? ((dict["terminated"] as? Int) == 1)
+            let noChargeToFull = (dict["noChargeToFull"] as? Bool) ?? ((dict["noChargeToFull"] as? Int) == 1)
+            if !terminated && (noChargeToFull || limit < 100) {
+                nativeChargeLimitPercent = limit
+                return
+            }
+        }
+        nativeChargeLimitPercent = nil
+    }
+
+    private func postSystemNotification(id: String, title: String, body: String) {
+        // Guard UNUserNotificationCenter when running as an unbundled debug binary
+        guard Bundle.main.bundleURL.pathExtension == "app" else {
+            DebugLog.info("BatteryGuard", "Notification: \(title) — \(body)")
+            return
+        }
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { granted, _ in
+            guard granted else { return }
+            let content = UNMutableNotificationContent()
+            content.title = title
+            content.body = body
+            content.sound = .default
+            let request = UNNotificationRequest(identifier: id, content: content, trigger: nil)
+            UNUserNotificationCenter.current().add(request, withCompletionHandler: nil)
+        }
+    }
+}

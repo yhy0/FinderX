@@ -40,7 +40,7 @@ final class FileDialogCompanionPanel: NSPanel, NSTextFieldDelegate {
             defer: false
         )
         level = NSWindow.Level(rawValue: NSWindow.Level.modalPanel.rawValue + 2)
-        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .transient]
         isOpaque = false
         backgroundColor = .clear
         hasShadow = true
@@ -49,6 +49,53 @@ final class FileDialogCompanionPanel: NSPanel, NSTextFieldDelegate {
         becomesKeyOnlyIfNeeded = true
 
         setupUI()
+    }
+
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .leftMouseDown {
+            let ptInPath = pathField.convert(event.locationInWindow, from: nil)
+            if pathField.bounds.insetBy(dx: -4, dy: -4).contains(ptInPath) {
+                // Keep Finder X inactive (no NSRunningApplication.current.activate) so macOS never
+                // switches Spaces or brings Finder X's main window in front of the host app's dialog.
+                if !isKeyWindow {
+                    makeKeyAndOrderFront(nil)
+                }
+                if firstResponder !== pathField.currentEditor() {
+                    makeFirstResponder(pathField)
+                }
+            }
+        }
+        super.sendEvent(event)
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let editor = pathField.currentEditor() as? NSTextView
+        if flags == .command, let chars = event.charactersIgnoringModifiers?.lowercased() {
+            switch chars {
+            case "v":
+                if let editor { editor.paste(nil); return true }
+                if NSApp.sendAction(#selector(NSText.paste(_:)), to: nil, from: self) { return true }
+            case "c":
+                if let editor { editor.copy(nil); return true }
+                if NSApp.sendAction(#selector(NSText.copy(_:)), to: nil, from: self) { return true }
+            case "x":
+                if let editor { editor.cut(nil); return true }
+                if NSApp.sendAction(#selector(NSText.cut(_:)), to: nil, from: self) { return true }
+            case "a":
+                if let editor { editor.selectAll(nil); return true }
+                if NSApp.sendAction(#selector(NSResponder.selectAll(_:)), to: nil, from: self) { return true }
+            case "z":
+                if let undo = editor?.undoManager, undo.canUndo { undo.undo(); return true }
+                if NSApp.sendAction(Selector(("undo:")), to: nil, from: self) { return true }
+            default:
+                break
+            }
+        } else if flags == [.command, .shift], event.charactersIgnoringModifiers?.lowercased() == "z" {
+            if let undo = editor?.undoManager, undo.canRedo { undo.redo(); return true }
+            if NSApp.sendAction(Selector(("redo:")), to: nil, from: self) { return true }
+        }
+        return super.performKeyEquivalent(with: event)
     }
 
     private func setupUI() {
@@ -271,15 +318,16 @@ final class FileDialogCompanionPanel: NSPanel, NSTextFieldDelegate {
         }) ?? NSScreen.main ?? NSScreen.screens.first
 
         let visible = targetScreen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        let barWidth = min(max(axDialogFrame.width, 460), min(680, visible.width - 24))
+        let barWidth = min(max(axDialogFrame.width - 20, 440), min(640, visible.width - 24))
         let barHeight: CGFloat = 74
+        let dockGap: CGFloat = 6
 
         var x = dialogCenterX - barWidth * 0.5
         x = max(visible.minX + 12, min(x, visible.maxX - barWidth - 12))
 
-        var y = dialogTop + 8
+        var y = dialogTop + dockGap
         if y + barHeight > visible.maxY - 4 {
-            let belowY = dialogBottom - barHeight - 8
+            let belowY = dialogBottom - barHeight - dockGap
             if belowY >= visible.minY + 4 {
                 y = belowY
             } else {
@@ -296,6 +344,9 @@ final class FileDialogCompanionPanel: NSPanel, NSTextFieldDelegate {
     func prepareForTargetFocus() {
         if firstResponder != nil {
             makeFirstResponder(nil)
+        }
+        if isKeyWindow {
+            resignKey()
         }
     }
 

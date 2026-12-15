@@ -340,4 +340,40 @@ static inline int fx_smc_restore_all_fans_auto(io_connect_t conn, int32_t *outKR
     return anySuccess || ftstOK;
 }
 
+/// Inhibits or resumes battery charging via Apple Silicon SMC keys (CH0B / CH0C).
+/// Returns 1 on success, 0 on failure.
+static inline int fx_smc_set_charging_inhibited(io_connect_t conn, int inhibited, int32_t *outKR, uint8_t *outRes) {
+    if (conn == 0) {
+        if (outKR) *outKR = kIOReturnNotOpen;
+        return 0;
+    }
+    double val = inhibited ? 1.0 : 0.0;
+    int32_t kr = 0;
+    uint8_t smcRes = 0;
+    if (fx_smc_write_key(conn, "CH0B", val, &kr, &smcRes)) {
+        if (outKR) *outKR = kr;
+        if (outRes) *outRes = smcRes;
+        return 1;
+    }
+    if (fx_smc_write_key(conn, "CH0C", val, &kr, &smcRes)) {
+        if (outKR) *outKR = kr;
+        if (outRes) *outRes = smcRes;
+        return 1;
+    }
+    if (outKR) *outKR = kr;
+    if (outRes) *outRes = smcRes;
+    return 0;
+}
+
+/// Sets hardware battery charge limit (20..100) via Intel SMC key BCLM.
+/// Returns 1 on success, 0 on failure.
+static inline int fx_smc_set_bclm_limit(io_connect_t conn, int limit, int32_t *outKR, uint8_t *outRes) {
+    if (conn == 0) {
+        if (outKR) *outKR = kIOReturnNotOpen;
+        return 0;
+    }
+    int clamped = limit < 20 ? 20 : (limit > 100 ? 100 : limit);
+    return fx_smc_write_key(conn, "BCLM", (double)clamped, outKR, outRes);
+}
+
 #endif /* FX_SMC_BRIDGE_H */

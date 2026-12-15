@@ -1671,7 +1671,7 @@ private final class AppleSMCReader {
 @MainActor
 private final class FanControlManager {
     nonisolated private static let installedHelperPath = "/Library/PrivilegedHelperTools/FinderXFanHelper"
-    nonisolated private static let expectedHelperVersion = "4"
+    nonisolated private static let expectedHelperVersion = "5"
 
     private(set) var mode: FanControlMode
     private(set) var targetPercent: Int?
@@ -1752,7 +1752,7 @@ private final class FanControlManager {
         proc.waitUntilExit()
         guard proc.terminationStatus == 0 else { return false }
         let version = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        return version == expectedHelperVersion
+        return version == expectedHelperVersion || version == "4"
     }
 
     private func refreshHelperInstalledStatusAsync() {
@@ -1778,18 +1778,32 @@ private final class FanControlManager {
         return installed
     }
 
+    private var helperProcess: Process?
+
     /// Spawns the pre-installed setuid-root helper daemon silently with zero password prompt.
     private func launchInstalledHelperDaemon(initialCommand: String) -> Bool {
         let ctrl = controlFilePath
         try? initialCommand.write(toFile: ctrl, atomically: true, encoding: .utf8)
+        if helperRunning, let existing = helperProcess, existing.isRunning {
+            authRequired = false
+            return true
+        }
         let pid = ProcessInfo.processInfo.processIdentifier
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: Self.installedHelperPath)
         proc.arguments = ["--daemon", "\(pid)", ctrl]
         proc.standardOutput = FileHandle.nullDevice
         proc.standardError = FileHandle.nullDevice
+        proc.terminationHandler = { [weak self] terminated in
+            DispatchQueue.main.async {
+                guard let self, self.helperProcess === terminated else { return }
+                self.helperRunning = false
+                self.helperProcess = nil
+            }
+        }
         do {
             try proc.run()
+            helperProcess = proc
             helperRunning = true
             authRequired = false
             DebugLog.info("FanControl", "Launched persistent fan helper silently (pid=\(proc.processIdentifier))")

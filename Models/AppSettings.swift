@@ -229,6 +229,12 @@ final class AppSettings {
         static let appInputSourceRules = "FinderX.appInputSourceRules"
         static let hasSeededDefaultInputSourceRules = "FinderX.hasSeededDefaultInputSourceRules"
         static let debugLoggingEnabled = "FinderX.debugLoggingEnabled"
+        static let batteryKeepAwakeEnabled = "FinderX.batteryKeepAwakeEnabled"
+        static let batteryLowProtectionEnabled = "FinderX.batteryLowProtectionEnabled"
+        static let batteryLowProtectionThreshold = "FinderX.batteryLowProtectionThreshold"
+        static let batteryPowerAlertsEnabled = "FinderX.batteryPowerAlertsEnabled"
+        static let batteryChargeLimitEnabled = "FinderX.batteryChargeLimitEnabled"
+        static let batteryChargeLimitPercent = "FinderX.batteryChargeLimitPercent"
     }
 
     private init() {
@@ -288,6 +294,12 @@ final class AppSettings {
             Keys.clipboardRetentionDays: ClipboardRetentionOption.forever.rawValue,
             Keys.clipboardIgnoreSensitive: true,
             Keys.clipboardIgnoreEphemeral: true,
+            Keys.batteryKeepAwakeEnabled: false,
+            Keys.batteryLowProtectionEnabled: true,
+            Keys.batteryLowProtectionThreshold: 20,
+            Keys.batteryPowerAlertsEnabled: true,
+            Keys.batteryChargeLimitEnabled: false,
+            Keys.batteryChargeLimitPercent: 80,
             Keys.clipboardShowDuringScreenShare: true,
             Keys.clipboardSoundEnabled: false,
             Keys.clipboardQuickPasteModifier: 0,
@@ -1046,6 +1058,44 @@ final class AppSettings {
         }
 
         return NSFont.systemFont(ofSize: targetSize, weight: weight.nsWeight)
+    }
+
+    // MARK: - Smart Battery Life Guard & Keep-Awake
+
+    var batteryKeepAwakeEnabled: Bool {
+        get { defaults.bool(forKey: Keys.batteryKeepAwakeEnabled) }
+        set { defaults.set(newValue, forKey: Keys.batteryKeepAwakeEnabled); notifyChanged() }
+    }
+
+    var batteryLowProtectionEnabled: Bool {
+        get { defaults.bool(forKey: Keys.batteryLowProtectionEnabled) }
+        set { defaults.set(newValue, forKey: Keys.batteryLowProtectionEnabled); notifyChanged() }
+    }
+
+    var batteryLowProtectionThreshold: Int {
+        get {
+            let v = defaults.integer(forKey: Keys.batteryLowProtectionThreshold)
+            return v == 0 ? 20 : max(10, min(50, v))
+        }
+        set { defaults.set(max(10, min(50, newValue)), forKey: Keys.batteryLowProtectionThreshold); notifyChanged() }
+    }
+
+    var batteryPowerAlertsEnabled: Bool {
+        get { defaults.bool(forKey: Keys.batteryPowerAlertsEnabled) }
+        set { defaults.set(newValue, forKey: Keys.batteryPowerAlertsEnabled); notifyChanged() }
+    }
+
+    var batteryChargeLimitEnabled: Bool {
+        get { defaults.bool(forKey: Keys.batteryChargeLimitEnabled) }
+        set { defaults.set(newValue, forKey: Keys.batteryChargeLimitEnabled); notifyChanged() }
+    }
+
+    var batteryChargeLimitPercent: Int {
+        get {
+            let v = defaults.integer(forKey: Keys.batteryChargeLimitPercent)
+            return v == 0 ? 80 : max(60, min(95, v))
+        }
+        set { defaults.set(max(60, min(95, newValue)), forKey: Keys.batteryChargeLimitPercent); notifyChanged() }
     }
 
     private func notifyChanged() {

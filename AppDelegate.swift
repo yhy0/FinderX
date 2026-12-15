@@ -14,6 +14,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     private var registeredClipboardHotKey: ClipboardShortcut?
     private var hasFinishedLaunching = false
     private var lastAppliedEffectiveDark: Bool?
+    private var textNavigationKeyMonitor: Any?
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         Self.shared = self
@@ -99,9 +100,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         GlobalInputStatsService.shared.syncRunningState()
         LLMQuotaService.shared.syncRunningState()
         SystemMonitorService.shared.activateSavedFanControlIfNeeded()
+        BatteryGuardService.shared.start()
         updateStatusItemVisibility()
         AppUpdater.shared.start()
         installMemoryPressureResponder()
+        installTextNavigationKeyMonitor()
         hasFinishedLaunching = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
             PermissionManager.checkAndPromptIfStaleAfterUpgrade()
@@ -117,6 +120,58 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         }
         source.resume()
         memoryPressureSource = source
+    }
+
+    /// Maps Home / End (and Shift/Cmd/Ctrl combinations) to caret navigation in all editable text
+    /// fields across the app (rename, path bar, filter, search, dialog companion bar, sheets, etc.).
+    /// AppKit defaults Home/End to scrollToBeginningOfDocument:/scrollToEndOfDocument:, which does
+    /// not move the cursor in single-line fields and scrolls parent lists during inline rename.
+    private func installTextNavigationKeyMonitor() {
+        guard textNavigationKeyMonitor == nil else { return }
+        textNavigationKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            // 115 = Home (NSHomeFunctionKey), 119 = End (NSEndFunctionKey)
+            guard event.keyCode == 115 || event.keyCode == 119 else { return event }
+            guard let window = event.window ?? NSApp.keyWindow,
+                  let textView = window.firstResponder as? NSTextView,
+                  textView.isEditable,
+                  !textView.hasMarkedText() else {
+                return event
+            }
+            let flags = event.modifierFlags.intersection([.command, .option, .control, .shift])
+            let isHome = (event.keyCode == 115)
+            switch flags {
+            case []:
+                if isHome {
+                    textView.moveToBeginningOfLine(nil)
+                } else {
+                    textView.moveToEndOfLine(nil)
+                }
+                return nil
+            case .shift:
+                if isHome {
+                    textView.moveToBeginningOfLineAndModifySelection(nil)
+                } else {
+                    textView.moveToEndOfLineAndModifySelection(nil)
+                }
+                return nil
+            case .command, .control:
+                if isHome {
+                    textView.moveToBeginningOfDocument(nil)
+                } else {
+                    textView.moveToEndOfDocument(nil)
+                }
+                return nil
+            case [.command, .shift], [.control, .shift]:
+                if isHome {
+                    textView.moveToBeginningOfDocumentAndModifySelection(nil)
+                } else {
+                    textView.moveToEndOfDocumentAndModifySelection(nil)
+                }
+                return nil
+            default:
+                return event
+            }
+        }
     }
 
     private func reclaimTransientMemory() {
@@ -315,9 +370,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         FileDialogCompanionService.shared.stop()
         DockClickMinimizeService.shared.stop()
         AppInputSourceService.shared.stop()
+        BatteryGuardService.shared.stop()
         AppUpdater.shared.shutdown()
         memoryPressureSource?.cancel()
         memoryPressureSource = nil
+        if let monitor = textNavigationKeyMonitor {
+            NSEvent.removeMonitor(monitor)
+            textNavigationKeyMonitor = nil
+        }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -822,6 +882,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         let editMenu = NSMenu(title: L("编辑", "Edit"))
         let undo = editMenu.addItem(withTitle: L("撤销", "Undo"), action: #selector(menuUndo), keyEquivalent: "z")
         undo.target = self
+        let redo = editMenu.addItem(withTitle: L("重做", "Redo"), action: #selector(menuRedo), keyEquivalent: "z")
+        redo.keyEquivalentModifierMask = [.command, .shift]
+        redo.target = self
         editMenu.addItem(.separator())
         editMenu.addItem(withTitle: L("剪切", "Cut"), action: #selector(NSText.cut(_:)), keyEquivalent: "x")
         editMenu.addItem(withTitle: L("复制", "Copy"), action: #selector(NSText.copy(_:)), keyEquivalent: "c")
@@ -897,6 +960,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             menuItem.title = title ?? L("撤销", "Undo")
             return title != nil
         }
+        if menuItem.action == #selector(menuRedo) {
+            if let editor = NSApp.keyWindow?.firstResponder as? NSTextView {
+                return editor.undoManager?.canRedo == true
+            }
+            return false
+        }
         return true
     }
 
@@ -906,6 +975,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             editor.undoManager?.undo()
         } else {
             FileUndoHistory.shared.undo(in: window)
+        }
+    }
+
+    @objc private func menuRedo() {
+        if let editor = NSApp.keyWindow?.firstResponder as? NSTextView {
+            editor.undoManager?.redo()
         }
     }
 
@@ -1014,6 +1089,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     @objc private func menuGoBack() { activePane?.goBack() }
     @objc private func menuGoForward() { activePane?.goForward() }
-    @objc private func menuGoUp() { activePane?.goUp() }
+    @objc private func menuGoUp() {
+        if let editor = NSApp.keyWindow?.firstResponder as? NSTextView, editor.isEditable {
+            editor.moveToBeginningOfDocument(nil)
+            return
+        }
+        activePane?.goUp()
+    }
     @objc private func menuEditPath() { activePane?.beginEditingPathBar() }
 }
