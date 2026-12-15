@@ -60,7 +60,9 @@ struct InputStatsSnapshot: Equatable {
     let hasPermission: Bool
     let secureInputLock: SecureInputLockInfo?
     let today: DailyInputRecord
-    let recentDays: [DailyInputRecord] // Up to 7 most recent days including today (oldest -> newest)
+    let recentDays: [DailyInputRecord]     // Up to 7 most recent days including today (oldest -> newest)
+    let recent30Days: [DailyInputRecord]   // Up to 30 most recent days including today (oldest -> newest)
+    let allRecords: [DailyInputRecord]     // All stored daily records sorted by dateKey ascending
     let keysPerMinute: Int
     let topKeyCategories: [KeyCategoryStat]
 }
@@ -908,12 +910,19 @@ final class GlobalInputStatsService {
         let today = recordsByDate[key] ?? DailyInputRecord(dateKey: key)
 
         let cal = Calendar.current
-        var recent: [DailyInputRecord] = []
-        for offset in stride(from: -6, through: 0, by: 1) {
+        var recent30: [DailyInputRecord] = []
+        recent30.reserveCapacity(30)
+        for offset in stride(from: -29, through: 0, by: 1) {
             if let date = cal.date(byAdding: .day, value: offset, to: now) {
                 let dKey = Self.dateFormatter.string(from: date)
-                recent.append(recordsByDate[dKey] ?? DailyInputRecord(dateKey: dKey))
+                recent30.append(recordsByDate[dKey] ?? DailyInputRecord(dateKey: dKey))
             }
+        }
+        let recent = Array(recent30.suffix(7))
+
+        var allRecords = recordsByDate.values.sorted { $0.dateKey < $1.dateKey }
+        if recordsByDate[key] == nil {
+            allRecords.append(today)
         }
 
         let secureInputLock = detectSecureInputLock()
@@ -933,6 +942,8 @@ final class GlobalInputStatsService {
             secureInputLock: secureInputLock,
             today: today,
             recentDays: recent,
+            recent30Days: recent30,
+            allRecords: allRecords,
             keysPerMinute: currentKeysPerMinute(now: now.timeIntervalSince1970),
             topKeyCategories: Self.categorizeKeyCodes(today.keyCodeCounts)
         )
@@ -1004,11 +1015,9 @@ final class GlobalInputStatsService {
             return
         }
         recordsByDate = decoded
-        pruneOlderThan(days: 30)
     }
 
     func saveToDisk(sync: Bool = false) {
-        pruneOlderThan(days: 30)
         let snapshot = recordsByDate
         let url = storageURL
         isDirty = false
@@ -1024,11 +1033,5 @@ final class GlobalInputStatsService {
         } else {
             persistenceQueue.async(execute: work)
         }
-    }
-
-    private func pruneOlderThan(days: Int) {
-        guard let cutoff = Calendar.current.date(byAdding: .day, value: -days, to: Date()) else { return }
-        let cutoffKey = Self.dateFormatter.string(from: cutoff)
-        recordsByDate = recordsByDate.filter { $0.key >= cutoffKey }
     }
 }

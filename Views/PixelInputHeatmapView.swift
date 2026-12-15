@@ -5,9 +5,20 @@ import Foundation
 
 @MainActor
 final class PixelInputHeatmapView: NSView {
-    private enum TimeRange: Int {
+    private enum TimeRange: Int, CaseIterable {
         case today = 0
         case sevenDays = 1
+        case thirtyDays = 2
+        case allTime = 3
+
+        var title: String {
+            switch self {
+            case .today: return L("今日", "Today")
+            case .sevenDays: return L("近 7 天", "Last 7 Days")
+            case .thirtyDays: return L("近 30 天", "Last 30 Days")
+            case .allTime: return L("全部", "All Time")
+            }
+        }
     }
 
     private var timeRange: TimeRange = .today
@@ -21,7 +32,7 @@ final class PixelInputHeatmapView: NSView {
     private let rootStack = NSStackView()
 
     // Toolbar
-    private let rangeSegmented = NSSegmentedControl()
+    private let rangeTabBar = SpaceCategoryPillBar(titles: TimeRange.allCases.map(\.title))
     private let permissionBadge = NSTextField(labelWithString: "")
     private let permissionButton = SpacePillButton(title: L("开启键鼠监听权限", "Enable Input Permission"), symbol: "lock.open", tone: .accent)
     private let resetTodayButton = SpacePillButton(title: L("重置今日", "Reset Today"), symbol: "arrow.counterclockwise", tone: .subtle)
@@ -157,14 +168,11 @@ final class PixelInputHeatmapView: NSView {
     }
 
     private func buildToolbar() -> NSView {
-        rangeSegmented.segmentCount = 2
-        rangeSegmented.trackingMode = .selectOne
-        rangeSegmented.controlSize = .small
-        rangeSegmented.setLabel(L("今日", "Today"), forSegment: 0)
-        rangeSegmented.setLabel(L("近 7 天", "Last 7 Days"), forSegment: 1)
-        rangeSegmented.selectedSegment = 0
-        rangeSegmented.target = self
-        rangeSegmented.action = #selector(rangeChanged)
+        rangeTabBar.onSelect = { [weak self] idx in
+            guard let self, let range = TimeRange(rawValue: idx) else { return }
+            self.timeRange = range
+            self.renderSnapshot()
+        }
 
         permissionBadge.font = .systemFont(ofSize: 11, weight: .medium)
         permissionBadge.textColor = .systemOrange
@@ -178,7 +186,7 @@ final class PixelInputHeatmapView: NSView {
         let spacer = NSView()
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
-        let row = NSStackView(views: [rangeSegmented, permissionBadge, spacer, permissionButton, resetTodayButton])
+        let row = NSStackView(views: [rangeTabBar, permissionBadge, spacer, permissionButton, resetTodayButton])
         row.orientation = .horizontal
         row.alignment = .centerY
         row.spacing = 8
@@ -336,7 +344,17 @@ final class PixelInputHeatmapView: NSView {
     }
 
     private func currentAggregatedStats() -> AggregatedStats {
-        let records: [DailyInputRecord] = (timeRange == .today) ? [snapshot.today] : snapshot.recentDays
+        let records: [DailyInputRecord]
+        switch timeRange {
+        case .today:
+            records = [snapshot.today]
+        case .sevenDays:
+            records = snapshot.recentDays
+        case .thirtyDays:
+            records = snapshot.recent30Days
+        case .allTime:
+            records = snapshot.allRecords
+        }
         var keys = 0
         var left = 0
         var right = 0
@@ -412,13 +430,24 @@ final class PixelInputHeatmapView: NSView {
             value: Self.formatCount(totalClicks),
             subtitle: L("左键 \(Self.formatCount(agg.leftClicks)) · 右键 \(Self.formatCount(agg.rightClicks))", "L \(Self.formatCount(agg.leftClicks)) · R \(Self.formatCount(agg.rightClicks))")
         )
+        let scrollSubtitle: String
+        switch timeRange {
+        case .today:
+            scrollSubtitle = L("今日滚轮触发次数", "Scroll ticks today")
+        case .sevenDays:
+            scrollSubtitle = L("近 7 天累计滚轮次数", "7-day scroll ticks")
+        case .thirtyDays:
+            scrollSubtitle = L("近 30 天累计滚轮次数", "30-day scroll ticks")
+        case .allTime:
+            scrollSubtitle = L("历史累计滚轮次数", "All-time scroll ticks")
+        }
         scrollCard.update(
             value: Self.formatCount(agg.scrollEvents),
-            subtitle: timeRange == .today ? L("今日滚轮触发次数", "Scroll ticks today") : L("近 7 天累计滚轮次数", "7-day scroll ticks")
+            subtitle: scrollSubtitle
         )
         distanceCard.update(
             value: Self.formatDistance(agg.mouseDistanceMeters),
-            subtitle: topKeySummary
+            subtitle: Self.distanceMilestoneDescription(meters: agg.mouseDistanceMeters)
         )
 
         // Update Pixel Keyboard & Pixel Mouse
@@ -434,7 +463,8 @@ final class PixelInputHeatmapView: NSView {
         rebuildTopKeysList(sortedKeys: Array(sortedKeys.prefix(10)), totalKeystrokes: max(agg.keystrokes, 1))
 
         // Concise peak-activity hint in the ranking card header
-        if timeRange == .today {
+        switch timeRange {
+        case .today:
             if let peak = agg.hourlyKeystrokes.enumerated().max(by: { $0.element < $1.element }), peak.element > 0 {
                 peakHintLabel.stringValue = L(
                     String(format: "最活跃时段 %02d:00 · %@ 次", peak.offset, Self.formatCount(peak.element)),
@@ -443,10 +473,21 @@ final class PixelInputHeatmapView: NSView {
             } else {
                 peakHintLabel.stringValue = ""
             }
-        } else {
-            let activeDays = snapshot.recentDays.filter { $0.keystrokes > 0 }.count
+        case .sevenDays:
+            let activeDays = snapshot.recentDays.filter { $0.keystrokes > 0 || $0.totalClicks > 0 }.count
             peakHintLabel.stringValue = activeDays > 0
-                ? L("近 7 天活跃 \(activeDays) 天", "\(activeDays) active days")
+                ? L("近 7 天活跃 \(activeDays) 天", "\(activeDays) active days (7d)")
+                : ""
+        case .thirtyDays:
+            let activeDays = snapshot.recent30Days.filter { $0.keystrokes > 0 || $0.totalClicks > 0 }.count
+            peakHintLabel.stringValue = activeDays > 0
+                ? L("近 30 天活跃 \(activeDays) 天", "\(activeDays) active days (30d)")
+                : ""
+        case .allTime:
+            let activeDays = snapshot.allRecords.filter { $0.keystrokes > 0 || $0.totalClicks > 0 }.count
+            let totalDays = snapshot.allRecords.count
+            peakHintLabel.stringValue = activeDays > 0
+                ? L("累计记录 \(totalDays) 天 · 活跃 \(activeDays) 天", "\(totalDays) recorded · \(activeDays) active days")
                 : ""
         }
     }
@@ -587,11 +628,6 @@ final class PixelInputHeatmapView: NSView {
 
     // MARK: - Actions & Formatting
 
-    @objc private func rangeChanged() {
-        timeRange = TimeRange(rawValue: rangeSegmented.selectedSegment) ?? .today
-        renderSnapshot()
-    }
-
     @objc private func requestPermissionClicked() {
         GlobalInputStatsService.shared.requestPermissionAndStart()
     }
@@ -623,10 +659,92 @@ final class PixelInputHeatmapView: NSView {
     }
 
     static func formatDistance(_ meters: Double) -> String {
-        if meters >= 1000.0 {
-            return String(format: "%.2f km", meters / 1000.0)
+        let km = meters / 1000.0
+        if km >= 100_000_000.0 {
+            return L(
+                String(format: "%.2f 亿 km", km / 100_000_000.0),
+                String(format: "%.2fM km", km / 1_000_000.0)
+            )
+        } else if km >= 10_000.0 {
+            let zh = km >= 10_000_000.0
+                ? String(format: "%.0f 万 km", km / 10_000.0)
+                : String(format: "%.2f 万 km", km / 10_000.0)
+            let en = km >= 1_000_000.0
+                ? String(format: "%.2fM km", km / 1_000_000.0)
+                : String(format: "%.1fK km", km / 1_000.0)
+            return L(zh, en)
+        } else if km >= 1_000.0 {
+            return String(format: "%.1f km", km)
+        } else if meters >= 1_000.0 {
+            return String(format: "%.2f km", km)
         }
         return String(format: "%.1f m", meters)
+    }
+
+    static func distanceMilestoneDescription(meters: Double) -> String {
+        guard meters >= 0.1 else {
+            return L("移动鼠标开启旅程", "Move mouse to start journey")
+        }
+
+        let basketballCourtMeters = 28.0
+        let trackLapMeters = 400.0
+        let halfMarathonMeters = 21_097.5
+        let fullMarathonMeters = 42_195.0
+        let greatWallMeters = 21_196_000.0
+        let equatorMeters = 40_075_000.0
+        let moonDistanceMeters = 384_400_000.0
+        let marsDistanceMeters = 54_600_000_000.0
+        let sunDistanceMeters = 149_600_000_000.0
+
+        func formatMultiple(_ value: Double) -> String {
+            if value >= 100 {
+                return String(format: "%.0f", value)
+            } else if value >= 10 {
+                return String(format: "%.1f", value)
+            }
+            return String(format: "%.2f", value)
+        }
+
+        switch meters {
+        case ..<basketballCourtMeters:
+            return L("热身起步 · 游走桌面", "Warming up across the desk")
+        case ..<trackLapMeters:
+            let courts = max(1, Int((meters / basketballCourtMeters).rounded()))
+            return L("约 \(courts) 个标准篮球场", "~\(courts) basketball courts")
+        case ..<5_000.0:
+            let laps = formatMultiple(meters / trackLapMeters)
+            return L("约 \(laps) 圈 400m 跑道", "~\(laps) track laps (400m)")
+        case ..<halfMarathonMeters:
+            let pct = Int((meters / halfMarathonMeters * 100.0).rounded())
+            return L("迷你马拉松 · 半马进度 \(pct)%", "Mini run · \(pct)% to Half Marathon")
+        case ..<fullMarathonMeters:
+            let pct = Int((meters / fullMarathonMeters * 100.0).rounded())
+            return L("达成半马！全马进度 \(pct)%", "Half Marathon! \(pct)% to Full")
+        case ..<100_000.0:
+            let count = formatMultiple(meters / fullMarathonMeters)
+            return L("达成全马 · 约 \(count) 场全马", "Full Marathon · \(count)× 42.2km")
+        case ..<1_000_000.0:
+            let count = formatMultiple(meters / fullMarathonMeters)
+            return L("超级马拉松 · 约 \(count) 场全马", "Ultra runner · \(count)× Marathons")
+        case ..<greatWallMeters:
+            let pct = String(format: "%.1f%%", meters / equatorMeters * 100.0)
+            return L("跨越山海 · 绕地球赤道 \(pct)", "Cross-country · \(pct) of Equator")
+        case ..<equatorMeters:
+            let pct = Int((meters / equatorMeters * 100.0).rounded())
+            return L("跨越万里长城 · 赤道进度 \(pct)%", "Past Great Wall · \(pct)% of Equator")
+        case ..<moonDistanceMeters:
+            let laps = formatMultiple(meters / equatorMeters)
+            return L("绕地球赤道 \(laps) 圈 · 奔向月球", "\(laps)× around Equator · to Moon")
+        case ..<marsDistanceMeters:
+            let trips = formatMultiple(meters / moonDistanceMeters)
+            return L("跨越地月 \(trips) 趟 · 奔向火星", "\(trips)× Earth–Moon · to Mars")
+        case ..<sunDistanceMeters:
+            let trips = formatMultiple(meters / marsDistanceMeters)
+            return L("抵达火星 \(trips) 趟 · 奔向太阳", "\(trips)× Earth–Mars · to Sun")
+        default:
+            let au = formatMultiple(meters / sunDistanceMeters)
+            return L("直抵太阳 · \(au) 个日地距离", "Reached the Sun · \(au) AU")
+        }
     }
 }
 
