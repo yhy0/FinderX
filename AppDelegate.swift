@@ -873,7 +873,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         fileMenu.addItem(.separator())
         let transfers = fileMenu.addItem(withTitle: L("文件传输…", "File Transfers…"), action: #selector(menuFileTransfers), keyEquivalent: "")
         transfers.target = self
-        fileMenu.addItem(withTitle: L("关闭窗口", "Close Window"), action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        let closeTabOrWindowItem = fileMenu.addItem(withTitle: L("关闭标签页", "Close Tab"), action: #selector(menuCloseTabOrWindow), keyEquivalent: "w")
+        closeTabOrWindowItem.target = self
+        let closeWindowItem = fileMenu.addItem(withTitle: L("关闭窗口", "Close Window"), action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        closeWindowItem.keyEquivalentModifierMask = [.command, .shift]
         fileMenuItem.submenu = fileMenu
         mainMenu.addItem(fileMenuItem)
 
@@ -966,6 +969,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             }
             return false
         }
+        if menuItem.action == #selector(menuCloseTabOrWindow) {
+            if NSApp.keyWindow?.windowController is MainWindowController {
+                menuItem.title = L("关闭标签页", "Close Tab")
+                return true
+            }
+            menuItem.title = L("关闭窗口", "Close Window")
+            return NSApp.keyWindow != nil
+        }
         return true
     }
 
@@ -1000,6 +1011,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     @objc private func menuNewTab() {
         showMainWorkspace()
         mainWorkspace().tabHostVC.createNewWorkspaceTab()
+    }
+
+    @objc private func menuCloseTabOrWindow() {
+        guard let keyWindow = NSApp.keyWindow else { return }
+        if let main = keyWindow.windowController as? MainWindowController {
+            _ = main.tabHostVC.closeActiveTabIfPossible()
+            return
+        }
+        keyWindow.performClose(nil)
     }
 
     @objc private func menuOpenSelected() {

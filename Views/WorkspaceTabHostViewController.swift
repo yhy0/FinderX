@@ -896,7 +896,17 @@ final class WorkspaceTabHostViewController: NSViewController {
         return true
     }
 
+    private func renumberWorkspaceTabs() {
+        var number = 1
+        for entry in tabs where entry.isWorkspace {
+            entry.defaultNumber = number
+            number += 1
+        }
+        nextWorkspaceNumber = number
+    }
+
     private func refreshTabPills() {
+        renumberWorkspaceTabs()
         for entry in tabs {
             entry.pill.applyState(
                 title: entry.displayTitle,
@@ -1090,6 +1100,20 @@ final class WorkspaceTabHostViewController: NSViewController {
         } else if let firstWS = tabs.first(where: \.isWorkspace) {
             switchTo(firstWS.id)
         }
+    }
+
+    var canCloseActiveTab: Bool {
+        canCloseTab(activeEntry)
+    }
+
+    @discardableResult
+    func closeActiveTabIfPossible() -> Bool {
+        guard canCloseTab(activeEntry) else {
+            NSSound.beep()
+            return false
+        }
+        closeTab(activeTabID)
+        return true
     }
 
     func closeTab(_ id: UUID) {
