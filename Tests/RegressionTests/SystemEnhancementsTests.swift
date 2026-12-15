@@ -351,4 +351,114 @@ final class SystemEnhancementsTests: XCTestCase {
 
         XCTAssertLessThan(coolScore, hotScore)
     }
+
+    func testBatteryGuardLowBatteryReleasesKeepAwake() {
+        let safe = BatteryGuardPolicy.evaluate(
+            hasBattery: true,
+            onBattery: true,
+            capacity: 45,
+            keepAwakeEnabled: true,
+            lowProtectionEnabled: true,
+            lowProtectionThreshold: 20,
+            chargeLimitEnabled: false,
+            chargeLimitPercent: 80,
+            currentlyInhibitingCharge: false
+        )
+        XCTAssertTrue(safe.shouldHoldSleepAssertion)
+        XCTAssertFalse(safe.isLowBatteryProtectionActive)
+
+        let low = BatteryGuardPolicy.evaluate(
+            hasBattery: true,
+            onBattery: true,
+            capacity: 18,
+            keepAwakeEnabled: true,
+            lowProtectionEnabled: true,
+            lowProtectionThreshold: 20,
+            chargeLimitEnabled: false,
+            chargeLimitPercent: 80,
+            currentlyInhibitingCharge: false
+        )
+        XCTAssertFalse(low.shouldHoldSleepAssertion)
+        XCTAssertTrue(low.isLowBatteryProtectionActive)
+
+        let restored = BatteryGuardPolicy.evaluate(
+            hasBattery: true,
+            onBattery: false,
+            capacity: 18,
+            keepAwakeEnabled: true,
+            lowProtectionEnabled: true,
+            lowProtectionThreshold: 20,
+            chargeLimitEnabled: false,
+            chargeLimitPercent: 80,
+            currentlyInhibitingCharge: false
+        )
+        XCTAssertTrue(restored.shouldHoldSleepAssertion)
+        XCTAssertFalse(restored.isLowBatteryProtectionActive)
+    }
+
+    func testBatteryGuardChargeLimitSailingDeadband() {
+        let atLimit = BatteryGuardPolicy.evaluate(
+            hasBattery: true,
+            onBattery: false,
+            capacity: 80,
+            keepAwakeEnabled: false,
+            lowProtectionEnabled: true,
+            lowProtectionThreshold: 20,
+            chargeLimitEnabled: true,
+            chargeLimitPercent: 80,
+            currentlyInhibitingCharge: false
+        )
+        XCTAssertEqual(atLimit.nextChargeInhibit, true)
+
+        let inDeadband = BatteryGuardPolicy.evaluate(
+            hasBattery: true,
+            onBattery: false,
+            capacity: 77,
+            keepAwakeEnabled: false,
+            lowProtectionEnabled: true,
+            lowProtectionThreshold: 20,
+            chargeLimitEnabled: true,
+            chargeLimitPercent: 80,
+            currentlyInhibitingCharge: true
+        )
+        XCTAssertNil(inDeadband.nextChargeInhibit)
+
+        let resume = BatteryGuardPolicy.evaluate(
+            hasBattery: true,
+            onBattery: false,
+            capacity: 75,
+            keepAwakeEnabled: false,
+            lowProtectionEnabled: true,
+            lowProtectionThreshold: 20,
+            chargeLimitEnabled: true,
+            chargeLimitPercent: 80,
+            currentlyInhibitingCharge: true
+        )
+        XCTAssertEqual(resume.nextChargeInhibit, false)
+
+        let unplugged = BatteryGuardPolicy.evaluate(
+            hasBattery: true,
+            onBattery: true,
+            capacity: 79,
+            keepAwakeEnabled: false,
+            lowProtectionEnabled: true,
+            lowProtectionThreshold: 20,
+            chargeLimitEnabled: true,
+            chargeLimitPercent: 80,
+            currentlyInhibitingCharge: true
+        )
+        XCTAssertEqual(unplugged.nextChargeInhibit, false)
+    }
+
+    func testFileDialogCompanionDetectsXPCAndSelectFolderButtons() {
+        XCTAssertTrue(FileDialogCompanionService.isXPCFileDialogOwnerName("OpenAndSavePanelService"))
+        XCTAssertTrue(FileDialogCompanionService.isXPCFileDialogOwnerName("com.apple.appkit.xpc.openAndSavePanelService"))
+        XCTAssertFalse(FileDialogCompanionService.isXPCFileDialogOwnerName("Finder"))
+
+        XCTAssertTrue(FileDialogCompanionService.isDialogActionButtonTitle("Select Folder"))
+        XCTAssertTrue(FileDialogCompanionService.isDialogActionButtonTitle("New Folder"))
+        XCTAssertTrue(FileDialogCompanionService.isDialogActionButtonTitle("Cancel"))
+        XCTAssertTrue(FileDialogCompanionService.isDialogActionButtonTitle("打开"))
+        XCTAssertFalse(FileDialogCompanionService.isDialogActionButtonTitle("Settings"))
+    }
 }

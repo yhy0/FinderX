@@ -322,6 +322,7 @@ private final class DockAXInspector {
             return cachedDockElement
         }
         let element = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(element, 0.25)
         cachedDockPID = pid
         cachedDockElement = element
         return element
@@ -438,7 +439,7 @@ private enum DockWindowActionExecutor {
         let hasOnScreenCGWindow = hasVisibleWindowOnCurrentSpace(for: pid)
         let hasCachedMinimized = cachedMinimizedWindows.contains { copyBool(kAXMinimizedAttribute, from: $0) == true }
 
-        let appElement = AXUIElementCreateApplication(pid)
+        let appElement = makeAXApp(pid)
         var windowsRef: CFTypeRef?
         let status = AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &windowsRef)
         guard status == .success, let windows = windowsRef as? [AXUIElement] else {
@@ -527,7 +528,7 @@ private enum DockWindowActionExecutor {
         if app.isHidden {
             _ = app.unhide()
         }
-        let appElement = AXUIElementCreateApplication(app.processIdentifier)
+        let appElement = makeAXApp(app.processIdentifier)
         var candidates: [AXUIElement] = []
 
         var windowsRef: CFTypeRef?
@@ -577,9 +578,15 @@ private enum DockWindowActionExecutor {
         return restoredWindows
     }
 
+    private static func makeAXApp(_ pid: pid_t) -> AXUIElement {
+        let element = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(element, 0.25)
+        return element
+    }
+
     static func raiseRestoredWindows(_ windows: [AXUIElement], of app: NSRunningApplication) {
         guard !app.isTerminated else { return }
-        let appElement = AXUIElementCreateApplication(app.processIdentifier)
+        let appElement = makeAXApp(app.processIdentifier)
         _ = AXUIElementSetAttributeValue(appElement, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
         _ = app.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
         for (index, window) in windows.enumerated() {
@@ -591,7 +598,7 @@ private enum DockWindowActionExecutor {
     }
 
     private static func minimizeVisibleWindows(of app: NSRunningApplication, fallbackToHide: Bool) -> [AXUIElement] {
-        let appElement = AXUIElementCreateApplication(app.processIdentifier)
+        let appElement = makeAXApp(app.processIdentifier)
         var windowsRef: CFTypeRef?
         let status = AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &windowsRef)
         guard status == .success, let windows = windowsRef as? [AXUIElement], !windows.isEmpty else {

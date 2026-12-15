@@ -1696,6 +1696,8 @@ final class FilePaneViewController: NSViewController,
         renameEditor = (item, field, ancestors)
         field.stringValue = filename
         field.delegate = self
+        field.usesSingleLineMode = true
+        (field.cell as? NSTextFieldCell)?.isScrollable = true
         field.isEditable = true
         field.isSelectable = true
         field.isBordered = true
@@ -1752,6 +1754,8 @@ final class FilePaneViewController: NSViewController,
         field.isSelectable = false
         field.isBordered = false
         field.drawsBackground = false
+        (field.cell as? NSTextFieldCell)?.isScrollable = false
+        field.lineBreakMode = .byTruncatingMiddle
         field.stringValue = state.item.name
 
         guard commit, !trimmedProposed.isEmpty, trimmedProposed != originalName else {

@@ -12,20 +12,8 @@ struct ListeningPortEntry: Identifiable, Hashable {
     let processName: String
     let userName: String
     let executablePath: String
+    let revealURL: URL
     let isSystemCritical: Bool
-
-    var revealURL: URL {
-        if let appRange = executablePath.range(of: ".app/") {
-            let appPath = String(executablePath[..<appRange.upperBound].dropLast())
-            if FileManager.default.fileExists(atPath: appPath) {
-                return URL(fileURLWithPath: appPath)
-            }
-        }
-        if !executablePath.isEmpty, FileManager.default.fileExists(atPath: executablePath) {
-            return URL(fileURLWithPath: executablePath)
-        }
-        return URL(fileURLWithPath: "/Applications")
-    }
 }
 
 enum PortManagerService {
@@ -66,7 +54,7 @@ enum PortManagerService {
         var currentUser = ""
         var currentProto = "TCP"
 
-        var pathCache: [Int32: (name: String, path: String)] = [:]
+        var pathCache: [Int32: (name: String, path: String, revealURL: URL)] = [:]
         var seenKeys = Set<String>()
         var results: [ListeningPortEntry] = []
 
@@ -102,6 +90,7 @@ enum PortManagerService {
                     processName: resolved.name,
                     userName: currentUser.isEmpty ? "—" : currentUser,
                     executablePath: resolved.path,
+                    revealURL: resolved.revealURL,
                     isSystemCritical: critical
                 )
                 results.append(entry)
@@ -134,8 +123,8 @@ enum PortManagerService {
     private static func resolveProcessInfo(
         pid: Int32,
         fallbackName: String,
-        cache: inout [Int32: (name: String, path: String)]
-    ) -> (name: String, path: String) {
+        cache: inout [Int32: (name: String, path: String, revealURL: URL)]
+    ) -> (name: String, path: String, revealURL: URL) {
         if let cached = cache[pid] {
             return cached
         }
@@ -144,19 +133,29 @@ enum PortManagerService {
         let path = len > 0 ? String(cString: buf) : ""
 
         var name = fallbackName
+        var revealURL = URL(fileURLWithPath: "/Applications")
+        let fm = FileManager.default
         if !path.isEmpty {
             if let appRange = path.range(of: ".app/") {
                 let appPath = String(path[..<appRange.upperBound].dropLast())
                 name = URL(fileURLWithPath: appPath).deletingPathExtension().lastPathComponent
+                if fm.fileExists(atPath: appPath) {
+                    revealURL = URL(fileURLWithPath: appPath)
+                } else if fm.fileExists(atPath: path) {
+                    revealURL = URL(fileURLWithPath: path)
+                }
             } else {
                 let last = URL(fileURLWithPath: path).lastPathComponent
                 if !last.isEmpty { name = last }
+                if fm.fileExists(atPath: path) {
+                    revealURL = URL(fileURLWithPath: path)
+                }
             }
         }
         if name.isEmpty {
             name = "PID \(pid)"
         }
-        let result = (name, path)
+        let result = (name, path, revealURL)
         cache[pid] = result
         return result
     }

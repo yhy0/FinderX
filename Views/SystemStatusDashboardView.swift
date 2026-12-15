@@ -93,6 +93,8 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
     private var diskHealthController: DiskHealthDetailPopoverController?
     private var fanControlPopover: NSPopover?
     private var fanControlController: FanControlPopoverController?
+    private var batteryGuardPopover: NSPopover?
+    private var batteryGuardController: BatteryGuardPopoverController?
 
     // 8 Metric Cards (2 rows x 4 columns)
     private let healthCard = SpaceRoundedCardView(cornerRadius: 10, showsBorder: true)
@@ -174,27 +176,73 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
         if tableMode == .ports {
             refreshPortsNow()
             startPortsAutoRefreshIfNeeded()
+        } else if allPorts.isEmpty && !isFetchingPorts {
+            // 后台轻度预热监听端口列表，切到端口页时无需冷等
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                guard let self, self.telemetryToken != nil, self.allPorts.isEmpty, !self.isFetchingPorts else { return }
+                self.refreshPortsNow()
+            }
         }
     }
 
     private static let processIconCache: NSCache<NSString, NSImage> = {
         let c = NSCache<NSString, NSImage>()
-        c.countLimit = 64
+        c.countLimit = 128
         return c
     }()
+    private static let processIconQueue = DispatchQueue(label: "com.finderx.processIcon", qos: .userInitiated)
+    private static let defaultProcessIcon: NSImage = {
+        let img = NSImage(systemSymbolName: "app.dashed", accessibilityDescription: nil)
+            ?? NSImage(size: NSSize(width: 16, height: 16))
+        img.size = NSSize(width: 16, height: 16)
+        return img
+    }()
+    private var inFlightIconPaths = Set<String>()
+    private var iconReloadScheduled = false
 
-    private static func cachedProcessIcon(for path: String) -> NSImage {
+    private func cachedProcessIcon(for path: String) -> NSImage {
+        guard !path.isEmpty else { return Self.defaultProcessIcon }
         let key = path as NSString
-        if let cached = processIconCache.object(forKey: key) {
+        if let cached = Self.processIconCache.object(forKey: key) {
             return cached
         }
-        let raw = NSWorkspace.shared.icon(forFile: path)
-        let small = NSImage(size: NSSize(width: 16, height: 16))
-        small.lockFocus()
-        raw.draw(in: NSRect(x: 0, y: 0, width: 16, height: 16), from: .zero, operation: .copy, fraction: 1.0)
-        small.unlockFocus()
-        processIconCache.setObject(small, forKey: key)
-        return small
+        if inFlightIconPaths.insert(path).inserted {
+            Self.processIconQueue.async { [weak self] in
+                let raw = NSWorkspace.shared.icon(forFile: path)
+                var proposed = NSRect(x: 0, y: 0, width: 32, height: 32)
+                let resolved: NSImage
+                if let cgImage = raw.cgImage(forProposedRect: &proposed, context: nil, hints: nil) {
+                    resolved = NSImage(cgImage: cgImage, size: NSSize(width: 16, height: 16))
+                } else {
+                    raw.size = NSSize(width: 16, height: 16)
+                    resolved = raw
+                }
+                DispatchQueue.main.async {
+                    Self.processIconCache.setObject(resolved, forKey: path as NSString)
+                    guard let self else { return }
+                    self.inFlightIconPaths.remove(path)
+                    self.scheduleVisibleIconReload()
+                }
+            }
+        }
+        return Self.defaultProcessIcon
+    }
+
+    private func scheduleVisibleIconReload() {
+        guard !iconReloadScheduled else { return }
+        iconReloadScheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [weak self] in
+            guard let self else { return }
+            self.iconReloadScheduled = false
+            let activeTable = (self.tableMode == .ports) ? self.portsTable : self.procTable
+            let visibleRange = activeTable.rows(in: activeTable.visibleRect)
+            guard visibleRange.length > 0 else { return }
+            let rowIndexes = IndexSet(integersIn: visibleRange.location..<(visibleRange.location + visibleRange.length))
+            let colIndex = (self.tableMode == .ports) ? 1 : 0
+            if colIndex < activeTable.numberOfColumns {
+                activeTable.reloadData(forRowIndexes: rowIndexes, columnIndexes: IndexSet(integer: colIndex))
+            }
+        }
     }
 
     func stopMonitoring() {
@@ -204,7 +252,7 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
         lastPortsFetchAt = nil
         processesNeedsRebuild = false
         portsNeedsRebuild = false
-        Self.processIconCache.removeAllObjects()
+        inFlightIconPaths.removeAll()
         allProcesses.removeAll(keepingCapacity: false)
         visibleProcesses.removeAll(keepingCapacity: false)
         allPorts.removeAll(keepingCapacity: false)
@@ -308,6 +356,8 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
         )
         batteryBar.semanticMode = .remainingHealth
         batteryBar.heightAnchor.constraint(equalToConstant: 6).isActive = true
+        batteryCard.addGestureRecognizer(NSClickGestureRecognizer(target: self, action: #selector(batteryCardClicked)))
+        batteryCard.toolTip = L("点击打开智能电池寿命守护与防休眠设置", "Click to open Smart Battery Guard & Keep-Awake controls")
 
         configureMetricCard(
             card: diskCard,
@@ -688,6 +738,14 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
             } else {
                 footParts.append(L("使用电池", "On battery"))
             }
+            let guardStatus = BatteryGuardService.shared.currentStatus
+            if guardStatus.isSMCChargeInhibited {
+                footParts.append(L("限充守护中", "Limit Guard"))
+            } else if guardStatus.isLowBatteryProtectionActive {
+                footParts.append(L("低电休眠保护", "Low-Batt Protect"))
+            } else if guardStatus.isSleepAssertionActive {
+                footParts.append(L("防休眠", "Awake"))
+            }
             if let sysW = s.systemPowerWatts {
                 footParts.append(L(String(format: "整机 %.1fW", sysW), String(format: "Sys %.1fW", sysW)))
             }
@@ -695,8 +753,9 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
         } else {
             batteryValueLabel.stringValue = L("交流电源", "AC Power")
             batteryBar.fraction = 1.0
-            batteryHealthLabel.stringValue = ""
-            batteryFooterLabel.stringValue = L("台式机 / 无内置电池", "Desktop / No internal battery")
+            let guardStatus = BatteryGuardService.shared.currentStatus
+            batteryHealthLabel.stringValue = guardStatus.isSleepAssertionActive ? L("防休眠", "Awake") : ""
+            batteryFooterLabel.stringValue = L("台式机 / 无内置电池 · 点击设置防休眠", "Desktop / No battery · Click for Keep-Awake")
         }
 
         // 6. Disk & Health
@@ -896,8 +955,11 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
         case .pid:
             list.sort { portSortAscending ? ($0.pid < $1.pid) : ($0.pid > $1.pid) }
         }
+        let changed = (list != visiblePorts)
         visiblePorts = list
-        portsTable.reloadData()
+        if changed || portsTable.numberOfRows != list.count {
+            portsTable.reloadData()
+        }
         if let id = selectedPortID, let idx = visiblePorts.firstIndex(where: { $0.id == id }) {
             portsTable.selectRowIndexes(IndexSet(integer: idx), byExtendingSelection: false)
         }
@@ -1010,7 +1072,7 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
             portsRefreshTimer = nil
             return
         }
-        portsRefreshTimer = Timer.scheduledTimer(withTimeInterval: 4.0, repeats: true) { [weak self] _ in
+        portsRefreshTimer = Timer.scheduledTimer(withTimeInterval: 6.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self, self.tableMode == .ports, self.telemetryToken != nil, !self.isFetchingPorts else { return }
                 self.refreshPortsNow()
@@ -1053,17 +1115,7 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
 
         updateTableHeaderCount()
         updateProcessPathFooter()
-
-        if changed && animated && !FinderMotion.shouldReduceMotion {
-            let activeScroll = isProcesses ? procScroll : portsScroll
-            activeScroll.wantsLayer = true
-            activeScroll.alphaValue = 0
-            NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0.14
-                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                activeScroll.animator().alphaValue = 1
-            }
-        }
+        _ = changed
     }
 
     @objc private func refreshPortsClicked() {
@@ -1128,6 +1180,28 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
             popover.contentSize = controller.preferredContentSize
         }
         popover.show(relativeTo: fanCard.bounds, of: fanCard, preferredEdge: .minY)
+    }
+
+    @objc private func batteryCardClicked() {
+        if let existing = batteryGuardPopover, existing.isShown {
+            existing.performClose(nil)
+            return
+        }
+        let controller = batteryGuardController ?? BatteryGuardPopoverController()
+        batteryGuardController = controller
+        let popover = batteryGuardPopover ?? {
+            let p = NSPopover()
+            p.behavior = .transient
+            p.animates = true
+            p.contentViewController = controller
+            return p
+        }()
+        batteryGuardPopover = popover
+        popover.contentViewController = controller
+        BatteryGuardService.shared.refreshNow()
+        _ = controller.view
+        controller.syncUI()
+        popover.show(relativeTo: batteryCard.bounds, of: batteryCard, preferredEdge: .minY)
     }
 
     private func buildProcessContextMenu(for proc: SystemProcessUsage) -> NSMenu {
@@ -1420,7 +1494,7 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
                     ])
                     return v
                 }()
-                cell.imageView?.image = Self.cachedProcessIcon(for: entry.revealURL.path)
+                cell.imageView?.image = cachedProcessIcon(for: entry.revealURL.path)
                 cell.textField?.stringValue = entry.processName
                 cell.toolTip = entry.executablePath.isEmpty ? nil : entry.executablePath
                 return cell
@@ -1486,7 +1560,7 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
                 ])
                 return v
             }()
-            cell.imageView?.image = Self.cachedProcessIcon(for: p.revealURL.path)
+            cell.imageView?.image = cachedProcessIcon(for: p.revealURL.path)
             cell.textField?.stringValue = p.name
             cell.toolTip = nil
             return cell
@@ -2104,5 +2178,278 @@ private final class FanControlPopoverController: NSViewController {
 
     @objc private func uninstallHelperClicked() {
         SystemMonitorService.shared.uninstallFanHelper()
+    }
+}
+
+// MARK: - Smart Battery Life Guard & Keep-Awake Popover
+
+@MainActor
+private final class BatteryGuardPopoverController: NSViewController {
+    private let statusBadge = NSTextField(labelWithString: "")
+    private let keepAwakeSwitch = NSSwitch()
+    private let lowProtectSwitch = NSSwitch()
+    private let lowThresholdPopup = NSPopUpButton()
+    private let alertsSwitch = NSSwitch()
+    private let chargeLimitSwitch = NSSwitch()
+    private let chargeLimitPopup = NSPopUpButton()
+    private let chargeSummaryLabel = NSTextField(wrappingLabelWithString: "")
+    private let helperActionRow = NSStackView()
+    private let helperActionBtn = NSButton()
+    private var stateObserver: NSObjectProtocol?
+    private var settingsObserver: NSObjectProtocol?
+
+    private let lowThresholds = [10, 15, 20, 25, 30, 40]
+    private let chargeLimits = [65, 70, 75, 80, 85, 90]
+
+    deinit {
+        if let stateObserver { NotificationCenter.default.removeObserver(stateObserver) }
+        if let settingsObserver { NotificationCenter.default.removeObserver(settingsObserver) }
+    }
+
+    override func loadView() {
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 356, height: 310))
+        view = container
+
+        let titleLbl = NSTextField(labelWithString: L("智能电池寿命守护", "Smart Battery Life Guard"))
+        titleLbl.font = .systemFont(ofSize: 13.5, weight: .semibold)
+
+        statusBadge.font = .systemFont(ofSize: 11, weight: .medium)
+        statusBadge.textColor = .secondaryLabelColor
+        statusBadge.alignment = .right
+
+        let header = NSStackView(views: [titleLbl, NSView(), statusBadge])
+        header.orientation = .horizontal
+        header.alignment = .centerY
+
+        keepAwakeSwitch.controlSize = .small
+        keepAwakeSwitch.target = self
+        keepAwakeSwitch.action = #selector(keepAwakeChanged)
+        let keepAwakeRow = makeToggleRow(
+            title: L("防休眠（保持 Mac 运行）", "Keep Awake (Prevent Idle Sleep)"),
+            subtitle: L("适合后台任务、下载或合盖/插电常驻场景", "Keeps Mac awake for background tasks or plugged-in runs"),
+            toggle: keepAwakeSwitch
+        )
+
+        lowProtectSwitch.controlSize = .small
+        lowProtectSwitch.target = self
+        lowProtectSwitch.action = #selector(lowProtectChanged)
+        lowThresholdPopup.controlSize = .small
+        lowThresholdPopup.target = self
+        lowThresholdPopup.action = #selector(lowThresholdChanged)
+        for t in lowThresholds {
+            lowThresholdPopup.addItem(withTitle: "\(t)%")
+        }
+        let lowProtectRow = makeToggleRow(
+            title: L("低电量自动休眠保护", "Low-Battery Sleep Protection"),
+            subtitle: L("拔电且电量跌破阈值时自动释放防休眠，防止过放鼓包", "Releases Keep-Awake on battery below threshold to prevent deep discharge"),
+            toggle: lowProtectSwitch,
+            accessory: lowThresholdPopup
+        )
+
+        alertsSwitch.controlSize = .small
+        alertsSwitch.target = self
+        alertsSwitch.action = #selector(alertsChanged)
+        let alertsRow = makeToggleRow(
+            title: L("断电 / 低电量系统提醒", "Power & Low-Battery Alerts"),
+            subtitle: L("拔电切换至电池或触发低电保护时发送系统通知", "Notify when AC power disconnects, restores, or low-battery triggers"),
+            toggle: alertsSwitch
+        )
+
+        let sep = NSBox()
+        sep.boxType = .separator
+
+        chargeLimitSwitch.controlSize = .small
+        chargeLimitSwitch.target = self
+        chargeLimitSwitch.action = #selector(chargeLimitChanged)
+        chargeLimitPopup.controlSize = .small
+        chargeLimitPopup.target = self
+        chargeLimitPopup.action = #selector(chargeLimitPercentChanged)
+        for lim in chargeLimits {
+            chargeLimitPopup.addItem(withTitle: "\(lim)%")
+        }
+        let chargeLimitRow = makeToggleRow(
+            title: L("插电限充守护（防鼓包）", "Charge Limit Guard (Sailing Mode)"),
+            subtitle: L("达到上限后通过 SMC 停充，掉电 5% 后再回充", "Pauses charging via SMC at limit; resumes after 5% drop"),
+            toggle: chargeLimitSwitch,
+            accessory: chargeLimitPopup
+        )
+
+        chargeSummaryLabel.font = .systemFont(ofSize: 11)
+        chargeSummaryLabel.textColor = .secondaryLabelColor
+        chargeSummaryLabel.maximumNumberOfLines = 2
+
+        helperActionBtn.title = L("安装 / 升级特权 SMC 助手…", "Install / Update Privileged SMC Helper…")
+        helperActionBtn.bezelStyle = .rounded
+        helperActionBtn.controlSize = .small
+        helperActionBtn.target = self
+        helperActionBtn.action = #selector(authorizeHelperClicked)
+
+        let helperHint = NSTextField(labelWithString: L("复用风扇特权助手，不修改 sudoers", "Reuses Fan Helper (no sudoers edits)"))
+        helperHint.font = .systemFont(ofSize: 10.5)
+        helperHint.textColor = .tertiaryLabelColor
+
+        helperActionRow.orientation = .horizontal
+        helperActionRow.alignment = .centerY
+        helperActionRow.spacing = 8
+        helperActionRow.addArrangedSubview(helperActionBtn)
+        helperActionRow.addArrangedSubview(helperHint)
+
+        let stack = NSStackView(views: [
+            header,
+            keepAwakeRow,
+            lowProtectRow,
+            alertsRow,
+            sep,
+            chargeLimitRow,
+            chargeSummaryLabel,
+            helperActionRow
+        ])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 10
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(stack)
+
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: container.topAnchor, constant: 14),
+            stack.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 14),
+            stack.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -14),
+            stack.bottomAnchor.constraint(lessThanOrEqualTo: container.bottomAnchor, constant: -14),
+            header.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            keepAwakeRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            lowProtectRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            alertsRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            sep.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            chargeLimitRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            chargeSummaryLabel.widthAnchor.constraint(equalTo: stack.widthAnchor)
+        ])
+
+        preferredContentSize = NSSize(width: 356, height: 318)
+
+        stateObserver = NotificationCenter.default.addObserver(
+            forName: BatteryGuardService.stateDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.syncUI() }
+        }
+        settingsObserver = NotificationCenter.default.addObserver(
+            forName: .appSettingsDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.syncUI() }
+        }
+        syncUI()
+    }
+
+    private func makeToggleRow(title: String, subtitle: String, toggle: NSSwitch, accessory: NSView? = nil) -> NSView {
+        let tLbl = NSTextField(labelWithString: title)
+        tLbl.font = .systemFont(ofSize: 12, weight: .medium)
+        let sLbl = NSTextField(wrappingLabelWithString: subtitle)
+        sLbl.font = .systemFont(ofSize: 10.5)
+        sLbl.textColor = .secondaryLabelColor
+        sLbl.maximumNumberOfLines = 2
+
+        let textStack = NSStackView(views: [tLbl, sLbl])
+        textStack.orientation = .vertical
+        textStack.alignment = .leading
+        textStack.spacing = 2
+
+        var rightViews: [NSView] = []
+        if let accessory { rightViews.append(accessory) }
+        rightViews.append(toggle)
+        let rightStack = NSStackView(views: rightViews)
+        rightStack.orientation = .horizontal
+        rightStack.alignment = .centerY
+        rightStack.spacing = 6
+
+        let row = NSStackView(views: [textStack, NSView(), rightStack])
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 8
+        return row
+    }
+
+    func syncUI() {
+        let s = AppSettings.shared
+        let st = BatteryGuardService.shared.currentStatus
+
+        keepAwakeSwitch.state = s.batteryKeepAwakeEnabled ? .on : .off
+        lowProtectSwitch.state = s.batteryLowProtectionEnabled ? .on : .off
+        alertsSwitch.state = s.batteryPowerAlertsEnabled ? .on : .off
+        chargeLimitSwitch.state = s.batteryChargeLimitEnabled ? .on : .off
+
+        if let idx = lowThresholds.firstIndex(of: s.batteryLowProtectionThreshold) {
+            lowThresholdPopup.selectItem(at: idx)
+        } else {
+            lowThresholdPopup.selectItem(at: 2)
+        }
+        if let idx = chargeLimits.firstIndex(of: s.batteryChargeLimitPercent) {
+            chargeLimitPopup.selectItem(at: idx)
+        } else {
+            chargeLimitPopup.selectItem(at: 3)
+        }
+
+        lowProtectSwitch.isEnabled = st.hasBattery
+        lowThresholdPopup.isEnabled = st.hasBattery && s.batteryLowProtectionEnabled
+        alertsSwitch.isEnabled = st.hasBattery
+        chargeLimitSwitch.isEnabled = st.hasBattery
+        chargeLimitPopup.isEnabled = st.hasBattery && s.batteryChargeLimitEnabled
+
+        if st.isLowBatteryProtectionActive {
+            statusBadge.stringValue = L("低电量保护已触发", "Low-Battery Protected")
+            statusBadge.textColor = .systemOrange
+        } else if st.isSMCChargeInhibited {
+            statusBadge.stringValue = L("已停充守护", "Charge Paused")
+            statusBadge.textColor = .systemGreen
+        } else if st.isSleepAssertionActive {
+            statusBadge.stringValue = L("防休眠运行中", "Keep-Awake On")
+            statusBadge.textColor = .systemBlue
+        } else {
+            statusBadge.stringValue = st.hasBattery ? L("电池 \(st.capacity)%", "Battery \(st.capacity)%") : L("交流供电", "AC Power")
+            statusBadge.textColor = .secondaryLabelColor
+        }
+
+        chargeSummaryLabel.stringValue = st.chargeLimitSummary
+        helperActionRow.isHidden = !(st.hasBattery && s.batteryChargeLimitEnabled && !st.smcHelperSupportsChargeControl)
+    }
+
+    @objc private func keepAwakeChanged() {
+        AppSettings.shared.batteryKeepAwakeEnabled = (keepAwakeSwitch.state == .on)
+    }
+
+    @objc private func lowProtectChanged() {
+        AppSettings.shared.batteryLowProtectionEnabled = (lowProtectSwitch.state == .on)
+    }
+
+    @objc private func lowThresholdChanged() {
+        let idx = lowThresholdPopup.indexOfSelectedItem
+        if lowThresholds.indices.contains(idx) {
+            AppSettings.shared.batteryLowProtectionThreshold = lowThresholds[idx]
+        }
+    }
+
+    @objc private func alertsChanged() {
+        AppSettings.shared.batteryPowerAlertsEnabled = (alertsSwitch.state == .on)
+    }
+
+    @objc private func chargeLimitChanged() {
+        AppSettings.shared.batteryChargeLimitEnabled = (chargeLimitSwitch.state == .on)
+    }
+
+    @objc private func chargeLimitPercentChanged() {
+        let idx = chargeLimitPopup.indexOfSelectedItem
+        if chargeLimits.indices.contains(idx) {
+            AppSettings.shared.batteryChargeLimitPercent = chargeLimits[idx]
+        }
+    }
+
+    @objc private func authorizeHelperClicked() {
+        SystemMonitorService.shared.authorizeFanControl { _ in
+            Task { @MainActor in
+                BatteryGuardService.shared.refreshNow()
+            }
+        }
     }
 }

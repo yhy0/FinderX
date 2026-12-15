@@ -61,6 +61,8 @@ final class BreadcrumbBarView: NSView, NSTextFieldDelegate {
         pathInputField.font = .systemFont(ofSize: 12)
         pathInputField.bezelStyle = .roundedBezel
         pathInputField.focusRingType = .default
+        pathInputField.usesSingleLineMode = true
+        (pathInputField.cell as? NSTextFieldCell)?.isScrollable = true
         pathInputField.delegate = self
         pathInputField.placeholderString = L("输入或粘贴路径后按回车 (例如 ~/Documents)", "Type or paste a path and press Return (e.g. ~/Documents)")
         pathInputField.translatesAutoresizingMaskIntoConstraints = false

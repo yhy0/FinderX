@@ -7,7 +7,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#define FX_FAN_HELPER_VERSION "4"
+#define FX_FAN_HELPER_VERSION "5"
 
 static int has_any_manual_fan(io_connect_t conn) {
     FXSMCFanSnapshot snap = fx_smc_read_fans(conn);
@@ -21,6 +21,8 @@ static int has_any_manual_fan(io_connect_t conn) {
 
 static void print_usage(void) {
     fprintf(stderr, "Usage: FinderXFanHelper --daemon <parent_pid> <control_file>\n");
+    fprintf(stderr, "       FinderXFanHelper --charge-inhibit <0|1>\n");
+    fprintf(stderr, "       FinderXFanHelper --charge-limit <20..100>\n");
     fprintf(stderr, "       FinderXFanHelper --version\n");
 }
 
@@ -58,6 +60,42 @@ int main(int argc, char *argv[]) {
     if (argc == 2 && strcmp(argv[1], "--version") == 0) {
         puts(FX_FAN_HELPER_VERSION);
         return 0;
+    }
+
+    if (argc == 3 && strcmp(argv[1], "--charge-inhibit") == 0) {
+        int inhibit = (strcmp(argv[2], "1") == 0) ? 1 : 0;
+        uid_t caller_uid = getuid();
+        if (geteuid() == 0 && caller_uid != 0) {
+            (void)setuid(0);
+        }
+        io_connect_t conn = fx_smc_open();
+        if (conn == 0) {
+            return 3;
+        }
+        int32_t kr = 0;
+        uint8_t smcRes = 0;
+        int ok = fx_smc_set_charging_inhibited(conn, inhibit, &kr, &smcRes);
+        fx_smc_close(conn);
+        return ok ? 0 : 4;
+    }
+
+    if (argc == 3 && strcmp(argv[1], "--charge-limit") == 0) {
+        int limit = atoi(argv[2]);
+        if (limit < 20) limit = 20;
+        if (limit > 100) limit = 100;
+        uid_t caller_uid = getuid();
+        if (geteuid() == 0 && caller_uid != 0) {
+            (void)setuid(0);
+        }
+        io_connect_t conn = fx_smc_open();
+        if (conn == 0) {
+            return 3;
+        }
+        int32_t kr = 0;
+        uint8_t smcRes = 0;
+        int ok = fx_smc_set_bclm_limit(conn, limit, &kr, &smcRes);
+        fx_smc_close(conn);
+        return ok ? 0 : 4;
     }
 
     if (argc == 4 && strcmp(argv[1], "--daemon") == 0) {
