@@ -1802,7 +1802,7 @@ enum CelestialDragonComposer {
 
         let bodyCh: Character = isFarSide ? "S" : "B"
         let hiCh: Character = isFarSide ? "B" : "L"
-        let talonCh: Character = isFarSide ? "A" : "W"
+        let talonCh: Character = "A"
 
         let hipX: Double
         let hipY: Double
@@ -1892,22 +1892,27 @@ enum CelestialDragonComposer {
         set(&g, py, px, "A")
         set(&g, py, px + 1, "A")
 
-        // Fanned curved golden-ivory Eagle Talons (爪似鹰 — 4 crisp toes!)
+        // Fanned curved golden-ivory Imperial Eagle Talons (五爪金龙 · 爪似鹰 — 5 crisp toes!)
         if groundedY != nil {
-            // Flat gripping ground stance
+            // Flat gripping ground stance (5 talons: 1 rear + 4 forward)
             set(&g, py + 1, px - 2, "A")
             set(&g, py + 1, px - 1, talonCh)
             set(&g, py + 1, px + 1, talonCh)
             set(&g, py + 1, px + 2, talonCh)
             set(&g, py, px + 2, "A")
+            set(&g, py, px + 3, talonCh)
+            set(&g, py - 1, px + 2, talonCh)
         } else {
-            // Expressive fanned clutching talons in mid-air
+            // Expressive fanned clutching talons in mid-air (5 imperial talons)
+            set(&g, py - 2, px + 1, talonCh)
             set(&g, py - 1, px + 2, "A")
             set(&g, py - 1, px + 3, talonCh)
+            set(&g, py, px + 2, "A")
+            set(&g, py, px + 3, talonCh)
             set(&g, py + 1, px + 2, "A")
             set(&g, py + 1, px + 3, talonCh)
             set(&g, py + 2, px + 1, talonCh)
-            set(&g, py + 2, px - 1, "A")
+            set(&g, py + 2, px - 1, talonCh)
         }
     }
 

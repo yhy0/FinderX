@@ -94,6 +94,13 @@ final class PixelPetPanel: NSPanel {
     /// True only when the user manually dragged the pet into the screen interior; prevents autonomous wandering across the middle.
     private var userPinnedInterior: Bool = false
 
+    // Smart cursor avoidance state (perimeter glide + gentle translucency)
+    private var cursorEvadeFinalOrigin: NSPoint?
+    private var cursorEvadeFinalEdge: PetScreenEdge?
+    private var cursorEvadeWaypoint: NSPoint?
+    private var cursorEvadeUntil: TimeInterval = 0
+    private var targetPanelAlpha: CGFloat = 1.0
+
     // General perimeter roaming & signature posture state (all 15 non-dragon pets)
     private var walkVx: CGFloat = 0.9
     private var walkVy: CGFloat = 0.0
@@ -296,6 +303,9 @@ final class PixelPetPanel: NSPanel {
         let now = Date().timeIntervalSince1970
         lastInteractionTime = now
         explorePhase = .none
+        clearCursorEvasion()
+        targetPanelAlpha = 1.0
+        alphaValue = 1.0
         roamTarget = nil
         dragonTarget = nil
         dragonWalkMode = false
@@ -379,6 +389,9 @@ final class PixelPetPanel: NSPanel {
 
     func resetToDefaultPosition() {
         explorePhase = .none
+        clearCursorEvasion()
+        targetPanelAlpha = 1.0
+        alphaValue = 1.0
         userPinnedInterior = false
         currentEdge = .bottom
         setFrameOrigin(defaultOrigin())
@@ -600,6 +613,7 @@ final class PixelPetPanel: NSPanel {
 
     @objc private func handleScreensChanged() {
         explorePhase = .none
+        clearCursorEvasion()
         roamTarget = nil
         dragonTarget = nil
         ensureVisibleOnCurrentScreens()
@@ -796,7 +810,7 @@ final class PixelPetPanel: NSPanel {
         startAnimationLoopIfNeeded()
     }
 
-    private func startAnimationLoopIfNeeded(desiredInterval: TimeInterval = 0.0625) {
+    private func startAnimationLoopIfNeeded(desiredInterval: TimeInterval = 0.0833) {
         guard !isDisplayAsleep else { return }
         if animationTimer != nil && abs(activeTimerInterval - desiredInterval) < 0.002 {
             return
@@ -819,6 +833,12 @@ final class PixelPetPanel: NSPanel {
     }
 
     private func tick() {
+        guard !isDisplayAsleep else { return }
+        // Pause rendering completely when hidden or fully covered by another window (e.g. fullscreen app)
+        if !isVisible || !occlusionState.contains(.visible) {
+            updateAdaptiveCadence(for: 0.50)
+            return
+        }
         let now = Date().timeIntervalSince1970
         let dtScale = max(1.0, activeTimerInterval / 0.05)
         frameIndex &+= 1
@@ -915,7 +935,9 @@ final class PixelPetPanel: NSPanel {
 
         let idleSeconds = now - lastInteractionTime
         if idleSeconds > 90 {
-            updateAdaptiveCadence(for: 0.33)
+            if alphaValue < 0.999 { alphaValue = 1.0 }
+            targetPanelAlpha = 1.0
+            updateAdaptiveCadence(for: 0.50)
             petState = .sleeping
             flightPhase += 0.045 * dtScale
             if isDragon {
@@ -926,18 +948,24 @@ final class PixelPetPanel: NSPanel {
             return
         }
 
+        if stepCursorAvoidanceIfNeeded(now: now, isDragon: isDragon, dtScale: dtScale) {
+            updateAdaptiveCadence(for: 0.0833)
+            canvasView.renderState(petState, frameIndex: frameIndex, facingLeft: facingLeft, phase: flightPhase, dragonMotion: dragonMotion, petMotion: petMotion)
+            return
+        }
+
         let effectiveAutoRoam = AppSettings.shared.pixelPetAutoRoam && !userPinnedInterior
 
         // Unified Edge-Exploration & Multi-Screen Crossing State Machine (ALL 12 zodiacs)
         if effectiveAutoRoam, stepEdgeExplorationIfActive(now: now, isDragon: isDragon) {
-            updateAdaptiveCadence(for: 0.0625)
+            updateAdaptiveCadence(for: 0.0833)
             canvasView.renderState(petState, frameIndex: frameIndex, facingLeft: facingLeft, phase: flightPhase, dragonMotion: dragonMotion, petMotion: petMotion)
             return
         }
 
         // Celestial Dragon: perimeter-hugging 2D flight & classical posture choreography
         if isDragon {
-            updateAdaptiveCadence(for: (effectiveAutoRoam || audioDancing) ? 0.0625 : 0.125)
+            updateAdaptiveCadence(for: (effectiveAutoRoam || audioDancing) ? 0.0833 : 0.1667)
             stepDragonChoreography(now: now, autoRoam: effectiveAutoRoam)
             if audioDancing {
                 stepAudioChoreography(now: now, isDragon: true, isStationary: !effectiveAutoRoam || dragonHoverMode)
@@ -949,7 +977,7 @@ final class PixelPetPanel: NSPanel {
         // All other 11 procedural zodiacs: species choreography + perimeter patrol + multi-screen exploration
         if effectiveAutoRoam {
             if now < roamPauseUntil {
-                updateAdaptiveCadence(for: audioDancing ? 0.0625 : 0.125)
+                updateAdaptiveCadence(for: audioDancing ? 0.0833 : 0.1667)
                 petState = .idle
                 flightPhase += 0.075 * dtScale
                 petMotion.speed = smoothLerp(petMotion.speed, 0.0, t: 0.12)
@@ -960,7 +988,7 @@ final class PixelPetPanel: NSPanel {
                 }
                 canvasView.renderState(petState, frameIndex: frameIndex, facingLeft: facingLeft, phase: flightPhase, dragonMotion: dragonMotion, petMotion: petMotion)
             } else {
-                updateAdaptiveCadence(for: 0.0625)
+                updateAdaptiveCadence(for: 0.0833)
                 petState = .walking
                 petMotion.posture = .roaming
                 petMotion.speed = smoothLerp(petMotion.speed, 0.75, t: 0.12)
@@ -972,7 +1000,7 @@ final class PixelPetPanel: NSPanel {
                 canvasView.renderState(petState, frameIndex: frameIndex, facingLeft: facingLeft, phase: flightPhase, dragonMotion: dragonMotion, petMotion: petMotion)
             }
         } else {
-            updateAdaptiveCadence(for: audioDancing ? 0.0625 : 0.125)
+            updateAdaptiveCadence(for: audioDancing ? 0.0833 : 0.1667)
             petState = .idle
             flightPhase += 0.075 * dtScale
             petMotion.speed = 0.0
@@ -1570,31 +1598,217 @@ final class PixelPetPanel: NSPanel {
             currentEdge = atBottom ? .bottom : .top
         }
 
-        // Pick a segment strictly along `currentEdge`
-        switch currentEdge {
-        case .bottom:
-            let dir: CGFloat = atLeft ? 1 : (atRight ? -1 : (Bool.random() ? 1 : -1))
-            let step = CGFloat.random(in: 180...min(560, spanX * 0.78)) * dir
-            let tx = min(max(origin.x + step, b.minX), b.maxX)
-            return NSPoint(x: tx, y: b.minY)
-        case .top:
-            let dir: CGFloat = atLeft ? 1 : (atRight ? -1 : (Bool.random() ? 1 : -1))
-            let step = CGFloat.random(in: 180...min(560, spanX * 0.78)) * dir
-            let tx = min(max(origin.x + step, b.minX), b.maxX)
-            return NSPoint(x: tx, y: b.maxY)
-        case .left:
-            let goDownBias = preferBottom ? 0.65 : 0.50
-            let dir: CGFloat = atBottom ? 1 : (atTop ? -1 : (Double.random(in: 0..<1) < goDownBias ? -1 : 1))
-            let step = CGFloat.random(in: 160...min(460, spanY * 0.78)) * dir
-            let ty = min(max(origin.y + step, b.minY), b.maxY)
-            return NSPoint(x: b.minX, y: ty)
-        case .right:
-            let goDownBias = preferBottom ? 0.65 : 0.50
-            let dir: CGFloat = atBottom ? 1 : (atTop ? -1 : (Double.random(in: 0..<1) < goDownBias ? -1 : 1))
-            let step = CGFloat.random(in: 160...min(460, spanY * 0.78)) * dir
-            let ty = min(max(origin.y + step, b.minY), b.maxY)
-            return NSPoint(x: b.maxX, y: ty)
+        let activeEdge = currentEdge
+        let sampleOnce: () -> NSPoint = {
+            switch activeEdge {
+            case .bottom:
+                let dir: CGFloat = atLeft ? 1 : (atRight ? -1 : (Bool.random() ? 1 : -1))
+                let step = CGFloat.random(in: 180...min(560, spanX * 0.78)) * dir
+                let tx = min(max(origin.x + step, b.minX), b.maxX)
+                return NSPoint(x: tx, y: b.minY)
+            case .top:
+                let dir: CGFloat = atLeft ? 1 : (atRight ? -1 : (Bool.random() ? 1 : -1))
+                let step = CGFloat.random(in: 180...min(560, spanX * 0.78)) * dir
+                let tx = min(max(origin.x + step, b.minX), b.maxX)
+                return NSPoint(x: tx, y: b.maxY)
+            case .left:
+                let goDownBias = preferBottom ? 0.65 : 0.50
+                let dir: CGFloat = atBottom ? 1 : (atTop ? -1 : (Double.random(in: 0..<1) < goDownBias ? -1 : 1))
+                let step = CGFloat.random(in: 160...min(460, spanY * 0.78)) * dir
+                let ty = min(max(origin.y + step, b.minY), b.maxY)
+                return NSPoint(x: b.minX, y: ty)
+            case .right:
+                let goDownBias = preferBottom ? 0.65 : 0.50
+                let dir: CGFloat = atBottom ? 1 : (atTop ? -1 : (Double.random(in: 0..<1) < goDownBias ? -1 : 1))
+                let step = CGFloat.random(in: 160...min(460, spanY * 0.78)) * dir
+                let ty = min(max(origin.y + step, b.minY), b.maxY)
+                return NSPoint(x: b.maxX, y: ty)
+            }
         }
+
+        // When smart cursor avoidance is enabled, score 5 perimeter candidates against the cursor heatmap & position.
+        if AppSettings.shared.pixelPetAvoidCursor, let curScreen = currentDisplayScreen() {
+            let now = Date().timeIntervalSince1970
+            var bestPoint = sampleOnce()
+            var bestScore = PetCursorAvoidanceEngine.shared.scorePerimeterCandidate(
+                origin: bestPoint,
+                petSize: frame.size,
+                screenFrame: curScreen.frame,
+                now: now
+            )
+            for _ in 0..<4 {
+                let candidate = sampleOnce()
+                let score = PetCursorAvoidanceEngine.shared.scorePerimeterCandidate(
+                    origin: candidate,
+                    petSize: frame.size,
+                    screenFrame: curScreen.frame,
+                    now: now
+                )
+                if score < bestScore {
+                    bestScore = score
+                    bestPoint = candidate
+                }
+            }
+            return bestPoint
+        }
+
+        return sampleOnce()
+    }
+
+    // MARK: - Smart Cursor Avoidance & Perimeter Glide
+
+    private func clearCursorEvasion() {
+        cursorEvadeFinalOrigin = nil
+        cursorEvadeFinalEdge = nil
+        cursorEvadeWaypoint = nil
+        cursorEvadeUntil = 0
+    }
+
+    private func perimeterEscapeWaypoint(
+        from origin: NSPoint,
+        to target: NSPoint,
+        targetEdge: PetScreenEdge,
+        in visible: NSRect
+    ) -> NSPoint {
+        let b = perimeterBounds(for: visible)
+        if currentEdge == targetEdge {
+            return target
+        }
+        switch (currentEdge, targetEdge) {
+        case (.bottom, .right), (.right, .bottom): return NSPoint(x: b.maxX, y: b.minY)
+        case (.bottom, .left), (.left, .bottom):   return NSPoint(x: b.minX, y: b.minY)
+        case (.top, .right), (.right, .top):       return NSPoint(x: b.maxX, y: b.maxY)
+        case (.top, .left), (.left, .top):         return NSPoint(x: b.minX, y: b.maxY)
+        case (.bottom, .top):
+            return (origin.x - b.minX < b.maxX - origin.x) ? NSPoint(x: b.minX, y: b.minY) : NSPoint(x: b.maxX, y: b.minY)
+        case (.top, .bottom):
+            return (origin.x - b.minX < b.maxX - origin.x) ? NSPoint(x: b.minX, y: b.maxY) : NSPoint(x: b.maxX, y: b.maxY)
+        case (.left, .right):
+            return (origin.y - b.minY < b.maxY - origin.y) ? NSPoint(x: b.minX, y: b.minY) : NSPoint(x: b.minX, y: b.maxY)
+        case (.right, .left):
+            return (origin.y - b.minY < b.maxY - origin.y) ? NSPoint(x: b.maxX, y: b.minY) : NSPoint(x: b.maxX, y: b.maxY)
+        default:
+            return target
+        }
+    }
+
+    private func stepCursorAvoidanceIfNeeded(now: TimeInterval, isDragon: Bool, dtScale: Double) -> Bool {
+        guard AppSettings.shared.pixelPetAvoidCursor else {
+            clearCursorEvasion()
+            targetPanelAlpha = 1.0
+            if alphaValue < 0.999 {
+                alphaValue = min(1.0, alphaValue + 0.18 * CGFloat(dtScale))
+            }
+            return false
+        }
+
+        guard let curScreen = currentDisplayScreen() ?? NSScreen.main ?? NSScreen.screens.first else {
+            return false
+        }
+
+        let eval = PetCursorAvoidanceEngine.shared.evaluateAvoidance(
+            petFrame: frame,
+            currentEdge: currentEdge,
+            visibleFrame: curScreen.visibleFrame,
+            screenFrame: curScreen.frame,
+            now: now,
+            isPinnedInterior: userPinnedInterior
+        )
+
+        targetPanelAlpha = eval.suggestedAlpha
+        if abs(alphaValue - targetPanelAlpha) > 0.005 {
+            let alphaLerp = min(0.32, 0.18 * CGFloat(dtScale))
+            alphaValue += (targetPanelAlpha - alphaValue) * alphaLerp
+        } else if alphaValue != targetPanelAlpha {
+            alphaValue = targetPanelAlpha
+        }
+
+        if case .evade(let targetOrigin, let targetEdge, let reason) = eval.action {
+            cursorEvadeFinalOrigin = targetOrigin
+            cursorEvadeFinalEdge = targetEdge
+            cursorEvadeWaypoint = perimeterEscapeWaypoint(
+                from: frame.origin,
+                to: targetOrigin,
+                targetEdge: targetEdge,
+                in: curScreen.visibleFrame
+            )
+            cursorEvadeUntil = now + 4.2
+            explorePhase = .none
+            roamTarget = nil
+            dragonTarget = nil
+            dragonHoverMode = false
+            DebugLog.info(
+                "PetAvoid",
+                "evade reason=\(reason) edge=\(currentEdge)->\(targetEdge) target=(\(Int(targetOrigin.x)),\(Int(targetOrigin.y))) alpha=\(String(format: "%.2f", eval.suggestedAlpha))"
+            )
+        }
+
+        guard let finalOrigin = cursorEvadeFinalOrigin else {
+            return false
+        }
+        if now >= cursorEvadeUntil {
+            clearCursorEvasion()
+            return false
+        }
+
+        let waypoint = cursorEvadeWaypoint ?? finalOrigin
+        let dx = waypoint.x - frame.origin.x
+        let dy = waypoint.y - frame.origin.y
+        let dist = hypot(dx, dy)
+        let stepSpeed = (isDragon ? 9.5 : 7.8) * CGFloat(dtScale)
+
+        if dist <= max(stepSpeed, 10) {
+            setFrameOrigin(waypoint)
+            let distToFinal = hypot(finalOrigin.x - waypoint.x, finalOrigin.y - waypoint.y)
+            if distToFinal > 12, let finalEdge = cursorEvadeFinalEdge {
+                // Reached an intermediate corner; switch onto the next edge toward finalOrigin
+                let b = perimeterBounds(for: curScreen.visibleFrame)
+                if abs(waypoint.x - b.minX) <= 14 && (finalEdge == .left || currentEdge == .bottom || currentEdge == .top) {
+                    currentEdge = .left
+                } else if abs(waypoint.x - b.maxX) <= 14 && (finalEdge == .right || currentEdge == .bottom || currentEdge == .top) {
+                    currentEdge = .right
+                } else if abs(waypoint.y - b.minY) <= 14 {
+                    currentEdge = .bottom
+                } else if abs(waypoint.y - b.maxY) <= 14 {
+                    currentEdge = .top
+                } else {
+                    currentEdge = finalEdge
+                }
+                cursorEvadeWaypoint = perimeterEscapeWaypoint(
+                    from: frame.origin,
+                    to: finalOrigin,
+                    targetEdge: finalEdge,
+                    in: curScreen.visibleFrame
+                )
+            } else {
+                if let finalEdge = cursorEvadeFinalEdge {
+                    currentEdge = finalEdge
+                }
+                AppSettings.shared.pixelPetOrigin = frame.origin
+                roamPauseUntil = now + 2.4
+                clearCursorEvasion()
+            }
+        } else {
+            let nx = frame.origin.x + (dx / dist) * stepSpeed
+            let ny = frame.origin.y + (dy / dist) * stepSpeed
+            setFrameOrigin(NSPoint(x: nx, y: ny))
+            if dx < -0.5 {
+                facingLeft = true
+            } else if dx > 0.5 {
+                facingLeft = false
+            }
+        }
+
+        petState = .walking
+        flightPhase += 0.16 * dtScale
+        if isDragon {
+            dragonMotion.posture = .ascendingSwift
+            dragonMotion.speed = smoothLerp(dragonMotion.speed, 1.0, t: 0.25)
+        } else {
+            petMotion.posture = .roaming
+            petMotion.speed = smoothLerp(petMotion.speed, 1.0, t: 0.25)
+        }
+        return true
     }
 
     private func smoothLerp(_ a: Double, _ b: Double, t: Double) -> Double {
@@ -1604,6 +1818,9 @@ final class PixelPetPanel: NSPanel {
     // MARK: - Mouse Interaction (Drag, Pet, Context Menu)
 
     override func mouseDown(with event: NSEvent) {
+        clearCursorEvasion()
+        targetPanelAlpha = 1.0
+        alphaValue = 1.0
         let loc = NSEvent.mouseLocation
         dragStartMouse = loc
         dragStartOrigin = frame.origin
@@ -1786,6 +2003,11 @@ final class PixelPetPanel: NSPanel {
         roamItem.state = AppSettings.shared.pixelPetAutoRoam ? .on : .off
         menu.addItem(roamItem)
 
+        let avoidItem = NSMenuItem(title: L("智能避让鼠标", "Smart Cursor Avoidance"), action: #selector(toggleAvoidCursor), keyEquivalent: "")
+        avoidItem.target = self
+        avoidItem.state = AppSettings.shared.pixelPetAvoidCursor ? .on : .off
+        menu.addItem(avoidItem)
+
         let audioItem = NSMenuItem(title: L("音乐律动（随系统音频跳动）", "Audio Rhythm"), action: #selector(toggleAudioRhythm), keyEquivalent: "")
         audioItem.target = self
         audioItem.state = AppSettings.shared.pixelPetAudioRhythm ? .on : .off
@@ -1883,6 +2105,18 @@ final class PixelPetPanel: NSPanel {
 
     @objc private func toggleAutoRoam() {
         AppSettings.shared.pixelPetAutoRoam.toggle()
+    }
+
+    @objc private func toggleAvoidCursor() {
+        AppSettings.shared.pixelPetAvoidCursor.toggle()
+        if !AppSettings.shared.pixelPetAvoidCursor {
+            clearCursorEvasion()
+            targetPanelAlpha = 1.0
+            alphaValue = 1.0
+            showBubble(L("已关闭智能避让", "Cursor Avoidance Off"), duration: 2.0)
+        } else {
+            showBubble(L("已开启智能避让", "Cursor Avoidance On"), duration: 2.0)
+        }
     }
 
     @objc private func toggleAudioRhythm() {
@@ -2056,7 +2290,8 @@ private final class PixelPetCanvasView: NSView {
                 audioBass: audioBass,
                 audioMid: audioMid,
                 audioTreble: audioTreble,
-                audioMelodyLift: audioMelodyLift
+                audioMelodyLift: audioMelodyLift,
+                applyUnifiedGrainPass: true
             )
             return
         }

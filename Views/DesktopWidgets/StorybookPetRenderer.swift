@@ -244,7 +244,8 @@ enum StorybookPetRenderer {
         audioBass: Double = 0.0,
         audioMid: Double = 0.0,
         audioTreble: Double = 0.0,
-        audioMelodyLift: Double = 0.0
+        audioMelodyLift: Double = 0.0,
+        applyUnifiedGrainPass: Bool = false
     ) {
         guard supports(theme) else { return }
         let effStyle = style.effectiveStorybookStyle
@@ -277,7 +278,7 @@ enum StorybookPetRenderer {
         ctx.saveGState()
         ctx.setShouldAntialias(true)
         ctx.setAllowsAntialiasing(true)
-        ctx.interpolationQuality = .high
+        ctx.interpolationQuality = .medium
         ctx.setLineJoin(.round)
         ctx.setLineCap(.round)
 
@@ -355,6 +356,17 @@ enum StorybookPetRenderer {
         }
 
         ctx.restoreGState()
+
+        // Single-pass Xuan-paper grain over painted pet pixels (replaces 20+ per-part tiled draws per frame).
+        if applyUnifiedGrainPass, let grain = XuanPaperTexture.sharedGrainImage {
+            let isInk = (effStyle == .inkStorybook)
+            let isFold = (effStyle == .layeredPaper || effStyle == .classicPixel)
+            ctx.saveGState()
+            ctx.setBlendMode(.sourceAtop)
+            ctx.setAlpha(isInk ? 0.48 : (isFold ? 0.16 : 0.20))
+            ctx.draw(grain, in: CGRect(x: 0, y: 0, width: 128, height: 128), byTiling: true)
+            ctx.restoreGState()
+        }
     }
 
     static func thumbnailImage(
@@ -404,7 +416,8 @@ enum StorybookPetRenderer {
                 facingLeft: false,
                 phase: 0.9,
                 dragonMotion: DragonMotionState(pitch: -0.10, speed: 0.6, posture: .glidingPearl, bodyScale: 1.0, lookBack: false, cloudVeil: 0.4),
-                petMotion: PetMotionState(posture: .idle, speed: 0.0, breathScale: 1.0)
+                petMotion: PetMotionState(posture: .idle, speed: 0.0, breathScale: 1.0),
+                applyUnifiedGrainPass: true
             )
         }
         NSGraphicsContext.restoreGraphicsState()
@@ -450,16 +463,30 @@ enum StorybookPetRenderer {
         let isInk = (style == .inkStorybook)
         let isShadow = (style == .shadowPlay)
 
-        // 1. Directional paper-relief drop shadow (pronounced for Layered Papercut, whisper-soft for Ink Storybook)
+        // 1. Directional paper-relief drop shadow via 2-pass feathered vector offset (avoids per-part CPU RIPLayerGaussianBlur / vImageConvolve)
         if shadowDepth > 0 {
+            let offX: CGFloat = isFold ? (2.2 * shadowDepth) : (isShadow ? (1.1 * shadowDepth) : (0.4 * shadowDepth))
+            let offY: CGFloat = isFold ? (3.8 * shadowDepth) : (isShadow ? (2.0 * shadowDepth) : (0.9 * shadowDepth))
+            let baseAlpha: CGFloat = isShadow ? 0.46 : (isFold ? 0.34 : 0.09)
+            let shRgb: UInt32 = isShadow ? 0x160711 : 0x2B2118
+
+            if isFold || isShadow {
+                ctx.saveGState()
+                ctx.translateBy(x: offX * 1.15, y: offY * 1.15)
+                ctx.addPath(path)
+                ctx.setFillColor(hex(shRgb, baseAlpha * 0.36))
+                ctx.fillPath(using: .evenOdd)
+                ctx.addPath(path)
+                ctx.setStrokeColor(hex(shRgb, baseAlpha * 0.22))
+                ctx.setLineWidth(isFold ? (3.6 * shadowDepth) : (2.2 * shadowDepth))
+                ctx.strokePath()
+                ctx.restoreGState()
+            }
+
             ctx.saveGState()
-            let blur: CGFloat = isFold ? (6.4 * shadowDepth) : (isShadow ? (3.2 * shadowDepth) : (1.2 * shadowDepth))
-            let offX: CGFloat = isFold ? (2.8 * shadowDepth) : (isShadow ? (1.2 * shadowDepth) : (0.4 * shadowDepth))
-            let offY: CGFloat = isFold ? (5.2 * shadowDepth) : (isShadow ? (2.2 * shadowDepth) : (1.0 * shadowDepth))
-            let shCol = isShadow ? hex(0x160711, 0.58) : hex(0x2B2118, isFold ? 0.42 : 0.10)
-            ctx.setShadow(offset: CGSize(width: offX, height: offY), blur: blur, color: shCol)
+            ctx.translateBy(x: offX * 0.58, y: offY * 0.58)
             ctx.addPath(path)
-            ctx.setFillColor(colors.first ?? hex(0x31595D))
+            ctx.setFillColor(hex(shRgb, baseAlpha * 0.68))
             ctx.fillPath(using: .evenOdd)
             ctx.restoreGState()
         }
@@ -475,7 +502,7 @@ enum StorybookPetRenderer {
             ctx.restoreGState()
         }
 
-        // 3. Clipped mineral gradient + Xuan-paper grain texture
+        // 3. Clipped mineral gradient (Xuan-paper grain is composited once at the end of draw())
         ctx.saveGState()
         ctx.addPath(path)
         ctx.clip(using: .evenOdd)
@@ -485,11 +512,6 @@ enum StorybookPetRenderer {
         } else if let c0 = colors.first {
             ctx.setFillColor(c0)
             ctx.fill(path.boundingBoxOfPath.insetBy(dx: -8, dy: -8))
-        }
-
-        if let grain = XuanPaperTexture.sharedGrainImage {
-            ctx.setAlpha(isInk ? 0.60 : (isFold ? 0.16 : 0.22))
-            ctx.draw(grain, in: CGRect(x: 0, y: 0, width: 128, height: 128), byTiling: true)
         }
 
         // Crisp cut-paper top bevel highlight for Layered Papercut (distinct papercut relief)
@@ -1725,23 +1747,28 @@ enum StorybookPetRenderer {
             ctx.fillPath()
         }
 
-        // Compact Tiger Palm (掌似虎) + 4 Delicate Ivory-Gold Eagle Talons (爪似鹰)
-        fillOval(ctx, cx: pawPt.x, cy: pawPt.y, rx: 2.5 * s, ry: 2.1 * s, color: isFar ? pal.dark : pal.mid)
-        let clawAngles: [CGFloat] = (groundedY != nil) ? [-0.30, 0.05, 0.40, 2.75] : [-0.65, -0.15, 0.35, 1.35]
-        let clawColor = isFar ? pal.bright : pal.sun
+        // Compact Tiger Palm (掌似虎) + 5 Delicate Ivory-Gold Imperial Eagle Talons (五爪金龙 · 爪似鹰)
+        fillOval(ctx, cx: pawPt.x, cy: pawPt.y, rx: 2.7 * s, ry: 2.3 * s, color: isFar ? pal.dark : pal.mid)
+        let clawAngles: [CGFloat] = (groundedY != nil)
+            ? [-0.55, -0.20, 0.14, 0.48, 2.72]
+            : [-0.95, -0.45, 0.05, 0.55, 1.85]
+        let clawColor = pal.bright
         for ca in clawAngles {
-            let tip = CGPoint(x: pawPt.x + cos(ca) * 6.4 * s, y: pawPt.y + sin(ca) * 6.4 * s)
-            let ctrl = CGPoint(x: pawPt.x + cos(ca - 0.25) * 4.0 * s, y: pawPt.y + sin(ca - 0.25) * 4.0 * s)
+            let isRearClaw = ca > 1.2
+            let len: CGFloat = (isRearClaw ? 5.8 : 6.6) * s
+            let curveBias: CGFloat = isRearClaw ? 0.25 : -0.22
+            let tip = CGPoint(x: pawPt.x + cos(ca) * len, y: pawPt.y + sin(ca) * len)
+            let ctrl = CGPoint(x: pawPt.x + cos(ca + curveBias) * (len * 0.62), y: pawPt.y + sin(ca + curveBias) * (len * 0.62))
             let claw = CGMutablePath()
             claw.move(to: pawPt)
             claw.addQuadCurve(to: tip, control: ctrl)
             ctx.addPath(claw)
             ctx.setStrokeColor(pal.ink)
-            ctx.setLineWidth(1.7 * s)
+            ctx.setLineWidth(1.55 * s)
             ctx.strokePath()
             ctx.addPath(claw)
             ctx.setStrokeColor(clawColor)
-            ctx.setLineWidth(1.0 * s)
+            ctx.setLineWidth(0.92 * s)
             ctx.strokePath()
         }
     }

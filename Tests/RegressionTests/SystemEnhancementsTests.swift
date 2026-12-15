@@ -273,4 +273,82 @@ final class SystemEnhancementsTests: XCTestCase {
         XCTAssertEqual(asciiOnlyRules.count, 2)
         XCTAssertTrue(asciiOnlyRules.allSatisfy { $0.inputSourceID == abc.id })
     }
+
+    func testPetCursorAvoidanceFastSweepTriggersEvade() {
+        let engine = PetCursorAvoidanceEngine()
+        let screen = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let visible = CGRect(x: 0, y: 40, width: 1440, height: 830)
+        let petFrame = CGRect(x: 1200, y: 46, width: 96, height: 96)
+
+        // Simulate a fast cursor sweep heading straight toward the pet
+        let t0: TimeInterval = 1000.0
+        engine.recordCursorSample(point: CGPoint(x: 820, y: 94), timestamp: t0, screenFrame: screen)
+        engine.recordCursorSample(point: CGPoint(x: 960, y: 94), timestamp: t0 + 0.15, screenFrame: screen)
+        engine.recordCursorSample(point: CGPoint(x: 1110, y: 94), timestamp: t0 + 0.30, screenFrame: screen)
+
+        let eval = engine.evaluateAvoidance(
+            petFrame: petFrame,
+            currentEdge: .bottom,
+            visibleFrame: visible,
+            screenFrame: screen,
+            now: t0 + 0.32,
+            isPinnedInterior: false
+        )
+
+        if case .evade(let targetOrigin, _, _) = eval.action {
+            let oldDist = hypot(petFrame.midX - 1110, petFrame.midY - 94)
+            let newDist = hypot((targetOrigin.x + petFrame.width * 0.5) - 1110, (targetOrigin.y + petFrame.height * 0.5) - 94)
+            XCTAssertGreaterThan(newDist, oldDist)
+        } else {
+            XCTFail("Expected fast cursor sweep toward pet to trigger perimeter evasion, got \(eval.action)")
+        }
+    }
+
+    func testPetCursorAvoidanceSlowHoverDoesNotFlee() {
+        let engine = PetCursorAvoidanceEngine()
+        let screen = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let visible = CGRect(x: 0, y: 40, width: 1440, height: 830)
+        let petFrame = CGRect(x: 1200, y: 46, width: 96, height: 96)
+
+        // Simulate deliberate slow hover directly over the pet (user wants to pet/drag/right-click)
+        let t0: TimeInterval = 2000.0
+        engine.recordCursorSample(point: CGPoint(x: 1244, y: 92), timestamp: t0, screenFrame: screen)
+        engine.recordCursorSample(point: CGPoint(x: 1246, y: 93), timestamp: t0 + 0.15, screenFrame: screen)
+        engine.recordCursorSample(point: CGPoint(x: 1248, y: 94), timestamp: t0 + 0.30, screenFrame: screen)
+
+        let eval = engine.evaluateAvoidance(
+            petFrame: petFrame,
+            currentEdge: .bottom,
+            visibleFrame: visible,
+            screenFrame: screen,
+            now: t0 + 0.35,
+            isPinnedInterior: false
+        )
+
+        XCTAssertEqual(eval.action, .none)
+    }
+
+    func testPetCursorAvoidanceHeatmapSteersCandidatesAway() {
+        let engine = PetCursorAvoidanceEngine()
+        let screen = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let petSize = CGSize(width: 96, height: 96)
+        let t0: TimeInterval = 3000.0
+
+        // Concentrate clicks and cursor activity in the bottom-right corner
+        for i in 0..<12 {
+            let ts = t0 + Double(i) * 0.2
+            let pt = CGPoint(x: 1320, y: 80)
+            engine.recordCursorSample(point: pt, timestamp: ts, screenFrame: screen)
+            engine.recordClickOrScroll(point: pt, timestamp: ts, screenFrame: screen, isClick: true)
+        }
+
+        let hotOrigin = CGPoint(x: 1280, y: 46)
+        let coolOrigin = CGPoint(x: 40, y: 760)
+        let now = t0 + 3.0
+
+        let hotScore = engine.scorePerimeterCandidate(origin: hotOrigin, petSize: petSize, screenFrame: screen, now: now)
+        let coolScore = engine.scorePerimeterCandidate(origin: coolOrigin, petSize: petSize, screenFrame: screen, now: now)
+
+        XCTAssertLessThan(coolScore, hotScore)
+    }
 }
