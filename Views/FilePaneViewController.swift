@@ -1930,7 +1930,9 @@ final class FilePaneViewController: NSViewController,
             }.reduce(0, +)
         }
         do {
-            try FileOperations.moveToTrash(urls: items.map { $0.url })
+            let urls = items.map { $0.url }
+            let preResolvedPaths = DirectorySpaceReport.canonicalRemovalPaths(for: urls)
+            try FileOperations.moveToTrash(urls: urls)
             reloadFilesFromDisk()
             let freeText = VolumeCapacityInfo.read(for: currentDirectory)?.shortFreeText
                 ?? FileOperations.availableDiskSpaceString(for: currentDirectory)
@@ -1943,7 +1945,7 @@ final class FilePaneViewController: NSViewController,
             )
             showStatusToast(feedback)
             if browsingMode == .space || spaceAnalysis.report != nil {
-                spaceAnalysis.recordTrashFeedback(feedback)
+                spaceAnalysis.recordTrashFeedback(feedback, removedURLs: urls, preResolvedPaths: preResolvedPaths)
             }
         } catch {
             showErrorAlert(title: L("移到废纸篓失败", "Couldn’t Move to Trash"), error: error)

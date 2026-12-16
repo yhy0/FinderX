@@ -131,9 +131,14 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         DirectorySpaceReport.Category.allCases.map(\.title)
     }
 
+    private static var childrenKindFilterTitles: [String] {
+        [L("全部", "All"), L("仅目录", "Folders"), L("仅文件", "Files")]
+    }
+
     // Primary section bar + Space Analysis sub-category bar + filter
     private let primaryModeBar = SpaceCategoryPillBar(titles: SpaceCleanupTabViewController.primarySectionTitles)
     private let categoryBar = SpaceCategoryPillBar(titles: SpaceCleanupTabViewController.spaceSubCategoryTitles)
+    private let childrenKindFilterBar = SpaceCategoryPillBar(titles: SpaceCleanupTabViewController.childrenKindFilterTitles)
     private let subModeRow = NSStackView()
     private let filterField = FinderSearchField(style: .compact)
     private let reasonBanner = NSTextField(wrappingLabelWithString: "")
@@ -171,6 +176,10 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
     private let revealButton = SpacePillButton(tone: .subtle)
     private let trashCheckedButton = SpacePillButton(tone: .destructive)
 
+    private enum ChildrenKindFilter: Int {
+        case all = 0, foldersOnly = 1, filesOnly = 2
+    }
+
     private enum BuildStatusFilter {
         case all, idleOnly, activeOnly
     }
@@ -183,6 +192,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
     private var checkedURLs: Set<URL> = []
     private var maximumBytes: Int64 = 1
     private var filterText = ""
+    private var childrenKindFilter: ChildrenKindFilter = .all
     private var buildStatusFilter: BuildStatusFilter = .all
     private var tableSortMode: TableSortMode = .sizeDesc
 
@@ -609,10 +619,16 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         categoryBar.onSelect = { [weak self] _ in
             self?.categoryChanged()
         }
+        childrenKindFilterBar.onSelect = { [weak self] idx in
+            guard let self else { return }
+            self.childrenKindFilter = ChildrenKindFilter(rawValue: idx) ?? .all
+            self.refreshUI()
+        }
         let subSpacer = NSView()
         subSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
         subModeRow.addArrangedSubview(categoryBar)
         subModeRow.addArrangedSubview(subSpacer)
+        subModeRow.addArrangedSubview(childrenKindFilterBar)
         subModeRow.orientation = .horizontal
         subModeRow.alignment = .centerY
         subModeRow.spacing = 10
@@ -1304,8 +1320,31 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         if !showSpaceContent { return }
 
         // Entries & columns (preserve user selection across live streaming refreshes)
+        childrenKindFilterBar.isHidden = (category != .children)
         let previousSelection = Set(selectedSpaceEntries.map { $0.url.standardizedFileURL })
-        var ranked = spaceAnalysis.report?.ranking(category).entries ?? []
+        var ranked: [DirectorySpaceReport.Entry]
+        if category == .children, let report = spaceAnalysis.report {
+            let base = report.ranking(.children).entries
+            switch childrenKindFilter {
+            case .all:
+                if report.directFiles.isEmpty {
+                    ranked = base
+                } else {
+                    var seen = Set(base.map { $0.url.standardizedFileURL.path })
+                    var merged = base
+                    for file in report.directFiles where seen.insert(file.url.standardizedFileURL.path).inserted {
+                        merged.append(file)
+                    }
+                    ranked = merged
+                }
+            case .foldersOnly:
+                ranked = base.filter { $0.isDirectory }
+            case .filesOnly:
+                ranked = report.directFiles.isEmpty ? base.filter { !$0.isDirectory } : report.directFiles
+            }
+        } else {
+            ranked = spaceAnalysis.report?.ranking(category).entries ?? []
+        }
         if !filterText.isEmpty {
             ranked = ranked.filter { $0.url.path.localizedCaseInsensitiveContains(filterText) }
         }
@@ -1418,7 +1457,16 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
             }
         } else {
             if actionEntries.isEmpty {
-                cleanupSummaryLabel.stringValue = L("共 \(entries.count) 项 · 单击选中可定位或移入废纸篓", "\(entries.count) items · Select to reveal or move to Trash")
+                if category == .children {
+                    let dirCount = entries.filter(\.isDirectory).count
+                    let fileCount = entries.count - dirCount
+                    cleanupSummaryLabel.stringValue = L(
+                        "共 \(entries.count) 项（\(dirCount) 个目录 · \(fileCount) 个文件）· 单击选中可定位或移入废纸篓",
+                        "\(entries.count) items (\(dirCount) folders · \(fileCount) files) · Select to reveal or move to Trash"
+                    )
+                } else {
+                    cleanupSummaryLabel.stringValue = L("共 \(entries.count) 项 · 单击选中可定位或移入废纸篓", "\(entries.count) items · Select to reveal or move to Trash")
+                }
             } else {
                 cleanupSummaryLabel.stringValue = L(
                     "已选中 \(actionEntries.count) 项 · \(FileItem.formattedSize(totalBytes))",
@@ -1677,6 +1725,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
     private func performMoveEntriesToTrash(items: [FileItem], estimatedBytes: Int64) {
         do {
             let urls = items.map(\.url)
+            let preResolvedPaths = DirectorySpaceReport.canonicalRemovalPaths(for: urls)
             try FileOperations.moveToTrash(urls: urls)
             checkedURLs.subtract(urls.map(\.standardizedFileURL))
             let freeText = VolumeCapacityInfo.read(for: currentDirectory)?.shortFreeText
@@ -1686,7 +1735,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
                 "已移到废纸篓：\(items.count) 项\(sizePart) · 当前卷 \(freeText)",
                 "Moved \(items.count) item(s) to Trash\(sizePart) · Volume \(freeText)"
             )
-            spaceAnalysis.recordTrashFeedback(feedback, removedURLs: urls)
+            spaceAnalysis.recordTrashFeedback(feedback, removedURLs: urls, preResolvedPaths: preResolvedPaths)
             refreshUI()
         } catch {
             AlertPresenter.showError(title: L("移到废纸篓失败", "Couldn’t Move to Trash"), error: error, in: view.window)
@@ -1778,6 +1827,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
     @objc private func settingsDidChange() {
         primaryModeBar.updateTitles(Self.primarySectionTitles)
         categoryBar.updateTitles(Self.spaceSubCategoryTitles)
+        childrenKindFilterBar.updateTitles(Self.childrenKindFilterTitles)
         tableView.rowHeight = max(28, AppSettings.shared.listRowHeight + 2)
         junkCleanupView?.syncRowHeight()
         appUninstallerView?.syncRowHeight()

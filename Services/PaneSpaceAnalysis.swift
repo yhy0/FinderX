@@ -19,17 +19,25 @@ final class PaneSpaceAnalysis {
         let target = directory.standardizedFileURL
         if !forceRescan, let tree = cachedTree, tree.contains(target) {
             // Target is inside the active or completed scan tree: switch viewed folder live WITHOUT restarting scan!
-            self.directory = target
-            self.lastTrashFeedback = nil
             if let subReport = tree.report(for: target, captureIdentity: true) {
+                self.directory = target
+                self.lastTrashFeedback = nil
                 self.report = subReport
-            } else {
+                onChange?()
+                return
+            }
+            if isScanning {
+                self.directory = target
+                self.lastTrashFeedback = nil
                 var pending = DirectorySpaceReport(root: target)
                 pending.state = .partial
                 pending.treeIndex = tree
                 self.report = pending
+                onChange?()
+                return
             }
-            onChange?()
+            // Completed scan did not index this deep/package subfolder: scan it on demand so folders & files appear.
+            scan(target)
             return
         }
         if forceRescan {
@@ -101,13 +109,21 @@ final class PaneSpaceAnalysis {
         })
     }
 
-    func recordTrashFeedback(_ message: String, removedURLs: [URL] = []) {
+    func recordTrashFeedback(_ message: String, removedURLs: [URL] = [], preResolvedPaths: Set<String> = []) {
         lastTrashFeedback = message
-        if !removedURLs.isEmpty, let tree = cachedTree {
-            tree.removeTrashed(urls: removedURLs)
-            if let viewed = self.directory, let updated = tree.report(for: viewed, captureIdentity: true) {
-                self.report = updated
+        if !removedURLs.isEmpty || !preResolvedPaths.isEmpty {
+            let removedPaths = preResolvedPaths.union(DirectorySpaceReport.canonicalRemovalPaths(for: removedURLs))
+            if let tree = cachedTree {
+                tree.removeTrashed(urls: removedURLs, preResolvedPaths: removedPaths)
+                if let viewed = self.directory, let updated = tree.report(for: viewed, captureIdentity: true) {
+                    self.report = updated
+                } else {
+                    self.report?.removeTrashed(paths: removedPaths)
+                }
+            } else {
+                self.report?.removeTrashed(paths: removedPaths)
             }
+            stale = false
         } else {
             stale = true
         }
