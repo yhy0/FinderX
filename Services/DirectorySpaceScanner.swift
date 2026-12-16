@@ -66,7 +66,7 @@ struct DirectorySpaceReport {
 
         var title: String {
             switch self {
-            case .children: return L("目录排行", "Directory Breakdown")
+            case .children: return L("文件与目录", "Files & Folders")
             case .largeFiles: return L("大文件", "Largest Files")
             case .oldDownloads: return L("旧下载", "Older Downloads")
             case .installers: return L("旧安装包", "Older Installers")
@@ -209,6 +209,17 @@ struct DirectorySpaceReport {
                 }
             }
         }
+
+        mutating func removeEntries(matching removedPaths: Set<String>) {
+            guard !removedPaths.isEmpty else { return }
+            let before = entries.count
+            entries.removeAll { DirectorySpaceReport.matchesRemoved($0.url, removedPaths: removedPaths) }
+            let delta = before - entries.count
+            if delta > 0 {
+                count = max(0, count - delta)
+                thresholdBytes = entries.count >= Self.maximumRows ? (entries.last?.bytes ?? 0) : 0
+            }
+        }
     }
 
     let root: URL
@@ -218,6 +229,7 @@ struct DirectorySpaceReport {
     var errors = 0
     var state: State = .complete
     var rankings: [Category: Ranking] = [:]
+    var directFiles: [Entry] = []
     var treeIndex: SpaceSubtreeIndex? = nil
 
     var sizeText: String {
@@ -227,6 +239,50 @@ struct DirectorySpaceReport {
     }
 
     func ranking(_ category: Category) -> Ranking { rankings[category] ?? Ranking() }
+
+    static func canonicalRemovalPaths(for urls: [URL]) -> Set<String> {
+        var paths = Set<String>()
+        paths.reserveCapacity(urls.count * 2)
+        for url in urls {
+            paths.insert(url.standardizedFileURL.path)
+            paths.insert(url.resolvingSymlinksInPath().standardizedFileURL.path)
+        }
+        return paths
+    }
+
+    static func matchesRemoved(_ url: URL, removedPaths: Set<String>) -> Bool {
+        guard !removedPaths.isEmpty else { return false }
+        let stdPath = url.standardizedFileURL.path
+        let resolvedPath = url.resolvingSymlinksInPath().standardizedFileURL.path
+        for removed in removedPaths {
+            let prefix = removed == "/" ? "/" : removed + "/"
+            if stdPath == removed || stdPath.hasPrefix(prefix) || resolvedPath == removed || resolvedPath.hasPrefix(prefix) {
+                return true
+            }
+        }
+        return false
+    }
+
+    mutating func removeTrashed(paths removedPaths: Set<String>) {
+        guard !removedPaths.isEmpty else { return }
+        var removedBytes: Int64 = 0
+        var seenRemoved = Set<String>()
+        for category in Category.allCases {
+            if let existing = rankings[category] {
+                for entry in existing.entries where Self.matchesRemoved(entry.url, removedPaths: removedPaths) {
+                    let key = entry.url.standardizedFileURL.path
+                    if seenRemoved.insert(key).inserted {
+                        removedBytes += max(0, entry.bytes ?? 0)
+                    }
+                }
+            }
+            rankings[category]?.removeEntries(matching: removedPaths)
+        }
+        directFiles.removeAll { Self.matchesRemoved($0.url, removedPaths: removedPaths) }
+        if removedBytes > 0 {
+            bytes = max(0, bytes - removedBytes)
+        }
+    }
 
     var summary: String {
         if state == .unavailable { return L("此目录无法读取", "This folder could not be read") }
@@ -244,7 +300,7 @@ struct DirectorySpaceReport {
 /// Caps indexed depth and node count to keep memory footprint tiny even across millions of files,
 /// while still aggregating exact byte/file totals into the nearest indexed ancestor.
 final class SpaceSubtreeIndex: @unchecked Sendable {
-    static let maxIndexedDepth = 6
+    static let maxIndexedDepth = 10
     static let maxIndexedNodes = 120_000
 
     private struct CompactNode {
@@ -270,6 +326,7 @@ final class SpaceSubtreeIndex: @unchecked Sendable {
     private var rootOldDownloads: [DirectorySpaceReport.Entry] = []
     private var rootInstallers: [DirectorySpaceReport.Entry] = []
     private var rootBuildProducts: [DirectorySpaceReport.Entry] = []
+    private var trashedPaths: Set<String> = []
 
     init(rootPath: String) {
         self.rootPath = rootPath
@@ -407,10 +464,18 @@ final class SpaceSubtreeIndex: @unchecked Sendable {
         buildProducts: [DirectorySpaceReport.Entry]
     ) {
         lock.lock()
-        self.rootLargeFiles = largeFiles
-        self.rootOldDownloads = oldDownloads
-        self.rootInstallers = installers
-        self.rootBuildProducts = buildProducts
+        if trashedPaths.isEmpty {
+            self.rootLargeFiles = largeFiles
+            self.rootOldDownloads = oldDownloads
+            self.rootInstallers = installers
+            self.rootBuildProducts = buildProducts
+        } else {
+            let trashed = self.trashedPaths
+            self.rootLargeFiles = largeFiles.filter { !DirectorySpaceReport.matchesRemoved($0.url, removedPaths: trashed) }
+            self.rootOldDownloads = oldDownloads.filter { !DirectorySpaceReport.matchesRemoved($0.url, removedPaths: trashed) }
+            self.rootInstallers = installers.filter { !DirectorySpaceReport.matchesRemoved($0.url, removedPaths: trashed) }
+            self.rootBuildProducts = buildProducts.filter { !DirectorySpaceReport.matchesRemoved($0.url, removedPaths: trashed) }
+        }
         lock.unlock()
     }
 
@@ -422,10 +487,18 @@ final class SpaceSubtreeIndex: @unchecked Sendable {
         buildProducts: [DirectorySpaceReport.Entry]
     ) {
         lock.lock()
-        self.rootLargeFiles = largeFiles
-        self.rootOldDownloads = oldDownloads
-        self.rootInstallers = installers
-        self.rootBuildProducts = buildProducts
+        if trashedPaths.isEmpty {
+            self.rootLargeFiles = largeFiles
+            self.rootOldDownloads = oldDownloads
+            self.rootInstallers = installers
+            self.rootBuildProducts = buildProducts
+        } else {
+            let trashed = self.trashedPaths
+            self.rootLargeFiles = largeFiles.filter { !DirectorySpaceReport.matchesRemoved($0.url, removedPaths: trashed) }
+            self.rootOldDownloads = oldDownloads.filter { !DirectorySpaceReport.matchesRemoved($0.url, removedPaths: trashed) }
+            self.rootInstallers = installers.filter { !DirectorySpaceReport.matchesRemoved($0.url, removedPaths: trashed) }
+            self.rootBuildProducts = buildProducts.filter { !DirectorySpaceReport.matchesRemoved($0.url, removedPaths: trashed) }
+        }
         for i in nodes.indices where !nodes[i].isDeleted && nodes[i].state == .partial {
             nodes[i].state = nodes[i].errors > 0 ? .partial : .complete
         }
@@ -435,18 +508,28 @@ final class SpaceSubtreeIndex: @unchecked Sendable {
         lock.unlock()
     }
 
+    func currentTrashedPaths() -> Set<String> {
+        lock.lock()
+        let snapshot = trashedPaths
+        lock.unlock()
+        return snapshot
+    }
+
     /// Removes trashed URLs in-place from the cached tree and subtracts their size from all ancestors
     /// so the user can keep browsing and cleaning without triggering a full rescan.
-    func removeTrashed(urls: [URL]) {
-        guard !urls.isEmpty else { return }
-        let removedPaths = Set(urls.map { $0.resolvingSymlinksInPath().standardizedFileURL.path })
+    func removeTrashed(urls: [URL], preResolvedPaths: Set<String> = []) {
+        guard !urls.isEmpty || !preResolvedPaths.isEmpty else { return }
+        let removedPaths = preResolvedPaths.union(DirectorySpaceReport.canonicalRemovalPaths(for: urls))
         lock.lock()
+        trashedPaths.formUnion(removedPaths)
+        var deductedPaths = Set<String>()
         for path in removedPaths {
             var deltaBytes: Int64 = 0
             var deltaFiles = 0
             var startParentIndex: Int32 = -1
 
             if let removedIdx = pathToIndex.removeValue(forKey: path) {
+                deductedPaths.insert(path)
                 deltaBytes = nodes[Int(removedIdx)].bytes
                 deltaFiles = Int(nodes[Int(removedIdx)].files)
                 startParentIndex = nodes[Int(removedIdx)].parentIndex
@@ -459,14 +542,28 @@ final class SpaceSubtreeIndex: @unchecked Sendable {
                     }
                 }
             } else {
-                let parentPath = (path as NSString).deletingLastPathComponent
-                if let parentIdx = pathToIndex[parentPath] {
-                    startParentIndex = parentIdx
-                    deltaFiles = 1
-                    if let match = rootLargeFiles.first(where: { $0.url.resolvingSymlinksInPath().standardizedFileURL.path == path })
-                        ?? rootOldDownloads.first(where: { $0.url.resolvingSymlinksInPath().standardizedFileURL.path == path })
-                        ?? rootInstallers.first(where: { $0.url.resolvingSymlinksInPath().standardizedFileURL.path == path }) {
-                        deltaBytes = match.bytes ?? 0
+                // Walk up to the nearest indexed ancestor so deep files (> maxIndexedDepth) still deduct size.
+                var cursorPath = (path as NSString).deletingLastPathComponent
+                var foundParentIdx: Int32 = -1
+                while !cursorPath.isEmpty {
+                    if let parentIdx = pathToIndex[cursorPath] {
+                        foundParentIdx = parentIdx
+                        break
+                    }
+                    let nextParent = (cursorPath as NSString).deletingLastPathComponent
+                    if nextParent == cursorPath { break }
+                    cursorPath = nextParent
+                }
+                if foundParentIdx >= 0 {
+                    let match = rootLargeFiles.first(where: { DirectorySpaceReport.matchesRemoved($0.url, removedPaths: [path]) })
+                        ?? rootOldDownloads.first(where: { DirectorySpaceReport.matchesRemoved($0.url, removedPaths: [path]) })
+                        ?? rootInstallers.first(where: { DirectorySpaceReport.matchesRemoved($0.url, removedPaths: [path]) })
+                        ?? rootBuildProducts.first(where: { DirectorySpaceReport.matchesRemoved($0.url, removedPaths: [path]) })
+                    let canonicalKey = match?.url.standardizedFileURL.path ?? path
+                    if deductedPaths.insert(canonicalKey).inserted {
+                        startParentIndex = foundParentIdx
+                        deltaFiles = 1
+                        deltaBytes = match?.bytes ?? 0
                     }
                 }
             }
@@ -480,17 +577,11 @@ final class SpaceSubtreeIndex: @unchecked Sendable {
                 }
             }
         }
-        func isNotRemoved(_ entry: DirectorySpaceReport.Entry) -> Bool {
-            let p = entry.url.resolvingSymlinksInPath().standardizedFileURL.path
-            for removed in removedPaths {
-                if p == removed || p.hasPrefix(removed == "/" ? "/" : removed + "/") { return false }
-            }
-            return true
-        }
-        rootLargeFiles.removeAll { !isNotRemoved($0) }
-        rootOldDownloads.removeAll { !isNotRemoved($0) }
-        rootInstallers.removeAll { !isNotRemoved($0) }
-        rootBuildProducts.removeAll { !isNotRemoved($0) }
+        let allTrashed = self.trashedPaths
+        rootLargeFiles.removeAll { DirectorySpaceReport.matchesRemoved($0.url, removedPaths: allTrashed) }
+        rootOldDownloads.removeAll { DirectorySpaceReport.matchesRemoved($0.url, removedPaths: allTrashed) }
+        rootInstallers.removeAll { DirectorySpaceReport.matchesRemoved($0.url, removedPaths: allTrashed) }
+        rootBuildProducts.removeAll { DirectorySpaceReport.matchesRemoved($0.url, removedPaths: allTrashed) }
         lock.unlock()
     }
 
@@ -523,6 +614,7 @@ final class SpaceSubtreeIndex: @unchecked Sendable {
         let oldDlSnapshot = rootOldDownloads
         let instSnapshot = rootInstallers
         let buildsSnapshot = rootBuildProducts
+        let trashedSnapshot = trashedPaths
         lock.unlock()
 
         var report = DirectorySpaceReport(root: targetURL.standardizedFileURL)
@@ -534,11 +626,16 @@ final class SpaceSubtreeIndex: @unchecked Sendable {
         report.treeIndex = self
 
         let directFiles = Self.readDirectRegularFiles(in: canonicalPath, captureIdentity: captureIdentity)
+            .filter { !DirectorySpaceReport.matchesRemoved($0.url, removedPaths: trashedSnapshot) }
+        report.directFiles = directFiles.sorted { ($0.bytes ?? -1) > ($1.bytes ?? -1) }
+
         var childrenRanking = DirectorySpaceReport.Ranking()
         for child in childDirs {
             let childPath = canonicalPath == "/" ? "/" + child.name : canonicalPath + "/" + child.name
+            let childURL = URL(fileURLWithPath: childPath)
+            if DirectorySpaceReport.matchesRemoved(childURL, removedPaths: trashedSnapshot) { continue }
             childrenRanking.append(DirectorySpaceReport.Entry(
-                url: URL(fileURLWithPath: childPath),
+                url: childURL,
                 isDirectory: true,
                 isPackage: child.isPackage,
                 modified: Date(timeIntervalSince1970: TimeInterval(child.modifiedSec)),
@@ -556,7 +653,8 @@ final class SpaceSubtreeIndex: @unchecked Sendable {
         let prefix = canonicalPath == "/" ? "/" : canonicalPath + "/"
         func isInside(_ entry: DirectorySpaceReport.Entry) -> Bool {
             let p = entry.url.path
-            return p != canonicalPath && p.hasPrefix(prefix)
+            guard p != canonicalPath && p.hasPrefix(prefix) else { return false }
+            return !DirectorySpaceReport.matchesRemoved(entry.url, removedPaths: trashedSnapshot)
         }
 
         var large = DirectorySpaceReport.Ranking()
@@ -1153,6 +1251,9 @@ enum DirectorySpaceScanner {
         let limited = rootLimited || accumulator.isLimited
         report.state = (report.errors > 0 || limited || control.isCancelled) ? .partial : .complete
         if detailed {
+            report.directFiles = staticTopEntries
+                .filter { !$0.isDirectory && $0.state != .unavailable }
+                .sorted { ($0.bytes ?? -1) > ($1.bytes ?? -1) }
             for category in DirectorySpaceReport.Category.allCases {
                 report.rankings[category]?.finish(captureIdentity: true)
             }
@@ -1164,6 +1265,10 @@ enum DirectorySpaceScanner {
                     installers: report.ranking(.installers).entries,
                     buildProducts: report.ranking(.buildProducts).entries
                 )
+                let trashed = liveTree.currentTrashedPaths()
+                if !trashed.isEmpty {
+                    report.removeTrashed(paths: trashed)
+                }
                 report.treeIndex = liveTree
             }
         }

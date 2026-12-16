@@ -104,6 +104,59 @@ final class DirectorySpaceScannerTests: XCTestCase {
         }
     }
 
+    func testRemoveTrashedPersistsAcrossLiveUpdatesAndRemovesFromAllRankings() throws {
+        try withFixture { root in
+            let downloads = root.appendingPathComponent("Downloads", isDirectory: true)
+            try FileManager.default.createDirectory(at: downloads, withIntermediateDirectories: true)
+            let oldInstaller = downloads.appendingPathComponent("LegacyInstaller.dmg")
+            let keptFile = downloads.appendingPathComponent("KeepMe.bin")
+            try file(at: oldInstaller, bytes: 64 * 1024, age: 120)
+            try file(at: keptFile, bytes: 16 * 1024, age: 120)
+
+            let report = DirectorySpaceScanner.scan(root, downloads: downloads)
+            let tree = try XCTUnwrap(report.treeIndex)
+            XCTAssertTrue(report.ranking(.largeFiles).entries.contains(where: { $0.url.lastPathComponent == "LegacyInstaller.dmg" }))
+            XCTAssertTrue(report.ranking(.oldDownloads).entries.contains(where: { $0.url.lastPathComponent == "LegacyInstaller.dmg" }))
+            XCTAssertTrue(report.ranking(.installers).entries.contains(where: { $0.url.lastPathComponent == "LegacyInstaller.dmg" }))
+
+            let preResolved = DirectorySpaceReport.canonicalRemovalPaths(for: [oldInstaller])
+            try FileManager.default.removeItem(at: oldInstaller)
+            tree.removeTrashed(urls: [oldInstaller], preResolvedPaths: preResolved)
+
+            // Simulate a late live-ranking snapshot carrying stale pre-trash entries.
+            tree.updateLiveRankings(
+                largeFiles: report.ranking(.largeFiles).entries,
+                oldDownloads: report.ranking(.oldDownloads).entries,
+                installers: report.ranking(.installers).entries,
+                buildProducts: report.ranking(.buildProducts).entries
+            )
+
+            let updated = try XCTUnwrap(tree.report(for: root, captureIdentity: true))
+            XCTAssertFalse(updated.ranking(.largeFiles).entries.contains(where: { $0.url.lastPathComponent == "LegacyInstaller.dmg" }))
+            XCTAssertFalse(updated.ranking(.oldDownloads).entries.contains(where: { $0.url.lastPathComponent == "LegacyInstaller.dmg" }))
+            XCTAssertFalse(updated.ranking(.installers).entries.contains(where: { $0.url.lastPathComponent == "LegacyInstaller.dmg" }))
+            XCTAssertTrue(updated.ranking(.largeFiles).entries.contains(where: { $0.url.lastPathComponent == "KeepMe.bin" }))
+        }
+    }
+
+    func testDirectFilesArePreservedInRootAndSubtreeReports() throws {
+        try withFixture { root in
+            let sub = root.appendingPathComponent("Subfolder", isDirectory: true)
+            try FileManager.default.createDirectory(at: sub, withIntermediateDirectories: true)
+            let rootFile = root.appendingPathComponent("notes.txt")
+            let subFile = sub.appendingPathComponent("video.mp4")
+            try file(at: rootFile, bytes: 4096)
+            try file(at: subFile, bytes: 32 * 1024)
+
+            let report = DirectorySpaceScanner.scan(root)
+            XCTAssertEqual(report.directFiles.map(\.url.lastPathComponent), ["notes.txt"])
+            let tree = try XCTUnwrap(report.treeIndex)
+            let subReport = try XCTUnwrap(tree.report(for: sub, captureIdentity: true))
+            XCTAssertEqual(subReport.directFiles.map(\.url.lastPathComponent), ["video.mp4"])
+            XCTAssertTrue(subReport.ranking(.children).entries.contains(where: { !$0.isDirectory && $0.url.lastPathComponent == "video.mp4" }))
+        }
+    }
+
     private func file(at url: URL, bytes: Int, age: Double = 0) throws {
         try Data(repeating: 51, count: bytes).write(to: url)
         try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -age * 86_400)], ofItemAtPath: url.path)
