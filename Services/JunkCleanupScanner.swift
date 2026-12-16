@@ -40,7 +40,7 @@ enum JunkCategory: String, CaseIterable, Hashable, Sendable {
         case .projectArtifacts:
             return L("扫描各代码仓库的 node_modules、target、build、dist、.venv 等构建产物（默认不勾选，请按需挑选）", "Scans code repositories for node_modules, target, build, dist, .venv, and build artifacts (unchecked by default)")
         case .aiToolCaches:
-            return L("Claude Code / Codex / Cursor 等客户端缓存、旧 CLI 版本与日志（严格保护记忆、技能与配置）", "Client caches, old CLI versions & logs (memories, skills, and configs protected)")
+            return L("Claude Code / Codex / Cursor / Gemini 等客户端缓存、旧 CLI 版本、日志与 Gemini 任务备份快照（严格保护记忆、技能与配置）", "Claude Code, Codex, Cursor & Gemini client caches, old CLI versions, logs, and Gemini task backup snapshots (memories, skills, and configs protected)")
         case .largeCaches:
             return L("Hugging Face / Ollama / LM Studio / ModelScope / PyTorch 模型缓存与 iOS 模拟器（可展开按模型单独勾选）", "Hugging Face, Ollama, LM Studio, ModelScope, PyTorch models & iOS Simulators (expandable per model)")
         case .trashAndInstallers:
@@ -83,6 +83,8 @@ enum JunkItemTagStyle: Equatable, Hashable, Sendable {
     case dataset
     case modelOther
     case simulator
+    case active
+    case idle
     case info
 
     var color: NSColor {
@@ -95,6 +97,8 @@ enum JunkItemTagStyle: Equatable, Hashable, Sendable {
         case .dataset: return .systemBlue
         case .modelOther: return .secondaryLabelColor
         case .simulator: return .systemCyan
+        case .active: return .systemOrange
+        case .idle: return .systemTeal
         case .info: return .secondaryLabelColor
         }
     }
@@ -478,7 +482,11 @@ enum JunkCleanupScanner {
         "/pypoetry/virtualenvs",
         "/ms-playwright",
         "/puppeteer",
-        "/camoufox"
+        "/camoufox",
+        "/.gemini/skills",
+        "/.gemini/settings",
+        "/.gemini/memories",
+        "/.gemini/antigravity"
     ]
 
     /// Mole `MOLE_PURGE_TARGETS` — project build/dependency artifact directory names.
@@ -1175,6 +1183,32 @@ enum JunkCleanupScanner {
             }
         }
 
+        // Gemini Task/Remy mode snapshots: ~/.gemini/tasks/<taskID>/backup.
+        // Only Gemini uses this layout. Each backup/ is a regenerable snapshot copy of
+        // user folders (often tens of GB); the sibling workspace/ may hold task output and
+        // is never offered. These are always review-only, unchecked, and move to Trash.
+        let geminiNowSec = Int(Date().timeIntervalSince1970)
+        for candidate in discoverGeminiTaskBackups(home: home) {
+            let presentation = geminiTaskBackupPresentation(
+                activitySec: candidate.activitySec,
+                nowSec: geminiNowSec,
+                backedUpTargets: candidate.backedUpTargets
+            )
+            appendSpec(CandidateSpec(
+                category: .aiToolCaches,
+                name: L("Gemini 任务备份 · \(candidate.taskID)", "Gemini Task Backup · \(candidate.taskID)"),
+                detail: presentation.detail,
+                path: candidate.backupPath,
+                safety: .review,
+                defaultSelected: false,
+                emptiesContentsDirectly: false,
+                minimumBytes: 64 * 1024,
+                runningGuardTokens: [],
+                tagText: presentation.tagText,
+                tagStyle: presentation.tagStyle
+            ))
+        }
+
         // Stale leaked automation browser temp profiles (> 2 hours old in NSTemporaryDirectory)
         let tmpRoot = NSTemporaryDirectory()
         let automationPrefixes = [
@@ -1524,11 +1558,11 @@ enum JunkCleanupScanner {
                 let whenText = daysAgo == 0 ? L("今天", "today") : L("\(daysAgo) 天前", "\(daysAgo)d ago")
                 detail = L("近期活跃（\(whenText)）· 清理后需重新构建", "Active (\(whenText)) · rebuild required")
                 tagText = L("活跃", "Active")
-                tagStyle = .audio
+                tagStyle = .active
             } else {
                 detail = L("闲置 \(daysAgo) 天 · 项目构建产物，可重新构建", "Idle \(daysAgo)d · rebuildable project artifact")
                 tagText = L("闲置 \(daysAgo) 天", "Idle \(daysAgo)d")
-                tagStyle = .embedding
+                tagStyle = .idle
             }
 
             results.append(CandidateSpec(
@@ -3109,7 +3143,168 @@ enum JunkCleanupScanner {
         return stale
     }
 
-    private static func isProtectedPath(_ path: String) -> Bool {
+    // MARK: - Gemini Task Backup Discovery (Gemini-only layout)
+
+    struct GeminiTaskBackupCandidate {
+        let taskID: String
+        let backupPath: String
+        let activitySec: Int
+        let backedUpTargets: [String]
+    }
+
+    /// Finds Gemini Task-mode snapshots at `~/.gemini/tasks/<taskID>/backup`.
+    /// Gemini is the only app that creates this layout. The sibling `workspace/` is
+    /// deliberately ignored (it can contain task output), and symlinked backups or paths
+    /// resolving outside `~/.gemini/tasks` are rejected. `activitySec` is the latest
+    /// mtime across the backup subtree, sibling workspace subtree, and task directory.
+    static func discoverGeminiTaskBackups(
+        home: String = FileManager.default.homeDirectoryForCurrentUser.path
+    ) -> [GeminiTaskBackupCandidate] {
+        let tasksRoot = "\(home)/.gemini/tasks"
+        var rootSt = stat()
+        guard lstat(tasksRoot, &rootSt) == 0, (rootSt.st_mode & S_IFMT) == S_IFDIR else { return [] }
+        let rootReal = URL(fileURLWithPath: tasksRoot).resolvingSymlinksInPath().standardizedFileURL.path
+
+        var results: [GeminiTaskBackupCandidate] = []
+        for entry in listImmediateChildEntries(at: tasksRoot) {
+            guard entry.isDirectory, !entry.isSymlink else { continue }
+            let taskDir = "\(tasksRoot)/\(entry.name)"
+            let backupPath = "\(taskDir)/backup"
+            var backupSt = stat()
+            guard lstat(backupPath, &backupSt) == 0, (backupSt.st_mode & S_IFMT) == S_IFDIR else { continue }
+            // Reject a symlinked tasks root / task dir escaping ~/.gemini/tasks.
+            let resolvedBackup = URL(fileURLWithPath: backupPath).resolvingSymlinksInPath().standardizedFileURL.path
+            guard resolvedBackup.hasPrefix(rootReal + "/") else { continue }
+
+            var latestActivity = max(0, Int(backupSt.st_mtimespec.tv_sec))
+            latestActivity = max(latestActivity, entry.mtimeSec)
+            latestActivity = max(latestActivity, latestBoundedMtime(in: backupPath))
+            let workspacePath = "\(taskDir)/workspace"
+            var workspaceSt = stat()
+            if lstat(workspacePath, &workspaceSt) == 0, (workspaceSt.st_mode & S_IFMT) != S_IFLNK {
+                latestActivity = max(latestActivity, Int(workspaceSt.st_mtimespec.tv_sec))
+                if (workspaceSt.st_mode & S_IFMT) == S_IFDIR {
+                    latestActivity = max(latestActivity, latestBoundedMtime(in: workspacePath))
+                }
+            }
+            let backedUpTargets = summarizeGeminiBackupTargets(at: backupPath)
+            results.append(GeminiTaskBackupCandidate(
+                taskID: entry.name,
+                backupPath: backupPath,
+                activitySec: latestActivity,
+                backedUpTargets: backedUpTargets
+            ))
+        }
+        return results.sorted { $0.activitySec > $1.activitySec }
+    }
+
+    /// Bounded recursive mtime scan (never following symlinks) so nested file edits inside
+    /// `workspace/` or `backup/` keep active tasks classified as active.
+    private static func latestBoundedMtime(in rootPath: String, maxDepth: Int = 4, maxEntries: Int = 256) -> Int {
+        var latest = 0
+        var visited = 0
+        var queue: [(path: String, depth: Int)] = [(rootPath, 0)]
+        var head = 0
+
+        while head < queue.count && visited < maxEntries {
+            let (current, depth) = queue[head]
+            head += 1
+            guard let dir = opendir(current) else { continue }
+            let fd = dirfd(dir)
+            while visited < maxEntries, let ent = readdir(dir) {
+                let name = withUnsafePointer(to: &ent.pointee.d_name) { ptr in
+                    ptr.withMemoryRebound(to: CChar.self, capacity: Int(ent.pointee.d_namlen) + 1) { String(cString: $0) }
+                }
+                if name == "." || name == ".." { continue }
+                if ent.pointee.d_type == DT_LNK { continue }
+                var st = stat()
+                if fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW) != 0 { continue }
+                let modeType = st.st_mode & S_IFMT
+                if modeType == S_IFLNK { continue }
+                visited += 1
+                latest = max(latest, Int(st.st_mtimespec.tv_sec))
+                if modeType == S_IFDIR && depth < maxDepth {
+                    queue.append((current + "/" + name, depth + 1))
+                }
+            }
+            closedir(dir)
+        }
+        return latest
+    }
+
+    /// Summarizes top-level backed-up folder names (e.g. `Documents`, `Desktop`) from
+    /// `backup/Users/<user>/...`, falling back to immediate children of `backup/`.
+    private static func summarizeGeminiBackupTargets(at backupPath: String, maxTargets: Int = 3) -> [String] {
+        let usersDir = "\(backupPath)/Users"
+        var usersSt = stat()
+        if lstat(usersDir, &usersSt) == 0, (usersSt.st_mode & S_IFMT) == S_IFDIR {
+            var targets: [String] = []
+            for userEntry in listImmediateChildEntries(at: usersDir).sorted(by: { $0.name < $1.name }) {
+                guard userEntry.isDirectory, !userEntry.isSymlink, !userEntry.name.hasPrefix(".") else { continue }
+                let userHomeBackup = "\(usersDir)/\(userEntry.name)"
+                for child in listImmediateChildEntries(at: userHomeBackup).sorted(by: { $0.name < $1.name }) {
+                    guard !child.isSymlink, !child.name.hasPrefix(".") else { continue }
+                    targets.append(child.name)
+                    if targets.count >= maxTargets { return targets }
+                }
+            }
+            if !targets.isEmpty { return targets }
+        }
+        return listImmediateChildEntries(at: backupPath)
+            .filter { !$0.isSymlink && !$0.name.hasPrefix(".") }
+            .map(\.name)
+            .sorted()
+            .prefix(maxTargets)
+            .map { $0 }
+    }
+
+    /// Copy/tag used for Gemini task backups based on how recently the task was active.
+    static func geminiTaskBackupPresentation(
+        activitySec: Int,
+        nowSec: Int,
+        backedUpTargets: [String] = []
+    ) -> (detail: String, tagText: String, tagStyle: JunkItemTagStyle) {
+        let activeWindowDays = 3
+        let elapsed = max(0, nowSec - activitySec)
+        let daysAgo = elapsed / 86400
+        let zhTargets = backedUpTargets.isEmpty ? "" : "（含 \(backedUpTargets.joined(separator: "、"))）"
+        let enTargets = backedUpTargets.isEmpty ? "" : " (includes \(backedUpTargets.joined(separator: ", ")))"
+
+        if daysAgo < activeWindowDays {
+            let whenText: String
+            if daysAgo == 0 {
+                let hoursAgo = elapsed / 3600
+                if hoursAgo <= 0 {
+                    whenText = L("刚刚", "just now")
+                } else {
+                    whenText = L("\(hoursAgo) 小时前", "\(hoursAgo)h ago")
+                }
+            } else {
+                whenText = L("\(daysAgo) 天前", "\(daysAgo)d ago")
+            }
+            return (
+                L(
+                    "近期活跃（\(whenText)）\(zhTargets) · 删除后 Gemini 可能重新生成该快照；APFS 克隆副本实际释放可能小于显示值",
+                    "Active (\(whenText))\(enTargets) · Gemini may recreate this snapshot; APFS clones may free less space than shown"
+                ),
+                L("活跃", "Active"),
+                .active
+            )
+        }
+        return (
+            L(
+                "闲置 \(daysAgo) 天\(zhTargets) · Gemini 任务快照副本，不影响任务 workspace；APFS 克隆副本实际释放可能小于显示值",
+                "Idle \(daysAgo)d\(enTargets) · Gemini task snapshot copy; workspace untouched; APFS clones may free less space than shown"
+            ),
+            L("闲置 \(daysAgo) 天", "Idle \(daysAgo)d"),
+            .idle
+        )
+    }
+
+    static func isProtectedPath(_ path: String) -> Bool {
+        if path.contains("/.gemini/tasks/") && (path.hasSuffix("/workspace") || path.contains("/workspace/")) {
+            return true
+        }
         for keyword in protectedPathKeywords where path.contains(keyword) {
             return true
         }
@@ -3130,9 +3325,15 @@ enum JunkCleanupScanner {
         return names
     }
 
+    private struct InodeKey: Hashable {
+        let dev: dev_t
+        let ino: ino_t
+    }
+
     private static func measureDirectory(path: String, control: FileOperationCancellation) -> (bytes: Int64, files: Int) {
         var totalBytes: Int64 = 0
         var totalFiles = 0
+        var seenHardlinks = Set<InodeKey>()
         var stack: [String] = [path]
 
         while !stack.isEmpty && !control.isCancelled {
@@ -3152,6 +3353,10 @@ enum JunkCleanupScanner {
                 if modeType == S_IFDIR {
                     stack.append(current == "/" ? "/" + name : current + "/" + name)
                 } else if modeType == S_IFREG {
+                    if st.st_nlink > 1 {
+                        let key = InodeKey(dev: st.st_dev, ino: st.st_ino)
+                        if !seenHardlinks.insert(key).inserted { continue }
+                    }
                     totalBytes += Int64(st.st_blocks) * 512
                     totalFiles += 1
                 }
