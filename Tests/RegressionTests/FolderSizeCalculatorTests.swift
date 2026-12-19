@@ -16,6 +16,8 @@ final class FolderSizeCalculatorTests: XCTestCase {
         let first = await size(calculator, directory)
         XCTAssertEqual(first, 10)
         XCTAssertEqual(calculator.cachedSize(for: directory, modifiedAt: oldDate), 10)
+        XCTAssertNil(calculator.cachedSize(for: directory, modifiedAt: oldDate.addingTimeInterval(-10)))
+        _ = await size(calculator, directory)
         XCTAssertNil(calculator.cachedSize(for: directory, modifiedAt: newDate))
 
         try Data(count: 30).write(to: file)

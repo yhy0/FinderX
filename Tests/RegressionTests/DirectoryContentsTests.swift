@@ -93,6 +93,35 @@ final class DirectoryContentsTests: XCTestCase {
         defer { contents.removeObserver(token, from: url) }
         await fulfillment(of: [done], timeout: 3)
     }
+
+    @MainActor
+    func testChildDirectoryChangeRefreshesObservedParentPane() async {
+        let reads = ReadCounter()
+        let notifications = NotificationCenter()
+        let contents = DirectoryContents(read: { _ in
+            reads.increment()
+            return []
+        }, observeDisk: false, notifications: notifications)
+        let parent = URL(fileURLWithPath: "/test/parent", isDirectory: true)
+        let child = parent.appendingPathComponent("child", isDirectory: true)
+        let initial = expectation(description: "Parent receives initial snapshot")
+        let refreshed = expectation(description: "Parent refreshes when child changes")
+        var gotInitial = false
+        let token = contents.observe(parent) { _ in
+            if !gotInitial {
+                gotInitial = true
+                initial.fulfill()
+            } else {
+                refreshed.fulfill()
+            }
+        }
+        defer { contents.removeObserver(token, from: parent) }
+
+        await fulfillment(of: [initial], timeout: 3)
+        notifications.post(name: .directoryContentsDidChange, object: child)
+        await fulfillment(of: [refreshed], timeout: 3)
+        XCTAssertEqual(reads.count, 2)
+    }
 }
 
 private final class ReadCounter {

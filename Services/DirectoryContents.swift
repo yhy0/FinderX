@@ -22,6 +22,7 @@ final class DirectoryContents {
         var watcher: DirectoryWatcher?
         var snapshot: Snapshot?
         var pending: DispatchWorkItem?
+        var settleWork: DispatchWorkItem?
         var revision = 0
         var reading = false
 
@@ -41,7 +42,7 @@ final class DirectoryContents {
         self.notifications = notifications
         notification = notifications.addObserver(forName: .directoryContentsDidChange, object: nil, queue: .main) { [weak self] note in
             guard let url = note.object as? URL else { return }
-            Task { @MainActor in self?.refresh(url) }
+            Task { @MainActor in self?.refreshIncludingObservedAncestors(url) }
         }
     }
 
@@ -72,6 +73,7 @@ final class DirectoryContents {
         entry.observers.removeValue(forKey: token)
         if entry.observers.isEmpty {
             entry.pending?.cancel()
+            entry.settleWork?.cancel()
             entry.watcher?.stop()
             entries.removeValue(forKey: key)
         }
@@ -86,6 +88,18 @@ final class DirectoryContents {
         guard let entry = entries[url.standardizedFileURL.path] else { return }
         entry.revision += 1
         if !entry.reading { schedule(entry) }
+    }
+
+    private func refreshIncludingObservedAncestors(_ url: URL) {
+        var cursor = url.standardizedFileURL
+        var visited = Set<String>()
+        while visited.insert(cursor.path).inserted {
+            if entries[cursor.path] != nil {
+                refresh(cursor)
+            }
+            if cursor.path == "/" { break }
+            cursor.deleteLastPathComponent()
+        }
     }
 
     private func attachWatcher(to entry: Entry) {
@@ -128,12 +142,79 @@ final class DirectoryContents {
                     self.schedule(entry)
                     return
                 }
-                if case .failure? = entry.snapshot, case .success = snapshot {
+                let previousSnapshot = entry.snapshot
+                if case .failure? = previousSnapshot, case .success = snapshot {
                     self.attachWatcher(to: entry)
                 }
                 entry.snapshot = snapshot
+                if self.observeDisk,
+                   case .success(let oldItems)? = previousSnapshot,
+                   case .success(let newItems) = snapshot {
+                    let oldPaths = Set(oldItems.map { $0.url.standardizedFileURL.path })
+                    let added = newItems.filter { !oldPaths.contains($0.url.standardizedFileURL.path) }
+                    if !added.isEmpty {
+                        for item in added where item.isDirectory {
+                            FolderSizeCalculator.shared.invalidate(containing: item.url, includingDescendants: true)
+                        }
+                        self.scheduleSettleCheck(for: entry, items: Array(added.prefix(32)), attempt: 0)
+                    }
+                }
                 for observer in Array(entry.observers.values) { observer(snapshot) }
             }
         }
+    }
+
+    private struct ItemProbe {
+        let url: URL
+        let isDirectory: Bool
+        let size: Int64?
+        let modified: Date?
+    }
+
+    private func scheduleSettleCheck(for entry: Entry, items: [FileItem], attempt: Int) {
+        let probes = items.map {
+            ItemProbe(url: $0.url.standardizedFileURL, isDirectory: $0.isDirectory, size: $0.fileSize, modified: $0.modificationDate)
+        }
+        scheduleSettleCheck(for: entry, probes: probes, attempt: attempt)
+    }
+
+    private func scheduleSettleCheck(for entry: Entry, probes: [ItemProbe], attempt: Int) {
+        guard observeDisk, !probes.isEmpty, attempt < 4 else { return }
+        entry.settleWork?.cancel()
+        let key = entry.url.path
+        let id = entry.id
+        let delay: TimeInterval = attempt == 0 ? 1.0 : 2.0
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.entries[key]?.id == id else { return }
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                var changed = false
+                var changedDirs: [URL] = []
+                var updatedProbes: [ItemProbe] = []
+                updatedProbes.reserveCapacity(probes.count)
+                for probe in probes {
+                    let keys: Set<URLResourceKey> = [.totalFileSizeKey, .fileSizeKey, .contentModificationDateKey]
+                    guard let vals = try? probe.url.resourceValues(forKeys: keys) else { continue }
+                    let currentMod = vals.contentModificationDate
+                    let currentSize: Int64? = probe.isDirectory ? nil : (vals.totalFileSize ?? vals.fileSize).map(Int64.init)
+                    let itemChanged = (currentMod != probe.modified) || (!probe.isDirectory && currentSize != probe.size)
+                    if itemChanged {
+                        changed = true
+                        if probe.isDirectory { changedDirs.append(probe.url) }
+                    }
+                    updatedProbes.append(ItemProbe(url: probe.url, isDirectory: probe.isDirectory, size: currentSize, modified: currentMod))
+                }
+                guard changed else { return }
+                for dir in changedDirs {
+                    FolderSizeCalculator.shared.invalidate(containing: dir, includingDescendants: true)
+                }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, let entry = self.entries[key], entry.id == id else { return }
+                    self.refresh(entry.url)
+                    self.scheduleSettleCheck(for: entry, probes: updatedProbes, attempt: attempt + 1)
+                }
+            }
+        }
+        entry.settleWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 }

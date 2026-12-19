@@ -88,7 +88,7 @@ final class FolderSizeCalculator {
 
     private func cachedSize(at path: String, modifiedAt date: Date?) -> Int64? {
         guard let entry = cache[path] else { return nil }
-        let changed = date.map { $0 > (entry.modificationDate ?? .distantPast) } ?? false
+        let changed = date.map { $0 != entry.modificationDate } ?? false
         guard entry.expiresAt > uptime(), !changed else {
             cache.removeValue(forKey: path)
             return nil

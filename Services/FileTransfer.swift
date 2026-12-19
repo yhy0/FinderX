@@ -197,7 +197,12 @@ enum FileTransfer {
         var report = FileTransferReport()
         var affectedDirectories: Set<URL> = [request.destination.standardizedFileURL]
         let urls = request.urls
-        defer { affectedDirectories.forEach { FileOperations.notifyChange(in: $0) } }
+        defer {
+            for dest in report.destinations {
+                FolderSizeCalculator.shared.invalidate(containing: dest, includingDescendants: true)
+            }
+            affectedDirectories.forEach { FileOperations.notifyChange(in: $0) }
+        }
 
         for (index, source) in urls.enumerated() {
             let parent = source.deletingLastPathComponent()
