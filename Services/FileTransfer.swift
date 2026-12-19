@@ -69,7 +69,7 @@ struct FileChange {
 }
 
 enum FileConflictChoice {
-    case keepBoth, skip, cancel
+    case keepBoth, replace, skip, cancel
 }
 
 struct FileConflict {
@@ -222,6 +222,7 @@ enum FileTransfer {
 
                 while true {
                     try control.checkCancellation()
+                    var replaceExisting = false
                     if (try? FileIdentity(destination)) != nil {
                         let choice = disposition ?? resolveConflict(FileConflict(source: source, destination: originalDestination))
                         switch choice {
@@ -234,8 +235,15 @@ enum FileTransfer {
                             disposition = choice
                             destination = availableName(for: originalDestination)
                             continue
+                        case .replace:
+                            disposition = choice
+                            if (try? FileIdentity(destination)) == identity {
+                                report.skipped.append(source)
+                            } else {
+                                replaceExisting = true
+                            }
                         }
-                        break
+                        if !replaceExisting { break }
                     }
 
                     do {
@@ -252,12 +260,28 @@ enum FileTransfer {
                                 }
                             }
                             try control.checkCancellation()
-                            try renameExclusive(output, to: destination)
+                            if replaceExisting {
+                                try publishReplacing(at: destination, in: directory, warning: { report.cleanupWarnings.append($0) }) {
+                                    try renameExclusive(output, to: destination)
+                                }
+                            } else {
+                                try renameExclusive(output, to: destination)
+                            }
                         } else {
                             affectedDirectories.insert(parent.standardizedFileURL)
-                            let change = try move(source, identity: identity, to: destination, control: control,
+                            let change: FileChange
+                            if replaceExisting {
+                                change = try publishReplacing(at: destination, in: directory, warning: { report.cleanupWarnings.append($0) }) {
+                                    try move(source, identity: identity, to: destination, control: control,
+                                             warning: { report.cleanupWarnings.append($0) }) { name, bytes, total in
+                                        progress(FileTransferProgress(processed: index, currentFile: name, bytes: bytes, totalBytes: total))
+                                    }
+                                }
+                            } else {
+                                change = try move(source, identity: identity, to: destination, control: control,
                                                   warning: { report.cleanupWarnings.append($0) }) { name, bytes, total in
-                                progress(FileTransferProgress(processed: index, currentFile: name, bytes: bytes, totalBytes: total))
+                                    progress(FileTransferProgress(processed: index, currentFile: name, bytes: bytes, totalBytes: total))
+                                }
                             }
                             report.moves.append(change)
                         }
@@ -272,7 +296,11 @@ enum FileTransfer {
                     }
                 }
             } catch {
-                DebugLog.error("FileTransfer", "Transfer failed src=\(source.path) dst=\(request.destination.path) copy=\(request.copy) err=\(error.localizedDescription)")
+                if (error as? CocoaError)?.code == .userCancelled {
+                    DebugLog.info("FileTransfer", "Transfer cancelled src=\(source.path) dst=\(request.destination.path) copy=\(request.copy)")
+                } else {
+                    DebugLog.error("FileTransfer", "Transfer failed src=\(source.path) dst=\(request.destination.path) copy=\(request.copy) err=\(error.localizedDescription)")
+                }
                 throw FileTransferFailure(report: report, pendingSources: report.skipped + urls[index...],
                                           failedSource: source, destination: request.destination, copy: request.copy, cause: error)
             }
@@ -329,6 +357,41 @@ enum FileTransfer {
                 warning(recoveryError(at: holding, cause: error).localizedDescription)
             }
             return FileChange(original: source, current: destination, identity: copiedIdentity)
+        }
+    }
+
+    /// Detaches an existing destination into a same-volume staging directory before publishing
+    /// the replacement. If publication fails, the original destination is restored atomically.
+    private static func publishReplacing<T>(
+        at destination: URL,
+        in directory: URL,
+        warning: (String) -> Void,
+        publish: () throws -> T
+    ) throws -> T {
+        let holding = try makeFileStagingDirectory(in: directory)
+        let backup = holding.appendingPathComponent(destination.lastPathComponent)
+        do {
+            try renameExclusive(destination, to: backup)
+        } catch {
+            try? fm.removeItem(at: holding)
+            throw error
+        }
+        do {
+            let result = try publish()
+            do {
+                try fm.removeItem(at: holding)
+            } catch {
+                warning(recoveryError(at: holding, cause: error).localizedDescription)
+            }
+            return result
+        } catch let publicationError {
+            do {
+                try renameExclusive(backup, to: destination)
+                try? fm.removeItem(at: holding)
+            } catch {
+                throw recoveryError(at: backup, cause: publicationError)
+            }
+            throw publicationError
         }
     }
 

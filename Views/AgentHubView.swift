@@ -64,6 +64,8 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
 
     // Lazy per-subtab datasets
     private var loadedTabs: Set<SubTab> = []
+    private var inFlightTabs: Set<SubTab> = []
+    private var tabLoadGeneration: [SubTab: Int] = [:]
     private var activeSubTab: SubTab = .prompts
     private var selectedProductFilter: AgentProduct?
     private var searchFilter: String = ""
@@ -458,10 +460,13 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
 
     private func loadActiveSubTab(force: Bool) {
         let tab = activeSubTab
-        if !force && loadedTabs.contains(tab) {
+        if !force && (loadedTabs.contains(tab) || inFlightTabs.contains(tab)) {
             rebuildFilteredLists()
             return
         }
+        inFlightTabs.insert(tab)
+        let gen = (tabLoadGeneration[tab] ?? 0) + 1
+        tabLoadGeneration[tab] = gen
         isScanning = true
         scanMotion.beginScan(indeterminate: true)
         statusLabel.stringValue = L("正在按需流式扫描 \(tab.title)…", "Scanning \(tab.title) on demand…")
@@ -472,35 +477,35 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
             case .prompts:
                 let items = await AgentHubService.scanUserPrompts()
                 await MainActor.run {
-                    guard let self else { return }
+                    guard let self, self.tabLoadGeneration[tab] == gen else { return }
                     self.allPrompts = items
                     self.finishLoading(tab: tab, count: items.count, startedAt: startedAt)
                 }
             case .skills:
                 let items = await AgentHubService.scanSkills()
                 await MainActor.run {
-                    guard let self else { return }
+                    guard let self, self.tabLoadGeneration[tab] == gen else { return }
                     self.allSkills = items
                     self.finishLoading(tab: tab, count: items.count, startedAt: startedAt)
                 }
             case .rules:
                 let items = await AgentHubService.scanRuleFiles()
                 await MainActor.run {
-                    guard let self else { return }
+                    guard let self, self.tabLoadGeneration[tab] == gen else { return }
                     self.allRules = items
                     self.finishLoading(tab: tab, count: items.count, startedAt: startedAt)
                 }
             case .mcp:
                 let items = await AgentHubService.scanMCPServers()
                 await MainActor.run {
-                    guard let self else { return }
+                    guard let self, self.tabLoadGeneration[tab] == gen else { return }
                     self.allMCP = items
                     self.finishLoading(tab: tab, count: items.count, startedAt: startedAt)
                 }
             case .artifacts:
                 let items = await AgentHubService.scanArtifacts()
                 await MainActor.run {
-                    guard let self else { return }
+                    guard let self, self.tabLoadGeneration[tab] == gen else { return }
                     self.allArtifacts = items
                     self.finishLoading(tab: tab, count: items.count, startedAt: startedAt)
                 }
@@ -511,11 +516,16 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
     private func finishLoading(tab: SubTab, count: Int, startedAt: Date) {
         let elapsedMs = Int(Date().timeIntervalSince(startedAt) * 1000)
         DebugLog.info("AgentHub", "Loaded tab=\(tab) count=\(count) elapsed=\(elapsedMs)ms")
+        inFlightTabs.remove(tab)
         loadedTabs.insert(tab)
-        isScanning = false
-        scanMotion.finishScan()
-        rebuildFilteredLists()
-        ensureBalancedSplitIfNeeded()
+        isScanning = !inFlightTabs.isEmpty
+        if !isScanning {
+            scanMotion.finishScan()
+        }
+        if activeSubTab == tab {
+            rebuildFilteredLists()
+            ensureBalancedSplitIfNeeded()
+        }
     }
 
     // MARK: - NSSplitViewDelegate

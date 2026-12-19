@@ -185,47 +185,19 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
         }
     }
 
-    private static let processIconCache: NSCache<NSString, NSImage> = {
-        let c = NSCache<NSString, NSImage>()
-        c.countLimit = 128
-        return c
-    }()
-    private static let processIconQueue = DispatchQueue(label: "com.finderx.processIcon", qos: .userInitiated)
     private static let defaultProcessIcon: NSImage = {
         let img = NSImage(systemSymbolName: "app.dashed", accessibilityDescription: nil)
             ?? NSImage(size: NSSize(width: 16, height: 16))
         img.size = NSSize(width: 16, height: 16)
         return img
     }()
-    private var inFlightIconPaths = Set<String>()
     private var iconReloadScheduled = false
 
     private func cachedProcessIcon(for path: String) -> NSImage {
         guard !path.isEmpty else { return Self.defaultProcessIcon }
-        let key = path as NSString
-        if let cached = Self.processIconCache.object(forKey: key) {
-            return cached
+        return FileIconCache.shared.asyncIcon(forPath: path, pointSize: 16) { [weak self] in
+            self?.scheduleVisibleIconReload()
         }
-        if inFlightIconPaths.insert(path).inserted {
-            Self.processIconQueue.async { [weak self] in
-                let raw = NSWorkspace.shared.icon(forFile: path)
-                var proposed = NSRect(x: 0, y: 0, width: 32, height: 32)
-                let resolved: NSImage
-                if let cgImage = raw.cgImage(forProposedRect: &proposed, context: nil, hints: nil) {
-                    resolved = NSImage(cgImage: cgImage, size: NSSize(width: 16, height: 16))
-                } else {
-                    raw.size = NSSize(width: 16, height: 16)
-                    resolved = raw
-                }
-                DispatchQueue.main.async {
-                    Self.processIconCache.setObject(resolved, forKey: path as NSString)
-                    guard let self else { return }
-                    self.inFlightIconPaths.remove(path)
-                    self.scheduleVisibleIconReload()
-                }
-            }
-        }
-        return Self.defaultProcessIcon
     }
 
     private func scheduleVisibleIconReload() {
@@ -252,7 +224,6 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
         lastPortsFetchAt = nil
         processesNeedsRebuild = false
         portsNeedsRebuild = false
-        inFlightIconPaths.removeAll()
         allProcesses.removeAll(keepingCapacity: false)
         visibleProcesses.removeAll(keepingCapacity: false)
         allPorts.removeAll(keepingCapacity: false)
@@ -2028,8 +1999,8 @@ private final class FanControlPopoverController: NSViewController {
                     livePrefix = L("低温待机", "Quiet idle")
                 }
                 modeDescLabel.stringValue = L(
-                    "智能控温 · \(livePrefix)：<76°C \(idlePhrase)，≥76°C 持续 14 秒平顺起转，回落 ≤68°C 自动交还系统（持续 ≥95°C 紧急保护）。",
-                    "Smart Cool · \(livePrefix): \(idlePhrase) <76°C, smooth ramp ≥76°C after 14s, restores Auto ≤68°C (emergency ≥95°C)."
+                    "智能控温 · \(livePrefix)：<76°C \(idlePhrase)，≥76°C 按热模型平顺升速，回落 ≤68°C 自动交还系统（避免瞬时脉冲与频繁起停）。",
+                    "Smart Cool · \(livePrefix): \(idlePhrase) <76°C, smooth thermal-model ramp ≥76°C, restores Auto ≤68°C without short-burst flapping."
                 )
             case .maxCool:
                 modeDescLabel.stringValue = L("强力降温：所有风扇以硬件允许的最大转速全速散热。", "Max Cool: Runs all fans at hardware maximum RPM.")

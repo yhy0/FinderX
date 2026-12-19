@@ -208,15 +208,29 @@ final class ClipboardMonitorService {
         )
 
         let queue = readQueue
+        let db = self.database
         queue.async { [weak self] in
             let outcome = Self.readPasteboard(context: context)
+            let inserted: (eventID: String, contentID: String, savedFilePath: String?)?
+            let capturedKind: ClipboardContentKind?
+            if case .captured(let payload) = outcome {
+                inserted = db.insertCapture(payload)
+                capturedKind = payload.kind
+            } else {
+                inserted = nil
+                capturedKind = nil
+            }
             Task { @MainActor [weak self] in
-                self?.finishRead(generation: gen, outcome: outcome)
+                self?.finishRead(generation: gen, capturedKind: capturedKind, inserted: inserted)
             }
         }
     }
 
-    private func finishRead(generation: Int, outcome: ClipboardReadOutcome) {
+    private func finishRead(
+        generation: Int,
+        capturedKind: ClipboardContentKind?,
+        inserted: (eventID: String, contentID: String, savedFilePath: String?)?
+    ) {
         guard generation == readGeneration else { return }
         isReading = false
         readStartedAt = nil
@@ -224,15 +238,13 @@ final class ClipboardMonitorService {
         cooldownStep = 0
         healthWarning = nil
 
-        guard case .captured(let payload) = outcome else { return }
-        if let result = database.insertCapture(payload) {
-            if AppSettings.shared.clipboardSoundEnabled {
-                Self.playCopySound()
-            }
-            NotificationCenter.default.post(name: .clipboardHistoryDidChange, object: nil)
-            if payload.kind == .image, let filePath = result.savedFilePath {
-                runBackgroundOCR(contentID: result.contentID, imagePath: filePath)
-            }
+        guard let result = inserted else { return }
+        if AppSettings.shared.clipboardSoundEnabled {
+            Self.playCopySound()
+        }
+        NotificationCenter.default.post(name: .clipboardHistoryDidChange, object: nil)
+        if capturedKind == .image, let filePath = result.savedFilePath {
+            runBackgroundOCR(contentID: result.contentID, imagePath: filePath)
         }
     }
 

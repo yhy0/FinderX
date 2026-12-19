@@ -2461,9 +2461,11 @@ final class PixelPetWorldCanvasView: NSView {
             let isNextUnseal = (cosmicPhase == .rebirth && idx == rebirthOrderCursor)
             let pulse = 0.76 + 0.24 * sin(worldTime * (isNextUnseal ? 9.0 : 3.8) + Double(idx))
 
-            // Xuan-paper talisman card body with soft elevation shadow
+            // Xuan-paper talisman card body with lightweight two-pass elevation halo (avoids per-frame CPU Gaussian blur)
             ctx.saveGState()
-            ctx.setShadow(offset: CGSize(width: 0, height: -2), blur: 8, color: NSColor(calibratedRed: 0.14, green: 0.18, blue: 0.16, alpha: 0.24).cgColor)
+            let shadowRect = cardRect.offsetBy(dx: 0, dy: 2).insetBy(dx: -1.5, dy: -1.5)
+            NSColor(calibratedRed: 0.14, green: 0.18, blue: 0.16, alpha: 0.14).setFill()
+            NSBezierPath(roundedRect: shadowRect, xRadius: 9.5, yRadius: 9.5).fill()
             let cardPath = NSBezierPath(roundedRect: cardRect, xRadius: 8, yRadius: 8)
             let fillCol = darkScroll
                 ? NSColor(calibratedRed: 0.20, green: 0.14, blue: 0.09, alpha: 0.96)
@@ -2825,7 +2827,8 @@ final class PixelPetWorldCanvasView: NSView {
 
             ctx.saveGState()
             ctx.setShouldAntialias(true)
-            ctx.setShadow(offset: CGSize(width: 0, height: -2), blur: 6, color: NSColor(calibratedRed: 0.14, green: 0.18, blue: 0.16, alpha: 0.18).cgColor)
+            NSColor(calibratedRed: 0.14, green: 0.18, blue: 0.16, alpha: 0.11).setFill()
+            NSBezierPath(roundedRect: rect.offsetBy(dx: 0, dy: 2).insetBy(dx: -1, dy: -1), xRadius: bh * 0.48, yRadius: bh * 0.48).fill()
             let pill = NSBezierPath(roundedRect: rect, xRadius: bh * 0.46, yRadius: bh * 0.46)
             fillCol.setFill()
             pill.fill()
@@ -3008,7 +3011,8 @@ final class PixelPetWorldCanvasView: NSView {
 
         ctx.saveGState()
         ctx.setShouldAntialias(true)
-        ctx.setShadow(offset: CGSize(width: 0, height: -2), blur: 10, color: NSColor(calibratedRed: 0.14, green: 0.18, blue: 0.16, alpha: 0.16).cgColor)
+        NSColor(calibratedRed: 0.14, green: 0.18, blue: 0.16, alpha: 0.10).setFill()
+        NSBezierPath(roundedRect: pillRect.offsetBy(dx: 0, dy: 2).insetBy(dx: -1.5, dy: -1.5), xRadius: 15.5, yRadius: 15.5).fill()
         let pill = NSBezierPath(roundedRect: pillRect, xRadius: 14, yRadius: 14)
         let fillCol = darkScroll
             ? NSColor(calibratedRed: 0.18, green: 0.12, blue: 0.08, alpha: 0.90)

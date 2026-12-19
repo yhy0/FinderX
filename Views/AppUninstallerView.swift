@@ -38,6 +38,8 @@ final class AppUninstallerView: NSView, NSTableViewDataSource, NSTableViewDelega
     private var scanControl: FileOperationCancellation?
     private var hasLoadedOnce = false
     private var pendingFocusAppURL: URL?
+    private var appsIconReloadScheduled = false
+    private var assocIconReloadScheduled = false
 
     var isScanning: Bool { scanControl != nil }
 
@@ -185,7 +187,7 @@ final class AppUninstallerView: NSView, NSTableViewDataSource, NSTableViewDelega
     }
 
     private func applyFilter(preservingSelection: Bool) {
-        let prevID = preservingSelection ? selectedApp?.id : nil
+        let prevApp = preservingSelection ? selectedApp : nil
         if filterText.isEmpty {
             visibleApps = allApps
         } else {
@@ -195,8 +197,15 @@ final class AppUninstallerView: NSView, NSTableViewDataSource, NSTableViewDelega
             }
         }
         appsTable.reloadData()
-        if let prevID, let row = visibleApps.firstIndex(where: { $0.id == prevID }) {
+        if let prevApp, let row = visibleApps.firstIndex(where: { $0.id == prevApp.id }) {
             appsTable.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            let updated = visibleApps[row]
+            if updated.appBytes == prevApp.appBytes
+                && updated.associatedItems.count == prevApp.associatedItems.count
+                && updated.associatedBytes == prevApp.associatedBytes {
+                selectedApp = updated
+                return
+            }
             selectAppRow(row)
         } else if !visibleApps.isEmpty {
             appsTable.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
@@ -238,7 +247,7 @@ final class AppUninstallerView: NSView, NSTableViewDataSource, NSTableViewDelega
             return
         }
 
-        appIconView.image = NSWorkspace.shared.icon(forFile: app.url.path)
+        appIconView.image = FileIconCache.shared.icon(forPath: app.url.path, pointSize: 32)
         let assocCount = max(0, app.associatedItems.count - 1)
         appMetaLabel.toolTip = nil
 
@@ -691,7 +700,9 @@ final class AppUninstallerView: NSView, NSTableViewDataSource, NSTableViewDelega
                     ])
                     return v
                 }()
-                cell.imageView?.image = NSWorkspace.shared.icon(forFile: app.url.path)
+                cell.imageView?.image = FileIconCache.shared.asyncIcon(forPath: app.url.path, pointSize: 20) { [weak self] in
+                    self?.scheduleAppsIconReload()
+                }
                 let extra = max(0, app.associatedItems.count - 1)
                 cell.textField?.stringValue = extra > 0 ? "\(app.name)  (\(extra))" : app.name
                 cell.toolTip = nil
@@ -754,7 +765,9 @@ final class AppUninstallerView: NSView, NSTableViewDataSource, NSTableViewDelega
                 ])
                 return v
             }()
-            cell.imageView?.image = NSWorkspace.shared.icon(forFile: item.url.path)
+            cell.imageView?.image = FileIconCache.shared.asyncIcon(forPath: item.url.path, pointSize: 16) { [weak self] in
+                self?.scheduleAssocIconReload()
+            }
             cell.textField?.stringValue = item.url.lastPathComponent
             cell.toolTip = nil
             return cell
@@ -784,6 +797,34 @@ final class AppUninstallerView: NSView, NSTableViewDataSource, NSTableViewDelega
 
         default:
             return nil
+        }
+    }
+
+    private func scheduleAppsIconReload() {
+        guard !appsIconReloadScheduled else { return }
+        appsIconReloadScheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) { [weak self] in
+            guard let self else { return }
+            self.appsIconReloadScheduled = false
+            let rows = self.appsTable.rows(in: self.appsTable.visibleRect)
+            guard rows.length > 0 else { return }
+            let colIdx = self.appsTable.column(withIdentifier: NSUserInterfaceItemIdentifier("appName"))
+            guard colIdx >= 0 else { return }
+            self.appsTable.reloadData(forRowIndexes: IndexSet(integersIn: rows.location..<(rows.location + rows.length)), columnIndexes: IndexSet(integer: colIdx))
+        }
+    }
+
+    private func scheduleAssocIconReload() {
+        guard !assocIconReloadScheduled else { return }
+        assocIconReloadScheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) { [weak self] in
+            guard let self else { return }
+            self.assocIconReloadScheduled = false
+            let rows = self.assocTable.rows(in: self.assocTable.visibleRect)
+            guard rows.length > 0 else { return }
+            let colIdx = self.assocTable.column(withIdentifier: NSUserInterfaceItemIdentifier("assocPath"))
+            guard colIdx >= 0 else { return }
+            self.assocTable.reloadData(forRowIndexes: IndexSet(integersIn: rows.location..<(rows.location + rows.length)), columnIndexes: IndexSet(integer: colIdx))
         }
     }
 }

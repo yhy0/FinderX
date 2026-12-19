@@ -195,6 +195,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
     private var childrenKindFilter: ChildrenKindFilter = .all
     private var buildStatusFilter: BuildStatusFilter = .all
     private var tableSortMode: TableSortMode = .sizeDesc
+    private var iconReloadScheduled = false
 
     // SplitView width management (preserves user-dragged divider width across live scan refreshes)
     private var isApplyingProgrammaticSplit = false
@@ -1922,7 +1923,9 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
                 ])
                 return v
             }()
-            cell.imageView?.image = NSWorkspace.shared.icon(forFile: entry.url.path)
+            cell.imageView?.image = FileIconCache.shared.asyncIcon(forPath: entry.url.path, pointSize: 16) { [weak self] in
+                self?.scheduleVisibleIconReload()
+            }
             if category == .children {
                 cell.textField?.stringValue = entry.url.lastPathComponent
             } else {
@@ -2058,6 +2061,20 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
     @objc private func sortBuildBySize() {
         tableSortMode = .sizeDesc
         refreshUI()
+    }
+
+    private func scheduleVisibleIconReload() {
+        guard !iconReloadScheduled else { return }
+        iconReloadScheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) { [weak self] in
+            guard let self else { return }
+            self.iconReloadScheduled = false
+            let rows = self.tableView.rows(in: self.tableView.visibleRect)
+            guard rows.length > 0 else { return }
+            let colIdx = self.tableView.column(withIdentifier: NSUserInterfaceItemIdentifier("name"))
+            guard colIdx >= 0 else { return }
+            self.tableView.reloadData(forRowIndexes: IndexSet(integersIn: rows.location..<(rows.location + rows.length)), columnIndexes: IndexSet(integer: colIdx))
+        }
     }
 
 }

@@ -98,9 +98,7 @@ final class FileLockInspectorWindowController: NSWindowController, NSWindowDeleg
     private func setupUI() {
         guard let contentView = window?.contentView else { return }
 
-        let icon = NSWorkspace.shared.icon(forFile: target.url.path)
-        icon.size = NSSize(width: 34, height: 34)
-        targetIconView.image = icon
+        targetIconView.image = FileIconCache.shared.icon(forPath: target.url.path, pointSize: 34)
         targetIconView.translatesAutoresizingMaskIntoConstraints = false
         targetIconView.widthAnchor.constraint(equalToConstant: 34).isActive = true
         targetIconView.heightAnchor.constraint(equalToConstant: 34).isActive = true
@@ -476,7 +474,7 @@ final class FileLockInspectorWindowController: NSWindowController, NSWindowDeleg
                 ])
                 return v
             }()
-            cell.imageView?.image = NSWorkspace.shared.icon(forFile: holder.revealURL.path)
+            cell.imageView?.image = FileIconCache.shared.icon(forPath: holder.revealURL.path, pointSize: 18)
             cell.textField?.stringValue = holder.processName
             cell.toolTip = holder.executablePath
             return cell

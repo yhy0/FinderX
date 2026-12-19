@@ -1005,7 +1005,7 @@ final class SpacePathFooterBar: NSView {
             return
         }
         currentPath = url.path
-        iconView.image = NSWorkspace.shared.icon(forFile: url.path)
+        iconView.image = FileIconCache.shared.icon(forPath: url.path, pointSize: 16)
         iconView.contentTintColor = nil
         pathLabel.stringValue = url.path
         pathLabel.textColor = .secondaryLabelColor
@@ -1024,7 +1024,7 @@ final class SpacePathFooterBar: NSView {
             return
         }
         currentPath = path
-        iconView.image = NSWorkspace.shared.icon(forFile: path)
+        iconView.image = FileIconCache.shared.icon(forPath: path, pointSize: 16)
         iconView.contentTintColor = nil
         pathLabel.stringValue = path
         pathLabel.textColor = .secondaryLabelColor

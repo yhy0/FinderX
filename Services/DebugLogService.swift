@@ -496,7 +496,8 @@ private final class DebugSelfTelemetry: @unchecked Sendable {
 
         DispatchQueue.main.async {
             guard AppSettings.shared.debugLoggingEnabled else { return }
-            let visibleWindows = NSApp.windows.filter(\.isVisible).count
+            let visibleList = NSApp.windows.filter(\.isVisible)
+            let visibleWindows = visibleList.count
             let petOn = AppSettings.shared.showPixelPet ? 1 : 0
             let widgetsOn = AppSettings.shared.desktopWidgetsEnabled ? 1 : 0
             let worldOn = NSApp.windows.contains { $0.level == .screenSaver && $0.isVisible } ? 1 : 0
@@ -512,6 +513,19 @@ private final class DebugSelfTelemetry: @unchecked Sendable {
                 widgetsOn,
                 worldOn
             )
+            if visibleWindows > 12 {
+                var counts: [String: Int] = [:]
+                for win in visibleList {
+                    let cls = String(describing: type(of: win))
+                    counts[cls, default: 0] += 1
+                }
+                let summary = counts
+                    .sorted { lhs, rhs in lhs.value != rhs.value ? lhs.value > rhs.value : lhs.key < rhs.key }
+                    .prefix(4)
+                    .map { "\($0.key):\($0.value)" }
+                    .joined(separator: ",")
+                msg += " | winTypes=\(summary)"
+            }
             if pFrames > 0 || petOn == 1 {
                 msg += String(format: " | petDraw(n=%d avg=%.2fms max=%.2fms)", pFrames, pAvg, pMax)
             }

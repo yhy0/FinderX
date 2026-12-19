@@ -34,39 +34,23 @@ struct FileItem: Equatable, Hashable {
         isDirectory && !isPackage
     }
 
-    private static let iconCache: NSCache<NSString, NSImage> = {
-        let c = NSCache<NSString, NSImage>()
-        c.countLimit = 128
-        return c
-    }()
-
     static func clearIconCache() {
-        iconCache.removeAllObjects()
+        FileIconCache.shared.removeAll()
     }
 
     var icon: NSImage {
-        // 应用包（.app）与挂载根目录使用路径专属图标；常规文件与普通文件夹按类型共享栅格化 16×16 紧凑图标，
-        // 避免成百上千个同类文件各自持有包含 1024×1024 多级 ImageRep 的肥胖 NSImage。
+        // 应用包（.app）与挂载根目录使用路径专属图标；常规文件与普通文件夹按扩展名共享栅格化 16×16 紧凑图标。
+        // 统一走 FileIconCache 栅格化，彻底消除未缓存 1024×1024 原图及 drawingHandler 闭包强引用泄漏。
         if isPackage || url.path == "/" || url.deletingLastPathComponent().path == "/Volumes" {
-            let img = NSWorkspace.shared.icon(forFile: url.path)
-            img.size = NSSize(width: 16, height: 16)
-            return img
+            return FileIconCache.shared.icon(forPath: url.path, pointSize: 16)
         }
         let ext = url.pathExtension.lowercased()
-        let cacheKey: NSString = isDirectory
+        let cacheKey = isDirectory
             ? "__folder__"
-            : (ext.isEmpty ? "__file_no_ext__" : ("ext:" + ext) as NSString)
-
-        if let cached = Self.iconCache.object(forKey: cacheKey) {
-            return cached
+            : (ext.isEmpty ? "__file_no_ext__" : "ext:\(ext)")
+        return FileIconCache.shared.icon(forKey: cacheKey, pointSize: 16) {
+            NSWorkspace.shared.icon(forFile: url.path)
         }
-        let raw = NSWorkspace.shared.icon(forFile: url.path)
-        let compact = NSImage(size: NSSize(width: 16, height: 16), flipped: false) { rect in
-            raw.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1.0)
-            return true
-        }
-        Self.iconCache.setObject(compact, forKey: cacheKey)
-        return compact
     }
 
     static let resourceKeys: Set<URLResourceKey> = [

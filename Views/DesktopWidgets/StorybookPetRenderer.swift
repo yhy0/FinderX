@@ -129,7 +129,50 @@ enum AudioMusicMood: String, Sendable, Equatable, CaseIterable {
 // MARK: - Procedural Xuan-Paper Texture Cache (256x256 Deterministic Wash)
 
 enum XuanPaperTexture {
-    static let sharedGrainImage: CGImage? = buildGrainImage()
+    private static let lock = NSLock()
+    private nonisolated(unsafe) static var cachedImage: CGImage?
+    private nonisolated(unsafe) static var isBuilding = false
+
+    /// Prewarms the procedural Xuan-paper grain texture on a background queue so the first pet frame never stalls the main thread.
+    static func prewarmAsync() {
+        lock.lock()
+        if cachedImage != nil || isBuilding {
+            lock.unlock()
+            return
+        }
+        isBuilding = true
+        lock.unlock()
+        DispatchQueue.global(qos: .utility).async {
+            let built = autoreleasepool { buildGrainImage() }
+            lock.lock()
+            cachedImage = built
+            isBuilding = false
+            lock.unlock()
+        }
+    }
+
+    /// Returns the cached grain texture immediately if ready. On background threads builds synchronously;
+    /// on the main thread triggers async prewarm and returns `nil` for the first frame instead of blocking UI.
+    static var sharedGrainImage: CGImage? {
+        lock.lock()
+        if let img = cachedImage {
+            lock.unlock()
+            return img
+        }
+        lock.unlock()
+        if Thread.isMainThread {
+            prewarmAsync()
+            return nil
+        }
+        let built = autoreleasepool { buildGrainImage() }
+        lock.lock()
+        if cachedImage == nil {
+            cachedImage = built
+        }
+        let result = cachedImage
+        lock.unlock()
+        return result
+    }
 
     private static func buildGrainImage() -> CGImage? {
         let side = 256
@@ -204,7 +247,16 @@ enum XuanPaperTexture {
 
 enum StorybookPetRenderer {
     static let colorSpace = CGColorSpaceCreateDeviceRGB()
-    private static var thumbnailCache: [String: NSImage] = [:]
+    private static let thumbnailCache: NSCache<NSString, NSImage> = {
+        let c = NSCache<NSString, NSImage>()
+        c.countLimit = 96
+        return c
+    }()
+    private static let thumbnailRenderQueue = DispatchQueue(label: "com.local.FinderX.StorybookPetThumbnail", qos: .userInitiated, attributes: .concurrent)
+
+    static func clearThumbnailCache() {
+        thumbnailCache.removeAllObjects()
+    }
 
     static func supports(_ theme: PixelPetTheme) -> Bool {
         true
@@ -369,41 +421,49 @@ enum StorybookPetRenderer {
         }
     }
 
+    private static func thumbnailCacheKey(for theme: PixelPetTheme, style: PetVisualStyle, size: NSSize) -> NSString {
+        let effStyle = style.effectiveStorybookStyle
+        return "v5_\(theme.rawValue)_\(effStyle.rawValue)_\(Int(size.width))x\(Int(size.height))" as NSString
+    }
+
+    static func cachedThumbnailImage(
+        for theme: PixelPetTheme,
+        style: PetVisualStyle,
+        size: NSSize = NSSize(width: 60, height: 42)
+    ) -> NSImage? {
+        thumbnailCache.object(forKey: thumbnailCacheKey(for: theme, style: style, size: size))
+    }
+
+    /// Thread-safe pure CoreGraphics thumbnail renderer (safe to call off the main thread).
     static func thumbnailImage(
         for theme: PixelPetTheme,
         style: PetVisualStyle,
         size: NSSize = NSSize(width: 60, height: 42)
     ) -> NSImage {
         let effStyle = style.effectiveStorybookStyle
-        let key = "v5_\(theme.rawValue)_\(effStyle.rawValue)_\(Int(size.width))x\(Int(size.height))"
-        if let cached = thumbnailCache[key] {
+        let key = thumbnailCacheKey(for: theme, style: effStyle, size: size)
+        if let cached = thumbnailCache.object(forKey: key) {
             return cached
         }
         let scale: CGFloat = 2.0
         let pxW = max(1, Int(ceil(size.width * scale)))
         let pxH = max(1, Int(ceil(size.height * scale)))
 
-        guard let rep = NSBitmapImageRep(
-            bitmapDataPlanes: nil,
-            pixelsWide: pxW,
-            pixelsHigh: pxH,
-            bitsPerSample: 8,
-            samplesPerPixel: 4,
-            hasAlpha: true,
-            isPlanar: false,
-            colorSpaceName: .deviceRGB,
-            bytesPerRow: 0,
-            bitsPerPixel: 0
+        guard let cg = CGContext(
+            data: nil,
+            width: pxW,
+            height: pxH,
+            bitsPerComponent: 8,
+            bytesPerRow: pxW * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
         ) else {
             return NSImage(size: size)
         }
-        rep.size = size
 
-        NSGraphicsContext.saveGraphicsState()
-        if let nsCtx = NSGraphicsContext(bitmapImageRep: rep) {
-            NSGraphicsContext.current = nsCtx
-            let cg = nsCtx.cgContext
-            cg.clear(CGRect(origin: .zero, size: size))
+        autoreleasepool {
+            cg.clear(CGRect(x: 0, y: 0, width: pxW, height: pxH))
+            cg.scaleBy(x: scale, y: scale)
             cg.translateBy(x: 0, y: size.height)
             cg.scaleBy(x: 1, y: -1)
             let drawRect = CGRect(origin: .zero, size: size)
@@ -420,12 +480,31 @@ enum StorybookPetRenderer {
                 applyUnifiedGrainPass: true
             )
         }
-        NSGraphicsContext.restoreGraphicsState()
 
-        let img = NSImage(size: size)
-        img.addRepresentation(rep)
-        thumbnailCache[key] = img
+        guard let cgImage = cg.makeImage() else {
+            return NSImage(size: size)
+        }
+        let img = NSImage(cgImage: cgImage, size: size)
+        thumbnailCache.setObject(img, forKey: key)
         return img
+    }
+
+    /// Renders a thumbnail asynchronously on a background queue and delivers it on the main thread.
+    static func loadThumbnailAsync(
+        for theme: PixelPetTheme,
+        style: PetVisualStyle,
+        size: NSSize = NSSize(width: 60, height: 42),
+        completion: @escaping @MainActor (NSImage) -> Void
+    ) {
+        let effStyle = style.effectiveStorybookStyle
+        if let cached = cachedThumbnailImage(for: theme, style: effStyle, size: size) {
+            Task { @MainActor in completion(cached) }
+            return
+        }
+        thumbnailRenderQueue.async {
+            let rendered = thumbnailImage(for: theme, style: effStyle, size: size)
+            Task { @MainActor in completion(rendered) }
+        }
     }
 
     // MARK: - Low-Level Drawing Primitives

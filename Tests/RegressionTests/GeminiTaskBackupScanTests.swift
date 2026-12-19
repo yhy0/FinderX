@@ -76,27 +76,26 @@ final class GeminiTaskBackupScanTests: XCTestCase {
         }
     }
 
-    func testPresentationTagsActiveAndIdleBackups() {
+    func testPresentationSkipsActiveBackupsAndTagsStaleBackups() throws {
         let now = 1_800_000_000
         let recentHours = JunkCleanupScanner.geminiTaskBackupPresentation(
             activitySec: now - 2 * 3600,
             nowSec: now,
             backedUpTargets: ["Documents", "Desktop"]
         )
-        XCTAssertEqual(recentHours.tagStyle, .active)
-        XCTAssertTrue(recentHours.detail.contains("Documents"))
+        XCTAssertNil(recentHours)
 
         let recentTwoDays = JunkCleanupScanner.geminiTaskBackupPresentation(
             activitySec: now - 2 * 86_400,
             nowSec: now
         )
-        XCTAssertEqual(recentTwoDays.tagStyle, .active)
+        XCTAssertNil(recentTwoDays)
 
-        let idle = JunkCleanupScanner.geminiTaskBackupPresentation(
+        let idle = try XCTUnwrap(JunkCleanupScanner.geminiTaskBackupPresentation(
             activitySec: now - 5 * 86_400,
             nowSec: now,
             backedUpTargets: ["Documents"]
-        )
+        ))
         XCTAssertEqual(idle.tagStyle, .idle)
         XCTAssertTrue(idle.detail.contains("5") || idle.detail.contains("Idle 5"))
         XCTAssertTrue(idle.detail.contains("Documents"))

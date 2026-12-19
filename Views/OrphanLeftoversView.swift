@@ -41,6 +41,7 @@ final class OrphanLeftoversView: NSView, NSTableViewDataSource, NSTableViewDeleg
     private var hasLoadedOnce = false
     private var scanDoneCount = 0
     private var scanTotalCount = 0
+    private var iconReloadScheduled = false
 
     var isScanning: Bool { scanControl != nil }
 
@@ -562,7 +563,9 @@ final class OrphanLeftoversView: NSView, NSTableViewDataSource, NSTableViewDeleg
                 ])
                 return v
             }()
-            cell.imageView?.image = NSWorkspace.shared.icon(forFile: item.url.path)
+            cell.imageView?.image = FileIconCache.shared.asyncIcon(forPath: item.url.path, pointSize: 16) { [weak self] in
+                self?.scheduleVisibleIconReload()
+            }
             cell.textField?.stringValue = item.name
             cell.toolTip = nil
             return cell
@@ -599,6 +602,19 @@ final class OrphanLeftoversView: NSView, NSTableViewDataSource, NSTableViewDeleg
 
         default:
             return nil
+        }
+    }
+
+    private func scheduleVisibleIconReload() {
+        guard !iconReloadScheduled else { return }
+        iconReloadScheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) { [weak self] in
+            guard let self else { return }
+            self.iconReloadScheduled = false
+            let visible = self.tableView.rows(in: self.tableView.visibleRect)
+            guard visible.length > 0 else { return }
+            let rows = IndexSet(integersIn: visible.location..<(visible.location + visible.length))
+            self.tableView.reloadData(forRowIndexes: rows, columnIndexes: IndexSet(integer: 1))
         }
     }
 }

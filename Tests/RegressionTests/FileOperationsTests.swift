@@ -154,6 +154,43 @@ final class FileOperationsTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: first.path))
     }
 
+    func testConflictReplaceOverwritesExistingOnCopyAndMove() throws {
+        let root = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = try makeDirectory(in: root)
+        let destination = try makeDirectory(in: root)
+
+        let copySrc = source.appendingPathComponent("report.txt")
+        let copyDst = destination.appendingPathComponent("report.txt")
+        try Data("new copy".utf8).write(to: copySrc)
+        try Data("old copy".utf8).write(to: copyDst)
+
+        let copyReport = try FileTransfer.perform(
+            FileTransferRequest(urls: [copySrc], destination: destination, copy: true),
+            control: FileOperationCancellation(),
+            resolveConflict: { _ in .replace },
+            progress: { _ in }
+        )
+        XCTAssertEqual(copyReport.destinations.map(\.lastPathComponent), ["report.txt"])
+        XCTAssertEqual(try String(contentsOf: copyDst, encoding: .utf8), "new copy")
+        XCTAssertEqual(try String(contentsOf: copySrc, encoding: .utf8), "new copy")
+
+        let moveSrc = source.appendingPathComponent("notes.txt")
+        let moveDst = destination.appendingPathComponent("notes.txt")
+        try Data("new move".utf8).write(to: moveSrc)
+        try Data("old move".utf8).write(to: moveDst)
+
+        let moveReport = try FileTransfer.perform(
+            FileTransferRequest(urls: [moveSrc], destination: destination, copy: false),
+            control: FileOperationCancellation(),
+            resolveConflict: { _ in .replace },
+            progress: { _ in }
+        )
+        XCTAssertEqual(moveReport.destinations.map(\.lastPathComponent), ["notes.txt"])
+        XCTAssertEqual(try String(contentsOf: moveDst, encoding: .utf8), "new move")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: moveSrc.path))
+    }
+
     private func makeDirectory(in parent: URL = FileManager.default.temporaryDirectory) throws -> URL {
         let url = parent.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)

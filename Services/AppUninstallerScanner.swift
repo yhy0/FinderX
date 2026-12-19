@@ -244,7 +244,7 @@ enum AppUninstallerScanner {
         completion: @escaping @MainActor ([InstalledAppInfo]) -> Void
     ) {
         queue.async {
-            let sorted = HeavyScanCoordinator.shared.run(name: "AppUninstaller", control: control) { () -> [InstalledAppInfo] in
+            let sorted = HeavyScanCoordinator.shared.run(name: "AppUninstaller", lane: .interactive, control: control) { () -> [InstalledAppInfo] in
                 let fm = FileManager.default
                 let home = fm.homeDirectoryForCurrentUser
                 let appDirs = [
@@ -292,18 +292,20 @@ enum AppUninstallerScanner {
                         let idx = nextIndex.next()
                         guard idx < total else { break }
                         let appURL = appURLs[idx]
-                        let info = inspectApp(
-                            at: appURL,
-                            libraryCatalog: libraryCatalog,
-                            homeHiddenEntries: homeHiddenEntries,
-                            control: control
-                        )
+                        let info = autoreleasepool {
+                            inspectApp(
+                                at: appURL,
+                                libraryCatalog: libraryCatalog,
+                                homeHiddenEntries: homeHiddenEntries,
+                                control: control
+                            )
+                        }
                         var snapshotToEmit: (Int, [InstalledAppInfo])?
                         lock.lock()
                         results[idx] = info
                         completed += 1
                         let now = ProcessInfo.processInfo.systemUptime
-                        if completed == total || completed == 1 || now - lastEmitTime >= 0.25 {
+                        if completed == total || completed == 1 || now - lastEmitTime >= 0.45 {
                             lastEmitTime = now
                             let partial = results.compactMap { $0 }.sorted { $0.totalBytes > $1.totalBytes }
                             snapshotToEmit = (completed, partial)
@@ -358,7 +360,7 @@ enum AppUninstallerScanner {
         completion: @escaping @MainActor ([OrphanLeftoverItem]) -> Void
     ) {
         queue.async {
-            let finalItems = HeavyScanCoordinator.shared.run(name: "OrphanLeftovers", control: control) { () -> [OrphanLeftoverItem] in
+            let finalItems = HeavyScanCoordinator.shared.run(name: "OrphanLeftovers", lane: .interactive, control: control) { () -> [OrphanLeftoverItem] in
             let fm = FileManager.default
             let home = fm.homeDirectoryForCurrentUser
 
@@ -458,7 +460,9 @@ enum AppUninstallerScanner {
                     let idx = nextIndex.next()
                     guard idx < total else { break }
                     let c = candidates[idx]
-                    let bytes = measureSize(of: c.url, isDirectory: c.isDirectory, control: control)
+                    let bytes = autoreleasepool {
+                        measureSize(of: c.url, isDirectory: c.isDirectory, control: control)
+                    }
                     let item = OrphanLeftoverItem(
                         url: c.url,
                         name: c.name,
@@ -473,7 +477,7 @@ enum AppUninstallerScanner {
                     measured[idx] = item
                     done += 1
                     let now = ProcessInfo.processInfo.systemUptime
-                    if done == total || done == 1 || now - lastEmitTime >= 0.25 {
+                    if done == total || done == 1 || now - lastEmitTime >= 0.45 {
                         lastEmitTime = now
                         let partial = measured.compactMap { $0 }
                             .filter { $0.bytes > 0 || $0.isDirectory }

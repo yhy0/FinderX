@@ -1681,7 +1681,7 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
     @objc private func selectSafeItems() {
         checkedItemIDs.removeAll()
         for cat in JunkCategory.allCases {
-            for node in categoryNodes[cat] ?? [] where node.item.safety == .safe {
+            for node in categoryNodes[cat] ?? [] where node.item.safety == .safe && node.item.defaultSelected {
                 checkedItemIDs.insert(node.item.id)
             }
         }
@@ -2074,6 +2074,7 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
                         freedBytes += freed
                         categoryFreed[item.category, default: 0] += freed
                         affectedDirs.insert(item.url)
+                        DebugLog.info("JunkClean", "Cleaned [\(item.category.rawValue)] strategy=emptyDir bytes=\(freed) path=\(item.url.path)")
                     } else if res.deletedCount > 0 {
                         let actualFreed = min(max(0, item.bytes), res.freedBytes)
                         freedBytes += actualFreed
@@ -2083,10 +2084,12 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
                             remainingFiles: max(1, res.failedCount)
                         )
                         affectedDirs.insert(item.url)
+                        DebugLog.warn("JunkClean", "Partial [\(item.category.rawValue)] strategy=emptyDir bytes=\(actualFreed) deleted=\(res.deletedCount) failed=\(res.failedCount) path=\(item.url.path)")
                         if res.failedCount > 0 && !control.isCancelled {
                             errors.append("\(item.name): \(L("已删除 \(res.deletedCount) 项，仍有 \(res.failedCount) 项无法删除", "Deleted \(res.deletedCount), \(res.failedCount) item(s) couldn’t be removed"))")
                         }
                     } else if !control.isCancelled {
+                        DebugLog.warn("JunkClean", "Failed [\(item.category.rawValue)] strategy=emptyDir path=\(item.url.path)")
                         errors.append("\(item.name): \(L("无法清空目录内容", "Couldn’t empty folder"))")
                     }
 
@@ -2102,7 +2105,9 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
                         freedBytes += freed
                         categoryFreed[item.category, default: 0] += freed
                         affectedDirs.insert(modelsRootURL)
+                        DebugLog.info("JunkClean", "Cleaned [\(item.category.rawValue)] strategy=ollamaModel bytes=\(freed) path=\(manifestURL.path)")
                     } catch {
+                        DebugLog.warn("JunkClean", "Failed [\(item.category.rawValue)] strategy=ollamaModel path=\(manifestURL.path) error=\(error.localizedDescription)")
                         errors.append("\(item.name): \(error.localizedDescription)")
                     }
 
@@ -2118,7 +2123,9 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
                         freedBytes += freed
                         categoryFreed[item.category, default: 0] += freed
                         affectedDirs.insert(hubRootURL)
+                        DebugLog.info("JunkClean", "Cleaned [\(item.category.rawValue)] strategy=hfRepo bytes=\(freed) path=\(repoURL.path)")
                     } catch {
+                        DebugLog.warn("JunkClean", "Failed [\(item.category.rawValue)] strategy=hfRepo path=\(repoURL.path) error=\(error.localizedDescription)")
                         errors.append("\(item.name): \(error.localizedDescription)")
                     }
 
@@ -2133,7 +2140,9 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
                         freedBytes += freed
                         categoryFreed[item.category, default: 0] += freed
                         affectedDirs.insert(hubRootURL)
+                        DebugLog.info("JunkClean", "Cleaned [\(item.category.rawValue)] strategy=hfOrphanBlobs bytes=\(freed) path=\(hubRootURL.path)")
                     } catch {
+                        DebugLog.warn("JunkClean", "Failed [\(item.category.rawValue)] strategy=hfOrphanBlobs path=\(hubRootURL.path) error=\(error.localizedDescription)")
                         errors.append("\(item.name): \(error.localizedDescription)")
                     }
 
@@ -2145,7 +2154,9 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
                         freedBytes += freed
                         categoryFreed[item.category, default: 0] += freed
                         affectedDirs.insert(item.url.deletingLastPathComponent())
+                        DebugLog.info("JunkClean", "Cleaned [\(item.category.rawValue)] strategy=trash bytes=\(freed) path=\(item.url.path)")
                     } catch {
+                        DebugLog.warn("JunkClean", "Failed [\(item.category.rawValue)] strategy=trash path=\(item.url.path) error=\(error.localizedDescription)")
                         errors.append("\(item.url.lastPathComponent): \(error.localizedDescription)")
                     }
                 }
@@ -2637,7 +2648,9 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
                 cell.imageView?.contentTintColor = junkItem.tagStyle?.color ?? NSColor.secondaryLabelColor
             } else {
                 cell.imageView?.contentTintColor = nil
-                cell.imageView?.image = NSWorkspace.shared.icon(forFile: junkItem.url.path)
+                cell.imageView?.image = FileIconCache.shared.asyncIcon(forPath: junkItem.url.path, pointSize: 16) { [weak self] in
+                    self?.scheduleVisibleIconReload()
+                }
             }
 
             if let tagText = junkItem.tagText, !tagText.isEmpty {
@@ -2682,6 +2695,21 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
 
         default:
             return nil
+        }
+    }
+
+    private var iconReloadScheduled = false
+
+    private func scheduleVisibleIconReload() {
+        guard !iconReloadScheduled else { return }
+        iconReloadScheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) { [weak self] in
+            guard let self else { return }
+            self.iconReloadScheduled = false
+            let visible = self.itemsOutline.rows(in: self.itemsOutline.visibleRect)
+            guard visible.length > 0 else { return }
+            let rows = IndexSet(integersIn: visible.location..<(visible.location + visible.length))
+            self.itemsOutline.reloadData(forRowIndexes: rows, columnIndexes: IndexSet(integer: 1))
         }
     }
 }

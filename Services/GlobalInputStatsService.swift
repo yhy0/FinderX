@@ -930,7 +930,7 @@ final class GlobalInputStatsService {
             lastLoggedSecureInputLock = secureInputLock
             if let lock = secureInputLock {
                 let pidText = lock.pid.map { String($0) } ?? "unknown"
-                DebugLog.warn("InputStats", "Secure Event Input is locked by \(lock.displayProcessName) (pid=\(pidText)); normal keyDown events are blocked by macOS")
+                DebugLog.info("InputStats", "Secure Event Input is locked by \(lock.displayProcessName) (pid=\(pidText)); normal keyDown events are blocked by macOS")
             } else {
                 DebugLog.info("InputStats", "Secure Event Input lock cleared; normal keyDown monitoring resumed")
             }
