@@ -69,12 +69,6 @@ final class StartupItemsView: NSView, NSTableViewDataSource, NSTableViewDelegate
     private var hasLoadedOnce = false
     private(set) var isScanning = false
 
-    private let iconCache: NSCache<NSString, NSImage> = {
-        let c = NSCache<NSString, NSImage>()
-        c.countLimit = 64
-        return c
-    }()
-
     override init(frame: NSRect) {
         super.init(frame: frame)
         setupUI()
@@ -710,20 +704,10 @@ final class StartupItemsView: NSView, NSTableViewDataSource, NSTableViewDelegate
     private func resolvedIcon(for item: StartupItem) -> NSImage {
         if item.state.isBroken {
             return NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: nil)
-                ?? NSWorkspace.shared.icon(forFile: item.itemURL.path)
+                ?? FileIconCache.shared.icon(forPath: item.itemURL.path, pointSize: 22)
         }
         let iconPath = item.hostAppURL?.path ?? item.executablePath ?? item.itemURL.path
-        let key = iconPath as NSString
-        if let cached = iconCache.object(forKey: key) {
-            return cached
-        }
-        let raw = NSWorkspace.shared.icon(forFile: iconPath)
-        let compact = NSImage(size: NSSize(width: 22, height: 22), flipped: false) { rect in
-            raw.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1.0)
-            return true
-        }
-        iconCache.setObject(compact, forKey: key)
-        return compact
+        return FileIconCache.shared.icon(forPath: iconPath, pointSize: 22)
     }
 }
 

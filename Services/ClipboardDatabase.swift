@@ -359,8 +359,13 @@ final class ClipboardDatabase: @unchecked Sendable {
         sqlite3_finalize(stmt)
 
         execute("DELETE FROM contents WHERE id NOT IN (SELECT DISTINCT content_id FROM content_events);")
-        for path in pathsToRemove {
-            try? FileManager.default.removeItem(atPath: path)
+        if !pathsToRemove.isEmpty {
+            DispatchQueue.global(qos: .utility).async {
+                let fm = FileManager.default
+                for path in pathsToRemove {
+                    try? fm.removeItem(atPath: path)
+                }
+            }
         }
     }
 

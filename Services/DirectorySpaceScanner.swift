@@ -321,7 +321,6 @@ final class SpaceSubtreeIndex: @unchecked Sendable {
     let rootPath: String
     private let lock = NSLock()
     private var nodes: [CompactNode] = []
-    private var pathToIndex: [String: Int32] = [:]
     private var rootLargeFiles: [DirectorySpaceReport.Entry] = []
     private var rootOldDownloads: [DirectorySpaceReport.Entry] = []
     private var rootInstallers: [DirectorySpaceReport.Entry] = []
@@ -331,7 +330,6 @@ final class SpaceSubtreeIndex: @unchecked Sendable {
     init(rootPath: String) {
         self.rootPath = rootPath
         self.nodes.reserveCapacity(4096)
-        self.pathToIndex.reserveCapacity(4096)
     }
 
     func registerRoot(
@@ -344,7 +342,6 @@ final class SpaceSubtreeIndex: @unchecked Sendable {
     ) -> [Int32] {
         lock.lock()
         nodes.removeAll(keepingCapacity: true)
-        pathToIndex.removeAll(keepingCapacity: true)
 
         let rootName = (rootPath as NSString).lastPathComponent
         nodes.append(CompactNode(
@@ -358,7 +355,6 @@ final class SpaceSubtreeIndex: @unchecked Sendable {
             excludedVolumes: Int32(min(Int64(Int32.max), Int64(excludedVolumes))),
             state: .partial
         ))
-        pathToIndex[rootPath] = 0
 
         var childIndices: [Int32] = []
         childIndices.reserveCapacity(childDirs.count)
@@ -378,7 +374,6 @@ final class SpaceSubtreeIndex: @unchecked Sendable {
             node.nextSibling = nodes[0].firstChild
             nodes[0].firstChild = idx
             nodes.append(node)
-            pathToIndex[child.path] = idx
             childIndices.append(idx)
         }
         lock.unlock()
@@ -410,7 +405,6 @@ final class SpaceSubtreeIndex: @unchecked Sendable {
         node.nextSibling = nodes[Int(parentIndex)].firstChild
         nodes[Int(parentIndex)].firstChild = idx
         nodes.append(node)
-        pathToIndex[path] = idx
         return idx
     }
 
@@ -515,6 +509,74 @@ final class SpaceSubtreeIndex: @unchecked Sendable {
         return snapshot
     }
 
+    private func relativeComponents(for canonicalPath: String) -> [Substring]? {
+        if canonicalPath == rootPath { return [] }
+        let prefix = rootPath == "/" ? "/" : rootPath + "/"
+        guard canonicalPath.hasPrefix(prefix) else { return nil }
+        return canonicalPath.dropFirst(prefix.count).split(separator: "/")
+    }
+
+    /// Walks the compact parent/child/sibling tree by path components (depth <= maxIndexedDepth),
+    /// eliminating the O(N) full-path String dictionary overhead (~35-50 MB on large scans).
+    private func findNodeIndexLocked(for canonicalPath: String) -> Int32? {
+        guard !nodes.isEmpty, let components = relativeComponents(for: canonicalPath) else {
+            return nil
+        }
+        var current: Int32 = 0
+        for comp in components {
+            var childIdx = nodes[Int(current)].firstChild
+            var matched: Int32 = -1
+            while childIdx >= 0 && Int(childIdx) < nodes.count {
+                let c = nodes[Int(childIdx)]
+                if !c.isDeleted && c.name == comp {
+                    matched = childIdx
+                    break
+                }
+                childIdx = c.nextSibling
+            }
+            if matched < 0 { return nil }
+            current = matched
+        }
+        return nodes[Int(current)].isDeleted ? nil : current
+    }
+
+    private func findNearestAncestorLocked(for canonicalPath: String) -> Int32? {
+        guard !nodes.isEmpty, !nodes[0].isDeleted, let components = relativeComponents(for: canonicalPath) else {
+            return nil
+        }
+        var current: Int32 = 0
+        for comp in components {
+            var childIdx = nodes[Int(current)].firstChild
+            var matched: Int32 = -1
+            while childIdx >= 0 && Int(childIdx) < nodes.count {
+                let c = nodes[Int(childIdx)]
+                if !c.isDeleted && c.name == comp {
+                    matched = childIdx
+                    break
+                }
+                childIdx = c.nextSibling
+            }
+            if matched < 0 { break }
+            current = matched
+        }
+        return current
+    }
+
+    private func markSubtreeDeletedLocked(nodeIndex: Int32) {
+        var stack: [Int32] = [nodeIndex]
+        while let idx = stack.popLast() {
+            guard idx >= 0 && Int(idx) < nodes.count else { continue }
+            nodes[Int(idx)].isDeleted = true
+            var child = nodes[Int(idx)].firstChild
+            while child >= 0 && Int(child) < nodes.count {
+                if !nodes[Int(child)].isDeleted {
+                    stack.append(child)
+                }
+                child = nodes[Int(child)].nextSibling
+            }
+        }
+    }
+
     /// Removes trashed URLs in-place from the cached tree and subtracts their size from all ancestors
     /// so the user can keep browsing and cleaning without triggering a full rescan.
     func removeTrashed(urls: [URL], preResolvedPaths: Set<String> = []) {
@@ -528,43 +590,23 @@ final class SpaceSubtreeIndex: @unchecked Sendable {
             var deltaFiles = 0
             var startParentIndex: Int32 = -1
 
-            if let removedIdx = pathToIndex.removeValue(forKey: path) {
+            if let removedIdx = findNodeIndexLocked(for: path) {
                 deductedPaths.insert(path)
                 deltaBytes = nodes[Int(removedIdx)].bytes
                 deltaFiles = Int(nodes[Int(removedIdx)].files)
                 startParentIndex = nodes[Int(removedIdx)].parentIndex
-                nodes[Int(removedIdx)].isDeleted = true
-                let prefix = path == "/" ? "/" : path + "/"
-                let descendantKeys = pathToIndex.keys.filter { $0.hasPrefix(prefix) }
-                for key in descendantKeys {
-                    if let dIdx = pathToIndex.removeValue(forKey: key) {
-                        nodes[Int(dIdx)].isDeleted = true
-                    }
-                }
-            } else {
-                // Walk up to the nearest indexed ancestor so deep files (> maxIndexedDepth) still deduct size.
-                var cursorPath = (path as NSString).deletingLastPathComponent
-                var foundParentIdx: Int32 = -1
-                while !cursorPath.isEmpty {
-                    if let parentIdx = pathToIndex[cursorPath] {
-                        foundParentIdx = parentIdx
-                        break
-                    }
-                    let nextParent = (cursorPath as NSString).deletingLastPathComponent
-                    if nextParent == cursorPath { break }
-                    cursorPath = nextParent
-                }
-                if foundParentIdx >= 0 {
-                    let match = rootLargeFiles.first(where: { DirectorySpaceReport.matchesRemoved($0.url, removedPaths: [path]) })
-                        ?? rootOldDownloads.first(where: { DirectorySpaceReport.matchesRemoved($0.url, removedPaths: [path]) })
-                        ?? rootInstallers.first(where: { DirectorySpaceReport.matchesRemoved($0.url, removedPaths: [path]) })
-                        ?? rootBuildProducts.first(where: { DirectorySpaceReport.matchesRemoved($0.url, removedPaths: [path]) })
-                    let canonicalKey = match?.url.standardizedFileURL.path ?? path
-                    if deductedPaths.insert(canonicalKey).inserted {
-                        startParentIndex = foundParentIdx
-                        deltaFiles = 1
-                        deltaBytes = match?.bytes ?? 0
-                    }
+                markSubtreeDeletedLocked(nodeIndex: removedIdx)
+            } else if let foundParentIdx = findNearestAncestorLocked(for: path) {
+                // Deep unindexed file (> maxIndexedDepth): deduct from nearest indexed ancestor.
+                let match = rootLargeFiles.first(where: { DirectorySpaceReport.matchesRemoved($0.url, removedPaths: [path]) })
+                    ?? rootOldDownloads.first(where: { DirectorySpaceReport.matchesRemoved($0.url, removedPaths: [path]) })
+                    ?? rootInstallers.first(where: { DirectorySpaceReport.matchesRemoved($0.url, removedPaths: [path]) })
+                    ?? rootBuildProducts.first(where: { DirectorySpaceReport.matchesRemoved($0.url, removedPaths: [path]) })
+                let canonicalKey = match?.url.standardizedFileURL.path ?? path
+                if deductedPaths.insert(canonicalKey).inserted {
+                    startParentIndex = foundParentIdx
+                    deltaFiles = 1
+                    deltaBytes = match?.bytes ?? 0
                 }
             }
 
@@ -596,7 +638,7 @@ final class SpaceSubtreeIndex: @unchecked Sendable {
         let canonicalPath = targetURL.resolvingSymlinksInPath().standardizedFileURL.path
 
         lock.lock()
-        guard let nodeIdx = pathToIndex[canonicalPath], !nodes[Int(nodeIdx)].isDeleted else {
+        guard let nodeIdx = findNodeIndexLocked(for: canonicalPath) else {
             lock.unlock()
             return nil
         }

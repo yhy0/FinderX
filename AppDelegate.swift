@@ -178,6 +178,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         FileThumbnailLoader.clearCache()
         FileItem.clearIconCache()
         ClipboardImageThumbnailCache.clear()
+        StorybookPetRenderer.clearThumbnailCache()
+        PixelPetSpriteComposer.clearThumbnailCache()
         CodeHighlighter.shared.releaseIdleContext()
         FolderSizeCalculator.shared.pruneExpired()
         ClipboardDatabase.shared.releaseMemory()

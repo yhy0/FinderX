@@ -937,7 +937,7 @@ private final class PetCharacterCardView: NSView {
         sealBadge.translatesAutoresizingMaskIntoConstraints = false
         addSubview(sealBadge)
 
-        spriteImageView.image = StorybookPetRenderer.thumbnailImage(for: theme, style: .layeredPaper, size: NSSize(width: 68, height: 46))
+        loadThumbnailAsync(style: .layeredPaper)
         spriteImageView.imageScaling = .scaleProportionallyDown
         spriteImageView.translatesAutoresizingMaskIntoConstraints = false
         spriteImageView.widthAnchor.constraint(equalToConstant: 68).isActive = true
@@ -978,12 +978,25 @@ private final class PetCharacterCardView: NSView {
 
     required init?(coder: NSCoder) { nil }
 
+    private var thumbnailLoadGeneration: Int = 0
+
+    private func loadThumbnailAsync(style: PetVisualStyle) {
+        let effStyle = style.effectiveStorybookStyle
+        let thumbSize = NSSize(width: 68, height: 46)
+        thumbnailLoadGeneration &+= 1
+        let gen = thumbnailLoadGeneration
+        if let cached = StorybookPetRenderer.cachedThumbnailImage(for: theme, style: effStyle, size: thumbSize) {
+            spriteImageView.image = cached
+            return
+        }
+        StorybookPetRenderer.loadThumbnailAsync(for: theme, style: effStyle, size: thumbSize) { [weak self] img in
+            guard let self, self.thumbnailLoadGeneration == gen else { return }
+            self.spriteImageView.image = img
+        }
+    }
+
     func updateVisualStyle(_ style: PetVisualStyle) {
-        spriteImageView.image = StorybookPetRenderer.thumbnailImage(
-            for: theme,
-            style: style.effectiveStorybookStyle,
-            size: NSSize(width: 68, height: 46)
-        )
+        loadThumbnailAsync(style: style)
     }
 
     override func mouseDown(with event: NSEvent) {

@@ -454,8 +454,16 @@ enum PixelPetTheme: String, CaseIterable {
 // MARK: - Anatomically Distinct Pixel-Art Sprite Composer (24x16 / 28x16 Side-Profile)
 
 enum PixelPetSpriteComposer {
-    private static var thumbnailCache: [String: NSImage] = [:]
+    private static let thumbnailCache: NSCache<NSString, NSImage> = {
+        let c = NSCache<NSString, NSImage>()
+        c.countLimit = 64
+        return c
+    }()
     private static let sharedColorSpace = CGColorSpaceCreateDeviceRGB()
+
+    static func clearThumbnailCache() {
+        thumbnailCache.removeAllObjects()
+    }
 
     /// Renders a pixel-art character grid into a crisp 1x `CGImage` in a single tight memory pass
     /// so CoreGraphics can blit the entire sprite with one GPU-accelerated nearest-neighbor draw call.
@@ -511,8 +519,8 @@ enum PixelPetSpriteComposer {
     }
 
     static func thumbnailImage(for theme: PixelPetTheme, size: NSSize = NSSize(width: 28, height: 18)) -> NSImage {
-        let cacheKey = "\(theme.rawValue)_\(Int(size.width))x\(Int(size.height))"
-        if let cached = thumbnailCache[cacheKey] {
+        let cacheKey = "\(theme.rawValue)_\(Int(size.width))x\(Int(size.height))" as NSString
+        if let cached = thumbnailCache.object(forKey: cacheKey) {
             return cached
         }
         let grid: [[Character]] = (theme == .zodiacDragon)
@@ -598,7 +606,7 @@ enum PixelPetSpriteComposer {
 
         let img = NSImage(size: size)
         img.addRepresentation(rep)
-        thumbnailCache[cacheKey] = img
+        thumbnailCache.setObject(img, forKey: cacheKey)
         return img
     }
 

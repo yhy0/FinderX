@@ -177,37 +177,39 @@ enum DirectoryNameSearch {
     ) {
         var stack: [String] = [rootPath]
         while !stack.isEmpty && !control.isCancelled && !state.isDone {
-            let dirPath = stack.removeLast()
-            guard let dir = opendir(dirPath) else {
-                state.recordUnreadable()
-                continue
-            }
-            let fd = dirfd(dir)
-            while !control.isCancelled && !state.isDone, let ent = readdir(dir) {
-                let name = nameString(from: ent)
-                if name == "." || name == ".." { continue }
-                let dtype = ent.pointee.d_type
-                let isDir: Bool
-                if dtype == DT_DIR {
-                    isDir = true
-                } else if dtype == DT_REG || dtype == DT_LNK {
-                    isDir = false
-                } else {
-                    isDir = isDirectoryEntry(ent, fd: fd, name: name)
+            autoreleasepool {
+                let dirPath = stack.removeLast()
+                guard let dir = opendir(dirPath) else {
+                    state.recordUnreadable()
+                    return
                 }
+                let fd = dirfd(dir)
+                while !control.isCancelled && !state.isDone, let ent = readdir(dir) {
+                    let name = nameString(from: ent)
+                    if name == "." || name == ".." { continue }
+                    let dtype = ent.pointee.d_type
+                    let isDir: Bool
+                    if dtype == DT_DIR {
+                        isDir = true
+                    } else if dtype == DT_REG || dtype == DT_LNK {
+                        isDir = false
+                    } else {
+                        isDir = isDirectoryEntry(ent, fd: fd, name: name)
+                    }
 
-                if matchesKeyword(name, keyword: keyword) {
-                    let childPath = joinPath(dirPath, name)
-                    let url = URL(fileURLWithPath: childPath, isDirectory: isDir)
-                    if matchesTypes(url: url, name: name, isDirectory: isDir, types: types) {
-                        if state.recordMatch(url) { break }
+                    if matchesKeyword(name, keyword: keyword) {
+                        let childPath = joinPath(dirPath, name)
+                        let url = URL(fileURLWithPath: childPath, isDirectory: isDir)
+                        if matchesTypes(url: url, name: name, isDirectory: isDir, types: types) {
+                            if state.recordMatch(url) { break }
+                        }
+                    }
+                    if isDir && !isPackageName(name) {
+                        stack.append(joinPath(dirPath, name))
                     }
                 }
-                if isDir && !isPackageName(name) {
-                    stack.append(joinPath(dirPath, name))
-                }
+                closedir(dir)
             }
-            closedir(dir)
         }
     }
 

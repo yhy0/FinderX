@@ -1275,7 +1275,9 @@ private final class SystemDetailPopoverPanel: DesktopWidgetBasePanel, NSTableVie
                 ])
                 return v
             }()
-            cell.imageView?.image = NSWorkspace.shared.icon(forFile: p.revealURL.path)
+            cell.imageView?.image = FileIconCache.shared.asyncIcon(forPath: p.revealURL.path, pointSize: 16) { [weak self] in
+                self?.scheduleVisibleIconReload()
+            }
             cell.textField?.stringValue = p.name
             cell.toolTip = "\(p.name) (PID \(p.pid))\n\(p.revealURL.path)"
             return cell
@@ -1303,5 +1305,20 @@ private final class SystemDetailPopoverPanel: DesktopWidgetBasePanel, NSTableVie
             ? String(format: "%.1f%%", p.cpuPercent)
             : SystemTelemetrySnapshot.formatMemoryBytes(p.memoryBytes)
         return cell
+    }
+
+    private var iconReloadScheduled = false
+
+    private func scheduleVisibleIconReload() {
+        guard !iconReloadScheduled else { return }
+        iconReloadScheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) { [weak self] in
+            guard let self else { return }
+            self.iconReloadScheduled = false
+            let visible = self.tableView.rows(in: self.tableView.visibleRect)
+            guard visible.length > 0 else { return }
+            let rows = IndexSet(integersIn: visible.location..<(visible.location + visible.length))
+            self.tableView.reloadData(forRowIndexes: rows, columnIndexes: IndexSet(integer: 0))
+        }
     }
 }

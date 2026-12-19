@@ -250,6 +250,10 @@ final class TransferWindowController: NSWindowController {
         alert.messageText = L("已存在“\(conflict.destination.lastPathComponent)”", "“\(conflict.destination.lastPathComponent)” already exists")
         alert.informativeText = conflict.destination.deletingLastPathComponent().path
         alert.addButton(withTitle: L("保留两份", "Keep Both"))
+        let replace = alert.addButton(withTitle: L("替换", "Replace"))
+        if #available(macOS 11.0, *) {
+            replace.hasDestructiveAction = true
+        }
         alert.addButton(withTitle: L("跳过", "Skip"))
         let cancel = alert.addButton(withTitle: L("取消传输", "Cancel Transfer"))
         cancel.keyEquivalent = "\u{1b}"
@@ -260,7 +264,8 @@ final class TransferWindowController: NSWindowController {
             let choice: FileConflictChoice
             switch response {
             case .alertFirstButtonReturn: choice = .keepBoth
-            case .alertSecondButtonReturn: choice = .skip
+            case .alertSecondButtonReturn: choice = .replace
+            case .alertThirdButtonReturn: choice = .skip
             default: choice = .cancel
             }
             if alert.suppressionButton?.state == .on, choice != .cancel { row.conflictChoice = choice }

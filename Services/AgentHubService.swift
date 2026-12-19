@@ -817,13 +817,15 @@ enum AgentHubService {
             totalRead += chunk.count
             var start = chunk.startIndex
             while let nl = chunk[start...].firstIndex(of: newlineByte) {
-                let shouldContinue: Bool
-                if carry.isEmpty {
-                    shouldContinue = (nl > start) ? onLine(chunk[start..<nl]) : true
-                } else {
-                    carry.append(chunk[start..<nl])
-                    shouldContinue = !carry.isEmpty ? onLine(carry) : true
-                    carry.removeAll(keepingCapacity: true)
+                let shouldContinue: Bool = autoreleasepool {
+                    if carry.isEmpty {
+                        return (nl > start) ? onLine(chunk[start..<nl]) : true
+                    } else {
+                        carry.append(chunk[start..<nl])
+                        let keepGoing = !carry.isEmpty ? onLine(carry) : true
+                        carry.removeAll(keepingCapacity: true)
+                        return keepGoing
+                    }
                 }
                 if !shouldContinue { return }
                 start = chunk.index(after: nl)

@@ -117,7 +117,7 @@ final class PetCursorAvoidanceEngine {
     private static let sampleWindowSeconds: TimeInterval = 1.2
     private static let lookaheadSeconds: CGFloat = 0.45
     private static let maxLookaheadDistance: CGFloat = 280.0
-    private static let evadeCooldownSeconds: TimeInterval = 1.8
+    private static let evadeCooldownSeconds: TimeInterval = 5.5
 
     init() {}
 
@@ -168,6 +168,11 @@ final class PetCursorAvoidanceEngine {
             lastClickTime = timestamp
         }
         addHeat(at: point, weight: isClick ? 3.2 : 1.4, timestamp: timestamp, screenFrame: screenFrame)
+    }
+
+    /// Extends the evasion cooldown from the moment a glide finishes so the pet settles calmly.
+    func markEvadeCompleted(at now: TimeInterval) {
+        lastEvadeTime = max(lastEvadeTime, now)
     }
 
     func resetForTesting() {
@@ -290,7 +295,12 @@ final class PetCursorAvoidanceEngine {
 
         // Determine if cursor is intruding on vision / workspace
         var triggerReason: String?
-        if distPred < safeRadius * 0.92 && motion.speed >= 240.0 {
+        let headingTowardPet: Bool = {
+            guard distCur > 1.0, motion.speed > 1.0 else { return false }
+            let cosAngle = (dxCur * motion.velocity.dx + dyCur * motion.velocity.dy) / (distCur * motion.speed)
+            return cosAngle > 0.35
+        }()
+        if distPred < safeRadius * 0.78 && motion.speed >= 420.0 && headingTowardPet {
             triggerReason = "predicted_sweep"
         } else if distCur < safeRadius * 0.95 {
             let clickedNearbyOutsidePet: Bool = {

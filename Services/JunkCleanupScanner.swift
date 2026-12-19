@@ -486,7 +486,9 @@ enum JunkCleanupScanner {
         "/.gemini/skills",
         "/.gemini/settings",
         "/.gemini/memories",
-        "/.gemini/antigravity"
+        "/.gemini/antigravity",
+        "/MobileSync/Backup",
+        "/Logs/FinderX"
     ]
 
     /// Mole `MOLE_PURGE_TARGETS` — project build/dependency artifact directory names.
@@ -670,7 +672,7 @@ enum JunkCleanupScanner {
             return RunningAppSnapshot(bundleIDs: bids, lowerNames: names, displayNameByToken: displayByToken)
         }
 
-        func matchingRunningAppDisplayName(forTokens tokens: [String]) -> String? {
+        func matchingRunningAppDisplayName(forTokens tokens: [String], activeProcessCommands: [String] = []) -> String? {
             for raw in tokens {
                 let tok = raw.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !tok.isEmpty else { continue }
@@ -690,6 +692,16 @@ enum JunkCleanupScanner {
                 for runningName in lowerNames where runningName.count >= 3 {
                     if tok.hasSuffix("." + runningName) || tok.contains("." + runningName) || tok.hasPrefix(runningName + "detector") || tok.hasPrefix(runningName + "softwareupdate") {
                         return displayNameByToken[runningName] ?? runningName
+                    }
+                }
+                // Also match active CLI build/download processes (e.g. xcodebuild, swift-frontend, huggingface-cli, cargo)
+                if !activeProcessCommands.isEmpty && !tok.contains(" ") && !tok.contains(".") && tok.count >= 4 {
+                    for cmd in activeProcessCommands {
+                        let firstArg = cmd.split(whereSeparator: { $0 == " " || $0 == "\t" }).first.map(String.init) ?? cmd
+                        let exeName = (firstArg as NSString).lastPathComponent
+                        if exeName == tok || cmd.contains("/" + tok + " ") || cmd.hasSuffix("/" + tok) || cmd.contains(" " + tok + " ") || cmd.hasSuffix(" " + tok) {
+                            return raw
+                        }
                     }
                 }
             }
@@ -924,13 +936,14 @@ enum JunkCleanupScanner {
         var specs: [CandidateSpec] = []
         var seenPaths = Set<String>()
         var skippedAppSet = Set<String>()
+        let activeProcessCommands = captureActiveProcessCommands()
 
         func appendSpec(_ spec: CandidateSpec) {
             let std = URL(fileURLWithPath: spec.path).standardizedFileURL.path
             let dedupKey = std.lowercased()
             guard !ignoredPaths.contains(std), !isProtectedPath(std) else { return }
             if !spec.runningGuardTokens.isEmpty,
-               let runningName = runningApps.matchingRunningAppDisplayName(forTokens: spec.runningGuardTokens) {
+               let runningName = runningApps.matchingRunningAppDisplayName(forTokens: spec.runningGuardTokens, activeProcessCommands: activeProcessCommands) {
                 skippedAppSet.insert(runningName)
                 return
             }
@@ -992,11 +1005,11 @@ enum JunkCleanupScanner {
         // 2. Developer Tool Caches (aligned with Mole dev.sh)
         let devTargets: [(name: String, detail: String, relPath: String, safety: JunkSafetyLevel, defaultSelected: Bool, guards: [String])] = [
             // Xcode & Apple
-            ("Xcode DerivedData", L("Xcode 编译中间产物（可自动重建）", "Xcode build intermediates (auto-rebuilt)"), "Library/Developer/Xcode/DerivedData", .safe, true, ["com.apple.dt.xcode", "xcode"]),
-            ("Xcode Previews Cache", L("SwiftUI 预览缓存", "SwiftUI Previews cache"), "Library/Developer/Xcode/UserData/Previews", .safe, true, ["com.apple.dt.xcode", "xcode"]),
-            ("Xcode IB Support", L("Interface Builder 缓存", "Interface Builder cache"), "Library/Developer/Xcode/UserData/IB Support", .safe, true, ["com.apple.dt.xcode", "xcode"]),
+            ("Xcode DerivedData", L("Xcode 编译中间产物（清理后需重新全量编译）", "Xcode build intermediates (requires full rebuild)"), "Library/Developer/Xcode/DerivedData", .safe, false, ["com.apple.dt.xcode", "xcode", "xcodebuild", "swift-frontend", "sourcekit-lsp"]),
+            ("Xcode Previews Cache", L("SwiftUI 预览缓存", "SwiftUI Previews cache"), "Library/Developer/Xcode/UserData/Previews", .safe, true, ["com.apple.dt.xcode", "xcode", "xcodebuild"]),
+            ("Xcode IB Support", L("Interface Builder 缓存", "Interface Builder cache"), "Library/Developer/Xcode/UserData/IB Support", .safe, true, ["com.apple.dt.xcode", "xcode", "xcodebuild"]),
             ("CoreSimulator Caches", L("iOS 模拟器运行时缓存", "iOS Simulator runtime caches"), "Library/Developer/CoreSimulator/Caches", .safe, true, ["com.apple.dt.xcode", "com.apple.iphonesimulator", "simulator"]),
-            ("XCTest Devices", L("XCTest 临时测试设备数据", "XCTest temporary device data"), "Library/Developer/XCTestDevices", .safe, true, ["com.apple.dt.xcode", "xcode"]),
+            ("XCTest Devices", L("XCTest 临时测试设备数据", "XCTest temporary device data"), "Library/Developer/XCTestDevices", .safe, true, ["com.apple.dt.xcode", "xcode", "xcodebuild"]),
             ("Xcode iOS DeviceSupport", L("旧版 iOS 真机调试符号（连接真机会自动重建）", "Old iOS device debug symbols"), "Library/Developer/Xcode/iOS DeviceSupport", .review, false, ["com.apple.dt.xcode", "xcode"]),
             ("Xcode macOS DeviceSupport", L("旧版 macOS 调试符号", "Old macOS device debug symbols"), "Library/Developer/Xcode/macOS DeviceSupport", .review, false, ["com.apple.dt.xcode", "xcode"]),
             ("Xcode watchOS DeviceSupport", L("旧版 watchOS 调试符号", "Old watchOS device debug symbols"), "Library/Developer/Xcode/watchOS DeviceSupport", .review, false, ["com.apple.dt.xcode", "xcode"]),
@@ -1004,14 +1017,14 @@ enum JunkCleanupScanner {
             ("Xcode visionOS DeviceSupport", L("旧版 visionOS 调试符号", "Old visionOS device debug symbols"), "Library/Developer/Xcode/visionOS DeviceSupport", .review, false, ["com.apple.dt.xcode", "xcode"]),
             ("Xcode Archives", L("历史打包归档（如已上传可清理）", "Past app build archives"), "Library/Developer/Xcode/Archives", .review, false, ["com.apple.dt.xcode", "xcode"]),
             ("CocoaPods Cache", L("CocoaPods 下载缓存", "CocoaPods pod cache"), "Library/Caches/CocoaPods", .safe, true, []),
-            ("SwiftPM Cache", L("Swift Package Manager 缓存", "SwiftPM repository cache"), "Library/Caches/org.swift.swiftpm", .safe, true, []),
-            ("SwiftPM CLI Cache", L("SwiftPM ~/.cache 缓存", "SwiftPM ~/.cache directory"), ".cache/swift-package-manager", .safe, true, []),
+            ("SwiftPM Cache", L("Swift Package Manager 缓存", "SwiftPM repository cache"), "Library/Caches/org.swift.swiftpm", .safe, true, ["swift-build", "swift-package"]),
+            ("SwiftPM CLI Cache", L("SwiftPM ~/.cache 缓存", "SwiftPM ~/.cache directory"), ".cache/swift-package-manager", .safe, true, ["swift-build", "swift-package"]),
 
             // Homebrew
-            ("Homebrew Cache", L("Homebrew 下载安装包缓存", "Homebrew downloaded bottle cache"), "Library/Caches/Homebrew", .safe, true, []),
+            ("Homebrew Cache", L("Homebrew 下载安装包缓存（清理后重装需重新下载）", "Homebrew downloaded bottle cache"), "Library/Caches/Homebrew", .safe, false, ["brew"]),
 
             // Node / Frontend
-            ("npm Cache", L("npm 包下载缓存", "npm package download cache"), ".npm/_cacache", .safe, true, []),
+            ("npm Cache", L("npm 包下载缓存（清理后离线安装需重新拉取）", "npm package download cache"), ".npm/_cacache", .safe, false, []),
             ("npm Prebuilds", L("npm 预编译二进制缓存", "npm prebuilt binaries cache"), ".npm/_prebuilds", .safe, true, []),
             ("npm Logs", L("npm 调试日志", "npm debug logs"), ".npm/_logs", .safe, true, []),
             ("tnpm Cache", L("tnpm 包下载缓存", "tnpm package cache"), ".tnpm/_cacache", .safe, true, []),
@@ -1035,8 +1048,8 @@ enum JunkCleanupScanner {
             ("Prettier Cache", L("Prettier 格式化缓存", "Prettier cache"), ".cache/prettier", .safe, true, []),
 
             // Python (never touch pypoetry/virtualenvs!)
-            ("pip Cache", L("Python pip 下载缓存", "Python pip wheel cache"), "Library/Caches/pip", .safe, true, []),
-            ("uv Cache", L("Python uv 包缓存", "Python uv package cache"), ".cache/uv", .safe, true, []),
+            ("pip Cache", L("Python pip 下载缓存（清理后安装需重新下载）", "Python pip wheel cache"), "Library/Caches/pip", .safe, false, []),
+            ("uv Cache", L("Python uv 包缓存（清理后建环境需重新拉取）", "Python uv package cache"), ".cache/uv", .safe, false, []),
             ("pyenv Cache", L("pyenv Python 安装包缓存", "pyenv download cache"), ".pyenv/cache", .safe, true, []),
             ("Poetry Cache", L("Poetry 包下载缓存（不触碰虚拟环境）", "Poetry cache (virtualenvs protected)"), ".cache/poetry", .safe, true, []),
             ("Poetry Artifacts", L("Poetry 制品缓存（不触碰虚拟环境）", "Poetry artifacts cache"), "Library/Caches/pypoetry/artifacts", .safe, true, []),
@@ -1050,11 +1063,11 @@ enum JunkCleanupScanner {
             ("Pytest Cache", L("Pytest 全局缓存", "Pytest global cache"), ".pytest_cache", .safe, true, []),
 
             // Rust (strictly protect .cargo/bin, registry/src, registry/index, .rustup/toolchains)
-            ("Rust Cargo Cache", L("Cargo crate 下载包缓存（不影响已安装工具链与二进制）", "Cargo crate download cache (bins & toolchains safe)"), ".cargo/registry/cache", .safe, true, ["cargo", "rustc"]),
+            ("Rust Cargo Cache", L("Cargo crate 下载包缓存（不影响已安装工具链与二进制）", "Cargo crate download cache (bins & toolchains safe)"), ".cargo/registry/cache", .safe, false, ["cargo", "rustc"]),
             ("Rustup Downloads", L("Rustup 工具链安装包下载缓存", "Rustup download cache"), ".rustup/downloads", .safe, true, ["rustup", "cargo"]),
 
             // Go
-            ("Go Build Cache", L("Go 编译构建缓存", "Go build cache"), "Library/Caches/go-build", .safe, true, []),
+            ("Go Build Cache", L("Go 编译构建缓存（清理后首次编译变慢）", "Go build cache"), "Library/Caches/go-build", .safe, false, []),
             ("gopls Cache", L("Go 语言服务器索引缓存", "gopls language server cache"), "Library/Caches/gopls", .safe, true, []),
 
             // Ruby / PHP / .NET / Dart / C++ / Zig / Bazel / Mise
@@ -1079,13 +1092,13 @@ enum JunkCleanupScanner {
             ("kubectl HTTP Cache", L("Kubernetes HTTP 缓存（不触碰 kubeconfig）", "kubectl HTTP cache (kubeconfig safe)"), ".kube/cache/http", .safe, true, []),
             ("gcloud Logs", L("Google Cloud CLI 日志", "Google Cloud CLI logs"), ".config/gcloud/logs", .safe, true, []),
             ("Azure CLI Logs", L("Azure CLI 运行日志", "Azure CLI logs"), ".azure/logs", .safe, true, []),
-            ("Docker BuildX Cache", L("Docker BuildX 本地构建缓存", "Docker BuildX build cache"), ".docker/buildx/cache", .safe, true, []),
+            ("Docker BuildX Cache", L("Docker BuildX 本地构建缓存（清理后镜像需重构建）", "Docker BuildX build cache"), ".docker/buildx/cache", .safe, false, ["docker", "com.docker.docker"]),
             ("Android Build Cache", L("Android 构建缓存", "Android build cache"), ".android/build-cache", .safe, true, []),
             ("Android Cache", L("Android SDK 临时缓存", "Android SDK temp cache"), ".android/cache", .safe, true, []),
             ("Expo Go Cache", L("Expo Go 下载缓存", "Expo Go download cache"), ".expo/expo-go", .safe, true, []),
             ("Expo Native Modules Cache", L("Expo 原生模块缓存", "Expo native modules cache"), ".expo/native-modules-cache", .safe, true, []),
             ("Expo Template Cache", L("Expo 模板与版本缓存", "Expo template cache"), ".expo/template-cache", .safe, true, []),
-            ("JetBrains Caches", L("JetBrains IDE 索引与临时缓存", "JetBrains IDE caches"), "Library/Caches/JetBrains", .safe, true, ["com.jetbrains.intellij", "com.jetbrains.pycharm", "com.jetbrains.goland", "com.jetbrains.webstorm"]),
+            ("JetBrains Caches", L("JetBrains IDE 索引与临时缓存（清理后需重建项目索引）", "JetBrains IDE caches (re-indexing required)"), "Library/Caches/JetBrains", .safe, false, ["com.jetbrains.intellij", "com.jetbrains.pycharm", "com.jetbrains.goland", "com.jetbrains.webstorm", "com.jetbrains.clion", "com.jetbrains.rider", "com.jetbrains.phpstorm", "com.jetbrains.rubymine", "com.jetbrains.datagrip", "com.jetbrains.fleet", "com.google.android.studio", "clion", "rider", "phpstorm", "rubymine", "datagrip", "fleet", "androidstudio"]),
             ("Gradle Caches", L("Gradle 依赖与构建缓存（清理后首次构建需重新下载）", "Gradle dependency & build caches"), ".gradle/caches", .review, false, []),
             ("Maven Repository", L("Maven 本地依赖仓库（清理后首次构建需重新拉取）", "Maven local repository"), ".m2/repository", .review, false, [])
         ]
@@ -1121,7 +1134,7 @@ enum JunkCleanupScanner {
 
         // 3. Project Build Artifacts (Mole Purge — integrated as a unified review-only category)
         if !control.isCancelled {
-            let purgeSpecs = collectPurgeArtifactSpecs(home: home, control: control)
+            let purgeSpecs = collectPurgeArtifactSpecs(home: home, control: control, activeProcessCommands: activeProcessCommands)
             for ps in purgeSpecs {
                 appendSpec(ps)
             }
@@ -1183,17 +1196,20 @@ enum JunkCleanupScanner {
             }
         }
 
-        // Gemini Task/Remy mode snapshots: ~/.gemini/tasks/<taskID>/backup.
-        // Only Gemini uses this layout. Each backup/ is a regenerable snapshot copy of
-        // user folders (often tens of GB); the sibling workspace/ may hold task output and
-        // is never offered. These are always review-only, unchecked, and move to Trash.
+        // Gemini Task-mode recovery backups: ~/.gemini/tasks/<taskID>/backup.
+        // Gemini creates temporary backups to recover modified files (normally auto-deleted on
+        // the next task or after 24h). Backups active within the protection window (< 3 days)
+        // are skipped completely so live recovery snapshots cannot be trashed; only stale
+        // leftover backups are offered as review-only, unchecked, and move to Trash.
         let geminiNowSec = Int(Date().timeIntervalSince1970)
         for candidate in discoverGeminiTaskBackups(home: home) {
-            let presentation = geminiTaskBackupPresentation(
+            guard let presentation = geminiTaskBackupPresentation(
                 activitySec: candidate.activitySec,
                 nowSec: geminiNowSec,
                 backedUpTargets: candidate.backedUpTargets
-            )
+            ) else {
+                continue
+            }
             appendSpec(CandidateSpec(
                 category: .aiToolCaches,
                 name: L("Gemini 任务备份 · \(candidate.taskID)", "Gemini Task Backup · \(candidate.taskID)"),
@@ -1237,8 +1253,9 @@ enum JunkCleanupScanner {
         }
 
         // 5. Large Model & Simulator Caches (Mole Large Files — ALWAYS .review & unchecked by default!)
+        // Note: iOS Device Backups (MobileSync/Backup) are intentionally excluded & hard-protected to prevent accidental loss of irreplaceable backups.
         let largeTargets: [(name: String, detail: String, relPath: String, guards: [String], parser: JunkSubItemParserKind, minBytes: Int64)] = [
-            ("Hugging Face Cache", L("本地 Hugging Face 模型与数据集缓存（展开可按模型勾选）", "Local Hugging Face models & datasets (expand to select individually)"), ".cache/huggingface", [], .huggingFace, 10 * 1024 * 1024),
+            ("Hugging Face Cache", L("本地 Hugging Face 模型与数据集缓存（展开可按模型勾选）", "Local Hugging Face models & datasets (expand to select individually)"), ".cache/huggingface", ["huggingface-cli", "hf_transfer"], .huggingFace, 10 * 1024 * 1024),
             ("Ollama Models", L("本地 Ollama 大模型权重目录（展开可按模型安全清理）", "Local Ollama models (expand to remove per model)"), ".ollama/models", ["ollama"], .ollama, 10 * 1024 * 1024),
             ("LM Studio Models", L("本地 LM Studio GGUF / MLX 模型目录（展开可按模型勾选）", "Local LM Studio GGUF / MLX models"), ".lmstudio/models", ["lm studio", "lmstudio"], .lmStudio, 10 * 1024 * 1024),
             ("LM Studio Cache Models", L("本地 LM Studio 缓存模型目录（~/.cache/lm-studio/models）", "Local LM Studio cached models"), ".cache/lm-studio/models", ["lm studio", "lmstudio"], .lmStudio, 10 * 1024 * 1024),
@@ -1247,7 +1264,6 @@ enum JunkCleanupScanner {
             ("Whisper Models", L("本地 Whisper 语音模型缓存", "Local Whisper speech model cache"), ".cache/whisper", [], .none, 10 * 1024 * 1024),
             ("MLX Cache", L("本地 Apple MLX 模型缓存", "Local Apple MLX model cache"), ".cache/mlx", [], .none, 10 * 1024 * 1024),
             ("iOS Simulator Devices", L("Xcode iOS 模拟器设备数据（展开可按机型与系统版本勾选）", "Xcode iOS Simulator devices (expand per device)"), "Library/Developer/CoreSimulator/Devices", ["com.apple.iphonesimulator", "simulator"], .iosSimulator, 50 * 1024 * 1024),
-            ("iOS Device Backups", L("iPhone / iPad 本地整机备份（请确认无需恢复后再清理）", "Local iPhone / iPad backups (review before removing)"), "Library/Application Support/MobileSync/Backup", [], .none, 50 * 1024 * 1024),
             ("iPhone Software Updates", L("历史下载的 iOS 固件包（.ipsw，升级完成后可清理）", "Cached iOS IPSW firmware updates"), "Library/iTunes/iPhone Software Updates", [], .none, 50 * 1024 * 1024),
             ("iPad Software Updates", L("历史下载的 iPadOS 固件包（.ipsw，升级完成后可清理）", "Cached iPadOS IPSW firmware updates"), "Library/iTunes/iPad Software Updates", [], .none, 50 * 1024 * 1024)
         ]
@@ -1338,7 +1354,7 @@ enum JunkCleanupScanner {
         // Sandboxed App Container Caches (~/Library/Containers/<bundle>/Data/Library/Caches — Mole user.sh)
         let containersRoot = "\(home)/Library/Containers"
         for containerID in listImmediateChildNames(at: containersRoot) {
-            if containerID.hasPrefix("com.apple.") && containerID != "com.apple.mediaanalysisd" {
+            if containerID.hasPrefix("com.apple.") {
                 continue
             }
             let containerCachePath = "\(containersRoot)/\(containerID)/Data/Library/Caches"
@@ -1444,10 +1460,10 @@ enum JunkCleanupScanner {
             appendSpec(CandidateSpec(
                 category: .appCaches,
                 name: cleanName,
-                detail: L("应用窗口恢复状态", "Saved window state"),
+                detail: L("应用窗口恢复状态（清理后下次打开不恢复上次窗口与标签）", "Saved window state (clears window/tab restore)"),
                 path: "\(savedStateRoot)/\(childName)",
-                safety: .safe,
-                defaultSelected: true,
+                safety: .review,
+                defaultSelected: false,
                 emptiesContentsDirectly: false,
                 minimumBytes: 256 * 1024,
                 runningGuardTokens: [cleanName]
@@ -1457,14 +1473,17 @@ enum JunkCleanupScanner {
         // 7. System & Application Logs
         let logsRoot = "\(home)/Library/Logs"
         for childName in listImmediateChildNames(at: logsRoot) {
+            if childName == "FinderX" { continue }
             let isDiag = (childName == "DiagnosticReports")
             appendSpec(CandidateSpec(
                 category: .systemLogs,
                 name: isDiag ? L("诊断与崩溃报告", "Diagnostic & Crash Reports") : childName,
-                detail: L("用户日志目录 (~/Library/Logs)", "User logs (~/Library/Logs)"),
+                detail: isDiag
+                    ? L("系统与应用崩溃报告（排查问题时有用，建议按需清理）", "Crash & diagnostic reports (useful for debugging)")
+                    : L("用户日志目录 (~/Library/Logs)", "User logs (~/Library/Logs)"),
                 path: "\(logsRoot)/\(childName)",
-                safety: .safe,
-                defaultSelected: true,
+                safety: isDiag ? .review : .safe,
+                defaultSelected: !isDiag,
                 emptiesContentsDirectly: false,
                 minimumBytes: 128 * 1024,
                 runningGuardTokens: isDiag ? [] : [childName]
@@ -1522,13 +1541,13 @@ enum JunkCleanupScanner {
 
     private static func collectPurgeArtifactSpecs(
         home: String,
-        control: FileOperationCancellation
+        control: FileOperationCancellation,
+        activeProcessCommands: [String]
     ) -> [CandidateSpec] {
         let searchRoots = discoverPurgeSearchRoots(home: home)
         guard !searchRoots.isEmpty else { return [] }
 
         let launchAgentProtectedPaths = collectLaunchAgentReferencedPaths(home: home)
-        let activeProcessCommands = captureActiveProcessCommands()
         let gitBinary = resolveRealGitBinary()
         let xcodeDerivedDataPrefix = "\(home)/Library/Developer/Xcode/DerivedData".lowercased()
         let nowSec = Date().timeIntervalSince1970
@@ -1827,14 +1846,32 @@ enum JunkCleanupScanner {
             guard binChildren.contains("Debug") || binChildren.contains("Release") else { return false }
         }
 
+        // 2b. Python virtualenvs (.venv / venv): ONLY allow when a reproducible dependency manifest exists in parent
+        if artifactName == ".venv" || artifactName == "venv" {
+            let pythonManifests: Set<String> = [
+                "pyproject.toml", "requirements.txt", "requirements-dev.txt",
+                "Pipfile", "poetry.lock", "uv.lock", "setup.py", "setup.cfg",
+                "environment.yml", "environment.yaml"
+            ]
+            guard !parentChildNames.isDisjoint(with: pythonManifests) else { return false }
+        }
+
         // 3. Context-guarded names (build/target/dist/coverage/obj): require project indicator in parent or verified CACHEDIR.TAG
         if contextGuardedPurgeTargets.contains(artifactName) {
-            let hasIndicator = !parentChildNames.isDisjoint(with: purgeProjectIndicators)
-                || parentChildNames.contains {
-                    $0.hasSuffix(".xcodeproj") || $0.hasSuffix(".xcworkspace") || $0.hasSuffix(".csproj")
-                }
-                || hasVerifiedBuildCacheDirTag(at: artifactPath)
-            guard hasIndicator else { return false }
+            let hasCacheTag = hasVerifiedBuildCacheDirTag(at: artifactPath)
+            let hasProjectExt = parentChildNames.contains {
+                $0.hasSuffix(".xcodeproj") || $0.hasSuffix(".xcworkspace") || $0.hasSuffix(".csproj")
+            }
+            let isInsideGitRepo = (findGitRepoRoot(for: parentDir) != nil)
+            if isInsideGitRepo {
+                let hasIndicator = !parentChildNames.isDisjoint(with: purgeProjectIndicators) || hasProjectExt || hasCacheTag
+                guard hasIndicator else { return false }
+            } else {
+                // Outside Git repos, do not rely on a bare Makefile alone to classify build/dist/target as disposable
+                let strongIndicators = purgeProjectIndicators.subtracting(["Makefile"])
+                let hasStrongIndicator = !parentChildNames.isDisjoint(with: strongIndicators) || hasProjectExt || hasCacheTag
+                guard hasStrongIndicator else { return false }
+            }
         }
 
         // 4. Reject if artifact directory itself contains a project manifest, nested .git, or Solana/crypto *-keypair.json
@@ -3258,43 +3295,28 @@ enum JunkCleanupScanner {
             .map { $0 }
     }
 
-    /// Copy/tag used for Gemini task backups based on how recently the task was active.
+    /// Minimum idle days before a Gemini task recovery backup is offered for cleanup.
+    /// Gemini documents auto-deletion after 24h or on the next task; 3 days provides a safe buffer.
+    static let geminiTaskBackupActiveProtectionDays = 3
+
+    /// Returns cleanup presentation for stale Gemini task backups, or `nil` while the task is
+    /// still within the active protection window so recovery backups cannot be deleted.
     static func geminiTaskBackupPresentation(
         activitySec: Int,
         nowSec: Int,
         backedUpTargets: [String] = []
-    ) -> (detail: String, tagText: String, tagStyle: JunkItemTagStyle) {
-        let activeWindowDays = 3
+    ) -> (detail: String, tagText: String, tagStyle: JunkItemTagStyle)? {
         let elapsed = max(0, nowSec - activitySec)
         let daysAgo = elapsed / 86400
+        guard daysAgo >= geminiTaskBackupActiveProtectionDays else {
+            return nil
+        }
         let zhTargets = backedUpTargets.isEmpty ? "" : "（含 \(backedUpTargets.joined(separator: "、"))）"
         let enTargets = backedUpTargets.isEmpty ? "" : " (includes \(backedUpTargets.joined(separator: ", ")))"
-
-        if daysAgo < activeWindowDays {
-            let whenText: String
-            if daysAgo == 0 {
-                let hoursAgo = elapsed / 3600
-                if hoursAgo <= 0 {
-                    whenText = L("刚刚", "just now")
-                } else {
-                    whenText = L("\(hoursAgo) 小时前", "\(hoursAgo)h ago")
-                }
-            } else {
-                whenText = L("\(daysAgo) 天前", "\(daysAgo)d ago")
-            }
-            return (
-                L(
-                    "近期活跃（\(whenText)）\(zhTargets) · 删除后 Gemini 可能重新生成该快照；APFS 克隆副本实际释放可能小于显示值",
-                    "Active (\(whenText))\(enTargets) · Gemini may recreate this snapshot; APFS clones may free less space than shown"
-                ),
-                L("活跃", "Active"),
-                .active
-            )
-        }
         return (
             L(
-                "闲置 \(daysAgo) 天\(zhTargets) · Gemini 任务快照副本，不影响任务 workspace；APFS 克隆副本实际释放可能小于显示值",
-                "Idle \(daysAgo)d\(enTargets) · Gemini task snapshot copy; workspace untouched; APFS clones may free less space than shown"
+                "闲置 \(daysAgo) 天\(zhTargets) · 用于恢复 Gemini 任务改动前的文件，确认无需回滚后再清理（不影响 workspace；APFS 克隆副本实际释放可能小于显示值）",
+                "Idle \(daysAgo)d\(enTargets) · Used to recover files before Gemini task edits; review before removing (workspace untouched; APFS clones may free less space than shown)"
             ),
             L("闲置 \(daysAgo) 天", "Idle \(daysAgo)d"),
             .idle

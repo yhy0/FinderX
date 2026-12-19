@@ -629,6 +629,8 @@ final class CrystalProgressBarView: NSView {
     private let fillTopSpecular = CAGradientLayer()
     private let sweepLayer = CAGradientLayer()
     private let indeterminateBand = CAGradientLayer()
+    private var windowObservers: [NSObjectProtocol] = []
+    private var isPausedForWindow = false
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -638,6 +640,10 @@ final class CrystalProgressBarView: NSView {
     required init?(coder: NSCoder) {
         super.init(coder: coder)
         setupLayers()
+    }
+
+    deinit {
+        detachWindowObservers()
     }
 
     private func setupLayers() {
@@ -698,12 +704,39 @@ final class CrystalProgressBarView: NSView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        detachWindowObservers()
+        guard let win = window else {
+            isPausedForWindow = true
+            updateIndeterminateAnimation()
+            return
+        }
+        let nc = NotificationCenter.default
+        windowObservers.append(nc.addObserver(forName: NSWindow.didChangeOcclusionStateNotification, object: win, queue: .main) { [weak self, weak win] _ in
+            guard let self, let win else { return }
+            let paused = !win.occlusionState.contains(.visible)
+            guard self.isPausedForWindow != paused else { return }
+            self.isPausedForWindow = paused
+            self.updateIndeterminateAnimation()
+        })
+        windowObservers.append(nc.addObserver(forName: NSWindow.willCloseNotification, object: win, queue: .main) { [weak self] _ in
+            self?.isPausedForWindow = true
+            self?.updateIndeterminateAnimation()
+        })
+        isPausedForWindow = !win.occlusionState.contains(.visible)
         updateIndeterminateAnimation()
+    }
+
+    private func detachWindowObservers() {
+        let nc = NotificationCenter.default
+        for obs in windowObservers {
+            nc.removeObserver(obs)
+        }
+        windowObservers.removeAll()
     }
 
     /// Triggers a one-shot optical specular light sweep across the filled bar, then sleeps at 0% CPU/GPU.
     func wake() {
-        guard !FinderMotion.shouldReduceMotion, !isIndeterminate, bounds.width > 12 else { return }
+        guard !FinderMotion.shouldReduceMotion, !isIndeterminate, !isPausedForWindow, bounds.width > 12 else { return }
         let fillWidth = max(12, bounds.width * CGFloat(fraction))
         let sweepWidth = max(28, fillWidth * 0.45)
 
@@ -817,7 +850,7 @@ final class CrystalProgressBarView: NSView {
 
     private func updateIndeterminateAnimation() {
         indeterminateBand.removeAnimation(forKey: "finderMotion.indeterminate")
-        guard isIndeterminate, !isHidden, window != nil, bounds.width > 8 else { return }
+        guard isIndeterminate, !isHidden, !isPausedForWindow, window != nil, bounds.width > 8 else { return }
 
         let bandW = max(44, bounds.width * 0.38)
         if FinderMotion.shouldReduceMotion {

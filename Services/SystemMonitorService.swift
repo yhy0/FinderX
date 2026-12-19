@@ -1685,20 +1685,23 @@ private final class FanControlManager {
     private var helperRunning = false
     private var isApplying = false
     private var lastAppliedFraction: Double?
-    private var smoothedTemp: Double?
+    private var thermalTemp: Double?
+    private var lastSampleTime: TimeInterval?
     private var isActivelyCooling = false
-    private var rampUpSince: TimeInterval?
-    private var coolDownSince: TimeInterval?
-    private var emergencySince: TimeInterval?
+    private var coolingStartedAt: TimeInterval?
     private var needsInitialApply = false
     private var lastLoggedWriteError: String?
 
-    private static let rampUpHoldSeconds: TimeInterval = 14.0     // 持续 ≥14s 高于起转线才唤醒风扇（前后台一致），过滤瞬时负载脉冲
-    private static let coolDownHoldSeconds: TimeInterval = 7.0    // 持续 ≥7s 回落后再降档或交还系统，退载干脆不拖尾
-    private static let emergencyHoldSeconds: TimeInterval = 4.0   // 持续 ≥4s 超过 95°C 才触发紧急快升，避免单次瞬时尖峰拉满转速
-    private static let emergencyTempThreshold = 95.0
-    private static let minFractionStep = 0.06                     // 常规 6% 调速死区，减少频繁写 SMC 与转速来回拉锯
-    private static let emergencyMinFractionStep = 0.03            // 紧急区 3% 升速死区，避免 95–98°C 时每 2s 高频重复写 SMC
+    // Continuous-time RC thermal observer + hysteresis with dwell + slew-rate limiter
+    // (sampling-interval invariant across 2s foreground dashboard and 4s background ticks).
+    private static let thermalTimeConstant: TimeInterval = 10.0     // τ = 10s: naturally filters 2-4s micro-bursts
+    private static let hotThermalTimeConstant: TimeInterval = 4.0   // τ_hot = 4s when rawTemp >= 90°C and rising
+    private static let hotTempThreshold = 90.0
+    private static let minCoolingDwellSeconds: TimeInterval = 30.0  // Minimum active cooling dwell to prevent Manual↔Auto flapping
+    private static let maxRampUpRatePerSec = 0.10                   // +10%/s smooth acoustic ramp
+    private static let hotRampUpRatePerSec = 0.18                   // +18%/s rapid ramp when rawTemp >= 92°C
+    private static let maxCoolDownRatePerSec = 0.04                 // -4%/s gentle spool-down
+    private static let minWriteStep = 0.05                          // 5% SMC write deadband
 
     init() {
         #if arch(arm64)
@@ -1823,11 +1826,10 @@ private final class FanControlManager {
     ) {
         mode = newMode
         AppStorage.fanControlModeRaw = newMode.rawValue
-        smoothedTemp = nil
+        thermalTemp = nil
+        lastSampleTime = nil
         isActivelyCooling = false
-        rampUpSince = nil
-        coolDownSince = nil
-        emergencySince = nil
+        coolingStartedAt = nil
         lastAppliedFraction = nil
         needsInitialApply = false
         DebugLog.info("FanControl", "Mode changed to \(newMode.rawValue) (cpuTemp=\(cpuTemp.map { String(format: "%.1f", $0) } ?? "nil"), gpuTemp=\(gpuTemp.map { String(format: "%.1f", $0) } ?? "nil"))")
@@ -1878,159 +1880,147 @@ private final class FanControlManager {
             return
         }
 
-        // Smart Cool: Apple Silicon 76°C 起转 / 68°C 停转回自动（8°C 施密特回差）+ 非对称 EMA 平滑 + 按秒防抖（持续 ≥95°C 紧急快升）
-        // 注意：固态硬盘温度通常仅 24–40°C，仅在异常过热 (>72°C) 时才纳入峰值保护
+        // 1. Continuous-time RC thermal observer (invariant to 2s foreground vs 4s background polling)
+        // 注意：固态硬盘温度通常仅 24–40°C，仅在异常过热 (>=72°C) 时纳入峰值保护
+        let now = ProcessInfo.processInfo.systemUptime
+        let dt = lastSampleTime.map { min(10.0, max(0.5, now - $0)) } ?? 2.0
+        lastSampleTime = now
+
         let diskEmergencyTemp: Double? = (diskTemp ?? 0) >= 72.0 ? diskTemp : nil
         let peakTemp = [cpuTemp, gpuTemp, diskEmergencyTemp].compactMap { $0 }.max()
-        let desiredFraction = computeSmartFraction(peakTemp: peakTemp, thermalState: thermalState)
-        let desiredPct = Int(round(desiredFraction * 100.0))
-        targetPercent = desiredPct
 
-        let now = ProcessInfo.processInfo.systemUptime
-        if (peakTemp ?? 0) >= Self.emergencyTempThreshold {
-            if emergencySince == nil { emergencySince = now }
-        } else {
-            emergencySince = nil
-        }
-        let isEmergency = (emergencySince.map { now - $0 >= Self.emergencyHoldSeconds } ?? false) || thermalState == .critical
-        let currentApplied = lastAppliedFraction ?? 0.0
-        let wantsSilentIdle = desiredFraction <= 0.001 && (currentApplied > 0.001 || hardwareManualActive)
-        let delta = desiredFraction - currentApplied
-
-        if !effectiveForce {
-            if isEmergency && delta > 0 {
-                // 紧急区只快升、不抖动：绕过 14s 起转等待，但仍保留 3% 死区（或首次触顶 100%）
-                let reachingFull = desiredFraction >= 0.999 && currentApplied < 0.999
-                guard delta >= Self.emergencyMinFractionStep || reachingFull else {
-                    rampUpSince = nil
-                    coolDownSince = nil
-                    return
-                }
-                rampUpSince = nil
-                coolDownSince = nil
+        let filteredTemp: Double?
+        if let rawTemp = peakTemp {
+            if let prev = thermalTemp {
+                let tau = (rawTemp >= Self.hotTempThreshold && rawTemp > prev)
+                    ? Self.hotThermalTimeConstant
+                    : Self.thermalTimeConstant
+                let alpha = 1.0 - exp(-dt / tau)
+                let next = prev + (rawTemp - prev) * alpha
+                thermalTemp = next
+                filteredTemp = next
             } else {
-                // 常规升/降速与紧急区降温均走死区 + 按秒防抖，避免高温小幅波动时反复降档拉锯
-                if !wantsSilentIdle && abs(delta) < Self.minFractionStep {
-                    rampUpSince = nil
-                    coolDownSince = nil
-                    return
-                }
-                if delta > 0 {
-                    coolDownSince = nil
-                    if rampUpSince == nil { rampUpSince = now }
-                    guard let since = rampUpSince, now - since >= Self.rampUpHoldSeconds else { return }
-                    rampUpSince = nil
-                } else {
-                    rampUpSince = nil
-                    if coolDownSince == nil { coolDownSince = now }
-                    guard let since = coolDownSince, now - since >= Self.coolDownHoldSeconds else { return }
-                    coolDownSince = nil
-                }
+                thermalTemp = rawTemp
+                filteredTemp = rawTemp
             }
         } else {
-            rampUpSince = nil
-            coolDownSince = nil
+            filteredTemp = thermalTemp
         }
 
+        // 2. Two-state Schmitt hysteresis with minimum active dwell & raw-temp rebound guard
+        let startTemp = isAppleSilicon ? 76.0 : 68.0
+        let stopTemp = isAppleSilicon ? 68.0 : 60.0
+
+        if !isActivelyCooling {
+            let shouldStart: Bool
+            if let t = filteredTemp {
+                shouldStart = (t >= startTemp) || (thermalState == .critical)
+            } else {
+                shouldStart = (thermalState != .nominal)
+            }
+            if shouldStart {
+                isActivelyCooling = true
+                coolingStartedAt = now
+            }
+        } else {
+            let dwellSatisfied = coolingStartedAt.map { now - $0 >= Self.minCoolingDwellSeconds } ?? true
+            let shouldStop: Bool
+            if thermalState == .critical || !dwellSatisfied {
+                shouldStop = false
+            } else if let t = filteredTemp {
+                let raw = peakTemp ?? t
+                shouldStop = (t <= stopTemp) && (raw <= stopTemp + 3.0)
+            } else {
+                shouldStop = (thermalState == .nominal)
+            }
+            if shouldStop {
+                isActivelyCooling = false
+                coolingStartedAt = nil
+            }
+        }
+
+        let currentApplied = lastAppliedFraction ?? 0.0
         let fansDesc = fans.isEmpty ? "none" : fans.map { "\($0.actualRPM)rpm(m\($0.hardwareMode))" }.joined(separator: "/")
 
-        // 低于静音阈值（Apple Silicon < 76°C 未触发或已回落至 <= 68°C）：交还 macOS 原生自动控制
-        if desiredFraction <= 0.001 {
-            isActivelyCooling = false
+        // 3. Idle state: restore macOS native Auto control
+        if !isActivelyCooling {
+            targetPercent = 0
             if effectiveForce || currentApplied > 0.001 || hardwareManualActive {
                 lastAppliedFraction = 0.0
                 authRequired = false
                 let thresholdText = isAppleSilicon ? "76°C" : "68°C"
                 statusMessage = L("低温静音待机中 (<\(thresholdText))", "Silent idle (<\(thresholdText))")
-                DebugLog.info("FanControl", "Smart Cool entered silent idle (peakTemp=\(peakTemp.map { String(format: "%.1f", $0) } ?? "nil"), fans=\(fansDesc)); restoring Auto")
+                DebugLog.info("FanControl", "Smart Cool entered silent idle (peakTemp=\(peakTemp.map { String(format: "%.1f", $0) } ?? "nil"), thermal=\(filteredTemp.map { String(format: "%.1f", $0) } ?? "nil"), fans=\(fansDesc)); restoring Auto")
                 restoreAutoAsync()
             }
             return
         }
 
-        isActivelyCooling = true
-        DebugLog.info("FanControl", "Smart Cool target=\(desiredPct)% (peakTemp=\(peakTemp.map { String(format: "%.1f", $0) } ?? "nil"), smoothed=\(smoothedTemp.map { String(format: "%.1f", $0) } ?? "nil"), fans=\(fansDesc))")
-        applyManualFractionAsync(desiredFraction)
-    }
-
-    private func computeSmartFraction(peakTemp: Double?, thermalState: ProcessInfo.ThermalState) -> Double {
-        guard let rawTemp = peakTemp else {
-            switch thermalState {
-            case .nominal: return 0.0
-            case .fair: return 0.22
-            case .serious: return 0.60
-            case .critical: return 1.00
-            @unknown default: return 0.0
-            }
+        // 4. Active cooling: compute curve target & apply smooth acoustic slew-rate limiting
+        let curveTarget = coolingCurveFraction(filteredTemp: filteredTemp, thermalState: thermalState)
+        let nextFraction: Double
+        if effectiveForce {
+            nextFraction = curveTarget
+        } else if currentApplied <= 0.001 {
+            // Initial gentle engagement from silent idle: cap first jump at 35% unless already >=95°C
+            let initialCap = ((peakTemp ?? 0) >= 95.0 || thermalState == .critical) ? 1.0 : 0.35
+            nextFraction = min(curveTarget, initialCap)
+        } else if curveTarget > currentApplied {
+            let rate = ((peakTemp ?? 0) >= 92.0 || thermalState == .critical)
+                ? Self.hotRampUpRatePerSec
+                : Self.maxRampUpRatePerSec
+            nextFraction = min(curveTarget, currentApplied + rate * dt)
+        } else {
+            nextFraction = max(curveTarget, currentApplied - Self.maxCoolDownRatePerSec * dt)
         }
 
-        // 非对称指数移动平均 (EMA)：升温 alpha = 0.20 过滤瞬时脉冲；降温 alpha = 0.35 快速跟进退载；≥95°C 提高至 0.45
-        let effectiveTemp: Double
-        if let prev = smoothedTemp {
-            let alpha: Double
-            if rawTemp >= Self.emergencyTempThreshold {
-                alpha = 0.45
-            } else if rawTemp < prev {
-                alpha = 0.35
-            } else {
-                alpha = 0.20
+        let nextPct = Int(round(nextFraction * 100.0))
+        targetPercent = nextPct
+
+        let reachingFull = nextFraction >= 0.999 && currentApplied < 0.999
+        let enteringActive = currentApplied <= 0.001
+        if !effectiveForce && !enteringActive && !reachingFull && abs(nextFraction - currentApplied) < Self.minWriteStep {
+            return
+        }
+
+        DebugLog.info("FanControl", "Smart Cool target=\(nextPct)% (peakTemp=\(peakTemp.map { String(format: "%.1f", $0) } ?? "nil"), thermal=\(filteredTemp.map { String(format: "%.1f", $0) } ?? "nil"), fans=\(fansDesc))")
+        applyManualFractionAsync(nextFraction)
+    }
+
+    private func coolingCurveFraction(filteredTemp: Double?, thermalState: ProcessInfo.ThermalState) -> Double {
+        guard let effectiveTemp = filteredTemp else {
+            switch thermalState {
+            case .nominal: return 0.12
+            case .fair: return 0.25
+            case .serious: return 0.60
+            case .critical: return 1.00
+            @unknown default: return 0.12
             }
-            let next = prev * (1.0 - alpha) + rawTemp * alpha
-            smoothedTemp = next
-            effectiveTemp = next
-        } else {
-            smoothedTemp = rawTemp
-            effectiveTemp = rawTemp
         }
 
         if isAppleSilicon {
-            // Apple Silicon (M1–M5)：芯片结温在日常轻中度负载下常驻 55–74°C 但机身仍凉爽，macOS 原生通常 78–85°C 才起转。
-            // 采用 76°C 起转 + 68°C 停转的 8°C 施密特回差，兼顾日常静音与满载退载后干脆回落。
-            let startTemp = 76.0
-            let stopTemp = 68.0
-
-            if !isActivelyCooling && effectiveTemp < startTemp {
-                return 0.0
-            }
-            if isActivelyCooling && effectiveTemp <= stopTemp {
-                return 0.0
-            }
-
+            // Apple Silicon (M1–M5): continuous monotonic curve from 68°C (8%) to 96°C (100%)
             switch effectiveTemp {
             case ..<76:
-                // 回差降温缓冲段 (68–76°C)：维持轻柔低速散热直至稳步降到 68°C 交还系统
-                return 0.06 + max(0, effectiveTemp - stopTemp) / (startTemp - stopTemp) * 0.10
+                return 0.08 + max(0.0, effectiveTemp - 68.0) / 8.0 * 0.10
             case 76..<84:
-                // 持续中载起步段：从 16% 平滑升至 38%
-                return 0.16 + (effectiveTemp - 76.0) / 8.0 * 0.22
+                return 0.18 + (effectiveTemp - 76.0) / 8.0 * 0.24
             case 84..<92:
-                // 持续高负载段：从 38% 平滑升至 72%
-                return 0.38 + (effectiveTemp - 84.0) / 8.0 * 0.34
+                return 0.42 + (effectiveTemp - 84.0) / 8.0 * 0.34
             case 92..<96:
-                // 极高负载保护段：从 72% 升至 100% 满速（≥96°C 直接锁定 100%，避免 96–98°C 之间反复抖动）
-                return 0.72 + (effectiveTemp - 92.0) / 4.0 * 0.28
+                return 0.76 + (effectiveTemp - 92.0) / 4.0 * 0.24
             default:
                 return 1.0
             }
         } else {
-            // Intel Macs：68°C 起介入，60°C 以下交还系统原生最低怠速
-            let startTemp = 68.0
-            let stopTemp = 60.0
-
-            if !isActivelyCooling && effectiveTemp < startTemp {
-                return 0.0
-            }
-            if isActivelyCooling && effectiveTemp <= stopTemp {
-                return 0.0
-            }
-
+            // Intel Macs: continuous monotonic curve from 60°C (8%) to 95°C (100%)
             switch effectiveTemp {
             case ..<68:
-                return 0.06 + max(0, effectiveTemp - stopTemp) / (startTemp - stopTemp) * 0.08
+                return 0.08 + max(0.0, effectiveTemp - 60.0) / 8.0 * 0.08
             case 68..<78:
-                return 0.14 + (effectiveTemp - 68.0) / 10.0 * 0.28
+                return 0.16 + (effectiveTemp - 68.0) / 10.0 * 0.28
             case 78..<88:
-                return 0.42 + (effectiveTemp - 78.0) / 10.0 * 0.40
+                return 0.44 + (effectiveTemp - 78.0) / 10.0 * 0.38
             case 88..<95:
                 return 0.82 + (effectiveTemp - 88.0) / 7.0 * 0.18
             default:

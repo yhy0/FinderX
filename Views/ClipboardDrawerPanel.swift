@@ -24,7 +24,7 @@ private final class ClipboardHeaderColorCache {
         }
         if !item.sourceAppPath.isEmpty,
            FileManager.default.fileExists(atPath: item.sourceAppPath),
-           let extracted = extractDominantColor(from: NSWorkspace.shared.icon(forFile: item.sourceAppPath)) {
+           let extracted = extractDominantColor(from: FileIconCache.shared.icon(forPath: item.sourceAppPath, pointSize: 16)) {
             cache[key] = extracted
             return extracted
         }
@@ -454,7 +454,7 @@ private final class ClipboardCardItem: NSCollectionViewItem {
         headerBanner.setBaseColor(bannerColor)
 
         if !item.sourceAppPath.isEmpty, FileManager.default.fileExists(atPath: item.sourceAppPath) {
-            appIconView.image = NSWorkspace.shared.icon(forFile: item.sourceAppPath)
+            appIconView.image = FileIconCache.shared.icon(forPath: item.sourceAppPath, pointSize: 24)
             appIconView.contentTintColor = nil
         } else {
             appIconView.image = NSImage(systemSymbolName: item.kind.symbol, accessibilityDescription: nil)
@@ -501,7 +501,7 @@ private final class ClipboardCardItem: NSCollectionViewItem {
                 fileSubLabel.isHidden = false
                 let urls = item.resolvedFileURLs()
                 if let first = urls.first {
-                    fileIconView.image = NSWorkspace.shared.icon(forFile: first.path)
+                    fileIconView.image = FileIconCache.shared.icon(forPath: first.path, pointSize: 46)
                     fileTitleLabel.stringValue = urls.count > 1
                         ? L("\(first.lastPathComponent) 等 \(urls.count) 项", "\(first.lastPathComponent) +\(urls.count - 1)")
                         : first.lastPathComponent

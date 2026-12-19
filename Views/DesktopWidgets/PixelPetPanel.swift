@@ -174,6 +174,7 @@ final class PixelPetPanel: NSPanel {
         hidesOnDeactivate = false
         isReleasedWhenClosed = false
 
+        XuanPaperTexture.prewarmAsync()
         setupUI()
         ensureVisibleOnCurrentScreens()
         applySettings()
@@ -1706,47 +1707,54 @@ final class PixelPetPanel: NSPanel {
             return false
         }
 
-        let eval = PetCursorAvoidanceEngine.shared.evaluateAvoidance(
-            petFrame: frame,
-            currentEdge: currentEdge,
-            visibleFrame: curScreen.visibleFrame,
-            screenFrame: curScreen.frame,
-            now: now,
-            isPinnedInterior: userPinnedInterior
-        )
-
-        targetPanelAlpha = eval.suggestedAlpha
-        if abs(alphaValue - targetPanelAlpha) > 0.005 {
-            let alphaLerp = min(0.32, 0.18 * CGFloat(dtScale))
-            alphaValue += (targetPanelAlpha - alphaValue) * alphaLerp
-        } else if alphaValue != targetPanelAlpha {
-            alphaValue = targetPanelAlpha
-        }
-
-        if case .evade(let targetOrigin, let targetEdge, let reason) = eval.action {
-            cursorEvadeFinalOrigin = targetOrigin
-            cursorEvadeFinalEdge = targetEdge
-            cursorEvadeWaypoint = perimeterEscapeWaypoint(
-                from: frame.origin,
-                to: targetOrigin,
-                targetEdge: targetEdge,
-                in: curScreen.visibleFrame
+        let isActivelyEvading = (cursorEvadeFinalOrigin != nil && now < cursorEvadeUntil)
+        if !isActivelyEvading {
+            let eval = PetCursorAvoidanceEngine.shared.evaluateAvoidance(
+                petFrame: frame,
+                currentEdge: currentEdge,
+                visibleFrame: curScreen.visibleFrame,
+                screenFrame: curScreen.frame,
+                now: now,
+                isPinnedInterior: userPinnedInterior
             )
-            cursorEvadeUntil = now + 4.2
-            explorePhase = .none
-            roamTarget = nil
-            dragonTarget = nil
-            dragonHoverMode = false
-            DebugLog.info(
-                "PetAvoid",
-                "evade reason=\(reason) edge=\(currentEdge)->\(targetEdge) target=(\(Int(targetOrigin.x)),\(Int(targetOrigin.y))) alpha=\(String(format: "%.2f", eval.suggestedAlpha))"
-            )
+
+            targetPanelAlpha = eval.suggestedAlpha
+            if abs(alphaValue - targetPanelAlpha) > 0.005 {
+                let alphaLerp = min(0.32, 0.18 * CGFloat(dtScale))
+                alphaValue += (targetPanelAlpha - alphaValue) * alphaLerp
+            } else if alphaValue != targetPanelAlpha {
+                alphaValue = targetPanelAlpha
+            }
+
+            if case .evade(let targetOrigin, let targetEdge, let reason) = eval.action {
+                cursorEvadeFinalOrigin = targetOrigin
+                cursorEvadeFinalEdge = targetEdge
+                cursorEvadeWaypoint = perimeterEscapeWaypoint(
+                    from: frame.origin,
+                    to: targetOrigin,
+                    targetEdge: targetEdge,
+                    in: curScreen.visibleFrame
+                )
+                cursorEvadeUntil = now + 4.2
+                explorePhase = .none
+                roamTarget = nil
+                dragonTarget = nil
+                dragonHoverMode = false
+                DebugLog.info(
+                    "PetAvoid",
+                    "evade reason=\(reason) edge=\(currentEdge)->\(targetEdge) target=(\(Int(targetOrigin.x)),\(Int(targetOrigin.y))) alpha=\(String(format: "%.2f", eval.suggestedAlpha))"
+                )
+            }
         }
 
         guard let finalOrigin = cursorEvadeFinalOrigin else {
             return false
         }
         if now >= cursorEvadeUntil {
+            if let finalEdge = cursorEvadeFinalEdge {
+                currentEdge = finalEdge
+            }
+            PetCursorAvoidanceEngine.shared.markEvadeCompleted(at: now)
             clearCursorEvasion()
             return false
         }
@@ -1786,6 +1794,7 @@ final class PixelPetPanel: NSPanel {
                 }
                 AppSettings.shared.pixelPetOrigin = frame.origin
                 roamPauseUntil = now + 2.4
+                PetCursorAvoidanceEngine.shared.markEvadeCompleted(at: now)
                 clearCursorEvasion()
             }
         } else {
@@ -1957,9 +1966,16 @@ final class PixelPetPanel: NSPanel {
 
         let zodiacItem = NSMenuItem(title: L("十二生肖形象", "Chinese Zodiac"), action: nil, keyEquivalent: "")
         let zodiacMenu = NSMenu()
+        let menuThumbSize = NSSize(width: 28, height: 20)
         for theme in PixelPetTheme.zodiacCases {
             let item = NSMenuItem(title: theme.title, action: #selector(selectTheme(_:)), keyEquivalent: "")
-            item.image = StorybookPetRenderer.thumbnailImage(for: theme, style: currentStyle, size: NSSize(width: 28, height: 20))
+            if let cached = StorybookPetRenderer.cachedThumbnailImage(for: theme, style: currentStyle, size: menuThumbSize) {
+                item.image = cached
+            } else {
+                StorybookPetRenderer.loadThumbnailAsync(for: theme, style: currentStyle, size: menuThumbSize) { [weak item] img in
+                    item?.image = img
+                }
+            }
             item.target = self
             item.representedObject = theme.rawValue
             item.state = (AppSettings.shared.pixelPetTheme == theme) ? .on : .off
@@ -2271,28 +2287,30 @@ private final class PixelPetCanvasView: NSView {
 
         // High-resolution vector Storybook / Papercut / Shadow-Play renderer for supported zodiacs
         if StorybookPetRenderer.shouldUseStorybook(for: theme, style: visualStyle) {
-            StorybookPetRenderer.draw(
-                in: ctx,
-                rect: bounds,
-                theme: theme,
-                style: visualStyle,
-                state: state,
-                facingLeft: facingLeft,
-                phase: phase,
-                dragonMotion: dragonMotion,
-                petMotion: petMotion,
-                dragonExpressionMode: dragonExpressionMode,
-                audioActive: audioActive,
-                audioLevel: audioLevel,
-                audioPulse: audioPulse,
-                audioBeatCount: audioBeatCount,
-                audioMood: audioMood,
-                audioBass: audioBass,
-                audioMid: audioMid,
-                audioTreble: audioTreble,
-                audioMelodyLift: audioMelodyLift,
-                applyUnifiedGrainPass: true
-            )
+            autoreleasepool {
+                StorybookPetRenderer.draw(
+                    in: ctx,
+                    rect: bounds,
+                    theme: theme,
+                    style: visualStyle,
+                    state: state,
+                    facingLeft: facingLeft,
+                    phase: phase,
+                    dragonMotion: dragonMotion,
+                    petMotion: petMotion,
+                    dragonExpressionMode: dragonExpressionMode,
+                    audioActive: audioActive,
+                    audioLevel: audioLevel,
+                    audioPulse: audioPulse,
+                    audioBeatCount: audioBeatCount,
+                    audioMood: audioMood,
+                    audioBass: audioBass,
+                    audioMid: audioMid,
+                    audioTreble: audioTreble,
+                    audioMelodyLift: audioMelodyLift,
+                    applyUnifiedGrainPass: true
+                )
+            }
             return
         }
 
