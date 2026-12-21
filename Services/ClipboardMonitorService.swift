@@ -1,6 +1,7 @@
 import AppKit
 import Carbon
 import Foundation
+import ImageIO
 import Vision
 
 extension Notification.Name {
@@ -423,26 +424,38 @@ final class ClipboardMonitorService {
     private func runBackgroundOCR(contentID: String, imagePath: String) {
         let db = self.database
         ocrQueue.async {
-            guard let img = NSImage(contentsOfFile: imagePath),
-                  let cgImage = img.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return }
+            autoreleasepool {
+                let url = URL(fileURLWithPath: imagePath)
+                let sourceOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
+                guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOpts as CFDictionary) else { return }
+                let thumbOpts: [CFString: Any] = [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceThumbnailMaxPixelSize: 1600,
+                    kCGImageSourceShouldCache: false,
+                    kCGImageSourceShouldCacheImmediately: false
+                ]
+                guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOpts as CFDictionary) else { return }
+                guard cgImage.width >= 32, cgImage.height >= 32 else { return }
 
-            let request = VNRecognizeTextRequest()
-            request.recognitionLevel = .accurate
-            request.recognitionLanguages = ["zh-Hans", "en-US"]
-            request.usesLanguageCorrection = true
+                let request = VNRecognizeTextRequest()
+                request.recognitionLevel = .accurate
+                request.recognitionLanguages = ["zh-Hans", "en-US"]
+                request.usesLanguageCorrection = true
 
-            let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
-            do {
-                try handler.perform([request])
-                let lines = (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }
-                let joined = lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !joined.isEmpty else { return }
-                db.updateOCRText(contentID: contentID, ocrText: joined)
-                Task { @MainActor in
-                    NotificationCenter.default.post(name: .clipboardHistoryDidChange, object: nil)
+                let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+                do {
+                    try handler.perform([request])
+                    let lines = (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }
+                    let joined = lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !joined.isEmpty else { return }
+                    db.updateOCRText(contentID: contentID, ocrText: joined)
+                    Task { @MainActor in
+                        NotificationCenter.default.post(name: .clipboardHistoryDidChange, object: nil)
+                    }
+                } catch {
+                    // Ignore OCR failure quietly
                 }
-            } catch {
-                // Ignore OCR failure quietly
             }
         }
     }

@@ -13,6 +13,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     private var backgroundReclaimWork: DispatchWorkItem?
     private var registeredClipboardHotKey: ClipboardShortcut?
     private var hasFinishedLaunching = false
+    private var isSessionOrScreenInactive = false
+    private var workspaceSessionTokens: [NSObjectProtocol] = []
     private var lastAppliedEffectiveDark: Bool?
     private var textNavigationKeyMonitor: Any?
 
@@ -104,6 +106,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         updateStatusItemVisibility()
         AppUpdater.shared.start()
         installMemoryPressureResponder()
+        installSessionStateObservers()
         installTextNavigationKeyMonitor()
         hasFinishedLaunching = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
@@ -120,6 +123,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         }
         source.resume()
         memoryPressureSource = source
+    }
+
+    private func installSessionStateObservers() {
+        let ws = NSWorkspace.shared.notificationCenter
+        let sleepNames: [NSNotification.Name] = [
+            NSWorkspace.willSleepNotification,
+            NSWorkspace.screensDidSleepNotification,
+            NSWorkspace.sessionDidResignActiveNotification
+        ]
+        let wakeNames: [NSNotification.Name] = [
+            NSWorkspace.didWakeNotification,
+            NSWorkspace.screensDidWakeNotification,
+            NSWorkspace.sessionDidBecomeActiveNotification
+        ]
+        for name in sleepNames {
+            let token = ws.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.isSessionOrScreenInactive = true
+                }
+            }
+            workspaceSessionTokens.append(token)
+        }
+        for name in wakeNames {
+            let token = ws.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.isSessionOrScreenInactive = false
+                }
+            }
+            workspaceSessionTokens.append(token)
+        }
     }
 
     /// Maps Home / End (and Shift/Cmd/Ctrl combinations) to caret navigation in all editable text
@@ -178,11 +211,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         FileThumbnailLoader.clearCache()
         FileItem.clearIconCache()
         ClipboardImageThumbnailCache.clear()
+        FileShelfController.clearIconCache()
         StorybookPetRenderer.clearThumbnailCache()
         PixelPetSpriteComposer.clearThumbnailCache()
         CodeHighlighter.shared.releaseIdleContext()
         FolderSizeCalculator.shared.pruneExpired()
         ClipboardDatabase.shared.releaseMemory()
+        URLCache.shared.removeAllCachedResponses()
     }
 
     func applicationOpenUntitledFile(_ sender: NSApplication) -> Bool {
@@ -309,9 +344,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                 self.refreshAllWindowsAppearance()
                 NotificationCenter.default.post(name: .appEffectiveAppearanceDidChange, object: nil)
             }
-            if self.hasFinishedLaunching && wasDark != willBeDark {
+            // Skip expensive Retina snapshot crossfade when app is backgrounded or screen is locked/asleep
+            // (e.g. macOS sunrise/sunset automatic Dark/Light switch).
+            if self.hasFinishedLaunching && wasDark != willBeDark && NSApp.isActive && !self.isSessionOrScreenInactive {
                 AppearanceTransitionAnimator.transition(toDark: willBeDark, applyChanges: performApply)
             } else {
+                AppearanceTransitionAnimator.clearPendingOrigin()
                 performApply()
             }
         }
@@ -322,6 +360,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             if window.appearance != nil {
                 window.appearance = nil
             }
+            guard window.isVisible else { continue }
             window.invalidateShadow()
             window.viewsNeedDisplay = true
             window.contentView?.needsDisplay = true
@@ -346,8 +385,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             if self.mainWindowController?.window?.isVisible != true && self.singlePaneWindows.isEmpty {
                 self.reclaimTransientMemory()
             } else {
+                FileThumbnailLoader.clearCache()
+                ClipboardImageThumbnailCache.clear()
+                FileShelfController.clearIconCache()
                 ClipboardDatabase.shared.releaseMemory()
                 FolderSizeCalculator.shared.pruneExpired()
+                URLCache.shared.removeAllCachedResponses()
             }
         }
         backgroundReclaimWork = work
@@ -374,6 +417,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         AppInputSourceService.shared.stop()
         BatteryGuardService.shared.stop()
         AppUpdater.shared.shutdown()
+        let ws = NSWorkspace.shared.notificationCenter
+        for token in workspaceSessionTokens { ws.removeObserver(token) }
+        workspaceSessionTokens.removeAll()
         memoryPressureSource?.cancel()
         memoryPressureSource = nil
         if let monitor = textNavigationKeyMonitor {

@@ -42,7 +42,7 @@ struct KeyCategoryStat: Equatable {
     let count: Int
 }
 
-struct SecureInputLockInfo: Equatable {
+struct SecureInputLockInfo: Equatable, Sendable {
     let pid: pid_t?
     let processName: String?
     let isLoginWindow: Bool
@@ -321,21 +321,33 @@ final class GlobalInputStatsService {
     private var lastPassiveModifierRawFlags: UInt64 = 0
     private var lastLocalModifierRawFlags: UInt64 = 0
     private var appDidBecomeActiveObserver: NSObjectProtocol?
-    private var wakeObserver: NSObjectProtocol?
+    private var workspaceTokens: [NSObjectProtocol] = []
     private var snapshotSubscribers: [UUID: (InputStatsSnapshot) -> Void] = [:]
     private var pulseSubscribers: [UUID: (InputPulseEvent) -> Void] = [:]
 
     private var recordsByDate: [String: DailyInputRecord] = [:]
     private var lastMousePoint: CGPoint?
+    private var stationaryMouseTicks = 0
+    private var activeMouseSampleInterval: TimeInterval = 0
     private var lastScrollCountedAt: TimeInterval = 0
     private var recentKeyTimestamps: [TimeInterval] = []
     private let persistenceQueue = DispatchQueue(label: "com.local.FinderX.GlobalInputStats.persistence", qos: .utility)
+    private let secureInputQueue = DispatchQueue(label: "com.local.FinderX.GlobalInputStats.secureInput", qos: .utility)
     private var mouseDistanceTimer: Timer?
     private var saveTimer: Timer?
     private var publishTimer: Timer?
     private var isDirty = false
     private var wantsRunning = false
     private var isTerminating = false
+    private var isSystemAsleep = false
+    private var isScreenAsleep = false
+    private var isSessionLocked = false
+    private var isSessionOrScreenPaused: Bool {
+        isSystemAsleep || isScreenAsleep || isSessionLocked
+    }
+    private var cachedSecureInputLock: SecureInputLockInfo?
+    private var isProbingSecureInput = false
+    private var lastSecureInputProbeTime: TimeInterval = 0
     private var lastLoggedSecureInputLock: SecureInputLockInfo?
 
     private static let dateFormatter: DateFormatter = {
@@ -361,22 +373,79 @@ final class GlobalInputStatsService {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self, self.wantsRunning else { return }
+                guard let self, self.wantsRunning, !self.isSessionOrScreenPaused else { return }
                 self.startIfPermitted()
+                self.refreshSecureInputLockAsync(force: true)
                 self.publishSnapshot()
             }
         }
-        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.didWakeNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self, self.wantsRunning else { return }
-                self.tapCircuitBroken = false
-                self.startIfPermitted()
+        installWorkspaceObservers()
+    }
+
+    private func installWorkspaceObservers() {
+        let ws = NSWorkspace.shared.notificationCenter
+        let pause: () -> Void = { [weak self] in
+            guard let self else { return }
+            self.mouseDistanceTimer?.invalidate()
+            self.mouseDistanceTimer = nil
+            self.activeMouseSampleInterval = 0
+            self.publishTimer?.invalidate()
+            self.publishTimer = nil
+            self.lastMousePoint = nil
+            if self.isDirty {
+                self.saveToDisk()
             }
         }
+        let resumeIfActive: (Bool) -> Void = { [weak self] isWake in
+            guard let self, !self.isSessionOrScreenPaused else { return }
+            guard self.wantsRunning, !self.isTerminating else { return }
+            if isWake {
+                self.tapCircuitBroken = false
+            }
+            self.startTimers()
+            self.startIfPermitted()
+            self.refreshSecureInputLockAsync(force: true)
+        }
+
+        workspaceTokens.append(ws.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.isSystemAsleep = true
+                pause()
+            }
+        })
+        workspaceTokens.append(ws.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.isSystemAsleep = false
+                resumeIfActive(true)
+            }
+        })
+        workspaceTokens.append(ws.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.isScreenAsleep = true
+                pause()
+            }
+        })
+        workspaceTokens.append(ws.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.isScreenAsleep = false
+                resumeIfActive(false)
+            }
+        })
+        workspaceTokens.append(ws.addObserver(forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.isSessionLocked = true
+                pause()
+            }
+        })
+        workspaceTokens.append(ws.addObserver(forName: NSWorkspace.sessionDidBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isSystemAsleep = false
+                self.isScreenAsleep = false
+                self.isSessionLocked = false
+                resumeIfActive(false)
+            }
+        })
     }
 
     var isMonitoring: Bool {
@@ -646,6 +715,8 @@ final class GlobalInputStatsService {
     func stop() {
         mouseDistanceTimer?.invalidate()
         mouseDistanceTimer = nil
+        activeMouseSampleInterval = 0
+        stationaryMouseTicks = 0
         saveTimer?.invalidate()
         saveTimer = nil
         publishTimer?.invalidate()
@@ -672,12 +743,45 @@ final class GlobalInputStatsService {
         if wantsRunning {
             startIfPermitted()
         }
+        refreshSecureInputLockAsync(force: true)
         publishSnapshot()
     }
 
-    /// Detects whether macOS Secure Event Input is currently active (blocking normal `keyDown` events)
-    /// and identifies the locking process via `IOConsoleUsers` (`kCGSSessionSecureInputPID`).
-    private func detectSecureInputLock() -> SecureInputLockInfo? {
+    /// Asynchronously probes macOS Secure Event Input off `@MainActor` so `IORegistryEntryCreateCFProperty`
+    /// and `proc_pidpath` never stall the UI thread.
+    private func refreshSecureInputLockAsync(force: Bool = false) {
+        guard !isSessionOrScreenPaused, !isProbingSecureInput else { return }
+        let now = Date().timeIntervalSince1970
+        if !force && (now - lastSecureInputProbeTime) < 4.0 {
+            return
+        }
+        isProbingSecureInput = true
+        lastSecureInputProbeTime = now
+        secureInputQueue.async { [weak self] in
+            let rawLock = Self.probeSecureInputLockOffMain()
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isProbingSecureInput = false
+                let resolved = rawLock.map { self.enrichSecureInputLockOnMain($0) }
+                let changed = resolved != self.cachedSecureInputLock
+                self.cachedSecureInputLock = resolved
+                if resolved != self.lastLoggedSecureInputLock {
+                    self.lastLoggedSecureInputLock = resolved
+                    if let lock = resolved {
+                        let pidText = lock.pid.map { String($0) } ?? "unknown"
+                        DebugLog.info("InputStats", "Secure Event Input is locked by \(lock.displayProcessName) (pid=\(pidText)); normal keyDown events are blocked by macOS")
+                    } else {
+                        DebugLog.info("InputStats", "Secure Event Input lock cleared; normal keyDown monitoring resumed")
+                    }
+                }
+                if changed && !self.snapshotSubscribers.isEmpty {
+                    self.publishSnapshot()
+                }
+            }
+        }
+    }
+
+    nonisolated private static func probeSecureInputLockOffMain() -> SecureInputLockInfo? {
         let root = IORegistryGetRootEntry(kIOMainPortDefault)
         if root != 0 {
             defer { IOObjectRelease(root) }
@@ -698,7 +802,18 @@ final class GlobalInputStatsService {
                 }
                 for user in orderedUsers {
                     if let rawPID = (user["kCGSSessionSecureInputPID"] as? NSNumber)?.int32Value, rawPID > 0 {
-                        return Self.makeSecureInputLockInfo(pid: pid_t(rawPID))
+                        let pid = pid_t(rawPID)
+                        var pathBuf = [CChar](repeating: 0, count: 4096)
+                        let pathLen = proc_pidpath(pid, &pathBuf, UInt32(pathBuf.count))
+                        let executableName: String? = pathLen > 0
+                            ? (String(cString: pathBuf) as NSString).lastPathComponent
+                            : nil
+                        let isLoginWindow = (executableName?.lowercased() == "loginwindow")
+                        return SecureInputLockInfo(
+                            pid: pid,
+                            processName: isLoginWindow ? "loginwindow" : executableName,
+                            isLoginWindow: isLoginWindow
+                        )
                     }
                 }
             }
@@ -710,23 +825,15 @@ final class GlobalInputStatsService {
         return nil
     }
 
-    private static func makeSecureInputLockInfo(pid: pid_t) -> SecureInputLockInfo {
-        var pathBuf = [CChar](repeating: 0, count: 4096)
-        let pathLen = proc_pidpath(pid, &pathBuf, UInt32(pathBuf.count))
-        let executableName: String? = pathLen > 0
-            ? (String(cString: pathBuf) as NSString).lastPathComponent
-            : nil
-
+    private func enrichSecureInputLockOnMain(_ raw: SecureInputLockInfo) -> SecureInputLockInfo {
+        guard let pid = raw.pid else { return raw }
         let runningApp = NSRunningApplication(processIdentifier: pid)
         let localizedName = runningApp?.localizedName
         let bundleID = runningApp?.bundleIdentifier
-        let isLoginWindow = (executableName?.lowercased() == "loginwindow")
-            || (bundleID == "com.apple.loginwindow")
-
+        let isLoginWindow = raw.isLoginWindow || (bundleID == "com.apple.loginwindow")
         let resolvedName: String? = isLoginWindow
             ? "loginwindow"
-            : (localizedName?.isEmpty == false ? localizedName : executableName)
-
+            : (localizedName?.isEmpty == false ? localizedName : raw.processName)
         return SecureInputLockInfo(
             pid: pid,
             processName: resolvedName,
@@ -806,19 +913,22 @@ final class GlobalInputStatsService {
         }
     }
 
-    /// Lightweight cursor travel sampling (~6.6 Hz via `NSEvent.mouseLocation`, zero event-tap cost).
+    /// Lightweight cursor travel sampling (~6.6 Hz active, 0.60s stationary backoff, paused when locked/asleep).
     private func sampleMouseDistance() {
+        guard !isSessionOrScreenPaused else { return }
         let loc = NSEvent.mouseLocation
         let nowTs = Date().timeIntervalSince1970
         if let screenFrame = screenFrameContaining(point: loc) {
             PetCursorAvoidanceEngine.shared.recordCursorSample(point: loc, timestamp: nowTs, screenFrame: screenFrame)
         }
+        var moved = false
         if let prev = lastMousePoint {
             let dx = Double(loc.x - prev.x)
             let dy = Double(loc.y - prev.y)
             let dist = hypot(dx, dy)
-            // Ignore zero movement or sudden cross-display jumps (> 1200pt in 150ms)
+            // Ignore zero movement or sudden cross-display jumps (> 1200pt in one tick)
             if dist > 1.0 && dist < 1200.0 {
+                moved = true
                 let key = Self.dateFormatter.string(from: Date())
                 var record = recordsByDate[key] ?? DailyInputRecord(dateKey: key)
                 record.mouseDistancePixels += dist
@@ -827,6 +937,15 @@ final class GlobalInputStatsService {
             }
         }
         lastMousePoint = loc
+        if moved {
+            stationaryMouseTicks = 0
+            scheduleMouseDistanceTimer(interval: 0.15)
+        } else {
+            stationaryMouseTicks &+= 1
+            if stationaryMouseTicks >= 14 {
+                scheduleMouseDistanceTimer(interval: 0.60)
+            }
+        }
     }
 
     private func recordAvoidancePointerEvent(timestamp: TimeInterval, isClick: Bool) {
@@ -869,39 +988,54 @@ final class GlobalInputStatsService {
 
     // MARK: - Timers & Publishing
 
+    private func scheduleMouseDistanceTimer(interval: TimeInterval) {
+        guard !isSessionOrScreenPaused else { return }
+        if mouseDistanceTimer != nil && abs(activeMouseSampleInterval - interval) < 0.01 {
+            return
+        }
+        mouseDistanceTimer?.invalidate()
+        activeMouseSampleInterval = interval
+        let mTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.sampleMouseDistance()
+            }
+        }
+        mTimer.tolerance = interval >= 0.5 ? 0.2 : 0.05
+        mouseDistanceTimer = mTimer
+    }
+
     private func startTimers() {
-        if mouseDistanceTimer == nil {
-            let mTimer = Timer.scheduledTimer(withTimeInterval: 0.15, repeats: true) { [weak self] _ in
+        if !isSessionOrScreenPaused {
+            scheduleMouseDistanceTimer(interval: stationaryMouseTicks >= 14 ? 0.60 : 0.15)
+        }
+
+        if !isSessionOrScreenPaused && publishTimer == nil {
+            let pTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    self?.sampleMouseDistance()
+                    guard let self, !self.isSessionOrScreenPaused else { return }
+                    if self.tapRunner == nil && self.passiveGlobalKeyMonitor == nil && self.wantsRunning {
+                        self.startIfPermitted()
+                    }
+                    if !self.snapshotSubscribers.isEmpty {
+                        self.refreshSecureInputLockAsync()
+                        self.publishSnapshot()
+                    }
                 }
             }
-            mTimer.tolerance = 0.05
-            mouseDistanceTimer = mTimer
+            pTimer.tolerance = 0.3
+            publishTimer = pTimer
         }
 
-        guard publishTimer == nil else { return }
-        let pTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                if self.tapRunner == nil && self.passiveGlobalKeyMonitor == nil && self.wantsRunning {
-                    self.startIfPermitted()
+        if saveTimer == nil {
+            let sTimer = Timer.scheduledTimer(withTimeInterval: 30.0, repeats: true) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, self.isDirty else { return }
+                    self.saveToDisk()
                 }
-                self.publishSnapshot()
             }
+            sTimer.tolerance = 5.0
+            saveTimer = sTimer
         }
-        pTimer.tolerance = 0.3
-        publishTimer = pTimer
-
-        saveTimer?.invalidate()
-        let sTimer = Timer.scheduledTimer(withTimeInterval: 30.0, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self, self.isDirty else { return }
-                self.saveToDisk()
-            }
-        }
-        sTimer.tolerance = 5.0
-        saveTimer = sTimer
     }
 
     func currentSnapshot() -> InputStatsSnapshot {
@@ -925,21 +1059,10 @@ final class GlobalInputStatsService {
             allRecords.append(today)
         }
 
-        let secureInputLock = detectSecureInputLock()
-        if secureInputLock != lastLoggedSecureInputLock {
-            lastLoggedSecureInputLock = secureInputLock
-            if let lock = secureInputLock {
-                let pidText = lock.pid.map { String($0) } ?? "unknown"
-                DebugLog.info("InputStats", "Secure Event Input is locked by \(lock.displayProcessName) (pid=\(pidText)); normal keyDown events are blocked by macOS")
-            } else {
-                DebugLog.info("InputStats", "Secure Event Input lock cleared; normal keyDown monitoring resumed")
-            }
-        }
-
         return InputStatsSnapshot(
             isMonitoring: isMonitoring,
             hasPermission: hasAccessibilityPermission,
-            secureInputLock: secureInputLock,
+            secureInputLock: cachedSecureInputLock,
             today: today,
             recentDays: recent,
             recent30Days: recent30,

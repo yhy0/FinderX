@@ -445,6 +445,10 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
         return c
     }()
 
+    static func clearIconCache() {
+        iconCache.removeAllObjects()
+    }
+
     private override init() {
         super.init()
         NotificationCenter.default.addObserver(

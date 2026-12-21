@@ -556,15 +556,83 @@ final class SystemAudioBeatService {
 
     private var subscribers: [UUID: (AudioBeatSnapshot) -> Void] = [:]
     private var captureHandle: AnyObject?
+    private var isSystemAsleep = false
+    private var isScreenAsleep = false
+    private var isSessionLocked = false
+    private var isSessionOrScreenPaused: Bool {
+        isSystemAsleep || isScreenAsleep || isSessionLocked
+    }
+    private var workspaceTokens: [NSObjectProtocol] = []
     private(set) var latestSnapshot: AudioBeatSnapshot = .silent
 
-    private init() {}
+    private init() {
+        installWorkspaceObservers()
+    }
+
+    private func installWorkspaceObservers() {
+        let ws = NSWorkspace.shared.notificationCenter
+        let pause: () -> Void = { [weak self] in
+            guard let self else { return }
+            if self.captureHandle != nil {
+                self.stopCapture()
+                for cb in self.subscribers.values {
+                    cb(self.latestSnapshot)
+                }
+            }
+        }
+        let resumeIfActive: () -> Void = { [weak self] in
+            guard let self, !self.isSessionOrScreenPaused else { return }
+            if !self.subscribers.isEmpty && self.captureHandle == nil {
+                self.startCapture()
+            }
+        }
+
+        workspaceTokens.append(ws.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.isSystemAsleep = true
+                pause()
+            }
+        })
+        workspaceTokens.append(ws.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.isSystemAsleep = false
+                resumeIfActive()
+            }
+        })
+        workspaceTokens.append(ws.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.isScreenAsleep = true
+                pause()
+            }
+        })
+        workspaceTokens.append(ws.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.isScreenAsleep = false
+                resumeIfActive()
+            }
+        })
+        workspaceTokens.append(ws.addObserver(forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.isSessionLocked = true
+                pause()
+            }
+        })
+        workspaceTokens.append(ws.addObserver(forName: NSWorkspace.sessionDidBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.isSystemAsleep = false
+                self.isScreenAsleep = false
+                self.isSessionLocked = false
+                resumeIfActive()
+            }
+        })
+    }
 
     @discardableResult
     func subscribe(_ handler: @escaping (AudioBeatSnapshot) -> Void) -> UUID {
         let id = UUID()
         subscribers[id] = handler
-        if captureHandle == nil {
+        if captureHandle == nil && !isSessionOrScreenPaused {
             startCapture()
         }
         handler(latestSnapshot)

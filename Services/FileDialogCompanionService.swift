@@ -40,6 +40,12 @@ final class FileDialogCompanionService {
     private var navigationGeneration: UInt64 = 0
     private var isEvaluatingDialog = false
     private var isSyncingGeometry = false
+    private var isSystemAsleep = false
+    private var isScreenAsleep = false
+    private var isSessionLocked = false
+    private var isDisplayOrSessionPaused: Bool {
+        isSystemAsleep || isScreenAsleep || isSessionLocked
+    }
     private var evalGeneration: UInt64 = 0
 
     private init() {}
@@ -84,6 +90,9 @@ final class FileDialogCompanionService {
         isNavigating = false
         isEvaluatingDialog = false
         isSyncingGeometry = false
+        isSystemAsleep = false
+        isScreenAsleep = false
+        isSessionLocked = false
         navigationGeneration &+= 1
         evalGeneration &+= 1
         pendingObserverPIDs.removeAll()
@@ -191,12 +200,14 @@ final class FileDialogCompanionService {
 
     private func startDiscoveryTimer() {
         discoveryTimer?.invalidate()
-        discoveryTimer = Timer.scheduledTimer(withTimeInterval: 0.6, repeats: true) { [weak self] _ in
+        let timer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self, self.isRunning, !self.isNavigating, self.targetWindow == nil else { return }
-                self.evaluateActiveDialog()
+                guard let self, self.isRunning, !self.isDisplayOrSessionPaused, !self.isNavigating, self.targetWindow == nil else { return }
+                self.evaluateActiveDialog(isPeriodicFallback: true)
             }
         }
+        timer.tolerance = 0.5
+        discoveryTimer = timer
     }
 
     // MARK: - Workspace & AX Observers
@@ -207,7 +218,12 @@ final class FileDialogCompanionService {
             NSWorkspace.didActivateApplicationNotification,
             NSWorkspace.didLaunchApplicationNotification,
             NSWorkspace.didTerminateApplicationNotification,
-            NSWorkspace.didWakeNotification
+            NSWorkspace.willSleepNotification,
+            NSWorkspace.didWakeNotification,
+            NSWorkspace.screensDidSleepNotification,
+            NSWorkspace.screensDidWakeNotification,
+            NSWorkspace.sessionDidResignActiveNotification,
+            NSWorkspace.sessionDidBecomeActiveNotification
         ]
         for name in names {
             let token = wsCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
@@ -221,6 +237,40 @@ final class FileDialogCompanionService {
 
     private func handleWorkspaceNotification(_ note: Notification) {
         guard isRunning else { return }
+        switch note.name {
+        case NSWorkspace.willSleepNotification:
+            isSystemAsleep = true
+            pauseForSleepOrLock()
+            return
+        case NSWorkspace.screensDidSleepNotification:
+            isScreenAsleep = true
+            pauseForSleepOrLock()
+            return
+        case NSWorkspace.sessionDidResignActiveNotification:
+            isSessionLocked = true
+            pauseForSleepOrLock()
+            return
+        case NSWorkspace.didWakeNotification:
+            isSystemAsleep = false
+            if !isDisplayOrSessionPaused && discoveryTimer == nil {
+                startDiscoveryTimer()
+            }
+        case NSWorkspace.screensDidWakeNotification:
+            isScreenAsleep = false
+            if !isDisplayOrSessionPaused && discoveryTimer == nil {
+                startDiscoveryTimer()
+            }
+        case NSWorkspace.sessionDidBecomeActiveNotification:
+            isSystemAsleep = false
+            isScreenAsleep = false
+            isSessionLocked = false
+            if discoveryTimer == nil {
+                startDiscoveryTimer()
+            }
+        default:
+            break
+        }
+        guard !isDisplayOrSessionPaused else { return }
         if note.name == NSWorkspace.didTerminateApplicationNotification,
            let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication {
             removeObserver(for: app.processIdentifier)
@@ -238,6 +288,14 @@ final class FileDialogCompanionService {
         if !isNavigating {
             scheduleEvaluate()
         }
+    }
+
+    private func pauseForSleepOrLock() {
+        pendingEvalWork?.cancel()
+        pendingEvalWork = nil
+        discoveryTimer?.invalidate()
+        discoveryTimer = nil
+        hideCompanion()
     }
 
     private func attachObserversForCurrentEnvironment() {
@@ -354,6 +412,7 @@ final class FileDialogCompanionService {
         let currentTargetPID: pid_t
         let currentTargetHostPID: pid_t
         let currentTargetIsXPC: Bool
+        let isPeriodicFallback: Bool
     }
 
     private struct DialogProbeResult: @unchecked Sendable {
@@ -362,8 +421,8 @@ final class FileDialogCompanionService {
         let updatedLastHostPID: pid_t?
     }
 
-    private func evaluateActiveDialog() {
-        guard isRunning, !isNavigating, !isEvaluatingDialog else { return }
+    private func evaluateActiveDialog(isPeriodicFallback: Bool = false) {
+        guard isRunning, !isDisplayOrSessionPaused, !isNavigating, !isEvaluatingDialog else { return }
         isEvaluatingDialog = true
         let gen = evalGeneration
 
@@ -389,7 +448,8 @@ final class FileDialogCompanionService {
             currentTargetWindow: targetWindow,
             currentTargetPID: targetPID,
             currentTargetHostPID: targetHostPID,
-            currentTargetIsXPC: targetIsXPC
+            currentTargetIsXPC: targetIsXPC,
+            isPeriodicFallback: isPeriodicFallback
         )
 
         Self.axProbeQueue.async { [weak self] in
@@ -552,6 +612,12 @@ final class FileDialogCompanionService {
                     updatedLastHostPID: updatedLastHostPID
                 )
             }
+        }
+
+        // Skip expensive AXStandardWindow BFS during periodic fallback ticks;
+        // event-driven AXObserver / didActivateApplication evaluations still inspect them.
+        if input.isPeriodicFallback {
+            return DialogProbeResult(detected: nil, discoveredXPCPIDs: discoveredXPCPIDs, updatedLastHostPID: updatedLastHostPID)
         }
 
         // 2c. Check focused window and remaining windows (unwrapping any nested AXSheet/AXDialog)

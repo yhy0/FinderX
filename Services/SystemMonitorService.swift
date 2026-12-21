@@ -44,7 +44,7 @@ struct SystemProcessUsage: Equatable {
     }
 }
 
-enum MemoryPressureLevel: Int {
+enum MemoryPressureLevel: Int, Sendable {
     case normal = 1
     case warning = 2
     case critical = 4
@@ -212,7 +212,7 @@ enum FanControlMode: Int, CaseIterable {
     }
 }
 
-struct FanUnitTelemetry: Equatable {
+struct FanUnitTelemetry: Equatable, Sendable {
     let index: Int
     let actualRPM: Int
     let minRPM: Int
@@ -381,12 +381,20 @@ final class SystemMonitorService {
     private var timer: Timer?
     private var backgroundFanTimer: Timer?
     private var tickCount = 0
+    private var pausedThermalSkipCount = 0
     private var subscribers: [UUID: Subscriber] = [:]
 
-    private var previousCPUTicks: (user: UInt64, system: UInt64, idle: UInt64, nice: UInt64)?
-    private var previousPerCoreTicks: [(user: UInt64, system: UInt64, idle: UInt64, nice: UInt64)] = []
-    private var previousNetSample: (inBytes: UInt64, outBytes: UInt64, timestamp: TimeInterval)?
-    private var previousDiskIOSample: (readBytes: UInt64, writeBytes: UInt64, timestamp: TimeInterval)?
+    private let sampleQueue = DispatchQueue(label: "com.local.FinderX.sysmon.sample", qos: .utility)
+    private let sampler = SystemTelemetrySampler()
+    private var isSamplingTelemetry = false
+    private var isSamplingBackgroundFan = false
+    private var sampleGeneration: UInt64 = 0
+    private var isSystemAsleep = false
+    private var isScreenAsleep = false
+    private var isSessionLocked = false
+    private var isDisplayOrSessionPaused: Bool {
+        isSystemAsleep || isScreenAsleep || isSessionLocked
+    }
 
     private var cpuHistory: [Double] = []
     private var gpuHistory: [Double] = []
@@ -406,8 +414,6 @@ final class SystemMonitorService {
         subscribers.values.contains { $0.mode == .full }
     }
 
-    private let smcReader = AppleSMCReader()
-    private let hidThermalReader = AppleSiliconThermalReader()
     private let fanController = FanControlManager()
     private let cachedChipModel: String
     private let cachedOSVersion: String
@@ -427,6 +433,51 @@ final class SystemMonitorService {
         ) { [weak self] _ in
             Task { @MainActor in
                 self?.fanController.shutdownAndRestoreAuto()
+            }
+        }
+        let wnc = NSWorkspace.shared.notificationCenter
+        wnc.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                self?.isSystemAsleep = true
+                self?.pausedThermalSkipCount = 0
+            }
+        }
+        wnc.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.isSystemAsleep = false
+                self.pausedThermalSkipCount = 0
+                if !self.isDisplayOrSessionPaused && !self.subscribers.isEmpty { self.sampleNow() }
+            }
+        }
+        wnc.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                self?.isScreenAsleep = true
+                self?.pausedThermalSkipCount = 0
+            }
+        }
+        wnc.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.isScreenAsleep = false
+                self.pausedThermalSkipCount = 0
+                if !self.isDisplayOrSessionPaused && !self.subscribers.isEmpty { self.sampleNow() }
+            }
+        }
+        wnc.addObserver(forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                self?.isSessionLocked = true
+                self?.pausedThermalSkipCount = 0
+            }
+        }
+        wnc.addObserver(forName: NSWorkspace.sessionDidBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.isSystemAsleep = false
+                self.isScreenAsleep = false
+                self.isSessionLocked = false
+                self.pausedThermalSkipCount = 0
+                if !self.subscribers.isEmpty { self.sampleNow() }
             }
         }
     }
@@ -491,17 +542,30 @@ final class SystemMonitorService {
             stopBackgroundFanHeartbeat()
             return
         }
-        let smc = smcReader.readThermalAndFan()
-        let cpuTemp = smc.cpuTempCelsius ?? hidThermalReader.readAverageTemperature()
-        fanController.evaluate(
-            hasFans: smc.fanCount > 0,
-            hardwareManualActive: smc.fans.contains { $0.hardwareMode == 1 },
-            fans: smc.fans,
-            cpuTemp: cpuTemp,
-            gpuTemp: smc.gpuTempCelsius,
-            diskTemp: smc.diskTempCelsius,
-            thermalState: ProcessInfo.processInfo.thermalState
-        )
+        guard !isSystemAsleep, !isSamplingBackgroundFan else { return }
+        if isDisplayOrSessionPaused {
+            pausedThermalSkipCount += 1
+            if pausedThermalSkipCount % 3 != 0 { return }
+        }
+        isSamplingBackgroundFan = true
+        let sampler = self.sampler
+        sampleQueue.async { [weak self] in
+            let thermal = sampler.readThermalOnly()
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isSamplingBackgroundFan = false
+                guard self.subscribers.isEmpty, self.fanController.mode == .smartCool else { return }
+                self.fanController.evaluate(
+                    hasFans: thermal.fanCount > 0,
+                    hardwareManualActive: thermal.fans.contains { $0.hardwareMode == 1 },
+                    fans: thermal.fans,
+                    cpuTemp: thermal.cpuTempCelsius,
+                    gpuTemp: thermal.gpuTempCelsius,
+                    diskTemp: thermal.diskTempCelsius,
+                    thermalState: ProcessInfo.processInfo.thermalState
+                )
+            }
+        }
     }
 
     func refreshProcessesNow() {
@@ -513,18 +577,21 @@ final class SystemMonitorService {
     }
 
     func setFanControlMode(_ mode: FanControlMode) {
-        let smc = latest == nil ? smcReader.readThermalAndFan() : nil
         fanController.setMode(
             mode,
-            cpuTemp: latest?.cpuTempCelsius ?? smc?.cpuTempCelsius,
-            gpuTemp: latest?.gpuTempCelsius ?? smc?.gpuTempCelsius,
-            diskTemp: latest?.diskHealth?.temperatureCelsius ?? smc?.diskTempCelsius,
+            cpuTemp: latest?.cpuTempCelsius,
+            gpuTemp: latest?.gpuTempCelsius,
+            diskTemp: latest?.diskHealth?.temperatureCelsius,
             thermalState: latest?.thermalState ?? ProcessInfo.processInfo.thermalState
         )
         if !subscribers.isEmpty {
             sampleNow()
         } else {
+            let wasRunning = backgroundFanTimer != nil
             syncBackgroundFanHeartbeat()
+            if mode == .smartCool && wasRunning {
+                backgroundFanTick()
+            }
         }
     }
 
@@ -611,10 +678,10 @@ final class SystemMonitorService {
     private func stop() {
         timer?.invalidate()
         timer = nil
-        previousCPUTicks = nil
-        previousPerCoreTicks = []
-        previousNetSample = nil
-        previousDiskIOSample = nil
+        sampleGeneration &+= 1
+        isSamplingTelemetry = false
+        let sampler = self.sampler
+        sampleQueue.async { sampler.reset() }
         cpuHistory.removeAll(keepingCapacity: false)
         gpuHistory.removeAll(keepingCapacity: false)
         memoryHistory.removeAll(keepingCapacity: false)
@@ -628,56 +695,87 @@ final class SystemMonitorService {
     }
 
     private func sampleNow() {
-        let cpu = readCPU()
-        cpuHistory.append(cpu.total)
+        guard !isSystemAsleep else { return }
+
+        // 锁屏/息屏时跳过 UI 全量采集与进程扫描；若开启智能控温则降频至每 10 秒做一次纯温控 SMC 检查
+        if isDisplayOrSessionPaused {
+            guard fanController.mode == .smartCool, !isSamplingBackgroundFan else { return }
+            pausedThermalSkipCount += 1
+            guard pausedThermalSkipCount % 5 == 0 else { return }
+            isSamplingBackgroundFan = true
+            let sampler = self.sampler
+            sampleQueue.async { [weak self] in
+                let thermal = sampler.readThermalOnly()
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.isSamplingBackgroundFan = false
+                    guard self.fanController.mode == .smartCool else { return }
+                    self.fanController.evaluate(
+                        hasFans: thermal.fanCount > 0,
+                        hardwareManualActive: thermal.fans.contains { $0.hardwareMode == 1 },
+                        fans: thermal.fans,
+                        cpuTemp: thermal.cpuTempCelsius,
+                        gpuTemp: thermal.gpuTempCelsius,
+                        diskTemp: thermal.diskTempCelsius ?? self.latestDiskHealth?.temperatureCelsius,
+                        thermalState: ProcessInfo.processInfo.thermalState
+                    )
+                }
+            }
+            return
+        }
+
+        guard !isSamplingTelemetry else { return }
+        isSamplingTelemetry = true
+        let gen = sampleGeneration
+        let sampler = self.sampler
+        sampleQueue.async { [weak self] in
+            let raw = sampler.sampleAll()
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isSamplingTelemetry = false
+                guard gen == self.sampleGeneration, !self.subscribers.isEmpty else { return }
+                self.applyRawSample(raw)
+            }
+        }
+    }
+
+    private func applyRawSample(_ raw: RawTelemetrySample) {
+        cpuHistory.append(raw.cpuTotal)
         if cpuHistory.count > 24 { cpuHistory.removeFirst(cpuHistory.count - 24) }
 
-        let gpuPct = readGPUUtilization()
-        gpuHistory.append(gpuPct ?? 0)
+        gpuHistory.append(raw.gpuPercent ?? 0)
         if gpuHistory.count > 24 { gpuHistory.removeFirst(gpuHistory.count - 24) }
 
-        let mem = readMemory()
-        let memFraction = mem.total > 0 ? min(1, max(0, Double(mem.used) / Double(mem.total))) : 0
-        let memPressure = readMemoryPressureLevel()
+        let memFraction = raw.memTotal > 0 ? min(1, max(0, Double(raw.memUsed) / Double(raw.memTotal))) : 0
         memoryHistory.append(memFraction * 100.0)
         if memoryHistory.count > 24 { memoryHistory.removeFirst(memoryHistory.count - 24) }
 
-        let swap = readSwap()
-        let disk = VolumeCapacityInfo.read(for: URL(fileURLWithPath: "/"))
-        let diskIO = readDiskIORates()
-
-        let net = readNetworkRates()
-        let totalNetKB = (net.down + net.up) / 1024.0
+        let totalNetKB = (raw.netDown + raw.netUp) / 1024.0
         netHistory.append(totalNetKB)
         if netHistory.count > 24 { netHistory.removeFirst(netHistory.count - 24) }
 
-        let battery = readBatteryDetails()
-        let smc = smcReader.readThermalAndFan()
-        let resolvedCPUTemp = smc.cpuTempCelsius ?? hidThermalReader.readAverageTemperature()
-        let load1m = readLoadAverage1m()
         let thermalState = ProcessInfo.processInfo.thermalState
-
-        if let smcDiskTemp = smc.diskTempCelsius, let currentHealth = latestDiskHealth, !currentHealth.hasDetailedSMART {
+        if let smcDiskTemp = raw.diskTempCelsius, let currentHealth = latestDiskHealth, !currentHealth.hasDetailedSMART {
             latestDiskHealth = currentHealth.withTemperature(smcDiskTemp)
         }
 
         fanController.evaluate(
-            hasFans: smc.fanCount > 0,
-            hardwareManualActive: smc.fans.contains { $0.hardwareMode == 1 },
-            fans: smc.fans,
-            cpuTemp: resolvedCPUTemp,
-            gpuTemp: smc.gpuTempCelsius,
-            diskTemp: smc.diskTempCelsius ?? latestDiskHealth?.temperatureCelsius,
+            hasFans: raw.fanCount > 0,
+            hardwareManualActive: raw.fans.contains { $0.hardwareMode == 1 },
+            fans: raw.fans,
+            cpuTemp: raw.cpuTempCelsius,
+            gpuTemp: raw.gpuTempCelsius,
+            diskTemp: raw.diskTempCelsius ?? latestDiskHealth?.temperatureCelsius,
             thermalState: thermalState
         )
 
         let health = computeHealthScore(
-            cpuPercent: cpu.total,
-            memPressure: memPressure,
+            cpuPercent: raw.cpuTotal,
+            memPressure: raw.memPressure,
             memFraction: memFraction,
-            diskUsedFraction: disk?.usedFraction ?? 0,
+            diskUsedFraction: raw.diskUsedFraction,
             diskHealth: latestDiskHealth,
-            cpuTemp: resolvedCPUTemp,
+            cpuTemp: raw.cpuTempCelsius,
             thermalState: thermalState
         )
 
@@ -687,7 +785,7 @@ final class SystemMonitorService {
             refreshTopProcessesAsync()
         }
         if tickCount % 300 == 0 || latestDiskHealth == nil {
-            refreshDiskHealthAsync(smcDiskTemp: smc.diskTempCelsius)
+            refreshDiskHealthAsync(smcDiskTemp: raw.diskTempCelsius)
         }
         tickCount += 1
 
@@ -698,56 +796,56 @@ final class SystemMonitorService {
             healthScore: health.score,
             healthLabel: health.label,
             healthHint: health.hint,
-            cpuPercent: cpu.total,
-            cpuUserPercent: cpu.user,
-            cpuSystemPercent: cpu.system,
-            perCoreCPUUsage: cpu.perCore,
+            cpuPercent: raw.cpuTotal,
+            cpuUserPercent: raw.cpuUser,
+            cpuSystemPercent: raw.cpuSystem,
+            perCoreCPUUsage: raw.perCoreCPU,
             cpuHistory: cpuHistory,
-            gpuPercent: gpuPct,
-            gpuTempCelsius: smc.gpuTempCelsius,
+            gpuPercent: raw.gpuPercent,
+            gpuTempCelsius: raw.gpuTempCelsius,
             gpuHistory: gpuHistory,
-            memoryUsedBytes: mem.used,
-            memoryTotalBytes: mem.total,
-            memoryAppBytes: mem.app,
-            memoryWiredBytes: mem.wired,
-            memoryCompressedBytes: mem.compressed,
+            memoryUsedBytes: raw.memUsed,
+            memoryTotalBytes: raw.memTotal,
+            memoryAppBytes: raw.memApp,
+            memoryWiredBytes: raw.memWired,
+            memoryCompressedBytes: raw.memCompressed,
             memoryFraction: memFraction,
-            memoryPressure: memPressure,
+            memoryPressure: raw.memPressure,
             memoryHistory: memoryHistory,
-            swapUsedBytes: swap.used,
-            swapTotalBytes: swap.total,
-            diskAvailableBytes: disk?.availableBytes ?? 0,
-            diskTotalBytes: disk?.totalBytes ?? 0,
-            diskUsedFraction: disk?.usedFraction ?? 0,
-            diskReadBytesPerSec: diskIO.read,
-            diskWriteBytesPerSec: diskIO.write,
+            swapUsedBytes: raw.swapUsed,
+            swapTotalBytes: raw.swapTotal,
+            diskAvailableBytes: raw.diskAvailableBytes,
+            diskTotalBytes: raw.diskTotalBytes,
+            diskUsedFraction: raw.diskUsedFraction,
+            diskReadBytesPerSec: raw.diskRead,
+            diskWriteBytesPerSec: raw.diskWrite,
             diskHealth: latestDiskHealth,
-            networkType: net.type,
-            netDownBytesPerSec: net.down,
-            netUpBytesPerSec: net.up,
+            networkType: raw.netType,
+            netDownBytesPerSec: raw.netDown,
+            netUpBytesPerSec: raw.netUp,
             netHistory: netHistory,
-            cpuTempCelsius: resolvedCPUTemp,
-            fanRPM: smc.fanRPM,
-            fanMinRPM: smc.fanMinRPM,
-            fanMaxRPM: smc.fanMaxRPM,
-            fanPercent: smc.fanPercent,
-            fanCount: smc.fanCount,
-            fans: smc.fans,
+            cpuTempCelsius: raw.cpuTempCelsius,
+            fanRPM: raw.fanRPM,
+            fanMinRPM: raw.fanMinRPM,
+            fanMaxRPM: raw.fanMaxRPM,
+            fanPercent: raw.fanPercent,
+            fanCount: raw.fanCount,
+            fans: raw.fans,
             fanControlMode: fanController.mode,
             fanTargetPercent: fanController.targetPercent,
             fanControlAuthRequired: fanController.authRequired,
             fanHelperInstalled: fanController.helperInstalled,
             fanControlStatusMessage: fanController.statusMessage,
             thermalState: thermalState,
-            batteryPercent: battery?.percent,
-            isCharging: battery?.isCharging ?? false,
-            isExternalPowerConnected: battery?.externalConnected ?? false,
-            batteryCycleCount: battery?.cycleCount,
-            batteryHealthPercent: battery?.healthPercent,
-            batteryPowerWatts: battery?.powerWatts,
-            adapterWatts: battery?.adapterWatts,
-            systemPowerWatts: battery?.systemPowerWatts,
-            loadAverage1m: load1m,
+            batteryPercent: raw.batteryPercent,
+            isCharging: raw.isCharging,
+            isExternalPowerConnected: raw.isExternalPowerConnected,
+            batteryCycleCount: raw.batteryCycleCount,
+            batteryHealthPercent: raw.batteryHealthPercent,
+            batteryPowerWatts: raw.batteryPowerWatts,
+            adapterWatts: raw.adapterWatts,
+            systemPowerWatts: raw.systemPowerWatts,
+            loadAverage1m: raw.load1m,
             uptimeSeconds: ProcessInfo.processInfo.systemUptime,
             totalProcessCount: max(latestTotalProcessCount, latestAllProcesses.count),
             topCPUProcesses: latestTopCPU,
@@ -1236,6 +1334,143 @@ final class SystemMonitorService {
         }
         let raw = String(cString: buffer).trimmingCharacters(in: .whitespacesAndNewlines)
         return raw.replacingOccurrences(of: "Apple ", with: "")
+    }
+
+}
+
+// MARK: - Off-Main-Thread System Telemetry Sampler (IOKit / SMC / HID / Mach / Network)
+
+private struct RawThermalSample: Sendable {
+    let cpuTempCelsius: Double?
+    let gpuTempCelsius: Double?
+    let diskTempCelsius: Double?
+    let fanCount: Int
+    let fans: [FanUnitTelemetry]
+}
+
+private struct RawTelemetrySample: Sendable {
+    let cpuTotal: Double
+    let cpuUser: Double
+    let cpuSystem: Double
+    let perCoreCPU: [Double]
+    let gpuPercent: Double?
+    let memUsed: Int64
+    let memTotal: Int64
+    let memApp: Int64
+    let memWired: Int64
+    let memCompressed: Int64
+    let memPressure: MemoryPressureLevel
+    let swapUsed: Int64
+    let swapTotal: Int64
+    let diskAvailableBytes: Int64
+    let diskTotalBytes: Int64
+    let diskUsedFraction: Double
+    let diskRead: Double
+    let diskWrite: Double
+    let netType: String
+    let netDown: Double
+    let netUp: Double
+    let cpuTempCelsius: Double?
+    let gpuTempCelsius: Double?
+    let diskTempCelsius: Double?
+    let fanRPM: Int?
+    let fanMinRPM: Int?
+    let fanMaxRPM: Int?
+    let fanPercent: Int?
+    let fanCount: Int
+    let fans: [FanUnitTelemetry]
+    let batteryPercent: Int?
+    let isCharging: Bool
+    let isExternalPowerConnected: Bool
+    let batteryCycleCount: Int?
+    let batteryHealthPercent: Int?
+    let batteryPowerWatts: Double?
+    let adapterWatts: Int?
+    let systemPowerWatts: Double?
+    let load1m: Double
+}
+
+private final class SystemTelemetrySampler: @unchecked Sendable {
+    private var previousCPUTicks: (user: UInt64, system: UInt64, idle: UInt64, nice: UInt64)?
+    private var previousPerCoreTicks: [(user: UInt64, system: UInt64, idle: UInt64, nice: UInt64)] = []
+    private var previousNetSample: (inBytes: UInt64, outBytes: UInt64, timestamp: TimeInterval)?
+    private var previousDiskIOSample: (readBytes: UInt64, writeBytes: UInt64, timestamp: TimeInterval)?
+    private let smcReader = AppleSMCReader()
+    private let hidThermalReader = AppleSiliconThermalReader()
+
+    func reset() {
+        previousCPUTicks = nil
+        previousPerCoreTicks = []
+        previousNetSample = nil
+        previousDiskIOSample = nil
+    }
+
+    func readThermalOnly() -> RawThermalSample {
+        let smc = smcReader.readThermalAndFan()
+        let cpuTemp = smc.cpuTempCelsius ?? hidThermalReader.readAverageTemperature()
+        return RawThermalSample(
+            cpuTempCelsius: cpuTemp,
+            gpuTempCelsius: smc.gpuTempCelsius,
+            diskTempCelsius: smc.diskTempCelsius,
+            fanCount: smc.fanCount,
+            fans: smc.fans
+        )
+    }
+
+    func sampleAll() -> RawTelemetrySample {
+        let cpu = readCPU()
+        let gpuPct = readGPUUtilization()
+        let mem = readMemory()
+        let memPressure = readMemoryPressureLevel()
+        let swap = readSwap()
+        let disk = VolumeCapacityInfo.read(for: URL(fileURLWithPath: "/"))
+        let diskIO = readDiskIORates()
+        let net = readNetworkRates()
+        let battery = readBatteryDetails()
+        let smc = smcReader.readThermalAndFan()
+        let resolvedCPUTemp = smc.cpuTempCelsius ?? hidThermalReader.readAverageTemperature()
+        let load1m = readLoadAverage1m()
+        return RawTelemetrySample(
+            cpuTotal: cpu.total,
+            cpuUser: cpu.user,
+            cpuSystem: cpu.system,
+            perCoreCPU: cpu.perCore,
+            gpuPercent: gpuPct,
+            memUsed: mem.used,
+            memTotal: mem.total,
+            memApp: mem.app,
+            memWired: mem.wired,
+            memCompressed: mem.compressed,
+            memPressure: memPressure,
+            swapUsed: swap.used,
+            swapTotal: swap.total,
+            diskAvailableBytes: disk?.availableBytes ?? 0,
+            diskTotalBytes: disk?.totalBytes ?? 0,
+            diskUsedFraction: disk?.usedFraction ?? 0,
+            diskRead: diskIO.read,
+            diskWrite: diskIO.write,
+            netType: net.type,
+            netDown: net.down,
+            netUp: net.up,
+            cpuTempCelsius: resolvedCPUTemp,
+            gpuTempCelsius: smc.gpuTempCelsius,
+            diskTempCelsius: smc.diskTempCelsius,
+            fanRPM: smc.fanRPM,
+            fanMinRPM: smc.fanMinRPM,
+            fanMaxRPM: smc.fanMaxRPM,
+            fanPercent: smc.fanPercent,
+            fanCount: smc.fanCount,
+            fans: smc.fans,
+            batteryPercent: battery?.percent,
+            isCharging: battery?.isCharging ?? false,
+            isExternalPowerConnected: battery?.externalConnected ?? false,
+            batteryCycleCount: battery?.cycleCount,
+            batteryHealthPercent: battery?.healthPercent,
+            batteryPowerWatts: battery?.powerWatts,
+            adapterWatts: battery?.adapterWatts,
+            systemPowerWatts: battery?.systemPowerWatts,
+            load1m: load1m
+        )
     }
 
     // MARK: - CPU / Per-Core / Load

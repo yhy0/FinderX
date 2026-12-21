@@ -84,7 +84,12 @@ final class PixelPetPanel: NSPanel {
     private var frameIndex: Int = 0
     private var flightPhase: Double = 0.0
     private var activeTimerInterval: TimeInterval = 0
-    private var isDisplayAsleep: Bool = false
+    private var isSystemAsleep: Bool = false
+    private var isScreenAsleep: Bool = false
+    private var isSessionLocked: Bool = false
+    private var isDisplayAsleep: Bool {
+        isSystemAsleep || isScreenAsleep || isSessionLocked
+    }
     private var facingLeft: Bool = false
 
     // Perimeter-hugging & multi-screen exploration state (shared across all 16 pets)
@@ -636,22 +641,54 @@ final class PixelPetPanel: NSPanel {
         nc.addObserver(self, selector: #selector(handlePreviewStageTransition), name: .finderXPetPreviewStageTransition, object: nil)
         nc.addObserver(self, selector: #selector(handleScreensChanged), name: NSApplication.didChangeScreenParametersNotification, object: nil)
         let wnc = NSWorkspace.shared.notificationCenter
-        wnc.addObserver(self, selector: #selector(handleDisplaySleep), name: NSWorkspace.screensDidSleepNotification, object: nil)
-        wnc.addObserver(self, selector: #selector(handleDisplaySleep), name: NSWorkspace.willSleepNotification, object: nil)
-        wnc.addObserver(self, selector: #selector(handleDisplayWake), name: NSWorkspace.screensDidWakeNotification, object: nil)
-        wnc.addObserver(self, selector: #selector(handleDisplayWake), name: NSWorkspace.didWakeNotification, object: nil)
+        wnc.addObserver(self, selector: #selector(handleScreenSleep), name: NSWorkspace.screensDidSleepNotification, object: nil)
+        wnc.addObserver(self, selector: #selector(handleSystemSleep), name: NSWorkspace.willSleepNotification, object: nil)
+        wnc.addObserver(self, selector: #selector(handleSessionLock), name: NSWorkspace.sessionDidResignActiveNotification, object: nil)
+        wnc.addObserver(self, selector: #selector(handleScreenWake), name: NSWorkspace.screensDidWakeNotification, object: nil)
+        wnc.addObserver(self, selector: #selector(handleSystemWake), name: NSWorkspace.didWakeNotification, object: nil)
+        wnc.addObserver(self, selector: #selector(handleSessionUnlock), name: NSWorkspace.sessionDidBecomeActiveNotification, object: nil)
     }
 
-    @objc private func handleDisplaySleep() {
-        isDisplayAsleep = true
-        animationTimer?.invalidate()
-        animationTimer = nil
-        activeTimerInterval = 0
+    private func syncSleepPauseState() {
+        if isDisplayAsleep {
+            animationTimer?.invalidate()
+            animationTimer = nil
+            activeTimerInterval = 0
+        } else {
+            startAnimationLoopIfNeeded()
+        }
     }
 
-    @objc private func handleDisplayWake() {
-        isDisplayAsleep = false
-        startAnimationLoopIfNeeded()
+    @objc private func handleSystemSleep() {
+        isSystemAsleep = true
+        syncSleepPauseState()
+    }
+
+    @objc private func handleSystemWake() {
+        isSystemAsleep = false
+        syncSleepPauseState()
+    }
+
+    @objc private func handleScreenSleep() {
+        isScreenAsleep = true
+        syncSleepPauseState()
+    }
+
+    @objc private func handleScreenWake() {
+        isScreenAsleep = false
+        syncSleepPauseState()
+    }
+
+    @objc private func handleSessionLock() {
+        isSessionLocked = true
+        syncSleepPauseState()
+    }
+
+    @objc private func handleSessionUnlock() {
+        isSystemAsleep = false
+        isScreenAsleep = false
+        isSessionLocked = false
+        syncSleepPauseState()
     }
 
     @objc private func handlePreviewStageTransition() {
