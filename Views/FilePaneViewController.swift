@@ -319,6 +319,7 @@ final class FilePaneViewController: NSViewController,
     private var updatesPaused = false
     private var directoryError: Error?
     private var isLoadingDirectory = false
+    private var isCurrentDirectoryRemote = false
     private var pendingSelection: [URL]?
     private var pendingExpansion: [URL] = []
     private var pendingRenameURL: URL?
@@ -1013,6 +1014,7 @@ final class FilePaneViewController: NSViewController,
             spaceAnalysis.leave(currentDirectory, discard: true)
         }
         currentDirectory = target
+        isCurrentDirectoryRemote = NetworkServerService.isRemoteVolume(target)
         paneMode = .directory(target)
         clearFilterField()
 
@@ -2521,6 +2523,7 @@ final class FilePaneViewController: NSViewController,
             case .size:
                 let shouldCalculateDirectorySize = (fileItem.isNavigableFolder || (fileItem.isDirectory && fileItem.isPackage))
                     && AppSettings.shared.calculateFolderSizes
+                    && !isCurrentDirectoryRemote
                 if shouldCalculateDirectorySize {
                     let sizes = FolderSizeCalculator.shared
                     if let cached = sizes.cachedSize(for: fileItem.url, modifiedAt: fileItem.modificationDate) {

@@ -48,6 +48,10 @@ enum AppStorageKeys {
 
     // File Dialog Companion
     static let fileDialogRecentPaths = "FinderX.FileDialogRecentPaths"
+
+    // Connect to Server
+    static let favoriteServerURLs = "FinderX.FavoriteServerURLs"
+    static let recentServerURLs = "FinderX.RecentServerURLs"
 }
 
 enum WorkspaceTabColorTag: String, Codable, CaseIterable {
@@ -224,5 +228,15 @@ enum AppStorage {
             list = Array(list.prefix(12))
         }
         fileDialogRecentPaths = list
+    }
+
+    static var favoriteServerURLs: [String] {
+        get { defaults.stringArray(forKey: AppStorageKeys.favoriteServerURLs) ?? [] }
+        set { defaults.set(newValue, forKey: AppStorageKeys.favoriteServerURLs) }
+    }
+
+    static var recentServerURLs: [String] {
+        get { defaults.stringArray(forKey: AppStorageKeys.recentServerURLs) ?? [] }
+        set { defaults.set(newValue, forKey: AppStorageKeys.recentServerURLs) }
     }
 }

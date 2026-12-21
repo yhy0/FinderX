@@ -954,6 +954,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         goHome.keyEquivalentModifierMask = [.command, .shift]
         let goUtilities = goMenu.addItem(withTitle: L("实用工具", "Utilities"), action: #selector(menuGoUtilities), keyEquivalent: "u")
         goUtilities.keyEquivalentModifierMask = [.command, .shift]
+        goMenu.addItem(.separator())
+        let connectServer = goMenu.addItem(withTitle: L("连接服务器…", "Connect to Server…"), action: #selector(menuConnectToServer), keyEquivalent: "k")
+        connectServer.target = self
         goMenuItem.submenu = goMenu
         mainMenu.addItem(goMenuItem)
 
@@ -1061,6 +1064,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     @objc private func menuGoUtilities() {
         activePane?.navigate(to: URL(fileURLWithPath: "/Applications/Utilities"))
+    }
+
+    @objc func menuConnectToServer() {
+        ConnectServerWindowController.shared.present { [weak self] mountedURL in
+            guard let self else { return }
+            if let pane = self.activePane {
+                pane.navigate(to: mountedURL)
+                pane.focusTable()
+            } else {
+                self.openInMainWorkspace(directory: mountedURL, selecting: [])
+            }
+        }
     }
 
     @objc private func menuFileTransfers() {

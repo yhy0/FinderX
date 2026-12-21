@@ -48,6 +48,7 @@ let package = Package(
                 .linkedFramework("IOKit"),
                 .linkedFramework("ImageIO"),
                 .linkedFramework("JavaScriptCore"),
+                .linkedFramework("NetFS"),
                 .linkedFramework("QuickLookUI"),
                 .linkedFramework("QuickLookThumbnailing"),
                 .linkedFramework("Security"),

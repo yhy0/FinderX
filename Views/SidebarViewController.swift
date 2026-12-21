@@ -275,7 +275,9 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
                         (values?.volumeIsInternal == false) ||
                         (values?.volumeIsLocal == false)
                     )
-                    items.append(.location(title: name, url: std, isFavorite: false, isCustom: false, symbolFallback: "externaldrive", usesItemIcon: true, isEjectable: isEjectable, volumeCapacity: VolumeCapacityInfo.read(for: std)))
+                    let isNetworkVolume = (values?.volumeIsLocal == false)
+                    let fallbackSymbol = isNetworkVolume ? "externaldrive.connected.to.line.below" : "externaldrive"
+                    items.append(.location(title: name, url: std, isFavorite: false, isCustom: false, symbolFallback: fallbackSymbol, usesItemIcon: true, isEjectable: isEjectable, volumeCapacity: VolumeCapacityInfo.read(for: std)))
                 }
             }
 
@@ -1221,6 +1223,17 @@ extension SidebarViewController: NSMenuDelegate {
             return
         }
 
+        if case .header(.locations, _) = rows[clicked] {
+            let connectItem = NSMenuItem(
+                title: L("连接服务器…", "Connect to Server…"),
+                action: #selector(contextConnectToServer),
+                keyEquivalent: ""
+            )
+            connectItem.target = self
+            menu.addItem(connectItem)
+            return
+        }
+
         guard case .location(let title, let url, let isFavorite, _, _, _, let isEjectable, _) = rows[clicked] else {
             return
         }
@@ -1349,5 +1362,9 @@ extension SidebarViewController: NSMenuDelegate {
         AppStorage.defaults.removeObject(forKey: Self.favoriteOrderKey)
         AppStorage.defaults.removeObject(forKey: Self.hiddenFavoritesKey)
         reloadLocations()
+    }
+
+    @objc private func contextConnectToServer() {
+        AppDelegate.shared?.menuConnectToServer()
     }
 }
