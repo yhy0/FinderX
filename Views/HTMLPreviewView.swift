@@ -244,6 +244,44 @@ final class HTMLPreviewView: NSView, WKNavigationDelegate {
         }
     }
 
+    /// Checks whether the rendered page is at the scroll boundary (or non-scrollable) in `delta` (-1 = up, +1 = down).
+    func checkAtScrollBoundary(delta: Int, completion: @escaping (Bool) -> Void) {
+        guard !webView.isHidden else {
+            completion(true)
+            return
+        }
+        let js = """
+        (function() {
+          var el = document.scrollingElement || document.documentElement || document.body;
+          if (!el) return [0, 0, 0];
+          return [el.scrollTop || 0, el.clientHeight || window.innerHeight || 0, el.scrollHeight || 0];
+        })()
+        """
+        webView.evaluateJavaScript(js) { result, _ in
+            guard let arr = result as? [NSNumber], arr.count == 3 else {
+                completion(true)
+                return
+            }
+            let scrollTop = arr[0].doubleValue
+            let clientHeight = arr[1].doubleValue
+            let scrollHeight = arr[2].doubleValue
+            let maxScroll = max(0, scrollHeight - clientHeight)
+            if maxScroll <= 2.0 {
+                completion(true)
+            } else if delta < 0 {
+                completion(scrollTop <= 2.0)
+            } else {
+                completion(scrollTop >= maxScroll - 2.0)
+            }
+        }
+    }
+
+    func scrollBy(delta: Int) {
+        guard !webView.isHidden else { return }
+        let offset = delta * 72
+        webView.evaluateJavaScript("window.scrollBy(0, \(offset));", completionHandler: nil)
+    }
+
     func stop() {
         loading?.cancel()
         loading = nil

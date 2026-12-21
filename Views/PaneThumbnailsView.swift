@@ -54,8 +54,11 @@ private final class FileThumbnailCollection: NSCollectionView {
     var onActivate: (() -> Void)?
     var onOpen: ((IndexPath) -> Void)?
     var onKeyDown: ((NSEvent) -> Bool)?
+    var onTypeAhead: ((String) -> Bool)?
     var onCommand: ((FileOutlineView.FileCommand) -> Void)?
     var menuProvider: ((Bool) -> NSMenu?)?
+    private var typeAheadBuffer = ""
+    private var typeAheadResetWork: DispatchWorkItem?
 
     override func mouseDown(with event: NSEvent) {
         onActivate?()
@@ -68,7 +71,23 @@ private final class FileThumbnailCollection: NSCollectionView {
     }
 
     override func keyDown(with event: NSEvent) {
-        if onKeyDown?(event) != true { super.keyDown(with: event) }
+        if onKeyDown?(event) == true { return }
+        let mods = event.modifierFlags.intersection([.command, .control, .option])
+        if mods.isEmpty,
+           let chars = event.characters,
+           !chars.isEmpty,
+           chars.unicodeScalars.allSatisfy({ $0.value >= 0x20 && $0.value != 0x7F && !CharacterSet.controlCharacters.contains($0) }),
+           event.keyCode != 49 {
+            typeAheadResetWork?.cancel()
+            typeAheadBuffer.append(chars.lowercased())
+            let reset = DispatchWorkItem { [weak self] in
+                self?.typeAheadBuffer = ""
+            }
+            typeAheadResetWork = reset
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.85, execute: reset)
+            if onTypeAhead?(typeAheadBuffer) == true { return }
+        }
+        super.keyDown(with: event)
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {
@@ -102,6 +121,18 @@ final class PaneThumbnailsView: NSScrollView, NSCollectionViewDataSource, NSColl
     var menuProvider: ((Bool) -> NSMenu?)? { didSet { collection.menuProvider = menuProvider } }
 
     var firstResponder: NSResponder { collection }
+    private func selectByTypeAhead(_ query: String) -> Bool {
+        guard !query.isEmpty, !items.isEmpty else { return false }
+        let matchIndex = items.firstIndex(where: { $0.name.lowercased().hasPrefix(query) })
+            ?? items.firstIndex(where: { $0.name.lowercased().contains(query) })
+        guard let idx = matchIndex else { return false }
+        let path = IndexPath(item: idx, section: 0)
+        collection.selectionIndexPaths = [path]
+        collection.scrollToItems(at: [path], scrollPosition: .nearestHorizontalEdge)
+        onSelection?()
+        return true
+    }
+
     var selectedItems: [FileItem] {
         collection.selectionIndexPaths.sorted().compactMap { items.indices.contains($0.item) ? items[$0.item] : nil }
     }
@@ -137,6 +168,9 @@ final class PaneThumbnailsView: NSScrollView, NSCollectionViewDataSource, NSColl
         collection.onOpen = { [weak self] path in
             guard let self, self.items.indices.contains(path.item) else { return }
             self.onOpen?(self.items[path.item])
+        }
+        collection.onTypeAhead = { [weak self] query in
+            self?.selectByTypeAhead(query) ?? false
         }
         documentView = collection
     }

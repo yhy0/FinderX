@@ -329,6 +329,8 @@ final class FilePaneViewController: NSViewController,
     private var refreshAfterEditing = false
     private var sharingPicker: NSSharingServicePicker?
     private var archiveSheet: ArchiveOperationSheet?
+    private weak var springLoadTarget: FileNode?
+    private var springLoadWorkItem: DispatchWorkItem?
 
     var canGoBack: Bool { !backHistory.isEmpty }
     var canGoForward: Bool { !forwardHistory.isEmpty }
@@ -415,6 +417,7 @@ final class FilePaneViewController: NSViewController,
         stopVirtualQuery()
         if let filterClickMonitor { NSEvent.removeMonitor(filterClickMonitor) }
         statusToastTimer?.invalidate()
+        springLoadWorkItem?.cancel()
         NotificationCenter.default.removeObserver(self)
     }
 
@@ -1386,6 +1389,38 @@ final class FilePaneViewController: NSViewController,
         let keyCode = event.keyCode
         let chars = event.charactersIgnoringModifiers?.lowercased() ?? ""
 
+        if browsingMode == .list && (keyCode == 123 || keyCode == 124) && (flags.isEmpty || flags == .option) {
+            let row = outlineView.selectedRow
+            if row >= 0, let node = outlineView.item(atRow: row) as? FileNode {
+                if keyCode == 124 {
+                    if node.item.isNavigableFolder {
+                        if !outlineView.isItemExpanded(node) {
+                            outlineView.expandItem(node, expandChildren: flags == .option)
+                            return true
+                        } else if flags == .option {
+                            outlineView.expandItem(node, expandChildren: true)
+                            return true
+                        } else if outlineView.numberOfChildren(ofItem: node) > 0, row + 1 < outlineView.numberOfRows {
+                            outlineView.selectRowIndexes(IndexSet(integer: row + 1), byExtendingSelection: false)
+                            outlineView.scrollRowToVisible(row + 1)
+                            return true
+                        }
+                    }
+                } else {
+                    if outlineView.isItemExpanded(node) {
+                        outlineView.collapseItem(node, collapseChildren: flags == .option)
+                        return true
+                    } else if let parent = outlineView.parent(forItem: node) {
+                        let parentRow = outlineView.row(forItem: parent)
+                        if parentRow >= 0 {
+                            outlineView.selectRowIndexes(IndexSet(integer: parentRow), byExtendingSelection: false)
+                            outlineView.scrollRowToVisible(parentRow)
+                            return true
+                        }
+                    }
+                }
+            }
+        }
         if keyCode == 48 && flags.isEmpty {
             onCycleNextPane?(self)
             return true
@@ -1512,6 +1547,31 @@ final class FilePaneViewController: NSViewController,
             createNewItem(template: .plainText, in: currentDirectory)
             return true
         }
+        if flags == .command && chars == "d" {
+            let items = selectedFileItems()
+            if !items.isEmpty {
+                duplicateItems(items)
+                return true
+            }
+        }
+        if flags == [.command, .option] && chars == "v" {
+            pasteMoveIntoDirectory(currentDirectory)
+            return true
+        }
+        if flags == [.command, .control] && chars == "a" {
+            let items = selectedFileItems()
+            if !items.isEmpty {
+                makeAliases(for: items)
+                return true
+            }
+        }
+        if flags == [.command, .control, .option] && chars == "a" {
+            let items = selectedFileItems()
+            if !items.isEmpty {
+                makeSymbolicLinks(for: items)
+                return true
+            }
+        }
         return false
     }
 
@@ -1539,8 +1599,46 @@ final class FilePaneViewController: NSViewController,
             onExtractSelected: { [weak self] url, selectedPaths, password in
                 guard let self, let target = FileItem(url: url) else { return }
                 self.presentArchiveSheet(for: .extract, items: [target], initialPassword: password, selectedEntryPaths: selectedPaths)
-            }
+            },
+            onStepPreview: { [weak self] delta in
+                self?.stepPreviewSelection(delta: delta)
+            },
+            allowHorizontalStep: browsingMode == .thumbnails
         )
+    }
+
+    private func stepPreviewSelection(delta: Int) -> [URL]? {
+        guard !updatesPaused else { return nil }
+        switch browsingMode {
+        case .list:
+            let total = outlineView.numberOfRows
+            guard total > 0 else { return nil }
+            let current = outlineView.selectedRow
+            let target = current < 0 ? (delta > 0 ? 0 : total - 1) : (current + delta)
+            guard target >= 0, target < total,
+                  let node = outlineView.item(atRow: target) as? FileNode else {
+                return nil
+            }
+            outlineView.selectRowIndexes(IndexSet(integer: target), byExtendingSelection: false)
+            outlineView.scrollRowToVisible(target)
+            browsingSelectionChanged()
+            return [node.item.url]
+        case .thumbnails:
+            let items = rootNodes.map(\.item)
+            guard !items.isEmpty else { return nil }
+            let currentURL = thumbnails?.selectedItems.first?.url.standardizedFileURL
+            let currentIdx = currentURL.flatMap { url in
+                items.firstIndex(where: { $0.url.standardizedFileURL == url })
+            }
+            let targetIdx = currentIdx.map { $0 + delta } ?? (delta > 0 ? 0 : items.count - 1)
+            guard items.indices.contains(targetIdx) else { return nil }
+            let nextURL = items[targetIdx].url
+            thumbnails?.display(items, selection: [nextURL], scrollToSelection: true)
+            browsingSelectionChanged()
+            return [nextURL]
+        case .space:
+            return nil
+        }
     }
 
     func cutItems(_ items: [FileItem]) {
@@ -1555,6 +1653,43 @@ final class FilePaneViewController: NSViewController,
 
     func copyPaths(_ urls: [URL], namesOnly: Bool) {
         if let message = FileActions.copyPaths(urls, namesOnly: namesOnly) { showStatusToast(message) }
+    }
+
+    func pasteMoveIntoDirectory(_ directory: URL) {
+        if let request = FileOperations.pasteRequest(into: directory, clipboard: .shared, forceMove: true) {
+            startTransfer(request)
+        }
+    }
+
+    func duplicateItems(_ items: [FileItem]) {
+        guard !items.isEmpty else { return }
+        let grouped = Dictionary(grouping: items, by: { $0.url.deletingLastPathComponent().standardizedFileURL })
+        for (dir, group) in grouped {
+            let request = FileTransferRequest(urls: group.map(\.url), destination: dir, copy: true)
+            startTransfer(request, alwaysKeepBoth: true)
+        }
+    }
+
+    func makeAliases(for items: [FileItem]) {
+        guard !items.isEmpty else { return }
+        do {
+            let created = try FileOperations.createAliases(for: items.map(\.url))
+            reloadFilesFromDisk(selecting: created)
+            showStatusToast(L("已制作 \(created.count) 个替身", "Created \(created.count) alias(es)"))
+        } catch {
+            showErrorAlert(title: L("制作替身失败", "Couldn’t Make Alias"), error: error)
+        }
+    }
+
+    func makeSymbolicLinks(for items: [FileItem]) {
+        guard !items.isEmpty else { return }
+        do {
+            let created = try FileOperations.createSymbolicLinks(for: items.map(\.url))
+            reloadFilesFromDisk(selecting: created)
+            showStatusToast(L("已创建 \(created.count) 个软链接", "Created \(created.count) symlink(s)"))
+        } catch {
+            showErrorAlert(title: L("创建软链接失败", "Couldn’t Create Symlink"), error: error)
+        }
     }
 
     func pasteIntoDirectory(_ directory: URL) {
@@ -1577,12 +1712,12 @@ final class FilePaneViewController: NSViewController,
     }
 
     @discardableResult
-    func startTransfer(_ request: FileTransferRequest) -> Bool {
+    func startTransfer(_ request: FileTransferRequest, alwaysKeepBoth: Bool = false) -> Bool {
         let center = TransferWindowController.shared
         let row = TransferWindowController.Row(request: request)
         let destination = request.destination
-        let started = FileOperations.runTransfer(request, control: row.control, resolveConflict: {
-            center.resolve($0, for: row)
+        let started = FileOperations.runTransfer(request, control: row.control, resolveConflict: { conflict in
+            alwaysKeepBoth ? .keepBoth : center.resolve(conflict, for: row)
         }, onProgress: { progress in
             row.update(progress)
         }, completion: { [weak self] result in
@@ -1932,7 +2067,8 @@ final class FilePaneViewController: NSViewController,
         do {
             let urls = items.map { $0.url }
             let preResolvedPaths = DirectorySpaceReport.canonicalRemovalPaths(for: urls)
-            try FileOperations.moveToTrash(urls: urls)
+            let trashChanges = try FileOperations.moveToTrashWithChanges(urls: urls)
+            FileUndoHistory.shared.record(.trash, changes: trashChanges)
             reloadFilesFromDisk()
             let freeText = VolumeCapacityInfo.read(for: currentDirectory)?.shortFreeText
                 ?? FileOperations.availableDiskSpaceString(for: currentDirectory)
@@ -2162,17 +2298,47 @@ final class FilePaneViewController: NSViewController,
         session.draggingPasteboard.setString(paths.joined(separator: "\n"), forType: .string)
     }
 
+    private func cancelSpringLoad() {
+        springLoadWorkItem?.cancel()
+        springLoadWorkItem = nil
+        springLoadTarget = nil
+    }
+
+    private func scheduleSpringLoad(for node: FileNode) {
+        if springLoadTarget === node { return }
+        cancelSpringLoad()
+        guard !outlineView.isItemExpanded(node) else { return }
+        springLoadTarget = node
+        let work = DispatchWorkItem { [weak self, weak node] in
+            guard let self, let node, self.springLoadTarget === node else { return }
+            self.springLoadWorkItem = nil
+            self.springLoadTarget = nil
+            if self.outlineView.row(forItem: node) >= 0, !self.outlineView.isItemExpanded(node) {
+                self.outlineView.expandItem(node)
+            }
+        }
+        springLoadWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.55, execute: work)
+    }
+
     // Drag & Drop Destination
     func outlineView(_ outlineView: NSOutlineView, validateDrop info: NSDraggingInfo, proposedItem item: Any?, proposedChildIndex index: Int) -> NSDragOperation {
         if let node = item as? FileNode, node.item.isNavigableFolder {
             outlineView.setDropItem(node, dropChildIndex: NSOutlineViewDropOnItemIndex)
+            scheduleSpringLoad(for: node)
         } else {
+            cancelSpringLoad()
             outlineView.setDropItem(nil, dropChildIndex: NSOutlineViewDropOnItemIndex)
         }
         return fileDropOperation(info)
     }
 
+    func outlineView(_ outlineView: NSOutlineView, draggingSession session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
+        cancelSpringLoad()
+    }
+
     func outlineView(_ outlineView: NSOutlineView, acceptDrop info: NSDraggingInfo, item: Any?, childIndex index: Int) -> Bool {
+        cancelSpringLoad()
         let node = item as? FileNode
         return acceptFileDrop(info, in: node?.item.isNavigableFolder == true ? node?.item.url : nil)
     }

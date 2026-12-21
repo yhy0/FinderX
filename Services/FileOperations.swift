@@ -187,13 +187,57 @@ enum FileOperations {
     }
 
     @MainActor
-    static func pasteRequest(into destination: URL, clipboard: FileClipboard) -> FileTransferRequest? {
+    static func pasteRequest(into destination: URL, clipboard: FileClipboard, forceMove: Bool = false) -> FileTransferRequest? {
         guard let payload = clipboard.pasteboardPayload() else { return nil }
-        var request = FileTransferRequest(urls: payload.urls, destination: destination, copy: payload.mode == .copy)
+        let shouldCopy = forceMove ? false : (payload.mode == .copy)
+        var request = FileTransferRequest(urls: payload.urls, destination: destination, copy: shouldCopy)
         if payload.mode == .cut {
             request.cut = (clipboard, payload.changeCount)
         }
         return request
+    }
+
+    static func createAliases(for urls: [URL], in directory: URL? = nil) throws -> [URL] {
+        var created: [URL] = []
+        var affectedDirs: Set<URL> = []
+        for url in urls {
+            let source = url.standardizedFileURL
+            let dir = (directory ?? source.deletingLastPathComponent()).standardizedFileURL
+            let ext = source.pathExtension
+            let stem = ext.isEmpty ? source.lastPathComponent : source.deletingPathExtension().lastPathComponent
+            let suffix = L(" 替身", " alias")
+            let baseName = ext.isEmpty ? "\(stem)\(suffix)" : "\(stem)\(suffix).\(ext)"
+            let destination = uniqueURL(for: dir.appendingPathComponent(baseName))
+            let bookmark = try source.bookmarkData(
+                options: .suitableForBookmarkFile,
+                includingResourceValuesForKeys: nil,
+                relativeTo: nil
+            )
+            try URL.writeBookmarkData(bookmark, to: destination)
+            created.append(destination)
+            affectedDirs.insert(dir)
+        }
+        affectedDirs.forEach { notifyChange(in: $0) }
+        return created
+    }
+
+    static func createSymbolicLinks(for urls: [URL], in directory: URL? = nil) throws -> [URL] {
+        var created: [URL] = []
+        var affectedDirs: Set<URL> = []
+        for url in urls {
+            let source = url.standardizedFileURL
+            let dir = (directory ?? source.deletingLastPathComponent()).standardizedFileURL
+            let ext = source.pathExtension
+            let stem = ext.isEmpty ? source.lastPathComponent : source.deletingPathExtension().lastPathComponent
+            let suffix = L(" 软链接", " symlink")
+            let baseName = ext.isEmpty ? "\(stem)\(suffix)" : "\(stem)\(suffix).\(ext)"
+            let destination = uniqueURL(for: dir.appendingPathComponent(baseName))
+            try fm.createSymbolicLink(at: destination, withDestinationURL: source)
+            created.append(destination)
+            affectedDirs.insert(dir)
+        }
+        affectedDirs.forEach { notifyChange(in: $0) }
+        return created
     }
 
     private static let pastedImageDateFormatter: DateFormatter = {
@@ -302,12 +346,25 @@ enum FileOperations {
     }
 
     static func moveToTrash(urls: [URL]) throws {
+        _ = try moveToTrashWithChanges(urls: urls)
+    }
+
+    @discardableResult
+    static func moveToTrashWithChanges(urls: [URL]) throws -> [FileChange] {
         var affectedDirs: Set<URL> = []
+        var changes: [FileChange] = []
         for url in urls {
-            affectedDirs.insert(url.deletingLastPathComponent())
-            try fm.trashItem(at: url, resultingItemURL: nil)
+            let original = url.standardizedFileURL
+            affectedDirs.insert(original.deletingLastPathComponent())
+            var resulting: NSURL?
+            try fm.trashItem(at: original, resultingItemURL: &resulting)
+            if let trashed = (resulting as URL?)?.standardizedFileURL,
+               let identity = try? FileIdentity(trashed) {
+                changes.append(FileChange(original: original, current: trashed, identity: identity))
+            }
         }
         affectedDirs.forEach { notifyChange(in: $0) }
+        return changes
     }
 
     static func deletePermanently(urls: [URL]) throws {

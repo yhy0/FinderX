@@ -866,6 +866,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         fileMenu.addItem(withTitle: L("打开", "Open"), action: #selector(menuOpenSelected), keyEquivalent: "o")
         let spotlightItem = fileMenu.addItem(withTitle: L("聚焦搜索…", "Spotlight Search…"), action: #selector(menuSpotlightSearch), keyEquivalent: "f")
         spotlightItem.keyEquivalentModifierMask = [.command, .shift]
+        fileMenu.addItem(withTitle: L("制作副本", "Duplicate"), action: #selector(menuDuplicateSelected), keyEquivalent: "d")
+        let makeAliasItem = fileMenu.addItem(withTitle: L("制作替身", "Make Alias"), action: #selector(menuMakeAliasSelected), keyEquivalent: "a")
+        makeAliasItem.keyEquivalentModifierMask = [.command, .control]
         fileMenu.addItem(withTitle: L("显示简介", "Get Info"), action: #selector(FileOutlineView.showInformation(_:)), keyEquivalent: "i")
         fileMenu.addItem(withTitle: L("刷新当前分区", "Refresh Current Pane"), action: #selector(menuRefresh), keyEquivalent: "r")
         let openTerminalItem = fileMenu.addItem(withTitle: L("在终端中打开", "Open in Terminal"), action: #selector(menuOpenTerminal), keyEquivalent: "t")
@@ -896,6 +899,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         let copyPathItem = editMenu.addItem(withTitle: L("复制路径", "Copy Path"), action: #selector(menuCopyPath), keyEquivalent: "c")
         copyPathItem.keyEquivalentModifierMask = [.command, .option]
         editMenu.addItem(withTitle: L("粘贴", "Paste"), action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        let moveHereItem = editMenu.addItem(withTitle: L("将项目移到这里", "Move Item Here"), action: #selector(menuPasteMoveHere), keyEquivalent: "v")
+        moveHereItem.keyEquivalentModifierMask = [.command, .option]
+        moveHereItem.isAlternate = true
         editMenu.addItem(.separator())
         editMenu.addItem(withTitle: L("全选", "Select All"), action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         editMenuItem.submenu = editMenu
@@ -935,6 +941,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         goMenu.addItem(withTitle: L("上级目录", "Enclosing Folder"), action: #selector(menuGoUp), keyEquivalent: String(UnicodeScalar(NSUpArrowFunctionKey)!))
         let goToFolderItem = goMenu.addItem(withTitle: L("前往文件夹…", "Go to Folder…"), action: #selector(menuEditPath), keyEquivalent: "g")
         goToFolderItem.keyEquivalentModifierMask = [.command, .shift]
+        goMenu.addItem(.separator())
+        let goDesktop = goMenu.addItem(withTitle: L("桌面", "Desktop"), action: #selector(menuGoDesktop), keyEquivalent: "d")
+        goDesktop.keyEquivalentModifierMask = [.command, .shift]
+        let goDocuments = goMenu.addItem(withTitle: L("文稿", "Documents"), action: #selector(menuGoDocuments), keyEquivalent: "o")
+        goDocuments.keyEquivalentModifierMask = [.command, .shift]
+        let goDownloads = goMenu.addItem(withTitle: L("下载", "Downloads"), action: #selector(menuGoDownloads), keyEquivalent: "l")
+        goDownloads.keyEquivalentModifierMask = [.command, .option]
+        let goApplications = goMenu.addItem(withTitle: L("应用程序", "Applications"), action: #selector(menuGoApplications), keyEquivalent: "a")
+        goApplications.keyEquivalentModifierMask = [.command, .shift]
+        let goHome = goMenu.addItem(withTitle: L("个人", "Home"), action: #selector(menuGoHome), keyEquivalent: "h")
+        goHome.keyEquivalentModifierMask = [.command, .shift]
+        let goUtilities = goMenu.addItem(withTitle: L("实用工具", "Utilities"), action: #selector(menuGoUtilities), keyEquivalent: "u")
+        goUtilities.keyEquivalentModifierMask = [.command, .shift]
         goMenuItem.submenu = goMenu
         mainMenu.addItem(goMenuItem)
 
@@ -967,9 +986,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         }
         if menuItem.action == #selector(menuRedo) {
             if let editor = NSApp.keyWindow?.firstResponder as? NSTextView {
+                menuItem.title = L("重做", "Redo")
                 return editor.undoManager?.canRedo == true
             }
-            return false
+            let title = FileUndoHistory.shared.redoActionTitle
+            menuItem.title = title ?? L("重做", "Redo")
+            return title != nil
         }
         if menuItem.action == #selector(menuCloseTabOrWindow) {
             if NSApp.keyWindow?.windowController is MainWindowController {
@@ -992,9 +1014,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     }
 
     @objc private func menuRedo() {
-        if let editor = NSApp.keyWindow?.firstResponder as? NSTextView {
+        let window = NSApp.keyWindow
+        if let editor = window?.firstResponder as? NSTextView {
             editor.undoManager?.redo()
+        } else {
+            FileUndoHistory.shared.redo(in: window)
         }
+    }
+
+    @objc private func menuPasteMoveHere() {
+        guard let pane = activePane else { return }
+        pane.pasteMoveIntoDirectory(pane.currentDirectory)
+    }
+
+    @objc private func menuDuplicateSelected() {
+        guard let pane = activePane else { return }
+        let items = pane.selectedFileItems()
+        if !items.isEmpty { pane.duplicateItems(items) }
+    }
+
+    @objc private func menuMakeAliasSelected() {
+        guard let pane = activePane else { return }
+        let items = pane.selectedFileItems()
+        if !items.isEmpty { pane.makeAliases(for: items) }
+    }
+
+    @objc private func menuGoDesktop() {
+        activePane?.navigate(to: FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Desktop"))
+    }
+
+    @objc private func menuGoDocuments() {
+        activePane?.navigate(to: FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Documents"))
+    }
+
+    @objc private func menuGoDownloads() {
+        activePane?.navigate(to: FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads"))
+    }
+
+    @objc private func menuGoApplications() {
+        activePane?.navigate(to: URL(fileURLWithPath: "/Applications"))
+    }
+
+    @objc private func menuGoHome() {
+        activePane?.navigate(to: FileManager.default.homeDirectoryForCurrentUser)
+    }
+
+    @objc private func menuGoUtilities() {
+        activePane?.navigate(to: URL(fileURLWithPath: "/Applications/Utilities"))
     }
 
     @objc private func menuFileTransfers() {

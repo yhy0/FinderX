@@ -29,6 +29,10 @@ protocol ContextMenuActionHandler: AnyObject {
 
 extension ContextMenuActionHandler {
     func previewArchive(_ item: FileItem) {}
+    func pasteMoveIntoDirectory(_ directory: URL) {}
+    func duplicateItems(_ items: [FileItem]) {}
+    func makeAliases(for items: [FileItem]) {}
+    func makeSymbolicLinks(for items: [FileItem]) {}
     func uninstallApp(_ item: FileItem) {}
     func inspectFileLocks(for url: URL) {
         FileLockInspectorWindowController.present(for: .fileOrFolder(url), relativeTo: NSApp.keyWindow)
@@ -159,6 +163,49 @@ final class ContextMenuBuilder {
         pasteItem.representedObject = pasteDest
         pasteItem.isEnabled = pastePayload != nil || hasPasteableImage
         menu.addItem(pasteItem)
+
+        if let payload = pastePayload {
+            let moveTitle = single?.isNavigableFolder == true
+                ? L("将项目移到此文件夹 (\(payload.urls.count) 项)", "Move Items Into Folder (\(payload.urls.count))")
+                : L("将项目移到这里 (\(payload.urls.count) 项)", "Move Items Here (\(payload.urls.count))")
+            let moveHereItem = makeItem(
+                title: moveTitle,
+                symbol: "arrow.right.doc.on.clipboard",
+                action: #selector(MenuActionProxy.pasteMoveAction(_:)),
+                target: target,
+                keyEquivalent: "v",
+                modifiers: [.command, .option]
+            )
+            moveHereItem.representedObject = pasteDest
+            moveHereItem.isAlternate = true
+            menu.addItem(moveHereItem)
+        }
+
+        menu.addItem(makeItem(
+            title: L("制作副本", "Duplicate"),
+            symbol: "plus.square.on.square",
+            action: #selector(MenuActionProxy.duplicateAction),
+            target: target,
+            keyEquivalent: "d"
+        ))
+        menu.addItem(makeItem(
+            title: L("制作替身", "Make Alias"),
+            symbol: "arrowshape.turn.up.right",
+            action: #selector(MenuActionProxy.makeAliasAction),
+            target: target,
+            keyEquivalent: "a",
+            modifiers: [.command, .control]
+        ))
+        let symlinkItem = makeItem(
+            title: L("创建软链接 (Symlink)", "Create Symlink"),
+            symbol: "link",
+            action: #selector(MenuActionProxy.makeSymlinkAction),
+            target: target,
+            keyEquivalent: "a",
+            modifiers: [.command, .control, .option]
+        )
+        symlinkItem.isAlternate = true
+        menu.addItem(symlinkItem)
 
         menu.addItem(makeItem(
             title: items.count > 1 ? L("压缩 \(items.count) 项…", "Compress \(items.count) Items…") : L("压缩…", "Compress…"),
@@ -452,6 +499,20 @@ final class ContextMenuBuilder {
         pasteItem.representedObject = handler.currentDirectory
         pasteItem.isEnabled = pastePayload != nil || hasPasteableImage
         menu.addItem(pasteItem)
+
+        if let payload = pastePayload {
+            let moveHereItem = makeItem(
+                title: L("将项目移到这里 (\(payload.urls.count) 项)", "Move Items Here (\(payload.urls.count))"),
+                symbol: "arrow.right.doc.on.clipboard",
+                action: #selector(MenuActionProxy.pasteMoveAction(_:)),
+                target: target,
+                keyEquivalent: "v",
+                modifiers: [.command, .option]
+            )
+            moveHereItem.representedObject = handler.currentDirectory
+            moveHereItem.isAlternate = true
+            menu.addItem(moveHereItem)
+        }
 
         menu.addItem(makeItem(
             title: L("复制当前目录路径 (Copy Path)", "Copy Folder Path"),
@@ -797,6 +858,13 @@ private final class MenuActionProxy: NSObject {
         guard let dir = handler?.currentDirectory else { return }
         AppDelegate.shared?.openFolderDiff(left: dir, right: nil)
     }
+    @objc func pasteMoveAction(_ sender: NSMenuItem) {
+        let dir = (sender.representedObject as? URL) ?? handler?.currentDirectory
+        if let dir { handler?.pasteMoveIntoDirectory(dir) }
+    }
+    @objc func duplicateAction() { handler?.duplicateItems(items) }
+    @objc func makeAliasAction() { handler?.makeAliases(for: items) }
+    @objc func makeSymlinkAction() { handler?.makeSymbolicLinks(for: items) }
     @objc func trashAction() { handler?.moveToTrashItems(items) }
     @objc func deletePermanentlyAction() { handler?.deletePermanentlyItems(items) }
     @objc func propertiesAction(_ sender: NSMenuItem) {

@@ -30,7 +30,7 @@ struct PreviewSelection: Equatable {
 }
 
 @MainActor
-final class FilePreviewController: NSObject, @preconcurrency QLPreviewPanelDataSource {
+final class FilePreviewController: NSObject, @preconcurrency QLPreviewPanelDataSource, @preconcurrency QLPreviewPanelDelegate {
     static let shared = FilePreviewController()
 
     private var selection = PreviewSelection([])
@@ -40,6 +40,10 @@ final class FilePreviewController: NSObject, @preconcurrency QLPreviewPanelDataS
     private var activeSourceFile: (url: URL, language: CodeLanguage)?
     private var loadedSourceDocument: CodeDocument?
     private var isLoadingMoreSource = false
+    private var onStepPreview: ((Int) -> [URL]?)?
+    private var allowHorizontalStep = false
+    private var activeOnExtractAll: ((URL, String?) -> Void)?
+    private var activeOnExtractSelected: ((URL, Set<String>, String?) -> Void)?
 
     private func ensureCodePanel() -> CodePreviewPanel {
         if let codePanel { return codePanel }
@@ -82,6 +86,9 @@ final class FilePreviewController: NSObject, @preconcurrency QLPreviewPanelDataS
         }
         selection = PreviewSelection([])
         sourceWindow = nil
+        onStepPreview = nil
+        activeOnExtractAll = nil
+        activeOnExtractSelected = nil
     }
 
     private func resetSourceStreamingState() {
@@ -94,7 +101,9 @@ final class FilePreviewController: NSObject, @preconcurrency QLPreviewPanelDataS
         _ urls: [URL],
         relativeTo window: NSWindow?,
         onExtractAll: ((URL, String?) -> Void)? = nil,
-        onExtractSelected: ((URL, Set<String>, String?) -> Void)? = nil
+        onExtractSelected: ((URL, Set<String>, String?) -> Void)? = nil,
+        onStepPreview: ((Int) -> [URL]?)? = nil,
+        allowHorizontalStep: Bool = false
     ) {
         let next = PreviewSelection(urls)
         guard !next.urls.isEmpty else { return }
@@ -117,8 +126,24 @@ final class FilePreviewController: NSObject, @preconcurrency QLPreviewPanelDataS
             CodeHighlighter.shared.releaseIdleContext()
             if nativeVisible { native?.orderOut(nil) }
             if archiveVisible && !fromArchivePanel { ArchivePreviewPanel.shared.orderOut(nil) }
+            self.onStepPreview = nil
+            self.activeOnExtractAll = nil
+            self.activeOnExtractSelected = nil
             return
         }
+
+        self.onStepPreview = onStepPreview
+        self.allowHorizontalStep = allowHorizontalStep
+        self.activeOnExtractAll = onExtractAll
+        self.activeOnExtractSelected = onExtractSelected
+        presentSelection(next, relativeTo: window)
+    }
+
+    private func presentSelection(_ next: PreviewSelection, relativeTo window: NSWindow?) {
+        let fromArchivePanel = (window === ArchivePreviewPanel.shared)
+        let native = QLPreviewPanel.sharedPreviewPanelExists() ? QLPreviewPanel.shared() : nil
+        let nativeVisible = native?.isVisible == true && native?.dataSource === self
+        let archiveVisible = ArchivePreviewPanel.shared.isVisible
 
         selection = next
         sourceWindow = window
@@ -130,8 +155,8 @@ final class FilePreviewController: NSObject, @preconcurrency QLPreviewPanelDataS
             ArchivePreviewPanel.shared.present(
                 archiveURL: archive,
                 relativeTo: window,
-                onExtractAll: onExtractAll,
-                onExtractSelected: onExtractSelected
+                onExtractAll: activeOnExtractAll,
+                onExtractSelected: activeOnExtractSelected
             )
         } else if let (file, format) = next.renderedDocument {
             if nativeVisible { native?.orderOut(nil) }
@@ -139,6 +164,10 @@ final class FilePreviewController: NSObject, @preconcurrency QLPreviewPanelDataS
             let panel = ensureCodePanel()
             panel.onLoadMoreSource = { [weak self] in
                 self?.loadMoreSource()
+            }
+            panel.allowHorizontalStep = allowHorizontalStep
+            panel.onStepPreview = onStepPreview == nil ? nil : { [weak self] delta in
+                _ = self?.stepPreview(delta: delta)
             }
             panel.showRenderedPreview(file, format: format) { [weak self] in
                 self?.loadSource(from: file, language: format.sourceLanguage, usesSystemFallback: false)
@@ -151,6 +180,10 @@ final class FilePreviewController: NSObject, @preconcurrency QLPreviewPanelDataS
             panel.onLoadMoreSource = { [weak self] in
                 self?.loadMoreSource()
             }
+            panel.allowHorizontalStep = allowHorizontalStep
+            panel.onStepPreview = onStepPreview == nil ? nil : { [weak self] delta in
+                _ = self?.stepPreview(delta: delta)
+            }
             panel.showLoading(language: language)
             presentCodePanel(for: file, relativeTo: window)
             loadSource(from: file, language: language, usesSystemFallback: true)
@@ -158,6 +191,18 @@ final class FilePreviewController: NSObject, @preconcurrency QLPreviewPanelDataS
             if archiveVisible && !fromArchivePanel { ArchivePreviewPanel.shared.orderOut(nil) }
             showSystemPreview()
         }
+    }
+
+    @discardableResult
+    private func stepPreview(delta: Int) -> Bool {
+        guard let stepper = onStepPreview else { return false }
+        guard let nextURLs = stepper(delta), !nextURLs.isEmpty else { return true }
+        let next = PreviewSelection(nextURLs)
+        guard next != selection else { return true }
+        generation += 1
+        resetSourceStreamingState()
+        presentSelection(next, relativeTo: sourceWindow)
+        return true
     }
 
     private func presentCodePanel(for file: URL, relativeTo window: NSWindow?) {
@@ -228,6 +273,7 @@ final class FilePreviewController: NSObject, @preconcurrency QLPreviewPanelDataS
         CodeHighlighter.shared.releaseIdleContext()
         guard let panel = QLPreviewPanel.shared() else { return }
         panel.dataSource = self
+        panel.delegate = self
         panel.reloadData()
         panel.currentPreviewItemIndex = 0
         panel.makeKeyAndOrderFront(nil)
@@ -238,6 +284,20 @@ final class FilePreviewController: NSObject, @preconcurrency QLPreviewPanelDataS
     func previewPanel(_ panel: QLPreviewPanel!, previewItemAt index: Int) -> QLPreviewItem! {
         guard selection.urls.indices.contains(index) else { return nil }
         return selection.urls[index] as NSURL
+    }
+
+    func previewPanel(_ panel: QLPreviewPanel!, handle event: NSEvent!) -> Bool {
+        guard event.type == .keyDown,
+              event.modifierFlags.intersection([.command, .option, .shift, .control]).isEmpty else {
+            return false
+        }
+        if event.keyCode == 126 || (allowHorizontalStep && event.keyCode == 123) {
+            return stepPreview(delta: -1)
+        }
+        if event.keyCode == 125 || (allowHorizontalStep && event.keyCode == 124) {
+            return stepPreview(delta: 1)
+        }
+        return false
     }
 }
 
@@ -259,6 +319,8 @@ private final class CodePreviewPanel: NSPanel {
     private var sourceIsTruncated: Bool = false
 
     var onLoadMoreSource: (() -> Void)?
+    var onStepPreview: ((Int) -> Void)?
+    var allowHorizontalStep = false
 
     init() {
         super.init(
@@ -501,12 +563,52 @@ private final class CodePreviewPanel: NSPanel {
         super.close()
     }
 
-    override func sendEvent(_ event: NSEvent) {
-        if event.type == .keyDown, event.modifierFlags.intersection([.command, .option, .shift, .control]).isEmpty,
-           event.keyCode == 49 || event.keyCode == 53 {
-            orderOut(nil)
-        } else {
-            super.sendEvent(event)
+    private func isSourceScrollAtBoundary(delta: Int) -> Bool {
+        guard let docView = scroll.documentView else { return true }
+        let visible = scroll.contentView.documentVisibleRect
+        let docHeight = docView.bounds.height
+        if docHeight <= visible.height + 2.0 {
+            return true
         }
+        if delta < 0 {
+            return visible.minY <= 2.0
+        } else {
+            return visible.maxY >= docHeight - 2.0
+        }
+    }
+
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .keyDown,
+           event.modifierFlags.intersection([.command, .option, .shift, .control]).isEmpty {
+            if event.keyCode == 49 || event.keyCode == 53 {
+                orderOut(nil)
+                return
+            }
+            let isVerticalStep = (event.keyCode == 126 || event.keyCode == 125)
+            let isHorizontalStep = allowHorizontalStep && (event.keyCode == 123 || event.keyCode == 124)
+            if (isVerticalStep || isHorizontalStep), let step = onStepPreview {
+                let delta = (event.keyCode == 126 || event.keyCode == 123) ? -1 : 1
+                if isHorizontalStep {
+                    step(delta)
+                    return
+                }
+                let showingRendered = webPage != nil && tabs.selectedSegment == 0
+                if showingRendered, let page = webPage {
+                    page.checkAtScrollBoundary(delta: delta) { [weak page] atBoundary in
+                        if atBoundary {
+                            step(delta)
+                        } else {
+                            page?.scrollBy(delta: delta)
+                        }
+                    }
+                    return
+                }
+                if isSourceScrollAtBoundary(delta: delta) {
+                    step(delta)
+                    return
+                }
+            }
+        }
+        super.sendEvent(event)
     }
 }
