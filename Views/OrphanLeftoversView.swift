@@ -17,7 +17,7 @@ final class OrphanLeftoversView: NSView, NSTableViewDataSource, NSTableViewDeleg
     private let actionBar = SpaceRoundedCardView(cornerRadius: 10, showsBorder: true)
     private let summaryLabel = NSTextField(labelWithString: "")
     private let groupFilterBtn = SpacePillButton(title: L("分组：全部", "Group: All"), symbol: "line.3.horizontal.decrease.circle", tone: .subtle)
-    private let selectLibraryBtn = SpacePillButton(title: L("勾选 Library 残留", "Select Library"), symbol: "checkmark.circle", tone: .accent)
+    private let selectLibraryBtn = SpacePillButton(title: L("勾选安全残留", "Select Safe"), symbol: "checkmark.circle", tone: .accent)
     private let clearBtn = SpacePillButton(title: L("清空勾选", "Clear"), symbol: "xmark.circle", tone: .subtle)
     private let revealBtn = SpacePillButton(title: L("新标签页定位", "Reveal in New Tab"), symbol: "plus.rectangle.on.folder", tone: .subtle)
     private let trashBtn = SpacePillButton(title: L("移到废纸篓", "Move to Trash"), symbol: "trash", tone: .destructive)
@@ -51,6 +51,29 @@ final class OrphanLeftoversView: NSView, NSTableViewDataSource, NSTableViewDeleg
     }
 
     required init?(coder: NSCoder) { nil }
+
+    override func layout() {
+        super.layout()
+        adjustTableColumnWidths()
+    }
+
+    private func adjustTableColumnWidths() {
+        let availWidth = scrollView.contentSize.width
+        guard availWidth > 320 else { return }
+        guard let checkCol = tableView.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier("orphanCheck")),
+              let nameCol = tableView.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier("orphanName")),
+              let groupCol = tableView.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier("orphanGroup")),
+              let ageCol = tableView.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier("orphanAge")),
+              let sizeCol = tableView.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier("orphanSize")) else {
+            return
+        }
+        let spacing = tableView.intercellSpacing.width * 5
+        let fixedWidth = checkCol.width + groupCol.width + ageCol.width + sizeCol.width + spacing + 8
+        let targetNameWidth = max(nameCol.minWidth, floor(availWidth - fixedWidth))
+        if abs(nameCol.width - targetNameWidth) > 1 {
+            nameCol.width = targetNameWidth
+        }
+    }
 
     func ensureLoaded() {
         if !hasLoadedOnce && scanControl == nil {
@@ -191,15 +214,15 @@ final class OrphanLeftoversView: NSView, NSTableViewDataSource, NSTableViewDeleg
             )
         } else if !checkedItems.isEmpty {
             summaryLabel.stringValue = L(
-                "已勾选 \(checkedItems.count) 项 · 预计释放 \(FileItem.formattedSize(checkedBytes))（主目录隐藏项需手动核对勾选）",
-                "\(checkedItems.count) checked · ~\(FileItem.formattedSize(checkedBytes)) (hidden home items require manual check)"
+                "已勾选 \(checkedItems.count) 项 · 预计释放 \(FileItem.formattedSize(checkedBytes))（数据/配置与隐藏项请人工核对）",
+                "\(checkedItems.count) checked · ~\(FileItem.formattedSize(checkedBytes)) (review data/config & hidden items)"
             )
         } else {
-            let libCount = visibleItems.filter { $0.group == .library }.count
-            let hiddenCount = visibleItems.filter { $0.group == .homeHidden }.count
+            let safeCount = visibleItems.filter { $0.isSafeAutoSelect }.count
+            let reviewCount = visibleItems.count - safeCount
             summaryLabel.stringValue = L(
-                "已勾选 0 项 · 0 B（共 \(visibleItems.count) 项：Library \(libCount) · 主目录隐藏 \(hiddenCount) · 右键可忽略）",
-                "0 checked · 0 B (\(visibleItems.count) total: Library \(libCount) · Hidden \(hiddenCount) · Right-click to ignore)"
+                "已勾选 0 项 · 0 B（共 \(visibleItems.count) 项：安全缓存 \(safeCount) · 需核对 \(reviewCount) · 60 天未活跃 · 右键可忽略）",
+                "0 checked · 0 B (\(visibleItems.count) total: \(safeCount) safe · \(reviewCount) review · 60d inactive · Right-click to ignore)"
             )
         }
     }
@@ -263,8 +286,9 @@ final class OrphanLeftoversView: NSView, NSTableViewDataSource, NSTableViewDeleg
 
         let sizeCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("orphanSize"))
         sizeCol.title = L("大小 ↓", "Size ↓")
-        sizeCol.minWidth = 85
-        sizeCol.width = 105
+        sizeCol.minWidth = 92
+        sizeCol.width = 106
+        sizeCol.headerCell.alignment = .right
         sizeCol.resizingMask = .userResizingMask
 
         tableView.addTableColumn(checkCol)
@@ -273,7 +297,7 @@ final class OrphanLeftoversView: NSView, NSTableViewDataSource, NSTableViewDeleg
         tableView.addTableColumn(ageCol)
         tableView.addTableColumn(sizeCol)
         tableView.allowsColumnResizing = true
-        tableView.columnAutoresizingStyle = .firstColumnOnlyAutoresizingStyle
+        tableView.columnAutoresizingStyle = .sequentialColumnAutoresizingStyle
         tableView.style = .plain
         tableView.rowHeight = max(28, AppSettings.shared.listRowHeight + 2)
         tableView.backgroundColor = .clear
@@ -291,6 +315,7 @@ final class OrphanLeftoversView: NSView, NSTableViewDataSource, NSTableViewDeleg
         scrollView.documentView = tableView
         scrollView.drawsBackground = false
         scrollView.hasVerticalScroller = true
+        scrollView.hasHorizontalScroller = false
         scrollView.autohidesScrollers = true
         scrollView.borderType = .noBorder
         scrollView.translatesAutoresizingMaskIntoConstraints = false
@@ -407,8 +432,8 @@ final class OrphanLeftoversView: NSView, NSTableViewDataSource, NSTableViewDeleg
     }
 
     @objc private func selectLibraryLeftovers() {
-        // Strictly only auto-check ~/Library leftovers — NEVER auto-check ~/ hidden dotfiles!
-        checkedIDs = Set(visibleItems.filter { $0.group == .library }.map(\.id))
+        // Only one-click select high-confidence cache/log/saved-state/stub items; Application Support, Preferences, LaunchAgents & Home Hidden require manual opt-in.
+        checkedIDs = Set(visibleItems.filter { $0.isSafeAutoSelect }.map(\.id))
         tableView.reloadData()
         updateActionBar()
     }
@@ -488,18 +513,38 @@ final class OrphanLeftoversView: NSView, NSTableViewDataSource, NSTableViewDeleg
             messageText: messageText,
             informativeText: informativeText,
             in: window,
-            alwaysConfirm: hasHiddenHome
+            alwaysConfirm: hasHiddenHome || targets.contains { !$0.isSafeAutoSelect }
         ) { [weak self] in
             guard let self else { return }
-            let batch = targets.map { AlertPresenter.TrashBatchItem(id: $0.id, url: $0.url, bytes: $0.bytes) }
+            var validTargets: [OrphanLeftoverItem] = []
+            var skippedCount = 0
+            for target in targets {
+                if AppUninstallerScanner.validateOrphanBeforeTrash(url: target.url, expectedIsDirectory: target.isDirectory) != nil {
+                    skippedCount += 1
+                    continue
+                }
+                AppUninstallerScanner.bootoutLaunchAgentIfNeeded(at: target.url)
+                validTargets.append(target)
+            }
+            guard !validTargets.isEmpty else {
+                if skippedCount > 0 {
+                    let msg = L("出于安全保护，已跳过 \(skippedCount) 项残留（目标已变更、为符号链接或应用正在运行）", "Safely skipped \(skippedCount) item(s) (changed, symlink, or app running)")
+                    self.onTrashCompleted?(msg)
+                }
+                return
+            }
+            let batch = validTargets.map { AlertPresenter.TrashBatchItem(id: $0.id, url: $0.url, bytes: $0.bytes) }
             let outcome = AlertPresenter.moveBatchToTrash(batch, in: self.window)
             self.allItems.removeAll { outcome.removedIDs.contains($0.id) }
             self.checkedIDs.subtract(outcome.removedIDs)
             self.applyFilter()
-            if !outcome.removedIDs.isEmpty {
+            if !outcome.removedIDs.isEmpty || skippedCount > 0 {
+                let skipSuffix = skippedCount > 0
+                    ? L("，安全跳过 \(skippedCount) 项", ", safely skipped \(skippedCount)")
+                    : ""
                 let msg = L(
-                    "已移到废纸篓：\(outcome.removedIDs.count) 项残留（约 \(FileItem.formattedSize(outcome.removedBytes))）",
-                    "Moved \(outcome.removedIDs.count) leftover item(s) to Trash (~\(FileItem.formattedSize(outcome.removedBytes)))"
+                    "已移到废纸篓：\(outcome.removedIDs.count) 项残留（约 \(FileItem.formattedSize(outcome.removedBytes))）\(skipSuffix)",
+                    "Moved \(outcome.removedIDs.count) leftover item(s) to Trash (~\(FileItem.formattedSize(outcome.removedBytes)))\(skipSuffix)"
                 )
                 self.onTrashCompleted?(msg)
             }

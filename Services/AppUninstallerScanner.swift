@@ -97,6 +97,8 @@ struct OrphanLeftoverItem: Identifiable {
     let bytes: Int64
     let modified: Date?
     let isDirectory: Bool
+    /// True for high-confidence cache/log/saved-state/stub items eligible for one-click selection.
+    let isSafeAutoSelect: Bool
 
     func daysAgo(from now: Date = Date()) -> Int? {
         guard let modified else { return nil }
@@ -367,9 +369,14 @@ enum AppUninstallerScanner {
             // 1. Build comprehensive set of ALL installed apps (user + system + CoreServices)
             let installedTokens = collectAllInstalledAppTokens(home: home)
 
-            // 2. Gather candidate entries in ~/Library and ~/.xxx
-            // Active-use safety guard: skip anything modified in the last 7 days (actively used by running apps/tools).
-            let activeCutoff = Date(timeIntervalSinceNow: -7 * 24 * 3600)
+            // 2. Gather candidate entries in ~/Library and curated GUI-only ~/.xxx dirs
+            // Mole-aligned 60-day inactivity window (checking up to 2 levels inside directories so nested writes aren't missed);
+            // verified empty container stubs use a shorter 7-day window.
+            let orphanCutoff = Date(timeIntervalSinceNow: -60 * 24 * 3600)
+            let stubCutoff = Date(timeIntervalSinceNow: -7 * 24 * 3600)
+            let safeAutoSelectCategories: Set<AppAssociatedItem.Category> = [
+                .caches, .savedState, .logs, .httpStorages, .webKit
+            ]
             struct RawCandidate {
                 let url: URL
                 let name: String
@@ -377,6 +384,8 @@ enum AppUninstallerScanner {
                 let locationLabel: String
                 let isDirectory: Bool
                 let modified: Date?
+                let isContainerStub: Bool
+                let isSafeAutoSelect: Bool
             }
             var candidates: [RawCandidate] = []
 
@@ -393,55 +402,89 @@ enum AppUninstallerScanner {
                 for child in children {
                     let stdPath = child.standardizedFileURL.path
                     if ignoredPaths.contains(stdPath) { continue }
+                    if JunkCleanupScanner.isProtectedPath(stdPath) { continue }
                     let values = try? child.resourceValues(forKeys: [.isDirectoryKey, .contentModificationDateKey, .isSymbolicLinkKey])
                     if values?.isSymbolicLink == true { continue }
-                    if let mod = values?.contentModificationDate, mod > activeCutoff { continue }
 
                     let name = child.lastPathComponent
                     if isProtectedOrInstalledLibraryEntry(name: name, installedTokens: installedTokens) {
                         continue
                     }
+
+                    // For LaunchAgents, skip any plist whose target executable still exists on disk (e.g. Homebrew CLI / system helper) or lives on an unmounted external volume.
+                    if target.category == .launchAgents, !isBrokenLaunchAgentPlist(at: child) {
+                        continue
+                    }
+
+                    let isDir = values?.isDirectory ?? false
+                    let isStub = (target.category == .containers && isDir && isOrphanedContainerStub(at: child, fm: fm))
+                    let effectiveMod = latestActivityDate(at: child, isDirectory: isDir, topLevelMtime: values?.contentModificationDate)
+                    let cutoff = isStub ? stubCutoff : orphanCutoff
+                    if let mod = effectiveMod, mod > cutoff { continue }
+
+                    let isSafe = isStub || safeAutoSelectCategories.contains(target.category)
                     candidates.append(RawCandidate(
                         url: child.standardizedFileURL,
                         name: name,
                         group: .library,
-                        locationLabel: target.label,
-                        isDirectory: values?.isDirectory ?? false,
-                        modified: values?.contentModificationDate
+                        locationLabel: isStub ? L("空壳容器 (Containers)", "Container Stub") : target.label,
+                        isDirectory: isDir,
+                        modified: effectiveMod,
+                        isContainerStub: isStub,
+                        isSafeAutoSelect: isSafe
                     ))
                 }
             }
 
-            // Group B: ~/ hidden directories — ONLY check curated GUI app hidden directories from knownHomeHiddenByAppKey
-            // whose corresponding GUI app is genuinely NOT installed and NOT running.
-            // Never blindly sweep arbitrary ~/.xxx CLI tool configs, dotfiles, virtualenvs, or license files!
-            let activeCutoffSec = activeCutoff
-            var seenKnownHidden = Set<String>()
-            for (appKey, relPaths) in knownHomeHiddenByAppKey where !control.isCancelled {
-                // If this GUI app (or any token of it) is currently installed or running, skip all its hidden dirs
-                if installedTokens.bundleIDs.contains(appKey)
-                    || installedTokens.names.contains(appKey)
-                    || installedTokens.names.contains(appKey.replacingOccurrences(of: " ", with: ""))
-                    || installedTokens.productTokens.contains(appKey) {
-                    continue
+            // Group B: ~/ hidden directories — grouped by target path so all associated app names, bundle IDs,
+            // AND CLI binaries are checked together. Shared CLI-core dirs (.claude, .gemini, .docker, .ollama) are excluded.
+            let orphanHomeHiddenSpecs: [(relPath: String, appKeys: [String], cliBinaries: [String])] = [
+                (".vscode", ["visual studio code", "com.microsoft.vscode"], ["code"]),
+                (".vscode-insiders", ["visual studio code - insiders", "com.microsoft.vscodeinsiders"], ["code-insiders"]),
+                (".cursor", ["cursor", "com.todesktop.230313mzl4w4u92"], ["cursor"]),
+                (".windsurf", ["windsurf", "com.exafunction.windsurf"], ["windsurf"]),
+                (".codeium", ["windsurf", "com.exafunction.windsurf"], ["windsurf"]),
+                (".antigravity", ["antigravity"], ["antigravity"]),
+                (".warp", ["warp", "dev.warp.warp-stable"], ["warp"]),
+                (".config/warp-terminal", ["warp", "dev.warp.warp-stable"], ["warp"]),
+                (".config/ghostty", ["ghostty", "com.mitchellh.ghostty"], ["ghostty"]),
+                (".config/alacritty", ["alacritty", "org.alacritty"], ["alacritty"]),
+                (".config/zed", ["zed", "dev.zed.zed"], ["zed"]),
+                (".config/wezterm", ["wezterm", "com.github.wez.wezterm"], ["wezterm"]),
+                (".config/kitty", ["kitty", "net.kovidgoyal.kitty"], ["kitty"]),
+                (".config/clash", ["clashx", "clash verge", "mihomo"], ["clash", "mihomo"]),
+                (".config/clash-verge", ["clash verge", "io.github.clash-verge-rev.clash-verge-rev"], ["clash-verge"]),
+                (".config/wireshark", ["wireshark", "org.wireshark.wireshark"], ["wireshark", "tshark"]),
+                (".sublime-text", ["sublime text", "com.sublimetext.4", "com.sublimetext.3"], ["subl"]),
+                (".config/karabiner", ["karabiner-elements", "org.pqrs.karabiner-elements.preferences"], ["karabiner_cli"])
+            ]
+            for spec in orphanHomeHiddenSpecs where !control.isCancelled {
+                let anyAppInstalled = spec.appKeys.contains { key in
+                    installedTokens.bundleIDs.contains(key)
+                        || installedTokens.names.contains(key)
+                        || installedTokens.names.contains(key.replacingOccurrences(of: " ", with: ""))
+                        || installedTokens.productTokens.contains(key)
                 }
-                for rel in relPaths {
-                    let targetURL = home.appendingPathComponent(rel).standardizedFileURL
-                    let stdPath = targetURL.path
-                    guard seenKnownHidden.insert(stdPath).inserted else { continue }
-                    if ignoredPaths.contains(stdPath) { continue }
-                    let values = try? targetURL.resourceValues(forKeys: [.isDirectoryKey, .contentModificationDateKey, .isSymbolicLinkKey])
-                    guard values?.isDirectory == true, values?.isSymbolicLink != true else { continue }
-                    if let mod = values?.contentModificationDate, mod > activeCutoffSec { continue }
-                    candidates.append(RawCandidate(
-                        url: targetURL,
-                        name: targetURL.lastPathComponent,
-                        group: .homeHidden,
-                        locationLabel: L("主目录隐藏项", "Home Hidden"),
-                        isDirectory: true,
-                        modified: values?.contentModificationDate
-                    ))
-                }
+                if anyAppInstalled { continue }
+                if spec.cliBinaries.contains(where: { isCLIBinaryInstalled($0, home: home) }) { continue }
+
+                let targetURL = home.appendingPathComponent(spec.relPath).standardizedFileURL
+                let stdPath = targetURL.path
+                if ignoredPaths.contains(stdPath) || JunkCleanupScanner.isProtectedPath(stdPath) { continue }
+                let values = try? targetURL.resourceValues(forKeys: [.isDirectoryKey, .contentModificationDateKey, .isSymbolicLinkKey])
+                guard values?.isDirectory == true, values?.isSymbolicLink != true else { continue }
+                let effectiveMod = latestActivityDate(at: targetURL, isDirectory: true, topLevelMtime: values?.contentModificationDate)
+                if let mod = effectiveMod, mod > orphanCutoff { continue }
+                candidates.append(RawCandidate(
+                    url: targetURL,
+                    name: targetURL.lastPathComponent,
+                    group: .homeHidden,
+                    locationLabel: L("主目录隐藏项", "Home Hidden"),
+                    isDirectory: true,
+                    modified: effectiveMod,
+                    isContainerStub: false,
+                    isSafeAutoSelect: false
+                ))
             }
 
             // 3. Measure sizes concurrently across 2-4 workers on .utility QoS and stream live snapshots
@@ -470,7 +513,8 @@ enum AppUninstallerScanner {
                         locationLabel: c.locationLabel,
                         bytes: bytes,
                         modified: c.modified,
-                        isDirectory: c.isDirectory
+                        isDirectory: c.isDirectory,
+                        isSafeAutoSelect: c.isSafeAutoSelect
                     )
                     var snapshotToEmit: (Int, [OrphanLeftoverItem])?
                     lock.lock()
@@ -499,16 +543,167 @@ enum AppUninstallerScanner {
                 DispatchQueue.concurrentPerform(iterations: workerCount) { _ in runWorker() }
             }
 
-            // Filter out 0-byte / tiny (< 4 KB) empty stubs so only meaningful leftovers surface cleanly.
-            return measured.compactMap { $0 }
-                .filter { $0.bytes >= 4096 }
-                .sorted { $0.bytes > $1.bytes }
+            // Filter out 0-byte / tiny (< 4 KB) non-stub entries, while keeping verified orphaned container stubs.
+            var filtered: [OrphanLeftoverItem] = []
+            for (idx, item) in measured.enumerated() {
+                guard let item else { continue }
+                if item.bytes >= 4096 || candidates[idx].isContainerStub {
+                    filtered.append(item)
+                }
+            }
+            return filtered.sorted { $0.bytes > $1.bytes }
             }
             guard let finalItems else { return }
             DispatchQueue.main.async {
                 if !control.isCancelled { completion(finalItems) }
             }
         }
+    }
+
+    /// Detects an orphaned sandbox container stub (contains `.com.apple.containermanagerd.metadata.plist` and no user data).
+    private static func isOrphanedContainerStub(at containerURL: URL, fm: FileManager) -> Bool {
+        guard let entries = try? fm.contentsOfDirectory(at: containerURL, includingPropertiesForKeys: [.isDirectoryKey], options: []) else {
+            return false
+        }
+        guard !entries.isEmpty else { return false }
+        var sawMetadata = false
+        for entry in entries {
+            let name = entry.lastPathComponent
+            if name == ".com.apple.containermanagerd.metadata.plist" || name == "Container.plist" || name == ".DS_Store" {
+                if name.hasSuffix(".plist") { sawMetadata = true }
+                continue
+            }
+            if name == "Data" {
+                let dataChildren = (try? fm.contentsOfDirectory(at: entry, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
+                if dataChildren.isEmpty { continue }
+                return false
+            }
+            return false
+        }
+        return sawMetadata
+    }
+
+    /// Re-validates an orphan leftover right before moving it to Trash (protects against symlink swaps, protected/cloud paths, and newly launched apps).
+    /// Returns a localized skip reason when unsafe, or `nil` when safe to trash.
+    static func validateOrphanBeforeTrash(url: URL, expectedIsDirectory: Bool) -> String? {
+        let stdPath = url.standardizedFileURL.path
+        if JunkCleanupScanner.isProtectedPath(stdPath) {
+            return L("位于受保护路径，已跳过", "Protected path")
+        }
+        if JunkCleanupScanner.isCloudSyncPath(stdPath) {
+            return L("位于云同步目录，已跳过", "Inside cloud sync folder")
+        }
+        var st = stat()
+        guard lstat(stdPath, &st) == 0 else {
+            return L("目标已不存在", "Target no longer exists")
+        }
+        let modeType = st.st_mode & S_IFMT
+        if modeType == S_IFLNK {
+            return L("目标已变为符号链接，已跳过", "Target is a symlink")
+        }
+        let isDirNow = (modeType == S_IFDIR)
+        if isDirNow != expectedIsDirectory {
+            return L("扫描后目标类型已变更，已跳过", "Target type changed since scan")
+        }
+        // Re-check currently running apps to ensure the owner wasn't launched after the scan
+        let nameLower = url.lastPathComponent.lowercased()
+        for running in NSWorkspace.shared.runningApplications {
+            if let bid = running.bundleIdentifier?.lowercased(), !bid.isEmpty {
+                if nameLower == bid || nameLower.hasPrefix(bid + ".") || nameLower.contains("." + bid) {
+                    let display = running.localizedName ?? bid
+                    return L("应用「\(display)」正在运行，已跳过", "Skipped because \(display) is running")
+                }
+            }
+        }
+        return nil
+    }
+
+    /// Unloads a user LaunchAgent plist via `launchctl bootout` before moving it to Trash.
+    static func bootoutLaunchAgentIfNeeded(at url: URL) {
+        let stdPath = url.standardizedFileURL.path
+        guard stdPath.contains("/Library/LaunchAgents/"), stdPath.hasSuffix(".plist") else { return }
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        proc.arguments = ["bootout", "gui/\(getuid())", stdPath]
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        try? proc.run()
+        proc.waitUntilExit()
+    }
+
+    /// Bounded 2-level mtime check so active subdirectories (e.g. App Support DB writes) are not misclassified by an old top-level folder mtime.
+    private static func latestActivityDate(at url: URL, isDirectory: Bool, topLevelMtime: Date?) -> Date? {
+        guard isDirectory else { return topLevelMtime }
+        var latestSec = Int(topLevelMtime?.timeIntervalSince1970 ?? 0)
+        var inspected = 0
+        let maxInspect = 128
+
+        func scanLevel(_ path: String, depth: Int) {
+            guard depth <= 2, inspected < maxInspect, let dir = opendir(path) else { return }
+            defer { closedir(dir) }
+            let fd = dirfd(dir)
+            while inspected < maxInspect, let ent = readdir(dir) {
+                let name = withUnsafePointer(to: &ent.pointee.d_name) { ptr in
+                    ptr.withMemoryRebound(to: CChar.self, capacity: Int(ent.pointee.d_namlen) + 1) { String(cString: $0) }
+                }
+                if name == "." || name == ".." || name == ".DS_Store" { continue }
+                inspected += 1
+                var st = stat()
+                guard fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW) == 0 else { continue }
+                let modeType = st.st_mode & S_IFMT
+                if modeType == S_IFLNK { continue }
+                if st.st_mtimespec.tv_sec > latestSec {
+                    latestSec = st.st_mtimespec.tv_sec
+                }
+                if modeType == S_IFDIR && depth < 2 {
+                    scanLevel(path + "/" + name, depth: depth + 1)
+                }
+            }
+        }
+
+        scanLevel(url.path, depth: 1)
+        return latestSec > 0 ? Date(timeIntervalSince1970: TimeInterval(latestSec)) : topLevelMtime
+    }
+
+    /// Returns true ONLY if a LaunchAgent plist points to a missing local binary (never flags active Homebrew/CLI agents or unmounted /Volumes/ paths).
+    private static func isBrokenLaunchAgentPlist(at plistURL: URL) -> Bool {
+        guard plistURL.pathExtension.lowercased() == "plist" else { return false }
+        guard let data = try? Data(contentsOf: plistURL),
+              let dict = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else {
+            return false
+        }
+        let program: String?
+        if let p = dict["Program"] as? String, !p.isEmpty {
+            program = p
+        } else if let args = dict["ProgramArguments"] as? [String], let first = args.first, !first.isEmpty {
+            program = first
+        } else {
+            return false
+        }
+        guard let rawProg = program else { return false }
+        let expanded = (rawProg as NSString).expandingTildeInPath
+        guard expanded.hasPrefix("/") else { return false }
+        if expanded.hasPrefix("/Volumes/") { return false }
+        return !FileManager.default.fileExists(atPath: expanded)
+    }
+
+    private static func isCLIBinaryInstalled(_ name: String, home: URL) -> Bool {
+        let searchDirs = [
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            "/usr/bin",
+            "/bin",
+            home.appendingPathComponent(".local/bin").path,
+            home.appendingPathComponent(".cargo/bin").path,
+            home.appendingPathComponent("go/bin").path
+        ]
+        let fm = FileManager.default
+        for dir in searchDirs {
+            if fm.isExecutableFile(atPath: "\(dir)/\(name)") {
+                return true
+            }
+        }
+        return false
     }
 
     /// Gently terminates running instances of an app before moving it to Trash.
@@ -811,7 +1006,7 @@ enum AppUninstallerScanner {
             }
         }
 
-        // 2. Scan installed app directories (up to 2 levels deep)
+        // 2. Scan installed app directories (up to 2 levels deep) plus PreferencePanes / Input Methods / QuickLook / Screen Savers
         for root in roots {
             guard let children = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) else { continue }
             for child in children {
@@ -823,6 +1018,23 @@ enum AppUninstallerScanner {
                         appURLs.append(sub)
                     }
                 }
+            }
+        }
+        let bundlePluginRoots = [
+            URL(fileURLWithPath: "/Library/PreferencePanes", isDirectory: true),
+            home.appendingPathComponent("Library/PreferencePanes", isDirectory: true),
+            URL(fileURLWithPath: "/Library/Input Methods", isDirectory: true),
+            home.appendingPathComponent("Library/Input Methods", isDirectory: true),
+            URL(fileURLWithPath: "/Library/QuickLook", isDirectory: true),
+            home.appendingPathComponent("Library/QuickLook", isDirectory: true),
+            URL(fileURLWithPath: "/Library/Screen Savers", isDirectory: true),
+            home.appendingPathComponent("Library/Screen Savers", isDirectory: true)
+        ]
+        let pluginExts: Set<String> = ["app", "prefpane", "qlgenerator", "saver"]
+        for root in bundlePluginRoots {
+            guard let children = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else { continue }
+            for child in children where pluginExts.contains(child.pathExtension.lowercased()) {
+                appURLs.append(child)
             }
         }
 

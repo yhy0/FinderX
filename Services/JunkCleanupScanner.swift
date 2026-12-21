@@ -104,12 +104,55 @@ enum JunkItemTagStyle: Equatable, Hashable, Sendable {
     }
 }
 
+enum JunkCLICleanupTool: String, Hashable, Sendable {
+    case homebrewCleanup
+    case dockerBuilderPrune
+    case dockerImagePrune
+    case pnpmStorePrune
+    case condaClean
+    case micromambaClean
+
+    var displayName: String {
+        switch self {
+        case .homebrewCleanup: return "Homebrew (cleanup & autoremove)"
+        case .dockerBuilderPrune: return "Docker Build Cache (prune >7d)"
+        case .dockerImagePrune: return "Docker Unused Images (prune)"
+        case .pnpmStorePrune: return "pnpm Store (prune)"
+        case .condaClean: return "Conda (index/tarball/log clean)"
+        case .micromambaClean: return "Micromamba (index/tarball clean)"
+        }
+    }
+}
+
 enum JunkCleanupStrategy: Equatable, Hashable, Sendable {
     case trashURL
     case emptyDirectoryContents
+    case trashOldFiles(olderThanDays: Int)
+    case trashFileList(urls: [URL])
+    case runCLICleanup(tool: JunkCLICleanupTool)
     case ollamaManifest(manifestURL: URL, modelsRootURL: URL)
     case huggingFaceRepo(repoURL: URL, hubRootURL: URL)
     case huggingFaceOrphanBlobs(hubRootURL: URL)
+}
+
+/// Snapshot of a scanned file's POSIX identity (dev/ino/type) for pre-delete re-validation.
+struct JunkFileIdentity: Hashable, Sendable {
+    let dev: Int64
+    let ino: UInt64
+    let isDirectory: Bool
+    let isSymlink: Bool
+
+    init(dev: Int64, ino: UInt64, isDirectory: Bool, isSymlink: Bool = false) {
+        self.dev = dev
+        self.ino = ino
+        self.isDirectory = isDirectory
+        self.isSymlink = isSymlink
+    }
+}
+
+enum JunkPreCleanValidationResult: Sendable {
+    case ok
+    case skipped(reason: String)
 }
 
 struct JunkItem: Identifiable, Hashable, Sendable {
@@ -131,6 +174,8 @@ struct JunkItem: Identifiable, Hashable, Sendable {
     let isExpandable: Bool
     var children: [JunkItem]
     let cleanupStrategy: JunkCleanupStrategy
+    let fileIdentity: JunkFileIdentity?
+    let runningGuardTokens: [String]
 
     init(
         id: String,
@@ -149,7 +194,9 @@ struct JunkItem: Identifiable, Hashable, Sendable {
         isDirectory: Bool = false,
         isExpandable: Bool = false,
         children: [JunkItem] = [],
-        cleanupStrategy: JunkCleanupStrategy? = nil
+        cleanupStrategy: JunkCleanupStrategy? = nil,
+        fileIdentity: JunkFileIdentity? = nil,
+        runningGuardTokens: [String] = []
     ) {
         self.id = id
         self.category = category
@@ -168,6 +215,8 @@ struct JunkItem: Identifiable, Hashable, Sendable {
         self.isExpandable = isExpandable
         self.children = children
         self.cleanupStrategy = cleanupStrategy ?? (emptiesContentsDirectly ? .emptyDirectoryContents : .trashURL)
+        self.fileIdentity = fileIdentity
+        self.runningGuardTokens = runningGuardTokens
     }
 
     func hash(into hasher: inout Hasher) {
@@ -190,7 +239,20 @@ struct JunkCategorySummary: Sendable {
 struct JunkScanReport: Sendable {
     let categories: [JunkCategorySummary]
     let skippedRunningApps: [String]
+    let localSnapshots: [String]
     let scannedAt: Date
+
+    init(
+        categories: [JunkCategorySummary],
+        skippedRunningApps: [String],
+        localSnapshots: [String] = [],
+        scannedAt: Date
+    ) {
+        self.categories = categories
+        self.skippedRunningApps = skippedRunningApps
+        self.localSnapshots = localSnapshots
+        self.scannedAt = scannedAt
+    }
 
     var totalBytes: Int64 { categories.reduce(0) { $0 + $1.totalBytes } }
     var totalItems: Int { categories.reduce(0) { $0 + $1.items.count } }
@@ -450,6 +512,9 @@ enum JunkCleanupScanner {
         "GraphiteDawnCache"
     ]
 
+    private static let logRetentionDays = 7
+    private static let savedStateRetentionDays = 30
+
     /// High-risk path substrings that are NEVER eligible for junk cleanup (Mole safety boundary).
     private static let protectedPathKeywords: [String] = [
         "/Keychains/",
@@ -480,6 +545,24 @@ enum JunkCleanupScanner {
         "/.cargo/registry/index",
         "/.rustup/toolchains",
         "/pypoetry/virtualenvs",
+        "/pnpm/dlx",
+        "/pdm/packages",
+        "/pdm/plugins",
+        "/llama.cpp",
+        "/FontRegistry",
+        "/com.apple.FontRegistry",
+        "/CloudKit",
+        "/kitty/",
+        "/org.R-project.R/R/renv",
+        "/R/renv",
+        "/com.apple.e5rt.e5bundlecache",
+        "/com.apple.mediaanalysisd",
+        "/com.apple.idleassetsd",
+        "/com.apple.wallpaper/aerials",
+        "/Library/Suggestions",
+        "/Library/Autosave Information",
+        "/Library/Calendars/Calendar Cache",
+        "/Service Worker/ScriptCache",
         "/ms-playwright",
         "/puppeteer",
         "/camoufox",
@@ -608,6 +691,12 @@ enum JunkCleanupScanner {
         let parserKind: JunkSubItemParserKind
         let tagText: String?
         let tagStyle: JunkItemTagStyle?
+        /// When set on a directory, only regular files strictly older than this many days are counted and cleaned.
+        let olderThanDays: Int?
+        /// Optional explicit cleanup strategy override (e.g. `.trashFileList` for stale wallpaper BMP renders).
+        let cleanupStrategyOverride: JunkCleanupStrategy?
+        /// Optional stable identifier override (used when multiple CLI tasks share a binary path).
+        let idOverride: String?
 
         init(
             category: JunkCategory,
@@ -621,7 +710,10 @@ enum JunkCleanupScanner {
             runningGuardTokens: [String],
             parserKind: JunkSubItemParserKind = .none,
             tagText: String? = nil,
-            tagStyle: JunkItemTagStyle? = nil
+            tagStyle: JunkItemTagStyle? = nil,
+            olderThanDays: Int? = nil,
+            cleanupStrategyOverride: JunkCleanupStrategy? = nil,
+            idOverride: String? = nil
         ) {
             self.category = category
             self.name = name
@@ -635,10 +727,13 @@ enum JunkCleanupScanner {
             self.parserKind = parserKind
             self.tagText = tagText
             self.tagStyle = tagStyle
+            self.olderThanDays = olderThanDays
+            self.cleanupStrategyOverride = cleanupStrategyOverride
+            self.idOverride = idOverride
         }
     }
 
-    private struct RunningAppSnapshot {
+    struct RunningAppSnapshot: Sendable {
         let bundleIDs: Set<String>
         let lowerNames: Set<String>
         let displayNameByToken: [String: String]
@@ -777,7 +872,11 @@ enum JunkCleanupScanner {
         )
     }
 
-    private static func buildReport(from items: [JunkItem], skippedRunningApps: [String]) -> JunkScanReport {
+    private static func buildReport(
+        from items: [JunkItem],
+        skippedRunningApps: [String],
+        localSnapshots: [String] = []
+    ) -> JunkScanReport {
         var grouped: [JunkCategory: [JunkItem]] = [:]
         for item in items {
             grouped[item.category, default: []].append(item)
@@ -794,6 +893,7 @@ enum JunkCleanupScanner {
         return JunkScanReport(
             categories: summaries,
             skippedRunningApps: skippedRunningApps,
+            localSnapshots: localSnapshots,
             scannedAt: Date()
         )
     }
@@ -807,6 +907,7 @@ enum JunkCleanupScanner {
         progressFraction: ((Double, JunkCategory?) -> Void)?
     ) -> JunkScanReport {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let localSnapshots = control.isCancelled ? [] : queryLocalAPFSSnapshots()
         let buildResult = buildCandidateSpecs(
             home: home,
             oldFileDays: oldFileDays,
@@ -857,27 +958,58 @@ enum JunkCleanupScanner {
                     guard !ignoredPaths.contains(stdPath) else { return }
 
                     var st = stat()
-                    guard lstat(stdPath, &st) == 0 else { return }
+                    let isCLIStrategy: Bool = {
+                        if case .runCLICleanup = spec.cleanupStrategyOverride { return true }
+                        return false
+                    }()
+                    let statOK = isCLIStrategy ? (stat(stdPath, &st) == 0) : (lstat(stdPath, &st) == 0)
+                    guard statOK else { return }
                     let modeType = st.st_mode & S_IFMT
-                    if modeType == S_IFLNK { return }
+                    if !isCLIStrategy && modeType == S_IFLNK { return }
 
                     let isDir = (modeType == S_IFDIR)
+                    let identity = JunkFileIdentity(
+                        dev: Int64(st.st_dev),
+                        ino: UInt64(st.st_ino),
+                        isDirectory: isDir
+                    )
                     var bytes: Int64 = 0
                     var files = 0
                     var parsedChildren: [JunkItem] = []
                     var resolvedDetail = spec.detail
+                    var resolvedStrategy: JunkCleanupStrategy? = spec.cleanupStrategyOverride
 
-                    if isDir {
-                        if spec.parserKind != .none {
-                            let parsed = parseSemanticChildren(kind: spec.parserKind, rootPath: stdPath, spec: spec, control: control)
-                            parsedChildren = parsed.children
-                            if let summaryNote = parsed.summaryNote {
-                                resolvedDetail = summaryNote
-                            }
+                    if case .runCLICleanup = spec.cleanupStrategyOverride {
+                        if isDir {
+                            let measured = measureDirectory(path: stdPath, control: control)
+                            bytes = measured.bytes
+                            files = max(1, measured.files)
+                        } else {
+                            bytes = 0
+                            files = 1
                         }
-                        let measured = measureDirectory(path: stdPath, control: control)
+                    } else if case .trashFileList(let urls) = spec.cleanupStrategyOverride {
+                        let measured = measureFileList(urls: urls, control: control)
                         bytes = measured.bytes
                         files = measured.files
+                    } else if isDir {
+                        if let ageDays = spec.olderThanDays {
+                            let measured = measureDirectoryOlderThan(path: stdPath, olderThanDays: ageDays, control: control)
+                            bytes = measured.bytes
+                            files = measured.files
+                            resolvedStrategy = .trashOldFiles(olderThanDays: ageDays)
+                        } else {
+                            if spec.parserKind != .none {
+                                let parsed = parseSemanticChildren(kind: spec.parserKind, rootPath: stdPath, spec: spec, control: control)
+                                parsedChildren = parsed.children
+                                if let summaryNote = parsed.summaryNote {
+                                    resolvedDetail = summaryNote
+                                }
+                            }
+                            let measured = measureDirectory(path: stdPath, control: control)
+                            bytes = measured.bytes
+                            files = measured.files
+                        }
                     } else if modeType == S_IFREG {
                         bytes = Int64(st.st_blocks) * 512
                         files = 1
@@ -887,8 +1019,14 @@ enum JunkCleanupScanner {
 
                     guard !control.isCancelled, bytes >= spec.minimumBytes, files > 0 else { return }
                     let modified = Date(timeIntervalSince1970: TimeInterval(st.st_mtimespec.tv_sec))
+                    let isExpandableItem: Bool = {
+                        if case .trashFileList = resolvedStrategy { return false }
+                        if case .trashOldFiles = resolvedStrategy { return false }
+                        if case .runCLICleanup = resolvedStrategy { return false }
+                        return isDir && (files > 0 || !parsedChildren.isEmpty)
+                    }()
                     let item = JunkItem(
-                        id: stdPath,
+                        id: spec.idOverride ?? stdPath,
                         category: spec.category,
                         name: spec.name,
                         detail: resolvedDetail,
@@ -902,8 +1040,11 @@ enum JunkCleanupScanner {
                         tagText: spec.tagText,
                         tagStyle: spec.tagStyle,
                         isDirectory: isDir,
-                        isExpandable: isDir && (files > 0 || !parsedChildren.isEmpty),
-                        children: parsedChildren
+                        isExpandable: isExpandableItem,
+                        children: parsedChildren,
+                        cleanupStrategy: resolvedStrategy,
+                        fileIdentity: identity,
+                        runningGuardTokens: spec.runningGuardTokens
                     )
                     var snapshotToEmit: JunkScanReport?
                     lock.lock()
@@ -911,7 +1052,7 @@ enum JunkCleanupScanner {
                     let now = ProcessInfo.processInfo.systemUptime
                     if collected.count == 1 || now - lastEmitTime >= 0.14 {
                         lastEmitTime = now
-                        snapshotToEmit = buildReport(from: collected, skippedRunningApps: skippedNames)
+                        snapshotToEmit = buildReport(from: collected, skippedRunningApps: skippedNames, localSnapshots: localSnapshots)
                     }
                     lock.unlock()
                     if let snapshotToEmit {
@@ -921,7 +1062,493 @@ enum JunkCleanupScanner {
             }
         }
 
-        return buildReport(from: collected, skippedRunningApps: skippedNames)
+        return buildReport(from: collected, skippedRunningApps: skippedNames, localSnapshots: localSnapshots)
+    }
+
+    // MARK: - P0 Pre-Delete Re-Validation & Safe Cleanup Helpers
+
+    nonisolated static func captureFileIdentity(at path: String, allowSymlink: Bool = false) -> JunkFileIdentity? {
+        var st = stat()
+        guard lstat(path, &st) == 0 else { return nil }
+        let modeType = st.st_mode & S_IFMT
+        if modeType == S_IFLNK && !allowSymlink { return nil }
+        return JunkFileIdentity(
+            dev: Int64(st.st_dev),
+            ino: UInt64(st.st_ino),
+            isDirectory: modeType == S_IFDIR,
+            isSymlink: modeType == S_IFLNK
+        )
+    }
+
+    nonisolated static func validateBeforeCleanup(
+        item: JunkItem,
+        runningApps: RunningAppSnapshot,
+        activeProcessCommands: [String]
+    ) -> JunkPreCleanValidationResult {
+        let stdPath = item.url.standardizedFileURL.path
+
+        // 1. Hard-protected path boundary
+        if isProtectedPath(stdPath) {
+            return .skipped(reason: L("位于受保护路径，已跳过", "Protected path"))
+        }
+
+        // 2. Cloud sync root guard (except Trash / Downloads installers)
+        if item.category != .trashAndInstallers && isCloudSyncPath(stdPath) {
+            return .skipped(reason: L("位于云同步目录，已跳过", "Inside cloud sync folder"))
+        }
+
+        // 3. Re-check running apps & active CLI processes right before deletion
+        if !item.runningGuardTokens.isEmpty,
+           let runningName = runningApps.matchingRunningAppDisplayName(
+               forTokens: item.runningGuardTokens,
+               activeProcessCommands: activeProcessCommands
+           ) {
+            return .skipped(reason: L("应用「\(runningName)」正在运行，已自动跳过", "Skipped because \(runningName) is running"))
+        }
+
+        // CLI cleanup commands operate via the tool itself rather than trashing a single file path
+        if case .runCLICleanup = item.cleanupStrategy {
+            return .ok
+        }
+
+        // 4. POSIX lstat re-validation: must still exist, not have been swapped to a symlink, and match dev/ino/type
+        var st = stat()
+        guard lstat(stdPath, &st) == 0 else {
+            return .skipped(reason: L("目标已不存在", "Target no longer exists"))
+        }
+        let modeType = st.st_mode & S_IFMT
+        let isSymlinkNow = (modeType == S_IFLNK)
+        if isSymlinkNow && item.fileIdentity?.isSymlink != true {
+            return .skipped(reason: L("目标已变为符号链接，出于安全已跳过", "Target became a symlink; skipped for safety"))
+        }
+        if let expected = item.fileIdentity {
+            let isDirNow = (modeType == S_IFDIR)
+            if Int64(st.st_dev) != expected.dev || UInt64(st.st_ino) != expected.ino || isDirNow != expected.isDirectory || isSymlinkNow != expected.isSymlink {
+                return .skipped(reason: L("扫描后目标已变更，已跳过以防误删", "Target changed since scan; skipped for safety"))
+            }
+        }
+
+        // 5. Incomplete download open-file guard (lsof)
+        let ext = item.url.pathExtension.lowercased()
+        if item.category == .trashAndInstallers && (ext == "download" || ext == "crdownload" || ext == "part") {
+            if isFileOpenByAnyProcess(path: stdPath) {
+                return .skipped(reason: L("文件正在被进程占用（可能仍在下载），已跳过", "File is currently open by a process; skipped"))
+            }
+        }
+
+        return .ok
+    }
+
+    /// Returns true if any process holds an open file descriptor to `path` (or if `lsof` fails to confirm idle state).
+    nonisolated static func isFileOpenByAnyProcess(path: String) -> Bool {
+        let lsofPath = "/usr/sbin/lsof"
+        guard FileManager.default.isExecutableFile(atPath: lsofPath) else { return true }
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: lsofPath)
+        proc.arguments = ["-t", "--", path]
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = FileHandle.nullDevice
+        do {
+            try proc.run()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            proc.waitUntilExit()
+            // lsof exits 0 with PIDs when open, 1 when not open
+            if proc.terminationStatus == 1 {
+                return false
+            }
+            if proc.terminationStatus == 0 {
+                return !data.isEmpty
+            }
+            return true
+        } catch {
+            return true
+        }
+    }
+
+    struct PartialTrashResult {
+        let deletedCount: Int
+        let failedCount: Int
+        let freedBytes: Int64
+    }
+
+    /// Moves regular files strictly older than `olderThanDays` inside `directoryURL` to Trash without removing the directory itself.
+    nonisolated static func cleanOldFiles(
+        in directoryURL: URL,
+        olderThanDays: Int,
+        fm: FileManager,
+        control: FileOperationCancellation
+    ) -> PartialTrashResult {
+        let cutoffSec = Int(Date().timeIntervalSince1970) - max(1, olderThanDays) * 86400
+        var deletedCount = 0
+        var failedCount = 0
+        var freedBytes: Int64 = 0
+        var stack: [String] = [directoryURL.standardizedFileURL.path]
+
+        while !stack.isEmpty && !control.isCancelled {
+            let current = stack.removeLast()
+            guard let dir = opendir(current) else { continue }
+            let fd = dirfd(dir)
+            while !control.isCancelled, let ent = readdir(dir) {
+                let name = withUnsafePointer(to: &ent.pointee.d_name) { ptr in
+                    ptr.withMemoryRebound(to: CChar.self, capacity: Int(ent.pointee.d_namlen) + 1) { String(cString: $0) }
+                }
+                if name == "." || name == ".." { continue }
+                if ent.pointee.d_type == DT_LNK { continue }
+                let fullPath = current == "/" ? "/" + name : current + "/" + name
+                var st = stat()
+                if fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW) != 0 { continue }
+                let modeType = st.st_mode & S_IFMT
+                if modeType == S_IFLNK { continue }
+                if modeType == S_IFDIR {
+                    stack.append(fullPath)
+                } else if modeType == S_IFREG {
+                    guard st.st_mtimespec.tv_sec < cutoffSec else { continue }
+                    guard !isProtectedPath(fullPath) else { continue }
+                    let fileBytes = Int64(st.st_blocks) * 512
+                    do {
+                        try fm.trashItem(at: URL(fileURLWithPath: fullPath), resultingItemURL: nil)
+                        deletedCount += 1
+                        freedBytes += fileBytes
+                    } catch {
+                        failedCount += 1
+                    }
+                }
+            }
+            closedir(dir)
+        }
+        return PartialTrashResult(deletedCount: deletedCount, failedCount: failedCount, freedBytes: freedBytes)
+    }
+
+    /// Moves an explicit list of verified regular files to Trash (used for stale wallpaper render BMPs).
+    nonisolated static func cleanFileList(
+        _ urls: [URL],
+        fm: FileManager,
+        control: FileOperationCancellation
+    ) -> PartialTrashResult {
+        var deletedCount = 0
+        var failedCount = 0
+        var freedBytes: Int64 = 0
+        for url in urls {
+            if control.isCancelled { break }
+            let path = url.standardizedFileURL.path
+            guard !isProtectedPath(path) else { continue }
+            var st = stat()
+            guard lstat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { continue }
+            let fileBytes = Int64(st.st_blocks) * 512
+            do {
+                try fm.trashItem(at: url, resultingItemURL: nil)
+                deletedCount += 1
+                freedBytes += fileBytes
+            } catch {
+                failedCount += 1
+            }
+        }
+        return PartialTrashResult(deletedCount: deletedCount, failedCount: failedCount, freedBytes: freedBytes)
+    }
+
+    /// Resolves a CLI binary across standard macOS & user-local installation prefixes without relying on interactive shell PATH.
+    nonisolated static func resolveCLIBinary(_ name: String) -> String? {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let candidates = [
+            "/opt/homebrew/bin/\(name)",
+            "/usr/local/bin/\(name)",
+            "/usr/bin/\(name)",
+            "\(home)/.local/bin/\(name)",
+            "\(home)/miniconda3/bin/\(name)",
+            "\(home)/anaconda3/bin/\(name)",
+            "\(home)/miniforge3/bin/\(name)",
+            "\(home)/mambaforge/bin/\(name)",
+            "\(home)/micromamba/bin/\(name)",
+            "\(home)/.volta/bin/\(name)",
+            "\(home)/.asdf/shims/\(name)",
+            "\(home)/.local/share/mise/shims/\(name)",
+            "\(home)/Library/pnpm/\(name)"
+        ]
+        for path in candidates where FileManager.default.isExecutableFile(atPath: path) {
+            return path
+        }
+        return nil
+    }
+
+    struct CLICleanupResult: Sendable {
+        let success: Bool
+        let summary: String
+    }
+
+    /// Executes a safe, non-interactive developer CLI cleanup command (Homebrew, Docker, pnpm, Conda, Micromamba) with timeout.
+    nonisolated static func runCLICleanupTool(_ tool: JunkCLICleanupTool) -> CLICleanupResult {
+        final class LockedData: @unchecked Sendable {
+            private let lock = NSLock()
+            private var data = Data()
+            func set(_ d: Data) { lock.lock(); data = d; lock.unlock() }
+            func get() -> Data { lock.lock(); defer { lock.unlock() }; return data }
+        }
+
+        func runProc(executable: String, arguments: [String], extraEnv: [String: String] = [:], timeoutSec: Int = 60) -> (exitCode: Int32, output: String) {
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: executable)
+            proc.arguments = arguments
+            var env = ProcessInfo.processInfo.environment
+            let extraPath = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+            env["PATH"] = extraPath + ":" + (env["PATH"] ?? "")
+            env["HOMEBREW_NO_AUTO_UPDATE"] = "1"
+            env["HOMEBREW_NO_ENV_HINTS"] = "1"
+            for (k, v) in extraEnv { env[k] = v }
+            proc.environment = env
+            let pipe = Pipe()
+            proc.standardOutput = pipe
+            proc.standardError = pipe
+            do {
+                try proc.run()
+                let group = DispatchGroup()
+                group.enter()
+                let box = LockedData()
+                DispatchQueue.global(qos: .utility).async {
+                    box.set(pipe.fileHandleForReading.readDataToEndOfFile())
+                    proc.waitUntilExit()
+                    group.leave()
+                }
+                if group.wait(timeout: .now() + .seconds(timeoutSec)) == .timedOut {
+                    proc.terminate()
+                    return (-1, L("命令执行超时", "Command timed out"))
+                }
+                let text = String(data: box.get(), encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                return (proc.terminationStatus, text)
+            } catch {
+                return (-1, error.localizedDescription)
+            }
+        }
+
+        func verifyLocalDockerContext(docker: String) -> (ok: Bool, contextName: String?, error: String?) {
+            let ep = runProc(executable: docker, arguments: ["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"], timeoutSec: 10)
+            guard ep.exitCode == 0 else {
+                return (false, nil, L("无法检查当前 Docker context（请确认 Docker 已启动）", "Failed to inspect Docker context"))
+            }
+            let host = ep.output.trimmingCharacters(in: .whitespacesAndNewlines)
+            let isLocal = host.isEmpty || host.hasPrefix("unix://") || host.hasPrefix("npipe://")
+            guard isLocal else {
+                return (false, nil, L("当前 Docker context 指向远端主机（\(host)），已出于安全跳过清理", "Skipped: current Docker context points to remote host (\(host))"))
+            }
+            let ctx = runProc(executable: docker, arguments: ["context", "show"], timeoutSec: 10)
+            let ctxName = (ctx.exitCode == 0 && !ctx.output.isEmpty) ? ctx.output.trimmingCharacters(in: .whitespacesAndNewlines) : nil
+            return (true, ctxName, nil)
+        }
+
+        switch tool {
+        case .homebrewCleanup:
+            guard let brew = resolveCLIBinary("brew") else {
+                return CLICleanupResult(success: false, summary: L("未找到 brew 可执行文件", "brew binary not found"))
+            }
+            let r1 = runProc(executable: brew, arguments: ["cleanup", "--prune=30"], timeoutSec: 120)
+            let r2 = runProc(executable: brew, arguments: ["autoremove"], timeoutSec: 60)
+            let ok = (r1.exitCode == 0 && r2.exitCode == 0)
+            let combined = [r1.output, r2.output].filter { !$0.isEmpty }.joined(separator: "\n")
+            return CLICleanupResult(success: ok, summary: combined.isEmpty ? (ok ? "OK" : L("Homebrew 清理失败", "Homebrew cleanup failed")) : combined)
+
+        case .dockerBuilderPrune:
+            guard let docker = resolveCLIBinary("docker") else {
+                return CLICleanupResult(success: false, summary: L("未找到 docker 可执行文件", "docker binary not found"))
+            }
+            let check = verifyLocalDockerContext(docker: docker)
+            guard check.ok else {
+                return CLICleanupResult(success: false, summary: check.error ?? L("Docker context 校验失败", "Docker context check failed"))
+            }
+            let builderEnv = check.contextName.map { ["BUILDX_BUILDER": $0] } ?? [:]
+            let r = runProc(executable: docker, arguments: ["builder", "prune", "--filter", "until=168h", "-f"], extraEnv: builderEnv, timeoutSec: 60)
+            return CLICleanupResult(success: r.exitCode == 0, summary: r.output.isEmpty ? (r.exitCode == 0 ? "OK" : L("Docker 构建缓存清理失败（请确认 Docker 已启动）", "Docker builder prune failed")) : r.output)
+
+        case .dockerImagePrune:
+            guard let docker = resolveCLIBinary("docker") else {
+                return CLICleanupResult(success: false, summary: L("未找到 docker 可执行文件", "docker binary not found"))
+            }
+            let check = verifyLocalDockerContext(docker: docker)
+            guard check.ok else {
+                return CLICleanupResult(success: false, summary: check.error ?? L("Docker context 校验失败", "Docker context check failed"))
+            }
+            let r = runProc(executable: docker, arguments: ["image", "prune", "-f"], timeoutSec: 60)
+            return CLICleanupResult(success: r.exitCode == 0, summary: r.output.isEmpty ? (r.exitCode == 0 ? "OK" : L("Docker 悬空镜像清理失败（请确认 Docker 已启动）", "Docker image prune failed")) : r.output)
+
+        case .pnpmStorePrune:
+            guard let pnpm = resolveCLIBinary("pnpm") else {
+                return CLICleanupResult(success: false, summary: L("未找到 pnpm 可执行文件", "pnpm binary not found"))
+            }
+            let r = runProc(executable: pnpm, arguments: ["store", "prune"], timeoutSec: 60)
+            return CLICleanupResult(success: r.exitCode == 0, summary: r.output.isEmpty ? (r.exitCode == 0 ? "OK" : L("pnpm store prune 执行失败", "pnpm store prune failed")) : r.output)
+
+        case .condaClean:
+            guard let conda = resolveCLIBinary("conda") else {
+                return CLICleanupResult(success: false, summary: L("未找到 conda 可执行文件", "conda binary not found"))
+            }
+            let r = runProc(executable: conda, arguments: ["clean", "--yes", "--index-cache", "--tarballs", "--logfiles"], timeoutSec: 60)
+            return CLICleanupResult(success: r.exitCode == 0, summary: r.output.isEmpty ? (r.exitCode == 0 ? "OK" : L("conda clean 执行失败", "conda clean failed")) : r.output)
+
+        case .micromambaClean:
+            guard let mm = resolveCLIBinary("micromamba") else {
+                return CLICleanupResult(success: false, summary: L("未找到 micromamba 可执行文件", "micromamba binary not found"))
+            }
+            let r = runProc(executable: mm, arguments: ["clean", "--yes", "--index-cache", "--tarballs"], timeoutSec: 60)
+            return CLICleanupResult(success: r.exitCode == 0, summary: r.output.isEmpty ? (r.exitCode == 0 ? "OK" : L("micromamba clean 执行失败", "micromamba clean failed")) : r.output)
+        }
+    }
+
+    /// Returns true if any mounted filesystem is a network volume (`MNT_LOCAL` unset), used to guard `tmutil` from hanging on SMB/NFS.
+    nonisolated static func hasMountedNetworkVolume() -> Bool {
+        let count = getfsstat(nil, 0, MNT_NOWAIT)
+        guard count > 0 else { return false }
+        var stats = Array<Darwin.statfs>(repeating: Darwin.statfs(), count: Int(count))
+        let actual = stats.withUnsafeMutableBufferPointer { buf in
+            getfsstat(buf.baseAddress, Int32(buf.count * MemoryLayout<Darwin.statfs>.stride), MNT_NOWAIT)
+        }
+        guard actual > 0 else { return false }
+        for i in 0..<Int(actual) {
+            if (stats[i].f_flags & UInt32(MNT_LOCAL)) == 0 {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Read-only query for local Time Machine APFS snapshots on `/` via `tmutil listlocalsnapshots /`.
+    private static func queryLocalAPFSSnapshots() -> [String] {
+        if hasMountedNetworkVolume() { return [] }
+        let tmutilPath = "/usr/bin/tmutil"
+        guard FileManager.default.isExecutableFile(atPath: tmutilPath) else { return [] }
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: tmutilPath)
+        proc.arguments = ["listlocalsnapshots", "/"]
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = FileHandle.nullDevice
+        do {
+            try proc.run()
+            let deadline = DispatchTime.now() + .seconds(2)
+            let group = DispatchGroup()
+            group.enter()
+            var data = Data()
+            DispatchQueue.global(qos: .utility).async {
+                data = pipe.fileHandleForReading.readDataToEndOfFile()
+                proc.waitUntilExit()
+                group.leave()
+            }
+            if group.wait(timeout: deadline) == .timedOut {
+                proc.terminate()
+                return []
+            }
+            guard proc.terminationStatus == 0,
+                  let text = String(data: data, encoding: .utf8) else { return [] }
+            return text.components(separatedBy: .newlines).compactMap { line in
+                let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard trimmed.hasPrefix("com.apple.TimeMachine.") else { return nil }
+                return trimmed
+            }
+        } catch {
+            return []
+        }
+    }
+
+    /// Collects untouched Mail Downloads attachment copies strictly older than `olderThanDays` from both sandbox and legacy paths.
+    private static func collectUntouchedOldMailDownloadURLs(home: String, olderThanDays: Int) -> [URL] {
+        let roots = [
+            "\(home)/Library/Containers/com.apple.mail/Data/Library/Mail Downloads",
+            "\(home)/Library/Mail Downloads"
+        ]
+        let cutoffSec = Int(Date().timeIntervalSince1970) - max(1, olderThanDays) * 86400
+        var results: [URL] = []
+        var seen = Set<String>()
+
+        for root in roots {
+            var rootSt = stat()
+            guard lstat(root, &rootSt) == 0, (rootSt.st_mode & S_IFMT) == S_IFDIR else { continue }
+            // Stack holds (dirPath, isSubfolderInsideRoot, parentDirMtimeSec)
+            var stack: [(String, Bool, Int)] = [(root, false, rootSt.st_mtimespec.tv_sec)]
+            while !stack.isEmpty {
+                let (current, isSub, dirMtime) = stack.removeLast()
+                guard let dir = opendir(current) else { continue }
+                let fd = dirfd(dir)
+                while let ent = readdir(dir) {
+                    let name = withUnsafePointer(to: &ent.pointee.d_name) { ptr in
+                        ptr.withMemoryRebound(to: CChar.self, capacity: Int(ent.pointee.d_namlen) + 1) { String(cString: $0) }
+                    }
+                    if name == "." || name == ".." || name == ".DS_Store" { continue }
+                    if ent.pointee.d_type == DT_LNK { continue }
+                    var st = stat()
+                    guard fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW) == 0 else { continue }
+                    let modeType = st.st_mode & S_IFMT
+                    if modeType == S_IFLNK { continue }
+                    let fullPath = current + "/" + name
+                    if modeType == S_IFDIR {
+                        stack.append((fullPath, true, st.st_mtimespec.tv_sec))
+                    } else if modeType == S_IFREG {
+                        // Must be strictly older than cutoff, parent subfolder (if any) unmodified since cutoff, and birth == mtime (untouched copy)
+                        guard st.st_mtimespec.tv_sec < cutoffSec else { continue }
+                        if isSub && dirMtime >= cutoffSec { continue }
+                        let birthSec = st.st_birthtimespec.tv_sec
+                        guard birthSec > 0, abs(st.st_mtimespec.tv_sec - birthSec) <= 2 else { continue }
+                        if seen.insert(fullPath).inserted {
+                            results.append(URL(fileURLWithPath: fullPath))
+                        }
+                    }
+                }
+                closedir(dir)
+            }
+        }
+        return results
+    }
+
+    private static func measureDirectoryOlderThan(
+        path: String,
+        olderThanDays: Int,
+        control: FileOperationCancellation
+    ) -> (bytes: Int64, files: Int) {
+        let cutoffSec = Int(Date().timeIntervalSince1970) - max(1, olderThanDays) * 86400
+        var totalBytes: Int64 = 0
+        var totalFiles = 0
+        var seenHardlinks = Set<InodeKey>()
+        var stack: [String] = [path]
+
+        while !stack.isEmpty && !control.isCancelled {
+            let current = stack.removeLast()
+            guard let dir = opendir(current) else { continue }
+            let fd = dirfd(dir)
+            while !control.isCancelled, let ent = readdir(dir) {
+                let name = withUnsafePointer(to: &ent.pointee.d_name) { ptr in
+                    ptr.withMemoryRebound(to: CChar.self, capacity: Int(ent.pointee.d_namlen) + 1) { String(cString: $0) }
+                }
+                if name == "." || name == ".." { continue }
+                if ent.pointee.d_type == DT_LNK { continue }
+                var st = stat()
+                if fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW) != 0 { continue }
+                let modeType = st.st_mode & S_IFMT
+                if modeType == S_IFLNK { continue }
+                if modeType == S_IFDIR {
+                    stack.append(current == "/" ? "/" + name : current + "/" + name)
+                } else if modeType == S_IFREG {
+                    guard st.st_mtimespec.tv_sec < cutoffSec else { continue }
+                    if st.st_nlink > 1 {
+                        let key = InodeKey(dev: st.st_dev, ino: st.st_ino)
+                        if !seenHardlinks.insert(key).inserted { continue }
+                    }
+                    totalBytes += Int64(st.st_blocks) * 512
+                    totalFiles += 1
+                }
+            }
+            closedir(dir)
+        }
+        return (totalBytes, totalFiles)
+    }
+
+    private static func measureFileList(urls: [URL], control: FileOperationCancellation) -> (bytes: Int64, files: Int) {
+        var totalBytes: Int64 = 0
+        var totalFiles = 0
+        for url in urls {
+            if control.isCancelled { break }
+            var st = stat()
+            guard lstat(url.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { continue }
+            totalBytes += Int64(st.st_blocks) * 512
+            totalFiles += 1
+        }
+        return (totalBytes, totalFiles)
     }
 
     // MARK: - Declarative Candidate Builder
@@ -940,7 +1567,7 @@ enum JunkCleanupScanner {
 
         func appendSpec(_ spec: CandidateSpec) {
             let std = URL(fileURLWithPath: spec.path).standardizedFileURL.path
-            let dedupKey = std.lowercased()
+            let dedupKey = (spec.idOverride ?? std).lowercased()
             guard !ignoredPaths.contains(std), !isProtectedPath(std) else { return }
             if !spec.runningGuardTokens.isEmpty,
                let runningName = runningApps.matchingRunningAppDisplayName(forTokens: spec.runningGuardTokens, activeProcessCommands: activeProcessCommands) {
@@ -956,6 +1583,7 @@ enum JunkCleanupScanner {
             ("Google Chrome", L("Chrome 浏览器缓存", "Chrome browser cache"), "Library/Caches/Google/Chrome", ["com.google.chrome", "google chrome"]),
             ("Google Chrome Canary", L("Chrome Canary 缓存", "Chrome Canary cache"), "Library/Caches/Google/Chrome Canary", ["com.google.chrome.canary", "google chrome canary"]),
             ("Arc", L("Arc 浏览器缓存", "Arc browser cache"), "Library/Caches/company.thebrowser.Browser", ["company.thebrowser.browser", "arc"]),
+            ("Dia", L("Dia 浏览器缓存", "Dia browser cache"), "Library/Caches/company.thebrowser.dia", ["company.thebrowser.dia", "dia"]),
             ("Microsoft Edge", L("Edge 浏览器缓存", "Edge browser cache"), "Library/Caches/Microsoft Edge", ["com.microsoft.edgemac", "microsoft edge"]),
             ("Brave Browser", L("Brave 浏览器缓存", "Brave browser cache"), "Library/Caches/BraveSoftware/Brave-Browser", ["com.brave.browser", "brave browser"]),
             ("Firefox", L("Firefox 浏览器缓存", "Firefox browser cache"), "Library/Caches/Firefox", ["org.mozilla.firefox", "firefox"]),
@@ -978,20 +1606,179 @@ enum JunkCleanupScanner {
             ))
         }
 
-        // Browser old framework versions (e.g. Edge/Chrome leftover versions after update)
+        // Chromium-family profile-level deep caches (Code Cache, GPUCache, Dawn/Shader caches, Service Worker CacheStorage — never ScriptCache/Cookies/Bookmarks)
+        let chromiumProfileRoots: [(label: String, relRoot: String, guards: [String], includeChromeModels: Bool)] = [
+            ("Google Chrome", "Library/Application Support/Google/Chrome", ["com.google.chrome", "google chrome"], true),
+            ("Google Chrome Canary", "Library/Application Support/Google/Chrome Canary", ["com.google.chrome.canary", "google chrome canary"], false),
+            ("Arc", "Library/Application Support/Arc/User Data", ["company.thebrowser.browser", "arc"], false),
+            ("Dia", "Library/Application Support/Dia/User Data", ["company.thebrowser.dia", "dia"], false),
+            ("Microsoft Edge", "Library/Application Support/Microsoft Edge", ["com.microsoft.edgemac", "microsoft edge"], false),
+            ("Brave Browser", "Library/Application Support/BraveSoftware/Brave-Browser", ["com.brave.browser", "brave browser"], false),
+            ("Vivaldi", "Library/Application Support/Vivaldi", ["com.vivaldi.vivaldi", "vivaldi"], false),
+            ("BrowserOS", "Library/Application Support/BrowserOS", ["browseros"], false),
+            ("Comet", "Library/Application Support/Comet", ["ai.perplexity.comet", "comet"], false),
+            ("Helium", "Library/Application Support/net.imput.helium", ["net.imput.helium", "helium"], false),
+            ("Yandex Browser", "Library/Application Support/Yandex/YandexBrowser", ["ru.yandex.desktop.yandex-browser", "yandex"], false),
+            ("Ardia", "Library/Application Support/Ardia", ["ardia"], false)
+        ]
+        let chromiumTopLevelCaches: [String] = [
+            "ShaderCache",
+            "GrShaderCache",
+            "GraphiteDawnCache",
+            "GPUPersistentCache",
+            "component_crx_cache",
+            "extensions_crx_cache",
+            "Crashpad/completed"
+        ]
+        let chromiumProfileSubCaches: [String] = [
+            "Application Cache",
+            "Code Cache",
+            "GPUCache",
+            "DawnCache",
+            "DawnGraphiteCache",
+            "DawnWebGPUCache",
+            "GrShaderCache",
+            "GraphiteDawnCache",
+            "Service Worker/CacheStorage"
+        ]
+        for cb in chromiumProfileRoots {
+            let rootPath = "\(home)/\(cb.relRoot)"
+            var rootSt = stat()
+            guard lstat(rootPath, &rootSt) == 0, (rootSt.st_mode & S_IFMT) == S_IFDIR else { continue }
+
+            for topSub in chromiumTopLevelCaches {
+                appendSpec(CandidateSpec(
+                    category: .browserCaches,
+                    name: "\(cb.label) · \(topSub)",
+                    detail: L("浏览器共享着色器/组件缓存（不触碰个人数据）", "Browser shared shader/component cache"),
+                    path: "\(rootPath)/\(topSub)",
+                    safety: .safe,
+                    defaultSelected: true,
+                    emptiesContentsDirectly: false,
+                    minimumBytes: 512 * 1024,
+                    runningGuardTokens: cb.guards
+                ))
+            }
+            if cb.includeChromeModels {
+                for modelDir in ["OptGuideOnDeviceModel", "OptGuideOnDeviceClassifierModel", "optimization_guide_model_store"] {
+                    appendSpec(CandidateSpec(
+                        category: .browserCaches,
+                        name: "Chrome · \(modelDir)",
+                        detail: L("Chrome 端侧 AI 优化模型缓存（按需自动重新下载）", "Chrome on-device AI model cache (re-downloaded on demand)"),
+                        path: "\(rootPath)/\(modelDir)",
+                        safety: .safe,
+                        defaultSelected: true,
+                        emptiesContentsDirectly: false,
+                        minimumBytes: 5 * 1024 * 1024,
+                        runningGuardTokens: cb.guards
+                    ))
+                }
+            }
+            for childName in listImmediateChildNames(at: rootPath) {
+                let isProfileDir = (childName == "Default" || childName == "Guest Profile" || childName == "System Profile" || childName.hasPrefix("Profile "))
+                guard isProfileDir else { continue }
+                let profilePath = "\(rootPath)/\(childName)"
+                for subCache in chromiumProfileSubCaches {
+                    appendSpec(CandidateSpec(
+                        category: .browserCaches,
+                        name: "\(cb.label) (\(childName)) · \(subCache)",
+                        detail: L("浏览器配置深层缓存（不触碰书签、密码、Cookie 与扩展脚本）", "Browser profile deep cache (bookmarks, passwords, cookies & ScriptCache untouched)"),
+                        path: "\(profilePath)/\(subCache)",
+                        safety: .safe,
+                        defaultSelected: true,
+                        emptiesContentsDirectly: false,
+                        minimumBytes: 512 * 1024,
+                        runningGuardTokens: cb.guards
+                    ))
+                }
+            }
+        }
+
+        // Firefox profile cache2 & GoogleUpdater CRX cache
+        let firefoxProfilesRoot = "\(home)/Library/Application Support/Firefox/Profiles"
+        for profName in listImmediateChildNames(at: firefoxProfilesRoot) {
+            appendSpec(CandidateSpec(
+                category: .browserCaches,
+                name: "Firefox (\(profName)) · cache2",
+                detail: L("Firefox 配置深层网页缓存", "Firefox profile web cache"),
+                path: "\(firefoxProfilesRoot)/\(profName)/cache2",
+                safety: .safe,
+                defaultSelected: true,
+                emptiesContentsDirectly: false,
+                minimumBytes: 512 * 1024,
+                runningGuardTokens: ["org.mozilla.firefox", "firefox"]
+            ))
+        }
+        appendSpec(CandidateSpec(
+            category: .browserCaches,
+            name: "GoogleUpdater · crx_cache",
+            detail: L("Google 更新组件下载缓存", "GoogleUpdater CRX download cache"),
+            path: "\(home)/Library/Application Support/Google/GoogleUpdater/crx_cache",
+            safety: .safe,
+            defaultSelected: true,
+            emptiesContentsDirectly: false,
+            minimumBytes: 512 * 1024,
+            runningGuardTokens: ["com.google.chrome", "google chrome"]
+        ))
+        appendSpec(CandidateSpec(
+            category: .browserCaches,
+            name: "EdgeUpdater · crx_cache",
+            detail: L("Edge 更新组件下载缓存", "EdgeUpdater CRX download cache"),
+            path: "\(home)/Library/Application Support/Microsoft/EdgeUpdater/crx_cache",
+            safety: .safe,
+            defaultSelected: true,
+            emptiesContentsDirectly: false,
+            minimumBytes: 512 * 1024,
+            runningGuardTokens: ["com.microsoft.edgemac", "microsoft edge"]
+        ))
+        let zenProfilesRoot = "\(home)/Library/Application Support/zen/Profiles"
+        for profName in listImmediateChildNames(at: zenProfilesRoot) {
+            appendSpec(CandidateSpec(
+                category: .browserCaches,
+                name: "Zen Browser (\(profName)) · cache2",
+                detail: L("Zen 浏览器配置深层网页缓存", "Zen Browser profile web cache"),
+                path: "\(zenProfilesRoot)/\(profName)/cache2",
+                safety: .safe,
+                defaultSelected: true,
+                emptiesContentsDirectly: false,
+                minimumBytes: 512 * 1024,
+                runningGuardTokens: ["app.zen-browser.zen", "zen"]
+            ))
+        }
+
+        // Browser old framework versions (keep Current AND any staged version newer than Current)
         let browserFrameworks: [(appName: String, fwPath: String, guards: [String])] = [
             ("Microsoft Edge", "/Applications/Microsoft Edge.app/Contents/Frameworks/Microsoft Edge Framework.framework/Versions", ["com.microsoft.edgemac", "microsoft edge"]),
-            ("Google Chrome", "/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Versions", ["com.google.chrome", "google chrome"])
+            ("Google Chrome", "/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Versions", ["com.google.chrome", "google chrome"]),
+            ("Brave Browser", "/Applications/Brave Browser.app/Contents/Frameworks/Brave Browser Framework.framework/Versions", ["com.brave.browser", "brave browser"])
         ]
         for bf in browserFrameworks {
             let currentLink = "\(bf.fwPath)/Current"
             guard let resolvedCurrent = try? FileManager.default.destinationOfSymbolicLink(atPath: currentLink) else { continue }
             let currentVersionName = (resolvedCurrent as NSString).lastPathComponent
-            for verName in listImmediateChildNames(at: bf.fwPath) where verName != "Current" && verName != currentVersionName {
+            let currentPath = "\(bf.fwPath)/\(currentVersionName)"
+            var currentSt = stat()
+            guard lstat(currentPath, &currentSt) == 0, (currentSt.st_mode & S_IFMT) == S_IFDIR else { continue }
+            let currentMtime = currentSt.st_mtimespec.tv_sec
+
+            // Identify any staged auto-update version newer than Current so it is preserved
+            var newestStagedName: String?
+            var newestMtime = currentMtime
+            let entries = listImmediateChildEntries(at: bf.fwPath)
+            for entry in entries where entry.isDirectory && !entry.isSymlink && entry.name != "Current" {
+                if entry.mtimeSec > newestMtime {
+                    newestMtime = entry.mtimeSec
+                    newestStagedName = entry.name
+                }
+            }
+
+            for entry in entries where entry.isDirectory && !entry.isSymlink {
+                let verName = entry.name
+                if verName == "Current" || verName == currentVersionName || verName == newestStagedName { continue }
                 appendSpec(CandidateSpec(
                     category: .browserCaches,
                     name: "\(bf.appName) \(L("旧版本", "Old Version")) \(verName)",
-                    detail: L("浏览器更新后残留的旧版本框架目录", "Leftover old browser framework version"),
+                    detail: L("浏览器更新后残留的旧版本框架目录（已保留当前与待生效版本）", "Leftover old browser framework version (active & staged kept)"),
                     path: "\(bf.fwPath)/\(verName)",
                     safety: .review,
                     defaultSelected: false,
@@ -1023,13 +1810,12 @@ enum JunkCleanupScanner {
             // Homebrew
             ("Homebrew Cache", L("Homebrew 下载安装包缓存（清理后重装需重新下载）", "Homebrew downloaded bottle cache"), "Library/Caches/Homebrew", .safe, false, ["brew"]),
 
-            // Node / Frontend
+            // Node / Frontend (pnpm/dlx is protected and handled separately below)
             ("npm Cache", L("npm 包下载缓存（清理后离线安装需重新拉取）", "npm package download cache"), ".npm/_cacache", .safe, false, []),
             ("npm Prebuilds", L("npm 预编译二进制缓存", "npm prebuilt binaries cache"), ".npm/_prebuilds", .safe, true, []),
             ("npm Logs", L("npm 调试日志", "npm debug logs"), ".npm/_logs", .safe, true, []),
             ("tnpm Cache", L("tnpm 包下载缓存", "tnpm package cache"), ".tnpm/_cacache", .safe, true, []),
             ("tnpm Logs", L("tnpm 调试日志", "tnpm debug logs"), ".tnpm/_logs", .safe, true, []),
-            ("pnpm Store Cache", L("pnpm 缓存目录", "pnpm cache directory"), "Library/Caches/pnpm", .safe, true, []),
             ("Corepack Cache", L("Node Corepack 缓存", "Node Corepack cache"), "Library/Caches/node/corepack", .safe, true, []),
             ("Corepack ~/.cache", L("Node Corepack ~/.cache 缓存", "Node Corepack ~/.cache"), ".cache/node/corepack", .safe, true, []),
             ("Yarn Cache", L("Yarn 包缓存", "Yarn package cache"), "Library/Caches/Yarn", .safe, true, []),
@@ -1116,6 +1902,22 @@ enum JunkCleanupScanner {
             ))
         }
 
+        // pnpm cache subdirectories (explicitly skip `dlx` so globally invoked pnpm dlx packages stay intact)
+        let pnpmCachesDir = "\(home)/Library/Caches/pnpm"
+        for childName in listImmediateChildNames(at: pnpmCachesDir) where childName.lowercased() != "dlx" {
+            appendSpec(CandidateSpec(
+                category: .developerCaches,
+                name: "pnpm Cache · \(childName)",
+                detail: L("pnpm 缓存子目录（已保护 pnpm/dlx）", "pnpm cache subdir (pnpm/dlx protected)"),
+                path: "\(pnpmCachesDir)/\(childName)",
+                safety: .safe,
+                defaultSelected: true,
+                emptiesContentsDirectly: false,
+                minimumBytes: 128 * 1024,
+                runningGuardTokens: ["pnpm"]
+            ))
+        }
+
         // PyInstaller bincache* directories
         let pyinstallerDir = "\(home)/Library/Application Support/pyinstaller"
         for childName in listImmediateChildNames(at: pyinstallerDir) where childName.hasPrefix("bincache") {
@@ -1129,6 +1931,204 @@ enum JunkCleanupScanner {
                 emptiesContentsDirectly: false,
                 minimumBytes: 128 * 1024,
                 runningGuardTokens: []
+            ))
+        }
+
+        // Additional P2 Developer Tools, API/DB GUI Tools & Virtualization (Mole dev.sh parity)
+        let extraDevTargets: [(name: String, detail: String, relPath: String, safety: JunkSafetyLevel, defaultSelected: Bool, guards: [String])] = [
+            ("Go Module Cache (GOMODCACHE)", L("Go 模块下载缓存（清理后拉取依赖需重新下载）", "Go module download cache"), "go/pkg/mod/cache/download", .review, false, ["go"]),
+            ("Deno Cache", L("Deno 模块与编译缓存", "Deno module & compile cache"), "Library/Caches/deno", .safe, false, ["deno"]),
+            ("Clang Module Cache", L("Xcode/Clang 模块预编译缓存", "Clang module precompiled cache"), "Library/Developer/Xcode/DerivedData/ModuleCache.noindex", .safe, true, ["com.apple.dt.xcode", "xcode", "clang", "clangd"]),
+            ("Xcode Documentation Cache", L("Xcode 文档索引缓存", "Xcode documentation cache"), "Library/Developer/Xcode/DocumentationCache", .safe, true, ["com.apple.dt.xcode", "xcode"]),
+            ("Tart VM Cache", L("Tart 虚拟机镜像缓存", "Tart VM image cache"), ".tart/cache", .review, false, ["tart"]),
+            ("Micromamba Cache", L("Micromamba 缓存目录", "Micromamba cache"), "Library/Caches/mamba", .safe, false, ["micromamba", "mamba"]),
+            ("Sublime Text Cache", L("Sublime Text 索引缓存", "Sublime Text cache"), "Library/Caches/com.sublimetext.4", .safe, true, ["com.sublimetext.4", "sublime text"]),
+            ("Zed Editor Cache", L("Zed 编辑器缓存", "Zed editor cache"), "Library/Caches/dev.zed.Zed", .safe, true, ["dev.zed.zed", "zed"]),
+            ("Insomnia Cache", L("Insomnia API 工具缓存", "Insomnia cache"), "Library/Application Support/Insomnia/Cache", .safe, true, ["com.insomnia.app", "insomnia"]),
+            ("Insomnia Code Cache", L("Insomnia 代码缓存", "Insomnia code cache"), "Library/Application Support/Insomnia/Code Cache", .safe, true, ["com.insomnia.app", "insomnia"]),
+            ("TablePlus Cache", L("TablePlus 数据库工具缓存", "TablePlus cache"), "Library/Caches/com.tinyapp.TablePlus", .safe, true, ["com.tinyapp.tableplus", "tableplus"]),
+            ("Charles Proxy Cache", L("Charles 抓包工具缓存", "Charles cache"), "Library/Caches/com.xk72.charles", .safe, true, ["com.xk72.charles", "charles"]),
+            ("Proxyman Cache", L("Proxyman 抓包工具缓存", "Proxyman cache"), "Library/Caches/com.proxyman.NSProxy", .safe, true, ["com.proxyman.nsproxy", "proxyman"]),
+            ("Sequel Ace Cache", L("Sequel Ace 数据库缓存", "Sequel Ace cache"), "Library/Containers/com.sequel-ace.sequel-ace/Data/Library/Caches", .safe, true, ["com.sequel-ace.sequel-ace", "sequel ace"]),
+            ("pre-commit Cache", L("pre-commit Git 钩子环境缓存", "pre-commit hook cache"), ".cache/pre-commit", .review, false, []),
+            ("oh-my-zsh Cache", L("oh-my-zsh 补全与插件缓存", "oh-my-zsh cache"), ".oh-my-zsh/cache", .safe, true, []),
+            ("curl Cache", L("curl 下载缓存", "curl cache"), ".cache/curl", .safe, true, []),
+            ("Hex Cache (Elixir)", L("Elixir Hex 包缓存", "Elixir Hex package cache"), ".hex/cache", .safe, true, []),
+            ("opam Download Cache", L("OCaml opam 下载缓存", "OCaml opam download cache"), ".opam/download-cache", .safe, true, []),
+            ("CPAN Sources Cache", L("Perl CPAN 源码缓存", "Perl CPAN sources cache"), ".cpan/sources", .safe, true, []),
+            ("Arduino Staging Cache", L("Arduino IDE 下载暂存包", "Arduino staging packages"), "Library/Arduino15/staging", .safe, true, ["arduino"]),
+            ("SentryCrash Cache", L("Sentry 崩溃临时缓存", "SentryCrash cache"), "Library/Caches/SentryCrash", .safe, true, []),
+            ("KSCrash Cache", L("KSCrash 崩溃临时缓存", "KSCrash cache"), "Library/Caches/KSCrash", .safe, true, [])
+        ]
+        for d in extraDevTargets {
+            appendSpec(CandidateSpec(
+                category: .developerCaches,
+                name: d.name,
+                detail: d.detail,
+                path: "\(home)/\(d.relPath)",
+                safety: d.safety,
+                defaultSelected: d.defaultSelected,
+                emptiesContentsDirectly: false,
+                minimumBytes: 128 * 1024,
+                runningGuardTokens: d.guards
+            ))
+        }
+
+        // Postman partition caches
+        let postmanPartitions = "\(home)/Library/Application Support/Postman/Partitions"
+        for partName in listImmediateChildNames(at: postmanPartitions) {
+            for sub in ["Cache", "Code Cache", "GPUCache"] {
+                appendSpec(CandidateSpec(
+                    category: .developerCaches,
+                    name: "Postman (\(partName)) · \(sub)",
+                    detail: L("Postman 分区缓存", "Postman partition cache"),
+                    path: "\(postmanPartitions)/\(partName)/\(sub)",
+                    safety: .safe,
+                    defaultSelected: true,
+                    emptiesContentsDirectly: false,
+                    minimumBytes: 256 * 1024,
+                    runningGuardTokens: ["com.postmanlabs.mac", "postman"]
+                ))
+            }
+        }
+
+        // JetBrains Toolbox old IDE versions (keep newest per IDE channel)
+        let jbToolboxApps = "\(home)/Library/Application Support/JetBrains/Toolbox/apps"
+        for ideName in listImmediateChildNames(at: jbToolboxApps) {
+            let idePath = "\(jbToolboxApps)/\(ideName)"
+            for chName in listImmediateChildNames(at: idePath) where chName.hasPrefix("ch-") {
+                let chPath = "\(idePath)/\(chName)"
+                for oldVerPath in findStaleVersionedReleases(versionsDir: chPath, activeSymlink: nil) {
+                    let verName = (oldVerPath as NSString).lastPathComponent
+                    appendSpec(CandidateSpec(
+                        category: .developerCaches,
+                        name: "JetBrains \(ideName) \(L("旧版本", "Old Version")) \(verName)",
+                        detail: L("JetBrains Toolbox 保留的旧版 IDE（已保留最新版）", "Old JetBrains Toolbox IDE version (latest kept)"),
+                        path: oldVerPath,
+                        safety: .review,
+                        defaultSelected: false,
+                        emptiesContentsDirectly: false,
+                        minimumBytes: 50 * 1024 * 1024,
+                        runningGuardTokens: ["com.jetbrains.toolbox", ideName.lowercased()]
+                    ))
+                }
+            }
+        }
+
+        // Homebrew service logs (7-day retention) & CLI cleanup tasks (review-only, unchecked)
+        for brewPrefix in ["/opt/homebrew", "/usr/local"] {
+            let brewLogDir = "\(brewPrefix)/var/log"
+            var st = stat()
+            if lstat(brewLogDir, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR {
+                appendSpec(CandidateSpec(
+                    category: .systemLogs,
+                    name: "Homebrew Service Logs (\(brewPrefix))",
+                    detail: L("Homebrew 服务日志（仅清理 \(logRetentionDays) 天前旧日志）", "Homebrew service logs (only older than \(logRetentionDays)d)"),
+                    path: brewLogDir,
+                    safety: .safe,
+                    defaultSelected: true,
+                    emptiesContentsDirectly: false,
+                    minimumBytes: 128 * 1024,
+                    runningGuardTokens: [],
+                    olderThanDays: logRetentionDays
+                ))
+            }
+        }
+        if let brewBin = resolveCLIBinary("brew") {
+            appendSpec(CandidateSpec(
+                category: .developerCaches,
+                name: L("Homebrew 深度清理 (brew cleanup & autoremove)", "Homebrew Deep Clean (brew cleanup & autoremove)"),
+                detail: L("通过 brew CLI 清理 30 天以上旧版本公式与孤立依赖", "Runs brew cleanup --prune=30 & brew autoremove"),
+                path: brewBin,
+                safety: .review,
+                defaultSelected: false,
+                emptiesContentsDirectly: false,
+                minimumBytes: 0,
+                runningGuardTokens: ["brew"],
+                tagText: "CLI",
+                tagStyle: .info,
+                cleanupStrategyOverride: .runCLICleanup(tool: .homebrewCleanup),
+                idOverride: "cli::homebrew-cleanup"
+            ))
+        }
+        if let dockerBin = resolveCLIBinary("docker") {
+            appendSpec(CandidateSpec(
+                category: .developerCaches,
+                name: L("Docker 构建缓存清理 (>7 天)", "Docker Build Cache Prune (>7d)"),
+                detail: L("运行 docker builder prune --filter until=168h（仅限本地 Docker context）", "Runs docker builder prune --filter until=168h (local context only)"),
+                path: dockerBin,
+                safety: .review,
+                defaultSelected: false,
+                emptiesContentsDirectly: false,
+                minimumBytes: 0,
+                runningGuardTokens: [],
+                tagText: "CLI",
+                tagStyle: .info,
+                cleanupStrategyOverride: .runCLICleanup(tool: .dockerBuilderPrune),
+                idOverride: "cli::docker-builder-prune"
+            ))
+            appendSpec(CandidateSpec(
+                category: .developerCaches,
+                name: L("Docker 悬空镜像清理 (image prune)", "Docker Dangling Images Prune"),
+                detail: L("运行 docker image prune -f 清理无标签悬空镜像（仅限本地 Docker context）", "Runs docker image prune -f for dangling images (local context only)"),
+                path: dockerBin,
+                safety: .review,
+                defaultSelected: false,
+                emptiesContentsDirectly: false,
+                minimumBytes: 0,
+                runningGuardTokens: [],
+                tagText: "CLI",
+                tagStyle: .info,
+                cleanupStrategyOverride: .runCLICleanup(tool: .dockerImagePrune),
+                idOverride: "cli::docker-image-prune"
+            ))
+        }
+        if let condaBin = resolveCLIBinary("conda") {
+            appendSpec(CandidateSpec(
+                category: .developerCaches,
+                name: L("Conda 索引与压缩包清理 (conda clean)", "Conda Cache Clean (conda clean)"),
+                detail: L("运行 conda clean --yes --index-cache --tarballs --logfiles（不触碰虚拟环境）", "Runs conda clean --index-cache --tarballs --logfiles"),
+                path: condaBin,
+                safety: .review,
+                defaultSelected: false,
+                emptiesContentsDirectly: false,
+                minimumBytes: 0,
+                runningGuardTokens: ["conda"],
+                tagText: "CLI",
+                tagStyle: .info,
+                cleanupStrategyOverride: .runCLICleanup(tool: .condaClean)
+            ))
+        }
+        if let mmBin = resolveCLIBinary("micromamba") {
+            appendSpec(CandidateSpec(
+                category: .developerCaches,
+                name: L("Micromamba 索引与压缩包清理", "Micromamba Cache Clean"),
+                detail: L("运行 micromamba clean --yes --index-cache --tarballs", "Runs micromamba clean --index-cache --tarballs"),
+                path: mmBin,
+                safety: .review,
+                defaultSelected: false,
+                emptiesContentsDirectly: false,
+                minimumBytes: 0,
+                runningGuardTokens: ["micromamba", "mamba"],
+                tagText: "CLI",
+                tagStyle: .info,
+                cleanupStrategyOverride: .runCLICleanup(tool: .micromambaClean)
+            ))
+        }
+        if let pnpmBin = resolveCLIBinary("pnpm") {
+            appendSpec(CandidateSpec(
+                category: .developerCaches,
+                name: L("pnpm 存储修剪 (pnpm store prune)", "pnpm Store Prune"),
+                detail: L("运行 pnpm store prune 清理未被引用的全局包硬链接", "Runs pnpm store prune to remove unreferenced packages"),
+                path: pnpmBin,
+                safety: .review,
+                defaultSelected: false,
+                emptiesContentsDirectly: false,
+                minimumBytes: 0,
+                runningGuardTokens: ["pnpm"],
+                tagText: "CLI",
+                tagStyle: .info,
+                cleanupStrategyOverride: .runCLICleanup(tool: .pnpmStorePrune)
             ))
         }
 
@@ -1156,7 +2156,19 @@ enum JunkCleanupScanner {
             ("Windsurf Cache", L("Windsurf 编辑器缓存", "Windsurf editor cache"), "Library/Application Support/Windsurf/Cache", ["windsurf"]),
             ("Windsurf Code Cache", L("Windsurf 代码缓存", "Windsurf code cache"), "Library/Application Support/Windsurf/Code Cache", ["windsurf"]),
             ("ChatGPT Cache", L("ChatGPT 客户端缓存", "ChatGPT desktop cache"), "Library/Caches/com.openai.chat", ["com.openai.chat", "chatgpt"]),
-            ("Claude Desktop Cache", L("Claude 客户端缓存", "Claude desktop cache"), "Library/Caches/com.anthropic.claudefordesktop", ["com.anthropic.claudefordesktop", "claude"])
+            ("Claude Desktop Cache", L("Claude 客户端缓存", "Claude desktop cache"), "Library/Caches/com.anthropic.claudefordesktop", ["com.anthropic.claudefordesktop", "claude"]),
+            ("Codex Desktop Staging", L("Codex 桌面端更新暂存", "Codex Desktop staging"), "Library/Application Support/Codex/staging", ["codex"]),
+            ("Codex Daemon Releases", L("Codex 后台服务旧版本缓存", "Codex daemon releases"), "Library/Application Support/Codex/daemon-releases", ["codex"]),
+            ("Codex Crashpad Pending", L("Codex 崩溃转储缓存", "Codex crashpad pending"), "Library/Application Support/Codex/Crashpad/pending", ["codex"]),
+            ("Codex Marketplace Staging", L("Codex 插件市场暂存", "Codex marketplace staging"), "Library/Application Support/Codex/marketplace-staging", ["codex"]),
+            ("Antigravity Cache", L("Antigravity 桌面缓存", "Antigravity cache"), "Library/Application Support/Antigravity/Cache", ["antigravity"]),
+            ("Antigravity Code Cache", L("Antigravity 代码缓存", "Antigravity code cache"), "Library/Application Support/Antigravity/Code Cache", ["antigravity"]),
+            ("Antigravity CachedData", L("Antigravity 字节码缓存", "Antigravity cached data"), "Library/Application Support/Antigravity/CachedData", ["antigravity"]),
+            ("Antigravity GPUCache", L("Antigravity GPU 缓存", "Antigravity GPU cache"), "Library/Application Support/Antigravity/GPUCache", ["antigravity"]),
+            ("t3code Cache", L("t3code 桌面端缓存", "t3code cache"), "Library/Application Support/t3code/Cache", ["t3code"]),
+            ("t3code Code Cache", L("t3code 代码缓存", "t3code code cache"), "Library/Application Support/t3code/Code Cache", ["t3code"]),
+            ("Chrome DevTools MCP Cache", L("Chrome DevTools MCP 缓存", "Chrome DevTools MCP cache"), "Library/Caches/chrome-devtools-mcp", ["chrome-devtools-mcp"]),
+            ("Playwright MCP Cache", L("Playwright MCP 缓存", "Playwright MCP cache"), "Library/Caches/ms-playwright-mcp", ["playwright-mcp"])
         ]
         for ai in aiTargets {
             appendSpec(CandidateSpec(
@@ -1172,9 +2184,24 @@ enum JunkCleanupScanner {
             ))
         }
 
+        // Codex Desktop logs (7-day retention)
+        appendSpec(CandidateSpec(
+            category: .systemLogs,
+            name: "Codex Desktop Logs",
+            detail: L("Codex 桌面端日志（仅清理 \(logRetentionDays) 天前旧日志）", "Codex Desktop logs (only older than \(logRetentionDays)d)"),
+            path: "\(home)/Library/Logs/com.openai.codex",
+            safety: .safe,
+            defaultSelected: true,
+            emptiesContentsDirectly: false,
+            minimumBytes: 128 * 1024,
+            runningGuardTokens: ["codex"],
+            olderThanDays: logRetentionDays
+        ))
+
         // Old versioned AI CLI binaries (keep active symlink target + newest 1 version)
         let versionedAICLIs: [(label: String, versionsDir: String, activeSymlink: String?, guards: [String])] = [
             ("Claude CLI", "\(home)/.local/share/claude/versions", "\(home)/.local/bin/claude", ["claude"]),
+            ("Claude Desktop Bundled CLI", "\(home)/Library/Application Support/Claude/claude-code", nil, ["com.anthropic.claudefordesktop", "claude"]),
             ("Cursor Agent CLI", "\(home)/.local/share/cursor-agent/versions", "\(home)/.local/bin/cursor-agent", ["cursor-agent", "cursor"]),
             ("Cursor Worker Agent CLI", "\(home)/Library/Application Support/Cursor/User/globalStorage/anysphere.cursor-agent-worker/agent-cli/.local/share/cursor-agent/versions", nil, ["cursor-agent", "cursor"]),
             ("GitHub Copilot CLI", "\(home)/.copilot/pkg/universal", "\(home)/.local/bin/copilot", ["copilot"])
@@ -1265,7 +2292,9 @@ enum JunkCleanupScanner {
             ("MLX Cache", L("本地 Apple MLX 模型缓存", "Local Apple MLX model cache"), ".cache/mlx", [], .none, 10 * 1024 * 1024),
             ("iOS Simulator Devices", L("Xcode iOS 模拟器设备数据（展开可按机型与系统版本勾选）", "Xcode iOS Simulator devices (expand per device)"), "Library/Developer/CoreSimulator/Devices", ["com.apple.iphonesimulator", "simulator"], .iosSimulator, 50 * 1024 * 1024),
             ("iPhone Software Updates", L("历史下载的 iOS 固件包（.ipsw，升级完成后可清理）", "Cached iOS IPSW firmware updates"), "Library/iTunes/iPhone Software Updates", [], .none, 50 * 1024 * 1024),
-            ("iPad Software Updates", L("历史下载的 iPadOS 固件包（.ipsw，升级完成后可清理）", "Cached iPadOS IPSW firmware updates"), "Library/iTunes/iPad Software Updates", [], .none, 50 * 1024 * 1024)
+            ("iPad Software Updates", L("历史下载的 iPadOS 固件包（.ipsw，升级完成后可清理）", "Cached iPadOS IPSW firmware updates"), "Library/iTunes/iPad Software Updates", [], .none, 50 * 1024 * 1024),
+            ("iPod Software Updates", L("历史下载的 iPod 固件包（.ipsw）", "Cached iPod IPSW firmware updates"), "Library/iTunes/iPod Software Updates", [], .none, 20 * 1024 * 1024),
+            ("Apple TV Software Updates", L("历史下载的 tvOS 固件包（.ipsw）", "Cached Apple TV IPSW firmware updates"), "Library/iTunes/Apple TV Software Updates", [], .none, 20 * 1024 * 1024)
         ]
         for lg in largeTargets {
             appendSpec(CandidateSpec(
@@ -1282,13 +2311,75 @@ enum JunkCleanupScanner {
             ))
         }
 
-        // Additional user-space Virtualization & Office caches (Mole Virtualization / Cloud & Office parity)
+        // Apple Configurator 2 cached firmware (.ipsw) under Group Containers
+        let cfgGroupRoot = "\(home)/Library/Group Containers"
+        for gName in listImmediateChildNames(at: cfgGroupRoot) where gName.hasSuffix(".group.com.apple.configurator") {
+            appendSpec(CandidateSpec(
+                category: .largeCaches,
+                name: "Apple Configurator 2 Firmware",
+                detail: L("Apple Configurator 2 缓存的固件包（.ipsw）", "Apple Configurator 2 cached IPSW firmware"),
+                path: "\(cfgGroupRoot)/\(gName)/Library/Caches/Firmware",
+                safety: .review,
+                defaultSelected: false,
+                emptiesContentsDirectly: false,
+                minimumBytes: 20 * 1024 * 1024,
+                runningGuardTokens: ["com.apple.configurator.ui", "apple configurator"]
+            ))
+        }
+
+        // Additional user-space Virtualization, Cloud Storage, Office & High-Frequency GUI App caches (Mole parity)
         let extraSafeCaches: [(category: JunkCategory, name: String, detail: String, relPath: String, guards: [String])] = [
+            // Virtualization
             (.developerCaches, "OrbStack Cache", L("OrbStack 容器与虚拟机缓存", "OrbStack container & VM cache"), "Library/Caches/dev.kdrag0n.MacVirt", ["orbstack", "dev.kdrag0n.macvirt"]),
             (.developerCaches, "UTM Cache", L("UTM 虚拟机临时缓存", "UTM VM cache"), "Library/Caches/com.utmapp.UTM", ["utm", "com.utmapp.utm"]),
+            (.developerCaches, "UTM Container Cache", L("UTM 沙盒容器缓存", "UTM container cache"), "Library/Containers/com.utmapp.UTM/Data/Library/Caches", ["utm", "com.utmapp.utm"]),
+            (.developerCaches, "UTM Container Temp", L("UTM 沙盒临时目录", "UTM container temp"), "Library/Containers/com.utmapp.UTM/Data/tmp", ["utm", "com.utmapp.utm"]),
+            (.developerCaches, "VMware Fusion Cache", L("VMware Fusion 缓存", "VMware Fusion cache"), "Library/Caches/com.vmware.fusion", ["com.vmware.fusion", "vmware fusion"]),
+            (.developerCaches, "VirtualBox Cache", L("VirtualBox 临时缓存", "VirtualBox cache"), "VirtualBox VMs/.cache", ["org.virtualbox.app.virtualbox", "virtualbox"]),
+            (.developerCaches, "Lima Download Cache", L("Lima 镜像下载缓存", "Lima image download cache"), "Library/Caches/lima/download/by-url-sha256", ["limactl", "lima"]),
+            (.developerCaches, "Vagrant Temp", L("Vagrant 临时目录", "Vagrant temp files"), ".vagrant.d/tmp", ["vagrant"]),
+
+            // Cloud Storage (caches only, never sync roots)
+            (.appCaches, "Dropbox Cache", L("Dropbox 客户端缓存（不触碰同步文件）", "Dropbox client cache (synced files untouched)"), "Library/Caches/com.getdropbox.dropbox", ["com.getdropbox.dropbox", "dropbox"]),
+            (.appCaches, "Google Drive Cache", L("Google Drive 客户端缓存（不触碰同步文件）", "Google Drive client cache"), "Library/Caches/com.google.GoogleDrive", ["com.google.drivefs", "google drive"]),
+            (.appCaches, "OneDrive Cache", L("OneDrive 客户端缓存（不触碰同步文件）", "OneDrive client cache"), "Library/Caches/com.microsoft.OneDrive", ["com.microsoft.onedrive", "onedrive"]),
+            (.appCaches, "Baidu Netdisk Cache", L("百度网盘客户端缓存", "Baidu Netdisk cache"), "Library/Caches/com.baidu.netdisk", ["com.baidu.netdisk", "baidunetdisk"]),
+            (.appCaches, "Baidu Netdisk JS Cache", L("百度网盘沙盒 JS 代码缓存", "Baidu Netdisk sandbox JS cache"), "Library/Containers/com.baidu.netdisk/Data/Library/Application Support/baidunetdisk/Code Cache/js", ["com.baidu.netdisk", "baidunetdisk"]),
+            (.appCaches, "Baidu Netdisk WASM Cache", L("百度网盘沙盒 WASM 代码缓存", "Baidu Netdisk sandbox WASM cache"), "Library/Containers/com.baidu.netdisk/Data/Library/Application Support/baidunetdisk/Code Cache/wasm", ["com.baidu.netdisk", "baidunetdisk"]),
+            (.appCaches, "Alibaba Cloud Disk Cache", L("阿里云盘客户端缓存", "Alibaba Cloud Disk cache"), "Library/Caches/com.alibaba.teambitiondisk", ["com.alibaba.teambitiondisk", "alipan"]),
+            (.appCaches, "Box Desktop Cache", L("Box 客户端缓存", "Box desktop cache"), "Library/Caches/com.box.desktop", ["com.box.desktop", "box"]),
+
+            // Office & Mail clients
             (.appCaches, "Microsoft Word Cache", L("Office Word 临时缓存", "Microsoft Word cache"), "Library/Containers/com.microsoft.Word/Data/Library/Caches", ["com.microsoft.word", "microsoft word"]),
+            (.appCaches, "Microsoft Word Temp", L("Office Word 临时文件", "Microsoft Word temp"), "Library/Containers/com.microsoft.Word/Data/tmp", ["com.microsoft.word", "microsoft word"]),
             (.appCaches, "Microsoft Excel Cache", L("Office Excel 临时缓存", "Microsoft Excel cache"), "Library/Containers/com.microsoft.Excel/Data/Library/Caches", ["com.microsoft.excel", "microsoft excel"]),
-            (.appCaches, "Microsoft PowerPoint Cache", L("Office PowerPoint 临时缓存", "Microsoft PowerPoint cache"), "Library/Containers/com.microsoft.Powerpoint/Data/Library/Caches", ["com.microsoft.powerpoint", "microsoft powerpoint"])
+            (.appCaches, "Microsoft Excel Temp", L("Office Excel 临时文件", "Microsoft Excel temp"), "Library/Containers/com.microsoft.Excel/Data/tmp", ["com.microsoft.excel", "microsoft excel"]),
+            (.appCaches, "Microsoft PowerPoint Cache", L("Office PowerPoint 临时缓存", "Microsoft PowerPoint cache"), "Library/Containers/com.microsoft.Powerpoint/Data/Library/Caches", ["com.microsoft.powerpoint", "microsoft powerpoint"]),
+            (.appCaches, "Microsoft PowerPoint Temp", L("Office PowerPoint 临时文件", "Microsoft PowerPoint temp"), "Library/Containers/com.microsoft.Powerpoint/Data/tmp", ["com.microsoft.powerpoint", "microsoft powerpoint"]),
+            (.appCaches, "Microsoft Outlook Cache", L("Office Outlook 临时缓存", "Microsoft Outlook cache"), "Library/Caches/com.microsoft.Outlook", ["com.microsoft.outlook", "microsoft outlook"]),
+            (.appCaches, "WPS Office Cache", L("WPS Office 客户端缓存", "WPS Office cache"), "Library/Caches/com.kingsoft.wpsoffice.mac", ["com.kingsoft.wpsoffice.mac", "wpsoffice"]),
+            (.appCaches, "Thunderbird Cache", L("Thunderbird 邮件客户端缓存", "Thunderbird mail cache"), "Library/Caches/org.mozilla.thunderbird", ["org.mozilla.thunderbird", "thunderbird"]),
+            (.appCaches, "Apple Mail Cache", L("Apple 邮件应用缓存（不触碰邮件数据）", "Apple Mail cache (mailbox untouched)"), "Library/Caches/com.apple.mail", ["com.apple.mail", "mail"]),
+
+            // High-Frequency GUI Apps (Design, Media, Productivity, Gaming, Remote)
+            (.appCaches, "Figma Desktop Cache", L("Figma 桌面端缓存", "Figma Desktop cache"), "Library/Caches/com.figma.Desktop", ["com.figma.desktop", "figma"]),
+            (.appCaches, "Figma Agent Cache", L("Figma 字体代理缓存", "Figma agent cache"), "Library/Caches/com.figma.agent", ["com.figma.agent", "figma"]),
+            (.appCaches, "Feishu / LarkShell Cache", L("飞书桌面端磁盘缓存", "Feishu/Lark disk cache"), "Library/Caches/LarkShell", ["com.electron.lark", "com.bytedance.macos.feishu", "feishu", "lark"]),
+            (.appCaches, "JianyingPro Cache", L("剪映专业版临时渲染缓存（不触碰工程文件）", "JianyingPro temp render cache"), "Movies/JianyingPro/User Data/Cache", ["com.lemon.lvpro", "jianyingpro"]),
+            (.appCaches, "Blender Cache", L("Blender 渲染与着色器缓存", "Blender cache"), "Library/Caches/Blender", ["org.blenderfoundation.blender", "blender"]),
+            (.appCaches, "DaVinci Resolve Cache", L("DaVinci Resolve 临时缓存", "DaVinci Resolve cache"), "Library/Caches/com.blackmagic-design.DaVinciResolve", ["com.blackmagic-design.davinciresolve", "davinci resolve"]),
+            (.appCaches, "Adobe Cache", L("Adobe 应用通用缓存", "Adobe common cache"), "Library/Caches/Adobe", ["adobe"]),
+            (.appCaches, "IINA Cache", L("IINA 播放器缓存", "IINA media cache"), "Library/Caches/com.colliderli.iina", ["com.colliderli.iina", "iina"]),
+            (.appCaches, "VLC Cache", L("VLC 播放器缓存", "VLC media cache"), "Library/Caches/org.videolan.vlc", ["org.videolan.vlc", "vlc"]),
+            (.appCaches, "Steam HTTP Cache", L("Steam 商店网页缓存（不触碰游戏库）", "Steam web cache (games untouched)"), "Library/Application Support/Steam/appcache/httpcache", ["com.valvesoftware.steam", "steam"]),
+            (.appCaches, "Epic Games Cache", L("Epic Games 启动器缓存", "Epic Games Launcher cache"), "Library/Caches/com.epicgames.EpicGamesLauncher", ["com.epicgames.epicgameslauncher", "epicgameslauncher"]),
+            (.appCaches, "Battle.net Cache", L("暴雪战网客户端缓存", "Battle.net client cache"), "Library/Caches/net.battle.app", ["net.battle.app", "battle.net"]),
+            (.appCaches, "CleanShot X Cache", L("CleanShot X 临时缓存", "CleanShot X cache"), "Library/Caches/pl.maketheweb.cleanshotx", ["pl.maketheweb.cleanshotx", "cleanshot"]),
+            (.appCaches, "Raycast Cache", L("Raycast 扩展与图标缓存", "Raycast cache"), "Library/Caches/com.raycast.macos", ["com.raycast.macos", "raycast"]),
+            (.appCaches, "Alfred Cache", L("Alfred 临时缓存", "Alfred cache"), "Library/Caches/com.runningwithcrayons.Alfred", ["com.runningwithcrayons.alfred", "alfred"]),
+            (.appCaches, "ToDesk Cache", L("ToDesk 远程控制缓存", "ToDesk cache"), "Library/Caches/com.youqu.todesk.mac", ["com.youqu.todesk.mac", "todesk"]),
+            (.appCaches, "TeamViewer Cache", L("TeamViewer 远程控制缓存", "TeamViewer cache"), "Library/Caches/com.teamviewer.TeamViewer", ["com.teamviewer.teamviewer", "teamviewer"]),
+            (.appCaches, "AnyDesk Cache", L("AnyDesk 远程控制缓存", "AnyDesk cache"), "Library/Caches/com.philandro.anydesk", ["com.philandro.anydesk", "anydesk"])
         ]
         for ex in extraSafeCaches {
             appendSpec(CandidateSpec(
@@ -1304,6 +2395,134 @@ enum JunkCleanupScanner {
             ))
         }
 
+        // Notion Electron Partition caches (Cache, Code Cache, Service Worker/CacheStorage — never ScriptCache/Cookies)
+        let notionPartitions = "\(home)/Library/Application Support/Notion/Partitions"
+        for partName in listImmediateChildNames(at: notionPartitions) {
+            for sub in ["Cache", "Code Cache", "GPUCache", "Service Worker/CacheStorage"] {
+                appendSpec(CandidateSpec(
+                    category: .appCaches,
+                    name: "Notion (\(partName)) · \(sub)",
+                    detail: L("Notion 分区渲染与 Service Worker 缓存（不触碰登录态与笔记数据）", "Notion partition cache (auth & notes safe)"),
+                    path: "\(notionPartitions)/\(partName)/\(sub)",
+                    safety: .safe,
+                    defaultSelected: true,
+                    emptiesContentsDirectly: false,
+                    minimumBytes: 512 * 1024,
+                    runningGuardTokens: ["notion.id", "notion"]
+                ))
+            }
+        }
+
+        // Feishu / Lark Service Worker CacheStorage (plain & sandboxed builds — never ScriptCache or login state)
+        let feishuSWBaseRoots: [(label: String, root: String, profile: String)] = [
+            ("Feishu", "\(home)/Library/Application Support/LarkShell/aha/users", "profile_explorer"),
+            ("Lark", "\(home)/Library/Application Support/LarkInternational/aha/users", "profile_explorer"),
+            ("Feishu (Sandbox)", "\(home)/Library/Containers/com.bytedance.macos.feishu/Data/Library/Application Support/LarkShell/aha/users", "profile_explorer"),
+            ("Feishu", "\(home)/Library/Application Support/LarkShell/iron/users", "profile_main"),
+            ("Lark", "\(home)/Library/Application Support/LarkInternational/iron/users", "profile_main"),
+            ("Feishu (Sandbox)", "\(home)/Library/Containers/com.bytedance.macos.feishu/Data/Library/Application Support/LarkShell/iron/users", "profile_main")
+        ]
+        for fRoot in feishuSWBaseRoots {
+            for uid in listImmediateChildNames(at: fRoot.root) {
+                let swPath = "\(fRoot.root)/\(uid)/\(fRoot.profile)/Service Worker/CacheStorage"
+                appendSpec(CandidateSpec(
+                    category: .appCaches,
+                    name: "\(fRoot.label) · Service Worker CacheStorage",
+                    detail: L("飞书/Lark 文档页面预缓存（不触碰登录态与云端文档）", "Feishu/Lark Service Worker CacheStorage (auth untouched)"),
+                    path: swPath,
+                    safety: .safe,
+                    defaultSelected: true,
+                    emptiesContentsDirectly: false,
+                    minimumBytes: 1 * 1024 * 1024,
+                    runningGuardTokens: ["com.electron.lark", "com.bytedance.macos.feishu", "feishu", "lark"]
+                ))
+            }
+        }
+
+        // User Essentials: Mail Downloads (>30d untouched attachment copies from sandbox & legacy paths) & Recent Items list
+        let untouchedMailDownloads = collectUntouchedOldMailDownloadURLs(home: home, olderThanDays: 30)
+        if !untouchedMailDownloads.isEmpty {
+            let sandboxMailDir = "\(home)/Library/Containers/com.apple.mail/Data/Library/Mail Downloads"
+            let legacyMailDir = "\(home)/Library/Mail Downloads"
+            let mailDisplayPath = FileManager.default.fileExists(atPath: sandboxMailDir) ? sandboxMailDir : legacyMailDir
+            appendSpec(CandidateSpec(
+                category: .appCaches,
+                name: L("邮件下载旧附件 (>30 天未改动副本)", "Old Mail Downloads (>30d Untouched)"),
+                detail: L("Apple Mail 超过 30 天且未被编辑过的本地预览附件副本（原邮件附件仍保留在邮箱中）", "Untouched Mail Downloads copies older than 30d (originals remain in Mail)"),
+                path: mailDisplayPath,
+                safety: .review,
+                defaultSelected: false,
+                emptiesContentsDirectly: false,
+                minimumBytes: 1 * 1024 * 1024,
+                runningGuardTokens: ["com.apple.mail", "mail"],
+                cleanupStrategyOverride: .trashFileList(urls: untouchedMailDownloads),
+                idOverride: "user::mail-downloads-old"
+            ))
+        }
+        appendSpec(CandidateSpec(
+            category: .appCaches,
+            name: L("最近使用项目记录", "Recent Items List"),
+            detail: L("系统“最近使用的项目”菜单历史记录（清理后重新累计）", "macOS Recent Items menu history"),
+            path: "\(home)/Library/Preferences/com.apple.recentitems.plist",
+            safety: .review,
+            defaultSelected: false,
+            emptiesContentsDirectly: false,
+            minimumBytes: 1,
+            runningGuardTokens: []
+        ))
+
+        // Office container logs (7-day retention)
+        let officeLogTargets: [(name: String, relPath: String, guards: [String])] = [
+            ("Microsoft Word Logs", "Library/Containers/com.microsoft.Word/Data/Library/Logs", ["com.microsoft.word", "microsoft word"]),
+            ("Microsoft Excel Logs", "Library/Containers/com.microsoft.Excel/Data/Library/Logs", ["com.microsoft.excel", "microsoft excel"]),
+            ("Microsoft PowerPoint Logs", "Library/Containers/com.microsoft.Powerpoint/Data/Library/Logs", ["com.microsoft.powerpoint", "microsoft powerpoint"])
+        ]
+        for ol in officeLogTargets {
+            appendSpec(CandidateSpec(
+                category: .systemLogs,
+                name: ol.name,
+                detail: L("Office 容器日志（仅清理 \(logRetentionDays) 天前旧日志）", "Office container logs (only older than \(logRetentionDays)d)"),
+                path: "\(home)/\(ol.relPath)",
+                safety: .safe,
+                defaultSelected: true,
+                emptiesContentsDirectly: false,
+                minimumBytes: 256 * 1024,
+                runningGuardTokens: ol.guards,
+                olderThanDays: logRetentionDays
+            ))
+        }
+
+        // Dynamic Dropbox / Parallels prefix caches under ~/Library/Caches
+        let cachesRoot = "\(home)/Library/Caches"
+        for childName in listImmediateChildNames(at: cachesRoot) {
+            let lowerChild = childName.lowercased()
+            if lowerChild.hasPrefix("com.dropbox.") {
+                appendSpec(CandidateSpec(
+                    category: .appCaches,
+                    name: childName,
+                    detail: L("Dropbox 辅助缓存（不触碰同步文件）", "Dropbox helper cache"),
+                    path: "\(cachesRoot)/\(childName)",
+                    safety: .safe,
+                    defaultSelected: true,
+                    emptiesContentsDirectly: false,
+                    minimumBytes: 256 * 1024,
+                    runningGuardTokens: ["com.getdropbox.dropbox", "dropbox"]
+                ))
+            } else if lowerChild.hasPrefix("com.parallels.") {
+                appendSpec(CandidateSpec(
+                    category: .developerCaches,
+                    name: childName,
+                    detail: L("Parallels Desktop 缓存", "Parallels Desktop cache"),
+                    path: "\(cachesRoot)/\(childName)",
+                    safety: .safe,
+                    defaultSelected: true,
+                    emptiesContentsDirectly: false,
+                    minimumBytes: 256 * 1024,
+                    runningGuardTokens: ["com.parallels.desktop.console", "parallels"]
+                ))
+            }
+        }
+
         // 6. Generic App & User Caches (~/Library/Caches/*, Safe Apple caches, Sandbox Containers, Saved State, App Support, Handoff)
         let safeAppleUserCaches: [(name: String, detail: String, relPath: String)] = [
             (L("QuickLook 缩略图缓存", "QuickLook Thumbnail Cache"), L("访达快速预览缩略图缓存（系统会自动重建）", "Finder QuickLook thumbnail cache"), "Library/Caches/com.apple.QuickLook.thumbnailcache"),
@@ -1312,7 +2531,22 @@ enum JunkCleanupScanner {
             (L("WebKit 网络缓存", "WebKit Networking Cache"), L("系统 WebKit 共享网络缓存", "Shared WebKit networking cache"), "Library/Caches/com.apple.WebKit.Networking"),
             (L("信息贴纸缓存", "Messages Sticker Cache"), L("iMessage 贴纸临时缓存（不触碰聊天记录）", "Messages sticker cache (chats untouched)"), "Library/Messages/StickerCache"),
             (L("信息附件预览缓存", "Messages Preview Cache"), L("iMessage 附件预览缩略图缓存（不触碰原附件）", "Messages attachment preview cache"), "Library/Messages/Caches/Previews/Attachments"),
-            (L("信息贴纸预览缓存", "Messages Sticker Preview"), L("iMessage 贴纸预览缓存", "Messages sticker preview cache"), "Library/Messages/Caches/Previews/StickerCache")
+            (L("信息贴纸预览缓存", "Messages Sticker Preview"), L("iMessage 贴纸预览缓存", "Messages sticker preview cache"), "Library/Messages/Caches/Previews/StickerCache"),
+            (L("Apple 账号服务缓存 (akd)", "Apple AuthKit Cache (akd)"), L("系统 AuthKit 临时缓存（自动重建）", "System AuthKit cache"), "Library/Caches/com.apple.akd"),
+            (L("系统身份图标缓存", "Identity Caches"), L("系统账户头像临时缓存", "System identity avatar cache"), "Library/IdentityCaches"),
+            (L("App Store 容器缓存", "App Store Container Cache"), L("App Store 商店图片与接口缓存", "App Store media cache"), "Library/Containers/com.apple.AppStore/Data/Library/Caches"),
+            (L("股市容器缓存", "Stocks Container Cache"), L("Apple 股市应用缓存", "Apple Stocks cache"), "Library/Containers/com.apple.stocks/Data/Library/Caches"),
+            (L("Apple 媒体封面缓存", "AMP Artwork Cache"), L("Apple Music / TV 封面缓存", "Apple Media artwork cache"), "Library/Containers/com.apple.AMPArtworkAgent/Data/Library/Caches"),
+            (L("CoreDevice 服务缓存", "CoreDevice Service Cache"), L("真机连接服务临时缓存", "CoreDevice service cache"), "Library/Containers/com.apple.CoreDevice.CoreDeviceService/Data/Library/Caches"),
+            (L("AppleMediaServices 缓存", "AppleMediaServices Cache"), L("Apple 媒体服务临时缓存", "AppleMediaServices cache"), "Library/Caches/com.apple.AppleMediaServices"),
+            (L("系统帮助文档缓存 (helpd)", "Help Viewer Cache (helpd)"), L("macOS 帮助索引缓存", "macOS Help Viewer cache"), "Library/Caches/com.apple.helpd"),
+            (L("Siri 建议缓存 (duetexpertd)", "DuetExpert Cache"), L("系统智能建议临时缓存", "System duetexpertd cache"), "Library/Caches/com.apple.duetexpertd"),
+            (L("聚焦搜索建议缓存 (parsecd)", "Spotlight Suggestions Cache"), L("聚焦在线建议缓存", "Spotlight parsecd cache"), "Library/Caches/com.apple.parsecd"),
+            (L("Rosetta 更新缓存", "Rosetta Update Cache"), L("Rosetta 2 更新临时缓存", "Rosetta update cache"), "Library/Caches/com.apple.rosetta.update"),
+            (L("Apple 媒体服务缓存", "AMP MediaServices Cache"), L("Apple 媒体守护进程缓存", "amp.mediasevicesd cache"), "Library/Caches/com.apple.amp.mediasevicesd"),
+            (L("Apple Configurator 临时缓存", "Configurator Temp"), L("Apple Configurator 临时文件", "Configurator temp"), "Library/Containers/com.apple.configurator.xpc.InternetService/Data/tmp"),
+            (L("动态壁纸扩展临时目录", "Aerials Extension Temp"), L("动态壁纸扩展临时文件（不触碰已下载视频）", "Aerials extension temp (videos untouched)"), "Library/Containers/com.apple.wallpaper.extension.aerials/Data/tmp"),
+            (L("地图地理服务临时目录 (geod)", "GeoServices Temp"), L("地图服务临时文件", "GeoServices temp"), "Library/Containers/com.apple.geod/Data/tmp")
         ]
         for sc in safeAppleUserCaches {
             appendSpec(CandidateSpec(
@@ -1328,7 +2562,68 @@ enum JunkCleanupScanner {
             ))
         }
 
-        let cachesRoot = "\(home)/Library/Caches"
+        // Dynamic Apple safe caches: iconservices*, iWork.*, AddressBook Photos.cache
+        for childName in listImmediateChildNames(at: cachesRoot) {
+            if childName.hasPrefix("com.apple.iconservices") {
+                appendSpec(CandidateSpec(
+                    category: .appCaches,
+                    name: "\(L("图标服务缓存", "Icon Services Cache")) · \(childName)",
+                    detail: L("系统图标渲染缓存（自动重建）", "System icon rendering cache"),
+                    path: "\(cachesRoot)/\(childName)",
+                    safety: .safe,
+                    defaultSelected: true,
+                    emptiesContentsDirectly: false,
+                    minimumBytes: 256 * 1024,
+                    runningGuardTokens: []
+                ))
+            } else if childName.hasPrefix("com.apple.iWork.") {
+                appendSpec(CandidateSpec(
+                    category: .appCaches,
+                    name: "iWork · \(childName)",
+                    detail: L("Pages / Numbers / Keynote 临时缓存", "Apple iWork cache"),
+                    path: "\(cachesRoot)/\(childName)",
+                    safety: .safe,
+                    defaultSelected: true,
+                    emptiesContentsDirectly: false,
+                    minimumBytes: 256 * 1024,
+                    runningGuardTokens: ["com.apple.iwork.pages", "com.apple.iwork.numbers", "com.apple.iwork.keynote"]
+                ))
+            }
+        }
+        let abSourcesRoot = "\(home)/Library/Application Support/AddressBook/Sources"
+        for srcID in listImmediateChildNames(at: abSourcesRoot) {
+            let photosCache = "\(abSourcesRoot)/\(srcID)/Photos.cache"
+            appendSpec(CandidateSpec(
+                category: .appCaches,
+                name: L("通讯录头像缓存", "AddressBook Photos Cache"),
+                detail: L("通讯录头像缩略图缓存（不触碰联系人数据）", "AddressBook photo cache"),
+                path: photosCache,
+                safety: .safe,
+                defaultSelected: true,
+                emptiesContentsDirectly: false,
+                minimumBytes: 256 * 1024,
+                runningGuardTokens: ["com.apple.addressbook", "contacts"]
+            ))
+        }
+
+        // Stale macOS wallpaper agent rendered BMP caches (> 7d, preserving newest digest per display size + newest overall)
+        let staleWallpaperBMPs = collectStaleWallpaperRenderURLs(home: home)
+        if !staleWallpaperBMPs.isEmpty {
+            let wallpaperCacheDir = "\(home)/Library/Containers/com.apple.wallpaper.agent/Data/Library/Caches/com.apple.wallpaper.caches"
+            appendSpec(CandidateSpec(
+                category: .appCaches,
+                name: L("旧版壁纸渲染缓存 (\(staleWallpaperBMPs.count) 张 BMP)", "Stale Wallpaper Renders (\(staleWallpaperBMPs.count) BMPs)"),
+                detail: L("超过 7 天的过期壁纸渲染图（已保留各分辨率当前生效与最新壁纸，不触碰动态壁纸视频）", "Stale >7d wallpaper BMP renders (active & latest per display kept)"),
+                path: wallpaperCacheDir,
+                safety: .safe,
+                defaultSelected: true,
+                emptiesContentsDirectly: false,
+                minimumBytes: 1 * 1024 * 1024,
+                runningGuardTokens: [],
+                cleanupStrategyOverride: .trashFileList(urls: staleWallpaperBMPs)
+            ))
+        }
+
         let lowerExcludedPrefixes = excludedGenericCachePrefixes.map { $0.lowercased() }
         for childName in listImmediateChildNames(at: cachesRoot) {
             let lowerChild = childName.lowercased()
@@ -1408,13 +2703,14 @@ enum JunkCleanupScanner {
                     appendSpec(CandidateSpec(
                         category: .systemLogs,
                         name: "\(appFolder) · \(actualSub)",
-                        detail: L("Application Support 日志子目录", "Application Support log subdir"),
+                        detail: L("Application Support 日志子目录（仅清理 \(logRetentionDays) 天前旧日志）", "Application Support logs (only older than \(logRetentionDays)d)"),
                         path: subPath,
                         safety: .safe,
                         defaultSelected: true,
                         emptiesContentsDirectly: false,
                         minimumBytes: 256 * 1024,
-                        runningGuardTokens: guards
+                        runningGuardTokens: guards,
+                        olderThanDays: logRetentionDays
                     ))
                 }
             }
@@ -1433,7 +2729,7 @@ enum JunkCleanupScanner {
             runningGuardTokens: []
         ))
 
-        // Group Containers logs subdirectories
+        // Group Containers logs subdirectories (7-day retention)
         let groupContainersRoot = "\(home)/Library/Group Containers"
         for containerName in listImmediateChildNames(at: groupContainersRoot) {
             if containerName.hasPrefix("group.com.apple.") || containerName.hasPrefix("com.apple.") { continue }
@@ -1442,55 +2738,73 @@ enum JunkCleanupScanner {
                 appendSpec(CandidateSpec(
                     category: .systemLogs,
                     name: "\(containerName) · \(actualSub)",
-                    detail: L("Group Containers 日志目录", "Group Containers logs"),
+                    detail: L("Group Containers 日志目录（仅清理 \(logRetentionDays) 天前旧日志）", "Group Containers logs (only older than \(logRetentionDays)d)"),
                     path: "\(containerPath)/\(actualSub)",
                     safety: .safe,
                     defaultSelected: true,
                     emptiesContentsDirectly: false,
                     minimumBytes: 256 * 1024,
-                    runningGuardTokens: [containerName]
+                    runningGuardTokens: [containerName],
+                    olderThanDays: logRetentionDays
                 ))
             }
         }
 
+        // Saved Application State (30-day age threshold: stale >30d = safe & defaultSelected; recent = review)
         let savedStateRoot = "\(home)/Library/Saved Application State"
+        let savedStateCutoffSec = Int(Date().timeIntervalSince1970) - savedStateRetentionDays * 86400
         for childName in listImmediateChildNames(at: savedStateRoot) where childName.hasSuffix(".savedState") {
             if childName.hasPrefix("com.apple.") { continue }
+            let fullPath = "\(savedStateRoot)/\(childName)"
+            var st = stat()
+            guard lstat(fullPath, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else { continue }
+            let isStale = st.st_mtimespec.tv_sec < savedStateCutoffSec
             let cleanName = childName.replacingOccurrences(of: ".savedState", with: "")
             appendSpec(CandidateSpec(
                 category: .appCaches,
                 name: cleanName,
-                detail: L("应用窗口恢复状态（清理后下次打开不恢复上次窗口与标签）", "Saved window state (clears window/tab restore)"),
-                path: "\(savedStateRoot)/\(childName)",
-                safety: .review,
-                defaultSelected: false,
+                detail: isStale
+                    ? L("超过 \(savedStateRetentionDays) 天未更新的应用窗口恢复状态（可安全清理）", "Saved window state untouched for >\(savedStateRetentionDays)d (safe to clean)")
+                    : L("近期应用窗口恢复状态（清理后下次打开不恢复上次窗口与标签）", "Recent saved window state (clears window/tab restore)"),
+                path: fullPath,
+                safety: isStale ? .safe : .review,
+                defaultSelected: isStale,
                 emptiesContentsDirectly: false,
                 minimumBytes: 256 * 1024,
                 runningGuardTokens: [cleanName]
             ))
         }
 
-        // 7. System & Application Logs
+        // 7. System & Application Logs (7-day retention window)
         let logsRoot = "\(home)/Library/Logs"
+        let logCutoffSec = Int(Date().timeIntervalSince1970) - logRetentionDays * 86400
         for childName in listImmediateChildNames(at: logsRoot) {
             if childName == "FinderX" { continue }
+            let fullPath = "\(logsRoot)/\(childName)"
+            var st = stat()
+            guard lstat(fullPath, &st) == 0 else { continue }
+            let modeType = st.st_mode & S_IFMT
+            if modeType == S_IFLNK { continue }
+            // Top-level regular log files must also exceed the 7-day retention window
+            if modeType == S_IFREG && st.st_mtimespec.tv_sec >= logCutoffSec { continue }
             let isDiag = (childName == "DiagnosticReports")
             appendSpec(CandidateSpec(
                 category: .systemLogs,
                 name: isDiag ? L("诊断与崩溃报告", "Diagnostic & Crash Reports") : childName,
                 detail: isDiag
-                    ? L("系统与应用崩溃报告（排查问题时有用，建议按需清理）", "Crash & diagnostic reports (useful for debugging)")
-                    : L("用户日志目录 (~/Library/Logs)", "User logs (~/Library/Logs)"),
-                path: "\(logsRoot)/\(childName)",
+                    ? L("超过 \(logRetentionDays) 天的崩溃与诊断报告（排查问题时有用，建议按需清理）", "Crash & diagnostic reports older than \(logRetentionDays)d")
+                    : L("用户日志（仅清理 \(logRetentionDays) 天前旧日志，保留近期日志）", "User logs (only older than \(logRetentionDays)d kept fresh)"),
+                path: fullPath,
                 safety: isDiag ? .review : .safe,
                 defaultSelected: !isDiag,
                 emptiesContentsDirectly: false,
                 minimumBytes: 128 * 1024,
-                runningGuardTokens: isDiag ? [] : [childName]
+                runningGuardTokens: isDiag ? [] : [childName],
+                olderThanDays: modeType == S_IFDIR ? logRetentionDays : nil
             ))
         }
 
-        // 8. Trash & Old Installers in Downloads & Desktop
+        // 8. Trash, Old Installers & Stale Incomplete Downloads in Downloads & Desktop
         appendSpec(CandidateSpec(
             category: .trashAndInstallers,
             name: L("系统废纸篓", "Trash"),
@@ -1507,22 +2821,41 @@ enum JunkCleanupScanner {
         let desktopPath = FileManager.default.urls(for: .desktopDirectory, in: .userDomainMask).first?.path ?? "\(home)/Desktop"
         let cutoffSec = Int((Calendar.current.date(byAdding: .day, value: -oldFileDays, to: Date()) ?? Date()).timeIntervalSince1970)
         let installerExts: Set<String> = ["dmg", "pkg", "mpkg", "iso"]
-        let installerRoots: [(path: String, label: String)] = [
-            (downloadsPath, L("下载目录", "Downloads")),
-            (desktopPath, L("桌面", "Desktop"))
+        let incompleteDownloadExts: Set<String> = ["download", "crdownload", "part"]
+        let installerRoots: [(path: String, label: String, checkIncomplete: Bool)] = [
+            (downloadsPath, L("下载目录", "Downloads"), true),
+            (desktopPath, L("桌面", "Desktop"), false)
         ]
         for root in installerRoots {
             for childName in listImmediateChildNames(at: root.path) {
                 let ext = (childName as NSString).pathExtension.lowercased()
-                guard installerExts.contains(ext) else { continue }
                 let fullPath = "\(root.path)/\(childName)"
                 var st = stat()
-                guard lstat(fullPath, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { continue }
-                if st.st_mtimespec.tv_sec < cutoffSec {
+                guard lstat(fullPath, &st) == 0 else { continue }
+                let modeType = st.st_mode & S_IFMT
+                if modeType == S_IFLNK { continue }
+
+                if installerExts.contains(ext) && modeType == S_IFREG {
+                    if st.st_mtimespec.tv_sec < cutoffSec {
+                        appendSpec(CandidateSpec(
+                            category: .trashAndInstallers,
+                            name: childName,
+                            detail: L("\(root.label)中超过 \(oldFileDays) 天的安装包", "Installer in \(root.label) older than \(oldFileDays)d"),
+                            path: fullPath,
+                            safety: .review,
+                            defaultSelected: false,
+                            emptiesContentsDirectly: false,
+                            minimumBytes: 1024 * 1024,
+                            runningGuardTokens: []
+                        ))
+                    }
+                } else if root.checkIncomplete && incompleteDownloadExts.contains(ext) && (modeType == S_IFREG || modeType == S_IFDIR) {
+                    // Only surface incomplete downloads that are not held open by any active browser/downloader process
+                    guard !isFileOpenByAnyProcess(path: fullPath) else { continue }
                     appendSpec(CandidateSpec(
                         category: .trashAndInstallers,
                         name: childName,
-                        detail: L("\(root.label)中超过 \(oldFileDays) 天的安装包", "Installer in \(root.label) older than \(oldFileDays)d"),
+                        detail: L("下载目录中未完成的下载残留（已确认无进程占用）", "Incomplete download leftover in Downloads (verified idle)"),
                         path: fullPath,
                         safety: .review,
                         defaultSelected: false,
@@ -1535,6 +2868,73 @@ enum JunkCleanupScanner {
         }
 
         return (specs, skippedAppSet.sorted())
+    }
+
+    /// Collects stale macOS wallpaper agent rendered BMP files (> 7 days old), preserving the newest digest
+    /// per `<width>x<height>` display resolution and the newest overall digest (Mole `_clean_wallpaper_renders` parity).
+    private static func collectStaleWallpaperRenderURLs(home: String) -> [URL] {
+        let baseDir = "\(home)/Library/Containers/com.apple.wallpaper.agent/Data/Library/Caches/com.apple.wallpaper.caches"
+        var baseSt = stat()
+        guard lstat(baseDir, &baseSt) == 0, (baseSt.st_mode & S_IFMT) == S_IFDIR else { return [] }
+
+        struct WallpaperBMP {
+            let url: URL
+            let digest: String
+            let sizeKey: String
+            let mtimeSec: Int
+        }
+
+        let cutoffSec = Int(Date().timeIntervalSince1970) - 7 * 86400
+        let hexChars = CharacterSet(charactersIn: "0123456789abcdefABCDEF")
+        var allBMPs: [WallpaperBMP] = []
+
+        for extDirName in listImmediateChildNames(at: baseDir) where extDirName.hasPrefix("extension-com.apple.wallpaper.extension.") {
+            let extDirPath = "\(baseDir)/\(extDirName)"
+            for entry in listImmediateChildEntries(at: extDirPath) where !entry.isDirectory && !entry.isSymlink {
+                guard entry.name.lowercased().hasSuffix(".bmp") else { continue }
+                let stem = String(entry.name.dropLast(4))
+                let parts = stem.split(separator: "-").map(String.init)
+                // Expected format: <64-hex-digest>-<w>-<h>-<n>-<hex>
+                guard parts.count >= 5,
+                      parts[0].count == 64,
+                      parts[0].unicodeScalars.allSatisfy({ hexChars.contains($0) }),
+                      let _ = Int(parts[1]),
+                      let _ = Int(parts[2]) else { continue }
+                let fullPath = "\(extDirPath)/\(entry.name)"
+                allBMPs.append(WallpaperBMP(
+                    url: URL(fileURLWithPath: fullPath),
+                    digest: parts[0].lowercased(),
+                    sizeKey: "\(parts[1])x\(parts[2])",
+                    mtimeSec: entry.mtimeSec
+                ))
+            }
+        }
+
+        guard !allBMPs.isEmpty else { return [] }
+
+        // Keep newest digest per display resolution + newest overall digest
+        var keepDigests = Set<String>()
+        if let newestOverall = allBMPs.max(by: { $0.mtimeSec < $1.mtimeSec }) {
+            keepDigests.insert(newestOverall.digest)
+        }
+        var newestBySize: [String: WallpaperBMP] = [:]
+        for bmp in allBMPs {
+            if let existing = newestBySize[bmp.sizeKey] {
+                if bmp.mtimeSec > existing.mtimeSec {
+                    newestBySize[bmp.sizeKey] = bmp
+                }
+            } else {
+                newestBySize[bmp.sizeKey] = bmp
+            }
+        }
+        for (_, bmp) in newestBySize {
+            keepDigests.insert(bmp.digest)
+        }
+
+        return allBMPs
+            .filter { !keepDigests.contains($0.digest) && $0.mtimeSec < cutoffSec }
+            .sorted { $0.mtimeSec < $1.mtimeSec }
+            .map(\.url)
     }
 
     // MARK: - Mole Purge Project Artifact Discovery
@@ -1813,7 +3213,7 @@ enum JunkCleanupScanner {
         return content.contains("created by cargo") || content.contains("Swift Package Manager") || purgeTargetNames.contains((dirPath as NSString).lastPathComponent)
     }
 
-    private static func isCloudSyncPath(_ path: String) -> Bool {
+    nonisolated static func isCloudSyncPath(_ path: String) -> Bool {
         let lower = path.lowercased()
         return lower.contains("/library/cloudstorage")
             || lower.contains("/library/mobile documents")
@@ -1913,7 +3313,7 @@ enum JunkCleanupScanner {
         return true
     }
 
-    private static func captureActiveProcessCommands() -> [String] {
+    nonisolated static func captureActiveProcessCommands() -> [String] {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/bin/ps")
         proc.arguments = ["-axo", "command="]
@@ -2416,7 +3816,9 @@ enum JunkCleanupScanner {
                     tagText: L("缓存", "Cache"),
                     tagStyle: .info,
                     isDirectory: true,
-                    isExpandable: true
+                    isExpandable: true,
+                    fileIdentity: captureFileIdentity(at: fullPath),
+                    runningGuardTokens: spec.runningGuardTokens
                 ))
             }
         }
@@ -2502,7 +3904,9 @@ enum JunkCleanupScanner {
                 tagStyle: tagStyle,
                 isDirectory: true,
                 isExpandable: true,
-                cleanupStrategy: strategy
+                cleanupStrategy: strategy,
+                fileIdentity: captureFileIdentity(at: fullPath),
+                runningGuardTokens: spec.runningGuardTokens
             ))
         }
 
@@ -2556,7 +3960,9 @@ enum JunkCleanupScanner {
                     tagStyle: .info,
                     isDirectory: false,
                     isExpandable: false,
-                    cleanupStrategy: .huggingFaceOrphanBlobs(hubRootURL: hubURL)
+                    cleanupStrategy: .huggingFaceOrphanBlobs(hubRootURL: hubURL),
+                    fileIdentity: captureFileIdentity(at: sharedBlobsPath),
+                    runningGuardTokens: spec.runningGuardTokens
                 ))
             }
         }
@@ -2583,7 +3989,9 @@ enum JunkCleanupScanner {
                 tagText: L("缓存", "Cache"),
                 tagStyle: .info,
                 isDirectory: true,
-                isExpandable: true
+                isExpandable: true,
+                fileIdentity: captureFileIdentity(at: fullPath),
+                runningGuardTokens: spec.runningGuardTokens
             ))
         }
 
@@ -2760,7 +4168,9 @@ enum JunkCleanupScanner {
                         tagStyle: cls.style,
                         isDirectory: false,
                         isExpandable: false,
-                        cleanupStrategy: .ollamaManifest(manifestURL: manifestURL, modelsRootURL: modelsRootURL)
+                        cleanupStrategy: .ollamaManifest(manifestURL: manifestURL, modelsRootURL: modelsRootURL),
+                        fileIdentity: captureFileIdentity(at: fullPath),
+                        runningGuardTokens: spec.runningGuardTokens
                     ))
                 }
             }
@@ -2857,7 +4267,9 @@ enum JunkCleanupScanner {
                     tagText: cls.tag,
                     tagStyle: cls.style,
                     isDirectory: true,
-                    isExpandable: true
+                    isExpandable: true,
+                    fileIdentity: captureFileIdentity(at: dirPath),
+                    runningGuardTokens: spec.runningGuardTokens
                 ))
                 return
             }
@@ -2889,7 +4301,9 @@ enum JunkCleanupScanner {
                         tagText: cls.tag,
                         tagStyle: cls.style,
                         isDirectory: false,
-                        isExpandable: false
+                        isExpandable: false,
+                        fileIdentity: captureFileIdentity(at: fullPath),
+                        runningGuardTokens: spec.runningGuardTokens
                     ))
                 }
             }
@@ -2940,7 +4354,9 @@ enum JunkCleanupScanner {
                         tagText: cls.tag,
                         tagStyle: cls.style,
                         isDirectory: true,
-                        isExpandable: true
+                        isExpandable: true,
+                        fileIdentity: captureFileIdentity(at: repoPath),
+                        runningGuardTokens: spec.runningGuardTokens
                     ))
                 }
             }
@@ -2992,7 +4408,9 @@ enum JunkCleanupScanner {
                 tagText: cls.style == .modelOther ? "PyTorch" : cls.tag,
                 tagStyle: cls.style,
                 isDirectory: entry.isDirectory,
-                isExpandable: entry.isDirectory
+                isExpandable: entry.isDirectory,
+                fileIdentity: captureFileIdentity(at: fullPath),
+                runningGuardTokens: spec.runningGuardTokens
             ))
         }
 
@@ -3060,7 +4478,9 @@ enum JunkCleanupScanner {
                 tagText: osLabel,
                 tagStyle: .simulator,
                 isDirectory: true,
-                isExpandable: true
+                isExpandable: true,
+                fileIdentity: captureFileIdentity(at: deviceDir),
+                runningGuardTokens: spec.runningGuardTokens
             ))
         }
 
@@ -3123,6 +4543,7 @@ enum JunkCleanupScanner {
                 } else {
                     detail = formatIdleDaysHint(from: entry.mtimeSec)
                 }
+                let childIdentity = captureFileIdentity(at: fullPath, allowSymlink: isLinkedBlob)
                 result.append(JunkItem(
                     id: fullPath,
                     category: parent.category,
@@ -3136,7 +4557,9 @@ enum JunkCleanupScanner {
                     emptiesContentsDirectly: false,
                     modified: modified,
                     isDirectory: entry.isDirectory,
-                    isExpandable: entry.isDirectory && files > 0
+                    isExpandable: entry.isDirectory && files > 0,
+                    fileIdentity: childIdentity,
+                    runningGuardTokens: parent.runningGuardTokens
                 ))
             }
             result.sort {
@@ -3327,8 +4750,16 @@ enum JunkCleanupScanner {
         if path.contains("/.gemini/tasks/") && (path.hasSuffix("/workspace") || path.contains("/workspace/")) {
             return true
         }
-        for keyword in protectedPathKeywords where path.contains(keyword) {
-            return true
+        for keyword in protectedPathKeywords {
+            if path.contains(keyword) {
+                return true
+            }
+            if keyword.hasSuffix("/") {
+                let trimmed = String(keyword.dropLast())
+                if !trimmed.isEmpty && path.hasSuffix(trimmed) {
+                    return true
+                }
+            }
         }
         return false
     }

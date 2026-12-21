@@ -325,7 +325,7 @@ private final class JunkCenteredTextCellView: NSTableCellView {
         textField = label
         NSLayoutConstraint.activate([
             label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
-            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
             label.centerYAnchor.constraint(equalTo: centerYAnchor)
         ])
     }
@@ -496,6 +496,7 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
     private let landingSubtitle = NSTextField(wrappingLabelWithString: "")
     private let landingPillsGrid = NSStackView()
     private let startScanButton = SpacePillButton(title: L("开始扫描垃圾", "Start Junk Scan"), symbol: "sparkles", tone: .accent)
+    private let landingMaintenanceBtn = SpacePillButton(title: L("系统维护工具箱", "Maintenance"), symbol: "wrench.and.screwdriver", tone: .subtle)
 
     // History & Trend Stats Card inside Landing View
     private let historyCard = SpaceRoundedCardView(cornerRadius: 10, showsBorder: true)
@@ -514,6 +515,7 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
     private let scanProgressBar = CrystalProgressBarView()
     private let scanAuraView = SemanticAuraView()
     private let backToOverviewBtn = SpacePillButton(title: L("清理趋势", "Overview"), symbol: "chart.xyaxis.line", tone: .subtle)
+    private let maintenanceBtn = SpacePillButton(title: L("系统维护", "Maintenance"), symbol: "wrench.and.screwdriver", tone: .subtle)
     private let selectSafeBtn = SpacePillButton(title: L("勾选安全项", "Select Safe"), symbol: "checkmark.shield", tone: .accent)
     private let clearChecksBtn = SpacePillButton(title: L("清空勾选", "Clear"), symbol: "xmark.circle", tone: .subtle)
     private let rescanBtn = SpacePillButton(title: L("重新扫描", "Rescan"), symbol: "arrow.clockwise", tone: .subtle)
@@ -556,6 +558,7 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
     private var scanControl: FileOperationCancellation?
     private var cleanControl: FileOperationCancellation?
     private var showingOverviewOverride = false
+    private var hasAppliedInitialSplitRatio = false
 
     // Live cleaning progress overlay
     private let cleaningBackdrop = NSView()
@@ -947,6 +950,13 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
 
         startScanButton.target = self
         startScanButton.action = #selector(startScanClicked)
+        landingMaintenanceBtn.target = self
+        landingMaintenanceBtn.action = #selector(openMaintenanceClicked)
+
+        let landingActionsRow = NSStackView(views: [startScanButton, landingMaintenanceBtn])
+        landingActionsRow.orientation = .horizontal
+        landingActionsRow.alignment = .centerY
+        landingActionsRow.spacing = 10
 
         setupHistoryCard()
 
@@ -955,7 +965,7 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
             landingTitle,
             landingSubtitle,
             landingPillsGrid,
-            startScanButton,
+            landingActionsRow,
             historyCard
         ])
         mainStack.orientation = .vertical
@@ -964,7 +974,7 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         mainStack.setCustomSpacing(4, after: landingTitle)
         mainStack.setCustomSpacing(12, after: landingSubtitle)
         mainStack.setCustomSpacing(12, after: landingPillsGrid)
-        mainStack.setCustomSpacing(16, after: startScanButton)
+        mainStack.setCustomSpacing(16, after: landingActionsRow)
         mainStack.translatesAutoresizingMaskIntoConstraints = false
 
         let preferredHistoryWidth = historyCard.widthAnchor.constraint(equalTo: landingCard.widthAnchor, multiplier: 0.86)
@@ -1125,6 +1135,8 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
 
         backToOverviewBtn.target = self
         backToOverviewBtn.action = #selector(backToOverviewClicked)
+        maintenanceBtn.target = self
+        maintenanceBtn.action = #selector(openMaintenanceClicked)
         selectSafeBtn.target = self
         selectSafeBtn.action = #selector(selectSafeItems)
         clearChecksBtn.target = self
@@ -1136,7 +1148,7 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
 
         let spacer = NSView()
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        let barStack = NSStackView(views: [scanSpinner, summaryLabel, spacer, backToOverviewBtn, selectSafeBtn, clearChecksBtn, rescanBtn, cleanSelectedBtn])
+        let barStack = NSStackView(views: [scanSpinner, summaryLabel, spacer, maintenanceBtn, backToOverviewBtn, selectSafeBtn, clearChecksBtn, rescanBtn, cleanSelectedBtn])
         barStack.orientation = .horizontal
         barStack.alignment = .centerY
         barStack.spacing = 6
@@ -1242,19 +1254,22 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         let itemNameCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("itemName"))
         itemNameCol.title = L("具体项目与路径（双击展开，⌘+双击新标签打开）", "Item & Path (Double-click to expand, ⌘+Double-click for new tab)")
         itemNameCol.minWidth = 200
-        itemNameCol.width = 360
+        itemNameCol.width = 440
         itemNameCol.resizingMask = [.autoresizingMask, .userResizingMask]
 
         let itemSafetyCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("itemSafety"))
         itemSafetyCol.title = L("级别", "Safety")
         itemSafetyCol.minWidth = 76
-        itemSafetyCol.width = 84
+        itemSafetyCol.width = 82
+        itemSafetyCol.maxWidth = 96
         itemSafetyCol.resizingMask = .userResizingMask
 
         let itemSizeCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("itemSize"))
         itemSizeCol.title = L("占用大小", "Size")
-        itemSizeCol.minWidth = 86
-        itemSizeCol.width = 96
+        itemSizeCol.minWidth = 96
+        itemSizeCol.width = 104
+        itemSizeCol.maxWidth = 136
+        itemSizeCol.headerCell.alignment = .right
         itemSizeCol.resizingMask = .userResizingMask
 
         itemsOutline.addTableColumn(itemCheckCol)
@@ -1283,6 +1298,7 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         rightScroll.documentView = itemsOutline
         rightScroll.drawsBackground = false
         rightScroll.hasVerticalScroller = true
+        rightScroll.hasHorizontalScroller = false
         rightScroll.autohidesScrollers = true
         rightScroll.borderType = .noBorder
         rightScroll.translatesAutoresizingMaskIntoConstraints = false
@@ -1350,7 +1366,7 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         splitView.delegate = self
         splitView.addArrangedSubview(leftCard)
         splitView.addArrangedSubview(rightCard)
-        splitView.setHoldingPriority(.defaultLow, forSubviewAt: 0)
+        splitView.setHoldingPriority(.defaultHigh, forSubviewAt: 0)
         splitView.setHoldingPriority(.defaultLow, forSubviewAt: 1)
 
         for v in [actionBar, splitView, scanAuraView] {
@@ -1483,10 +1499,37 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
     override func layout() {
         super.layout()
         let w = splitView.bounds.width
-        if w > 300 && (leftCard.isHidden || splitView.isSubviewCollapsed(leftCard) || leftCard.frame.width < 200 || leftCard.frame.width > w - 260) {
-            leftCard.isHidden = false
-            splitView.setPosition(round(w * 0.36), ofDividerAt: 0)
+        if w > 300 {
+            let needsReset = !hasAppliedInitialSplitRatio || leftCard.isHidden || splitView.isSubviewCollapsed(leftCard) || leftCard.frame.width < 210 || leftCard.frame.width > w - 340
+            if needsReset {
+                hasAppliedInitialSplitRatio = true
+                leftCard.isHidden = false
+                let targetLeft = min(310, max(230, round(w * 0.27)))
+                splitView.setPosition(targetLeft, ofDividerAt: 0)
+            }
         }
+        adjustOutlineColumnWidths()
+    }
+
+    private func adjustOutlineColumnWidths() {
+        let availWidth = rightScroll.contentSize.width
+        guard availWidth > 260 else { return }
+        guard let checkCol = itemsOutline.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier("itemCheck")),
+              let nameCol = itemsOutline.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier("itemName")),
+              let safetyCol = itemsOutline.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier("itemSafety")),
+              let sizeCol = itemsOutline.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier("itemSize")) else {
+            return
+        }
+        let spacing = itemsOutline.intercellSpacing.width * 4
+        let fixedWidth = checkCol.width + safetyCol.width + sizeCol.width + spacing + 4
+        let targetNameWidth = max(nameCol.minWidth, floor(availWidth - fixedWidth))
+        if abs(nameCol.width - targetNameWidth) > 1 {
+            nameCol.width = targetNameWidth
+        }
+    }
+
+    func splitViewDidResizeSubviews(_ notification: Notification) {
+        adjustOutlineColumnWidths()
     }
 
     func splitView(_ splitView: NSSplitView, canCollapseSubview subview: NSView) -> Bool {
@@ -1498,11 +1541,11 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
     }
 
     func splitView(_ splitView: NSSplitView, constrainMinCoordinate proposedMinimumPosition: CGFloat, ofSubviewAt dividerIndex: Int) -> CGFloat {
-        200
+        220
     }
 
     func splitView(_ splitView: NSSplitView, constrainMaxCoordinate proposedMaximumPosition: CGFloat, ofSubviewAt dividerIndex: Int) -> CGFloat {
-        max(220, splitView.bounds.width - 300)
+        min(400, max(240, splitView.bounds.width - 380))
     }
 
     private func refreshStateVisibility() {
@@ -1624,14 +1667,23 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         let checkedBytes = checkedNodes.reduce(Int64(0)) { $0 + $1.item.bytes }
 
         let skippedApps = report?.skippedRunningApps ?? []
-        let skippedSuffix: String
-        if skippedApps.isEmpty {
-            skippedSuffix = ""
-        } else {
-            let preview = skippedApps.prefix(4).joined(separator: ", ")
-            let more = skippedApps.count > 4 ? " +\(skippedApps.count - 4)" : ""
-            skippedSuffix = L(" · 已保护运行中：\(preview)\(more)", " · Protected running: \(preview)\(more)")
+        let skippedSuffix: String = skippedApps.isEmpty
+            ? ""
+            : L(" · 已保护 \(skippedApps.count) 个运行中应用", " · \(skippedApps.count) running app(s) protected")
+
+        let snapshots = report?.localSnapshots ?? []
+        let snapshotSuffix: String = snapshots.isEmpty
+            ? ""
+            : L(" · \(snapshots.count) 个 APFS 快照", " · \(snapshots.count) APFS snapshot(s)")
+
+        var tooltipLines: [String] = []
+        if !skippedApps.isEmpty {
+            tooltipLines.append(L("已自动保护运行中的应用：", "Protected running apps: ") + skippedApps.joined(separator: ", "))
         }
+        if !snapshots.isEmpty {
+            tooltipLines.append(L("检测到 \(snapshots.count) 个 Time Machine APFS 本地快照（只读提示，不会自动删除）：\n", "Detected \(snapshots.count) local Time Machine APFS snapshot(s) (read-only):\n") + snapshots.prefix(6).joined(separator: "\n"))
+        }
+        summaryLabel.toolTip = tooltipLines.isEmpty ? nil : tooltipLines.joined(separator: "\n\n")
 
         if isScanning {
             summaryLabel.stringValue = L(
@@ -1640,13 +1692,13 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
             )
         } else if checkedNodes.isEmpty {
             summaryLabel.stringValue = L(
-                "未勾选（共发现 \(allRootCount) 项）· 请勾选要清理的项目\(skippedSuffix)",
-                "0 selected (\(allRootCount) found) · Check items to clean\(skippedSuffix)"
+                "未勾选（共发现 \(allRootCount) 项）· 请勾选要清理的项目\(skippedSuffix)\(snapshotSuffix)",
+                "0 selected (\(allRootCount) found) · Check items to clean\(skippedSuffix)\(snapshotSuffix)"
             )
         } else {
             summaryLabel.stringValue = L(
-                "已勾选 \(checkedNodes.count) 项 · 预计释放 \(FileItem.formattedSize(checkedBytes))\(skippedSuffix)",
-                "\(checkedNodes.count) selected · ~\(FileItem.formattedSize(checkedBytes)) to free\(skippedSuffix)"
+                "已勾选 \(checkedNodes.count) 项 · 预计释放 \(FileItem.formattedSize(checkedBytes))\(skippedSuffix)\(snapshotSuffix)",
+                "\(checkedNodes.count) selected · ~\(FileItem.formattedSize(checkedBytes)) to free\(skippedSuffix)\(snapshotSuffix)"
             )
         }
         let busy = isScanning || isCleaning
@@ -1676,6 +1728,10 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         guard !isScanning else { return }
         showingOverviewOverride = true
         refreshStateVisibility()
+    }
+
+    @objc private func openMaintenanceClicked() {
+        SystemMaintenanceSheetController.present(from: window)
     }
 
     @objc private func selectSafeItems() {
@@ -1985,38 +2041,52 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
 
         let totalBytes = targets.reduce(Int64(0)) { $0 + $1.bytes }
         let hasDirectEmpty = targets.contains { $0.cleanupStrategy == .emptyDirectoryContents }
+        let hasCLICleanup = targets.contains {
+            if case .runCLICleanup = $0.cleanupStrategy { return true }
+            return false
+        }
         let hasSharedBlobReclaim = targets.contains {
             switch $0.cleanupStrategy {
             case .ollamaManifest, .huggingFaceRepo, .huggingFaceOrphanBlobs: return true
             default: return false
             }
         }
-        let hasTrashTargets = targets.contains { $0.cleanupStrategy == .trashURL }
+        let hasTrashTargets = targets.contains {
+            switch $0.cleanupStrategy {
+            case .trashURL, .trashOldFiles, .trashFileList: return true
+            default: return false
+            }
+        }
 
         let messageText = L(
             "确定要清理所选的 \(targets.count) 项垃圾吗？",
             "Clean \(targets.count) selected junk item(s)?"
         )
+        let cliNotice = hasCLICleanup
+            ? L("包含 CLI 命令行清理项（如 brew / docker / pnpm / conda），将直接调用对应命令且无法通过废纸篓还原。", "Includes CLI cleanup tasks (brew / docker / pnpm / conda) which run directly and cannot be restored from Trash.")
+            : ""
         let informativeText: String
         if hasDirectEmpty && (hasTrashTargets || hasSharedBlobReclaim) {
             informativeText = L(
-                "预计释放约 \(FileItem.formattedSize(totalBytes))。普通缓存、构建产物与模型（含未被引用的共享权重块）将移入废纸篓（可还原），系统废纸篓将被永久清空。",
-                "About \(FileItem.formattedSize(totalBytes)) will be freed. Caches, artifacts & models move to Trash; Trash contents will be permanently emptied."
+                "预计释放约 \(FileItem.formattedSize(totalBytes))。普通缓存、构建产物与模型（含未被引用的共享权重块）将移入废纸篓（可还原），系统废纸篓将被永久清空。\(cliNotice)",
+                "About \(FileItem.formattedSize(totalBytes)) will be freed. Caches, artifacts & models move to Trash; Trash contents will be permanently emptied. \(cliNotice)"
             )
         } else if hasDirectEmpty {
             informativeText = L(
-                "预计释放约 \(FileItem.formattedSize(totalBytes))。系统废纸篓中的文件将被永久清空，无法撤销。",
-                "About \(FileItem.formattedSize(totalBytes)) will be freed. Files in Trash will be permanently deleted."
+                "预计释放约 \(FileItem.formattedSize(totalBytes))。系统废纸篓中的文件将被永久清空，无法撤销。\(cliNotice)",
+                "About \(FileItem.formattedSize(totalBytes)) will be freed. Files in Trash will be permanently deleted. \(cliNotice)"
             )
+        } else if hasCLICleanup && !hasTrashTargets && !hasSharedBlobReclaim {
+            informativeText = cliNotice
         } else if hasSharedBlobReclaim {
             informativeText = L(
-                "预计释放约 \(FileItem.formattedSize(totalBytes))。所选模型及其不再被其他模型引用的共享权重块将安全移入废纸篓，不影响其他共用权重的模型。",
-                "About \(FileItem.formattedSize(totalBytes)) will be freed. Selected models and their unreferenced shared blobs move to Trash safely."
+                "预计释放约 \(FileItem.formattedSize(totalBytes))。所选模型及其不再被其他模型引用的共享权重块将安全移入废纸篓，不影响其他共用权重的模型。\(cliNotice)",
+                "About \(FileItem.formattedSize(totalBytes)) will be freed. Selected models and their unreferenced shared blobs move to Trash safely. \(cliNotice)"
             )
         } else {
             informativeText = L(
-                "预计释放约 \(FileItem.formattedSize(totalBytes))。所选项目将安全移入系统废纸篓，可随时在废纸篓中还原。",
-                "About \(FileItem.formattedSize(totalBytes)) will be moved to Trash and can be restored anytime."
+                "预计释放约 \(FileItem.formattedSize(totalBytes))。所选项目将安全移入系统废纸篓，可随时在废纸篓中还原。\(cliNotice)",
+                "About \(FileItem.formattedSize(totalBytes)) will be moved to Trash and can be restored anytime. \(cliNotice)"
             )
         }
 
@@ -2024,7 +2094,7 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
             messageText: messageText,
             informativeText: informativeText,
             in: window,
-            alwaysConfirm: hasDirectEmpty
+            alwaysConfirm: hasDirectEmpty || hasCLICleanup
         ) { [weak self] in
             guard let self else { return }
             self.runAsyncCleanup(targets: targets, totalBytes: totalBytes)
@@ -2036,17 +2106,20 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         cleanControl = control
         updateSummaryBar()
         showCleaningOverlay(totalCount: targets.count, totalBytes: totalBytes)
+        let liveRunningApps = JunkCleanupScanner.RunningAppSnapshot.capture()
         let startedAt = Date()
         let startMemMB = DebugLog.isEnabled ? DebugLog.currentFootprintMB() : 0
         DebugLog.info("JunkClean", "Starting async cleanup: items=\(targets.count), totalBytes=\(totalBytes)")
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let fm = FileManager()
+            let activeProcessCommands = JunkCleanupScanner.captureActiveProcessCommands()
             var removedIDs = Set<String>()
             var partialUpdates: [String: (remainingBytes: Int64, remainingFiles: Int)] = [:]
             var categoryFreed: [JunkCategory: Int64] = [:]
             var freedBytes: Int64 = 0
             var errors: [String] = []
+            var skippedMessages: [String] = []
             var affectedDirs = Set<URL>()
             let totalCount = targets.count
 
@@ -2063,6 +2136,28 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
                         totalBytes: totalBytes,
                         currentName: currentName
                     )
+                }
+
+                // P0 Pre-Delete Re-Validation: dev/ino, symlink, protected path, cloud root, live running apps, lsof
+                if case .skipped(let reason) = JunkCleanupScanner.validateBeforeCleanup(
+                    item: item,
+                    runningApps: liveRunningApps,
+                    activeProcessCommands: activeProcessCommands
+                ) {
+                    DebugLog.warn("JunkClean", "Skipped [\(item.category.rawValue)] reason=\(reason) path=\(item.url.path)")
+                    skippedMessages.append("\(item.name): \(reason)")
+                    let doneAfter = idx + 1
+                    let freedAfter = freedBytes
+                    DispatchQueue.main.async { [weak self] in
+                        self?.updateCleaningOverlay(
+                            doneCount: doneAfter,
+                            totalCount: totalCount,
+                            freedBytes: freedAfter,
+                            totalBytes: totalBytes,
+                            currentName: currentName
+                        )
+                    }
+                    continue
                 }
 
                 switch item.cleanupStrategy {
@@ -2091,6 +2186,78 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
                     } else if !control.isCancelled {
                         DebugLog.warn("JunkClean", "Failed [\(item.category.rawValue)] strategy=emptyDir path=\(item.url.path)")
                         errors.append("\(item.name): \(L("无法清空目录内容", "Couldn’t empty folder"))")
+                    }
+
+                case .trashOldFiles(let olderThanDays):
+                    let res = JunkCleanupScanner.cleanOldFiles(
+                        in: item.url,
+                        olderThanDays: olderThanDays,
+                        fm: fm,
+                        control: control
+                    )
+                    if res.failedCount == 0 && !control.isCancelled {
+                        removedIDs.insert(item.id)
+                        let freed = res.deletedCount > 0 ? (res.freedBytes > 0 ? res.freedBytes : max(0, item.bytes)) : 0
+                        freedBytes += freed
+                        categoryFreed[item.category, default: 0] += freed
+                        if res.deletedCount > 0 { affectedDirs.insert(item.url) }
+                        DebugLog.info("JunkClean", "Cleaned [\(item.category.rawValue)] strategy=trashOldFiles(\(olderThanDays)d) deleted=\(res.deletedCount) bytes=\(freed) path=\(item.url.path)")
+                    } else if res.deletedCount > 0 {
+                        let actualFreed = min(max(0, item.bytes), res.freedBytes)
+                        freedBytes += actualFreed
+                        categoryFreed[item.category, default: 0] += actualFreed
+                        partialUpdates[item.id] = (
+                            remainingBytes: max(0, item.bytes - actualFreed),
+                            remainingFiles: max(1, res.failedCount)
+                        )
+                        affectedDirs.insert(item.url)
+                        DebugLog.warn("JunkClean", "Partial [\(item.category.rawValue)] strategy=trashOldFiles(\(olderThanDays)d) deleted=\(res.deletedCount) failed=\(res.failedCount) path=\(item.url.path)")
+                        if res.failedCount > 0 && !control.isCancelled {
+                            errors.append("\(item.name): \(L("已移入废纸篓 \(res.deletedCount) 个旧文件，仍有 \(res.failedCount) 个无法移除", "Trashed \(res.deletedCount) old file(s), \(res.failedCount) failed"))")
+                        }
+                    } else if !control.isCancelled {
+                        DebugLog.warn("JunkClean", "Failed [\(item.category.rawValue)] strategy=trashOldFiles(\(olderThanDays)d) failed=\(res.failedCount) path=\(item.url.path)")
+                        errors.append("\(item.name): \(L("无法移入废纸篓（\(res.failedCount) 个文件清理失败）", "Couldn't trash \(res.failedCount) old file(s)"))")
+                    }
+
+                case .trashFileList(let urls):
+                    let res = JunkCleanupScanner.cleanFileList(urls, fm: fm, control: control)
+                    if res.failedCount == 0 && !control.isCancelled {
+                        removedIDs.insert(item.id)
+                        let freed = res.deletedCount > 0 ? (res.freedBytes > 0 ? res.freedBytes : max(0, item.bytes)) : 0
+                        freedBytes += freed
+                        categoryFreed[item.category, default: 0] += freed
+                        if res.deletedCount > 0 { affectedDirs.insert(item.url) }
+                        DebugLog.info("JunkClean", "Cleaned [\(item.category.rawValue)] strategy=trashFileList deleted=\(res.deletedCount) bytes=\(freed) path=\(item.url.path)")
+                    } else if res.deletedCount > 0 {
+                        let actualFreed = min(max(0, item.bytes), res.freedBytes)
+                        freedBytes += actualFreed
+                        categoryFreed[item.category, default: 0] += actualFreed
+                        partialUpdates[item.id] = (
+                            remainingBytes: max(0, item.bytes - actualFreed),
+                            remainingFiles: max(1, res.failedCount)
+                        )
+                        affectedDirs.insert(item.url)
+                        DebugLog.warn("JunkClean", "Partial [\(item.category.rawValue)] strategy=trashFileList deleted=\(res.deletedCount) failed=\(res.failedCount) path=\(item.url.path)")
+                        if res.failedCount > 0 && !control.isCancelled {
+                            errors.append("\(item.name): \(L("已清理 \(res.deletedCount) 个文件，仍有 \(res.failedCount) 个无法移除", "Cleaned \(res.deletedCount) file(s), \(res.failedCount) failed"))")
+                        }
+                    } else if !control.isCancelled {
+                        DebugLog.warn("JunkClean", "Failed [\(item.category.rawValue)] strategy=trashFileList failed=\(res.failedCount) path=\(item.url.path)")
+                        errors.append("\(item.name): \(L("无法移入废纸篓（\(res.failedCount) 个文件清理失败）", "Couldn't trash \(res.failedCount) file(s)"))")
+                    }
+
+                case .runCLICleanup(let tool):
+                    let res = JunkCleanupScanner.runCLICleanupTool(tool)
+                    if res.success {
+                        removedIDs.insert(item.id)
+                        let freed = max(0, item.bytes)
+                        freedBytes += freed
+                        categoryFreed[item.category, default: 0] += freed
+                        DebugLog.info("JunkClean", "Cleaned [\(item.category.rawValue)] strategy=cli(\(tool.rawValue)) bytes=\(freed)")
+                    } else {
+                        DebugLog.warn("JunkClean", "Failed [\(item.category.rawValue)] strategy=cli(\(tool.rawValue)) error=\(res.summary)")
+                        errors.append("\(item.name): \(res.summary)")
                     }
 
                 case .ollamaManifest(let manifestURL, let modelsRootURL):
@@ -2178,7 +2345,7 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
             let elapsedMs = Int(Date().timeIntervalSince(startedAt) * 1000)
             if DebugLog.isEnabled {
                 let endMemMB = DebugLog.currentFootprintMB()
-                DebugLog.info("JunkClean", "Finished async cleanup: removed=\(removedIDs.count)/\(totalCount), partial=\(partialUpdates.count), freedBytes=\(freedBytes), errors=\(errors.count), cancelled=\(wasCancelled), elapsed=\(elapsedMs)ms, mem=\(DebugLog.formatMemDelta(startMB: startMemMB, endMB: endMemMB))")
+                DebugLog.info("JunkClean", "Finished async cleanup: removed=\(removedIDs.count)/\(totalCount), partial=\(partialUpdates.count), skipped=\(skippedMessages.count), freedBytes=\(freedBytes), errors=\(errors.count), cancelled=\(wasCancelled), elapsed=\(elapsedMs)ms, mem=\(DebugLog.formatMemDelta(startMB: startMemMB, endMB: endMemMB))")
             }
 
             DispatchQueue.main.async { [weak self] in
@@ -2215,11 +2382,20 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
                     self.updateSummaryBar()
                 }
 
+                let allNotices = skippedMessages + errors
                 self.finishCleaningOverlay(freedBytes: freedBytes, removedCount: processedCount, cancelled: wasCancelled) { [weak self] in
-                    guard let self, !errors.isEmpty else { return }
+                    guard let self, !allNotices.isEmpty else { return }
+                    let alertTitle: String
+                    if errors.isEmpty {
+                        alertTitle = L("部分项目出于安全已自动跳过", "Some Items Were Safely Skipped")
+                    } else if skippedMessages.isEmpty {
+                        alertTitle = L("部分项目无法完全清理", "Some Items Couldn’t Be Fully Cleaned")
+                    } else {
+                        alertTitle = L("部分项目已跳过或无法清理", "Some Items Were Skipped or Failed")
+                    }
                     AlertPresenter.showWarning(
-                        title: L("部分项目无法完全清理", "Some Items Couldn’t Be Fully Cleaned"),
-                        message: errors.prefix(5).joined(separator: "\n"),
+                        title: alertTitle,
+                        message: allNotices.prefix(6).joined(separator: "\n"),
                         in: self.window
                     )
                 }
@@ -2264,7 +2440,9 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
                         isDirectory: node.item.isDirectory,
                         isExpandable: node.item.isExpandable,
                         children: node.item.children,
-                        cleanupStrategy: node.item.cleanupStrategy
+                        cleanupStrategy: node.item.cleanupStrategy,
+                        fileIdentity: node.item.fileIdentity,
+                        runningGuardTokens: node.item.runningGuardTokens
                     )
                     deltaBytes += max(0, oldB - upd.remainingBytes)
                     deltaFiles += max(0, oldF - upd.remainingFiles)
@@ -2291,7 +2469,9 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
                             isDirectory: node.item.isDirectory,
                             isExpandable: node.item.isExpandable && (!node.isLoaded || !node.children.isEmpty),
                             children: node.children.map(\.item),
-                            cleanupStrategy: node.item.cleanupStrategy
+                            cleanupStrategy: node.item.cleanupStrategy,
+                            fileIdentity: node.item.fileIdentity,
+                            runningGuardTokens: node.item.runningGuardTokens
                         )
                         deltaBytes += childDelta.removedBytes
                         deltaFiles += childDelta.removedFiles
@@ -2642,11 +2822,18 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
                 return cell
             }
 
-            if case .ollamaManifest = junkItem.cleanupStrategy {
-                let cfg = NSImage.SymbolConfiguration(pointSize: 13, weight: .medium)
-                cell.imageView?.image = NSImage(systemSymbolName: "cube.box", accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
+            let symCfg = NSImage.SymbolConfiguration(pointSize: 13, weight: .medium)
+            switch junkItem.cleanupStrategy {
+            case .ollamaManifest:
+                cell.imageView?.image = NSImage(systemSymbolName: "cube.box", accessibilityDescription: nil)?.withSymbolConfiguration(symCfg)
                 cell.imageView?.contentTintColor = junkItem.tagStyle?.color ?? NSColor.secondaryLabelColor
-            } else {
+            case .runCLICleanup:
+                cell.imageView?.image = NSImage(systemSymbolName: "terminal", accessibilityDescription: nil)?.withSymbolConfiguration(symCfg)
+                cell.imageView?.contentTintColor = junkItem.tagStyle?.color ?? NSColor.secondaryLabelColor
+            case .trashFileList:
+                cell.imageView?.image = NSImage(systemSymbolName: "doc.on.doc", accessibilityDescription: nil)?.withSymbolConfiguration(symCfg)
+                cell.imageView?.contentTintColor = NSColor.systemBlue
+            default:
                 cell.imageView?.contentTintColor = nil
                 cell.imageView?.image = FileIconCache.shared.asyncIcon(forPath: junkItem.url.path, pointSize: 16) { [weak self] in
                     self?.scheduleVisibleIconReload()
@@ -2686,11 +2873,16 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
                 v.identifier = id
                 return v
             }()
-            cell.configure(
-                text: node.isPlaceholder ? "" : FileItem.formattedSize(junkItem.bytes),
-                color: node.isPlaceholder ? .tertiaryLabelColor : .labelColor
-            )
-            cell.toolTip = nil
+            if node.isPlaceholder {
+                cell.configure(text: "", color: .tertiaryLabelColor)
+                cell.toolTip = nil
+            } else if case .runCLICleanup = junkItem.cleanupStrategy, junkItem.bytes == 0 {
+                cell.configure(text: L("CLI 执行", "CLI Run"), color: .secondaryLabelColor)
+                cell.toolTip = L("通过命令行工具按需清理，释放空间以实际执行结果为准", "Cleaned on demand via CLI tool; freed space depends on execution")
+            } else {
+                cell.configure(text: FileItem.formattedSize(junkItem.bytes), color: .labelColor)
+                cell.toolTip = nil
+            }
             return cell
 
         default:
