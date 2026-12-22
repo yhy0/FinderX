@@ -26,7 +26,7 @@ final class TransferWindowController: NSWindowController {
             spacing = 5
 
             let heading = NSTextField(labelWithString: title)
-            heading.font = .systemFont(ofSize: 13, weight: .semibold)
+            heading.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.body, weight: .semibold)
             heading.lineBreakMode = .byTruncatingTail
             heading.toolTip = request.destination.path
             heading.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -37,7 +37,7 @@ final class TransferWindowController: NSWindowController {
             cancel.setContentHuggingPriority(.required, for: .horizontal)
 
             detail.stringValue = L("等待开始…", "Queued…")
-            detail.font = .systemFont(ofSize: 11)
+            detail.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
             detail.textColor = .secondaryLabelColor
             detail.isSelectable = true
             meter.translatesAutoresizingMaskIntoConstraints = false

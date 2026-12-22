@@ -84,7 +84,7 @@ final class ArchivePasswordBookWindowController: NSWindowController, NSWindowDel
         tabControl.target = self
         tabControl.action = #selector(tabChanged)
 
-        hintLabel.font = .systemFont(ofSize: 11)
+        hintLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
         hintLabel.textColor = .secondaryLabelColor
 
         let indexCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("index"))

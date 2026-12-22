@@ -12,10 +12,14 @@ final class FileShelfBadgeButton: NSButton {
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
-        bezelStyle = .texturedRounded
+        if #available(macOS 26, *) {
+            isBordered = false
+        } else {
+            bezelStyle = .texturedRounded
+        }
         imagePosition = .imageOnly
         imageHugsTitle = true
-        font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .semibold)
+        font = .monospacedDigitSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .semibold)
         target = self
         action = #selector(buttonClicked)
         registerForDraggedTypes([.fileURL])
@@ -125,7 +129,7 @@ private final class ShelfDragAllGripView: NSView, NSDraggingSource {
         iconView.image = NSImage(systemSymbolName: "hand.draw", accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
         iconView.contentTintColor = .controlAccentColor
 
-        titleLabel.font = .systemFont(ofSize: 11, weight: .semibold)
+        titleLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .semibold)
         titleLabel.textColor = .controlAccentColor
 
         let row = NSStackView(views: [iconView, titleLabel])
@@ -150,15 +154,7 @@ private final class ShelfDragAllGripView: NSView, NSDraggingSource {
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
-        if let existing = trackingRef { removeTrackingArea(existing) }
-        let area = NSTrackingArea(
-            rect: bounds,
-            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
-            owner: self,
-            userInfo: nil
-        )
-        addTrackingArea(area)
-        trackingRef = area
+        refreshTrackingArea(&trackingRef, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect])
     }
 
     override func mouseEntered(with event: NSEvent) { isHovered = true }
@@ -189,8 +185,7 @@ private final class ShelfDragAllGripView: NSView, NSDraggingSource {
         mouseDownPoint = nil
         let items: [NSDraggingItem] = urls.enumerated().map { idx, url in
             let dragItem = NSDraggingItem(pasteboardWriter: url as NSURL)
-            let icon = NSWorkspace.shared.icon(forFile: url.path)
-            icon.size = NSSize(width: 36, height: 36)
+            let icon = FileIconCache.shared.icon(forPath: url.path, pointSize: 36)
             let offset = CGFloat(min(idx, 5) * 4)
             dragItem.setDraggingFrame(NSRect(x: offset, y: offset, width: 36, height: 36), contents: icon)
             return dragItem
@@ -593,10 +588,10 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
         headerIcon.image = NSImage(systemSymbolName: "tray.full.fill", accessibilityDescription: nil)?.withSymbolConfiguration(iconCfg)
         headerIcon.contentTintColor = .controlAccentColor
 
-        titleLabel.font = .systemFont(ofSize: 13, weight: .semibold)
+        titleLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.body, weight: .semibold)
         titleLabel.textColor = .labelColor
 
-        countBadge.font = .monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
+        countBadge.font = .monospacedDigitSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .semibold)
         countBadge.textColor = .secondaryLabelColor
 
         closeButton.image = NSImage(systemSymbolName: "xmark.circle.fill", accessibilityDescription: L("关闭", "Close"))
@@ -650,12 +645,12 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
         emptyIcon.contentTintColor = .tertiaryLabelColor
 
         emptyTitle.stringValue = L("拖入任意文件或文件夹", "Drop Files or Folders Here")
-        emptyTitle.font = .systemFont(ofSize: 13, weight: .medium)
+        emptyTitle.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.body, weight: .medium)
         emptyTitle.textColor = .secondaryLabelColor
         emptyTitle.alignment = .center
 
         emptySubtitle.stringValue = L("跨应用常驻悬浮 · 拖文件碰屏边 / 拖拽晃动 / ⌥⇧S / ⌥+双击桌宠均可呼出", "Floating across apps · Edge-drag, shake while dragging, ⌥⇧S, or ⌥+double-click Pixel Pet")
-        emptySubtitle.font = .systemFont(ofSize: 11)
+        emptySubtitle.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
         emptySubtitle.textColor = .tertiaryLabelColor
         emptySubtitle.alignment = .center
         emptySubtitle.preferredMaxLayoutWidth = 230
@@ -806,7 +801,7 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
     private static func cachedIcon(for path: String) -> NSImage {
         let key = path as NSString
         if let cached = iconCache.object(forKey: key) { return cached }
-        let raw = NSWorkspace.shared.icon(forFile: path)
+        let raw = FileIconCache.shared.icon(forPath: path, pointSize: 24)
         let img = NSImage(size: NSSize(width: 24, height: 24))
         img.lockFocus()
         raw.draw(in: NSRect(x: 0, y: 0, width: 24, height: 24), from: .zero, operation: .copy, fraction: 1.0)
@@ -1008,7 +1003,7 @@ private final class ShelfItemCellView: NSTableCellView {
         nameLabel.textColor = .labelColor
         nameLabel.lineBreakMode = .byTruncatingMiddle
 
-        metaLabel.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
+        metaLabel.font = .monospacedDigitSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .regular)
         metaLabel.textColor = .secondaryLabelColor
         metaLabel.lineBreakMode = .byTruncatingTail
 

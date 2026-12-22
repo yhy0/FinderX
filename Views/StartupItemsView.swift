@@ -42,7 +42,7 @@ final class StartupItemsView: NSView, NSTableViewDataSource, NSTableViewDelegate
     var onOpenInNewTab: ((URL, [URL]) -> Void)?
     var onOperationCompleted: ((String) -> Void)?
 
-    private let actionBar = SpaceRoundedCardView(cornerRadius: 10, showsBorder: true)
+    private let actionBar = SpaceRoundedCardView(cornerRadius: LiquidGlassTokens.Radius.card, showsBorder: true)
     private let summaryLabel = NSTextField(labelWithString: "")
     private let filterBtn = SpacePillButton(title: L("筛选：全部", "Filter: All"), symbol: "line.3.horizontal.decrease.circle", tone: .subtle)
     private let selectBrokenBtn = SpacePillButton(title: L("勾选失效残留", "Select Broken"), symbol: "exclamationmark.triangle", tone: .accent)
@@ -51,7 +51,7 @@ final class StartupItemsView: NSView, NSTableViewDataSource, NSTableViewDelegate
     private let refreshBtn = SpacePillButton(title: L("刷新", "Refresh"), symbol: "arrow.clockwise", tone: .subtle)
     private let trashBtn = SpacePillButton(title: L("移到废纸篓", "Move to Trash"), symbol: "trash", tone: .destructive)
 
-    private let tableCard = SpaceRoundedCardView(cornerRadius: 10, showsBorder: true)
+    private let tableCard = SpaceRoundedCardView(cornerRadius: LiquidGlassTokens.Radius.card, showsBorder: true)
     private let scrollView = NSScrollView()
     private let tableView = ContextMenuTableView()
     private let pathFooterBar = SpacePathFooterBar()
@@ -166,7 +166,7 @@ final class StartupItemsView: NSView, NSTableViewDataSource, NSTableViewDelegate
         scrollView.borderType = .noBorder
         scrollView.translatesAutoresizingMaskIntoConstraints = false
 
-        statusOverlay.font = .systemFont(ofSize: 13, weight: .medium)
+        statusOverlay.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.body, weight: .medium)
         statusOverlay.textColor = .secondaryLabelColor
         statusOverlay.alignment = .center
         statusOverlay.translatesAutoresizingMaskIntoConstraints = false
@@ -754,7 +754,7 @@ private final class StartupTextCell: NSTableCellView {
     init(identifier: NSUserInterfaceItemIdentifier) {
         super.init(frame: .zero)
         self.identifier = identifier
-        label.font = .systemFont(ofSize: 11.5)
+        label.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
         label.lineBreakMode = .byTruncatingMiddle
         label.translatesAutoresizingMaskIntoConstraints = false
         addSubview(label)
@@ -782,10 +782,10 @@ private final class StartupNameCell: NSTableCellView {
         iconView.widthAnchor.constraint(equalToConstant: 22).isActive = true
         iconView.heightAnchor.constraint(equalToConstant: 22).isActive = true
 
-        primaryLabel.font = .systemFont(ofSize: 12.5, weight: .semibold)
+        primaryLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.body, weight: .semibold)
         primaryLabel.lineBreakMode = .byTruncatingTail
 
-        secondaryLabel.font = .systemFont(ofSize: 10.5)
+        secondaryLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
         secondaryLabel.textColor = .secondaryLabelColor
         secondaryLabel.lineBreakMode = .byTruncatingMiddle
 

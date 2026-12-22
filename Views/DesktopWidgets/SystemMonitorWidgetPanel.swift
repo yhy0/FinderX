@@ -45,14 +45,13 @@ private final class ProcessMenuActionTarget: NSObject {
     }
 
     @objc func forceQuitProcess() {
-        let alert = NSAlert()
-        alert.alertStyle = .warning
-        alert.messageText = L("确定强制结束进程“\(process.name)”？", "Force Quit “\(process.name)”?")
-        alert.informativeText = L("PID \(process.pid) 将立即终止，未保存的数据可能会丢失。", "PID \(process.pid) will terminate immediately and unsaved work may be lost.")
-        alert.addButton(withTitle: L("强制结束", "Force Quit"))
-        alert.addButton(withTitle: L("取消", "Cancel"))
         NSApp.activate(ignoringOtherApps: true)
-        if alert.runModal() == .alertFirstButtonReturn {
+        AlertPresenter.confirm(
+            title: L("确定强制结束进程“\(process.name)”？", "Force Quit “\(process.name)”?") ,
+            message: L("PID \(process.pid) 将立即终止，未保存的数据可能会丢失。", "PID \(process.pid) will terminate immediately and unsaved work may be lost."),
+            confirmTitle: L("强制结束", "Force Quit"),
+            in: nil
+        ) { [process] in
             SystemMonitorService.terminateProcess(process, force: true)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
                 SystemMonitorService.shared.refreshProcessesNow()
@@ -84,12 +83,12 @@ final class SystemMonitorWidgetPanel: DesktopWidgetBasePanel {
 
     private let memTitleLabel = NSTextField(labelWithString: "")
     private let memValueLabel = NSTextField(labelWithString: "—")
-    private let memBar = WidgetMeterBar()
+    private let memBar = VolumeCapacityBar()
     private let swapLabel = NSTextField(labelWithString: "")
 
     private let diskTitleLabel = NSTextField(labelWithString: "")
     private let diskValueLabel = NSTextField(labelWithString: "—")
-    private let diskBar = WidgetMeterBar()
+    private let diskBar = VolumeCapacityBar()
     private let diskIOLabel = NSTextField(labelWithString: "")
 
     private let netIconView = NSImageView()
@@ -188,10 +187,10 @@ final class SystemMonitorWidgetPanel: DesktopWidgetBasePanel {
         icon.widthAnchor.constraint(equalToConstant: 15).isActive = true
         icon.heightAnchor.constraint(equalToConstant: 15).isActive = true
 
-        titleLabel.font = .systemFont(ofSize: 13, weight: .semibold)
+        titleLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.body, weight: .semibold)
         titleLabel.textColor = .labelColor
 
-        healthBadgeLabel.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .semibold)
+        healthBadgeLabel.font = .monospacedDigitSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .semibold)
         healthBadgeLabel.textColor = .systemGreen
 
         configureMiniButton(lockButton, symbol: "lock.open", tooltip: L("锁定 / 解锁位置", "Lock / Unlock Position"), action: #selector(toggleLock))
@@ -204,13 +203,12 @@ final class SystemMonitorWidgetPanel: DesktopWidgetBasePanel {
         header.alignment = .centerY
         header.spacing = 6
 
-        let headerSep = NSBox()
-        headerSep.boxType = .separator
+        let headerSep = SoftSeparatorView(axis: .horizontal)
 
         // CPU row + sparkline + GPU summary line (clickable -> CPU Top 10 detail popover)
-        cpuTitleLabel.font = .systemFont(ofSize: 11, weight: .semibold)
+        cpuTitleLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .semibold)
         cpuTitleLabel.textColor = .secondaryLabelColor
-        cpuValueLabel.font = .monospacedDigitSystemFont(ofSize: 12.5, weight: .bold)
+        cpuValueLabel.font = .monospacedDigitSystemFont(ofSize: LiquidGlassTokens.FontSize.body, weight: .bold)
         cpuValueLabel.alignment = .right
         let cpuRow = NSStackView(views: [cpuTitleLabel, NSView(), cpuValueLabel])
         cpuRow.orientation = .horizontal
@@ -232,9 +230,9 @@ final class SystemMonitorWidgetPanel: DesktopWidgetBasePanel {
         cpuContainer.toolTip = L("点击查看 CPU 详情与 Top 10 进程", "Click to view CPU details & Top 10 processes")
 
         // Memory + Swap (clickable -> Memory Top 10 detail popover)
-        memTitleLabel.font = .systemFont(ofSize: 11, weight: .semibold)
+        memTitleLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .semibold)
         memTitleLabel.textColor = .secondaryLabelColor
-        memValueLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
+        memValueLabel.font = .monospacedDigitSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .semibold)
         memValueLabel.alignment = .right
         let memRow = NSStackView(views: [memTitleLabel, NSView(), memValueLabel])
         memRow.orientation = .horizontal
@@ -256,9 +254,9 @@ final class SystemMonitorWidgetPanel: DesktopWidgetBasePanel {
         memContainer.toolTip = L("点击查看内存细分与 Top 10 进程", "Click to view Memory breakdown & Top 10 processes")
 
         // Disk + Live I/O (clickable -> Space & Cleanup)
-        diskTitleLabel.font = .systemFont(ofSize: 11, weight: .semibold)
+        diskTitleLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .semibold)
         diskTitleLabel.textColor = .secondaryLabelColor
-        diskValueLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
+        diskValueLabel.font = .monospacedDigitSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .semibold)
         diskValueLabel.alignment = .right
         let diskRow = NSStackView(views: [diskTitleLabel, NSView(), diskValueLabel])
         diskRow.orientation = .horizontal
@@ -278,8 +276,7 @@ final class SystemMonitorWidgetPanel: DesktopWidgetBasePanel {
         diskContainer.addGestureRecognizer(NSClickGestureRecognizer(target: self, action: #selector(diskSectionClicked)))
         diskContainer.toolTip = L("点击查看硬盘 S.M.A.R.T. 健康详情", "Click to view Disk S.M.A.R.T. health details")
 
-        let midSep = NSBox()
-        midSep.boxType = .separator
+        let midSep = SoftSeparatorView(axis: .horizontal)
 
         // Dedicated, clearly separated subsystem rows: Network / Thermal+Fan / Battery / System
         let netRow = makeSubsystemRow(iconView: netIconView, symbol: "wifi", tint: .systemBlue, titleLabel: netTitleLabel, valueLabel: netValueLabel)
@@ -296,11 +293,10 @@ final class SystemMonitorWidgetPanel: DesktopWidgetBasePanel {
             r.widthAnchor.constraint(equalTo: subsystemsStack.widthAnchor).isActive = true
         }
 
-        let procSep = NSBox()
-        procSep.boxType = .separator
+        let procSep = SoftSeparatorView(axis: .horizontal)
 
         // Top 5 Processes (click header -> open Top 10; click row -> process action menu)
-        topHeaderLabel.font = .systemFont(ofSize: 11, weight: .semibold)
+        topHeaderLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .semibold)
         topHeaderLabel.textColor = .secondaryLabelColor
         topHeaderLabel.addGestureRecognizer(NSClickGestureRecognizer(target: self, action: #selector(topHeaderClicked)))
         topHeaderLabel.toolTip = L("点击展开 Top 10 进程详情", "Click to expand Top 10 processes")
@@ -327,13 +323,13 @@ final class SystemMonitorWidgetPanel: DesktopWidgetBasePanel {
             rank.widthAnchor.constraint(equalToConstant: 14).isActive = true
 
             let name = NSTextField(labelWithString: "—")
-            name.font = .systemFont(ofSize: 11, weight: .medium)
+            name.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .medium)
             name.textColor = .labelColor
             name.lineBreakMode = .byTruncatingMiddle
             name.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
             let val = NSTextField(labelWithString: "")
-            val.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .semibold)
+            val.font = .monospacedDigitSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .semibold)
             val.textColor = .secondaryLabelColor
             val.alignment = .right
             val.setContentHuggingPriority(.required, for: .horizontal)
@@ -398,11 +394,11 @@ final class SystemMonitorWidgetPanel: DesktopWidgetBasePanel {
         iconView.widthAnchor.constraint(equalToConstant: 15).isActive = true
         iconView.heightAnchor.constraint(equalToConstant: 14).isActive = true
 
-        titleLabel.font = .systemFont(ofSize: 10.5, weight: .semibold)
+        titleLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .semibold)
         titleLabel.textColor = .secondaryLabelColor
         titleLabel.setContentHuggingPriority(.required, for: .horizontal)
 
-        valueLabel.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .medium)
+        valueLabel.font = .monospacedDigitSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .medium)
         valueLabel.textColor = .labelColor
         valueLabel.alignment = .right
         valueLabel.lineBreakMode = .byTruncatingTail
@@ -777,7 +773,7 @@ private final class SystemDetailPopoverPanel: DesktopWidgetBasePanel, NSTableVie
     private let diskModelLabel = NSTextField(labelWithString: "")
     private let diskMetaLabel = NSTextField(labelWithString: "")
     private let diskStatusBadge = NSTextField(labelWithString: "")
-    private let diskMeterBar = WidgetMeterBar()
+    private let diskMeterBar = VolumeCapacityBar()
     private var diskRowTitles: [String: NSTextField] = [:]
     private var diskRowValues: [String: NSTextField] = [:]
     private var diskRowViews: [String: NSView] = [:]
@@ -992,7 +988,7 @@ private final class SystemDetailPopoverPanel: DesktopWidgetBasePanel, NSTableVie
         iconView.widthAnchor.constraint(equalToConstant: 15).isActive = true
         iconView.heightAnchor.constraint(equalToConstant: 15).isActive = true
 
-        titleLabel.font = .systemFont(ofSize: 12.5, weight: .semibold)
+        titleLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.body, weight: .semibold)
         titleLabel.textColor = .labelColor
 
         modeSwitch.segmentStyle = .texturedRounded
@@ -1023,11 +1019,10 @@ private final class SystemDetailPopoverPanel: DesktopWidgetBasePanel, NSTableVie
         header.spacing = 6
         header.translatesAutoresizingMaskIntoConstraints = false
 
-        let topSep = NSBox()
-        topSep.boxType = .separator
+        let topSep = SoftSeparatorView(axis: .horizontal)
         topSep.translatesAutoresizingMaskIntoConstraints = false
 
-        summaryLabel.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .medium)
+        summaryLabel.font = .monospacedDigitSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .medium)
         summaryLabel.textColor = .secondaryLabelColor
         summaryLabel.maximumNumberOfLines = 2
         summaryLabel.translatesAutoresizingMaskIntoConstraints = false
@@ -1069,8 +1064,7 @@ private final class SystemDetailPopoverPanel: DesktopWidgetBasePanel, NSTableVie
         diskDetailStack.isHidden = true
         diskDetailStack.translatesAutoresizingMaskIntoConstraints = false
 
-        let bottomSep = NSBox()
-        bottomSep.boxType = .separator
+        let bottomSep = SoftSeparatorView(axis: .horizontal)
         bottomSep.translatesAutoresizingMaskIntoConstraints = false
 
         activityBtn.target = self
@@ -1136,11 +1130,11 @@ private final class SystemDetailPopoverPanel: DesktopWidgetBasePanel, NSTableVie
     }
 
     private func setupDiskDetailView() {
-        diskModelLabel.font = .systemFont(ofSize: 13, weight: .semibold)
+        diskModelLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.body, weight: .semibold)
         diskModelLabel.textColor = .labelColor
         diskModelLabel.lineBreakMode = .byTruncatingMiddle
 
-        diskMetaLabel.font = .systemFont(ofSize: 10.5)
+        diskMetaLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
         diskMetaLabel.textColor = .secondaryLabelColor
         diskMetaLabel.lineBreakMode = .byTruncatingTail
 
@@ -1149,7 +1143,7 @@ private final class SystemDetailPopoverPanel: DesktopWidgetBasePanel, NSTableVie
         modelCol.alignment = .leading
         modelCol.spacing = 2
 
-        diskStatusBadge.font = .systemFont(ofSize: 11, weight: .semibold)
+        diskStatusBadge.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .semibold)
         diskStatusBadge.alignment = .right
         diskStatusBadge.setContentHuggingPriority(.required, for: .horizontal)
 
@@ -1162,8 +1156,7 @@ private final class SystemDetailPopoverPanel: DesktopWidgetBasePanel, NSTableVie
         diskMeterBar.translatesAutoresizingMaskIntoConstraints = false
         diskMeterBar.heightAnchor.constraint(equalToConstant: 6).isActive = true
 
-        let midSep = NSBox()
-        midSep.boxType = .separator
+        let midSep = SoftSeparatorView(axis: .horizontal)
 
         diskDetailStack.orientation = .vertical
         diskDetailStack.alignment = .leading
@@ -1185,12 +1178,12 @@ private final class SystemDetailPopoverPanel: DesktopWidgetBasePanel, NSTableVie
         ]
         for row in rows {
             let kLbl = NSTextField(labelWithString: row.title)
-            kLbl.font = .systemFont(ofSize: 11.5)
+            kLbl.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
             kLbl.textColor = .secondaryLabelColor
             diskRowTitles[row.key] = kLbl
 
             let vLbl = NSTextField(labelWithString: "—")
-            vLbl.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
+            vLbl.font = .monospacedDigitSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .medium)
             vLbl.textColor = .labelColor
             vLbl.alignment = .right
             diskRowValues[row.key] = vLbl
@@ -1256,7 +1249,7 @@ private final class SystemDetailPopoverPanel: DesktopWidgetBasePanel, NSTableVie
                 let iv = NSImageView()
                 iv.translatesAutoresizingMaskIntoConstraints = false
                 let tf = NSTextField(labelWithString: "")
-                tf.font = .systemFont(ofSize: 11.5, weight: .medium)
+                tf.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .medium)
                 tf.textColor = .labelColor
                 tf.lineBreakMode = .byTruncatingMiddle
                 tf.translatesAutoresizingMaskIntoConstraints = false
@@ -1287,7 +1280,7 @@ private final class SystemDetailPopoverPanel: DesktopWidgetBasePanel, NSTableVie
             let v = NSTableCellView()
             v.identifier = id
             let tf = NSTextField(labelWithString: "")
-            tf.font = .monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
+            tf.font = .monospacedDigitSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .semibold)
             tf.textColor = .secondaryLabelColor
             tf.alignment = .right
             tf.lineBreakMode = .byClipping

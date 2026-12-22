@@ -67,7 +67,7 @@ final class SystemEnhancementsSettingsView: NSView {
         dockClickSwitch.target = self
         dockClickSwitch.action = #selector(dockClickEnabledChanged)
 
-        dockClickStatusLabel.font = .systemFont(ofSize: 11)
+        dockClickStatusLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
         dockClickStatusLabel.textColor = .secondaryLabelColor
         dockClickPermissionBtn.title = L("打开辅助功能设置…", "Open Accessibility…")
         dockClickPermissionBtn.bezelStyle = .rounded
@@ -267,7 +267,7 @@ final class SystemEnhancementsSettingsView: NSView {
         let apps = AppSettings.shared.dockClickExcludedApps
         if apps.isEmpty {
             let empty = NSTextField(labelWithString: L("暂无排除应用", "No excluded apps"))
-            empty.font = .systemFont(ofSize: 11.5)
+            empty.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
             empty.textColor = .tertiaryLabelColor
             dockExcludedStack.addArrangedSubview(empty)
             return
@@ -278,13 +278,13 @@ final class SystemEnhancementsSettingsView: NSView {
             icon.widthAnchor.constraint(equalToConstant: 16).isActive = true
             icon.heightAnchor.constraint(equalToConstant: 16).isActive = true
             icon.image = FileManager.default.fileExists(atPath: app.path)
-                ? NSWorkspace.shared.icon(forFile: app.path)
+                ? FileIconCache.shared.icon(forPath: app.path, pointSize: 18)
                 : NSImage(systemSymbolName: "app", accessibilityDescription: nil)
 
             let nameLbl = NSTextField(labelWithString: app.name)
             nameLbl.font = .systemFont(ofSize: 12, weight: .medium)
             let idLbl = NSTextField(labelWithString: app.bundleIdentifier ?? app.path)
-            idLbl.font = .systemFont(ofSize: 10.5)
+            idLbl.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
             idLbl.textColor = .secondaryLabelColor
             idLbl.lineBreakMode = .byTruncatingMiddle
 
@@ -310,7 +310,7 @@ final class SystemEnhancementsSettingsView: NSView {
         let rules = AppSettings.shared.appInputSourceRules
         if rules.isEmpty {
             let empty = NSTextField(labelWithString: L("暂无规则 — 例如为终端 / VS Code 指定 ABC，为微信指定中文输入法", "No rules yet — e.g. assign ABC for Terminal/VS Code, Chinese for WeChat"))
-            empty.font = .systemFont(ofSize: 11.5)
+            empty.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
             empty.textColor = .tertiaryLabelColor
             inputRulesStack.addArrangedSubview(empty)
             return
@@ -323,15 +323,15 @@ final class SystemEnhancementsSettingsView: NSView {
             icon.widthAnchor.constraint(equalToConstant: 18).isActive = true
             icon.heightAnchor.constraint(equalToConstant: 18).isActive = true
             if let path = rule.appPath, FileManager.default.fileExists(atPath: path) {
-                icon.image = NSWorkspace.shared.icon(forFile: path)
+                icon.image = FileIconCache.shared.icon(forPath: path, pointSize: 18)
             } else if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: rule.bundleIdentifier) {
-                icon.image = NSWorkspace.shared.icon(forFile: url.path)
+                icon.image = FileIconCache.shared.icon(forPath: url.path, pointSize: 18)
             } else {
                 icon.image = NSImage(systemSymbolName: "app", accessibilityDescription: nil)
             }
 
             let nameLbl = NSTextField(labelWithString: rule.appName)
-            nameLbl.font = .systemFont(ofSize: 12.5, weight: .medium)
+            nameLbl.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.body, weight: .medium)
             nameLbl.lineBreakMode = .byTruncatingTail
             nameLbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
@@ -470,8 +470,7 @@ final class SystemEnhancementsSettingsView: NSView {
                 item.target = self
                 item.representedObject = [app.bundleID, app.name, app.path ?? ""]
                 if let path = app.path {
-                    let icon = NSWorkspace.shared.icon(forFile: path)
-                    icon.size = NSSize(width: 16, height: 16)
+                    let icon = FileIconCache.shared.icon(forPath: path, pointSize: 16)
                     item.image = icon
                 }
                 menu.addItem(item)

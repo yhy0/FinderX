@@ -13,7 +13,7 @@ final class PixelPetStudioView: NSView {
     }
 
     private var activeTab: StudioTab = .pet
-    private let tabBar = StudioSubTabPillBar(titles: [
+    private let tabBar = SpaceCategoryPillBar(titles: [
         L("桌宠", "Pet"),
         L("小组件", "Widgets"),
         L("键盘与鼠标", "Keyboard & Mouse")
@@ -186,28 +186,25 @@ final class PixelPetStudioView: NSView {
     }
 
     private func makeSectionHeader(_ title: String) -> NSTextField {
-        let lbl = NSTextField(labelWithString: title)
-        lbl.font = .systemFont(ofSize: 13.5, weight: .semibold)
-        lbl.textColor = .labelColor
-        return lbl
+        SettingsUI.makeSectionHeader(title)
     }
 
     private func makeSubHeader(_ title: String) -> NSTextField {
         let lbl = NSTextField(labelWithString: title)
-        lbl.font = .systemFont(ofSize: 11.5, weight: .medium)
+        lbl.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .medium)
         lbl.textColor = .secondaryLabelColor
         return lbl
     }
 
     private func buildPetControlCard() -> NSView {
-        let card = SpaceRoundedCardView(cornerRadius: 12, showsBorder: true)
+        let card = SpaceRoundedCardView(cornerRadius: LiquidGlassTokens.Radius.card, showsBorder: true)
 
         showPetSwitch.controlSize = .small
         showPetSwitch.target = self
         showPetSwitch.action = #selector(showPetChanged)
 
         let showTitle = NSTextField(labelWithString: L("开启桌宠", "Enable Pet"))
-        showTitle.font = .systemFont(ofSize: 12.5, weight: .semibold)
+        showTitle.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.body, weight: .semibold)
 
         scaleSegmented.segmentCount = PixelPetScale.allCases.count
         scaleSegmented.trackingMode = .selectOne
@@ -300,7 +297,7 @@ final class PixelPetStudioView: NSView {
         shichenLbl.font = .systemFont(ofSize: 12, weight: .medium)
         shichenLbl.textColor = .labelColor
 
-        shichenStatusLabel.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .regular)
+        shichenStatusLabel.font = .monospacedDigitSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .regular)
         shichenStatusLabel.textColor = .secondaryLabelColor
 
         let previewStageBtn = SpacePillButton(title: L("演示时辰换场", "Preview Transition"), symbol: "wand.and.stars", tone: .subtle)
@@ -333,7 +330,7 @@ final class PixelPetStudioView: NSView {
         worldTitleLbl.textColor = .labelColor
 
         let worldHintLbl = NSTextField(labelWithString: L("安装为系统屏保后，空闲触发与密码锁屏由 macOS 原生安全接管", "Install as a native macOS Screen Saver so idle & lock-screen security are handled by macOS"))
-        worldHintLbl.font = .systemFont(ofSize: 11.5)
+        worldHintLbl.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
         worldHintLbl.textColor = .secondaryLabelColor
 
         let installSaverBtn = SpacePillButton(title: L("安装为系统屏保", "Install Screen Saver"), symbol: "display", tone: .accent)
@@ -409,7 +406,7 @@ final class PixelPetStudioView: NSView {
         styleSegmented.action = #selector(visualStyleChanged)
 
         let styleHint = NSTextField(labelWithString: L("十二生肖全员工笔绘本：层叠彩纸 · 水墨绘本 · 宣纸影戏实时切换", "All 12 Zodiacs: Layered Papercut · Ink Wash · Shadow Play"))
-        styleHint.font = .systemFont(ofSize: 11.5)
+        styleHint.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
         styleHint.textColor = .secondaryLabelColor
 
         let spacer = NSView()
@@ -443,7 +440,7 @@ final class PixelPetStudioView: NSView {
         dragonExpressionSegmented.action = #selector(dragonExpressionChanged)
 
         let exprHint = NSTextField(labelWithString: L("全生肖通用：随姿态自动流转，或锁定威严 · 愤怒 · 神性 · 顽皮 · 可爱", "All 12 Zodiacs: auto-match posture or lock any of the 5 moods"))
-        exprHint.font = .systemFont(ofSize: 11.5)
+        exprHint.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
         exprHint.textColor = .secondaryLabelColor
 
         let spacer = NSView()
@@ -463,11 +460,8 @@ final class PixelPetStudioView: NSView {
     }
 
     private func makeVerticalDivider() -> NSView {
-        let v = NSView()
-        v.wantsLayer = true
-        v.layer?.backgroundColor = NSColor.separatorColor.withAlphaComponent(0.6).cgColor
+        let v = SoftSeparatorView(axis: .vertical)
         v.translatesAutoresizingMaskIntoConstraints = false
-        v.widthAnchor.constraint(equalToConstant: 1).isActive = true
         v.heightAnchor.constraint(equalToConstant: 16).isActive = true
         return v
     }
@@ -778,126 +772,7 @@ final class PixelPetStudioView: NSView {
     }
 }
 
-// MARK: - Sub-Tab Pill Bar (Matching Finder X Category Pill Style)
-
-@MainActor
-private final class StudioSubTabPillBar: NSView {
-    private let indicator = NSView()
-    private let stack = NSStackView()
-    private var buttons: [NSButton] = []
-    private(set) var selectedIndex: Int = 0
-    var onSelect: ((Int) -> Void)?
-
-    init(titles: [String]) {
-        super.init(frame: .zero)
-        wantsLayer = true
-        layer?.cornerRadius = 8
-        layer?.borderWidth = 1
-        translatesAutoresizingMaskIntoConstraints = false
-
-        indicator.wantsLayer = true
-        indicator.layer?.cornerRadius = 6
-        indicator.layer?.borderWidth = 0.75
-        addSubview(indicator)
-
-        stack.orientation = .horizontal
-        stack.alignment = .centerY
-        stack.spacing = 2
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(stack)
-
-        NSLayoutConstraint.activate([
-            heightAnchor.constraint(equalToConstant: 30),
-            stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 3),
-            stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -3),
-            stack.topAnchor.constraint(equalTo: topAnchor, constant: 3),
-            stack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -3)
-        ])
-
-        for (idx, title) in titles.enumerated() {
-            let btn = NSButton()
-            btn.title = title
-            btn.tag = idx
-            btn.isBordered = false
-            btn.bezelStyle = .inline
-            btn.target = self
-            btn.action = #selector(itemClicked(_:))
-            btn.translatesAutoresizingMaskIntoConstraints = false
-            btn.heightAnchor.constraint(equalToConstant: 24).isActive = true
-            buttons.append(btn)
-            stack.addArrangedSubview(btn)
-        }
-
-        updateAppearance()
-        updateButtonStyles()
-    }
-
-    required init?(coder: NSCoder) { nil }
-
-    func select(index: Int, animated: Bool) {
-        guard buttons.indices.contains(index) else { return }
-        selectedIndex = index
-        updateButtonStyles()
-        positionIndicator(animated: animated)
-    }
-
-    override func layout() {
-        super.layout()
-        positionIndicator(animated: false, forceStackLayout: false)
-    }
-
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        updateAppearance()
-        updateButtonStyles()
-    }
-
-    private func updateAppearance() {
-        effectiveAppearance.performAsCurrentDrawingAppearance {
-            let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(isDark ? 0.06 : 0.045).cgColor
-            layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.45).cgColor
-            indicator.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(isDark ? 0.88 : 0.92).cgColor
-            indicator.layer?.borderColor = NSColor.controlAccentColor.cgColor
-        }
-    }
-
-    private func updateButtonStyles() {
-        effectiveAppearance.performAsCurrentDrawingAppearance {
-            for (idx, btn) in buttons.enumerated() {
-                let isSelected = (idx == selectedIndex)
-                let color: NSColor = isSelected ? .white : .secondaryLabelColor
-                let weight: NSFont.Weight = isSelected ? .semibold : .medium
-                btn.attributedTitle = NSAttributedString(string: "   \(btn.title.trimmingCharacters(in: .whitespaces))   ", attributes: [
-                    .font: NSFont.systemFont(ofSize: 11.5, weight: weight),
-                    .foregroundColor: color
-                ])
-            }
-        }
-    }
-
-    private func positionIndicator(animated: Bool, forceStackLayout: Bool = true) {
-        guard buttons.indices.contains(selectedIndex) else { return }
-        if forceStackLayout { stack.layoutSubtreeIfNeeded() }
-        let targetFrame = stack.convert(buttons[selectedIndex].frame, to: self).integral
-        guard targetFrame.width > 0 else { return }
-        if animated && indicator.frame.width > 0 {
-            NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0.20
-                ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
-                indicator.animator().frame = targetFrame
-            }
-        } else {
-            indicator.frame = targetFrame
-        }
-    }
-
-    @objc private func itemClicked(_ sender: NSButton) {
-        guard sender.tag != selectedIndex else { return }
-        select(index: sender.tag, animated: true)
-        onSelect?(sender.tag)
-    }
-}
+// Uses shared SpaceCategoryPillBar from SpaceUIComponents.swift.
 
 // MARK: - Selectable Pixel Pet Character Card
 
@@ -923,12 +798,13 @@ private final class PetCharacterCardView: NSView {
         self.theme = theme
         super.init(frame: .zero)
         wantsLayer = true
-        layer?.cornerRadius = 11
+        layer?.cornerRadius = 12
+        layer?.cornerCurve = .continuous
         layer?.borderWidth = 1.25
         translatesAutoresizingMaskIntoConstraints = false
 
         sealBadge.stringValue = theme.earthlyBranch
-        sealBadge.font = .systemFont(ofSize: 9.5, weight: .bold)
+        sealBadge.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .bold)
         sealBadge.textColor = NSColor(calibratedRed: 0.99, green: 0.96, blue: 0.88, alpha: 1.0)
         sealBadge.alignment = .center
         sealBadge.wantsLayer = true
@@ -1005,19 +881,17 @@ private final class PetCharacterCardView: NSView {
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
-        if let existing = trackingAreaRef { removeTrackingArea(existing) }
-        let area = NSTrackingArea(
-            rect: bounds,
-            options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
-            owner: self,
-            userInfo: nil
-        )
-        addTrackingArea(area)
-        trackingAreaRef = area
+        refreshTrackingArea(&trackingAreaRef)
     }
 
-    override func mouseEntered(with event: NSEvent) { isHovered = true }
-    override func mouseExited(with event: NSEvent) { isHovered = false }
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+        FinderMotion.animateHoverLift(self, hovering: true, offsetY: 2.0, animationKey: "fx.petCardHover")
+    }
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+        FinderMotion.animateHoverLift(self, hovering: false, offsetY: 2.0, animationKey: "fx.petCardHover")
+    }
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
@@ -1026,7 +900,7 @@ private final class PetCharacterCardView: NSView {
 
     private func updateAppearance() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            let isDark = isDarkAppearance
             let gold = NSColor(calibratedRed: 0.78, green: 0.62, blue: 0.30, alpha: 1.0)
             if isSelected {
                 layer?.backgroundColor = isDark

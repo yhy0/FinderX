@@ -917,7 +917,7 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
                 btn.isBordered = false
                 btn.bezelStyle = .inline
                 btn.alignment = .left
-                btn.font = .systemFont(ofSize: 11, weight: .semibold)
+                btn.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .semibold)
                 btn.contentTintColor = .secondaryLabelColor
                 btn.imagePosition = .imageTrailing
                 btn.translatesAutoresizingMaskIntoConstraints = false
@@ -987,7 +987,7 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
             cell.textField?.stringValue = title
             let applicationFolder = ["/Applications", "/System/Applications"].contains(url.path)
             if applicationFolder, let store = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.AppStore") {
-                cell.imageView?.image = NSWorkspace.shared.icon(forFile: store.path)
+                cell.imageView?.image = FileIconCache.shared.icon(forPath: store.path, pointSize: 16)
                 cell.imageView?.contentTintColor = nil
             } else if usesItemIcon, let icon = locationIcon(for: url) {
                 cell.imageView?.image = icon
@@ -1129,7 +1129,7 @@ private final class SidebarVolumeCellView: NSTableCellView {
         tf.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         tf.translatesAutoresizingMaskIntoConstraints = false
 
-        freeLabel.font = .monospacedDigitSystemFont(ofSize: 9.5, weight: .regular)
+        freeLabel.font = .monospacedDigitSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .regular)
         freeLabel.textColor = .secondaryLabelColor
         freeLabel.alignment = .right
         freeLabel.setContentHuggingPriority(.required, for: .horizontal)

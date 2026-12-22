@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import QuartzCore
 
 // MARK: - Pixel Pet Settings Models
 
@@ -277,7 +278,7 @@ final class PixelPetPanel: NSPanel {
         canvasView.dragonExpressionMode = s.dragonExpressionMode
         syncAudioRhythmSubscription()
         startAnimationLoopIfNeeded()
-        canvasView.needsDisplay = true
+        canvasView.requestRedraw()
     }
 
     private func resizePanelPreservingAnchor(for scale: PixelPetScale, theme: PixelPetTheme, style: PetVisualStyle) {
@@ -726,7 +727,7 @@ final class PixelPetPanel: NSPanel {
         let freedBytes = (notification.userInfo?["freedBytes"] as? Int64) ?? 0
         let skillName = AppSettings.shared.pixelPetTheme.skillTitle
         if freedBytes > 0 {
-            let sizeStr = ByteCountFormatter.string(fromByteCount: freedBytes, countStyle: .file)
+            let sizeStr = DisplayFormatters.fileSize(freedBytes)
             showBubble(L("\(skillName) · 释放 \(sizeStr)", "\(skillName) · Freed \(sizeStr)"), duration: 4.5)
         } else {
             showBubble(skillName, duration: 3.5)
@@ -822,7 +823,7 @@ final class PixelPetPanel: NSPanel {
 
     private func updateBubbleAppearance() {
         bubbleContainer.effectiveAppearance.performAsCurrentDrawingAppearance {
-            let isDark = bubbleContainer.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            let isDark = bubbleContainer.isDarkAppearance
             bubbleContainer.layer?.cornerRadius = 10
             bubbleContainer.layer?.borderWidth = 1.0
             bubbleContainer.layer?.backgroundColor = isDark
@@ -844,11 +845,16 @@ final class PixelPetPanel: NSPanel {
 
     // MARK: - Low-Power Adaptive Animation Loop
 
+    private nonisolated static let activeCadence: TimeInterval = 0.125    // 8 fps for active roaming / flying / dancing
+    private nonisolated static let calmCadence: TimeInterval = 0.20       // 5 fps for hovering / stationary / paused
+    private nonisolated static let sleepingCadence: TimeInterval = 0.60   // ~1.67 fps while sleeping
+    private nonisolated static let occludedCadence: TimeInterval = 0.75   // ~1.33 fps while hidden/covered
+
     private func startAnimationLoop() {
         startAnimationLoopIfNeeded()
     }
 
-    private func startAnimationLoopIfNeeded(desiredInterval: TimeInterval = 0.0833) {
+    private func startAnimationLoopIfNeeded(desiredInterval: TimeInterval = PixelPetPanel.activeCadence) {
         guard !isDisplayAsleep else { return }
         if animationTimer != nil && abs(activeTimerInterval - desiredInterval) < 0.002 {
             return
@@ -872,13 +878,14 @@ final class PixelPetPanel: NSPanel {
 
     private func tick() {
         guard !isDisplayAsleep else { return }
-        // Pause rendering completely when hidden or fully covered by another window (e.g. fullscreen app)
-        if !isVisible || !occlusionState.contains(.visible) {
-            updateAdaptiveCadence(for: 0.50)
+        // Pause rendering completely when hidden, transparent, or fully covered by another window (e.g. fullscreen app)
+        if !isVisible || !occlusionState.contains(.visible) || alphaValue <= 0.01 {
+            updateAdaptiveCadence(for: Self.occludedCadence)
             return
         }
         let now = Date().timeIntervalSince1970
         let dtScale = max(1.0, activeTimerInterval / 0.05)
+        let motionScale = CGFloat(min(2.4, max(0.8, activeTimerInterval / 0.0833)))
         frameIndex &+= 1
 
         // Periodic 12-Shichen check (every 2 seconds) when auto-switch is enabled
@@ -899,7 +906,7 @@ final class PixelPetPanel: NSPanel {
             let bpmFactor = latestAudioBeat.bpm > 0 ? min(1.55, max(0.75, latestAudioBeat.bpm / 112.0)) : 1.0
             let pulseBoost = latestAudioBeat.beatPulse * (isDragon ? 0.070 : 0.082)
             let melodyBoost = latestAudioBeat.melodyLift * 0.028
-            flightPhase += (pulseBoost + melodyBoost) * bpmFactor
+            flightPhase += (pulseBoost + melodyBoost) * bpmFactor * Double(motionScale)
         } else {
             wasAudioDancing = false
         }
@@ -910,7 +917,8 @@ final class PixelPetPanel: NSPanel {
 
         // State machine priority: dragging -> stageTransition -> cleaningSkill -> scanningSkill -> happy -> typing -> sleeping -> walking/idle
         if dragStartMouse != nil {
-            flightPhase += 0.11
+            updateAdaptiveCadence(for: Self.activeCadence)
+            flightPhase += 0.11 * Double(motionScale)
             // Damped pendulum spring physics for lifted dangle
             let springK = 0.24
             let damping = 0.78
@@ -922,13 +930,15 @@ final class PixelPetPanel: NSPanel {
         }
 
         if stepStageTransitionIfActive(now: now) {
+            updateAdaptiveCadence(for: Self.activeCadence)
             canvasView.renderState(petState, frameIndex: frameIndex, facingLeft: facingLeft, phase: flightPhase, dragonMotion: dragonMotion, petMotion: petMotion)
             return
         }
 
         if now < cleaningSkillUntil {
+            updateAdaptiveCadence(for: Self.activeCadence)
             petState = .cleaningSkill
-            flightPhase += 0.12
+            flightPhase += 0.12 * Double(motionScale)
             if isDragon {
                 dragonMotion.posture = .ascendingSwift
                 dragonMotion.bodyScale = smoothLerp(dragonMotion.bodyScale, 1.06, t: 0.12)
@@ -939,8 +949,9 @@ final class PixelPetPanel: NSPanel {
         }
 
         if isScanningSkillActive {
+            updateAdaptiveCadence(for: Self.activeCadence)
             petState = .scanningSkill
-            flightPhase += 0.09
+            flightPhase += 0.09 * Double(motionScale)
             if isDragon {
                 dragonMotion.posture = .cloudVeiled
                 dragonMotion.bodyScale = smoothLerp(dragonMotion.bodyScale, 1.02, t: 0.08)
@@ -950,8 +961,9 @@ final class PixelPetPanel: NSPanel {
         }
 
         if now < happyUntil {
+            updateAdaptiveCadence(for: Self.activeCadence)
             petState = .happy
-            flightPhase += 0.085
+            flightPhase += 0.085 * Double(motionScale)
             if isDragon {
                 dragonMotion.posture = .glidingPearl
                 dragonMotion.bodyScale = smoothLerp(dragonMotion.bodyScale, 1.03, t: 0.10)
@@ -961,8 +973,9 @@ final class PixelPetPanel: NSPanel {
         }
 
         if now < typingUntil {
+            updateAdaptiveCadence(for: Self.activeCadence)
             petState = .typing(rightPaw: typingPawToggle, overheated: typingOverheated)
-            flightPhase += 0.08
+            flightPhase += 0.08 * Double(motionScale)
             if isDragon {
                 dragonMotion.bodyScale = smoothLerp(dragonMotion.bodyScale, 1.02, t: 0.06)
                 dragonMotion.lookBack = false
@@ -975,7 +988,7 @@ final class PixelPetPanel: NSPanel {
         if idleSeconds > 90 {
             if alphaValue < 0.999 { alphaValue = 1.0 }
             targetPanelAlpha = 1.0
-            updateAdaptiveCadence(for: 0.50)
+            updateAdaptiveCadence(for: Self.sleepingCadence)
             petState = .sleeping
             flightPhase += 0.045 * dtScale
             if isDragon {
@@ -987,7 +1000,7 @@ final class PixelPetPanel: NSPanel {
         }
 
         if stepCursorAvoidanceIfNeeded(now: now, isDragon: isDragon, dtScale: dtScale) {
-            updateAdaptiveCadence(for: 0.0833)
+            updateAdaptiveCadence(for: Self.activeCadence)
             canvasView.renderState(petState, frameIndex: frameIndex, facingLeft: facingLeft, phase: flightPhase, dragonMotion: dragonMotion, petMotion: petMotion)
             return
         }
@@ -995,16 +1008,17 @@ final class PixelPetPanel: NSPanel {
         let effectiveAutoRoam = AppSettings.shared.pixelPetAutoRoam && !userPinnedInterior
 
         // Unified Edge-Exploration & Multi-Screen Crossing State Machine (ALL 12 zodiacs)
-        if effectiveAutoRoam, stepEdgeExplorationIfActive(now: now, isDragon: isDragon) {
-            updateAdaptiveCadence(for: 0.0833)
+        if effectiveAutoRoam, stepEdgeExplorationIfActive(now: now, isDragon: isDragon, motionScale: motionScale) {
+            updateAdaptiveCadence(for: Self.activeCadence)
             canvasView.renderState(petState, frameIndex: frameIndex, facingLeft: facingLeft, phase: flightPhase, dragonMotion: dragonMotion, petMotion: petMotion)
             return
         }
 
         // Celestial Dragon: perimeter-hugging 2D flight & classical posture choreography
         if isDragon {
-            updateAdaptiveCadence(for: (effectiveAutoRoam || audioDancing) ? 0.0833 : 0.1667)
-            stepDragonChoreography(now: now, autoRoam: effectiveAutoRoam)
+            stepDragonChoreography(now: now, autoRoam: effectiveAutoRoam, motionScale: motionScale)
+            let dragonCadence: TimeInterval = (audioDancing || (effectiveAutoRoam && !dragonHoverMode)) ? Self.activeCadence : Self.calmCadence
+            updateAdaptiveCadence(for: dragonCadence)
             if audioDancing {
                 stepAudioChoreography(now: now, isDragon: true, isStationary: !effectiveAutoRoam || dragonHoverMode)
             }
@@ -1015,9 +1029,9 @@ final class PixelPetPanel: NSPanel {
         // All other 11 procedural zodiacs: species choreography + perimeter patrol + multi-screen exploration
         if effectiveAutoRoam {
             if now < roamPauseUntil {
-                updateAdaptiveCadence(for: audioDancing ? 0.0833 : 0.1667)
+                updateAdaptiveCadence(for: audioDancing ? Self.activeCadence : Self.calmCadence)
                 petState = .idle
-                flightPhase += 0.075 * dtScale
+                flightPhase += 0.075 * Double(motionScale)
                 petMotion.speed = smoothLerp(petMotion.speed, 0.0, t: 0.12)
                 if audioDancing {
                     stepAudioChoreography(now: now, isDragon: false, isStationary: true)
@@ -1026,21 +1040,21 @@ final class PixelPetPanel: NSPanel {
                 }
                 canvasView.renderState(petState, frameIndex: frameIndex, facingLeft: facingLeft, phase: flightPhase, dragonMotion: dragonMotion, petMotion: petMotion)
             } else {
-                updateAdaptiveCadence(for: 0.0833)
+                updateAdaptiveCadence(for: Self.activeCadence)
                 petState = .walking
                 petMotion.posture = .roaming
                 petMotion.speed = smoothLerp(petMotion.speed, 0.75, t: 0.12)
-                flightPhase += 0.105 * dtScale
-                stepPerimeterRoam(now: now)
+                flightPhase += 0.105 * Double(motionScale)
+                stepPerimeterRoam(now: now, motionScale: motionScale)
                 if audioDancing {
                     stepAudioChoreography(now: now, isDragon: false, isStationary: false)
                 }
                 canvasView.renderState(petState, frameIndex: frameIndex, facingLeft: facingLeft, phase: flightPhase, dragonMotion: dragonMotion, petMotion: petMotion)
             }
         } else {
-            updateAdaptiveCadence(for: audioDancing ? 0.0833 : 0.1667)
+            updateAdaptiveCadence(for: audioDancing ? Self.activeCadence : Self.calmCadence)
             petState = .idle
-            flightPhase += 0.075 * dtScale
+            flightPhase += 0.075 * Double(motionScale)
             petMotion.speed = 0.0
             if audioDancing {
                 stepAudioChoreography(now: now, isDragon: false, isStationary: true)
@@ -1120,7 +1134,7 @@ final class PixelPetPanel: NSPanel {
 
     // MARK: - Unified Multi-Screen Exploration & Edge-Peeking Choreography (All 16 Pets)
 
-    private func stepEdgeExplorationIfActive(now: TimeInterval, isDragon: Bool) -> Bool {
+    private func stepEdgeExplorationIfActive(now: TimeInterval, isDragon: Bool, motionScale: CGFloat = 1.0) -> Bool {
         switch explorePhase {
         case .none:
             return false
@@ -1159,7 +1173,7 @@ final class PixelPetPanel: NSPanel {
                 return true
             }
 
-            let stepSpeed: CGFloat = isDragon ? 1.35 : 1.15
+            let stepSpeed: CGFloat = (isDragon ? 1.35 : 1.15) * motionScale
             let vx = (dx / max(dist, 1)) * stepSpeed
             let vy = (dy / max(dist, 1)) * stepSpeed
             let b = perimeterBounds(for: curScreen.visibleFrame)
@@ -1293,7 +1307,7 @@ final class PixelPetPanel: NSPanel {
 
     // MARK: - Celestial Dragon Perimeter-Hugging Flight & Posture Choreography
 
-    private func stepDragonChoreography(now: TimeInterval, autoRoam: Bool) {
+    private func stepDragonChoreography(now: TimeInterval, autoRoam: Bool, motionScale: CGFloat = 1.0) {
         guard let curScreen = currentDisplayScreen() else { return }
         let visible = curScreen.visibleFrame
         let b = perimeterBounds(for: visible, inset: 10)
@@ -1301,7 +1315,7 @@ final class PixelPetPanel: NSPanel {
         // Stationary mode: gracefully cycles classical dragon postures including grounded 4-legged stride
         if !autoRoam {
             petState = .idle
-            flightPhase += 0.075
+            flightPhase += 0.075 * Double(motionScale)
             if now >= dragonPhaseUntil {
                 let cycle: [DragonPosture] = [.glidingPearl, .walkingStride, .cloudVeiled, .cloudPeek, .coiled, .ascendingSlow, .emergingWaves]
                 dragonIdlePostureIndex = (dragonIdlePostureIndex + 1) % cycle.count
@@ -1325,7 +1339,7 @@ final class PixelPetPanel: NSPanel {
         }
 
         // Occasional brief "回首" glance during gliding or cloud weaving
-        if !dragonWalkMode && now >= dragonLookBackUntil && frameIndex % 150 == 0 && (dragonMotion.posture == .glidingPearl || dragonMotion.posture == .cloudVeiled) {
+        if !dragonWalkMode && now >= dragonLookBackUntil && frameIndex % 100 == 0 && (dragonMotion.posture == .glidingPearl || dragonMotion.posture == .cloudVeiled) {
             dragonLookBackUntil = now + 2.4
         }
         dragonMotion.lookBack = (dragonMotion.posture == .cloudPeek) || (now < dragonLookBackUntil)
@@ -1336,9 +1350,9 @@ final class PixelPetPanel: NSPanel {
             currentEdge = .bottom
             dragonMotion.posture = .walkingStride
             dragonMotion.lookBack = false
-            flightPhase += 0.095
+            flightPhase += 0.095 * Double(motionScale)
 
-            let strideSpeed: CGFloat = 0.85
+            let strideSpeed: CGFloat = 0.85 * motionScale
             let groundY = b.minY
             var nx = frame.origin.x + dragonWalkDir * strideSpeed
             if nx <= b.minX + 4 {
@@ -1363,7 +1377,7 @@ final class PixelPetPanel: NSPanel {
         if dragonHoverMode {
             // Poetic corner/edge hover (回首探身 / 盘曲护珠 / 潜渊出水), strictly locked to currentEdge
             petState = .idle
-            flightPhase += 0.075
+            flightPhase += 0.075 * Double(motionScale)
             let driftY = CGFloat(sin(flightPhase * 0.42) * 0.18)
             let driftX = CGFloat(cos(flightPhase * 0.30) * 0.10)
             let locked = clampOriginToEdge(
@@ -1395,13 +1409,13 @@ final class PixelPetPanel: NSPanel {
 
         let desiredSpeed: CGFloat
         if dragonMotion.posture == .ascendingSwift {
-            desiredSpeed = 1.65
+            desiredSpeed = 1.65 * motionScale
         } else if dragonMotion.posture == .descending {
-            desiredSpeed = 1.50
+            desiredSpeed = 1.50 * motionScale
         } else if dragonMotion.posture == .cloudVeiled {
-            desiredSpeed = 1.05
+            desiredSpeed = 1.05 * motionScale
         } else {
-            desiredSpeed = 1.25
+            desiredSpeed = 1.25 * motionScale
         }
 
         let dirX = dx / max(dist, 1)
@@ -1436,9 +1450,9 @@ final class PixelPetPanel: NSPanel {
         let rawPitch = atan2(-Double(dragonVy), absVx)
         dragonMotion.pitch = smoothLerp(dragonMotion.pitch, rawPitch, t: 0.10)
 
-        let speedMag = Double(hypot(dragonVx, dragonVy))
+        let speedMag = Double(hypot(dragonVx, dragonVy)) / Double(max(motionScale, 0.5))
         dragonMotion.speed = min(max(speedMag / 1.8, 0.25), 1.0)
-        flightPhase += 0.065 + dragonMotion.speed * 0.045
+        flightPhase += (0.065 + dragonMotion.speed * 0.045) * Double(motionScale)
 
         if dragonMotion.posture != .cloudVeiled {
             if rawPitch < -0.68 && speedMag > 1.20 {
@@ -1547,7 +1561,7 @@ final class PixelPetPanel: NSPanel {
         }
     }
 
-    private func stepPerimeterRoam(now: TimeInterval) {
+    private func stepPerimeterRoam(now: TimeInterval, motionScale: CGFloat = 1.0) {
         guard let curScreen = currentDisplayScreen() else { return }
         let visible = curScreen.visibleFrame
         let b = perimeterBounds(for: visible, inset: 8)
@@ -1587,10 +1601,10 @@ final class PixelPetPanel: NSPanel {
         let theme = AppSettings.shared.pixelPetTheme
         let baseSpeed: CGFloat
         switch theme {
-        case .zodiacHorse, .zodiacTiger, .zodiacRabbit: baseSpeed = 1.25
-        case .zodiacSnake, .zodiacMonkey, .zodiacRat:   baseSpeed = 1.05
-        case .zodiacOx, .zodiacPig, .zodiacGoat:        baseSpeed = 0.72
-        default:                                        baseSpeed = 0.90
+        case .zodiacHorse, .zodiacTiger, .zodiacRabbit: baseSpeed = 1.25 * motionScale
+        case .zodiacSnake, .zodiacMonkey, .zodiacRat:   baseSpeed = 1.05 * motionScale
+        case .zodiacOx, .zodiacPig, .zodiacGoat:        baseSpeed = 0.72 * motionScale
+        default:                                        baseSpeed = 0.90 * motionScale
         }
 
         let targetVx = (dx / max(dist, 1)) * baseSpeed
@@ -2205,9 +2219,35 @@ final class PixelPetPanel: NSPanel {
     }
 }
 
-// MARK: - Procedural Crisp Pixel Art Renderer (Pure CoreGraphics)
+// MARK: - Offscreen Background-Rendered Desktop Pet Canvas (Zero Main-Thread Rasterization)
 
 private final class PixelPetCanvasView: NSView {
+    private struct RenderSnapshot: @unchecked Sendable {
+        let size: CGSize
+        let backingScale: CGFloat
+        let theme: PixelPetTheme
+        let visualStyle: PetVisualStyle
+        let dragonExpressionMode: DragonExpressionMode
+        let state: PixelPetState
+        let frameIndex: Int
+        let facingLeft: Bool
+        let phase: Double
+        let dragonMotion: DragonMotionState
+        let petMotion: PetMotionState
+        let audioActive: Bool
+        let audioLevel: Double
+        let audioPulse: Double
+        let audioBeatCount: UInt64
+        let audioMood: AudioMusicMood
+        let audioBass: Double
+        let audioMid: Double
+        let audioTreble: Double
+        let audioMelodyLift: Double
+        let rhythmAnimTick: Int
+    }
+
+    private static let renderQueue = DispatchQueue(label: "com.local.FinderX.PetCanvasRender", qos: .utility)
+
     var theme: PixelPetTheme = .zodiacDragon
     var visualStyle: PetVisualStyle = AppSettings.shared.pixelPetVisualStyle
     var dragonExpressionMode: DragonExpressionMode = AppSettings.shared.dragonExpressionMode
@@ -2236,21 +2276,44 @@ private final class PixelPetCanvasView: NSView {
     private var audioMelodyLift: Double = 0.0
     private var rhythmAnimTick: Int = 0
 
+    // Single-flight offscreen render coalescing (never queues backlog or blocks main thread)
+    private var isRenderingFrame: Bool = false
+    private var pendingSnapshot: RenderSnapshot?
+
     override var isFlipped: Bool { true }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        configureLayer()
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        configureLayer()
+    }
+
+    private func configureLayer() {
+        wantsLayer = true
+        layerContentsRedrawPolicy = .never
+        layer?.contentsGravity = .resizeAspect
+        layer?.isOpaque = false
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        if newSize.width >= 2 && newSize.height >= 2 {
+            requestRedraw()
+        }
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        requestRedraw()
+    }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
-        if let existing = hoverTrackingArea {
-            removeTrackingArea(existing)
-        }
-        let area = NSTrackingArea(
-            rect: bounds,
-            options: [.mouseEnteredAndExited, .cursorUpdate, .activeAlways, .inVisibleRect],
-            owner: self,
-            userInfo: nil
-        )
-        addTrackingArea(area)
-        hoverTrackingArea = area
+        refreshTrackingArea(&hoverTrackingArea, options: [.mouseEnteredAndExited, .cursorUpdate, .activeAlways, .inVisibleRect])
     }
 
     override func resetCursorRects() {
@@ -2310,58 +2373,149 @@ private final class PixelPetCanvasView: NSView {
         self.phase = phase
         self.dragonMotion = dragonMotion
         self.petMotion = petMotion
-        needsDisplay = true
+        requestRedraw()
     }
 
-    override func draw(_ dirtyRect: NSRect) {
-        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
-        let perfStart = DebugLog.isEnabled ? CFAbsoluteTimeGetCurrent() : 0
-        defer {
-            if perfStart > 0 {
-                DebugLog.recordPetFrame(ms: (CFAbsoluteTimeGetCurrent() - perfStart) * 1000.0)
-            }
-        }
-
-        // High-resolution vector Storybook / Papercut / Shadow-Play renderer for supported zodiacs
-        if StorybookPetRenderer.shouldUseStorybook(for: theme, style: visualStyle) {
-            autoreleasepool {
-                StorybookPetRenderer.draw(
-                    in: ctx,
-                    rect: bounds,
-                    theme: theme,
-                    style: visualStyle,
-                    state: state,
-                    facingLeft: facingLeft,
-                    phase: phase,
-                    dragonMotion: dragonMotion,
-                    petMotion: petMotion,
-                    dragonExpressionMode: dragonExpressionMode,
-                    audioActive: audioActive,
-                    audioLevel: audioLevel,
-                    audioPulse: audioPulse,
-                    audioBeatCount: audioBeatCount,
-                    audioMood: audioMood,
-                    audioBass: audioBass,
-                    audioMid: audioMid,
-                    audioTreble: audioTreble,
-                    audioMelodyLift: audioMelodyLift,
-                    applyUnifiedGrainPass: true
-                )
-            }
+    func requestRedraw() {
+        let size = bounds.size
+        guard size.width >= 2, size.height >= 2 else { return }
+        let backingScale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        let snap = RenderSnapshot(
+            size: size,
+            backingScale: backingScale,
+            theme: theme,
+            visualStyle: visualStyle,
+            dragonExpressionMode: dragonExpressionMode,
+            state: state,
+            frameIndex: frameIndex,
+            facingLeft: facingLeft,
+            phase: phase,
+            dragonMotion: dragonMotion,
+            petMotion: petMotion,
+            audioActive: audioActive,
+            audioLevel: audioLevel,
+            audioPulse: audioPulse,
+            audioBeatCount: audioBeatCount,
+            audioMood: audioMood,
+            audioBass: audioBass,
+            audioMid: audioMid,
+            audioTreble: audioTreble,
+            audioMelodyLift: audioMelodyLift,
+            rhythmAnimTick: rhythmAnimTick
+        )
+        if isRenderingFrame {
+            // Drop intermediate frame under heavy load; always render the freshest state next
+            pendingSnapshot = snap
             return
         }
+        dispatchOffscreenRender(snap)
+    }
 
+    private func dispatchOffscreenRender(_ snap: RenderSnapshot) {
+        isRenderingFrame = true
+        pendingSnapshot = nil
+        Self.renderQueue.async { [weak self] in
+            let (image, scale) = Self.renderOffscreenImage(for: snap)
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                if let image {
+                    CATransaction.begin()
+                    CATransaction.setDisableActions(true)
+                    self.layer?.contentsScale = scale
+                    self.layer?.contents = image
+                    CATransaction.commit()
+                }
+                self.isRenderingFrame = false
+                if let next = self.pendingSnapshot {
+                    self.pendingSnapshot = nil
+                    self.dispatchOffscreenRender(next)
+                }
+            }
+        }
+    }
+
+    private nonisolated static func renderOffscreenImage(for snap: RenderSnapshot) -> (CGImage?, CGFloat) {
+        let perfStart = DebugLog.isEnabled ? CFAbsoluteTimeGetCurrent() : 0
+        let useStorybook = StorybookPetRenderer.shouldUseStorybook(for: snap.theme, style: snap.visualStyle)
+        let baseScale = max(1.0, snap.backingScale)
+        // Cap medium/large vector canvases at 1.5x (cuts pixel fill area by ~44% on Retina while remaining crisp)
+        let renderScale: CGFloat = (useStorybook && max(snap.size.width, snap.size.height) >= 220)
+            ? min(baseScale, 1.5)
+            : min(baseScale, 2.0)
+        let pxW = max(1, Int(ceil(snap.size.width * renderScale)))
+        let pxH = max(1, Int(ceil(snap.size.height * renderScale)))
+
+        guard let ctx = CGContext(
+            data: nil,
+            width: pxW,
+            height: pxH,
+            bitsPerComponent: 8,
+            bytesPerRow: pxW * 4,
+            space: StorybookPetRenderer.colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return (nil, renderScale)
+        }
+
+        let image: CGImage? = autoreleasepool {
+            ctx.clear(CGRect(x: 0, y: 0, width: pxW, height: pxH))
+            // Match NSView flipped top-left coordinate space
+            ctx.translateBy(x: 0, y: CGFloat(pxH))
+            ctx.scaleBy(x: renderScale, y: -renderScale)
+            let drawRect = CGRect(origin: .zero, size: snap.size)
+
+            if useStorybook {
+                // Skip the expensive full-canvas tiled .sourceAtop grain pass for layeredPaper/shadowPlay during live animation
+                let needsLiveGrain = (snap.visualStyle.effectiveStorybookStyle == .inkStorybook)
+                StorybookPetRenderer.draw(
+                    in: ctx,
+                    rect: drawRect,
+                    theme: snap.theme,
+                    style: snap.visualStyle,
+                    state: snap.state,
+                    facingLeft: snap.facingLeft,
+                    phase: snap.phase,
+                    dragonMotion: snap.dragonMotion,
+                    petMotion: snap.petMotion,
+                    dragonExpressionMode: snap.dragonExpressionMode,
+                    audioActive: snap.audioActive,
+                    audioLevel: snap.audioLevel,
+                    audioPulse: snap.audioPulse,
+                    audioBeatCount: snap.audioBeatCount,
+                    audioMood: snap.audioMood,
+                    audioBass: snap.audioBass,
+                    audioMid: snap.audioMid,
+                    audioTreble: snap.audioTreble,
+                    audioMelodyLift: snap.audioMelodyLift,
+                    applyUnifiedGrainPass: needsLiveGrain
+                )
+            } else {
+                drawPixelArt(in: ctx, bounds: drawRect, snap: snap)
+            }
+            return ctx.makeImage()
+        }
+
+        if perfStart > 0 {
+            let ms = (CFAbsoluteTimeGetCurrent() - perfStart) * 1000.0
+            DispatchQueue.main.async {
+                DebugLog.recordPetFrame(ms: ms)
+            }
+        }
+        return (image, renderScale)
+    }
+
+    private nonisolated static func drawPixelArt(in ctx: CGContext, bounds: CGRect, snap: RenderSnapshot) {
         ctx.saveGState()
         ctx.setShouldAntialias(false)
         ctx.interpolationQuality = .none
 
         let grid = PixelPetSpriteComposer.grid(
-            for: theme,
-            state: state,
-            frame: frameIndex,
-            phase: phase,
-            dragonMotion: (theme == .zodiacDragon) ? dragonMotion : nil,
-            petMotion: (theme == .zodiacDragon) ? nil : petMotion
+            for: snap.theme,
+            state: snap.state,
+            frame: snap.frameIndex,
+            phase: snap.phase,
+            dragonMotion: (snap.theme == .zodiacDragon) ? snap.dragonMotion : nil,
+            petMotion: (snap.theme == .zodiacDragon) ? nil : snap.petMotion
         )
         let rows = grid.count
         let cols = grid.first?.count ?? 16
@@ -2376,21 +2530,19 @@ private final class PixelPetCanvasView: NSView {
         let originX = floor((bounds.width - drawW) / 2)
         let baseOriginY = floor((bounds.height - drawH) / 2)
 
-        // Audio rhythm bounce + squash/stretch
-        let energy = audioActive ? min(1.0, max(audioPulse, audioLevel * 0.72)) : 0.0
-        let hopPx: CGFloat = audioActive ? floor(CGFloat(energy) * min(10.0, pixelSize * (theme == .zodiacDragon ? 2.2 : 2.4))) : 0
-        let swayPx: CGFloat = audioActive ? floor(CGFloat(sin(Double(rhythmAnimTick) * 0.32) * energy * (theme == .zodiacDragon ? 2.0 : 2.2))) : 0
-        let scaleX: CGFloat = audioActive ? (1.0 + CGFloat(audioPulse * 0.06)) : 1.0
-        let scaleY: CGFloat = audioActive ? (1.0 - CGFloat(audioPulse * 0.045) + CGFloat(audioLevel * 0.03)) : 1.0
+        let energy = snap.audioActive ? min(1.0, max(snap.audioPulse, snap.audioLevel * 0.72)) : 0.0
+        let hopPx: CGFloat = snap.audioActive ? floor(CGFloat(energy) * min(10.0, pixelSize * (snap.theme == .zodiacDragon ? 2.2 : 2.4))) : 0
+        let swayPx: CGFloat = snap.audioActive ? floor(CGFloat(sin(Double(snap.rhythmAnimTick) * 0.32) * energy * (snap.theme == .zodiacDragon ? 2.0 : 2.2))) : 0
+        let scaleX: CGFloat = snap.audioActive ? (1.0 + CGFloat(snap.audioPulse * 0.06)) : 1.0
+        let scaleY: CGFloat = snap.audioActive ? (1.0 - CGFloat(snap.audioPulse * 0.045) + CGFloat(snap.audioLevel * 0.03)) : 1.0
         let originY = max(2, baseOriginY - hopPx)
 
-        // Soft contact shadow underneath grounded 64x64 pets (hidden while lifted or transitioning)
         let isAirborneState: Bool
-        switch state {
+        switch snap.state {
         case .dragging, .stageExit, .stageEntrance, .crossingScreen: isAirborneState = true
         default: isAirborneState = false
         }
-        if theme != .zodiacDragon && !isAirborneState {
+        if snap.theme != .zodiacDragon && !isAirborneState {
             ctx.saveGState()
             ctx.setShouldAntialias(true)
             let shadowScale: CGFloat = max(0.74, 1.0 - CGFloat(energy) * 0.22)
@@ -2398,34 +2550,32 @@ private final class PixelPetCanvasView: NSView {
             let sx = originX + swayPx + (drawW - sw) * 0.5
             let shadowY = baseOriginY + pixelSize * 55.8
             let shadowRect = CGRect(x: sx, y: shadowY, width: sw, height: pixelSize * 2.6)
-            ctx.setFillColor(NSColor.black.withAlphaComponent(0.18 * Double(shadowScale)).cgColor)
+            ctx.setFillColor(CGColor(gray: 0.0, alpha: 0.18 * Double(shadowScale)))
             ctx.fillEllipse(in: shadowRect)
             ctx.restoreGState()
         }
 
-        // Draw sprite with pixel-crisp beat transform
         ctx.saveGState()
-        if audioActive {
+        if snap.audioActive {
             let anchorX = originX + swayPx + drawW * 0.5
-            let anchorY = (theme == .zodiacDragon) ? (originY + drawH * 0.5) : (originY + drawH)
+            let anchorY = (snap.theme == .zodiacDragon) ? (originY + drawH * 0.5) : (originY + drawH)
             ctx.translateBy(x: anchorX, y: anchorY)
             ctx.scaleBy(x: scaleX, y: scaleY)
             ctx.translateBy(x: -anchorX + swayPx, y: -anchorY)
         }
 
-        if let spriteImage = PixelPetSpriteComposer.makeCGImage(from: grid, theme: theme, facingLeft: facingLeft, flipVertically: true) {
+        if let spriteImage = PixelPetSpriteComposer.makeCGImage(from: grid, theme: snap.theme, facingLeft: snap.facingLeft, flipVertically: true) {
             ctx.draw(spriteImage, in: CGRect(x: originX, y: originY, width: drawW, height: drawH))
         }
         ctx.restoreGState()
 
-        // Floating 8-bit pixel music notes when dancing to live audio
-        if audioActive && (audioPulse > 0.14 || audioLevel > 0.18) {
-            drawPixelMusicNotes(ctx: ctx, originX: originX, originY: originY, drawW: drawW, energy: energy)
+        if snap.audioActive && (snap.audioPulse > 0.14 || snap.audioLevel > 0.18) {
+            drawPixelMusicNotes(ctx: ctx, bounds: bounds, originX: originX, originY: originY, drawW: drawW, energy: energy, snap: snap)
         }
         ctx.restoreGState()
     }
 
-    private static let singleNoteBitmap: [String] = [
+    private nonisolated static let singleNoteBitmap: [String] = [
         "..XX.",
         "..XXX",
         "..X.X",
@@ -2434,7 +2584,7 @@ private final class PixelPetCanvasView: NSView {
         "XXX.."
     ]
 
-    private static let doubleNoteBitmap: [String] = [
+    private nonisolated static let doubleNoteBitmap: [String] = [
         "..XXXXX",
         "..X...X",
         "..X...X",
@@ -2442,34 +2592,34 @@ private final class PixelPetCanvasView: NSView {
         "XXX.XXX"
     ]
 
-    private func drawPixelMusicNotes(ctx: CGContext, originX: CGFloat, originY: CGFloat, drawW: CGFloat, energy: Double) {
+    private nonisolated static func drawPixelMusicNotes(ctx: CGContext, bounds: CGRect, originX: CGFloat, originY: CGFloat, drawW: CGFloat, energy: Double, snap: RenderSnapshot) {
         let notePx: CGFloat = 2
-        let cycle = Double(rhythmAnimTick % 24) / 24.0
+        let cycle = Double(snap.rhythmAnimTick % 24) / 24.0
         let floatY = CGFloat(cycle * 14.0)
         let alpha = CGFloat(min(1.0, max(0.35, (1.0 - cycle * 0.72) * (0.55 + energy * 0.55))))
 
-        let isAlt = (audioBeatCount % 2 == 0)
+        let isAlt = (snap.audioBeatCount % 2 == 0)
         let colorA = isAlt
-            ? NSColor(calibratedRed: 0.24, green: 0.90, blue: 1.00, alpha: alpha)
-            : NSColor(calibratedRed: 1.00, green: 0.80, blue: 0.24, alpha: alpha)
+            ? CGColor(srgbRed: 0.24, green: 0.90, blue: 1.00, alpha: alpha)
+            : CGColor(srgbRed: 1.00, green: 0.80, blue: 0.24, alpha: alpha)
         let colorB = isAlt
-            ? NSColor(calibratedRed: 1.00, green: 0.42, blue: 0.68, alpha: alpha * 0.92)
-            : NSColor(calibratedRed: 0.36, green: 0.96, blue: 0.66, alpha: alpha * 0.92)
+            ? CGColor(srgbRed: 1.00, green: 0.42, blue: 0.68, alpha: alpha * 0.92)
+            : CGColor(srgbRed: 0.36, green: 0.96, blue: 0.66, alpha: alpha * 0.92)
 
         let rightNoteX = floor(min(bounds.width - 16, originX + drawW - 10 + CGFloat(sin(cycle * .pi * 2) * 3.0)))
         let rightNoteY = floor(max(2, originY + 2 - floatY))
         drawNoteBitmap(Self.singleNoteBitmap, at: CGPoint(x: rightNoteX, y: rightNoteY), px: notePx, color: colorA, ctx: ctx)
 
-        if audioPulse > 0.34 || audioLevel > 0.42 {
-            let leftCycle = Double((rhythmAnimTick + 12) % 24) / 24.0
+        if snap.audioPulse > 0.34 || snap.audioLevel > 0.42 {
+            let leftCycle = Double((snap.rhythmAnimTick + 12) % 24) / 24.0
             let leftX = floor(max(4, originX - 4 - CGFloat(cos(leftCycle * .pi * 2) * 3.0)))
             let leftY = floor(max(2, originY + 8 - CGFloat(leftCycle * 12.0)))
             drawNoteBitmap(Self.doubleNoteBitmap, at: CGPoint(x: leftX, y: leftY), px: notePx, color: colorB, ctx: ctx)
         }
     }
 
-    private func drawNoteBitmap(_ bitmap: [String], at origin: CGPoint, px: CGFloat, color: NSColor, ctx: CGContext) {
-        ctx.setFillColor(color.cgColor)
+    private nonisolated static func drawNoteBitmap(_ bitmap: [String], at origin: CGPoint, px: CGFloat, color: CGColor, ctx: CGContext) {
+        ctx.setFillColor(color)
         for (r, row) in bitmap.enumerated() {
             for (c, ch) in row.enumerated() where ch == "X" {
                 ctx.fill(CGRect(x: origin.x + CGFloat(c) * px, y: origin.y + CGFloat(r) * px, width: px, height: px))

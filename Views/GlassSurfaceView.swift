@@ -136,6 +136,11 @@ final class GlassRimGlintView: NSView {
         updateMaskPath()
     }
 
+    func setTintColor(_ color: NSColor) {
+        baseTintColor = color
+        updateGlintColors()
+    }
+
     /// Updates the glint position programmatically (for example during drag-hover over a floating panel).
     func updateExternalPoint(_ pointInSelf: NSPoint, accent: Bool = true) {
         guard canRenderGlint else {
@@ -400,7 +405,7 @@ final class GlassRimGlintView: NSView {
 
     private func updateGlintColors() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            let isDark = isDarkAppearance
             let tint = isExternalAccentActive ? NSColor.controlAccentColor : baseTintColor
             let stop0: NSColor
             let stop1: NSColor
@@ -487,7 +492,7 @@ final class SoftSeparatorView: NSView {
 
     private func updateAppearance() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            let isDark = isDarkAppearance
             let centerColor = isDark
                 ? NSColor.white.withAlphaComponent(0.15)
                 : NSColor.black.withAlphaComponent(0.10)
@@ -624,6 +629,12 @@ final class GlassSurfaceView: NSView {
             name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
             object: nil
         )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(settingsDidChange),
+            name: .appSettingsDidChange,
+            object: nil
+        )
     }
 
     required init?(coder: NSCoder) {
@@ -632,6 +643,11 @@ final class GlassSurfaceView: NSView {
 
     deinit {
         NSWorkspace.shared.notificationCenter.removeObserver(self)
+        NotificationCenter.default.removeObserver(self)
+    }
+
+    @objc private func settingsDidChange() {
+        applyCurrentSettings()
     }
 
     func applyCurrentSettings() {
@@ -731,9 +747,17 @@ final class GlassSurfaceView: NSView {
         role == .floatingPanel || role == .popoverCard
     }
 
+    private var isNativeLiquidGlassAvailable: Bool {
+        if #available(macOS 26, *) {
+            return NSClassFromString("NSGlassEffectView") != nil
+        }
+        return false
+    }
+
     private var showsOpticalHighlight: Bool {
         guard role == .floatingPanel || role == .popoverCard else { return false }
         guard appliedMaterial != .solid else { return false }
+        guard !isUsingNativeLiquidGlass else { return false }
         return !NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
     }
 
@@ -788,11 +812,18 @@ final class GlassSurfaceView: NSView {
     }
 
     private func installEffect(for material: AppBackgroundMaterial) {
+        let willHostInsideNativeGlass = (material == .liquidGlass) && prefersNativeContentHosting && isNativeLiquidGlassAvailable
+
         if let oldGlass = effectView, !(oldGlass is NSVisualEffectView),
            oldGlass.responds(to: NSSelectorFromString("setContentView:")) {
             oldGlass.setValue(nil, forKey: "contentView")
         }
-        hostedRoot.removeFromSuperview()
+        // Only detach `hostedRoot` when moving it into/out of `NSGlassEffectView.contentView`.
+        // Keeping `hostedRoot` mounted in `self` preserves Auto Layout constraints bridging
+        // `contentContainer` descendants to `self.safeAreaLayoutGuide` (e.g. Settings tabs).
+        if willHostInsideNativeGlass || hostedRoot.superview !== self {
+            hostedRoot.removeFromSuperview()
+        }
         effectView?.removeFromSuperview()
         effectView = nil
 
@@ -814,7 +845,11 @@ final class GlassSurfaceView: NSView {
 
         if let ev = effectView {
             ev.translatesAutoresizingMaskIntoConstraints = false
-            addSubview(ev, positioned: .below, relativeTo: subviews.first)
+            if !hostedInsideNativeGlass, hostedRoot.superview === self {
+                addSubview(ev, positioned: .below, relativeTo: hostedRoot)
+            } else {
+                addSubview(ev, positioned: .below, relativeTo: subviews.first)
+            }
             NSLayoutConstraint.activate([
                 ev.topAnchor.constraint(equalTo: topAnchor),
                 ev.bottomAnchor.constraint(equalTo: bottomAnchor),
@@ -824,7 +859,7 @@ final class GlassSurfaceView: NSView {
             applyCornerMask()
         }
 
-        if !hostedInsideNativeGlass {
+        if !hostedInsideNativeGlass && hostedRoot.superview !== self {
             hostedRoot.frame = bounds
             if let ev = effectView {
                 addSubview(hostedRoot, positioned: .above, relativeTo: ev)
@@ -838,16 +873,17 @@ final class GlassSurfaceView: NSView {
         guard let material = appliedMaterial, let clarity = appliedClarity else { return }
         let reduceTransparency = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
 
+        let isDark = isDarkAppearance
         if let frosted = effectView as? NSVisualEffectView {
             switch role {
             case .workspaceBackdrop:
-                frosted.material = fullScreen ? .windowBackground : .underWindowBackground
+                frosted.material = fullScreen ? .windowBackground : (isDark ? .hudWindow : .underWindowBackground)
                 frosted.blendingMode = fullScreen ? .withinWindow : .behindWindow
-                frosted.state = .followsWindowActiveState
+                frosted.state = fullScreen ? .followsWindowActiveState : .active
             case .sidebar:
                 frosted.material = .sidebar
                 frosted.blendingMode = fullScreen ? .withinWindow : .behindWindow
-                frosted.state = .followsWindowActiveState
+                frosted.state = fullScreen ? .followsWindowActiveState : .active
             case .floatingPanel:
                 frosted.material = .hudWindow
                 frosted.blendingMode = .behindWindow
@@ -857,51 +893,92 @@ final class GlassSurfaceView: NSView {
                 frosted.blendingMode = .behindWindow
                 frosted.state = .active
             }
-        } else if let glass = effectView, glass.responds(to: NSSelectorFromString("setStyle:")) {
-            let clearThreshold: CGFloat = (role == .workspaceBackdrop || role == .sidebar) ? 0.85 : 0.55
-            glass.setValue(NSNumber(value: clarity > clearThreshold ? 1 : 0), forKey: "style")
+        } else if let glass = effectView {
+            // Depth layering:
+            // - Dark mode: allow `.clear` (style = 1) at high clarity so dark glass stays luminous and crisp.
+            // - Light mode: keep workspace & sidebar on `.regular` (style = 0) with a pure white tint
+            //   so macOS's native Light Mode brightening prevents dark wallpapers from reading as a muddy gray veil.
+            if glass.responds(to: NSSelectorFromString("setStyle:")) {
+                let useClearStyle: Bool
+                if isDark {
+                    let clearThreshold: CGFloat
+                    switch role {
+                    case .workspaceBackdrop: clearThreshold = 0.65
+                    case .sidebar: clearThreshold = 0.70
+                    case .floatingPanel, .popoverCard: clearThreshold = 0.45
+                    }
+                    useClearStyle = clarity > clearThreshold
+                } else {
+                    switch role {
+                    case .workspaceBackdrop, .sidebar:
+                        useClearStyle = false
+                    case .floatingPanel, .popoverCard:
+                        useClearStyle = clarity > 0.75
+                    }
+                }
+                glass.setValue(NSNumber(value: useClearStyle ? 1 : 0), forKey: "style")
+            }
+            if glass.responds(to: NSSelectorFromString("setTintColor:")) {
+                if reduceTransparency || fullScreen {
+                    let baseColor: NSColor = isDark ? .windowBackgroundColor : .white
+                    glass.setValue(baseColor.withAlphaComponent(fullScreen ? 0.88 : 0.94), forKey: "tintColor")
+                } else if isDark {
+                    if clarity < 0.92 {
+                        let scale: CGFloat
+                        switch role {
+                        case .workspaceBackdrop: scale = 0.56
+                        case .sidebar: scale = 0.40
+                        case .floatingPanel, .popoverCard: scale = 0.32
+                        }
+                        let tintAlpha = (1 - clarity) * scale
+                        glass.setValue(NSColor.windowBackgroundColor.withAlphaComponent(tintAlpha), forKey: "tintColor")
+                    } else {
+                        glass.setValue(nil, forKey: "tintColor")
+                    }
+                } else {
+                    let baseWhite: CGFloat
+                    let scale: CGFloat
+                    switch role {
+                    case .workspaceBackdrop:
+                        baseWhite = 0.22
+                        scale = 0.48
+                    case .sidebar:
+                        baseWhite = 0.14
+                        scale = 0.36
+                    case .floatingPanel, .popoverCard:
+                        baseWhite = 0.10
+                        scale = 0.30
+                    }
+                    let tintAlpha = baseWhite + (1 - clarity) * scale
+                    glass.setValue(NSColor.white.withAlphaComponent(tintAlpha), forKey: "tintColor")
+                }
+            }
         }
 
-        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         let opacity: CGFloat
-        if material == .solid || reduceTransparency {
+        if isUsingNativeLiquidGlass {
+            // Native NSGlassEffectView handles tinting via its own `tintColor` property;
+            // never stack an extra gray veil layer on top of native Liquid Glass.
+            opacity = 0.0
+        } else if material == .solid || reduceTransparency {
             opacity = 1.0
         } else {
+            let veilCurve = pow(max(0, min(1, 1 - clarity)), 1.25)
             switch role {
             case .workspaceBackdrop:
                 if fullScreen {
-                    opacity = 0.84 + (1 - clarity) * 0.12
-                } else if isUsingNativeLiquidGlass {
-                    opacity = isDark
-                        ? (0.52 + (1 - clarity) * 0.32)
-                        : (0.64 + (1 - clarity) * 0.26)
+                    opacity = isDark ? 0.86 : 0.92
                 } else {
-                    opacity = isDark
-                        ? (0.58 + (1 - clarity) * 0.30)
-                        : (0.68 + (1 - clarity) * 0.24)
+                    opacity = isDark ? (veilCurve * 0.72) : (veilCurve * 0.56)
                 }
             case .sidebar:
                 if fullScreen {
-                    opacity = 0.80 + (1 - clarity) * 0.14
-                } else if isUsingNativeLiquidGlass {
-                    opacity = isDark
-                        ? (0.34 + (1 - clarity) * 0.34)
-                        : (0.48 + (1 - clarity) * 0.30)
+                    opacity = 0.78 + (1 - clarity) * 0.14
                 } else {
-                    opacity = isDark
-                        ? (0.42 + (1 - clarity) * 0.34)
-                        : (0.54 + (1 - clarity) * 0.28)
+                    opacity = isDark ? (veilCurve * 0.55) : (veilCurve * 0.50)
                 }
             case .floatingPanel, .popoverCard:
-                if isUsingNativeLiquidGlass {
-                    opacity = isDark
-                        ? (0.16 + (1 - clarity) * 0.34)
-                        : (0.24 + (1 - clarity) * 0.32)
-                } else {
-                    opacity = isDark
-                        ? (0.26 + (1 - clarity) * 0.36)
-                        : (0.34 + (1 - clarity) * 0.34)
-                }
+                opacity = isDark ? (veilCurve * 0.65) : (veilCurve * 0.60)
             }
         }
 
@@ -909,7 +986,7 @@ final class GlassSurfaceView: NSView {
         opticalOverlay.isHidden = !showOptical
 
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            let isDark = isDarkAppearance
             tintOverlay.layer?.backgroundColor = NSColor.textBackgroundColor.withAlphaComponent(opacity).cgColor
 
             if showOptical {
@@ -948,7 +1025,7 @@ final class GlassSurfaceView: NSView {
 
     private func updateBorderAppearance() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            let isDark = isDarkAppearance
             if isAccentHighlighted {
                 layer?.borderWidth = 2.0
                 layer?.borderColor = accentHighlightColor.cgColor

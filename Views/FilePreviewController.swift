@@ -366,8 +366,7 @@ private final class CodePreviewPanel: NSPanel {
         header.alignment = .centerY
         header.spacing = 10
 
-        let divider = NSBox()
-        divider.boxType = .separator
+        let divider = SoftSeparatorView(axis: .horizontal)
         CodePreviewText.configure(textView)
         textView.setAccessibilityLabel(L("源码预览", "Source Code Preview"))
         scroll.autohidesScrollers = true

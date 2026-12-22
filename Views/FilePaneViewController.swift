@@ -48,15 +48,7 @@ final class FileOutlineView: NSOutlineView {
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
-        if let existing = hoverTrackingArea { removeTrackingArea(existing) }
-        let area = NSTrackingArea(
-            rect: bounds,
-            options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
-            owner: self,
-            userInfo: nil
-        )
-        addTrackingArea(area)
-        hoverTrackingArea = area
+        refreshTrackingArea(&hoverTrackingArea, options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect])
     }
 
     override func mouseMoved(with event: NSEvent) {
@@ -108,7 +100,7 @@ final class FileOutlineView: NSOutlineView {
 
     override func drawBackground(inClipRect clipRect: NSRect) {
         super.drawBackground(inClipRect: clipRect)
-        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let isDark = isDarkAppearance
         let isLiquidGlass = AppSettings.shared.backgroundMaterial == .liquidGlass
         let zebraColor: NSColor = isDark
             ? NSColor.white.withAlphaComponent(isLiquidGlass ? 0.052 : 0.042)
@@ -121,18 +113,14 @@ final class FileOutlineView: NSOutlineView {
         guard step > 0 else { return }
 
         let existingRows = numberOfRows
+        guard existingRows > 0 else { return }
         let firstRow = max(0, Int(floor(clipRect.minY / step)))
-        let lastRow = max(firstRow, Int(ceil(clipRect.maxY / step)))
+        guard firstRow < existingRows else { return }
+        let lastRow = min(existingRows - 1, max(firstRow, Int(ceil(clipRect.maxY / step))))
 
         for row in firstRow...lastRow {
-            let rowRect: NSRect
-            if row < existingRows {
-                if selectedRowIndexes.contains(row) { continue }
-                rowRect = rect(ofRow: row)
-            } else {
-                let y = CGFloat(row) * step
-                rowRect = NSRect(x: 0, y: y, width: bounds.width, height: rowHeight)
-            }
+            if selectedRowIndexes.contains(row) { continue }
+            let rowRect = rect(ofRow: row)
             guard rowRect.intersects(clipRect) else { continue }
 
             let pillRect = rowRect.insetBy(dx: horizontalInset, dy: verticalInset)
@@ -192,44 +180,24 @@ final class FileOutlineView: NSOutlineView {
     }
 }
 
+/// Clean 4-sided accent focus border indicating the active workspace pane.
 private final class PaneFocusBorder: NSView {
-    private let rimGlint = GlassRimGlintView(
-        cornerRadius: 8,
-        lineWidth: 1.6,
-        glowRadius: 150
-    )
-
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        rimGlint.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(rimGlint)
-        NSLayoutConstraint.activate([
-            rimGlint.topAnchor.constraint(equalTo: topAnchor),
-            rimGlint.bottomAnchor.constraint(equalTo: bottomAnchor),
-            rimGlint.leadingAnchor.constraint(equalTo: leadingAnchor),
-            rimGlint.trailingAnchor.constraint(equalTo: trailingAnchor)
-        ])
-    }
-
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    override var isHidden: Bool {
-        didSet {
-            rimGlint.isGlintEnabled = !isHidden
-        }
-    }
-
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+    }
+
     override func draw(_ dirtyRect: NSRect) {
-        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        let frame = bounds.insetBy(dx: 0.5, dy: 0.5)
-        let outline = NSBezierPath(roundedRect: frame, xRadius: 8, yRadius: 8)
-        outline.lineWidth = 1.0
-        NSColor.controlAccentColor.withAlphaComponent(isDark ? 0.50 : 0.38).setStroke()
-        outline.stroke()
+        let lineWidth: CGFloat = 2.0
+        let inset = lineWidth / 2.0
+        let borderRect = bounds.insetBy(dx: inset, dy: inset)
+        guard borderRect.width > 0, borderRect.height > 0 else { return }
+        let path = NSBezierPath(rect: borderRect)
+        path.lineWidth = lineWidth
+        NSColor.controlAccentColor.withAlphaComponent(isDarkAppearance ? 0.90 : 0.85).setStroke()
+        path.stroke()
     }
 }
 
@@ -365,6 +333,7 @@ final class FilePaneViewController: NSViewController,
     private let navSeparator = SoftSeparatorView(axis: .horizontal)
 
     private let scrollView = NSScrollView()
+    private let scrollEdgeMask = CAGradientLayer()
     private let outlineView = FileOutlineView()
 
     private let statusSeparator = SoftSeparatorView(axis: .horizontal)
@@ -388,9 +357,21 @@ final class FilePaneViewController: NSViewController,
         fatalError("init(coder:) has not been implemented")
     }
 
+    private final class AppearanceObservingRootView: NSView {
+        var onAppearanceChanged: (() -> Void)?
+        override func viewDidChangeEffectiveAppearance() {
+            super.viewDidChangeEffectiveAppearance()
+            onAppearanceChanged?()
+        }
+    }
+
     override func loadView() {
-        self.view = NSView()
-        self.view.wantsLayer = true
+        let root = AppearanceObservingRootView()
+        root.wantsLayer = true
+        root.onAppearanceChanged = { [weak self] in
+            self?.updateActiveAppearance()
+        }
+        self.view = root
     }
 
     override func viewDidLoad() {
@@ -467,13 +448,27 @@ final class FilePaneViewController: NSViewController,
         scrollView.autohidesScrollers = true
         scrollView.borderType = .noBorder
         scrollView.translatesAutoresizingMaskIntoConstraints = false
+        scrollView.contentView.wantsLayer = true
+        scrollView.contentView.postsBoundsChangedNotifications = true
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(scrollClipBoundsDidChange),
+            name: NSView.boundsDidChangeNotification,
+            object: scrollView.contentView
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(scrollClipBoundsDidChange),
+            name: NSView.frameDidChangeNotification,
+            object: scrollView.contentView
+        )
 
         statusSeparator.translatesAutoresizingMaskIntoConstraints = false
 
         statusBar.translatesAutoresizingMaskIntoConstraints = false
         configureIconButton(hiddenToggleButton, symbol: "eye.slash", tooltip: L("显示/隐藏隐藏文件 (⌘⇧.)", "Show/Hide Hidden Files (⌘⇧.)"), action: #selector(toggleHiddenButtonClicked))
 
-        statusLabel.font = .systemFont(ofSize: 11)
+        statusLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
         statusLabel.textColor = .secondaryLabelColor
         statusLabel.alignment = .right
         statusLabel.lineBreakMode = .byTruncatingMiddle
@@ -501,6 +496,16 @@ final class FilePaneViewController: NSViewController,
         statusBar.addSubview(hiddenToggleButton)
         statusBar.addSubview(statusContent)
 
+        navBar.boxType = .custom
+        navBar.borderWidth = 0
+        navBar.cornerRadius = 0
+        navBar.wantsLayer = true
+
+        statusBar.wantsLayer = true
+
+        navSeparator.isHidden = false
+        statusSeparator.isHidden = false
+
         view.addSubview(navBar)
         view.addSubview(navSeparator)
         view.addSubview(scrollView)
@@ -512,14 +517,14 @@ final class FilePaneViewController: NSViewController,
             navBar.topAnchor.constraint(equalTo: view.topAnchor),
             navBar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             navBar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            navBar.heightAnchor.constraint(equalToConstant: 32),
+            navBar.heightAnchor.constraint(equalToConstant: 30),
 
             focusBorder.topAnchor.constraint(equalTo: view.topAnchor),
             focusBorder.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             focusBorder.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             focusBorder.bottomAnchor.constraint(equalTo: view.bottomAnchor),
 
-            backButton.leadingAnchor.constraint(equalTo: navBar.leadingAnchor, constant: 9),
+            backButton.leadingAnchor.constraint(equalTo: navBar.leadingAnchor, constant: 8),
             backButton.centerYAnchor.constraint(equalTo: navBar.centerYAnchor),
             backButton.widthAnchor.constraint(equalToConstant: 20),
 
@@ -527,7 +532,7 @@ final class FilePaneViewController: NSViewController,
             forwardButton.centerYAnchor.constraint(equalTo: navBar.centerYAnchor),
             forwardButton.widthAnchor.constraint(equalToConstant: 20),
 
-            moreButton.trailingAnchor.constraint(equalTo: navBar.trailingAnchor, constant: -6),
+            moreButton.trailingAnchor.constraint(equalTo: navBar.trailingAnchor, constant: -8),
             moreButton.centerYAnchor.constraint(equalTo: navBar.centerYAnchor),
             moreButton.widthAnchor.constraint(equalToConstant: 20),
 
@@ -723,17 +728,42 @@ final class FilePaneViewController: NSViewController,
     }
 
     private func updateActiveAppearance() {
-        let isDark = view.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        navBar.fillColor = (isActivePane && showsFocusBorder)
-            ? NSColor.controlAccentColor.withAlphaComponent(isDark ? 0.08 : 0.055)
-            : .clear
+        let isDark = view.isDarkAppearance
+
+        if isActivePane && showsFocusBorder {
+            navBar.fillColor = isDark
+                ? NSColor.white.withAlphaComponent(0.055)
+                : NSColor.black.withAlphaComponent(0.03)
+        } else {
+            navBar.fillColor = isDark
+                ? NSColor.white.withAlphaComponent(0.02)
+                : NSColor.black.withAlphaComponent(0.015)
+        }
+        statusBar.layer?.backgroundColor = (isDark
+            ? NSColor.white.withAlphaComponent(0.025)
+            : NSColor.black.withAlphaComponent(0.02)).cgColor
+
         focusBorder.isHidden = !isActivePane || !showsFocusBorder
-        let opacity: CGFloat = isActivePane ? 1.0 : 0.88
-        navBar.alphaValue = opacity
-        scrollView.alphaValue = opacity
-        thumbnails?.alphaValue = opacity
-        statusBar.alphaValue = opacity
+        focusBorder.needsDisplay = true
+        navBar.alphaValue = 1.0
+        scrollView.alphaValue = 1.0
+        thumbnails?.alphaValue = 1.0
+        statusBar.alphaValue = 1.0
         breadcrumbBar.setActive(isActivePane)
+    }
+
+    @objc private func scrollClipBoundsDidChange() {
+        updateScrollEdgeFade()
+    }
+
+    private func updateScrollEdgeFade() {
+        ScrollEdgeFadeHelper.update(
+            scrollView: scrollView,
+            maskLayer: scrollEdgeMask,
+            axis: .vertical,
+            fadePixels: 24,
+            maxFadeFraction: 0.18
+        )
     }
 
     func focusTable() {
@@ -2019,7 +2049,7 @@ final class FilePaneViewController: NSViewController,
            let onUninstallApp {
             let alert = NSAlert()
             alert.alertStyle = .informational
-            alert.icon = NSWorkspace.shared.icon(forFile: single.url.path)
+            alert.icon = FileIconCache.shared.icon(forPath: single.url.path, pointSize: 64)
             alert.messageText = L("检测到正在删除应用“\(single.name)”", "Deleting App “\(single.name)”")
             alert.informativeText = L(
                 "是否同时扫描并清理该应用在 ~/Library 及隐藏目录中的关联文件？",
@@ -2432,7 +2462,7 @@ final class FilePaneViewController: NSViewController,
                 let iv = NSImageView()
                 iv.translatesAutoresizingMaskIntoConstraints = false
                 let tf = NSTextField(labelWithString: "")
-                tf.font = .systemFont(ofSize: 13)
+                tf.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.body)
                 tf.lineBreakMode = .byTruncatingMiddle
                 tf.translatesAutoresizingMaskIntoConstraints = false
                 let tagStack = NSStackView()
@@ -2474,7 +2504,7 @@ final class FilePaneViewController: NSViewController,
                     tagStack.removeArrangedSubview($0)
                     $0.removeFromSuperview()
                 }
-                let isDark = outlineView.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+                let isDark = outlineView.isDarkAppearance
                 let ringColor = isDark
                     ? NSColor.black.withAlphaComponent(0.45)
                     : NSColor.white.withAlphaComponent(0.85)
@@ -2502,7 +2532,6 @@ final class FilePaneViewController: NSViewController,
                 v.identifier = id
                 let tf = NSTextField(labelWithString: "")
                 tf.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
-                tf.textColor = .secondaryLabelColor
                 tf.lineBreakMode = .byTruncatingTail
                 tf.alignment = (colType == .size) ? .right : .left
                 tf.translatesAutoresizingMaskIntoConstraints = false
@@ -2516,6 +2545,7 @@ final class FilePaneViewController: NSViewController,
                 return v
             }()
 
+            cell.textField?.textColor = .secondaryLabelColor
             cell.textField?.font = AppSettings.shared.listFont(sizeDelta: -1, monospacedDigits: true)
             switch colType {
             case .dateModified:

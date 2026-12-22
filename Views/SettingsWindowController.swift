@@ -90,11 +90,15 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private init() {
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 640, height: 560),
-            styleMask: [.titled, .closable, .resizable],
+            styleMask: [.titled, .closable, .resizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
         window.title = L("设置 - Finder X", "Settings - Finder X")
+        window.titlebarAppearsTransparent = true
+        window.titlebarSeparatorStyle = .none
+        window.isOpaque = false
+        window.backgroundColor = .clear
         window.minSize = NSSize(width: 560, height: 500)
         window.isReleasedWhenClosed = false
         window.center()
@@ -215,13 +219,13 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         let appearanceCard = makeCard(rows: [
             makeRow(title: L("界面外观", "Appearance"), subtitle: nil, control: appearancePopup),
             makeRow(
-                title: L("工作区材质", "Workspace Material"),
-                subtitle: L("macOS 26+ 支持原生液态玻璃，旧版 macOS 自动兼容毛玻璃", "Liquid Glass on macOS 26+, Classic Frosted Glass on macOS 13–15"),
+                title: L("全局材质", "Global Material"),
+                subtitle: L("macOS 26+ 使用原生液态玻璃，旧版 macOS 自动兼容毛玻璃", "Native Liquid Glass on macOS 26+, Classic Frosted Glass on macOS 13–15"),
                 control: materialPopup
             ),
             makeRow(
-                title: L("玻璃通透程度", "Glass Translucency"),
-                subtitle: L("调节四个工作区的玻璃通透度", "Adjust glass translucency in all four panes"),
+                title: L("全局玻璃通透程度", "Global Glass Translucency"),
+                subtitle: L("实时调节主窗口、工具中心、卡片与悬浮面板的玻璃通透度", "Adjust glass translucency globally across windows, cards, and floating panels"),
                 control: sliderStack
             ),
             makeRow(
@@ -415,7 +419,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         finderRightClickPermission.target = self
         finderRightClickPermission.action = #selector(requestFinderRightClickPermission)
         finderRightClickPermission.bezelStyle = .rounded
-        finderRightClickStatus.font = .systemFont(ofSize: 11)
+        finderRightClickStatus.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
         finderRightClickStatus.textColor = .secondaryLabelColor
         let rightClickRow = makeRow(
             title: L("使用 Finder X 的访达右键菜单", "Use Finder X’s Menu in Finder"),
@@ -434,7 +438,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         fileDialogCompanionPermission.target = self
         fileDialogCompanionPermission.action = #selector(requestFileDialogCompanionPermission)
         fileDialogCompanionPermission.bezelStyle = .rounded
-        fileDialogCompanionStatus.font = .systemFont(ofSize: 11)
+        fileDialogCompanionStatus.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
         fileDialogCompanionStatus.textColor = .secondaryLabelColor
         let fileDialogRow = makeRow(
             title: L("文件选择器伴随增强条（输入路径直达 / 快速跳转）", "File Dialog Companion Bar (Path Input & Quick Jump)"),
@@ -454,7 +458,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         let restoreButton = NSButton(title: L("恢复", "Restore"), target: self, action: #selector(restoreFinderDefaults))
         restoreButton.bezelStyle = .rounded
 
-        defaultViewerStatusLabel.font = .systemFont(ofSize: 11)
+        defaultViewerStatusLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
         defaultViewerStatusLabel.textColor = .secondaryLabelColor
         let defaultViewerRow = makeRow(title: L("让 Finder X 处理「在访达中显示」", "Use Finder X for Show in Finder"),
                                        subtitle: L("部分已运行的 App 需重启", "Some running apps may need a restart"),
@@ -470,7 +474,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         finderSyncButton.target = self
         finderSyncButton.action = #selector(openFinderSyncSettings)
         finderSyncButton.bezelStyle = .rounded
-        finderSyncStatus.font = .systemFont(ofSize: 11)
+        finderSyncStatus.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
         finderSyncStatus.textColor = .secondaryLabelColor
         let finderSyncRow = makeRow(
             title: L("访达原生右键扩展（FinderSync）", "Finder Native Context Menu Extension"),
@@ -529,7 +533,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             icon.heightAnchor.constraint(equalToConstant: 16).isActive = true
 
             let titleLbl = NSTextField(labelWithString: kind.displayName)
-            titleLbl.font = .systemFont(ofSize: 13, weight: .semibold)
+            titleLbl.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.body, weight: .semibold)
 
             let badgeStack = NSStackView(views: [icon, titleLbl])
             badgeStack.orientation = .horizontal
@@ -550,11 +554,11 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             topRow.alignment = .centerY
 
             let featuresLbl = NSTextField(wrappingLabelWithString: "")
-            featuresLbl.font = .systemFont(ofSize: 11.5)
+            featuresLbl.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
             featuresLbl.textColor = .secondaryLabelColor
 
             let unusedLbl = NSTextField(wrappingLabelWithString: "")
-            unusedLbl.font = .systemFont(ofSize: 11, weight: .medium)
+            unusedLbl.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .medium)
             unusedLbl.textColor = .systemOrange
             unusedLbl.isHidden = true
 
@@ -581,7 +585,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         fanHelperStatusIcon.translatesAutoresizingMaskIntoConstraints = false
         fanHelperStatusIcon.widthAnchor.constraint(equalToConstant: 18).isActive = true
         fanHelperStatusIcon.heightAnchor.constraint(equalToConstant: 18).isActive = true
-        fanHelperStatusLabel.font = .systemFont(ofSize: 13, weight: .semibold)
+        fanHelperStatusLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.body, weight: .semibold)
 
         let fanHelperBadge = NSStackView(views: [fanHelperStatusIcon, fanHelperStatusLabel])
         fanHelperBadge.orientation = .horizontal
@@ -648,15 +652,23 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         addArchiveOptions(extractionOptions, action: .extract, to: extraction)
         addPasswordBookCard(to: extraction)
         window.contentViewController = tabs
+        tabs.tabView.drawsBackground = false
+        window.toolbarStyle = .unified
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        window.titlebarSeparatorStyle = .none
+        window.toolbar?.displayMode = .iconAndLabel
     }
 
     private func makeSettingsTab(in tabs: NSTabViewController, title: String, symbol: String) -> NSStackView {
         let page = NSViewController()
+        let backdrop = GlassSurfaceView()
         let scroll = NSScrollView()
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
         scroll.drawsBackground = false
         scroll.borderType = .noBorder
+        scroll.translatesAutoresizingMaskIntoConstraints = false
         let document = FlippedDocumentView()
         document.translatesAutoresizingMaskIntoConstraints = false
         scroll.documentView = document
@@ -668,7 +680,12 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         stack.edgeInsets = NSEdgeInsets(top: 20, left: 22, bottom: 22, right: 22)
         stack.translatesAutoresizingMaskIntoConstraints = false
         document.addSubview(stack)
+        backdrop.contentContainer.addSubview(scroll)
         NSLayoutConstraint.activate([
+            scroll.topAnchor.constraint(equalTo: backdrop.safeAreaLayoutGuide.topAnchor),
+            scroll.bottomAnchor.constraint(equalTo: backdrop.contentContainer.bottomAnchor),
+            scroll.leadingAnchor.constraint(equalTo: backdrop.contentContainer.leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: backdrop.contentContainer.trailingAnchor),
             document.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor),
             stack.topAnchor.constraint(equalTo: document.topAnchor),
             stack.bottomAnchor.constraint(equalTo: document.bottomAnchor),
@@ -676,7 +693,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             stack.trailingAnchor.constraint(equalTo: document.trailingAnchor)
         ])
 
-        page.view = scroll
+        page.view = backdrop
         let tab = NSTabViewItem(viewController: page)
         tab.label = title
         tab.image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)
@@ -753,8 +770,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         popup.removeAllItems()
         for path in options {
             let item = NSMenuItem(title: path, action: nil, keyEquivalent: "")
-            let icon = NSWorkspace.shared.icon(forFile: path)
-            icon.size = NSSize(width: 16, height: 16)
+            let icon = FileIconCache.shared.icon(forPath: path, pointSize: 16)
             item.image = icon
             popup.menu?.addItem(item)
         }
@@ -1167,11 +1183,11 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             do {
                 try await change(DefaultFileViewer.shared)
             } catch {
-                let alert = NSAlert()
-                alert.messageText = L("默认文件管理器设置未完成", "Couldn’t finish changing the default file manager")
-                alert.informativeText = error.localizedDescription
-                if let window { alert.beginSheetModal(for: window, completionHandler: nil) }
-                else { alert.runModal() }
+                AlertPresenter.showError(
+                    title: L("默认文件管理器设置未完成", "Couldn’t finish changing the default file manager"),
+                    error: error,
+                    in: window
+                )
             }
         }
     }
@@ -1227,13 +1243,13 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
 
             let attr = NSMutableAttributedString(
                 string: L("依赖功能：", "Used by: "),
-                attributes: [.font: NSFont.systemFont(ofSize: 11.5), .foregroundColor: NSColor.secondaryLabelColor]
+                attributes: [.font: NSFont.systemFont(ofSize: LiquidGlassTokens.FontSize.secondary), .foregroundColor: NSColor.secondaryLabelColor]
             )
             for (i, dep) in deps.enumerated() {
                 if i > 0 {
                     attr.append(NSAttributedString(
                         string: "   ",
-                        attributes: [.font: NSFont.systemFont(ofSize: 11.5), .foregroundColor: NSColor.tertiaryLabelColor]
+                        attributes: [.font: NSFont.systemFont(ofSize: LiquidGlassTokens.FontSize.secondary), .foregroundColor: NSColor.tertiaryLabelColor]
                     ))
                 }
                 let dot = dep.isEnabled ? "● " : "○ "
@@ -1241,11 +1257,11 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
                 let nameColor: NSColor = dep.isEnabled ? .labelColor : .tertiaryLabelColor
                 attr.append(NSAttributedString(
                     string: dot,
-                    attributes: [.font: NSFont.systemFont(ofSize: 10.5), .foregroundColor: dotColor]
+                    attributes: [.font: NSFont.systemFont(ofSize: LiquidGlassTokens.FontSize.secondary), .foregroundColor: dotColor]
                 ))
                 attr.append(NSAttributedString(
                     string: dep.name,
-                    attributes: [.font: NSFont.systemFont(ofSize: 11.5, weight: dep.isEnabled ? .medium : .regular), .foregroundColor: nameColor]
+                    attributes: [.font: NSFont.systemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: dep.isEnabled ? .medium : .regular), .foregroundColor: nameColor]
                 ))
             }
             row.featuresLabel.attributedStringValue = attr

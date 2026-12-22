@@ -42,7 +42,7 @@ final class ProductivityWidgetPanel: DesktopWidgetBasePanel {
     private let quotaUpdatedLabel = NSTextField(labelWithString: "")
     private let quotaCardsStack = NSStackView()
 
-    private let midSeparator = NSBox()
+    private let midSeparator = SoftSeparatorView(axis: .horizontal)
     private var mainStack: NSStackView?
 
     init() {
@@ -118,7 +118,7 @@ final class ProductivityWidgetPanel: DesktopWidgetBasePanel {
         icon.widthAnchor.constraint(equalToConstant: 15).isActive = true
         icon.heightAnchor.constraint(equalToConstant: 15).isActive = true
 
-        titleLabel.font = .systemFont(ofSize: 13, weight: .semibold)
+        titleLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.body, weight: .semibold)
         titleLabel.textColor = .labelColor
 
         modeSwitch.segmentStyle = .texturedRounded
@@ -138,13 +138,11 @@ final class ProductivityWidgetPanel: DesktopWidgetBasePanel {
         header.alignment = .centerY
         header.spacing = 5
 
-        let headerSep = NSBox()
-        headerSep.boxType = .separator
+        let headerSep = SoftSeparatorView(axis: .horizontal)
 
         // --- Input Stats Section ---
         setupInputSection()
 
-        midSeparator.boxType = .separator
 
         // --- LLM Quota Section ---
         setupQuotaSection()
@@ -176,7 +174,7 @@ final class ProductivityWidgetPanel: DesktopWidgetBasePanel {
     }
 
     private func setupInputSection() {
-        permissionLabel.font = .systemFont(ofSize: 10.5)
+        permissionLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
         permissionLabel.textColor = .systemOrange
         permissionLabel.stringValue = L("需要「辅助功能 / 输入监控」权限以统计全局按键（若已开启请关闭再重开开关）", "Needs Accessibility / Input Monitoring for global keys (toggle OFF/ON after rebuild)")
 
@@ -202,10 +200,10 @@ final class ProductivityWidgetPanel: DesktopWidgetBasePanel {
         metricsRow.distribution = .fillEqually
         metricsRow.spacing = 6
 
-        hourlyChartTitle.font = .systemFont(ofSize: 10.5, weight: .semibold)
+        hourlyChartTitle.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .semibold)
         hourlyChartTitle.textColor = .secondaryLabelColor
 
-        kpmBadgeLabel.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .semibold)
+        kpmBadgeLabel.font = .monospacedDigitSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .semibold)
         kpmBadgeLabel.textColor = .systemGreen
         kpmBadgeLabel.alignment = .right
 
@@ -235,7 +233,7 @@ final class ProductivityWidgetPanel: DesktopWidgetBasePanel {
     }
 
     private func setupQuotaSection() {
-        quotaHeaderLabel.font = .systemFont(ofSize: 11, weight: .semibold)
+        quotaHeaderLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .semibold)
         quotaHeaderLabel.textColor = .secondaryLabelColor
 
         quotaUpdatedLabel.font = .monospacedDigitSystemFont(ofSize: 10, weight: .medium)
@@ -262,13 +260,19 @@ final class ProductivityWidgetPanel: DesktopWidgetBasePanel {
     }
 
     private func makeMetricTile(title: String, valueLabel: NSTextField, tint: NSColor) -> NSView {
-        let box = NSView()
+        let box = AppearanceAwareView()
         box.wantsLayer = true
         box.layer?.cornerRadius = 8
-        box.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.06).cgColor
+        let updateBg: () -> Void = { [weak box] in
+            box?.effectiveAppearance.performAsCurrentDrawingAppearance {
+                box?.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.06).cgColor
+            }
+        }
+        box.onAppearanceChanged = updateBg
+        updateBg()
 
         let titleLbl = NSTextField(labelWithString: title)
-        titleLbl.font = .systemFont(ofSize: 9.5, weight: .medium)
+        titleLbl.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .medium)
         titleLbl.textColor = .secondaryLabelColor
 
         valueLabel.font = .monospacedDigitSystemFont(ofSize: 14, weight: .bold)
@@ -324,9 +328,8 @@ final class ProductivityWidgetPanel: DesktopWidgetBasePanel {
         if bundle.isRefreshing {
             quotaUpdatedLabel.stringValue = L("刷新中…", "Refreshing…")
         } else if bundle.updatedAt != .distantPast {
-            let df = DateFormatter()
-            df.dateFormat = "HH:mm"
-            quotaUpdatedLabel.stringValue = L("更新于 \(df.string(from: bundle.updatedAt))", "Updated \(df.string(from: bundle.updatedAt))")
+            let timeStr = DisplayFormatters.hourMinute(bundle.updatedAt)
+            quotaUpdatedLabel.stringValue = L("更新于 \(timeStr)", "Updated \(timeStr)")
         } else {
             quotaUpdatedLabel.stringValue = ""
         }
@@ -342,7 +345,7 @@ final class ProductivityWidgetPanel: DesktopWidgetBasePanel {
                 "暂未检测到本机 Claude Code / Codex / Cursor / Gemini 会话日志，或在设置中填写 OpenRouter Key。",
                 "No local Claude Code / Codex / Cursor / Gemini sessions found yet, or add an OpenRouter key in Settings."
             ))
-            empty.font = .systemFont(ofSize: 10.5)
+            empty.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
             empty.textColor = .secondaryLabelColor
             quotaCardsStack.addArrangedSubview(empty)
             empty.widthAnchor.constraint(equalTo: quotaCardsStack.widthAnchor).isActive = true
@@ -371,11 +374,11 @@ final class ProductivityWidgetPanel: DesktopWidgetBasePanel {
         icon.heightAnchor.constraint(equalToConstant: 14).isActive = true
 
         let name = NSTextField(labelWithString: snap.provider.displayName)
-        name.font = .systemFont(ofSize: 11.5, weight: .semibold)
+        name.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .semibold)
         name.textColor = .labelColor
 
         let badge = NSTextField(labelWithString: snap.planBadge)
-        badge.font = .systemFont(ofSize: 9.5, weight: .medium)
+        badge.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .medium)
         badge.textColor = .secondaryLabelColor
         badge.alignment = .right
 
@@ -409,7 +412,7 @@ final class ProductivityWidgetPanel: DesktopWidgetBasePanel {
             wRow.widthAnchor.constraint(equalTo: container.widthAnchor).isActive = true
 
             if let frac = win.usedFraction {
-                let bar = WidgetMeterBar()
+                let bar = VolumeCapacityBar()
                 bar.fraction = frac
                 bar.tintColor = frac >= 0.85 ? .systemRed : (frac >= 0.65 ? .systemOrange : snap.provider.accentColor)
                 bar.translatesAutoresizingMaskIntoConstraints = false
@@ -421,7 +424,7 @@ final class ProductivityWidgetPanel: DesktopWidgetBasePanel {
 
         if !compact {
             let detail = NSTextField(labelWithString: snap.detailLine)
-            detail.font = .systemFont(ofSize: 9.5)
+            detail.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
             detail.textColor = .tertiaryLabelColor
             detail.lineBreakMode = .byTruncatingTail
             container.addArrangedSubview(detail)

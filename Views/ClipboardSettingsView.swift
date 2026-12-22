@@ -160,7 +160,7 @@ final class ClipboardSettingsView: NSView {
         directPasteSwitch.target = self
         directPasteSwitch.action = #selector(directPasteChanged)
 
-        accessibilityStatusLabel.font = .systemFont(ofSize: 11)
+        accessibilityStatusLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
         accessibilityStatusLabel.textColor = .secondaryLabelColor
         accessibilityBtn.title = L("打开辅助功能设置…", "Open Accessibility…")
         accessibilityBtn.bezelStyle = .rounded
@@ -392,7 +392,7 @@ final class ClipboardSettingsView: NSView {
         let apps = AppSettings.shared.clipboardIgnoredApps
         if apps.isEmpty {
             let empty = NSTextField(labelWithString: L("暂无忽略应用", "No ignored apps"))
-            empty.font = .systemFont(ofSize: 11.5)
+            empty.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
             empty.textColor = .tertiaryLabelColor
             ignoredAppsStack.addArrangedSubview(empty)
             return
@@ -403,13 +403,13 @@ final class ClipboardSettingsView: NSView {
             icon.widthAnchor.constraint(equalToConstant: 16).isActive = true
             icon.heightAnchor.constraint(equalToConstant: 16).isActive = true
             icon.image = FileManager.default.fileExists(atPath: app.path)
-                ? NSWorkspace.shared.icon(forFile: app.path)
+                ? FileIconCache.shared.icon(forPath: app.path, pointSize: 18)
                 : NSImage(systemSymbolName: "app", accessibilityDescription: nil)
 
             let nameLbl = NSTextField(labelWithString: app.name)
             nameLbl.font = .systemFont(ofSize: 12, weight: .medium)
             let idLbl = NSTextField(labelWithString: app.bundleIdentifier ?? app.path)
-            idLbl.font = .systemFont(ofSize: 10.5)
+            idLbl.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
             idLbl.textColor = .secondaryLabelColor
             idLbl.lineBreakMode = .byTruncatingMiddle
 

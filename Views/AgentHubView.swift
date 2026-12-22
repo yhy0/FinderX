@@ -40,11 +40,11 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
 
     // Master-detail split
     private let splitView = NSSplitView()
-    private let tableCard = SpaceRoundedCardView(cornerRadius: 10, showsBorder: true)
+    private let tableCard = SpaceRoundedCardView(cornerRadius: LiquidGlassTokens.Radius.card, showsBorder: true)
     private let tableScroll = NSScrollView()
     private let tableView = NSTableView()
 
-    private let detailCard = SpaceRoundedCardView(cornerRadius: 10, showsBorder: true)
+    private let detailCard = SpaceRoundedCardView(cornerRadius: LiquidGlassTokens.Radius.card, showsBorder: true)
     private let detailTitleLabel = NSTextField(labelWithString: "")
     private let detailMetaLabel = NSTextField(labelWithString: "")
     private let detailModeTabs = NSSegmentedControl(
@@ -193,7 +193,7 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         toolbarRow1.alignment = .centerY
         toolbarRow1.spacing = 8
 
-        statusLabel.font = .systemFont(ofSize: 11.5, weight: .medium)
+        statusLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .medium)
         statusLabel.textColor = .secondaryLabelColor
         statusLabel.lineBreakMode = .byTruncatingTail
         statusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -326,14 +326,14 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
     }
 
     private func setupDetailCard() {
-        detailTitleLabel.font = .systemFont(ofSize: 13.5, weight: .semibold)
+        detailTitleLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.body, weight: .semibold)
         detailTitleLabel.lineBreakMode = .byTruncatingMiddle
         detailTitleLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
         detailTitleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         detailTitleLabel.setContentHuggingPriority(.required, for: .vertical)
         detailTitleLabel.setContentCompressionResistancePriority(.required, for: .vertical)
 
-        detailMetaLabel.font = .monospacedSystemFont(ofSize: 10.5, weight: .regular)
+        detailMetaLabel.font = .monospacedSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .regular)
         detailMetaLabel.textColor = .secondaryLabelColor
         detailMetaLabel.lineBreakMode = .byTruncatingMiddle
         detailMetaLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
@@ -388,8 +388,7 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
             detailMetaLabel.bottomAnchor.constraint(equalTo: headerContainer.bottomAnchor, constant: -8)
         ])
 
-        let sep = NSBox()
-        sep.boxType = .separator
+        let sep = SoftSeparatorView(axis: .horizontal)
         sep.translatesAutoresizingMaskIntoConstraints = false
 
         detailTextView.isRichText = false
@@ -983,7 +982,7 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         detailMetaLabel.stringValue = meta
         detailMetaLabel.toolTip = meta
         detailTextView.textStorage?.setAttributedString(NSAttributedString(string: content, attributes: [
-            .font: NSFont.monospacedSystemFont(ofSize: 12.5, weight: .regular),
+            .font: NSFont.monospacedSystemFont(ofSize: LiquidGlassTokens.FontSize.body, weight: .regular),
             .foregroundColor: NSColor.textColor
         ]))
         detailTextView.isEditable = (editableURL != nil)
@@ -1042,11 +1041,9 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         case .prompts:
             guard filteredPrompts.indices.contains(row) else { return }
             let item = filteredPrompts[row]
-            let df = DateFormatter()
-            df.dateFormat = "yyyy-MM-dd HH:mm:ss"
             showDetailDocument(
                 title: "[\(item.product.displayName)] \(item.projectName)",
-                meta: "\(df.string(from: item.timestamp)) · \(item.sourceFileURL.path)",
+                meta: "\(DisplayFormatters.dateTimeSeconds(item.timestamp)) · \(item.sourceFileURL.path)",
                 content: item.promptText,
                 language: .markdown,
                 renderedFormat: .markdown,
@@ -1234,7 +1231,7 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         case "title":
             let cell = (tableView.makeView(withIdentifier: id, owner: self) as? AgentTableTextCell) ?? {
                 let v = AgentTableTextCell(
-                    font: .systemFont(ofSize: 12.5, weight: .regular),
+                    font: .systemFont(ofSize: LiquidGlassTokens.FontSize.body, weight: .regular),
                     normalColor: .labelColor,
                     emphasizedColor: .white,
                     alignment: .left,
@@ -1251,7 +1248,7 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         case "meta":
             let cell = (tableView.makeView(withIdentifier: id, owner: self) as? AgentTableTextCell) ?? {
                 let v = AgentTableTextCell(
-                    font: .monospacedDigitSystemFont(ofSize: 11, weight: .regular),
+                    font: .monospacedDigitSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .regular),
                     normalColor: .secondaryLabelColor,
                     emphasizedColor: NSColor.white.withAlphaComponent(0.86),
                     alignment: .right,

@@ -294,92 +294,28 @@ final class DesktopWidgetsController {
 
 // MARK: - Pure Native Liquid Glass Desktop Widget Base Panel
 
-/// Non-interactive scrim with a subtle top specular rim, inner definition line, and bottom inner caustic
-/// so desktop widgets keep crisp edge definition over bright wallpapers (inspired by Lucent-Obsidian glass.wgsl).
+/// Clean non-interactive scrim with crisp 1px adaptive border so desktop widgets remain readable over any wallpaper.
 private final class DesktopWidgetScrimView: NSView {
-    private let topSpecularLayer = CAGradientLayer()
-    private let bottomCausticLayer = CAGradientLayer()
-    private let innerDefinitionLayer = CAShapeLayer()
-    private let cornerRadiusValue: CGFloat
-
     init(cornerRadius: CGFloat) {
-        self.cornerRadiusValue = cornerRadius
         super.init(frame: .zero)
         wantsLayer = true
         layer?.cornerRadius = cornerRadius
         layer?.cornerCurve = .continuous
         layer?.masksToBounds = true
-        layer?.borderWidth = 0.75
-
-        innerDefinitionLayer.fillColor = nil
-        innerDefinitionLayer.lineWidth = 0.75
-        layer?.addSublayer(innerDefinitionLayer)
-
-        topSpecularLayer.startPoint = CGPoint(x: 0, y: 0.5)
-        topSpecularLayer.endPoint = CGPoint(x: 1, y: 0.5)
-        topSpecularLayer.locations = [0.0, 0.16, 0.84, 1.0]
-        layer?.addSublayer(topSpecularLayer)
-
-        bottomCausticLayer.startPoint = CGPoint(x: 0, y: 0.5)
-        bottomCausticLayer.endPoint = CGPoint(x: 1, y: 0.5)
-        bottomCausticLayer.locations = [0.0, 0.22, 0.5, 0.78, 1.0]
-        layer?.addSublayer(bottomCausticLayer)
+        layer?.borderWidth = 1.0
     }
 
     required init?(coder: NSCoder) { nil }
 
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
-    override func layout() {
-        super.layout()
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        let innerRect = bounds.insetBy(dx: 1.0, dy: 1.0)
-        if innerRect.width > 2, innerRect.height > 2 {
-            let r = max(0, min(cornerRadiusValue - 1.0, min(innerRect.width, innerRect.height) * 0.5))
-            innerDefinitionLayer.frame = bounds
-            innerDefinitionLayer.path = CGPath(roundedRect: innerRect, cornerWidth: r, cornerHeight: r, transform: nil)
-        } else {
-            innerDefinitionLayer.path = nil
-        }
-        let inset = min(max(12, cornerRadiusValue * 0.7), bounds.width * 0.25)
-        topSpecularLayer.frame = CGRect(
-            x: inset,
-            y: max(0, bounds.height - 1),
-            width: max(0, bounds.width - inset * 2),
-            height: 1
-        )
-        bottomCausticLayer.frame = CGRect(
-            x: inset,
-            y: 0.5,
-            width: max(0, bounds.width - inset * 2),
-            height: 2.5
-        )
-        CATransaction.commit()
-    }
-
     func updateStyle(isDark: Bool, usesNativeGlass: Bool) {
         layer?.backgroundColor = (isDark
             ? NSColor.black.withAlphaComponent(0.36)
-            : NSColor.white.withAlphaComponent(0.14)).cgColor
+            : NSColor.white.withAlphaComponent(0.16)).cgColor
         layer?.borderColor = (isDark
             ? NSColor.white.withAlphaComponent(usesNativeGlass ? 0.14 : 0.20)
-            : NSColor.black.withAlphaComponent(usesNativeGlass ? 0.11 : 0.15)).cgColor
-
-        let specClear = NSColor.white.withAlphaComponent(0).cgColor
-        let specMid = NSColor.white.withAlphaComponent(isDark ? 0.28 : 0.58).cgColor
-        let causticTint = isDark
-            ? NSColor(calibratedRed: 0.76, green: 0.88, blue: 1.0, alpha: usesNativeGlass ? 0.12 : 0.16)
-            : NSColor.white.withAlphaComponent(usesNativeGlass ? 0.28 : 0.38)
-        let causticMid = causticTint.withAlphaComponent(causticTint.alphaComponent * 0.55).cgColor
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        innerDefinitionLayer.strokeColor = (isDark
-            ? NSColor.white.withAlphaComponent(usesNativeGlass ? 0.05 : 0.08)
-            : NSColor.white.withAlphaComponent(usesNativeGlass ? 0.52 : 0.64)).cgColor
-        topSpecularLayer.colors = [specClear, specMid, specMid, specClear]
-        bottomCausticLayer.colors = [specClear, causticMid, causticTint.cgColor, causticMid, specClear]
-        CATransaction.commit()
+            : NSColor.black.withAlphaComponent(usesNativeGlass ? 0.12 : 0.15)).cgColor
     }
 }
 
@@ -481,7 +417,7 @@ class DesktopWidgetBasePanel: NSPanel {
 
     func updateGlassAppearance() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            let isDark = isDarkAppearance
             scrimView.updateStyle(isDark: isDark, usesNativeGlass: glassHostView != nil)
         }
     }
@@ -591,114 +527,5 @@ class DesktopWidgetBasePanel: NSPanel {
             return
         }
         super.mouseUp(with: event)
-    }
-}
-
-// MARK: - Mini Progress Bar (Optical Specular + Wake Sweep)
-
-final class WidgetMeterBar: NSView {
-    var fraction: Double = 0 {
-        didSet {
-            let delta = abs(fraction - oldValue)
-            needsDisplay = true
-            if delta >= 0.12 {
-                wake()
-            }
-        }
-    }
-    var tintColor: NSColor = .controlAccentColor {
-        didSet { needsDisplay = true }
-    }
-
-    private let sweepLayer = CAGradientLayer()
-
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        setupSweepLayer()
-    }
-
-    required init?(coder: NSCoder) {
-        super.init(coder: coder)
-        setupSweepLayer()
-    }
-
-    private func setupSweepLayer() {
-        wantsLayer = true
-        layer?.masksToBounds = true
-        sweepLayer.startPoint = CGPoint(x: 0, y: 0.5)
-        sweepLayer.endPoint = CGPoint(x: 1, y: 0.5)
-        sweepLayer.locations = [0.0, 0.35, 0.5, 0.65, 1.0]
-        sweepLayer.colors = [
-            NSColor.white.withAlphaComponent(0).cgColor,
-            NSColor.white.withAlphaComponent(0.26).cgColor,
-            NSColor.white.withAlphaComponent(0.68).cgColor,
-            NSColor.white.withAlphaComponent(0.26).cgColor,
-            NSColor.white.withAlphaComponent(0).cgColor
-        ]
-        sweepLayer.opacity = 0
-        layer?.addSublayer(sweepLayer)
-    }
-
-    override func layout() {
-        super.layout()
-        layer?.cornerRadius = bounds.height * 0.5
-    }
-
-    func wake() {
-        guard !FinderMotion.shouldReduceMotion, bounds.width > 12 else { return }
-        let clamped = CGFloat(min(1, max(0, fraction)))
-        let fillWidth = max(12, bounds.width * clamped)
-        let sweepW = max(20, fillWidth * 0.42)
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        sweepLayer.frame = CGRect(x: -sweepW, y: 0, width: sweepW, height: bounds.height)
-        sweepLayer.opacity = 1.0
-        CATransaction.commit()
-
-        let move = CABasicAnimation(keyPath: "position.x")
-        move.fromValue = -sweepW * 0.5
-        move.toValue = fillWidth + sweepW * 0.5
-        move.duration = 0.56
-        move.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
-
-        let fade = CAKeyframeAnimation(keyPath: "opacity")
-        fade.values = [0.0, 0.85, 0.65, 0.0]
-        fade.keyTimes = [0.0, 0.22, 0.72, 1.0]
-        fade.duration = 0.56
-
-        let group = CAAnimationGroup()
-        group.animations = [move, fade]
-        group.duration = 0.56
-        group.isRemovedOnCompletion = true
-        sweepLayer.removeAnimation(forKey: "finderMotion.meterWake")
-        sweepLayer.add(group, forKey: "finderMotion.meterWake")
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        sweepLayer.opacity = 0
-        CATransaction.commit()
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        let radius = bounds.height / 2
-        let bg = NSBezierPath(roundedRect: bounds, xRadius: radius, yRadius: radius)
-        NSColor.labelColor.withAlphaComponent(0.14).setFill()
-        bg.fill()
-
-        let clamped = CGFloat(min(1, max(0, fraction)))
-        let fillWidth = max(bounds.height, bounds.width * clamped)
-        if clamped > 0.005 {
-            let fillRect = NSRect(x: 0, y: 0, width: min(bounds.width, fillWidth), height: bounds.height)
-            let fill = NSBezierPath(roundedRect: fillRect, xRadius: radius, yRadius: radius)
-            tintColor.setFill()
-            fill.fill()
-
-            let highlightRect = NSRect(x: 0, y: bounds.height * 0.5, width: fillRect.width, height: bounds.height * 0.5)
-            if let grad = NSGradient(starting: NSColor.white.withAlphaComponent(0.36), ending: NSColor.white.withAlphaComponent(0.0)) {
-                NSGraphicsContext.saveGraphicsState()
-                fill.addClip()
-                grad.draw(in: highlightRect, angle: -90)
-                NSGraphicsContext.restoreGraphicsState()
-            }
-        }
     }
 }

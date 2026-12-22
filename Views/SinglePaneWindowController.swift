@@ -100,6 +100,7 @@ final class SinglePaneWindowController: NSWindowController, NSWindowDelegate, NS
         )
         window.title = stdDir.lastPathComponent
         window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
         window.isOpaque = false
         window.backgroundColor = .clear
         window.minSize = NSSize(width: 640, height: 420)
@@ -169,7 +170,7 @@ final class SinglePaneWindowController: NSWindowController, NSWindowDelegate, NS
     }
 
     private func setupToolbar() {
-        let toolbar = NSToolbar(identifier: "FinderXSinglePaneToolbarV1")
+        let toolbar = NSToolbar(identifier: "FinderXSinglePaneToolbarV2")
         toolbar.delegate = self
         toolbar.displayMode = .iconOnly
         toolbar.allowsUserCustomization = false
@@ -214,8 +215,6 @@ final class SinglePaneWindowController: NSWindowController, NSWindowDelegate, NS
     }
 
     private func setFullScreenBackdrop(_ fullScreen: Bool) {
-        window?.backgroundColor = fullScreen ? .windowBackgroundColor : .clear
-        window?.isOpaque = fullScreen
         contentVC.setFullScreenBackdrop(fullScreen)
         workspaceInspector.setFullScreen(fullScreen)
     }
@@ -228,7 +227,7 @@ final class SinglePaneWindowController: NSWindowController, NSWindowDelegate, NS
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
         [
-            ToolbarID.toggleSidebar,
+            .toggleSidebar,
             .sidebarTrackingSeparator,
             ToolbarID.navHistory,
             ToolbarID.activeTitle,
@@ -263,10 +262,7 @@ final class SinglePaneWindowController: NSWindowController, NSWindowDelegate, NS
     private func makeToolbarItem(_ itemIdentifier: NSToolbarItem.Identifier) -> NSToolbarItem? {
         switch itemIdentifier {
         case ToolbarID.toggleSidebar:
-            return WindowChromeHelper.makeButtonToolbarItem(
-                id: itemIdentifier, label: L("侧边栏", "Sidebar"), toolTip: L("显示/隐藏侧边栏", "Show/Hide Sidebar"),
-                symbol: "sidebar.left", target: self, action: #selector(toggleSidebarAction), isNavigational: true
-            )
+            return WindowChromeHelper.makeSharedButtonItem(.toggleSidebar, id: itemIdentifier, target: self, action: #selector(toggleSidebarAction))
 
         case ToolbarID.navHistory:
             return WindowChromeHelper.makeNavHistoryItem(
@@ -277,37 +273,19 @@ final class SinglePaneWindowController: NSWindowController, NSWindowDelegate, NS
             return WindowChromeHelper.makeTitleToolbarItem(id: itemIdentifier, label: titleLabel, maxWidth: 240)
 
         case ToolbarID.newFolder:
-            return WindowChromeHelper.makeButtonToolbarItem(
-                id: itemIdentifier, label: L("新建", "New Folder"), toolTip: L("新建文件夹 (⇧⌘N)", "New Folder (⇧⌘N)"),
-                symbol: "folder.badge.plus", target: self, action: #selector(newFolderAction)
-            )
+            return WindowChromeHelper.makeSharedButtonItem(.newFolder, id: itemIdentifier, target: self, action: #selector(newFolderAction))
 
         case ToolbarID.copyPath:
-            return WindowChromeHelper.makeButtonToolbarItem(
-                id: itemIdentifier, label: L("复制路径", "Copy Path"),
-                toolTip: L("复制选中项或当前目录路径 (⌥⌘C)", "Copy Selected or Current Path (⌥⌘C)"),
-                symbol: "link", target: self, action: #selector(copyPathAction)
-            )
+            return WindowChromeHelper.makeSharedButtonItem(.copyPath, id: itemIdentifier, target: self, action: #selector(copyPathAction))
 
         case ToolbarID.trashSelected:
-            return WindowChromeHelper.makeButtonToolbarItem(
-                id: itemIdentifier, label: L("废纸篓", "Trash"),
-                toolTip: L("将选中项移到废纸篓 (⌘⌫)", "Move Selected to Trash (⌘⌫)"),
-                symbol: "trash", target: self, action: #selector(trashSelectedAction)
-            )
+            return WindowChromeHelper.makeSharedButtonItem(.trashSelected, id: itemIdentifier, target: self, action: #selector(trashSelectedAction))
 
         case ToolbarID.openTerminal:
-            return WindowChromeHelper.makeButtonToolbarItem(
-                id: itemIdentifier, label: L("终端", "Terminal"), toolTip: L("在终端中打开当前目录 (⌃⌘T)", "Open in Terminal (⌃⌘T)"),
-                symbol: "terminal", target: self, action: #selector(openTerminalAction)
-            )
+            return WindowChromeHelper.makeSharedButtonItem(.openTerminal, id: itemIdentifier, target: self, action: #selector(openTerminalAction))
 
         case ToolbarID.openEditor:
-            return WindowChromeHelper.makeButtonToolbarItem(
-                id: itemIdentifier, label: L("在编辑器打开", "Open in Editor"),
-                toolTip: L("在编辑器中打开选中项或当前目录 (⌥⌘E)", "Open in Editor (⌥⌘E)"),
-                symbol: "square.and.pencil", target: self, action: #selector(openEditorAction)
-            )
+            return WindowChromeHelper.makeSharedButtonItem(.openEditor, id: itemIdentifier, target: self, action: #selector(openEditorAction))
 
         case ToolbarID.toggleHidden:
             let item = NSToolbarItem(itemIdentifier: itemIdentifier)
@@ -336,10 +314,7 @@ final class SinglePaneWindowController: NSWindowController, NSWindowDelegate, NS
             return WindowChromeHelper.makeInspectorItem(id: itemIdentifier, inspector: workspaceInspector)
 
         case ToolbarID.spotlightSearch:
-            return WindowChromeHelper.makeButtonToolbarItem(
-                id: itemIdentifier, label: L("聚焦搜索", "Spotlight Search"), toolTip: L("聚焦搜索 (⇧⌘F)", "Spotlight Search (⇧⌘F)"),
-                symbol: "magnifyingglass", target: self, action: #selector(openSpotlightSearchAction)
-            )
+            return WindowChromeHelper.makeSharedButtonItem(.spotlightSearch, id: itemIdentifier, target: self, action: #selector(openSpotlightSearchAction))
 
         default:
             return nil

@@ -14,7 +14,7 @@ final class OrphanLeftoversView: NSView, NSTableViewDataSource, NSTableViewDeleg
     var onOpenInNewTab: ((URL, [URL]) -> Void)?
     var onTrashCompleted: ((String) -> Void)?
 
-    private let actionBar = SpaceRoundedCardView(cornerRadius: 10, showsBorder: true)
+    private let actionBar = SpaceRoundedCardView(cornerRadius: LiquidGlassTokens.Radius.card, showsBorder: true)
     private let summaryLabel = NSTextField(labelWithString: "")
     private let groupFilterBtn = SpacePillButton(title: L("分组：全部", "Group: All"), symbol: "line.3.horizontal.decrease.circle", tone: .subtle)
     private let selectLibraryBtn = SpacePillButton(title: L("勾选安全残留", "Select Safe"), symbol: "checkmark.circle", tone: .accent)
@@ -22,7 +22,7 @@ final class OrphanLeftoversView: NSView, NSTableViewDataSource, NSTableViewDeleg
     private let revealBtn = SpacePillButton(title: L("新标签页定位", "Reveal in New Tab"), symbol: "plus.rectangle.on.folder", tone: .subtle)
     private let trashBtn = SpacePillButton(title: L("移到废纸篓", "Move to Trash"), symbol: "trash", tone: .destructive)
 
-    private let tableCard = SpaceRoundedCardView(cornerRadius: 10, showsBorder: true)
+    private let tableCard = SpaceRoundedCardView(cornerRadius: LiquidGlassTokens.Radius.card, showsBorder: true)
     private let scrollView = NSScrollView()
     private let tableView = ContextMenuTableView()
     private let pathFooterBar = SpacePathFooterBar()
@@ -228,7 +228,7 @@ final class OrphanLeftoversView: NSView, NSTableViewDataSource, NSTableViewDeleg
     }
 
     private func setupUI() {
-        summaryLabel.font = .systemFont(ofSize: 11.5, weight: .medium)
+        summaryLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .medium)
         summaryLabel.textColor = .secondaryLabelColor
         summaryLabel.lineBreakMode = .byTruncatingTail
         summaryLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -590,7 +590,7 @@ final class OrphanLeftoversView: NSView, NSTableViewDataSource, NSTableViewDeleg
                 let iv = NSImageView()
                 iv.translatesAutoresizingMaskIntoConstraints = false
                 let tf = NSTextField(labelWithString: "")
-                tf.font = .systemFont(ofSize: 12.5)
+                tf.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.body)
                 tf.lineBreakMode = .byTruncatingMiddle
                 tf.translatesAutoresizingMaskIntoConstraints = false
                 v.addSubview(iv)
@@ -626,7 +626,7 @@ final class OrphanLeftoversView: NSView, NSTableViewDataSource, NSTableViewDeleg
         case "orphanAge":
             let tf = (tableView.makeView(withIdentifier: id, owner: self) as? NSTextField) ?? NSTextField(labelWithString: "")
             tf.identifier = id
-            tf.font = .systemFont(ofSize: 11, weight: .medium)
+            tf.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .medium)
             tf.textColor = .secondaryLabelColor
             tf.lineBreakMode = .byTruncatingTail
             if let mod = item.modified, let days = item.daysAgo() {
@@ -639,7 +639,7 @@ final class OrphanLeftoversView: NSView, NSTableViewDataSource, NSTableViewDeleg
         case "orphanSize":
             let tf = (tableView.makeView(withIdentifier: id, owner: self) as? NSTextField) ?? NSTextField(labelWithString: "")
             tf.identifier = id
-            tf.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
+            tf.font = .monospacedDigitSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .medium)
             tf.alignment = .right
             tf.textColor = .labelColor
             tf.stringValue = FileItem.formattedSize(item.bytes)

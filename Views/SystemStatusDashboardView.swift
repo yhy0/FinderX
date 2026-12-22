@@ -96,62 +96,62 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
     private var batteryGuardPopover: NSPopover?
     private var batteryGuardController: BatteryGuardPopoverController?
 
-    // 8 Metric Cards (2 rows x 4 columns)
-    private let healthCard = SpaceRoundedCardView(cornerRadius: 10, showsBorder: true)
+    // 8 Metric Cards (2 rows x 4 columns — sculpted Liquid Glass Bento tiles)
+    private let healthCard = SpaceRoundedCardView(cornerRadius: LiquidGlassTokens.Radius.card, showsBorder: true, isInteractive: true)
     private let healthChipLabel = NSTextField(labelWithString: "")
-    private let healthScoreLabel = NSTextField(labelWithString: "—")
+    private let healthScoreLabel = RollingNumberLabel(initialText: "—")
     private let healthStatusLabel = NSTextField(labelWithString: "")
     private let healthFooterLabel = NSTextField(labelWithString: "")
 
-    private let cpuCard = SpaceRoundedCardView(cornerRadius: 10, showsBorder: true)
+    private let cpuCard = SpaceRoundedCardView(cornerRadius: LiquidGlassTokens.Radius.card, showsBorder: true, isInteractive: true)
     private let cpuTempLabel = NSTextField(labelWithString: "")
-    private let cpuValueLabel = NSTextField(labelWithString: "—")
+    private let cpuValueLabel = RollingNumberLabel(initialText: "—")
     private let cpuCoreBars = PerCoreCPUBarsView()
     private let cpuFooterLabel = NSTextField(labelWithString: "")
 
-    private let gpuCard = SpaceRoundedCardView(cornerRadius: 10, showsBorder: true)
+    private let gpuCard = SpaceRoundedCardView(cornerRadius: LiquidGlassTokens.Radius.card, showsBorder: true, isInteractive: true)
     private let gpuTempLabel = NSTextField(labelWithString: "")
-    private let gpuValueLabel = NSTextField(labelWithString: "—")
+    private let gpuValueLabel = RollingNumberLabel(initialText: "—")
     private let gpuSparkline = TelemetrySparklineView()
     private let gpuFooterLabel = NSTextField(labelWithString: "")
 
-    private let memCard = SpaceRoundedCardView(cornerRadius: 10, showsBorder: true)
+    private let memCard = SpaceRoundedCardView(cornerRadius: LiquidGlassTokens.Radius.card, showsBorder: true, isInteractive: true)
     private let memPressureLabel = NSTextField(labelWithString: "")
-    private let memValueLabel = NSTextField(labelWithString: "—")
+    private let memValueLabel = RollingNumberLabel(initialText: "—")
     private let memSparkline = TelemetrySparklineView()
     private let memFooterLabel = NSTextField(labelWithString: "")
 
-    private let batteryCard = SpaceRoundedCardView(cornerRadius: 10, showsBorder: true)
+    private let batteryCard = SpaceRoundedCardView(cornerRadius: LiquidGlassTokens.Radius.card, showsBorder: true, isInteractive: true)
     private let batteryHealthLabel = NSTextField(labelWithString: "")
-    private let batteryValueLabel = NSTextField(labelWithString: "—")
+    private let batteryValueLabel = RollingNumberLabel(initialText: "—")
     private let batteryBar = VolumeCapacityBar()
     private let batteryFooterLabel = NSTextField(labelWithString: "")
 
-    private let diskCard = SpaceRoundedCardView(cornerRadius: 10, showsBorder: true)
+    private let diskCard = SpaceRoundedCardView(cornerRadius: LiquidGlassTokens.Radius.card, showsBorder: true, isInteractive: true)
     private let diskTotalLabel = NSTextField(labelWithString: "")
-    private let diskFreeLabel = NSTextField(labelWithString: "—")
+    private let diskFreeLabel = RollingNumberLabel(initialText: "—")
     private let diskBar = VolumeCapacityBar()
     private let diskIOLabel = NSTextField(labelWithString: "")
 
-    private let netCard = SpaceRoundedCardView(cornerRadius: 10, showsBorder: true)
+    private let netCard = SpaceRoundedCardView(cornerRadius: LiquidGlassTokens.Radius.card, showsBorder: true, isInteractive: true)
     private let netTypeLabel = NSTextField(labelWithString: "")
-    private let netDownLabel = NSTextField(labelWithString: "—")
+    private let netDownLabel = RollingNumberLabel(initialText: "—")
     private let netSparkline = TelemetrySparklineView()
     private let netUpLabel = NSTextField(labelWithString: "")
 
-    private let fanCard = SpaceRoundedCardView(cornerRadius: 10, showsBorder: true)
+    private let fanCard = SpaceRoundedCardView(cornerRadius: LiquidGlassTokens.Radius.card, showsBorder: true, isInteractive: true)
     private let fanPctLabel = NSTextField(labelWithString: "")
-    private let fanValueLabel = NSTextField(labelWithString: "—")
+    private let fanValueLabel = RollingNumberLabel(initialText: "—")
     private let fanBar = VolumeCapacityBar()
     private let fanFooterLabel = NSTextField(labelWithString: "")
 
     // Process & Listening Ports Table Card
-    private let processCard = SpaceRoundedCardView(cornerRadius: 10, showsBorder: true)
+    private let processCard = SpaceRoundedCardView(cornerRadius: LiquidGlassTokens.Radius.card, showsBorder: true)
     private let modeTabBar = SpaceCategoryPillBar(titles: TableMode.allCases.map(\.title))
     private let procHeaderLabel = NSTextField(labelWithString: "")
     private let activityBtn = SpacePillButton(title: L("活动监视器", "Activity Monitor"), symbol: "waveform.path.ecg", tone: .subtle)
     private let portsRefreshBtn = SpacePillButton(title: L("刷新端口", "Refresh"), symbol: "arrow.clockwise", tone: .subtle)
-    private let procSeparator = NSBox()
+    private let procSeparator = SoftSeparatorView(axis: .horizontal)
     private let procScroll = NSScrollView()
     private let procTable = ContextMenuTableView()
     private let portsScroll = NSScrollView()
@@ -287,9 +287,9 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
             middleView: cpuCoreBars,
             footerLabel: cpuFooterLabel
         )
-        cpuCoreBars.heightAnchor.constraint(equalToConstant: 28).isActive = true
+        cpuCoreBars.heightAnchor.constraint(equalToConstant: 24).isActive = true
 
-        gpuSparkline.lineColor = .systemOrange
+        gpuSparkline.lineColor = .controlAccentColor
         gpuSparkline.maxValue = 100
         configureMetricCard(
             card: gpuCard,
@@ -300,9 +300,9 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
             middleView: gpuSparkline,
             footerLabel: gpuFooterLabel
         )
-        gpuSparkline.heightAnchor.constraint(equalToConstant: 28).isActive = true
+        gpuSparkline.heightAnchor.constraint(equalToConstant: 24).isActive = true
 
-        memSparkline.lineColor = .systemYellow
+        memSparkline.lineColor = .controlAccentColor
         memSparkline.maxValue = 100
         configureMetricCard(
             card: memCard,
@@ -313,7 +313,7 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
             middleView: memSparkline,
             footerLabel: memFooterLabel
         )
-        memSparkline.heightAnchor.constraint(equalToConstant: 28).isActive = true
+        memSparkline.heightAnchor.constraint(equalToConstant: 24).isActive = true
 
         // Row 2 cards
         configureMetricCard(
@@ -343,7 +343,7 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
         diskCard.addGestureRecognizer(NSClickGestureRecognizer(target: self, action: #selector(diskCardClicked)))
         diskCard.toolTip = L("点击查看硬盘 S.M.A.R.T. 健康详情", "Click to view Disk S.M.A.R.T. health details")
 
-        netSparkline.lineColor = .systemBlue
+        netSparkline.lineColor = .controlAccentColor
         netSparkline.maxValue = nil
         configureMetricCard(
             card: netCard,
@@ -354,7 +354,7 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
             middleView: netSparkline,
             footerLabel: netUpLabel
         )
-        netSparkline.heightAnchor.constraint(equalToConstant: 24).isActive = true
+        netSparkline.heightAnchor.constraint(equalToConstant: 22).isActive = true
 
         configureMetricCard(
             card: fanCard,
@@ -373,21 +373,33 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
         let row1 = NSStackView(views: [healthCard, cpuCard, gpuCard, memCard])
         row1.orientation = .horizontal
         row1.distribution = .fillEqually
-        row1.spacing = 10
+        row1.spacing = 12
 
         let row2 = NSStackView(views: [batteryCard, diskCard, netCard, fanCard])
         row2.orientation = .horizontal
         row2.distribution = .fillEqually
-        row2.spacing = 10
+        row2.spacing = 12
+
+        for card in [healthCard, cpuCard, gpuCard, memCard, batteryCard, diskCard, netCard, fanCard] {
+            card.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        }
+        NSLayoutConstraint.activate([
+            cpuCard.widthAnchor.constraint(equalTo: healthCard.widthAnchor),
+            gpuCard.widthAnchor.constraint(equalTo: healthCard.widthAnchor),
+            memCard.widthAnchor.constraint(equalTo: healthCard.widthAnchor),
+            diskCard.widthAnchor.constraint(equalTo: batteryCard.widthAnchor),
+            netCard.widthAnchor.constraint(equalTo: batteryCard.widthAnchor),
+            fanCard.widthAnchor.constraint(equalTo: batteryCard.widthAnchor)
+        ])
 
         let gridStack = NSStackView(views: [row1, row2])
         gridStack.orientation = .vertical
         gridStack.alignment = .leading
-        gridStack.spacing = 10
+        gridStack.spacing = 12
         row1.widthAnchor.constraint(equalTo: gridStack.widthAnchor).isActive = true
         row2.widthAnchor.constraint(equalTo: gridStack.widthAnchor).isActive = true
-        row1.heightAnchor.constraint(equalToConstant: 112).isActive = true
-        row2.heightAnchor.constraint(equalToConstant: 106).isActive = true
+        row1.heightAnchor.constraint(equalToConstant: 134).isActive = true
+        row2.heightAnchor.constraint(equalToConstant: 130).isActive = true
 
         setupProcessCard()
 
@@ -401,7 +413,7 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
             gridStack.leadingAnchor.constraint(equalTo: leadingAnchor),
             gridStack.trailingAnchor.constraint(equalTo: trailingAnchor),
 
-            processCard.topAnchor.constraint(equalTo: gridStack.bottomAnchor, constant: 10),
+            processCard.topAnchor.constraint(equalTo: gridStack.bottomAnchor, constant: 12),
             processCard.leadingAnchor.constraint(equalTo: leadingAnchor),
             processCard.trailingAnchor.constraint(equalTo: trailingAnchor),
             processCard.bottomAnchor.constraint(equalTo: bottomAnchor)
@@ -411,59 +423,88 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
     private func configureMetricCard(
         card: NSView,
         symbol: String,
+        iconTint: NSColor? = nil,
         title: String,
         rightLabel: NSTextField,
-        bigLabel: NSTextField,
+        bigLabel: RollingNumberLabel,
         middleView: NSView,
         footerLabel: NSTextField
     ) {
-        let icon = NSImageView()
-        let cfg = NSImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
-        icon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
-        icon.contentTintColor = .secondaryLabelColor
-        icon.translatesAutoresizingMaskIntoConstraints = false
-        icon.widthAnchor.constraint(equalToConstant: 14).isActive = true
-        icon.heightAnchor.constraint(equalToConstant: 14).isActive = true
+        let iconBadge = TintedIconBadgeView(
+            symbol: symbol,
+            tint: iconTint,
+            size: 24,
+            cornerRadius: LiquidGlassTokens.Radius.small,
+            symbolPointSize: LiquidGlassTokens.FontSize.secondary,
+            symbolWeight: .semibold
+        )
 
         let titleLbl = NSTextField(labelWithString: title)
-        titleLbl.font = .systemFont(ofSize: 11.5, weight: .semibold)
+        titleLbl.font = .systemFont(ofSize: 12, weight: .semibold)
         titleLbl.textColor = .secondaryLabelColor
+        titleLbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-        rightLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+        rightLabel.font = .monospacedDigitSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .medium)
         rightLabel.textColor = .secondaryLabelColor
         rightLabel.alignment = .right
         rightLabel.lineBreakMode = .byTruncatingTail
+        rightLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         let spacer = NSView()
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        let topRow = NSStackView(views: [icon, titleLbl, spacer, rightLabel])
+        spacer.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let topRow = NSStackView(views: [iconBadge, titleLbl, spacer, rightLabel])
         topRow.orientation = .horizontal
         topRow.alignment = .centerY
-        topRow.spacing = 5
+        topRow.spacing = 7
+        topRow.setContentHuggingPriority(.required, for: .vertical)
+        topRow.setContentCompressionResistancePriority(.required, for: .vertical)
 
-        bigLabel.font = .monospacedDigitSystemFont(ofSize: 21, weight: .bold)
+        bigLabel.font = RollingNumberLabel.makeRoundedTabularFont(size: LiquidGlassTokens.FontSize.title, weight: .bold)
         bigLabel.textColor = .labelColor
-        bigLabel.lineBreakMode = .byTruncatingTail
+        bigLabel.setContentCompressionResistancePriority(.required, for: .vertical)
+        bigLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        bigLabel.setContentHuggingPriority(.required, for: .vertical)
 
-        footerLabel.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
+        footerLabel.font = .monospacedDigitSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .regular)
         footerLabel.textColor = .secondaryLabelColor
         footerLabel.lineBreakMode = .byTruncatingTail
+        footerLabel.setContentHuggingPriority(.required, for: .vertical)
+        footerLabel.setContentCompressionResistancePriority(.required, for: .vertical)
+        footerLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-        let vStack = NSStackView(views: [topRow, bigLabel, middleView, footerLabel])
+        // Flexible vertical spacers above & below middleView so every card in a row aligns its
+        // header, big KPI figure, and footer baseline evenly without awkward bottom voids.
+        let upperFlex = NSView()
+        upperFlex.translatesAutoresizingMaskIntoConstraints = false
+        upperFlex.setContentHuggingPriority(.defaultLow, for: .vertical)
+        upperFlex.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
+
+        let lowerFlex = NSView()
+        lowerFlex.translatesAutoresizingMaskIntoConstraints = false
+        lowerFlex.setContentHuggingPriority(.defaultLow, for: .vertical)
+        lowerFlex.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
+
+        let vStack = NSStackView(views: [topRow, bigLabel, upperFlex, middleView, lowerFlex, footerLabel])
         vStack.orientation = .vertical
         vStack.alignment = .leading
-        vStack.spacing = 5
+        vStack.spacing = 0
+        vStack.setCustomSpacing(8, after: topRow)
         vStack.translatesAutoresizingMaskIntoConstraints = false
         card.addSubview(vStack)
 
         NSLayoutConstraint.activate([
-            vStack.topAnchor.constraint(equalTo: card.topAnchor, constant: 10),
-            vStack.bottomAnchor.constraint(lessThanOrEqualTo: card.bottomAnchor, constant: -10),
-            vStack.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 12),
-            vStack.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -12),
+            vStack.topAnchor.constraint(equalTo: card.topAnchor, constant: 12),
+            vStack.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -12),
+            vStack.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 14),
+            vStack.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -14),
             topRow.widthAnchor.constraint(equalTo: vStack.widthAnchor),
+            bigLabel.widthAnchor.constraint(equalTo: vStack.widthAnchor),
             middleView.widthAnchor.constraint(equalTo: vStack.widthAnchor),
-            footerLabel.widthAnchor.constraint(equalTo: vStack.widthAnchor)
+            footerLabel.widthAnchor.constraint(equalTo: vStack.widthAnchor),
+            upperFlex.heightAnchor.constraint(greaterThanOrEqualToConstant: 4),
+            lowerFlex.heightAnchor.constraint(greaterThanOrEqualToConstant: 4),
+            lowerFlex.heightAnchor.constraint(equalTo: upperFlex.heightAnchor)
         ])
     }
 
@@ -473,7 +514,7 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
             self?.switchTableMode(mode, animated: true)
         }
 
-        procHeaderLabel.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
+        procHeaderLabel.font = .monospacedDigitSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .medium)
         procHeaderLabel.textColor = .secondaryLabelColor
         procHeaderLabel.stringValue = ""
 
@@ -491,7 +532,6 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
         headerRow.spacing = 8
         headerRow.translatesAutoresizingMaskIntoConstraints = false
 
-        procSeparator.boxType = .separator
         procSeparator.translatesAutoresizingMaskIntoConstraints = false
 
         // Processes table
@@ -645,8 +685,8 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
 
         // 1. Health
         healthChipLabel.stringValue = "\(s.chipModel) · \(s.osVersionString)"
-        healthScoreLabel.stringValue = "\(s.healthScore)  \(s.healthLabel)"
         healthScoreLabel.textColor = s.healthScore >= 80 ? .systemGreen : (s.healthScore >= 60 ? .systemOrange : .systemRed)
+        healthScoreLabel.setText("\(s.healthScore)  \(s.healthLabel)", animated: true)
         healthStatusLabel.stringValue = s.healthHint
         healthFooterLabel.stringValue = L(
             "已运行 \(SystemTelemetrySnapshot.formatUptime(s.uptimeSeconds))",
@@ -655,8 +695,8 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
 
         // 2. CPU
         cpuTempLabel.stringValue = s.cpuTempCelsius.map { String(format: "%.0f°C", $0) } ?? ""
-        cpuValueLabel.stringValue = String(format: "%.0f%%", s.cpuPercent)
         cpuValueLabel.textColor = s.cpuPercent >= 80 ? .systemRed : (s.cpuPercent >= 55 ? .systemOrange : .labelColor)
+        cpuValueLabel.setText(String(format: "%.0f%%", s.cpuPercent), animated: true)
         cpuCoreBars.coreUsages = s.perCoreCPUUsage
         cpuFooterLabel.stringValue = L(
             String(format: "%d 核 · 用户 %.0f%% · 负载 %.2f", s.cpuCoreCount, s.cpuUserPercent, s.loadAverage1m),
@@ -666,10 +706,10 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
         // 3. GPU
         gpuTempLabel.stringValue = s.gpuTempCelsius.map { String(format: "%.0f°C", $0) } ?? ""
         if let gpu = s.gpuPercent {
-            gpuValueLabel.stringValue = String(format: "%.0f%%", gpu)
+            gpuValueLabel.setText(String(format: "%.0f%%", gpu), animated: true)
             gpuFooterLabel.stringValue = gpu < 15 ? L("低负载", "Low load") : (gpu < 60 ? L("中等负载", "Moderate") : L("高负载", "Heavy load"))
         } else {
-            gpuValueLabel.stringValue = "—"
+            gpuValueLabel.setText("—", animated: false)
             gpuFooterLabel.stringValue = L("等待采样", "Sampling…")
         }
         gpuSparkline.values = s.gpuHistory
@@ -678,7 +718,7 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
         memPressureLabel.stringValue = s.memoryPressure.title
         memPressureLabel.textColor = s.memoryPressure == .critical ? .systemRed : (s.memoryPressure == .warning ? .systemOrange : .systemGreen)
         let memPct = Int(round(s.memoryFraction * 100))
-        memValueLabel.stringValue = "\(memPct)%"
+        memValueLabel.setText("\(memPct)%", animated: true)
         memSparkline.values = s.memoryHistory
         let usedStr = SystemTelemetrySnapshot.formatMemoryBytes(s.memoryUsedBytes)
         let totalStr = SystemTelemetrySnapshot.formatMemoryBytes(s.memoryTotalBytes)
@@ -696,7 +736,7 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
             } else {
                 wattsPart = ""
             }
-            batteryValueLabel.stringValue = "\(pct)%\(bolt)\(wattsPart)"
+            batteryValueLabel.setText("\(pct)%\(bolt)\(wattsPart)", animated: true)
             batteryBar.fraction = Double(pct) / 100.0
             let healthStr = s.batteryHealthPercent.map { L("健康 \($0)%", "Health \($0)%") } ?? ""
             batteryHealthLabel.stringValue = healthStr
@@ -722,7 +762,7 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
             }
             batteryFooterLabel.stringValue = footParts.joined(separator: " · ")
         } else {
-            batteryValueLabel.stringValue = L("交流电源", "AC Power")
+            batteryValueLabel.setText(L("交流电源", "AC Power"), animated: false)
             batteryBar.fraction = 1.0
             let guardStatus = BatteryGuardService.shared.currentStatus
             batteryHealthLabel.stringValue = guardStatus.isSleepAssertionActive ? L("防休眠", "Awake") : ""
@@ -761,7 +801,7 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
             diskTotalLabel.textColor = .secondaryLabelColor
             diskCard.toolTip = L("点击查看硬盘 S.M.A.R.T. 健康详情", "Click to view Disk S.M.A.R.T. health details")
         }
-        diskFreeLabel.stringValue = FileItem.formattedSize(s.diskAvailableBytes)
+        diskFreeLabel.setText(FileItem.formattedSize(s.diskAvailableBytes), animated: true)
         diskBar.fraction = s.diskUsedFraction
         let ioText = L(
             "读 \(SystemTelemetrySnapshot.formatRate(s.diskReadBytesPerSec)) · 写 \(SystemTelemetrySnapshot.formatRate(s.diskWriteBytesPerSec))",
@@ -778,7 +818,7 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
 
         // 7. Network
         netTypeLabel.stringValue = s.networkType
-        netDownLabel.stringValue = "↓ \(SystemTelemetrySnapshot.formatRate(s.netDownBytesPerSec))"
+        netDownLabel.setText("↓ \(SystemTelemetrySnapshot.formatRate(s.netDownBytesPerSec))", animated: true)
         netSparkline.values = s.netHistory
         netUpLabel.stringValue = L(
             "上传 \(SystemTelemetrySnapshot.formatRate(s.netUpBytesPerSec))",
@@ -788,9 +828,9 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
         // 8. Fan & Thermal
         if s.fanCount > 0, let rpm = s.fanRPM {
             if rpm == 0 {
-                fanValueLabel.stringValue = L("0 RPM · 待机", "0 RPM · Idle")
+                fanValueLabel.setText(L("0 RPM · 待机", "0 RPM · Idle"), animated: true)
             } else {
-                fanValueLabel.stringValue = "\(rpm) RPM"
+                fanValueLabel.setText("\(rpm) RPM", animated: true)
             }
             let peakTemp = [s.cpuTempCelsius, s.gpuTempCelsius, (s.diskHealth?.temperatureCelsius ?? 0) >= 72 ? s.diskHealth?.temperatureCelsius : nil].compactMap { $0 }.max()
             if let pct = s.fanPercent {
@@ -833,7 +873,7 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
                 }
             }
         } else {
-            fanValueLabel.stringValue = L("静音 / 无风扇", "Silent")
+            fanValueLabel.setText(L("静音 / 无风扇", "Silent"), animated: false)
             fanPctLabel.stringValue = ""
             fanPctLabel.textColor = .secondaryLabelColor
             fanBar.fraction = 0
@@ -847,6 +887,69 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
         }
         if fanControlPopover?.isShown == true {
             fanControlController?.update(snapshot: s)
+        }
+
+        // Semantic warning tints only when a real threshold is exceeded; normal states stay clean neutral glass
+        if s.healthScore < 60 {
+            healthCard.setAmbientTint(.systemRed, intensity: 0.80)
+        } else if s.healthScore < 80 {
+            healthCard.setAmbientTint(.systemOrange, intensity: 0.65)
+        } else {
+            healthCard.setAmbientTint(nil)
+        }
+
+        if s.cpuPercent >= 80 {
+            cpuCard.setAmbientTint(.systemRed, intensity: 0.80)
+        } else if s.cpuPercent >= 75 {
+            cpuCard.setAmbientTint(.systemOrange, intensity: 0.65)
+        } else {
+            cpuCard.setAmbientTint(nil)
+        }
+
+        if let gpu = s.gpuPercent, gpu >= 85 {
+            gpuCard.setAmbientTint(.systemRed, intensity: 0.80)
+        } else if let gpu = s.gpuPercent, gpu >= 80 {
+            gpuCard.setAmbientTint(.systemOrange, intensity: 0.65)
+        } else {
+            gpuCard.setAmbientTint(nil)
+        }
+
+        switch s.memoryPressure {
+        case .critical: memCard.setAmbientTint(.systemRed, intensity: 0.80)
+        case .warning: memCard.setAmbientTint(.systemOrange, intensity: 0.65)
+        case .normal: memCard.setAmbientTint(nil)
+        }
+
+        if let pct = s.batteryPercent, pct <= 20, !s.isCharging {
+            batteryCard.setAmbientTint(.systemRed, intensity: 0.80)
+        } else {
+            batteryCard.setAmbientTint(nil)
+        }
+
+        if let dh = s.diskHealth {
+            switch dh.smartStatus {
+            case .failing: diskCard.setAmbientTint(.systemRed, intensity: 0.80)
+            case .warning: diskCard.setAmbientTint(.systemOrange, intensity: 0.65)
+            case .verified:
+                if let life = dh.lifeRemainingPercent, life <= 20 {
+                    diskCard.setAmbientTint(.systemOrange, intensity: 0.65)
+                } else {
+                    diskCard.setAmbientTint(nil)
+                }
+            case .notSupported, .unknown:
+                diskCard.setAmbientTint(nil)
+            }
+        } else {
+            diskCard.setAmbientTint(nil)
+        }
+
+        netCard.setAmbientTint(nil)
+
+        switch s.thermalState {
+        case .critical: fanCard.setAmbientTint(.systemRed, intensity: 0.85)
+        case .serious: fanCard.setAmbientTint(.systemOrange, intensity: 0.65)
+        case .fair, .nominal: fanCard.setAmbientTint(nil)
+        @unknown default: fanCard.setAmbientTint(nil)
         }
 
         // Processes
@@ -1473,7 +1576,7 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
             case "ptAddr":
                 let tf = (tableView.makeView(withIdentifier: id, owner: self) as? NSTextField) ?? NSTextField(labelWithString: "")
                 tf.identifier = id
-                tf.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .regular)
+                tf.font = .monospacedDigitSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .regular)
                 tf.lineBreakMode = .byTruncatingTail
                 tf.textColor = .secondaryLabelColor
                 tf.stringValue = "\(entry.protocolName)  \(entry.endpointDisplay)"
@@ -1482,7 +1585,7 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
             case "ptUser":
                 let tf = (tableView.makeView(withIdentifier: id, owner: self) as? NSTextField) ?? NSTextField(labelWithString: "")
                 tf.identifier = id
-                tf.font = .systemFont(ofSize: 11.5)
+                tf.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
                 tf.lineBreakMode = .byTruncatingTail
                 tf.textColor = .secondaryLabelColor
                 tf.stringValue = entry.userName
@@ -1491,7 +1594,7 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
             case "ptPID":
                 let tf = (tableView.makeView(withIdentifier: id, owner: self) as? NSTextField) ?? NSTextField(labelWithString: "")
                 tf.identifier = id
-                tf.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+                tf.font = .monospacedDigitSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .regular)
                 tf.alignment = .right
                 tf.textColor = .secondaryLabelColor
                 tf.stringValue = "\(entry.pid)"
@@ -1539,7 +1642,7 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
         case "pMem":
             let tf = (tableView.makeView(withIdentifier: id, owner: self) as? NSTextField) ?? NSTextField(labelWithString: "")
             tf.identifier = id
-            tf.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
+            tf.font = .monospacedDigitSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .medium)
             tf.alignment = .right
             tf.textColor = .labelColor
             tf.stringValue = SystemTelemetrySnapshot.formatMemoryBytes(p.memoryBytes)
@@ -1548,7 +1651,7 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
         case "pCPU":
             let tf = (tableView.makeView(withIdentifier: id, owner: self) as? NSTextField) ?? NSTextField(labelWithString: "")
             tf.identifier = id
-            tf.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .semibold)
+            tf.font = .monospacedDigitSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .semibold)
             tf.alignment = .right
             tf.stringValue = String(format: "%.1f%%", p.cpuPercent)
             tf.textColor = p.cpuPercent >= 80 ? .systemRed : (p.cpuPercent >= 35 ? .systemOrange : .secondaryLabelColor)
@@ -1557,7 +1660,7 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
         case "pPID":
             let tf = (tableView.makeView(withIdentifier: id, owner: self) as? NSTextField) ?? NSTextField(labelWithString: "")
             tf.identifier = id
-            tf.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+            tf.font = .monospacedDigitSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .regular)
             tf.alignment = .right
             tf.textColor = .secondaryLabelColor
             tf.stringValue = "\(p.pid)"
@@ -1601,11 +1704,11 @@ private final class DiskHealthDetailPopoverController: NSViewController {
         iconView.widthAnchor.constraint(equalToConstant: 26).isActive = true
         iconView.heightAnchor.constraint(equalToConstant: 26).isActive = true
 
-        modelLabel.font = .systemFont(ofSize: 13.5, weight: .semibold)
+        modelLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.body, weight: .semibold)
         modelLabel.textColor = .labelColor
         modelLabel.lineBreakMode = .byTruncatingMiddle
 
-        subtitleLabel.font = .systemFont(ofSize: 11)
+        subtitleLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
         subtitleLabel.textColor = .secondaryLabelColor
         subtitleLabel.lineBreakMode = .byTruncatingTail
 
@@ -1614,7 +1717,7 @@ private final class DiskHealthDetailPopoverController: NSViewController {
         titleCol.alignment = .leading
         titleCol.spacing = 2
 
-        statusBadge.font = .systemFont(ofSize: 11, weight: .semibold)
+        statusBadge.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .semibold)
         statusBadge.alignment = .right
         statusBadge.setContentHuggingPriority(.required, for: .horizontal)
 
@@ -1625,10 +1728,9 @@ private final class DiskHealthDetailPopoverController: NSViewController {
         headerRow.alignment = .centerY
         headerRow.spacing = 8
 
-        let topSep = NSBox()
-        topSep.boxType = .separator
+        let topSep = SoftSeparatorView(axis: .horizontal)
 
-        lifeSummaryLabel.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
+        lifeSummaryLabel.font = .monospacedDigitSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .medium)
         lifeSummaryLabel.textColor = .labelColor
         lifeBar.translatesAutoresizingMaskIntoConstraints = false
         lifeBar.heightAnchor.constraint(equalToConstant: 6).isActive = true
@@ -1656,12 +1758,12 @@ private final class DiskHealthDetailPopoverController: NSViewController {
         ]
         for row in rows {
             let kLbl = NSTextField(labelWithString: row.title)
-            kLbl.font = .systemFont(ofSize: 11.5)
+            kLbl.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
             kLbl.textColor = .secondaryLabelColor
             metricTitleLabels[row.key] = kLbl
 
             let vLbl = NSTextField(labelWithString: "—")
-            vLbl.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
+            vLbl.font = .monospacedDigitSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .medium)
             vLbl.textColor = .labelColor
             vLbl.alignment = .right
             vLbl.lineBreakMode = .byTruncatingTail
@@ -1677,8 +1779,7 @@ private final class DiskHealthDetailPopoverController: NSViewController {
             line.widthAnchor.constraint(equalTo: metricsStack.widthAnchor).isActive = true
         }
 
-        let bottomSep = NSBox()
-        bottomSep.boxType = .separator
+        let bottomSep = SoftSeparatorView(axis: .horizontal)
 
         refreshButton.target = self
         refreshButton.action = #selector(refreshClicked)
@@ -1866,10 +1967,10 @@ private final class FanControlPopoverController: NSViewController {
         iconView.widthAnchor.constraint(equalToConstant: 22).isActive = true
         iconView.heightAnchor.constraint(equalToConstant: 22).isActive = true
 
-        titleLabel.font = .systemFont(ofSize: 13.5, weight: .semibold)
+        titleLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.body, weight: .semibold)
         titleLabel.textColor = .labelColor
 
-        tempBadgeLabel.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .semibold)
+        tempBadgeLabel.font = .monospacedDigitSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .semibold)
         tempBadgeLabel.textColor = .secondaryLabelColor
         tempBadgeLabel.alignment = .right
         tempBadgeLabel.setContentHuggingPriority(.required, for: .horizontal)
@@ -1890,18 +1991,17 @@ private final class FanControlPopoverController: NSViewController {
         modeSwitch.target = self
         modeSwitch.action = #selector(modeChanged)
 
-        modeDescLabel.font = .systemFont(ofSize: 11)
+        modeDescLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
         modeDescLabel.textColor = .secondaryLabelColor
         modeDescLabel.preferredMaxLayoutWidth = 312
 
-        let sep = NSBox()
-        sep.boxType = .separator
+        let sep = SoftSeparatorView(axis: .horizontal)
 
         fansStack.orientation = .vertical
         fansStack.alignment = .leading
         fansStack.spacing = 8
 
-        authHintLabel.font = .systemFont(ofSize: 10.5)
+        authHintLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
         authHintLabel.textColor = .systemOrange
         authHintLabel.preferredMaxLayoutWidth = 212
         authHintLabel.stringValue = L("首次控速需一次性管理员授权安装轻量助手（后续重启与更新免弹窗，退出自动恢复系统温控）", "One-time admin authorization installs a lightweight helper (no prompts on future restarts/updates; restores Auto on quit)")
@@ -1916,7 +2016,7 @@ private final class FanControlPopoverController: NSViewController {
         authRow.addArrangedSubview(authHintLabel)
         authRow.addArrangedSubview(authButton)
 
-        footerNoteLabel.font = .systemFont(ofSize: 10.5)
+        footerNoteLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
         footerNoteLabel.textColor = .secondaryLabelColor
         footerNoteLabel.preferredMaxLayoutWidth = 240
         footerNoteLabel.stringValue = L("零配置温控：退出 Finder X 时自动交还 macOS 原生温控。", "Zero-config: macOS Auto control is restored automatically on quit.")
@@ -2098,7 +2198,7 @@ private final class FanControlPopoverController: NSViewController {
 
         if count == 0 {
             let empty = NSTextField(labelWithString: L("未检测到硬件风扇", "No hardware fans detected"))
-            empty.font = .systemFont(ofSize: 11.5)
+            empty.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
             empty.textColor = .secondaryLabelColor
             fansStack.addArrangedSubview(empty)
             return
@@ -2108,7 +2208,7 @@ private final class FanControlPopoverController: NSViewController {
             let tLbl = NSTextField(labelWithString: "")
             tLbl.font = .systemFont(ofSize: 12, weight: .semibold)
             let rLbl = NSTextField(labelWithString: "")
-            rLbl.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
+            rLbl.font = .monospacedDigitSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .medium)
             rLbl.alignment = .right
             let sp = NSView()
             sp.setContentHuggingPriority(.defaultLow, for: .horizontal)
@@ -2122,7 +2222,7 @@ private final class FanControlPopoverController: NSViewController {
             bar.heightAnchor.constraint(equalToConstant: 5).isActive = true
 
             let mLbl = NSTextField(labelWithString: "")
-            mLbl.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
+            mLbl.font = .monospacedDigitSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .regular)
             mLbl.textColor = .secondaryLabelColor
 
             let box = NSStackView(views: [top, bar, mLbl])
@@ -2182,9 +2282,9 @@ private final class BatteryGuardPopoverController: NSViewController {
         view = container
 
         let titleLbl = NSTextField(labelWithString: L("智能电池寿命守护", "Smart Battery Life Guard"))
-        titleLbl.font = .systemFont(ofSize: 13.5, weight: .semibold)
+        titleLbl.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.body, weight: .semibold)
 
-        statusBadge.font = .systemFont(ofSize: 11, weight: .medium)
+        statusBadge.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .medium)
         statusBadge.textColor = .secondaryLabelColor
         statusBadge.alignment = .right
 
@@ -2226,8 +2326,7 @@ private final class BatteryGuardPopoverController: NSViewController {
             toggle: alertsSwitch
         )
 
-        let sep = NSBox()
-        sep.boxType = .separator
+        let sep = SoftSeparatorView(axis: .horizontal)
 
         chargeLimitSwitch.controlSize = .small
         chargeLimitSwitch.target = self
@@ -2245,7 +2344,7 @@ private final class BatteryGuardPopoverController: NSViewController {
             accessory: chargeLimitPopup
         )
 
-        chargeSummaryLabel.font = .systemFont(ofSize: 11)
+        chargeSummaryLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
         chargeSummaryLabel.textColor = .secondaryLabelColor
         chargeSummaryLabel.maximumNumberOfLines = 2
 
@@ -2256,7 +2355,7 @@ private final class BatteryGuardPopoverController: NSViewController {
         helperActionBtn.action = #selector(authorizeHelperClicked)
 
         let helperHint = NSTextField(labelWithString: L("复用风扇特权助手，不修改 sudoers", "Reuses Fan Helper (no sudoers edits)"))
-        helperHint.font = .systemFont(ofSize: 10.5)
+        helperHint.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
         helperHint.textColor = .tertiaryLabelColor
 
         helperActionRow.orientation = .horizontal
@@ -2315,31 +2414,7 @@ private final class BatteryGuardPopoverController: NSViewController {
     }
 
     private func makeToggleRow(title: String, subtitle: String, toggle: NSSwitch, accessory: NSView? = nil) -> NSView {
-        let tLbl = NSTextField(labelWithString: title)
-        tLbl.font = .systemFont(ofSize: 12, weight: .medium)
-        let sLbl = NSTextField(wrappingLabelWithString: subtitle)
-        sLbl.font = .systemFont(ofSize: 10.5)
-        sLbl.textColor = .secondaryLabelColor
-        sLbl.maximumNumberOfLines = 2
-
-        let textStack = NSStackView(views: [tLbl, sLbl])
-        textStack.orientation = .vertical
-        textStack.alignment = .leading
-        textStack.spacing = 2
-
-        var rightViews: [NSView] = []
-        if let accessory { rightViews.append(accessory) }
-        rightViews.append(toggle)
-        let rightStack = NSStackView(views: rightViews)
-        rightStack.orientation = .horizontal
-        rightStack.alignment = .centerY
-        rightStack.spacing = 6
-
-        let row = NSStackView(views: [textStack, NSView(), rightStack])
-        row.orientation = .horizontal
-        row.alignment = .centerY
-        row.spacing = 8
-        return row
+        SettingsUI.makeToggleRow(title: title, subtitle: subtitle, toggle: toggle, accessory: accessory)
     }
 
     func syncUI() {

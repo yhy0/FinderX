@@ -1,4 +1,5 @@
 import AppKit
+import UniformTypeIdentifiers
 import Foundation
 
 /// Shared, bounded, rasterized file/app icon cache.
@@ -26,6 +27,13 @@ final class FileIconCache: @unchecked Sendable {
         guard !path.isEmpty else { return Self.placeholder(pointSize: pointSize) }
         return icon(forKey: path, pointSize: pointSize) {
             NSWorkspace.shared.icon(forFile: path)
+        }
+    }
+
+    /// Synchronous cache-first rasterized icon lookup by Uniform Type Identifier.
+    func icon(for contentType: UTType, pointSize: CGFloat = 16) -> NSImage {
+        icon(forKey: "uttype:\(contentType.identifier)", pointSize: pointSize) {
+            NSWorkspace.shared.icon(for: contentType)
         }
     }
 

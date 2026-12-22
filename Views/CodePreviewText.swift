@@ -22,6 +22,7 @@ enum CodePreviewText {
     }
 
     private static func attributedString(for source: String, tokens: [CodeToken]) -> NSAttributedString {
+        // Shared with standalone QuickLookPreview.appex (compiled without LiquidGlassTokens).
         let text = NSMutableAttributedString(string: source, attributes: [
             .font: NSFont.monospacedSystemFont(ofSize: 13, weight: .regular),
             .foregroundColor: NSColor.textColor

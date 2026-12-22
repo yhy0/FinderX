@@ -30,16 +30,21 @@ final class BreadcrumbBarView: NSView, NSTextFieldDelegate {
         removeOutsideClickMonitor()
     }
 
+    override var intrinsicContentSize: NSSize {
+        NSSize(width: NSView.noIntrinsicMetric, height: 28)
+    }
+
     private func setupUI() {
         wantsLayer = true
+        layer?.masksToBounds = true
 
         emptySpaceButton.title = ""
         emptySpaceButton.isBordered = false
         emptySpaceButton.refusesFirstResponder = true
         emptySpaceButton.wantsLayer = true
-        emptySpaceButton.layer?.cornerRadius = 6
+        emptySpaceButton.layer?.cornerRadius = LiquidGlassTokens.Radius.small
         emptySpaceButton.layer?.cornerCurve = .continuous
-        emptySpaceButton.layer?.borderWidth = 0.5
+        emptySpaceButton.layer?.borderWidth = 0
         emptySpaceButton.target = self
         emptySpaceButton.action = #selector(emptySpaceClicked)
         emptySpaceButton.toolTip = L("点击此处输入或修改路径 (⌘L)", "Click here to edit path (⌘L)")
@@ -77,8 +82,12 @@ final class BreadcrumbBarView: NSView, NSTextFieldDelegate {
             emptySpaceButton.topAnchor.constraint(equalTo: topAnchor, constant: 2),
             emptySpaceButton.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -2),
 
+            heightAnchor.constraint(greaterThanOrEqualToConstant: 26),
+
             stackView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
             stackView.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -4),
+            stackView.topAnchor.constraint(greaterThanOrEqualTo: topAnchor, constant: 2),
+            stackView.bottomAnchor.constraint(lessThanOrEqualTo: bottomAnchor, constant: -2),
             stackView.centerYAnchor.constraint(equalTo: centerYAnchor),
 
             pathInputField.leadingAnchor.constraint(equalTo: leadingAnchor),
@@ -106,16 +115,8 @@ final class BreadcrumbBarView: NSView, NSTextFieldDelegate {
     }
 
     private func updateActiveAppearance() {
-        effectiveAppearance.performAsCurrentDrawingAppearance {
-            let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            if isDark {
-                emptySpaceButton.layer?.backgroundColor = NSColor.white.withAlphaComponent(isActivePane ? 0.08 : 0.045).cgColor
-                emptySpaceButton.layer?.borderColor = NSColor.white.withAlphaComponent(isActivePane ? 0.12 : 0.07).cgColor
-            } else {
-                emptySpaceButton.layer?.backgroundColor = NSColor.white.withAlphaComponent(isActivePane ? 0.52 : 0.30).cgColor
-                emptySpaceButton.layer?.borderColor = NSColor.black.withAlphaComponent(isActivePane ? 0.08 : 0.05).cgColor
-            }
-        }
+        emptySpaceButton.layer?.backgroundColor = NSColor.clear.cgColor
+        emptySpaceButton.layer?.borderColor = NSColor.clear.cgColor
     }
 
     override func viewDidChangeEffectiveAppearance() {
@@ -204,7 +205,7 @@ final class BreadcrumbBarView: NSView, NSTextFieldDelegate {
 
         let primaryColor: NSColor = .labelColor
         let secondaryColor: NSColor = .secondaryLabelColor
-        let chevronColor: NSColor = .tertiaryLabelColor
+        let chevronColor: NSColor = .secondaryLabelColor
 
         if let vTitle = virtualTitle {
             let label = NSTextField(labelWithString: vTitle)
@@ -238,8 +239,7 @@ final class BreadcrumbBarView: NSView, NSTextFieldDelegate {
             button.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
             if idx == 0 || isLast {
-                let icon = NSWorkspace.shared.icon(forFile: item.url.path)
-                icon.size = NSSize(width: 14, height: 14)
+                let icon = FileIconCache.shared.icon(forPath: item.url.path, pointSize: 14)
                 button.image = icon
                 button.imagePosition = .imageLeading
             }
@@ -286,8 +286,7 @@ final class BreadcrumbBarView: NSView, NSTextFieldDelegate {
                 let item = NSMenuItem(title: localizedName(for: sub, fallback: sub.lastPathComponent), action: #selector(dropdownFolderClicked(_:)), keyEquivalent: "")
                 item.target = self
                 item.representedObject = sub
-                let icon = NSWorkspace.shared.icon(forFile: sub.path)
-                icon.size = NSSize(width: 15, height: 15)
+                let icon = FileIconCache.shared.icon(forPath: sub.path, pointSize: 15)
                 item.image = icon
                 if sub.standardizedFileURL == currentURL {
                     item.state = .on

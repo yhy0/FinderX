@@ -33,6 +33,37 @@ enum AlertPresenter {
         showWarning(title: title, message: error.localizedDescription, in: window)
     }
 
+    static func showInfo(title: String, message: String, in window: NSWindow?) {
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = title
+        alert.informativeText = message
+        alert.addButton(withTitle: L("好", "OK"))
+        present(alert, in: window)
+    }
+
+    static func confirm(
+        title: String,
+        message: String,
+        confirmTitle: String,
+        cancelTitle: String = L("取消", "Cancel"),
+        style: NSAlert.Style = .warning,
+        in window: NSWindow?,
+        onConfirm: @escaping () -> Void
+    ) {
+        let alert = NSAlert()
+        alert.alertStyle = style
+        alert.messageText = title
+        alert.informativeText = message
+        alert.addButton(withTitle: confirmTitle)
+        alert.addButton(withTitle: cancelTitle)
+        present(alert, in: window) { response in
+            if response == .alertFirstButtonReturn {
+                onConfirm()
+            }
+        }
+    }
+
     /// Unified Move-to-Trash confirmation dialog that respects `AppSettings.shared.confirmBeforeTrash`
     /// unless `alwaysConfirm` is explicitly required (e.g. app uninstall or hidden dotfiles).
     static func confirmTrash(

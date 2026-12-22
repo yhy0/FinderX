@@ -52,7 +52,7 @@ final class FileDiffWindowController: NSWindowController, NSWindowDelegate, NSTa
 
     private let scrollView = NSScrollView()
     private let tableView = NSTableView()
-    private let binaryCard = SpaceRoundedCardView(cornerRadius: 12, showsBorder: true)
+    private let binaryCard = SpaceRoundedCardView(cornerRadius: LiquidGlassTokens.Radius.card, showsBorder: true)
     private let binaryTitleLabel = NSTextField(labelWithString: "")
     private let binaryDetailLabel = NSTextField(wrappingLabelWithString: "")
     private let loadingSpinner = NSProgressIndicator()
@@ -88,8 +88,8 @@ final class FileDiffWindowController: NSWindowController, NSWindowDelegate, NSTa
         )
         win.title = "\(leftURL.lastPathComponent) ⇄ \(rightURL.lastPathComponent)"
         win.minSize = NSSize(width: 780, height: 440)
-        win.isOpaque = false
-        win.backgroundColor = .clear
+        win.isOpaque = true
+        win.backgroundColor = .windowBackgroundColor
         win.center()
         super.init(window: win)
         win.delegate = self
@@ -122,11 +122,11 @@ final class FileDiffWindowController: NSWindowController, NSWindowDelegate, NSTa
         modeSegmented.action = #selector(modeChanged)
 
         // Header controls bar
-        statsLabel.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .semibold)
+        statsLabel.font = .monospacedDigitSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .semibold)
         statsLabel.textColor = .secondaryLabelColor
         statsLabel.stringValue = L("正在对比…", "Comparing…")
 
-        onlyDiffsCheckbox.font = .systemFont(ofSize: 11.5)
+        onlyDiffsCheckbox.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
         onlyDiffsCheckbox.state = .on
         onlyDiffsCheckbox.target = self
         onlyDiffsCheckbox.action = #selector(filterToggled)
@@ -159,14 +159,14 @@ final class FileDiffWindowController: NSWindowController, NSWindowDelegate, NSTa
         toolbarRow.translatesAutoresizingMaskIntoConstraints = false
 
         // Left / Right file path headers (Git --- / +++ style)
-        leftPathLabel.font = .monospacedSystemFont(ofSize: 11, weight: .medium)
+        leftPathLabel.font = .monospacedSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .medium)
         leftPathLabel.textColor = .systemRed
         leftPathLabel.lineBreakMode = .byTruncatingMiddle
         leftPathLabel.stringValue = "--- a/" + leftURL.path
         leftPathLabel.toolTip = leftURL.path
         leftPathLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-        rightPathLabel.font = .monospacedSystemFont(ofSize: 11, weight: .medium)
+        rightPathLabel.font = .monospacedSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .medium)
         rightPathLabel.textColor = .systemGreen
         rightPathLabel.lineBreakMode = .byTruncatingMiddle
         rightPathLabel.stringValue = "+++ b/" + rightURL.path
@@ -179,8 +179,7 @@ final class FileDiffWindowController: NSWindowController, NSWindowDelegate, NSTa
         pathBar.spacing = 12
         pathBar.translatesAutoresizingMaskIntoConstraints = false
 
-        let sep = NSBox()
-        sep.boxType = .separator
+        let sep = SoftSeparatorView(axis: .horizontal)
         sep.translatesAutoresizingMaskIntoConstraints = false
 
         tableView.usesAlternatingRowBackgroundColors = false
@@ -208,7 +207,7 @@ final class FileDiffWindowController: NSWindowController, NSWindowDelegate, NSTa
         binaryTitleLabel.textColor = .labelColor
         binaryTitleLabel.alignment = .center
 
-        binaryDetailLabel.font = .monospacedSystemFont(ofSize: 11.5, weight: .regular)
+        binaryDetailLabel.font = .monospacedSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .regular)
         binaryDetailLabel.textColor = .secondaryLabelColor
         binaryDetailLabel.alignment = .left
         binaryDetailLabel.isSelectable = true
@@ -389,8 +388,7 @@ final class FileDiffWindowController: NSWindowController, NSWindowDelegate, NSTa
                 binaryTitleLabel.stringValue = identical
                     ? L("二进制文件完全一致", "Binary Files Are Identical")
                     : L("二进制文件存在差异", "Binary Files Differ")
-                let fmt = ByteCountFormatter()
-                fmt.countStyle = .file
+                let fmt = DisplayFormatters.fileByteFormatter
                 binaryDetailLabel.stringValue = """
                 \(L("左侧大小：", "Left Size:   "))\(fmt.string(fromByteCount: lSize))
                 \(L("左侧 SHA256：", "Left SHA256: "))\(lHash ?? "-")
@@ -411,8 +409,7 @@ final class FileDiffWindowController: NSWindowController, NSWindowDelegate, NSTa
                 nextDiffButton.isEnabled = false
                 statsLabel.stringValue = L("文件超过 2 MB，跳过逐行对比", "File > 2 MB, line diff skipped")
                 binaryTitleLabel.stringValue = L("文本文件较大（> 2 MB）", "Large Text File (> 2 MB)")
-                let fmt = ByteCountFormatter()
-                fmt.countStyle = .file
+                let fmt = DisplayFormatters.fileByteFormatter
                 binaryDetailLabel.stringValue = L(
                     "左侧：\(fmt.string(fromByteCount: lSize))\n右侧：\(fmt.string(fromByteCount: rSize))\n可直接使用上方按钮单向覆盖同步，或在外部编辑器打开。",
                     "Left: \(fmt.string(fromByteCount: lSize))\nRight: \(fmt.string(fromByteCount: rSize))\nYou can still copy Left ↔ Right using the buttons above."
@@ -589,7 +586,7 @@ final class FileDiffWindowController: NSWindowController, NSWindowDelegate, NSTa
 
     /// Highlights the changed middle segment between two paired lines using common-prefix & common-suffix slicing.
     private func inlineHighlightedText(_ text: String, comparedTo other: String?, highlightColor: NSColor, baseColor: NSColor) -> NSAttributedString {
-        let font = NSFont.monospacedSystemFont(ofSize: 11.5, weight: .regular)
+        let font = NSFont.monospacedSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .regular)
         let attr = NSMutableAttributedString(string: text, attributes: [
             .font: font,
             .foregroundColor: baseColor
@@ -649,18 +646,18 @@ final class FileDiffWindowController: NSWindowController, NSWindowDelegate, NSTa
     }
 
     private func confirmAndCopy(source: URL, destination: URL, directionLabel: String) {
-        let alert = NSAlert()
-        alert.alertStyle = .informational
-        alert.messageText = L("确认覆盖文件（\(directionLabel)）？", "Overwrite File (\(directionLabel))?")
-        alert.informativeText = L(
-            "将使用「\(source.lastPathComponent)」覆盖：\n\(destination.path)",
-            "Replace:\n\(destination.path)\nwith:\n\(source.path)"
-        )
-        alert.addButton(withTitle: L("确认覆盖", "Overwrite"))
-        alert.addButton(withTitle: L("取消", "Cancel"))
         guard let win = window else { return }
-        alert.beginSheetModal(for: win) { [weak self] resp in
-            guard resp == .alertFirstButtonReturn, let self else { return }
+        AlertPresenter.confirm(
+            title: L("确认覆盖文件（\(directionLabel)）？", "Overwrite File (\(directionLabel))?"),
+            message: L(
+                "将使用「\(source.lastPathComponent)」覆盖：\n\(destination.path)",
+                "Replace:\n\(destination.path)\nwith:\n\(source.path)"
+            ),
+            confirmTitle: L("确认覆盖", "Overwrite"),
+            style: .informational,
+            in: win
+        ) { [weak self] in
+            guard let self else { return }
             Task {
                 do {
                     try await Task.detached(priority: .userInitiated) {
@@ -745,19 +742,19 @@ final class FileDiffWindowController: NSWindowController, NSWindowDelegate, NSTa
             let line = visibleUnifiedLines[row]
             switch id {
             case ColID.gitOldLine:
-                tf.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
+                tf.font = .monospacedDigitSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .regular)
                 tf.alignment = .right
                 tf.textColor = .tertiaryLabelColor
                 tf.stringValue = line.leftLineNumber.map(String.init) ?? ""
 
             case ColID.gitNewLine:
-                tf.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
+                tf.font = .monospacedDigitSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .regular)
                 tf.alignment = .right
                 tf.textColor = .tertiaryLabelColor
                 tf.stringValue = line.rightLineNumber.map(String.init) ?? ""
 
             case ColID.gitMarker:
-                tf.font = .monospacedSystemFont(ofSize: 11.5, weight: .bold)
+                tf.font = .monospacedSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .bold)
                 tf.alignment = .center
                 switch line.kind {
                 case .added:
@@ -778,11 +775,11 @@ final class FileDiffWindowController: NSWindowController, NSWindowDelegate, NSTa
                 tf.alignment = .left
                 switch line.kind {
                 case .hunkHeader:
-                    tf.font = .monospacedSystemFont(ofSize: 11, weight: .semibold)
+                    tf.font = .monospacedSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .semibold)
                     tf.textColor = .controlAccentColor
                     tf.stringValue = line.text
                 case .context:
-                    tf.font = .monospacedSystemFont(ofSize: 11.5, weight: .regular)
+                    tf.font = .monospacedSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .regular)
                     tf.textColor = .labelColor
                     tf.stringValue = line.text
                 case .removed:
@@ -810,13 +807,13 @@ final class FileDiffWindowController: NSWindowController, NSWindowDelegate, NSTa
             let item = visibleSideRows[row]
             switch id {
             case ColID.leftLine:
-                tf.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
+                tf.font = .monospacedDigitSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .regular)
                 tf.alignment = .right
                 tf.textColor = .tertiaryLabelColor
                 tf.stringValue = item.leftLineNumber.map(String.init) ?? ""
 
             case ColID.rightLine:
-                tf.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
+                tf.font = .monospacedDigitSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .regular)
                 tf.alignment = .right
                 tf.textColor = .tertiaryLabelColor
                 tf.stringValue = item.rightLineNumber.map(String.init) ?? ""
@@ -831,7 +828,7 @@ final class FileDiffWindowController: NSWindowController, NSWindowDelegate, NSTa
                         baseColor: .labelColor
                     )
                 } else {
-                    tf.font = .monospacedSystemFont(ofSize: 11.5, weight: .regular)
+                    tf.font = .monospacedSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .regular)
                     tf.textColor = item.kind == .removed ? .systemRed : .labelColor
                     tf.stringValue = item.leftText
                 }
@@ -846,7 +843,7 @@ final class FileDiffWindowController: NSWindowController, NSWindowDelegate, NSTa
                         baseColor: .labelColor
                     )
                 } else {
-                    tf.font = .monospacedSystemFont(ofSize: 11.5, weight: .regular)
+                    tf.font = .monospacedSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .regular)
                     tf.textColor = item.kind == .added ? .systemGreen : .labelColor
                     tf.stringValue = item.rightText
                 }

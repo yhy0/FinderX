@@ -108,7 +108,7 @@ final class FileLockInspectorWindowController: NSWindowController, NSWindowDeleg
         titleLabel.lineBreakMode = .byTruncatingMiddle
 
         pathLabel.stringValue = target.url.path
-        pathLabel.font = .systemFont(ofSize: 11.5)
+        pathLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
         pathLabel.textColor = .secondaryLabelColor
         pathLabel.lineBreakMode = .byTruncatingMiddle
 
@@ -122,7 +122,7 @@ final class FileLockInspectorWindowController: NSWindowController, NSWindowDeleg
         spinner.isDisplayedWhenStopped = false
         spinner.translatesAutoresizingMaskIntoConstraints = false
 
-        statusLabel.font = .systemFont(ofSize: 11.5, weight: .medium)
+        statusLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .medium)
         statusLabel.textColor = .secondaryLabelColor
         statusLabel.alignment = .right
         statusLabel.setContentHuggingPriority(.required, for: .horizontal)
@@ -135,8 +135,7 @@ final class FileLockInspectorWindowController: NSWindowController, NSWindowDeleg
         headerRow.spacing = 10
         headerRow.translatesAutoresizingMaskIntoConstraints = false
 
-        let topSep = NSBox()
-        topSep.boxType = .separator
+        let topSep = SoftSeparatorView(axis: .horizontal)
         topSep.translatesAutoresizingMaskIntoConstraints = false
 
         let procCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("lockProc"))
@@ -184,7 +183,7 @@ final class FileLockInspectorWindowController: NSWindowController, NSWindowDeleg
         scrollView.borderType = .bezelBorder
         scrollView.translatesAutoresizingMaskIntoConstraints = false
 
-        emptyHintLabel.font = .systemFont(ofSize: 12.5)
+        emptyHintLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.body)
         emptyHintLabel.textColor = .secondaryLabelColor
         emptyHintLabel.alignment = .center
         emptyHintLabel.isHidden = true
@@ -482,7 +481,7 @@ final class FileLockInspectorWindowController: NSWindowController, NSWindowDeleg
         case "lockPID":
             let tf = (tableView.makeView(withIdentifier: id, owner: self) as? NSTextField) ?? NSTextField(labelWithString: "")
             tf.identifier = id
-            tf.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .regular)
+            tf.font = .monospacedDigitSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .regular)
             tf.textColor = .secondaryLabelColor
             tf.alignment = .right
             tf.stringValue = "\(holder.pid)"
@@ -491,7 +490,7 @@ final class FileLockInspectorWindowController: NSWindowController, NSWindowDeleg
         case "lockHandle":
             let tf = (tableView.makeView(withIdentifier: id, owner: self) as? NSTextField) ?? NSTextField(labelWithString: "")
             tf.identifier = id
-            tf.font = .systemFont(ofSize: 11.5)
+            tf.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
             tf.textColor = .secondaryLabelColor
             tf.lineBreakMode = .byTruncatingMiddle
             tf.stringValue = holder.primaryOpenPathSummary
@@ -502,7 +501,7 @@ final class FileLockInspectorWindowController: NSWindowController, NSWindowDeleg
             let container = NSView()
             if holder.isSystemCritical || holder.isCurrentApp {
                 let lbl = NSTextField(labelWithString: holder.isCurrentApp ? L("当前应用", "This App") : L("系统保护", "Protected"))
-                lbl.font = .systemFont(ofSize: 10.5)
+                lbl.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
                 lbl.textColor = .tertiaryLabelColor
                 lbl.translatesAutoresizingMaskIntoConstraints = false
                 container.addSubview(lbl)

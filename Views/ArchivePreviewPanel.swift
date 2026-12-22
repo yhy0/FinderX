@@ -204,7 +204,7 @@ final class ArchivePreviewPanel: NSPanel,
         titleLabel.font = .systemFont(ofSize: 15, weight: .semibold)
         titleLabel.lineBreakMode = .byTruncatingMiddle
 
-        summaryLabel.font = .systemFont(ofSize: 11)
+        summaryLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
         summaryLabel.textColor = .secondaryLabelColor
         summaryLabel.lineBreakMode = .byTruncatingMiddle
 
@@ -284,7 +284,7 @@ final class ArchivePreviewPanel: NSPanel,
         spinner.controlSize = .small
         spinner.isDisplayedWhenStopped = false
 
-        statusLabel.font = .systemFont(ofSize: 11)
+        statusLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
         statusLabel.textColor = .secondaryLabelColor
         statusLabel.lineBreakMode = .byTruncatingMiddle
 
@@ -808,19 +808,18 @@ final class ArchivePreviewPanel: NSPanel,
             } else {
                 let ext = (node.name as NSString).pathExtension
                 let type = (!ext.isEmpty ? UTType(filenameExtension: ext) : nil) ?? .data
-                let icon = NSWorkspace.shared.icon(for: type)
-                icon.size = NSSize(width: 16, height: 16)
+                let icon = FileIconCache.shared.icon(for: type, pointSize: 16)
                 cell.imageView?.image = icon
                 cell.imageView?.contentTintColor = nil
             }
         case "size":
             cell.textField?.stringValue = FileItem.formattedSize(node.size)
-            cell.textField?.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+            cell.textField?.font = .monospacedDigitSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .regular)
             cell.textField?.textColor = .secondaryLabelColor
             cell.textField?.alignment = .right
         case "date":
             cell.textField?.stringValue = FileItem.formattedDate(node.modificationDate)
-            cell.textField?.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+            cell.textField?.font = .monospacedDigitSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .regular)
             cell.textField?.textColor = .secondaryLabelColor
         default:
             break

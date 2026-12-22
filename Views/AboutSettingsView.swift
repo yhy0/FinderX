@@ -23,7 +23,7 @@ final class AboutSettingsView: NSStackView {
         icon.widthAnchor.constraint(equalToConstant: 52).isActive = true
         icon.heightAnchor.constraint(equalToConstant: 52).isActive = true
         let name = NSTextField(labelWithString: "Finder X")
-        name.font = .systemFont(ofSize: 22, weight: .semibold)
+        name.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.title, weight: .semibold)
         let version = NSTextField(labelWithString: L("版本 \(updater.currentVersion)", "Version \(updater.currentVersion)"))
         version.textColor = .secondaryLabelColor
         let title = NSStackView(views: [name, version])
@@ -49,7 +49,7 @@ final class AboutSettingsView: NSStackView {
         statusRow.alignment = .centerY
         addArrangedSubview(statusRow)
         dateLabel.textColor = .secondaryLabelColor
-        dateLabel.font = .systemFont(ofSize: 11)
+        dateLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
         addArrangedSubview(dateLabel)
 
         notes.isEditable = false

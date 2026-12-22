@@ -56,7 +56,7 @@ final class DirectoryDiffTabViewController: NSViewController, NSTableViewDataSou
     private let spinner = NSProgressIndicator()
     private let scanMotion = ScanMotionController()
 
-    private let tableCard = SpaceRoundedCardView(cornerRadius: 10, showsBorder: true)
+    private let tableCard = SpaceRoundedCardView(cornerRadius: LiquidGlassTokens.Radius.card, showsBorder: true)
     private let scrollView = NSScrollView()
     private let tableView = ContextMenuTableView()
     private let emptyStateLabel = NSTextField(labelWithString: "")
@@ -75,18 +75,8 @@ final class DirectoryDiffTabViewController: NSViewController, NSTableViewDataSou
     private var isScanning = false
     private var isSyncing = false
 
-    private static let byteFormatter: ByteCountFormatter = {
-        let f = ByteCountFormatter()
-        f.countStyle = .file
-        return f
-    }()
-
-    private static let dateFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.dateStyle = .short
-        f.timeStyle = .short
-        return f
-    }()
+    private static var byteFormatter: ByteCountFormatter { DisplayFormatters.fileByteFormatter }
+    private static var dateFormatter: DateFormatter { DisplayFormatters.shortDateTimeFormatter }
 
     init(leftURL: URL, rightURL: URL) {
         self.leftURL = leftURL.standardizedFileURL
@@ -169,7 +159,7 @@ final class DirectoryDiffTabViewController: NSViewController, NSTableViewDataSou
         container.setContentHuggingPriority(.defaultLow, for: .horizontal)
         container.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-        badgeLabel.font = .systemFont(ofSize: 11, weight: .semibold)
+        badgeLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .semibold)
         badgeLabel.textColor = .secondaryLabelColor
         badgeLabel.alignment = .center
         badgeLabel.translatesAutoresizingMaskIntoConstraints = false
@@ -264,17 +254,17 @@ final class DirectoryDiffTabViewController: NSViewController, NSTableViewDataSou
         filterSegmented.action = #selector(filterSegmentChanged)
         filterSegmented.controlSize = .small
 
-        hashCheckbox.font = .systemFont(ofSize: 11.5)
+        hashCheckbox.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
         hashCheckbox.state = options.compareContentHash ? .on : .off
         hashCheckbox.target = self
         hashCheckbox.action = #selector(optionChanged)
 
-        noiseCheckbox.font = .systemFont(ofSize: 11.5)
+        noiseCheckbox.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
         noiseCheckbox.state = options.ignoreCommonNoise ? .on : .off
         noiseCheckbox.target = self
         noiseCheckbox.action = #selector(optionChanged)
 
-        hiddenCheckbox.font = .systemFont(ofSize: 11.5)
+        hiddenCheckbox.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
         hiddenCheckbox.state = options.includeHiddenFiles ? .on : .off
         hiddenCheckbox.target = self
         hiddenCheckbox.action = #selector(optionChanged)
@@ -300,7 +290,7 @@ final class DirectoryDiffTabViewController: NSViewController, NSTableViewDataSou
         spinner.widthAnchor.constraint(equalToConstant: 14).isActive = true
         spinner.heightAnchor.constraint(equalToConstant: 14).isActive = true
 
-        summaryLabel.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
+        summaryLabel.font = .monospacedDigitSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .medium)
         summaryLabel.textColor = .secondaryLabelColor
         summaryLabel.lineBreakMode = .byTruncatingMiddle
         summaryLabel.stringValue = L("准备对比…", "Ready to compare…")
@@ -357,7 +347,7 @@ final class DirectoryDiffTabViewController: NSViewController, NSTableViewDataSou
         scrollView.borderType = .noBorder
         scrollView.translatesAutoresizingMaskIntoConstraints = false
 
-        emptyStateLabel.font = .systemFont(ofSize: 13, weight: .medium)
+        emptyStateLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.body, weight: .medium)
         emptyStateLabel.textColor = .tertiaryLabelColor
         emptyStateLabel.alignment = .center
         emptyStateLabel.isHidden = true
@@ -372,14 +362,14 @@ final class DirectoryDiffTabViewController: NSViewController, NSTableViewDataSou
 
         // 5. Bottom Sync Bar
         syncModePopup.controlSize = .small
-        syncModePopup.font = .systemFont(ofSize: 11.5)
+        syncModePopup.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
         for mode in DirectorySyncMode.allCases {
             syncModePopup.addItem(withTitle: mode.title)
         }
         syncModePopup.target = self
         syncModePopup.action = #selector(syncModeChanged)
 
-        syncHintLabel.font = .systemFont(ofSize: 11)
+        syncHintLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
         syncHintLabel.textColor = .secondaryLabelColor
         syncHintLabel.lineBreakMode = .byTruncatingTail
         syncHintLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -844,16 +834,11 @@ final class DirectoryDiffTabViewController: NSViewController, NSTableViewDataSou
             self.isSyncing = false
             self.runComparison()
             if res.failedCount > 0 {
-                let errAlert = NSAlert()
-                errAlert.alertStyle = .warning
-                errAlert.messageText = L("同步完成，但有 \(res.failedCount) 项失败", "Sync finished with \(res.failedCount) error(s)")
-                errAlert.informativeText = res.firstError ?? ""
-                errAlert.addButton(withTitle: L("好的", "OK"))
-                if let win = self.view.window {
-                    errAlert.beginSheetModal(for: win, completionHandler: nil)
-                } else {
-                    errAlert.runModal()
-                }
+                AlertPresenter.showWarning(
+                    title: L("同步完成，但有 \(res.failedCount) 项失败", "Sync finished with \(res.failedCount) error(s)"),
+                    message: res.firstError ?? "",
+                    in: self.view.window
+                )
             }
         }
     }
@@ -1153,7 +1138,7 @@ private final class DiffSplitSideCellView: NSTableCellView {
         pathLabel.textColor = .labelColor
         pathLabel.lineBreakMode = .byTruncatingMiddle
 
-        metaLabel.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
+        metaLabel.font = .monospacedDigitSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .regular)
         metaLabel.textColor = .secondaryLabelColor
         metaLabel.lineBreakMode = .byTruncatingTail
 
@@ -1230,7 +1215,7 @@ private final class DiffCenterStatusCellView: NSTableCellView {
         badgePill.layer?.cornerCurve = .continuous
         badgePill.translatesAutoresizingMaskIntoConstraints = false
 
-        badgeLabel.font = .systemFont(ofSize: 10.5, weight: .semibold)
+        badgeLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .semibold)
         badgeLabel.alignment = .center
         badgeLabel.translatesAutoresizingMaskIntoConstraints = false
         badgePill.addSubview(badgeLabel)

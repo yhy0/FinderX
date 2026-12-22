@@ -138,14 +138,13 @@ final class ArchiveOperationSheet: NSObject {
         passwordRow.widthAnchor.constraint(equalTo: passwordGroup.widthAnchor).isActive = true
         addFormRow(passwordTitle, control: passwordGroup, to: form)
 
-        let divider = NSBox()
-        divider.boxType = .separator
+        let divider = SoftSeparatorView(axis: .horizontal)
 
         progressBar.translatesAutoresizingMaskIntoConstraints = false
         progressBar.heightAnchor.constraint(equalToConstant: 6).isActive = true
         progressBar.isHidden = true
         progressBar.setAccessibilityLabel(L("归档操作进度", "Archive Progress"))
-        status.font = .systemFont(ofSize: 11)
+        status.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
         status.textColor = .secondaryLabelColor
         status.maximumNumberOfLines = 2
         status.lineBreakMode = .byTruncatingTail

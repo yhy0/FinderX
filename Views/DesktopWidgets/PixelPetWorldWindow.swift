@@ -397,6 +397,10 @@ final class PixelPetWorldCanvasView: NSView {
     private var cachedMansionResonantLabels: [PixelPetTheme: (NSAttributedString, CGSize)] = [:]
     private var cachedBaguaNormalLabels: [BaguaTrigram: (NSAttributedString, CGSize)] = [:]
     private var cachedBaguaActiveLabels: [BaguaTrigram: (NSAttributedString, CGSize)] = [:]
+    private var cachedSpriteStyle: PetVisualStyle?
+    private var cachedSpriteExpressionMode: DragonExpressionMode?
+    private var cachedCloudSprite: CGImage?
+    private var cachedCloudSpriteStyle: PetVisualStyle?
     private var cachedHUDKey: (Int, Int, Int, Int, Int, Int)?
     private var cachedHUDTitle: (NSAttributedString, CGSize)?
     private var cachedHUDHint: (NSAttributedString, CGSize)?
@@ -428,9 +432,9 @@ final class PixelPetWorldCanvasView: NSView {
         guard timer == nil else { return }
         pregenerateBackdropIfNeeded(width: bounds.width, height: bounds.height)
         lastTickTimestamp = CACurrentMediaTime()
-        // ~36 Hz fluid dt-normalized animation cadence using direct @objc selector
-        let t = Timer.scheduledTimer(timeInterval: 0.028, target: self, selector: #selector(handleWorldTimerTick), userInfo: nil, repeats: true)
-        t.tolerance = 0.006
+        // ~20 Hz dt-normalized animation cadence to keep main-thread CPU low
+        let t = Timer.scheduledTimer(timeInterval: 0.05, target: self, selector: #selector(handleWorldTimerTick), userInfo: nil, repeats: true)
+        t.tolerance = 0.012
         timer = t
     }
 
@@ -446,6 +450,10 @@ final class PixelPetWorldCanvasView: NSView {
         isGeneratingBackdrop = false
         actorSpriteCache.removeAll(keepingCapacity: false)
         sealedCardSpriteCache.removeAll(keepingCapacity: false)
+        cachedSpriteStyle = nil
+        cachedSpriteExpressionMode = nil
+        cachedCloudSprite = nil
+        cachedCloudSpriteStyle = nil
         particles.removeAll(keepingCapacity: false)
         shootingStars.removeAll(keepingCapacity: false)
         baguaRipples.removeAll(keepingCapacity: false)
@@ -575,9 +583,9 @@ final class PixelPetWorldCanvasView: NSView {
     func stepWorld() {
         tickCount &+= 1
         let nowMedia = CACurrentMediaTime()
-        let rawDt = lastTickTimestamp > 0 ? (nowMedia - lastTickTimestamp) : 0.028
+        let rawDt = lastTickTimestamp > 0 ? (nowMedia - lastTickTimestamp) : 0.05
         lastTickTimestamp = nowMedia
-        let dt = min(0.06, max(0.008, rawDt))
+        let dt = min(0.08, max(0.01, rawDt))
         let stepFactor = dt / 0.08
         worldTime += dt
 
@@ -1554,6 +1562,7 @@ final class PixelPetWorldCanvasView: NSView {
         }
         #endif
         autoreleasepool {
+            invalidateRenderCachesIfNeeded(style: activeStorybookStyle, expressionMode: activeExpressionMode)
             ctx.saveGState()
             ctx.setShouldAntialias(true)
             ctx.setAllowsAntialiasing(true)
@@ -1920,7 +1929,7 @@ final class PixelPetWorldCanvasView: NSView {
             ctx.drawRadialGradient(washGrad, startCenter: CGPoint(x: driftX, y: driftY), startRadius: 10, endCenter: CGPoint(x: driftX, y: driftY), endRadius: max(w, h) * 0.55, options: [])
         }
 
-        // Drifting Xuan-Paper Auspicious Clouds (流动宣纸祥云)
+        // Drifting Xuan-Paper Auspicious Clouds (流动宣纸祥云 — cached CGImage sprite)
         ctx.saveGState()
         let cloudScaleBase = max(0.55, min(1.35, min(w, h) / 760.0))
         let cloudDefs: [(x0: CGFloat, yFrac: CGFloat, speed: Double, scale: CGFloat, alpha: CGFloat)] = [
@@ -1931,19 +1940,25 @@ final class PixelPetWorldCanvasView: NSView {
             (0.74, 0.81, 3.9, 1.18, 0.68),
             (0.52, 0.88, 4.6, 0.92, 0.54)
         ]
+        let cloudImg = cachedCloudSprite(for: style)
         for c in cloudDefs {
             let span = w + 260
             let rawX = (c.x0 * w + CGFloat(worldTime * c.speed)).truncatingRemainder(dividingBy: span)
             let cx = rawX < -130 ? rawX + span : (rawX > w + 130 ? rawX - span : rawX)
             let cy = c.yFrac * h + CGFloat(sin(worldTime * 0.35 + Double(c.x0) * 6.0)) * 5.0
-            StorybookPetRenderer.drawXuanCloud(
-                ctx,
-                cx: cx,
-                cy: cy,
-                scale: c.scale * cloudScaleBase,
-                style: style,
-                alpha: darkScroll ? c.alpha * 0.55 : c.alpha
-            )
+            let s = c.scale * cloudScaleBase
+            let alpha = darkScroll ? c.alpha * 0.55 : c.alpha
+            if let cloudImg {
+                let rect = CGRect(x: cx - 70.0 * s, y: cy - 38.0 * s, width: 140.0 * s, height: 64.0 * s)
+                ctx.saveGState()
+                ctx.setAlpha(alpha)
+                ctx.translateBy(x: rect.minX, y: rect.maxY)
+                ctx.scaleBy(x: 1, y: -1)
+                ctx.draw(cloudImg, in: CGRect(x: 0, y: 0, width: rect.width, height: rect.height))
+                ctx.restoreGState()
+            } else {
+                StorybookPetRenderer.drawXuanCloud(ctx, cx: cx, cy: cy, scale: s, style: style, alpha: alpha)
+            }
         }
         ctx.restoreGState()
 
@@ -2498,18 +2513,27 @@ final class PixelPetWorldCanvasView: NSView {
             ctx.saveGState()
             ctx.addPath(CGPath(roundedRect: portRect, cornerWidth: 5, cornerHeight: 5, transform: nil))
             ctx.clip()
-            StorybookPetRenderer.draw(
-                in: ctx,
-                rect: portRect.insetBy(dx: -2, dy: -1),
-                theme: theme,
-                style: style,
-                state: .idle,
-                facingLeft: false,
-                phase: 0.0,
-                dragonMotion: DragonMotionState(pitch: 0, speed: 0.1, posture: .coiled, bodyScale: 1.0, lookBack: false, cloudVeil: 0.2),
-                petMotion: PetMotionState(posture: .roaming, speed: 0.0, breathScale: 1.0),
-                dragonExpressionMode: activeExpressionMode
-            )
+            let drawRect = portRect.insetBy(dx: -2, dy: -1)
+            if let sprite = cachedSealedCardSprite(for: theme, style: style, size: drawRect.size) {
+                ctx.saveGState()
+                ctx.translateBy(x: drawRect.minX, y: drawRect.maxY)
+                ctx.scaleBy(x: 1, y: -1)
+                ctx.draw(sprite, in: CGRect(x: 0, y: 0, width: drawRect.width, height: drawRect.height))
+                ctx.restoreGState()
+            } else {
+                StorybookPetRenderer.draw(
+                    in: ctx,
+                    rect: drawRect,
+                    theme: theme,
+                    style: style,
+                    state: .idle,
+                    facingLeft: false,
+                    phase: 0.0,
+                    dragonMotion: DragonMotionState(pitch: 0, speed: 0.1, posture: .coiled, bodyScale: 1.0, lookBack: false, cloudVeil: 0.2),
+                    petMotion: PetMotionState(posture: .roaming, speed: 0.0, breathScale: 1.0),
+                    dragonExpressionMode: activeExpressionMode
+                )
+            }
             ctx.restoreGState()
 
             // Top cinnabar Stem-Branch header (天干地支·封) & Bottom pine-ink Star Mansion footer
@@ -2737,19 +2761,28 @@ final class PixelPetWorldCanvasView: NSView {
         ctx.fillEllipse(in: CGRect(x: ox + drawW * 0.22, y: actor.pos.y - 12, width: drawW * 0.56, height: 13))
         ctx.restoreGState()
 
-        // Render full-body Gongbi vector zodiac directly via StorybookPetRenderer
-        StorybookPetRenderer.draw(
-            in: ctx,
-            rect: CGRect(x: ox, y: oy, width: drawW, height: drawH),
-            theme: actor.theme,
-            style: style,
-            state: state,
-            facingLeft: actor.facingLeft,
-            phase: actor.animPhase,
-            dragonMotion: actor.dragonMotion,
-            petMotion: actor.petMotion,
-            dragonExpressionMode: activeExpressionMode
-        )
+        // Render full-body Gongbi vector zodiac via quantized CGImage sprite cache
+        let targetRect = CGRect(x: ox, y: oy, width: drawW, height: drawH)
+        if let sprite = cachedActorSprite(for: actor, state: state, style: style, baseSize: CGSize(width: baseW, height: baseH)) {
+            ctx.saveGState()
+            ctx.translateBy(x: targetRect.minX, y: targetRect.maxY)
+            ctx.scaleBy(x: 1, y: -1)
+            ctx.draw(sprite, in: CGRect(x: 0, y: 0, width: targetRect.width, height: targetRect.height))
+            ctx.restoreGState()
+        } else {
+            StorybookPetRenderer.draw(
+                in: ctx,
+                rect: targetRect,
+                theme: actor.theme,
+                style: style,
+                state: state,
+                facingLeft: actor.facingLeft,
+                phase: actor.animPhase,
+                dragonMotion: actor.dragonMotion,
+                petMotion: actor.petMotion,
+                dragonExpressionMode: activeExpressionMode
+            )
+        }
 
         // Refined Xuan-paper stamina / HP capsule bar (during dueling / fleeing / reborn)
         let showHPBar: Bool
@@ -2912,7 +2945,158 @@ final class PixelPetWorldCanvasView: NSView {
         ctx.restoreGState()
     }
 
+    private func invalidateRenderCachesIfNeeded(style: PetVisualStyle, expressionMode: DragonExpressionMode) {
+        if cachedSpriteStyle != style {
+            cachedSpriteStyle = style
+            cachedSpriteExpressionMode = expressionMode
+            actorSpriteCache.removeAll(keepingCapacity: true)
+            sealedCardSpriteCache.removeAll(keepingCapacity: true)
+            cachedMansionNormalLabels.removeAll(keepingCapacity: true)
+            cachedMansionResonantLabels.removeAll(keepingCapacity: true)
+            cachedBaguaNormalLabels.removeAll(keepingCapacity: true)
+            cachedBaguaActiveLabels.removeAll(keepingCapacity: true)
+            cachedCloudSprite = nil
+            cachedCloudSpriteStyle = nil
+        } else if cachedSpriteExpressionMode != expressionMode {
+            cachedSpriteExpressionMode = expressionMode
+            actorSpriteCache.removeAll(keepingCapacity: true)
+            sealedCardSpriteCache.removeAll(keepingCapacity: true)
+        }
+    }
+
+    private func makeFlippedOffscreenContext(logicalSize: CGSize, scale: CGFloat) -> CGContext? {
+        let pxW = max(1, Int((logicalSize.width * scale).rounded(.up)))
+        let pxH = max(1, Int((logicalSize.height * scale).rounded(.up)))
+        guard let bctx = CGContext(
+            data: nil,
+            width: pxW,
+            height: pxH,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        ) else { return nil }
+        bctx.setShouldAntialias(true)
+        bctx.setAllowsAntialiasing(true)
+        bctx.interpolationQuality = .high
+        bctx.translateBy(x: 0, y: CGFloat(pxH))
+        bctx.scaleBy(x: scale, y: -scale)
+        return bctx
+    }
+
+    private func cachedCloudSprite(for style: PetVisualStyle) -> CGImage? {
+        if cachedCloudSpriteStyle == style, let img = cachedCloudSprite {
+            return img
+        }
+        guard let bctx = makeFlippedOffscreenContext(logicalSize: CGSize(width: 140, height: 64), scale: 2.0) else {
+            return nil
+        }
+        StorybookPetRenderer.drawXuanCloud(bctx, cx: 70, cy: 38, scale: 1.0, style: style, alpha: 1.0)
+        guard let img = bctx.makeImage() else { return nil }
+        cachedCloudSprite = img
+        cachedCloudSpriteStyle = style
+        return img
+    }
+
+    private func cachedSealedCardSprite(for theme: PixelPetTheme, style: PetVisualStyle, size: CGSize) -> CGImage? {
+        if let existing = sealedCardSpriteCache[theme] {
+            return existing
+        }
+        guard let bctx = makeFlippedOffscreenContext(logicalSize: size, scale: 2.0) else {
+            return nil
+        }
+        StorybookPetRenderer.draw(
+            in: bctx,
+            rect: CGRect(origin: .zero, size: size),
+            theme: theme,
+            style: style,
+            state: .idle,
+            facingLeft: false,
+            phase: 0.0,
+            dragonMotion: DragonMotionState(pitch: 0, speed: 0.1, posture: .coiled, bodyScale: 1.0, lookBack: false, cloudVeil: 0.2),
+            petMotion: PetMotionState(posture: .roaming, speed: 0.0, breathScale: 1.0),
+            dragonExpressionMode: activeExpressionMode
+        )
+        guard let img = bctx.makeImage() else { return nil }
+        sealedCardSpriteCache[theme] = img
+        return img
+    }
+
+    private func cachedActorSprite(
+        for actor: WorldPetActor,
+        state: PixelPetState,
+        style: PetVisualStyle,
+        baseSize: CGSize
+    ) -> CGImage? {
+        let stateRaw: Int
+        switch state {
+        case .idle:          stateRaw = 0
+        case .walking:       stateRaw = 1
+        case .happy:         stateRaw = 2
+        case .cleaningSkill: stateRaw = 3
+        case .sleeping:      stateRaw = 4
+        default:             stateRaw = 5
+        }
+        let isDragon = (actor.theme == .zodiacDragon)
+        let postureTag = isDragon
+            ? String(describing: actor.dragonMotion.posture)
+            : String(describing: actor.petMotion.posture)
+        let twoPi = Double.pi * 2.0
+        var normPhase = actor.animPhase.truncatingRemainder(dividingBy: twoPi)
+        if normPhase < 0 { normPhase += twoPi }
+        let bucketCount = 10
+        let phaseBucket = Int((normPhase / twoPi) * Double(bucketCount)) % bucketCount
+        let bucketPhase = (Double(phaseBucket) / Double(bucketCount)) * twoPi
+        let lookBack = isDragon ? actor.dragonMotion.lookBack : false
+        let pitchBucket = isDragon ? Int((actor.dragonMotion.pitch * 4.0).rounded()) : 0
+
+        let key = ActorSpriteCacheKey(
+            theme: actor.theme,
+            facingLeft: actor.facingLeft,
+            stateRaw: stateRaw,
+            postureTag: postureTag,
+            phaseBucket: phaseBucket,
+            lookBack: lookBack,
+            pitchBucket: pitchBucket
+        )
+        if let cached = actorSpriteCache[key] {
+            return cached
+        }
+
+        if actorSpriteCache.count >= 240 {
+            actorSpriteCache.removeAll(keepingCapacity: true)
+        }
+        guard let bctx = makeFlippedOffscreenContext(logicalSize: baseSize, scale: 1.5) else {
+            return nil
+        }
+        var quantizedDragon = actor.dragonMotion
+        if isDragon {
+            quantizedDragon.pitch = Double(pitchBucket) / 4.0
+        }
+        StorybookPetRenderer.draw(
+            in: bctx,
+            rect: CGRect(origin: .zero, size: baseSize),
+            theme: actor.theme,
+            style: style,
+            state: state,
+            facingLeft: actor.facingLeft,
+            phase: bucketPhase,
+            dragonMotion: quantizedDragon,
+            petMotion: actor.petMotion,
+            dragonExpressionMode: activeExpressionMode
+        )
+        guard let img = bctx.makeImage() else { return nil }
+        actorSpriteCache[key] = img
+        return img
+    }
+
     private func cachedMansionLabel(for theme: PixelPetTheme, resonating: Bool) -> (NSAttributedString, CGSize) {
+        if resonating, let cached = cachedMansionResonantLabels[theme] {
+            return cached
+        }
+        if !resonating, let cached = cachedMansionNormalLabels[theme] {
+            return cached
+        }
         let darkScroll = isDarkShadowScroll(activeStorybookStyle)
         let label = "\(theme.earthlyBranch) · \(theme.starMansionTitle)"
         let labelColor: NSColor
@@ -2929,10 +3113,22 @@ final class PixelPetWorldCanvasView: NSView {
             .font: NSFont.systemFont(ofSize: 10.5, weight: resonating ? .bold : .medium),
             .foregroundColor: labelColor
         ])
-        return (attr, attr.size())
+        let entry = (attr, attr.size())
+        if resonating {
+            cachedMansionResonantLabels[theme] = entry
+        } else {
+            cachedMansionNormalLabels[theme] = entry
+        }
+        return entry
     }
 
     private func cachedBaguaLabel(for trigram: BaguaTrigram, active: Bool) -> (NSAttributedString, CGSize) {
+        if active, let cached = cachedBaguaActiveLabels[trigram] {
+            return cached
+        }
+        if !active, let cached = cachedBaguaNormalLabels[trigram] {
+            return cached
+        }
         let darkScroll = isDarkShadowScroll(activeStorybookStyle)
         let color = active
             ? mineralTint(trigram.tint, darkScroll: darkScroll, alpha: 0.92)
@@ -2943,7 +3139,13 @@ final class PixelPetWorldCanvasView: NSView {
             .font: NSFont.systemFont(ofSize: 9.5, weight: active ? .bold : .medium),
             .foregroundColor: color
         ])
-        return (attr, attr.size())
+        let entry = (attr, attr.size())
+        if active {
+            cachedBaguaActiveLabels[trigram] = entry
+        } else {
+            cachedBaguaNormalLabels[trigram] = entry
+        }
+        return entry
     }
 
     private func drawTopHUD(ctx: CGContext) {

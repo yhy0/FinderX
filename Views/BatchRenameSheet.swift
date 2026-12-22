@@ -90,7 +90,7 @@ final class BatchRenameSheet: NSWindowController, NSTextFieldDelegate, NSTableVi
         scroll.borderType = .bezelBorder
         scroll.documentView = table
 
-        summary.font = .systemFont(ofSize: 11)
+        summary.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
         summary.textColor = .secondaryLabelColor
         summary.maximumNumberOfLines = 3
         cancelButton.title = L("取消", "Cancel")

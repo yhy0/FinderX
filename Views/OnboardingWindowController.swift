@@ -112,7 +112,7 @@ final class OnboardingWindowController: NSWindowController, NSWindowDelegate {
         fdaIcon.translatesAutoresizingMaskIntoConstraints = false
         fdaIcon.widthAnchor.constraint(equalToConstant: 18).isActive = true
         fdaIcon.heightAnchor.constraint(equalToConstant: 18).isActive = true
-        fdaLabel.font = .systemFont(ofSize: 13, weight: .semibold)
+        fdaLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.body, weight: .semibold)
 
         let fdaBadge = NSStackView(views: [fdaIcon, fdaLabel])
         fdaBadge.orientation = .horizontal
@@ -130,7 +130,7 @@ final class OnboardingWindowController: NSWindowController, NSWindowDelegate {
             "授予「完全磁盘访问权限」后，可正常读取桌面、文稿、下载目录、外接磁盘以及访达收藏夹与标签。",
             "Allows reading Desktop, Documents, Downloads, external drives, and Finder favorites & tags."
         ))
-        fdaDesc.font = .systemFont(ofSize: 11.5)
+        fdaDesc.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
         fdaDesc.textColor = .secondaryLabelColor
 
         let fdaContent = NSStackView(views: [fdaTop, fdaDesc])
@@ -148,7 +148,7 @@ final class OnboardingWindowController: NSWindowController, NSWindowDelegate {
         defaultViewerSwitch.target = self
         defaultViewerSwitch.action = #selector(defaultViewerToggled)
 
-        defaultViewerStatusLabel.font = .systemFont(ofSize: 11)
+        defaultViewerStatusLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
         defaultViewerStatusLabel.textColor = .secondaryLabelColor
 
         let takeoverCard = makeCard(rows: [
@@ -236,10 +236,11 @@ final class OnboardingWindowController: NSWindowController, NSWindowDelegate {
                 try await DefaultFileViewer.shared.setRevealEnabled(enabled)
             } catch {
                 guard let window, window.isVisible else { return }
-                let alert = NSAlert()
-                alert.messageText = L("默认文件管理器设置未完成", "Couldn’t finish changing the default file manager")
-                alert.informativeText = error.localizedDescription
-                alert.beginSheetModal(for: window, completionHandler: nil)
+                AlertPresenter.showError(
+                    title: L("默认文件管理器设置未完成", "Couldn’t finish changing the default file manager"),
+                    error: error,
+                    in: window
+                )
             }
         }
     }

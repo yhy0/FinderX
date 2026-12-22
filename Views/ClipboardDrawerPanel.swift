@@ -149,17 +149,22 @@ private final class ClipboardDrawerWindow: NSPanel {
     }
 }
 
-// MARK: - Gradient Header Banner View
+// MARK: - Liquid Glass Aurora Header Wash View
 
 private final class CardHeaderBannerView: NSView {
-    private let gradientLayer = CAGradientLayer()
+    private let washLayer = CAGradientLayer()
+    private let bottomHairline = CALayer()
+    private var baseColor: NSColor = .controlAccentColor
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
-        gradientLayer.startPoint = CGPoint(x: 0, y: 0.5)
-        gradientLayer.endPoint = CGPoint(x: 1, y: 0.5)
-        layer?.insertSublayer(gradientLayer, at: 0)
+        washLayer.startPoint = CGPoint(x: 0.0, y: 1.0)
+        washLayer.endPoint = CGPoint(x: 1.0, y: 0.0)
+        washLayer.locations = [0.0, 0.55, 1.0]
+        layer?.insertSublayer(washLayer, at: 0)
+
+        layer?.addSublayer(bottomHairline)
     }
 
     required init?(coder: NSCoder) { nil }
@@ -168,21 +173,45 @@ private final class CardHeaderBannerView: NSView {
         super.layout()
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        gradientLayer.frame = bounds
+        washLayer.frame = bounds
+        bottomHairline.frame = CGRect(x: 10, y: 0, width: max(0, bounds.width - 20), height: 0.65)
         CATransaction.commit()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyWash()
     }
 
     func setBaseColor(_ color: NSColor) {
-        let base = color.usingColorSpace(.sRGB) ?? color
-        let darker = base.blended(withFraction: 0.18, of: .black) ?? base
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        gradientLayer.colors = [base.cgColor, darker.cgColor]
-        CATransaction.commit()
+        baseColor = color
+        applyWash()
+    }
+
+    private func applyWash() {
+        let base = baseColor.usingColorSpace(.sRGB) ?? baseColor
+        let secondary = base.blended(withFraction: 0.24, of: .white) ?? base
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let isDark = isDarkAppearance
+            let topAlpha: CGFloat = isDark ? 0.34 : 0.22
+            let midAlpha: CGFloat = isDark ? 0.16 : 0.10
+            let botAlpha: CGFloat = isDark ? 0.04 : 0.02
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            washLayer.colors = [
+                base.withAlphaComponent(topAlpha).cgColor,
+                secondary.withAlphaComponent(midAlpha).cgColor,
+                base.withAlphaComponent(botAlpha).cgColor
+            ]
+            bottomHairline.backgroundColor = (isDark
+                ? NSColor.white.withAlphaComponent(0.08)
+                : NSColor.black.withAlphaComponent(0.06)).cgColor
+            CATransaction.commit()
+        }
     }
 }
 
-// MARK: - Clipboard Card CollectionView Item (Orbit-Inspired Tinted Header + Finder X Elevated Glass Card)
+// MARK: - Clipboard Card CollectionView Item (Liquid Glass Aurora Wash + Hover Lift)
 
 @MainActor
 private final class ClipboardCardItem: NSCollectionViewItem {
@@ -199,6 +228,8 @@ private final class ClipboardCardItem: NSCollectionViewItem {
     private let appNameLabel = NSTextField(labelWithString: "")
     private let timeLabel = NSTextField(labelWithString: "")
     private let pinButton = NSButton()
+    private var isHovered = false
+    private var cardAccentColor: NSColor = .controlAccentColor
 
     // Body variants
     private let bodyContainer = NSView()
@@ -225,6 +256,9 @@ private final class ClipboardCardItem: NSCollectionViewItem {
         root.onAppearanceChanged = { [weak self] in
             self?.updateAppearanceColors()
             self?.updateSelectionVisual()
+        }
+        root.onHoverChanged = { [weak self] hovering in
+            self?.setHovered(hovering, animated: true)
         }
         self.view = root
         setupUI()
@@ -257,7 +291,7 @@ private final class ClipboardCardItem: NSCollectionViewItem {
             cardSurfaceView.trailingAnchor.constraint(equalTo: selectionFrameView.trailingAnchor, constant: -2)
         ])
 
-        // Header Banner (fixed 48pt height -> prevents any vertical clipping of app name/time)
+        // Header Aurora Wash (fixed 48pt height -> prevents any vertical clipping of app name/time)
         headerBanner.translatesAutoresizingMaskIntoConstraints = false
         cardSurfaceView.addSubview(headerBanner)
 
@@ -266,14 +300,14 @@ private final class ClipboardCardItem: NSCollectionViewItem {
         appIconView.widthAnchor.constraint(equalToConstant: 24).isActive = true
         appIconView.heightAnchor.constraint(equalToConstant: 24).isActive = true
 
-        appNameLabel.font = .systemFont(ofSize: 12.5, weight: .semibold)
-        appNameLabel.textColor = .white
+        appNameLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.body, weight: .semibold)
+        appNameLabel.textColor = .labelColor
         appNameLabel.lineBreakMode = .byTruncatingTail
         appNameLabel.setContentCompressionResistancePriority(.required, for: .vertical)
         appNameLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         timeLabel.font = .monospacedDigitSystemFont(ofSize: 10, weight: .medium)
-        timeLabel.textColor = NSColor.white.withAlphaComponent(0.84)
+        timeLabel.textColor = .secondaryLabelColor
         timeLabel.lineBreakMode = .byTruncatingTail
         timeLabel.setContentCompressionResistancePriority(.required, for: .vertical)
 
@@ -327,19 +361,19 @@ private final class ClipboardCardItem: NSCollectionViewItem {
         colorSwatchView.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.45).cgColor
         colorSwatchView.translatesAutoresizingMaskIntoConstraints = false
 
-        colorCodeLabel.font = .monospacedSystemFont(ofSize: 13, weight: .semibold)
+        colorCodeLabel.font = .monospacedSystemFont(ofSize: LiquidGlassTokens.FontSize.body, weight: .semibold)
         colorCodeLabel.textColor = .labelColor
         colorCodeLabel.alignment = .center
         colorCodeLabel.translatesAutoresizingMaskIntoConstraints = false
 
         fileIconView.translatesAutoresizingMaskIntoConstraints = false
-        fileTitleLabel.font = .systemFont(ofSize: 12.5, weight: .semibold)
+        fileTitleLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.body, weight: .semibold)
         fileTitleLabel.textColor = .labelColor
         fileTitleLabel.lineBreakMode = .byTruncatingMiddle
         fileTitleLabel.alignment = .center
         fileTitleLabel.translatesAutoresizingMaskIntoConstraints = false
 
-        fileSubLabel.font = .systemFont(ofSize: 10.5)
+        fileSubLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
         fileSubLabel.textColor = .secondaryLabelColor
         fileSubLabel.maximumNumberOfLines = 2
         fileSubLabel.lineBreakMode = .byTruncatingMiddle
@@ -389,7 +423,7 @@ private final class ClipboardCardItem: NSCollectionViewItem {
         footerSep.translatesAutoresizingMaskIntoConstraints = false
         cardSurfaceView.addSubview(footerSep)
 
-        kindPill.font = .systemFont(ofSize: 9.5, weight: .semibold)
+        kindPill.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .semibold)
         kindPill.alignment = .center
         kindPill.wantsLayer = true
         kindPill.layer?.cornerRadius = 5
@@ -443,14 +477,34 @@ private final class ClipboardCardItem: NSCollectionViewItem {
         updateAppearanceColors()
     }
 
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        setHovered(false, animated: false)
+    }
+
     override var isSelected: Bool {
         didSet { updateSelectionVisual() }
+    }
+
+    private func setHovered(_ hovering: Bool, animated: Bool) {
+        guard isHovered != hovering else { return }
+        isHovered = hovering
+        updateSelectionVisual()
+
+        FinderMotion.animateHoverLift(
+            selectionFrameView,
+            hovering: hovering,
+            offsetY: 2.5,
+            animated: animated,
+            animationKey: "fx.cardHoverLift"
+        )
     }
 
     func configure(with item: ClipboardItem, index: Int, quickModifier: ClipboardQuickPasteModifier) {
         currentItem = item
 
         let bannerColor = ClipboardHeaderColorCache.shared.headerColor(for: item)
+        cardAccentColor = bannerColor
         headerBanner.setBaseColor(bannerColor)
 
         if !item.sourceAppPath.isEmpty, FileManager.default.fileExists(atPath: item.sourceAppPath) {
@@ -458,7 +512,7 @@ private final class ClipboardCardItem: NSCollectionViewItem {
             appIconView.contentTintColor = nil
         } else {
             appIconView.image = NSImage(systemSymbolName: item.kind.symbol, accessibilityDescription: nil)
-            appIconView.contentTintColor = .white
+            appIconView.contentTintColor = bannerColor
         }
         appNameLabel.stringValue = item.displayAppName
         timeLabel.stringValue = item.relativeTimeString()
@@ -467,7 +521,7 @@ private final class ClipboardCardItem: NSCollectionViewItem {
             systemSymbolName: item.isPinned ? "star.fill" : "star",
             accessibilityDescription: nil
         )
-        pinButton.contentTintColor = item.isPinned ? .systemYellow : NSColor.white.withAlphaComponent(0.75)
+        pinButton.contentTintColor = item.isPinned ? .systemYellow : .secondaryLabelColor
 
         kindPill.stringValue = " \(item.kind.title) "
         kindPill.textColor = item.kind.accentColor
@@ -540,32 +594,51 @@ private final class ClipboardCardItem: NSCollectionViewItem {
 
     private func updateAppearanceColors() {
         view.effectiveAppearance.performAsCurrentDrawingAppearance {
-            let isDark = view.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            cardSurfaceView.layer?.backgroundColor = (isDark
-                ? NSColor.controlBackgroundColor.withAlphaComponent(0.78)
-                : NSColor.textBackgroundColor.withAlphaComponent(0.94)
-            ).cgColor
-            cardSurfaceView.layer?.borderWidth = 0.75
-            cardSurfaceView.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(isDark ? 0.5 : 0.35).cgColor
+            let isDark = view.isDarkAppearance
+            let reduceTransparency = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+            if reduceTransparency {
+                cardSurfaceView.layer?.backgroundColor = NSColor.controlBackgroundColor.withAlphaComponent(isDark ? 0.92 : 0.96).cgColor
+                cardSurfaceView.layer?.borderWidth = 0.75
+                cardSurfaceView.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.55).cgColor
+            } else {
+                cardSurfaceView.layer?.backgroundColor = (isDark
+                    ? NSColor.white.withAlphaComponent(0.068)
+                    : NSColor.white.withAlphaComponent(0.54)
+                ).cgColor
+                cardSurfaceView.layer?.borderWidth = 0.85
+                cardSurfaceView.layer?.borderColor = (isHovered
+                    ? cardAccentColor.withAlphaComponent(isDark ? 0.42 : 0.34)
+                    : LiquidGlassTokens.cardBorderColor(isDark: isDark)
+                ).cgColor
+            }
             shortcutPill.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(isDark ? 0.12 : 0.065).cgColor
             colorSwatchView.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.45).cgColor
         }
     }
 
     private func updateSelectionVisual() {
+        updateAppearanceColors()
         view.effectiveAppearance.performAsCurrentDrawingAppearance {
+            let isDark = view.isDarkAppearance
             if isSelected {
-                selectionFrameView.layer?.borderWidth = 2.5
-                selectionFrameView.layer?.borderColor = NSColor.controlAccentColor.cgColor
-                selectionFrameView.layer?.shadowOpacity = 0.18
+                selectionFrameView.layer?.borderWidth = 2.0
+                selectionFrameView.layer?.borderColor = NSColor.controlAccentColor.withAlphaComponent(isDark ? 0.85 : 0.90).cgColor
+                selectionFrameView.layer?.shadowOpacity = 0.24
                 selectionFrameView.layer?.shadowColor = NSColor.controlAccentColor.cgColor
-                selectionFrameView.layer?.shadowRadius = 6
-                selectionFrameView.layer?.shadowOffset = CGSize(width: 0, height: -1)
+                selectionFrameView.layer?.shadowRadius = 8
+                selectionFrameView.layer?.shadowOffset = CGSize(width: 0, height: -2)
+            } else if isHovered {
+                selectionFrameView.layer?.borderWidth = 1.0
+                selectionFrameView.layer?.borderColor = cardAccentColor.withAlphaComponent(isDark ? 0.32 : 0.26).cgColor
+                selectionFrameView.layer?.shadowColor = cardAccentColor.cgColor
+                selectionFrameView.layer?.shadowOpacity = isDark ? 0.22 : 0.16
+                selectionFrameView.layer?.shadowRadius = 10
+                selectionFrameView.layer?.shadowOffset = CGSize(width: 0, height: -4)
             } else {
                 selectionFrameView.layer?.borderWidth = 0
                 selectionFrameView.layer?.borderColor = nil
                 selectionFrameView.layer?.shadowColor = NSColor.black.cgColor
-                selectionFrameView.layer?.shadowOpacity = 0.10
+                selectionFrameView.layer?.shadowOpacity = isDark ? 0.18 : 0.09
                 selectionFrameView.layer?.shadowRadius = 5
                 selectionFrameView.layer?.shadowOffset = CGSize(width: 0, height: -2)
             }
@@ -582,6 +655,23 @@ private final class CardRootView: NSView {
     var onDoubleClick: (() -> Void)?
     var onMenu: ((NSEvent) -> NSMenu?)?
     var onAppearanceChanged: (() -> Void)?
+    var onHoverChanged: ((Bool) -> Void)?
+    private var hoverTrackingArea: NSTrackingArea?
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        refreshTrackingArea(&hoverTrackingArea)
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        super.mouseEntered(with: event)
+        onHoverChanged?(true)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        super.mouseExited(with: event)
+        onHoverChanged?(false)
+    }
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
@@ -629,6 +719,7 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
 
     // Collection
     private let scrollView = ClipboardHorizontalScrollView()
+    private let scrollEdgeMask = CAGradientLayer()
     private let collectionView = ClipboardCollectionView()
     private let emptyLabel = NSTextField(labelWithString: "")
 
@@ -647,6 +738,8 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
     private var hasPromptedAccessibilityForPaste = false
     private var suppressNextHistoryReload = false
     private var outsideClickMonitor: Any?
+    private var localOutsideClickMonitor: Any?
+    private var lastOutsideDismissTime: CFTimeInterval = 0
     private var backingReleaseTask: Task<Void, Never>?
     private var isBuilt = false
 
@@ -676,7 +769,7 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
     func toggle() {
         if targetVisible {
             dismiss()
-        } else {
+        } else if CACurrentMediaTime() - lastOutsideDismissTime > 0.22 {
             show()
         }
     }
@@ -969,10 +1062,10 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
         icon.heightAnchor.constraint(equalToConstant: 16).isActive = true
 
         titleLabel.stringValue = L("剪贴板历史", "Clipboard History")
-        titleLabel.font = .systemFont(ofSize: 13.5, weight: .semibold)
+        titleLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.body, weight: .semibold)
         titleLabel.textColor = .labelColor
 
-        countLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+        countLabel.font = .monospacedDigitSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .medium)
         countLabel.textColor = .secondaryLabelColor
 
         searchField.placeholderString = L("搜索历史 / OCR 文字… (⌘F)", "Search history / OCR… (⌘F)")
@@ -1070,13 +1163,14 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
         scrollView.autohidesScrollers = true
         scrollView.borderType = .noBorder
         scrollView.translatesAutoresizingMaskIntoConstraints = false
+        scrollView.contentView.wantsLayer = true
         scrollView.contentView.postsBoundsChangedNotifications = true
         NotificationCenter.default.addObserver(
             self, selector: #selector(scrollBoundsDidChange), name: NSView.boundsDidChangeNotification, object: scrollView.contentView
         )
         glassContent.addSubview(scrollView)
 
-        emptyLabel.font = .systemFont(ofSize: 13, weight: .medium)
+        emptyLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.body, weight: .medium)
         emptyLabel.textColor = .secondaryLabelColor
         emptyLabel.alignment = .center
         emptyLabel.translatesAutoresizingMaskIntoConstraints = false
@@ -1170,7 +1264,7 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
         isLoadingPage = false
 
         refreshSourceAppPopup()
-        let formattedTotal = NumberFormatter.localizedString(from: NSNumber(value: totalMatchingCount), number: .decimal)
+        let formattedTotal = DisplayFormatters.decimal(totalMatchingCount)
         countLabel.stringValue = L("共 \(formattedTotal) 条", "\(formattedTotal) items")
         emptyLabel.isHidden = !items.isEmpty
         if items.isEmpty {
@@ -1198,12 +1292,23 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
     }
 
     @objc private func scrollBoundsDidChange() {
+        updateHorizontalScrollEdgeFade()
         guard targetVisible, hasMoreItems, !isLoadingPage else { return }
         let visibleMaxX = scrollView.contentView.bounds.maxX
         let contentWidth = collectionView.bounds.width
         if contentWidth > 0 && (contentWidth - visibleMaxX) < 520 {
             loadNextPage()
         }
+    }
+
+    private func updateHorizontalScrollEdgeFade() {
+        ScrollEdgeFadeHelper.update(
+            scrollView: scrollView,
+            maskLayer: scrollEdgeMask,
+            axis: .horizontal,
+            fadePixels: 28,
+            maxFadeFraction: 0.12
+        )
     }
 
     private func loadNextPage() {
@@ -1703,29 +1808,53 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
 
     // MARK: - Outside Click Dismiss
 
+    private func shouldDismissForClick(at screenPoint: NSPoint, eventWindow: NSWindow?) -> Bool {
+        guard targetVisible, !isDrawerPinned, let panel = self.panel else { return false }
+        // Do not auto-dismiss while macOS native screenshot UI is active
+        if !NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.screencaptureui").isEmpty {
+            return false
+        }
+        if let win = eventWindow {
+            if win === panel { return false }
+            if win.parent === panel || win.sheetParent === panel { return false }
+            // Do not dismiss when interacting with context menus or pop-up menus
+            if win.level == .popUpMenu || win.level == .mainMenu { return false }
+        }
+        if panel.frame.contains(screenPoint) { return false }
+        // Do not dismiss when interacting with Finder X's preview window
+        for win in NSApp.windows where win.isVisible && FilePreviewController.shared.isPreviewWindow(win, openedFrom: panel) {
+            if win.frame.contains(screenPoint) { return false }
+        }
+        if QLPreviewPanel.sharedPreviewPanelExists(),
+           let ql = QLPreviewPanel.shared(),
+           ql.isVisible,
+           ql.frame.contains(screenPoint) {
+            return false
+        }
+        return true
+    }
+
     private func installOutsideClickMonitor() {
         removeOutsideClickMonitor()
-        outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+        let mask: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+        outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] _ in
             Task { @MainActor in
-                guard let self, self.targetVisible, !self.isDrawerPinned, let panel = self.panel else { return }
-                // Do not auto-dismiss while macOS native screenshot UI is active
-                if !NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.screencaptureui").isEmpty {
-                    return
-                }
+                guard let self else { return }
                 let pt = NSEvent.mouseLocation
-                if panel.frame.contains(pt) { return }
-                // Do not dismiss when interacting with Finder X's preview window
-                for win in NSApp.windows where win.isVisible && FilePreviewController.shared.isPreviewWindow(win, openedFrom: panel) {
-                    if win.frame.contains(pt) { return }
+                if self.shouldDismissForClick(at: pt, eventWindow: nil) {
+                    self.lastOutsideDismissTime = CACurrentMediaTime()
+                    self.dismiss()
                 }
-                if QLPreviewPanel.sharedPreviewPanelExists(),
-                   let ql = QLPreviewPanel.shared(),
-                   ql.isVisible,
-                   ql.frame.contains(pt) {
-                    return
-                }
+            }
+        }
+        localOutsideClickMonitor = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] event in
+            guard let self else { return event }
+            let pt = NSEvent.mouseLocation
+            if self.shouldDismissForClick(at: pt, eventWindow: event.window) {
+                self.lastOutsideDismissTime = CACurrentMediaTime()
                 self.dismiss()
             }
+            return event
         }
     }
 
@@ -1733,6 +1862,10 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
         if let m = outsideClickMonitor {
             NSEvent.removeMonitor(m)
             outsideClickMonitor = nil
+        }
+        if let m = localOutsideClickMonitor {
+            NSEvent.removeMonitor(m)
+            localOutsideClickMonitor = nil
         }
     }
 

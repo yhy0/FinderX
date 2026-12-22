@@ -10,11 +10,11 @@ final class AppUninstallerView: NSView, NSTableViewDataSource, NSTableViewDelega
     var onTrashCompleted: ((String) -> Void)?
 
     private let splitView = NSSplitView()
-    private let leftCard = SpaceRoundedCardView(cornerRadius: 10, showsBorder: true)
+    private let leftCard = SpaceRoundedCardView(cornerRadius: LiquidGlassTokens.Radius.card, showsBorder: true)
     private let leftScroll = NSScrollView()
     private let appsTable = NSTableView()
 
-    private let rightCard = SpaceRoundedCardView(cornerRadius: 10, showsBorder: true)
+    private let rightCard = SpaceRoundedCardView(cornerRadius: LiquidGlassTokens.Radius.card, showsBorder: true)
     private let appIconView = NSImageView()
     private let appTitleLabel = NSTextField(labelWithString: "")
     private let appMetaLabel = NSTextField(labelWithString: "")
@@ -22,7 +22,7 @@ final class AppUninstallerView: NSView, NSTableViewDataSource, NSTableViewDelega
     private let selectLeftoversOnlyBtn = SpacePillButton(title: L("仅选残留", "Leftovers Only"), symbol: "sparkles", tone: .accent)
     private let revealAppBtn = SpacePillButton(title: L("新标签页定位", "Reveal"), symbol: "plus.rectangle.on.folder", tone: .subtle)
     private let uninstallBtn = SpacePillButton(title: L("彻底卸载", "Uninstall"), symbol: "trash", tone: .destructive)
-    private let rightSeparator = NSBox()
+    private let rightSeparator = SoftSeparatorView(axis: .horizontal)
     private let rightScroll = NSScrollView()
     private let assocTable = NSTableView()
     private let pathFooterBar = SpacePathFooterBar()
@@ -372,11 +372,11 @@ final class AppUninstallerView: NSView, NSTableViewDataSource, NSTableViewDelega
         appIconView.widthAnchor.constraint(equalToConstant: 32).isActive = true
         appIconView.heightAnchor.constraint(equalToConstant: 32).isActive = true
 
-        appTitleLabel.font = .systemFont(ofSize: 13.5, weight: .semibold)
+        appTitleLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.body, weight: .semibold)
         appTitleLabel.lineBreakMode = .byTruncatingMiddle
         appTitleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-        appMetaLabel.font = .systemFont(ofSize: 11)
+        appMetaLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
         appMetaLabel.textColor = .secondaryLabelColor
         appMetaLabel.lineBreakMode = .byTruncatingMiddle
         appMetaLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -415,7 +415,6 @@ final class AppUninstallerView: NSView, NSTableViewDataSource, NSTableViewDelega
         topHeader.widthAnchor.constraint(equalTo: headerContainer.widthAnchor).isActive = true
         actionRow.widthAnchor.constraint(equalTo: headerContainer.widthAnchor).isActive = true
 
-        rightSeparator.boxType = .separator
         rightSeparator.translatesAutoresizingMaskIntoConstraints = false
 
         // Associated items table
@@ -682,7 +681,7 @@ final class AppUninstallerView: NSView, NSTableViewDataSource, NSTableViewDelega
                     let iv = NSImageView()
                     iv.translatesAutoresizingMaskIntoConstraints = false
                     let tf = NSTextField(labelWithString: "")
-                    tf.font = .systemFont(ofSize: 12.5, weight: .medium)
+                    tf.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.body, weight: .medium)
                     tf.lineBreakMode = .byTruncatingMiddle
                     tf.translatesAutoresizingMaskIntoConstraints = false
                     v.addSubview(iv)
@@ -710,7 +709,7 @@ final class AppUninstallerView: NSView, NSTableViewDataSource, NSTableViewDelega
             } else {
                 let tf = (tableView.makeView(withIdentifier: id, owner: self) as? NSTextField) ?? NSTextField(labelWithString: "")
                 tf.identifier = id
-                tf.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
+                tf.font = .monospacedDigitSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .medium)
                 tf.alignment = .right
                 tf.textColor = .secondaryLabelColor
                 tf.stringValue = FileItem.formattedSize(app.totalBytes)
@@ -789,7 +788,7 @@ final class AppUninstallerView: NSView, NSTableViewDataSource, NSTableViewDelega
         case "assocSize":
             let tf = (tableView.makeView(withIdentifier: id, owner: self) as? NSTextField) ?? NSTextField(labelWithString: "")
             tf.identifier = id
-            tf.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
+            tf.font = .monospacedDigitSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .medium)
             tf.alignment = .right
             tf.textColor = .labelColor
             tf.stringValue = FileItem.formattedSize(item.bytes)

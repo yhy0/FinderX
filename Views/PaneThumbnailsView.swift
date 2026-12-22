@@ -15,7 +15,7 @@ enum FileThumbnailLoader {
     }
 
     static func load(_ item: FileItem, edge: CGFloat, scale: CGFloat, into display: @escaping (NSImage) -> Void) -> (() -> Void)? {
-        let icon = NSWorkspace.shared.icon(forFile: item.url.path)
+        let icon = FileIconCache.shared.icon(forPath: item.url.path, pointSize: 64)
         display(icon)
         guard !item.isNavigableFolder, !item.isSymlink else { return nil }
         let pixels = Int(edge * scale)
@@ -262,7 +262,7 @@ private final class ThumbnailCell: NSCollectionViewItem {
             self?.updateSelection()
         }
         view = root
-        name.font = .systemFont(ofSize: 11, weight: .medium)
+        name.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .medium)
         name.alignment = .center
         name.lineBreakMode = .byTruncatingMiddle
         thumbnail.imageScaling = .scaleProportionallyUpOrDown

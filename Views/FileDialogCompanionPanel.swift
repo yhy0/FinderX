@@ -128,7 +128,7 @@ final class FileDialogCompanionPanel: NSPanel, NSTextFieldDelegate {
         iconView.heightAnchor.constraint(equalToConstant: 18).isActive = true
 
         pathField.placeholderString = L("输入或粘贴路径（支持 ~），回车直达…", "Type or paste path (~ supported), press Return…")
-        pathField.font = .systemFont(ofSize: 12.5)
+        pathField.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.body)
         pathField.controlSize = .regular
         pathField.bezelStyle = .roundedBezel
         pathField.focusRingType = .default
@@ -187,7 +187,7 @@ final class FileDialogCompanionPanel: NSPanel, NSTextFieldDelegate {
         row1.translatesAutoresizingMaskIntoConstraints = false
 
         // Row 2
-        openDirsHeaderLabel.font = .systemFont(ofSize: 11, weight: .semibold)
+        openDirsHeaderLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .semibold)
         openDirsHeaderLabel.textColor = .secondaryLabelColor
         openDirsHeaderLabel.setContentHuggingPriority(.required, for: .horizontal)
 
@@ -197,7 +197,7 @@ final class FileDialogCompanionPanel: NSPanel, NSTextFieldDelegate {
         openDirsStack.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
         emptyDirsLabel.stringValue = L("当前无已打开的 Finder X 目录（可使用收藏或输入路径）", "No open Finder X directories (use Favorites or type a path)")
-        emptyDirsLabel.font = .systemFont(ofSize: 11)
+        emptyDirsLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
         emptyDirsLabel.textColor = .tertiaryLabelColor
         emptyDirsLabel.isHidden = true
 
@@ -293,9 +293,8 @@ final class FileDialogCompanionPanel: NSPanel, NSTextFieldDelegate {
         let btn = NSButton(title: title, target: self, action: #selector(dirPillClicked(_:)))
         btn.bezelStyle = .rounded
         btn.controlSize = .small
-        btn.font = .systemFont(ofSize: 11, weight: .medium)
-        let icon = NSWorkspace.shared.icon(forFile: url.path)
-        icon.size = NSSize(width: 13, height: 13)
+        btn.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .medium)
+        let icon = FileIconCache.shared.icon(forPath: url.path, pointSize: 13)
         btn.image = icon
         btn.imagePosition = .imageLeading
         btn.lineBreakMode = .byTruncatingTail
@@ -381,8 +380,7 @@ final class FileDialogCompanionPanel: NSPanel, NSTextFieldDelegate {
             let item = NSMenuItem(title: title, action: #selector(menuPathSelected(_:)), keyEquivalent: "")
             item.target = self
             item.representedObject = url.path
-            let icon = NSWorkspace.shared.icon(forFile: url.path)
-            icon.size = NSSize(width: 15, height: 15)
+            let icon = FileIconCache.shared.icon(forPath: url.path, pointSize: 15)
             item.image = icon
             menu.addItem(item)
         }
@@ -401,8 +399,7 @@ final class FileDialogCompanionPanel: NSPanel, NSTextFieldDelegate {
                 let item = NSMenuItem(title: "\(fav.title)  (\(fav.url.path))", action: #selector(menuPathSelected(_:)), keyEquivalent: "")
                 item.target = self
                 item.representedObject = fav.url.path
-                let icon = NSWorkspace.shared.icon(forFile: fav.url.path)
-                icon.size = NSSize(width: 15, height: 15)
+                let icon = FileIconCache.shared.icon(forPath: fav.url.path, pointSize: 15)
                 item.image = icon
                 menu.addItem(item)
             }
@@ -423,8 +420,7 @@ final class FileDialogCompanionPanel: NSPanel, NSTextFieldDelegate {
                 let item = NSMenuItem(title: "\(name)  (\(path))", action: #selector(menuPathSelected(_:)), keyEquivalent: "")
                 item.target = self
                 item.representedObject = path
-                let icon = NSWorkspace.shared.icon(forFile: path)
-                icon.size = NSSize(width: 15, height: 15)
+                let icon = FileIconCache.shared.icon(forPath: path, pointSize: 15)
                 item.image = icon
                 menu.addItem(item)
             }

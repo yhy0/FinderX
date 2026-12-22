@@ -139,6 +139,54 @@ enum FinderMotion {
         layer.add(anim, forKey: "finderMotion.tapPop")
     }
 
+    /// Subtle spring hover-lift translation along Y for interactive Liquid Glass cards.
+    static func animateHoverLift(
+        _ view: NSView,
+        hovering: Bool,
+        offsetY: CGFloat = 2.0,
+        animated: Bool = true,
+        animationKey: String = "finderMotion.hoverLift"
+    ) {
+        view.wantsLayer = true
+        guard let layer = view.layer else { return }
+        let targetTransform = hovering ? CATransform3DMakeTranslation(0, offsetY, 0) : CATransform3DIdentity
+        if animated && !shouldReduceMotion {
+            let spring = makeSpring(
+                keyPath: "transform",
+                preset: .snappy,
+                from: layer.presentation()?.transform ?? layer.transform,
+                to: targetTransform
+            )
+            layer.add(spring, forKey: animationKey)
+        }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.transform = targetTransform
+        CATransaction.commit()
+    }
+
+    /// Subtle horizontal stretch / vertical squash morph for a gliding Liquid Glass pill indicator.
+    static func animateIndicatorSquashStretch(_ view: NSView) {
+        guard !shouldReduceMotion else { return }
+        view.wantsLayer = true
+        guard let layer = view.layer else { return }
+        let timing = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+
+        let stretchX = CAKeyframeAnimation(keyPath: "transform.scale.x")
+        stretchX.values = [1.0, 1.045, 0.992, 1.0]
+        stretchX.keyTimes = [0.0, 0.28, 0.70, 1.0]
+        stretchX.duration = 0.28
+        stretchX.timingFunction = timing
+        layer.add(stretchX, forKey: "finderMotion.pillStretchX")
+
+        let squashY = CAKeyframeAnimation(keyPath: "transform.scale.y")
+        squashY.values = [1.0, 0.955, 1.01, 1.0]
+        squashY.keyTimes = [0.0, 0.28, 0.70, 1.0]
+        squashY.duration = 0.28
+        squashY.timingFunction = timing
+        layer.add(squashY, forKey: "finderMotion.pillSquashY")
+    }
+
     /// Smooth spring FLIP transition for an indicator view moving from `oldFrame` to `newFrame`.
     static func animateIndicatorFrame(
         _ view: NSView,
@@ -516,7 +564,7 @@ final class SemanticAuraView: NSView {
     }
 
     private func applyStateVisuals(animated: Bool) {
-        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let isDark = isDarkAppearance
         let reduceMotion = FinderMotion.shouldReduceMotion
 
         let primaryColor: NSColor
@@ -771,7 +819,7 @@ final class CrystalProgressBarView: NSView {
     }
 
     private func updateColors() {
-        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let isDark = isDarkAppearance
         let base = tintColor ?? NSColor.controlAccentColor
 
         trackLayer.backgroundColor = (isDark
@@ -868,248 +916,6 @@ final class CrystalProgressBarView: NSView {
         sweep.repeatCount = .infinity
         sweep.timingFunction = CAMediaTimingFunction(controlPoints: 0.42, 0.0, 0.58, 1.0)
         indeterminateBand.add(sweep, forKey: "finderMotion.indeterminate")
-    }
-}
-
-// MARK: - LiquidVialGaugeView: Damped Settling Liquid Gauge (0% Idle CPU/GPU)
-
-final class LiquidVialGaugeView: NSView {
-    var accentColor: NSColor = .systemBlue {
-        didSet { updateColors() }
-    }
-
-    private var targetLevel: CGFloat = 0.0
-    private var displayedLevel: CGFloat = 0.0
-    private var velocity: CGFloat = 0.0
-    private var waveAmplitude: CGFloat = 0.0
-    private var wavePhase: CGFloat = 0.0
-    private var animationTimer: Timer?
-    private var windowObservers: [NSObjectProtocol] = []
-
-    private let vesselLayer = CALayer()
-    private let liquidClipLayer = CALayer()
-    private let liquidWaveLayer = CAShapeLayer()
-    private let meniscusLayer = CAShapeLayer()
-    private let glassHighlightLayer = CAGradientLayer()
-
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        setupLayers()
-    }
-
-    required init?(coder: NSCoder) {
-        super.init(coder: coder)
-        setupLayers()
-    }
-
-    deinit {
-        stopAnimationLoop()
-        detachWindowObservers()
-    }
-
-    private func setupLayers() {
-        wantsLayer = true
-        guard let root = layer else { return }
-        root.masksToBounds = false
-
-        vesselLayer.cornerCurve = .continuous
-        vesselLayer.masksToBounds = true
-        vesselLayer.borderWidth = 0.75
-
-        liquidClipLayer.masksToBounds = true
-        liquidWaveLayer.strokeColor = nil
-
-        meniscusLayer.fillColor = nil
-        meniscusLayer.lineWidth = 1.25
-        meniscusLayer.lineCap = .round
-
-        glassHighlightLayer.startPoint = CGPoint(x: 0.0, y: 0.5)
-        glassHighlightLayer.endPoint = CGPoint(x: 1.0, y: 0.5)
-        glassHighlightLayer.locations = [0.0, 0.28, 0.55, 1.0]
-
-        vesselLayer.addSublayer(liquidClipLayer)
-        liquidClipLayer.addSublayer(liquidWaveLayer)
-        liquidClipLayer.addSublayer(meniscusLayer)
-        vesselLayer.addSublayer(glassHighlightLayer)
-        root.addSublayer(vesselLayer)
-
-        updateColors()
-        rebuildWavePath()
-    }
-
-    func setLevel(_ level: Double, animated: Bool = true) {
-        let clamped = CGFloat(max(0.0, min(1.0, level)))
-        let delta = abs(clamped - targetLevel)
-        targetLevel = clamped
-
-        let isWindowVisible = window?.occlusionState.contains(.visible) == true
-        if !animated || FinderMotion.shouldReduceMotion || !isWindowVisible {
-            displayedLevel = clamped
-            velocity = 0
-            waveAmplitude = 0
-            stopAnimationLoop()
-            rebuildWavePath()
-            return
-        }
-
-        if delta >= 0.04 {
-            waveAmplitude = min(3.2, waveAmplitude + delta * 8.5)
-        }
-        if abs(targetLevel - displayedLevel) >= 0.004 || waveAmplitude >= 0.06 {
-            startAnimationLoopIfNeeded()
-        }
-    }
-
-    override func layout() {
-        super.layout()
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        vesselLayer.frame = bounds
-        vesselLayer.cornerRadius = min(bounds.width, bounds.height) * 0.36
-        liquidClipLayer.frame = vesselLayer.bounds.insetBy(dx: 1, dy: 1)
-        liquidClipLayer.cornerRadius = max(2, vesselLayer.cornerRadius - 1)
-        glassHighlightLayer.frame = vesselLayer.bounds
-        CATransaction.commit()
-        rebuildWavePath()
-    }
-
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        updateColors()
-    }
-
-    override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        detachWindowObservers()
-        guard let win = window else {
-            stopAnimationLoop()
-            return
-        }
-        let nc = NotificationCenter.default
-        windowObservers.append(nc.addObserver(forName: NSWindow.didChangeOcclusionStateNotification, object: win, queue: .main) { [weak self, weak win] _ in
-            guard let self, let win else { return }
-            if !win.occlusionState.contains(.visible) {
-                self.displayedLevel = self.targetLevel
-                self.velocity = 0
-                self.waveAmplitude = 0
-                self.stopAnimationLoop()
-                self.rebuildWavePath()
-            }
-        })
-        windowObservers.append(nc.addObserver(forName: NSWindow.willCloseNotification, object: win, queue: .main) { [weak self] _ in
-            self?.stopAnimationLoop()
-        })
-        if !win.occlusionState.contains(.visible) {
-            stopAnimationLoop()
-        }
-    }
-
-    private func detachWindowObservers() {
-        let nc = NotificationCenter.default
-        for obs in windowObservers {
-            nc.removeObserver(obs)
-        }
-        windowObservers.removeAll()
-    }
-
-    private func updateColors() {
-        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        vesselLayer.backgroundColor = (isDark
-            ? NSColor.white.withAlphaComponent(0.08)
-            : NSColor.black.withAlphaComponent(0.06)).cgColor
-        vesselLayer.borderColor = (isDark
-            ? NSColor.white.withAlphaComponent(0.18)
-            : NSColor.black.withAlphaComponent(0.12)).cgColor
-
-        liquidWaveLayer.fillColor = accentColor.withAlphaComponent(isDark ? 0.78 : 0.72).cgColor
-        meniscusLayer.strokeColor = NSColor.white.withAlphaComponent(isDark ? 0.65 : 0.78).cgColor
-
-        glassHighlightLayer.colors = [
-            NSColor.white.withAlphaComponent(isDark ? 0.22 : 0.45).cgColor,
-            NSColor.white.withAlphaComponent(isDark ? 0.06 : 0.14).cgColor,
-            NSColor.white.withAlphaComponent(0.0).cgColor,
-            NSColor.white.withAlphaComponent(isDark ? 0.10 : 0.22).cgColor
-        ]
-    }
-
-    private func startAnimationLoopIfNeeded() {
-        guard animationTimer == nil else { return }
-        let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
-            self?.stepPhysics(dt: 1.0 / 60.0)
-        }
-        RunLoop.main.add(timer, forMode: .common)
-        animationTimer = timer
-    }
-
-    private func stopAnimationLoop() {
-        animationTimer?.invalidate()
-        animationTimer = nil
-    }
-
-    private func isSettled() -> Bool {
-        abs(targetLevel - displayedLevel) < 0.002 && abs(velocity) < 0.002 && waveAmplitude < 0.06
-    }
-
-    private func stepPhysics(dt: CGFloat) {
-        let stiffness: CGFloat = 42.0
-        let damping: CGFloat = 9.5
-        let force = (targetLevel - displayedLevel) * stiffness
-        velocity = (velocity + force * dt) * max(0, 1.0 - damping * dt)
-        displayedLevel = max(0, min(1, displayedLevel + velocity * dt))
-
-        wavePhase += dt * 7.2
-        waveAmplitude *= pow(0.14, dt)
-
-        rebuildWavePath()
-
-        if isSettled() {
-            displayedLevel = targetLevel
-            velocity = 0
-            waveAmplitude = 0
-            rebuildWavePath()
-            stopAnimationLoop()
-        }
-    }
-
-    private func rebuildWavePath() {
-        let rect = liquidClipLayer.bounds
-        guard rect.width > 2, rect.height > 2 else { return }
-
-        let fillH = rect.height * displayedLevel
-        let liquidPath = CGMutablePath()
-        let meniscusPath = CGMutablePath()
-
-        if fillH <= 0.5 {
-            liquidWaveLayer.path = nil
-            meniscusLayer.path = nil
-            return
-        }
-
-        let steps = max(8, Int(rect.width / 2.5))
-        let baseY = min(rect.height - 1, max(1, fillH))
-
-        liquidPath.move(to: CGPoint(x: 0, y: 0))
-        for i in 0...steps {
-            let t = CGFloat(i) / CGFloat(steps)
-            let x = t * rect.width
-            let waveY = sin(t * .pi * 2.0 + wavePhase) * waveAmplitude
-            let y = min(rect.height, max(0, baseY + waveY))
-            if i == 0 {
-                liquidPath.addLine(to: CGPoint(x: x, y: y))
-                meniscusPath.move(to: CGPoint(x: x, y: y))
-            } else {
-                liquidPath.addLine(to: CGPoint(x: x, y: y))
-                meniscusPath.addLine(to: CGPoint(x: x, y: y))
-            }
-        }
-        liquidPath.addLine(to: CGPoint(x: rect.width, y: 0))
-        liquidPath.closeSubpath()
-
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        liquidWaveLayer.path = liquidPath
-        meniscusLayer.path = meniscusPath
-        CATransaction.commit()
     }
 }
 

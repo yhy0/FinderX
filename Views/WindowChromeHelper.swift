@@ -16,7 +16,7 @@ enum WindowChromeHelper {
     static func makeContentSplitItem(viewController: NSViewController, minimumThickness: CGFloat) -> NSSplitViewItem {
         let item = NSSplitViewItem(viewController: viewController)
         item.minimumThickness = minimumThickness
-        item.titlebarSeparatorStyle = .automatic
+        item.titlebarSeparatorStyle = .none
         if #available(macOS 26, *),
            item.responds(to: NSSelectorFromString("setAutomaticallyAdjustsSafeAreaInsets:")) {
             item.setValue(true, forKey: "automaticallyAdjustsSafeAreaInsets")
@@ -78,6 +78,68 @@ enum WindowChromeHelper {
                     pane.navigate(to: home)
                 }
             }
+        }
+    }
+
+    enum SharedToolbarAction {
+        case toggleSidebar
+        case newFolder
+        case copyPath
+        case trashSelected
+        case openTerminal
+        case openEditor
+        case spotlightSearch
+    }
+
+    /// Single source of truth for toolbar button labels, tooltips, and SF Symbols
+    /// shared across `MainWindowController` and `SinglePaneWindowController`.
+    static func makeSharedButtonItem(
+        _ kind: SharedToolbarAction,
+        id: NSToolbarItem.Identifier,
+        target: AnyObject,
+        action: Selector
+    ) -> NSToolbarItem {
+        switch kind {
+        case .toggleSidebar:
+            return makeButtonToolbarItem(
+                id: id, label: L("侧边栏", "Sidebar"), toolTip: L("显示/隐藏侧边栏", "Show/Hide Sidebar"),
+                symbol: "sidebar.left", target: target, action: action, isNavigational: true
+            )
+        case .newFolder:
+            return makeButtonToolbarItem(
+                id: id, label: L("新建", "New Folder"), toolTip: L("新建文件夹 (⇧⌘N)", "New Folder (⇧⌘N)"),
+                symbol: "folder.badge.plus", target: target, action: action
+            )
+        case .copyPath:
+            return makeButtonToolbarItem(
+                id: id, label: L("复制路径", "Copy Path"),
+                toolTip: L("复制选中项或当前目录路径 (⌥⌘C)", "Copy Selected or Current Path (⌥⌘C)"),
+                symbol: "link", target: target, action: action
+            )
+        case .trashSelected:
+            return makeButtonToolbarItem(
+                id: id, label: L("废纸篓", "Trash"),
+                toolTip: L("将选中项移到废纸篓 (⌘⌫)", "Move Selected to Trash (⌘⌫)"),
+                symbol: "trash", target: target, action: action
+            )
+        case .openTerminal:
+            return makeButtonToolbarItem(
+                id: id, label: L("终端", "Terminal"),
+                toolTip: L("在终端中打开当前目录 (⌃⌘T)", "Open in Terminal (⌃⌘T)"),
+                symbol: "terminal", target: target, action: action
+            )
+        case .openEditor:
+            return makeButtonToolbarItem(
+                id: id, label: L("在编辑器打开", "Open in Editor"),
+                toolTip: L("在编辑器中打开选中项或当前目录 (⌥⌘E)", "Open in Editor (⌥⌘E)"),
+                symbol: "square.and.pencil", target: target, action: action
+            )
+        case .spotlightSearch:
+            return makeButtonToolbarItem(
+                id: id, label: L("搜索", "Search"),
+                toolTip: L("全局快速搜索 (⌘K)", "Quick Search (⌘K)"),
+                symbol: "magnifyingglass", target: target, action: action
+            )
         }
     }
 

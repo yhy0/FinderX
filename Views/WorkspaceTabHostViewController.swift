@@ -70,7 +70,7 @@ private final class WorkspaceTabPillView: NSView, NSTextFieldDelegate {
         self.canClose = canClose
         super.init(frame: .zero)
         wantsLayer = true
-        layer?.cornerRadius = 8
+        layer?.cornerRadius = LiquidGlassTokens.Radius.small
         layer?.cornerCurve = .continuous
         layer?.borderWidth = 0.85
         translatesAutoresizingMaskIntoConstraints = false
@@ -249,15 +249,7 @@ private final class WorkspaceTabPillView: NSView, NSTextFieldDelegate {
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
-        if let existing = trackingRef { removeTrackingArea(existing) }
-        let area = NSTrackingArea(
-            rect: bounds,
-            options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
-            owner: self,
-            userInfo: nil
-        )
-        addTrackingArea(area)
-        trackingRef = area
+        refreshTrackingArea(&trackingRef)
     }
 
     override func mouseEntered(with event: NSEvent) { isHovered = true }
@@ -270,7 +262,7 @@ private final class WorkspaceTabPillView: NSView, NSTextFieldDelegate {
 
     private func updateColors(animated: Bool) {
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            let isDark = isDarkAppearance
             let tagColor = colorTag.nsColor
             let bg: CGColor
             let border: CGColor
@@ -375,7 +367,7 @@ final class WorkspaceTabHostViewController: NSViewController {
             }
             switch kind {
             case .space:
-                return "Finder X"
+                return L("工具中心", "Tools")
             case .workspace:
                 return defaultNumber <= 1
                     ? L("工作区", "Workspace")
@@ -509,6 +501,7 @@ final class WorkspaceTabHostViewController: NSViewController {
     private let tabStripScroll = NSScrollView()
     private let tabStripContent = NSView()
     private let activeIndicator = NSView()
+    private var activeIndicatorGlass: NSView?
     private let activeIndicatorSpecular = CAGradientLayer()
     private let tabStack = NSStackView()
     private let trailingControls = NSStackView()
@@ -1376,7 +1369,7 @@ final class WorkspaceTabHostViewController: NSViewController {
         menu.addItem(newDiff)
 
         if spaceTabVC == nil {
-            let openSpace = NSMenuItem(title: L("打开「Finder X」标签页", "Open “Finder X” Tab"), action: #selector(menuOpenSpaceTabAction), keyEquivalent: "")
+            let openSpace = NSMenuItem(title: L("打开「工具中心」标签页", "Open “Tools” Tab"), action: #selector(menuOpenSpaceTabAction), keyEquivalent: "")
             openSpace.target = self
             openSpace.image = NSImage(systemSymbolName: "sparkles", accessibilityDescription: nil)
             menu.addItem(openSpace)
@@ -1475,15 +1468,23 @@ final class WorkspaceTabHostViewController: NSViewController {
         attachTabViewIfNeeded(activeEntry)
 
         activeIndicator.wantsLayer = true
-        activeIndicator.layer?.cornerRadius = 8
+        activeIndicator.layer?.cornerRadius = LiquidGlassTokens.Radius.small
         activeIndicator.layer?.cornerCurve = .continuous
-        activeIndicator.layer?.borderWidth = 0.85
-        activeIndicator.layer?.masksToBounds = false
+        activeIndicator.layer?.borderWidth = 1.0
+        activeIndicator.layer?.masksToBounds = true
         activeIndicator.frame = .zero
-        activeIndicatorSpecular.startPoint = CGPoint(x: 0, y: 0.5)
-        activeIndicatorSpecular.endPoint = CGPoint(x: 1, y: 0.5)
-        activeIndicatorSpecular.locations = [0.0, 0.2, 0.8, 1.0]
-        activeIndicator.layer?.addSublayer(activeIndicatorSpecular)
+        activeIndicatorSpecular.isHidden = true
+        if let glass = GlassSurfaceView.makeNativeEffect(cornerRadius: LiquidGlassTokens.Radius.small, usesClearStyle: false) {
+            glass.translatesAutoresizingMaskIntoConstraints = false
+            activeIndicator.addSubview(glass)
+            NSLayoutConstraint.activate([
+                glass.topAnchor.constraint(equalTo: activeIndicator.topAnchor),
+                glass.bottomAnchor.constraint(equalTo: activeIndicator.bottomAnchor),
+                glass.leadingAnchor.constraint(equalTo: activeIndicator.leadingAnchor),
+                glass.trailingAnchor.constraint(equalTo: activeIndicator.trailingAnchor)
+            ])
+            activeIndicatorGlass = glass
+        }
 
         tabStack.orientation = .horizontal
         tabStack.alignment = .centerY
@@ -1580,22 +1581,23 @@ final class WorkspaceTabHostViewController: NSViewController {
     }
 
     private func updateIndicatorAppearance() {
+        let useNativeGlass = (AppSettings.shared.backgroundMaterial == .liquidGlass) && (activeIndicatorGlass != nil)
+        activeIndicatorGlass?.isHidden = !useNativeGlass
         view.effectiveAppearance.performAsCurrentDrawingAppearance {
-            let isDark = view.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            let isDark = view.isDarkAppearance
             let tint = activeEntry.colorTag.nsColor ?? .controlAccentColor
-            activeIndicator.layer?.backgroundColor = tint.withAlphaComponent(isDark ? 0.26 : 0.15).cgColor
-            activeIndicator.layer?.borderColor = tint.withAlphaComponent(isDark ? 0.54 : 0.34).cgColor
-            activeIndicator.layer?.shadowColor = NSColor.black.cgColor
-            activeIndicator.layer?.shadowOpacity = isDark ? 0.22 : 0.08
-            activeIndicator.layer?.shadowRadius = 4
-            activeIndicator.layer?.shadowOffset = CGSize(width: 0, height: -1)
-
-            let specClear = NSColor.white.withAlphaComponent(0).cgColor
-            let specMid = NSColor.white.withAlphaComponent(isDark ? 0.36 : 0.65).cgColor
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            activeIndicatorSpecular.colors = [specClear, specMid, specMid, specClear]
-            CATransaction.commit()
+            if useNativeGlass, let glass = activeIndicatorGlass {
+                if glass.responds(to: NSSelectorFromString("setTintColor:")) {
+                    glass.setValue(tint.withAlphaComponent(isDark ? 0.28 : 0.18), forKey: "tintColor")
+                }
+                activeIndicator.layer?.backgroundColor = NSColor.clear.cgColor
+                activeIndicator.layer?.borderWidth = 0
+            } else {
+                activeIndicator.layer?.backgroundColor = tint.withAlphaComponent(isDark ? 0.24 : 0.14).cgColor
+                activeIndicator.layer?.borderWidth = 1.0
+                activeIndicator.layer?.borderColor = tint.withAlphaComponent(isDark ? 0.45 : 0.30).cgColor
+            }
+            activeIndicator.layer?.shadowOpacity = 0
         }
     }
 

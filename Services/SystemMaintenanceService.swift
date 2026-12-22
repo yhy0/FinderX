@@ -243,7 +243,11 @@ enum SystemMaintenanceService {
             )
 
         case .refreshIconAndFontCache:
-            let cmd = "rm -rf /Library/Caches/com.apple.iconservices.store && /usr/bin/atsutil databases -remove"
+            let cmd = """
+            rm -rf /Library/Caches/com.apple.iconservices.store
+            [ -x /usr/bin/atsutil ] && /usr/bin/atsutil databases -remove || true
+            /usr/bin/killall -HUP iconservicesagent 2>/dev/null || true
+            """
             let r = runAdminShell(cmd)
             return MaintenanceTaskResult(
                 task: task,

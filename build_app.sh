@@ -14,6 +14,21 @@ EXACT_TAG="$(git -C "$PROJECT_DIR" describe --tags --exact-match --match 'v[0-9]
 APP_VERSION="${APP_VERSION:-${EXACT_TAG#v}}"
 APP_VERSION="${APP_VERSION:-0.6.8}"
 UNIVERSAL="${UNIVERSAL:-0}"
+FAST="${FAST:-0}"
+for arg in "$@"; do
+    case "$arg" in
+        --fast) FAST=1 ;;
+        --help|-h)
+            echo "Usage: ./build_app.sh [--fast]"
+            echo "  --fast  Incremental debug build via 'swift build'; reuses existing extensions, helper, and icon."
+            exit 0
+            ;;
+        *)
+            echo "Unknown option: $arg" >&2
+            exit 1
+            ;;
+    esac
+done
 ICON_SRC="$PROJECT_DIR/Resources/AppIcon.png"
 QL_NAME="FinderXQuickLookPreview"
 QL_SOURCE="$PROJECT_DIR/Extensions/QuickLookPreview"
@@ -35,135 +50,175 @@ mkdir -p "$STAGE_BUNDLE/Contents/Resources"
 cp -R "$PROJECT_DIR/Resources/CodeHighlight" "$PROJECT_DIR/Resources/Markdown" "$STAGE_BUNDLE/Contents/Resources/"
 cp -R "$PROJECT_DIR/Resources/zh_CN.lproj" "$STAGE_BUNDLE/Contents/Resources/"
 
-prepare_extension() {
-    local bundle="$1"
-    local source="$2"
-    mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
-    cp -R "$PROJECT_DIR/Resources/CodeHighlight" "$bundle/Contents/Resources/"
-    cp "$source/Info.plist" "$bundle/Contents/Info.plist"
-    /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $APP_VERSION" "$bundle/Contents/Info.plist"
-    /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $APP_VERSION" "$bundle/Contents/Info.plist"
-}
-
-prepare_extension "$QL_BUNDLE" "$QL_SOURCE"
-prepare_extension "$MD_BUNDLE" "$MD_SOURCE"
-cp -R "$PROJECT_DIR/Resources/Markdown" "$MD_BUNDLE/Contents/Resources/"
-mkdir -p "$FS_BUNDLE/Contents/MacOS"
-cp "$FS_SOURCE/Info.plist" "$FS_BUNDLE/Contents/Info.plist"
-/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $APP_VERSION" "$FS_BUNDLE/Contents/Info.plist"
-/usr/libexec/PlistBuddy -c "Set :CFBundleVersion $APP_VERSION" "$FS_BUNDLE/Contents/Info.plist"
-mkdir -p "$SAVER_BUNDLE/Contents/MacOS"
-cp "$SAVER_SOURCE/Info.plist" "$SAVER_BUNDLE/Contents/Info.plist"
-/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $APP_VERSION" "$SAVER_BUNDLE/Contents/Info.plist"
-/usr/libexec/PlistBuddy -c "Set :CFBundleVersion $APP_VERSION" "$SAVER_BUNDLE/Contents/Info.plist"
-
-SWIFT_FILES=()
-while IFS= read -r file; do
-    SWIFT_FILES+=("$file")
-done < <(find "$PROJECT_DIR" -maxdepth 3 -name "*.swift" -not -path "*/.build/*" -not -path "*/Tests/*" -not -path "$PROJECT_DIR/Extensions/*" -not -name "Package.swift" | sort)
-
-compile_arch() {
-    local target_arch="$1"
-    local output_bin="$2"
-    shift 2
-    mkdir -p "$(dirname "$output_bin")"
-    swiftc \
-        -O \
-        -swift-version 5 \
-        -target "${target_arch}-apple-macosx13.0" \
-        -sdk "$SDK_PATH" \
-        -Xlinker -dead_strip \
-        -framework AppKit \
-        -framework ImageIO \
-        -framework QuickLookUI \
-        -framework QuickLookThumbnailing \
-        -framework JavaScriptCore \
-        -framework UniformTypeIdentifiers \
-        -o "$output_bin" \
-        "$@"
-    strip -x "$output_bin"
-}
-
-compile_binary() {
-    local output_bin="$1"
-    shift
-    if [[ "$UNIVERSAL" == "1" ]]; then
-        local name="${output_bin##*/}"
-        compile_arch arm64 "$TMP_DIR/$name-arm64" "$@"
-        compile_arch x86_64 "$TMP_DIR/$name-x86_64" "$@"
-        mkdir -p "$(dirname "$output_bin")"
-        lipo -create "$TMP_DIR/$name-arm64" "$TMP_DIR/$name-x86_64" -output "$output_bin"
-    else
-        compile_arch "$ARCH" "$output_bin" "$@"
-    fi
-}
-
-EXTENSION_ARGS=(
-    -parse-as-library
-    -application-extension
-    -Xlinker -e -Xlinker _NSExtensionMain
-    "$PROJECT_DIR/Services/CodeHighlighter.swift"
-)
-
-if [[ "$UNIVERSAL" == "1" ]]; then
-    echo "Building $DISPLAY_NAME v${APP_VERSION} (universal arm64 + x86_64)..."
-    TMP_DIR="$STAGE_ROOT/slices"
-    mkdir -p "$TMP_DIR"
-else
-    echo "Building $DISPLAY_NAME v${APP_VERSION} (native $ARCH release)..."
-fi
-
-compile_binary "$STAGE_BUNDLE/Contents/MacOS/$EXEC_NAME" -framework WebKit -framework Security -framework ServiceManagement -framework FinderSync -framework IOKit -framework CoreAudio -framework AudioToolbox -I "$PROJECT_DIR/CArchive" -I "$PROJECT_DIR/CNVMeSMART" -larchive -lsqlite3 "${SWIFT_FILES[@]}"
-mkdir -p "$STAGE_BUNDLE/Contents/Helpers"
-if [[ "$UNIVERSAL" == "1" ]]; then
-    clang -O2 -Wl,-dead_strip -arch arm64 -mmacosx-version-min=13.0 -isysroot "$SDK_PATH" -framework CoreFoundation -framework IOKit -I "$PROJECT_DIR/CNVMeSMART" "$PROJECT_DIR/CNVMeSMART/fan_helper.c" -o "$TMP_DIR/FinderXFanHelper-arm64"
-    clang -O2 -Wl,-dead_strip -arch x86_64 -mmacosx-version-min=13.0 -isysroot "$SDK_PATH" -framework CoreFoundation -framework IOKit -I "$PROJECT_DIR/CNVMeSMART" "$PROJECT_DIR/CNVMeSMART/fan_helper.c" -o "$TMP_DIR/FinderXFanHelper-x86_64"
-    strip -x "$TMP_DIR/FinderXFanHelper-arm64" "$TMP_DIR/FinderXFanHelper-x86_64"
-    lipo -create "$TMP_DIR/FinderXFanHelper-arm64" "$TMP_DIR/FinderXFanHelper-x86_64" -output "$STAGE_BUNDLE/Contents/Helpers/FinderXFanHelper"
-else
-    clang -O2 -Wl,-dead_strip -arch "$ARCH" -mmacosx-version-min=13.0 -isysroot "$SDK_PATH" -framework CoreFoundation -framework IOKit -I "$PROJECT_DIR/CNVMeSMART" "$PROJECT_DIR/CNVMeSMART/fan_helper.c" -o "$STAGE_BUNDLE/Contents/Helpers/FinderXFanHelper"
-    strip -x "$STAGE_BUNDLE/Contents/Helpers/FinderXFanHelper"
-fi
-compile_binary "$QL_BUNDLE/Contents/MacOS/$QL_NAME" -module-name "$QL_NAME" "${EXTENSION_ARGS[@]}" \
-    "$PROJECT_DIR/Services/JSONLPreview.swift" "$PROJECT_DIR/Views/CodePreviewText.swift" "$QL_SOURCE/PreviewViewController.swift"
-compile_binary "$MD_BUNDLE/Contents/MacOS/$MD_NAME" -module-name "$MD_NAME" "${EXTENSION_ARGS[@]}" \
-    "$PROJECT_DIR/Services/MarkdownPreview.swift" "$MD_SOURCE/PreviewProvider.swift"
-compile_binary "$FS_BUNDLE/Contents/MacOS/$FS_NAME" -module-name "$FS_NAME" \
-    -parse-as-library -application-extension -Xlinker -e -Xlinker _NSExtensionMain \
-    -framework FinderSync "$FS_SOURCE/FinderSync.swift"
-compile_binary "$SAVER_BUNDLE/Contents/MacOS/$SAVER_NAME" -module-name FinderXPetWorldSaver \
-    -parse-as-library -DPET_WORLD_SCREENSAVER -Xlinker -bundle \
-    -framework ScreenSaver -framework QuartzCore \
-    "$SAVER_SOURCE/PetWorldScreenSaverView.swift" \
-    "$PROJECT_DIR/Views/DesktopWidgets/PixelPetSprites.swift" \
-    "$PROJECT_DIR/Views/DesktopWidgets/PixelPetProceduralAnimals.swift" \
-    "$PROJECT_DIR/Views/DesktopWidgets/StorybookPetRenderer.swift" \
-    "$PROJECT_DIR/Views/DesktopWidgets/StorybookZodiacAnimals.swift" \
-    "$PROJECT_DIR/Views/DesktopWidgets/StorybookZodiacVFX.swift" \
-    "$PROJECT_DIR/Views/DesktopWidgets/PixelPetWorldWindow.swift"
-
-# Generate multi-resolution macOS .icns from Resources/AppIcon.png if present
 ICON_PLIST_ENTRY=""
-if [[ -f "$ICON_SRC" ]]; then
-    echo "Generating AppIcon.icns..."
-    ICONSET_ROOT="$(mktemp -d)"
-    ICONSET_DIR="$ICONSET_ROOT/AppIcon.iconset"
-    mkdir -p "$ICONSET_DIR"
-    for sz in 16 32 128 256 512; do
-        sips -s format png -z "$sz" "$sz" "$ICON_SRC" --out "$ICONSET_DIR/icon_${sz}x${sz}.png" >/dev/null
-        sz2=$((sz * 2))
-        sips -s format png -z "$sz2" "$sz2" "$ICON_SRC" --out "$ICONSET_DIR/icon_${sz}x${sz}@2x.png" >/dev/null
-    done
-    if iconutil -c icns "$ICONSET_DIR" -o "$STAGE_BUNDLE/Contents/Resources/AppIcon.icns" 2>/dev/null; then
+if [[ "$FAST" == "1" ]]; then
+    if [[ "$UNIVERSAL" == "1" ]]; then
+        echo "Note: --fast builds native $ARCH debug only (ignoring UNIVERSAL=1)."
+    fi
+    echo "Building $DISPLAY_NAME v${APP_VERSION} (fast incremental $ARCH debug)..."
+    swift build -c debug --product "$EXEC_NAME"
+    BIN_PATH="$(swift build -c debug --show-bin-path)"
+    cp "$BIN_PATH/$EXEC_NAME" "$STAGE_BUNDLE/Contents/MacOS/$EXEC_NAME"
+    if [[ -d "$BIN_PATH/FinderX_FinderX.bundle" ]]; then
+        cp -R "$BIN_PATH/FinderX_FinderX.bundle" "$STAGE_BUNDLE/Contents/Resources/"
+    fi
+
+    # Reuse existing helper if available; otherwise compile the tiny C helper (~0.1s)
+    if [[ -f "$APP_BUNDLE/Contents/Helpers/FinderXFanHelper" ]]; then
+        cp -a "$APP_BUNDLE/Contents/Helpers" "$STAGE_BUNDLE/Contents/"
+    else
+        mkdir -p "$STAGE_BUNDLE/Contents/Helpers"
+        clang -O0 -arch "$ARCH" -mmacosx-version-min=13.0 -isysroot "$SDK_PATH" -framework CoreFoundation -framework IOKit -I "$PROJECT_DIR/CNVMeSMART" "$PROJECT_DIR/CNVMeSMART/fan_helper.c" -o "$STAGE_BUNDLE/Contents/Helpers/FinderXFanHelper"
+    fi
+
+    # Reuse existing extensions/screensaver if present; otherwise skip in --fast mode
+    if [[ -d "$APP_BUNDLE/Contents/PlugIns" ]]; then
+        cp -a "$APP_BUNDLE/Contents/PlugIns" "$STAGE_BUNDLE/Contents/"
+    fi
+    if [[ -d "$APP_BUNDLE/Contents/Resources/$SAVER_NAME.saver" ]]; then
+        cp -a "$APP_BUNDLE/Contents/Resources/$SAVER_NAME.saver" "$STAGE_BUNDLE/Contents/Resources/"
+    fi
+
+    # Reuse existing icon if present; otherwise copy PNG directly (no sips/iconutil overhead)
+    if [[ -f "$APP_BUNDLE/Contents/Resources/AppIcon.icns" ]]; then
+        cp -a "$APP_BUNDLE/Contents/Resources/AppIcon.icns" "$STAGE_BUNDLE/Contents/Resources/"
         ICON_PLIST_ENTRY="    <key>CFBundleIconFile</key>
     <string>AppIcon</string>"
-    else
-        # Fallback: copy PNG directly as AppIcon.png (macOS 11+ supports PNG icon in Info.plist)
+    elif [[ -f "$ICON_SRC" ]]; then
         cp "$ICON_SRC" "$STAGE_BUNDLE/Contents/Resources/AppIcon.png"
         ICON_PLIST_ENTRY="    <key>CFBundleIconFile</key>
     <string>AppIcon.png</string>"
     fi
-    rm -rf "$ICONSET_ROOT"
+else
+    prepare_extension() {
+        local bundle="$1"
+        local source="$2"
+        mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
+        cp -R "$PROJECT_DIR/Resources/CodeHighlight" "$bundle/Contents/Resources/"
+        cp "$source/Info.plist" "$bundle/Contents/Info.plist"
+        /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $APP_VERSION" "$bundle/Contents/Info.plist"
+        /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $APP_VERSION" "$bundle/Contents/Info.plist"
+    }
+
+    prepare_extension "$QL_BUNDLE" "$QL_SOURCE"
+    prepare_extension "$MD_BUNDLE" "$MD_SOURCE"
+    cp -R "$PROJECT_DIR/Resources/Markdown" "$MD_BUNDLE/Contents/Resources/"
+    mkdir -p "$FS_BUNDLE/Contents/MacOS"
+    cp "$FS_SOURCE/Info.plist" "$FS_BUNDLE/Contents/Info.plist"
+    /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $APP_VERSION" "$FS_BUNDLE/Contents/Info.plist"
+    /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $APP_VERSION" "$FS_BUNDLE/Contents/Info.plist"
+    mkdir -p "$SAVER_BUNDLE/Contents/MacOS"
+    cp "$SAVER_SOURCE/Info.plist" "$SAVER_BUNDLE/Contents/Info.plist"
+    /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $APP_VERSION" "$SAVER_BUNDLE/Contents/Info.plist"
+    /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $APP_VERSION" "$SAVER_BUNDLE/Contents/Info.plist"
+
+    SWIFT_FILES=()
+    while IFS= read -r file; do
+        SWIFT_FILES+=("$file")
+    done < <(find "$PROJECT_DIR" -maxdepth 3 -name "*.swift" -not -path "*/.build/*" -not -path "*/Tests/*" -not -path "$PROJECT_DIR/Extensions/*" -not -name "Package.swift" | sort)
+
+    compile_arch() {
+        local target_arch="$1"
+        local output_bin="$2"
+        shift 2
+        mkdir -p "$(dirname "$output_bin")"
+        swiftc \
+            -O \
+            -swift-version 5 \
+            -target "${target_arch}-apple-macosx13.0" \
+            -sdk "$SDK_PATH" \
+            -Xlinker -dead_strip \
+            -framework AppKit \
+            -framework ImageIO \
+            -framework QuickLookUI \
+            -framework QuickLookThumbnailing \
+            -framework JavaScriptCore \
+            -framework UniformTypeIdentifiers \
+            -o "$output_bin" \
+            "$@"
+        strip -x "$output_bin"
+    }
+
+    compile_binary() {
+        local output_bin="$1"
+        shift
+        if [[ "$UNIVERSAL" == "1" ]]; then
+            local name="${output_bin##*/}"
+            compile_arch arm64 "$TMP_DIR/$name-arm64" "$@"
+            compile_arch x86_64 "$TMP_DIR/$name-x86_64" "$@"
+            mkdir -p "$(dirname "$output_bin")"
+            lipo -create "$TMP_DIR/$name-arm64" "$TMP_DIR/$name-x86_64" -output "$output_bin"
+        else
+            compile_arch "$ARCH" "$output_bin" "$@"
+        fi
+    }
+
+    EXTENSION_ARGS=(
+        -parse-as-library
+        -application-extension
+        -Xlinker -e -Xlinker _NSExtensionMain
+        "$PROJECT_DIR/Services/CodeHighlighter.swift"
+    )
+
+    if [[ "$UNIVERSAL" == "1" ]]; then
+        echo "Building $DISPLAY_NAME v${APP_VERSION} (universal arm64 + x86_64)..."
+        TMP_DIR="$STAGE_ROOT/slices"
+        mkdir -p "$TMP_DIR"
+    else
+        echo "Building $DISPLAY_NAME v${APP_VERSION} (native $ARCH release)..."
+    fi
+
+    compile_binary "$STAGE_BUNDLE/Contents/MacOS/$EXEC_NAME" -framework WebKit -framework Security -framework ServiceManagement -framework FinderSync -framework IOKit -framework CoreAudio -framework AudioToolbox -I "$PROJECT_DIR/CArchive" -I "$PROJECT_DIR/CNVMeSMART" -larchive -lsqlite3 "${SWIFT_FILES[@]}"
+    mkdir -p "$STAGE_BUNDLE/Contents/Helpers"
+    if [[ "$UNIVERSAL" == "1" ]]; then
+        clang -O2 -Wl,-dead_strip -arch arm64 -mmacosx-version-min=13.0 -isysroot "$SDK_PATH" -framework CoreFoundation -framework IOKit -I "$PROJECT_DIR/CNVMeSMART" "$PROJECT_DIR/CNVMeSMART/fan_helper.c" -o "$TMP_DIR/FinderXFanHelper-arm64"
+        clang -O2 -Wl,-dead_strip -arch x86_64 -mmacosx-version-min=13.0 -isysroot "$SDK_PATH" -framework CoreFoundation -framework IOKit -I "$PROJECT_DIR/CNVMeSMART" "$PROJECT_DIR/CNVMeSMART/fan_helper.c" -o "$TMP_DIR/FinderXFanHelper-x86_64"
+        strip -x "$TMP_DIR/FinderXFanHelper-arm64" "$TMP_DIR/FinderXFanHelper-x86_64"
+        lipo -create "$TMP_DIR/FinderXFanHelper-arm64" "$TMP_DIR/FinderXFanHelper-x86_64" -output "$STAGE_BUNDLE/Contents/Helpers/FinderXFanHelper"
+    else
+        clang -O2 -Wl,-dead_strip -arch "$ARCH" -mmacosx-version-min=13.0 -isysroot "$SDK_PATH" -framework CoreFoundation -framework IOKit -I "$PROJECT_DIR/CNVMeSMART" "$PROJECT_DIR/CNVMeSMART/fan_helper.c" -o "$STAGE_BUNDLE/Contents/Helpers/FinderXFanHelper"
+        strip -x "$STAGE_BUNDLE/Contents/Helpers/FinderXFanHelper"
+    fi
+    compile_binary "$QL_BUNDLE/Contents/MacOS/$QL_NAME" -module-name "$QL_NAME" "${EXTENSION_ARGS[@]}" \
+        "$PROJECT_DIR/Services/JSONLPreview.swift" "$PROJECT_DIR/Views/CodePreviewText.swift" "$QL_SOURCE/PreviewViewController.swift"
+    compile_binary "$MD_BUNDLE/Contents/MacOS/$MD_NAME" -module-name "$MD_NAME" "${EXTENSION_ARGS[@]}" \
+        "$PROJECT_DIR/Services/MarkdownPreview.swift" "$MD_SOURCE/PreviewProvider.swift"
+    compile_binary "$FS_BUNDLE/Contents/MacOS/$FS_NAME" -module-name "$FS_NAME" \
+        -parse-as-library -application-extension -Xlinker -e -Xlinker _NSExtensionMain \
+        -framework FinderSync "$FS_SOURCE/FinderSync.swift"
+    compile_binary "$SAVER_BUNDLE/Contents/MacOS/$SAVER_NAME" -module-name FinderXPetWorldSaver \
+        -parse-as-library -DPET_WORLD_SCREENSAVER -Xlinker -bundle \
+        -framework ScreenSaver -framework QuartzCore \
+        "$SAVER_SOURCE/PetWorldScreenSaverView.swift" \
+        "$PROJECT_DIR/Views/DesktopWidgets/PixelPetSprites.swift" \
+        "$PROJECT_DIR/Views/DesktopWidgets/PixelPetProceduralAnimals.swift" \
+        "$PROJECT_DIR/Views/DesktopWidgets/StorybookPetRenderer.swift" \
+        "$PROJECT_DIR/Views/DesktopWidgets/StorybookZodiacAnimals.swift" \
+        "$PROJECT_DIR/Views/DesktopWidgets/StorybookZodiacVFX.swift" \
+        "$PROJECT_DIR/Views/DesktopWidgets/PixelPetWorldWindow.swift"
+
+    # Generate multi-resolution macOS .icns from Resources/AppIcon.png if present
+    if [[ -f "$ICON_SRC" ]]; then
+        echo "Generating AppIcon.icns..."
+        ICONSET_ROOT="$(mktemp -d)"
+        ICONSET_DIR="$ICONSET_ROOT/AppIcon.iconset"
+        mkdir -p "$ICONSET_DIR"
+        for sz in 16 32 128 256 512; do
+            sips -s format png -z "$sz" "$sz" "$ICON_SRC" --out "$ICONSET_DIR/icon_${sz}x${sz}.png" >/dev/null
+            sz2=$((sz * 2))
+            sips -s format png -z "$sz2" "$sz2" "$ICON_SRC" --out "$ICONSET_DIR/icon_${sz}x${sz}@2x.png" >/dev/null
+        done
+        if iconutil -c icns "$ICONSET_DIR" -o "$STAGE_BUNDLE/Contents/Resources/AppIcon.icns" 2>/dev/null; then
+            ICON_PLIST_ENTRY="    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>"
+        else
+            # Fallback: copy PNG directly as AppIcon.png (macOS 11+ supports PNG icon in Info.plist)
+            cp "$ICON_SRC" "$STAGE_BUNDLE/Contents/Resources/AppIcon.png"
+            ICON_PLIST_ENTRY="    <key>CFBundleIconFile</key>
+    <string>AppIcon.png</string>"
+        fi
+        rm -rf "$ICONSET_ROOT"
+    fi
 fi
 
 cat > "$STAGE_BUNDLE/Contents/Info.plist" << EOF
@@ -308,13 +363,18 @@ if [[ "$SIGNING_IDENTITY" != "-" ]]; then
         SIGNING_OPTIONS+=(--timestamp)
     fi
 fi
-codesign "${SIGNING_OPTIONS[@]}" "$STAGE_BUNDLE/Contents/Helpers/FinderXFanHelper"
-codesign "${SIGNING_OPTIONS[@]}" --entitlements "$QL_SOURCE/Preview.entitlements" "$QL_BUNDLE"
-codesign "${SIGNING_OPTIONS[@]}" --entitlements "$QL_SOURCE/Preview.entitlements" "$MD_BUNDLE"
-codesign "${SIGNING_OPTIONS[@]}" --entitlements "$FS_SOURCE/FinderSync.entitlements" "$FS_BUNDLE"
-codesign "${SIGNING_OPTIONS[@]}" "$SAVER_BUNDLE"
-codesign "${SIGNING_OPTIONS[@]}" --entitlements "$PROJECT_DIR/Resources/FinderX.entitlements" "$STAGE_BUNDLE"
-codesign --verify --deep --strict "$STAGE_BUNDLE"
+if [[ "$FAST" != "1" ]]; then
+    codesign "${SIGNING_OPTIONS[@]}" "$STAGE_BUNDLE/Contents/Helpers/FinderXFanHelper"
+    codesign "${SIGNING_OPTIONS[@]}" --entitlements "$QL_SOURCE/Preview.entitlements" "$QL_BUNDLE"
+    codesign "${SIGNING_OPTIONS[@]}" --entitlements "$QL_SOURCE/Preview.entitlements" "$MD_BUNDLE"
+    codesign "${SIGNING_OPTIONS[@]}" --entitlements "$FS_SOURCE/FinderSync.entitlements" "$FS_BUNDLE"
+    codesign "${SIGNING_OPTIONS[@]}" "$SAVER_BUNDLE"
+    codesign "${SIGNING_OPTIONS[@]}" --entitlements "$PROJECT_DIR/Resources/FinderX.entitlements" "$STAGE_BUNDLE"
+    codesign --verify --deep --strict "$STAGE_BUNDLE"
+else
+    codesign "${SIGNING_OPTIONS[@]}" "$STAGE_BUNDLE/Contents/Helpers/FinderXFanHelper"
+    codesign "${SIGNING_OPTIONS[@]}" --entitlements "$PROJECT_DIR/Resources/FinderX.entitlements" "$STAGE_BUNDLE"
+fi
 
 rm -rf "$APP_BUNDLE"
 mv "$STAGE_BUNDLE" "$APP_BUNDLE"

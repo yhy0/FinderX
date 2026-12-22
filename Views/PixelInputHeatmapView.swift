@@ -41,10 +41,10 @@ final class PixelInputHeatmapView: NSView {
     private let secureInputBanner = SecureInputWarningBanner()
 
     // Summary cards
-    private let keystrokesCard = InputMetricCard(title: L("按键总次数", "Keystrokes"))
-    private let clicksCard = InputMetricCard(title: L("鼠标点击", "Mouse Clicks"))
-    private let scrollCard = InputMetricCard(title: L("滚轮滚动", "Scroll Events"))
-    private let distanceCard = InputMetricCard(title: L("鼠标移动距离", "Cursor Distance"))
+    private let keystrokesCard = SpaceMetricStatCardView(title: L("按键总次数", "Keystrokes"), initialValue: "0")
+    private let clicksCard = SpaceMetricStatCardView(title: L("鼠标点击", "Mouse Clicks"), initialValue: "0")
+    private let scrollCard = SpaceMetricStatCardView(title: L("滚轮滚动", "Scroll Events"), initialValue: "0")
+    private let distanceCard = SpaceMetricStatCardView(title: L("鼠标移动距离", "Cursor Distance"), initialValue: "0")
 
     // Pixel hardware showcase
     private let keyboardView = PixelKeyboardCanvasView()
@@ -174,7 +174,7 @@ final class PixelInputHeatmapView: NSView {
             self.renderSnapshot()
         }
 
-        permissionBadge.font = .systemFont(ofSize: 11, weight: .medium)
+        permissionBadge.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .medium)
         permissionBadge.textColor = .systemOrange
 
         permissionButton.target = self
@@ -194,7 +194,7 @@ final class PixelInputHeatmapView: NSView {
     }
 
     private func buildPixelDeskCard() -> NSView {
-        let card = SpaceRoundedCardView(cornerRadius: 12, showsBorder: true)
+        let card = SpaceRoundedCardView(cornerRadius: LiquidGlassTokens.Radius.card, showsBorder: true)
 
         let titleRow = NSStackView()
         titleRow.orientation = .horizontal
@@ -202,11 +202,11 @@ final class PixelInputHeatmapView: NSView {
         titleRow.spacing = 8
 
         let titleLbl = NSTextField(labelWithString: L("像素键鼠热力图", "Pixel Keyboard & Mouse Heatmap"))
-        titleLbl.font = .systemFont(ofSize: 13, weight: .semibold)
+        titleLbl.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.body, weight: .semibold)
         titleLbl.textColor = .labelColor
 
         let hintLbl = NSTextField(labelWithString: L("仅本地计数，绝不记录输入内容", "Counts only · Never logs typed text"))
-        hintLbl.font = .systemFont(ofSize: 11)
+        hintLbl.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
         hintLbl.textColor = .secondaryLabelColor
 
         let titleSpacer = NSView()
@@ -231,7 +231,7 @@ final class PixelInputHeatmapView: NSView {
         hardwareRow.alignment = .centerY
         hardwareRow.spacing = 12
 
-        hoverDetailLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+        hoverDetailLabel.font = .monospacedDigitSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .medium)
         hoverDetailLabel.textColor = .secondaryLabelColor
         hoverDetailLabel.lineBreakMode = .byTruncatingTail
         hoverDetailLabel.stringValue = L("悬停任意像素按键查看次数详情 · 实时敲击会点亮对应键帽", "Hover any pixel key for details · Live typing lights up keys")
@@ -266,11 +266,11 @@ final class PixelInputHeatmapView: NSView {
 
     private func buildHeatLegend() -> NSView {
         let lowLbl = NSTextField(labelWithString: L("少", "Low"))
-        lowLbl.font = .systemFont(ofSize: 10.5)
+        lowLbl.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
         lowLbl.textColor = .secondaryLabelColor
 
         let highLbl = NSTextField(labelWithString: L("多", "High"))
-        highLbl.font = .systemFont(ofSize: 10.5)
+        highLbl.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
         highLbl.textColor = .secondaryLabelColor
 
         let row = NSStackView()
@@ -295,11 +295,11 @@ final class PixelInputHeatmapView: NSView {
     }
 
     private func buildTopKeysCard() -> NSView {
-        let topCard = SpaceRoundedCardView(cornerRadius: 12, showsBorder: true)
+        let topCard = SpaceRoundedCardView(cornerRadius: LiquidGlassTokens.Radius.card, showsBorder: true)
         let topHeader = NSTextField(labelWithString: L("高频按键排行 (Top 10)", "Top Pressed Keys (Top 10)"))
-        topHeader.font = .systemFont(ofSize: 12.5, weight: .semibold)
+        topHeader.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.body, weight: .semibold)
 
-        peakHintLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        peakHintLabel.font = .monospacedDigitSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .regular)
         peakHintLabel.textColor = .secondaryLabelColor
         peakHintLabel.alignment = .right
 
@@ -523,14 +523,14 @@ final class PixelInputHeatmapView: NSView {
         }
         if sortedKeys.isEmpty {
             let empty = NSTextField(labelWithString: L("暂无按键记录，敲击键盘后将自动统计排行", "No keystrokes recorded yet — start typing to populate rankings"))
-            empty.font = .systemFont(ofSize: 11.5)
+            empty.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
             empty.textColor = .secondaryLabelColor
             topKeysStack.addArrangedSubview(empty)
             return
         }
 
         let maxCount = max(sortedKeys.first?.value ?? 1, 1)
-        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let isDark = isDarkAppearance
 
         // Full-width 2 columns x 5 rows with generous spacing
         for rowIdx in 0..<5 {
@@ -577,13 +577,13 @@ final class PixelInputHeatmapView: NSView {
         let fillColor = PixelHeatPalette.fillColor(forLevel: level, isDark: isDark)
 
         let rankLbl = NSTextField(labelWithString: "\(rank).")
-        rankLbl.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .medium)
+        rankLbl.font = .monospacedDigitSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .medium)
         rankLbl.textColor = .tertiaryLabelColor
         rankLbl.alignment = .right
         rankLbl.widthAnchor.constraint(equalToConstant: 18).isActive = true
 
         let badge = NSTextField(labelWithString: PixelKeyboardLayout.shortLabel(for: keyCode))
-        badge.font = .monospacedSystemFont(ofSize: 10.5, weight: .bold)
+        badge.font = .monospacedSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .bold)
         badge.alignment = .center
         badge.textColor = .white
         badge.wantsLayer = true
@@ -614,7 +614,7 @@ final class PixelInputHeatmapView: NSView {
 
         let pct = Double(count) / Double(max(total, 1)) * 100.0
         let countLbl = NSTextField(labelWithString: "\(Self.formatCount(count)) (\(String(format: "%.0f%%", pct)))")
-        countLbl.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .medium)
+        countLbl.font = .monospacedDigitSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .medium)
         countLbl.textColor = .secondaryLabelColor
         countLbl.alignment = .right
         countLbl.setContentHuggingPriority(.required, for: .horizontal)
@@ -644,9 +644,7 @@ final class PixelInputHeatmapView: NSView {
         if count >= 10_000 {
             return String(format: "%.1fk", Double(count) / 1000.0)
         }
-        let formatter = NumberFormatter()
-        formatter.numberStyle = .decimal
-        return formatter.string(from: NSNumber(value: count)) ?? "\(count)"
+        return DisplayFormatters.decimal(count)
     }
 
     static func formatCompactKeyCount(_ count: Int) -> String {
@@ -777,7 +775,7 @@ private final class SecureInputWarningBanner: NSView {
         titleLabel.textColor = .labelColor
         titleLabel.lineBreakMode = .byTruncatingTail
 
-        detailLabel.font = .systemFont(ofSize: 11)
+        detailLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
         detailLabel.textColor = .secondaryLabelColor
         detailLabel.maximumNumberOfLines = 3
 
@@ -850,73 +848,14 @@ private final class SecureInputWarningBanner: NSView {
 
     private func updateColors() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            let isDark = isDarkAppearance
             layer?.backgroundColor = NSColor.systemOrange.withAlphaComponent(isDark ? 0.14 : 0.10).cgColor
             layer?.borderColor = NSColor.systemOrange.withAlphaComponent(isDark ? 0.45 : 0.40).cgColor
         }
     }
 }
 
-// MARK: - Compact Metric Card
-
-private final class InputMetricCard: NSView {
-    private let titleLabel = NSTextField(labelWithString: "")
-    private let valueLabel = NSTextField(labelWithString: "0")
-    private let subtitleLabel = NSTextField(labelWithString: "")
-
-    init(title: String) {
-        super.init(frame: .zero)
-        wantsLayer = true
-        layer?.cornerRadius = 10
-        layer?.borderWidth = 1
-
-        titleLabel.stringValue = title
-        titleLabel.font = .systemFont(ofSize: 11, weight: .medium)
-        titleLabel.textColor = .secondaryLabelColor
-
-        valueLabel.font = .monospacedDigitSystemFont(ofSize: 18, weight: .bold)
-        valueLabel.textColor = .labelColor
-
-        subtitleLabel.font = .systemFont(ofSize: 10.5)
-        subtitleLabel.textColor = .secondaryLabelColor
-        subtitleLabel.lineBreakMode = .byTruncatingTail
-
-        let stack = NSStackView(views: [titleLabel, valueLabel, subtitleLabel])
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 3
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(stack)
-        NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: topAnchor, constant: 10),
-            stack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -10),
-            stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
-            stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12)
-        ])
-        updateColors()
-    }
-
-    required init?(coder: NSCoder) { nil }
-
-    func update(value: String, subtitle: String) {
-        valueLabel.stringValue = value
-        subtitleLabel.stringValue = subtitle
-        subtitleLabel.toolTip = subtitle
-    }
-
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        updateColors()
-    }
-
-    private func updateColors() {
-        effectiveAppearance.performAsCurrentDrawingAppearance {
-            let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            layer?.backgroundColor = NSColor.controlBackgroundColor.withAlphaComponent(isDark ? 0.42 : 0.65).cgColor
-            layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.6).cgColor
-        }
-    }
-}
+// Uses shared SpaceMetricStatCardView from SpaceUIComponents.swift.
 
 // MARK: - Pixel Heatmap Color Palette
 
@@ -1453,15 +1392,7 @@ private final class PixelKeyboardCanvasView: NSView {
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
-        if let existing = trackingAreaRef { removeTrackingArea(existing) }
-        let area = NSTrackingArea(
-            rect: bounds,
-            options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
-            owner: self,
-            userInfo: nil
-        )
-        addTrackingArea(area)
-        trackingAreaRef = area
+        refreshTrackingArea(&trackingAreaRef, options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect])
     }
 
     override func mouseMoved(with event: NSEvent) {
@@ -1514,7 +1445,7 @@ private final class PixelKeyboardCanvasView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
-        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let isDark = isDarkAppearance
 
         ctx.saveGState()
         ctx.setShouldAntialias(false)
@@ -1864,7 +1795,7 @@ private final class PixelMouseCanvasView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
-        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let isDark = isDarkAppearance
 
         ctx.saveGState()
         ctx.setShouldAntialias(false)

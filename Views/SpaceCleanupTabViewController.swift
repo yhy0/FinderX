@@ -2,70 +2,7 @@ import AppKit
 import Foundation
 import QuartzCore
 
-// MARK: - Stat Card View (Spacedrive HeroStats Inspired)
-
-private final class SpaceStatCardView: NSView {
-    private let titleLabel = NSTextField(labelWithString: "")
-    private let valueLabel = NSTextField(labelWithString: "—")
-    private let subtitleLabel = NSTextField(labelWithString: "")
-
-    init(title: String) {
-        super.init(frame: .zero)
-        wantsLayer = true
-        layer?.cornerRadius = 10
-        layer?.borderWidth = 1
-
-        titleLabel.stringValue = title
-        titleLabel.font = .systemFont(ofSize: 11, weight: .medium)
-        titleLabel.textColor = .secondaryLabelColor
-        titleLabel.lineBreakMode = .byTruncatingTail
-
-        valueLabel.font = .monospacedDigitSystemFont(ofSize: 18, weight: .semibold)
-        valueLabel.textColor = .labelColor
-        valueLabel.lineBreakMode = .byTruncatingTail
-
-        subtitleLabel.font = .systemFont(ofSize: 10.5)
-        subtitleLabel.textColor = .secondaryLabelColor
-        subtitleLabel.lineBreakMode = .byTruncatingTail
-
-        let stack = NSStackView(views: [titleLabel, valueLabel, subtitleLabel])
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 3
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(stack)
-        NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: topAnchor, constant: 10),
-            stack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -10),
-            stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
-            stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12)
-        ])
-        updateColors()
-    }
-
-    required init?(coder: NSCoder) { nil }
-
-    func update(title: String? = nil, value: String, subtitle: String, accentColor: NSColor? = nil) {
-        if let title { titleLabel.stringValue = title }
-        valueLabel.stringValue = value
-        valueLabel.textColor = accentColor ?? .labelColor
-        subtitleLabel.stringValue = subtitle
-        subtitleLabel.toolTip = subtitle
-    }
-
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        updateColors()
-    }
-
-    private func updateColors() {
-        effectiveAppearance.performAsCurrentDrawingAppearance {
-            let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            layer?.backgroundColor = NSColor.controlBackgroundColor.withAlphaComponent(isDark ? 0.42 : 0.65).cgColor
-            layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.6).cgColor
-        }
-    }
-}
+// Uses shared SpaceMetricStatCardView from SpaceUIComponents.swift.
 
 // MARK: - Full-Width Space & Cleanup Tab ViewController
 
@@ -109,10 +46,10 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
     private let volumeLabel = NSTextField(labelWithString: "")
     private let volumeBar = VolumeCapacityBar()
     private let cardsStack = NSStackView()
-    private let dirSizeCard = SpaceStatCardView(title: L("当前目录占用", "Folder Size"))
-    private let filesCard = SpaceStatCardView(title: L("扫描状态与文件数", "Files & Status"))
-    private let cleanableCard = SpaceStatCardView(title: L("可清理候选估算", "Cleanup Candidates"))
-    private let freeSpaceCard = SpaceStatCardView(title: L("当前卷可用空间", "Volume Available"))
+    private let dirSizeCard = SpaceMetricStatCardView(title: L("当前目录占用", "Folder Size"))
+    private let filesCard = SpaceMetricStatCardView(title: L("扫描状态与文件数", "Files & Status"))
+    private let cleanableCard = SpaceMetricStatCardView(title: L("可清理候选估算", "Cleanup Candidates"))
+    private let freeSpaceCard = SpaceMetricStatCardView(title: L("当前卷可用空间", "Volume Available"))
 
     private static var primarySectionTitles: [String] {
         [
@@ -136,15 +73,15 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
     }
 
     // Primary section bar + Space Analysis sub-category bar + filter
-    private let primaryModeBar = SpaceCategoryPillBar(titles: SpaceCleanupTabViewController.primarySectionTitles)
+    private let primaryModeBar = SpaceCategoryPillBar(titles: SpaceCleanupTabViewController.primarySectionTitles, controlSize: .large)
     private let categoryBar = SpaceCategoryPillBar(titles: SpaceCleanupTabViewController.spaceSubCategoryTitles)
     private let childrenKindFilterBar = SpaceCategoryPillBar(titles: SpaceCleanupTabViewController.childrenKindFilterTitles)
     private let subModeRow = NSStackView()
     private let filterField = FinderSearchField(style: .compact)
     private let reasonBanner = NSTextField(wrappingLabelWithString: "")
 
-    // Space Analysis idle landing card (no auto-scan on entry)
-    private let analysisIdleCard = SpaceRoundedCardView(cornerRadius: 12, showsBorder: true)
+    // Space Analysis idle landing container (sits directly on window canvas without an extra white card mask)
+    private let analysisIdleCard = NSView()
     private let analysisIdlePathLabel = NSTextField(labelWithString: "")
     private let analysisStartButton = SpacePillButton(title: L("开始分析空间", "Start Space Analysis"), symbol: "chart.pie.fill", tone: .accent)
 
@@ -155,7 +92,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
     private let contentSplit = NSSplitView()
     private let treemapView = SpaceTreemapView()
     private let splitRightContainer = NSView()
-    private let tableCard = SpaceRoundedCardView(cornerRadius: 10, showsBorder: true)
+    private let tableCard = SpaceRoundedCardView(cornerRadius: LiquidGlassTokens.Radius.card, showsBorder: true)
     private let tableScroll = NSScrollView()
     private let tableView = ContextMenuTableView()
     private let tablePathFooterBar = SpacePathFooterBar()
@@ -169,7 +106,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
     private var agentHubView: AgentHubView?
 
     // Contextual action toolbar (positioned above table)
-    private let cleanupBar = SpaceRoundedCardView(cornerRadius: 10, showsBorder: true)
+    private let cleanupBar = SpaceRoundedCardView(cornerRadius: LiquidGlassTokens.Radius.card, showsBorder: true)
     private let cleanupSummaryLabel = NSTextField(labelWithString: "")
     private let selectRecommendedButton = SpacePillButton(tone: .accent)
     private let clearChecksButton = SpacePillButton(tone: .subtle)
@@ -537,39 +474,60 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
             self?.primarySectionChanged()
         }
 
+        // Compact Liquid Glass volume capacity capsule (sits on the SAME top row as primaryModeBar)
+        let volumeTitleLabel = NSTextField(labelWithString: L("卷容量", "Volume"))
+        volumeTitleLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .medium)
+        volumeTitleLabel.textColor = .secondaryLabelColor
+        volumeTitleLabel.setContentHuggingPriority(.required, for: .horizontal)
+        volumeTitleLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        volumeLabel.font = .monospacedDigitSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .medium)
+        volumeLabel.textColor = .labelColor
+        volumeLabel.lineBreakMode = .byTruncatingMiddle
+        volumeLabel.setContentHuggingPriority(.required, for: .vertical)
+        volumeLabel.setContentCompressionResistancePriority(.required, for: .vertical)
+        volumeLabel.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
+        volumeBar.translatesAutoresizingMaskIntoConstraints = false
+        volumeBar.heightAnchor.constraint(equalToConstant: 6).isActive = true
+        volumeBar.widthAnchor.constraint(equalToConstant: 76).isActive = true
+
+        let volumeStack = NSStackView(views: [volumeTitleLabel, volumeBar, volumeLabel])
+        volumeStack.orientation = .horizontal
+        volumeStack.alignment = .centerY
+        volumeStack.spacing = 8
+        volumeStack.translatesAutoresizingMaskIntoConstraints = false
+
+        let volumePill = SpaceRoundedCardView(cornerRadius: LiquidGlassTokens.Radius.card, showsBorder: true)
+        volumePill.translatesAutoresizingMaskIntoConstraints = false
+        volumePill.addSubview(volumeStack)
+        NSLayoutConstraint.activate([
+            volumePill.heightAnchor.constraint(equalToConstant: 28),
+            volumeStack.leadingAnchor.constraint(equalTo: volumePill.leadingAnchor, constant: 11),
+            volumeStack.trailingAnchor.constraint(equalTo: volumePill.trailingAnchor, constant: -11),
+            volumeStack.centerYAnchor.constraint(equalTo: volumePill.centerYAnchor)
+        ])
+        volumePill.setContentHuggingPriority(.required, for: .horizontal)
+        volumePill.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
         filterField.placeholderString = L("筛选路径或名称…", "Filter path or name…")
         filterField.delegate = self
         filterField.target = self
         filterField.action = #selector(filterChanged)
-        filterField.widthAnchor.constraint(equalToConstant: 220).isActive = true
+        let preferredFilterW = filterField.widthAnchor.constraint(equalToConstant: 184)
+        preferredFilterW.priority = .defaultHigh
+        preferredFilterW.isActive = true
+        filterField.widthAnchor.constraint(greaterThanOrEqualToConstant: 120).isActive = true
 
         let primarySpacer = NSView()
         primarySpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        let primaryRow = NSStackView(views: [primaryModeBar, primarySpacer, filterField])
+        primarySpacer.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let primaryRow = NSStackView(views: [primaryModeBar, primarySpacer, volumePill, filterField])
         primaryRow.orientation = .horizontal
         primaryRow.alignment = .centerY
         primaryRow.spacing = 10
         primaryRow.setContentHuggingPriority(.required, for: .vertical)
         primaryRow.setContentCompressionResistancePriority(.required, for: .vertical)
-        primaryRow.heightAnchor.constraint(equalToConstant: 30).isActive = true
-
-        // 2. Volume bar
-        volumeLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
-        volumeLabel.textColor = .secondaryLabelColor
-        volumeLabel.setContentHuggingPriority(.required, for: .vertical)
-        volumeLabel.setContentCompressionResistancePriority(.required, for: .vertical)
-        volumeBar.translatesAutoresizingMaskIntoConstraints = false
-        volumeBar.heightAnchor.constraint(equalToConstant: 6).isActive = true
-
-        let volumeStack = NSStackView(views: [volumeLabel, volumeBar])
-        volumeStack.orientation = .vertical
-        volumeStack.alignment = .leading
-        volumeStack.spacing = 4
-        volumeStack.setHuggingPriority(.required, for: .vertical)
-        volumeStack.setContentHuggingPriority(.required, for: .vertical)
-        volumeStack.setContentCompressionResistancePriority(.required, for: .vertical)
-        volumeLabel.widthAnchor.constraint(equalTo: volumeStack.widthAnchor).isActive = true
-        volumeBar.widthAnchor.constraint(equalTo: volumeStack.widthAnchor).isActive = true
+        primaryRow.heightAnchor.constraint(greaterThanOrEqualToConstant: 36).isActive = true
 
         // 3. Space Analysis directory header bar
         configureIconBtn(backButton, symbol: "chevron.left", tooltip: L("后退 (⌘[)", "Back (⌘[)"), action: #selector(goBack))
@@ -607,6 +565,12 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         headerBar.spacing = 6
         breadcrumbBar.setContentHuggingPriority(.defaultLow, for: .horizontal)
         breadcrumbBar.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        breadcrumbBar.heightAnchor.constraint(equalToConstant: 26).isActive = true
+        breadcrumbBar.widthAnchor.constraint(greaterThanOrEqualToConstant: 140).isActive = true
+        for fixedBtn in [backButton, forwardButton, upButton, volumePopup, openInWorkspaceButton, scanButton] as [NSView] {
+            fixedBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
+            fixedBtn.setContentHuggingPriority(.required, for: .horizontal)
+        }
 
         // 4. 4 Hero Stat Cards (shown when Space Analysis is active/completed)
         for v in [dirSizeCard, filesCard, cleanableCard, freeSpaceCard] {
@@ -634,7 +598,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         subModeRow.alignment = .centerY
         subModeRow.spacing = 10
 
-        reasonBanner.font = .systemFont(ofSize: 11)
+        reasonBanner.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
         reasonBanner.textColor = .secondaryLabelColor
         reasonBanner.maximumNumberOfLines = 2
         reasonBanner.setContentCompressionResistancePriority(.required, for: .vertical)
@@ -694,7 +658,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         // 8. Contextual Action Bar (positioned directly above the table/treemap split)
         setupCleanupBar()
 
-        for v in [primaryRow, volumeStack, headerBar, cardsStack, subModeRow, reasonBanner] {
+        for v in [primaryRow, headerBar, cardsStack, subModeRow, reasonBanner] {
             v.setContentHuggingPriority(.required, for: .vertical)
             v.setContentCompressionResistancePriority(.required, for: .vertical)
             topSection.addArrangedSubview(v)
@@ -707,7 +671,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         topSection.setHuggingPriority(.required, for: .vertical)
         topSection.setContentHuggingPriority(.required, for: .vertical)
         topSection.setContentCompressionResistancePriority(.required, for: .vertical)
-        for v in [primaryRow, volumeStack, headerBar, cardsStack, subModeRow, reasonBanner] {
+        for v in [primaryRow, headerBar, cardsStack, subModeRow, reasonBanner] {
             v.widthAnchor.constraint(equalTo: topSection.widthAnchor).isActive = true
         }
 
@@ -865,12 +829,12 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
             "选择需要分析的目录或磁盘卷，点击下方按钮开始多核扫描。扫描完成后可查看 Treemap 占比图、大文件、旧下载与闲置构建产物，并支持秒级下钻。",
             "Choose a folder or volume and click Start to analyze disk usage across CPU cores. View Treemap, large files, old downloads, and idle build folders."
         ))
-        descLbl.font = .systemFont(ofSize: 12.5)
+        descLbl.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.body)
         descLbl.textColor = .secondaryLabelColor
         descLbl.alignment = .center
         descLbl.maximumNumberOfLines = 3
 
-        analysisIdlePathLabel.font = .monospacedSystemFont(ofSize: 11.5, weight: .medium)
+        analysisIdlePathLabel.font = .monospacedSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .medium)
         analysisIdlePathLabel.textColor = .labelColor
         analysisIdlePathLabel.lineBreakMode = .byTruncatingMiddle
         analysisIdlePathLabel.alignment = .center
@@ -1019,7 +983,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         cleanupBar.wantsLayer = true
         cleanupBar.layer?.cornerRadius = 10
 
-        cleanupSummaryLabel.font = .systemFont(ofSize: 11.5, weight: .medium)
+        cleanupSummaryLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .medium)
         cleanupSummaryLabel.textColor = .secondaryLabelColor
         cleanupSummaryLabel.lineBreakMode = .byTruncatingTail
         cleanupSummaryLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -1115,7 +1079,9 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         // Volume capacity strip
         let capacity = VolumeCapacityInfo.read(for: currentDirectory)
         if let capacity {
-            volumeLabel.stringValue = capacity.summaryText
+            volumeLabel.stringValue = L("\(FileItem.formattedSize(capacity.availableBytes)) 可用", "\(FileItem.formattedSize(capacity.availableBytes)) free")
+            volumeLabel.toolTip = capacity.summaryText
+            volumeBar.toolTip = capacity.summaryText
             volumeBar.fraction = capacity.usedFraction
             let pct = Int(round(capacity.usedFraction * 100))
             freeSpaceCard.update(
@@ -1243,6 +1209,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         }
 
         // Banner text
+        reasonBanner.isHidden = isSystemStatusTab
         if isJunkCleanupTab {
             if let feedback = spaceAnalysis.lastTrashFeedback {
                 reasonBanner.stringValue = feedback
@@ -1273,11 +1240,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
             )
             reasonBanner.textColor = .secondaryLabelColor
         } else if isSystemStatusTab {
-            reasonBanner.stringValue = L(
-                "实时监测 CPU 每核负载、GPU、内存压力、磁盘读写与硬盘健康、网络、电池健康、风扇转速与完整进程列表（点击磁盘卡片可查看 S.M.A.R.T. 详情）。",
-                "Live per-core CPU, GPU, memory pressure, disk I/O & S.M.A.R.T. health, network, battery health, fan RPM & full process list."
-            )
-            reasonBanner.textColor = .secondaryLabelColor
+            reasonBanner.stringValue = ""
         } else if isPetAndWidgetsTab {
             reasonBanner.stringValue = L(
                 "自定义像素桌宠、管理桌面液态玻璃小组件，并查看像素风键盘与鼠标热力次数统计。",
@@ -1905,7 +1868,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
                 let iv = NSImageView()
                 iv.translatesAutoresizingMaskIntoConstraints = false
                 let tf = NSTextField(labelWithString: "")
-                tf.font = .systemFont(ofSize: 12.5, weight: .regular)
+                tf.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.body, weight: .regular)
                 tf.lineBreakMode = .byTruncatingMiddle
                 tf.translatesAutoresizingMaskIntoConstraints = false
                 v.addSubview(iv)
@@ -1951,7 +1914,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
             }
             let cell = (tableView.makeView(withIdentifier: id, owner: self) as? NSTextField) ?? NSTextField(labelWithString: "")
             cell.identifier = id
-            cell.font = .systemFont(ofSize: 11, weight: .medium)
+            cell.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .medium)
             cell.lineBreakMode = .byTruncatingTail
             if let modified = entry.modified {
                 let days = max(0, Calendar.current.dateComponents([.day], from: modified, to: Date()).day ?? 0)
@@ -2086,9 +2049,9 @@ private final class SpaceTabSizeCell: NSTableCellView {
 
     init() {
         super.init(frame: .zero)
-        sizeLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+        sizeLabel.font = .monospacedDigitSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .medium)
         sizeLabel.alignment = .right
-        percentLabel.font = .monospacedDigitSystemFont(ofSize: 9.5, weight: .regular)
+        percentLabel.font = .monospacedDigitSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .regular)
         percentLabel.textColor = .secondaryLabelColor
         percentLabel.alignment = .left
 

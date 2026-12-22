@@ -542,28 +542,24 @@ enum StorybookPetRenderer {
         let isInk = (style == .inkStorybook)
         let isShadow = (style == .shadowPlay)
 
-        // 1. Directional paper-relief drop shadow via 2-pass feathered vector offset (avoids per-part CPU RIPLayerGaussianBlur / vImageConvolve)
+        // 1. Directional paper-relief drop shadow via lightweight vector fill offset (no wide stroked shadow or Gaussian blur)
         if shadowDepth > 0 {
             let offX: CGFloat = isFold ? (2.2 * shadowDepth) : (isShadow ? (1.1 * shadowDepth) : (0.4 * shadowDepth))
             let offY: CGFloat = isFold ? (3.8 * shadowDepth) : (isShadow ? (2.0 * shadowDepth) : (0.9 * shadowDepth))
             let baseAlpha: CGFloat = isShadow ? 0.46 : (isFold ? 0.34 : 0.09)
             let shRgb: UInt32 = isShadow ? 0x160711 : 0x2B2118
 
-            if isFold || isShadow {
+            if (isFold || isShadow) && shadowDepth >= 0.75 {
                 ctx.saveGState()
                 ctx.translateBy(x: offX * 1.15, y: offY * 1.15)
                 ctx.addPath(path)
-                ctx.setFillColor(hex(shRgb, baseAlpha * 0.36))
+                ctx.setFillColor(hex(shRgb, baseAlpha * 0.34))
                 ctx.fillPath(using: .evenOdd)
-                ctx.addPath(path)
-                ctx.setStrokeColor(hex(shRgb, baseAlpha * 0.22))
-                ctx.setLineWidth(isFold ? (3.6 * shadowDepth) : (2.2 * shadowDepth))
-                ctx.strokePath()
                 ctx.restoreGState()
             }
 
             ctx.saveGState()
-            ctx.translateBy(x: offX * 0.58, y: offY * 0.58)
+            ctx.translateBy(x: offX * 0.60, y: offY * 0.60)
             ctx.addPath(path)
             ctx.setFillColor(hex(shRgb, baseAlpha * 0.68))
             ctx.fillPath(using: .evenOdd)
@@ -939,7 +935,7 @@ enum StorybookPetRenderer {
         let centerX: CGFloat = 90.0 - fx * 4.0
         let centerY: CGFloat = 104.0 - fy * 4.0 + CGFloat(sin(phase * 0.75) * 2.5)
 
-        let count = 44
+        let count = 34
         var nodes: [DragonSpineNode] = []
         nodes.reserveCapacity(count)
         for i in 0..<count {
@@ -969,8 +965,8 @@ enum StorybookPetRenderer {
         }
         computeDragonTangents(&nodes)
 
-        let hindIdx = 16
-        let frontIdx = 30
+        let hindIdx = 12
+        let frontIdx = 23
         let gaitA = CGFloat(sin(phase * 1.05))
         let gaitB = CGFloat(sin(phase * 1.05 + .pi))
 
@@ -985,7 +981,7 @@ enum StorybookPetRenderer {
         drawDragonBodyRibbon(ctx, nodes: nodes, style: style, pal: pal, veiledShadow: false)
 
         // 4. Mid-layer small Xuan-paper cloud cushion tucked lightly under the waist ("踏云")
-        let waistPt = nodes[22].pt
+        let waistPt = nodes[17].pt
         drawXuanCloud(ctx, cx: waistPt.x + drift * 0.5, cy: waistPt.y + 18.0 * s, scale: 0.44 * s, style: style, alpha: 0.88)
 
         // 5. Near-side articulated dragon limbs (虎掌鹰爪 + 泥金肘毛)
@@ -1075,7 +1071,7 @@ enum StorybookPetRenderer {
         drawXuanCloud(ctx, cx: 126 + puff, cy: groundY + 4, scale: 0.38, style: style, alpha: 0.62)
 
         // Lithe sinuous strolling spine: high sweeping whip-tail -> hind hip -> soft waist dip -> proud swan-neck!
-        let count = 44
+        let count = 34
         var nodes: [DragonSpineNode] = []
         nodes.reserveCapacity(count)
         for i in 0..<count {
@@ -1101,8 +1097,8 @@ enum StorybookPetRenderer {
         }
         computeDragonTangents(&nodes)
 
-        let hindIdx = 16
-        let frontIdx = 30
+        let hindIdx = 12
+        let frontIdx = 23
         let diagA = CGFloat(sin(stepCycle))
         let diagB = CGFloat(sin(stepCycle + .pi))
 
@@ -1172,7 +1168,7 @@ enum StorybookPetRenderer {
 
         // Clockwise elongated C-coil starting bottom-left -> sweeping over top -> slender neck curving inward on right!
         // Because it goes clockwise, dorsal normal (sin(ang), -cos(ang)) points OUTWARD everywhere!
-        let count = 44
+        let count = 34
         var nodes: [DragonSpineNode] = []
         nodes.reserveCapacity(count)
         for i in 0..<count {
@@ -1189,8 +1185,8 @@ enum StorybookPetRenderer {
         drawDragonBodyRibbon(ctx, nodes: nodes, style: style, pal: pal, veiledShadow: false)
 
         // Two sleek claws gently gripping toward the center pearl
-        drawDragonLimb(ctx, hip: nodes[16], isFront: false, isFar: false, stride: 0.1, groundedY: nil, style: style, pal: pal, scale: s * 0.88)
-        drawDragonLimb(ctx, hip: nodes[30], isFront: true, isFar: false, stride: 0.3, groundedY: nil, style: style, pal: pal, scale: s * 0.88)
+        drawDragonLimb(ctx, hip: nodes[12], isFront: false, isFar: false, stride: 0.1, groundedY: nil, style: style, pal: pal, scale: s * 0.88)
+        drawDragonLimb(ctx, hip: nodes[23], isFront: true, isFar: false, stride: 0.3, groundedY: nil, style: style, pal: pal, scale: s * 0.88)
 
         // Head perched proudly on the right-upper coil gazing inward at the central pearl
         let headNode = nodes[count - 1]
@@ -1707,7 +1703,7 @@ enum StorybookPetRenderer {
         ctx.setFillColor(pal.sun.copy(alpha: style == .shadowPlay ? 0.28 : 0.42) ?? pal.sun)
         ctx.fillPath()
 
-        for idx in stride(from: 2, to: nodes.count - 1, by: 2) {
+        for idx in stride(from: 2, to: nodes.count - 1, by: 3) {
             let s = nodes[idx]
             ctx.saveGState()
             ctx.translateBy(x: s.pt.x, y: s.pt.y)

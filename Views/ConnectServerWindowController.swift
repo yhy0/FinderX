@@ -78,7 +78,7 @@ final class ConnectServerWindowController: NSWindowController,
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
 
         addressField.placeholderString = "smb://192.168.1.10/Share"
-        addressField.font = .systemFont(ofSize: 13)
+        addressField.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.body)
         addressField.delegate = self
         addressField.target = self
         addressField.action = #selector(connectClicked)
@@ -132,7 +132,7 @@ final class ConnectServerWindowController: NSWindowController,
         removeFavoriteButton.action = #selector(removeFavoriteClicked)
         removeFavoriteButton.translatesAutoresizingMaskIntoConstraints = false
 
-        hintLabel.font = .systemFont(ofSize: 11)
+        hintLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
         hintLabel.textColor = .secondaryLabelColor
         hintLabel.lineBreakMode = .byTruncatingTail
         hintLabel.translatesAutoresizingMaskIntoConstraints = false
@@ -142,7 +142,7 @@ final class ConnectServerWindowController: NSWindowController,
         statusSpinner.isDisplayedWhenStopped = false
         statusSpinner.translatesAutoresizingMaskIntoConstraints = false
 
-        statusLabel.font = .systemFont(ofSize: 11.5)
+        statusLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
         statusLabel.textColor = .secondaryLabelColor
         statusLabel.maximumNumberOfLines = 2
         statusLabel.isHidden = true
@@ -412,7 +412,7 @@ final class ConnectServerWindowController: NSWindowController,
             iv.contentTintColor = .controlAccentColor
             iv.translatesAutoresizingMaskIntoConstraints = false
             let tf = NSTextField(labelWithString: "")
-            tf.font = .systemFont(ofSize: 12.5)
+            tf.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.body)
             tf.lineBreakMode = .byTruncatingMiddle
             tf.translatesAutoresizingMaskIntoConstraints = false
             v.addSubview(iv)

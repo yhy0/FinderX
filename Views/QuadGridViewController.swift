@@ -60,7 +60,7 @@ final class QuadGridViewController: NSViewController {
     private let syncToGlobalStorage: Bool
     private var isTabActive = true
 
-    private let backdrop = GlassSurfaceView()
+    private let rootContainer = NSView()
     private let verticalSplit = NSSplitView()
     private let topRowSplit = NSSplitView()
     private let bottomRowSplit = NSSplitView()
@@ -115,7 +115,7 @@ final class QuadGridViewController: NSViewController {
     }
 
     override func loadView() {
-        self.view = backdrop
+        self.view = rootContainer
     }
 
     override func viewDidLoad() {
@@ -136,7 +136,7 @@ final class QuadGridViewController: NSViewController {
     }
 
     @objc private func settingsDidChange() {
-        backdrop.applyCurrentSettings()
+        // Backdrop is owned by the enclosing WorkspaceTabHostViewController to avoid double-layering.
     }
 
     override func viewDidAppear() {
@@ -248,11 +248,9 @@ final class QuadGridViewController: NSViewController {
     }
 
     func setFullScreenBackdrop(_ fullScreen: Bool) {
-        backdrop.setFullScreen(fullScreen)
     }
 
     func setBackdropHidden(_ hidden: Bool) {
-        backdrop.setEffectHidden(hidden)
     }
 
     func setLayout(_ layout: WorkspaceLayout) {

@@ -54,15 +54,7 @@ final class SpaceTreemapView: NSView {
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
-        if let existing = trackingAreaRef { removeTrackingArea(existing) }
-        let area = NSTrackingArea(
-            rect: bounds,
-            options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
-            owner: self,
-            userInfo: nil
-        )
-        addTrackingArea(area)
-        trackingAreaRef = area
+        refreshTrackingArea(&trackingAreaRef, options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect])
     }
 
     override func mouseMoved(with event: NSEvent) {
@@ -221,7 +213,7 @@ final class SpaceTreemapView: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let isDark = isDarkAppearance
         let bg = NSColor.labelColor.withAlphaComponent(isDark ? 0.05 : 0.035)
         bg.setFill()
         NSBezierPath(roundedRect: bounds, xRadius: 10, yRadius: 10).fill()
@@ -232,7 +224,7 @@ final class SpaceTreemapView: NSView {
             para.alignment = .center
             para.lineSpacing = 4
             let attrs: [NSAttributedString.Key: Any] = [
-                .font: NSFont.systemFont(ofSize: 12.5, weight: .medium),
+                .font: NSFont.systemFont(ofSize: LiquidGlassTokens.FontSize.body, weight: .medium),
                 .foregroundColor: NSColor.secondaryLabelColor,
                 .paragraphStyle: para
             ]
@@ -287,7 +279,7 @@ final class SpaceTreemapView: NSView {
                 let titlePara = NSMutableParagraphStyle()
                 titlePara.lineBreakMode = .byTruncatingTail
                 let nameAttrs: [NSAttributedString.Key: Any] = [
-                    .font: NSFont.systemFont(ofSize: 11, weight: .semibold),
+                    .font: NSFont.systemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .semibold),
                     .foregroundColor: NSColor.labelColor,
                     .paragraphStyle: titlePara
                 ]

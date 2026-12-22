@@ -126,7 +126,7 @@ final class DesktopBoxWidgetPanel: DesktopWidgetBasePanel, NSTableViewDataSource
         let root = widgetContentView
 
         folderPopup.isBordered = false
-        folderPopup.font = .systemFont(ofSize: 12.5, weight: .semibold)
+        folderPopup.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.body, weight: .semibold)
         folderPopup.target = self
         folderPopup.action = #selector(folderPopupChanged)
         folderPopup.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -194,13 +194,12 @@ final class DesktopBoxWidgetPanel: DesktopWidgetBasePanel, NSTableViewDataSource
         scrollView.borderType = .noBorder
         scrollView.translatesAutoresizingMaskIntoConstraints = false
 
-        footerLabel.font = .systemFont(ofSize: 10.5)
+        footerLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
         footerLabel.textColor = .secondaryLabelColor
         footerLabel.lineBreakMode = .byTruncatingTail
         footerLabel.translatesAutoresizingMaskIntoConstraints = false
 
-        let sep = NSBox()
-        sep.boxType = .separator
+        let sep = SoftSeparatorView(axis: .horizontal)
         sep.translatesAutoresizingMaskIntoConstraints = false
 
         bodyContainer.translatesAutoresizingMaskIntoConstraints = false
@@ -489,7 +488,7 @@ final class DesktopBoxWidgetPanel: DesktopWidgetBasePanel, NSTableViewDataSource
             let v = NSTableCellView()
             v.identifier = id
             let tf = NSTextField(labelWithString: "")
-            tf.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
+            tf.font = .monospacedDigitSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .regular)
             tf.textColor = .secondaryLabelColor
             tf.alignment = .right
             tf.lineBreakMode = .byClipping

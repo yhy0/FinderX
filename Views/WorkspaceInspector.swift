@@ -31,7 +31,12 @@ final class WorkspaceInspector: NSObject, NSPopoverDelegate {
     private weak var pane: FilePaneViewController?
     private weak var spaceTab: SpaceCleanupTabViewController?
     private let dock = NSViewController()
-    private lazy var dockItem = NSSplitViewItem(viewController: dock)
+    private lazy var dockItem: NSSplitViewItem = {
+        if #available(macOS 14.0, *) {
+            return NSSplitViewItem(inspectorWithViewController: dock)
+        }
+        return NSSplitViewItem(viewController: dock)
+    }()
     private let content = InspectorContentView()
     private var popover: NSPopover?
     private var visible = false
@@ -42,7 +47,11 @@ final class WorkspaceInspector: NSObject, NSPopoverDelegate {
         super.init()
         button.image = NSImage(systemSymbolName: "sidebar.right", accessibilityDescription: L("检查器", "Inspector"))
         button.imagePosition = .imageOnly
-        button.bezelStyle = .texturedRounded
+        if #available(macOS 26, *) {
+            button.isBordered = false
+        } else {
+            button.bezelStyle = .texturedRounded
+        }
         button.toolTip = L("显示或隐藏检查器 (⌥⌘I)", "Show or Hide Inspector (⌥⌘I)")
         button.target = self
         button.action = #selector(toggle)
@@ -52,7 +61,7 @@ final class WorkspaceInspector: NSObject, NSPopoverDelegate {
         dockItem.maximumThickness = 320
         dockItem.canCollapse = true
         dockItem.isCollapsed = true
-        dockItem.titlebarSeparatorStyle = .automatic
+        dockItem.titlebarSeparatorStyle = .none
         if #available(macOS 26, *),
            dockItem.responds(to: NSSelectorFromString("setAutomaticallyAdjustsSafeAreaInsets:")) {
             dockItem.setValue(true, forKey: "automaticallyAdjustsSafeAreaInsets")
@@ -301,7 +310,11 @@ private final class InspectorContentView: NSView {
 
     var showsDockedBackdrop: Bool = true {
         didSet {
-            backdrop.isHidden = !showsDockedBackdrop
+            if #available(macOS 26, *) {
+                backdrop.isHidden = true
+            } else {
+                backdrop.isHidden = !showsDockedBackdrop
+            }
             divider.isHidden = !showsDockedBackdrop
         }
     }
@@ -476,7 +489,7 @@ private final class InspectorContentView: NSView {
         let previewBox = InspectorPreviewBoxView()
         previewBox.translatesAutoresizingMaskIntoConstraints = false
 
-        let image = NSImageView(image: thumbnailImage ?? NSWorkspace.shared.icon(forFile: item.url.path))
+        let image = NSImageView(image: thumbnailImage ?? FileIconCache.shared.icon(forPath: item.url.path, pointSize: 64))
         image.imageScaling = .scaleProportionallyUpOrDown
         image.translatesAutoresizingMaskIntoConstraints = false
         previewBox.addSubview(image)
@@ -597,14 +610,14 @@ private final class InspectorContentView: NSView {
 
     private func section(_ text: String) {
         let label = NSTextField(labelWithString: text)
-        label.font = .systemFont(ofSize: 11, weight: .semibold)
+        label.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .semibold)
         label.textColor = .secondaryLabelColor
         add(label)
     }
 
     private func note(_ text: String) {
         let label = NSTextField(wrappingLabelWithString: text)
-        label.font = .systemFont(ofSize: 11)
+        label.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
         label.maximumNumberOfLines = 3
         label.textColor = .secondaryLabelColor
         label.isSelectable = true
@@ -614,10 +627,10 @@ private final class InspectorContentView: NSView {
 
     private func row(_ key: String, _ value: String) {
         let name = NSTextField(labelWithString: key)
-        name.font = .systemFont(ofSize: 11)
+        name.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
         name.textColor = .secondaryLabelColor
         let field = NSTextField(labelWithString: value)
-        field.font = .systemFont(ofSize: 11, weight: .medium)
+        field.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .medium)
         field.alignment = .right
         field.lineBreakMode = .byTruncatingMiddle
         field.toolTip = value

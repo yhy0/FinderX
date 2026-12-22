@@ -22,15 +22,7 @@ private final class SpotlightResultsTableView: NSTableView {
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
-        if let existing = hoverTrackingArea { removeTrackingArea(existing) }
-        let area = NSTrackingArea(
-            rect: bounds,
-            options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
-            owner: self,
-            userInfo: nil
-        )
-        addTrackingArea(area)
-        hoverTrackingArea = area
+        refreshTrackingArea(&hoverTrackingArea, options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect])
     }
 
     override func mouseMoved(with event: NSEvent) {
@@ -50,7 +42,7 @@ private final class SpotlightResultsTableView: NSTableView {
 
     override func drawBackground(inClipRect clipRect: NSRect) {
         super.drawBackground(inClipRect: clipRect)
-        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let isDark = isDarkAppearance
         let isLiquidGlass = AppSettings.shared.backgroundMaterial == .liquidGlass
         let zebraColor: NSColor = isDark
             ? NSColor.white.withAlphaComponent(isLiquidGlass ? 0.052 : 0.042)
@@ -289,13 +281,13 @@ final class SpotlightSearchPanel: NSPanel,
         kindPopup.target = self
         kindPopup.action = #selector(filterOptionsChanged)
 
-        statusLabel.font = .systemFont(ofSize: 11)
+        statusLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
         statusLabel.textColor = .secondaryLabelColor
         statusLabel.alignment = .right
         statusLabel.lineBreakMode = .byTruncatingMiddle
         statusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-        emptyLabel.font = .systemFont(ofSize: 13)
+        emptyLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.body)
         emptyLabel.textColor = .secondaryLabelColor
         emptyLabel.alignment = .center
 
