@@ -13,6 +13,8 @@ enum GlassSurfaceRole {
     case floatingPanel
     /// Compact popover cards and inline floating previews.
     case popoverCard
+    /// Floating Liquid Glass capsule pills that hover over scrollable in-window content.
+    case floatingPill
 }
 
 /// Non-interactive view used for purely visual overlays (tint veil, optical sheen)
@@ -521,6 +523,7 @@ final class GlassSurfaceView: NSView {
     private var effectView: NSView?
     private let hostedRoot = NSView()
     private let tintOverlay = NonInteractiveOverlayView()
+    private let softAccentOverlay = NonInteractiveOverlayView()
     private let opticalOverlay = NonInteractiveOverlayView()
     private let sheenLayer = CAGradientLayer()
     private let innerDefinitionLayer = CAShapeLayer()
@@ -533,6 +536,8 @@ final class GlassSurfaceView: NSView {
     private var appliedClarity: CGFloat?
     private var isAccentHighlighted = false
     private var accentHighlightColor: NSColor = .controlAccentColor
+    private var isSoftAccentTinted = false
+    private var softAccentTintColor: NSColor = .controlAccentColor
 
     convenience init() {
         self.init(role: .workspaceBackdrop, cornerRadius: 0)
@@ -562,6 +567,10 @@ final class GlassSurfaceView: NSView {
         tintOverlay.translatesAutoresizingMaskIntoConstraints = false
         hostedRoot.addSubview(tintOverlay)
 
+        softAccentOverlay.wantsLayer = true
+        softAccentOverlay.translatesAutoresizingMaskIntoConstraints = false
+        hostedRoot.addSubview(softAccentOverlay)
+
         contentContainer.translatesAutoresizingMaskIntoConstraints = false
         hostedRoot.addSubview(contentContainer)
 
@@ -589,6 +598,11 @@ final class GlassSurfaceView: NSView {
             tintOverlay.bottomAnchor.constraint(equalTo: hostedRoot.bottomAnchor),
             tintOverlay.leadingAnchor.constraint(equalTo: hostedRoot.leadingAnchor),
             tintOverlay.trailingAnchor.constraint(equalTo: hostedRoot.trailingAnchor),
+
+            softAccentOverlay.topAnchor.constraint(equalTo: hostedRoot.topAnchor),
+            softAccentOverlay.bottomAnchor.constraint(equalTo: hostedRoot.bottomAnchor),
+            softAccentOverlay.leadingAnchor.constraint(equalTo: hostedRoot.leadingAnchor),
+            softAccentOverlay.trailingAnchor.constraint(equalTo: hostedRoot.trailingAnchor),
 
             contentContainer.topAnchor.constraint(equalTo: hostedRoot.topAnchor),
             contentContainer.bottomAnchor.constraint(equalTo: hostedRoot.bottomAnchor),
@@ -635,6 +649,12 @@ final class GlassSurfaceView: NSView {
             name: .appSettingsDidChange,
             object: nil
         )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(effectiveAppearanceDidChange),
+            name: .appEffectiveAppearanceDidChange,
+            object: nil
+        )
     }
 
     required init?(coder: NSCoder) {
@@ -648,6 +668,13 @@ final class GlassSurfaceView: NSView {
 
     @objc private func settingsDidChange() {
         applyCurrentSettings()
+    }
+
+    @objc private func effectiveAppearanceDidChange() {
+        updateBackdrop()
+        DispatchQueue.main.async { [weak self] in
+            self?.updateBackdrop()
+        }
     }
 
     func applyCurrentSettings() {
@@ -697,6 +724,38 @@ final class GlassSurfaceView: NSView {
         updateBorderAppearance()
     }
 
+    /// Injects a gentle, luminous accent tint and soft accent hairline rim (used for active floating pills).
+    func setSoftAccentTint(_ active: Bool, color: NSColor = .controlAccentColor, animated: Bool = true) {
+        let changed = (isSoftAccentTinted != active) || (softAccentTintColor != color)
+        isSoftAccentTinted = active
+        softAccentTintColor = color
+        guard changed || softAccentOverlay.layer?.backgroundColor == nil else { return }
+        updateSoftAccentOverlay(animated: animated)
+        updateBorderAppearance()
+    }
+
+    private func updateSoftAccentOverlay(animated: Bool) {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let isDark = isDarkAppearance
+            let targetColor: CGColor
+            if isSoftAccentTinted {
+                let alpha: CGFloat = isDark ? 0.14 : 0.095
+                targetColor = softAccentTintColor.withAlphaComponent(alpha).cgColor
+            } else {
+                targetColor = NSColor.clear.cgColor
+            }
+            CATransaction.begin()
+            if animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                CATransaction.setAnimationDuration(0.18)
+                CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeOut))
+            } else {
+                CATransaction.setDisableActions(true)
+            }
+            softAccentOverlay.layer?.backgroundColor = targetColor
+            CATransaction.commit()
+        }
+    }
+
     func updateRimGlint(at pointInSelf: NSPoint, accent: Bool = true) {
         guard let rimGlintView else { return }
         let local = rimGlintView.convert(pointInSelf, from: self)
@@ -724,6 +783,15 @@ final class GlassSurfaceView: NSView {
         updateBackdrop()
     }
 
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        window?.keepActiveGlassAppearance()
+        if let glass = effectView, !(glass is NSVisualEffectView),
+           glass.responds(to: NSSelectorFromString("set_subduedState:")) {
+            glass.setValue(NSNumber(value: 0), forKey: "_subduedState")
+        }
+    }
+
     static func makeNativeEffect(
         cornerRadius: CGFloat, content: NSView? = nil, usesClearStyle: Bool = false
     ) -> NSView? {
@@ -736,6 +804,9 @@ final class GlassSurfaceView: NSView {
         if usesClearStyle, glass.responds(to: NSSelectorFromString("setStyle:")) {
             glass.setValue(NSNumber(value: 1), forKey: "style")
         }
+        if glass.responds(to: NSSelectorFromString("set_subduedState:")) {
+            glass.setValue(NSNumber(value: 0), forKey: "_subduedState")
+        }
         if let content {
             guard glass.responds(to: NSSelectorFromString("setContentView:")) else { return nil }
             glass.setValue(content, forKey: "contentView")
@@ -744,7 +815,7 @@ final class GlassSurfaceView: NSView {
     }
 
     private var prefersNativeContentHosting: Bool {
-        role == .floatingPanel || role == .popoverCard
+        role == .floatingPanel || role == .popoverCard || role == .floatingPill
     }
 
     private var isNativeLiquidGlassAvailable: Bool {
@@ -755,7 +826,7 @@ final class GlassSurfaceView: NSView {
     }
 
     private var showsOpticalHighlight: Bool {
-        guard role == .floatingPanel || role == .popoverCard else { return false }
+        guard role == .floatingPanel || role == .popoverCard || role == .floatingPill else { return false }
         guard appliedMaterial != .solid else { return false }
         guard !isUsingNativeLiquidGlass else { return false }
         return !NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
@@ -879,11 +950,11 @@ final class GlassSurfaceView: NSView {
             case .workspaceBackdrop:
                 frosted.material = fullScreen ? .windowBackground : (isDark ? .hudWindow : .underWindowBackground)
                 frosted.blendingMode = fullScreen ? .withinWindow : .behindWindow
-                frosted.state = fullScreen ? .followsWindowActiveState : .active
+                frosted.state = .active
             case .sidebar:
                 frosted.material = .sidebar
                 frosted.blendingMode = fullScreen ? .withinWindow : .behindWindow
-                frosted.state = fullScreen ? .followsWindowActiveState : .active
+                frosted.state = .active
             case .floatingPanel:
                 frosted.material = .hudWindow
                 frosted.blendingMode = .behindWindow
@@ -891,6 +962,10 @@ final class GlassSurfaceView: NSView {
             case .popoverCard:
                 frosted.material = .popover
                 frosted.blendingMode = .behindWindow
+                frosted.state = .active
+            case .floatingPill:
+                frosted.material = isDark ? .hudWindow : .popover
+                frosted.blendingMode = .withinWindow
                 frosted.state = .active
             }
         } else if let glass = effectView {
@@ -906,51 +981,60 @@ final class GlassSurfaceView: NSView {
                     case .workspaceBackdrop: clearThreshold = 0.65
                     case .sidebar: clearThreshold = 0.70
                     case .floatingPanel, .popoverCard: clearThreshold = 0.45
+                    case .floatingPill: clearThreshold = 0.50
                     }
                     useClearStyle = clarity > clearThreshold
                 } else {
                     switch role {
                     case .workspaceBackdrop, .sidebar:
                         useClearStyle = false
-                    case .floatingPanel, .popoverCard:
+                    case .floatingPanel, .popoverCard, .floatingPill:
                         useClearStyle = clarity > 0.75
                     }
                 }
                 glass.setValue(NSNumber(value: useClearStyle ? 1 : 0), forKey: "style")
             }
             if glass.responds(to: NSSelectorFromString("setTintColor:")) {
-                if reduceTransparency || fullScreen {
-                    let baseColor: NSColor = isDark ? .windowBackgroundColor : .white
-                    glass.setValue(baseColor.withAlphaComponent(fullScreen ? 0.88 : 0.94), forKey: "tintColor")
-                } else if isDark {
-                    if clarity < 0.92 {
+                effectiveAppearance.performAsCurrentDrawingAppearance {
+                    let resolvedDarkTint = NSColor.windowBackgroundColor.usingColorSpace(.sRGB)
+                        ?? NSColor(srgbRed: 0.14, green: 0.14, blue: 0.15, alpha: 1.0)
+                    if reduceTransparency || fullScreen {
+                        let baseColor: NSColor = isDark ? resolvedDarkTint : .white
+                        glass.setValue(baseColor.withAlphaComponent(fullScreen ? 0.88 : 0.94), forKey: "tintColor")
+                    } else if isDark {
+                        if clarity < 0.92 {
+                            let scale: CGFloat
+                            switch role {
+                            case .workspaceBackdrop: scale = 0.56
+                            case .sidebar: scale = 0.40
+                            case .floatingPanel, .popoverCard: scale = 0.32
+                            case .floatingPill: scale = 0.26
+                            }
+                            let tintAlpha = (1 - clarity) * scale
+                            glass.setValue(resolvedDarkTint.withAlphaComponent(tintAlpha), forKey: "tintColor")
+                        } else {
+                            glass.setValue(nil, forKey: "tintColor")
+                        }
+                    } else {
+                        let baseWhite: CGFloat
                         let scale: CGFloat
                         switch role {
-                        case .workspaceBackdrop: scale = 0.56
-                        case .sidebar: scale = 0.40
-                        case .floatingPanel, .popoverCard: scale = 0.32
+                        case .workspaceBackdrop:
+                            baseWhite = 0.22
+                            scale = 0.48
+                        case .sidebar:
+                            baseWhite = 0.14
+                            scale = 0.36
+                        case .floatingPanel, .popoverCard:
+                            baseWhite = 0.10
+                            scale = 0.30
+                        case .floatingPill:
+                            baseWhite = 0.12
+                            scale = 0.24
                         }
-                        let tintAlpha = (1 - clarity) * scale
-                        glass.setValue(NSColor.windowBackgroundColor.withAlphaComponent(tintAlpha), forKey: "tintColor")
-                    } else {
-                        glass.setValue(nil, forKey: "tintColor")
+                        let tintAlpha = baseWhite + (1 - clarity) * scale
+                        glass.setValue(NSColor.white.withAlphaComponent(tintAlpha), forKey: "tintColor")
                     }
-                } else {
-                    let baseWhite: CGFloat
-                    let scale: CGFloat
-                    switch role {
-                    case .workspaceBackdrop:
-                        baseWhite = 0.22
-                        scale = 0.48
-                    case .sidebar:
-                        baseWhite = 0.14
-                        scale = 0.36
-                    case .floatingPanel, .popoverCard:
-                        baseWhite = 0.10
-                        scale = 0.30
-                    }
-                    let tintAlpha = baseWhite + (1 - clarity) * scale
-                    glass.setValue(NSColor.white.withAlphaComponent(tintAlpha), forKey: "tintColor")
                 }
             }
         }
@@ -979,6 +1063,8 @@ final class GlassSurfaceView: NSView {
                 }
             case .floatingPanel, .popoverCard:
                 opacity = isDark ? (veilCurve * 0.65) : (veilCurve * 0.60)
+            case .floatingPill:
+                opacity = isDark ? (veilCurve * 0.52) : (veilCurve * 0.48)
             }
         }
 
@@ -1018,6 +1104,7 @@ final class GlassSurfaceView: NSView {
             }
         }
 
+        updateSoftAccentOverlay(animated: false)
         updateBorderAppearance()
         layoutOpticalLayers()
         effectView?.needsDisplay = true
@@ -1029,10 +1116,14 @@ final class GlassSurfaceView: NSView {
             if isAccentHighlighted {
                 layer?.borderWidth = 2.0
                 layer?.borderColor = accentHighlightColor.cgColor
-            } else if (role == .floatingPanel || role == .popoverCard) && surfaceCornerRadius > 0 {
+            } else if isSoftAccentTinted && surfaceCornerRadius > 0 {
+                layer?.borderWidth = 1.0
+                let alpha: CGFloat = isDark ? 0.46 : 0.36
+                layer?.borderColor = softAccentTintColor.withAlphaComponent(alpha).cgColor
+            } else if (role == .floatingPanel || role == .popoverCard || role == .floatingPill) && surfaceCornerRadius > 0 {
                 layer?.borderWidth = 1.0
                 if isDark {
-                    let alpha: CGFloat = isUsingNativeLiquidGlass ? 0.12 : 0.18
+                    let alpha: CGFloat = isUsingNativeLiquidGlass ? 0.14 : 0.20
                     layer?.borderColor = NSColor.white.withAlphaComponent(alpha).cgColor
                 } else {
                     let alpha: CGFloat = isUsingNativeLiquidGlass ? 0.11 : 0.15
@@ -1042,6 +1133,92 @@ final class GlassSurfaceView: NSView {
                 layer?.borderWidth = 0
                 layer?.borderColor = nil
             }
+        }
+    }
+}
+
+/// Elevated Liquid Glass capsule pill with an unclipped soft ambient shadow,
+/// designed to float cleanly over scrollable in-window content (e.g. pane breadcrumbs & status bars).
+final class FloatingGlassPillView: NSView {
+    let glassView: GlassSurfaceView
+    var contentContainer: NSView { glassView.contentContainer }
+    private let cornerRadius: CGFloat
+
+    init(cornerRadius: CGFloat, enablesRimGlint: Bool = false) {
+        self.cornerRadius = cornerRadius
+        self.glassView = GlassSurfaceView(
+            role: .floatingPill,
+            cornerRadius: cornerRadius,
+            enablesRimGlint: enablesRimGlint
+        )
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.masksToBounds = false
+
+        glassView.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(glassView)
+        NSLayoutConstraint.activate([
+            glassView.topAnchor.constraint(equalTo: topAnchor),
+            glassView.bottomAnchor.constraint(equalTo: bottomAnchor),
+            glassView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            glassView.trailingAnchor.constraint(equalTo: trailingAnchor)
+        ])
+        updateShadow()
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func setSoftAccentTint(_ active: Bool, color: NSColor = .controlAccentColor, animated: Bool = true) {
+        glassView.setSoftAccentTint(active, color: color, animated: animated)
+    }
+
+    override func layout() {
+        super.layout()
+        updateShadowPath()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateShadow()
+    }
+
+    private func updateShadow() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let isDark = isDarkAppearance
+            layer?.shadowColor = NSColor.black.cgColor
+            layer?.shadowOpacity = isDark ? 0.34 : 0.12
+            layer?.shadowRadius = isDark ? 8 : 6
+            layer?.shadowOffset = CGSize(width: 0, height: -2)
+        }
+        updateShadowPath()
+    }
+
+    private func updateShadowPath() {
+        guard bounds.width > 0, bounds.height > 0 else {
+            layer?.shadowPath = nil
+            return
+        }
+        let r = min(cornerRadius, min(bounds.width, bounds.height) * 0.5)
+        layer?.shadowPath = CGPath(roundedRect: bounds, cornerWidth: r, cornerHeight: r, transform: nil)
+    }
+}
+
+extension NSWindow {
+    /// Keeps native macOS 26+ Liquid Glass (`NSGlassEffectView`) and frosted surfaces
+    /// rendered in active appearance so unfocused windows do not dim or flatten.
+    func keepActiveGlassAppearance() {
+        typealias SetBoolIMP = @convention(c) (AnyObject, Selector, Bool) -> Void
+        let forceMainSel = NSSelectorFromString("_setForceMainAppearance:")
+        if responds(to: forceMainSel) {
+            let imp = unsafeBitCast(method(for: forceMainSel), to: SetBoolIMP.self)
+            imp(self, forceMainSel, true)
+        }
+        let forceControlsSel = NSSelectorFromString("_setForceActiveControls:")
+        if responds(to: forceControlsSel) {
+            let imp = unsafeBitCast(method(for: forceControlsSel), to: SetBoolIMP.self)
+            imp(self, forceControlsSel, true)
         }
     }
 }

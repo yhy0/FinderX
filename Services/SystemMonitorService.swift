@@ -584,6 +584,19 @@ final class SystemMonitorService {
             diskTemp: latest?.diskHealth?.temperatureCelsius,
             thermalState: latest?.thermalState ?? ProcessInfo.processInfo.thermalState
         )
+        let fanTint: NSColor = {
+            switch mode {
+            case .auto: return .secondaryLabelColor
+            case .smartCool: return .controlAccentColor
+            case .maxCool: return .systemOrange
+            }
+        }()
+        DynamicIslandHUD.shared.showStatus(
+            symbol: "fan.fill",
+            title: L("风扇模式", "Fan Mode"),
+            detail: mode.title,
+            accentColor: fanTint
+        )
         if !subscribers.isEmpty {
             sampleNow()
         } else {

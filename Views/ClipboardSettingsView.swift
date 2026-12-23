@@ -5,7 +5,7 @@ import UniformTypeIdentifiers
 // MARK: - Interactive Shortcut Recorder Button
 
 @MainActor
-private final class ClipboardShortcutRecorderButton: NSButton {
+final class ClipboardShortcutRecorderButton: NSButton {
     var shortcut: ClipboardShortcut = .defaultDrawerShortcut {
         didSet { updateLabel() }
     }
@@ -104,8 +104,6 @@ final class ClipboardSettingsView: NSView {
     private let trimNewlineSwitch = NSSwitch()
     private let soundSwitch = NSSwitch()
 
-    private let shortcutRecorder = ClipboardShortcutRecorderButton()
-    private let quickPastePopup = NSPopUpButton()
 
     private let ignoreSensitiveSwitch = NSSwitch()
     private let ignoreEphemeralSwitch = NSSwitch()
@@ -121,6 +119,9 @@ final class ClipboardSettingsView: NSView {
         syncFromSettings()
         NotificationCenter.default.addObserver(
             self, selector: #selector(syncFromSettings), name: .clipboardHistoryDidChange, object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(syncFromSettings), name: .appSettingsDidChange, object: nil
         )
     }
 
@@ -213,36 +214,14 @@ final class ClipboardSettingsView: NSView {
         stack.addArrangedSubview(generalCard)
         generalCard.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
 
-        // 2. 快捷键
-        stack.addArrangedSubview(makeHeader(L("快捷键", "Shortcuts")))
-
-        shortcutRecorder.onShortcutRecorded = { newShortcut in
-            AppSettings.shared.clipboardHotKey = newShortcut
-        }
-        let resetKeyBtn = NSButton(title: L("恢复默认", "Reset"), target: self, action: #selector(resetShortcutClicked))
-        resetKeyBtn.bezelStyle = .rounded
-
-        let shortcutControls = NSStackView(views: [shortcutRecorder, resetKeyBtn])
-        shortcutControls.orientation = .horizontal
-        shortcutControls.alignment = .centerY
-        shortcutControls.spacing = 8
-
-        for mod in ClipboardQuickPasteModifier.allCases {
-            quickPastePopup.addItem(withTitle: mod.title)
-        }
-        quickPastePopup.target = self
-        quickPastePopup.action = #selector(quickPasteChanged)
-
+        // 2. 快捷键入口（已统一收纳至独立「快捷键」功能页）
+        let goShortcutsBtn = NSButton(title: L("前往「快捷键」管理…", "Manage in Shortcuts…"), target: self, action: #selector(openShortcutsTabClicked))
+        goShortcutsBtn.bezelStyle = .rounded
         let shortcutCard = makeCard(rows: [
             makeRow(
-                title: L("呼出 / 隐藏剪贴板抽屉", "Toggle Clipboard Drawer"),
-                subtitle: L("全局快捷键，默认 ⌘⇧V，任意应用内可用", "Global hotkey (default ⌘⇧V), works in any app"),
-                control: shortcutControls
-            ),
-            makeRow(
-                title: L("快速粘贴前 9 条修饰键", "Quick Paste Modifier (1–9)"),
-                subtitle: L("抽屉打开时按下修饰键 + 数字键 1–9 立即粘贴对应卡片", "Press modifier + 1–9 while drawer is open to paste immediately"),
-                control: quickPastePopup
+                title: L("剪贴板快捷键与快速粘贴", "Clipboard Hotkey & Quick Paste"),
+                subtitle: L("呼出抽屉快捷键与前 9 条快速粘贴修饰键已统一收纳至「设置 → 快捷键」分类管理", "Toggle hotkey and 1–9 quick-paste modifier are unified under Settings → Shortcuts"),
+                control: goShortcutsBtn
             )
         ])
         stack.addArrangedSubview(shortcutCard)
@@ -345,10 +324,6 @@ final class ClipboardSettingsView: NSView {
         trimNewlineSwitch.state = s.clipboardRemoveTrailingNewline ? .on : .off
         soundSwitch.state = s.clipboardSoundEnabled ? .on : .off
 
-        shortcutRecorder.shortcut = s.clipboardHotKey
-        if let idx = ClipboardQuickPasteModifier.allCases.firstIndex(of: s.clipboardQuickPasteModifier) {
-            quickPastePopup.selectItem(at: idx)
-        }
 
         ignoreSensitiveSwitch.state = s.clipboardIgnoreSensitive ? .on : .off
         ignoreEphemeralSwitch.state = s.clipboardIgnoreEphemeral ? .on : .off
@@ -459,16 +434,8 @@ final class ClipboardSettingsView: NSView {
         AppSettings.shared.clipboardSoundEnabled = (soundSwitch.state == .on)
     }
 
-    @objc private func resetShortcutClicked() {
-        AppSettings.shared.clipboardHotKey = .defaultDrawerShortcut
-        syncFromSettings()
-    }
-
-    @objc private func quickPasteChanged() {
-        let idx = quickPastePopup.indexOfSelectedItem
-        if ClipboardQuickPasteModifier.allCases.indices.contains(idx) {
-            AppSettings.shared.clipboardQuickPasteModifier = ClipboardQuickPasteModifier.allCases[idx]
-        }
+    @objc private func openShortcutsTabClicked() {
+        SettingsWindowController.shared.showShortcutsSettings()
     }
 
     @objc private func ignoreSensitiveChanged() {

@@ -355,19 +355,38 @@ enum AppUninstallerScanner {
 
     // MARK: - Orphaned Leftovers Scan (~/Library + ~/ Hidden Dotfiles)
 
+    private struct RunningAppSnapshot: Sendable {
+        let localizedName: String?
+        let bundleIdentifier: String?
+        let bundleURL: URL?
+
+        @MainActor
+        static func captureAll() -> [RunningAppSnapshot] {
+            NSWorkspace.shared.runningApplications.map {
+                RunningAppSnapshot(
+                    localizedName: $0.localizedName,
+                    bundleIdentifier: $0.bundleIdentifier,
+                    bundleURL: $0.bundleURL
+                )
+            }
+        }
+    }
+
+    @MainActor
     static func scanOrphanLeftovers(
         ignoredPaths: Set<String>,
         control: FileOperationCancellation,
         progress: @escaping @MainActor (Int, Int, [OrphanLeftoverItem]) -> Void,
         completion: @escaping @MainActor ([OrphanLeftoverItem]) -> Void
     ) {
+        let runningApps = RunningAppSnapshot.captureAll()
         queue.async {
             let finalItems = HeavyScanCoordinator.shared.run(name: "OrphanLeftovers", lane: .interactive, control: control) { () -> [OrphanLeftoverItem] in
             let fm = FileManager.default
             let home = fm.homeDirectoryForCurrentUser
 
             // 1. Build comprehensive set of ALL installed apps (user + system + CoreServices)
-            let installedTokens = collectAllInstalledAppTokens(home: home)
+            let installedTokens = collectAllInstalledAppTokens(home: home, runningApps: runningApps)
 
             // 2. Gather candidate entries in ~/Library and curated GUI-only ~/.xxx dirs
             // Mole-aligned 60-day inactivity window (checking up to 2 levels inside directories so nested writes aren't missed);
@@ -585,6 +604,7 @@ enum AppUninstallerScanner {
 
     /// Re-validates an orphan leftover right before moving it to Trash (protects against symlink swaps, protected/cloud paths, and newly launched apps).
     /// Returns a localized skip reason when unsafe, or `nil` when safe to trash.
+    @MainActor
     static func validateOrphanBeforeTrash(url: URL, expectedIsDirectory: Bool) -> String? {
         let stdPath = url.standardizedFileURL.path
         if JunkCleanupScanner.isProtectedPath(stdPath) {
@@ -966,7 +986,7 @@ enum AppUninstallerScanner {
         var productTokens: Set<String> = []
     }
 
-    private static func collectAllInstalledAppTokens(home: URL) -> InstalledTokenIndex {
+    private static func collectAllInstalledAppTokens(home: URL, runningApps: [RunningAppSnapshot]) -> InstalledTokenIndex {
         let fm = FileManager.default
         let roots = [
             URL(fileURLWithPath: "/Applications", isDirectory: true),
@@ -998,8 +1018,8 @@ enum AppUninstallerScanner {
             }
         }
 
-        // 1. Include all currently running applications (guaranteed in use!)
-        for running in NSWorkspace.shared.runningApplications {
+        // 1. Include all currently running applications (snapshotted on MainActor)
+        for running in runningApps {
             registerAppTokens(name: running.localizedName, bundleID: running.bundleIdentifier)
             if let url = running.bundleURL {
                 appURLs.append(url)

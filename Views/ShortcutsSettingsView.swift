@@ -1,0 +1,327 @@
+import AppKit
+import Foundation
+
+/// 独立「快捷键」设置页：按功能分类统一管理所有全局快捷键、窗口分屏快捷键及剪贴板快捷操作。
+@MainActor
+final class ShortcutsSettingsView: NSView {
+    private let stack = NSStackView()
+
+    // MARK: - 1. 聚焦搜索与命令面板
+    private let spotlightHotKeySwitch = NSSwitch()
+    private let spotlightShortcutRecorder = ClipboardShortcutRecorderButton()
+
+    // MARK: - 2. 剪贴板历史
+    private let clipboardShortcutRecorder = ClipboardShortcutRecorderButton()
+    private let clipboardQuickPastePopup = NSPopUpButton()
+
+    // MARK: - 3. 窗口管理（分屏与排布）
+    private let windowMgmtSwitch = NSSwitch()
+    private let windowMgmtStatusLabel = NSTextField(wrappingLabelWithString: "")
+    private let windowMgmtPermissionBtn = NSButton()
+    private var windowShortcutRecorders: [WindowSnapAction: ClipboardShortcutRecorderButton] = [:]
+    private let resetWindowShortcutsBtn = NSButton()
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        setupUI()
+        syncFromSettings()
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(syncFromSettings), name: NSApplication.didBecomeActiveNotification, object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(syncFromSettings), name: .appSettingsDidChange, object: nil
+        )
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+    }
+
+    private func setupUI() {
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 18
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: topAnchor),
+            stack.bottomAnchor.constraint(equalTo: bottomAnchor),
+            stack.leadingAnchor.constraint(equalTo: leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: trailingAnchor)
+        ])
+
+        setupSpotlightSection()
+        setupClipboardSection()
+        setupWindowManagementSection()
+        setupBuiltinReferenceSection()
+    }
+
+    // MARK: - Category 1: 聚焦搜索与命令面板
+
+    private func setupSpotlightSection() {
+        stack.addArrangedSubview(SettingsUI.makeSectionHeader(L("聚焦搜索与命令面板", "Spotlight & Command Palette")))
+
+        spotlightHotKeySwitch.target = self
+        spotlightHotKeySwitch.action = #selector(spotlightHotKeyEnabledChanged)
+
+        let openNowBtn = NSButton(title: L("立即呼出", "Open Now"), target: self, action: #selector(openSpotlightPaletteClicked))
+        openNowBtn.bezelStyle = .rounded
+
+        let enableControls = NSStackView(views: [openNowBtn, spotlightHotKeySwitch])
+        enableControls.orientation = .horizontal
+        enableControls.alignment = .centerY
+        enableControls.spacing = 10
+
+        spotlightShortcutRecorder.onShortcutRecorded = { newShortcut in
+            AppSettings.shared.spotlightHotKey = newShortcut
+        }
+        let resetBtn = NSButton(title: L("恢复默认", "Reset"), target: self, action: #selector(resetSpotlightShortcutClicked))
+        resetBtn.bezelStyle = .rounded
+
+        let shortcutControls = NSStackView(views: [spotlightShortcutRecorder, resetBtn])
+        shortcutControls.orientation = .horizontal
+        shortcutControls.alignment = .centerY
+        shortcutControls.spacing = 8
+
+        let card = SettingsUI.makeCard(rows: [
+            SettingsUI.makeRow(
+                title: L("启用全局快捷键呼出命令面板", "Enable Global Command Palette Hotkey"),
+                subtitle: L("保留系统原生 ⌘ + Space 不冲突，任意应用内一键搜索文件、应用、计算换算、进程/端口与窗口分屏", "Leaves macOS ⌘ + Space untouched; search files, apps, calculator, processes & window snap anywhere"),
+                control: enableControls
+            ),
+            SettingsUI.makeRow(
+                title: L("全局呼出快捷键", "Global Toggle Shortcut"),
+                subtitle: L("默认 ⌥ + Space（Option + 空格），点击右侧按钮可自由录制修改", "Default ⌥ + Space; click to record any custom shortcut"),
+                control: shortcutControls
+            )
+        ])
+        stack.addArrangedSubview(card)
+        card.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+    }
+
+    // MARK: - Category 2: 剪贴板历史
+
+    private func setupClipboardSection() {
+        stack.addArrangedSubview(SettingsUI.makeSectionHeader(L("剪贴板历史", "Clipboard History")))
+
+        clipboardShortcutRecorder.onShortcutRecorded = { newShortcut in
+            AppSettings.shared.clipboardHotKey = newShortcut
+        }
+        let resetKeyBtn = NSButton(title: L("恢复默认", "Reset"), target: self, action: #selector(resetClipboardShortcutClicked))
+        resetKeyBtn.bezelStyle = .rounded
+
+        let shortcutControls = NSStackView(views: [clipboardShortcutRecorder, resetKeyBtn])
+        shortcutControls.orientation = .horizontal
+        shortcutControls.alignment = .centerY
+        shortcutControls.spacing = 8
+
+        for mod in ClipboardQuickPasteModifier.allCases {
+            clipboardQuickPastePopup.addItem(withTitle: mod.title)
+        }
+        clipboardQuickPastePopup.target = self
+        clipboardQuickPastePopup.action = #selector(clipboardQuickPasteChanged)
+
+        let card = SettingsUI.makeCard(rows: [
+            SettingsUI.makeRow(
+                title: L("呼出 / 隐藏剪贴板抽屉", "Toggle Clipboard Drawer"),
+                subtitle: L("全局快捷键，默认 ⌘⇧V，任意应用内可用", "Global hotkey (default ⌘⇧V), works in any app"),
+                control: shortcutControls
+            ),
+            SettingsUI.makeRow(
+                title: L("快速粘贴前 9 条修饰键", "Quick Paste Modifier (1–9)"),
+                subtitle: L("抽屉打开时按下修饰键 + 数字键 1–9 立即粘贴对应卡片", "Press modifier + 1–9 while drawer is open to paste immediately"),
+                control: clipboardQuickPastePopup
+            )
+        ])
+        stack.addArrangedSubview(card)
+        card.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+    }
+
+    // MARK: - Category 3: 窗口管理（分屏与排布）
+
+    private func setupWindowManagementSection() {
+        stack.addArrangedSubview(SettingsUI.makeSectionHeader(L("窗口管理（分屏与排布）", "Window Management")))
+
+        windowMgmtSwitch.target = self
+        windowMgmtSwitch.action = #selector(windowMgmtEnabledChanged)
+
+        windowMgmtStatusLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
+        windowMgmtStatusLabel.textColor = .secondaryLabelColor
+        windowMgmtPermissionBtn.title = L("打开辅助功能设置…", "Open Accessibility…")
+        windowMgmtPermissionBtn.bezelStyle = .rounded
+        windowMgmtPermissionBtn.target = self
+        windowMgmtPermissionBtn.action = #selector(openAccessibilityClicked)
+
+        resetWindowShortcutsBtn.title = L("恢复全部默认", "Reset All")
+        resetWindowShortcutsBtn.bezelStyle = .rounded
+        resetWindowShortcutsBtn.controlSize = .small
+        resetWindowShortcutsBtn.target = self
+        resetWindowShortcutsBtn.action = #selector(resetWindowShortcutsClicked)
+
+        let topControls = NSStackView(views: [resetWindowShortcutsBtn, windowMgmtSwitch])
+        topControls.orientation = .horizontal
+        topControls.alignment = .centerY
+        topControls.spacing = 10
+
+        let enabledRow = SettingsUI.makeRow(
+            title: L("启用全局窗口分屏与快捷键", "Enable Global Window Snapping Shortcuts"),
+            subtitle: L("原生替代 Magnet / Rectangle：支持半屏、四分屏、居中、最大化、跨屏移动及与 Finder X 一键左右并排，所有快捷键均支持点击自由录制", "Snap any window into halves, quarters, center, maximize, across displays, or side-by-side with Finder X — click any shortcut to record"),
+            control: topControls
+        )
+        let enabledGroup = NSStackView(views: [enabledRow, windowMgmtStatusLabel, windowMgmtPermissionBtn])
+        enabledGroup.orientation = .vertical
+        enabledGroup.alignment = .leading
+        enabledGroup.spacing = 6
+        enabledGroup.detachesHiddenViews = true
+        enabledRow.widthAnchor.constraint(equalTo: enabledGroup.widthAnchor).isActive = true
+
+        var rows: [NSView] = [enabledGroup]
+        windowShortcutRecorders.removeAll()
+        for action in WindowSnapAction.allCases {
+            let recorder = ClipboardShortcutRecorderButton()
+            recorder.onShortcutRecorded = { newShortcut in
+                AppSettings.shared.setWindowManagementShortcut(newShortcut, for: action)
+                WindowManagementService.shared.reloadHotKeys()
+            }
+            windowShortcutRecorders[action] = recorder
+            rows.append(SettingsUI.makeRow(
+                title: action.title,
+                subtitle: action.subtitle,
+                control: recorder
+            ))
+        }
+
+        let card = SettingsUI.makeCard(rows: rows)
+        stack.addArrangedSubview(card)
+        card.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+    }
+
+    // MARK: - Category 4: 文件浏览与暂存架内置快捷键一览
+
+    private func setupBuiltinReferenceSection() {
+        stack.addArrangedSubview(SettingsUI.makeSectionHeader(L("文件浏览与暂存架（内置快捷键）", "File Browsing & Shelf (Built-in)")))
+
+        let entries: [(String, String, String)] = [
+            (L("快速预览选中文件", "Quick Preview Selected File"), L("文件列表、暂存架、剪贴板与聚焦搜索均通用", "Works across file list, File Shelf, Clipboard & Spotlight"), "Space"),
+            (L("呼出 / 隐藏文件暂存架", "Toggle File Shelf"), L("也可通过拖文件碰屏边或快速左右晃动唤起", "Also triggered by edge-drag or quick horizontal shake"), "⌥⇧S"),
+            (L("在默认终端打开当前目录", "Open Current Folder in Terminal"), L("可在「快捷启动」页更换终端应用", "Configure terminal app in Quick Launch"), "⌘T"),
+            (L("在默认编辑器打开", "Open in Editor"), L("可在「快捷启动」页更换代码编辑器", "Configure editor app in Quick Launch"), "⌘E"),
+            (L("显示 / 隐藏隐藏文件", "Toggle Hidden Files"), L("立即切换点文件（.开头）可见性", "Instantly toggles dotfiles visibility"), "⌘⇧H")
+        ]
+
+        let rows: [NSView] = entries.map { title, subtitle, badge in
+            let pill = NSTextField(labelWithString: " \(badge) ")
+            pill.font = .monospacedSystemFont(ofSize: 11.5, weight: .semibold)
+            pill.textColor = .secondaryLabelColor
+            pill.alignment = .center
+            pill.wantsLayer = true
+            pill.layer?.cornerRadius = 6
+            pill.layer?.cornerCurve = .continuous
+            pill.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.08).cgColor
+            pill.setContentHuggingPriority(.required, for: .horizontal)
+            return SettingsUI.makeRow(title: title, subtitle: subtitle, control: pill)
+        }
+
+        let card = SettingsUI.makeCard(rows: rows)
+        stack.addArrangedSubview(card)
+        card.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+    }
+
+    // MARK: - Sync
+
+    @objc func syncFromSettings() {
+        let s = AppSettings.shared
+
+        spotlightHotKeySwitch.state = s.spotlightGlobalHotKeyEnabled ? .on : .off
+        spotlightShortcutRecorder.shortcut = s.spotlightHotKey
+        spotlightShortcutRecorder.isEnabled = s.spotlightGlobalHotKeyEnabled
+
+        clipboardShortcutRecorder.shortcut = s.clipboardHotKey
+        if let idx = ClipboardQuickPasteModifier.allCases.firstIndex(of: s.clipboardQuickPasteModifier) {
+            clipboardQuickPastePopup.selectItem(at: idx)
+        }
+
+        windowMgmtSwitch.state = s.windowManagementEnabled ? .on : .off
+        resetWindowShortcutsBtn.isEnabled = s.windowManagementEnabled
+        for action in WindowSnapAction.allCases {
+            if let recorder = windowShortcutRecorders[action] {
+                recorder.shortcut = s.windowManagementShortcut(for: action)
+                recorder.isEnabled = s.windowManagementEnabled
+            }
+        }
+        updateWindowMgmtStatus()
+    }
+
+    private func updateWindowMgmtStatus() {
+        let enabled = AppSettings.shared.windowManagementEnabled
+        windowMgmtStatusLabel.isHidden = !enabled
+        windowMgmtPermissionBtn.isHidden = true
+        guard enabled else { return }
+        if !PermissionManager.isGranted(.accessibility) {
+            windowMgmtStatusLabel.stringValue = L("需要辅助功能权限才能调整其他应用的窗口位置与大小。", "Accessibility permission is required to resize and move other apps' windows.")
+            windowMgmtStatusLabel.textColor = .systemOrange
+            windowMgmtPermissionBtn.isHidden = false
+        } else {
+            windowMgmtStatusLabel.stringValue = L("辅助功能已授权，全局分屏快捷键与命令面板窗口操作已就绪。", "Accessibility granted — global snapping shortcuts and palette actions ready.")
+            windowMgmtStatusLabel.textColor = .systemGreen
+        }
+    }
+
+    // MARK: - Actions
+
+    @objc private func spotlightHotKeyEnabledChanged() {
+        let on = (spotlightHotKeySwitch.state == .on)
+        AppSettings.shared.spotlightGlobalHotKeyEnabled = on
+        spotlightShortcutRecorder.isEnabled = on
+    }
+
+    @objc private func resetSpotlightShortcutClicked() {
+        AppSettings.shared.spotlightHotKey = .defaultSpotlightShortcut
+        spotlightShortcutRecorder.shortcut = AppSettings.shared.spotlightHotKey
+    }
+
+    @objc private func openSpotlightPaletteClicked() {
+        SpotlightSearchPanel.shared.toggleGlobal()
+    }
+
+    @objc private func resetClipboardShortcutClicked() {
+        AppSettings.shared.clipboardHotKey = .defaultDrawerShortcut
+        clipboardShortcutRecorder.shortcut = AppSettings.shared.clipboardHotKey
+    }
+
+    @objc private func clipboardQuickPasteChanged() {
+        let idx = clipboardQuickPastePopup.indexOfSelectedItem
+        if ClipboardQuickPasteModifier.allCases.indices.contains(idx) {
+            AppSettings.shared.clipboardQuickPasteModifier = ClipboardQuickPasteModifier.allCases[idx]
+        }
+    }
+
+    @objc private func windowMgmtEnabledChanged() {
+        let enabled = (windowMgmtSwitch.state == .on)
+        AppSettings.shared.windowManagementEnabled = enabled
+        resetWindowShortcutsBtn.isEnabled = enabled
+        for recorder in windowShortcutRecorders.values {
+            recorder.isEnabled = enabled
+        }
+        if enabled && !PermissionManager.isGranted(.accessibility) {
+            _ = PermissionManager.requestAccessibilityPrompt()
+        }
+        WindowManagementService.shared.syncRunningState()
+        updateWindowMgmtStatus()
+    }
+
+    @objc private func resetWindowShortcutsClicked() {
+        AppSettings.shared.resetWindowManagementShortcuts()
+        WindowManagementService.shared.reloadHotKeys()
+        let s = AppSettings.shared
+        for action in WindowSnapAction.allCases {
+            windowShortcutRecorders[action]?.shortcut = s.windowManagementShortcut(for: action)
+        }
+    }
+
+    @objc private func openAccessibilityClicked() {
+        PermissionManager.openSettings(for: .accessibility)
+    }
+}

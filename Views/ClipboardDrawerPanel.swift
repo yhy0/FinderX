@@ -219,16 +219,27 @@ private final class ClipboardCardItem: NSCollectionViewItem {
 
     var onDoubleClick: (() -> Void)?
     var onTogglePin: (() -> Void)?
+    var onPastePlain: (() -> Void)?
+    var onCopyOCR: (() -> Void)?
+    var onPreview: (() -> Void)?
     var onContextMenu: ((NSEvent) -> NSMenu?)?
 
     private let selectionFrameView = NSView()
     private let cardSurfaceView = NSView()
+    private let rimGlintView = GlassRimGlintView(
+        cornerRadius: 13,
+        lineWidth: 1.5,
+        glowRadius: 112,
+        tintColor: .controlAccentColor,
+        allowsNonKeyTracking: true
+    )
     private let headerBanner = CardHeaderBannerView()
     private let appIconView = NSImageView()
     private let appNameLabel = NSTextField(labelWithString: "")
     private let timeLabel = NSTextField(labelWithString: "")
     private let pinButton = NSButton()
     private var isHovered = false
+    private var isQuickBarVisible = false
     private var cardAccentColor: NSColor = .controlAccentColor
 
     // Body variants
@@ -243,9 +254,18 @@ private final class ClipboardCardItem: NSCollectionViewItem {
 
     // Footer
     private let footerSep = SoftSeparatorView(axis: .horizontal)
+    private let footerRow = NSStackView()
     private let kindPill = NSTextField(labelWithString: "")
     private let footerLabel = NSTextField(labelWithString: "")
     private let shortcutPill = NSTextField(labelWithString: "")
+
+    // Liquefied Hover/Selection Floating Glass Quick-Action Pill
+    private let quickActionPill = FloatingGlassPillView(cornerRadius: 12, enablesRimGlint: false)
+    private let quickActionStack = NSStackView()
+    private let quickPlainBtn = NSButton()
+    private let quickOCRBtn = NSButton()
+    private let quickPreviewBtn = NSButton()
+    private let quickPinBtn = NSButton()
 
     private var currentItem: ClipboardItem?
 
@@ -441,12 +461,59 @@ private final class ClipboardCardItem: NSCollectionViewItem {
         shortcutPill.layer?.cornerRadius = 5
         shortcutPill.setContentHuggingPriority(.required, for: .horizontal)
 
-        let footerRow = NSStackView(views: [kindPill, footerLabel, NSView(), shortcutPill])
         footerRow.orientation = .horizontal
         footerRow.alignment = .centerY
         footerRow.spacing = 6
         footerRow.translatesAutoresizingMaskIntoConstraints = false
+        for v in [kindPill, footerLabel, NSView(), shortcutPill] {
+            footerRow.addArrangedSubview(v)
+        }
         cardSurfaceView.addSubview(footerRow)
+
+        // Liquefied Floating Glass Quick-Action Pill (hidden at rest, morphs in on hover/select)
+        quickActionPill.translatesAutoresizingMaskIntoConstraints = false
+        quickActionPill.alphaValue = 0
+        quickActionPill.isHidden = true
+        cardSurfaceView.addSubview(quickActionPill)
+
+        configureQuickActionButton(
+            quickPlainBtn,
+            symbol: "doc.plaintext",
+            tooltip: L("纯文本粘贴 (⇧↩)", "Paste as Plain Text (⇧↩)"),
+            action: #selector(quickPlainClicked)
+        )
+        configureQuickActionButton(
+            quickOCRBtn,
+            symbol: "text.viewfinder",
+            tooltip: L("复制识别文字 (OCR)", "Copy OCR Text"),
+            action: #selector(quickOCRClicked)
+        )
+        configureQuickActionButton(
+            quickPreviewBtn,
+            symbol: "eye",
+            tooltip: L("快速预览 (空格)", "Quick Preview (Space)"),
+            action: #selector(quickPreviewClicked)
+        )
+        configureQuickActionButton(
+            quickPinBtn,
+            symbol: "star",
+            tooltip: L("收藏 / 取消收藏 (⌘P)", "Favorite / Unfavorite (⌘P)"),
+            action: #selector(pinClicked)
+        )
+
+        quickActionStack.orientation = .horizontal
+        quickActionStack.alignment = .centerY
+        quickActionStack.spacing = 2
+        quickActionStack.detachesHiddenViews = true
+        quickActionStack.translatesAutoresizingMaskIntoConstraints = false
+        for btn in [quickPlainBtn, quickOCRBtn, quickPreviewBtn, quickPinBtn] {
+            quickActionStack.addArrangedSubview(btn)
+        }
+        quickActionPill.contentContainer.addSubview(quickActionStack)
+
+        // Cursor-reactive Liquid Glass rim glint overlay
+        rimGlintView.translatesAutoresizingMaskIntoConstraints = false
+        cardSurfaceView.addSubview(rimGlintView)
 
         NSLayoutConstraint.activate([
             headerBanner.topAnchor.constraint(equalTo: cardSurfaceView.topAnchor),
@@ -471,25 +538,58 @@ private final class ClipboardCardItem: NSCollectionViewItem {
             footerRow.leadingAnchor.constraint(equalTo: cardSurfaceView.leadingAnchor, constant: 11),
             footerRow.trailingAnchor.constraint(equalTo: cardSurfaceView.trailingAnchor, constant: -11),
             footerRow.bottomAnchor.constraint(equalTo: cardSurfaceView.bottomAnchor, constant: -8),
-            footerRow.heightAnchor.constraint(equalToConstant: 18)
+            footerRow.heightAnchor.constraint(equalToConstant: 18),
+
+            quickActionPill.centerXAnchor.constraint(equalTo: cardSurfaceView.centerXAnchor),
+            quickActionPill.bottomAnchor.constraint(equalTo: cardSurfaceView.bottomAnchor, constant: -6),
+            quickActionPill.heightAnchor.constraint(equalToConstant: 24),
+
+            quickActionStack.leadingAnchor.constraint(equalTo: quickActionPill.contentContainer.leadingAnchor, constant: 6),
+            quickActionStack.trailingAnchor.constraint(equalTo: quickActionPill.contentContainer.trailingAnchor, constant: -6),
+            quickActionStack.centerYAnchor.constraint(equalTo: quickActionPill.contentContainer.centerYAnchor),
+
+            rimGlintView.topAnchor.constraint(equalTo: cardSurfaceView.topAnchor),
+            rimGlintView.bottomAnchor.constraint(equalTo: cardSurfaceView.bottomAnchor),
+            rimGlintView.leadingAnchor.constraint(equalTo: cardSurfaceView.leadingAnchor),
+            rimGlintView.trailingAnchor.constraint(equalTo: cardSurfaceView.trailingAnchor)
         ])
 
         updateAppearanceColors()
     }
 
+    private func configureQuickActionButton(_ button: NSButton, symbol: String, tooltip: String, action: Selector) {
+        let cfg = NSImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
+        button.isBordered = false
+        button.bezelStyle = .inline
+        button.imagePosition = .imageOnly
+        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: tooltip)?.withSymbolConfiguration(cfg)
+        button.contentTintColor = .labelColor
+        button.toolTip = tooltip
+        button.target = self
+        button.action = action
+        button.translatesAutoresizingMaskIntoConstraints = false
+        button.widthAnchor.constraint(equalToConstant: 24).isActive = true
+        button.heightAnchor.constraint(equalToConstant: 20).isActive = true
+    }
+
     override func prepareForReuse() {
         super.prepareForReuse()
         setHovered(false, animated: false)
+        updateQuickActionBarVisibility(animated: false)
     }
 
     override var isSelected: Bool {
-        didSet { updateSelectionVisual() }
+        didSet {
+            updateSelectionVisual()
+            updateQuickActionBarVisibility(animated: true)
+        }
     }
 
     private func setHovered(_ hovering: Bool, animated: Bool) {
         guard isHovered != hovering else { return }
         isHovered = hovering
         updateSelectionVisual()
+        updateQuickActionBarVisibility(animated: animated)
 
         FinderMotion.animateHoverLift(
             selectionFrameView,
@@ -500,12 +600,67 @@ private final class ClipboardCardItem: NSCollectionViewItem {
         )
     }
 
+    private func updateQuickActionBarVisibility(animated: Bool) {
+        let shouldShow = (isHovered || isSelected) && currentItem != nil
+        guard shouldShow != isQuickBarVisible || !animated else { return }
+        isQuickBarVisible = shouldShow
+
+        if shouldShow {
+            quickActionPill.isHidden = false
+            quickActionPill.glassView.applyCurrentSettings()
+        }
+
+        let reduceMotion = FinderMotion.shouldReduceMotion || !animated
+        if reduceMotion {
+            quickActionPill.alphaValue = shouldShow ? 1.0 : 0.0
+            quickActionPill.isHidden = !shouldShow
+            footerRow.alphaValue = shouldShow ? 0.14 : 1.0
+            return
+        }
+
+        if shouldShow, let layer = quickActionPill.layer {
+            let slide = FinderMotion.makeSpring(
+                keyPath: "transform.translation.y",
+                preset: .snappy,
+                from: -8,
+                to: 0
+            )
+            layer.add(slide, forKey: "fx.quickBarRise")
+        }
+
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = shouldShow ? 0.16 : 0.13
+            ctx.timingFunction = CAMediaTimingFunction(name: shouldShow ? .easeOut : .easeIn)
+            quickActionPill.animator().alphaValue = shouldShow ? 1.0 : 0.0
+            footerRow.animator().alphaValue = shouldShow ? 0.14 : 1.0
+        }, completionHandler: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, !self.isQuickBarVisible else { return }
+                self.quickActionPill.isHidden = true
+            }
+        })
+    }
+
     func configure(with item: ClipboardItem, index: Int, quickModifier: ClipboardQuickPasteModifier) {
         currentItem = item
 
         let bannerColor = ClipboardHeaderColorCache.shared.headerColor(for: item)
         cardAccentColor = bannerColor
         headerBanner.setBaseColor(bannerColor)
+        rimGlintView.setTintColor(bannerColor)
+
+        let hasOCR = (item.kind == .image) && !(item.ocrText ?? "").isEmpty
+        quickOCRBtn.isHidden = !hasOCR
+        let plainSymbol = (item.kind == .file || item.kind == .image) ? "doc.on.doc" : "doc.plaintext"
+        let plainTip = (item.kind == .file || item.kind == .image)
+            ? L("仅复制到剪贴板 (⌘C)", "Copy to Clipboard (⌘C)")
+            : L("纯文本粘贴 (⇧↩)", "Paste as Plain Text (⇧↩)")
+        let cfg = NSImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
+        quickPlainBtn.image = NSImage(systemSymbolName: plainSymbol, accessibilityDescription: plainTip)?.withSymbolConfiguration(cfg)
+        quickPlainBtn.toolTip = plainTip
+        quickPinBtn.image = NSImage(systemSymbolName: item.isPinned ? "star.fill" : "star", accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
+        quickPinBtn.contentTintColor = item.isPinned ? .systemYellow : .labelColor
+        quickActionPill.setSoftAccentTint(true, color: bannerColor, animated: false)
 
         if !item.sourceAppPath.isEmpty, FileManager.default.fileExists(atPath: item.sourceAppPath) {
             appIconView.image = FileIconCache.shared.icon(forPath: item.sourceAppPath, pointSize: 24)
@@ -590,6 +745,7 @@ private final class ClipboardCardItem: NSCollectionViewItem {
         }
         updateAppearanceColors()
         updateSelectionVisual()
+        updateQuickActionBarVisibility(animated: false)
     }
 
     private func updateAppearanceColors() {
@@ -601,10 +757,7 @@ private final class ClipboardCardItem: NSCollectionViewItem {
                 cardSurfaceView.layer?.borderWidth = 0.75
                 cardSurfaceView.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.55).cgColor
             } else {
-                cardSurfaceView.layer?.backgroundColor = (isDark
-                    ? NSColor.white.withAlphaComponent(0.068)
-                    : NSColor.white.withAlphaComponent(0.54)
-                ).cgColor
+                cardSurfaceView.layer?.backgroundColor = LiquidGlassTokens.cardFillColor(isDark: isDark).cgColor
                 cardSurfaceView.layer?.borderWidth = 0.85
                 cardSurfaceView.layer?.borderColor = (isHovered
                     ? cardAccentColor.withAlphaComponent(isDark ? 0.42 : 0.34)
@@ -647,7 +800,23 @@ private final class ClipboardCardItem: NSCollectionViewItem {
 
     @objc private func pinClicked() {
         FinderMotion.triggerSymbolFeedback(on: pinButton, kind: .pop)
+        FinderMotion.triggerSymbolFeedback(on: quickPinBtn, kind: .pop)
         onTogglePin?()
+    }
+
+    @objc private func quickPlainClicked() {
+        FinderMotion.triggerSymbolFeedback(on: quickPlainBtn, kind: .pop)
+        onPastePlain?()
+    }
+
+    @objc private func quickOCRClicked() {
+        FinderMotion.triggerSymbolFeedback(on: quickOCRBtn, kind: .pop)
+        onCopyOCR?()
+    }
+
+    @objc private func quickPreviewClicked() {
+        FinderMotion.triggerSymbolFeedback(on: quickPreviewBtn, kind: .pop)
+        onPreview?()
     }
 }
 
@@ -715,7 +884,8 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
     private let pinDrawerButton = SpacePillButton(title: L("固定", "Pin"), symbol: "pin", tone: .subtle)
     private let settingsButton = SpacePillButton(title: L("设置", "Settings"), symbol: "gearshape", tone: .subtle)
     private let closeButton = NSButton()
-    private var filterButtons: [(tag: Int, button: SpacePillButton)] = []
+    private let filterCategoryBar = SpaceCategoryPillBar(titles: [], controlSize: .small, fontSize: 11.5)
+    private let filterTagOrder: [Int] = [0, 1, 2, 3, 4, 5, 6]
 
     // Collection
     private let scrollView = ClipboardHorizontalScrollView()
@@ -1074,30 +1244,22 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
         searchField.action = #selector(searchChanged)
         searchField.widthAnchor.constraint(equalToConstant: 220).isActive = true
 
-        // Type Filter Pills
-        let filterSpecs: [(Int, String, String)] = [
-            (0, L("全部", "All"), "tray.full"),
-            (1, L("文本", "Text"), "doc.plaintext"),
-            (2, L("图片", "Image"), "photo"),
-            (3, L("文件", "File"), "folder"),
-            (4, L("链接", "Link"), "link"),
-            (5, L("颜色", "Color"), "paintpalette"),
-            (6, L("收藏", "Favorites"), "star.fill")
+        // Native Liquid Glass Segmented Category Slider (borderShape = 1, role = 1 on macOS 26/27)
+        let filterItems: [(title: String, symbol: String?)] = [
+            (L("全部", "All"), "tray.full"),
+            (L("文本", "Text"), "doc.plaintext"),
+            (L("图片", "Image"), "photo"),
+            (L("文件", "File"), "folder"),
+            (L("链接", "Link"), "link"),
+            (L("颜色", "Color"), "paintpalette"),
+            (L("收藏", "Favorites"), "star.fill")
         ]
-        filterButtons.removeAll()
-        var pillViews: [NSView] = []
-        for (tag, title, symbol) in filterSpecs {
-            let btn = SpacePillButton(title: title, symbol: symbol, tone: tag == selectedFilterTag ? .accent : .subtle)
-            btn.tag = tag
-            btn.target = self
-            btn.action = #selector(filterPillClicked(_:))
-            filterButtons.append((tag, btn))
-            pillViews.append(btn)
+        filterCategoryBar.updateItems(filterItems)
+        filterCategoryBar.select(index: selectedFilterTag, animated: false)
+        filterCategoryBar.onSelect = { [weak self] idx in
+            guard let self, self.filterTagOrder.indices.contains(idx) else { return }
+            self.selectFilterTag(self.filterTagOrder[idx])
         }
-        let pillsStack = NSStackView(views: pillViews)
-        pillsStack.orientation = .horizontal
-        pillsStack.alignment = .centerY
-        pillsStack.spacing = 5
 
         appFilterPopup.controlSize = .small
         appFilterPopup.target = self
@@ -1128,7 +1290,7 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
         let topRow = NSStackView(views: [
-            icon, titleLabel, countLabel, searchField, pillsStack, spacer, appFilterPopup, pinDrawerButton, settingsButton, closeButton
+            icon, titleLabel, countLabel, searchField, filterCategoryBar, spacer, appFilterPopup, pinDrawerButton, settingsButton, closeButton
         ])
         topRow.orientation = .horizontal
         topRow.alignment = .centerY
@@ -1548,6 +1710,13 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
 
         // Navigation & actions when cards focused
         switch keyCode {
+        case 48: // Tab / Shift-Tab -> cycle Liquid Glass category filter
+            let step = flags.contains(.shift) ? -1 : 1
+            let count = filterTagOrder.count
+            let nextIdx = (selectedFilterTag + step + count) % count
+            filterCategoryBar.select(index: nextIdx, animated: true)
+            selectFilterTag(filterTagOrder[nextIdx])
+            return true
         case 123: // Left arrow
             moveSelection(delta: -1, animated: !event.isARepeat)
             return true
@@ -1752,11 +1921,9 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
 
     // MARK: - Header Controls
 
-    @objc private func filterPillClicked(_ sender: SpacePillButton) {
-        selectedFilterTag = sender.tag
-        for (tag, btn) in filterButtons {
-            btn.tone = (tag == selectedFilterTag) ? .accent : .subtle
-        }
+    private func selectFilterTag(_ tag: Int) {
+        guard selectedFilterTag != tag else { return }
+        selectedFilterTag = tag
         reloadItems(selectFirst: true)
     }
 
@@ -1885,6 +2052,22 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
         cell.onTogglePin = { [weak self] in
             _ = ClipboardDatabase.shared.togglePin(eventID: item.eventID)
             self?.reloadItems(selectFirst: false)
+        }
+        cell.onPastePlain = { [weak self] in
+            if item.kind == .file || item.kind == .image {
+                self?.paste([item], asPlainText: false, copyOnly: true)
+            } else {
+                self?.paste([item], asPlainText: true, copyOnly: false)
+            }
+        }
+        cell.onCopyOCR = { [weak self] in
+            guard let ocr = item.ocrText, !ocr.isEmpty else { return }
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(ocr, forType: .string)
+            self?.dismiss()
+        }
+        cell.onPreview = { [weak self] in
+            self?.toggleQuickPreview(for: item)
         }
         cell.onContextMenu = { [weak self] _ in
             self?.buildContextMenu(for: item)

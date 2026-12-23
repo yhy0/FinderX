@@ -1,5 +1,8 @@
 import AppKit
 import Foundation
+import ImageIO
+import QuartzCore
+import QuickLookUI
 
 // MARK: - Top-Right Workspace Badge Button (Click to Toggle + Direct Drop Target)
 
@@ -92,12 +95,90 @@ final class FileShelfBadgeButton: NSButton {
         guard !urls.isEmpty else { return false }
         FileShelfService.shared.add(urls: urls)
         FileShelfController.shared.show()
+        FileShelfController.shared.pulseForIncomingItem()
         return true
     }
 
     private func extractDroppedURLs(from pb: NSPasteboard) -> [URL] {
         let opts: [NSPasteboard.ReadingOptionKey: Any] = [.urlReadingFileURLsOnly: true]
         return (pb.readObjects(forClasses: [NSURL.self], options: opts) as? [URL]) ?? []
+    }
+}
+
+// MARK: - Top-Right Lifecycle Countdown Pill Button
+
+@MainActor
+private final class ShelfCountdownPillButton: NSButton {
+    enum VisualState {
+        case counting(urgent: Bool)
+        case paused
+        case idle
+        case never
+    }
+
+    var visualState: VisualState = .idle { didSet { updateStyle() } }
+    private var isHovered = false { didSet { updateStyle() } }
+    private var trackingRef: NSTrackingArea?
+
+    override var mouseDownCanMoveWindow: Bool { false }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        isBordered = false
+        imagePosition = .imageLeading
+        imageHugsTitle = true
+        font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .semibold)
+        translatesAutoresizingMaskIntoConstraints = false
+        layer?.cornerRadius = 10
+        layer?.cornerCurve = .continuous
+        layer?.borderWidth = 0.75
+        contentTintColor = .secondaryLabelColor
+        NSLayoutConstraint.activate([
+            heightAnchor.constraint(equalToConstant: 20)
+        ])
+        updateStyle()
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override var intrinsicContentSize: NSSize {
+        let s = super.intrinsicContentSize
+        return NSSize(width: max(48, s.width + 14), height: 20)
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        refreshTrackingArea(&trackingRef, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect])
+    }
+
+    override func mouseEntered(with event: NSEvent) { isHovered = true }
+    override func mouseExited(with event: NSEvent) { isHovered = false }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateStyle()
+    }
+
+    private func updateStyle() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            switch visualState {
+            case .counting(let urgent):
+                let accent: NSColor = urgent ? .systemOrange : .controlAccentColor
+                contentTintColor = accent
+                layer?.backgroundColor = accent.withAlphaComponent(isHovered ? 0.22 : 0.13).cgColor
+                layer?.borderColor = accent.withAlphaComponent(isHovered ? 0.50 : 0.32).cgColor
+            case .paused:
+                let tint = NSColor.systemOrange
+                contentTintColor = tint
+                layer?.backgroundColor = tint.withAlphaComponent(isHovered ? 0.22 : 0.14).cgColor
+                layer?.borderColor = tint.withAlphaComponent(0.45).cgColor
+            case .idle, .never:
+                contentTintColor = .secondaryLabelColor
+                layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(isHovered ? 0.10 : 0.05).cgColor
+                layer?.borderColor = NSColor.labelColor.withAlphaComponent(isHovered ? 0.22 : 0.12).cgColor
+            }
+        }
     }
 }
 
@@ -210,6 +291,7 @@ private final class FileShelfGlobalTriggerMonitor {
     enum ScreenEdge { case left, right }
 
     var onEdgeTrigger: ((ScreenEdge, CGFloat, NSScreen) -> Void)?
+    var onTopNotchTrigger: ((NSScreen) -> Void)?
     var onShakeTrigger: ((NSPoint) -> Void)?
     var isSuppressed: (() -> Bool)?
 
@@ -310,7 +392,7 @@ private final class FileShelfGlobalTriggerMonitor {
         let mouse = NSEvent.mouseLocation
         guard let screen = NSScreen.screens.first(where: { $0.frame.contains(mouse) }) ?? NSScreen.main else { return }
 
-        // 1. Screen left/right edge drag trigger
+        // 1. Screen left/right edge & top-center notch drag trigger
         let edgeMargin: CGFloat = 4
         if mouse.x <= screen.frame.minX + edgeMargin {
             lastTriggerTime = now
@@ -322,6 +404,14 @@ private final class FileShelfGlobalTriggerMonitor {
             lastTriggerTime = now
             resetTracking()
             onEdgeTrigger?(.right, mouse.y, screen)
+            return
+        }
+        let topCenterHalfWidth: CGFloat = 160
+        if mouse.y >= screen.frame.maxY - 22,
+           abs(mouse.x - screen.frame.midX) <= topCenterHalfWidth {
+            lastTriggerTime = now
+            resetTracking()
+            onTopNotchTrigger?(screen)
             return
         }
 
@@ -350,13 +440,74 @@ private final class FileShelfGlobalTriggerMonitor {
     }
 }
 
-// MARK: - Drop Container View for Floating Panel
+// MARK: - Key-Capable Borderless Panel for File Shelf
+
+@MainActor
+private final class FileShelfKeyPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+}
+
+// MARK: - Keyboard & Multi-Selection Capable Shelf Table View
+
+@MainActor
+private final class ShelfListTableView: NSTableView {
+    var onKeyDown: ((NSEvent) -> Bool)?
+    var menuProvider: ((Int) -> NSMenu?)?
+    var onWillFocus: (() -> Void)?
+
+    override var acceptsFirstResponder: Bool { true }
+    override var mouseDownCanMoveWindow: Bool { false }
+
+    override func mouseDown(with event: NSEvent) {
+        onWillFocus?()
+        if let win = window {
+            if !win.isKeyWindow {
+                win.makeKey()
+            }
+            if win.firstResponder !== self {
+                win.makeFirstResponder(self)
+            }
+        }
+        super.mouseDown(with: event)
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if onKeyDown?(event) != true {
+            super.keyDown(with: event)
+        }
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        onWillFocus?()
+        if let win = window {
+            if !win.isKeyWindow {
+                win.makeKey()
+            }
+            win.makeFirstResponder(self)
+        }
+        let row = row(at: convert(event.locationInWindow, from: nil))
+        if row >= 0, !selectedRowIndexes.contains(row) {
+            selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+        }
+        return menuProvider?(row)
+    }
+}
+
+// MARK: - Drop & Hover Container View for Floating Panel
 
 @MainActor
 private final class ShelfDropContainerView: NSView {
     var onFilesDropped: (([URL]) -> Void)?
     var onDragStateChanged: ((Bool) -> Void)?
     var onDragLocationChanged: ((NSPoint) -> Void)?
+    var onHoverChanged: ((Bool) -> Void)?
+    var onMouseDownWhenCollapsed: (() -> Void)?
+    var onClickedWhenCollapsed: (() -> Void)?
+    var isCollapsedMode: Bool = false
+
+    private var hoverTrackingRef: NSTrackingArea?
+    private var mouseDownScreenPoint: NSPoint?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -364,6 +515,40 @@ private final class ShelfDropContainerView: NSView {
     }
 
     required init?(coder: NSCoder) { nil }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        refreshTrackingArea(&hoverTrackingRef, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect])
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        super.mouseEntered(with: event)
+        onHoverChanged?(true)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        super.mouseExited(with: event)
+        onHoverChanged?(false)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        mouseDownScreenPoint = NSEvent.mouseLocation
+        if isCollapsedMode {
+            onMouseDownWhenCollapsed?()
+        }
+        super.mouseDown(with: event)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        if isCollapsedMode, let start = mouseDownScreenPoint {
+            let end = NSEvent.mouseLocation
+            if hypot(end.x - start.x, end.y - start.y) < 4 {
+                onClickedWhenCollapsed?()
+            }
+        }
+        mouseDownScreenPoint = nil
+        super.mouseUp(with: event)
+    }
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
         guard !extractURLs(from: sender.draggingPasteboard).isEmpty else { return [] }
@@ -408,23 +593,41 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
 
     var onRevealInFinderX: ((URL, [URL]) -> Void)?
     private var isInternalDragActive = false
+    private var isDropTargeted = false
+    private var isPointerInsidePanel = false
+    private var isHidingAnimated = false
+    private var isCollapsedToPill = false
+    private var isMorphingCollapse = false
+    private var lastKnownItemCount: Int = FileShelfService.shared.items.count
+    private var expandedFrame: NSRect = .zero
+    private var inactivityTimer: Timer?
+    private var hoverExpandTimer: Timer?
+    private let autoCollapseDelay: TimeInterval = 3.0
     private let globalTriggerMonitor = FileShelfGlobalTriggerMonitor()
+    private var expandedPinConstraints: [NSLayoutConstraint] = []
+    private var expandedFrozenWidthConstraint: NSLayoutConstraint?
+    private var expandedFrozenHeightConstraint: NSLayoutConstraint?
 
     private let frameStorageKey = "FinderX.FileShelfPanelFrame.v1"
-    private var panel: NSPanel?
+    private var panel: FileShelfKeyPanel?
+    private weak var rootDropView: ShelfDropContainerView?
     private let glassBackdrop = GlassSurfaceView(
         role: .floatingPanel,
         cornerRadius: 16,
         enablesRimGlint: true,
         allowsNonKeyGlint: true
     )
+
+    // Expanded layout container
+    private let expandedContainer = NSView()
     private let headerIcon = NSImageView()
     private let titleLabel = NSTextField(labelWithString: L("文件暂存架", "File Shelf"))
     private let countBadge = NSTextField(labelWithString: "")
+    private let countdownPillButton = ShelfCountdownPillButton()
     private let closeButton = NSButton()
 
     private let scrollView = NSScrollView()
-    private let tableView = ContextMenuTableView()
+    private let tableView = ShelfListTableView()
     private let emptyZone = NSView()
     private let emptyIcon = NSImageView()
     private let emptyTitle = NSTextField(labelWithString: "")
@@ -434,20 +637,39 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
     private let copyAllButton = SpacePillButton(title: L("复制全部", "Copy All"), symbol: "doc.on.doc", tone: .subtle)
     private let clearButton = SpacePillButton(title: L("清空", "Clear"), symbol: "trash", tone: .subtle)
 
+    // Collapsed countdown-only pill container
+    private let collapsedPillContainer = NSView()
+    private let collapsedIconView = NSImageView()
+    private let collapsedTimeLabel = NSTextField(labelWithString: "")
+
     private static let iconCache: NSCache<NSString, NSImage> = {
         let c = NSCache<NSString, NSImage>()
         c.countLimit = 80
         return c
     }()
 
+    private static let thumbnailCache: NSCache<NSString, NSImage> = {
+        let c = NSCache<NSString, NSImage>()
+        c.countLimit = 64
+        return c
+    }()
+
+    private static let imageExtensions: Set<String> = [
+        "png", "jpg", "jpeg", "webp", "heic", "heif", "gif", "tiff", "tif", "bmp"
+    ]
+
     static func clearIconCache() {
         iconCache.removeAllObjects()
+        thumbnailCache.removeAllObjects()
     }
 
     private override init() {
         super.init()
         NotificationCenter.default.addObserver(
             self, selector: #selector(shelfDidChange), name: .fileShelfDidChange, object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(countdownDidTick), name: .fileShelfCountdownDidTick, object: nil
         )
         NotificationCenter.default.addObserver(
             self, selector: #selector(settingsDidChange), name: .appSettingsDidChange, object: nil
@@ -462,6 +684,24 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
         panel?.isVisible ?? false
     }
 
+    /// 返回暂存架在屏幕上的目标水滴融入落点（优先瞄准展开后列表顶部首条区域）。
+    func shelfTargetScreenPoint() -> NSPoint {
+        let targetRect: NSRect
+        if let p = panel, p.isVisible {
+            targetRect = (isCollapsedToPill || isMorphingCollapse)
+                ? expandedFrameFromCurrentPill(p.frame)
+                : p.frame
+        } else {
+            targetRect = (expandedFrame.width >= 260 && expandedFrame.height >= 200)
+                ? expandedFrame
+                : restoredOrDefaultFrame()
+        }
+        return NSPoint(
+            x: targetRect.midX,
+            y: targetRect.maxY - min(96, targetRect.height * 0.28)
+        )
+    }
+
     func startGlobalTriggers() {
         globalTriggerMonitor.isSuppressed = { [weak self] in
             guard let self else { return true }
@@ -472,9 +712,16 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
             return false
         }
         globalTriggerMonitor.onEdgeTrigger = { [weak self] edge, cursorY, screen in
+            FinderHaptics.alignment()
             self?.show(nearLeftEdge: edge == .left, cursorY: cursorY, on: screen)
         }
+        globalTriggerMonitor.onTopNotchTrigger = { [weak self] screen in
+            FinderHaptics.alignment()
+            let anchor = NSPoint(x: screen.frame.midX, y: screen.visibleFrame.maxY - 170)
+            self?.show(nearPoint: anchor)
+        }
         globalTriggerMonitor.onShakeTrigger = { [weak self] point in
+            FinderHaptics.alignment()
             self?.show(nearPoint: point)
         }
         globalTriggerMonitor.start()
@@ -486,7 +733,11 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
 
     func toggle() {
         if isVisible {
-            hide()
+            if isCollapsedToPill {
+                expandFromCountdownPill(animated: true)
+            } else {
+                hide()
+            }
         } else {
             show()
         }
@@ -494,31 +745,64 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
 
     func show() {
         let wasVisible = isVisible
+        isHidingAnimated = false
         ensurePanel()
         FileShelfService.shared.pruneMissingFiles()
         reloadData()
         glassBackdrop.applyCurrentSettings()
+
+        if wasVisible && isCollapsedToPill {
+            expandFromCountdownPill(animated: true)
+            return
+        }
+
+        if isCollapsedToPill {
+            restoreExpandedStateImmediately()
+        }
+
+        panel?.alphaValue = 1
         panel?.orderFrontRegardless()
         if !wasVisible {
-            FinderMotion.presentPanelSpring(glassBackdrop, scaleFrom: 0.96, yOffset: 4)
+            FinderMotion.presentPanelSpring(glassBackdrop, scaleFrom: 0.94, yOffset: 6)
         }
+        refreshPointerStateAndScheduleInactivity()
     }
 
+    /// 边缘拖拽触发：模拟水滴从屏幕边缘弹性涌出的液态生长动效。
     func show(nearLeftEdge: Bool, cursorY: CGFloat, on screen: NSScreen) {
+        let wasVisible = isVisible
+        isHidingAnimated = false
         ensurePanel()
         guard let p = panel else { return }
+        if isCollapsedToPill {
+            restoreExpandedStateImmediately()
+        }
         let visible = screen.visibleFrame
         let size = p.frame.size
         let x: CGFloat = nearLeftEdge ? (visible.minX + 10) : (visible.maxX - size.width - 10)
         let rawY = cursorY - size.height * 0.5
         let y = min(max(rawY, visible.minY + 12), visible.maxY - size.height - 12)
         p.setFrameOrigin(NSPoint(x: round(x), y: round(y)))
-        show()
+        expandedFrame = p.frame
+
+        FileShelfService.shared.pruneMissingFiles()
+        reloadData()
+        glassBackdrop.applyCurrentSettings()
+        p.alphaValue = 1
+        p.orderFrontRegardless()
+
+        if !wasVisible {
+            animateEdgeDropletEmergence(fromLeftEdge: nearLeftEdge)
+        }
+        refreshPointerStateAndScheduleInactivity()
     }
 
     func show(nearPoint point: NSPoint) {
         ensurePanel()
         guard let p = panel else { return }
+        if isCollapsedToPill {
+            restoreExpandedStateImmediately()
+        }
         let screen = NSScreen.screens.first(where: { $0.frame.contains(point) }) ?? NSScreen.main
         let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let size = p.frame.size
@@ -528,16 +812,424 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
         let x = min(max(preferredX, visible.minX + 12), visible.maxX - size.width - 12)
         let y = min(max(point.y - size.height * 0.5, visible.minY + 12), visible.maxY - size.height - 12)
         p.setFrameOrigin(NSPoint(x: round(x), y: round(y)))
+        expandedFrame = p.frame
         show()
     }
 
     func hide() {
-        panel?.orderOut(nil)
+        cancelInactivityTimer()
+        guard let p = panel, p.isVisible, !isHidingAnimated else { return }
+        isPointerInsidePanel = false
+        tableView.deselectAll(nil)
+
+        let finishHide: () -> Void = { [weak self] in
+            guard let self else { return }
+            self.isHidingAnimated = false
+            p.orderOut(nil)
+            p.alphaValue = 1
+            self.glassBackdrop.layer?.removeAnimation(forKey: "finderx.shelf.shrink")
+            if self.isCollapsedToPill {
+                self.restoreExpandedStateImmediately()
+            }
+        }
+
+        if FinderMotion.shouldReduceMotion {
+            finishHide()
+            return
+        }
+        isHidingAnimated = true
+        glassBackdrop.wantsLayer = true
+        if let layer = glassBackdrop.layer {
+            let bounds = layer.bounds
+            let scale = CABasicAnimation(keyPath: "transform")
+            let fromT = CATransform3DIdentity
+            var toT = CATransform3DMakeTranslation(bounds.midX, bounds.midY, 0)
+            toT = CATransform3DScale(toT, 0.90, 0.90, 1)
+            toT = CATransform3DTranslate(toT, -bounds.midX, -bounds.midY, 0)
+            scale.fromValue = NSValue(caTransform3D: fromT)
+            scale.toValue = NSValue(caTransform3D: toT)
+            scale.duration = 0.16
+            scale.timingFunction = CAMediaTimingFunction(name: .easeIn)
+            layer.add(scale, forKey: "finderx.shelf.shrink")
+        }
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = 0.16
+            ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
+            p.animator().alphaValue = 0
+        }, completionHandler: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.isHidingAnimated else { return }
+                finishHide()
+            }
+        })
     }
 
     func addAndShow(urls: [URL]) {
         FileShelfService.shared.add(urls: urls)
         show()
+        pulseForIncomingItem()
+    }
+
+    /// 外部文件拖入或截图/复制水滴融入暂存架时，触发液态水波涟漪 + 挤压回弹 + 边框高光脉冲。
+    func pulseForIncomingItem(from screenPoint: NSPoint? = nil) {
+        guard let p = panel, p.isVisible else { return }
+        glassBackdrop.setAccentHighlight(true)
+
+        let impactLocal: NSPoint
+        if let screenPoint {
+            let inWin = p.convertPoint(fromScreen: screenPoint)
+            let raw = glassBackdrop.convert(inWin, from: nil)
+            impactLocal = NSPoint(
+                x: min(max(raw.x, 24), max(24, glassBackdrop.bounds.width - 24)),
+                y: min(max(raw.y, 24), max(24, glassBackdrop.bounds.height - 24))
+            )
+        } else {
+            impactLocal = NSPoint(x: glassBackdrop.bounds.midX, y: glassBackdrop.bounds.maxY * 0.72)
+        }
+        glassBackdrop.updateRimGlint(at: impactLocal, accent: true)
+
+        if !FinderMotion.shouldReduceMotion, let layer = glassBackdrop.layer {
+            let bounds = layer.bounds
+
+            // 1. 有机水滴融合挤压回弹（Squash & Stretch）
+            let anim = CAKeyframeAnimation(keyPath: "transform")
+            let t0 = CATransform3DIdentity
+            func centeredScale(_ sx: CGFloat, _ sy: CGFloat) -> CATransform3D {
+                var t = CATransform3DMakeTranslation(bounds.midX, bounds.midY, 0)
+                t = CATransform3DScale(t, sx, sy, 1)
+                t = CATransform3DTranslate(t, -bounds.midX, -bounds.midY, 0)
+                return t
+            }
+            anim.values = [
+                NSValue(caTransform3D: t0),
+                NSValue(caTransform3D: centeredScale(1.044, 0.966)),
+                NSValue(caTransform3D: centeredScale(0.986, 1.022)),
+                NSValue(caTransform3D: centeredScale(1.008, 0.996)),
+                NSValue(caTransform3D: t0)
+            ]
+            anim.keyTimes = [0, 0.24, 0.56, 0.80, 1.0]
+            anim.duration = 0.44
+            anim.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+            layer.add(anim, forKey: "finderx.shelf.dropletPulse")
+
+            // 2. 从落点扩散开的液态水波涟漪光环
+            let ripple = CAShapeLayer()
+            let startRadius: CGFloat = 10
+            let endRadius: CGFloat = max(bounds.width, bounds.height) * 0.62
+            let startRect = CGRect(
+                x: impactLocal.x - startRadius,
+                y: impactLocal.y - startRadius,
+                width: startRadius * 2,
+                height: startRadius * 2
+            )
+            let endRect = CGRect(
+                x: impactLocal.x - endRadius,
+                y: impactLocal.y - endRadius,
+                width: endRadius * 2,
+                height: endRadius * 2
+            )
+            ripple.path = CGPath(ellipseIn: startRect, transform: nil)
+            ripple.fillColor = NSColor.controlAccentColor.withAlphaComponent(0.14).cgColor
+            ripple.strokeColor = NSColor.controlAccentColor.withAlphaComponent(0.55).cgColor
+            ripple.lineWidth = 2.0
+            ripple.opacity = 0
+            layer.addSublayer(ripple)
+
+            let pathAnim = CABasicAnimation(keyPath: "path")
+            pathAnim.fromValue = CGPath(ellipseIn: startRect, transform: nil)
+            pathAnim.toValue = CGPath(ellipseIn: endRect, transform: nil)
+
+            let opacityAnim = CAKeyframeAnimation(keyPath: "opacity")
+            opacityAnim.values = [0.0, 0.92, 0.0]
+            opacityAnim.keyTimes = [0.0, 0.16, 1.0]
+
+            let lineWidthAnim = CABasicAnimation(keyPath: "lineWidth")
+            lineWidthAnim.fromValue = 2.6
+            lineWidthAnim.toValue = 0.5
+
+            let group = CAAnimationGroup()
+            group.animations = [pathAnim, opacityAnim, lineWidthAnim]
+            group.duration = 0.48
+            group.timingFunction = CAMediaTimingFunction(controlPoints: 0.16, 1.0, 0.30, 1.0)
+            group.isRemovedOnCompletion = true
+            ripple.add(group, forKey: "finderx.shelf.ripple")
+
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.50) { [weak ripple] in
+                ripple?.removeFromSuperlayer()
+            }
+        }
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.46) { [weak self] in
+            self?.glassBackdrop.setAccentHighlight(false)
+        }
+    }
+
+    // MARK: - 3-Second Auto-Collapse to Countdown Pill & Hover Expand
+
+    private func cancelInactivityTimer() {
+        inactivityTimer?.invalidate()
+        inactivityTimer = nil
+    }
+
+    private var shouldDeferAutoCollapse: Bool {
+        if isPointerInsidePanel || isInternalDragActive || isDropTargeted || GlassMorphMenu.isActive {
+            return true
+        }
+        if let p = panel {
+            if NSApp.windows.contains(where: { $0.isVisible && FilePreviewController.shared.isPreviewWindow($0, openedFrom: p) }) {
+                return true
+            }
+            if QLPreviewPanel.sharedPreviewPanelExists(), QLPreviewPanel.shared().isVisible {
+                return true
+            }
+        }
+        // 用户主动选中了条目且窗口处于键盘焦点状态时，保持展开方便连续多选或操作
+        if !FileShelfService.shared.items.isEmpty,
+           panel?.isKeyWindow == true,
+           !tableView.selectedRowIndexes.isEmpty {
+            return true
+        }
+        return false
+    }
+
+    private func refreshPointerStateAndScheduleInactivity() {
+        if let p = panel, p.isVisible {
+            isPointerInsidePanel = p.frame.contains(NSEvent.mouseLocation)
+        } else {
+            isPointerInsidePanel = false
+        }
+        scheduleInactivityTimerIfNeeded()
+    }
+
+    private func scheduleInactivityTimerIfNeeded() {
+        cancelInactivityTimer()
+        guard let p = panel, p.isVisible, !isCollapsedToPill, !isHidingAnimated else { return }
+        guard !shouldDeferAutoCollapse else { return }
+
+        let timer = Timer.scheduledTimer(withTimeInterval: autoCollapseDelay, repeats: false) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.inactivityTimer = nil
+                guard let p = self.panel, p.isVisible, !self.isCollapsedToPill, !self.isHidingAnimated else { return }
+                // 再次校验当前鼠标位置与交互状态，避免误收起
+                self.isPointerInsidePanel = p.frame.contains(NSEvent.mouseLocation)
+                guard !self.shouldDeferAutoCollapse else { return }
+                if FileShelfService.shared.items.isEmpty {
+                    self.hide()
+                } else {
+                    self.collapseToCountdownPill(animated: true)
+                }
+            }
+        }
+        timer.tolerance = 0.15
+        inactivityTimer = timer
+    }
+
+    private func collapsedPillTargetSize() -> NSSize {
+        collapsedTimeLabel.sizeToFit()
+        let textW = ceil(collapsedTimeLabel.fittingSize.width)
+        let width = max(84, min(124, textW + 38))
+        return NSSize(width: width, height: 34)
+    }
+
+    private func collapsedPillFrame(anchoredTo baseFrame: NSRect) -> NSRect {
+        let size = collapsedPillTargetSize()
+        let screen = NSScreen.screens.first(where: { $0.frame.intersects(baseFrame) })
+            ?? NSScreen.main
+            ?? NSScreen.screens.first
+        let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+
+        let anchorRight = baseFrame.midX >= visible.midX
+        let rawX = anchorRight ? (baseFrame.maxX - size.width) : baseFrame.minX
+        let rawY = baseFrame.maxY - size.height
+        let x = min(max(rawX, visible.minX + 8), visible.maxX - size.width - 8)
+        let y = min(max(rawY, visible.minY + 8), visible.maxY - size.height - 8)
+        return NSRect(x: round(x), y: round(y), width: size.width, height: size.height)
+    }
+
+    private func expandedFrameFromCurrentPill(_ pillFrame: NSRect) -> NSRect {
+        let base = (expandedFrame.width >= 260 && expandedFrame.height >= 200)
+            ? expandedFrame
+            : restoredOrDefaultFrame()
+        let screen = NSScreen.screens.first(where: { $0.frame.intersects(pillFrame) })
+            ?? NSScreen.main
+            ?? NSScreen.screens.first
+        let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+
+        let anchorRight = pillFrame.midX >= visible.midX
+        let rawX = anchorRight ? (pillFrame.maxX - base.width) : pillFrame.minX
+        let rawY = pillFrame.maxY - base.height
+        let x = min(max(rawX, visible.minX + 8), visible.maxX - base.width - 8)
+        let y = min(max(rawY, visible.minY + 8), visible.maxY - base.height - 8)
+        return NSRect(x: round(x), y: round(y), width: base.width, height: base.height)
+    }
+
+    private func cancelHoverExpandTimer() {
+        hoverExpandTimer?.invalidate()
+        hoverExpandTimer = nil
+    }
+
+    /// 折叠/展开过渡期间冻结 expandedContainer 尺寸，避免窗口缩成胶囊时压爆内部 Auto Layout 约束。
+    private func freezeExpandedLayoutForCollapse(size: NSSize) {
+        NSLayoutConstraint.deactivate(expandedPinConstraints)
+        expandedFrozenWidthConstraint?.constant = max(286, size.width)
+        expandedFrozenHeightConstraint?.constant = max(220, size.height)
+        expandedFrozenWidthConstraint?.isActive = true
+        expandedFrozenHeightConstraint?.isActive = true
+    }
+
+    private func unfreezeExpandedLayout() {
+        expandedFrozenWidthConstraint?.isActive = false
+        expandedFrozenHeightConstraint?.isActive = false
+        NSLayoutConstraint.activate(expandedPinConstraints)
+    }
+
+    private func collapseToCountdownPill(animated: Bool) {
+        guard let p = panel, p.isVisible, !isCollapsedToPill, !isHidingAnimated else { return }
+        guard !FileShelfService.shared.items.isEmpty else {
+            hide()
+            return
+        }
+        cancelInactivityTimer()
+        cancelHoverExpandTimer()
+        expandedFrame = p.frame
+        savePanelFrame(expandedFrame)
+
+        if p.isKeyWindow {
+            p.resignKey()
+        }
+        tableView.deselectAll(nil)
+
+        let pillFrame = collapsedPillFrame(anchoredTo: expandedFrame)
+        isCollapsedToPill = true
+        isMorphingCollapse = true
+        rootDropView?.isCollapsedMode = true
+        freezeExpandedLayoutForCollapse(size: expandedFrame.size)
+        p.minSize = NSSize(width: 72, height: 32)
+        updateCountdownDisplay()
+
+        collapsedPillContainer.isHidden = false
+        collapsedPillContainer.alphaValue = 0
+
+        if !animated || FinderMotion.shouldReduceMotion {
+            expandedContainer.alphaValue = 0
+            expandedContainer.isHidden = true
+            collapsedPillContainer.alphaValue = 1
+            p.setFrame(pillFrame, display: true)
+            isMorphingCollapse = false
+            return
+        }
+
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = 0.26
+            ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+            p.animator().setFrame(pillFrame, display: true)
+            expandedContainer.animator().alphaValue = 0
+            collapsedPillContainer.animator().alphaValue = 1
+        }, completionHandler: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isMorphingCollapse = false
+                if self.isCollapsedToPill {
+                    self.expandedContainer.isHidden = true
+                }
+            }
+        })
+    }
+
+    private func expandFromCountdownPill(animated: Bool) {
+        guard let p = panel, isCollapsedToPill, !isHidingAnimated else { return }
+        cancelInactivityTimer()
+        cancelHoverExpandTimer()
+
+        let targetFrame = expandedFrameFromCurrentPill(p.frame)
+        expandedFrame = targetFrame
+        isCollapsedToPill = false
+        isMorphingCollapse = true
+        rootDropView?.isCollapsedMode = false
+
+        expandedContainer.isHidden = false
+        expandedContainer.alphaValue = 0
+
+        if !animated || FinderMotion.shouldReduceMotion {
+            collapsedPillContainer.alphaValue = 0
+            collapsedPillContainer.isHidden = true
+            expandedContainer.alphaValue = 1
+            p.setFrame(targetFrame, display: true)
+            unfreezeExpandedLayout()
+            p.minSize = NSSize(width: 286, height: 220)
+            isMorphingCollapse = false
+            refreshPointerStateAndScheduleInactivity()
+            return
+        }
+
+        freezeExpandedLayoutForCollapse(size: targetFrame.size)
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = 0.26
+            ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+            p.animator().setFrame(targetFrame, display: true)
+            collapsedPillContainer.animator().alphaValue = 0
+            expandedContainer.animator().alphaValue = 1
+        }, completionHandler: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isMorphingCollapse = false
+                if !self.isCollapsedToPill {
+                    self.collapsedPillContainer.isHidden = true
+                    self.unfreezeExpandedLayout()
+                    self.panel?.minSize = NSSize(width: 286, height: 220)
+                    self.refreshPointerStateAndScheduleInactivity()
+                }
+            }
+        })
+    }
+
+    private func restoreExpandedStateImmediately() {
+        guard let p = panel else { return }
+        cancelHoverExpandTimer()
+        isCollapsedToPill = false
+        isMorphingCollapse = false
+        rootDropView?.isCollapsedMode = false
+        let target = (expandedFrame.width >= 260 && expandedFrame.height >= 200)
+            ? expandedFrame
+            : restoredOrDefaultFrame()
+        collapsedPillContainer.alphaValue = 0
+        collapsedPillContainer.isHidden = true
+        expandedContainer.isHidden = false
+        expandedContainer.alphaValue = 1
+        p.minSize = NSSize(width: 286, height: 220)
+        p.setFrame(target, display: true)
+        unfreezeExpandedLayout()
+    }
+
+    private func animateEdgeDropletEmergence(fromLeftEdge: Bool) {
+        guard !FinderMotion.shouldReduceMotion else { return }
+        glassBackdrop.wantsLayer = true
+        glassBackdrop.layoutSubtreeIfNeeded()
+        guard let layer = glassBackdrop.layer else { return }
+        let bounds = layer.bounds
+        let anchorX: CGFloat = fromLeftEdge ? 0 : bounds.width
+        let anchorY: CGFloat = bounds.midY
+        let shiftX: CGFloat = fromLeftEdge ? -26 : 26
+
+        var startT = CATransform3DMakeTranslation(anchorX + shiftX, anchorY, 0)
+        startT = CATransform3DScale(startT, 0.72, 0.90, 1)
+        startT = CATransform3DTranslate(startT, -anchorX, -anchorY, 0)
+
+        let spring = CASpringAnimation(keyPath: "transform")
+        spring.fromValue = NSValue(caTransform3D: startT)
+        spring.toValue = NSValue(caTransform3D: CATransform3DIdentity)
+        spring.mass = 0.85
+        spring.stiffness = 290
+        spring.damping = 22
+        spring.duration = min(0.46, spring.settlingDuration)
+        layer.add(spring, forKey: "finderx.shelf.edgeDroplet")
+
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = 0.0
+        fade.toValue = 1.0
+        fade.duration = 0.16
+        layer.add(fade, forKey: "finderx.shelf.edgeFade")
     }
 
     // MARK: - Panel Setup
@@ -546,7 +1238,8 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
         guard panel == nil else { return }
 
         let initialRect = restoredOrDefaultFrame()
-        let p = NSPanel(
+        expandedFrame = initialRect
+        let p = FileShelfKeyPanel(
             contentRect: initialRect,
             styleMask: [.borderless, .nonactivatingPanel, .resizable],
             backing: .buffered,
@@ -560,7 +1253,7 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
         p.isMovableByWindowBackground = true
         p.hidesOnDeactivate = false
         p.becomesKeyOnlyIfNeeded = true
-        p.minSize = NSSize(width: 280, height: 220)
+        p.minSize = NSSize(width: 286, height: 220)
         p.maxSize = NSSize(width: 520, height: 760)
         p.delegate = self
 
@@ -569,19 +1262,82 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
         root.onFilesDropped = { [weak self] urls in
             FileShelfService.shared.add(urls: urls)
             self?.reloadData()
+            self?.pulseForIncomingItem()
+            self?.refreshPointerStateAndScheduleInactivity()
         }
         root.onDragStateChanged = { [weak self] targeted in
-            self?.updateDropHighlight(targeted)
+            guard let self else { return }
+            self.isDropTargeted = targeted
+            if targeted && self.isCollapsedToPill {
+                self.expandFromCountdownPill(animated: true)
+            }
+            self.updateDropHighlight(targeted)
+            if targeted {
+                self.cancelInactivityTimer()
+            } else {
+                self.refreshPointerStateAndScheduleInactivity()
+            }
         }
         root.onDragLocationChanged = { [weak self] pt in
             guard let self else { return }
             let local = self.glassBackdrop.convert(pt, from: root)
             self.glassBackdrop.updateRimGlint(at: local, accent: true)
         }
+        root.onHoverChanged = { [weak self] hovering in
+            guard let self else { return }
+            self.isPointerInsidePanel = hovering
+            if hovering {
+                self.cancelInactivityTimer()
+                // 正在折叠动画中忽略悬停；折叠态下延迟 0.22s 再展开，让用户可以点击或拖拽移动胶囊
+                if self.isCollapsedToPill && !self.isMorphingCollapse {
+                    self.cancelHoverExpandTimer()
+                    self.hoverExpandTimer = Timer.scheduledTimer(withTimeInterval: 0.22, repeats: false) { [weak self] _ in
+                        Task { @MainActor [weak self] in
+                            guard let self else { return }
+                            self.hoverExpandTimer = nil
+                            guard self.isPointerInsidePanel, self.isCollapsedToPill, !self.isMorphingCollapse else { return }
+                            // 鼠标按键按住时（正在拖拽胶囊）不打断拖动
+                            guard NSEvent.pressedMouseButtons == 0 else { return }
+                            self.expandFromCountdownPill(animated: true)
+                        }
+                    }
+                }
+            } else {
+                self.cancelHoverExpandTimer()
+                self.scheduleInactivityTimerIfNeeded()
+            }
+        }
+        root.onMouseDownWhenCollapsed = { [weak self] in
+            self?.cancelHoverExpandTimer()
+        }
+        root.onClickedWhenCollapsed = { [weak self] in
+            self?.cancelHoverExpandTimer()
+            self?.expandFromCountdownPill(animated: true)
+        }
         p.contentView = root
+        self.rootDropView = root
 
         glassBackdrop.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(glassBackdrop)
+
+        expandedContainer.translatesAutoresizingMaskIntoConstraints = false
+        collapsedPillContainer.translatesAutoresizingMaskIntoConstraints = false
+        collapsedPillContainer.isHidden = true
+        collapsedPillContainer.alphaValue = 0
+
+        // Collapsed Countdown-Only Pill Content
+        collapsedIconView.translatesAutoresizingMaskIntoConstraints = false
+        collapsedTimeLabel.font = .monospacedDigitSystemFont(ofSize: 12.5, weight: .semibold)
+        collapsedTimeLabel.textColor = .controlAccentColor
+        collapsedTimeLabel.alignment = .center
+        collapsedTimeLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        let collapsedStack = NSStackView(views: [collapsedIconView, collapsedTimeLabel])
+        collapsedStack.orientation = .horizontal
+        collapsedStack.alignment = .centerY
+        collapsedStack.spacing = 5
+        collapsedStack.translatesAutoresizingMaskIntoConstraints = false
+        collapsedPillContainer.addSubview(collapsedStack)
 
         // Header
         let iconCfg = NSImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
@@ -594,6 +1350,9 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
         countBadge.font = .monospacedDigitSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .semibold)
         countBadge.textColor = .secondaryLabelColor
 
+        countdownPillButton.target = self
+        countdownPillButton.action = #selector(countdownPillClicked(_:))
+
         closeButton.image = NSImage(systemSymbolName: "xmark.circle.fill", accessibilityDescription: L("关闭", "Close"))
         closeButton.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 14, weight: .regular)
         closeButton.bezelStyle = .inline
@@ -604,7 +1363,7 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
 
         let hSpacer = NSView()
         hSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        let headerRow = NSStackView(views: [headerIcon, titleLabel, countBadge, hSpacer, closeButton])
+        let headerRow = NSStackView(views: [headerIcon, titleLabel, countBadge, hSpacer, countdownPillButton, closeButton])
         headerRow.orientation = .horizontal
         headerRow.alignment = .centerY
         headerRow.spacing = 6
@@ -613,12 +1372,12 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
         let topSep = SoftSeparatorView(axis: .horizontal)
         topSep.translatesAutoresizingMaskIntoConstraints = false
 
-        // Table View (Supports Drag-Out of single or multiple selected files)
+        // Table View (Supports Drag-Out + Keyboard Navigation & Shift Multi-Selection)
         let col = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("shelfItem"))
         col.resizingMask = .autoresizingMask
         tableView.addTableColumn(col)
         tableView.headerView = nil
-        tableView.rowHeight = 42
+        tableView.rowHeight = 48
         tableView.backgroundColor = .clear
         tableView.allowsMultipleSelection = true
         tableView.setDraggingSourceOperationMask([.copy, .link], forLocal: false)
@@ -627,6 +1386,12 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
         tableView.delegate = self
         tableView.doubleAction = #selector(tableDoubleClicked)
         tableView.target = self
+        tableView.onWillFocus = { [weak self] in
+            self?.cancelInactivityTimer()
+        }
+        tableView.onKeyDown = { [weak self] event in
+            self?.handleTableKeyDown(event) ?? false
+        }
         tableView.menuProvider = { [weak self] row in
             self?.buildContextMenu(forRow: row)
         }
@@ -649,11 +1414,11 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
         emptyTitle.textColor = .secondaryLabelColor
         emptyTitle.alignment = .center
 
-        emptySubtitle.stringValue = L("跨应用常驻悬浮 · 拖文件碰屏边 / 拖拽晃动 / ⌥⇧S / ⌥+双击桌宠均可呼出", "Floating across apps · Edge-drag, shake while dragging, ⌥⇧S, or ⌥+double-click Pixel Pet")
+        emptySubtitle.stringValue = L("跨应用常驻悬浮 · 拖文件碰屏边 / 拖拽晃动 / ⌥⇧S / 截图与复制文件自动收束", "Floating across apps · Edge-drag, shake, ⌥⇧S, or auto-capture screenshots & copied files")
         emptySubtitle.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
         emptySubtitle.textColor = .tertiaryLabelColor
         emptySubtitle.alignment = .center
-        emptySubtitle.preferredMaxLayoutWidth = 230
+        emptySubtitle.preferredMaxLayoutWidth = 236
 
         let emptyStack = NSStackView(views: [emptyIcon, emptyTitle, emptySubtitle])
         emptyStack.orientation = .vertical
@@ -671,6 +1436,11 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
         }
         dragAllGrip.onDragSessionStateChanged = { [weak self] active in
             self?.isInternalDragActive = active
+            if active {
+                self?.cancelInactivityTimer()
+            } else {
+                self?.refreshPointerStateAndScheduleInactivity()
+            }
         }
         copyAllButton.target = self
         copyAllButton.action = #selector(copyAllClicked)
@@ -686,12 +1456,24 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
         footerRow.translatesAutoresizingMaskIntoConstraints = false
 
         let content = glassBackdrop.contentContainer
-        content.addSubview(headerRow)
-        content.addSubview(topSep)
-        content.addSubview(scrollView)
-        content.addSubview(emptyZone)
-        content.addSubview(bottomSep)
-        content.addSubview(footerRow)
+        content.wantsLayer = true
+        content.layer?.masksToBounds = true
+        content.addSubview(expandedContainer)
+        content.addSubview(collapsedPillContainer)
+
+        expandedContainer.addSubview(headerRow)
+        expandedContainer.addSubview(topSep)
+        expandedContainer.addSubview(scrollView)
+        expandedContainer.addSubview(emptyZone)
+        expandedContainer.addSubview(bottomSep)
+        expandedContainer.addSubview(footerRow)
+
+        expandedPinConstraints = [
+            expandedContainer.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+            expandedContainer.trailingAnchor.constraint(equalTo: content.trailingAnchor)
+        ]
+        expandedFrozenWidthConstraint = expandedContainer.widthAnchor.constraint(equalToConstant: initialRect.width)
+        expandedFrozenHeightConstraint = expandedContainer.heightAnchor.constraint(equalToConstant: initialRect.height)
 
         NSLayoutConstraint.activate([
             glassBackdrop.topAnchor.constraint(equalTo: root.topAnchor),
@@ -699,23 +1481,36 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
             glassBackdrop.leadingAnchor.constraint(equalTo: root.leadingAnchor),
             glassBackdrop.trailingAnchor.constraint(equalTo: root.trailingAnchor),
 
-            headerRow.topAnchor.constraint(equalTo: content.topAnchor, constant: 10),
-            headerRow.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 12),
-            headerRow.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -10),
+            expandedContainer.topAnchor.constraint(equalTo: content.topAnchor),
+            expandedContainer.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            expandedPinConstraints[0],
+            expandedPinConstraints[1],
+
+            collapsedPillContainer.topAnchor.constraint(equalTo: content.topAnchor),
+            collapsedPillContainer.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+            collapsedPillContainer.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            collapsedPillContainer.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+
+            collapsedStack.centerXAnchor.constraint(equalTo: collapsedPillContainer.centerXAnchor),
+            collapsedStack.centerYAnchor.constraint(equalTo: collapsedPillContainer.centerYAnchor),
+
+            headerRow.topAnchor.constraint(equalTo: expandedContainer.topAnchor, constant: 10),
+            headerRow.leadingAnchor.constraint(equalTo: expandedContainer.leadingAnchor, constant: 12),
+            headerRow.trailingAnchor.constraint(equalTo: expandedContainer.trailingAnchor, constant: -10),
 
             topSep.topAnchor.constraint(equalTo: headerRow.bottomAnchor, constant: 8),
-            topSep.leadingAnchor.constraint(equalTo: content.leadingAnchor),
-            topSep.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            topSep.leadingAnchor.constraint(equalTo: expandedContainer.leadingAnchor),
+            topSep.trailingAnchor.constraint(equalTo: expandedContainer.trailingAnchor),
             topSep.heightAnchor.constraint(equalToConstant: 1),
 
             scrollView.topAnchor.constraint(equalTo: topSep.bottomAnchor),
-            scrollView.leadingAnchor.constraint(equalTo: content.leadingAnchor),
-            scrollView.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            scrollView.leadingAnchor.constraint(equalTo: expandedContainer.leadingAnchor),
+            scrollView.trailingAnchor.constraint(equalTo: expandedContainer.trailingAnchor),
             scrollView.bottomAnchor.constraint(equalTo: bottomSep.topAnchor),
 
             emptyZone.topAnchor.constraint(equalTo: topSep.bottomAnchor),
-            emptyZone.leadingAnchor.constraint(equalTo: content.leadingAnchor),
-            emptyZone.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            emptyZone.leadingAnchor.constraint(equalTo: expandedContainer.leadingAnchor),
+            emptyZone.trailingAnchor.constraint(equalTo: expandedContainer.trailingAnchor),
             emptyZone.bottomAnchor.constraint(equalTo: bottomSep.topAnchor),
 
             emptyStack.centerXAnchor.constraint(equalTo: emptyZone.centerXAnchor),
@@ -723,17 +1518,18 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
             emptyStack.leadingAnchor.constraint(greaterThanOrEqualTo: emptyZone.leadingAnchor, constant: 16),
             emptyStack.trailingAnchor.constraint(lessThanOrEqualTo: emptyZone.trailingAnchor, constant: -16),
 
-            bottomSep.leadingAnchor.constraint(equalTo: content.leadingAnchor),
-            bottomSep.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            bottomSep.leadingAnchor.constraint(equalTo: expandedContainer.leadingAnchor),
+            bottomSep.trailingAnchor.constraint(equalTo: expandedContainer.trailingAnchor),
             bottomSep.bottomAnchor.constraint(equalTo: footerRow.topAnchor, constant: -8),
             bottomSep.heightAnchor.constraint(equalToConstant: 1),
 
-            footerRow.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 10),
-            footerRow.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -10),
-            footerRow.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -10)
+            footerRow.leadingAnchor.constraint(equalTo: expandedContainer.leadingAnchor, constant: 10),
+            footerRow.trailingAnchor.constraint(equalTo: expandedContainer.trailingAnchor, constant: -10),
+            footerRow.bottomAnchor.constraint(equalTo: expandedContainer.bottomAnchor, constant: -10)
         ])
 
         self.panel = p
+        updateCountdownDisplay()
     }
 
     private func restoredOrDefaultFrame() -> NSRect {
@@ -749,46 +1545,202 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
         }
         let screen = NSApp.keyWindow?.screen ?? NSScreen.main ?? NSScreen.screens.first
         let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        let width: CGFloat = 316
-        let height: CGFloat = 380
+        let width: CGFloat = 324
+        let height: CGFloat = 392
         let x = visible.maxX - width - 22
         let y = visible.maxY - height - 64
         return NSRect(x: round(x), y: round(y), width: width, height: height)
     }
 
     func windowDidMove(_ notification: Notification) {
-        savePanelFrame()
+        guard !isCollapsedToPill, !isMorphingCollapse, let frame = panel?.frame else { return }
+        expandedFrame = frame
+        savePanelFrame(frame)
     }
 
     func windowDidResize(_ notification: Notification) {
-        savePanelFrame()
+        guard !isCollapsedToPill, !isMorphingCollapse, let frame = panel?.frame else { return }
+        expandedFrame = frame
+        savePanelFrame(frame)
     }
 
-    private func savePanelFrame() {
-        guard let frame = panel?.frame else { return }
+    func windowDidResignKey(_ notification: Notification) {
+        scheduleInactivityTimerIfNeeded()
+    }
+
+    private func savePanelFrame(_ frame: NSRect) {
+        guard frame.width >= 260 && frame.height >= 200 else { return }
         UserDefaults.standard.set(NSStringFromRect(frame), forKey: frameStorageKey)
     }
 
     private func updateDropHighlight(_ targeted: Bool) {
         glassBackdrop.setAccentHighlight(targeted)
+        guard let layer = glassBackdrop.layer else { return }
+        let bounds = layer.bounds
+        let targetScale: CGFloat = targeted ? 1.015 : 1.0
+        var t = CATransform3DMakeTranslation(bounds.midX, bounds.midY, 0)
+        t = CATransform3DScale(t, targetScale, targetScale, 1)
+        t = CATransform3DTranslate(t, -bounds.midX, -bounds.midY, 0)
+
+        let fromTransform = layer.presentation()?.transform ?? layer.transform
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.transform = t
+        CATransaction.commit()
+
+        guard !FinderMotion.shouldReduceMotion else { return }
+        let anim = CABasicAnimation(keyPath: "transform")
+        anim.fromValue = NSValue(caTransform3D: fromTransform)
+        anim.toValue = NSValue(caTransform3D: t)
+        anim.duration = 0.18
+        anim.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        layer.add(anim, forKey: "finderx.shelf.dropScale")
     }
 
-    // MARK: - Reload & State
+    // MARK: - Keyboard Navigation & Multi-Select
+
+    private func handleTableKeyDown(_ event: NSEvent) -> Bool {
+        let items = FileShelfService.shared.items
+        let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+
+        // Escape: 有内容时直接缩放为倒计时胶囊，空时隐藏
+        if event.keyCode == 53 {
+            if items.isEmpty {
+                hide()
+            } else {
+                collapseToCountdownPill(animated: true)
+            }
+            return true
+        }
+
+        guard !items.isEmpty else { return false }
+
+        // ⌘A 全选
+        if mods.contains(.command), event.charactersIgnoringModifiers?.lowercased() == "a" {
+            tableView.selectAll(nil)
+            return true
+        }
+
+        // ⌘C 复制选中（无选中则复制全部）
+        if mods.contains(.command), event.charactersIgnoringModifiers?.lowercased() == "c" {
+            copySelectedOrAllItems()
+            return true
+        }
+
+        // Spacebar 复用 Finder X 内置快速预览（FilePreviewController）
+        if event.keyCode == 49 && mods.isEmpty {
+            toggleQuickPreview()
+            return true
+        }
+
+        // Delete / ForwardDelete 从暂存架移除选中条目（不删原文件）
+        if event.keyCode == 51 || event.keyCode == 117 {
+            let selected = tableView.selectedRowIndexes
+            guard !selected.isEmpty else { return false }
+            let nextRow = selected.first ?? 0
+            let idsToRemove = Set(selected.compactMap { items.indices.contains($0) ? items[$0].id : nil })
+            FileShelfService.shared.remove(ids: idsToRemove)
+            let remaining = FileShelfService.shared.items.count
+            if remaining > 0 {
+                let targetRow = min(nextRow, remaining - 1)
+                tableView.selectRowIndexes(IndexSet(integer: targetRow), byExtendingSelection: false)
+                tableView.scrollRowToVisible(targetRow)
+            }
+            return true
+        }
+
+        // Return / Enter 在 Finder X 中定位选中条目
+        if event.keyCode == 36 || event.keyCode == 76 {
+            let selected = tableView.selectedRowIndexes
+            let targetURLs = selected.compactMap { items.indices.contains($0) ? items[$0].url : nil }
+            guard let first = targetURLs.first else { return false }
+            if let onRevealInFinderX {
+                onRevealInFinderX(first.deletingLastPathComponent(), targetURLs)
+            } else {
+                NSWorkspace.shared.activateFileViewerSelecting(targetURLs)
+            }
+            return true
+        }
+
+        // ↑ / ↓ 方向键：若当前未选中任何行，则先选中首行或末行；其余交给 NSTableView 原生处理（含 Shift+↑/↓ 连续多选）
+        if event.keyCode == 125 || event.keyCode == 126 {
+            if tableView.selectedRowIndexes.isEmpty {
+                let row = (event.keyCode == 125) ? 0 : (items.count - 1)
+                tableView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+                tableView.scrollRowToVisible(row)
+                return true
+            }
+            return false
+        }
+
+        return false
+    }
+
+    private func toggleQuickPreview(for explicitItems: [FileShelfItem]? = nil) {
+        let allItems = FileShelfService.shared.items
+        guard !allItems.isEmpty else { return }
+        let targets: [FileShelfItem]
+        if let explicitItems, !explicitItems.isEmpty {
+            targets = explicitItems
+        } else if !tableView.selectedRowIndexes.isEmpty {
+            targets = tableView.selectedRowIndexes.compactMap { allItems.indices.contains($0) ? allItems[$0] : nil }
+        } else {
+            targets = [allItems[0]]
+        }
+        let urls = targets.map(\.url).filter { FileManager.default.fileExists(atPath: $0.path) }
+        guard !urls.isEmpty else { return }
+        cancelInactivityTimer()
+        NSApp.activate(ignoringOtherApps: true)
+        FilePreviewController.shared.toggle(urls, relativeTo: panel)
+    }
+
+    private func copySelectedOrAllItems() {
+        let items = FileShelfService.shared.items
+        guard !items.isEmpty else { return }
+        let selected = tableView.selectedRowIndexes
+        let urls: [URL]
+        if selected.isEmpty {
+            urls = items.map(\.url).filter { FileManager.default.fileExists(atPath: $0.path) }
+        } else {
+            urls = selected.compactMap { items.indices.contains($0) ? items[$0].url : nil }
+                .filter { FileManager.default.fileExists(atPath: $0.path) }
+        }
+        guard !urls.isEmpty else { return }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.writeObjects(urls as [NSURL])
+        FileShelfService.shared.markSelfPasteboardWrite()
+        DynamicIslandHUD.shared.showStatus(
+            symbol: "doc.on.doc.fill",
+            title: L("已复制暂存架文件", "Copied Shelf Files"),
+            detail: urls.count == 1 ? urls[0].lastPathComponent : L("共 \(urls.count) 项", "\(urls.count) items"),
+            accentColor: .systemGreen
+        )
+    }
+
+    // MARK: - Reload & Countdown State
 
     @objc private func shelfDidChange() {
         reloadData()
+    }
+
+    @objc private func countdownDidTick() {
+        updateCountdownDisplay()
     }
 
     @objc private func settingsDidChange() {
         glassBackdrop.applyCurrentSettings()
         titleLabel.stringValue = L("文件暂存架", "File Shelf")
         emptyTitle.stringValue = L("拖入任意文件或文件夹", "Drop Files or Folders Here")
-        emptySubtitle.stringValue = L("跨应用常驻悬浮 · 拖文件碰屏边 / 拖拽晃动 / ⌥⇧S / ⌥+双击桌宠均可呼出", "Floating across apps · Edge-drag, shake while dragging, ⌥⇧S, or ⌥+double-click Pixel Pet")
+        emptySubtitle.stringValue = L("跨应用常驻悬浮 · 拖文件碰屏边 / 拖拽晃动 / ⌥⇧S / 截图与复制文件自动收束", "Floating across apps · Edge-drag, shake, ⌥⇧S, or auto-capture screenshots & copied files")
         reloadData()
     }
 
     private func reloadData() {
         let items = FileShelfService.shared.items
+        let previousCount = lastKnownItemCount
+        lastKnownItemCount = items.count
+
         countBadge.stringValue = items.isEmpty ? "" : "(\(items.count))"
         emptyZone.isHidden = !items.isEmpty
         scrollView.isHidden = items.isEmpty
@@ -796,18 +1748,204 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
         copyAllButton.isEnabled = !items.isEmpty
         clearButton.isEnabled = !items.isEmpty
         tableView.reloadData()
+        updateCountdownDisplay()
+
+        // 当暂存架清空（手动清空、移除最后一项或到期自动清空）时自动隐藏，不长期空置占屏
+        if items.isEmpty && isVisible && !isDropTargeted {
+            if previousCount > 0 {
+                hide()
+            } else {
+                scheduleInactivityTimerIfNeeded()
+            }
+        }
     }
+
+    private func updateCountdownDisplay() {
+        let service = FileShelfService.shared
+        let ttl = service.configuredTTLSeconds
+        let symCfg = NSImage.SymbolConfiguration(pointSize: 10, weight: .semibold)
+        let collapsedSymCfg = NSImage.SymbolConfiguration(pointSize: 12, weight: .semibold)
+
+        let symbolName: String
+        let text: String
+        let tint: NSColor
+
+        if ttl == 0 {
+            symbolName = "infinity"
+            text = L("长期", "Keep")
+            tint = .secondaryLabelColor
+            countdownPillButton.visualState = .never
+            countdownPillButton.toolTip = L("当前为永不自动清理 · 点击配置暂存生命周期", "Auto-clear disabled · Click to configure shelf lifecycle")
+        } else if service.isCountdownPaused {
+            symbolName = "pause.fill"
+            if let remaining = service.remainingSecondsForNextExpiration() {
+                text = formatDuration(remaining)
+            } else {
+                text = L("已暂停", "Paused")
+            }
+            tint = .systemOrange
+            countdownPillButton.visualState = .paused
+            countdownPillButton.toolTip = L("暂存生命周期倒计时已暂停 · 点击恢复或修改时长", "Shelf auto-clear countdown paused · Click to resume or configure")
+        } else if let remaining = service.remainingSecondsForNextExpiration() {
+            symbolName = "timer"
+            text = formatDuration(remaining)
+            tint = remaining <= 60 ? .systemOrange : .controlAccentColor
+            countdownPillButton.visualState = .counting(urgent: remaining <= 60)
+            countdownPillButton.toolTip = L("距离最早未固定条目自动清空剩余 \(text)（仅清空暂存架，不删原文件）· 点击暂停或修改时长", "Next unpinned item clears from shelf in \(text) (original files untouched) · Click to pause or configure")
+        } else {
+            symbolName = "timer"
+            text = shortTTLBadge(ttl)
+            tint = .secondaryLabelColor
+            countdownPillButton.visualState = .idle
+            countdownPillButton.toolTip = L("未固定条目将在 \(text) 后自动清空（不删原文件）· 点击配置时长或暂停", "Unpinned items auto-clear after \(text) (original files untouched) · Click to configure or pause")
+        }
+
+        countdownPillButton.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)?.withSymbolConfiguration(symCfg)
+        countdownPillButton.title = text
+        countdownPillButton.invalidateIntrinsicContentSize()
+
+        collapsedIconView.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)?.withSymbolConfiguration(collapsedSymCfg)
+        collapsedIconView.contentTintColor = tint
+        collapsedTimeLabel.stringValue = text
+        collapsedTimeLabel.textColor = tint
+
+        // 折叠胶囊文案变宽（如 1:00:00 / 已暂停）时同步更新胶囊宽度
+        if isCollapsedToPill, !isMorphingCollapse, let p = panel, p.isVisible {
+            let targetSize = collapsedPillTargetSize()
+            if abs(targetSize.width - p.frame.width) > 1.5 {
+                let screen = NSScreen.screens.first(where: { $0.frame.intersects(p.frame) })
+                    ?? NSScreen.main
+                    ?? NSScreen.screens.first
+                let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+                let anchorRight = p.frame.midX >= visible.midX
+                let rawX = anchorRight ? (p.frame.maxX - targetSize.width) : p.frame.minX
+                let x = min(max(rawX, visible.minX + 8), visible.maxX - targetSize.width - 8)
+                p.setFrame(NSRect(x: round(x), y: p.frame.origin.y, width: targetSize.width, height: targetSize.height), display: true)
+            }
+        }
+    }
+
+    private func formatDuration(_ seconds: Int) -> String {
+        let clamped = max(0, seconds)
+        let h = clamped / 3600
+        let m = (clamped % 3600) / 60
+        let s = clamped % 60
+        if h > 0 {
+            return String(format: "%d:%02d:%02d", h, m, s)
+        }
+        return String(format: "%02d:%02d", m, s)
+    }
+
+    private func shortTTLBadge(_ seconds: Int) -> String {
+        if seconds >= 3600 { return "\(seconds / 3600)h" }
+        return "\(max(1, seconds / 60))m"
+    }
+
+    @objc private func countdownPillClicked(_ sender: NSButton) {
+        cancelInactivityTimer()
+        let service = FileShelfService.shared
+        var menuItems: [GlassMorphMenuItem] = []
+
+        let pauseTitle = service.isCountdownPaused
+            ? L("恢复倒计时", "Resume Countdown")
+            : L("暂停倒计时", "Pause Countdown")
+        menuItems.append(.action(
+            title: pauseTitle,
+            symbol: service.isCountdownPaused ? "play.fill" : "pause.fill",
+            tint: service.isCountdownPaused ? .systemGreen : .systemOrange,
+            isEnabled: service.configuredTTLSeconds > 0
+        ) {
+            FileShelfService.shared.toggleCountdownPause()
+            let paused = FileShelfService.shared.isCountdownPaused
+            DynamicIslandHUD.shared.showStatus(
+                symbol: paused ? "pause.circle.fill" : "play.circle.fill",
+                title: paused ? L("暂存倒计时已暂停", "Shelf Countdown Paused") : L("暂存倒计时已恢复", "Shelf Countdown Resumed"),
+                accentColor: paused ? .systemOrange : .controlAccentColor
+            )
+        })
+
+        menuItems.append(.action(
+            title: L("重置当前倒计时", "Reset Countdown"),
+            symbol: "arrow.counterclockwise",
+            isEnabled: service.configuredTTLSeconds > 0 && service.hasUnpinnedItems
+        ) {
+            FileShelfService.shared.resetAllUnpinnedTimers()
+            DynamicIslandHUD.shared.showStatus(
+                symbol: "timer",
+                title: L("已重置暂存倒计时", "Shelf Countdown Reset"),
+                accentColor: .controlAccentColor
+            )
+        })
+
+        menuItems.append(.separator())
+        menuItems.append(.sectionHeader(L("生命周期 · 仅清空暂存架，不删原文件", "Auto-Clear TTL · Original Files Untouched")))
+
+        let currentTTL = AppSettings.shared.fileShelfTTLSeconds
+        for opt in AppSettings.fileShelfTTLOptions {
+            let label = L(opt.zh, opt.en)
+            menuItems.append(.action(
+                title: label,
+                symbol: opt.seconds == 0 ? "infinity" : "clock",
+                isSelected: opt.seconds == currentTTL
+            ) {
+                AppSettings.shared.fileShelfTTLSeconds = opt.seconds
+                DynamicIslandHUD.shared.showStatus(
+                    symbol: opt.seconds == 0 ? "infinity" : "timer",
+                    title: L("暂存生命周期", "Shelf Lifecycle"),
+                    detail: label,
+                    accentColor: .controlAccentColor
+                )
+            })
+        }
+
+        GlassMorphMenu.present(items: menuItems, from: sender, preferredWidth: 248, alignment: .trailing) { [weak self] in
+            self?.refreshPointerStateAndScheduleInactivity()
+        }
+    }
+
 
     private static func cachedIcon(for path: String) -> NSImage {
         let key = path as NSString
         if let cached = iconCache.object(forKey: key) { return cached }
-        let raw = FileIconCache.shared.icon(forPath: path, pointSize: 24)
-        let img = NSImage(size: NSSize(width: 24, height: 24))
+        let raw = FileIconCache.shared.icon(forPath: path, pointSize: 30)
+        let img = NSImage(size: NSSize(width: 30, height: 30))
         img.lockFocus()
-        raw.draw(in: NSRect(x: 0, y: 0, width: 24, height: 24), from: .zero, operation: .copy, fraction: 1.0)
+        raw.draw(in: NSRect(x: 0, y: 0, width: 30, height: 30), from: .zero, operation: .copy, fraction: 1.0)
         img.unlockFocus()
         iconCache.setObject(img, forKey: key)
         return img
+    }
+
+    private static func isImagePath(_ path: String) -> Bool {
+        let ext = (path as NSString).pathExtension.lowercased()
+        return imageExtensions.contains(ext)
+    }
+
+    private static func loadImageThumbnailAsync(for path: String, completion: @escaping @MainActor (NSImage?) -> Void) {
+        if let cached = thumbnailCache.object(forKey: path as NSString) {
+            completion(cached)
+            return
+        }
+        DispatchQueue.global(qos: .utility).async {
+            let url = URL(fileURLWithPath: path)
+            var thumb: NSImage?
+            if let src = CGImageSourceCreateWithURL(url as CFURL, nil) {
+                let opts: [CFString: Any] = [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceThumbnailMaxPixelSize: 96
+                ]
+                if let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) {
+                    thumb = NSImage(cgImage: cg, size: NSSize(width: 30, height: 30))
+                }
+            }
+            Task { @MainActor in
+                if let thumb {
+                    thumbnailCache.setObject(thumb, forKey: path as NSString)
+                }
+                completion(thumb)
+            }
+        }
     }
 
     // MARK: - Actions
@@ -817,7 +1955,7 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
     }
 
     @objc private func copyAllClicked() {
-        FileShelfService.shared.copyAllToPasteboard()
+        copySelectedOrAllItems()
     }
 
     @objc private func clearClicked() {
@@ -859,87 +1997,155 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
     private func buildContextMenu(forRow row: Int) -> NSMenu? {
         let items = FileShelfService.shared.items
         guard items.indices.contains(row) else { return nil }
-        let item = items[row]
+        let selectedIndexes = tableView.selectedRowIndexes.contains(row)
+            ? tableView.selectedRowIndexes
+            : IndexSet(integer: row)
+        let targetItems = selectedIndexes.compactMap { items.indices.contains($0) ? items[$0] : nil }
+        guard let primaryItem = targetItems.first else { return nil }
+        let isMulti = targetItems.count > 1
+
         let menu = NSMenu()
         menu.autoenablesItems = false
 
-        let reveal = NSMenuItem(title: L("在 Finder X 中定位", "Reveal in Finder X"), action: #selector(ctxReveal(_:)), keyEquivalent: "")
+        let previewItem = NSMenuItem(
+            title: L("快速预览 (空格)", "Quick Preview (Space)"),
+            action: #selector(ctxPreview(_:)),
+            keyEquivalent: ""
+        )
+        previewItem.target = self
+        previewItem.representedObject = targetItems
+        menu.addItem(previewItem)
+        menu.addItem(.separator())
+
+        let reveal = NSMenuItem(
+            title: isMulti ? L("在 Finder X 中定位（\(targetItems.count) 项）", "Reveal in Finder X (\(targetItems.count))") : L("在 Finder X 中定位", "Reveal in Finder X"),
+            action: #selector(ctxReveal(_:)),
+            keyEquivalent: ""
+        )
         reveal.target = self
-        reveal.representedObject = item
+        reveal.representedObject = targetItems
         menu.addItem(reveal)
 
         let openItem = NSMenuItem(title: L("打开", "Open"), action: #selector(ctxOpen(_:)), keyEquivalent: "")
         openItem.target = self
-        openItem.representedObject = item
+        openItem.representedObject = targetItems
         menu.addItem(openItem)
 
         menu.addItem(.separator())
 
-        let copyFile = NSMenuItem(title: L("复制文件", "Copy File"), action: #selector(ctxCopyFile(_:)), keyEquivalent: "")
+        let copyFile = NSMenuItem(
+            title: isMulti ? L("复制选中的 \(targetItems.count) 项文件", "Copy \(targetItems.count) Files") : L("复制文件", "Copy File"),
+            action: #selector(ctxCopyFile(_:)),
+            keyEquivalent: ""
+        )
         copyFile.target = self
-        copyFile.representedObject = item
+        copyFile.representedObject = targetItems
         menu.addItem(copyFile)
 
         let copyPath = NSMenuItem(title: L("复制路径", "Copy Path"), action: #selector(ctxCopyPath(_:)), keyEquivalent: "")
         copyPath.target = self
-        copyPath.representedObject = item
+        copyPath.representedObject = targetItems
         menu.addItem(copyPath)
 
         menu.addItem(.separator())
 
-        let pin = NSMenuItem(title: item.isPinned ? L("取消固定", "Unpin") : L("固定（清空时保留）", "Pin (Keep on Clear)"), action: #selector(ctxTogglePin(_:)), keyEquivalent: "")
+        let pin = NSMenuItem(
+            title: primaryItem.isPinned ? L("取消固定", "Unpin") : L("固定（不参与自动清理）", "Pin (Exempt from Auto-Clear)"),
+            action: #selector(ctxTogglePin(_:)),
+            keyEquivalent: ""
+        )
         pin.target = self
-        pin.representedObject = item
+        pin.representedObject = targetItems
         menu.addItem(pin)
 
-        let remove = NSMenuItem(title: L("从暂存架移除", "Remove from Shelf"), action: #selector(ctxRemove(_:)), keyEquivalent: "")
+        let remove = NSMenuItem(
+            title: isMulti ? L("从暂存架移除（\(targetItems.count) 项）", "Remove \(targetItems.count) from Shelf") : L("从暂存架移除", "Remove from Shelf"),
+            action: #selector(ctxRemove(_:)),
+            keyEquivalent: ""
+        )
         remove.target = self
-        remove.representedObject = item
+        remove.representedObject = targetItems
         menu.addItem(remove)
 
         return menu
     }
 
+    @objc private func ctxPreview(_ sender: NSMenuItem) {
+        guard let targetItems = sender.representedObject as? [FileShelfItem], !targetItems.isEmpty else { return }
+        toggleQuickPreview(for: targetItems)
+    }
+
     @objc private func ctxReveal(_ sender: NSMenuItem) {
-        guard let item = sender.representedObject as? FileShelfItem else { return }
+        guard let targetItems = sender.representedObject as? [FileShelfItem], let first = targetItems.first else { return }
+        let urls = targetItems.map(\.url)
         if let onRevealInFinderX {
-            onRevealInFinderX(item.url.deletingLastPathComponent(), [item.url])
+            onRevealInFinderX(first.url.deletingLastPathComponent(), urls)
         } else {
-            NSWorkspace.shared.activateFileViewerSelecting([item.url])
+            NSWorkspace.shared.activateFileViewerSelecting(urls)
         }
     }
 
     @objc private func ctxOpen(_ sender: NSMenuItem) {
-        guard let item = sender.representedObject as? FileShelfItem else { return }
-        NSWorkspace.shared.open(item.url)
+        guard let targetItems = sender.representedObject as? [FileShelfItem] else { return }
+        for item in targetItems {
+            NSWorkspace.shared.open(item.url)
+        }
     }
 
     @objc private func ctxCopyFile(_ sender: NSMenuItem) {
-        guard let item = sender.representedObject as? FileShelfItem else { return }
+        guard let targetItems = sender.representedObject as? [FileShelfItem], !targetItems.isEmpty else { return }
+        let urls = targetItems.map(\.url)
         let pb = NSPasteboard.general
         pb.clearContents()
-        pb.writeObjects([item.url as NSURL])
+        pb.writeObjects(urls as [NSURL])
+        FileShelfService.shared.markSelfPasteboardWrite()
+        DynamicIslandHUD.shared.showStatus(
+            symbol: "doc.on.doc.fill",
+            title: L("已复制文件", "Copied Files"),
+            detail: urls.count == 1 ? targetItems[0].fileName : L("共 \(urls.count) 项", "\(urls.count) items"),
+            accentColor: .systemGreen
+        )
     }
 
     @objc private func ctxCopyPath(_ sender: NSMenuItem) {
-        guard let item = sender.representedObject as? FileShelfItem else { return }
-        FileOperations.copyPathsToPasteboard([item.url], namesOnly: false)
+        guard let targetItems = sender.representedObject as? [FileShelfItem], !targetItems.isEmpty else { return }
+        FileOperations.copyPathsToPasteboard(targetItems.map(\.url), namesOnly: false)
+        DynamicIslandHUD.shared.showStatus(
+            symbol: "link",
+            title: L("已复制路径", "Copied Path"),
+            detail: targetItems.count == 1 ? targetItems[0].fileName : L("共 \(targetItems.count) 项", "\(targetItems.count) items"),
+            accentColor: .systemGreen
+        )
     }
 
     @objc private func ctxTogglePin(_ sender: NSMenuItem) {
-        guard let item = sender.representedObject as? FileShelfItem else { return }
-        FileShelfService.shared.togglePin(id: item.id)
+        guard let targetItems = sender.representedObject as? [FileShelfItem] else { return }
+        for item in targetItems {
+            FileShelfService.shared.togglePin(id: item.id)
+        }
     }
 
     @objc private func ctxRemove(_ sender: NSMenuItem) {
-        guard let item = sender.representedObject as? FileShelfItem else { return }
-        FileShelfService.shared.remove(id: item.id)
+        guard let targetItems = sender.representedObject as? [FileShelfItem] else { return }
+        FileShelfService.shared.remove(ids: Set(targetItems.map(\.id)))
     }
 
     // MARK: - NSTableViewDataSource & Delegate (including Drag-Out)
 
     func numberOfRows(in tableView: NSTableView) -> Int {
         FileShelfService.shared.items.count
+    }
+
+    func tableViewSelectionDidChange(_ notification: Notification) {
+        let count = tableView.selectedRowIndexes.count
+        copyAllButton.title = count > 0
+            ? L("复制 (\(count))", "Copy (\(count))")
+            : L("复制全部", "Copy All")
+        if count > 0 && panel?.isKeyWindow == true {
+            cancelInactivityTimer()
+        } else {
+            scheduleInactivityTimerIfNeeded()
+        }
     }
 
     func tableView(_ tableView: NSTableView, pasteboardWriterForRow row: Int) -> NSPasteboardWriting? {
@@ -950,10 +2156,12 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
 
     func tableView(_ tableView: NSTableView, draggingSession session: NSDraggingSession, willBeginAt screenPoint: NSPoint, forRowIndexes rowIndexes: IndexSet) {
         isInternalDragActive = true
+        cancelInactivityTimer()
     }
 
     func tableView(_ tableView: NSTableView, draggingSession session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
         isInternalDragActive = false
+        refreshPointerStateAndScheduleInactivity()
     }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
@@ -971,7 +2179,18 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
             return v
         }()
 
+        cell.representedPath = item.path
+        cell.setImageStyle(false)
         cell.iconView.image = Self.cachedIcon(for: item.path)
+        if !item.isDirectory && Self.isImagePath(item.path) {
+            let expectedPath = item.path
+            Self.loadImageThumbnailAsync(for: expectedPath) { [weak cell] thumb in
+                guard let cell, cell.representedPath == expectedPath, let thumb else { return }
+                cell.iconView.image = thumb
+                cell.setImageStyle(true)
+            }
+        }
+
         cell.nameLabel.stringValue = item.fileName
         cell.metaLabel.stringValue = "\(item.parentDisplayName) · \(item.fileSizeText)"
         cell.pinButton.image = NSImage(
@@ -986,6 +2205,8 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
 
 @MainActor
 private final class ShelfItemCellView: NSTableCellView {
+    var representedPath: String = ""
+
     let iconView = NSImageView()
     let nameLabel = NSTextField(labelWithString: "")
     let metaLabel = NSTextField(labelWithString: "")
@@ -995,9 +2216,11 @@ private final class ShelfItemCellView: NSTableCellView {
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
 
+        iconView.wantsLayer = true
+        iconView.imageScaling = .scaleProportionallyUpOrDown
         iconView.translatesAutoresizingMaskIntoConstraints = false
-        iconView.widthAnchor.constraint(equalToConstant: 24).isActive = true
-        iconView.heightAnchor.constraint(equalToConstant: 24).isActive = true
+        iconView.widthAnchor.constraint(equalToConstant: 30).isActive = true
+        iconView.heightAnchor.constraint(equalToConstant: 30).isActive = true
 
         nameLabel.font = .systemFont(ofSize: 12, weight: .medium)
         nameLabel.textColor = .labelColor
@@ -1017,7 +2240,7 @@ private final class ShelfItemCellView: NSTableCellView {
         pinButton.bezelStyle = .inline
         pinButton.isBordered = false
         pinButton.symbolConfiguration = btnCfg
-        pinButton.toolTip = L("固定/取消固定", "Pin / Unpin")
+        pinButton.toolTip = L("固定/取消固定（固定后不受自动清理影响）", "Pin / Unpin (Pinned items are exempt from auto-clear)")
         pinButton.translatesAutoresizingMaskIntoConstraints = false
         pinButton.widthAnchor.constraint(equalToConstant: 20).isActive = true
         pinButton.heightAnchor.constraint(equalToConstant: 20).isActive = true
@@ -1026,7 +2249,7 @@ private final class ShelfItemCellView: NSTableCellView {
         removeButton.bezelStyle = .inline
         removeButton.isBordered = false
         removeButton.contentTintColor = .tertiaryLabelColor
-        removeButton.toolTip = L("从暂存架移除", "Remove")
+        removeButton.toolTip = L("从暂存架移除（不删除原文件）", "Remove from Shelf (Original file untouched)")
         removeButton.translatesAutoresizingMaskIntoConstraints = false
         removeButton.widthAnchor.constraint(equalToConstant: 20).isActive = true
         removeButton.heightAnchor.constraint(equalToConstant: 20).isActive = true
@@ -1046,4 +2269,19 @@ private final class ShelfItemCellView: NSTableCellView {
     }
 
     required init?(coder: NSCoder) { nil }
+
+    func setImageStyle(_ isThumbnail: Bool) {
+        if isThumbnail {
+            iconView.layer?.cornerRadius = 6
+            iconView.layer?.cornerCurve = .continuous
+            iconView.layer?.masksToBounds = true
+            iconView.layer?.borderWidth = 0.6
+            iconView.layer?.borderColor = NSColor.labelColor.withAlphaComponent(0.14).cgColor
+        } else {
+            iconView.layer?.cornerRadius = 0
+            iconView.layer?.masksToBounds = false
+            iconView.layer?.borderWidth = 0
+            iconView.layer?.borderColor = nil
+        }
+    }
 }

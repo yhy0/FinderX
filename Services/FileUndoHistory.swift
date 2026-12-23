@@ -66,6 +66,15 @@ final class FileUndoHistory {
                         : completed.map { FileChange(original: $0.current, current: $0.original, identity: $0.identity) }
                     self.redoHistory.append(Entry(kind: entry.kind, changes: redoChanges))
                     if self.redoHistory.count > 30 { self.redoHistory.removeFirst() }
+                    let detail = completed.count == 1
+                        ? completed[0].original.lastPathComponent
+                        : L("共 \(completed.count) 项", "\(completed.count) items")
+                    DynamicIslandHUD.shared.showStatus(
+                        symbol: "arrow.uturn.backward.circle.fill",
+                        title: entry.kind.undoTitle,
+                        detail: detail,
+                        accentColor: .controlAccentColor
+                    )
                 }
                 if !remaining.isEmpty {
                     self.history.insert(Entry(kind: entry.kind, changes: remaining), at: min(position, self.history.count))
@@ -105,6 +114,15 @@ final class FileUndoHistory {
                         : completed.map { FileChange(original: $0.current, current: $0.original, identity: $0.identity) }
                     self.history.append(Entry(kind: entry.kind, changes: undoChanges))
                     if self.history.count > 30 { self.history.removeFirst() }
+                    let detail = completed.count == 1
+                        ? completed[0].current.lastPathComponent
+                        : L("共 \(completed.count) 项", "\(completed.count) items")
+                    DynamicIslandHUD.shared.showStatus(
+                        symbol: "arrow.uturn.forward.circle.fill",
+                        title: entry.kind.redoTitle,
+                        detail: detail,
+                        accentColor: .controlAccentColor
+                    )
                 }
                 if !remaining.isEmpty {
                     self.redoHistory.insert(Entry(kind: entry.kind, changes: remaining), at: min(position, self.redoHistory.count))

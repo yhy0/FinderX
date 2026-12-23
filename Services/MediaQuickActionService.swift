@@ -744,14 +744,9 @@ private final class MediaActionToastHUD {
         root.wantsLayer = true
         p.contentView = root
 
-        let glass = GlassSurfaceView()
-        glass.translatesAutoresizingMaskIntoConstraints = false
-        glass.wantsLayer = true
-        glass.layer?.cornerRadius = 11
-        glass.layer?.masksToBounds = true
-        glass.layer?.borderWidth = 0.75
-        glass.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.35).cgColor
-        root.addSubview(glass)
+        let pill = FloatingGlassPillView(cornerRadius: 20)
+        pill.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(pill)
 
         spinner.style = .spinning
         spinner.controlSize = .small
@@ -771,20 +766,21 @@ private final class MediaActionToastHUD {
         row.alignment = .centerY
         row.spacing = 8
         row.translatesAutoresizingMaskIntoConstraints = false
-        root.addSubview(row)
+        pill.contentContainer.addSubview(row)
 
         NSLayoutConstraint.activate([
-            glass.topAnchor.constraint(equalTo: root.topAnchor),
-            glass.bottomAnchor.constraint(equalTo: root.bottomAnchor),
-            glass.leadingAnchor.constraint(equalTo: root.leadingAnchor),
-            glass.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            pill.topAnchor.constraint(equalTo: root.topAnchor),
+            pill.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+            pill.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            pill.trailingAnchor.constraint(equalTo: root.trailingAnchor),
 
-            row.topAnchor.constraint(equalTo: root.topAnchor, constant: 10),
-            row.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -10),
-            row.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 14),
-            row.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -14)
+            row.topAnchor.constraint(equalTo: pill.contentContainer.topAnchor, constant: 10),
+            row.bottomAnchor.constraint(equalTo: pill.contentContainer.bottomAnchor, constant: -10),
+            row.leadingAnchor.constraint(equalTo: pill.contentContainer.leadingAnchor, constant: 14),
+            row.trailingAnchor.constraint(equalTo: pill.contentContainer.trailingAnchor, constant: -14)
         ])
 
+        p.keepActiveGlassAppearance()
         self.panel = p
     }
 

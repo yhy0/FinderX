@@ -166,15 +166,19 @@ private final class InputSourceHUDController {
         panel.level = .statusBar
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
 
-        let visual = NSVisualEffectView()
-        visual.material = .hudWindow
-        visual.blendingMode = .behindWindow
-        visual.state = .active
-        visual.wantsLayer = true
-        visual.layer?.cornerRadius = 18
-        visual.layer?.masksToBounds = true
-        visual.layer?.borderWidth = 0.75
-        visual.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.35).cgColor
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: 180, height: 36))
+        root.wantsLayer = true
+        panel.contentView = root
+
+        let pill = FloatingGlassPillView(cornerRadius: 18)
+        pill.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(pill)
+        NSLayoutConstraint.activate([
+            pill.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            pill.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            pill.topAnchor.constraint(equalTo: root.topAnchor),
+            pill.bottomAnchor.constraint(equalTo: root.bottomAnchor)
+        ])
 
         let badgeContainer = NSView()
         badgeContainer.wantsLayer = true
@@ -209,15 +213,15 @@ private final class InputSourceHUDController {
         row.edgeInsets = NSEdgeInsets(top: 6, left: 10, bottom: 6, right: 14)
         row.translatesAutoresizingMaskIntoConstraints = false
 
-        visual.addSubview(row)
+        pill.contentContainer.addSubview(row)
         NSLayoutConstraint.activate([
-            row.leadingAnchor.constraint(equalTo: visual.leadingAnchor),
-            row.trailingAnchor.constraint(equalTo: visual.trailingAnchor),
-            row.topAnchor.constraint(equalTo: visual.topAnchor),
-            row.bottomAnchor.constraint(equalTo: visual.bottomAnchor)
+            row.leadingAnchor.constraint(equalTo: pill.contentContainer.leadingAnchor),
+            row.trailingAnchor.constraint(equalTo: pill.contentContainer.trailingAnchor),
+            row.topAnchor.constraint(equalTo: pill.contentContainer.topAnchor),
+            row.bottomAnchor.constraint(equalTo: pill.contentContainer.bottomAnchor)
         ])
 
-        panel.contentView = visual
+        panel.keepActiveGlassAppearance()
         self.panel = panel
         return panel
     }

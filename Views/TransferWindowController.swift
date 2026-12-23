@@ -13,6 +13,8 @@ final class TransferWindowController: NSWindowController {
         let cancel = NSButton(title: L("取消", "Cancel"), target: nil, action: nil)
         private(set) var finished = false
         var conflictChoice: FileConflictChoice?
+        let hudActivityID = UUID().uuidString
+        private var lastHUDUpdateTime: CFAbsoluteTime = 0
 
         init(request: FileTransferRequest) {
             total = request.urls.count
@@ -63,14 +65,33 @@ final class TransferWindowController: NSWindowController {
             guard !control.isCancelled else { return }
             let count = L("\(progress.processed)/\(total) 项", "\(progress.processed)/\(total) items")
             let bytes = FileItem.formattedSize(progress.bytes)
+            let fraction: Double?
+            let hudDetail: String
             if let total = progress.totalBytes, total > 0 {
                 let size = FileItem.formattedSize(total)
                 detail.stringValue = "\(count) · \(progress.currentFile) · \(bytes) / \(size)"
                 meter.isIndeterminate = false
-                meter.fraction = Double(progress.bytes) / Double(total)
+                let f = Double(progress.bytes) / Double(total)
+                meter.fraction = f
+                fraction = f
+                hudDetail = "\(Int(round(f * 100)))% · \(bytes)"
             } else {
                 detail.stringValue = "\(count) · \(progress.currentFile)"
                 meter.isIndeterminate = true
+                fraction = nil
+                hudDetail = count
+            }
+            let now = CFAbsoluteTimeGetCurrent()
+            if now - lastHUDUpdateTime >= 0.10 {
+                lastHUDUpdateTime = now
+                DynamicIslandHUD.shared.showProgress(
+                    id: hudActivityID,
+                    symbol: "arrow.up.arrow.down.circle.fill",
+                    title: title,
+                    detail: hudDetail,
+                    fraction: fraction,
+                    accentColor: .controlAccentColor
+                )
             }
         }
 
@@ -201,12 +222,36 @@ final class TransferWindowController: NSWindowController {
         if case .failure(let error) = result, (error as? FileTransferFailure)?.isCancelled != true {
             auraView.setState(.error)
             window?.orderFront(nil)
+            DynamicIslandHUD.shared.finishProgress(
+                id: row.hudActivityID,
+                symbol: "exclamationmark.triangle.fill",
+                title: L("传输失败", "Transfer Failed"),
+                detail: error.localizedDescription,
+                accentColor: .systemRed,
+                duration: 2.6
+            )
         } else if hasActive {
             auraView.setState(.running)
         } else if case .failure = result {
             auraView.setState(.idle)
+            DynamicIslandHUD.shared.finishProgress(
+                id: row.hudActivityID,
+                symbol: "xmark.circle.fill",
+                title: L("已取消传输", "Transfer Cancelled"),
+                detail: row.title,
+                accentColor: .systemOrange,
+                duration: 1.8
+            )
         } else {
             auraView.setState(.completed)
+            DynamicIslandHUD.shared.finishProgress(
+                id: row.hudActivityID,
+                symbol: "checkmark.circle.fill",
+                title: L("传输完成", "Transfer Complete"),
+                detail: row.title,
+                accentColor: .systemGreen,
+                duration: 2.0
+            )
         }
     }
 

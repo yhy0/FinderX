@@ -1,5 +1,7 @@
 import AppKit
 import Foundation
+import ImageIO
+import QuartzCore
 import UniformTypeIdentifiers
 
 struct SearchScopeOption {
@@ -8,107 +10,1072 @@ struct SearchScopeOption {
     let scopeURL: URL? // nil = global Spotlight search
 }
 
-private final class SpotlightResultsTableView: NSTableView {
-    var tagColorForRow: ((Int) -> NSColor?)?
+// MARK: - Palette Mode & Result Model
 
-    private var hoveredRow: Int = -1 {
-        didSet {
-            guard oldValue != hoveredRow else { return }
-            if oldValue >= 0, oldValue < numberOfRows { setNeedsDisplay(rect(ofRow: oldValue)) }
-            if hoveredRow >= 0, hoveredRow < numberOfRows { setNeedsDisplay(rect(ofRow: hoveredRow)) }
+private enum CommandPaletteMode: Int, CaseIterable {
+    case all = 0
+    case apps
+    case files
+    case processAndPorts
+    case windows
+
+    var title: String {
+        switch self {
+        case .all: return L("聚焦搜索", "Spotlight Search")
+        case .apps: return L("应用程序", "Applications")
+        case .files: return L("文件", "Files")
+        case .processAndPorts: return L("进程与端口", "Ports & Processes")
+        case .windows: return L("窗口管理", "Window Management")
         }
     }
-    private var hoverTrackingArea: NSTrackingArea?
+
+    var shortTitle: String {
+        switch self {
+        case .all: return L("全部", "All")
+        case .apps: return L("应用", "Apps")
+        case .files: return L("文件", "Files")
+        case .processAndPorts: return L("端口与进程", "Ports & Kill")
+        case .windows: return L("窗口", "Windows")
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .all: return "magnifyingglass"
+        case .apps: return "square.grid.2x2"
+        case .files: return "folder"
+        case .processAndPorts: return "network"
+        case .windows: return "macwindow.on.rectangle"
+        }
+    }
+
+    var placeholder: String {
+        switch self {
+        case .all:
+            return L("聚焦搜索 · 文件、应用、算式、port 8080、kill、窗口…", "Spotlight Search · files, apps, math, port 8080, kill…")
+        case .apps:
+            return L("搜索应用程序…", "Search applications…")
+        case .files:
+            return L("搜索文件名或内容…", "Search file names or contents…")
+        case .processAndPorts:
+            return L("筛选端口号、进程名或 PID（回车结束进程）…", "Filter port, process name, or PID (Enter to kill)…")
+        case .windows:
+            return L("筛选窗口分屏操作（左半屏、四分屏、并排…）…", "Filter window snapping actions…")
+        }
+    }
+}
+
+private enum CommandResultItem {
+    case calculator(InlineCalculator.CalcResult)
+    case app(InstalledAppEntry)
+    case port(ListeningPortEntry)
+    case process(QuickProcessEntry)
+    case windowAction(WindowSnapAction)
+    case file(FileItem)
+
+    var fileItem: FileItem? {
+        if case .file(let item) = self { return item }
+        return nil
+    }
+
+    var categoryTitle: String {
+        switch self {
+        case .calculator: return L("计算与换算", "Calculator & Converter")
+        case .port, .process: return L("进程与监听端口", "Processes & Listening Ports")
+        case .windowAction: return L("窗口管理", "Window Management")
+        case .app: return L("应用程序", "Applications")
+        case .file: return L("文件", "Files")
+        }
+    }
+}
+
+// MARK: - Circular Liquid Glass Action Bubble (Collapsed Bar Trailing Buttons)
+
+private final class SpotlightActionBubbleView: NSView {
+    override var mouseDownCanMoveWindow: Bool { false }
+    private let glass = GlassSurfaceView(role: .floatingPanel, cornerRadius: 26, enablesRimGlint: true, allowsNonKeyGlint: true)
+    private let iconView = NSImageView()
+    private let onClick: () -> Void
+    private var trackingAreaRef: NSTrackingArea?
+    private var isHovered = false
+
+    init(symbol: String, tooltip: String, onClick: @escaping () -> Void) {
+        self.onClick = onClick
+        super.init(frame: NSRect(x: 0, y: 0, width: 52, height: 52))
+        self.toolTip = tooltip
+        wantsLayer = true
+
+        glass.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(glass)
+
+        let cfg = NSImage.SymbolConfiguration(pointSize: 19, weight: .medium)
+        iconView.image = NSImage(systemSymbolName: symbol, accessibilityDescription: tooltip)?.withSymbolConfiguration(cfg)
+        iconView.contentTintColor = .labelColor
+        iconView.imageScaling = .scaleProportionallyDown
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        glass.contentContainer.addSubview(iconView)
+
+        NSLayoutConstraint.activate([
+            widthAnchor.constraint(equalToConstant: 52),
+            heightAnchor.constraint(equalToConstant: 52),
+
+            glass.topAnchor.constraint(equalTo: topAnchor),
+            glass.bottomAnchor.constraint(equalTo: bottomAnchor),
+            glass.leadingAnchor.constraint(equalTo: leadingAnchor),
+            glass.trailingAnchor.constraint(equalTo: trailingAnchor),
+
+            iconView.centerXAnchor.constraint(equalTo: glass.contentContainer.centerXAnchor),
+            iconView.centerYAnchor.constraint(equalTo: glass.contentContainer.centerYAnchor),
+            iconView.widthAnchor.constraint(equalToConstant: 24),
+            iconView.heightAnchor.constraint(equalToConstant: 24)
+        ])
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    func applySettings() {
+        glass.applyCurrentSettings()
+    }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
-        refreshTrackingArea(&hoverTrackingArea, options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect])
+        if let existing = trackingAreaRef { removeTrackingArea(existing) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingAreaRef = area
     }
 
-    override func mouseMoved(with event: NSEvent) {
-        let pt = convert(event.locationInWindow, from: nil)
-        let r = row(at: pt)
-        hoveredRow = (r >= 0 && r < numberOfRows) ? r : -1
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+        FinderMotion.animateHoverLift(self, hovering: true, offsetY: 2.0)
+        iconView.contentTintColor = .controlAccentColor
     }
 
     override func mouseExited(with event: NSEvent) {
-        hoveredRow = -1
+        isHovered = false
+        FinderMotion.animateHoverLift(self, hovering: false, offsetY: 0)
+        iconView.contentTintColor = .labelColor
     }
 
-    override func reloadData() {
-        hoveredRow = -1
-        super.reloadData()
+    override func mouseDown(with event: NSEvent) {
+        FinderMotion.animatePressDown(self, scale: 0.92)
     }
 
-    override func drawBackground(inClipRect clipRect: NSRect) {
-        super.drawBackground(inClipRect: clipRect)
-        let isDark = isDarkAppearance
-        let isLiquidGlass = AppSettings.shared.backgroundMaterial == .liquidGlass
-        let zebraColor: NSColor = isDark
-            ? NSColor.white.withAlphaComponent(isLiquidGlass ? 0.052 : 0.042)
-            : NSColor.black.withAlphaComponent(isLiquidGlass ? 0.038 : 0.046)
-        let visibleRows = rows(in: clipRect)
-        guard visibleRows.location != NSNotFound else { return }
-        for row in visibleRows.location..<NSMaxRange(visibleRows) {
-            if selectedRowIndexes.contains(row) { continue }
-            let pillRect = rect(ofRow: row).insetBy(dx: 4, dy: 1)
-            guard pillRect.intersects(clipRect), pillRect.width > 0, pillRect.height > 0 else { continue }
-            let path = NSBezierPath(roundedRect: pillRect, xRadius: 6, yRadius: 6)
-            if let tagColor = tagColorForRow?(row) {
-                let alpha: CGFloat = (row == hoveredRow) ? (isDark ? 0.22 : 0.16) : (isDark ? 0.14 : 0.10)
-                tagColor.withAlphaComponent(alpha).setFill()
-                path.fill()
-            } else if row == hoveredRow {
-                let hoverFill = isDark
-                    ? NSColor.white.withAlphaComponent(isLiquidGlass ? 0.10 : 0.085)
-                    : NSColor.black.withAlphaComponent(isLiquidGlass ? 0.055 : 0.06)
-                hoverFill.setFill()
-                path.fill()
-            } else if !row.isMultiple(of: 2) {
-                zebraColor.setFill()
-                path.fill()
+    override func mouseUp(with event: NSEvent) {
+        FinderMotion.animatePressUp(self)
+        let pt = convert(event.locationInWindow, from: nil)
+        if bounds.contains(pt) {
+            onClick()
+        }
+    }
+}
+
+// MARK: - Capsule Filter Pill Button
+
+private final class SpotlightFilterPillButton: NSButton {
+    var isPillSelected: Bool = false {
+        didSet { updateAppearance() }
+    }
+
+    init(title: String, tag: Int, target: AnyObject?, action: Selector?) {
+        super.init(frame: .zero)
+        self.title = title
+        self.tag = tag
+        self.target = target
+        self.action = action
+        isBordered = false
+        wantsLayer = true
+        font = .systemFont(ofSize: 12, weight: .medium)
+        layer?.cornerRadius = 12
+        layer?.cornerCurve = .continuous
+        contentTintColor = .labelColor
+        setContentHuggingPriority(.required, for: .horizontal)
+        updateAppearance()
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override var intrinsicContentSize: NSSize {
+        let base = super.intrinsicContentSize
+        return NSSize(width: base.width + 20, height: 24)
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateAppearance()
+    }
+
+    private func updateAppearance() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let isDark = isDarkAppearance
+            if isPillSelected {
+                layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(isDark ? 0.85 : 0.90).cgColor
+                layer?.borderWidth = 0
+                attributedTitle = NSAttributedString(
+                    string: title,
+                    attributes: [
+                        .font: NSFont.systemFont(ofSize: 12, weight: .semibold),
+                        .foregroundColor: NSColor.white
+                    ]
+                )
+            } else {
+                layer?.backgroundColor = (isDark
+                    ? NSColor.white.withAlphaComponent(0.08)
+                    : NSColor.black.withAlphaComponent(0.055)).cgColor
+                layer?.borderWidth = 0.5
+                layer?.borderColor = (isDark
+                    ? NSColor.white.withAlphaComponent(0.10)
+                    : NSColor.black.withAlphaComponent(0.08)).cgColor
+                attributedTitle = NSAttributedString(
+                    string: title,
+                    attributes: [
+                        .font: NSFont.systemFont(ofSize: 12, weight: .medium),
+                        .foregroundColor: NSColor.labelColor.withAlphaComponent(0.88)
+                    ]
+                )
             }
         }
     }
 }
 
+// MARK: - Rich Glass List Row View (Zero NSTableView)
+
+private final class SpotlightResultRowView: NSView {
+    override var mouseDownCanMoveWindow: Bool { false }
+    let index: Int
+    private let bgLayer = CALayer()
+    private let iconContainer = NSView()
+    private let iconView = NSImageView()
+    private let titleLabel = NSTextField(labelWithString: "")
+    private let subtitleLabel = NSTextField(labelWithString: "")
+    private let badgeContainer = NSView()
+    private let badgeLabel = NSTextField(labelWithString: "")
+    private let trailingLabel = NSTextField(labelWithString: "")
+
+    private var trackingAreaRef: NSTrackingArea?
+    private var isHovered = false
+    var isSelected: Bool = false {
+        didSet {
+            if oldValue != isSelected { updateSelectionVisual() }
+        }
+    }
+    var accentTint: NSColor?
+    var onSelect: ((Int) -> Void)?
+    var onActivate: ((Int, Bool) -> Void)?
+    var onContextMenu: ((Int, NSEvent, NSView) -> Void)?
+
+    init(index: Int, item: CommandResultItem) {
+        self.index = index
+        let isHero = {
+            if case .calculator = item { return true }
+            return false
+        }()
+        super.init(frame: NSRect(x: 0, y: 0, width: 640, height: isHero ? 62 : 50))
+        wantsLayer = true
+        setupSubviews(isHero: isHero)
+        configure(with: item)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    private func setupSubviews(isHero: Bool) {
+        bgLayer.cornerRadius = 11
+        bgLayer.cornerCurve = .continuous
+        layer?.addSublayer(bgLayer)
+
+        iconContainer.wantsLayer = true
+        iconContainer.layer?.cornerRadius = 8
+        iconContainer.layer?.cornerCurve = .continuous
+        iconContainer.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(iconContainer)
+
+        iconView.imageScaling = .scaleProportionallyUpOrDown
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        iconContainer.addSubview(iconView)
+
+        titleLabel.lineBreakMode = .byTruncatingMiddle
+        titleLabel.maximumNumberOfLines = 1
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(titleLabel)
+
+        subtitleLabel.font = .systemFont(ofSize: 11.5, weight: .regular)
+        subtitleLabel.textColor = .secondaryLabelColor
+        subtitleLabel.lineBreakMode = .byTruncatingMiddle
+        subtitleLabel.maximumNumberOfLines = 1
+        subtitleLabel.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(subtitleLabel)
+
+        badgeContainer.wantsLayer = true
+        badgeContainer.layer?.cornerRadius = 6
+        badgeContainer.layer?.cornerCurve = .continuous
+        badgeContainer.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(badgeContainer)
+
+        badgeLabel.font = .monospacedSystemFont(ofSize: 11, weight: .medium)
+        badgeLabel.textColor = .secondaryLabelColor
+        badgeLabel.translatesAutoresizingMaskIntoConstraints = false
+        badgeContainer.addSubview(badgeLabel)
+
+        trailingLabel.font = .systemFont(ofSize: 11, weight: .medium)
+        trailingLabel.textColor = .tertiaryLabelColor
+        trailingLabel.alignment = .right
+        trailingLabel.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(trailingLabel)
+
+        let iconSize: CGFloat = isHero ? 36 : 32
+        NSLayoutConstraint.activate([
+            heightAnchor.constraint(equalToConstant: isHero ? 62 : 50),
+
+            iconContainer.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 18),
+            iconContainer.centerYAnchor.constraint(equalTo: centerYAnchor),
+            iconContainer.widthAnchor.constraint(equalToConstant: iconSize),
+            iconContainer.heightAnchor.constraint(equalToConstant: iconSize),
+
+            iconView.centerXAnchor.constraint(equalTo: iconContainer.centerXAnchor),
+            iconView.centerYAnchor.constraint(equalTo: iconContainer.centerYAnchor),
+            iconView.widthAnchor.constraint(equalToConstant: iconSize),
+            iconView.heightAnchor.constraint(equalToConstant: iconSize),
+
+            titleLabel.leadingAnchor.constraint(equalTo: iconContainer.trailingAnchor, constant: 12),
+            titleLabel.topAnchor.constraint(equalTo: topAnchor, constant: isHero ? 10 : 7),
+            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: badgeContainer.leadingAnchor, constant: -10),
+
+            subtitleLabel.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor),
+            subtitleLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 2),
+            subtitleLabel.trailingAnchor.constraint(lessThanOrEqualTo: badgeContainer.leadingAnchor, constant: -10),
+
+            trailingLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -18),
+            trailingLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+
+            badgeContainer.trailingAnchor.constraint(equalTo: trailingLabel.leadingAnchor, constant: -8),
+            badgeContainer.centerYAnchor.constraint(equalTo: centerYAnchor),
+            badgeContainer.heightAnchor.constraint(equalToConstant: 22),
+
+            badgeLabel.leadingAnchor.constraint(equalTo: badgeContainer.leadingAnchor, constant: 7),
+            badgeLabel.trailingAnchor.constraint(equalTo: badgeContainer.trailingAnchor, constant: -7),
+            badgeLabel.centerYAnchor.constraint(equalTo: badgeContainer.centerYAnchor)
+        ])
+
+        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        subtitleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        badgeContainer.setContentHuggingPriority(.required, for: .horizontal)
+        trailingLabel.setContentHuggingPriority(.required, for: .horizontal)
+    }
+
+    private func configure(with item: CommandResultItem) {
+        iconView.contentTintColor = nil
+        iconContainer.layer?.backgroundColor = nil
+        badgeContainer.isHidden = false
+        trailingLabel.stringValue = ""
+
+        switch item {
+        case .calculator(let calc):
+            accentTint = .controlAccentColor
+            let cfg = NSImage.SymbolConfiguration(pointSize: 18, weight: .semibold)
+            iconView.image = NSImage(systemSymbolName: calc.symbol, accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
+            iconView.contentTintColor = .white
+            iconContainer.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.85).cgColor
+            titleLabel.font = .monospacedSystemFont(ofSize: 18, weight: .semibold)
+            titleLabel.stringValue = "= \(calc.answer)"
+            subtitleLabel.stringValue = calc.detail
+            badgeLabel.stringValue = L("计算器", "Calc")
+            trailingLabel.stringValue = L("↩ 复制", "↩ Copy")
+
+        case .app(let app):
+            iconView.image = FileIconCache.shared.icon(forPath: app.url.path, pointSize: 32)
+            titleLabel.font = .systemFont(ofSize: 13.5, weight: .medium)
+            titleLabel.stringValue = app.displayName
+            let dir = app.url.deletingLastPathComponent().path
+            subtitleLabel.stringValue = app.rawName != app.displayName ? "\(app.rawName) · \(dir)" : dir
+            badgeLabel.stringValue = L("应用程序", "App")
+            trailingLabel.stringValue = L("↩ 启动", "↩ Open")
+
+        case .port(let port):
+            let cfg = NSImage.SymbolConfiguration(pointSize: 16, weight: .medium)
+            iconView.image = NSImage(systemSymbolName: "network", accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
+            iconView.contentTintColor = .systemTeal
+            iconContainer.layer?.backgroundColor = NSColor.systemTeal.withAlphaComponent(0.15).cgColor
+            titleLabel.font = .systemFont(ofSize: 13.5, weight: .medium)
+            titleLabel.stringValue = ":\(port.port)  \(port.processName)"
+            subtitleLabel.stringValue = "\(port.endpointDisplay) · \(port.userName)"
+            badgeLabel.stringValue = "PID \(port.pid)"
+            trailingLabel.stringValue = L("↩ 结束", "↩ Kill")
+
+        case .process(let proc):
+            if let bundleURL = proc.bundleURL {
+                iconView.image = FileIconCache.shared.icon(forPath: bundleURL.path, pointSize: 32)
+            } else {
+                let cfg = NSImage.SymbolConfiguration(pointSize: 16, weight: .medium)
+                iconView.image = NSImage(systemSymbolName: "cpu", accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
+                iconView.contentTintColor = .systemOrange
+                iconContainer.layer?.backgroundColor = NSColor.systemOrange.withAlphaComponent(0.15).cgColor
+            }
+            titleLabel.font = .systemFont(ofSize: 13.5, weight: .medium)
+            titleLabel.stringValue = proc.name
+            subtitleLabel.stringValue = String(format: "PID %d · CPU %.1f%%", proc.pid, proc.cpuPercent)
+            badgeLabel.stringValue = FileItem.formattedSize(Int64(proc.memoryBytes))
+            trailingLabel.stringValue = L("↩ 结束", "↩ Kill")
+
+        case .windowAction(let action):
+            let cfg = NSImage.SymbolConfiguration(pointSize: 16, weight: .medium)
+            iconView.image = NSImage(systemSymbolName: action.symbol, accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
+            iconView.contentTintColor = .systemIndigo
+            iconContainer.layer?.backgroundColor = NSColor.systemIndigo.withAlphaComponent(0.15).cgColor
+            titleLabel.font = .systemFont(ofSize: 13.5, weight: .medium)
+            titleLabel.stringValue = action.title
+            subtitleLabel.stringValue = action.subtitle
+            badgeLabel.stringValue = AppSettings.shared.windowManagementShortcut(for: action).displayString
+            trailingLabel.stringValue = L("↩ 执行", "↩ Snap")
+
+        case .file(let file):
+            accentTint = FinderTagStore.primaryColor(for: file.tagNames)
+            if file.isNavigableFolder, let primaryTagColor = accentTint {
+                iconView.image = FinderTagStore.tintedFolderIcon(color: primaryTagColor, size: 32)
+            } else {
+                iconView.image = FileIconCache.shared.icon(forPath: file.url.path, pointSize: 32)
+            }
+            titleLabel.font = .systemFont(ofSize: 13.5, weight: .medium)
+            titleLabel.stringValue = file.name
+
+            let homePath = FileManager.default.homeDirectoryForCurrentUser.path
+            let parentName = file.url.deletingLastPathComponent().lastPathComponent
+            let dirPath = file.url.deletingLastPathComponent().path
+            let shortDir = dirPath.hasPrefix(homePath) ? "~" + dirPath.dropFirst(homePath.count) : dirPath
+            var meta: [String] = []
+            if !file.isNavigableFolder {
+                meta.append(FileItem.formattedSize(file.fileSize))
+            }
+            meta.append(FileItem.formattedDate(file.modificationDate))
+            meta.append("📁 \(parentName.isEmpty ? shortDir : parentName)")
+            subtitleLabel.stringValue = meta.joined(separator: " · ")
+            subtitleLabel.toolTip = file.url.path
+
+            badgeContainer.isHidden = true
+            trailingLabel.stringValue = ""
+        }
+
+        updateSelectionVisual()
+    }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        bgLayer.frame = bounds.insetBy(dx: 8, dy: 2)
+        CATransaction.commit()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateSelectionVisual()
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingAreaRef { removeTrackingArea(existing) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingAreaRef = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+        updateSelectionVisual()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+        updateSelectionVisual()
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        onSelect?(index)
+        if event.clickCount >= 2 {
+            onActivate?(index, event.modifierFlags.contains(.option))
+        }
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        onSelect?(index)
+        onContextMenu?(index, event, self)
+    }
+
+    private func updateSelectionVisual() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let isDark = isDarkAppearance
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            if isSelected {
+                bgLayer.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(isDark ? 0.34 : 0.20).cgColor
+                bgLayer.borderWidth = 0.75
+                bgLayer.borderColor = NSColor.controlAccentColor.withAlphaComponent(isDark ? 0.55 : 0.40).cgColor
+            } else if isHovered {
+                bgLayer.backgroundColor = (isDark
+                    ? NSColor.white.withAlphaComponent(0.09)
+                    : NSColor.black.withAlphaComponent(0.055)).cgColor
+                bgLayer.borderWidth = 0
+                bgLayer.borderColor = nil
+            } else if let accentTint {
+                bgLayer.backgroundColor = accentTint.withAlphaComponent(isDark ? 0.11 : 0.08).cgColor
+                bgLayer.borderWidth = 0
+                bgLayer.borderColor = nil
+            } else {
+                bgLayer.backgroundColor = NSColor.clear.cgColor
+                bgLayer.borderWidth = 0
+                bgLayer.borderColor = nil
+            }
+            badgeContainer.layer?.backgroundColor = (isDark
+                ? NSColor.white.withAlphaComponent(0.09)
+                : NSColor.black.withAlphaComponent(0.06)).cgColor
+            CATransaction.commit()
+        }
+    }
+}
+
+// MARK: - App Icon Grid Tile View (Native macOS 26 Spotlight Apps Grid)
+
+private final class SpotlightAppTileView: NSView {
+    override var mouseDownCanMoveWindow: Bool { false }
+    let index: Int
+    private let bgLayer = CALayer()
+    private let iconView = NSImageView()
+    private let nameLabel = NSTextField(labelWithString: "")
+    private var trackingAreaRef: NSTrackingArea?
+    private var isHovered = false
+    var isSelected: Bool = false {
+        didSet {
+            if oldValue != isSelected { updateVisual() }
+        }
+    }
+    var onSelect: ((Int) -> Void)?
+    var onActivate: ((Int) -> Void)?
+    var onContextMenu: ((Int, NSEvent, NSView) -> Void)?
+
+    init(index: Int, app: InstalledAppEntry) {
+        self.index = index
+        super.init(frame: NSRect(x: 0, y: 0, width: 102, height: 96))
+        wantsLayer = true
+        toolTip = "\(app.displayName)\n\(app.url.path)"
+        setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        setContentHuggingPriority(.defaultLow, for: .horizontal)
+
+        bgLayer.cornerRadius = 14
+        bgLayer.cornerCurve = .continuous
+        layer?.addSublayer(bgLayer)
+
+        iconView.image = FileIconCache.shared.icon(forPath: app.url.path, pointSize: 52)
+        iconView.imageScaling = .scaleProportionallyUpOrDown
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(iconView)
+
+        nameLabel.stringValue = app.displayName
+        nameLabel.font = .systemFont(ofSize: 11.5, weight: .medium)
+        nameLabel.textColor = .labelColor
+        nameLabel.alignment = .center
+        nameLabel.lineBreakMode = .byTruncatingTail
+        nameLabel.maximumNumberOfLines = 2
+        nameLabel.usesSingleLineMode = false
+        nameLabel.cell?.wraps = true
+        nameLabel.cell?.truncatesLastVisibleLine = true
+        nameLabel.preferredMaxLayoutWidth = 94
+        nameLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        nameLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        nameLabel.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(nameLabel)
+
+        NSLayoutConstraint.activate([
+            iconView.topAnchor.constraint(equalTo: topAnchor, constant: 8),
+            iconView.centerXAnchor.constraint(equalTo: centerXAnchor),
+            iconView.widthAnchor.constraint(equalToConstant: 52),
+            iconView.heightAnchor.constraint(equalToConstant: 52),
+
+            nameLabel.topAnchor.constraint(equalTo: iconView.bottomAnchor, constant: 4),
+            nameLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
+            nameLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
+            nameLabel.bottomAnchor.constraint(lessThanOrEqualTo: bottomAnchor, constant: -4)
+        ])
+
+        updateVisual()
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func layout() {
+        super.layout()
+        let availableLabelWidth = max(40, bounds.width - 8)
+        if abs(nameLabel.preferredMaxLayoutWidth - availableLabelWidth) > 0.5 {
+            nameLabel.preferredMaxLayoutWidth = availableLabelWidth
+        }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        bgLayer.frame = bounds.insetBy(dx: 2, dy: 2)
+        CATransaction.commit()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateVisual()
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingAreaRef { removeTrackingArea(existing) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingAreaRef = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+        updateVisual()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+        updateVisual()
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        onSelect?(index)
+        FinderMotion.animatePressDown(self, scale: 0.94)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        FinderMotion.animatePressUp(self)
+        let pt = convert(event.locationInWindow, from: nil)
+        if bounds.contains(pt) {
+            onActivate?(index)
+        }
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        onSelect?(index)
+        onContextMenu?(index, event, self)
+    }
+
+    private func updateVisual() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let isDark = isDarkAppearance
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            if isSelected {
+                bgLayer.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(isDark ? 0.34 : 0.22).cgColor
+                bgLayer.borderWidth = 1.0
+                bgLayer.borderColor = NSColor.controlAccentColor.withAlphaComponent(isDark ? 0.60 : 0.45).cgColor
+            } else if isHovered {
+                bgLayer.backgroundColor = (isDark
+                    ? NSColor.white.withAlphaComponent(0.10)
+                    : NSColor.black.withAlphaComponent(0.06)).cgColor
+                bgLayer.borderWidth = 0
+                bgLayer.borderColor = nil
+            } else {
+                bgLayer.backgroundColor = NSColor.clear.cgColor
+                bgLayer.borderWidth = 0
+                bgLayer.borderColor = nil
+            }
+            CATransaction.commit()
+        }
+    }
+}
+
+// MARK: - Section Header View (For .all Grouped Results)
+
+private final class SpotlightSectionHeaderView: NSView {
+    init(title: String) {
+        super.init(frame: NSRect(x: 0, y: 0, width: 640, height: 26))
+        let label = NSTextField(labelWithString: title)
+        label.font = .systemFont(ofSize: 11.5, weight: .semibold)
+        label.textColor = .secondaryLabelColor
+        label.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(label)
+        NSLayoutConstraint.activate([
+            heightAnchor.constraint(equalToConstant: 26),
+            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 18),
+            label.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -3)
+        ])
+    }
+
+    required init?(coder: NSCoder) { nil }
+}
+
+// MARK: - Right-Side Liquid Glass Live Preview Pane
+
+@MainActor
+private final class SpotlightPreviewPaneView: NSView {
+    var onOpenPrimary: (() -> Void)?
+    var onReveal: (() -> Void)?
+    var onCopyPath: (() -> Void)?
+
+    private let thumbCard = NSView()
+    private let thumbImageView = NSImageView()
+    private let titleLabel = NSTextField(wrappingLabelWithString: "")
+    private let kindBadge = NSTextField(labelWithString: "")
+    private let metaLabel = NSTextField(wrappingLabelWithString: "")
+    private let pathLabel = NSTextField(wrappingLabelWithString: "")
+    private let openBtn = SpacePillButton(title: L("打开", "Open"), symbol: "arrow.up.right.square", tone: .accent)
+    private let revealBtn = SpacePillButton(title: L("定位", "Reveal"), symbol: "folder", tone: .subtle)
+    private let copyBtn = SpacePillButton(title: L("路径", "Path"), symbol: "doc.on.doc", tone: .subtle)
+    private let actionsRow = NSStackView()
+    private var currentPathToken: String?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        setupUI()
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    private func setupUI() {
+        thumbCard.wantsLayer = true
+        thumbCard.layer?.cornerRadius = 14
+        thumbCard.layer?.cornerCurve = .continuous
+        thumbCard.layer?.masksToBounds = true
+        thumbCard.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(thumbCard)
+
+        thumbImageView.imageScaling = .scaleProportionallyUpOrDown
+        thumbImageView.translatesAutoresizingMaskIntoConstraints = false
+        thumbCard.addSubview(thumbImageView)
+
+        titleLabel.font = .systemFont(ofSize: 13.5, weight: .semibold)
+        titleLabel.textColor = .labelColor
+        titleLabel.alignment = .center
+        titleLabel.maximumNumberOfLines = 2
+        titleLabel.lineBreakMode = .byTruncatingMiddle
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        kindBadge.font = .systemFont(ofSize: 10.5, weight: .semibold)
+        kindBadge.textColor = .secondaryLabelColor
+        kindBadge.alignment = .center
+        kindBadge.wantsLayer = true
+        kindBadge.layer?.cornerRadius = 5
+        kindBadge.translatesAutoresizingMaskIntoConstraints = false
+
+        metaLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        metaLabel.textColor = .secondaryLabelColor
+        metaLabel.alignment = .center
+        metaLabel.maximumNumberOfLines = 3
+        metaLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        pathLabel.font = .monospacedSystemFont(ofSize: 10, weight: .regular)
+        pathLabel.textColor = .tertiaryLabelColor
+        pathLabel.alignment = .center
+        pathLabel.maximumNumberOfLines = 3
+        pathLabel.lineBreakMode = .byTruncatingMiddle
+        pathLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        openBtn.target = self
+        openBtn.action = #selector(openClicked)
+        revealBtn.target = self
+        revealBtn.action = #selector(revealClicked)
+        copyBtn.target = self
+        copyBtn.action = #selector(copyClicked)
+
+        actionsRow.orientation = .horizontal
+        actionsRow.alignment = .centerY
+        actionsRow.spacing = 6
+        actionsRow.detachesHiddenViews = true
+        actionsRow.translatesAutoresizingMaskIntoConstraints = false
+        for b in [openBtn, revealBtn, copyBtn] {
+            actionsRow.addArrangedSubview(b)
+        }
+
+        let stack = NSStackView(views: [thumbCard, titleLabel, kindBadge, metaLabel, pathLabel, NSView(), actionsRow])
+        stack.orientation = .vertical
+        stack.alignment = .centerX
+        stack.spacing = 8
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(stack)
+
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: topAnchor, constant: 14),
+            stack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -14),
+            stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
+            stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
+
+            thumbCard.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            thumbCard.heightAnchor.constraint(equalToConstant: 144),
+
+            thumbImageView.centerXAnchor.constraint(equalTo: thumbCard.centerXAnchor),
+            thumbImageView.centerYAnchor.constraint(equalTo: thumbCard.centerYAnchor),
+            thumbImageView.widthAnchor.constraint(lessThanOrEqualTo: thumbCard.widthAnchor, constant: -12),
+            thumbImageView.heightAnchor.constraint(lessThanOrEqualTo: thumbCard.heightAnchor, constant: -12),
+
+            titleLabel.widthAnchor.constraint(lessThanOrEqualTo: stack.widthAnchor),
+            metaLabel.widthAnchor.constraint(lessThanOrEqualTo: stack.widthAnchor),
+            pathLabel.widthAnchor.constraint(lessThanOrEqualTo: stack.widthAnchor)
+        ])
+        updateAppearance()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateAppearance()
+    }
+
+    private func updateAppearance() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let isDark = isDarkAppearance
+            thumbCard.layer?.backgroundColor = (isDark
+                ? NSColor.white.withAlphaComponent(0.055)
+                : NSColor.black.withAlphaComponent(0.035)).cgColor
+            thumbCard.layer?.borderWidth = 0.75
+            thumbCard.layer?.borderColor = (isDark
+                ? NSColor.white.withAlphaComponent(0.10)
+                : NSColor.black.withAlphaComponent(0.07)).cgColor
+            kindBadge.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(isDark ? 0.11 : 0.06).cgColor
+        }
+    }
+
+    func update(with item: CommandResultItem?) {
+        guard let item else {
+            currentPathToken = nil
+            return
+        }
+        switch item {
+        case .file(let file):
+            currentPathToken = file.url.path
+            titleLabel.stringValue = file.name
+            let ext = file.url.pathExtension.uppercased()
+            kindBadge.stringValue = file.isNavigableFolder
+                ? " \(L("文件夹", "Folder")) "
+                : (ext.isEmpty ? " \(L("文件", "File")) " : " \(ext) ")
+            var meta: [String] = []
+            if !file.isNavigableFolder {
+                meta.append(FileItem.formattedSize(file.fileSize))
+            }
+            meta.append(FileItem.formattedDate(file.modificationDate))
+            metaLabel.stringValue = meta.joined(separator: " · ")
+            pathLabel.stringValue = file.url.deletingLastPathComponent().path
+            openBtn.title = L("打开", "Open")
+            revealBtn.isHidden = false
+            copyBtn.isHidden = false
+            loadPreviewThumbnail(for: file.url, isDirectory: file.isNavigableFolder)
+
+        case .app(let app):
+            currentPathToken = app.url.path
+            titleLabel.stringValue = app.displayName
+            kindBadge.stringValue = " \(L("应用程序", "Application")) "
+            metaLabel.stringValue = app.rawName != app.displayName ? app.rawName : L("macOS 应用", "macOS App")
+            pathLabel.stringValue = app.url.path
+            openBtn.title = L("启动", "Launch")
+            revealBtn.isHidden = false
+            copyBtn.isHidden = true
+            thumbImageView.image = FileIconCache.shared.icon(forPath: app.url.path, pointSize: 88)
+            thumbImageView.contentTintColor = nil
+
+        case .calculator(let calc):
+            currentPathToken = nil
+            titleLabel.stringValue = "= \(calc.answer)"
+            kindBadge.stringValue = " \(L("即时计算", "Calculator")) "
+            metaLabel.stringValue = calc.detail
+            pathLabel.stringValue = L("按 ↩ 复制结果", "Press ↩ to copy result")
+            openBtn.title = L("复制", "Copy")
+            revealBtn.isHidden = true
+            copyBtn.isHidden = true
+            let cfg = NSImage.SymbolConfiguration(pointSize: 44, weight: .medium)
+            thumbImageView.image = NSImage(systemSymbolName: calc.symbol, accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
+            thumbImageView.contentTintColor = .controlAccentColor
+
+        case .port(let port):
+            currentPathToken = nil
+            titleLabel.stringValue = ":\(port.port) · \(port.processName)"
+            kindBadge.stringValue = " PID \(port.pid) "
+            metaLabel.stringValue = "\(port.endpointDisplay)\n\(port.userName)"
+            pathLabel.stringValue = L("按 ↩ 结束进程 · ⌥↩ 强制终止", "↩ Kill · ⌥↩ Force Kill")
+            openBtn.title = L("结束", "Kill")
+            revealBtn.isHidden = true
+            copyBtn.isHidden = true
+            let cfg = NSImage.SymbolConfiguration(pointSize: 42, weight: .medium)
+            thumbImageView.image = NSImage(systemSymbolName: "network", accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
+            thumbImageView.contentTintColor = .systemTeal
+
+        case .process(let proc):
+            currentPathToken = nil
+            titleLabel.stringValue = proc.name
+            kindBadge.stringValue = " PID \(proc.pid) "
+            metaLabel.stringValue = String(format: "CPU %.1f%% · %@", proc.cpuPercent, FileItem.formattedSize(Int64(proc.memoryBytes)))
+            pathLabel.stringValue = proc.executablePath ?? ""
+            openBtn.title = L("结束", "Kill")
+            revealBtn.isHidden = true
+            copyBtn.isHidden = true
+            if let bundle = proc.bundleURL {
+                thumbImageView.image = FileIconCache.shared.icon(forPath: bundle.path, pointSize: 78)
+                thumbImageView.contentTintColor = nil
+            } else {
+                let cfg = NSImage.SymbolConfiguration(pointSize: 42, weight: .medium)
+                thumbImageView.image = NSImage(systemSymbolName: "cpu", accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
+                thumbImageView.contentTintColor = .systemOrange
+            }
+
+        case .windowAction(let action):
+            currentPathToken = nil
+            titleLabel.stringValue = action.title
+            kindBadge.stringValue = " \(L("窗口管理", "Window")) "
+            metaLabel.stringValue = action.subtitle
+            pathLabel.stringValue = AppSettings.shared.windowManagementShortcut(for: action).displayString
+            openBtn.title = L("执行", "Snap")
+            revealBtn.isHidden = true
+            copyBtn.isHidden = true
+            let cfg = NSImage.SymbolConfiguration(pointSize: 42, weight: .medium)
+            thumbImageView.image = NSImage(systemSymbolName: action.symbol, accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
+            thumbImageView.contentTintColor = .systemIndigo
+        }
+    }
+
+    private func loadPreviewThumbnail(for url: URL, isDirectory: Bool) {
+        thumbImageView.contentTintColor = nil
+        thumbImageView.image = FileIconCache.shared.icon(forPath: url.path, pointSize: 80)
+        guard !isDirectory else { return }
+        let ext = url.pathExtension.lowercased()
+        let imageExts: Set<String> = ["png", "jpg", "jpeg", "heic", "webp", "gif", "tiff", "bmp"]
+        guard imageExts.contains(ext) else { return }
+        let token = url.path
+        Task.detached(priority: .userInitiated) {
+            let loaded = Self.makeScaledThumbnail(at: url, maxSide: 320)
+            await MainActor.run { [weak self] in
+                guard let self, self.currentPathToken == token, let loaded else { return }
+                self.thumbImageView.image = loaded
+            }
+        }
+    }
+
+    private nonisolated static func makeScaledThumbnail(at url: URL, maxSide: CGFloat) -> NSImage? {
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        let opts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxSide
+        ]
+        guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) else { return nil }
+        return NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+    }
+
+    @objc private func openClicked() { onOpenPrimary?() }
+    @objc private func revealClicked() { onReveal?() }
+    @objc private func copyClicked() { onCopyPath?() }
+}
+
+// MARK: - SpotlightSearchPanel (Native Liquid Glass Capsule + Animated Bubbles + Unified Glass Card)
+
+@MainActor
 final class SpotlightSearchPanel: NSPanel,
-                                  NSSearchFieldDelegate,
-                                  NSTableViewDataSource,
-                                  NSTableViewDelegate,
+                                  NSTextFieldDelegate,
                                   NSMenuDelegate {
+
+    static let shared = SpotlightSearchPanel()
 
     var onNavigateToURL: ((URL, Bool) -> Void)? // (url, isDirectory)
 
+    // Layout geometry constants
+    private static let collapsedCapsuleWidth: CGFloat = 468
+    private static let collapsedBarHeight: CGFloat = 56
+    private static let collapsedWindowWidth: CGFloat = 780 // 468 + 12 + 5*52 + 4*8 + padding
+    private static let collapsedWindowHeight: CGFloat = 64
+    private static let expandedWindowWidth: CGFloat = 760
+    private static let expandedWindowHeight: CGFloat = 520
+    private static let appsGridColumns: Int = 6
+
+    // Saved position persistence keys (stores horizontal center + top edge so collapsed/expanded align)
+    private static let savedMidXKey = "FinderX.SpotlightSearch.savedMidX"
+    private static let savedTopYKey = "FinderX.SpotlightSearch.savedTopY"
+    private static let hasSavedPositionKey = "FinderX.SpotlightSearch.hasSavedPosition"
+
+    // State
     private var scopes: [SearchScopeOption] = []
     private var selectedScopeIndex: Int = 0
+    private var currentMode: CommandPaletteMode = .all
+    private var isExpanded: Bool = false
+    private var selectedKind: KindFilter = .all
+    private var searchNameEnabled: Bool = true
+    private var searchContentsEnabled: Bool = true
+    private var selectedIndex: Int = -1
+    private var programmaticFrameUpdateDepth: Int = 0
+
     private var metadataQuery: NSMetadataQuery?
-    private var results: [FileItem] = []
+    private var fileResults: [FileItem] = []
+    private var displayItems: [CommandResultItem] = []
+    private var cachedPorts: [ListeningPortEntry] = []
+    private var cachedProcesses: [QuickProcessEntry] = []
+    private var systemFetchTask: Task<Void, Never>?
+    private var isFetchingSystem = false
     private var isGatheringResults = false
     private var debounceTimer: Timer?
     private var outsideClickMonitor: Any?
     private var diskSearch: FileOperationCancellation?
     private var diskMode = false
-    private var spotlightOptions = (name: NSControl.StateValue.on, contents: NSControl.StateValue.on)
+    private var spotlightOptions = (name: true, contents: true)
     private let pageSize = 200
     private var visibleLimit = 200
     private var totalMatches: Int?
     private var hasMoreResults = false
+    private var isAutoLoadingMore = false
+    private var isNavigatingResults = false
     private var unreadableFolders = 0
+    private var previousFrontmostApp: NSRunningApplication?
+    private var transientStatusMessage: String?
 
-    private let backdrop = GlassSurfaceView(role: .floatingPanel, cornerRadius: 0)
-    private let searchField = FinderSearchField(style: .hero)
+    // Rendered view references for selection updates without full rebuild
+    private var rowViews: [SpotlightResultRowView] = []
+    private var appTileViews: [SpotlightAppTileView] = []
+    private var contextMenuIndex: Int = -1
+
+    // Root container & Glass surfaces
+    private let rootContainer = NSView()
+    private let mainGlass = GlassSurfaceView(role: .floatingPanel, cornerRadius: 28, enablesRimGlint: true, allowsNonKeyGlint: true)
+    private var mainGlassWidthConstraint: NSLayoutConstraint!
+    private var mainGlassHeightConstraint: NSLayoutConstraint!
+
+    // Trailing circular action bubbles (visible in collapsed mode)
+    private let bubblesStack = NSStackView()
+    private var actionBubbles: [SpotlightActionBubbleView] = []
+
+    // Top search bar inside mainGlass
+    private let topBar = NSView()
+    private let backButton = NSButton()
+    private let leadingIconView = NSImageView()
+    private let searchInput = NSTextField()
+    private let clearButton = NSButton()
+    private let modeBadgeLabel = NSTextField(labelWithString: "")
+
+    // Expanded body inside mainGlass
+    private let expandedContainer = NSView()
+    private let subHeaderBar = NSStackView()
+    private let kindCategoryBar = SpaceCategoryPillBar(titles: [], controlSize: .small, fontSize: 11.5)
     private let scopePopup = NSPopUpButton()
     private let nameCheck = NSButton(checkboxWithTitle: "名称", target: nil, action: nil)
     private let contentCheck = NSButton(checkboxWithTitle: "内容", target: nil, action: nil)
-    private let kindLabel = NSTextField(labelWithString: "种类：")
-    private let kindPopup = NSPopUpButton()
-    private let statusLabel = NSTextField(labelWithString: "")
+    private let refreshSystemButton = NSButton()
+    private let subHeaderInfoLabel = NSTextField(labelWithString: "")
+    private let topDivider = SoftSeparatorView(axis: .horizontal)
+    private let scrollView = NSScrollView()
+    private let resultsDocumentView = FlippedDocumentView()
+    private let previewDivider = SoftSeparatorView(axis: .vertical)
+    private let previewPane = SpotlightPreviewPaneView()
+    private var previewWidthConstraint: NSLayoutConstraint!
     private let emptyLabel = NSTextField(labelWithString: "")
+    private let footerDivider = SoftSeparatorView(axis: .horizontal)
+    private let footerStack = NSStackView()
     private let scanButton = NSButton()
     private let moreButton = NSButton()
-    private let scrollView = NSScrollView()
-    private let tableView = SpotlightResultsTableView()
+    private let statusLabel = NSTextField(labelWithString: "")
+    private let hintLabel = NSTextField(labelWithString: "")
 
     private enum KindFilter: Int, CaseIterable {
         case all = 0
@@ -117,17 +1084,15 @@ final class SpotlightSearchPanel: NSPanel,
         case image
         case code
         case archive
-        case application
 
         var title: String {
             switch self {
             case .all: return L("全部", "All")
             case .folder: return L("文件夹", "Folders")
-            case .document: return L("文稿 / PDF", "Documents / PDFs")
+            case .document: return L("文稿", "Docs")
             case .image: return L("图片", "Images")
-            case .code: return L("代码 / 纯文本", "Code / Plain Text")
+            case .code: return L("代码", "Code")
             case .archive: return L("压缩包", "Archives")
-            case .application: return L("应用程序", "Applications")
             }
         }
 
@@ -139,7 +1104,6 @@ final class SpotlightSearchPanel: NSPanel,
             case .image: return [.image]
             case .code: return [.sourceCode, .plainText]
             case .archive: return [.archive]
-            case .application: return [.application]
             }
         }
 
@@ -149,21 +1113,25 @@ final class SpotlightSearchPanel: NSPanel,
         }
     }
 
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+
     init() {
         super.init(
-            contentRect: NSRect(x: 0, y: 0, width: 780, height: 460),
-            styleMask: [.titled, .closable, .resizable, .fullSizeContentView],
+            contentRect: NSRect(x: 0, y: 0, width: Self.collapsedWindowWidth, height: Self.collapsedWindowHeight),
+            styleMask: [.borderless],
             backing: .buffered,
             defer: false
         )
-        titleVisibility = .hidden
-        titlebarAppearsTransparent = true
         isFloatingPanel = true
+        level = .floating
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         hidesOnDeactivate = false
         isReleasedWhenClosed = false
         isOpaque = false
         backgroundColor = .clear
-        minSize = NSSize(width: 580, height: 310)
+        hasShadow = true
+        isMovableByWindowBackground = true
 
         setupUI()
         NotificationCenter.default.addObserver(
@@ -172,18 +1140,83 @@ final class SpotlightSearchPanel: NSPanel,
         NotificationCenter.default.addObserver(
             self, selector: #selector(handleAppSettingsDidChange), name: .appSettingsDidChange, object: nil
         )
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(handleWindowDidMove), name: NSWindow.didMoveNotification, object: self
+        )
     }
 
     deinit {
-        stopQuery()
-        if let outsideClickMonitor { NSEvent.removeMonitor(outsideClickMonitor) }
         NotificationCenter.default.removeObserver(self)
     }
 
-    func present(relativeTo parentWindow: NSWindow?, scopes: [SearchScopeOption], defaultScopeIndex: Int = 0) {
+    // MARK: - Public API (Preserved for AppDelegate / MainWindowController / Tests)
+
+    func toggleGlobal(scopes: [SearchScopeOption]? = nil) {
+        if isVisible && isKeyWindow {
+            orderOut(nil)
+            return
+        }
+        let front = NSWorkspace.shared.frontmostApplication
+        if let front, front.processIdentifier != getpid() {
+            previousFrontmostApp = front
+        } else if previousFrontmostApp?.isTerminated == true {
+            previousFrontmostApp = nil
+        }
+
+        var resolvedScopes = scopes ?? []
+        if resolvedScopes.isEmpty {
+            resolvedScopes.append(SearchScopeOption(
+                title: L("全局", "Global"),
+                subtitle: L("Spotlight 索引", "Spotlight Index"),
+                scopeURL: nil
+            ))
+            if let openDirs = AppDelegate.shared?.openWorkspaceDirectoryURLs() {
+                for dir in openDirs.prefix(4) {
+                    resolvedScopes.append(SearchScopeOption(
+                        title: dir.lastPathComponent,
+                        subtitle: dir.path,
+                        scopeURL: dir
+                    ))
+                }
+            }
+            let home = FileManager.default.homeDirectoryForCurrentUser
+            resolvedScopes.append(SearchScopeOption(
+                title: L("用户目录 (\(home.lastPathComponent))", "Home (\(home.lastPathComponent))"),
+                subtitle: home.path,
+                scopeURL: home
+            ))
+        }
+
+        NSApp.activate(ignoringOtherApps: true)
+        present(relativeTo: nil, scopes: resolvedScopes, defaultScopeIndex: 0, centerOnMouseScreen: true)
+    }
+
+    func present(
+        relativeTo parentWindow: NSWindow?,
+        scopes: [SearchScopeOption],
+        defaultScopeIndex: Int = 0,
+        centerOnMouseScreen: Bool = false
+    ) {
+        if parentWindow != nil {
+            let front = NSWorkspace.shared.frontmostApplication
+            if let front, front.processIdentifier != getpid() {
+                previousFrontmostApp = front
+            }
+        }
+
         setDiskMode(false)
+        transientStatusMessage = nil
         self.scopes = scopes
         self.selectedScopeIndex = min(defaultScopeIndex, max(0, scopes.count - 1))
+
+        // Always start in sleek collapsed Spotlight capsule state
+        currentMode = .all
+        isNavigatingResults = false
+        searchInput.stringValue = ""
+        fileResults = []
+        displayItems = []
+        selectedIndex = -1
+        setExpanded(false, animated: false)
 
         updatePresentationStyle()
         scopePopup.removeAllItems()
@@ -192,22 +1225,71 @@ final class SpotlightSearchPanel: NSPanel,
         }
         if !scopes.isEmpty { scopePopup.selectItem(at: selectedScopeIndex) }
 
-        if let parent = parentWindow {
-            let visibleFrame = parent.screen?.visibleFrame ?? parent.frame
-            let x = min(max(parent.frame.midX - frame.width / 2, visibleFrame.minX), visibleFrame.maxX - frame.width)
-            let top = min(parent.frame.maxY - 56, visibleFrame.maxY)
-            setFrameOrigin(NSPoint(x: x, y: max(top - frame.height, visibleFrame.minY)))
+        // Pre-warm apps index in background
+        InstalledAppsIndex.shared.ensureLoaded { [weak self] in
+            guard let self, self.isVisible, self.isExpanded else { return }
+            self.rebuildDisplayItems()
+        }
+
+        // Restore user's last dragged position if saved; otherwise center horizontally & vertically on target screen
+        let targetWidth = Self.collapsedWindowWidth
+        let targetHeight = Self.collapsedWindowHeight
+        let defaults = UserDefaults.standard
+        if defaults.bool(forKey: Self.hasSavedPositionKey) {
+            let savedMidX = CGFloat(defaults.double(forKey: Self.savedMidXKey))
+            let savedTopY = CGFloat(defaults.double(forKey: Self.savedTopYKey))
+            let anchorPoint = NSPoint(x: savedMidX, y: savedTopY - targetHeight / 2)
+            let targetScreen = NSScreen.screens.first(where: { $0.frame.contains(anchorPoint) })
+                ?? parentWindow?.screen
+                ?? NSScreen.main
+                ?? NSScreen.screens.first
+            var x = round(savedMidX - targetWidth / 2)
+            var y = round(savedTopY - targetHeight)
+            if let v = targetScreen?.visibleFrame {
+                x = min(max(x, v.minX + 12), v.maxX - targetWidth - 12)
+                y = min(max(y, v.minY + 20), v.maxY - targetHeight - 12)
+            }
+            setFrameProgrammatically(NSRect(x: x, y: y, width: targetWidth, height: targetHeight), display: true)
         } else {
-            center()
+            let targetScreen: NSScreen?
+            if centerOnMouseScreen {
+                let mouse = NSEvent.mouseLocation
+                targetScreen = NSScreen.screens.first(where: { $0.frame.contains(mouse) }) ?? NSScreen.main ?? NSScreen.screens.first
+            } else if let parent = parentWindow {
+                targetScreen = parent.screen ?? NSScreen.main ?? NSScreen.screens.first
+            } else {
+                targetScreen = NSScreen.main ?? NSScreen.screens.first
+            }
+            if let v = targetScreen?.visibleFrame {
+                let x = round(v.midX - targetWidth / 2)
+                let y = round(v.midY - targetHeight / 2)
+                setFrameProgrammatically(NSRect(x: x, y: y, width: targetWidth, height: targetHeight), display: true)
+            } else {
+                programmaticFrameUpdateDepth += 1
+                defer { programmaticFrameUpdateDepth = max(0, programmaticFrameUpdateDepth - 1) }
+                center()
+            }
         }
 
         makeKeyAndOrderFront(nil)
-        FinderMotion.presentPanelSpring(backdrop, scaleFrom: 0.97, yOffset: 6)
-        makeFirstResponder(searchField)
-        searchField.selectText(nil)
+        FinderMotion.presentPanelSpring(mainGlass, scaleFrom: 0.96, yOffset: 6)
+        animateBubblesPopOut()
+        makeFirstResponder(searchInput)
         monitorOutsideClicks()
-        runSearch()
     }
+
+    static func textPredicate(keyword: String, searchName: Bool, searchContents: Bool) -> NSPredicate? {
+        var predicates: [NSPredicate] = []
+        if searchName {
+            predicates.append(NSPredicate(format: "kMDItemFSName CONTAINS[cd] %@", keyword))
+        }
+        if searchContents {
+            predicates.append(NSPredicate(format: "kMDItemTextContent CONTAINS[cd] %@", keyword))
+        }
+        return predicates.count > 1 ? NSCompoundPredicate(orPredicateWithSubpredicates: predicates) : predicates.first
+    }
+
+    // MARK: - Window Lifecycle & Outside Click Dismissal
 
     private func monitorOutsideClicks() {
         guard outsideClickMonitor == nil else { return }
@@ -222,6 +1304,10 @@ final class SpotlightSearchPanel: NSPanel,
 
     private func endPresentation() {
         stopQuery()
+        systemFetchTask?.cancel()
+        systemFetchTask = nil
+        isNavigatingResults = false
+        FilePreviewController.shared.closeEntryPreviewIfOwned(by: self)
         if let outsideClickMonitor {
             NSEvent.removeMonitor(outsideClickMonitor)
             self.outsideClickMonitor = nil
@@ -252,173 +1338,587 @@ final class SpotlightSearchPanel: NSPanel,
     }
 
     override func cancelOperation(_ sender: Any?) {
-        orderOut(nil)
+        if isExpanded {
+            returnToCollapsedBar()
+        } else {
+            orderOut(nil)
+        }
     }
 
-    // MARK: - UI
+    // MARK: - UI Setup
 
     private func setupUI() {
-        contentView = backdrop
-        searchField.delegate = self
+        rootContainer.wantsLayer = true
+        contentView = rootContainer
 
+        mainGlass.translatesAutoresizingMaskIntoConstraints = false
+        rootContainer.addSubview(mainGlass)
+
+        // Trailing circular action bubbles (spring-pop to the right of the search capsule)
+        bubblesStack.orientation = .horizontal
+        bubblesStack.alignment = .centerY
+        bubblesStack.spacing = 8
+        bubblesStack.translatesAutoresizingMaskIntoConstraints = false
+        rootContainer.addSubview(bubblesStack)
+
+        let bubbleSpecs: [(String, String, () -> Void)] = [
+            ("square.grid.2x2", L("应用程序（显示全部应用）", "Applications (All Apps)"), { [weak self] in
+                self?.enterMode(.apps)
+            }),
+            ("folder", L("文件搜索", "Search Files"), { [weak self] in
+                self?.enterMode(.files)
+            }),
+            ("network", L("进程与监听端口", "Processes & Listening Ports"), { [weak self] in
+                self?.enterMode(.processAndPorts)
+            }),
+            ("macwindow.on.rectangle", L("窗口管理与分屏", "Window Management"), { [weak self] in
+                self?.enterMode(.windows)
+            }),
+            ("doc.on.clipboard", L("剪贴板历史", "Clipboard History"), { [weak self] in
+                self?.openClipboardDrawerClicked()
+            })
+        ]
+        for (symbol, tooltip, action) in bubbleSpecs {
+            let bubble = SpotlightActionBubbleView(symbol: symbol, tooltip: tooltip, onClick: action)
+            actionBubbles.append(bubble)
+            bubblesStack.addArrangedSubview(bubble)
+        }
+
+        mainGlassWidthConstraint = mainGlass.widthAnchor.constraint(equalToConstant: Self.collapsedCapsuleWidth)
+        mainGlassHeightConstraint = mainGlass.heightAnchor.constraint(equalToConstant: Self.collapsedBarHeight)
+
+        NSLayoutConstraint.activate([
+            mainGlass.leadingAnchor.constraint(equalTo: rootContainer.leadingAnchor, constant: 4),
+            mainGlass.topAnchor.constraint(equalTo: rootContainer.topAnchor, constant: 4),
+            mainGlassWidthConstraint,
+            mainGlassHeightConstraint,
+
+            bubblesStack.leadingAnchor.constraint(equalTo: mainGlass.trailingAnchor, constant: 10),
+            bubblesStack.centerYAnchor.constraint(equalTo: mainGlass.centerYAnchor)
+        ])
+
+        setupTopSearchBar()
+        setupExpandedArea()
+    }
+
+    private func setupTopSearchBar() {
+        let host = mainGlass.contentContainer
+        topBar.translatesAutoresizingMaskIntoConstraints = false
+        host.addSubview(topBar)
+
+        // Back button (<) shown in expanded mode
+        backButton.isBordered = false
+        backButton.wantsLayer = true
+        backButton.layer?.cornerRadius = 14
+        let backCfg = NSImage.SymbolConfiguration(pointSize: 14, weight: .semibold)
+        backButton.image = NSImage(systemSymbolName: "chevron.left", accessibilityDescription: L("返回", "Back"))?.withSymbolConfiguration(backCfg)
+        backButton.contentTintColor = .secondaryLabelColor
+        backButton.target = self
+        backButton.action = #selector(backButtonClicked)
+        backButton.toolTip = L("返回聚焦搜索栏 (Esc)", "Return to search bar (Esc)")
+        backButton.isHidden = true
+        backButton.translatesAutoresizingMaskIntoConstraints = false
+
+        let searchCfg = NSImage.SymbolConfiguration(pointSize: 19, weight: .medium)
+        leadingIconView.image = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: nil)?.withSymbolConfiguration(searchCfg)
+        leadingIconView.contentTintColor = .secondaryLabelColor
+        leadingIconView.imageScaling = .scaleProportionallyDown
+        leadingIconView.translatesAutoresizingMaskIntoConstraints = false
+
+        searchInput.isBordered = false
+        searchInput.drawsBackground = false
+        searchInput.focusRingType = .none
+        searchInput.font = .systemFont(ofSize: 21, weight: .regular)
+        searchInput.textColor = .labelColor
+        searchInput.usesSingleLineMode = true
+        searchInput.lineBreakMode = .byTruncatingHead
+        searchInput.delegate = self
+        searchInput.translatesAutoresizingMaskIntoConstraints = false
+
+        clearButton.isBordered = false
+        let clearCfg = NSImage.SymbolConfiguration(pointSize: 14, weight: .medium)
+        clearButton.image = NSImage(systemSymbolName: "xmark.circle.fill", accessibilityDescription: L("清除", "Clear"))?.withSymbolConfiguration(clearCfg)
+        clearButton.contentTintColor = .tertiaryLabelColor
+        clearButton.target = self
+        clearButton.action = #selector(clearSearchClicked)
+        clearButton.isHidden = true
+        clearButton.translatesAutoresizingMaskIntoConstraints = false
+
+        modeBadgeLabel.font = .systemFont(ofSize: 11.5, weight: .semibold)
+        modeBadgeLabel.textColor = .secondaryLabelColor
+        modeBadgeLabel.isHidden = true
+        modeBadgeLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        let topRow = NSStackView(views: [backButton, leadingIconView, searchInput, clearButton, modeBadgeLabel])
+        topRow.orientation = .horizontal
+        topRow.alignment = .centerY
+        topRow.spacing = 10
+        topRow.detachesHiddenViews = true
+        topRow.translatesAutoresizingMaskIntoConstraints = false
+        topBar.addSubview(topRow)
+
+        NSLayoutConstraint.activate([
+            topBar.topAnchor.constraint(equalTo: host.topAnchor),
+            topBar.leadingAnchor.constraint(equalTo: host.leadingAnchor),
+            topBar.trailingAnchor.constraint(equalTo: host.trailingAnchor),
+            topBar.heightAnchor.constraint(equalToConstant: Self.collapsedBarHeight),
+
+            backButton.widthAnchor.constraint(equalToConstant: 28),
+            backButton.heightAnchor.constraint(equalToConstant: 28),
+            leadingIconView.widthAnchor.constraint(equalToConstant: 24),
+            leadingIconView.heightAnchor.constraint(equalToConstant: 24),
+            clearButton.widthAnchor.constraint(equalToConstant: 22),
+            clearButton.heightAnchor.constraint(equalToConstant: 22),
+
+            topRow.leadingAnchor.constraint(equalTo: topBar.leadingAnchor, constant: 18),
+            topRow.trailingAnchor.constraint(equalTo: topBar.trailingAnchor, constant: -16),
+            topRow.centerYAnchor.constraint(equalTo: topBar.centerYAnchor)
+        ])
+
+        searchInput.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        searchInput.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+    }
+
+    private func setupExpandedArea() {
+        let host = mainGlass.contentContainer
+        expandedContainer.translatesAutoresizingMaskIntoConstraints = false
+        expandedContainer.isHidden = true
+        host.addSubview(expandedContainer)
+
+        // Sub-header bar (kind pills / scope / refresh / info)
+        subHeaderBar.orientation = .horizontal
+        subHeaderBar.alignment = .centerY
+        subHeaderBar.spacing = 8
+        subHeaderBar.detachesHiddenViews = true
+        subHeaderBar.translatesAutoresizingMaskIntoConstraints = false
+
+        kindCategoryBar.updateTitles(KindFilter.allCases.map(\.title))
+        kindCategoryBar.select(index: selectedKind.rawValue, animated: false)
+        kindCategoryBar.onSelect = { [weak self] idx in
+            guard let self, let kind = KindFilter(rawValue: idx) else { return }
+            self.selectedKind = kind
+            self.runSearch()
+        }
+
+        scopePopup.controlSize = .small
         scopePopup.target = self
         scopePopup.action = #selector(filterOptionsChanged)
         scopePopup.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
-        for checkbox in [nameCheck, contentCheck] {
-            checkbox.controlSize = .small
-            checkbox.state = .on
-            checkbox.target = self
-            checkbox.action = #selector(filterOptionsChanged)
+
+        for cb in [nameCheck, contentCheck] {
+            cb.controlSize = .small
+            cb.state = .on
+            cb.target = self
+            cb.action = #selector(filterOptionsChanged)
         }
 
-        kindLabel.font = .systemFont(ofSize: 12)
-        kindLabel.textColor = .secondaryLabelColor
+        refreshSystemButton.bezelStyle = .rounded
+        refreshSystemButton.controlSize = .small
+        refreshSystemButton.image = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: L("刷新", "Refresh"))
+        refreshSystemButton.imagePosition = .imageLeading
+        refreshSystemButton.title = L("刷新", "Refresh")
+        refreshSystemButton.target = self
+        refreshSystemButton.action = #selector(refreshSystemClicked)
 
-        kindPopup.controlSize = .small
-        for kind in KindFilter.allCases {
-            kindPopup.addItem(withTitle: kind.title)
-        }
-        kindPopup.target = self
-        kindPopup.action = #selector(filterOptionsChanged)
+        subHeaderInfoLabel.font = .systemFont(ofSize: 11.5, weight: .medium)
+        subHeaderInfoLabel.textColor = .secondaryLabelColor
+        subHeaderInfoLabel.lineBreakMode = .byTruncatingTail
 
-        statusLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
-        statusLabel.textColor = .secondaryLabelColor
-        statusLabel.alignment = .right
-        statusLabel.lineBreakMode = .byTruncatingMiddle
-        statusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        subHeaderBar.addArrangedSubview(kindCategoryBar)
+        subHeaderBar.addArrangedSubview(subHeaderInfoLabel)
+        subHeaderBar.addArrangedSubview(NSView())
+        subHeaderBar.addArrangedSubview(nameCheck)
+        subHeaderBar.addArrangedSubview(contentCheck)
+        subHeaderBar.addArrangedSubview(scopePopup)
+        subHeaderBar.addArrangedSubview(refreshSystemButton)
 
-        emptyLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.body)
-        emptyLabel.textColor = .secondaryLabelColor
-        emptyLabel.alignment = .center
+        topDivider.translatesAutoresizingMaskIntoConstraints = false
 
-        let topDivider = SoftSeparatorView(axis: .horizontal)
-
-        // Results Table
-        let cols: [(String, CGFloat, CGFloat)] = [
-            ("name", 500, 260),
-            ("size", 95, 70),
-            ("date", 150, 110)
-        ]
-        for (id, width, minW) in cols {
-            let col = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(id))
-            col.width = width
-            col.minWidth = minW
-            col.resizingMask = id == "name" ? [.autoresizingMask, .userResizingMask] : .userResizingMask
-            tableView.addTableColumn(col)
-        }
-
-        tableView.style = .plain
-        tableView.backgroundColor = .clear
-        tableView.cornerView = NSView()
-        tableView.columnAutoresizingStyle = .firstColumnOnlyAutoresizingStyle
-        tableView.intercellSpacing = NSSize(width: 6, height: 2)
-        tableView.dataSource = self
-        tableView.delegate = self
-        tableView.target = self
-        tableView.doubleAction = #selector(handleDoubleClick)
-        tableView.allowsMultipleSelection = true
-        tableView.tagColorForRow = { [weak self] row in
-            guard let self, row >= 0, row < self.results.count else { return nil }
-            return FinderTagStore.primaryColor(for: self.results[row].tagNames)
-        }
-
-        let ctxMenu = NSMenu()
-        ctxMenu.delegate = self
-        tableView.menu = ctxMenu
-
-        scrollView.documentView = tableView
+        // ScrollView with pure FlippedDocumentView (no NSTableView!)
         scrollView.hasVerticalScroller = true
         scrollView.autohidesScrollers = true
         scrollView.borderType = .noBorder
         scrollView.drawsBackground = false
-        let filters = NSStackView(views: [nameCheck, contentCheck, kindLabel, kindPopup])
-        filters.alignment = .centerY
-        filters.spacing = 8
-        filters.setCustomSpacing(16, after: contentCheck)
+        scrollView.translatesAutoresizingMaskIntoConstraints = false
+        scrollView.contentView.postsBoundsChangedNotifications = true
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleResultsScrollBoundsChanged),
+            name: NSView.boundsDidChangeNotification,
+            object: scrollView.contentView
+        )
+
+        resultsDocumentView.translatesAutoresizingMaskIntoConstraints = false
+        scrollView.documentView = resultsDocumentView
+
+        previewDivider.translatesAutoresizingMaskIntoConstraints = false
+        previewDivider.isHidden = true
+
+        previewPane.translatesAutoresizingMaskIntoConstraints = false
+        previewPane.isHidden = true
+        previewPane.onOpenPrimary = { [weak self] in
+            guard let self, self.selectedIndex >= 0, self.selectedIndex < self.displayItems.count else { return }
+            self.activateItem(at: self.selectedIndex, forceKill: false)
+        }
+        previewPane.onReveal = { [weak self] in
+            guard let self, self.selectedIndex >= 0, self.selectedIndex < self.displayItems.count else { return }
+            switch self.displayItems[self.selectedIndex] {
+            case .file(let f):
+                self.orderOut(nil)
+                self.onNavigateToURL?(f.url, f.isNavigableFolder)
+            case .app(let app):
+                self.orderOut(nil)
+                self.onNavigateToURL?(app.url, false)
+            default:
+                break
+            }
+        }
+        previewPane.onCopyPath = { [weak self] in
+            guard let self, self.selectedIndex >= 0, self.selectedIndex < self.displayItems.count,
+                  let file = self.displayItems[self.selectedIndex].fileItem else { return }
+            if let msg = FileActions.copyPaths([file.url]) { self.flashStatus(msg) }
+        }
+
+        emptyLabel.font = .systemFont(ofSize: 13.5, weight: .regular)
+        emptyLabel.textColor = .secondaryLabelColor
+        emptyLabel.alignment = .center
+        emptyLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        footerDivider.translatesAutoresizingMaskIntoConstraints = false
+
         scanButton.bezelStyle = .rounded
         scanButton.controlSize = .small
         scanButton.target = self
         scanButton.action = #selector(toggleDiskSearch)
+
         moreButton.bezelStyle = .rounded
         moreButton.controlSize = .small
         moreButton.target = self
         moreButton.action = #selector(loadMoreResults)
         moreButton.isHidden = true
-        let footer = NSStackView(views: [scanButton, moreButton])
-        footer.spacing = 8
-        let content = backdrop.contentContainer
-        for view in [searchField, scopePopup, filters, statusLabel, topDivider, scrollView, emptyLabel, footer] {
-            view.translatesAutoresizingMaskIntoConstraints = false
-            content.addSubview(view)
+
+        statusLabel.font = .systemFont(ofSize: 11.5)
+        statusLabel.textColor = .secondaryLabelColor
+        statusLabel.lineBreakMode = .byTruncatingMiddle
+
+        hintLabel.font = .systemFont(ofSize: 11)
+        hintLabel.textColor = .tertiaryLabelColor
+        hintLabel.alignment = .right
+        hintLabel.lineBreakMode = .byTruncatingTail
+
+        footerStack.orientation = .horizontal
+        footerStack.alignment = .centerY
+        footerStack.spacing = 8
+        footerStack.detachesHiddenViews = true
+        footerStack.translatesAutoresizingMaskIntoConstraints = false
+        footerStack.addArrangedSubview(scanButton)
+        footerStack.addArrangedSubview(moreButton)
+        footerStack.addArrangedSubview(statusLabel)
+        footerStack.addArrangedSubview(NSView())
+        footerStack.addArrangedSubview(hintLabel)
+
+        for v in [subHeaderBar, topDivider, scrollView, previewDivider, previewPane, emptyLabel, footerDivider, footerStack] {
+            expandedContainer.addSubview(v)
         }
-        let titlebarGuide = contentLayoutGuide as? NSLayoutGuide
+
+        previewWidthConstraint = previewPane.widthAnchor.constraint(equalToConstant: 0)
+
+        host.wantsLayer = true
+        host.layer?.masksToBounds = true
 
         NSLayoutConstraint.activate([
-            searchField.topAnchor.constraint(equalTo: titlebarGuide?.topAnchor ?? content.safeAreaLayoutGuide.topAnchor, constant: 12),
-            searchField.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 20),
-            searchField.trailingAnchor.constraint(equalTo: scopePopup.leadingAnchor, constant: -10),
+            expandedContainer.topAnchor.constraint(equalTo: topBar.bottomAnchor),
+            expandedContainer.leadingAnchor.constraint(equalTo: host.leadingAnchor),
+            expandedContainer.trailingAnchor.constraint(equalTo: host.trailingAnchor),
+            // 固定展开体高度并由 host 裁切，避免收起动画压爆 subHeaderBar / footerStack 约束
+            expandedContainer.heightAnchor.constraint(equalToConstant: Self.expandedWindowHeight - 8 - Self.collapsedBarHeight),
 
-            scopePopup.centerYAnchor.constraint(equalTo: searchField.centerYAnchor),
-            scopePopup.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -20),
-            scopePopup.widthAnchor.constraint(lessThanOrEqualToConstant: 220),
+            subHeaderBar.topAnchor.constraint(equalTo: expandedContainer.topAnchor, constant: 2),
+            subHeaderBar.leadingAnchor.constraint(equalTo: expandedContainer.leadingAnchor, constant: 16),
+            subHeaderBar.trailingAnchor.constraint(equalTo: expandedContainer.trailingAnchor, constant: -16),
+            subHeaderBar.heightAnchor.constraint(equalToConstant: 32),
 
-            filters.topAnchor.constraint(equalTo: searchField.bottomAnchor, constant: 10),
-            filters.leadingAnchor.constraint(equalTo: searchField.leadingAnchor),
-            statusLabel.centerYAnchor.constraint(equalTo: filters.centerYAnchor),
-            statusLabel.leadingAnchor.constraint(greaterThanOrEqualTo: filters.trailingAnchor, constant: 12),
-            statusLabel.trailingAnchor.constraint(equalTo: scopePopup.trailingAnchor),
-
-            topDivider.topAnchor.constraint(equalTo: filters.bottomAnchor, constant: 10),
-            topDivider.leadingAnchor.constraint(equalTo: content.leadingAnchor),
-            topDivider.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            topDivider.topAnchor.constraint(equalTo: subHeaderBar.bottomAnchor, constant: 6),
+            topDivider.leadingAnchor.constraint(equalTo: expandedContainer.leadingAnchor),
+            topDivider.trailingAnchor.constraint(equalTo: expandedContainer.trailingAnchor),
             topDivider.heightAnchor.constraint(equalToConstant: 1),
 
-            scrollView.topAnchor.constraint(equalTo: topDivider.bottomAnchor),
-            scrollView.leadingAnchor.constraint(equalTo: content.leadingAnchor),
-            scrollView.trailingAnchor.constraint(equalTo: content.trailingAnchor),
-            scrollView.bottomAnchor.constraint(equalTo: footer.topAnchor, constant: -6),
-            footer.leadingAnchor.constraint(equalTo: searchField.leadingAnchor),
-            footer.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -8),
+            scrollView.topAnchor.constraint(equalTo: topDivider.bottomAnchor, constant: 4),
+            scrollView.leadingAnchor.constraint(equalTo: expandedContainer.leadingAnchor),
+            scrollView.trailingAnchor.constraint(equalTo: previewDivider.leadingAnchor),
+            scrollView.bottomAnchor.constraint(equalTo: footerDivider.topAnchor, constant: -4),
+
+            previewDivider.topAnchor.constraint(equalTo: topDivider.bottomAnchor),
+            previewDivider.bottomAnchor.constraint(equalTo: footerDivider.topAnchor),
+            previewDivider.trailingAnchor.constraint(equalTo: previewPane.leadingAnchor),
+            previewDivider.widthAnchor.constraint(equalToConstant: 1),
+
+            previewPane.topAnchor.constraint(equalTo: topDivider.bottomAnchor),
+            previewPane.bottomAnchor.constraint(equalTo: footerDivider.topAnchor),
+            previewPane.trailingAnchor.constraint(equalTo: expandedContainer.trailingAnchor),
+            previewWidthConstraint,
+
+            resultsDocumentView.topAnchor.constraint(equalTo: scrollView.contentView.topAnchor),
+            resultsDocumentView.leadingAnchor.constraint(equalTo: scrollView.contentView.leadingAnchor),
+            resultsDocumentView.trailingAnchor.constraint(equalTo: scrollView.contentView.trailingAnchor),
 
             emptyLabel.centerXAnchor.constraint(equalTo: scrollView.centerXAnchor),
-            emptyLabel.centerYAnchor.constraint(equalTo: scrollView.centerYAnchor)
+            emptyLabel.centerYAnchor.constraint(equalTo: scrollView.centerYAnchor),
+
+            footerDivider.leadingAnchor.constraint(equalTo: expandedContainer.leadingAnchor),
+            footerDivider.trailingAnchor.constraint(equalTo: expandedContainer.trailingAnchor),
+            footerDivider.bottomAnchor.constraint(equalTo: footerStack.topAnchor, constant: -6),
+            footerDivider.heightAnchor.constraint(equalToConstant: 1),
+
+            footerStack.leadingAnchor.constraint(equalTo: expandedContainer.leadingAnchor, constant: 16),
+            footerStack.trailingAnchor.constraint(equalTo: expandedContainer.trailingAnchor, constant: -16),
+            footerStack.bottomAnchor.constraint(equalTo: expandedContainer.bottomAnchor, constant: -8),
+            footerStack.heightAnchor.constraint(equalToConstant: 24)
         ])
     }
 
+    // MARK: - Collapsed <-> Expanded Morph Animation
+
+    private func animateBubblesPopOut() {
+        guard !actionBubbles.isEmpty else { return }
+        if FinderMotion.shouldReduceMotion {
+            for b in actionBubbles {
+                b.layer?.opacity = 1
+                b.layer?.transform = CATransform3DIdentity
+            }
+            return
+        }
+        let now = CACurrentMediaTime()
+        for (i, bubble) in actionBubbles.enumerated() {
+            bubble.wantsLayer = true
+            guard let layer = bubble.layer else { continue }
+            let delay = 0.03 * Double(i)
+
+            var start = CATransform3DMakeTranslation(-16, 0, 0)
+            let cx = bubble.bounds.midX
+            let cy = bubble.bounds.midY
+            start = CATransform3DTranslate(start, cx, cy, 0)
+            start = CATransform3DScale(start, 0.78, 0.78, 1.0)
+            start = CATransform3DTranslate(start, -cx, -cy, 0)
+
+            let moveAnim = FinderMotion.makeSpring(
+                keyPath: "transform",
+                preset: .snappy,
+                from: start,
+                to: CATransform3DIdentity
+            )
+            moveAnim.beginTime = now + delay
+            moveAnim.fillMode = .backwards
+
+            let fadeAnim = CABasicAnimation(keyPath: "opacity")
+            fadeAnim.fromValue = 0.0
+            fadeAnim.toValue = 1.0
+            fadeAnim.duration = 0.16
+            fadeAnim.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            fadeAnim.beginTime = now + delay
+            fadeAnim.fillMode = .backwards
+
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer.opacity = 1.0
+            layer.transform = CATransform3DIdentity
+            CATransaction.commit()
+
+            layer.add(moveAnim, forKey: "spotlight.bubblePop")
+            layer.add(fadeAnim, forKey: "spotlight.bubbleFade")
+        }
+    }
+
+    private func setExpanded(_ expanded: Bool, animated: Bool) {
+        let wasExpanded = isExpanded
+        isExpanded = expanded
+
+        let targetWinW = expanded ? Self.expandedWindowWidth : Self.collapsedWindowWidth
+        let targetWinH = expanded ? Self.expandedWindowHeight : Self.collapsedWindowHeight
+        let targetGlassW = expanded ? (Self.expandedWindowWidth - 8) : Self.collapsedCapsuleWidth
+        let targetGlassH = expanded ? (Self.expandedWindowHeight - 8) : Self.collapsedBarHeight
+        let targetCorner: CGFloat = expanded ? 22 : 28
+
+        mainGlass.setCornerRadius(targetCorner)
+        bubblesStack.isHidden = expanded
+        backButton.isHidden = !expanded
+        updateLeadingAndPlaceholder()
+        updateModeDependentControls()
+
+        guard wasExpanded != expanded || !animated else { return }
+
+        // Keep top edge and horizontal center anchored smoothly so the search capsule never jumps
+        let currentFrame = frame
+        let newX = round(currentFrame.midX - targetWinW / 2)
+        let newY = round(currentFrame.maxY - targetWinH)
+        var targetRect = NSRect(x: newX, y: newY, width: targetWinW, height: targetWinH)
+
+        if let screen = self.screen ?? NSScreen.main {
+            let v = screen.visibleFrame
+            targetRect.origin.x = min(max(targetRect.origin.x, v.minX + 12), v.maxX - targetRect.width - 12)
+            targetRect.origin.y = max(targetRect.origin.y, v.minY + 20)
+        }
+
+        if animated && !FinderMotion.shouldReduceMotion {
+            if expanded {
+                expandedContainer.isHidden = false
+                expandedContainer.alphaValue = 0.0
+                expandedContainer.wantsLayer = true
+                if let layer = expandedContainer.layer {
+                    let glide = FinderMotion.makeSpring(
+                        keyPath: "transform.translation.y",
+                        preset: .gentle,
+                        from: 14,
+                        to: 0
+                    )
+                    layer.add(glide, forKey: "spotlight.dropletGrow")
+                }
+            }
+
+            programmaticFrameUpdateDepth += 1
+            NSAnimationContext.runAnimationGroup({ ctx in
+                ctx.duration = expanded ? 0.26 : 0.20
+                ctx.allowsImplicitAnimation = true
+                ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.18, 1.0, 0.30, 1.0)
+                self.mainGlassWidthConstraint.animator().constant = targetGlassW
+                self.mainGlassHeightConstraint.animator().constant = targetGlassH
+                self.animator().setFrame(targetRect, display: true)
+                self.expandedContainer.animator().alphaValue = expanded ? 1.0 : 0.0
+            }, completionHandler: { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.programmaticFrameUpdateDepth = max(0, self.programmaticFrameUpdateDepth - 1)
+                    if !self.isExpanded {
+                        self.expandedContainer.isHidden = true
+                        self.expandedContainer.alphaValue = 1.0
+                    }
+                }
+            })
+
+            if !expanded {
+                animateBubblesPopOut()
+            }
+        } else {
+            mainGlassWidthConstraint.constant = targetGlassW
+            mainGlassHeightConstraint.constant = targetGlassH
+            expandedContainer.isHidden = !expanded
+            expandedContainer.alphaValue = expanded ? 1.0 : 0.0
+            setFrameProgrammatically(targetRect, display: true)
+        }
+    }
+
+    private func setFrameProgrammatically(_ rect: NSRect, display: Bool) {
+        programmaticFrameUpdateDepth += 1
+        defer { programmaticFrameUpdateDepth = max(0, programmaticFrameUpdateDepth - 1) }
+        setFrame(rect, display: display)
+    }
+
+    @objc private func handleWindowDidMove() {
+        guard isVisible, programmaticFrameUpdateDepth == 0 else { return }
+        let defaults = UserDefaults.standard
+        defaults.set(Double(frame.midX), forKey: Self.savedMidXKey)
+        defaults.set(Double(frame.maxY), forKey: Self.savedTopYKey)
+        defaults.set(true, forKey: Self.hasSavedPositionKey)
+    }
+
+    private func enterMode(_ mode: CommandPaletteMode) {
+        currentMode = mode
+        isNavigatingResults = false
+        transientStatusMessage = nil
+        selectedIndex = -1
+        setExpanded(true, animated: true)
+        makeFirstResponder(searchInput)
+        runSearch()
+    }
+
+    private func returnToCollapsedBar() {
+        stopQuery()
+        currentMode = .all
+        isNavigatingResults = false
+        FilePreviewController.shared.closeEntryPreviewIfOwned(by: self)
+        searchInput.stringValue = ""
+        clearButton.isHidden = true
+        fileResults = []
+        displayItems = []
+        selectedIndex = -1
+        transientStatusMessage = nil
+        setExpanded(false, animated: true)
+        makeFirstResponder(searchInput)
+    }
+
+    // MARK: - Presentation & Style Updates
+
     @objc private func handleAppSettingsDidChange() {
         updatePresentationStyle()
-        tableView.reloadData()
-        updateScopeSubtitle()
+        if isExpanded {
+            renderDisplayItems()
+        }
     }
 
     private func updatePresentationStyle() {
-        backdrop.applyCurrentSettings()
-        title = L("聚焦搜索", "Spotlight Search")
-        searchField.placeholderString = title
-        searchField.setAccessibilityLabel(title)
-        scopePopup.setAccessibilityLabel(L("搜索范围", "Search Scope"))
+        mainGlass.applyCurrentSettings()
+        for b in actionBubbles { b.applySettings() }
         nameCheck.title = L("名称", "Name")
         contentCheck.title = L("内容", "Contents")
-        kindLabel.stringValue = L("种类", "Kind")
-        kindPopup.setAccessibilityLabel(kindLabel.stringValue)
-        updateSearchControls()
         moreButton.title = L("显示更多", "Show More")
-        for kind in KindFilter.allCases {
-            kindPopup.item(at: kind.rawValue)?.title = kind.title
-        }
-        tableView.rowHeight = AppSettings.shared.listRowHeight
-        for (column, label) in zip(tableView.tableColumns, [L("名称", "Name"), L("大小", "Size"), L("修改日期", "Modified")]) {
-            column.title = label
-        }
+        updateLeadingAndPlaceholder()
+        updateSearchControls()
+        updateModeDependentControls()
     }
 
-    // MARK: - Spotlight NSMetadataQuery
+    private func updateLeadingAndPlaceholder() {
+        let symbolName = isExpanded ? currentMode.symbol : "magnifyingglass"
+        let cfg = NSImage.SymbolConfiguration(pointSize: isExpanded ? 17 : 19, weight: .medium)
+        leadingIconView.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
+        leadingIconView.contentTintColor = (isExpanded && currentMode != .all) ? .controlAccentColor : .secondaryLabelColor
+        searchInput.placeholderString = isExpanded
+            ? currentMode.placeholder
+            : L("聚焦搜索", "Spotlight Search")
+        modeBadgeLabel.stringValue = (isExpanded && currentMode != .all) ? currentMode.shortTitle : ""
+        modeBadgeLabel.isHidden = !(isExpanded && currentMode != .all)
+    }
+
+    private func updateModeDependentControls() {
+        let isFiles = (currentMode == .files)
+        let isAll = (currentMode == .all)
+        let isSystem = (currentMode == .processAndPorts)
+
+        kindCategoryBar.isHidden = !isFiles
+        nameCheck.isHidden = !isFiles
+        contentCheck.isHidden = !isFiles
+        scopePopup.isHidden = !(isFiles || isAll)
+        refreshSystemButton.isHidden = !isSystem
+        scanButton.isHidden = !(isFiles || isAll)
+
+        switch currentMode {
+        case .apps:
+            let total = displayItems.count
+            subHeaderInfoLabel.stringValue = L("共 \(total) 个应用程序", "\(total) applications")
+            subHeaderInfoLabel.isHidden = false
+            hintLabel.stringValue = L("点击或 ↩ 启动 · ⌘↩ 在访达中显示 · Esc 返回", "Click or ↩ Launch · ⌘↩ Reveal · Esc Back")
+        case .files:
+            subHeaderInfoLabel.isHidden = true
+            hintLabel.stringValue = L("↩ 定位打开 · Space 预览 · Esc 返回", "↩ Reveal · Space Preview · Esc Back")
+        case .processAndPorts:
+            subHeaderInfoLabel.stringValue = L("监听端口与活跃进程", "Listening Ports & Active Processes")
+            subHeaderInfoLabel.isHidden = false
+            hintLabel.stringValue = L("↩ 结束进程 · ⌥↩ 强制终止 (SIGKILL) · Esc 返回", "↩ Kill · ⌥↩ Force Kill · Esc Back")
+        case .windows:
+            subHeaderInfoLabel.stringValue = L("快捷键可在「设置 → 系统」自由录制", "Customize shortcuts in Settings → System")
+            subHeaderInfoLabel.isHidden = false
+            hintLabel.stringValue = L("↩ 立即调整目标窗口 · Esc 返回", "↩ Snap window · Esc Back")
+        case .all:
+            subHeaderInfoLabel.stringValue = L("支持算式 (256GB in MB)、uuid、now、port 8080、kill、窗口与文件", "Math (256GB in MB), uuid, now, port 8080, kill, windows & files")
+            subHeaderInfoLabel.isHidden = false
+            hintLabel.stringValue = L("↩ 打开 / 复制 · Tab 切换模式 · Esc 返回", "↩ Open / Copy · Tab Mode · Esc Back")
+        }
+    }
 
     private func updateSearchControls() {
         scanButton.title = diskMode ? L("使用 Spotlight", "Use Spotlight") : L("递归扫描文件名", "Scan Filenames")
         scanButton.toolTip = diskMode
             ? L("返回按 Spotlight 索引搜索", "Return to Spotlight index search")
-            : L("扫描选定的文件夹。全局范围会切换到当前文件夹。", "Scan the selected folder. Global scope switches to the current folder.")
+            : L("递归扫描选定文件夹的文件名", "Recursively scan filenames in selected folder")
         nameCheck.isEnabled = !diskMode
         contentCheck.isEnabled = !diskMode
     }
@@ -427,14 +1927,55 @@ final class SpotlightSearchPanel: NSPanel,
         guard diskMode != enabled else { return }
         diskMode = enabled
         if enabled {
-            spotlightOptions = (nameCheck.state, contentCheck.state)
+            spotlightOptions = (searchNameEnabled, searchContentsEnabled)
+            searchNameEnabled = true
+            searchContentsEnabled = false
             nameCheck.state = .on
             contentCheck.state = .off
         } else {
-            nameCheck.state = spotlightOptions.name
-            contentCheck.state = spotlightOptions.contents
+            searchNameEnabled = spotlightOptions.name
+            searchContentsEnabled = spotlightOptions.contents
+            nameCheck.state = searchNameEnabled ? .on : .off
+            contentCheck.state = searchContentsEnabled ? .on : .off
         }
         updateSearchControls()
+    }
+
+    // MARK: - Actions
+
+    @objc private func backButtonClicked() {
+        returnToCollapsedBar()
+    }
+
+    @objc private func clearSearchClicked() {
+        searchInput.stringValue = ""
+        clearButton.isHidden = true
+        transientStatusMessage = nil
+        if currentMode == .all {
+            returnToCollapsedBar()
+        } else {
+            runSearch()
+        }
+    }
+
+    @objc private func openClipboardDrawerClicked() {
+        orderOut(nil)
+        ClipboardDrawerController.shared.show()
+    }
+
+
+    @objc private func filterOptionsChanged() {
+        selectedScopeIndex = max(0, scopePopup.indexOfSelectedItem)
+        searchNameEnabled = (nameCheck.state == .on)
+        searchContentsEnabled = (contentCheck.state == .on)
+        if scopes.indices.contains(selectedScopeIndex), scopes[selectedScopeIndex].scopeURL == nil {
+            setDiskMode(false)
+        }
+        runSearch()
+    }
+
+    @objc private func refreshSystemClicked() {
+        refreshSystemDataIfNeeded(force: true)
     }
 
     @objc private func toggleDiskSearch() {
@@ -448,104 +1989,187 @@ final class SpotlightSearchPanel: NSPanel,
     }
 
     @objc private func loadMoreResults() {
+        isAutoLoadingMore = true
         visibleLimit += pageSize
         if diskMode {
             runSearch(resetLimit: false)
         } else if let query = metadataQuery {
             collectResults(from: query, emptyMessage: L("未找到匹配的文件", "No matching files"))
+        } else {
+            isAutoLoadingMore = false
         }
     }
 
-    private func updateScopeSubtitle() {
-        let subtitle = scopes.indices.contains(selectedScopeIndex) ? scopes[selectedScopeIndex].subtitle : ""
-        var parts: [String] = []
-        if !results.isEmpty {
-            let count = results.count
-            if isGatheringResults {
-                parts.append(L("正在搜索…（已找到 \(count) 项）", "Searching… (\(count) found)"))
-            } else if hasMoreResults, let totalMatches {
-                parts.append(L("显示 \(count) / \(totalMatches) 项", "Showing \(count) of \(totalMatches)"))
-            } else if hasMoreResults {
-                parts.append(L("显示前 \(count) 项，还有更多", "Showing the first \(count), more available"))
-            } else {
-                parts.append(L("找到 \(count) 项", "\(count) found"))
-            }
+    @objc private func handleResultsScrollBoundsChanged() {
+        guard isExpanded, (currentMode == .files || currentMode == .all) else { return }
+        guard hasMoreResults, !isGatheringResults, !isAutoLoadingMore else { return }
+        let visibleRect = scrollView.contentView.bounds
+        let docHeight = resultsDocumentView.bounds.height
+        guard docHeight > visibleRect.height + 40 else { return }
+        if visibleRect.maxY >= docHeight - 240 {
+            loadMoreResults()
         }
-        if unreadableFolders > 0 {
-            parts.append(L("\(unreadableFolders) 个目录无法读取", "\(unreadableFolders) unreadable folders"))
-        }
-        if !subtitle.isEmpty { parts.append(subtitle) }
-        statusLabel.stringValue = parts.joined(separator: " · ")
-        statusLabel.toolTip = statusLabel.stringValue
-        moreButton.isHidden = !hasMoreResults || isGatheringResults
     }
 
-    private func showResults(_ items: [FileItem], emptyMessage: String) {
-        let selected = Set(selectedResults().map(\.url))
-        results = items
-        emptyLabel.stringValue = emptyMessage
-        emptyLabel.isHidden = !items.isEmpty
-        tableView.reloadData()
-        let retained = results.indices.filter { selected.contains(results[$0].url) }
-        tableView.selectRowIndexes(IndexSet(retained), byExtendingSelection: false)
-        updateScopeSubtitle()
-    }
-
-    @objc private func filterOptionsChanged() {
-        selectedScopeIndex = max(0, scopePopup.indexOfSelectedItem)
-        if scopes.indices.contains(selectedScopeIndex), scopes[selectedScopeIndex].scopeURL == nil { setDiskMode(false) }
-        runSearch()
-    }
+    // MARK: - NSTextFieldDelegate & Keyboard Navigation
 
     func controlTextDidChange(_ obj: Notification) {
+        let text = searchInput.stringValue
+        isNavigatingResults = false
+        clearButton.isHidden = text.isEmpty
+        transientStatusMessage = nil
+
+        if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !isExpanded {
+            setExpanded(true, animated: true)
+        } else if text.isEmpty && currentMode == .all && isExpanded {
+            returnToCollapsedBar()
+            return
+        }
+
+        rebuildDisplayItems()
         debounceTimer?.invalidate()
-        debounceTimer = Timer.scheduledTimer(withTimeInterval: 0.18, repeats: false) { [weak self] _ in
-            self?.runSearch()
+        debounceTimer = Timer.scheduledTimer(withTimeInterval: 0.16, repeats: false) { [weak self] _ in
+            Task { @MainActor in
+                self?.runSearch()
+            }
         }
     }
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
         if commandSelector == #selector(NSResponder.insertNewline(_:)) {
-            if !results.isEmpty {
-                let row = tableView.selectedRow >= 0 ? tableView.selectedRow : 0
-                openResult(at: row)
-            } else {
+            if isExpanded, !displayItems.isEmpty {
+                let idx = (selectedIndex >= 0 && selectedIndex < displayItems.count) ? selectedIndex : 0
+                let forceKill = NSEvent.modifierFlags.contains(.option)
+                activateItem(at: idx, forceKill: forceKill)
+            } else if !searchInput.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                setExpanded(true, animated: true)
                 runSearch()
             }
             return true
-        } else if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
+        }
+        if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
             cancelOperation(nil)
             return true
-        } else if commandSelector == #selector(NSResponder.moveDown(_:)) {
-            if !results.isEmpty {
-                makeFirstResponder(tableView)
-                tableView.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+        }
+        if commandSelector == #selector(NSResponder.insertTab(_:)) {
+            let modes: [CommandPaletteMode] = [.all, .apps, .files, .processAndPorts, .windows]
+            if let cur = modes.firstIndex(of: currentMode) {
+                let next = modes[(cur + 1) % modes.count]
+                enterMode(next)
             }
             return true
+        }
+        if commandSelector == #selector(NSResponder.insertBacktab(_:)) {
+            let modes: [CommandPaletteMode] = [.all, .apps, .files, .processAndPorts, .windows]
+            if let cur = modes.firstIndex(of: currentMode) {
+                let prev = modes[(cur - 1 + modes.count) % modes.count]
+                enterMode(prev)
+            }
+            return true
+        }
+        if commandSelector == #selector(NSResponder.moveDown(_:)) {
+            guard isExpanded, !displayItems.isEmpty else { return true }
+            isNavigatingResults = true
+            let step = (currentMode == .apps) ? Self.appsGridColumns : 1
+            let next = selectedIndex < 0 ? 0 : min(displayItems.count - 1, selectedIndex + step)
+            selectItem(at: next, scrollIntoView: true)
+            return true
+        }
+        if commandSelector == #selector(NSResponder.moveUp(_:)) {
+            guard isExpanded, !displayItems.isEmpty else { return true }
+            isNavigatingResults = true
+            let step = (currentMode == .apps) ? Self.appsGridColumns : 1
+            let prev = selectedIndex < 0 ? 0 : max(0, selectedIndex - step)
+            selectItem(at: prev, scrollIntoView: true)
+            return true
+        }
+        if currentMode == .apps, isExpanded, searchInput.stringValue.isEmpty {
+            if commandSelector == #selector(NSResponder.moveRight(_:)) {
+                guard !displayItems.isEmpty else { return true }
+                isNavigatingResults = true
+                let next = selectedIndex < 0 ? 0 : min(displayItems.count - 1, selectedIndex + 1)
+                selectItem(at: next, scrollIntoView: true)
+                return true
+            }
+            if commandSelector == #selector(NSResponder.moveLeft(_:)) {
+                guard !displayItems.isEmpty else { return true }
+                isNavigatingResults = true
+                let prev = selectedIndex < 0 ? 0 : max(0, selectedIndex - 1)
+                selectItem(at: prev, scrollIntoView: true)
+                return true
+            }
         }
         return false
     }
 
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .leftMouseDown {
+            let pt = searchInput.convert(event.locationInWindow, from: nil)
+            if searchInput.bounds.contains(pt) {
+                isNavigatingResults = false
+            }
+        }
+        if event.type == .keyDown, isExpanded {
+            let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            let isPreviewShortcut = (mods.contains(.command) && event.charactersIgnoringModifiers?.lowercased() == "y")
+                || (event.keyCode == 49 && mods.contains(.shift))
+            let isSpaceWhenNavigating = event.keyCode == 49
+                && mods.isDisjoint(with: [.command, .option, .control])
+                && (isNavigatingResults || FilePreviewController.shared.hasVisibleEntryPreview(ownedBy: self) || searchInput.stringValue.isEmpty)
+            if isPreviewShortcut || isSpaceWhenNavigating {
+                if toggleSelectedFilePreview() {
+                    return
+                }
+            }
+        }
+        super.sendEvent(event)
+    }
+
+    @discardableResult
+    private func toggleSelectedFilePreview() -> Bool {
+        guard selectedIndex >= 0, selectedIndex < displayItems.count,
+              let file = displayItems[selectedIndex].fileItem else {
+            return false
+        }
+        FilePreviewController.shared.toggle(
+            [file.url],
+            relativeTo: self,
+            onStepPreview: { [weak self] delta in
+                guard let self else { return nil }
+                return self.stepFilePreview(delta: delta)
+            }
+        )
+        return true
+    }
+
+    private func stepFilePreview(delta: Int) -> [URL]? {
+        guard !displayItems.isEmpty else { return nil }
+        var idx = selectedIndex + delta
+        while idx >= 0 && idx < displayItems.count {
+            if let file = displayItems[idx].fileItem {
+                isNavigatingResults = true
+                selectItem(at: idx, scrollIntoView: true)
+                return [file.url]
+            }
+            idx += delta
+        }
+        return nil
+    }
+
     override func keyDown(with event: NSEvent) {
-        if event.keyCode == 53 { // Escape
+        if event.keyCode == 53 { // Esc
             cancelOperation(nil)
             return
         }
-        if event.keyCode == 49 { // Space -> QuickLook
-            let items = selectedResults()
-            if !items.isEmpty {
-                quickLook(items)
-                return
-            }
-        }
-        if event.keyCode == 36 || event.keyCode == 76 { // Return
-            if tableView.selectedRow >= 0 {
-                openResult(at: tableView.selectedRow)
+        if event.keyCode == 49, isExpanded {
+            if toggleSelectedFilePreview() {
                 return
             }
         }
         super.keyDown(with: event)
     }
+
+    // MARK: - Search Engine
 
     private func stopQuery() {
         debounceTimer?.invalidate()
@@ -562,46 +2186,65 @@ final class SpotlightSearchPanel: NSPanel,
         }
     }
 
-    static func textPredicate(keyword: String, searchName: Bool, searchContents: Bool) -> NSPredicate? {
-        var predicates: [NSPredicate] = []
-        if searchName {
-            predicates.append(NSPredicate(format: "kMDItemFSName CONTAINS[cd] %@", keyword))
-        }
-        if searchContents {
-            predicates.append(NSPredicate(format: "kMDItemTextContent CONTAINS[cd] %@", keyword))
-        }
-        // NSMetadataQuery rejects a compound OR with only one condition.
-        return predicates.count > 1 ? NSCompoundPredicate(orPredicateWithSubpredicates: predicates) : predicates.first
-    }
-
     private func runSearch(resetLimit: Bool = true) {
         stopQuery()
         if resetLimit { visibleLimit = pageSize }
         totalMatches = nil
         hasMoreResults = false
         unreadableFolders = 0
-        let keyword = searchField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        guard isExpanded else { return }
+
+        let keyword = searchInput.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = keyword.lowercased()
+
+        switch currentMode {
+        case .apps:
+            fileResults = []
+            InstalledAppsIndex.shared.ensureLoaded { [weak self] in
+                self?.rebuildDisplayItems()
+            }
+            rebuildDisplayItems()
+            return
+        case .windows:
+            fileResults = []
+            rebuildDisplayItems()
+            return
+        case .processAndPorts:
+            fileResults = []
+            refreshSystemDataIfNeeded(force: cachedPorts.isEmpty && cachedProcesses.isEmpty)
+            return
+        case .all:
+            if isPortQuery(lower) || isKillQuery(lower) {
+                fileResults = []
+                refreshSystemDataIfNeeded(force: cachedPorts.isEmpty && cachedProcesses.isEmpty)
+                return
+            }
+        case .files:
+            break
+        }
+
         guard !keyword.isEmpty else {
-            showResults([], emptyMessage: L("输入关键词搜索文件", "Enter a keyword to search for files"))
+            fileResults = []
+            rebuildDisplayItems()
             return
         }
 
-        let kindFilter = KindFilter(rawValue: kindPopup.indexOfSelectedItem) ?? .all
         if diskMode, scopes.indices.contains(selectedScopeIndex), let folder = scopes[selectedScopeIndex].scopeURL {
-            runDiskSearch(in: folder, keyword: keyword, types: kindFilter.contentTypes, keepingResults: !resetLimit)
+            runDiskSearch(in: folder, keyword: keyword, types: selectedKind.contentTypes, keepingResults: !resetLimit)
             return
         }
 
         guard let textPredicate = Self.textPredicate(
-            keyword: keyword, searchName: nameCheck.state == .on, searchContents: contentCheck.state == .on
+            keyword: keyword, searchName: searchNameEnabled, searchContents: searchContentsEnabled
         ) else {
-            showResults([], emptyMessage: L("请至少勾选「名称」或「内容」", "Select Name or Contents to search"))
+            fileResults = []
+            rebuildDisplayItems(emptyMessage: L("请至少勾选「名称」或「内容」", "Select Name or Contents to search"))
             return
         }
 
         let query = NSMetadataQuery()
-
-        if let kindPred = kindFilter.predicate {
+        if let kindPred = selectedKind.predicate {
             query.predicate = NSCompoundPredicate(andPredicateWithSubpredicates: [textPredicate, kindPred])
         } else {
             query.predicate = textPredicate
@@ -618,31 +2261,17 @@ final class SpotlightSearchPanel: NSPanel,
             NSSortDescriptor(key: NSMetadataItemFSContentChangeDateKey, ascending: false)
         ]
 
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(queryDidGatherProgress(_:)),
-            name: .NSMetadataQueryGatheringProgress,
-            object: query
-        )
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(queryDidFinish(_:)),
-            name: .NSMetadataQueryDidFinishGathering,
-            object: query
-        )
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(queryDidFinish(_:)),
-            name: .NSMetadataQueryDidUpdate,
-            object: query
-        )
+        NotificationCenter.default.addObserver(self, selector: #selector(queryDidGatherProgress(_:)), name: .NSMetadataQueryGatheringProgress, object: query)
+        NotificationCenter.default.addObserver(self, selector: #selector(queryDidFinish(_:)), name: .NSMetadataQueryDidFinishGathering, object: query)
+        NotificationCenter.default.addObserver(self, selector: #selector(queryDidFinish(_:)), name: .NSMetadataQueryDidUpdate, object: query)
 
         self.metadataQuery = query
         self.isGatheringResults = true
-        showResults([], emptyMessage: L("正在搜索…", "Searching…"))
+        fileResults = []
+        rebuildDisplayItems(emptyMessage: L("正在搜索…", "Searching…"))
         if !query.start() {
             stopQuery()
-            showResults([], emptyMessage: L("无法启动聚焦搜索", "Couldn’t start Spotlight Search"))
+            rebuildDisplayItems(emptyMessage: L("无法启动聚焦搜索", "Couldn’t start Spotlight Search"))
         }
     }
 
@@ -651,9 +2280,10 @@ final class SpotlightSearchPanel: NSPanel,
         diskSearch = control
         isGatheringResults = true
         if keepingResults {
-            updateScopeSubtitle()
+            updateStatusText()
         } else {
-            showResults([], emptyMessage: L("正在扫描文件名…", "Scanning filenames…"))
+            fileResults = []
+            rebuildDisplayItems(emptyMessage: L("正在扫描文件名…", "Scanning filenames…"))
         }
         DirectoryNameSearch.start(
             in: folder,
@@ -664,19 +2294,19 @@ final class SpotlightSearchPanel: NSPanel,
             onProgress: { [weak self] partial in
                 guard let self, self.diskSearch === control else { return }
                 self.unreadableFolders = partial.unreadable
-                let items = partial.matches.compactMap { FileItem(url: $0) }
-                self.showResults(items, emptyMessage: L("正在扫描文件名…", "Scanning filenames…"))
+                self.fileResults = partial.matches.compactMap { FileItem(url: $0) }
+                self.rebuildDisplayItems(emptyMessage: L("正在扫描文件名…", "Scanning filenames…"))
             },
             completion: { [weak self] result in
                 guard let self, self.diskSearch === control else { return }
                 self.isGatheringResults = false
                 self.hasMoreResults = result.hasMore
                 self.unreadableFolders = result.unreadable
-                let items = result.matches.compactMap { FileItem(url: $0) }
+                self.fileResults = result.matches.compactMap { FileItem(url: $0) }
                 let empty = result.unreadable > 0
-                    ? L("已扫描的目录中未找到匹配文件。部分目录无法读取。", "No matches in scanned folders. Some folders could not be read.")
+                    ? L("已扫描目录中未找到匹配文件（部分目录无法读取）", "No matches in scanned folders (some unreadable)")
                     : L("未找到匹配的文件名", "No matching filenames")
-                self.showResults(items, emptyMessage: empty)
+                self.rebuildDisplayItems(emptyMessage: empty)
             }
         )
     }
@@ -689,7 +2319,7 @@ final class SpotlightSearchPanel: NSPanel,
     @objc private func queryDidFinish(_ note: Notification) {
         guard let query = note.object as? NSMetadataQuery, query === metadataQuery else { return }
         isGatheringResults = false
-        collectResults(from: query, emptyMessage: L("Spotlight 未找到匹配项。可按文件名扫描文件夹。", "Spotlight found no matches. Try scanning a folder by filename."))
+        collectResults(from: query, emptyMessage: L("Spotlight 未找到匹配项，可点击左下角「递归扫描文件名」", "No Spotlight matches — try Scan Filenames below"))
     }
 
     private func collectResults(from query: NSMetadataQuery, emptyMessage: String) {
@@ -707,174 +2337,567 @@ final class SpotlightSearchPanel: NSPanel,
                   let path = mdItem.value(forAttribute: NSMetadataItemPathKey) as? String else {
                 continue
             }
-            let url = URL(fileURLWithPath: path)
-            if let fileItem = FileItem(url: url) {
+            if let fileItem = FileItem(url: URL(fileURLWithPath: path)) {
                 items.append(fileItem)
             }
         }
 
-        showResults(items, emptyMessage: emptyMessage)
+        fileResults = items
+        rebuildDisplayItems(emptyMessage: emptyMessage)
     }
 
-    private func selectedResults() -> [FileItem] {
-        tableView.selectedRowIndexes.compactMap { row in
-            guard row >= 0 && row < results.count else { return nil }
-            return results[row]
+    // MARK: - Build & Render Results (Pure Glass Views, Zero NSTableView)
+
+    private func rebuildDisplayItems(emptyMessage: String? = nil) {
+        guard isExpanded else { return }
+        let keyword = searchInput.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = keyword.lowercased()
+        var items: [CommandResultItem] = []
+
+        switch currentMode {
+        case .apps:
+            // Show ALL installed applications when query is empty (limit: nil)
+            let apps = InstalledAppsIndex.shared.search(keyword, limit: nil)
+            items = apps.map { .app($0) }
+
+        case .windows:
+            items = matchingWindowActions(for: lower).map { .windowAction($0) }
+
+        case .processAndPorts:
+            items = buildSystemItems(query: lower, includePorts: true, includeProcesses: true)
+
+        case .files:
+            items = fileResults.map { .file($0) }
+
+        case .all:
+            if !keyword.isEmpty {
+                if let calc = InlineCalculator.evaluate(keyword) {
+                    items.append(.calculator(calc))
+                }
+                if isPortQuery(lower) {
+                    let sub = stripPrefix(lower, prefixes: ["port ", "port", ":"])
+                    items.append(contentsOf: buildSystemItems(query: sub, includePorts: true, includeProcesses: false))
+                } else if isKillQuery(lower) {
+                    let sub = stripPrefix(lower, prefixes: ["kill ", "kill", "proc ", "proc"])
+                    items.append(contentsOf: buildSystemItems(query: sub, includePorts: false, includeProcesses: true))
+                } else {
+                    let winMatches = matchingWindowActions(for: lower)
+                    if !winMatches.isEmpty {
+                        items.append(contentsOf: winMatches.prefix(4).map { .windowAction($0) })
+                    }
+                    let appMatches = InstalledAppsIndex.shared.search(keyword, limit: 6)
+                    items.append(contentsOf: appMatches.map { .app($0) })
+                }
+                items.append(contentsOf: fileResults.map { .file($0) })
+            }
         }
+
+        displayItems = items
+        if items.isEmpty {
+            selectedIndex = -1
+        } else if selectedIndex < 0 || selectedIndex >= items.count {
+            selectedIndex = 0
+        }
+
+        if let emptyMessage {
+            emptyLabel.stringValue = emptyMessage
+        } else if items.isEmpty {
+            emptyLabel.stringValue = defaultEmptyMessage(for: keyword)
+        }
+        emptyLabel.isHidden = !items.isEmpty
+
+        if currentMode == .apps {
+            subHeaderInfoLabel.stringValue = L("共 \(items.count) 个应用程序", "\(items.count) applications")
+        }
+
+        renderDisplayItems()
+        updateStatusText()
     }
 
-    @objc private func handleDoubleClick() {
-        let row = tableView.clickedRow
-        guard row >= 0 && row < results.count else { return }
-        openResult(at: row)
-    }
+    private func renderDisplayItems() {
+        let preservedOrigin = isAutoLoadingMore ? scrollView.contentView.bounds.origin : nil
+        isAutoLoadingMore = false
 
-    private func openResult(at row: Int) {
-        guard row >= 0 && row < results.count else { return }
-        let item = results[row]
-        orderOut(nil)
-        onNavigateToURL?(item.url, item.isNavigableFolder)
-    }
+        for sub in resultsDocumentView.subviews {
+            sub.removeFromSuperview()
+        }
+        rowViews.removeAll()
+        appTileViews.removeAll()
 
-    private func quickLook(_ items: [FileItem]) {
-        FilePreviewController.shared.toggle(items.map(\.url), relativeTo: self)
-    }
+        guard !displayItems.isEmpty else {
+            updatePreviewPane()
+            return
+        }
 
-    // MARK: - NSTableViewDataSource & Delegate
-
-    func numberOfRows(in tableView: NSTableView) -> Int {
-        results.count
-    }
-
-    func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
-        GlassListRowView()
-    }
-
-    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
-        guard row >= 0 && row < results.count, let colID = tableColumn?.identifier.rawValue else { return nil }
-        let item = results[row]
-
-        if colID == "name" {
-            let id = NSUserInterfaceItemIdentifier("SearchNameCell")
-            let cell = (tableView.makeView(withIdentifier: id, owner: self) as? NSTableCellView) ?? {
-                let v = NSTableCellView()
-                v.identifier = id
-                let iv = NSImageView()
-                iv.translatesAutoresizingMaskIntoConstraints = false
-                let tf = NSTextField(labelWithString: "")
-                tf.lineBreakMode = .byTruncatingMiddle
-                tf.translatesAutoresizingMaskIntoConstraints = false
-                let pathLabel = NSTextField(labelWithString: "")
-                pathLabel.tag = 99
-                pathLabel.textColor = .secondaryLabelColor
-                pathLabel.lineBreakMode = .byTruncatingMiddle
-                pathLabel.translatesAutoresizingMaskIntoConstraints = false
-                v.addSubview(iv)
-                v.addSubview(tf)
-                v.addSubview(pathLabel)
-                v.imageView = iv
-                v.textField = tf
-                NSLayoutConstraint.activate([
-                    iv.leadingAnchor.constraint(equalTo: v.leadingAnchor, constant: 6),
-                    iv.centerYAnchor.constraint(equalTo: v.centerYAnchor),
-                    iv.widthAnchor.constraint(equalToConstant: 18),
-                    iv.heightAnchor.constraint(equalToConstant: 18),
-                    tf.leadingAnchor.constraint(equalTo: iv.trailingAnchor, constant: 8),
-                    tf.centerYAnchor.constraint(equalTo: v.centerYAnchor),
-                    pathLabel.leadingAnchor.constraint(equalTo: tf.trailingAnchor, constant: 8),
-                    pathLabel.trailingAnchor.constraint(lessThanOrEqualTo: v.trailingAnchor, constant: -6),
-                    pathLabel.centerYAnchor.constraint(equalTo: v.centerYAnchor)
-                ])
-                tf.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
-                pathLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-                return v
-            }()
-            if item.isNavigableFolder, let primaryTagColor = FinderTagStore.primaryColor(for: item.tagNames) {
-                cell.imageView?.image = FinderTagStore.tintedFolderIcon(color: primaryTagColor, size: 18)
-            } else {
-                cell.imageView?.image = item.icon
-            }
-            cell.textField?.font = AppSettings.shared.listFont()
-            cell.textField?.stringValue = item.name
-            if let pathLabel = cell.viewWithTag(99) as? NSTextField {
-                pathLabel.font = AppSettings.shared.listFont(sizeDelta: -2)
-                let homePath = FileManager.default.homeDirectoryForCurrentUser.path
-                let dirPath = item.url.deletingLastPathComponent().path
-                pathLabel.stringValue = dirPath.hasPrefix(homePath)
-                    ? "~" + dirPath.dropFirst(homePath.count)
-                    : dirPath
-            }
-            return cell
+        if currentMode == .apps {
+            renderAppsGrid()
         } else {
-            let id = NSUserInterfaceItemIdentifier("SearchText_\(colID)")
-            let cell = (tableView.makeView(withIdentifier: id, owner: self) as? NSTableCellView) ?? {
-                let v = NSTableCellView()
-                v.identifier = id
-                let tf = NSTextField(labelWithString: "")
-                tf.textColor = .secondaryLabelColor
-                tf.alignment = (colID == "size") ? .right : .left
-                tf.translatesAutoresizingMaskIntoConstraints = false
-                v.addSubview(tf)
-                v.textField = tf
-                NSLayoutConstraint.activate([
-                    tf.leadingAnchor.constraint(equalTo: v.leadingAnchor, constant: 4),
-                    tf.trailingAnchor.constraint(equalTo: v.trailingAnchor, constant: -6),
-                    tf.centerYAnchor.constraint(equalTo: v.centerYAnchor)
-                ])
-                return v
-            }()
-            cell.textField?.font = AppSettings.shared.listFont(sizeDelta: -1, monospacedDigits: true)
-            cell.textField?.stringValue = (colID == "size")
-                ? FileItem.formattedSize(item.fileSize)
-                : FileItem.formattedDate(item.modificationDate)
-            return cell
+            renderGlassList()
+        }
+        if let preservedOrigin {
+            resultsDocumentView.layoutSubtreeIfNeeded()
+            let maxY = max(0, resultsDocumentView.bounds.height - scrollView.contentView.bounds.height)
+            scrollView.contentView.scroll(to: NSPoint(x: 0, y: min(preservedOrigin.y, maxY)))
+            scrollView.reflectScrolledClipView(scrollView.contentView)
+        }
+        updatePreviewPane()
+    }
+
+    private func renderAppsGrid() {
+        let gridStack = NSStackView()
+        gridStack.orientation = .vertical
+        gridStack.alignment = .leading
+        gridStack.spacing = 8
+        gridStack.edgeInsets = NSEdgeInsets(top: 10, left: 16, bottom: 14, right: 16)
+        gridStack.translatesAutoresizingMaskIntoConstraints = false
+        resultsDocumentView.addSubview(gridStack)
+
+        NSLayoutConstraint.activate([
+            gridStack.topAnchor.constraint(equalTo: resultsDocumentView.topAnchor),
+            gridStack.leadingAnchor.constraint(equalTo: resultsDocumentView.leadingAnchor),
+            gridStack.trailingAnchor.constraint(equalTo: resultsDocumentView.trailingAnchor),
+            gridStack.bottomAnchor.constraint(equalTo: resultsDocumentView.bottomAnchor)
+        ])
+
+        let cols = Self.appsGridColumns
+        var rowStack: NSStackView?
+        var firstColumnViewInRow: NSView?
+
+        for (idx, item) in displayItems.enumerated() {
+            guard case .app(let app) = item else { continue }
+            if idx % cols == 0 {
+                let row = NSStackView()
+                row.orientation = .horizontal
+                row.alignment = .top
+                row.distribution = .fillEqually
+                row.spacing = 6
+                row.translatesAutoresizingMaskIntoConstraints = false
+                gridStack.addArrangedSubview(row)
+                row.widthAnchor.constraint(equalTo: gridStack.widthAnchor, constant: -32).isActive = true
+                rowStack = row
+                firstColumnViewInRow = nil
+            }
+
+            let tile = SpotlightAppTileView(index: idx, app: app)
+            tile.isSelected = (idx == selectedIndex)
+            tile.onSelect = { [weak self] i in
+                self?.selectItem(at: i, scrollIntoView: false)
+            }
+            tile.onActivate = { [weak self] i in
+                self?.activateItem(at: i, forceKill: false)
+            }
+            tile.onContextMenu = { [weak self] i, event, view in
+                self?.showContextMenu(forIndex: i, event: event, in: view)
+            }
+            tile.translatesAutoresizingMaskIntoConstraints = false
+            tile.heightAnchor.constraint(equalToConstant: 96).isActive = true
+            rowStack?.addArrangedSubview(tile)
+            if let first = firstColumnViewInRow {
+                tile.widthAnchor.constraint(equalTo: first.widthAnchor).isActive = true
+            } else {
+                firstColumnViewInRow = tile
+            }
+            appTileViews.append(tile)
+        }
+
+        // Pad last row with invisible spacers so tiles stay aligned in 6 equal columns
+        let remainder = displayItems.count % cols
+        if remainder != 0, let lastRow = rowStack {
+            for _ in 0..<(cols - remainder) {
+                let spacer = NSView()
+                spacer.translatesAutoresizingMaskIntoConstraints = false
+                spacer.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+                spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+                spacer.heightAnchor.constraint(equalToConstant: 96).isActive = true
+                lastRow.addArrangedSubview(spacer)
+                if let first = firstColumnViewInRow {
+                    spacer.widthAnchor.constraint(equalTo: first.widthAnchor).isActive = true
+                }
+            }
         }
     }
 
-    // MARK: - Context Menu on Search Results
+    private func renderGlassList() {
+        let listStack = NSStackView()
+        listStack.orientation = .vertical
+        listStack.alignment = .leading
+        listStack.spacing = 2
+        listStack.edgeInsets = NSEdgeInsets(top: 6, left: 0, bottom: 10, right: 0)
+        listStack.translatesAutoresizingMaskIntoConstraints = false
+        resultsDocumentView.addSubview(listStack)
+
+        NSLayoutConstraint.activate([
+            listStack.topAnchor.constraint(equalTo: resultsDocumentView.topAnchor),
+            listStack.leadingAnchor.constraint(equalTo: resultsDocumentView.leadingAnchor),
+            listStack.trailingAnchor.constraint(equalTo: resultsDocumentView.trailingAnchor),
+            listStack.bottomAnchor.constraint(equalTo: resultsDocumentView.bottomAnchor)
+        ])
+
+        var lastCategory: String?
+        let showSections = (currentMode == .all)
+
+        for (idx, item) in displayItems.enumerated() {
+            if showSections {
+                let cat = item.categoryTitle
+                if cat != lastCategory {
+                    let header = SpotlightSectionHeaderView(title: cat)
+                    header.translatesAutoresizingMaskIntoConstraints = false
+                    listStack.addArrangedSubview(header)
+                    header.widthAnchor.constraint(equalTo: listStack.widthAnchor).isActive = true
+                    lastCategory = cat
+                }
+            }
+
+            let row = SpotlightResultRowView(index: idx, item: item)
+            row.isSelected = (idx == selectedIndex)
+            row.onSelect = { [weak self] i in
+                self?.isNavigatingResults = true
+                self?.selectItem(at: i, scrollIntoView: false)
+            }
+            row.onActivate = { [weak self] i, force in
+                self?.activateItem(at: i, forceKill: force)
+            }
+            row.onContextMenu = { [weak self] i, event, view in
+                self?.showContextMenu(forIndex: i, event: event, in: view)
+            }
+            row.translatesAutoresizingMaskIntoConstraints = false
+            listStack.addArrangedSubview(row)
+            row.widthAnchor.constraint(equalTo: listStack.widthAnchor).isActive = true
+            rowViews.append(row)
+        }
+    }
+
+    private func selectItem(at index: Int, scrollIntoView: Bool) {
+        guard index >= 0 && index < displayItems.count else { return }
+        let old = selectedIndex
+        selectedIndex = index
+
+        if currentMode == .apps {
+            if old >= 0 && old < appTileViews.count { appTileViews[old].isSelected = false }
+            if index < appTileViews.count {
+                appTileViews[index].isSelected = true
+                if scrollIntoView {
+                    appTileViews[index].scrollToVisible(appTileViews[index].bounds.insetBy(dx: 0, dy: -16))
+                }
+            }
+        } else {
+            if old >= 0 && old < rowViews.count { rowViews[old].isSelected = false }
+            if index < rowViews.count {
+                rowViews[index].isSelected = true
+                if scrollIntoView {
+                    rowViews[index].scrollToVisible(rowViews[index].bounds.insetBy(dx: 0, dy: -16))
+                }
+            }
+        }
+        updatePreviewPane()
+    }
+
+    private func updatePreviewPane() {
+        let shouldShow = isExpanded
+            && currentMode != .apps
+            && selectedIndex >= 0
+            && selectedIndex < displayItems.count
+        previewDivider.isHidden = !shouldShow
+        previewPane.isHidden = !shouldShow
+        previewWidthConstraint.constant = shouldShow ? 236 : 0
+        if shouldShow {
+            previewPane.update(with: displayItems[selectedIndex])
+        } else {
+            previewPane.update(with: nil)
+        }
+    }
+
+    // MARK: - Helpers
+
+    private func defaultEmptyMessage(for keyword: String) -> String {
+        switch currentMode {
+        case .apps:
+            return L("未找到匹配的应用程序", "No matching applications")
+        case .windows:
+            return L("未找到匹配的窗口操作", "No matching window actions")
+        case .processAndPorts:
+            return isFetchingSystem
+                ? L("正在扫描监听端口与运行进程…", "Scanning listening ports & processes…")
+                : L("未找到匹配的端口或进程", "No matching ports or processes")
+        case .files:
+            return keyword.isEmpty
+                ? L("输入关键词搜索文件名称或内容", "Type a keyword to search files")
+                : L("未找到匹配的文件", "No matching files")
+        case .all:
+            return L("未找到匹配项", "No matches found")
+        }
+    }
+
+    private func updateStatusText() {
+        if let transient = transientStatusMessage {
+            statusLabel.stringValue = transient
+            statusLabel.toolTip = transient
+            moreButton.isHidden = true
+            return
+        }
+
+        var parts: [String] = []
+        if isFetchingSystem {
+            parts.append(L("正在获取端口与进程…", "Fetching ports & processes…"))
+        } else if !displayItems.isEmpty {
+            let count = displayItems.count
+            if isGatheringResults {
+                parts.append(L("正在搜索…（已找到 \(count) 项）", "Searching… (\(count) found)"))
+            } else if (currentMode == .files || currentMode == .all), hasMoreResults, let totalMatches {
+                parts.append(L("显示 \(count) / \(totalMatches) 项", "Showing \(count) of \(totalMatches)"))
+            } else if (currentMode == .files || currentMode == .all), hasMoreResults {
+                parts.append(L("显示前 \(count) 项，还有更多", "Showing first \(count), more available"))
+            } else {
+                parts.append(L("找到 \(count) 项", "\(count) found"))
+            }
+        }
+        if unreadableFolders > 0 && (currentMode == .files || currentMode == .all) {
+            parts.append(L("\(unreadableFolders) 个目录无法读取", "\(unreadableFolders) unreadable folders"))
+        }
+        statusLabel.stringValue = parts.joined(separator: " · ")
+        statusLabel.toolTip = statusLabel.stringValue
+        moreButton.isHidden = !((currentMode == .files || currentMode == .all) && hasMoreResults && !isGatheringResults)
+    }
+
+    private func isPortQuery(_ lower: String) -> Bool {
+        lower == "port" || lower.hasPrefix("port ") || (lower.hasPrefix(":") && lower.count >= 2 && lower.dropFirst().allSatisfy(\.isNumber))
+    }
+
+    private func isKillQuery(_ lower: String) -> Bool {
+        lower == "kill" || lower.hasPrefix("kill ") || lower == "proc" || lower.hasPrefix("proc ")
+    }
+
+    private func stripPrefix(_ lower: String, prefixes: [String]) -> String {
+        for p in prefixes where lower.hasPrefix(p) {
+            return String(lower.dropFirst(p.count)).trimmingCharacters(in: .whitespaces)
+        }
+        return lower
+    }
+
+    private func matchingWindowActions(for lower: String) -> [WindowSnapAction] {
+        if lower.isEmpty { return WindowSnapAction.allCases }
+        return WindowSnapAction.allCases.filter { action in
+            action.title.lowercased().contains(lower)
+                || action.subtitle.lowercased().contains(lower)
+                || action.searchKeywords.lowercased().contains(lower)
+        }
+    }
+
+    private func buildSystemItems(query: String, includePorts: Bool, includeProcesses: Bool) -> [CommandResultItem] {
+        var items: [CommandResultItem] = []
+        if includePorts {
+            let ports = cachedPorts.filter { port in
+                guard !query.isEmpty else { return true }
+                return "\(port.port)".contains(query)
+                    || port.processName.lowercased().contains(query)
+                    || port.endpointDisplay.lowercased().contains(query)
+                    || "\(port.pid)".contains(query)
+            }
+            items.append(contentsOf: ports.prefix(40).map { .port($0) })
+        }
+        if includeProcesses {
+            let procs = cachedProcesses.filter { proc in
+                guard !query.isEmpty else { return true }
+                return proc.name.lowercased().contains(query)
+                    || "\(proc.pid)".contains(query)
+                    || (proc.executablePath?.lowercased().contains(query) ?? false)
+            }
+            items.append(contentsOf: procs.prefix(50).map { .process($0) })
+        }
+        return items
+    }
+
+    private func refreshSystemDataIfNeeded(force: Bool = false) {
+        if !force && (!cachedPorts.isEmpty || !cachedProcesses.isEmpty) && !isFetchingSystem {
+            rebuildDisplayItems()
+            return
+        }
+        systemFetchTask?.cancel()
+        isFetchingSystem = true
+        updateStatusText()
+        systemFetchTask = Task { [weak self] in
+            async let portsTask = PortManagerService.fetchListeningPorts()
+            async let procsTask = QuickProcessScanner.fetchProcesses()
+            let (ports, procs) = await (portsTask, procsTask)
+            guard !Task.isCancelled, let self else { return }
+            self.cachedPorts = ports
+            self.cachedProcesses = procs
+            self.isFetchingSystem = false
+            self.rebuildDisplayItems()
+        }
+    }
+
+    // MARK: - Item Activation
+
+    private func activateItem(at index: Int, forceKill: Bool = false) {
+        guard index >= 0 && index < displayItems.count else { return }
+        switch displayItems[index] {
+        case .calculator(let calc):
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(calc.copyValue, forType: .string)
+            flashStatus(L("已复制结果：\(calc.copyValue)", "Copied: \(calc.copyValue)"))
+
+        case .app(let app):
+            if NSEvent.modifierFlags.contains(.command) {
+                orderOut(nil)
+                onNavigateToURL?(app.url, false)
+            } else {
+                orderOut(nil)
+                let cfg = NSWorkspace.OpenConfiguration()
+                cfg.activates = true
+                NSWorkspace.shared.openApplication(at: app.url, configuration: cfg)
+            }
+
+        case .port(let port):
+            terminateTarget(pid: port.pid, name: "\(port.processName) (:\(port.port))", force: forceKill)
+
+        case .process(let proc):
+            terminateTarget(pid: proc.pid, name: proc.name, force: forceKill)
+
+        case .windowAction(let action):
+            let target = previousFrontmostApp
+            orderOut(nil)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                if let target, action != .sideBySideWithFinderX {
+                    target.activate(options: [])
+                }
+                _ = WindowManagementService.shared.perform(action, targetApp: target)
+            }
+
+        case .file(let item):
+            orderOut(nil)
+            onNavigateToURL?(item.url, item.isNavigableFolder)
+        }
+    }
+
+    private func terminateTarget(pid: Int32, name: String, force: Bool) {
+        let ok = PortManagerService.terminateProcess(pid: pid, force: force)
+        if ok {
+            let verb = force ? L("已强制终止", "Force killed") : L("已结束进程", "Terminated")
+            flashStatus("\(verb)：\(name) (PID \(pid))")
+            cachedPorts.removeAll { $0.pid == pid }
+            cachedProcesses.removeAll { $0.pid == pid }
+            rebuildDisplayItems()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
+                guard let self, self.isVisible else { return }
+                self.refreshSystemDataIfNeeded(force: true)
+            }
+        } else {
+            NSSound.beep()
+            flashStatus(L("无法结束 \(name) (PID \(pid))，可能需要更高权限", "Could not terminate \(name) (PID \(pid))"))
+        }
+    }
+
+    private func flashStatus(_ message: String) {
+        transientStatusMessage = message
+        updateStatusText()
+    }
+
+    // MARK: - Context Menu
+
+    private func showContextMenu(forIndex index: Int, event: NSEvent, in view: NSView) {
+        guard index >= 0 && index < displayItems.count else { return }
+        contextMenuIndex = index
+        let menu = NSMenu()
+        menu.delegate = self
+        menuNeedsUpdate(menu)
+        NSMenu.popUpContextMenu(menu, with: event, for: view)
+    }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
-        let row = tableView.clickedRow
-        guard row >= 0 && row < results.count else { return }
-        if !tableView.selectedRowIndexes.contains(row) {
-            tableView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+        let idx = contextMenuIndex
+        guard idx >= 0 && idx < displayItems.count else { return }
+
+        switch displayItems[idx] {
+        case .calculator:
+            let copy = NSMenuItem(title: L("复制计算结果", "Copy Result"), action: #selector(ctxActivateSelected), keyEquivalent: "")
+            copy.target = self
+            menu.addItem(copy)
+
+        case .app(let app):
+            let launch = NSMenuItem(title: L("启动 \(app.displayName)", "Launch \(app.displayName)"), action: #selector(ctxActivateSelected), keyEquivalent: "")
+            launch.target = self
+            menu.addItem(launch)
+            let reveal = NSMenuItem(title: L("在 Finder X 中定位", "Reveal in Finder X"), action: #selector(ctxRevealAppInFinderX), keyEquivalent: "")
+            reveal.target = self
+            menu.addItem(reveal)
+
+        case .port(let port):
+            let kill = NSMenuItem(title: L("结束进程 (\(port.processName) · PID \(port.pid))", "Terminate (\(port.processName) · PID \(port.pid))"), action: #selector(ctxActivateSelected), keyEquivalent: "")
+            kill.target = self
+            menu.addItem(kill)
+            let forceKill = NSMenuItem(title: L("强制终止 (SIGKILL)", "Force Kill (SIGKILL)"), action: #selector(ctxForceKillSelected), keyEquivalent: "")
+            forceKill.target = self
+            menu.addItem(forceKill)
+            let copyPort = NSMenuItem(title: L("复制地址 (\(port.endpointDisplay))", "Copy Endpoint (\(port.endpointDisplay))"), action: #selector(ctxCopyPortEndpoint), keyEquivalent: "")
+            copyPort.target = self
+            menu.addItem(copyPort)
+
+        case .process(let proc):
+            let kill = NSMenuItem(title: L("结束进程 (\(proc.name) · PID \(proc.pid))", "Terminate (\(proc.name) · PID \(proc.pid))"), action: #selector(ctxActivateSelected), keyEquivalent: "")
+            kill.target = self
+            menu.addItem(kill)
+            let forceKill = NSMenuItem(title: L("强制终止 (SIGKILL)", "Force Kill (SIGKILL)"), action: #selector(ctxForceKillSelected), keyEquivalent: "")
+            forceKill.target = self
+            menu.addItem(forceKill)
+
+        case .windowAction(let action):
+            let run = NSMenuItem(title: L("执行：\(action.title)", "Run: \(action.title)"), action: #selector(ctxActivateSelected), keyEquivalent: "")
+            run.target = self
+            menu.addItem(run)
+
+        case .file:
+            let locate = NSMenuItem(title: L("在当前分区定位", "Reveal in Active Workspace"), action: #selector(ctxActivateSelected), keyEquivalent: "")
+            locate.target = self
+            menu.addItem(locate)
+
+            let open = NSMenuItem(title: L("打开", "Open"), action: #selector(ctxOpenFile), keyEquivalent: "")
+            open.target = self
+            menu.addItem(open)
+
+            let copyPath = NSMenuItem(title: L("复制路径 (Copy Path)", "Copy Path"), action: #selector(ctxCopyPath), keyEquivalent: "")
+            copyPath.target = self
+            menu.addItem(copyPath)
+
+            let term = NSMenuItem(title: L("在终端中打开所在目录", "Open Enclosing Folder in Terminal"), action: #selector(ctxOpenTerminal), keyEquivalent: "")
+            term.target = self
+            menu.addItem(term)
+
+            let finder = NSMenuItem(title: L("在访达中显示", "Reveal in Finder"), action: #selector(ctxRevealFinder), keyEquivalent: "")
+            finder.target = self
+            menu.addItem(finder)
         }
-        let items = selectedResults()
-        guard let first = items.first else { return }
-
-        let locate = NSMenuItem(title: L("在当前分区定位", "Reveal in Active Workspace"), action: #selector(ctxLocate), keyEquivalent: "")
-        locate.target = self
-        menu.addItem(locate)
-
-        let open = NSMenuItem(title: L("打开", "Open"), action: #selector(ctxOpen), keyEquivalent: "")
-        open.target = self
-        menu.addItem(open)
-
-        let copyPath = NSMenuItem(title: L("复制路径 (Copy Path)", "Copy Path"), action: #selector(ctxCopyPath), keyEquivalent: "")
-        copyPath.target = self
-        menu.addItem(copyPath)
-
-        let term = NSMenuItem(title: L("在终端中打开所在目录", "Open Enclosing Folder in Terminal"), action: #selector(ctxOpenTerminal), keyEquivalent: "")
-        term.target = self
-        menu.addItem(term)
-
-        let finder = NSMenuItem(title: L("在访达中显示", "Reveal in Finder"), action: #selector(ctxRevealFinder), keyEquivalent: "")
-        finder.target = self
-        menu.addItem(finder)
-
-        _ = first
     }
 
-    @objc private func ctxLocate() {
-        if let row = tableView.selectedRowIndexes.first {
-            openResult(at: row)
-        }
+    @objc private func ctxActivateSelected() {
+        activateItem(at: contextMenuIndex, forceKill: false)
     }
 
-    @objc private func ctxOpen() {
+    @objc private func ctxForceKillSelected() {
+        activateItem(at: contextMenuIndex, forceKill: true)
+    }
+
+    @objc private func ctxRevealAppInFinderX() {
+        guard contextMenuIndex >= 0 && contextMenuIndex < displayItems.count,
+              case .app(let app) = displayItems[contextMenuIndex] else { return }
+        orderOut(nil)
+        onNavigateToURL?(app.url, false)
+    }
+
+    @objc private func ctxCopyPortEndpoint() {
+        guard contextMenuIndex >= 0 && contextMenuIndex < displayItems.count,
+              case .port(let port) = displayItems[contextMenuIndex] else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(port.endpointDisplay, forType: .string)
+        flashStatus(L("已复制：\(port.endpointDisplay)", "Copied: \(port.endpointDisplay)"))
+    }
+
+    @objc private func ctxOpenFile() {
+        guard contextMenuIndex >= 0 && contextMenuIndex < displayItems.count,
+              let file = displayItems[contextMenuIndex].fileItem else { return }
         FileActions.open(
-            selectedResults(),
+            [file],
             navigate: { url in
                 orderOut(nil)
                 onNavigateToURL?(url, true)
@@ -886,17 +2909,20 @@ final class SpotlightSearchPanel: NSPanel,
     }
 
     @objc private func ctxCopyPath() {
-        if let message = FileActions.copyPaths(selectedResults().map(\.url)) { statusLabel.stringValue = message }
+        guard contextMenuIndex >= 0 && contextMenuIndex < displayItems.count,
+              let file = displayItems[contextMenuIndex].fileItem else { return }
+        if let message = FileActions.copyPaths([file.url]) { flashStatus(message) }
     }
 
     @objc private func ctxOpenTerminal() {
-        guard let first = selectedResults().first else { return }
-        FileActions.openTerminal(for: first, fallback: first.url.deletingLastPathComponent())
+        guard contextMenuIndex >= 0 && contextMenuIndex < displayItems.count,
+              let file = displayItems[contextMenuIndex].fileItem else { return }
+        FileActions.openTerminal(for: file, fallback: file.url.deletingLastPathComponent())
     }
 
     @objc private func ctxRevealFinder() {
-        FileActions.revealInFinder(selectedResults().map(\.url))
+        guard contextMenuIndex >= 0 && contextMenuIndex < displayItems.count,
+              let file = displayItems[contextMenuIndex].fileItem else { return }
+        FileActions.revealInFinder([file.url])
     }
-
-
 }

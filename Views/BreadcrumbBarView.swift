@@ -209,7 +209,7 @@ final class BreadcrumbBarView: NSView, NSTextFieldDelegate {
 
         if let vTitle = virtualTitle {
             let label = NSTextField(labelWithString: vTitle)
-            label.font = .systemFont(ofSize: 12, weight: .medium)
+            label.font = .systemFont(ofSize: 12, weight: .semibold)
             label.textColor = primaryColor
             stackView.addArrangedSubview(label)
             return

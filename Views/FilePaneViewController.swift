@@ -105,9 +105,9 @@ final class FileOutlineView: NSOutlineView {
         let zebraColor: NSColor = isDark
             ? NSColor.white.withAlphaComponent(isLiquidGlass ? 0.052 : 0.042)
             : NSColor.black.withAlphaComponent(isLiquidGlass ? 0.032 : 0.040)
-        let horizontalInset: CGFloat = 4
-        let verticalInset: CGFloat = 1
-        let cornerRadius: CGFloat = 6
+        let horizontalInset: CGFloat = 6
+        let verticalInset: CGFloat = 1.5
+        let cornerRadius: CGFloat = 7
 
         let step = rowHeight + intercellSpacing.height
         guard step > 0 else { return }
@@ -180,24 +180,245 @@ final class FileOutlineView: NSOutlineView {
     }
 }
 
-/// Clean 4-sided accent focus border indicating the active workspace pane.
+/// Animated Liquid Glass focus indicator for the active workspace pane.
+/// On activation, a two-layer comet highlight (soft accent trail + bright specular head)
+/// flows smoothly around the rounded border perimeter and dissolves into a calm hairline
+/// border — zero interior tinting, pure edge light.
 private final class PaneFocusBorder: NSView {
+    private let borderLayer = CAShapeLayer()
+    private let trailLayer = CAShapeLayer()
+    private let sweepLayer = CAShapeLayer()
+
+    private var isActive = false
+    private var hasAppliedState = false
+    private var animToken: Int = 0
+
+    private static let restingLineWidth: CGFloat = 1.5
+    private static let cornerRadius: CGFloat = 9.0
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        setupLayers()
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        setupLayers()
+    }
+
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    private func setupLayers() {
+        wantsLayer = true
+        layer?.masksToBounds = true
+
+        // Keep shadow off: a closed shadowPath on a CAShapeLayer fills the entire pane interior.
+        borderLayer.fillColor = nil
+        borderLayer.lineWidth = Self.restingLineWidth
+        borderLayer.lineCap = .round
+        borderLayer.lineJoin = .round
+        borderLayer.opacity = 0
+        borderLayer.shadowOpacity = 0
+        borderLayer.shadowPath = nil
+        layer?.addSublayer(borderLayer)
+
+        trailLayer.fillColor = nil
+        trailLayer.lineWidth = 3.2
+        trailLayer.lineCap = .round
+        trailLayer.lineJoin = .round
+        trailLayer.strokeStart = 0
+        trailLayer.strokeEnd = 0
+        trailLayer.opacity = 0
+        layer?.addSublayer(trailLayer)
+
+        sweepLayer.fillColor = nil
+        sweepLayer.lineWidth = 2.0
+        sweepLayer.lineCap = .round
+        sweepLayer.lineJoin = .round
+        sweepLayer.strokeStart = 0
+        sweepLayer.strokeEnd = 0
+        sweepLayer.opacity = 0
+        layer?.addSublayer(sweepLayer)
+
+        updateColors()
+    }
+
+    override func layout() {
+        super.layout()
+        updateGeometry()
+    }
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
-        needsDisplay = true
+        updateColors()
     }
 
-    override func draw(_ dirtyRect: NSRect) {
-        let lineWidth: CGFloat = 2.0
-        let inset = lineWidth / 2.0
-        let borderRect = bounds.insetBy(dx: inset, dy: inset)
-        guard borderRect.width > 0, borderRect.height > 0 else { return }
-        let path = NSBezierPath(rect: borderRect)
-        path.lineWidth = lineWidth
-        NSColor.controlAccentColor.withAlphaComponent(isDarkAppearance ? 0.90 : 0.85).setStroke()
-        path.stroke()
+    func setActive(_ active: Bool, animated: Bool) {
+        let changed = (isActive != active) || !hasAppliedState
+        let wasActive = isActive
+        isActive = active
+        hasAppliedState = true
+        guard changed else { return }
+
+        updateColors()
+        updateGeometry()
+
+        animToken += 1
+        let token = animToken
+        let shouldAnimate = animated && !FinderMotion.shouldReduceMotion
+
+        borderLayer.removeAllAnimations()
+        trailLayer.removeAllAnimations()
+        sweepLayer.removeAllAnimations()
+
+        if active {
+            isHidden = false
+            if shouldAnimate && !wasActive {
+                playActivationAnimation()
+            } else {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                borderLayer.opacity = restingBorderOpacity
+                borderLayer.lineWidth = Self.restingLineWidth
+                trailLayer.opacity = 0
+                sweepLayer.opacity = 0
+                CATransaction.commit()
+            }
+        } else {
+            if shouldAnimate {
+                CATransaction.begin()
+                CATransaction.setAnimationDuration(0.20)
+                CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(controlPoints: 0.25, 0.1, 0.25, 1.0))
+                CATransaction.setCompletionBlock { [weak self] in
+                    guard let self, self.animToken == token, !self.isActive else { return }
+                    self.isHidden = true
+                }
+                borderLayer.opacity = 0
+                trailLayer.opacity = 0
+                sweepLayer.opacity = 0
+                CATransaction.commit()
+            } else {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                borderLayer.opacity = 0
+                trailLayer.opacity = 0
+                sweepLayer.opacity = 0
+                CATransaction.commit()
+                isHidden = true
+            }
+        }
+    }
+
+    private var restingBorderOpacity: Float { isDarkAppearance ? 0.66 : 0.60 }
+
+    private func playActivationAnimation() {
+        let smoothFlow = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+        let flowDuration: CFTimeInterval = 0.78
+
+        // 1. Calm resting hairline border fades in gently underneath the flowing highlight.
+        let borderOpacity = CABasicAnimation(keyPath: "opacity")
+        borderOpacity.fromValue = 0.0
+        borderOpacity.toValue = restingBorderOpacity
+        borderOpacity.duration = 0.32
+        borderOpacity.timingFunction = smoothFlow
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        borderLayer.opacity = restingBorderOpacity
+        borderLayer.lineWidth = Self.restingLineWidth
+        CATransaction.commit()
+        borderLayer.add(borderOpacity, forKey: "focusOpacity")
+
+        // 2. Soft accent trail glides smoothly around the entire rounded border.
+        let trailStart = CAKeyframeAnimation(keyPath: "strokeStart")
+        trailStart.values = [0.0, 0.0, 0.56, 1.0]
+        trailStart.keyTimes = [0.0, 0.26, 0.76, 1.0]
+        trailStart.duration = flowDuration
+        trailStart.timingFunction = smoothFlow
+
+        let trailEnd = CAKeyframeAnimation(keyPath: "strokeEnd")
+        trailEnd.values = [0.0, 0.34, 0.92, 1.0]
+        trailEnd.keyTimes = [0.0, 0.26, 0.76, 1.0]
+        trailEnd.duration = flowDuration
+        trailEnd.timingFunction = smoothFlow
+
+        let trailFade = CAKeyframeAnimation(keyPath: "opacity")
+        trailFade.values = [0.0, 0.58, 0.42, 0.0]
+        trailFade.keyTimes = [0.0, 0.14, 0.78, 1.0]
+        trailFade.duration = flowDuration
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        trailLayer.strokeStart = 0
+        trailLayer.strokeEnd = 0
+        trailLayer.opacity = 0
+        CATransaction.commit()
+        trailLayer.add(trailStart, forKey: "trailStart")
+        trailLayer.add(trailEnd, forKey: "trailEnd")
+        trailLayer.add(trailFade, forKey: "trailFade")
+
+        // 3. Crisp specular highlight head rides the leading edge of the flowing trail.
+        let headStart = CAKeyframeAnimation(keyPath: "strokeStart")
+        headStart.values = [0.0, 0.16, 0.76, 1.0]
+        headStart.keyTimes = [0.0, 0.26, 0.76, 1.0]
+        headStart.duration = flowDuration
+        headStart.timingFunction = smoothFlow
+
+        let headEnd = CAKeyframeAnimation(keyPath: "strokeEnd")
+        headEnd.values = [0.0, 0.34, 0.94, 1.0]
+        headEnd.keyTimes = [0.0, 0.26, 0.76, 1.0]
+        headEnd.duration = flowDuration
+        headEnd.timingFunction = smoothFlow
+
+        let headFade = CAKeyframeAnimation(keyPath: "opacity")
+        headFade.values = [0.0, 1.0, 0.82, 0.0]
+        headFade.keyTimes = [0.0, 0.14, 0.78, 1.0]
+        headFade.duration = flowDuration
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        sweepLayer.strokeStart = 0
+        sweepLayer.strokeEnd = 0
+        sweepLayer.opacity = 0
+        CATransaction.commit()
+        sweepLayer.add(headStart, forKey: "sweepStart")
+        sweepLayer.add(headEnd, forKey: "sweepEnd")
+        sweepLayer.add(headFade, forKey: "sweepFade")
+    }
+
+    private func updateGeometry() {
+        guard bounds.width > 4, bounds.height > 4 else { return }
+        let inset = Self.restingLineWidth * 0.5 + 0.5
+        let rect = bounds.insetBy(dx: inset, dy: inset)
+        let r = min(Self.cornerRadius, min(rect.width, rect.height) * 0.5)
+        let path = CGPath(roundedRect: rect, cornerWidth: r, cornerHeight: r, transform: nil)
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        borderLayer.frame = bounds
+        borderLayer.path = path
+
+        trailLayer.frame = bounds
+        trailLayer.path = path
+
+        sweepLayer.frame = bounds
+        sweepLayer.path = path
+        CATransaction.commit()
+    }
+
+    private func updateColors() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let isDark = isDarkAppearance
+            let accent = NSColor.controlAccentColor
+            let specular = accent.blended(withFraction: isDark ? 0.62 : 0.50, of: .white) ?? .white
+
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            borderLayer.strokeColor = accent.withAlphaComponent(isDark ? 0.86 : 0.82).cgColor
+            trailLayer.strokeColor = accent.withAlphaComponent(isDark ? 0.78 : 0.68).cgColor
+            sweepLayer.strokeColor = specular.cgColor
+            CATransaction.commit()
+        }
     }
 }
 
@@ -247,7 +468,7 @@ final class FilePaneViewController: NSViewController,
         (.size, 75, 55),
         (.kind, 95, 65)
     ]
-    private static let tableSpacing = NSSize(width: 6, height: 2)
+    private static let tableSpacing = NSSize(width: 10, height: 2)
 
     static var preferredListWidth: CGFloat {
         columns.reduce(0) { $0 + $1.width + tableSpacing.width }
@@ -320,7 +541,10 @@ final class FilePaneViewController: NSViewController,
     }
 
     // UI Components
-    private let navBar = NSBox()
+    private static let floatingTopInset: CGFloat = 42
+    private static let floatingBottomInset: CGFloat = 38
+
+    private let navPill = FloatingGlassPillView(cornerRadius: 15, enablesRimGlint: true)
     private let focusBorder = PaneFocusBorder()
     private let backButton = NSButton()
     private let forwardButton = NSButton()
@@ -330,17 +554,33 @@ final class FilePaneViewController: NSViewController,
     private let browsingButton = NSButton()
     private let spaceButton = NSButton()
     private let filterField = FinderSearchField(style: .inline)
-    private let navSeparator = SoftSeparatorView(axis: .horizontal)
 
     private let scrollView = NSScrollView()
     private let scrollEdgeMask = CAGradientLayer()
     private let outlineView = FileOutlineView()
 
-    private let statusSeparator = SoftSeparatorView(axis: .horizontal)
-    private let statusBar = NSView()
+    private let statusPill = FloatingGlassPillView(cornerRadius: 13, enablesRimGlint: false)
     private let hiddenToggleButton = NSButton()
     private let statusLabel = NSTextField(labelWithString: "")
     private let chooseFolderButton = NSButton()
+
+    // Floating multi-select Liquid Glass action island
+    private let selectionActionPill = GlassSurfaceView(role: .floatingPill, cornerRadius: 16, enablesRimGlint: true, allowsNonKeyGlint: true)
+    private let selectionCountLabel = NSTextField(labelWithString: "")
+    private let selectionShelfButton = NSButton()
+    private let selectionRenameButton = NSButton()
+    private let selectionCompressButton = NSButton()
+    private let selectionCompareButton = NSButton()
+    private let selectionTrashButton = NSButton()
+    private let selectionClearButton = NSButton()
+    private var isSelectionPillVisible = false
+
+    // Floating cross-pane drag intent badge
+    private let dragIntentPill = GlassSurfaceView(role: .floatingPill, cornerRadius: 13, enablesRimGlint: false, allowsNonKeyGlint: true)
+    private let dragIntentIcon = NSImageView()
+    private let dragIntentLabel = NSTextField(labelWithString: "")
+    private var dragIntentHideWorkItem: DispatchWorkItem?
+    private var lastDragIntentKey: String = ""
 
     private let initialSelection: [URL]
 
@@ -406,9 +646,8 @@ final class FilePaneViewController: NSViewController,
     // MARK: - UI Setup
 
     private func setupLayout() {
-        navBar.boxType = .custom
-        navBar.borderWidth = 0
-        navBar.translatesAutoresizingMaskIntoConstraints = false
+        navPill.translatesAutoresizingMaskIntoConstraints = false
+        statusPill.translatesAutoresizingMaskIntoConstraints = false
         focusBorder.translatesAutoresizingMaskIntoConstraints = false
         focusBorder.setAccessibilityElement(false)
         configureIconButton(backButton, symbol: "chevron.left", tooltip: L("后退 (⌘[)", "Back (⌘[)"), action: #selector(goBack))
@@ -431,15 +670,14 @@ final class FilePaneViewController: NSViewController,
         filterField.delegate = self
         filterField.isHidden = true
 
-        navBar.addSubview(backButton)
-        navBar.addSubview(forwardButton)
-        navBar.addSubview(breadcrumbBar)
-        navBar.addSubview(filterField)
-        navBar.addSubview(filterToggleButton)
-        navBar.addSubview(browsingButton)
-        navBar.addSubview(moreButton)
-
-        navSeparator.translatesAutoresizingMaskIntoConstraints = false
+        let navContent = navPill.contentContainer
+        navContent.addSubview(backButton)
+        navContent.addSubview(forwardButton)
+        navContent.addSubview(breadcrumbBar)
+        navContent.addSubview(filterField)
+        navContent.addSubview(filterToggleButton)
+        navContent.addSubview(browsingButton)
+        navContent.addSubview(moreButton)
 
         scrollView.documentView = outlineView
         scrollView.drawsBackground = false
@@ -447,6 +685,9 @@ final class FilePaneViewController: NSViewController,
         scrollView.hasHorizontalScroller = true
         scrollView.autohidesScrollers = true
         scrollView.borderType = .noBorder
+        scrollView.automaticallyAdjustsContentInsets = false
+        scrollView.contentInsets = NSEdgeInsets(top: Self.floatingTopInset, left: 0, bottom: Self.floatingBottomInset, right: 0)
+        scrollView.scrollerInsets = NSEdgeInsets(top: Self.floatingTopInset, left: 0, bottom: Self.floatingBottomInset, right: 0)
         scrollView.translatesAutoresizingMaskIntoConstraints = false
         scrollView.contentView.wantsLayer = true
         scrollView.contentView.postsBoundsChangedNotifications = true
@@ -463,9 +704,6 @@ final class FilePaneViewController: NSViewController,
             object: scrollView.contentView
         )
 
-        statusSeparator.translatesAutoresizingMaskIntoConstraints = false
-
-        statusBar.translatesAutoresizingMaskIntoConstraints = false
         configureIconButton(hiddenToggleButton, symbol: "eye.slash", tooltip: L("显示/隐藏隐藏文件 (⌘⇧.)", "Show/Hide Hidden Files (⌘⇧.)"), action: #selector(toggleHiddenButtonClicked))
 
         statusLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
@@ -493,96 +731,318 @@ final class FilePaneViewController: NSViewController,
         statusContent.alignment = .centerY
         statusContent.translatesAutoresizingMaskIntoConstraints = false
 
-        statusBar.addSubview(hiddenToggleButton)
-        statusBar.addSubview(statusContent)
+        let statusContainer = statusPill.contentContainer
+        statusContainer.addSubview(hiddenToggleButton)
+        statusContainer.addSubview(statusContent)
 
-        navBar.boxType = .custom
-        navBar.borderWidth = 0
-        navBar.cornerRadius = 0
-        navBar.wantsLayer = true
+        setupSelectionActionPill()
+        setupDragIntentPill()
 
-        statusBar.wantsLayer = true
-
-        navSeparator.isHidden = false
-        statusSeparator.isHidden = false
-
-        view.addSubview(navBar)
-        view.addSubview(navSeparator)
+        // Full-bleed scrollView sits beneath the floating Liquid Glass pills so items glide and refract underneath.
         view.addSubview(scrollView)
-        view.addSubview(statusSeparator)
-        view.addSubview(statusBar)
+        view.addSubview(navPill)
+        view.addSubview(dragIntentPill)
+        view.addSubview(selectionActionPill)
+        view.addSubview(statusPill)
         view.addSubview(focusBorder)
 
         NSLayoutConstraint.activate([
-            navBar.topAnchor.constraint(equalTo: view.topAnchor),
-            navBar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            navBar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            navBar.heightAnchor.constraint(equalToConstant: 30),
+            scrollView.topAnchor.constraint(equalTo: view.topAnchor),
+            scrollView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            scrollView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            scrollView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+
+            navPill.topAnchor.constraint(equalTo: view.topAnchor, constant: 6),
+            navPill.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 8),
+            navPill.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -8),
+            navPill.heightAnchor.constraint(equalToConstant: 30),
 
             focusBorder.topAnchor.constraint(equalTo: view.topAnchor),
             focusBorder.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             focusBorder.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             focusBorder.bottomAnchor.constraint(equalTo: view.bottomAnchor),
 
-            backButton.leadingAnchor.constraint(equalTo: navBar.leadingAnchor, constant: 8),
-            backButton.centerYAnchor.constraint(equalTo: navBar.centerYAnchor),
+            backButton.leadingAnchor.constraint(equalTo: navContent.leadingAnchor, constant: 10),
+            backButton.centerYAnchor.constraint(equalTo: navContent.centerYAnchor),
             backButton.widthAnchor.constraint(equalToConstant: 20),
 
             forwardButton.leadingAnchor.constraint(equalTo: backButton.trailingAnchor, constant: 2),
-            forwardButton.centerYAnchor.constraint(equalTo: navBar.centerYAnchor),
+            forwardButton.centerYAnchor.constraint(equalTo: navContent.centerYAnchor),
             forwardButton.widthAnchor.constraint(equalToConstant: 20),
 
-            moreButton.trailingAnchor.constraint(equalTo: navBar.trailingAnchor, constant: -8),
-            moreButton.centerYAnchor.constraint(equalTo: navBar.centerYAnchor),
+            moreButton.trailingAnchor.constraint(equalTo: navContent.trailingAnchor, constant: -10),
+            moreButton.centerYAnchor.constraint(equalTo: navContent.centerYAnchor),
             moreButton.widthAnchor.constraint(equalToConstant: 20),
 
             browsingButton.trailingAnchor.constraint(equalTo: moreButton.leadingAnchor, constant: -4),
-            browsingButton.centerYAnchor.constraint(equalTo: navBar.centerYAnchor),
+            browsingButton.centerYAnchor.constraint(equalTo: navContent.centerYAnchor),
             browsingButton.widthAnchor.constraint(equalToConstant: 20),
 
             filterToggleButton.trailingAnchor.constraint(equalTo: browsingButton.leadingAnchor, constant: -4),
-            filterToggleButton.centerYAnchor.constraint(equalTo: navBar.centerYAnchor),
+            filterToggleButton.centerYAnchor.constraint(equalTo: navContent.centerYAnchor),
             filterToggleButton.widthAnchor.constraint(equalToConstant: 20),
 
             filterField.leadingAnchor.constraint(equalTo: breadcrumbBar.leadingAnchor),
             filterField.trailingAnchor.constraint(equalTo: breadcrumbBar.trailingAnchor),
-            filterField.centerYAnchor.constraint(equalTo: navBar.centerYAnchor),
+            filterField.centerYAnchor.constraint(equalTo: navContent.centerYAnchor),
 
             breadcrumbBar.leadingAnchor.constraint(equalTo: forwardButton.trailingAnchor, constant: 6),
             breadcrumbBar.trailingAnchor.constraint(equalTo: filterToggleButton.leadingAnchor, constant: -6),
-            breadcrumbBar.topAnchor.constraint(equalTo: navBar.topAnchor, constant: 2),
-            breadcrumbBar.bottomAnchor.constraint(equalTo: navBar.bottomAnchor, constant: -2),
+            breadcrumbBar.topAnchor.constraint(equalTo: navContent.topAnchor, constant: 2),
+            breadcrumbBar.bottomAnchor.constraint(equalTo: navContent.bottomAnchor, constant: -2),
 
-            navSeparator.topAnchor.constraint(equalTo: navBar.bottomAnchor),
-            navSeparator.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            navSeparator.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            navSeparator.heightAnchor.constraint(equalToConstant: 1),
+            statusPill.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 8),
+            statusPill.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -8),
+            statusPill.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -6),
+            statusPill.heightAnchor.constraint(equalToConstant: 26),
 
-            scrollView.topAnchor.constraint(equalTo: navSeparator.bottomAnchor),
-            scrollView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            scrollView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            scrollView.bottomAnchor.constraint(equalTo: statusSeparator.topAnchor),
-
-            statusSeparator.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            statusSeparator.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            statusSeparator.bottomAnchor.constraint(equalTo: statusBar.topAnchor),
-            statusSeparator.heightAnchor.constraint(equalToConstant: 1),
-
-            statusBar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            statusBar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            statusBar.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-            statusBar.heightAnchor.constraint(equalToConstant: 24),
-
-            hiddenToggleButton.leadingAnchor.constraint(equalTo: statusBar.leadingAnchor, constant: 8),
-            hiddenToggleButton.centerYAnchor.constraint(equalTo: statusBar.centerYAnchor),
+            hiddenToggleButton.leadingAnchor.constraint(equalTo: statusContainer.leadingAnchor, constant: 10),
+            hiddenToggleButton.centerYAnchor.constraint(equalTo: statusContainer.centerYAnchor),
             hiddenToggleButton.widthAnchor.constraint(equalToConstant: 20),
 
             statusContent.leadingAnchor.constraint(equalTo: hiddenToggleButton.trailingAnchor, constant: 8),
-            statusContent.trailingAnchor.constraint(equalTo: statusBar.trailingAnchor, constant: -10),
-            statusContent.centerYAnchor.constraint(equalTo: statusBar.centerYAnchor)
+            statusContent.trailingAnchor.constraint(equalTo: statusContainer.trailingAnchor, constant: -12),
+            statusContent.centerYAnchor.constraint(equalTo: statusContainer.centerYAnchor),
+
+            selectionActionPill.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            selectionActionPill.bottomAnchor.constraint(equalTo: statusPill.topAnchor, constant: -8),
+            selectionActionPill.heightAnchor.constraint(equalToConstant: 32),
+            selectionActionPill.leadingAnchor.constraint(greaterThanOrEqualTo: view.leadingAnchor, constant: 12),
+            selectionActionPill.trailingAnchor.constraint(lessThanOrEqualTo: view.trailingAnchor, constant: -12),
+
+            dragIntentPill.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            dragIntentPill.topAnchor.constraint(equalTo: navPill.bottomAnchor, constant: 8),
+            dragIntentPill.heightAnchor.constraint(equalToConstant: 26)
         ])
 
         updateActiveAppearance()
+    }
+
+    private func setupSelectionActionPill() {
+        selectionActionPill.translatesAutoresizingMaskIntoConstraints = false
+        selectionActionPill.isHidden = true
+        selectionActionPill.alphaValue = 0
+
+        selectionCountLabel.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .semibold)
+        selectionCountLabel.textColor = .labelColor
+        selectionCountLabel.lineBreakMode = .byTruncatingTail
+        selectionCountLabel.setContentHuggingPriority(.required, for: .horizontal)
+
+        configureSelectionPillButton(selectionShelfButton, symbol: "tray.and.arrow.down.fill", tooltip: L("飞入文件暂存架", "Fly to File Shelf"), tint: .controlAccentColor, action: #selector(selectionPillFlyToShelf))
+        configureSelectionPillButton(selectionRenameButton, symbol: "pencil.line", tooltip: L("批量重命名", "Batch Rename"), tint: .labelColor, action: #selector(selectionPillBatchRename))
+        configureSelectionPillButton(selectionCompressButton, symbol: "archivebox", tooltip: L("压缩选中项", "Compress Selected"), tint: .labelColor, action: #selector(selectionPillCompress))
+        configureSelectionPillButton(selectionCompareButton, symbol: "square.split.2x1", tooltip: L("对比两个文件", "Compare 2 Files"), tint: .labelColor, action: #selector(selectionPillCompare))
+        configureSelectionPillButton(selectionTrashButton, symbol: "trash", tooltip: L("移到废纸篓", "Move to Trash"), tint: .systemRed, action: #selector(selectionPillTrash))
+        configureSelectionPillButton(selectionClearButton, symbol: "xmark", tooltip: L("取消选择", "Clear Selection"), tint: .secondaryLabelColor, action: #selector(selectionPillClear))
+
+        let sep = SoftSeparatorView(axis: .vertical)
+        sep.translatesAutoresizingMaskIntoConstraints = false
+        sep.widthAnchor.constraint(equalToConstant: 1).isActive = true
+        sep.heightAnchor.constraint(equalToConstant: 14).isActive = true
+
+        let row = NSStackView(views: [
+            selectionCountLabel, sep,
+            selectionShelfButton, selectionRenameButton, selectionCompressButton,
+            selectionCompareButton, selectionTrashButton, selectionClearButton
+        ])
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 6
+        row.detachesHiddenViews = true
+        row.translatesAutoresizingMaskIntoConstraints = false
+        selectionActionPill.contentContainer.addSubview(row)
+
+        NSLayoutConstraint.activate([
+            row.leadingAnchor.constraint(equalTo: selectionActionPill.contentContainer.leadingAnchor, constant: 12),
+            row.trailingAnchor.constraint(equalTo: selectionActionPill.contentContainer.trailingAnchor, constant: -10),
+            row.centerYAnchor.constraint(equalTo: selectionActionPill.contentContainer.centerYAnchor)
+        ])
+    }
+
+    private func configureSelectionPillButton(_ button: NSButton, symbol: String, tooltip: String, tint: NSColor, action: Selector) {
+        let cfg = NSImage.SymbolConfiguration(pointSize: 12, weight: .semibold)
+        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: tooltip)?.withSymbolConfiguration(cfg)
+        button.imagePosition = .imageOnly
+        button.bezelStyle = .inline
+        button.isBordered = false
+        button.contentTintColor = tint
+        button.toolTip = tooltip
+        button.target = self
+        button.action = action
+        button.translatesAutoresizingMaskIntoConstraints = false
+        button.widthAnchor.constraint(equalToConstant: 24).isActive = true
+        button.heightAnchor.constraint(equalToConstant: 24).isActive = true
+    }
+
+    private func setupDragIntentPill() {
+        dragIntentPill.translatesAutoresizingMaskIntoConstraints = false
+        dragIntentPill.isHidden = true
+        dragIntentPill.alphaValue = 0
+
+        dragIntentIcon.translatesAutoresizingMaskIntoConstraints = false
+        dragIntentLabel.font = .systemFont(ofSize: 11.5, weight: .semibold)
+        dragIntentLabel.textColor = .labelColor
+        dragIntentLabel.lineBreakMode = .byTruncatingMiddle
+
+        let row = NSStackView(views: [dragIntentIcon, dragIntentLabel])
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 5
+        row.translatesAutoresizingMaskIntoConstraints = false
+        dragIntentPill.contentContainer.addSubview(row)
+
+        NSLayoutConstraint.activate([
+            dragIntentIcon.widthAnchor.constraint(equalToConstant: 14),
+            dragIntentIcon.heightAnchor.constraint(equalToConstant: 14),
+            row.leadingAnchor.constraint(equalTo: dragIntentPill.contentContainer.leadingAnchor, constant: 10),
+            row.trailingAnchor.constraint(equalTo: dragIntentPill.contentContainer.trailingAnchor, constant: -11),
+            row.centerYAnchor.constraint(equalTo: dragIntentPill.contentContainer.centerYAnchor)
+        ])
+    }
+
+    private func updateSelectionActionPill(selected: [FileItem], selectedSize: Int64) {
+        let shouldShow = selected.count >= 2 && browsingMode != .space
+        if shouldShow {
+            let sizeText = selectedSize > 0 ? " · " + FileItem.formattedSize(selectedSize) : ""
+            selectionCountLabel.stringValue = L("已选 \(selected.count) 项\(sizeText)", "\(selected.count) selected\(sizeText)")
+            let canCompare = selected.count == 2 && selected.allSatisfy { !$0.isNavigableFolder }
+            selectionCompareButton.isHidden = !canCompare
+        }
+        guard shouldShow != isSelectionPillVisible else { return }
+        isSelectionPillVisible = shouldShow
+        if shouldShow {
+            selectionActionPill.applyCurrentSettings()
+            selectionActionPill.isHidden = false
+            if FinderMotion.shouldReduceMotion {
+                selectionActionPill.alphaValue = 1
+            } else {
+                selectionActionPill.alphaValue = 0
+                FinderMotion.presentPanelSpring(selectionActionPill, scaleFrom: 0.90, yOffset: -8)
+                NSAnimationContext.runAnimationGroup { ctx in
+                    ctx.duration = 0.16
+                    selectionActionPill.animator().alphaValue = 1
+                }
+            }
+        } else {
+            if FinderMotion.shouldReduceMotion {
+                selectionActionPill.alphaValue = 0
+                selectionActionPill.isHidden = true
+            } else {
+                NSAnimationContext.runAnimationGroup({ ctx in
+                    ctx.duration = 0.14
+                    selectionActionPill.animator().alphaValue = 0
+                }, completionHandler: { [weak self] in
+                    Task { @MainActor [weak self] in
+                        guard let self, !self.isSelectionPillVisible else { return }
+                        self.selectionActionPill.isHidden = true
+                    }
+                })
+            }
+        }
+    }
+
+    @objc private func selectionPillFlyToShelf() {
+        let items = selectedFileItems()
+        guard !items.isEmpty else { return }
+        FinderHaptics.tap()
+        let urls = items.map(\.url)
+        if let win = view.window {
+            let pillInWin = selectionActionPill.convert(selectionActionPill.bounds, to: nil)
+            let screenRect = win.convertToScreen(pillInWin)
+            ShelfCaptureOverlayController.shared.flyToShelf(urls: urls, from: NSPoint(x: screenRect.midX, y: screenRect.midY))
+        } else {
+            FileShelfController.shared.addAndShow(urls: urls)
+        }
+    }
+
+    @objc private func selectionPillBatchRename() {
+        let items = selectedFileItems()
+        guard items.count > 1 else { return }
+        FinderHaptics.tap()
+        batchRenameItems(items)
+    }
+
+    @objc private func selectionPillCompress() {
+        let items = selectedFileItems()
+        guard !items.isEmpty else { return }
+        FinderHaptics.tap()
+        compressItems(items, immediately: false)
+    }
+
+    @objc private func selectionPillCompare() {
+        let items = selectedFileItems()
+        guard items.count == 2 else { return }
+        FinderHaptics.tap()
+        FileDiffWindowController.present(leftURL: items[0].url, rightURL: items[1].url)
+    }
+
+    @objc private func selectionPillTrash() {
+        let items = selectedFileItems()
+        guard !items.isEmpty else { return }
+        FinderHaptics.tap()
+        moveToTrashItems(items)
+    }
+
+    @objc private func selectionPillClear() {
+        FinderHaptics.tap()
+        outlineView.deselectAll(nil)
+        thumbnails?.select([], scrollToSelection: false)
+        updateStatusBar()
+    }
+
+    private func showDragIntent(operation: NSDragOperation, targetURL: URL) {
+        dragIntentHideWorkItem?.cancel()
+        guard !operation.isEmpty else {
+            hideDragIntent()
+            return
+        }
+        let isCopy = operation == .copy
+        let folderName = targetURL.lastPathComponent.isEmpty ? targetURL.path : targetURL.lastPathComponent
+        let key = "\(isCopy ? "copy" : "move")|\(targetURL.path)"
+        if key != lastDragIntentKey {
+            if !lastDragIntentKey.isEmpty {
+                FinderHaptics.levelChange()
+            }
+            lastDragIntentKey = key
+            let symbol = isCopy ? "plus.circle.fill" : "arrow.down.circle.fill"
+            let tint: NSColor = isCopy ? .systemGreen : .controlAccentColor
+            let cfg = NSImage.SymbolConfiguration(pointSize: 12, weight: .semibold)
+            dragIntentIcon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
+            dragIntentIcon.contentTintColor = tint
+            dragIntentLabel.stringValue = isCopy
+                ? L("复制到「\(folderName)」", "Copy to “\(folderName)”")
+                : L("移动到「\(folderName)」", "Move to “\(folderName)”")
+            dragIntentPill.setSoftAccentTint(true, color: tint, animated: !dragIntentPill.isHidden)
+        }
+        if dragIntentPill.isHidden {
+            dragIntentPill.applyCurrentSettings()
+            dragIntentPill.isHidden = false
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.14
+                dragIntentPill.animator().alphaValue = 1
+            }
+        }
+        let work = DispatchWorkItem { [weak self] in
+            self?.hideDragIntent()
+        }
+        dragIntentHideWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.55, execute: work)
+    }
+
+    private func hideDragIntent() {
+        dragIntentHideWorkItem?.cancel()
+        dragIntentHideWorkItem = nil
+        lastDragIntentKey = ""
+        guard !dragIntentPill.isHidden else { return }
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = 0.12
+            dragIntentPill.animator().alphaValue = 0
+        }, completionHandler: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.lastDragIntentKey.isEmpty else { return }
+                self.dragIntentPill.isHidden = true
+            }
+        })
     }
 
     private func configureIconButton(_ button: NSButton, symbol: String, tooltip: String, action: Selector) {
@@ -728,28 +1188,20 @@ final class FilePaneViewController: NSViewController,
     }
 
     private func updateActiveAppearance() {
-        let isDark = view.isDarkAppearance
+        let isMultiPane = showsFocusBorder
+        let activeMulti = isActivePane && isMultiPane
+        let animated = view.window != nil
 
-        if isActivePane && showsFocusBorder {
-            navBar.fillColor = isDark
-                ? NSColor.white.withAlphaComponent(0.055)
-                : NSColor.black.withAlphaComponent(0.03)
-        } else {
-            navBar.fillColor = isDark
-                ? NSColor.white.withAlphaComponent(0.02)
-                : NSColor.black.withAlphaComponent(0.015)
-        }
-        statusBar.layer?.backgroundColor = (isDark
-            ? NSColor.white.withAlphaComponent(0.025)
-            : NSColor.black.withAlphaComponent(0.02)).cgColor
+        navPill.setSoftAccentTint(activeMulti, animated: animated)
+        statusPill.setSoftAccentTint(false, animated: false)
 
-        focusBorder.isHidden = !isActivePane || !showsFocusBorder
-        focusBorder.needsDisplay = true
-        navBar.alphaValue = 1.0
+        focusBorder.setActive(activeMulti, animated: animated)
         scrollView.alphaValue = 1.0
         thumbnails?.alphaValue = 1.0
-        statusBar.alphaValue = 1.0
-        breadcrumbBar.setActive(isActivePane)
+        navPill.alphaValue = 1.0
+        statusPill.alphaValue = 1.0
+
+        breadcrumbBar.setActive(true)
     }
 
     @objc private func scrollClipBoundsDidChange() {
@@ -777,21 +1229,22 @@ final class FilePaneViewController: NSViewController,
 
     @objc private func showBrowsingMenu(_ sender: NSButton) {
         onActivate?(self)
-        let menu = NSMenu()
-        menu.autoenablesItems = false
-        for (index, mode) in BrowsingMode.allCases.enumerated() {
-            let item = NSMenuItem(title: mode.title, action: #selector(chooseBrowsingMode(_:)), keyEquivalent: "")
-            item.image = NSImage(systemSymbolName: mode.symbol, accessibilityDescription: nil)
-            item.target = self
-            item.tag = index
-            item.state = browsingMode == mode ? .on : .off
-            if mode == .space {
-                if case .directory = paneMode { item.isEnabled = true }
-                else { item.isEnabled = false }
+        let isDirectoryMode: Bool = {
+            if case .directory = paneMode { return true }
+            return false
+        }()
+        let items: [GlassMorphMenuItem] = BrowsingMode.allCases.map { mode in
+            let enabled = (mode == .space) ? isDirectoryMode : true
+            return .action(
+                title: mode.title,
+                symbol: mode.symbol,
+                isSelected: browsingMode == mode,
+                isEnabled: enabled
+            ) { [weak self] in
+                self?.setBrowsingMode(mode)
             }
-            menu.addItem(item)
         }
-        menu.popUp(positioning: nil, at: CGPoint(x: 0, y: sender.bounds.height + 2), in: sender)
+        GlassMorphMenu.present(items: items, from: sender, preferredWidth: 168, alignment: .trailing)
     }
 
     @objc private func chooseBrowsingMode(_ sender: NSMenuItem) {
@@ -863,12 +1316,17 @@ final class FilePaneViewController: NSViewController,
 
     private func attachBrowser(_ browser: NSView) {
         browser.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(browser, positioned: .below, relativeTo: focusBorder)
+        if let sv = browser as? NSScrollView {
+            sv.automaticallyAdjustsContentInsets = false
+            sv.contentInsets = NSEdgeInsets(top: Self.floatingTopInset, left: 0, bottom: Self.floatingBottomInset, right: 0)
+            sv.scrollerInsets = NSEdgeInsets(top: Self.floatingTopInset, left: 0, bottom: Self.floatingBottomInset, right: 0)
+        }
+        view.addSubview(browser, positioned: .below, relativeTo: navPill)
         NSLayoutConstraint.activate([
-            browser.topAnchor.constraint(equalTo: navSeparator.bottomAnchor),
+            browser.topAnchor.constraint(equalTo: view.topAnchor),
             browser.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             browser.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            browser.bottomAnchor.constraint(equalTo: statusSeparator.topAnchor)
+            browser.bottomAnchor.constraint(equalTo: view.bottomAnchor)
         ])
     }
 
@@ -1256,20 +1714,21 @@ final class FilePaneViewController: NSViewController,
         let selected = selectedFileItems()
         let freeSpace = FileOperations.availableDiskSpaceString(for: currentDirectory)
 
+        var totalSelectedSize: Int64 = 0
         if selected.isEmpty {
             statusLabel.stringValue = L("\(total) 个项目，\(freeSpace)", "\(total) items, \(freeSpace)")
         } else {
-            let selectedSize = selected.compactMap { item in
+            totalSelectedSize = selected.compactMap { item in
                 item.fileSize ?? FolderSizeCalculator.shared.cachedSize(for: item.url, modifiedAt: item.modificationDate)
             }.reduce(0, +)
-            let sizePart = selectedSize > 0 ? " " + FileItem.formattedSize(selectedSize) : ""
+            let sizePart = totalSelectedSize > 0 ? " " + FileItem.formattedSize(totalSelectedSize) : ""
             statusLabel.stringValue = L(
                 "选择了 \(selected.count) 项\(sizePart) (共 \(total) 项)，\(freeSpace)",
                 "\(selected.count) selected\(sizePart) (of \(total)), \(freeSpace)"
             )
         }
         statusLabel.textColor = .secondaryLabelColor
-
+        updateSelectionActionPill(selected: selected, selectedSize: totalSelectedSize)
     }
 
     private func showStatusToast(_ message: String) {
@@ -1675,16 +2134,38 @@ final class FilePaneViewController: NSViewController,
 
     func cutItems(_ items: [FileItem]) {
         FileClipboard.shared.cut(urls: items.map { $0.url })
-        showStatusToast(L("已剪切 \(items.count) 项", "Cut \(items.count) item(s)"))
+        let msg = L("已剪切 \(items.count) 项", "Cut \(items.count) item(s)")
+        showStatusToast(msg)
+        DynamicIslandHUD.shared.showStatus(
+            symbol: "scissors",
+            title: L("已剪切", "Cut"),
+            detail: items.count == 1 ? items[0].name : L("共 \(items.count) 项", "\(items.count) items"),
+            accentColor: .systemOrange
+        )
     }
 
     func copyItems(_ items: [FileItem]) {
         FileClipboard.shared.copy(urls: items.map { $0.url })
-        showStatusToast(L("已复制 \(items.count) 项", "Copied \(items.count) item(s)"))
+        let msg = L("已复制 \(items.count) 项", "Copied \(items.count) item(s)")
+        showStatusToast(msg)
+        DynamicIslandHUD.shared.showStatus(
+            symbol: "doc.on.doc.fill",
+            title: L("已复制", "Copied"),
+            detail: items.count == 1 ? items[0].name : L("共 \(items.count) 项", "\(items.count) items"),
+            accentColor: .systemGreen
+        )
     }
 
     func copyPaths(_ urls: [URL], namesOnly: Bool) {
-        if let message = FileActions.copyPaths(urls, namesOnly: namesOnly) { showStatusToast(message) }
+        if let message = FileActions.copyPaths(urls, namesOnly: namesOnly) {
+            showStatusToast(message)
+            DynamicIslandHUD.shared.showStatus(
+                symbol: "link",
+                title: namesOnly ? L("已复制名称", "Copied Name") : L("已复制路径", "Copied Path"),
+                detail: urls.count == 1 ? urls[0].lastPathComponent : L("共 \(urls.count) 项", "\(urls.count) items"),
+                accentColor: .systemGreen
+            )
+        }
     }
 
     func pasteMoveIntoDirectory(_ directory: URL) {
@@ -2211,6 +2692,11 @@ final class FilePaneViewController: NSViewController,
     func toggleHiddenFiles() {
         showHiddenFiles.toggle()
         reloadFilesFromDisk()
+        DynamicIslandHUD.shared.showStatus(
+            symbol: showHiddenFiles ? "eye.fill" : "eye.slash.fill",
+            title: showHiddenFiles ? L("已显示隐藏文件", "Hidden Files Shown") : L("已隐藏隐藏文件", "Hidden Files Hidden"),
+            accentColor: showHiddenFiles ? .controlAccentColor : .secondaryLabelColor
+        )
     }
 
     func setShowHiddenFiles(_ show: Bool) {
@@ -2355,22 +2841,29 @@ final class FilePaneViewController: NSViewController,
 
     // Drag & Drop Destination
     func outlineView(_ outlineView: NSOutlineView, validateDrop info: NSDraggingInfo, proposedItem item: Any?, proposedChildIndex index: Int) -> NSDragOperation {
+        let targetURL: URL
         if let node = item as? FileNode, node.item.isNavigableFolder {
             outlineView.setDropItem(node, dropChildIndex: NSOutlineViewDropOnItemIndex)
             scheduleSpringLoad(for: node)
+            targetURL = node.item.url
         } else {
             cancelSpringLoad()
             outlineView.setDropItem(nil, dropChildIndex: NSOutlineViewDropOnItemIndex)
+            targetURL = currentDirectory
         }
-        return fileDropOperation(info)
+        let op = fileDropOperation(info)
+        showDragIntent(operation: op, targetURL: targetURL)
+        return op
     }
 
     func outlineView(_ outlineView: NSOutlineView, draggingSession session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
         cancelSpringLoad()
+        hideDragIntent()
     }
 
     func outlineView(_ outlineView: NSOutlineView, acceptDrop info: NSDraggingInfo, item: Any?, childIndex index: Int) -> Bool {
         cancelSpringLoad()
+        hideDragIntent()
         let node = item as? FileNode
         return acceptFileDrop(info, in: node?.item.isNavigableFolder == true ? node?.item.url : nil)
     }
@@ -2476,14 +2969,14 @@ final class FilePaneViewController: NSViewController,
                 v.imageView = iv
                 v.textField = tf
                 NSLayoutConstraint.activate([
-                    iv.leadingAnchor.constraint(equalTo: v.leadingAnchor, constant: 6),
+                    iv.leadingAnchor.constraint(equalTo: v.leadingAnchor, constant: 8),
                     iv.centerYAnchor.constraint(equalTo: v.centerYAnchor),
-                    iv.widthAnchor.constraint(equalToConstant: 16),
-                    iv.heightAnchor.constraint(equalToConstant: 16),
-                    tf.leadingAnchor.constraint(equalTo: iv.trailingAnchor, constant: 6),
+                    iv.widthAnchor.constraint(equalToConstant: 17),
+                    iv.heightAnchor.constraint(equalToConstant: 17),
+                    tf.leadingAnchor.constraint(equalTo: iv.trailingAnchor, constant: 8),
                     tf.centerYAnchor.constraint(equalTo: v.centerYAnchor),
-                    tagStack.leadingAnchor.constraint(greaterThanOrEqualTo: tf.trailingAnchor, constant: 6),
-                    tagStack.trailingAnchor.constraint(equalTo: v.trailingAnchor, constant: -8),
+                    tagStack.leadingAnchor.constraint(greaterThanOrEqualTo: tf.trailingAnchor, constant: 8),
+                    tagStack.trailingAnchor.constraint(equalTo: v.trailingAnchor, constant: -10),
                     tagStack.centerYAnchor.constraint(equalTo: v.centerYAnchor)
                 ])
                 tf.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -2538,14 +3031,14 @@ final class FilePaneViewController: NSViewController,
                 v.addSubview(tf)
                 v.textField = tf
                 NSLayoutConstraint.activate([
-                    tf.leadingAnchor.constraint(equalTo: v.leadingAnchor, constant: 2),
-                    tf.trailingAnchor.constraint(equalTo: v.trailingAnchor, constant: -4),
+                    tf.leadingAnchor.constraint(equalTo: v.leadingAnchor, constant: 4),
+                    tf.trailingAnchor.constraint(equalTo: v.trailingAnchor, constant: -8),
                     tf.centerYAnchor.constraint(equalTo: v.centerYAnchor)
                 ])
                 return v
             }()
 
-            cell.textField?.textColor = .secondaryLabelColor
+            cell.textField?.textColor = (colType == .kind) ? .tertiaryLabelColor : .secondaryLabelColor
             cell.textField?.font = AppSettings.shared.listFont(sizeDelta: -1, monospacedDigits: true)
             switch colType {
             case .dateModified:

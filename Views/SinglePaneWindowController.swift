@@ -105,6 +105,7 @@ final class SinglePaneWindowController: NSWindowController, NSWindowDelegate, NS
         window.backgroundColor = .clear
         window.minSize = NSSize(width: 640, height: 420)
         window.toolbarStyle = .unified
+        window.keepActiveGlassAppearance()
 
         super.init(window: window)
         window.delegate = self

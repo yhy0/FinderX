@@ -16,6 +16,7 @@ final class FileDialogCompanionPanel: NSPanel, NSTextFieldDelegate {
     private let pathField = NSTextField(string: "")
     private let goButton = NSButton()
     private let pasteGoButton = NSButton()
+    private let shelfButton = NSButton()
     private let favoritesButton = NSButton()
     private let recentsButton = NSButton()
 
@@ -165,6 +166,15 @@ final class FileDialogCompanionPanel: NSPanel, NSTextFieldDelegate {
         favoritesButton.target = self
         favoritesButton.action = #selector(showFavoritesMenu(_:))
 
+        shelfButton.image = NSImage(systemSymbolName: "tray.and.arrow.down.fill", accessibilityDescription: L("文件暂存架", "File Shelf"))
+        shelfButton.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 12.5, weight: .medium)
+        shelfButton.bezelStyle = .inline
+        shelfButton.isBordered = false
+        shelfButton.contentTintColor = .controlAccentColor
+        shelfButton.toolTip = L("从文件暂存架快速填入路径或文件", "Jump to staged File Shelf items")
+        shelfButton.target = self
+        shelfButton.action = #selector(showShelfMenu(_:))
+
         recentsButton.image = NSImage(systemSymbolName: "clock.arrow.circlepath", accessibilityDescription: L("最近路径", "Recent Paths"))
         recentsButton.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 12.5, weight: .medium)
         recentsButton.bezelStyle = .inline
@@ -174,13 +184,13 @@ final class FileDialogCompanionPanel: NSPanel, NSTextFieldDelegate {
         recentsButton.target = self
         recentsButton.action = #selector(showRecentsMenu(_:))
 
-        for btn in [goButton, pasteGoButton, favoritesButton, recentsButton] {
+        for btn in [goButton, pasteGoButton, shelfButton, favoritesButton, recentsButton] {
             btn.translatesAutoresizingMaskIntoConstraints = false
             btn.widthAnchor.constraint(equalToConstant: 24).isActive = true
             btn.heightAnchor.constraint(equalToConstant: 24).isActive = true
         }
 
-        let row1 = NSStackView(views: [iconView, pathField, goButton, pasteGoButton, favoritesButton, recentsButton])
+        let row1 = NSStackView(views: [iconView, pathField, goButton, pasteGoButton, shelfButton, favoritesButton, recentsButton])
         row1.orientation = .horizontal
         row1.alignment = .centerY
         row1.spacing = 6
@@ -385,6 +395,37 @@ final class FileDialogCompanionPanel: NSPanel, NSTextFieldDelegate {
             menu.addItem(item)
         }
         presentMenu(menu, relativeTo: sender)
+    }
+
+    @objc private func showShelfMenu(_ sender: NSButton) {
+        let shelfItems = FileShelfService.shared.items
+        var menuItems: [GlassMorphMenuItem] = []
+        menuItems.append(.sectionHeader(L("文件暂存架 · 点击直达", "File Shelf · Jump to Item")))
+        if shelfItems.isEmpty {
+            menuItems.append(.action(
+                title: L("暂存架当前为空", "File Shelf is empty"),
+                symbol: "tray",
+                isEnabled: false
+            ) {})
+        } else {
+            for item in shelfItems.prefix(12) {
+                let targetPath = item.url.path
+                let parentName = item.url.deletingLastPathComponent().lastPathComponent
+                menuItems.append(.action(
+                    title: item.url.lastPathComponent,
+                    subtitle: parentName.isEmpty ? targetPath : parentName,
+                    symbol: item.url.hasDirectoryPath ? "folder.fill" : "doc.fill"
+                ) { [weak self] in
+                    FinderHaptics.tap()
+                    self?.pathField.stringValue = targetPath
+                    self?.onSubmitPath?(targetPath)
+                })
+            }
+        }
+        isPresentingMenu = true
+        GlassMorphMenu.present(items: menuItems, from: sender, preferredWidth: 268, alignment: .trailing) { [weak self] in
+            self?.isPresentingMenu = false
+        }
     }
 
     @objc private func showFavoritesMenu(_ sender: NSButton) {

@@ -235,6 +235,15 @@ final class AppSettings {
         static let batteryPowerAlertsEnabled = "FinderX.batteryPowerAlertsEnabled"
         static let batteryChargeLimitEnabled = "FinderX.batteryChargeLimitEnabled"
         static let batteryChargeLimitPercent = "FinderX.batteryChargeLimitPercent"
+        static let spotlightGlobalHotKeyEnabled = "FinderX.spotlightGlobalHotKeyEnabled"
+        static let spotlightHotKey = "FinderX.spotlightHotKey"
+        static let windowManagementEnabled = "FinderX.windowManagementEnabled"
+        static let windowManagementShortcuts = "FinderX.windowManagementShortcuts"
+        static let fileShelfTTLSeconds = "FinderX.fileShelfTTLSeconds"
+        static let fileShelfAutoCaptureScreenshots = "FinderX.fileShelfAutoCaptureScreenshots"
+        static let fileShelfAutoCaptureCopiedFiles = "FinderX.fileShelfAutoCaptureCopiedFiles"
+        static let dynamicIslandHUDEnabled = "FinderX.dynamicIslandHUDEnabled"
+        static let systemMediaVolumeHUDEnabled = "FinderX.systemMediaVolumeHUDEnabled"
     }
 
     private init() {
@@ -310,7 +319,14 @@ final class AppSettings {
             Keys.appInputSourceShowIndicator: true,
             Keys.appInputSourceIndicatorPosition: InputSourceIndicatorPosition.topCenter.rawValue,
             Keys.hasSeededDefaultInputSourceRules: false,
-            Keys.debugLoggingEnabled: false
+            Keys.debugLoggingEnabled: false,
+            Keys.spotlightGlobalHotKeyEnabled: true,
+            Keys.windowManagementEnabled: true,
+            Keys.fileShelfTTLSeconds: 300,
+            Keys.fileShelfAutoCaptureScreenshots: true,
+            Keys.fileShelfAutoCaptureCopiedFiles: true,
+            Keys.dynamicIslandHUDEnabled: true,
+            Keys.systemMediaVolumeHUDEnabled: true
         ])
     }
 
@@ -484,7 +500,7 @@ final class AppSettings {
     }
 
     var listRowHeight: CGFloat {
-        max(22, ceil(fontSize + 10))
+        max(26, ceil(fontSize + 13))
     }
 
     var spaceOldFileDays: Int {
@@ -1096,6 +1112,130 @@ final class AppSettings {
             return v == 0 ? 80 : max(60, min(95, v))
         }
         set { defaults.set(max(60, min(95, newValue)), forKey: Keys.batteryChargeLimitPercent); notifyChanged() }
+    }
+
+    // MARK: - Global Spotlight Command Palette & Window Management
+
+    var spotlightGlobalHotKeyEnabled: Bool {
+        get { defaults.bool(forKey: Keys.spotlightGlobalHotKeyEnabled) }
+        set {
+            defaults.set(newValue, forKey: Keys.spotlightGlobalHotKeyEnabled)
+            notifyChanged()
+        }
+    }
+
+    var spotlightHotKey: ClipboardShortcut {
+        get {
+            guard let data = defaults.data(forKey: Keys.spotlightHotKey),
+                  let decoded = try? JSONDecoder().decode(ClipboardShortcut.self, from: data) else {
+                return .defaultSpotlightShortcut
+            }
+            return decoded
+        }
+        set {
+            if let data = try? JSONEncoder().encode(newValue) {
+                defaults.set(data, forKey: Keys.spotlightHotKey)
+            }
+            notifyChanged()
+        }
+    }
+
+    var windowManagementEnabled: Bool {
+        get { defaults.bool(forKey: Keys.windowManagementEnabled) }
+        set {
+            defaults.set(newValue, forKey: Keys.windowManagementEnabled)
+            notifyChanged()
+        }
+    }
+
+    var windowManagementShortcuts: [String: ClipboardShortcut] {
+        get {
+            guard let data = defaults.data(forKey: Keys.windowManagementShortcuts),
+                  let decoded = try? JSONDecoder().decode([String: ClipboardShortcut].self, from: data) else {
+                return [:]
+            }
+            return decoded
+        }
+        set {
+            if let data = try? JSONEncoder().encode(newValue) {
+                defaults.set(data, forKey: Keys.windowManagementShortcuts)
+            }
+            notifyChanged()
+        }
+    }
+
+    func windowManagementShortcut(for action: WindowSnapAction) -> ClipboardShortcut {
+        windowManagementShortcuts[action.rawValue] ?? action.defaultShortcut
+    }
+
+    func setWindowManagementShortcut(_ shortcut: ClipboardShortcut, for action: WindowSnapAction) {
+        var current = windowManagementShortcuts
+        current[action.rawValue] = shortcut
+        windowManagementShortcuts = current
+    }
+
+    func resetWindowManagementShortcuts() {
+        defaults.removeObject(forKey: Keys.windowManagementShortcuts)
+        notifyChanged()
+    }
+
+    // MARK: - File Shelf Lifecycle & Auto-Capture
+
+    static let fileShelfTTLOptions: [(seconds: Int, zh: String, en: String)] = [
+        (60, "1 分钟", "1 Minute"),
+        (180, "3 分钟", "3 Minutes"),
+        (300, "5 分钟（默认）", "5 Minutes (Default)"),
+        (600, "10 分钟", "10 Minutes"),
+        (1800, "30 分钟", "30 Minutes"),
+        (3600, "1 小时", "1 Hour"),
+        (0, "永不自动清理", "Never Auto-Clear")
+    ]
+
+    /// 暂存架非固定条目的自动清理周期（秒），默认 300 秒（5 分钟）；0 表示永不自动清理。
+    /// 仅移除暂存架列表记录，绝不删除或改动原文件。
+    var fileShelfTTLSeconds: Int {
+        get {
+            guard defaults.object(forKey: Keys.fileShelfTTLSeconds) != nil else { return 300 }
+            return max(0, defaults.integer(forKey: Keys.fileShelfTTLSeconds))
+        }
+        set {
+            defaults.set(max(0, newValue), forKey: Keys.fileShelfTTLSeconds)
+            notifyChanged()
+        }
+    }
+
+    var fileShelfAutoCaptureScreenshots: Bool {
+        get { defaults.bool(forKey: Keys.fileShelfAutoCaptureScreenshots) }
+        set {
+            defaults.set(newValue, forKey: Keys.fileShelfAutoCaptureScreenshots)
+            notifyChanged()
+        }
+    }
+
+    var fileShelfAutoCaptureCopiedFiles: Bool {
+        get { defaults.bool(forKey: Keys.fileShelfAutoCaptureCopiedFiles) }
+        set {
+            defaults.set(newValue, forKey: Keys.fileShelfAutoCaptureCopiedFiles)
+            notifyChanged()
+        }
+    }
+
+    // MARK: - Dynamic Island & System HUD
+
+    var dynamicIslandHUDEnabled: Bool {
+        get { defaults.bool(forKey: Keys.dynamicIslandHUDEnabled) }
+        set {
+            defaults.set(newValue, forKey: Keys.dynamicIslandHUDEnabled)
+            notifyChanged()
+        }
+    }
+
+    var systemMediaVolumeHUDEnabled: Bool {
+        get { defaults.bool(forKey: Keys.systemMediaVolumeHUDEnabled) }
+        set {
+            defaults.set(newValue, forKey: Keys.systemMediaVolumeHUDEnabled)
+            notifyChanged()
+        }
     }
 
     private func notifyChanged() {

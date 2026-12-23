@@ -16,7 +16,6 @@ final class FileIconCache: @unchecked Sendable {
         return c
     }()
 
-    private let queue = DispatchQueue(label: "com.FinderX.file-icon-cache", qos: .userInitiated)
     private let lock = NSLock()
     private var inFlightKeys = Set<String>()
 
@@ -70,14 +69,16 @@ final class FileIconCache: @unchecked Sendable {
             inFlightKeys.insert(keyStr).inserted
         }
         if shouldFetch {
-            queue.async { [weak self] in
-                let img = Self.rasterize(load: { NSWorkspace.shared.icon(forFile: path) }, pointSize: CGFloat(bucket))
+            // NSWorkspace.shared.icon(forFile:) and NSImage.cgImage(forProposedRect:) are not thread-safe on macOS;
+            // defer lookup & rasterization onto the main actor so table scrolling remains non-blocking and crash-free.
+            DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
-                self.cache.setObject(img, forKey: keyStr as NSString, cost: Self.estimatedCost(pointSize: bucket))
-                self.lock.withLock { _ = self.inFlightKeys.remove(keyStr) }
-                DispatchQueue.main.async {
-                    onLoaded()
+                if self.cache.object(forKey: keyStr as NSString) == nil {
+                    let img = Self.rasterize(load: { NSWorkspace.shared.icon(forFile: path) }, pointSize: CGFloat(bucket))
+                    self.cache.setObject(img, forKey: keyStr as NSString, cost: Self.estimatedCost(pointSize: bucket))
                 }
+                self.lock.withLock { _ = self.inFlightKeys.remove(keyStr) }
+                onLoaded()
             }
         }
         return Self.placeholder(pointSize: CGFloat(bucket))

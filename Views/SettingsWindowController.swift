@@ -45,8 +45,12 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private lazy var compressionOptions = ArchiveOptionsView(action: .compress, settings: ArchiveSettings.load(.compress), isPreferences: true)
     private lazy var extractionOptions = ArchiveOptionsView(action: .extract, settings: ArchiveSettings.load(.extract), isPreferences: true)
     private lazy var clipboardSettingsView = ClipboardSettingsView()
+    private lazy var shortcutsSettingsView = ShortcutsSettingsView()
+    private lazy var inputSourceSettingsView = InputSourceSettingsView()
     private lazy var systemEnhancementsView = SystemEnhancementsSettingsView()
     private var clipboardTabIndex: Int = 5
+    private var shortcutsTabIndex: Int = 6
+    private var inputSourceTabIndex: Int = 7
 
     // Archive Password Book
     private let autoTryPasswordBookSwitch = NSSwitch()
@@ -153,6 +157,16 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         showSettings()
     }
 
+    func showShortcutsSettings() {
+        tabs.selectedTabViewItemIndex = shortcutsTabIndex
+        showSettings()
+    }
+
+    func showInputSourceSettings() {
+        tabs.selectedTabViewItemIndex = inputSourceTabIndex
+        showSettings()
+    }
+
     func showAbout(checkForUpdates: Bool = false) {
         tabs.selectedTabViewItemIndex = tabs.tabViewItems.count - 1
         showSettings()
@@ -173,6 +187,16 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         clipboardTabIndex = tabs.tabViewItems.count - 1
         clipboard.addArrangedSubview(clipboardSettingsView)
         clipboardSettingsView.widthAnchor.constraint(equalTo: clipboard.widthAnchor, constant: -44).isActive = true
+
+        let shortcuts = makeSettingsTab(in: tabs, title: L("快捷键", "Shortcuts"), symbol: "keyboard")
+        shortcutsTabIndex = tabs.tabViewItems.count - 1
+        shortcuts.addArrangedSubview(shortcutsSettingsView)
+        shortcutsSettingsView.widthAnchor.constraint(equalTo: shortcuts.widthAnchor, constant: -44).isActive = true
+
+        let inputSource = makeSettingsTab(in: tabs, title: L("输入法", "Input Source"), symbol: "character.textbox")
+        inputSourceTabIndex = tabs.tabViewItems.count - 1
+        inputSource.addArrangedSubview(inputSourceSettingsView)
+        inputSourceSettingsView.widthAnchor.constraint(equalTo: inputSource.widthAnchor, constant: -44).isActive = true
 
         let system = makeSettingsTab(in: tabs, title: L("系统", "System"), symbol: "gear")
         let about = makeSettingsTab(in: tabs, title: L("关于", "About"), symbol: "info.circle")
@@ -225,7 +249,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             ),
             makeRow(
                 title: L("全局玻璃通透程度", "Global Glass Translucency"),
-                subtitle: L("实时调节主窗口、工具中心、卡片与悬浮面板的玻璃通透度", "Adjust glass translucency globally across windows, cards, and floating panels"),
+                subtitle: L("实时调节主窗口、Finder X、卡片与悬浮面板的玻璃通透度", "Adjust glass translucency globally across windows, cards, and floating panels"),
                 control: sliderStack
             ),
             makeRow(
@@ -798,6 +822,8 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         compressionOptions.settings = ArchiveSettings.load(.compress)
         extractionOptions.settings = ArchiveSettings.load(.extract)
         clipboardSettingsView.syncFromSettings()
+        shortcutsSettingsView.syncFromSettings()
+        inputSourceSettingsView.syncFromSettings()
         systemEnhancementsView.syncFromSettings()
 
         // Appearance

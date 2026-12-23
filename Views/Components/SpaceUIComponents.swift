@@ -146,6 +146,9 @@ final class SpaceRoundedCardView: NSView {
     private var isHovered = false
     private var ambientTintColor: NSColor?
 
+    // Subtle top-edge inner glass highlight (hidden in solid / reduce-transparency modes).
+    private let topSpecularLayer = CAGradientLayer()
+
     // Hover-only optical layers (installed only when `isInteractive == true`, completely hidden at rest).
     private var opticalHostLayer: CALayer?
     private var spotlightLayer: CAGradientLayer?
@@ -160,6 +163,7 @@ final class SpaceRoundedCardView: NSView {
         super.init(frame: .zero)
         wantsLayer = true
         configureLayer()
+        setupTopSpecularLayer()
         if isInteractive {
             setupInteractiveOpticalLayers()
         }
@@ -188,6 +192,15 @@ final class SpaceRoundedCardView: NSView {
         root.cornerCurve = .continuous
         root.masksToBounds = !castsShadow
         root.borderWidth = showsBorder ? 1.0 : 0
+    }
+
+    private func setupTopSpecularLayer() {
+        guard let root = layer else { return }
+        topSpecularLayer.startPoint = CGPoint(x: 0.0, y: 0.5)
+        topSpecularLayer.endPoint = CGPoint(x: 1.0, y: 0.5)
+        topSpecularLayer.locations = [0.0, 0.14, 0.86, 1.0]
+        topSpecularLayer.zPosition = 2
+        root.addSublayer(topSpecularLayer)
     }
 
     private func setupInteractiveOpticalLayers() {
@@ -306,13 +319,20 @@ final class SpaceRoundedCardView: NSView {
     override func layout() {
         super.layout()
         configureLayer()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        let inset = min(max(6, cornerRadius * 0.8), bounds.width * 0.25)
+        topSpecularLayer.frame = CGRect(
+            x: inset,
+            y: max(0, bounds.height - 1.5),
+            width: max(0, bounds.width - inset * 2),
+            height: 1.0
+        )
         if let host = opticalHostLayer {
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
             host.frame = bounds
             host.cornerRadius = cornerRadius
-            CATransaction.commit()
         }
+        CATransaction.commit()
         if let rim = rimGlintView, subviews.last !== rim {
             addSubview(rim, positioned: .above, relativeTo: nil)
         }
@@ -373,6 +393,15 @@ final class SpaceRoundedCardView: NSView {
         effectiveAppearance.performAsCurrentDrawingAppearance {
             let isDark = isDarkAppearance
             layer?.backgroundColor = LiquidGlassTokens.cardFillColor(isDark: isDark).cgColor
+            let solidOrReduced = AppSettings.shared.backgroundMaterial == .solid
+                || NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+            let specColor = LiquidGlassTokens.cardTopSpecularColor(isDark: isDark)
+            let clearSpec = specColor.withAlphaComponent(0).cgColor
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            topSpecularLayer.isHidden = solidOrReduced || !showsBorder
+            topSpecularLayer.colors = [clearSpec, specColor.cgColor, specColor.cgColor, clearSpec]
+            CATransaction.commit()
             updateBorderForState()
             updateSpotlightColors()
         }
@@ -960,9 +989,9 @@ final class ContextMenuOutlineView: NSOutlineView {
 final class GlassListRowView: NSTableRowView {
     override func drawSelection(in dirtyRect: NSRect) {
         guard selectionHighlightStyle != .none else { return }
-        let pillRect = bounds.insetBy(dx: 4, dy: 1)
+        let pillRect = bounds.insetBy(dx: 6, dy: 1.5)
         guard pillRect.width > 0, pillRect.height > 0 else { return }
-        let cornerRadius: CGFloat = 6
+        let cornerRadius: CGFloat = 7
         let path = NSBezierPath(roundedRect: pillRect, xRadius: cornerRadius, yRadius: cornerRadius)
         let isDark = isDarkAppearance
 
@@ -1104,6 +1133,20 @@ final class SpacePathFooterBar: NSView {
 
         setPath(nil)
         updateAppearance()
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(settingsDidChange),
+            name: .appSettingsDidChange,
+            object: nil
+        )
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+    }
+
+    @objc private func settingsDidChange() {
+        updateAppearance()
     }
 
     func setURL(_ url: URL?, placeholder: String = L("选中任意项目可在底部查看完整路径", "Select an item to view its full path")) {
@@ -1167,7 +1210,13 @@ final class SpacePathFooterBar: NSView {
     private func updateAppearance() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
             let isDark = isDarkAppearance
-            layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(isDark ? 0.035 : 0.025).cgColor
+            let solidOrReduced = AppSettings.shared.backgroundMaterial == .solid
+                || NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+            if solidOrReduced {
+                layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(isDark ? 0.035 : 0.025).cgColor
+            } else {
+                layer?.backgroundColor = NSColor.white.withAlphaComponent(isDark ? 0.03 : 0.14).cgColor
+            }
         }
     }
 }
@@ -1244,15 +1293,28 @@ final class SpaceCategoryPillBar: NSView {
     }
 
     func updateTitles(_ titles: [String]) {
-        segmentedControl.segmentCount = titles.count
-        for (idx, title) in titles.enumerated() {
-            segmentedControl.setLabel(title, forSegment: idx)
+        updateItems(titles.map { ($0, nil) })
+    }
+
+    func updateItems(_ items: [(title: String, symbol: String?)]) {
+        segmentedControl.segmentCount = items.count
+        let symSize: CGFloat = segmentedControl.controlSize == .small ? 10.5 : 11.5
+        let symCfg = NSImage.SymbolConfiguration(pointSize: symSize, weight: .medium)
+        for (idx, item) in items.enumerated() {
+            segmentedControl.setLabel(item.title, forSegment: idx)
+            if let symbol = item.symbol,
+               let img = NSImage(systemSymbolName: symbol, accessibilityDescription: item.title)?.withSymbolConfiguration(symCfg) {
+                segmentedControl.setImage(img, forSegment: idx)
+                segmentedControl.setImageScaling(.scaleProportionallyDown, forSegment: idx)
+            } else {
+                segmentedControl.setImage(nil, forSegment: idx)
+            }
         }
-        if titles.isEmpty {
+        if items.isEmpty {
             selectedIndex = 0
             segmentedControl.selectedSegment = -1
         } else {
-            let clamped = min(max(selectedIndex, 0), titles.count - 1)
+            let clamped = min(max(selectedIndex, 0), items.count - 1)
             selectedIndex = clamped
             segmentedControl.selectedSegment = clamped
         }

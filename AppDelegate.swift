@@ -12,6 +12,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     private var effectiveAppearanceObservation: NSKeyValueObservation?
     private var backgroundReclaimWork: DispatchWorkItem?
     private var registeredClipboardHotKey: ClipboardShortcut?
+    private var registeredSpotlightHotKey: ClipboardShortcut?
     private var hasFinishedLaunching = false
     private var isSessionOrScreenInactive = false
     private var workspaceSessionTokens: [NSObjectProtocol] = []
@@ -90,6 +91,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             _ = self?.openFinderMenuPane(directory: dir, selecting: sel)
         }
         FileShelfController.shared.startGlobalTriggers()
+        ShelfAutoCaptureService.shared.start()
+        SystemHUDMonitorService.shared.start()
         let shelfHotKey = ClipboardShortcut(
             modifiersRawValue: NSEvent.ModifierFlags([.option, .shift]).rawValue,
             keyCode: 1,
@@ -99,6 +102,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             FileShelfController.shared.toggle()
         }
         syncClipboardRuntime()
+        syncSpotlightAndWindowRuntime()
         GlobalInputStatsService.shared.syncRunningState()
         LLMQuotaService.shared.syncRunningState()
         SystemMonitorService.shared.activateSavedFanControlIfNeeded()
@@ -266,6 +270,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         applyAppearance()
         updateStatusItemVisibility()
         syncClipboardRuntime()
+        syncSpotlightAndWindowRuntime()
         GlobalInputStatsService.shared.syncRunningState()
         LLMQuotaService.shared.syncRunningState()
         FileDialogCompanionService.shared.syncRunningState()
@@ -296,6 +301,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                 registeredClipboardHotKey = nil
             }
         }
+    }
+
+    private func syncSpotlightAndWindowRuntime() {
+        SpotlightSearchPanel.shared.onNavigateToURL = { [weak self] url, isDir in
+            guard let self else { return }
+            let dir = isDir ? url : url.deletingLastPathComponent()
+            let sel = isDir ? [] : [url]
+            _ = self.openInMainWorkspace(directory: dir, selecting: sel)
+        }
+        WindowManagementService.shared.onBringFinderXWindow = { [weak self] in
+            guard let self else { return nil }
+            self.showMainWorkspace()
+            return self.mainWindowController?.window
+        }
+        if AppSettings.shared.spotlightGlobalHotKeyEnabled {
+            let desired = AppSettings.shared.spotlightHotKey
+            if registeredSpotlightHotKey != desired {
+                if GlobalHotKeyService.shared.register(key: "spotlight_command_palette", shortcut: desired, handler: {
+                    SpotlightSearchPanel.shared.toggleGlobal()
+                }) {
+                    registeredSpotlightHotKey = desired
+                }
+            }
+        } else if registeredSpotlightHotKey != nil {
+            GlobalHotKeyService.shared.unregister(key: "spotlight_command_palette")
+            registeredSpotlightHotKey = nil
+        }
+        WindowManagementService.shared.syncRunningState()
     }
 
     private func resolvedEffectiveDark(for appearance: AppAppearance) -> Bool {
@@ -410,6 +443,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         GlobalInputStatsService.shared.shutdownForTermination()
         LLMQuotaService.shared.stop()
         FileShelfController.shared.stopGlobalTriggers()
+        ShelfAutoCaptureService.shared.stop()
+        SystemHUDMonitorService.shared.stop()
+        WindowManagementService.shared.stop()
         GlobalHotKeyService.shared.shutdown()
         FinderRightClickMenu.shared.stop()
         FileDialogCompanionService.shared.stop()
@@ -519,7 +555,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         openMain.target = self
         menu.addItem(openMain)
 
-        let spotlight = NSMenuItem(title: L("聚焦搜索…", "Spotlight Search…"), action: #selector(menuSpotlightSearch), keyEquivalent: "")
+        let spotShortcut = AppSettings.shared.spotlightHotKey.displayString
+        let spotlight = NSMenuItem(title: L("聚焦命令面板 (\(spotShortcut))", "Command Palette (\(spotShortcut))"), action: #selector(menuGlobalSpotlightSearch), keyEquivalent: "")
         spotlight.target = self
         menu.addItem(spotlight)
 
@@ -1169,11 +1206,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         pane.createNewItem(template: .plainText, in: pane.currentDirectory)
     }
 
+    @objc private func menuGlobalSpotlightSearch() {
+        SpotlightSearchPanel.shared.toggleGlobal()
+    }
+
     @objc private func menuSpotlightSearch() {
         if let single = activeSinglePaneWindow {
             single.openSpotlightSearchAction()
+        } else if let main = mainWindowController {
+            main.openSpotlightSearchAction()
         } else {
-            mainWindowController?.openSpotlightSearchAction()
+            SpotlightSearchPanel.shared.toggleGlobal()
         }
     }
 

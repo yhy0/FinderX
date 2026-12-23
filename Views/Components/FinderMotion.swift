@@ -2050,3 +2050,24 @@ private final class AppearanceTransitionOverlayView: NSView {
     }
 }
 
+// MARK: - Tactile Haptic Feedback (Trackpad Micro-Haptics)
+
+@MainActor
+enum FinderHaptics {
+    /// 磁吸对齐/落点吸收等关键临界点（如水滴融入暂存架、拖文件碰屏边唤醒、传输完成）
+    static func alignment() {
+        NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+    }
+
+    /// 轻量确认/操作切换（如聚焦搜索切模式、悬浮批量岛操作、差异跳转）
+    static func tap() {
+        NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
+    }
+
+    /// 档位切换/层级变化（如跨文件夹拖拽切换落点）
+    static func levelChange() {
+        NSHapticFeedbackManager.defaultPerformer.perform(.levelChange, performanceTime: .now)
+    }
+}
+
+

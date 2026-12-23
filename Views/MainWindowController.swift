@@ -62,6 +62,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         window.backgroundColor = .clear
         window.minSize = NSSize(width: 840, height: 520)
         window.toolbarStyle = .unified
+        window.keepActiveGlassAppearance()
         super.init(window: window)
         window.delegate = self
         setupSplitView()

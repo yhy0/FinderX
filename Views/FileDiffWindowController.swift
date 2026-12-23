@@ -57,6 +57,11 @@ final class FileDiffWindowController: NSWindowController, NSWindowDelegate, NSTa
     private let binaryDetailLabel = NSTextField(wrappingLabelWithString: "")
     private let loadingSpinner = NSProgressIndicator()
 
+    private let floatingNavPill = GlassSurfaceView(role: .floatingPill, cornerRadius: 16, enablesRimGlint: true, allowsNonKeyGlint: true)
+    private let floatingPrevButton = NSButton()
+    private let floatingNextButton = NSButton()
+    private let floatingCounterLabel = NSTextField(labelWithString: "")
+
     private var displayMode: DisplayMode = .unifiedGit
     private var allRows: [FileDiffRow] = []
     private var visibleSideRows: [FileDiffRow] = []
@@ -223,12 +228,43 @@ final class FileDiffWindowController: NSWindowController, NSWindowDelegate, NSTa
         loadingSpinner.controlSize = .regular
         loadingSpinner.translatesAutoresizingMaskIntoConstraints = false
 
+        floatingNavPill.translatesAutoresizingMaskIntoConstraints = false
+        floatingNavPill.isHidden = true
+        let chevronCfg = NSImage.SymbolConfiguration(pointSize: 11.5, weight: .semibold)
+        floatingPrevButton.image = NSImage(systemSymbolName: "chevron.up", accessibilityDescription: L("上一处差异", "Previous Diff"))?.withSymbolConfiguration(chevronCfg)
+        floatingPrevButton.bezelStyle = .inline
+        floatingPrevButton.isBordered = false
+        floatingPrevButton.contentTintColor = .labelColor
+        floatingPrevButton.target = self
+        floatingPrevButton.action = #selector(jumpToPrevDiff)
+        floatingPrevButton.toolTip = L("上一处差异", "Previous Diff")
+
+        floatingNextButton.image = NSImage(systemSymbolName: "chevron.down", accessibilityDescription: L("下一处差异", "Next Diff"))?.withSymbolConfiguration(chevronCfg)
+        floatingNextButton.bezelStyle = .inline
+        floatingNextButton.isBordered = false
+        floatingNextButton.contentTintColor = .labelColor
+        floatingNextButton.target = self
+        floatingNextButton.action = #selector(jumpToNextDiff)
+        floatingNextButton.toolTip = L("下一处差异", "Next Diff")
+
+        floatingCounterLabel.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .semibold)
+        floatingCounterLabel.textColor = .secondaryLabelColor
+        floatingCounterLabel.alignment = .center
+
+        let floatingRow = NSStackView(views: [floatingPrevButton, floatingCounterLabel, floatingNextButton])
+        floatingRow.orientation = .horizontal
+        floatingRow.alignment = .centerY
+        floatingRow.spacing = 6
+        floatingRow.translatesAutoresizingMaskIntoConstraints = false
+        floatingNavPill.contentContainer.addSubview(floatingRow)
+
         contentView.addSubview(toolbarRow)
         contentView.addSubview(pathBar)
         contentView.addSubview(sep)
         contentView.addSubview(scrollView)
         contentView.addSubview(binaryCard)
         contentView.addSubview(loadingSpinner)
+        contentView.addSubview(floatingNavPill)
 
         NSLayoutConstraint.activate([
             backdrop.topAnchor.constraint(equalTo: contentView.topAnchor),
@@ -266,7 +302,18 @@ final class FileDiffWindowController: NSWindowController, NSWindowDelegate, NSTa
             binStack.trailingAnchor.constraint(equalTo: binaryCard.trailingAnchor, constant: -24),
 
             loadingSpinner.centerXAnchor.constraint(equalTo: scrollView.centerXAnchor),
-            loadingSpinner.centerYAnchor.constraint(equalTo: scrollView.centerYAnchor)
+            loadingSpinner.centerYAnchor.constraint(equalTo: scrollView.centerYAnchor),
+
+            floatingNavPill.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -18),
+            floatingNavPill.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -16),
+            floatingNavPill.heightAnchor.constraint(equalToConstant: 32),
+            floatingPrevButton.widthAnchor.constraint(equalToConstant: 22),
+            floatingPrevButton.heightAnchor.constraint(equalToConstant: 22),
+            floatingNextButton.widthAnchor.constraint(equalToConstant: 22),
+            floatingNextButton.heightAnchor.constraint(equalToConstant: 22),
+            floatingRow.leadingAnchor.constraint(equalTo: floatingNavPill.contentContainer.leadingAnchor, constant: 10),
+            floatingRow.trailingAnchor.constraint(equalTo: floatingNavPill.contentContainer.trailingAnchor, constant: -10),
+            floatingRow.centerYAnchor.constraint(equalTo: floatingNavPill.contentContainer.centerYAnchor)
         ])
     }
 
@@ -451,10 +498,19 @@ final class FileDiffWindowController: NSWindowController, NSWindowDelegate, NSTa
         currentDiffCursor = -1
         prevDiffButton.isEnabled = !diffRowIndices.isEmpty
         nextDiffButton.isEnabled = !diffRowIndices.isEmpty
+        updateFloatingDiffCapsule()
         tableView.reloadData()
         if let first = diffRowIndices.first {
             tableView.scrollRowToVisible(max(0, first - 2))
         }
+    }
+
+    private func updateFloatingDiffCapsule() {
+        let total = diffRowIndices.count
+        floatingNavPill.isHidden = total == 0 || scrollView.isHidden
+        guard total > 0 else { return }
+        let current = currentDiffCursor >= 0 ? (currentDiffCursor + 1) : 1
+        floatingCounterLabel.stringValue = L("\(current) / \(total) 处差异", "\(current) / \(total)")
     }
 
     /// Converts aligned rows into authentic `git diff -U3` hunks with `@@ -oldStart,oldCount +newStart,newCount @@` headers.
@@ -624,6 +680,8 @@ final class FileDiffWindowController: NSWindowController, NSWindowDelegate, NSTa
         } else {
             currentDiffCursor -= 1
         }
+        FinderHaptics.tap()
+        updateFloatingDiffCapsule()
         let row = diffRowIndices[currentDiffCursor]
         tableView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
         tableView.scrollRowToVisible(row)
@@ -632,6 +690,8 @@ final class FileDiffWindowController: NSWindowController, NSWindowDelegate, NSTa
     @objc private func jumpToNextDiff() {
         guard !diffRowIndices.isEmpty else { return }
         currentDiffCursor = (currentDiffCursor + 1) % diffRowIndices.count
+        FinderHaptics.tap()
+        updateFloatingDiffCapsule()
         let row = diffRowIndices[currentDiffCursor]
         tableView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
         tableView.scrollRowToVisible(row)

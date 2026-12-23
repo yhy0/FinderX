@@ -22,32 +22,34 @@ if args.contains("--dry-run-junk") {
 }
 
 if args.contains("--dry-run-orphans") {
-    let sema = DispatchSemaphore(value: 0)
-    var found: [OrphanLeftoverItem] = []
-    let ignored = Set(AppSettings.shared.ignoredOrphanPaths)
-    AppUninstallerScanner.scanOrphanLeftovers(
-        ignoredPaths: ignored,
-        control: FileOperationCancellation(),
-        progress: { _, _, _ in },
-        completion: { items in
-            found = items
-            sema.signal()
+    MainActor.assumeIsolated {
+        let sema = DispatchSemaphore(value: 0)
+        var found: [OrphanLeftoverItem] = []
+        let ignored = Set(AppSettings.shared.ignoredOrphanPaths)
+        AppUninstallerScanner.scanOrphanLeftovers(
+            ignoredPaths: ignored,
+            control: FileOperationCancellation(),
+            progress: { _, _, _ in },
+            completion: { items in
+                found = items
+                sema.signal()
+            }
+        )
+        // Pump RunLoop briefly since completion dispatches to DispatchQueue.main
+        while sema.wait(timeout: .now() + 0.05) == .timedOut {
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
         }
-    )
-    // Pump RunLoop briefly since completion dispatches to DispatchQueue.main
-    while sema.wait(timeout: .now() + 0.05) == .timedOut {
-        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+        let totalBytes = found.reduce(Int64(0)) { $0 + $1.bytes }
+        print("=== Finder X Orphan Leftovers Dry-Run Preview ===")
+        print("Total candidates: \(found.count) | Total size: \(FileItem.formattedSize(totalBytes))")
+        print("")
+        for item in found {
+            let grp = item.group == .library ? "LIB" : "HIDDEN"
+            let daysStr = item.daysAgo().map { "\($0)d ago" } ?? "unknown"
+            print("  [\(grp)] \(FileItem.formattedSize(item.bytes)) | \(daysStr) | \(item.locationLabel) | \(item.name) -> \(item.url.path)")
+        }
+        exit(0)
     }
-    let totalBytes = found.reduce(Int64(0)) { $0 + $1.bytes }
-    print("=== Finder X Orphan Leftovers Dry-Run Preview ===")
-    print("Total candidates: \(found.count) | Total size: \(FileItem.formattedSize(totalBytes))")
-    print("")
-    for item in found {
-        let grp = item.group == .library ? "LIB" : "HIDDEN"
-        let daysStr = item.daysAgo().map { "\($0)d ago" } ?? "unknown"
-        print("  [\(grp)] \(FileItem.formattedSize(item.bytes)) | \(daysStr) | \(item.locationLabel) | \(item.name) -> \(item.url.path)")
-    }
-    exit(0)
 }
 
 MainActor.assumeIsolated {

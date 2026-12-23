@@ -23,6 +23,15 @@ private struct ClipboardReadContext: Sendable {
     let policy: ClipboardSkipPolicy
 }
 
+private struct ClipboardRawSnapshot: Sendable {
+    let typeRawValues: [String]
+    let fileURLs: [URL]
+    let pngData: Data?
+    let tiffData: Data?
+    let plainString: String?
+    let rtfData: Data?
+}
+
 private enum ClipboardReadOutcome: Sendable {
     case captured(ClipboardDatabase.CapturePayload)
     case skipped
@@ -42,6 +51,7 @@ final class ClipboardMonitorService {
     private var pruneTimer: Timer?
     private var resumeTimer: Timer?
     private var changeCount: Int = 0
+    private(set) var lastSelfWriteChangeCount: Int = -1
 
     // Dedicated serial queue for NSPasteboard reads so a stalled pboard XPC never blocks the main thread.
     private var readQueue = DispatchQueue(label: "com.local.FinderX.clipboard.read", qos: .userInitiated)
@@ -201,6 +211,8 @@ final class ClipboardMonitorService {
             ignoredBundleIDs: Set(ignored.compactMap(\.bundleIdentifier)),
             ignoredPaths: Set(ignored.map(\.path))
         )
+        // Snapshot NSPasteboard.general on the main thread (AppKit pasteboards are NOT thread-safe).
+        let snapshot = captureRawSnapshot(policy: policy)
         let context = ClipboardReadContext(
             sourceAppName: frontApp?.localizedName ?? "",
             sourceBundleID: frontApp?.bundleIdentifier ?? "",
@@ -211,7 +223,7 @@ final class ClipboardMonitorService {
         let queue = readQueue
         let db = self.database
         queue.async { [weak self] in
-            let outcome = Self.readPasteboard(context: context)
+            let outcome = Self.processSnapshot(snapshot, context: context)
             let inserted: (eventID: String, contentID: String, savedFilePath: String?)?
             let capturedKind: ClipboardContentKind?
             if case .captured(let payload) = outcome {
@@ -263,18 +275,59 @@ final class ClipboardMonitorService {
         pause(for: cooldown)
     }
 
-    // MARK: - Pasteboard Capture (Off-Main-Thread)
+    // MARK: - Pasteboard Capture (Main-Thread Snapshot + Off-Main-Thread Processing)
 
-    nonisolated private static func readPasteboard(context: ClipboardReadContext) -> ClipboardReadOutcome {
-        let pb = NSPasteboard.general
-        let types = pb.types ?? []
-        guard !types.isEmpty else { return .empty }
+    private func captureRawSnapshot(policy: ClipboardSkipPolicy) -> ClipboardRawSnapshot? {
+        let pb = pasteboard
+        guard let types = pb.types, !types.isEmpty else { return nil }
+        let rawTypes = types.map(\.rawValue)
+
+        // Short-circuit sensitive/ephemeral items on the main thread before copying any data blobs.
+        if policy.ignoreSensitive || policy.ignoreEphemeral {
+            for raw in rawTypes {
+                if policy.ignoreSensitive && Self.sensitiveTypes.contains(raw) { return nil }
+                if policy.ignoreEphemeral && Self.ephemeralTypes.contains(raw) { return nil }
+            }
+        }
+
+        let fileURLs: [URL]
+        if types.contains(.fileURL),
+           let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] {
+            fileURLs = urls.map(\.standardizedFileURL)
+        } else {
+            fileURLs = []
+        }
+
+        let hasImageData = types.contains(.png) || types.contains(.tiff)
+        let shouldReadImageData = hasImageData && (fileURLs.isEmpty || (fileURLs.count == 1))
+        let pngData = shouldReadImageData ? pb.data(forType: .png) : nil
+        let tiffData = (shouldReadImageData && (pngData == nil || pngData?.isEmpty == true))
+            ? pb.data(forType: .tiff)
+            : nil
+
+        let plainString = fileURLs.isEmpty ? pb.string(forType: .string) : nil
+        let rtfData = (plainString != nil && types.contains(.rtf)) ? pb.data(forType: .rtf) : nil
+
+        return ClipboardRawSnapshot(
+            typeRawValues: rawTypes,
+            fileURLs: fileURLs,
+            pngData: pngData,
+            tiffData: tiffData,
+            plainString: plainString,
+            rtfData: rtfData
+        )
+    }
+
+    nonisolated private static func processSnapshot(
+        _ snapshot: ClipboardRawSnapshot?,
+        context: ClipboardReadContext
+    ) -> ClipboardReadOutcome {
+        guard let snapshot, !snapshot.typeRawValues.isEmpty else { return .empty }
 
         // 1. Privacy & ignored-app checks
         let policy = context.policy
         if policy.ignoreSensitive || policy.ignoreEphemeral {
-            for t in types {
-                let raw = t.rawValue
+            for raw in snapshot.typeRawValues {
                 if policy.ignoreSensitive && sensitiveTypes.contains(raw) { return .skipped }
                 if policy.ignoreEphemeral && ephemeralTypes.contains(raw) { return .skipped }
             }
@@ -286,23 +339,25 @@ final class ClipboardMonitorService {
             return .skipped
         }
 
+        let typeSet = Set(snapshot.typeRawValues)
+        let hasPasteboardImageData = typeSet.contains(NSPasteboard.PasteboardType.png.rawValue)
+            || typeSet.contains(NSPasteboard.PasteboardType.tiff.rawValue)
+
         // 2. File URLs (highest priority when user copies real files in Finder / Finder X)
         // Note: Chrome, WeChat, QQ, screenshot tools, etc. often place BOTH a temporary image `.fileURL`
         // (e.g. /tmp/.tempData_V2/.new_Clipboard/Clipboard_Screenshot_*.png) AND/OR `.png`/`.tiff` data.
         // Treat those as `.image` so they persist in DB, show thumbnails, and receive OCR.
         var fallbackTempImageURL: URL?
-        let hasPasteboardImageData = types.contains(.png) || types.contains(.tiff)
-        if types.contains(.fileURL),
-           let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
-           !urls.isEmpty {
-            let singleURL = urls.count == 1 ? urls[0].standardizedFileURL : nil
+        if !snapshot.fileURLs.isEmpty {
+            let urls = snapshot.fileURLs
+            let singleURL = urls.count == 1 ? urls[0] : nil
             let isTempClipboardImage = singleURL.map { Self.isTemporaryClipboardImageURL($0) } ?? false
             let isSingleImageWithBitmap = (singleURL != nil) && hasPasteboardImageData
 
             if isSingleImageWithBitmap || isTempClipboardImage {
                 fallbackTempImageURL = singleURL
             } else {
-                let paths = urls.map { $0.standardizedFileURL.path }
+                let paths = urls.map(\.path)
                 let joined = paths.joined(separator: "\n")
                 guard let data = joined.data(using: .utf8) else { return .empty }
                 let preview = paths.count == 1
@@ -328,9 +383,9 @@ final class ClipboardMonitorService {
         // 3. Images (PNG, TIFF, or temporary clipboard image file converted to PNG for durable storage)
         if hasPasteboardImageData || fallbackTempImageURL != nil {
             var pngData: Data?
-            if let data = pb.data(forType: .png), !data.isEmpty {
+            if let data = snapshot.pngData, !data.isEmpty {
                 pngData = data
-            } else if let tiff = pb.data(forType: .tiff),
+            } else if let tiff = snapshot.tiffData,
                       let rep = NSBitmapImageRep(data: tiff),
                       let converted = rep.representation(using: .png, properties: [:]) {
                 pngData = converted
@@ -363,7 +418,7 @@ final class ClipboardMonitorService {
         }
 
         // 4. Plain / Rich Text (detect color or web link)
-        if let rawString = pb.string(forType: .string) {
+        if let rawString = snapshot.plainString {
             let trimmed = rawString.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { return .empty }
 
@@ -372,7 +427,7 @@ final class ClipboardMonitorService {
                 kind = .color
             } else if ClipboardItem.isWebLink(trimmed) {
                 kind = .link
-            } else if types.contains(.rtf), pb.data(forType: .rtf) != nil {
+            } else if let rtf = snapshot.rtfData, !rtf.isEmpty {
                 kind = .richText
             } else {
                 kind = .text
@@ -381,7 +436,7 @@ final class ClipboardMonitorService {
             let lines = rawString.components(separatedBy: .newlines).count
             let preview = String(rawString.prefix(1200))
 
-            if kind == .richText, let rtfData = pb.data(forType: .rtf), rtfData.count <= 2 * 1024 * 1024 {
+            if kind == .richText, let rtfData = snapshot.rtfData, rtfData.count <= 2 * 1024 * 1024 {
                 let base64 = rtfData.count <= 48 * 1024 ? rtfData.base64EncodedString() : nil
                 let payload = ClipboardDatabase.CapturePayload(
                     uniqueHash: ClipboardDatabase.sha256Hex(Data("rtf:".utf8) + Data(rawString.utf8)),
@@ -528,6 +583,7 @@ final class ClipboardMonitorService {
         if ok {
             // Acknowledge our own write so we don't duplicate it, and bump the item to top
             changeCount = pasteboard.changeCount
+            lastSelfWriteChangeCount = changeCount
             if let first = items.first {
                 database.bumpEventToTop(eventID: first.eventID)
                 NotificationCenter.default.post(name: .clipboardHistoryDidChange, object: nil)
@@ -588,7 +644,7 @@ final class ClipboardMonitorService {
         pasteSound?.play()
     }
 
-    nonisolated private static func isTemporaryClipboardImageURL(_ url: URL) -> Bool {
+    nonisolated static func isTemporaryClipboardImageURL(_ url: URL) -> Bool {
         let ext = url.pathExtension.lowercased()
         guard ClipboardItem.imageFileExtensions.contains(ext) else { return false }
         let path = url.standardizedFileURL.path

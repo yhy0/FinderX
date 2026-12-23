@@ -325,6 +325,12 @@ struct ClipboardShortcut: Codable, Equatable, Hashable {
         displayKey: "V"
     )
 
+    static let defaultSpotlightShortcut = ClipboardShortcut(
+        modifiersRawValue: NSEvent.ModifierFlags([.option]).rawValue,
+        keyCode: UInt16(kVK_Space),
+        displayKey: "Space"
+    )
+
     var modifiers: NSEvent.ModifierFlags {
         NSEvent.ModifierFlags(rawValue: modifiersRawValue).intersection([.command, .option, .control, .shift])
     }

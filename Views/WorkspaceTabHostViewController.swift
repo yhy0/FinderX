@@ -367,7 +367,7 @@ final class WorkspaceTabHostViewController: NSViewController {
             }
             switch kind {
             case .space:
-                return L("工具中心", "Tools")
+                return L("Finder X", "Tools")
             case .workspace:
                 return defaultNumber <= 1
                     ? L("工作区", "Workspace")
@@ -1369,7 +1369,7 @@ final class WorkspaceTabHostViewController: NSViewController {
         menu.addItem(newDiff)
 
         if spaceTabVC == nil {
-            let openSpace = NSMenuItem(title: L("打开「工具中心」标签页", "Open “Tools” Tab"), action: #selector(menuOpenSpaceTabAction), keyEquivalent: "")
+            let openSpace = NSMenuItem(title: L("打开「Finder X」标签页", "Open “Tools” Tab"), action: #selector(menuOpenSpaceTabAction), keyEquivalent: "")
             openSpace.target = self
             openSpace.image = NSImage(systemSymbolName: "sparkles", accessibilityDescription: nil)
             menu.addItem(openSpace)
