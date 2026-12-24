@@ -180,6 +180,82 @@ final class FileOutlineView: NSOutlineView {
     }
 }
 
+/// Translucent table header view that blends cleanly over Liquid Glass panes instead of
+/// drawing AppKit's default opaque controlBackgroundColor strip.
+private final class TranslucentTableHeaderView: NSTableHeaderView {
+    override var isOpaque: Bool { false }
+
+    override func viewDidMoveToSuperview() {
+        super.viewDidMoveToSuperview()
+        if let clip = superview as? NSClipView {
+            clip.drawsBackground = false
+            clip.backgroundColor = .clear
+        }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let isDark = isDarkAppearance
+        let wash = isDark
+            ? NSColor.white.withAlphaComponent(0.032)
+            : NSColor.black.withAlphaComponent(0.022)
+        wash.setFill()
+        dirtyRect.fill()
+
+        let bottomLine = NSRect(x: dirtyRect.minX, y: bounds.maxY - 0.5, width: dirtyRect.width, height: 0.5)
+        NSColor.separatorColor.withAlphaComponent(isDark ? 0.35 : 0.28).setFill()
+        bottomLine.fill()
+
+        guard let tableView else { return }
+        let activeSort = tableView.sortDescriptors.first
+        let columns = tableView.tableColumns
+        let dividerColor = NSColor.separatorColor.withAlphaComponent(isDark ? 0.30 : 0.24)
+        let titlePara = NSMutableParagraphStyle()
+        titlePara.lineBreakMode = .byTruncatingTail
+
+        for (index, column) in columns.enumerated() {
+            let rect = headerRect(ofColumn: index)
+            guard rect.intersects(dirtyRect), rect.width > 1 else { continue }
+
+            let isSorted = activeSort?.key == column.identifier.rawValue
+            let chevronWidth: CGFloat = isSorted ? 14 : 0
+            let textRect = NSRect(
+                x: rect.minX + 8,
+                y: rect.minY + floor((rect.height - 15) * 0.5),
+                width: max(0, rect.width - 14 - chevronWidth),
+                height: 15
+            )
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: 11.5, weight: isSorted ? .semibold : .medium),
+                .foregroundColor: isSorted ? NSColor.labelColor : NSColor.secondaryLabelColor,
+                .paragraphStyle: titlePara
+            ]
+            (column.title as NSString).draw(in: textRect, withAttributes: attrs)
+
+            if isSorted, let ascending = activeSort?.ascending {
+                let symbol = ascending ? "chevron.up" : "chevron.down"
+                let cfg = NSImage.SymbolConfiguration(pointSize: 8.5, weight: .semibold)
+                    .applying(NSImage.SymbolConfiguration(paletteColors: [.secondaryLabelColor]))
+                if let img = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?.withSymbolConfiguration(cfg) {
+                    let size = img.size
+                    let iconRect = NSRect(
+                        x: rect.maxX - size.width - 8,
+                        y: rect.midY - size.height * 0.5,
+                        width: size.width,
+                        height: size.height
+                    )
+                    img.draw(in: iconRect, from: .zero, operation: .sourceOver, fraction: 1.0, respectFlipped: true, hints: nil)
+                }
+            }
+
+            if index < columns.count - 1 {
+                let sepRect = NSRect(x: rect.maxX - 0.5, y: rect.minY + 5, width: 0.5, height: max(0, rect.height - 10))
+                dividerColor.setFill()
+                sepRect.fill()
+            }
+        }
+    }
+}
+
 
 final class FilePaneViewController: NSViewController,
                                     NSOutlineViewDataSource,
@@ -241,6 +317,7 @@ final class FilePaneViewController: NSViewController,
     var onOpenSpaceTab: ((URL) -> Void)?
     var onUninstallApp: ((URL) -> Void)?
     var onCycleNextPane: ((FilePaneViewController) -> Void)?
+    var onToggleFocusZoom: ((FilePaneViewController) -> Void)?
 
     private(set) var browsingMode: BrowsingMode = AppStorage.filePaneBrowsingModeRaw == 1 ? .thumbnails : .list
     let spaceAnalysis = PaneSpaceAnalysis()
@@ -271,6 +348,7 @@ final class FilePaneViewController: NSViewController,
     private var pendingSelection: [URL]?
     private var pendingExpansion: [URL] = []
     private var pendingRenameURL: URL?
+    private var pendingArrivalHighlightURLs: Set<URL> = []
     private var virtualQuery: NSMetadataQuery?
     private var statusToastTimer: Timer?
     private var batchRenameSheet: BatchRenameSheet?
@@ -310,6 +388,8 @@ final class FilePaneViewController: NSViewController,
     private let breadcrumbBar = BreadcrumbBarView()
     private let filterToggleButton = NSButton()
     private let moreButton = NSButton()
+    private let focusZoomButton = NSButton()
+    private var focusZoomWidthConstraint: NSLayoutConstraint?
     private let browsingButton = NSButton()
     private let spaceButton = NSButton()
     private let filterField = FinderSearchField(style: .inline)
@@ -334,12 +414,14 @@ final class FilePaneViewController: NSViewController,
     private let selectionClearButton = NSButton()
     private var isSelectionPillVisible = false
 
-    // Floating cross-pane drag intent badge
+    // Floating cross-pane drag intent badge + subtle drop-zone sensing overlay
     private let dragIntentPill = GlassSurfaceView(role: .floatingPill, cornerRadius: 13, enablesRimGlint: false, allowsNonKeyGlint: true)
     private let dragIntentIcon = NSImageView()
     private let dragIntentLabel = NSTextField(labelWithString: "")
     private var dragIntentHideWorkItem: DispatchWorkItem?
     private var lastDragIntentKey: String = ""
+    private let dropZoneOverlayLayer = CAShapeLayer()
+    private var isDropZoneHighlighted = false
 
     private let initialSelection: [URL]
 
@@ -413,6 +495,11 @@ final class FilePaneViewController: NSViewController,
         configureIconButton(forwardButton, symbol: "chevron.right", tooltip: L("前进 (⌘])", "Forward (⌘])"), action: #selector(goForward))
         configureIconButton(filterToggleButton, symbol: "magnifyingglass", tooltip: L("过滤当前目录 (⌘F)", "Filter Folder (⌘F)"), action: #selector(toggleFilterField))
         configureIconButton(moreButton, symbol: "ellipsis", tooltip: L("当前目录更多操作", "More Folder Actions"), action: #selector(showMoreMenu(_:)))
+        configureIconButton(focusZoomButton, symbol: "arrow.up.left.and.arrow.down.right", tooltip: L("专注放大当前分区", "Focus Zoom Pane"), action: #selector(focusZoomClicked(_:)))
+        focusZoomButton.isHidden = true
+        let focusZoomWidth = focusZoomButton.widthAnchor.constraint(equalToConstant: 0)
+        focusZoomWidth.isActive = true
+        focusZoomWidthConstraint = focusZoomWidth
 
         configureIconButton(browsingButton, symbol: browsingMode.symbol, tooltip: L("当前分区视图", "Pane View"),
                             action: #selector(showBrowsingMenu(_:)))
@@ -436,6 +523,7 @@ final class FilePaneViewController: NSViewController,
         navContent.addSubview(filterField)
         navContent.addSubview(filterToggleButton)
         navContent.addSubview(browsingButton)
+        navContent.addSubview(focusZoomButton)
         navContent.addSubview(moreButton)
 
         scrollView.documentView = outlineView
@@ -533,7 +621,10 @@ final class FilePaneViewController: NSViewController,
             moreButton.centerYAnchor.constraint(equalTo: navContent.centerYAnchor),
             moreButton.widthAnchor.constraint(equalToConstant: 20),
 
-            browsingButton.trailingAnchor.constraint(equalTo: moreButton.leadingAnchor, constant: -4),
+            focusZoomButton.trailingAnchor.constraint(equalTo: moreButton.leadingAnchor, constant: -2),
+            focusZoomButton.centerYAnchor.constraint(equalTo: navContent.centerYAnchor),
+
+            browsingButton.trailingAnchor.constraint(equalTo: focusZoomButton.leadingAnchor, constant: -2),
             browsingButton.centerYAnchor.constraint(equalTo: navContent.centerYAnchor),
             browsingButton.widthAnchor.constraint(equalToConstant: 20),
 
@@ -749,6 +840,57 @@ final class FilePaneViewController: NSViewController,
         updateStatusBar()
     }
 
+    private func setDropZoneHighlighted(_ highlighted: Bool, tint: NSColor) {
+        view.wantsLayer = true
+        guard let hostLayer = view.layer else { return }
+        if dropZoneOverlayLayer.superlayer == nil {
+            dropZoneOverlayLayer.lineWidth = 2.0
+            dropZoneOverlayLayer.opacity = 0
+            hostLayer.addSublayer(dropZoneOverlayLayer)
+        }
+        let insetRect = view.bounds.insetBy(dx: 3, dy: 3)
+        let path = CGPath(roundedRect: insetRect, cornerWidth: 9, cornerHeight: 9, transform: nil)
+        CATransaction.begin()
+        CATransaction.setAnimationDuration(FinderMotion.shouldReduceMotion ? 0 : 0.14)
+        dropZoneOverlayLayer.frame = view.bounds
+        dropZoneOverlayLayer.path = path
+        dropZoneOverlayLayer.strokeColor = tint.withAlphaComponent(highlighted ? 0.65 : 0.0).cgColor
+        dropZoneOverlayLayer.fillColor = tint.withAlphaComponent(highlighted ? 0.055 : 0.0).cgColor
+        dropZoneOverlayLayer.opacity = highlighted ? 1.0 : 0.0
+        CATransaction.commit()
+        isDropZoneHighlighted = highlighted
+    }
+
+    private func showTransferProgressIntent(copy: Bool, destination: URL, progress: FileTransferProgress) {
+        dragIntentHideWorkItem?.cancel()
+        let tint: NSColor = copy ? .systemGreen : .controlAccentColor
+        let folderName = destination.lastPathComponent.isEmpty ? destination.path : destination.lastPathComponent
+        let symbol = copy ? "arrow.triangle.2.circlepath.circle.fill" : "arrow.right.circle.fill"
+        let cfg = NSImage.SymbolConfiguration(pointSize: 12, weight: .semibold)
+        dragIntentIcon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
+        dragIntentIcon.contentTintColor = tint
+        let pctPart: String
+        if let total = progress.totalBytes, total > 0 {
+            let pct = min(99, max(1, Int((Double(progress.bytes) / Double(total)) * 100.0)))
+            pctPart = " · \(pct)%"
+        } else {
+            pctPart = ""
+        }
+        dragIntentLabel.stringValue = copy
+            ? L("正在复制到「\(folderName)」\(pctPart)", "Copying to “\(folderName)”\(pctPart)")
+            : L("正在移动到「\(folderName)」\(pctPart)", "Moving to “\(folderName)”\(pctPart)")
+        lastDragIntentKey = "transfer|\(destination.path)"
+        dragIntentPill.setSoftAccentTint(true, color: tint, animated: !dragIntentPill.isHidden)
+        if dragIntentPill.isHidden {
+            dragIntentPill.applyCurrentSettings()
+            dragIntentPill.isHidden = false
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.14
+                dragIntentPill.animator().alphaValue = 1
+            }
+        }
+    }
+
     private func showDragIntent(operation: NSDragOperation, targetURL: URL) {
         dragIntentHideWorkItem?.cancel()
         guard !operation.isEmpty else {
@@ -756,6 +898,8 @@ final class FilePaneViewController: NSViewController,
             return
         }
         let isCopy = operation == .copy
+        let tint: NSColor = isCopy ? .systemGreen : .controlAccentColor
+        setDropZoneHighlighted(true, tint: tint)
         let folderName = targetURL.lastPathComponent.isEmpty ? targetURL.path : targetURL.lastPathComponent
         let key = "\(isCopy ? "copy" : "move")|\(targetURL.path)"
         if key != lastDragIntentKey {
@@ -764,7 +908,6 @@ final class FilePaneViewController: NSViewController,
             }
             lastDragIntentKey = key
             let symbol = isCopy ? "plus.circle.fill" : "arrow.down.circle.fill"
-            let tint: NSColor = isCopy ? .systemGreen : .controlAccentColor
             let cfg = NSImage.SymbolConfiguration(pointSize: 12, weight: .semibold)
             dragIntentIcon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
             dragIntentIcon.contentTintColor = tint
@@ -792,6 +935,9 @@ final class FilePaneViewController: NSViewController,
         dragIntentHideWorkItem?.cancel()
         dragIntentHideWorkItem = nil
         lastDragIntentKey = ""
+        if isDropZoneHighlighted {
+            setDropZoneHighlighted(false, tint: .controlAccentColor)
+        }
         guard !dragIntentPill.isHidden else { return }
         NSAnimationContext.runAnimationGroup({ ctx in
             ctx.duration = 0.12
@@ -835,6 +981,11 @@ final class FilePaneViewController: NSViewController,
         outlineView.indentationPerLevel = 14
         outlineView.style = .plain
         outlineView.backgroundColor = .clear
+        outlineView.headerView = TranslucentTableHeaderView()
+        if let headerClip = outlineView.headerView?.superview as? NSClipView {
+            headerClip.drawsBackground = false
+            headerClip.backgroundColor = .clear
+        }
         outlineView.cornerView = NSView()
         outlineView.usesAlternatingRowBackgroundColors = false
         outlineView.allowsMultipleSelection = true
@@ -1411,6 +1562,23 @@ final class FilePaneViewController: NSViewController,
             thumbnails?.display(visible.map(\.item), selection: thumbnailSelection, scrollToSelection: selection != nil)
         }
         browsingSelectionChanged()
+        if !pendingArrivalHighlightURLs.isEmpty {
+            let targets = pendingArrivalHighlightURLs
+            pendingArrivalHighlightURLs.removeAll()
+            if browsingMode == .list {
+                var flashedAny = false
+                for row in 0..<outlineView.numberOfRows {
+                    guard let node = outlineView.item(atRow: row) as? FileNode,
+                          targets.contains(node.item.url.standardizedFileURL),
+                          let rowView = outlineView.rowView(atRow: row, makeIfNecessary: false) else { continue }
+                    FinderMotion.animateArrivalHighlight(on: rowView)
+                    flashedAny = true
+                }
+                if flashedAny {
+                    FinderHaptics.alignment()
+                }
+            }
+        }
         if let renameURL = pendingRenameURL,
            let node = rootNodes.first(where: { $0.item.url.standardizedFileURL == renameURL }) {
             pendingRenameURL = nil
@@ -1838,10 +2006,47 @@ final class FilePaneViewController: NSViewController,
         NSWorkspace.shared.open([item.url], withApplicationAt: appURL, configuration: config, completionHandler: nil)
     }
 
+    func setFocusZoomState(visible: Bool, maximized: Bool) {
+        focusZoomButton.isHidden = !visible
+        focusZoomWidthConstraint?.constant = visible ? 20 : 0
+        let symbol = maximized ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right"
+        let tip = maximized ? L("恢复多分区布局", "Restore Multi-Pane Layout") : L("专注放大当前分区", "Focus Zoom Pane")
+        focusZoomButton.image = NSImage(systemSymbolName: symbol, accessibilityDescription: tip)
+        focusZoomButton.contentTintColor = maximized ? .controlAccentColor : .secondaryLabelColor
+        focusZoomButton.toolTip = tip
+    }
+
+    @objc private func focusZoomClicked(_ sender: NSButton) {
+        FinderMotion.triggerSymbolFeedback(on: sender, kind: .pop)
+        onToggleFocusZoom?(self)
+    }
+
     func quickLookItems(_ items: [FileItem]) {
+        let targetURLs = Set(items.map(\.url.standardizedFileURL))
+        let sourceFrameProvider: () -> NSRect? = { [weak self] in
+            guard let self, let window = self.view.window, window.isVisible else { return nil }
+            guard self.browsingMode == .list else { return nil }
+            let row: Int
+            if self.outlineView.selectedRow >= 0 {
+                row = self.outlineView.selectedRow
+            } else if let found = (0..<self.outlineView.numberOfRows).first(where: { r in
+                (self.outlineView.item(atRow: r) as? FileNode).map { targetURLs.contains($0.item.url.standardizedFileURL) } ?? false
+            }) {
+                row = found
+            } else {
+                return nil
+            }
+            let rowRect = self.outlineView.rect(ofRow: row)
+            let visible = self.outlineView.visibleRect
+            let clipped = rowRect.intersection(visible)
+            guard !clipped.isNull, !clipped.isEmpty else { return nil }
+            let rectInWindow = self.outlineView.convert(clipped, to: nil)
+            return window.convertToScreen(rectInWindow)
+        }
         FilePreviewController.shared.toggle(
             items.map(\.url),
             relativeTo: view.window,
+            sourceFrameProvider: sourceFrameProvider,
             onExtractAll: { [weak self] url, password in
                 guard let self, let target = FileItem(url: url) else { return }
                 self.presentArchiveSheet(for: .extract, items: [target], initialPassword: password)
@@ -1988,12 +2193,20 @@ final class FilePaneViewController: NSViewController,
         let center = TransferWindowController.shared
         let row = TransferWindowController.Row(request: request)
         let destination = request.destination
+        let transferStartedAt = CACurrentMediaTime()
+        let largeTransferThresholdBytes: Int64 = 10 * 1024 * 1024
         let started = FileOperations.runTransfer(request, control: row.control, resolveConflict: { conflict in
             alwaysKeepBoth ? .keepBoth : center.resolve(conflict, for: row)
-        }, onProgress: { progress in
+        }, onProgress: { [weak self] progress in
             row.update(progress)
+            let elapsed = CACurrentMediaTime() - transferStartedAt
+            let isLargeOrOngoing = (progress.totalBytes ?? 0) >= largeTransferThresholdBytes || elapsed >= 0.25
+            if isLargeOrOngoing {
+                self?.showTransferProgressIntent(copy: request.copy, destination: destination, progress: progress)
+            }
         }, completion: { [weak self] result in
             center.complete(row, result: result)
+            self?.hideDragIntent()
             let report: FileTransferReport
             switch result {
             case .success(let completed):
@@ -2020,6 +2233,7 @@ final class FilePaneViewController: NSViewController,
         let currentPath = currentDirectory.path
         if path == currentPath {
             let displayedURLs = urls.map { currentDirectory.appendingPathComponent($0.lastPathComponent) }
+            pendingArrivalHighlightURLs = Set(displayedURLs.map(\.standardizedFileURL))
             reloadFilesFromDisk(selecting: displayedURLs)
         } else if path.hasPrefix(currentPath.hasSuffix("/") ? currentPath : currentPath + "/") {
             reloadFilesFromDisk()

@@ -204,27 +204,68 @@ enum WindowChromeHelper {
     static func makeSortMenuItem(
         id: NSToolbarItem.Identifier,
         target: AnyObject,
-        sortColumnAction: Selector,
-        toggleOrderAction: Selector
-    ) -> NSMenuToolbarItem {
-        let item = NSMenuToolbarItem(itemIdentifier: id)
+        action: Selector
+    ) -> NSToolbarItem {
+        let item = NSToolbarItem(itemIdentifier: id)
         item.label = L("排序", "Sort")
         item.toolTip = L("排序方式", "Sort Order")
         item.image = NSImage(systemSymbolName: "arrow.up.arrow.down", accessibilityDescription: item.label)
-        item.showsIndicator = false
-        let menu = NSMenu()
-        for col in FileSortColumn.allCases {
-            let mi = NSMenuItem(title: L("按\(col.title)排序", "Sort by \(col.title)"), action: sortColumnAction, keyEquivalent: "")
-            mi.target = target
-            mi.representedObject = col
-            menu.addItem(mi)
-        }
-        menu.addItem(.separator())
-        let toggleDir = NSMenuItem(title: L("切换升序 / 降序", "Toggle Ascending / Descending"), action: toggleOrderAction, keyEquivalent: "")
-        toggleDir.target = target
-        menu.addItem(toggleDir)
-        item.menu = menu
+        item.target = target
+        item.action = action
         return item
+    }
+
+    /// Computes a reliable screen anchor rect for toolbar buttons (falling back to cursor position under the titlebar).
+    static func toolbarAnchorScreenRect(from sender: Any?, in window: NSWindow?) -> NSRect {
+        if let view = sender as? NSView, let win = view.window {
+            let rectInWin = view.convert(view.bounds, to: nil)
+            return win.convertToScreen(rectInWin)
+        }
+        let mouse = NSEvent.mouseLocation
+        let topY = window.map { min(mouse.y, $0.frame.maxY - 8) } ?? mouse.y
+        return NSRect(x: mouse.x - 16, y: topY - 12, width: 32, height: 24)
+    }
+
+    /// Presents a Liquid Glass morph menu for sorting the active file pane.
+    static func presentSortMorphMenu(from sender: Any?, in window: NSWindow?, activePane: FilePaneViewController) {
+        let currentColumn = activePane.sortColumn
+        let isAscending = activePane.sortAscending
+        var items: [GlassMorphMenuItem] = [
+            .sectionHeader(L("排序方式", "Sort By"))
+        ]
+        for col in FileSortColumn.allCases {
+            let selected = (col == currentColumn)
+            let symbol: String
+            switch col {
+            case .name: symbol = "textformat.abc"
+            case .dateModified: symbol = "clock"
+            case .size: symbol = "internaldrive"
+            case .kind: symbol = "doc.on.doc"
+            }
+            let subtitle = selected ? (isAscending ? L("升序", "Asc") : L("降序", "Desc")) : nil
+            items.append(.action(
+                title: col.title,
+                subtitle: subtitle,
+                symbol: symbol,
+                isSelected: selected
+            ) {
+                let defaultAsc = (col != .dateModified && col != .size)
+                let asc = (activePane.sortColumn == col) ? !activePane.sortAscending : defaultAsc
+                activePane.setSort(column: col, ascending: asc)
+                FinderHaptics.tap()
+            })
+        }
+        items.append(.separator())
+        items.append(.action(
+            title: isAscending ? L("切换为降序", "Switch to Descending") : L("切换为升序", "Switch to Ascending"),
+            symbol: isAscending ? "arrow.down" : "arrow.up"
+        ) {
+            activePane.setSort(column: activePane.sortColumn, ascending: !activePane.sortAscending)
+            FinderHaptics.tap()
+        })
+
+        let anchor = toolbarAnchorScreenRect(from: sender, in: window)
+        GlassMorphMenu.present(items: items, anchorScreenRect: anchor, preferredWidth: 204, alignment: .trailing)
     }
 
     static func makeInspectorItem(id: NSToolbarItem.Identifier, inspector: WorkspaceInspector) -> NSToolbarItem {

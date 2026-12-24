@@ -1221,6 +1221,52 @@ final class FloatingGlassPillView: NSView {
     }
 }
 
+/// Reusable macOS 26+ `NSGlassEffectContainerView` wrapper for merging adjacent floating Liquid Glass
+/// pills into a unified composited glass surface, falling back transparently to a plain `NSView` on macOS 13–15.
+@MainActor
+final class GlassEffectContainerView: NSView {
+    let contentContainer = NSView()
+    private let nativeContainer: NSView?
+
+    init(spacing: CGFloat = 8) {
+        if #available(macOS 26, *),
+           let cls = NSClassFromString("NSGlassEffectContainerView") as? NSView.Type {
+            let host = cls.init(frame: .zero)
+            if host.responds(to: NSSelectorFromString("setSpacing:")) {
+                host.setValue(NSNumber(value: Double(spacing)), forKey: "spacing")
+            }
+            self.nativeContainer = host
+        } else {
+            self.nativeContainer = nil
+        }
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        contentContainer.translatesAutoresizingMaskIntoConstraints = false
+
+        if let host = nativeContainer, host.responds(to: NSSelectorFromString("setContentView:")) {
+            host.translatesAutoresizingMaskIntoConstraints = false
+            host.setValue(contentContainer, forKey: "contentView")
+            addSubview(host)
+            NSLayoutConstraint.activate([
+                host.topAnchor.constraint(equalTo: topAnchor),
+                host.bottomAnchor.constraint(equalTo: bottomAnchor),
+                host.leadingAnchor.constraint(equalTo: leadingAnchor),
+                host.trailingAnchor.constraint(equalTo: trailingAnchor)
+            ])
+        } else {
+            addSubview(contentContainer)
+            NSLayoutConstraint.activate([
+                contentContainer.topAnchor.constraint(equalTo: topAnchor),
+                contentContainer.bottomAnchor.constraint(equalTo: bottomAnchor),
+                contentContainer.leadingAnchor.constraint(equalTo: leadingAnchor),
+                contentContainer.trailingAnchor.constraint(equalTo: trailingAnchor)
+            ])
+        }
+    }
+
+    required init?(coder: NSCoder) { nil }
+}
+
 extension NSWindow {
     /// Keeps native macOS 26+ Liquid Glass (`NSGlassEffectView`) and frosted surfaces
     /// rendered in active appearance so unfocused windows do not dim or flatten.

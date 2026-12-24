@@ -2,6 +2,7 @@ import AppKit
 import Foundation
 import ImageIO
 import QuartzCore
+import QuickLookUI
 import UniformTypeIdentifiers
 
 struct SearchScopeOption {
@@ -1031,6 +1032,7 @@ final class SpotlightSearchPanel: NSPanel,
     private var isGatheringResults = false
     private var debounceTimer: Timer?
     private var outsideClickMonitor: Any?
+    private var globalOutsideClickMonitor: Any?
     private var diskSearch: FileOperationCancellation?
     private var diskMode = false
     private var spotlightOptions = (name: true, contents: true)
@@ -1132,13 +1134,13 @@ final class SpotlightSearchPanel: NSPanel,
     init() {
         super.init(
             contentRect: NSRect(x: 0, y: 0, width: Self.collapsedWindowWidth, height: Self.collapsedWindowHeight),
-            styleMask: [.borderless],
+            styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
         )
         isFloatingPanel = true
         level = .floating
-        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
         hidesOnDeactivate = false
         isReleasedWhenClosed = false
         isOpaque = false
@@ -1165,7 +1167,7 @@ final class SpotlightSearchPanel: NSPanel,
     // MARK: - Public API (Preserved for AppDelegate / MainWindowController / Tests)
 
     func toggleGlobal(scopes: [SearchScopeOption]? = nil) {
-        if isVisible && isKeyWindow {
+        if isVisible {
             orderOut(nil)
             return
         }
@@ -1200,7 +1202,6 @@ final class SpotlightSearchPanel: NSPanel,
             ))
         }
 
-        NSApp.activate(ignoringOtherApps: true)
         present(relativeTo: nil, scopes: resolvedScopes, defaultScopeIndex: 0, centerOnMouseScreen: true)
     }
 
@@ -1284,7 +1285,8 @@ final class SpotlightSearchPanel: NSPanel,
             }
         }
 
-        makeKeyAndOrderFront(nil)
+        orderFrontRegardless()
+        makeKey()
         FinderMotion.presentPanelSpring(mainGlass, scaleFrom: 0.96, yOffset: 6)
         animateBubblesPopOut()
         makeFirstResponder(searchInput)
@@ -1304,14 +1306,47 @@ final class SpotlightSearchPanel: NSPanel,
 
     // MARK: - Window Lifecycle & Outside Click Dismissal
 
+    private func shouldDismissForOutsideClick(at screenPoint: NSPoint, eventWindow: NSWindow?) -> Bool {
+        guard isVisible else { return false }
+        if let win = eventWindow {
+            if win === self { return false }
+            if win.parent === self || win.sheetParent === self { return false }
+            if win.level == .popUpMenu || win.level == .mainMenu { return false }
+            if FilePreviewController.shared.isPreviewWindow(win, openedFrom: self) { return false }
+        }
+        if frame.contains(screenPoint) { return false }
+        for win in NSApp.windows where win.isVisible && FilePreviewController.shared.isPreviewWindow(win, openedFrom: self) {
+            if win.frame.contains(screenPoint) { return false }
+        }
+        if QLPreviewPanel.sharedPreviewPanelExists(),
+           let ql = QLPreviewPanel.shared(),
+           ql.isVisible,
+           ql.frame.contains(screenPoint) {
+            return false
+        }
+        return true
+    }
+
     private func monitorOutsideClicks() {
-        guard outsideClickMonitor == nil else { return }
-        outsideClickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] event in
-            if let self, let window = event.window, window !== self,
-               !FilePreviewController.shared.isPreviewWindow(window, openedFrom: self) {
-                self.orderOut(nil)
+        let mask: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+        if outsideClickMonitor == nil {
+            outsideClickMonitor = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] event in
+                guard let self else { return event }
+                if self.shouldDismissForOutsideClick(at: NSEvent.mouseLocation, eventWindow: event.window) {
+                    self.orderOut(nil)
+                }
+                return event
             }
-            return event
+        }
+        if globalOutsideClickMonitor == nil {
+            globalOutsideClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self else { return }
+                    if self.shouldDismissForOutsideClick(at: NSEvent.mouseLocation, eventWindow: nil) {
+                        self.orderOut(nil)
+                    }
+                }
+            }
         }
     }
 
@@ -1324,6 +1359,10 @@ final class SpotlightSearchPanel: NSPanel,
         if let outsideClickMonitor {
             NSEvent.removeMonitor(outsideClickMonitor)
             self.outsideClickMonitor = nil
+        }
+        if let globalOutsideClickMonitor {
+            NSEvent.removeMonitor(globalOutsideClickMonitor)
+            self.globalOutsideClickMonitor = nil
         }
     }
 

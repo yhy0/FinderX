@@ -12,6 +12,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
     private(set) var currentDirectory: URL
     private var backHistory: [URL] = []
     private var forwardHistory: [URL] = []
+    private var treemapDrillOrigins: [URL: NSRect] = [:]
 
     var onOpenInWorkspace: ((URL, [URL]) -> Void)?
     var onSelectionChanged: (() -> Void)?
@@ -1457,20 +1458,38 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
 
     @objc private func goBack() {
         guard let prev = backHistory.popLast() else { return }
+        let departing = currentDirectory.standardizedFileURL
+        let snapshot = (category == .children && !spaceContentContainer.isHidden) ? treemapView.captureSnapshotImage() : nil
         forwardHistory.append(currentDirectory)
         openDirectory(prev, pushHistory: false)
+        if category == .children && !spaceContentContainer.isHidden {
+            let targetRect = treemapView.tileRect(for: departing) ?? treemapDrillOrigins[departing]
+            treemapView.animateDrillTransition(fromSnapshot: snapshot, fromRect: targetRect, zoomIn: false)
+        }
     }
 
     @objc private func goForward() {
         guard let next = forwardHistory.popLast() else { return }
+        let canAnimate = (category == .children && !spaceContentContainer.isHidden)
+        let originRect = canAnimate ? treemapView.tileRect(for: next) : nil
+        let snapshot = canAnimate ? treemapView.captureSnapshotImage() : nil
         backHistory.append(currentDirectory)
         openDirectory(next, pushHistory: false)
+        if category == .children && !spaceContentContainer.isHidden {
+            treemapView.animateDrillTransition(fromSnapshot: snapshot, fromRect: originRect, zoomIn: true)
+        }
     }
 
     @objc private func goUp() {
+        let departing = currentDirectory.standardizedFileURL
         let parent = currentDirectory.deletingLastPathComponent().standardizedFileURL
         guard parent != currentDirectory else { return }
+        let snapshot = (category == .children && !spaceContentContainer.isHidden) ? treemapView.captureSnapshotImage() : nil
         openDirectory(parent)
+        if category == .children && !spaceContentContainer.isHidden {
+            let targetRect = treemapView.tileRect(for: departing) ?? treemapDrillOrigins[departing]
+            treemapView.animateDrillTransition(fromSnapshot: snapshot, fromRect: targetRect, zoomIn: false)
+        }
     }
 
     @objc private func volumeSelected() {
@@ -1719,10 +1738,19 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
             return
         }
         if entry.isDirectory && !entry.isPackage {
+            let canSnapshot = (category == .children && !spaceContentContainer.isHidden)
+            let originRect = canSnapshot ? treemapView.tileRect(for: entry.url) : nil
+            let snapshot = canSnapshot ? treemapView.captureSnapshotImage() : nil
+            if let originRect {
+                treemapDrillOrigins[entry.url.standardizedFileURL] = originRect
+            }
             if category != .children {
                 categoryBar.select(index: 0, animated: true)
             }
             openDirectory(entry.url)
+            if category == .children && !spaceContentContainer.isHidden {
+                treemapView.animateDrillTransition(fromSnapshot: snapshot, fromRect: originRect, zoomIn: true)
+            }
         } else {
             onOpenInWorkspace?(entry.url.deletingLastPathComponent(), [entry.url])
         }
@@ -1758,7 +1786,16 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
 
     @objc private func contextDrillDown(_ sender: NSMenuItem) {
         guard let url = sender.representedObject as? URL else { return }
+        let canSnapshot = (category == .children && !spaceContentContainer.isHidden)
+        let originRect = canSnapshot ? treemapView.tileRect(for: url) : nil
+        let snapshot = canSnapshot ? treemapView.captureSnapshotImage() : nil
+        if let originRect {
+            treemapDrillOrigins[url.standardizedFileURL] = originRect
+        }
         openDirectory(url)
+        if category == .children && !spaceContentContainer.isHidden {
+            treemapView.animateDrillTransition(fromSnapshot: snapshot, fromRect: originRect, zoomIn: true)
+        }
     }
 
     @objc private func contextReveal(_ sender: NSMenuItem) {

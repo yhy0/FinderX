@@ -1036,10 +1036,71 @@ final class GlassListRowView: NSTableRowView {
 }
 
 /// 统一的轻量折线面积趋势图（供系统状态大盘与桌面监控小组件共享）。
+/// 支持采样帧之间的平滑曲线插值过渡，避免数值更新时折线硬跳。
 final class TelemetrySparklineView: NSView {
-    var values: [Double] = [] { didSet { needsDisplay = true } }
+    var values: [Double] = [] {
+        didSet {
+            if oldValue == values { return }
+            if FinderMotion.shouldReduceMotion || window == nil || displayValues.count != values.count || values.count < 2 {
+                stopInterpolation()
+                displayValues = values
+                needsDisplay = true
+            } else {
+                startValues = displayValues
+                targetValues = values
+                animStartTime = CACurrentMediaTime()
+                startInterpolationIfNeeded()
+            }
+        }
+    }
     var maxValue: Double? = 100
     var lineColor: NSColor? = nil { didSet { needsDisplay = true } }
+
+    private var displayValues: [Double] = []
+    private var startValues: [Double] = []
+    private var targetValues: [Double] = []
+    private var animTimer: Timer?
+    private var animStartTime: CFTimeInterval = 0
+    private let animDuration: CFTimeInterval = 0.28
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        if newWindow == nil {
+            stopInterpolation()
+            displayValues = values
+        }
+    }
+
+    private func stopInterpolation() {
+        animTimer?.invalidate()
+        animTimer = nil
+    }
+
+    private func startInterpolationIfNeeded() {
+        guard animTimer == nil else { return }
+        let timer = Timer(timeInterval: 1.0 / 60.0, target: self, selector: #selector(stepInterpolation), userInfo: nil, repeats: true)
+        RunLoop.main.add(timer, forMode: .common)
+        animTimer = timer
+    }
+
+    @objc private func stepInterpolation() {
+        let elapsed = CACurrentMediaTime() - animStartTime
+        let rawT = min(1.0, max(0.0, elapsed / animDuration))
+        // Ease-out cubic for continuous fluid curve flow
+        let eased = 1.0 - pow(1.0 - rawT, 3.0)
+        if startValues.count == targetValues.count {
+            displayValues = zip(startValues, targetValues).map { s, t in
+                s + (t - s) * eased
+            }
+        } else {
+            displayValues = targetValues
+        }
+        needsDisplay = true
+        if rawT >= 1.0 {
+            displayValues = targetValues
+            stopInterpolation()
+        }
+    }
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
@@ -1047,16 +1108,17 @@ final class TelemetrySparklineView: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        guard values.count >= 2 else { return }
+        let plotted = displayValues.count >= 2 ? displayValues : values
+        guard plotted.count >= 2 else { return }
         let bounds = self.bounds.insetBy(dx: 1, dy: 2)
         guard bounds.width > 4, bounds.height > 4 else { return }
 
-        let ceiling = max(maxValue ?? (values.max() ?? 1), 1)
-        let stepX = bounds.width / CGFloat(max(values.count - 1, 1))
+        let ceiling = max(maxValue ?? (plotted.max() ?? 1), 1)
+        let stepX = bounds.width / CGFloat(max(plotted.count - 1, 1))
 
         let linePath = NSBezierPath()
         let fillPath = NSBezierPath()
-        for (idx, val) in values.enumerated() {
+        for (idx, val) in plotted.enumerated() {
             let x = bounds.minX + CGFloat(idx) * stepX
             let norm = min(1, max(0, val / ceiling))
             let y = bounds.minY + CGFloat(norm) * bounds.height

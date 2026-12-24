@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import QuartzCore
 
 /// Interactive CoreGraphics squarified treemap visualization for directory space breakdown.
 @MainActor
@@ -18,6 +19,8 @@ final class SpaceTreemapView: NSView {
         didSet { if oldValue != hoveredIndex { needsDisplay = true } }
     }
     private var trackingAreaRef: NSTrackingArea?
+    private weak var activeTransitionHostLayer: CALayer?
+    private var drillTransitionGeneration: Int = 0
 
     var onSelect: (([DirectorySpaceReport.Entry]) -> Void)?
     var onDoubleClick: ((DirectorySpaceReport.Entry) -> Void)?
@@ -44,6 +47,179 @@ final class SpaceTreemapView: NSView {
         guard urls != selectedURLs else { return }
         selectedURLs = urls
         needsDisplay = true
+    }
+
+    func tileRect(for url: URL) -> NSRect? {
+        let target = url.standardizedFileURL
+        return tiles.first(where: { $0.entry.url.standardizedFileURL == target })?.rect
+    }
+
+    /// Captures the current rendered treemap (or the in-flight presentation frame if a drill transition
+    /// is mid-flight) as a Retina CGImage before switching directories, enabling seamless mid-animation reversal.
+    func captureSnapshotImage() -> CGImage? {
+        guard bounds.width > 4, bounds.height > 4 else { return nil }
+        if activeTransitionHostLayer != nil, let rootLayer = layer {
+            let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+            let pixelW = max(1, Int(ceil(bounds.width * scale)))
+            let pixelH = max(1, Int(ceil(bounds.height * scale)))
+            if let ctx = CGContext(
+                data: nil,
+                width: pixelW,
+                height: pixelH,
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+            ) {
+                if rootLayer.isGeometryFlipped {
+                    ctx.translateBy(x: 0, y: CGFloat(pixelH))
+                    ctx.scaleBy(x: scale, y: -scale)
+                } else {
+                    ctx.scaleBy(x: scale, y: scale)
+                }
+                (rootLayer.presentation() ?? rootLayer).render(in: ctx)
+                if let img = ctx.makeImage() {
+                    return img
+                }
+            }
+        }
+        return captureLiveDisplayImage()
+    }
+
+    private func captureLiveDisplayImage() -> CGImage? {
+        guard bounds.width > 4, bounds.height > 4 else { return nil }
+        guard let rep = bitmapImageRepForCachingDisplay(in: bounds) else { return nil }
+        cacheDisplay(in: bounds, to: rep)
+        return rep.cgImage
+    }
+
+    private func clearActiveDrillTransition() {
+        activeTransitionHostLayer?.removeAllAnimations()
+        activeTransitionHostLayer?.removeFromSuperlayer()
+        activeTransitionHostLayer = nil
+    }
+
+    /// True shared-element transition between parent and child treemaps across `tileRect`.
+    /// - Drill-in (`zoomIn == true`): outgoing parent snapshot expands outward (`tileRect -> bounds`) while incoming child expands from `tileRect -> bounds`.
+    /// - Drill-out (`zoomIn == false`): outgoing child snapshot shrinks from `bounds -> tileRect` while incoming parent settles from expanded `tileRect -> bounds` back to identity.
+    func animateDrillTransition(fromSnapshot outgoingImage: CGImage? = nil, fromRect: NSRect? = nil, zoomIn: Bool) {
+        clearActiveDrillTransition()
+        guard !FinderMotion.shouldReduceMotion else { return }
+        guard let rootLayer = layer, bounds.width > 12, bounds.height > 12 else { return }
+        guard let outgoingImage, let rawTile = fromRect, rawTile.width > 1, rawTile.height > 1 else {
+            FinderMotion.animateSpatialZoom(self, fromRect: fromRect, zoomIn: zoomIn, preset: .snappy)
+            return
+        }
+
+        // Render the newly loaded live treemap into a matching snapshot so both layers morph independently.
+        recomputeTiles()
+        guard let incomingImage = captureLiveDisplayImage() else { return }
+
+        drillTransitionGeneration &+= 1
+        let gen = drillTransitionGeneration
+
+        let W = bounds.width
+        let H = bounds.height
+        let minSide: CGFloat = 20
+        let rw = min(W, max(minSide, rawTile.width))
+        let rh = min(H, max(minSide, rawTile.height))
+        let rMidX = min(max(rawTile.midX, rw * 0.5), W - rw * 0.5)
+        let rMidYFlipped = min(max(rawTile.midY, rh * 0.5), H - rh * 0.5)
+        let rMidY = rootLayer.isGeometryFlipped ? rMidYFlipped : (H - rMidYFlipped)
+
+        let compressSX = max(0.06, min(0.98, rw / W))
+        let compressSY = max(0.06, min(0.98, rh / H))
+        let compressTX = rMidX - W * 0.5
+        let compressTY = rMidY - H * 0.5
+        let compressTransform = CATransform3DScale(
+            CATransform3DMakeTranslation(compressTX, compressTY, 0),
+            compressSX, compressSY, 1.0
+        )
+
+        let expandSX = min(6.0, 1.0 / compressSX)
+        let expandSY = min(6.0, 1.0 / compressSY)
+        let expandTX = -compressTX * expandSX
+        let expandTY = -compressTY * expandSY
+        let expandTransform = CATransform3DScale(
+            CATransform3DMakeTranslation(expandTX, expandTY, 0),
+            expandSX, expandSY, 1.0
+        )
+
+        let host = CALayer()
+        host.frame = bounds
+        host.masksToBounds = true
+        host.cornerRadius = 10
+        host.cornerCurve = .continuous
+        host.isGeometryFlipped = rootLayer.isGeometryFlipped
+        host.zPosition = 50
+
+        let outgoingLayer = CALayer()
+        outgoingLayer.frame = bounds
+        outgoingLayer.contents = outgoingImage
+        outgoingLayer.contentsGravity = .resize
+
+        let incomingLayer = CALayer()
+        incomingLayer.frame = bounds
+        incomingLayer.contents = incomingImage
+        incomingLayer.contentsGravity = .resize
+
+        if zoomIn {
+            host.addSublayer(outgoingLayer)
+            host.addSublayer(incomingLayer)
+        } else {
+            host.addSublayer(incomingLayer)
+            host.addSublayer(outgoingLayer)
+        }
+        rootLayer.addSublayer(host)
+        activeTransitionHostLayer = host
+
+        let duration: CFTimeInterval = 0.28
+        let timing = FinderMotion.Timing.easeOutExpo
+
+        CATransaction.begin()
+        CATransaction.setCompletionBlock { [weak self] in
+            guard let self, self.drillTransitionGeneration == gen else { return }
+            self.clearActiveDrillTransition()
+        }
+
+        let outToTransform = zoomIn ? expandTransform : compressTransform
+        let inFromTransform = zoomIn ? compressTransform : expandTransform
+
+        let outTransformAnim = CABasicAnimation(keyPath: "transform")
+        outTransformAnim.fromValue = NSValue(caTransform3D: CATransform3DIdentity)
+        outTransformAnim.toValue = NSValue(caTransform3D: outToTransform)
+        outTransformAnim.duration = duration
+        outTransformAnim.timingFunction = timing
+
+        let outOpacityAnim = CABasicAnimation(keyPath: "opacity")
+        outOpacityAnim.fromValue = 1.0
+        outOpacityAnim.toValue = 0.0
+        outOpacityAnim.duration = zoomIn ? duration * 0.82 : duration * 0.92
+        outOpacityAnim.timingFunction = FinderMotion.Timing.easeOut
+
+        let inTransformAnim = CABasicAnimation(keyPath: "transform")
+        inTransformAnim.fromValue = NSValue(caTransform3D: inFromTransform)
+        inTransformAnim.toValue = NSValue(caTransform3D: CATransform3DIdentity)
+        inTransformAnim.duration = duration
+        inTransformAnim.timingFunction = timing
+
+        let inOpacityAnim = CABasicAnimation(keyPath: "opacity")
+        inOpacityAnim.fromValue = zoomIn ? 0.18 : 0.28
+        inOpacityAnim.toValue = 1.0
+        inOpacityAnim.duration = duration * 0.85
+        inOpacityAnim.timingFunction = FinderMotion.Timing.easeOut
+
+        outgoingLayer.transform = outToTransform
+        outgoingLayer.opacity = 0.0
+        incomingLayer.transform = CATransform3DIdentity
+        incomingLayer.opacity = 1.0
+
+        outgoingLayer.add(outTransformAnim, forKey: "fx.treemapOutTransform")
+        outgoingLayer.add(outOpacityAnim, forKey: "fx.treemapOutOpacity")
+        incomingLayer.add(inTransformAnim, forKey: "fx.treemapInTransform")
+        incomingLayer.add(inOpacityAnim, forKey: "fx.treemapInOpacity")
+
+        CATransaction.commit()
     }
 
     override func layout() {

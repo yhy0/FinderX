@@ -5,7 +5,64 @@ import QuartzCore
 // MARK: - Per-Core CPU Bar Chart View (Mole-Inspired)
 
 private final class PerCoreCPUBarsView: NSView {
-    var coreUsages: [Double] = [] { didSet { needsDisplay = true } }
+    var coreUsages: [Double] = [] {
+        didSet {
+            if oldValue == coreUsages { return }
+            if FinderMotion.shouldReduceMotion || window == nil || displayUsages.count != coreUsages.count {
+                stopInterpolation()
+                displayUsages = coreUsages
+                needsDisplay = true
+            } else {
+                startUsages = displayUsages
+                targetUsages = coreUsages
+                animStartTime = CACurrentMediaTime()
+                startInterpolationIfNeeded()
+            }
+        }
+    }
+
+    private var displayUsages: [Double] = []
+    private var startUsages: [Double] = []
+    private var targetUsages: [Double] = []
+    private var animTimer: Timer?
+    private var animStartTime: CFTimeInterval = 0
+    private let animDuration: CFTimeInterval = 0.26
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        if newWindow == nil {
+            stopInterpolation()
+            displayUsages = coreUsages
+        }
+    }
+
+    private func stopInterpolation() {
+        animTimer?.invalidate()
+        animTimer = nil
+    }
+
+    private func startInterpolationIfNeeded() {
+        guard animTimer == nil else { return }
+        let timer = Timer(timeInterval: 1.0 / 60.0, target: self, selector: #selector(stepInterpolation), userInfo: nil, repeats: true)
+        RunLoop.main.add(timer, forMode: .common)
+        animTimer = timer
+    }
+
+    @objc private func stepInterpolation() {
+        let elapsed = CACurrentMediaTime() - animStartTime
+        let rawT = min(1.0, max(0.0, elapsed / animDuration))
+        let eased = 1.0 - pow(1.0 - rawT, 3.0)
+        if startUsages.count == targetUsages.count {
+            displayUsages = zip(startUsages, targetUsages).map { s, t in s + (t - s) * eased }
+        } else {
+            displayUsages = targetUsages
+        }
+        needsDisplay = true
+        if rawT >= 1.0 {
+            displayUsages = targetUsages
+            stopInterpolation()
+        }
+    }
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
@@ -13,14 +70,15 @@ private final class PerCoreCPUBarsView: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        guard !coreUsages.isEmpty else { return }
-        let count = coreUsages.count
+        let plotted = displayUsages.isEmpty ? coreUsages : displayUsages
+        guard !plotted.isEmpty else { return }
+        let count = plotted.count
         let gap: CGFloat = count > 16 ? 2 : 3
         let totalGap = gap * CGFloat(max(0, count - 1))
         let barWidth = max(3, (bounds.width - totalGap) / CGFloat(count))
         let maxH = max(4, bounds.height - 2)
 
-        for (idx, rawPct) in coreUsages.enumerated() {
+        for (idx, rawPct) in plotted.enumerated() {
             let pct = min(100, max(0, rawPct)) / 100.0
             let x = CGFloat(idx) * (barWidth + gap)
             let trackRect = NSRect(x: x, y: 1, width: barWidth, height: maxH)

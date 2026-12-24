@@ -100,7 +100,6 @@ final class SinglePaneWindowController: NSWindowController, NSWindowDelegate, NS
         )
         window.title = stdDir.lastPathComponent
         window.titleVisibility = .hidden
-        window.titlebarAppearsTransparent = true
         window.isOpaque = false
         window.backgroundColor = .clear
         window.minSize = NSSize(width: 640, height: 420)
@@ -300,8 +299,7 @@ final class SinglePaneWindowController: NSWindowController, NSWindowDelegate, NS
         case ToolbarID.sortMenu:
             return WindowChromeHelper.makeSortMenuItem(
                 id: itemIdentifier, target: self,
-                sortColumnAction: #selector(sortColumnToolbarAction(_:)),
-                toggleOrderAction: #selector(toggleSortOrderAction)
+                action: #selector(showSortMorphMenuAction(_:))
             )
 
         case ToolbarID.openMainWorkspace:
@@ -371,15 +369,8 @@ final class SinglePaneWindowController: NSWindowController, NSWindowDelegate, NS
         updateHiddenToolbarIcon()
     }
 
-    @objc private func sortColumnToolbarAction(_ sender: NSMenuItem) {
-        guard let col = sender.representedObject as? FileSortColumn else { return }
-        let defaultAsc = (col != .dateModified && col != .size)
-        let asc = (pane.sortColumn == col) ? !pane.sortAscending : defaultAsc
-        pane.setSort(column: col, ascending: asc)
-    }
-
-    @objc private func toggleSortOrderAction() {
-        pane.setSort(column: pane.sortColumn, ascending: !pane.sortAscending)
+    @objc private func showSortMorphMenuAction(_ sender: Any?) {
+        WindowChromeHelper.presentSortMorphMenu(from: sender, in: window, activePane: pane)
     }
 
     @objc private func openMainWorkspaceAction() {

@@ -42,6 +42,7 @@ final class FilePreviewController: NSObject, @preconcurrency QLPreviewPanelDataS
     private var isLoadingMoreSource = false
     private var onStepPreview: ((Int) -> [URL]?)?
     private var allowHorizontalStep = false
+    private var sourceFrameProvider: (() -> NSRect?)?
     private var activeOnExtractAll: ((URL, String?) -> Void)?
     private var activeOnExtractSelected: ((URL, Set<String>, String?) -> Void)?
 
@@ -87,6 +88,7 @@ final class FilePreviewController: NSObject, @preconcurrency QLPreviewPanelDataS
         selection = PreviewSelection([])
         sourceWindow = nil
         onStepPreview = nil
+        sourceFrameProvider = nil
         activeOnExtractAll = nil
         activeOnExtractSelected = nil
     }
@@ -100,6 +102,7 @@ final class FilePreviewController: NSObject, @preconcurrency QLPreviewPanelDataS
     func toggle(
         _ urls: [URL],
         relativeTo window: NSWindow?,
+        sourceFrameProvider: (() -> NSRect?)? = nil,
         onExtractAll: ((URL, String?) -> Void)? = nil,
         onExtractSelected: ((URL, Set<String>, String?) -> Void)? = nil,
         onStepPreview: ((Int) -> [URL]?)? = nil,
@@ -127,6 +130,7 @@ final class FilePreviewController: NSObject, @preconcurrency QLPreviewPanelDataS
             if nativeVisible { native?.orderOut(nil) }
             if archiveVisible && !fromArchivePanel { ArchivePreviewPanel.shared.orderOut(nil) }
             self.onStepPreview = nil
+            self.sourceFrameProvider = nil
             self.activeOnExtractAll = nil
             self.activeOnExtractSelected = nil
             return
@@ -134,6 +138,7 @@ final class FilePreviewController: NSObject, @preconcurrency QLPreviewPanelDataS
 
         self.onStepPreview = onStepPreview
         self.allowHorizontalStep = allowHorizontalStep
+        self.sourceFrameProvider = sourceFrameProvider
         self.activeOnExtractAll = onExtractAll
         self.activeOnExtractSelected = onExtractSelected
         presentSelection(next, relativeTo: window)
@@ -284,6 +289,10 @@ final class FilePreviewController: NSObject, @preconcurrency QLPreviewPanelDataS
     func previewPanel(_ panel: QLPreviewPanel!, previewItemAt index: Int) -> QLPreviewItem! {
         guard selection.urls.indices.contains(index) else { return nil }
         return selection.urls[index] as NSURL
+    }
+
+    func previewPanel(_ panel: QLPreviewPanel!, sourceFrameOnScreenFor item: QLPreviewItem!) -> NSRect {
+        sourceFrameProvider?() ?? .zero
     }
 
     func previewPanel(_ panel: QLPreviewPanel!, handle event: NSEvent!) -> Bool {

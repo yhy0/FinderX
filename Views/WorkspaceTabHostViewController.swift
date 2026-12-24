@@ -36,9 +36,16 @@ private extension WorkspaceTabColorTag {
     }
 }
 
+/// Non-interactive backdrop host for the active tab Liquid Glass indicator so native NSGlassEffectView never intercepts clicks.
+private final class TabIndicatorContainerView: NSView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
 /// Interactive pill tab item with color tag dot, pin badge, hover feedback, double-click inline rename, and context menu.
 @MainActor
 private final class WorkspaceTabPillView: NSView, NSTextFieldDelegate {
+    override var mouseDownCanMoveWindow: Bool { false }
+
     private let contentStack = NSStackView()
     private let colorDot = NSView()
     private let iconView = NSImageView()
@@ -52,6 +59,7 @@ private final class WorkspaceTabPillView: NSView, NSTextFieldDelegate {
     private var colorTag: WorkspaceTabColorTag = .none
     private var isActive = false
     private var isRenaming = false
+    private var isStartingRename = false
     private var renameCommitHandler: ((String) -> Void)?
     private var isHovered = false {
         didSet { if oldValue != isHovered { updateColors(animated: true) } }
@@ -94,6 +102,8 @@ private final class WorkspaceTabPillView: NSView, NSTextFieldDelegate {
 
         renameField.font = .systemFont(ofSize: 12, weight: .medium)
         renameField.controlSize = .small
+        renameField.isEditable = true
+        renameField.isSelectable = true
         renameField.isBezeled = true
         renameField.bezelStyle = .roundedBezel
         renameField.drawsBackground = true
@@ -101,6 +111,7 @@ private final class WorkspaceTabPillView: NSView, NSTextFieldDelegate {
         renameField.focusRingType = .default
         renameField.lineBreakMode = .byClipping
         renameField.usesSingleLineMode = true
+        renameField.cell?.isScrollable = true
         renameField.delegate = self
         renameField.isHidden = true
         renameField.translatesAutoresizingMaskIntoConstraints = false
@@ -173,9 +184,11 @@ private final class WorkspaceTabPillView: NSView, NSTextFieldDelegate {
     func beginInlineRename(currentText: String, placeholder: String, onCommit: @escaping (String) -> Void) {
         guard !isRenaming else {
             window?.makeFirstResponder(renameField)
+            renameField.currentEditor()?.selectAll(nil)
             return
         }
         isRenaming = true
+        isStartingRename = true
         renameCommitHandler = onCommit
         renameField.stringValue = currentText
         renameField.placeholderString = placeholder
@@ -184,8 +197,11 @@ private final class WorkspaceTabPillView: NSView, NSTextFieldDelegate {
         closeButton.isHidden = true
         renameField.isHidden = false
         onLayoutChange?()
-        window?.makeFirstResponder(renameField)
-        renameField.selectText(nil)
+        if let window {
+            window.makeFirstResponder(renameField)
+            renameField.currentEditor()?.selectAll(nil)
+        }
+        isStartingRename = false
     }
 
     private func finishInlineRename(commit: Bool) {
@@ -195,6 +211,7 @@ private final class WorkspaceTabPillView: NSView, NSTextFieldDelegate {
         let handler = renameCommitHandler
         renameCommitHandler = nil
         isRenaming = false
+        isStartingRename = false
         renameField.isHidden = true
         titleLabel.isHidden = false
         pinBadge.isHidden = !isPinned
@@ -206,7 +223,7 @@ private final class WorkspaceTabPillView: NSView, NSTextFieldDelegate {
     }
 
     func controlTextDidEndEditing(_ obj: Notification) {
-        guard (obj.object as? NSTextField) === renameField else { return }
+        guard !isStartingRename, (obj.object as? NSTextField) === renameField else { return }
         finishInlineRename(commit: true)
     }
 
@@ -224,6 +241,21 @@ private final class WorkspaceTabPillView: NSView, NSTextFieldDelegate {
         }
     }
 
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let local = convert(point, from: superview)
+        guard bounds.contains(local) else { return nil }
+        if isRenaming {
+            return super.hitTest(point)
+        }
+        if !closeButton.isHidden {
+            let ptInStack = convert(local, to: contentStack)
+            if closeButton.frame.contains(ptInStack) {
+                return closeButton
+            }
+        }
+        return self
+    }
+
     override func mouseDown(with event: NSEvent) {
         guard !isRenaming else {
             super.mouseDown(with: event)
@@ -234,11 +266,13 @@ private final class WorkspaceTabPillView: NSView, NSTextFieldDelegate {
             super.mouseDown(with: event)
             return
         }
-        FinderMotion.animateTapPop(self, scale: 0.96)
         if event.clickCount == 2 {
             onSelect?()
-            onRename?()
+            DispatchQueue.main.async { [weak self] in
+                self?.onRename?()
+            }
         } else {
+            FinderMotion.animateTapPop(self, scale: 0.96)
             onSelect?()
         }
     }
@@ -500,7 +534,7 @@ final class WorkspaceTabHostViewController: NSViewController {
     private let tabBar = NSView()
     private let tabStripScroll = NSScrollView()
     private let tabStripContent = NSView()
-    private let activeIndicator = NSView()
+    private let activeIndicator = TabIndicatorContainerView()
     private var activeIndicatorGlass: NSView?
     private let activeIndicatorSpecular = CAGradientLayer()
     private let tabStack = NSStackView()
@@ -1189,6 +1223,7 @@ final class WorkspaceTabHostViewController: NSViewController {
     private func switchTo(_ newID: UUID) {
         guard tabs.contains(where: { $0.id == newID }) else { return }
         let previous = activeTabID
+        if previous == newID { return }
         activeTabID = newID
         if let current = tabs.first(where: { $0.id == newID }), current.isWorkspace {
             lastActiveWorkspaceID = newID
@@ -1419,7 +1454,10 @@ final class WorkspaceTabHostViewController: NSViewController {
     }
     @objc private func menuRenameTabAction(_ sender: NSMenuItem) {
         guard let id = sender.representedObject as? UUID else { return }
-        promptRenameTab(id)
+        // 等右键菜单完全收起后再将焦点切入原地输入框，避免菜单关闭时打断首响应者
+        DispatchQueue.main.async { [weak self] in
+            self?.promptRenameTab(id)
+        }
     }
     @objc private func menuResetTabTitleAction(_ sender: NSMenuItem) {
         guard let id = sender.representedObject as? UUID else { return }
@@ -1489,9 +1527,13 @@ final class WorkspaceTabHostViewController: NSViewController {
         tabStack.orientation = .horizontal
         tabStack.alignment = .centerY
         tabStack.spacing = 6
+        tabStack.wantsLayer = true
+        tabStack.layer?.zPosition = 1
         tabStack.translatesAutoresizingMaskIntoConstraints = false
         rebuildTabStackOrder()
 
+        activeIndicator.layer?.zPosition = 0
+        tabStripContent.wantsLayer = true
         tabStripContent.translatesAutoresizingMaskIntoConstraints = false
         tabStripContent.addSubview(activeIndicator)
         tabStripContent.addSubview(tabStack)

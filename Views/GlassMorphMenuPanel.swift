@@ -70,6 +70,7 @@ final class GlassMorphMenu: NSObject, NSWindowDelegate {
 
     private let panel: GlassMorphMenuKeyPanel
     private let glassView: GlassSurfaceView
+    private var scrollView: NSScrollView?
     private let anchorScreenRect: NSRect
     private var rowViews: [GlassMorphMenuRowView] = []
     private var highlightedIndex: Int?
@@ -105,6 +106,27 @@ final class GlassMorphMenu: NSObject, NSWindowDelegate {
         return menu
     }
 
+    @discardableResult
+    static func present(
+        items: [GlassMorphMenuItem],
+        anchorScreenRect: NSRect,
+        preferredWidth: CGFloat = 220,
+        alignment: Alignment = .leading,
+        onDismiss: (@MainActor () -> Void)? = nil
+    ) -> GlassMorphMenu? {
+        activeMenu?.dismiss(animated: false)
+        let menu = GlassMorphMenu(
+            items: items,
+            anchorScreenRect: anchorScreenRect,
+            preferredWidth: preferredWidth,
+            alignment: alignment,
+            onDismiss: onDismiss
+        )
+        activeMenu = menu
+        menu.show()
+        return menu
+    }
+
     static func dismissActive() {
         activeMenu?.dismiss(animated: true)
     }
@@ -122,7 +144,9 @@ final class GlassMorphMenu: NSObject, NSWindowDelegate {
         let paddingV: CGFloat = 7
         let rowSpacing: CGFloat = 2
         let contentHeight = Self.measureHeight(items: items, paddingV: paddingV, rowSpacing: rowSpacing)
-        let menuSize = NSSize(width: preferredWidth, height: contentHeight)
+        let maxMenuHeight = Self.maxVisibleMenuHeight(for: anchorScreenRect)
+        let needsScroll = contentHeight > maxMenuHeight
+        let menuSize = NSSize(width: preferredWidth, height: min(contentHeight, maxMenuHeight))
         let targetFrame = Self.computeFrame(
             size: menuSize,
             anchorScreenRect: anchorScreenRect,
@@ -174,7 +198,15 @@ final class GlassMorphMenu: NSObject, NSWindowDelegate {
             self?.handleKeyCommand(key)
         }
 
-        buildRows(items: items, in: glass.contentContainer, paddingV: paddingV, rowSpacing: rowSpacing)
+        buildRows(items: items, in: glass.contentContainer, paddingV: paddingV, rowSpacing: rowSpacing, scrollable: needsScroll)
+    }
+
+    private static func maxVisibleMenuHeight(for anchorScreenRect: NSRect) -> CGFloat {
+        let screen = NSScreen.screens.first(where: { $0.frame.intersects(anchorScreenRect) })
+            ?? NSScreen.main
+            ?? NSScreen.screens.first
+        let visibleHeight = screen?.visibleFrame.height ?? 800
+        return min(380, max(160, visibleHeight - 40))
     }
 
     private static func measureHeight(items: [GlassMorphMenuItem], paddingV: CGFloat, rowSpacing: CGFloat) -> CGFloat {
@@ -222,20 +254,54 @@ final class GlassMorphMenu: NSObject, NSWindowDelegate {
         return NSRect(x: round(x), y: round(y), width: size.width, height: size.height)
     }
 
-    private func buildRows(items: [GlassMorphMenuItem], in container: NSView, paddingV: CGFloat, rowSpacing: CGFloat) {
+    private func buildRows(items: [GlassMorphMenuItem], in container: NSView, paddingV: CGFloat, rowSpacing: CGFloat, scrollable: Bool) {
         let stack = NSStackView()
         stack.orientation = .vertical
         stack.alignment = .width
         stack.spacing = rowSpacing
         stack.translatesAutoresizingMaskIntoConstraints = false
-        container.addSubview(stack)
 
-        NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 6),
-            stack.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -6),
-            stack.topAnchor.constraint(equalTo: container.topAnchor, constant: paddingV),
-            stack.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -paddingV)
-        ])
+        if scrollable {
+            let sv = NSScrollView()
+            sv.drawsBackground = false
+            sv.hasVerticalScroller = true
+            sv.hasHorizontalScroller = false
+            sv.autohidesScrollers = true
+            sv.scrollerStyle = .overlay
+            sv.borderType = .noBorder
+            sv.translatesAutoresizingMaskIntoConstraints = false
+
+            let docView = GlassMorphFlippedView()
+            docView.translatesAutoresizingMaskIntoConstraints = false
+            docView.addSubview(stack)
+            sv.documentView = docView
+            container.addSubview(sv)
+            self.scrollView = sv
+
+            NSLayoutConstraint.activate([
+                sv.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+                sv.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+                sv.topAnchor.constraint(equalTo: container.topAnchor),
+                sv.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+
+                docView.leadingAnchor.constraint(equalTo: sv.contentView.leadingAnchor),
+                docView.trailingAnchor.constraint(equalTo: sv.contentView.trailingAnchor),
+                docView.topAnchor.constraint(equalTo: sv.contentView.topAnchor),
+
+                stack.leadingAnchor.constraint(equalTo: docView.leadingAnchor, constant: 6),
+                stack.trailingAnchor.constraint(equalTo: docView.trailingAnchor, constant: -6),
+                stack.topAnchor.constraint(equalTo: docView.topAnchor, constant: paddingV),
+                stack.bottomAnchor.constraint(equalTo: docView.bottomAnchor, constant: -paddingV)
+            ])
+        } else {
+            container.addSubview(stack)
+            NSLayoutConstraint.activate([
+                stack.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 6),
+                stack.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -6),
+                stack.topAnchor.constraint(equalTo: container.topAnchor, constant: paddingV),
+                stack.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -paddingV)
+            ])
+        }
 
         for item in items {
             switch item.kind {
@@ -361,6 +427,10 @@ final class GlassMorphMenu: NSObject, NSWindowDelegate {
         FinderMotion.fadeWindow(panel, to: 1, duration: FinderMotion.Duration.fast, timing: FinderMotion.Timing.easeOut)
 
         for (idx, row) in rowViews.enumerated() {
+            if idx >= 14 {
+                row.alphaValue = 1
+                continue
+            }
             row.alphaValue = 0
             let delay = min(0.10, Double(idx) * 0.012)
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak row] in
@@ -462,18 +532,24 @@ final class GlassMorphMenu: NSObject, NSWindowDelegate {
             dismiss(animated: true)
         case .moveDown:
             guard !enabledIndices.isEmpty else { return }
+            let next: Int
             if let current = highlightedIndex, let pos = enabledIndices.firstIndex(of: current) {
-                setHighlightedIndex(enabledIndices[(pos + 1) % enabledIndices.count])
+                next = enabledIndices[(pos + 1) % enabledIndices.count]
             } else {
-                setHighlightedIndex(enabledIndices.first)
+                next = enabledIndices[0]
             }
+            setHighlightedIndex(next)
+            scrollRowIntoView(at: next)
         case .moveUp:
             guard !enabledIndices.isEmpty else { return }
+            let prev: Int
             if let current = highlightedIndex, let pos = enabledIndices.firstIndex(of: current) {
-                setHighlightedIndex(enabledIndices[(pos - 1 + enabledIndices.count) % enabledIndices.count])
+                prev = enabledIndices[(pos - 1 + enabledIndices.count) % enabledIndices.count]
             } else {
-                setHighlightedIndex(enabledIndices.last)
+                prev = enabledIndices[enabledIndices.count - 1]
             }
+            setHighlightedIndex(prev)
+            scrollRowIntoView(at: prev)
         case .confirm:
             if let current = highlightedIndex,
                rowViews.indices.contains(current),
@@ -481,6 +557,12 @@ final class GlassMorphMenu: NSObject, NSWindowDelegate {
                 activateRow(at: current, handler: handler)
             }
         }
+    }
+
+    private func scrollRowIntoView(at index: Int) {
+        guard scrollView != nil, rowViews.indices.contains(index) else { return }
+        let row = rowViews[index]
+        row.scrollToVisible(row.bounds.insetBy(dx: 0, dy: -6))
     }
 
     private func installDismissMonitors() {
@@ -517,6 +599,12 @@ final class GlassMorphMenu: NSObject, NSWindowDelegate {
     func windowDidResignKey(_ notification: Notification) {
         dismiss(animated: true)
     }
+}
+
+// MARK: - Flipped Scroll Document View
+
+private final class GlassMorphFlippedView: NSView {
+    override var isFlipped: Bool { true }
 }
 
 // MARK: - Key-Capable Panel

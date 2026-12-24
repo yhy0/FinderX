@@ -488,6 +488,102 @@ enum FinderMotion {
         layer.add(anim, forKey: "finderMotion.wiggle")
     }
 
+    /// Spatial zoom transition anchored around an optional source rect in the view's coordinate space
+    /// (e.g. treemap tile drill-in / drill-out, pane focus zoom).
+    static func animateSpatialZoom(
+        _ view: NSView,
+        fromRect: NSRect? = nil,
+        zoomIn: Bool = true,
+        preset: SpringPreset = .snappy
+    ) {
+        guard !shouldReduceMotion else { return }
+        view.wantsLayer = true
+        guard let layer = view.layer else { return }
+        let bounds = layer.bounds
+        guard bounds.width > 1, bounds.height > 1 else { return }
+
+        let scale: CGFloat = zoomIn ? 0.92 : 1.06
+        let cx: CGFloat
+        let cy: CGFloat
+        if let fromRect, !fromRect.isEmpty {
+            let clampedX = min(max(fromRect.midX, 0), bounds.width)
+            let rawY = (view.isFlipped != layer.isGeometryFlipped) ? (bounds.height - fromRect.midY) : fromRect.midY
+            let clampedY = min(max(rawY, 0), bounds.height)
+            cx = clampedX
+            cy = clampedY
+        } else {
+            cx = bounds.midX
+            cy = bounds.midY
+        }
+
+        var start = CATransform3DIdentity
+        start = CATransform3DTranslate(start, cx, cy, 0)
+        start = CATransform3DScale(start, scale, scale, 1.0)
+        start = CATransform3DTranslate(start, -cx, -cy, 0)
+
+        let transformAnim = makeSpring(
+            keyPath: "transform",
+            preset: preset,
+            from: start,
+            to: CATransform3DIdentity
+        )
+        let opacityAnim = CABasicAnimation(keyPath: "opacity")
+        opacityAnim.fromValue = zoomIn ? 0.65 : 0.72
+        opacityAnim.toValue = 1.0
+        opacityAnim.duration = Duration.standard
+        opacityAnim.timingFunction = Timing.easeOut
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.transform = CATransform3DIdentity
+        layer.opacity = 1.0
+        CATransaction.commit()
+
+        layer.add(transformAnim, forKey: "finderMotion.spatialZoomTransform")
+        layer.add(opacityAnim, forKey: "finderMotion.spatialZoomOpacity")
+    }
+
+    /// Brief Liquid Glass arrival flash overlay for newly landed rows/items (e.g. post-transfer drop/paste).
+    static func animateArrivalHighlight(
+        on view: NSView,
+        accentColor: NSColor = .controlAccentColor,
+        cornerRadius: CGFloat = 7
+    ) {
+        guard !shouldReduceMotion else { return }
+        view.wantsLayer = true
+        guard let hostLayer = view.layer else { return }
+        let bounds = hostLayer.bounds
+        guard bounds.width > 1, bounds.height > 1 else { return }
+
+        let overlayName = "finderMotion.arrivalFlashLayer"
+        hostLayer.sublayers?.removeAll { $0.name == overlayName }
+
+        let flashLayer = CALayer()
+        flashLayer.name = overlayName
+        flashLayer.frame = bounds
+        flashLayer.cornerRadius = cornerRadius
+        flashLayer.cornerCurve = .continuous
+        flashLayer.backgroundColor = accentColor.withAlphaComponent(0.24).cgColor
+        flashLayer.borderWidth = 1.0
+        flashLayer.borderColor = accentColor.withAlphaComponent(0.55).cgColor
+        flashLayer.opacity = 0.0
+        hostLayer.addSublayer(flashLayer)
+
+        let opacityAnim = CAKeyframeAnimation(keyPath: "opacity")
+        opacityAnim.values = [0.0, 1.0, 0.85, 0.0]
+        opacityAnim.keyTimes = [0.0, 0.14, 0.42, 1.0]
+        opacityAnim.duration = 0.68
+        opacityAnim.timingFunction = Timing.easeOutExpo
+        opacityAnim.isRemovedOnCompletion = true
+
+        CATransaction.begin()
+        CATransaction.setCompletionBlock { [weak flashLayer] in
+            flashLayer?.removeFromSuperlayer()
+        }
+        flashLayer.add(opacityAnim, forKey: "finderMotion.arrivalFlash")
+        CATransaction.commit()
+    }
+
     private static func centeredScaleTransform(for bounds: CGRect, scale: CGFloat) -> CATransform3D {
         let cx = bounds.midX
         let cy = bounds.midY

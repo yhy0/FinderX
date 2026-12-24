@@ -115,6 +115,8 @@ private final class ClipboardHorizontalScrollView: NSScrollView {
     private var wheelTargetX: CGFloat = 0
     private var wheelAnimTimer: Timer?
     private var lastAnimTimestamp: CFTimeInterval = 0
+    private var rubberBandOverscroll: CGFloat = 0
+    private let maxRubberBandOffset: CGFloat = 34
 
     override func viewWillMove(toWindow newWindow: NSWindow?) {
         super.viewWillMove(toWindow: newWindow)
@@ -126,20 +128,118 @@ private final class ClipboardHorizontalScrollView: NSScrollView {
     func stopSmoothScroll() {
         wheelAnimTimer?.invalidate()
         wheelAnimTimer = nil
+        resetRubberBand(animated: false)
+    }
+
+    /// Unified 120Hz frame-rate-independent horizontal smooth scroll shared by mouse wheel and keyboard navigation.
+    func smoothScrollTo(x: CGFloat, animated: Bool) {
+        resetRubberBand(animated: false)
+        let clip = contentView
+        let currentOrigin = clip.bounds.origin
+        let maxX = max(0, (documentView?.bounds.width ?? 0) - clip.bounds.width)
+        let clamped = max(0, min(maxX, x))
+        if !animated || FinderMotion.shouldReduceMotion {
+            stopSmoothScroll()
+            clip.setBoundsOrigin(NSPoint(x: clamped, y: currentOrigin.y))
+            reflectScrolledClipView(clip)
+            return
+        }
+        wheelTargetX = clamped
+        startSmoothScrollIfNeeded()
+    }
+
+    private func applyRubberBandTransform() {
+        guard let docView = documentView else { return }
+        docView.wantsLayer = true
+        guard let layer = docView.layer else { return }
+        let damped: CGFloat
+        if rubberBandOverscroll == 0 {
+            damped = 0
+        } else {
+            let sign: CGFloat = rubberBandOverscroll > 0 ? 1 : -1
+            damped = sign * maxRubberBandOffset * (1.0 - exp(-abs(rubberBandOverscroll) / (maxRubberBandOffset * 2.2)))
+        }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.transform = damped == 0 ? CATransform3DIdentity : CATransform3DMakeTranslation(-damped, 0, 0)
+        CATransaction.commit()
+    }
+
+    private func resetRubberBand(animated: Bool) {
+        guard rubberBandOverscroll != 0 else { return }
+        rubberBandOverscroll = 0
+        guard let docView = documentView else { return }
+        docView.wantsLayer = true
+        guard let layer = docView.layer else { return }
+        if animated && !FinderMotion.shouldReduceMotion {
+            let from = layer.presentation()?.transform ?? layer.transform
+            let spring = FinderMotion.makeSpring(keyPath: "transform", preset: .snappy, from: from, to: CATransform3DIdentity)
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer.transform = CATransform3DIdentity
+            CATransaction.commit()
+            layer.add(spring, forKey: "fx.scrollRubberBand")
+        } else {
+            layer.removeAnimation(forKey: "fx.scrollRubberBand")
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer.transform = CATransform3DIdentity
+            CATransaction.commit()
+        }
     }
 
     override func scrollWheel(with event: NSEvent) {
+        if event.hasPreciseScrollingDeltas {
+            let gestureEnded = event.phase == .ended || event.phase == .cancelled || event.momentumPhase == .ended || event.momentumPhase == .cancelled
+            if gestureEnded && rubberBandOverscroll != 0 {
+                resetRubberBand(animated: true)
+            }
+        }
         if abs(event.scrollingDeltaY) > abs(event.scrollingDeltaX) && abs(event.scrollingDeltaY) > 0.1 {
             onWheelScrollActivity?()
             let clip = contentView
             let currentOrigin = clip.bounds.origin
             let maxX = max(0, (documentView?.bounds.width ?? 0) - clip.bounds.width)
             if event.hasPreciseScrollingDeltas {
-                stopSmoothScroll()
-                let nextX = max(0, min(maxX, currentOrigin.x - event.scrollingDeltaY))
-                clip.setBoundsOrigin(NSPoint(x: nextX, y: currentOrigin.y))
-                reflectScrolledClipView(clip)
+                wheelAnimTimer?.invalidate()
+                wheelAnimTimer = nil
+                let delta = -event.scrollingDeltaY
+                if rubberBandOverscroll != 0 && event.momentumPhase.isEmpty {
+                    let nextOverscroll = rubberBandOverscroll + delta
+                    if (rubberBandOverscroll < 0 && nextOverscroll >= 0) || (rubberBandOverscroll > 0 && nextOverscroll <= 0) {
+                        rubberBandOverscroll = 0
+                        applyRubberBandTransform()
+                        let nextX = max(0, min(maxX, currentOrigin.x + nextOverscroll))
+                        clip.setBoundsOrigin(NSPoint(x: nextX, y: currentOrigin.y))
+                        reflectScrolledClipView(clip)
+                    } else {
+                        rubberBandOverscroll = nextOverscroll
+                        applyRubberBandTransform()
+                    }
+                } else {
+                    let rawNextX = currentOrigin.x + delta
+                    if rawNextX < 0 {
+                        clip.setBoundsOrigin(NSPoint(x: 0, y: currentOrigin.y))
+                        reflectScrolledClipView(clip)
+                        if event.momentumPhase.isEmpty {
+                            rubberBandOverscroll += rawNextX
+                            applyRubberBandTransform()
+                        }
+                    } else if rawNextX > maxX {
+                        clip.setBoundsOrigin(NSPoint(x: maxX, y: currentOrigin.y))
+                        reflectScrolledClipView(clip)
+                        if event.momentumPhase.isEmpty {
+                            rubberBandOverscroll += (rawNextX - maxX)
+                            applyRubberBandTransform()
+                        }
+                    } else {
+                        if rubberBandOverscroll != 0 { resetRubberBand(animated: false) }
+                        clip.setBoundsOrigin(NSPoint(x: rawNextX, y: currentOrigin.y))
+                        reflectScrolledClipView(clip)
+                    }
+                }
             } else {
+                resetRubberBand(animated: false)
                 let base = wheelAnimTimer != nil ? wheelTargetX : currentOrigin.x
                 wheelTargetX = max(0, min(maxX, base - event.scrollingDeltaY * 32))
                 startSmoothScrollIfNeeded()
@@ -1091,7 +1191,9 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
     private let titleLabel = NSTextField(labelWithString: "")
     private let countLabel = NSTextField(labelWithString: "")
     private let searchField = FinderSearchField(style: .compact)
-    private let appFilterPopup = NSPopUpButton()
+    private let headerActionGlassCluster = GlassEffectContainerView(spacing: 6)
+    private let appFilterButton = SpacePillButton(title: L("全部来源", "All Apps"), symbol: "app.badge", tone: .subtle)
+    private var availableSourceApps: [String] = []
     private let pinDrawerButton = SpacePillButton(title: L("固定", "Pin"), symbol: "pin", tone: .subtle)
     private let settingsButton = SpacePillButton(title: L("设置", "Settings"), symbol: "gearshape", tone: .subtle)
     private let closeButton = NSButton()
@@ -1127,7 +1229,8 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
     private var pendingReloadAfterTitleEdit = false
     private var isEditingTitle: Bool { editingTitleEventID != nil }
     private var isScrollingCards = false
-    private var wheelScrollEndTask: Task<Void, Never>?
+    private var wheelScrollIdleTimer: Timer?
+    private var lastWheelScrollActivityTime: CFTimeInterval = 0
     private var reloadGeneration: Int = 0
     private var lastEdgeMaskState: (leading: Bool, trailing: Bool, size: CGSize) = (false, false, .zero)
 
@@ -1148,6 +1251,7 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
     }
 
     deinit {
+        wheelScrollIdleTimer?.invalidate()
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         NotificationCenter.default.removeObserver(self)
     }
@@ -1338,6 +1442,7 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
 
     func dismiss(immediate: Bool = false, completion: (@MainActor () -> Void)? = nil) {
         scrollView.stopSmoothScroll()
+        stopWheelScrollIdleTimer()
         setCardsScrolling(false)
         commitActiveTitleEditingIfNeeded()
         removeOutsideClickMonitor()
@@ -1478,11 +1583,9 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
             self.selectFilterTag(self.filterTagOrder[idx])
         }
 
-        appFilterPopup.controlSize = .small
-        appFilterPopup.target = self
-        appFilterPopup.action = #selector(appFilterChanged)
-        appFilterPopup.translatesAutoresizingMaskIntoConstraints = false
-        appFilterPopup.widthAnchor.constraint(lessThanOrEqualToConstant: 135).isActive = true
+        appFilterButton.target = self
+        appFilterButton.action = #selector(appFilterClicked(_:))
+        appFilterButton.toolTip = L("按来源应用筛选", "Filter by Source App")
 
         pinDrawerButton.target = self
         pinDrawerButton.action = #selector(togglePinDrawerClicked)
@@ -1491,6 +1594,19 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
 
         settingsButton.target = self
         settingsButton.action = #selector(settingsClicked)
+
+        let clusterStack = NSStackView(views: [appFilterButton, pinDrawerButton, settingsButton])
+        clusterStack.orientation = .horizontal
+        clusterStack.alignment = .centerY
+        clusterStack.spacing = 6
+        clusterStack.translatesAutoresizingMaskIntoConstraints = false
+        headerActionGlassCluster.contentContainer.addSubview(clusterStack)
+        NSLayoutConstraint.activate([
+            clusterStack.topAnchor.constraint(equalTo: headerActionGlassCluster.contentContainer.topAnchor),
+            clusterStack.bottomAnchor.constraint(equalTo: headerActionGlassCluster.contentContainer.bottomAnchor),
+            clusterStack.leadingAnchor.constraint(equalTo: headerActionGlassCluster.contentContainer.leadingAnchor),
+            clusterStack.trailingAnchor.constraint(equalTo: headerActionGlassCluster.contentContainer.trailingAnchor)
+        ])
 
         closeButton.isBordered = false
         closeButton.bezelStyle = .inline
@@ -1507,7 +1623,7 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
         let topRow = NSStackView(views: [
-            icon, titleLabel, countLabel, searchField, filterCategoryBar, spacer, appFilterPopup, pinDrawerButton, settingsButton, closeButton
+            icon, titleLabel, countLabel, searchField, filterCategoryBar, spacer, headerActionGlassCluster, closeButton
         ])
         topRow.orientation = .horizontal
         topRow.alignment = .centerY
@@ -1687,22 +1803,36 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
     }
 
     @objc private func scrollViewWillStartLiveScroll() {
-        wheelScrollEndTask?.cancel()
+        stopWheelScrollIdleTimer()
         setCardsScrolling(true)
     }
 
     @objc private func scrollViewDidEndLiveScroll() {
-        wheelScrollEndTask?.cancel()
+        stopWheelScrollIdleTimer()
         setCardsScrolling(false)
     }
 
     private func noteWheelScrollActivity() {
+        lastWheelScrollActivityTime = CACurrentMediaTime()
         setCardsScrolling(true)
-        wheelScrollEndTask?.cancel()
-        wheelScrollEndTask = Task { @MainActor [weak self] in
-            do { try await Task.sleep(for: .milliseconds(140)) } catch { return }
-            self?.setCardsScrolling(false)
+        if wheelScrollIdleTimer == nil {
+            let timer = Timer(timeInterval: 0.05, target: self, selector: #selector(checkWheelScrollIdle), userInfo: nil, repeats: true)
+            timer.tolerance = 0.02
+            RunLoop.main.add(timer, forMode: .common)
+            wheelScrollIdleTimer = timer
         }
+    }
+
+    @objc private func checkWheelScrollIdle() {
+        if CACurrentMediaTime() - lastWheelScrollActivityTime >= 0.14 {
+            stopWheelScrollIdleTimer()
+            setCardsScrolling(false)
+        }
+    }
+
+    private func stopWheelScrollIdleTimer() {
+        wheelScrollIdleTimer?.invalidate()
+        wheelScrollIdleTimer = nil
     }
 
     private func setCardsScrolling(_ scrolling: Bool) {
@@ -1806,17 +1936,14 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
 
     private func refreshSourceAppPopup() {
         let apps = ClipboardDatabase.shared.distinctSourceApps()
-        let current = selectedSourceApp
-        appFilterPopup.removeAllItems()
-        appFilterPopup.addItem(withTitle: L("全部来源", "All Apps"))
-        for app in apps {
-            appFilterPopup.addItem(withTitle: app)
-        }
-        if let current, let idx = apps.firstIndex(of: current) {
-            appFilterPopup.selectItem(at: idx + 1)
+        availableSourceApps = apps
+        if let current = selectedSourceApp, apps.contains(current) {
+            appFilterButton.title = current
+            appFilterButton.tone = .accent
         } else {
-            appFilterPopup.selectItem(at: 0)
             selectedSourceApp = nil
+            appFilterButton.title = L("全部来源", "All Apps")
+            appFilterButton.tone = .subtle
         }
     }
 
@@ -1896,9 +2023,22 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
         guard let target = item ?? selectedItems().first else { return }
         let urls = previewURLs(for: target)
         guard !urls.isEmpty else { return }
+        let targetEventID = target.eventID
+        let sourceFrameProvider: () -> NSRect? = { [weak self] in
+            guard let self, let panel = self.panel, panel.isVisible else { return nil }
+            let ip: IndexPath?
+            if let idx = self.items.firstIndex(where: { $0.eventID == targetEventID }) {
+                ip = IndexPath(item: idx, section: 0)
+            } else {
+                ip = self.collectionView.selectionIndexPaths.first
+            }
+            guard let ip, let cardView = self.collectionView.item(at: ip)?.view else { return nil }
+            let rectInWindow = cardView.convert(cardView.bounds, to: nil)
+            return panel.convertToScreen(rectInWindow)
+        }
         // Activate Finder X briefly so QLPreviewPanel / CodePreviewPanel takes focus cleanly above the drawer
         NSApp.activate(ignoringOtherApps: true)
-        FilePreviewController.shared.toggle(urls, relativeTo: panel)
+        FilePreviewController.shared.toggle(urls, relativeTo: panel, sourceFrameProvider: sourceFrameProvider)
     }
 
     private func previewURLs(for item: ClipboardItem) -> [URL] {
@@ -2111,22 +2251,7 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
             return
         }
 
-        let targetOrigin = NSPoint(x: targetX, y: visibleRect.origin.y)
-        if animated {
-            NSAnimationContext.runAnimationGroup({ ctx in
-                ctx.duration = FinderMotion.Duration.fast
-                ctx.timingFunction = FinderMotion.Timing.easeOut
-                clipView.animator().setBoundsOrigin(targetOrigin)
-            }, completionHandler: { [weak self] in
-                Task { @MainActor in
-                    guard let self else { return }
-                    self.scrollView.reflectScrolledClipView(self.scrollView.contentView)
-                }
-            })
-        } else {
-            clipView.setBoundsOrigin(targetOrigin)
-            scrollView.reflectScrolledClipView(clipView)
-        }
+        scrollView.smoothScrollTo(x: targetX, animated: animated)
     }
 
     private func deleteSelectedItems() {
@@ -2303,10 +2428,34 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
         reloadItems(selectFirst: true)
     }
 
-    @objc private func appFilterChanged() {
-        let idx = appFilterPopup.indexOfSelectedItem
-        selectedSourceApp = idx <= 0 ? nil : appFilterPopup.titleOfSelectedItem
-        reloadItems(selectFirst: true)
+    @objc private func appFilterClicked(_ sender: NSButton) {
+        var menuItems: [GlassMorphMenuItem] = [
+            .sectionHeader(L("来源应用", "Source App")),
+            .action(
+                title: L("全部来源", "All Apps"),
+                symbol: "square.grid.2x2",
+                isSelected: selectedSourceApp == nil
+            ) { [weak self] in
+                self?.selectedSourceApp = nil
+                self?.reloadItems(selectFirst: true)
+                FinderHaptics.tap()
+            }
+        ]
+        if !availableSourceApps.isEmpty {
+            menuItems.append(.separator())
+            for app in availableSourceApps {
+                menuItems.append(.action(
+                    title: app,
+                    symbol: "app",
+                    isSelected: selectedSourceApp == app
+                ) { [weak self] in
+                    self?.selectedSourceApp = app
+                    self?.reloadItems(selectFirst: true)
+                    FinderHaptics.tap()
+                })
+            }
+        }
+        GlassMorphMenu.present(items: menuItems, from: sender, preferredWidth: 210, alignment: .trailing)
     }
 
     @objc private func searchChanged() {

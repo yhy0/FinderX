@@ -12,7 +12,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
 
     private let navSegmented = NSSegmentedControl()
     private let titleLabel = NSTextField(labelWithString: "Finder X")
-    private var layoutToolbarItem: NSMenuToolbarItem?
+    private var layoutToolbarItem: NSToolbarItem?
     private var hiddenToolbarItem: NSToolbarItem?
     private var copyPathToolbarItem: NSToolbarItem?
     private var copyPathResetWorkItem: DispatchWorkItem?
@@ -57,7 +57,6 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         )
         window.title = "Finder X"
         window.titleVisibility = .hidden
-        window.titlebarAppearsTransparent = true
         window.isOpaque = false
         window.backgroundColor = .clear
         window.minSize = NSSize(width: 840, height: 520)
@@ -198,7 +197,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
     }
 
     private func setupToolbar() {
-        let toolbar = NSToolbar(identifier: "FinderXToolbarV9")
+        let toolbar = NSToolbar(identifier: "FinderXToolbarV10")
         toolbar.delegate = self
         toolbar.displayMode = .iconOnly
         toolbar.allowsUserCustomization = true
@@ -262,6 +261,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
             ToolbarID.activeTitle,
             .flexibleSpace,
             ToolbarID.fileShelf,
+            .space,
             ToolbarID.newFolder,
             ToolbarID.copyPath,
             ToolbarID.trashSelected,
@@ -270,7 +270,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
             .space,
             ToolbarID.toggleHiddenGlobal,
             ToolbarID.sortMenu,
+            .space,
             ToolbarID.equalSplit,
+            .space,
             ToolbarID.languageToggle,
             ToolbarID.appearance,
             ToolbarID.settings,
@@ -340,8 +342,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         case ToolbarID.sortMenu:
             return WindowChromeHelper.makeSortMenuItem(
                 id: itemIdentifier, target: self,
-                sortColumnAction: #selector(sortColumnToolbarAction(_:)),
-                toggleOrderAction: #selector(toggleSortOrderAction)
+                action: #selector(showSortMorphMenuAction(_:))
             )
 
         case ToolbarID.inspector:
@@ -354,10 +355,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
             return WindowChromeHelper.makeSharedButtonItem(.trashSelected, id: itemIdentifier, target: self, action: #selector(trashSelectedAction))
 
         case ToolbarID.equalSplit:
-            let item = NSMenuToolbarItem(itemIdentifier: itemIdentifier)
+            let item = NSToolbarItem(itemIdentifier: itemIdentifier)
             item.label = L("工作区布局", "Workspace Layout")
-            item.menu = makeWorkspaceLayoutMenu()
-            item.showsIndicator = true
+            item.target = self
+            item.action = #selector(showWorkspaceLayoutMorphMenuAction(_:))
             layoutToolbarItem = item
             updateLayoutToolbarItem(for: quadGridVC.layout)
             return item
@@ -452,17 +453,48 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         FileOperations.openInEditor(urls: urls)
     }
 
-    @objc private func sortColumnToolbarAction(_ sender: NSMenuItem) {
-        guard let col = sender.representedObject as? FileSortColumn else { return }
-        let pane = tabHostVC.activeFilePane
-        let defaultAsc = (col != .dateModified && col != .size)
-        let asc = (pane.sortColumn == col) ? !pane.sortAscending : defaultAsc
-        pane.setSort(column: col, ascending: asc)
+    @objc private func showSortMorphMenuAction(_ sender: Any?) {
+        WindowChromeHelper.presentSortMorphMenu(from: sender, in: window, activePane: tabHostVC.activeFilePane)
     }
 
-    @objc private func toggleSortOrderAction() {
-        let pane = tabHostVC.activeFilePane
-        pane.setSort(column: pane.sortColumn, ascending: !pane.sortAscending)
+    @objc private func showWorkspaceLayoutMorphMenuAction(_ sender: Any?) {
+        let current = quadGridVC.layout
+        var items: [GlassMorphMenuItem] = [
+            .sectionHeader(L("工作区布局", "Workspace Layout"))
+        ]
+        for layout in WorkspaceLayout.allCases {
+            let symbol: String
+            switch layout {
+            case .one: symbol = "rectangle"
+            case .two: symbol = "rectangle.split.2x1"
+            case .three: symbol = "rectangle.split.2x2"
+            case .four: symbol = "square.grid.2x2"
+            }
+            items.append(.action(
+                title: layout.title,
+                symbol: symbol,
+                isSelected: layout == current
+            ) { [weak self] in
+                self?.quadGridVC.setLayout(layout)
+            })
+        }
+        items.append(.separator())
+        items.append(.action(
+            title: L("均分当前布局", "Equalize Current Layout"),
+            symbol: "equal.square"
+        ) { [weak self] in
+            self?.quadGridVC.resetEqualSplits(animated: true)
+            FinderHaptics.alignment()
+        })
+        items.append(.action(
+            title: L("对比当前分区目录…", "Compare Workspace Folders…"),
+            symbol: "arrow.left.arrow.right.square"
+        ) { [weak self] in
+            self?.openFolderDiffAction()
+        })
+
+        let anchor = WindowChromeHelper.toolbarAnchorScreenRect(from: sender, in: window)
+        GlassMorphMenu.present(items: items, anchorScreenRect: anchor, preferredWidth: 220, alignment: .trailing)
     }
 
     func makeWorkspaceLayoutMenu() -> NSMenu {
@@ -522,7 +554,6 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
     private func updateLayoutToolbarItem(for layout: WorkspaceLayout) {
         layoutToolbarItem?.image = layout.image()
         layoutToolbarItem?.toolTip = L("当前为\(layout.title)。点击切换工作区布局", "Current layout: \(layout.title). Click to change.")
-        if let menu = layoutToolbarItem?.menu { menuNeedsUpdate(menu) }
     }
 
     @objc func openSpotlightSearchAction() {
