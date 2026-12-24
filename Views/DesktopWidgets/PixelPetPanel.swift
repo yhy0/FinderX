@@ -376,6 +376,7 @@ final class PixelPetPanel: NSPanel {
         animationTimer?.invalidate()
         animationTimer = nil
         activeTimerInterval = 0
+        canvasView.stopRendering()
         if let token = pulseToken {
             GlobalInputStatsService.shared.unsubscribeLivePulse(token)
             pulseToken = nil
@@ -2226,7 +2227,7 @@ final class PixelPetPanel: NSPanel {
 // MARK: - Offscreen Background-Rendered Desktop Pet Canvas (Zero Main-Thread Rasterization)
 
 private final class PixelPetCanvasView: NSView {
-    private struct RenderSnapshot: @unchecked Sendable {
+    private struct RenderSnapshot: Equatable, @unchecked Sendable {
         let size: CGSize
         let backingScale: CGFloat
         let theme: PixelPetTheme
@@ -2294,6 +2295,9 @@ private final class PixelPetCanvasView: NSView {
     // Single-flight offscreen render coalescing (never queues backlog or blocks main thread)
     private var isRenderingFrame: Bool = false
     private var pendingSnapshot: RenderSnapshot?
+    private var lastRequestedSnapshot: RenderSnapshot?
+    private var renderGeneration: UInt64 = 0
+    private var renderingStopped = false
 
     override var isFlipped: Bool { true }
 
@@ -2391,10 +2395,21 @@ private final class PixelPetCanvasView: NSView {
         requestRedraw()
     }
 
+    func stopRendering() {
+        renderingStopped = true
+        renderGeneration &+= 1
+        pendingSnapshot = nil
+        lastRequestedSnapshot = nil
+        layer?.contents = nil
+        Self.releaseReusableContext()
+    }
+
     func requestRedraw() {
+        guard !renderingStopped else { return }
         let size = bounds.size
         guard size.width >= 2, size.height >= 2 else { return }
         let backingScale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        let isStorybook = StorybookPetRenderer.shouldUseStorybook(for: theme, style: visualStyle)
         let snap = RenderSnapshot(
             size: size,
             backingScale: backingScale,
@@ -2402,7 +2417,7 @@ private final class PixelPetCanvasView: NSView {
             visualStyle: visualStyle,
             dragonExpressionMode: dragonExpressionMode,
             state: state,
-            frameIndex: frameIndex,
+            frameIndex: isStorybook ? 0 : frameIndex,
             facingLeft: facingLeft,
             phase: phase,
             dragonMotion: dragonMotion,
@@ -2416,8 +2431,12 @@ private final class PixelPetCanvasView: NSView {
             audioMid: audioMid,
             audioTreble: audioTreble,
             audioMelodyLift: audioMelodyLift,
-            rhythmAnimTick: rhythmAnimTick
+            rhythmAnimTick: isStorybook ? 0 : rhythmAnimTick
         )
+        // Identical visual state need not allocate another bitmap. Phase remains part
+        // of the key so breathing, walking and every signature animation still render.
+        guard lastRequestedSnapshot != snap else { return }
+        lastRequestedSnapshot = snap
         if isRenderingFrame {
             // Drop intermediate frame under heavy load; always render the freshest state next
             pendingSnapshot = snap
@@ -2429,10 +2448,11 @@ private final class PixelPetCanvasView: NSView {
     private func dispatchOffscreenRender(_ snap: RenderSnapshot) {
         isRenderingFrame = true
         pendingSnapshot = nil
+        let generation = renderGeneration
         Self.renderQueue.async { [weak self] in
             let (image, scale) = Self.renderOffscreenImage(for: snap)
             DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
+                guard let self, !self.renderingStopped, self.renderGeneration == generation else { return }
                 if let image {
                     CATransaction.begin()
                     CATransaction.setDisableActions(true)
@@ -2441,6 +2461,7 @@ private final class PixelPetCanvasView: NSView {
                     CATransaction.commit()
                 }
                 self.isRenderingFrame = false
+                if image == nil { self.lastRequestedSnapshot = nil }
                 if let next = self.pendingSnapshot {
                     self.pendingSnapshot = nil
                     self.dispatchOffscreenRender(next)
@@ -2653,3 +2674,30 @@ private final class PixelPetCanvasView: NSView {
         }
     }
 }
+
+#if DEBUG
+/// Exercises the real canvas and its single-flight background renderer without starting
+/// a pet panel, global input tracking, audio taps, AI quota services or settings writes.
+@MainActor
+final class PixelPetMotionFixture {
+    private let canvas: PixelPetCanvasView
+    var view: NSView { canvas }
+
+    init(theme: PixelPetTheme, style: PetVisualStyle, size: CGSize) {
+        canvas = PixelPetCanvasView(frame: CGRect(origin: .zero, size: size))
+        canvas.theme = theme
+        canvas.visualStyle = style
+        canvas.dragonExpressionMode = .auto
+        canvas.updateAudioRhythm(active: false, snapshot: .silent)
+    }
+
+    func step(_ index: Int, sleeping: Bool = false) {
+        canvas.renderState(sleeping ? .sleeping : .walking, frameIndex: index,
+                           facingLeft: false, phase: Double(index) * 0.08)
+    }
+
+    func releaseContext() {
+        PixelPetCanvasView.releaseReusableContext()
+    }
+}
+#endif

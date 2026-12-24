@@ -11,6 +11,50 @@ final class PaneSpaceAnalysis {
     private var cachedTree: SpaceSubtreeIndex?
     private var operation: FileOperationCancellation?
     private var directory: URL?
+    private var cachedReportControl: FileOperationCancellation?
+    private var pendingCachedRefresh = false
+    private static let reportQueue = DispatchQueue(label: "FinderX.cached-space-report", qos: .userInitiated, attributes: .concurrent)
+    var isLoadingCachedReport: Bool { cachedReportControl != nil }
+    private(set) var reportRevision = 0
+
+    private func replaceReport(_ value: DirectorySpaceReport?) {
+        report = value
+        reportRevision &+= 1
+    }
+
+    private func cancelCachedReport() {
+        cachedReportControl?.cancel()
+        cachedReportControl = nil
+        pendingCachedRefresh = false
+    }
+
+    /// The compact tree is thread-safe, but materializing a folder report enumerates its
+    /// direct files and captures identity. Keep that I/O away from the main actor.
+    private func requestCachedReport(tree: SpaceSubtreeIndex, target: URL, captureIdentity: Bool, replacePending: Bool = false, fallback: DirectorySpaceReport? = nil) {
+        if cachedReportControl != nil && !replacePending { pendingCachedRefresh = true; return }
+        cancelCachedReport()
+        let control = FileOperationCancellation()
+        cachedReportControl = control
+        Self.reportQueue.async { [weak self] in
+            let loaded = tree.report(for: target, captureIdentity: captureIdentity, control: control)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.cachedReportControl === control, self.directory == target, !control.isCancelled else { return }
+                self.cachedReportControl = nil
+                let refresh = self.pendingCachedRefresh
+                self.pendingCachedRefresh = false
+                if let loaded { self.replaceReport(loaded) }
+                else if let fallback, fallback.root == target { self.replaceReport(fallback) }
+                else if !self.isScanning {
+                    // Folder was not indexed (depth/package limit), scan on demand.
+                    self.scan(target); return
+                }
+                self.onChange?()
+                if refresh, let latest = self.cachedTree, self.isScanning {
+                    self.requestCachedReport(tree: latest, target: target, captureIdentity: false)
+                }
+            }
+        }
+    }
     var onChange: (() -> Void)?
 
     private nonisolated(unsafe) var memoryReclaimObserver: NSObjectProtocol?
@@ -30,13 +74,15 @@ final class PaneSpaceAnalysis {
     }
 
     deinit {
+        operation?.cancel()
+        cachedReportControl?.cancel()
         if let observer = memoryReclaimObserver {
             NotificationCenter.default.removeObserver(observer)
         }
     }
 
     private func reclaimTransientCache() {
-        guard !isScanning else { return }
+        guard !isScanning && !isLoadingCachedReport else { return }
         cachedTree = nil
         report?.treeIndex = nil
     }
@@ -44,26 +90,15 @@ final class PaneSpaceAnalysis {
     func open(_ directory: URL, forceRescan: Bool = false) {
         let target = directory.standardizedFileURL
         if !forceRescan, let tree = cachedTree, tree.contains(target) {
-            // Target is inside the active or completed scan tree: switch viewed folder live WITHOUT restarting scan!
-            if let subReport = tree.report(for: target, captureIdentity: true) {
-                self.directory = target
-                self.lastTrashFeedback = nil
-                self.report = subReport
-                onChange?()
-                return
-            }
-            if isScanning {
-                self.directory = target
-                self.lastTrashFeedback = nil
-                var pending = DirectorySpaceReport(root: target)
-                pending.state = .partial
-                pending.treeIndex = tree
-                self.report = pending
-                onChange?()
-                return
-            }
-            // Completed scan did not index this deep/package subfolder: scan it on demand so folders & files appear.
-            scan(target)
+            if self.directory == target && !stale && (report != nil || isLoadingCachedReport) { return }
+            self.directory = target
+            self.lastTrashFeedback = nil
+            var pending = DirectorySpaceReport(root: target)
+            pending.state = .partial
+            pending.treeIndex = tree
+            replaceReport(pending)
+            requestCachedReport(tree: tree, target: target, captureIdentity: true, replacePending: true)
+            onChange?()
             return
         }
         if forceRescan {
@@ -72,12 +107,13 @@ final class PaneSpaceAnalysis {
         }
         // Do NOT auto-start a heavy directory scan on open or folder switch; wait for user to click "Start Analysis".
         if self.directory != target {
+            cancelCachedReport()
             if isScanning {
                 stop()
             }
             self.directory = target
             self.scanRoot = nil
-            self.report = nil
+            replaceReport(nil)
             self.cachedTree = nil
             self.stale = false
             self.lastTrashFeedback = nil
@@ -87,12 +123,13 @@ final class PaneSpaceAnalysis {
 
     func scan(_ directory: URL) {
         operation?.cancel()
+        cancelCachedReport()
         let directory = directory.standardizedFileURL
         self.directory = directory
         self.scanRoot = directory
         let control = FileOperationCancellation()
         operation = control
-        report = nil
+        replaceReport(nil)
         cachedTree = nil
         stale = false
         lastTrashFeedback = nil
@@ -108,13 +145,14 @@ final class PaneSpaceAnalysis {
                 // Only rebuild full viewed-folder report when a snapshot tick arrives or report isn't populated yet
                 if update.snapshot != nil || self.report == nil {
                     if viewed == self.scanRoot, let snapshot = update.snapshot {
-                        self.report = snapshot
-                    } else if let subReport = tree.report(for: viewed, captureIdentity: false) {
-                        self.report = subReport
+                        self.cancelCachedReport()
+                        self.replaceReport(snapshot)
+                    } else {
+                        self.requestCachedReport(tree: tree, target: viewed, captureIdentity: false)
                     }
                 }
             } else if let snapshot = update.snapshot {
-                self.report = snapshot
+                self.replaceReport(snapshot)
             }
             self.onChange?()
         }, completion: { [weak self] report in
@@ -124,11 +162,10 @@ final class PaneSpaceAnalysis {
             if let tree = report.treeIndex {
                 self.cachedTree = tree
             }
-            if let viewed = self.directory, let tree = self.cachedTree,
-               let subReport = tree.report(for: viewed, captureIdentity: true) {
-                self.report = subReport
+            if let viewed = self.directory, let tree = self.cachedTree {
+                self.requestCachedReport(tree: tree, target: viewed, captureIdentity: true, replacePending: true, fallback: report)
             } else {
-                self.report = report
+                self.replaceReport(report)
             }
             FolderSizeCalculator.shared.seedCache(from: report)
             self.onChange?()
@@ -141,13 +178,15 @@ final class PaneSpaceAnalysis {
             let removedPaths = preResolvedPaths.union(DirectorySpaceReport.canonicalRemovalPaths(for: removedURLs))
             if let tree = cachedTree {
                 tree.removeTrashed(urls: removedURLs, preResolvedPaths: removedPaths)
-                if let viewed = self.directory, let updated = tree.report(for: viewed, captureIdentity: true) {
-                    self.report = updated
-                } else {
-                    self.report?.removeTrashed(paths: removedPaths)
+                // Remove confirmed targets immediately, then reconcile the complete report off-main.
+                self.report?.removeTrashed(paths: removedPaths)
+                self.reportRevision &+= 1
+                if let viewed = self.directory {
+                    requestCachedReport(tree: tree, target: viewed, captureIdentity: true, replacePending: true)
                 }
             } else {
                 self.report?.removeTrashed(paths: removedPaths)
+                self.reportRevision &+= 1
             }
             stale = false
         } else {
@@ -173,9 +212,10 @@ final class PaneSpaceAnalysis {
             stop()
         }
         if discard {
+            cancelCachedReport()
             self.directory = nil
             self.scanRoot = nil
-            report = nil
+            replaceReport(nil)
             cachedTree = nil
             stale = false
             lastTrashFeedback = nil
@@ -184,7 +224,9 @@ final class PaneSpaceAnalysis {
     }
 
     func stop() {
-        guard let operation else { return }
+        let wasLoading = isLoadingCachedReport
+        cancelCachedReport()
+        guard let operation else { if wasLoading { onChange?() }; return }
         operation.cancel()
         self.operation = nil
         progress = nil

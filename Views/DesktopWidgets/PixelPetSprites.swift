@@ -656,7 +656,7 @@ enum DragonPosture: String, CaseIterable {
     }
 }
 
-struct DragonMotionState {
+struct DragonMotionState: Equatable {
     /// Pitch angle in right-facing canvas space (+X right, +Y down), in radians.
     /// Negative = climbing upward (升龙), 0 = horizontal (行龙), Positive = diving downward (回降龙).
     var pitch: Double = -0.18

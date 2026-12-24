@@ -59,8 +59,33 @@ final class QuadGridViewController: NSViewController, NSSplitViewDelegate {
     private let initialActivePaneIndex: Int
     private let syncToGlobalStorage: Bool
     private var isTabActive = true
+    private var windowPresentationActive = true
 
-    private let rootContainer = NSView()
+    private final class WorkspaceRoot: NSView {
+        var didLayout: (() -> Void)?
+        override func layout() { super.layout(); didLayout?() }
+    }
+
+    // Native split views own divider geometry only. Pane views live permanently in a
+    // sibling canvas: no reparenting, screenshot, or per-frame Auto Layout pass.
+    private final class PaneCanvas: NSView {
+        override var isFlipped: Bool { true }
+        override func hitTest(_ point: NSPoint) -> NSView? {
+            let hit = super.hitTest(point)
+            return hit === self ? nil : hit // pass divider gaps through to NSSplitView
+        }
+    }
+    private final class PaneClip: NSView {
+        override var isFlipped: Bool { true }
+    }
+    private let rootContainer = WorkspaceRoot()
+    private let paneCanvas = PaneCanvas()
+    private var paneSlots: [NSView] = []
+    private var paneClips: [PaneClip] = []
+    private var updatingGeometry = false
+    private var isMorphing = false
+    private var morphInitialGeometry: [Int: PaneGeometry] = [:]
+    private var morphCommittedAt: CFTimeInterval = 0
     private let verticalSplit = NSSplitView()
     private let topRowSplit = NSSplitView()
     private let bottomRowSplit = NSSplitView()
@@ -71,30 +96,8 @@ final class QuadGridViewController: NSViewController, NSSplitViewDelegate {
     private var savedSplitRatios: (vertical: CGFloat?, top: CGFloat?, bottom: CGFloat?) = (nil, nil, nil)
     private var snappedDividers: Set<ObjectIdentifier> = []
     private var morphTransitionGeneration = 0
-    private var activeMorphShieldView: MorphTransitionShieldView?
-    private weak var activeMorphHostLayer: CALayer?
-    private var activeMorphPaneLayers: [Int: CALayer] = [:]
-
-    /// Intercepts mouse/scroll hit-testing above `verticalSplit` during snapshot morphs so
-    /// clicks cannot leak into the invisible post-transition layout.
-    private final class MorphTransitionShieldView: NSView {
-        override var isFlipped: Bool { true }
-        override var acceptsFirstResponder: Bool { false }
-
-        override func hitTest(_ point: NSPoint) -> NSView? {
-            let localPoint = convert(point, from: superview)
-            return bounds.contains(localPoint) ? self : nil
-        }
-
-        override func mouseDown(with event: NSEvent) {}
-        override func mouseUp(with event: NSEvent) {}
-        override func mouseDragged(with event: NSEvent) {}
-        override func rightMouseDown(with event: NSEvent) {}
-        override func rightMouseUp(with event: NSEvent) {}
-        override func otherMouseDown(with event: NSEvent) {}
-        override func otherMouseUp(with event: NSEvent) {}
-        override func scrollWheel(with event: NSEvent) {}
-    }
+    private var activeMorphShieldView: MotionTransitionShieldView?
+    private var activeMorphKeyMonitor: Any?
 
     var activePane: FilePaneViewController {
         if panes.isEmpty { _ = self.view }
@@ -152,6 +155,7 @@ final class QuadGridViewController: NSViewController, NSSplitViewDelegate {
         setupSplitsContainer()
         ensurePanesLoaded(upTo: layout.rawValue)
         updateVisiblePanes()
+        syncPaneCanvas()
         let clampedActive = min(max(0, initialActivePaneIndex), layout.rawValue - 1)
         setActivePane(index: clampedActive, focus: true)
         NotificationCenter.default.addObserver(
@@ -160,6 +164,7 @@ final class QuadGridViewController: NSViewController, NSSplitViewDelegate {
     }
 
     deinit {
+        if let monitor = activeMorphKeyMonitor { NSEvent.removeMonitor(monitor) }
         NotificationCenter.default.removeObserver(self)
     }
 
@@ -226,6 +231,10 @@ final class QuadGridViewController: NSViewController, NSSplitViewDelegate {
         verticalSplit.translatesAutoresizingMaskIntoConstraints = false
 
         view.addSubview(verticalSplit)
+        paneCanvas.wantsLayer = true
+        paneCanvas.layer?.masksToBounds = true
+        view.addSubview(paneCanvas, positioned: .above, relativeTo: verticalSplit)
+        rootContainer.didLayout = { [weak self] in self?.syncPaneCanvas() }
         NSLayoutConstraint.activate([
             verticalSplit.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
             verticalSplit.bottomAnchor.constraint(equalTo: view.bottomAnchor),
@@ -276,11 +285,19 @@ final class QuadGridViewController: NSViewController, NSSplitViewDelegate {
             }
             addChild(pane)
             panes.append(pane)
-            if idx < 2 {
-                topRowSplit.addArrangedSubview(pane.view)
-            } else {
-                bottomRowSplit.addArrangedSubview(pane.view)
-            }
+            let slot = NSView()
+            paneSlots.append(slot)
+            if idx < 2 { topRowSplit.addArrangedSubview(slot) }
+            else { bottomRowSplit.addArrangedSubview(slot) }
+            let clip = PaneClip()
+            clip.wantsLayer = true
+            clip.layer?.masksToBounds = true
+            clip.isHidden = true
+            paneClips.append(clip)
+            paneCanvas.addSubview(clip)
+            pane.view.translatesAutoresizingMaskIntoConstraints = true
+            pane.view.autoresizingMask = []
+            clip.addSubview(pane.view)
         }
     }
 
@@ -293,27 +310,21 @@ final class QuadGridViewController: NSViewController, NSSplitViewDelegate {
     func setLayout(_ layout: WorkspaceLayout) {
         guard self.layout != layout else { return }
         let previousFocus = focusedPaneIndex
-        let shouldAnimate = isViewLoaded && !FinderMotion.shouldReduceMotion
+        let shouldAnimate = isViewLoaded && isTabActive && windowPresentationActive && view.window?.isVisible == true && !FinderMotion.shouldReduceMotion
             && verticalSplit.bounds.width > 100 && verticalSplit.bounds.height > 100
-
-        let beforeState = shouldAnimate ? captureMorphState() : nil
-        clearMorphOverlay()
-
+        let before = shouldAnimate ? currentPaneGeometry() : [:]
+        if isViewLoaded { beginGeometryChange() }
         self.layout = layout
         focusedPaneIndex = nil
         savedSplitRatios = (nil, nil, nil)
-        if syncToGlobalStorage {
-            AppStorage.workspaceLayoutRaw = layout.rawValue
-        }
+        if syncToGlobalStorage { AppStorage.workspaceLayoutRaw = layout.rawValue }
         if isViewLoaded {
             ensurePanesLoaded(upTo: layout.rawValue)
-            updateVisiblePanes()
-            setActivePane(index: min(activePaneIndex, layout.rawValue - 1), focus: true)
+            updateVisiblePanes(deferPause: shouldAnimate)
+            setActivePane(index: min(activePaneIndex, layout.rawValue - 1), focus: false)
             resetEqualSplits(animated: false)
-            view.layoutSubtreeIfNeeded()
-            if let beforeState {
-                runSnapshotMorph(from: beforeState, focusAnchor: previousFocus)
-            }
+            finishGeometryChange(from: before, focusAnchor: previousFocus)
+            activePane.focusTable()
             FinderHaptics.levelChange()
         }
         onLayoutChanged?(layout)
@@ -326,126 +337,171 @@ final class QuadGridViewController: NSViewController, NSSplitViewDelegate {
         if isViewLoaded {
             clearMorphOverlay()
             updateVisiblePanes()
+            syncPaneCanvas()
         }
+    }
+
+    func setPresentationActive(_ active: Bool) {
+        guard windowPresentationActive != active else { return }
+        windowPresentationActive = active
+        guard isViewLoaded else { return }
+        if !active { clearMorphOverlay() }
+        syncPaneCanvas()
     }
 
     func toggleFocusMaximize(paneIndex: Int) {
         guard layout.rawValue > 1, paneIndex >= 0, paneIndex < min(layout.rawValue, panes.count) else { return }
-        let canAnimate = !FinderMotion.shouldReduceMotion
+        let canAnimate = isTabActive && windowPresentationActive && view.window?.isVisible == true && !FinderMotion.shouldReduceMotion
             && verticalSplit.bounds.height > 100 && verticalSplit.bounds.width > 100
-
-        let beforeState = canAnimate ? captureMorphState() : nil
-        let wasAnimating = activeMorphHostLayer != nil
-        clearMorphOverlay()
-
+        let before = canAnimate ? currentPaneGeometry() : [:]
+        beginGeometryChange()
         if focusedPaneIndex == paneIndex {
-            // Restore from focused pane back to exact saved multi-pane split ratios
             focusedPaneIndex = nil
-            updateVisiblePanes()
+            updateVisiblePanes(deferPause: canAnimate)
             applySavedSplitPositions()
-            view.layoutSubtreeIfNeeded()
-            if let beforeState {
-                runSnapshotMorph(from: beforeState, focusAnchor: paneIndex)
-            }
-            FinderHaptics.tap()
         } else {
-            // Maximize paneIndex without pausing or tearing down sibling pane state
-            if focusedPaneIndex == nil && !wasAnimating {
-                captureCurrentSplitRatios()
-            }
+            if focusedPaneIndex == nil { captureCurrentSplitRatios() }
             focusedPaneIndex = paneIndex
-            setActivePane(index: paneIndex, focus: true)
-            updateVisiblePanes()
-            view.layoutSubtreeIfNeeded()
-            if let beforeState {
-                runSnapshotMorph(from: beforeState, focusAnchor: paneIndex)
-            }
-            FinderHaptics.tap()
+            setActivePane(index: paneIndex, focus: false)
+            updateVisiblePanes(deferPause: canAnimate)
         }
+        finishGeometryChange(from: before, focusAnchor: paneIndex)
+        activePane.focusTable()
+        FinderHaptics.tap()
     }
 
-    // MARK: - Unified Snapshot Shared-Element Morph (Focus Zoom & 1/2/3/4 Layout Switching)
+    // MARK: - Persistent live pane geometry
 
-    private struct PaneMorphState {
-        var frames: [Int: CGRect]
-        var snapshots: [Int: CGImage]
+    private struct PaneGeometry {
+        var rect: CGRect
+        var opacity: Float
     }
 
-    private func captureMorphState() -> PaneMorphState {
+    private func targetPaneFrames() -> [Int: CGRect] {
         var frames: [Int: CGRect] = [:]
-        var snapshots: [Int: CGImage] = [:]
-
-        // If a morph is already mid-flight, continue seamlessly from its current presentation frames.
-        if activeMorphHostLayer != nil, !activeMorphPaneLayers.isEmpty {
-            for (idx, layer) in activeMorphPaneLayers {
-                let rect = (layer.presentation() ?? layer).frame
-                guard rect.width > 1 || rect.height > 1 else { continue }
-                frames[idx] = rect
-                if let img = captureLayerSnapshot(layer) {
-                    snapshots[idx] = img
-                }
-            }
-            if !frames.isEmpty {
-                return PaneMorphState(frames: frames, snapshots: snapshots)
-            }
-        }
-
-        for (idx, pane) in panes.enumerated() {
-            guard !pane.view.isHidden, pane.view.superview?.isHidden != true else { continue }
-            let rect = verticalSplit.convert(pane.view.bounds, from: pane.view)
-            guard rect.width > 4, rect.height > 4 else { continue }
+        for (idx, slot) in paneSlots.enumerated() {
+            guard !slot.isHidden, slot.superview?.isHidden != true else { continue }
+            let rect = paneCanvas.convert(slot.bounds, from: slot)
+            guard rect.width > 1, rect.height > 1 else { continue }
             frames[idx] = rect
-            if let img = captureViewSnapshot(pane.view) {
-                snapshots[idx] = img
+        }
+        return frames
+    }
+
+    private func currentPaneGeometry() -> [Int: PaneGeometry] {
+        // Presentation geometry and opacity are cheap scalar reads; never rasterize.
+        var result: [Int: PaneGeometry] = [:]
+        for (idx, clip) in paneClips.enumerated() where !clip.isHidden {
+            let layer = clip.layer
+            let presented = isMorphing ? layer?.presentation() : nil
+            // An immediate reverse can arrive before the previous transaction has reached
+            // the render server. Retain just its initial scalars, not a texture.
+            if isMorphing, let initial = morphInitialGeometry[idx],
+               presented == nil || CACurrentMediaTime() - morphCommittedAt < 1.0 / 120.0 {
+                result[idx] = initial
+                continue
             }
+            let rect: CGRect
+            if let presented, let layer {
+                // Match AppKit coordinates even when its backing layer uses a different Y orientation.
+                let dy = presented.frame.midY - layer.frame.midY
+                let sameY = layer.superlayer?.isGeometryFlipped == paneCanvas.isFlipped
+                rect = CGRect(x: clip.frame.midX + presented.frame.midX - layer.frame.midX - presented.frame.width / 2,
+                              y: clip.frame.midY + (sameY ? dy : -dy) - presented.frame.height / 2,
+                              width: presented.frame.width, height: presented.frame.height)
+            } else { rect = clip.frame }
+            result[idx] = PaneGeometry(rect: rect, opacity: presented?.opacity ?? layer?.opacity ?? 1)
         }
-        return PaneMorphState(frames: frames, snapshots: snapshots)
+        return result
     }
 
-    private func captureViewSnapshot(_ target: NSView) -> CGImage? {
-        let bounds = target.bounds
-        guard bounds.width > 2, bounds.height > 2 else { return nil }
-        guard let rep = target.bitmapImageRepForCachingDisplay(in: bounds) else { return nil }
-        target.cacheDisplay(in: bounds, to: rep)
-        return rep.cgImage
+    private func beginGeometryChange() {
+        updatingGeometry = true
+        // The caller has already retained presentation values for reversals. Don't snap
+        // views to the previous target or pause outgoing data between successive gestures.
+        removeMorphAnimations()
     }
 
-    private func captureLayerSnapshot(_ target: CALayer) -> CGImage? {
-        let pres = target.presentation() ?? target
-        let size = pres.bounds.size
-        guard size.width > 2, size.height > 2 else { return nil }
-        let scale = view.window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
-        let w = max(1, Int(ceil(size.width * scale)))
-        let h = max(1, Int(ceil(size.height * scale)))
-        guard let ctx = CGContext(
-            data: nil, width: w, height: h,
-            bitsPerComponent: 8, bytesPerRow: 0,
-            space: CGColorSpaceCreateDeviceRGB(),
-            bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
-        ) else { return nil }
-        if pres.isGeometryFlipped {
-            ctx.translateBy(x: 0, y: CGFloat(h))
-            ctx.scaleBy(x: scale, y: -scale)
+    private func finishGeometryChange(from before: [Int: PaneGeometry], focusAnchor: Int?) {
+        view.layoutSubtreeIfNeeded()
+        paneCanvas.frame = verticalSplit.frame
+        updatingGeometry = false
+        let target = targetPaneFrames()
+        if !before.isEmpty, !target.isEmpty {
+            runLiveMorph(from: before, to: target, focusAnchor: focusAnchor)
         } else {
-            ctx.scaleBy(x: scale, y: scale)
+            clearMorphOverlay()
         }
-        pres.render(in: ctx)
-        return ctx.makeImage()
+    }
+
+    private func removeMorphAnimations() {
+        morphTransitionGeneration &+= 1
+        for clip in paneClips {
+            clip.layer?.removeAnimation(forKey: "fx.panePos")
+            clip.layer?.removeAnimation(forKey: "fx.paneBounds")
+            clip.layer?.removeAnimation(forKey: "fx.paneOpacity")
+        }
+        if let monitor = activeMorphKeyMonitor {
+            NSEvent.removeMonitor(monitor)
+            activeMorphKeyMonitor = nil
+        }
+        activeMorphShieldView?.onInterrupt = nil
+        activeMorphShieldView?.removeFromSuperview()
+        activeMorphShieldView = nil
+        isMorphing = false
+        morphInitialGeometry.removeAll(keepingCapacity: true)
+        verticalSplit.alphaValue = 1
     }
 
     private func clearMorphOverlay() {
-        morphTransitionGeneration &+= 1
-        activeMorphHostLayer?.removeAllAnimations()
-        activeMorphPaneLayers.values.forEach { $0.removeAllAnimations() }
-        activeMorphPaneLayers.removeAll()
-        activeMorphShieldView?.removeFromSuperview()
-        activeMorphShieldView = nil
-        activeMorphHostLayer = nil
-        verticalSplit.alphaValue = 1.0
+        removeMorphAnimations()
+        syncPaneCanvas()
+        syncPaneUpdates()
+    }
+
+    private func syncPaneUpdates(deferPause: Bool = false) {
+        for (idx, pane) in panes.enumerated() {
+            let pause = !isTabActive || idx >= layout.rawValue
+            if deferPause && pause && !paneClips[idx].isHidden && isTabActive { continue }
+            pane.setUpdatesPaused(pause)
+        }
+    }
+
+    private func syncPaneCanvas() {
+        guard !updatingGeometry, !isMorphing else { return }
+        updatingGeometry = true
+        defer { updatingGeometry = false }
+        if paneCanvas.frame != verticalSplit.frame { paneCanvas.frame = verticalSplit.frame }
+        let target = targetPaneFrames()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for (idx, clip) in paneClips.enumerated() {
+            if let layer = clip.layer {
+                if layer.opacity != 1 { layer.opacity = 1 }
+                if layer.zPosition != 0 { layer.zPosition = 0 }
+                if layer.cornerRadius != 0 { layer.cornerRadius = 0 }
+            }
+            guard let rect = target[idx] else {
+                clip.isHidden = true
+                panes[idx].setPresentationActive(false)
+                continue
+            }
+            clip.isHidden = false
+            if clip.frame != rect { clip.frame = rect }
+            let content = CGRect(origin: .zero, size: rect.size)
+            if panes[idx].view.frame != content { panes[idx].view.frame = content }
+            panes[idx].setPresentationActive(isTabActive && windowPresentationActive)
+        }
+        CATransaction.commit()
+    }
+
+    func splitViewDidResizeSubviews(_ notification: Notification) {
+        if isMorphing && !updatingGeometry { clearMorphOverlay() }
+        else { syncPaneCanvas() }
     }
 
     private func collapsedEdgeRect(for paneIndex: Int, baseRect: CGRect, containerBounds: CGRect, focusAnchor: Int?) -> CGRect {
-        // In flipped verticalSplit coordinates: y=0 is top row, y=maxY is bottom row.
+        // In flipped pane-canvas coordinates: y=0 is top row, y=maxY is bottom row.
         if let anchor = focusAnchor, anchor != paneIndex {
             let sameRow = (paneIndex < 2) == (anchor < 2)
             if sameRow {
@@ -474,167 +530,79 @@ final class QuadGridViewController: NSViewController, NSSplitViewDelegate {
         return CGRect(x: containerBounds.minX, y: baseRect.minY, width: 0, height: baseRect.height)
     }
 
-    private func runSnapshotMorph(from before: PaneMorphState, focusAnchor: Int?) {
-        let after = captureMorphState()
-        // If any visible pane failed snapshot capture, fall back immediately to the live layout
-        // without hiding `verticalSplit` or playing a blank transition.
-        guard !before.frames.isEmpty,
-              !after.frames.isEmpty,
-              before.frames.keys.allSatisfy({ before.snapshots[$0] != nil }),
-              after.frames.keys.allSatisfy({ after.snapshots[$0] != nil }) else {
-            return
-        }
-
-        let containerBounds = verticalSplit.bounds
-        guard containerBounds.width > 10, containerBounds.height > 10 else { return }
-
-        let shieldView = MorphTransitionShieldView(frame: verticalSplit.frame)
-        shieldView.autoresizingMask = [.width, .height]
-        shieldView.wantsLayer = true
-        guard let host = shieldView.layer else { return }
-        host.isGeometryFlipped = verticalSplit.isFlipped
-        host.masksToBounds = true
-        host.zPosition = 40
-
+    private func runLiveMorph(from before: [Int: PaneGeometry], to after: [Int: CGRect], focusAnchor: Int?) {
+        let containerBounds = paneCanvas.bounds
+        guard containerBounds.width > 10, containerBounds.height > 10 else { clearMorphOverlay(); return }
+        isMorphing = true
+        verticalSplit.alphaValue = 0 // Hide final divider lines until presentation catches up.
         morphTransitionGeneration &+= 1
         let gen = morphTransitionGeneration
-
-        rootContainer.addSubview(shieldView, positioned: .above, relativeTo: verticalSplit)
-        activeMorphShieldView = shieldView
-        activeMorphHostLayer = host
-        activeMorphPaneLayers.removeAll()
-
-        // Hide live splitView during the 0.28s morph while `shieldView` intercepts pointer/scroll
-        // events above it so clipped snapshots glide cleanly without hit-testing leaks.
-        verticalSplit.alphaValue = 0.0
-
-        let allIndices = Set(before.frames.keys).union(after.frames.keys).sorted()
+        let shield = MotionTransitionShieldView(frame: paneCanvas.frame)
+        shield.autoresizingMask = [.width, .height]
+        rootContainer.addSubview(shield, positioned: .above, relativeTo: paneCanvas)
+        activeMorphShieldView = shield
+        shield.onInterrupt = { [weak self] in
+            guard let self, self.morphTransitionGeneration == gen else { return }
+            self.clearMorphOverlay()
+        }
+        activeMorphKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self, event.window === self.view.window, self.morphTransitionGeneration == gen else { return event }
+            self.clearMorphOverlay()
+            return event
+        }
         let duration: CFTimeInterval = 0.28
-        let timing = FinderMotion.Timing.easeOutExpo
-
         CATransaction.begin()
+        CATransaction.setDisableActions(true)
         CATransaction.setCompletionBlock { [weak self] in
             guard let self, self.morphTransitionGeneration == gen else { return }
-            self.verticalSplit.alphaValue = 1.0
-            self.activeMorphPaneLayers.removeAll()
-            self.activeMorphShieldView?.removeFromSuperview()
-            self.activeMorphShieldView = nil
-            self.activeMorphHostLayer = nil
+            self.clearMorphOverlay()
         }
-
-        for idx in allIndices {
-            let fromRect = before.frames[idx]
-            let toRect = after.frames[idx]
-            let fromImg = before.snapshots[idx]
-            let toImg = after.snapshots[idx]
-
-            let startRect: CGRect
-            let endRect: CGRect
-            let startOpacity: Float
-            let endOpacity: Float
-            let zPos: CGFloat
-
-            if let f = fromRect, let t = toRect {
-                startRect = f
-                endRect = t
-                startOpacity = 1.0
-                endOpacity = 1.0
-                zPos = (idx == focusAnchor) ? 20 : 10
-            } else if let f = fromRect {
-                startRect = f
-                endRect = collapsedEdgeRect(for: idx, baseRect: f, containerBounds: containerBounds, focusAnchor: focusAnchor)
-                startOpacity = 1.0
-                endOpacity = 0.0
-                zPos = 5
-            } else if let t = toRect {
-                startRect = collapsedEdgeRect(for: idx, baseRect: t, containerBounds: containerBounds, focusAnchor: focusAnchor)
-                endRect = t
-                startOpacity = 0.0
-                endOpacity = 1.0
-                zPos = 8
-            } else {
-                continue
+        for idx in Set(before.keys).union(after.keys).sorted() {
+            let previous = before[idx]
+            let destination = after[idx]
+            guard let base = previous?.rect ?? destination else { continue }
+            let collapsed = collapsedEdgeRect(for: idx, baseRect: base, containerBounds: containerBounds, focusAnchor: focusAnchor)
+            let start = previous?.rect ?? collapsed
+            let finish = destination ?? collapsed
+            let clip = paneClips[idx]
+            clip.isHidden = false
+            // Incoming focus-hidden panes may have one deferred directory revision.
+            if destination != nil { panes[idx].setPresentationActive(isTabActive && windowPresentationActive) }
+            // Keep a real unscaled pane at a stable size for the duration. Only its
+            // clipping bounds and position animate, so text and native glass never stretch.
+            let size = CGSize(width: max(start.width, finish.width, 1), height: max(start.height, finish.height, 1))
+            let content = CGRect(origin: .zero, size: size)
+            if panes[idx].view.frame != content { panes[idx].view.frame = content }
+            // A disappearing view retains at least a one-point model frame while animating to zero.
+            let model = CGRect(x: finish.minX, y: finish.minY, width: max(1, finish.width), height: max(1, finish.height))
+            clip.frame = model
+            guard let layer = clip.layer else { continue }
+            layer.cornerRadius = 9
+            layer.cornerCurve = .continuous
+            layer.zPosition = idx == focusAnchor ? 20 : (destination == nil ? 5 : previous == nil ? 8 : 10)
+            let endOpacity: Float = destination == nil ? 0 : 1
+            layer.opacity = endOpacity
+            let startOpacity = previous?.opacity ?? 0
+            morphInitialGeometry[idx] = PaneGeometry(rect: start, opacity: startOpacity)
+            let timing = FinderMotion.Timing.easeOutExpo
+            func animate(_ key: String, _ from: Any, _ to: Any, _ animationKey: String, _ curve: CAMediaTimingFunction = timing) {
+                let a = CABasicAnimation(keyPath: key)
+                a.fromValue = from; a.toValue = to; a.duration = duration; a.timingFunction = curve
+                layer.add(a, forKey: animationKey)
             }
-
-            let clipLayer = CALayer()
-            clipLayer.isGeometryFlipped = host.isGeometryFlipped
-            clipLayer.masksToBounds = true
-            clipLayer.cornerRadius = 9
-            clipLayer.cornerCurve = .continuous
-            clipLayer.zPosition = zPos
-            clipLayer.frame = endRect
-            clipLayer.opacity = endOpacity
-
-            // Pin full-size snapshot inside the clipping container so shrinking/expanding clips
-            // smoothly instead of stretching text or triggering Auto Layout reflow.
-            if let fromImg {
-                let outLayer = CALayer()
-                let baseSize = fromRect?.size ?? endRect.size
-                outLayer.frame = CGRect(origin: .zero, size: baseSize)
-                outLayer.contents = fromImg
-                outLayer.contentsGravity = .resize
-                outLayer.opacity = (toImg != nil) ? 0.0 : 1.0
-                clipLayer.addSublayer(outLayer)
-                if toImg != nil {
-                    let fadeOut = CABasicAnimation(keyPath: "opacity")
-                    fadeOut.fromValue = 1.0
-                    fadeOut.toValue = 0.0
-                    fadeOut.duration = duration * 0.72
-                    fadeOut.timingFunction = FinderMotion.Timing.easeOut
-                    outLayer.add(fadeOut, forKey: "fx.paneOutFade")
-                }
+            let sameY = layer.superlayer?.isGeometryFlipped == paneCanvas.isFlipped
+            func position(_ rect: CGRect) -> CGPoint {
+                CGPoint(x: layer.position.x + rect.midX - model.midX,
+                        y: layer.position.y + (sameY ? 1 : -1) * (rect.midY - model.midY))
             }
-            if let toImg {
-                let inLayer = CALayer()
-                let targetSize = toRect?.size ?? startRect.size
-                inLayer.frame = CGRect(origin: .zero, size: targetSize)
-                inLayer.contents = toImg
-                inLayer.contentsGravity = .resize
-                inLayer.opacity = 1.0
-                clipLayer.addSublayer(inLayer)
-                if fromImg != nil {
-                    let fadeIn = CABasicAnimation(keyPath: "opacity")
-                    fadeIn.fromValue = 0.0
-                    fadeIn.toValue = 1.0
-                    fadeIn.duration = duration * 0.78
-                    fadeIn.timingFunction = FinderMotion.Timing.easeOut
-                    inLayer.add(fadeIn, forKey: "fx.paneInFade")
-                }
-            }
-
-            host.addSublayer(clipLayer)
-            activeMorphPaneLayers[idx] = clipLayer
-
-            let startBounds = CGRect(origin: .zero, size: startRect.size)
-            let endBounds = CGRect(origin: .zero, size: endRect.size)
-            let startPos = CGPoint(x: startRect.midX, y: startRect.midY)
-            let endPos = CGPoint(x: endRect.midX, y: endRect.midY)
-
-            let posAnim = CABasicAnimation(keyPath: "position")
-            posAnim.fromValue = NSValue(point: startPos)
-            posAnim.toValue = NSValue(point: endPos)
-            posAnim.duration = duration
-            posAnim.timingFunction = timing
-
-            let boundsAnim = CABasicAnimation(keyPath: "bounds")
-            boundsAnim.fromValue = NSValue(rect: startBounds)
-            boundsAnim.toValue = NSValue(rect: endBounds)
-            boundsAnim.duration = duration
-            boundsAnim.timingFunction = timing
-
-            clipLayer.add(posAnim, forKey: "fx.panePos")
-            clipLayer.add(boundsAnim, forKey: "fx.paneBounds")
-
+            animate("position", NSValue(point: position(start)), NSValue(point: position(finish)), "fx.panePos")
+            animate("bounds", NSValue(rect: CGRect(origin: layer.bounds.origin, size: start.size)),
+                    NSValue(rect: CGRect(origin: layer.bounds.origin, size: finish.size)), "fx.paneBounds")
             if startOpacity != endOpacity {
-                let opAnim = CABasicAnimation(keyPath: "opacity")
-                opAnim.fromValue = startOpacity
-                opAnim.toValue = endOpacity
-                opAnim.duration = duration * 0.85
-                opAnim.timingFunction = FinderMotion.Timing.easeOut
-                clipLayer.add(opAnim, forKey: "fx.paneOpacity")
+                animate("opacity", startOpacity, endOpacity, "fx.paneOpacity", FinderMotion.Timing.easeOut)
             }
         }
-
+        morphCommittedAt = CACurrentMediaTime()
         CATransaction.commit()
     }
 
@@ -644,10 +612,10 @@ final class QuadGridViewController: NSViewController, NSSplitViewDelegate {
         let bSpan = max(1, bottomRowSplit.bounds.width - bottomRowSplit.dividerThickness)
         let vRatio: CGFloat? = (verticalSplit.bounds.height > 100 && layout.rawValue >= 3 && !bottomRowSplit.isHidden)
             ? min(max(topRowSplit.frame.height / vSpan, 0), 1) : nil
-        let tRatio: CGFloat? = (topRowSplit.bounds.width > 100 && layout.rawValue >= 2 && panes.count > 1 && !panes[1].view.isHidden)
-            ? min(max(panes[0].view.frame.width / tSpan, 0), 1) : nil
-        let bRatio: CGFloat? = (bottomRowSplit.bounds.width > 100 && layout == .four && panes.count > 3 && !panes[3].view.isHidden)
-            ? min(max(panes[2].view.frame.width / bSpan, 0), 1) : nil
+        let tRatio: CGFloat? = (topRowSplit.bounds.width > 100 && layout.rawValue >= 2 && panes.count > 1 && !paneSlots[1].isHidden)
+            ? min(max(paneSlots[0].frame.width / tSpan, 0), 1) : nil
+        let bRatio: CGFloat? = (bottomRowSplit.bounds.width > 100 && layout == .four && panes.count > 3 && !paneSlots[3].isHidden)
+            ? min(max(paneSlots[2].frame.width / bSpan, 0), 1) : nil
         savedSplitRatios = (vRatio, tRatio, bRatio)
     }
 
@@ -669,40 +637,26 @@ final class QuadGridViewController: NSViewController, NSSplitViewDelegate {
         }
     }
 
-    private func updateVisiblePanes() {
+    private func updateVisiblePanes(deferPause: Bool = false) {
+        let wasUpdating = updatingGeometry
+        updatingGeometry = true
         if let focused = focusedPaneIndex, layout.rawValue > 1, focused < min(layout.rawValue, panes.count) {
             topRowSplit.isHidden = focused >= 2
             bottomRowSplit.isHidden = focused < 2
-            for (idx, pane) in panes.enumerated() {
-                pane.view.isHidden = (idx != focused)
-                // Focus-hiding must keep sibling pane state intact (files, selection, scroll, space scan);
-                // only pause/release panes outside the active layout or when the workspace tab itself is inactive.
-                pane.setUpdatesPaused(!isTabActive || idx >= layout.rawValue)
-            }
+            for (idx, slot) in paneSlots.enumerated() { slot.isHidden = idx != focused }
         } else {
             focusedPaneIndex = nil
             topRowSplit.isHidden = false
-            if !panes.isEmpty {
-                panes[0].view.isHidden = false
-            }
-            if panes.count > 1 {
-                panes[1].view.isHidden = layout == .one
-            }
-            if panes.count > 2 {
-                panes[2].view.isHidden = false
-            }
-            if panes.count > 3 {
-                panes[3].view.isHidden = layout != .four
-            }
             bottomRowSplit.isHidden = layout.rawValue <= 2
-            for pane in panes {
-                pane.setUpdatesPaused(!isTabActive || pane.paneIndex >= layout.rawValue)
-            }
+            for (idx, slot) in paneSlots.enumerated() { slot.isHidden = idx >= layout.rawValue }
         }
         topRowSplit.adjustSubviews()
         bottomRowSplit.adjustSubviews()
         verticalSplit.adjustSubviews()
         syncFocusZoomStates()
+        syncPaneUpdates(deferPause: deferPause)
+        updatingGeometry = wasUpdating
+        syncPaneCanvas()
     }
 
     private func syncFocusZoomStates() {

@@ -727,6 +727,54 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
     private var lastScanDurationSeconds: Double = 0
     private var preCleanFreeBytes: Int64 = 0
     private var scanProgressFadeWorkItem: DispatchWorkItem?
+    private var presentationActive = true
+    private var scanRefreshWorkItem: DispatchWorkItem?
+    private var pendingLiveReport: JunkScanReport?
+
+    func setPresentationActive(_ active: Bool) {
+        guard presentationActive != active else { return }
+        presentationActive = active
+        if !active {
+            scanRefreshWorkItem?.cancel(); scanRefreshWorkItem = nil
+            scanProgressFadeWorkItem?.cancel(); scanProgressFadeWorkItem = nil
+            scanSpinner.stopAnimation(nil); rightScanSpinner.stopAnimation(nil)
+            scanProgressBar.isIndeterminate = false; rightScanBar.isIndeterminate = false
+            scanAuraView.setState(.idle)
+            return
+        }
+        if isScanning { beginScanProgressVisuals() }
+        flushScanUI()
+        rebuildVisibleNodes()
+        refreshStateVisibility()
+    }
+
+    /// Scanner fraction and result snapshots arrive independently. Render the newest
+    /// coherent state at most 5Hz rather than scheduling two redundant reload streams.
+    private func scheduleScanUI() {
+        guard presentationActive, scanRefreshWorkItem == nil else { return }
+        let work = DispatchWorkItem { [weak self] in self?.flushScanUI() }
+        scanRefreshWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now()+0.20, execute: work)
+    }
+
+    private func flushScanUI() {
+        scanRefreshWorkItem?.cancel(); scanRefreshWorkItem = nil
+        guard presentationActive else { return }
+        if isScanning {
+            scanProgressBar.isIndeterminate = false; scanProgressBar.fraction = scanFraction
+            if !rightScanBar.isHidden { rightScanBar.isIndeterminate = false; rightScanBar.fraction = scanFraction }
+        }
+        if let report = pendingLiveReport {
+            pendingLiveReport = nil
+            applyLiveReport(report, isFinal: !isScanning)
+        } else if isScanning {
+            categoryTable.reloadData()
+            if let row = categories.firstIndex(where: { $0.category == selectedCategory }) {
+                categoryTable.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            }
+            updateSummaryBar()
+        }
+    }
     private var filterText = ""
     private var scanControl: FileOperationCancellation?
     private var cleanControl: FileOperationCancellation?
@@ -762,6 +810,7 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
 
     func startScan() {
         scanControl?.cancel()
+        scanRefreshWorkItem?.cancel(); scanRefreshWorkItem = nil; pendingLiveReport = nil
         cancelAllChildLoads()
         scanProgressFadeWorkItem?.cancel()
         scanProgressFadeWorkItem = nil
@@ -800,7 +849,8 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
             self.activeScanningCategory = cat
             self.visitedCategories.insert(cat)
             self.scanningCategoryTitle = cat.title
-            self.applyLiveReport(liveReport, isFinal: false)
+            self.pendingLiveReport = liveReport
+            self.scheduleScanUI()
         }, progressFraction: { [weak self] fraction, cat in
             guard let self, self.scanControl === control else { return }
             self.scanFraction = fraction
@@ -809,17 +859,7 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
                 self.visitedCategories.insert(cat)
                 self.scanningCategoryTitle = cat.title
             }
-            self.scanProgressBar.isIndeterminate = false
-            self.scanProgressBar.fraction = fraction
-            if !self.rightScanBar.isHidden {
-                self.rightScanBar.isIndeterminate = false
-                self.rightScanBar.fraction = fraction
-            }
-            self.categoryTable.reloadData()
-            if let row = self.categories.firstIndex(where: { $0.category == self.selectedCategory }) {
-                self.categoryTable.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
-            }
-            self.updateSummaryBar()
+            self.scheduleScanUI()
         }, completion: { [weak self] finalReport in
             guard let self, self.scanControl === control else { return }
             if let started = self.scanStartDate {
@@ -829,9 +869,15 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
             self.scanningCategoryTitle = ""
             self.activeScanningCategory = nil
             self.scanFraction = 1.0
-            self.finishScanProgressVisuals(completed: true)
-            self.applyLiveReport(finalReport, isFinal: true)
-            self.refreshStateVisibility()
+            self.scanRefreshWorkItem?.cancel(); self.scanRefreshWorkItem = nil
+            self.pendingLiveReport = finalReport
+            if self.presentationActive {
+                self.finishScanProgressVisuals(completed: true)
+                self.flushScanUI()
+                self.refreshStateVisibility()
+            } else {
+                self.finishScanProgressVisuals(completed: false)
+            }
             self.onStateChanged?()
             let foundBytes = finalReport.categories.reduce(Int64(0)) { $0 + $1.totalBytes }
             NotificationCenter.default.post(name: .finderXPetSkillScanningFinished, object: nil, userInfo: ["foundBytes": foundBytes])
@@ -843,6 +889,11 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
             ctrl.cancel()
         }
         childLoadControls.removeAll()
+        func reset(_ node: JunkTreeNode) {
+            if node.isLoading { node.isLoading = false; node.children.removeAll { $0.isPlaceholder } }
+            node.children.forEach(reset)
+        }
+        for roots in categoryNodes.values { roots.forEach(reset) }
     }
 
     private func beginScanProgressVisuals() {
@@ -938,6 +989,8 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
     }
 
     func stopScan() {
+        cancelAllChildLoads()
+        scanRefreshWorkItem?.cancel(); scanRefreshWorkItem = nil
         guard let control = scanControl else { return }
         control.cancel()
         scanControl = nil
@@ -945,17 +998,20 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         activeScanningCategory = nil
         scanFraction = 0
         finishScanProgressVisuals(completed: false)
-        rebuildVisibleNodes()
-        categoryTable.reloadData()
-        refreshStateVisibility()
-        updateSummaryBar()
+        flushScanUI()
+        if presentationActive {
+            rebuildVisibleNodes()
+            categoryTable.reloadData()
+            refreshStateVisibility()
+            updateSummaryBar()
+        }
         onStateChanged?()
         NotificationCenter.default.post(name: .finderXPetSkillScanningFinished, object: nil)
     }
 
     func applySearchFilter(_ text: String) {
         filterText = text
-        rebuildVisibleNodes()
+        if presentationActive { rebuildVisibleNodes() }
     }
 
     func syncRowHeight() {
@@ -3044,12 +3100,13 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
 
         let targetItem = node.item
         JunkCleanupScanner.loadChildren(for: targetItem, control: loadControl) { [weak self, weak node] loadedItems in
-            guard let self, let node else { return }
+            guard let self, let node, self.childLoadControls[targetItem.id] === loadControl else { return }
             self.childLoadControls.removeValue(forKey: targetItem.id)
             node.isLoading = false
             node.isLoaded = true
             node.children = loadedItems.map { JunkTreeNode(item: $0, parent: node) }
             node.item.children = loadedItems
+            guard self.presentationActive else { return }
             self.itemsOutline.reloadItem(node, reloadChildren: true)
             self.categoryTable.reloadData()
             self.updateRightHeader()

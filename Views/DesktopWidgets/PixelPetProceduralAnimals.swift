@@ -123,7 +123,7 @@ enum PetActionPosture: String, CaseIterable {
     }
 }
 
-struct PetMotionState {
+struct PetMotionState: Equatable {
     var posture: PetActionPosture = .idle
     var speed: Double = 0.0
     var breathScale: Double = 1.0

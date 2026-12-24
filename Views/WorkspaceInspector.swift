@@ -40,6 +40,7 @@ final class WorkspaceInspector: NSObject, NSPopoverDelegate {
     private let content = InspectorContentView()
     private var popover: NSPopover?
     private var visible = false
+    private var dockTransitionGeneration = 0
     private let dockMinimumWidth: CGFloat
 
     init(dockMinimumWidth: CGFloat) {
@@ -68,7 +69,7 @@ final class WorkspaceInspector: NSObject, NSPopoverDelegate {
         }
 
         NotificationCenter.default.addObserver(
-            self, selector: #selector(settingsDidChange), name: .appSettingsDidChange, object: nil
+            self, selector: #selector(settingsDidChange(_:)), name: .appSettingsDidChange, object: nil
         )
     }
 
@@ -100,16 +101,16 @@ final class WorkspaceInspector: NSObject, NSPopoverDelegate {
     }
 
     func windowResized() {
-        if visible { present() }
+        if visible { present(animated: false) }
     }
 
     @objc func toggle() {
         visible.toggle()
         if visible {
-            present()
+            present(animated: true)
             refreshCurrentTarget()
         } else {
-            close()
+            close(animated: true)
         }
         updateButton()
     }
@@ -119,23 +120,27 @@ final class WorkspaceInspector: NSObject, NSPopoverDelegate {
         else if let pane { content.display(pane) }
     }
 
-    @objc private func settingsDidChange() {
+    @objc private func settingsDidChange(_ note: Notification) {
+        guard note.affectsSettingsDomain(.language, .appearance, .typography) else { return }
         button.toolTip = L("显示或隐藏检查器 (⌥⌘I)", "Show or Hide Inspector (⌥⌘I)")
         content.applySettings()
         if visible { refreshCurrentTarget() }
     }
 
-    private func present() {
+    private func present(animated: Bool) {
         guard let split, let window = split.view.window else { return }
+        dockTransitionGeneration &+= 1
         if window.contentLayoutRect.width >= dockMinimumWidth {
             closePopover()
             if content.superview !== dock.view {
                 content.showsDockedBackdrop = true
                 install(in: dock.view, useSafeAreaTop: true)
             }
-            dockItem.isCollapsed = false
+            setDockCollapsed(false, animated: animated)
         } else {
-            dockItem.isCollapsed = true
+            // Move the existing content to its compact popover without an extra
+            // dock transition during automatic window resizing.
+            setDockCollapsed(true, animated: false)
             guard popover?.isShown != true else { return }
             let controller = NSViewController()
             controller.view = NSView(frame: NSRect(x: 0, y: 0, width: 292, height: 400))
@@ -143,6 +148,7 @@ final class WorkspaceInspector: NSObject, NSPopoverDelegate {
             install(in: controller.view, useSafeAreaTop: false)
             let popover = NSPopover()
             popover.behavior = .transient
+            popover.animates = animated && !FinderMotion.shouldReduceMotion
             popover.contentSize = NSSize(width: 292, height: 400)
             popover.contentViewController = controller
             popover.delegate = self
@@ -175,10 +181,36 @@ final class WorkspaceInspector: NSObject, NSPopoverDelegate {
         closing?.close()
     }
 
-    private func close() {
+    private func setDockCollapsed(_ collapsed: Bool, animated: Bool, completion: (() -> Void)? = nil) {
+        guard dockItem.isCollapsed != collapsed else { completion?(); return }
+        guard animated, !FinderMotion.shouldReduceMotion, split?.view.window != nil else {
+            dockItem.isCollapsed = collapsed
+            completion?()
+            return
+        }
+        // NSSplitViewItem animates the actual docking boundary (instead of scaling a
+        // screenshot), so the work area progressively makes room for the inspector.
+        NSAnimationContext.runAnimationGroup({ context in
+            context.duration = FinderMotion.Duration.smooth
+            context.timingFunction = FinderMotion.Timing.easeOutExpo
+            context.allowsImplicitAnimation = true
+            dockItem.animator().isCollapsed = collapsed
+        }, completionHandler: {
+            completion?()
+        })
+    }
+
+    private func close(animated: Bool) {
+        dockTransitionGeneration &+= 1
+        let generation = dockTransitionGeneration
         closePopover()
-        dockItem.isCollapsed = true
-        content.clear()
+        content.suspendPreview()
+        setDockCollapsed(true, animated: animated) { [weak self] in
+            // Do not clear the inspector during collapse, or if a rapid reverse toggle
+            // has already reopened it with a new selection.
+            guard let self, !self.visible, self.dockTransitionGeneration == generation else { return }
+            self.content.clear()
+        }
     }
 
     func popoverDidClose(_ notification: Notification) {
@@ -307,6 +339,17 @@ private final class InspectorContentView: NSView {
     private var thumbnailImage: NSImage?
     private var mediaMetadata: MediaMetadata?
     private var imageView: NSImageView?
+    private var previewGeneration = 0
+    private var renderSignature: RenderSignature?
+    private var renderCursor = 0
+
+    private struct RenderSignature: Equatable {
+        let target: ObjectIdentifier
+        let items: [FileItem]
+        let details: [String]
+        let metadata: MediaMetadata?
+        let language: AppLanguage
+    }
 
     var showsDockedBackdrop: Bool = true {
         didSet {
@@ -321,6 +364,7 @@ private final class InspectorContentView: NSView {
 
     var useSafeAreaTopInset: Bool = true {
         didSet {
+            guard useSafeAreaTopInset != oldValue else { return }
             scrollTopConstraint?.isActive = false
             scrollTopConstraint = scroll.topAnchor.constraint(
                 equalTo: useSafeAreaTopInset ? safeAreaLayoutGuide.topAnchor : topAnchor
@@ -385,14 +429,29 @@ private final class InspectorContentView: NSView {
 
     func applySettings() {
         backdrop.applyCurrentSettings()
+        renderSignature = nil
     }
 
     func setFullScreen(_ fullScreen: Bool) {
         backdrop.setFullScreen(fullScreen)
     }
 
+    func suspendPreview() {
+        previewGeneration &+= 1
+        thumbnailCancellation?()
+        thumbnailCancellation = nil
+        mediaCancellation?()
+        mediaCancellation = nil
+        filePreview = nil
+        renderSignature = nil
+    }
+
     func clear() {
-        updatePreviewTarget(nil)
+        suspendPreview()
+        thumbnailImage = nil
+        mediaMetadata = nil
+        renderSignature = nil
+        imageView = nil
         pane = nil
         spaceTab = nil
     }
@@ -416,22 +475,66 @@ private final class InspectorContentView: NSView {
     }
 
     private func rebuild(items: [FileItem], selected: FileItem?) {
-        imageView = nil
-        for view in stack.arrangedSubviews {
-            stack.removeArrangedSubview(view)
-            view.removeFromSuperview()
-        }
+        guard let target: AnyObject = spaceTab.map({ $0 as AnyObject }) ?? pane.map({ $0 as AnyObject }) else { return }
         let measured = spaceTab?.selectedSpaceEntries ?? pane?.selectedSpaceEntries ?? []
         let isSpace = spaceTab != nil || pane?.browsingMode == .space
+        var details = [String(isSpace)]
+        for entry in measured {
+            details += [entry.url.path, entry.measuredSize, String(describing: entry.identity)]
+        }
+        if items.isEmpty {
+            details += [spaceTab?.currentDirectory.path ?? pane?.currentDirectory.path ?? "",
+                        pane?.paneMode.displayTitle ?? ""]
+            let analysis = spaceTab?.spaceAnalysis ?? pane?.spaceAnalysis
+            if let report = analysis?.report {
+                details += [report.summary, String(analysis?.stale == true)]
+                for entry in report.ranking(.children).entries.prefix(5) {
+                    details += [entry.url.path, entry.measuredSize, String(describing: entry.identity)]
+                }
+            } else if let progress = analysis?.progress {
+                details.append(String(progress.files))
+            }
+        } else if let selected, selected.fileSize == nil {
+            details.append(String(FolderSizeCalculator.shared.cachedSize(for: selected.url, modifiedAt: selected.modificationDate) ?? -1))
+        }
+        let signature = RenderSignature(target: ObjectIdentifier(target), items: items, details: details,
+                                        metadata: mediaMetadata, language: AppSettings.shared.language)
+        guard renderSignature != signature else { return }
+        renderSignature = signature
+        renderCursor = 0
         switch items.count {
         case 0:
+            imageView = nil
             if let spaceTab { showSpaceTabFolder(spaceTab) }
             else if let pane { showFolder(pane) }
         case 1:
             if let selected { showItem(selected, measurement: measured.first) }
         default:
+            imageView = nil
             showSelection(items, measured: measured, isSpace: isSpace)
         }
+        while stack.arrangedSubviews.count > renderCursor {
+            let view = stack.arrangedSubviews[renderCursor]
+            stack.removeArrangedSubview(view)
+            view.removeFromSuperview()
+        }
+    }
+
+    /// Reuse stable controls when values change. Only a changed row type replaces a view.
+    private func field<T: NSView>(_ key: String, make: () -> T) -> T {
+        let identifier = NSUserInterfaceItemIdentifier("inspector." + key)
+        defer { renderCursor += 1 }
+        if stack.arrangedSubviews.indices.contains(renderCursor) {
+            let existing = stack.arrangedSubviews[renderCursor]
+            if existing.identifier == identifier, let typed = existing as? T { return typed }
+            stack.removeArrangedSubview(existing)
+            existing.removeFromSuperview()
+        }
+        let view = make()
+        view.identifier = identifier
+        stack.insertArrangedSubview(view, at: renderCursor)
+        view.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        return view
     }
 
     private func showSpaceTabFolder(_ tab: SpaceCleanupTabViewController) {
@@ -443,14 +546,7 @@ private final class InspectorContentView: NSView {
             section(L("空间用量", "Space Usage"))
             note(report.summary)
             for entry in report.ranking(.children).entries.prefix(5) {
-                let button = InspectorResultButton(title: "\(entry.url.lastPathComponent)  ·  \(entry.measuredSize)",
-                                                 target: self, action: #selector(selectResult(_:)))
-                button.entry = entry
-                button.toolTip = entry.url.path
-                button.bezelStyle = .inline
-                button.alignment = .left
-                button.lineBreakMode = .byTruncatingMiddle
-                add(button)
+                resultButton(entry)
             }
         } else if let progress = analysis.progress {
             note(L("正在扫描… 已读取 \(progress.files) 个文件", "Scanning… \(progress.files) files read"))
@@ -469,14 +565,7 @@ private final class InspectorContentView: NSView {
             section(L("空间用量", "Space Usage"))
             note(report.summary)
             for entry in report.ranking(.children).entries.prefix(5) {
-                let button = InspectorResultButton(title: "\(entry.url.lastPathComponent)  ·  \(entry.measuredSize)",
-                                                 target: self, action: #selector(selectResult(_:)))
-                button.entry = entry
-                button.toolTip = entry.url.path
-                button.bezelStyle = .inline
-                button.alignment = .left
-                button.lineBreakMode = .byTruncatingMiddle
-                add(button)
+                resultButton(entry)
             }
             if analysis.stale { note(L("目录已变化，可重新扫描。", "The folder changed. Rescan to update.")) }
         } else if let progress = analysis.progress {
@@ -486,22 +575,24 @@ private final class InspectorContentView: NSView {
     }
 
     private func showItem(_ item: FileItem, measurement: DirectorySpaceReport.Entry?) {
-        let previewBox = InspectorPreviewBoxView()
-        previewBox.translatesAutoresizingMaskIntoConstraints = false
-
-        let image = NSImageView(image: thumbnailImage ?? FileIconCache.shared.icon(forPath: item.url.path, pointSize: 64))
-        image.imageScaling = .scaleProportionallyUpOrDown
-        image.translatesAutoresizingMaskIntoConstraints = false
-        previewBox.addSubview(image)
-        NSLayoutConstraint.activate([
-            previewBox.heightAnchor.constraint(equalToConstant: 132),
-            image.centerXAnchor.constraint(equalTo: previewBox.centerXAnchor),
-            image.centerYAnchor.constraint(equalTo: previewBox.centerYAnchor),
-            image.widthAnchor.constraint(lessThanOrEqualTo: previewBox.widthAnchor, constant: -16),
-            image.heightAnchor.constraint(lessThanOrEqualTo: previewBox.heightAnchor, constant: -16)
-        ])
-        add(previewBox)
-        imageView = image
+        let previewBox: InspectorPreviewBoxView = field("preview") {
+            let box = InspectorPreviewBoxView()
+            box.translatesAutoresizingMaskIntoConstraints = false
+            let image = NSImageView()
+            image.imageScaling = .scaleProportionallyUpOrDown
+            image.translatesAutoresizingMaskIntoConstraints = false
+            box.addSubview(image)
+            NSLayoutConstraint.activate([
+                box.heightAnchor.constraint(equalToConstant: 132),
+                image.centerXAnchor.constraint(equalTo: box.centerXAnchor),
+                image.centerYAnchor.constraint(equalTo: box.centerYAnchor),
+                image.widthAnchor.constraint(lessThanOrEqualTo: box.widthAnchor, constant: -16),
+                image.heightAnchor.constraint(lessThanOrEqualTo: box.heightAnchor, constant: -16)
+            ])
+            return box
+        }
+        imageView = previewBox.subviews.first as? NSImageView
+        imageView?.image = thumbnailImage ?? FileIconCache.shared.icon(forPath: item.url.path, pointSize: 64)
 
         title(item.name)
         section(L("详情", "Details"))
@@ -580,16 +671,19 @@ private final class InspectorContentView: NSView {
         thumbnailCancellation = nil
         mediaCancellation?()
         mediaCancellation = nil
+        previewGeneration &+= 1
+        let generation = previewGeneration
         filePreview = item
         thumbnailImage = nil
         mediaMetadata = nil
         if let item {
             thumbnailCancellation = FileThumbnailLoader.load(item, edge: 160, scale: window?.backingScaleFactor ?? 2) { [weak self] image in
-                self?.thumbnailImage = image
-                self?.imageView?.image = image
+                guard let self, self.previewGeneration == generation, self.filePreview == item else { return }
+                self.thumbnailImage = image
+                self.imageView?.image = image
             }
             mediaCancellation = MediaMetadataLoader.load(for: item) { [weak self] meta in
-                guard let self, self.filePreview == item, self.mediaMetadata != meta else { return }
+                guard let self, self.previewGeneration == generation, self.filePreview == item, self.mediaMetadata != meta else { return }
                 self.mediaMetadata = meta
                 let items = self.spaceTab?.selectedFileItems ?? self.pane?.selectedFileItems() ?? []
                 if items.count == 1, items.first == item {
@@ -600,58 +694,80 @@ private final class InspectorContentView: NSView {
     }
 
     private func title(_ text: String) {
-        let label = NSTextField(wrappingLabelWithString: text)
-        label.font = .systemFont(ofSize: 15, weight: .semibold)
-        label.maximumNumberOfLines = 2
-        label.lineBreakMode = .byTruncatingMiddle
+        let label: NSTextField = field("title") {
+            let label = NSTextField(wrappingLabelWithString: "")
+            label.font = .systemFont(ofSize: 15, weight: .semibold)
+            label.maximumNumberOfLines = 2
+            label.lineBreakMode = .byTruncatingMiddle
+            return label
+        }
+        label.stringValue = text
         label.toolTip = text
-        add(label)
     }
 
     private func section(_ text: String) {
-        let label = NSTextField(labelWithString: text)
-        label.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .semibold)
-        label.textColor = .secondaryLabelColor
-        add(label)
+        let label: NSTextField = field("section") {
+            let label = NSTextField(labelWithString: "")
+            label.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .semibold)
+            label.textColor = .secondaryLabelColor
+            return label
+        }
+        label.stringValue = text
     }
 
     private func note(_ text: String) {
-        let label = NSTextField(wrappingLabelWithString: text)
-        label.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
-        label.maximumNumberOfLines = 3
-        label.textColor = .secondaryLabelColor
-        label.isSelectable = true
+        let label: NSTextField = field("note") {
+            let label = NSTextField(wrappingLabelWithString: "")
+            label.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
+            label.maximumNumberOfLines = 3
+            label.textColor = .secondaryLabelColor
+            label.isSelectable = true
+            return label
+        }
+        label.stringValue = text
         label.toolTip = text
-        add(label)
     }
 
     private func row(_ key: String, _ value: String) {
-        let name = NSTextField(labelWithString: key)
-        name.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
-        name.textColor = .secondaryLabelColor
-        let field = NSTextField(labelWithString: value)
-        field.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .medium)
-        field.alignment = .right
-        field.lineBreakMode = .byTruncatingMiddle
-        field.toolTip = value
-        name.setContentHuggingPriority(.required, for: .horizontal)
-        add(NSStackView(views: [name, field]))
+        let pair: NSStackView = field("row." + key) {
+            let name = NSTextField(labelWithString: key)
+            name.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
+            name.textColor = .secondaryLabelColor
+            name.setContentHuggingPriority(.required, for: .horizontal)
+            let value = NSTextField(labelWithString: "")
+            value.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .medium)
+            value.alignment = .right
+            value.lineBreakMode = .byTruncatingMiddle
+            return NSStackView(views: [name, value])
+        }
+        if let label = pair.arrangedSubviews.last as? NSTextField {
+            label.stringValue = value
+            label.toolTip = value
+        }
     }
 
-    private func add(_ view: NSView) {
-        stack.addArrangedSubview(view)
-        view.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-    }
-
-    private func makeButton(_ title: String, _ action: Selector) -> NSButton {
-        let button = NSButton(title: title, target: self, action: action)
-        button.bezelStyle = .rounded
-        button.controlSize = .small
-        return button
+    private func resultButton(_ entry: DirectorySpaceReport.Entry) {
+        let button: InspectorResultButton = field("result") {
+            let button = InspectorResultButton(title: "", target: self, action: #selector(selectResult(_:)))
+            button.bezelStyle = .inline
+            button.alignment = .left
+            button.lineBreakMode = .byTruncatingMiddle
+            return button
+        }
+        button.title = "\(entry.url.lastPathComponent)  ·  \(entry.measuredSize)"
+        button.entry = entry
+        button.toolTip = entry.url.path
     }
 
     private func action(_ title: String, _ selector: Selector) {
-        add(makeButton(title, selector))
+        let button: NSButton = field("action") {
+            let button = NSButton(title: "", target: self, action: selector)
+            button.bezelStyle = .rounded
+            button.controlSize = .small
+            return button
+        }
+        button.title = title
+        button.action = selector
     }
 
     @objc private func showSpace() { pane?.showSpaceUsage() }

@@ -1,4 +1,5 @@
 import AppKit
+import ImageIO
 import Foundation
 
 // MARK: - AI Agent Hub View (On-Demand Prompts, Skills, Rules, MCP & Artifacts Manager)
@@ -65,6 +66,8 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
     // Lazy per-subtab datasets
     private var loadedTabs: Set<SubTab> = []
     private var inFlightTabs: Set<SubTab> = []
+    private var loadTasks: [SubTab: Task<Void, Never>] = [:]
+    private var presentationActive = false
     private var tabLoadGeneration: [SubTab: Int] = [:]
     private var activeSubTab: SubTab = .prompts
     private var selectedProductFilter: AgentProduct?
@@ -86,6 +89,9 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
     private var filteredArtifacts: [AgentArtifactItem] = []
 
     private var currentEditableFileURL: URL?
+    private var currentEditableStamp: AgentHubEntryStamp?
+    private var currentEditableRenderedText = ""
+    private var currentEditableTargetValid = false
     private var currentRevealFileURL: URL?
     private var currentDetailLanguage: CodeLanguage?
     private var currentRenderedFormat: RenderedPreviewFormat?
@@ -132,6 +138,33 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         }
     }
 
+    func setPresentationActive(_ active: Bool) {
+        guard presentationActive != active else { return }
+        presentationActive = active
+        if active {
+            ensureLoaded()
+            // Retain selection, scroll position and unsaved source text during a
+            // short hide. If a pending image was cancelled, only re-open that image.
+            if loadedTabs.contains(activeSubTab), !detailImageView.isHidden, detailImageView.image == nil {
+                updateDetailForSelectedRow()
+            }
+        } else {
+            cancelLoads()
+            detailRenderGeneration &+= 1
+        }
+    }
+
+    private func cancelLoads() {
+        for (tab, task) in loadTasks {
+            task.cancel()
+            tabLoadGeneration[tab] = (tabLoadGeneration[tab] ?? 0) + 1
+        }
+        loadTasks.removeAll()
+        inFlightTabs.removeAll()
+        isScanning = false
+        scanMotion.cancelScan()
+    }
+
     func ensureLoaded() {
         DispatchQueue.main.async { [weak self] in
             self?.ensureBalancedSplitIfNeeded()
@@ -142,7 +175,9 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
     }
 
     func applySearchFilter(_ query: String) {
-        searchFilter = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed != searchFilter else { return }
+        searchFilter = trimmed
         rebuildFilteredLists()
     }
 
@@ -459,7 +494,10 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
 
     private func loadActiveSubTab(force: Bool) {
         let tab = activeSubTab
-        if !force && (loadedTabs.contains(tab) || inFlightTabs.contains(tab)) {
+        guard presentationActive else { return }
+        // Repeated refresh clicks never spawn competing scans for one section.
+        if inFlightTabs.contains(tab) { return }
+        if !force && loadedTabs.contains(tab) {
             rebuildFilteredLists()
             return
         }
@@ -471,40 +509,40 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         statusLabel.stringValue = L("正在按需流式扫描 \(tab.title)…", "Scanning \(tab.title) on demand…")
         let startedAt = Date()
 
-        Task { [weak self] in
+        loadTasks[tab] = Task { [weak self] in
             switch tab {
             case .prompts:
                 let items = await AgentHubService.scanUserPrompts()
                 await MainActor.run {
-                    guard let self, self.tabLoadGeneration[tab] == gen else { return }
+                    guard let self, !Task.isCancelled, self.presentationActive, self.tabLoadGeneration[tab] == gen else { return }
                     self.allPrompts = items
                     self.finishLoading(tab: tab, count: items.count, startedAt: startedAt)
                 }
             case .skills:
                 let items = await AgentHubService.scanSkills()
                 await MainActor.run {
-                    guard let self, self.tabLoadGeneration[tab] == gen else { return }
+                    guard let self, !Task.isCancelled, self.presentationActive, self.tabLoadGeneration[tab] == gen else { return }
                     self.allSkills = items
                     self.finishLoading(tab: tab, count: items.count, startedAt: startedAt)
                 }
             case .rules:
                 let items = await AgentHubService.scanRuleFiles()
                 await MainActor.run {
-                    guard let self, self.tabLoadGeneration[tab] == gen else { return }
+                    guard let self, !Task.isCancelled, self.presentationActive, self.tabLoadGeneration[tab] == gen else { return }
                     self.allRules = items
                     self.finishLoading(tab: tab, count: items.count, startedAt: startedAt)
                 }
             case .mcp:
                 let items = await AgentHubService.scanMCPServers()
                 await MainActor.run {
-                    guard let self, self.tabLoadGeneration[tab] == gen else { return }
+                    guard let self, !Task.isCancelled, self.presentationActive, self.tabLoadGeneration[tab] == gen else { return }
                     self.allMCP = items
                     self.finishLoading(tab: tab, count: items.count, startedAt: startedAt)
                 }
             case .artifacts:
                 let items = await AgentHubService.scanArtifacts()
                 await MainActor.run {
-                    guard let self, self.tabLoadGeneration[tab] == gen else { return }
+                    guard let self, !Task.isCancelled, self.presentationActive, self.tabLoadGeneration[tab] == gen else { return }
                     self.allArtifacts = items
                     self.finishLoading(tab: tab, count: items.count, startedAt: startedAt)
                 }
@@ -515,6 +553,7 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
     private func finishLoading(tab: SubTab, count: Int, startedAt: Date) {
         let elapsedMs = Int(Date().timeIntervalSince(startedAt) * 1000)
         DebugLog.info("AgentHub", "Loaded tab=\(tab) count=\(count) elapsed=\(elapsedMs)ms")
+        loadTasks.removeValue(forKey: tab)
         inFlightTabs.remove(tab)
         loadedTabs.insert(tab)
         isScanning = !inFlightTabs.isEmpty
@@ -688,7 +727,9 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
     // MARK: - Actions
 
     private func subTabSelected(_ index: Int) {
-        activeSubTab = SubTab(rawValue: index) ?? .prompts
+        let next = SubTab(rawValue: index) ?? .prompts
+        if next != activeSubTab { cancelLoads() }
+        activeSubTab = next
         updateContextualButtons()
         loadActiveSubTab(force: false)
     }
@@ -796,10 +837,7 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
             guard filteredSkills.indices.contains(row) else { NSSound.beep(); return }
             let skill = filteredSkills[row]
             do {
-                if skill.product != .sharedHub {
-                    _ = try AgentHubService.unifySkillToHub(skill)
-                }
-                let msg = try AgentHubService.linkHubSkillToInstalledAgents(skillName: skill.name)
+                let msg = try AgentHubService.unifyAndLinkSkillToInstalledAgents(skill)
                 DebugLog.info("AgentHub", "Synced skill=\(skill.name) to installed agents")
                 showFeedback(msg)
                 loadActiveSubTab(force: true)
@@ -833,13 +871,14 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
     }
 
     @objc private func saveDetailClicked() {
-        guard let url = currentEditableFileURL else { return }
+        guard let url = currentEditableFileURL, currentEditableTargetValid else { NSSound.beep(); return }
         do {
-            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try detailTextView.string.write(to: url, atomically: true, encoding: .utf8)
-            DebugLog.info("AgentHub", "Saved file path=\(url.path) bytes=\(detailTextView.string.utf8.count)")
-            showFeedback(L("已保存 \(url.lastPathComponent)", "Saved \(url.lastPathComponent)"))
-            loadActiveSubTab(force: true)
+            let msg = try AgentHubService.saveEditableText(at: url, text: detailTextView.string,
+                renderedText: currentEditableRenderedText, expected: currentEditableStamp, validateMCP: activeSubTab == .mcp)
+            let (_, stamp) = try AgentHubService.editableTarget(url)
+            currentEditableStamp = stamp
+            currentEditableRenderedText = detailTextView.string
+            showFeedback(msg)
         } catch {
             DebugLog.error("AgentHub", "Save file failed path=\(url.path) err=\(error.localizedDescription)")
             AlertPresenter.showError(title: L("保存失败", "Save Failed"), error: error, in: window)
@@ -900,7 +939,7 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         if showingSource {
             detailWebPreview?.isHidden = true
             detailTextScroll.isHidden = false
-            detailSaveButton.isHidden = (currentEditableFileURL == nil)
+            detailSaveButton.isHidden = (currentEditableFileURL == nil || !currentEditableTargetValid)
             if let lang = currentDetailLanguage {
                 applySyntaxHighlightingAsync(text: detailTextView.string, language: lang)
             }
@@ -941,6 +980,9 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         detailRenderGeneration &+= 1
         discardDetailWebPreview()
         currentEditableFileURL = nil
+        currentEditableStamp = nil
+        currentEditableTargetValid = false
+        currentEditableRenderedText = ""
         currentRevealFileURL = nil
         currentDetailLanguage = nil
         currentRenderedFormat = nil
@@ -972,6 +1014,13 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         detailRenderGeneration &+= 1
         discardDetailWebPreview()
         currentEditableFileURL = editableURL
+        currentEditableRenderedText = content
+        currentEditableStamp = nil
+        currentEditableTargetValid = false
+        if let editableURL, let resolved = try? AgentHubService.editableTarget(editableURL) {
+            currentEditableStamp = resolved.1
+            currentEditableTargetValid = true
+        }
         currentRevealFileURL = revealURL
         currentDetailLanguage = language
         currentRenderedFormat = renderedFormat
@@ -985,7 +1034,7 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
             .font: NSFont.monospacedSystemFont(ofSize: LiquidGlassTokens.FontSize.body, weight: .regular),
             .foregroundColor: NSColor.textColor
         ]))
-        detailTextView.isEditable = (editableURL != nil)
+        detailTextView.isEditable = (editableURL != nil && currentEditableTargetValid)
         detailCopyButton.isHidden = content.isEmpty
         detailRevealButton.isHidden = (revealURL == nil)
         detailEmptyLabel.isHidden = true
@@ -1002,7 +1051,7 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         } else {
             detailModeTabs.isHidden = true
             detailTextScroll.isHidden = false
-            detailSaveButton.isHidden = (editableURL == nil)
+            detailSaveButton.isHidden = (editableURL == nil || !currentEditableTargetValid)
             if let language {
                 applySyntaxHighlightingAsync(text: content, language: language)
             }
@@ -1013,6 +1062,9 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         detailRenderGeneration &+= 1
         discardDetailWebPreview()
         currentEditableFileURL = nil
+        currentEditableStamp = nil
+        currentEditableTargetValid = false
+        currentEditableRenderedText = ""
         currentRevealFileURL = imageURL
         currentDetailLanguage = nil
         currentRenderedFormat = nil
@@ -1026,8 +1078,22 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         detailRevealButton.isHidden = false
         detailEmptyLabel.isHidden = true
         detailTextScroll.isHidden = true
-        detailImageView.image = NSImage(contentsOf: imageURL)
+        detailImageView.image = nil
         detailImageView.isHidden = false
+        let generation = detailRenderGeneration
+        let pixels = max(512, min(2048, Int(max(detailImageView.bounds.width, detailImageView.bounds.height) * (window?.backingScaleFactor ?? 2))))
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let source = CGImageSourceCreateWithURL(imageURL as CFURL, nil),
+                  let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceThumbnailMaxPixelSize: pixels
+                  ] as CFDictionary) else { return }
+            DispatchQueue.main.async {
+                guard let self, self.presentationActive, self.detailRenderGeneration == generation else { return }
+                self.detailImageView.image = NSImage(cgImage: cg, size: .zero)
+            }
+        }
     }
 
     private func updateDetailForSelectedRow() {

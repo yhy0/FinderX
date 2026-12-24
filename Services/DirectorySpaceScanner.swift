@@ -634,7 +634,8 @@ final class SpaceSubtreeIndex: @unchecked Sendable {
         return canonicalPath.hasPrefix(prefix)
     }
 
-    func report(for targetURL: URL, captureIdentity: Bool = true) -> DirectorySpaceReport? {
+    func report(for targetURL: URL, captureIdentity: Bool = true, control: FileOperationCancellation? = nil) -> DirectorySpaceReport? {
+        guard control?.isCancelled != true else { return nil }
         let canonicalPath = targetURL.resolvingSymlinksInPath().standardizedFileURL.path
 
         lock.lock()
@@ -667,12 +668,14 @@ final class SpaceSubtreeIndex: @unchecked Sendable {
         report.state = node.state
         report.treeIndex = self
 
-        let directFiles = Self.readDirectRegularFiles(in: canonicalPath, captureIdentity: captureIdentity)
+        let directFiles = Self.readDirectRegularFiles(in: canonicalPath, captureIdentity: captureIdentity, control: control)
             .filter { !DirectorySpaceReport.matchesRemoved($0.url, removedPaths: trashedSnapshot) }
+        guard control?.isCancelled != true else { return nil }
         report.directFiles = directFiles.sorted { ($0.bytes ?? -1) > ($1.bytes ?? -1) }
 
         var childrenRanking = DirectorySpaceReport.Ranking()
         for child in childDirs {
+            guard control?.isCancelled != true else { return nil }
             let childPath = canonicalPath == "/" ? "/" + child.name : canonicalPath + "/" + child.name
             let childURL = URL(fileURLWithPath: childPath)
             if DirectorySpaceReport.matchesRemoved(childURL, removedPaths: trashedSnapshot) { continue }
@@ -728,14 +731,14 @@ final class SpaceSubtreeIndex: @unchecked Sendable {
         return report
     }
 
-    private static func readDirectRegularFiles(in dirPath: String, captureIdentity: Bool) -> [DirectorySpaceReport.Entry] {
+    private static func readDirectRegularFiles(in dirPath: String, captureIdentity: Bool, control: FileOperationCancellation? = nil) -> [DirectorySpaceReport.Entry] {
         guard let dir = opendir(dirPath) else { return [] }
         defer { closedir(dir) }
         let fd = dirfd(dir)
         var entries: [DirectorySpaceReport.Entry] = []
         var minBytes: Int64 = 0
 
-        while let ent = readdir(dir) {
+        while control?.isCancelled != true, let ent = readdir(dir) {
             let name = withUnsafePointer(to: &ent.pointee.d_name) { ptr in
                 ptr.withMemoryRebound(to: CChar.self, capacity: Int(ent.pointee.d_namlen) + 1) { String(cString: $0) }
             }

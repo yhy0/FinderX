@@ -47,7 +47,7 @@ final class ClipboardMonitorService {
     private let pasteboard = NSPasteboard.general
     private let database = ClipboardDatabase.shared
 
-    private var timer: Timer?
+    private var isListening = false
     private var pruneTimer: Timer?
     private var resumeTimer: Timer?
     private var changeCount: Int = 0
@@ -97,7 +97,7 @@ final class ClipboardMonitorService {
 
     func startIfEnabled() {
         if AppSettings.shared.clipboardEnabled {
-            if !isPaused && timer == nil {
+            if !isPaused && !isListening {
                 startListening()
             }
             if pruneTimer == nil {
@@ -105,22 +105,23 @@ final class ClipboardMonitorService {
             }
         } else {
             stopListening()
+            pruneTimer?.invalidate()
+            pruneTimer = nil
         }
     }
 
     func startListening() {
         stopListening()
-        changeCount = pasteboard.changeCount
-        let t = Timer(timeInterval: 0.5, target: self, selector: #selector(heartbeat), userInfo: nil, repeats: true)
-        t.tolerance = 0.15
-        RunLoop.main.add(t, forMode: .default)
-        timer = t
+        changeCount = PasteboardChangeWatcher.shared.subscribe(.history) { [weak self] count in
+            self?.heartbeat(changeCount: count)
+        }
+        isListening = true
         NotificationCenter.default.post(name: .clipboardMonitorStateDidChange, object: nil)
     }
 
     func stopListening() {
-        timer?.invalidate()
-        timer = nil
+        PasteboardChangeWatcher.shared.unsubscribe(.history)
+        isListening = false
         invalidateInFlightRead()
         NotificationCenter.default.post(name: .clipboardMonitorStateDidChange, object: nil)
     }
@@ -167,6 +168,7 @@ final class ClipboardMonitorService {
                 self?.database.pruneExpired(retentionDays: AppSettings.shared.clipboardRetentionDays)
             }
         }
+        pt.tolerance = 60
         RunLoop.main.add(pt, forMode: .default)
         pruneTimer = pt
     }
@@ -179,11 +181,10 @@ final class ClipboardMonitorService {
 
     // MARK: - Heartbeat & Background Read
 
-    @objc private func heartbeat() {
-        let current = pasteboard.changeCount
+    private func heartbeat(changeCount current: Int) {
         if isReading {
             if let started = readStartedAt, Date().timeIntervalSince(started) > stallTimeout {
-                handleStalledRead()
+                handleStalledRead(changeCount: current)
             }
             return
         }
@@ -261,10 +262,10 @@ final class ClipboardMonitorService {
         }
     }
 
-    private func handleStalledRead() {
+    private func handleStalledRead(changeCount current: Int) {
         invalidateInFlightRead()
         isLaneBlocked = true
-        changeCount = pasteboard.changeCount
+        changeCount = current
 
         let cooldown = min(120 * pow(2.0, Double(min(cooldownStep, 3))), 900)
         cooldownStep += 1

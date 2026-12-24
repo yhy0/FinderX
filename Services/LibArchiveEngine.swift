@@ -173,15 +173,16 @@ enum LibArchiveEngine {
 
     // MARK: - Inspection (Preview without extracting)
 
-    static func inspect(archiveURL: URL, candidatePasswords: [String] = []) throws -> ArchiveInspection {
+    static func inspect(archiveURL: URL, candidatePasswords: [String] = [], progress: Progress = Progress()) throws -> ArchiveInspection {
         let attempts: [String?] = candidatePasswords.isEmpty ? [nil] : candidatePasswords.map { Optional($0) } + [nil]
         var seen = Set<String>()
         let uniqueAttempts = attempts.filter { seen.insert($0 ?? "\0").inserted }
         var lastPasswordError: Error?
 
         for candidate in uniqueAttempts {
+            if progress.isCancelled { throw CocoaError(.userCancelled) }
             do {
-                return try inspectOnce(archiveURL: archiveURL, password: candidate)
+                return try inspectOnce(archiveURL: archiveURL, password: candidate, progress: progress)
             } catch {
                 if isPasswordError(error) {
                     lastPasswordError = error
@@ -193,7 +194,7 @@ enum LibArchiveEngine {
         throw lastPasswordError ?? makeError(L("需要密码才能查看此加密归档。", "A password is required to inspect this encrypted archive."), isPassword: true)
     }
 
-    private static func inspectOnce(archiveURL: URL, password: String?) throws -> ArchiveInspection {
+    private static func inspectOnce(archiveURL: URL, password: String?, progress: Progress) throws -> ArchiveInspection {
         guard let reader = archive_read_new() else {
             throw makeError(L("无法初始化系统归档读取器。", "Could not initialize system archive reader."))
         }
@@ -208,6 +209,7 @@ enum LibArchiveEngine {
         var entryPtr: OpaquePointer?
 
         while true {
+            if progress.isCancelled { throw CocoaError(.userCancelled) }
             let status = archive_read_next_header(reader, &entryPtr)
             if status == archiveEOF { break }
             try check(status, reader, allowWarning: true)
@@ -262,6 +264,7 @@ enum LibArchiveEngine {
             _ = archive_read_data_skip(reader)
         }
 
+        if progress.isCancelled { throw CocoaError(.userCancelled) }
         if archive_read_has_encrypted_entries(reader) > 0 {
             hasEncrypted = true
         }

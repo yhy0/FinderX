@@ -112,16 +112,19 @@ final class ClipboardSettingsView: NSView {
 
     private let retentionPopup = NSPopUpButton()
     private let storageStatsLabel = NSTextField(labelWithString: "")
+    private var statsRefreshInFlight = false
+    private var statsNeedsRefresh = false
+    private var renderedIgnoredApps: [ClipboardIgnoredApp]?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         setupUI()
         syncFromSettings()
         NotificationCenter.default.addObserver(
-            self, selector: #selector(syncFromSettings), name: .clipboardHistoryDidChange, object: nil
+            self, selector: #selector(historyStatsDidChange), name: .clipboardHistoryDidChange, object: nil
         )
         NotificationCenter.default.addObserver(
-            self, selector: #selector(syncFromSettings), name: .appSettingsDidChange, object: nil
+            self, selector: #selector(relevantSettingsDidChange(_:)), name: .appSettingsDidChange, object: nil
         )
     }
 
@@ -316,6 +319,41 @@ final class ClipboardSettingsView: NSView {
         storageCard.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
     }
 
+    @objc private func relevantSettingsDidChange(_ note: Notification) {
+        guard note.affectsSettingsDomain(.clipboard, .language) else { return }
+        if note.affectsSettingsDomain(.language) { renderedIgnoredApps = nil }
+        syncFromSettings()
+    }
+
+    @objc private func historyStatsDidChange() {
+        guard window?.isVisible == true, !isHiddenOrHasHiddenAncestor else { return }
+        requestStorageStats()
+    }
+
+    private func requestStorageStats() {
+        guard !statsRefreshInFlight else { statsNeedsRefresh = true; return }
+        statsRefreshInFlight = true
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let stats = ClipboardDatabase.shared.storageStats()
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.statsRefreshInFlight = false
+                self.storageStatsLabel.stringValue = L(
+                    "\(stats.itemCount) 条 · \(FileItem.formattedSize(stats.diskBytes))",
+                    "\(stats.itemCount) items · \(FileItem.formattedSize(stats.diskBytes))")
+                if self.statsNeedsRefresh {
+                    self.statsNeedsRefresh = false
+                    // A continuous copy stream should not trigger full disk enumeration
+                    // faster than the settings page can make the result useful.
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                        guard let self, self.window?.isVisible == true, !self.isHiddenOrHasHiddenAncestor else { return }
+                        self.requestStorageStats()
+                    }
+                }
+            }
+        }
+    }
+
     @objc func syncFromSettings() {
         let s = AppSettings.shared
         enabledSwitch.state = s.clipboardEnabled ? .on : .off
@@ -351,12 +389,11 @@ final class ClipboardSettingsView: NSView {
             retentionPopup.selectItem(at: foreverIdx)
         }
 
-        rebuildIgnoredAppsList()
-        let stats = ClipboardDatabase.shared.storageStats()
-        storageStatsLabel.stringValue = L(
-            "\(stats.itemCount) 条 · \(FileItem.formattedSize(stats.diskBytes))",
-            "\(stats.itemCount) items · \(FileItem.formattedSize(stats.diskBytes))"
-        )
+        if renderedIgnoredApps != s.clipboardIgnoredApps {
+            renderedIgnoredApps = s.clipboardIgnoredApps
+            rebuildIgnoredAppsList()
+        }
+        requestStorageStats()
     }
 
     private func rebuildIgnoredAppsList() {

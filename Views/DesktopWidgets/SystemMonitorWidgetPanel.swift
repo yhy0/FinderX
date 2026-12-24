@@ -66,6 +66,7 @@ final class SystemMonitorWidgetPanel: DesktopWidgetBasePanel {
     var onOpenDirectory: ((URL, [URL]) -> Void)?
 
     private var telemetryToken: UUID?
+    private var visibilityObserver: NSObjectProtocol?
     private var lastSnapshot: SystemTelemetrySnapshot?
     private var topMode: SystemDetailMode = .cpu
     private var detailPanel: SystemDetailPopoverPanel?
@@ -122,14 +123,46 @@ final class SystemMonitorWidgetPanel: DesktopWidgetBasePanel {
         setupContent()
         updatePanelHeightToFit(anchorTop: false)
         restoreOrDefaultPosition()
-        telemetryToken = SystemMonitorService.shared.subscribe { [weak self] snap in
-            self?.lastSnapshot = snap
-            self?.render(snap)
-            self?.detailPanel?.render(snap)
+        visibilityObserver = NotificationCenter.default.addObserver(forName: NSWindow.didChangeOcclusionStateNotification, object: self, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.reconcileVisibility() }
         }
     }
 
+    func reconcileVisibility() {
+        let visible = isVisible && occlusionState.contains(.visible)
+        let wantsTelemetry = visible || detailPanel?.isVisible == true
+        if wantsTelemetry && telemetryToken == nil {
+            telemetryToken = SystemMonitorService.shared.subscribe { [weak self] snap in
+                guard let self else { return }
+                self.lastSnapshot = snap
+                if self.isVisible && self.occlusionState.contains(.visible) { self.render(snap) }
+                self.detailPanel?.render(snap)
+            }
+        } else if !wantsTelemetry, let token = telemetryToken {
+            telemetryToken = nil
+            SystemMonitorService.shared.unsubscribe(token)
+            lastSnapshot = nil
+        }
+        if visible, let lastSnapshot { render(lastSnapshot) }
+    }
+
+    #if DEBUG
+    /// Native widget fixture; it does not subscribe to hardware telemetry or restore/save positions.
+    init(motionFixture snapshot: SystemTelemetrySnapshot) {
+        super.init(size: NSSize(width: 308, height: 420))
+        setupContent()
+        updatePanelHeightToFit(anchorTop: false)
+        renderMotionFixture(snapshot)
+    }
+
+    func renderMotionFixture(_ snapshot: SystemTelemetrySnapshot) {
+        lastSnapshot = snapshot
+        render(snapshot)
+    }
+    #endif
+
     func stopAndClose() {
+        if let visibilityObserver { NotificationCenter.default.removeObserver(visibilityObserver); self.visibilityObserver = nil }
         detailPanel?.dismiss()
         detailPanel = nil
         if let token = telemetryToken {
@@ -151,7 +184,7 @@ final class SystemMonitorWidgetPanel: DesktopWidgetBasePanel {
         topModeSwitch.setLabel("CPU", forSegment: 0)
         topModeSwitch.setLabel(L("内存", "RAM"), forSegment: 1)
         updateLockIcon()
-        if let lastSnapshot { render(lastSnapshot) }
+        if isVisible && occlusionState.contains(.visible), let lastSnapshot { render(lastSnapshot) }
     }
 
     private func defaultOrigin() -> NSPoint {
@@ -492,10 +525,12 @@ final class SystemMonitorWidgetPanel: DesktopWidgetBasePanel {
         panel.onOpenSpaceCleanup = onOpenSpaceCleanup
         panel.onDismiss = { [weak self] in
             self?.detailPanel = nil
+            self?.reconcileVisibility()
         }
         detailPanel = panel
         if let lastSnapshot { panel.render(lastSnapshot) }
         panel.present(relativeTo: self)
+        reconcileVisibility()
     }
 
     private func presentProcessMenu(for process: SystemProcessUsage, anchoredTo view: NSView) {
@@ -549,6 +584,8 @@ final class SystemMonitorWidgetPanel: DesktopWidgetBasePanel {
     }
 
     private func render(_ s: SystemTelemetrySnapshot) {
+        let oldSwapHidden = swapLabel.isHidden
+        let oldBatteryHidden = batteryRowView?.isHidden
         healthBadgeLabel.stringValue = "· \(s.healthScore) \(s.healthLabel)"
         healthBadgeLabel.textColor = s.healthScore >= 80 ? .systemGreen : (s.healthScore >= 60 ? .systemOrange : .systemRed)
 
@@ -717,7 +754,9 @@ final class SystemMonitorWidgetPanel: DesktopWidgetBasePanel {
             }
         }
 
-        updatePanelHeightToFit(anchorTop: true)
+        if oldSwapHidden != swapLabel.isHidden || oldBatteryHidden != batteryRowView?.isHidden {
+            updatePanelHeightToFit(anchorTop: true)
+        }
     }
 
     private static func formatRate(_ bytesPerSec: Double) -> String {
@@ -848,8 +887,7 @@ private final class SystemDetailPopoverPanel: DesktopWidgetBasePanel, NSTableVie
                 String(format: "总计 %.0f%% · 用户 %.0f%% · 系统 %.0f%% · 负载 %.2f", s.cpuPercent, s.cpuUserPercent, s.cpuSystemPercent, s.loadAverage1m),
                 String(format: "Total %.0f%% · User %.0f%% · Sys %.0f%% · Load %.2f", s.cpuPercent, s.cpuUserPercent, s.cpuSystemPercent, s.loadAverage1m)
             )
-            processes = s.topCPUProcesses
-            tableView.reloadData()
+            if processes != s.topCPUProcesses { processes = s.topCPUProcesses; tableView.reloadData() }
         case .memory:
             let appStr = SystemTelemetrySnapshot.formatMemoryBytes(s.memoryAppBytes)
             let wiredStr = SystemTelemetrySnapshot.formatMemoryBytes(s.memoryWiredBytes)
@@ -859,8 +897,7 @@ private final class SystemDetailPopoverPanel: DesktopWidgetBasePanel, NSTableVie
                 line += " · Swap \(SystemTelemetrySnapshot.formatMemoryBytes(s.swapUsedBytes))"
             }
             summaryLabel.stringValue = line
-            processes = s.topMemoryProcesses
-            tableView.reloadData()
+            if processes != s.topMemoryProcesses { processes = s.topMemoryProcesses; tableView.reloadData() }
         case .disk:
             let freeStr = FileItem.formattedSize(s.diskAvailableBytes)
             let totalStr = FileItem.formattedSize(s.diskTotalBytes)

@@ -5,7 +5,7 @@ import Foundation
 
 // MARK: - Window Snapping Actions
 
-enum WindowSnapAction: String, CaseIterable {
+enum WindowSnapAction: String, CaseIterable, Sendable {
     case leftHalf
     case rightHalf
     case topHalf
@@ -126,6 +126,8 @@ final class WindowManagementService {
     /// Callback provided by AppDelegate to bring Finder X's main window to front and return it for side-by-side snapping.
     var onBringFinderXWindow: (() -> NSWindow?)?
 
+    private struct ScreenGeometry: Sendable { let frame: CGRect; let visibleFrame: CGRect }
+    private let axQueue = DispatchQueue(label: "com.local.FinderX.windowManagement.ax", qos: .userInitiated)
     private var isRegistered = false
     private var registeredShortcuts: [WindowSnapAction: ClipboardShortcut] = [:]
 
@@ -152,7 +154,7 @@ final class WindowManagementService {
             }
             GlobalHotKeyService.shared.unregister(key: action.hotKeyIdentifier)
             if GlobalHotKeyService.shared.register(key: action.hotKeyIdentifier, shortcut: shortcut, handler: {
-                _ = WindowManagementService.shared.perform(action, targetApp: nil)
+                Task { @MainActor in _ = await WindowManagementService.shared.perform(action, targetApp: nil) }
             }) {
                 registeredShortcuts[action] = shortcut
             } else {
@@ -172,58 +174,60 @@ final class WindowManagementService {
     }
 
     @discardableResult
-    func perform(_ action: WindowSnapAction, targetApp: NSRunningApplication? = nil) -> Bool {
-        if action == .sideBySideWithFinderX {
-            return performSideBySideWithFinderX(targetApp: targetApp)
-        }
-
+    func perform(_ action: WindowSnapAction, targetApp: NSRunningApplication? = nil) async -> Bool {
         let app = targetApp ?? NSWorkspace.shared.frontmostApplication
-        // If FinderX itself is the target, we can directly move the active NSWindow without needing AX!
-        if let app, app.processIdentifier == getpid() {
-            if let window = activeFinderXWindow() {
-                return applyActionToNSWindow(action, window: window)
-            }
+        let screens = NSScreen.screens.map { ScreenGeometry(frame: $0.frame, visibleFrame: $0.visibleFrame) }
+        guard !screens.isEmpty else { return false }
+        let mouse = NSEvent.mouseLocation
+        let mouseIndex = screens.firstIndex(where: { $0.frame.contains(mouse) }) ?? 0
+        let primaryTop = screens.first(where: { $0.frame.origin == .zero })?.frame.maxY ?? screens[0].frame.maxY
+        let isOwn = app?.processIdentifier == getpid()
+        if action != .sideBySideWithFinderX, isOwn, let window = activeFinderXWindow() {
+            return applyActionToNSWindow(action, window: window)
         }
-
-        guard PermissionManager.isGranted(.accessibility) else {
+        if action != .sideBySideWithFinderX && !PermissionManager.isGranted(.accessibility) {
             _ = PermissionManager.requestAccessibilityPrompt()
             return false
         }
-        guard let app, let axWindow = focusedAXWindow(for: app.processIdentifier) else {
-            NSSound.beep()
-            return false
-        }
-        return applyActionToAXWindow(action, axWindow: axWindow)
-    }
-
-    // MARK: - Side-by-Side with Finder X
-
-    private func performSideBySideWithFinderX(targetApp: NSRunningApplication?) -> Bool {
-        let activeApp = targetApp ?? NSWorkspace.shared.frontmostApplication
-        let screen = screenForAppOrMouse(activeApp)
-        let visible = screen.visibleFrame
-        let halfW = floor(visible.width / 2.0)
-        let leftCocoa = NSRect(x: visible.minX, y: visible.minY, width: halfW, height: visible.height)
-        let rightCocoa = NSRect(x: visible.minX + halfW, y: visible.minY, width: visible.width - halfW, height: visible.height)
-
+        var screenIndex = mouseIndex
         var movedOther = false
-        if let other = activeApp, other.processIdentifier != getpid() {
-            if PermissionManager.isGranted(.accessibility),
-               let axWindow = focusedAXWindow(for: other.processIdentifier) {
-                other.activate(options: [])
-                setAXWindowFrame(axWindow, cocoaFrame: leftCocoa)
-                movedOther = true
-            } else if !PermissionManager.isGranted(.accessibility) {
-                _ = PermissionManager.requestAccessibilityPrompt()
+        if let app, !isOwn, PermissionManager.isGranted(.accessibility) {
+            let pid = app.processIdentifier
+            let result: (Bool, Int) = await withCheckedContinuation { continuation in
+                axQueue.async {
+                    guard !app.isTerminated, let window = Self.focusedAXWindow(for: pid),
+                          let current = Self.getAXWindowCocoaFrame(window, primaryScreenTopY: primaryTop) else {
+                        continuation.resume(returning: (false, mouseIndex)); return
+                    }
+                    let index = Self.screenIndex(containing: current, in: screens) ?? mouseIndex
+                    let target = Self.computeTargetCocoaFrame(action: action, currentFrame: current, currentScreenIndex: index, screens: screens)
+                    guard !app.isTerminated else { continuation.resume(returning: (false, index)); return }
+                    let ok = Self.setAXWindowFrame(window, cocoaFrame: target, primaryScreenTopY: primaryTop)
+                    if action == .sideBySideWithFinderX && ok { _ = app.activate(options: []) }
+                    continuation.resume(returning: (ok, index))
+                }
             }
+            movedOther = result.0
+            screenIndex = result.1
+        } else if action == .sideBySideWithFinderX && !isOwn && app != nil {
+            _ = PermissionManager.requestAccessibilityPrompt()
         }
-
+        if action != .sideBySideWithFinderX {
+            if !movedOther { NSSound.beep() }
+            return movedOther
+        }
+        // No cross-process AX is needed on the main thread. The native Finder X
+        // window only moves after the other application's read-back is complete.
+        let visible = screens[screenIndex].visibleFrame
+        let halfW = floor(visible.width / 2)
+        let left = NSRect(x: visible.minX, y: visible.minY, width: halfW, height: visible.height)
+        let right = NSRect(x: visible.minX + halfW, y: visible.minY, width: visible.width - halfW, height: visible.height)
         if let fxWindow = onBringFinderXWindow?() ?? activeFinderXWindow() {
-            fxWindow.setFrame(movedOther ? rightCocoa : leftCocoa, display: true, animate: true)
+            fxWindow.setFrame(movedOther ? right : left, display: true, animate: true)
             fxWindow.makeKeyAndOrderFront(nil)
-            return true
+            return isOwn || movedOther || app == nil
         }
-        return movedOther
+        return false
     }
 
     // MARK: - Native NSWindow Snapping (for FinderX's own windows)
@@ -238,15 +242,19 @@ final class WindowManagementService {
     private func applyActionToNSWindow(_ action: WindowSnapAction, window: NSWindow) -> Bool {
         let currentScreen = window.screen ?? NSScreen.main ?? NSScreen.screens.first
         guard let currentScreen else { return false }
-        let targetFrame = computeTargetCocoaFrame(action: action, currentFrame: window.frame, currentScreen: currentScreen)
+        let screens = NSScreen.screens
+        guard let index = screens.firstIndex(of: currentScreen) else { return false }
+        let geometries = screens.map { ScreenGeometry(frame: $0.frame, visibleFrame: $0.visibleFrame) }
+        let targetFrame = Self.computeTargetCocoaFrame(action: action, currentFrame: window.frame, currentScreenIndex: index, screens: geometries)
         window.setFrame(targetFrame, display: true, animate: true)
         return true
     }
 
     // MARK: - Accessibility AXUIElement Snapping
 
-    private func focusedAXWindow(for pid: pid_t) -> AXUIElement? {
+    nonisolated private static func focusedAXWindow(for pid: pid_t) -> AXUIElement? {
         let appElement = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appElement, 0.20)
         var value: CFTypeRef?
         if AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &value) == .success,
            let val = value, CFGetTypeID(val) == AXUIElementGetTypeID() {
@@ -263,29 +271,10 @@ final class WindowManagementService {
         return nil
     }
 
-    private func applyActionToAXWindow(_ action: WindowSnapAction, axWindow: AXUIElement) -> Bool {
-        guard let currentCocoa = getAXWindowCocoaFrame(axWindow) else {
-            NSSound.beep()
-            return false
-        }
-        let currentScreen = screenContaining(cocoaRect: currentCocoa) ?? NSScreen.main ?? NSScreen.screens.first
-        guard let currentScreen else { return false }
-        let targetCocoa = computeTargetCocoaFrame(action: action, currentFrame: currentCocoa, currentScreen: currentScreen)
-        setAXWindowFrame(axWindow, cocoaFrame: targetCocoa)
-        return true
-    }
-
     // MARK: - Geometry & Coordinate Conversion (Cocoa bottom-left <-> AX top-left)
 
-    private var primaryScreenTopY: CGFloat {
-        // Primary screen (origin 0,0 in Cocoa) defines the top-left origin for AX coordinates.
-        if let primary = NSScreen.screens.first(where: { $0.frame.origin == .zero }) ?? NSScreen.screens.first {
-            return primary.frame.maxY
-        }
-        return 0
-    }
-
-    private func getAXWindowCocoaFrame(_ axWindow: AXUIElement) -> NSRect? {
+    nonisolated private static func getAXWindowCocoaFrame(_ axWindow: AXUIElement, primaryScreenTopY: CGFloat) -> NSRect? {
+        AXUIElementSetMessagingTimeout(axWindow, 0.20)
         var posRef: CFTypeRef?
         var sizeRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(axWindow, kAXPositionAttribute as CFString, &posRef) == .success,
@@ -303,49 +292,34 @@ final class WindowManagementService {
         return NSRect(x: axPos.x, y: cocoaY, width: axSize.width, height: axSize.height)
     }
 
-    private func setAXWindowFrame(_ axWindow: AXUIElement, cocoaFrame: NSRect) {
+    nonisolated private static func setAXWindowFrame(_ axWindow: AXUIElement, cocoaFrame: NSRect, primaryScreenTopY: CGFloat) -> Bool {
         let axX = cocoaFrame.origin.x
         let axY = primaryScreenTopY - cocoaFrame.maxY
         var point = CGPoint(x: round(axX), y: round(axY))
         var size = CGSize(width: round(cocoaFrame.width), height: round(cocoaFrame.height))
 
-        if let posVal = AXValueCreate(.cgPoint, &point) {
-            AXUIElementSetAttributeValue(axWindow, kAXPositionAttribute as CFString, posVal)
-        }
-        if let sizeVal = AXValueCreate(.cgSize, &size) {
-            AXUIElementSetAttributeValue(axWindow, kAXSizeAttribute as CFString, sizeVal)
-        }
-        // Re-apply position once after resizing (needed when moving across displays or shrinking)
-        if let posVal = AXValueCreate(.cgPoint, &point) {
-            AXUIElementSetAttributeValue(axWindow, kAXPositionAttribute as CFString, posVal)
+        guard let posVal = AXValueCreate(.cgPoint, &point), let sizeVal = AXValueCreate(.cgSize, &size) else { return false }
+        AXUIElementSetMessagingTimeout(axWindow, 0.20)
+        _ = AXUIElementSetAttributeValue(axWindow, kAXPositionAttribute as CFString, posVal)
+        let sizeResult = AXUIElementSetAttributeValue(axWindow, kAXSizeAttribute as CFString, sizeVal)
+        let positionResult = AXUIElementSetAttributeValue(axWindow, kAXPositionAttribute as CFString, posVal)
+        guard sizeResult == .success, positionResult == .success,
+              let actual = getAXWindowCocoaFrame(axWindow, primaryScreenTopY: primaryScreenTopY) else { return false }
+        return abs(actual.minX - cocoaFrame.minX) <= 3 && abs(actual.minY - cocoaFrame.minY) <= 3
+            && abs(actual.width - cocoaFrame.width) <= 3 && abs(actual.height - cocoaFrame.height) <= 3
+    }
+
+    nonisolated private static func screenIndex(containing rect: CGRect, in screens: [ScreenGeometry]) -> Int? {
+        let center = CGPoint(x: rect.midX, y: rect.midY)
+        if let exact = screens.firstIndex(where: { $0.frame.contains(center) }) { return exact }
+        return screens.indices.max { a, b in
+            let ia = screens[a].frame.intersection(rect), ib = screens[b].frame.intersection(rect)
+            return ia.width * ia.height < ib.width * ib.height
         }
     }
 
-    private func screenContaining(cocoaRect: NSRect) -> NSScreen? {
-        let center = NSPoint(x: cocoaRect.midX, y: cocoaRect.midY)
-        if let exact = NSScreen.screens.first(where: { $0.frame.contains(center) }) {
-            return exact
-        }
-        return NSScreen.screens.max { a, b in
-            let ia = a.frame.intersection(cocoaRect)
-            let ib = b.frame.intersection(cocoaRect)
-            return (ia.width * ia.height) < (ib.width * ib.height)
-        }
-    }
-
-    private func screenForAppOrMouse(_ app: NSRunningApplication?) -> NSScreen {
-        if let app, PermissionManager.isGranted(.accessibility),
-           let axWin = focusedAXWindow(for: app.processIdentifier),
-           let frame = getAXWindowCocoaFrame(axWin),
-           let s = screenContaining(cocoaRect: frame) {
-            return s
-        }
-        let mouse = NSEvent.mouseLocation
-        return NSScreen.screens.first(where: { $0.frame.contains(mouse) }) ?? NSScreen.main ?? NSScreen.screens[0]
-    }
-
-    private func computeTargetCocoaFrame(action: WindowSnapAction, currentFrame: NSRect, currentScreen: NSScreen) -> NSRect {
-        let v = currentScreen.visibleFrame
+    nonisolated private static func computeTargetCocoaFrame(action: WindowSnapAction, currentFrame: NSRect, currentScreenIndex: Int, screens: [ScreenGeometry]) -> NSRect {
+        let v = screens[currentScreenIndex].visibleFrame
         let halfW = floor(v.width / 2.0)
         let halfH = floor(v.height / 2.0)
 
@@ -378,11 +352,8 @@ final class WindowManagementService {
         case .maximize:
             return v
         case .nextDisplay, .previousDisplay:
-            let screens = NSScreen.screens
-            guard screens.count > 1,
-                  let idx = screens.firstIndex(of: currentScreen) else {
-                return currentFrame
-            }
+            guard screens.count > 1 else { return currentFrame }
+            let idx = currentScreenIndex
             let delta = (action == .nextDisplay) ? 1 : -1
             let nextIdx = (idx + delta + screens.count) % screens.count
             let targetV = screens[nextIdx].visibleFrame

@@ -48,6 +48,7 @@ final class PixelPetStudioView: NSView {
 
     // Tab 3: Pixel Keyboard & Mouse Heatmap
     private let inputHeatmapView = PixelInputHeatmapView()
+    private var presentationActive = false
 
     override var isHidden: Bool {
         didSet {
@@ -61,7 +62,7 @@ final class PixelPetStudioView: NSView {
         syncFromSettings()
         switchTab(.pet, animated: false)
         NotificationCenter.default.addObserver(
-            self, selector: #selector(syncFromSettings), name: .appSettingsDidChange, object: nil
+            self, selector: #selector(relevantSettingsDidChange(_:)), name: .appSettingsDidChange, object: nil
         )
     }
 
@@ -71,8 +72,19 @@ final class PixelPetStudioView: NSView {
         NotificationCenter.default.removeObserver(self)
     }
 
+    func setPresentationActive(_ active: Bool) {
+        guard presentationActive != active else { return }
+        presentationActive = active
+        syncHeatmapActiveState()
+    }
+
     private func syncHeatmapActiveState() {
-        inputHeatmapView.setActive(!isHidden && activeTab == .inputStats)
+        inputHeatmapView.setActive(presentationActive && !isHiddenOrHasHiddenAncestor && window != nil && activeTab == .inputStats)
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        syncHeatmapActiveState()
     }
 
     private func setupUI() {
@@ -573,6 +585,11 @@ final class PixelPetStudioView: NSView {
                 control: actionStack
             )
         ])
+    }
+
+    @objc private func relevantSettingsDidChange(_ note: Notification) {
+        guard note.affectsSettingsDomain(.desktop, .quota, .inputStats, .language, .appearance) else { return }
+        syncFromSettings()
     }
 
     @objc func syncFromSettings() {

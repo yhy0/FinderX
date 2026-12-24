@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import Foundation
 
 /// Safely toggles native macOS Finder desktop icons (`CreateDesktop`) with automatic restoration support.
@@ -80,50 +81,83 @@ enum DesktopOrganizer {
         }
     }
 
+    struct Result {
+        let changes: [FileChange]
+        let createdFolders: Set<URL>
+        let failedCount: Int
+        let failures: [String]
+    }
+
+    /// Uses the existing serial mutation worker. Recording undo does not depend on the
+    /// widget still being alive when the worker completes, including partial success.
     @MainActor
-    static func organizeByCategory(in directory: URL) throws -> Int {
+    static func organizeByCategory(in directory: URL, completion: @escaping (Swift.Result<Result, Error>) -> Void) {
+        let target = directory.standardizedFileURL
+        FileOperations.performMutation({ try executePlan(in: target) }, completion: { result in
+            if case .success(let report) = result {
+                FileUndoHistory.shared.record(.move, changes: report.changes)
+                if !report.changes.isEmpty || !report.createdFolders.isEmpty { FileOperations.notifyChange(in: target) }
+                for folder in report.createdFolders.union(report.changes.map { $0.current.deletingLastPathComponent() }) {
+                    FileOperations.notifyChange(in: folder)
+                }
+            }
+            completion(result)
+        })
+    }
+
+    /// Never replace a destination or follow a category symlink. Identity is obtained
+    /// before an exclusive same-volume rename so every success is undoable.
+    static func executePlan(in directory: URL) throws -> Result {
         let fm = FileManager.default
-        let stdDir = directory.standardizedFileURL
-        let rawItems = try fm.contentsOfDirectory(
-            at: stdDir,
-            includingPropertiesForKeys: [.isDirectoryKey, .isPackageKey, .isSymbolicLinkKey, .isHiddenKey],
-            options: [.skipsHiddenFiles]
-        )
-
+        let root = directory.standardizedFileURL
+        let rawItems = try fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.isDirectoryKey, .isPackageKey, .isSymbolicLinkKey, .isHiddenKey], options: [.skipsHiddenFiles])
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
         var changes: [FileChange] = []
-        var createdFolders: Set<URL> = []
-
-        for itemURL in rawItems {
-            let values = try? itemURL.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey, .isSymbolicLinkKey, .isHiddenKey])
-            if values?.isHidden == true { continue }
-            if values?.isSymbolicLink == true { continue }
-            // Skip all folders and .app bundles — only organize loose regular files
-            if values?.isDirectory == true || values?.isPackage == true { continue }
-
-            let category = Category.classify(url: itemURL)
-            let targetFolder = stdDir.appendingPathComponent(category.folderName, isDirectory: true)
-            if !fm.fileExists(atPath: targetFolder.path) {
-                try fm.createDirectory(at: targetFolder, withIntermediateDirectories: true)
-                createdFolders.insert(targetFolder)
-            }
-
-            let baseName = itemURL.deletingPathExtension().lastPathComponent
-            let ext = itemURL.pathExtension.isEmpty ? nil : itemURL.pathExtension
-            let destURL = FileOperations.uniqueURL(in: targetFolder, baseName: baseName, ext: ext)
-
-            try fm.moveItem(at: itemURL, to: destURL)
-            if let identity = try? FileIdentity(destURL) {
-                changes.append(FileChange(original: itemURL, current: destURL, identity: identity))
+        var created: Set<URL> = []
+        var failedCount = 0
+        var failures: [String] = []
+        for item in rawItems {
+            do {
+                let values = try item.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey, .isSymbolicLinkKey, .isHiddenKey])
+                guard values.isHidden != true, values.isDirectory != true,
+                      values.isPackage != true, values.isSymbolicLink != true else { continue }
+                let original = try fileStatus(at: item)
+                guard original.st_mode & S_IFMT == S_IFREG else { continue }
+                let folder = root.appendingPathComponent(Category.classify(url: item).folderName, isDirectory: true)
+                if !fm.fileExists(atPath: folder.path) {
+                    do {
+                        try fm.createDirectory(at: folder, withIntermediateDirectories: false)
+                        created.insert(folder)
+                    } catch {
+                        if !fm.fileExists(atPath: folder.path) { throw error }
+                    }
+                }
+                guard try fileStatus(at: folder).st_mode & S_IFMT == S_IFDIR else {
+                    throw CocoaError(.fileWriteFileExists, userInfo: [NSURLErrorKey: folder])
+                }
+                let identity = FileIdentity(original)
+                let base = item.deletingPathExtension().lastPathComponent
+                let ext = item.pathExtension
+                var suffix = 0
+                while true {
+                    let stem = base + (suffix == 0 ? "" : " (\(suffix + 1))")
+                    let destination = folder.appendingPathComponent(stem + (ext.isEmpty ? "" : "." + ext))
+                    guard try FileIdentity(item) == identity else { throw CocoaError(.fileWriteUnknown, userInfo: [NSURLErrorKey: item]) }
+                    do {
+                        try renameExclusive(item, to: destination)
+                        // The inode is the same because this is an atomic rename, not a copy/delete.
+                        changes.append(FileChange(original: item, current: destination, identity: identity))
+                        break
+                    } catch let error as NSError where error.domain == NSPOSIXErrorDomain && error.code == Int(EEXIST) {
+                        suffix += 1
+                        continue
+                    }
+                }
+            } catch {
+                failedCount += 1
+                if failures.count < 8 { failures.append("\(item.lastPathComponent): \(error.localizedDescription)") }
             }
         }
-
-        if !changes.isEmpty {
-            FileUndoHistory.shared.record(.move, changes: changes)
-            FileOperations.notifyChange(in: stdDir)
-            for folder in createdFolders {
-                FileOperations.notifyChange(in: folder)
-            }
-        }
-        return changes.count
+        return Result(changes: changes, createdFolders: created, failedCount: failedCount, failures: failures)
     }
 }

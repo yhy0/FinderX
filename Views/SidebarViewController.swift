@@ -54,7 +54,7 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
         }
     }
 
-    private enum Row {
+    private enum Row: Equatable {
         case header(SectionID, isCollapsed: Bool)
         case recents
         case airDrop
@@ -67,7 +67,15 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
     private var rows: [Row] = []
     private var displayedLanguage = AppSettings.shared.language
     private var sharedFileListWatcher: DirectoryWatcher?
-    private var lastFinderFavoritesSignature: String?
+    private var favoriteSnapshot: [FavoriteEntry] = []
+    private var locationSnapshot: [Row] = []
+    private var tagSnapshot: [FinderTag] = []
+    private var sidebarGeneration = 0
+    private var snapshotInFlight = false
+    private var hasLocationSnapshot = false
+    private var isSourceDragging = false
+    private var isDropTracking = false
+    private static let snapshotQueue = DispatchQueue(label: "FinderX.sidebar.snapshot", qos: .utility, attributes: .concurrent)
     private var hoverDropRow: Int?
     private var hoverDropStartedAt: Date?
     private var hoverDropArmed = false
@@ -85,6 +93,7 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
             collapsedSections = Set(saved)
         }
         setupTable()
+        tagSnapshot = FinderTagStore.allTags()
         reloadLocations()
         startWatchingFinderFavorites()
 
@@ -122,12 +131,15 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
     }
 
     private func syncFinderFavoritesIfNeeded() {
-        let signature = finderFavoritesFileSignature()
-        guard signature != lastFinderFavoritesSignature else { return }
+        // Directory resolution and volume metadata are potentially remote I/O.
+        // Coalesce refresh requests instead of reading Finder bookmark files here.
         reloadLocations()
     }
 
-    @objc private func tagCatalogChanged() { reloadLocations() }
+    @objc private func tagCatalogChanged() {
+        tagSnapshot = FinderTagStore.allTags(forceReload: true)
+        publishLocations()
+    }
 
     @objc private func favoritesDidChange() { reloadLocations() }
 
@@ -155,7 +167,10 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
         tableView.registerForDraggedTypes([Self.favoriteRowPasteboardType, .fileURL])
         tableView.setDraggingSourceOperationMask(.move, forLocal: true)
         tableView.onDraggingEnded = { [weak self] in
-            self?.clearHoverDropState()
+            guard let self else { return }
+            self.isDropTracking = false
+            self.clearHoverDropState()
+            self.publishLocations()
         }
 
         let menu = NSMenu()
@@ -188,117 +203,147 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
             collapsedSections.insert(section.rawValue)
         }
         AppStorage.collapsedSidebarSections = Array(collapsedSections)
-        reloadLocations()
+        publishLocations()
     }
 
     // MARK: - Mirror Native macOS Finder Sidebar (Collapsible Sections + Custom Order)
 
     func reloadLocations() {
-        let fm = FileManager.default
-        let home = fm.homeDirectoryForCurrentUser
+        sidebarGeneration &+= 1
+        // Always keep the old snapshot visible while disk/bookmark resolution runs.
+        publishLocations()
+        startLocationSnapshotIfNeeded()
+    }
 
-        var items: [Row] = []
+    private func startLocationSnapshotIfNeeded() {
+        guard !snapshotInFlight else { return }
+        snapshotInFlight = true
+        let generation = sidebarGeneration
+        let language = displayedLanguage
+        let defaults = AppStorage.defaults
+        let hidden = Set(defaults.stringArray(forKey: Self.hiddenFavoritesKey) ?? [])
+        let custom = defaults.stringArray(forKey: Self.customBookmarksKey) ?? []
+        let order = defaults.stringArray(forKey: Self.favoriteOrderKey) ?? []
+        Self.snapshotQueue.async { [weak self] in
+            let favorites = Self.resolveFavorites(hidden: hidden, customPaths: custom, savedOrder: order, language: language)
+            let locations = Self.readLocationRows(language: language)
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.snapshotInFlight = false
+                if self.sidebarGeneration == generation {
+                    self.favoriteSnapshot = favorites
+                    self.locationSnapshot = locations
+                    self.hasLocationSnapshot = true
+                    self.publishLocations()
+                } else {
+                    self.startLocationSnapshotIfNeeded()
+                }
+            }
+        }
+    }
 
-        // Top section: Recents
-        items.append(.recents)
-
-        // 1. 个人收藏 (Collapsible, synced with native Finder + draggable order)
+    private func publishLocations() {
+        guard !isSourceDragging, !isDropTracking else { return }
+        var items: [Row] = [.recents]
         let favCollapsed = collapsedSections.contains(SectionID.favorites.rawValue)
         items.append(.header(.favorites, isCollapsed: favCollapsed))
-        lastFinderFavoritesSignature = finderFavoritesFileSignature()
         if !favCollapsed {
             for fav in resolvedFavoriteEntries() {
-                items.append(.location(
-                    title: fav.title,
-                    url: fav.url,
-                    isFavorite: true,
-                    isCustom: fav.isCustom,
-                    symbolFallback: fav.symbolFallback
-                ))
+                items.append(.location(title: fav.title, url: fav.url, isFavorite: true,
+                                       isCustom: fav.isCustom, symbolFallback: fav.symbolFallback))
             }
         }
-
-        // 2. 位置 (Collapsible)
         let locCollapsed = collapsedSections.contains(SectionID.locations.rawValue)
         items.append(.header(.locations, isCollapsed: locCollapsed))
-        if !locCollapsed {
-            var addedLocationPaths = Set<String>()
-
-            let icloudURL = home.appendingPathComponent("Library/Mobile Documents/com~apple~CloudDocs").standardizedFileURL
-            if fm.fileExists(atPath: icloudURL.path) {
-                addedLocationPaths.insert(icloudURL.path)
-                items.append(.location(title: L("iCloud 云盘", "iCloud Drive"), url: icloudURL, isFavorite: false, isCustom: false, symbolFallback: "icloud"))
-            }
-
-            let cloudStorageDir = home.appendingPathComponent("Library/CloudStorage")
-            if let providers = try? fm.contentsOfDirectory(
-                at: cloudStorageDir,
-                includingPropertiesForKeys: [.isDirectoryKey],
-                options: [.skipsHiddenFiles]
-            ) {
-                for provider in providers.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
-                    let std = provider.standardizedFileURL
-                    guard !addedLocationPaths.contains(std.path) else { continue }
-                    addedLocationPaths.insert(std.path)
-                    let rawName = provider.lastPathComponent
-                    let cleanName: String
-                    if let dashIdx = rawName.firstIndex(of: "-") {
-                        cleanName = String(rawName[..<dashIdx])
-                    } else {
-                        cleanName = rawName
-                    }
-                    items.append(.location(title: cleanName, url: std, isFavorite: false, isCustom: false, symbolFallback: nil, usesItemIcon: true))
-                }
-            }
-
-            let homeStd = home.standardizedFileURL
-            addedLocationPaths.insert(homeStd.path)
-            items.append(.location(title: homeStd.lastPathComponent, url: homeStd, isFavorite: false, isCustom: false, symbolFallback: "house"))
-
-            addedLocationPaths.insert("/")
-            let rootURL = URL(fileURLWithPath: "/")
-            items.append(.location(title: "Macintosh HD", url: rootURL, isFavorite: false, isCustom: false, symbolFallback: "internaldrive", usesItemIcon: true, volumeCapacity: VolumeCapacityInfo.read(for: rootURL)))
-
-            let volumeKeys: [URLResourceKey] = [.volumeNameKey, .volumeIsEjectableKey, .volumeIsRemovableKey, .volumeIsInternalKey, .volumeIsLocalKey, .volumeIsRootFileSystemKey]
-            if let mounted = fm.mountedVolumeURLs(includingResourceValuesForKeys: volumeKeys, options: [.skipHiddenVolumes]) {
-                for vol in mounted {
-                    let std = vol.standardizedFileURL
-                    guard !addedLocationPaths.contains(std.path) else { continue }
-                    addedLocationPaths.insert(std.path)
-                    let values = try? std.resourceValues(forKeys: Set(volumeKeys))
-                    let name = values?.volumeName ?? std.lastPathComponent
-                    let isRoot = (std.path == "/") || (values?.volumeIsRootFileSystem == true)
-                    let isEjectable = !isRoot && (
-                        std.path.hasPrefix("/Volumes/") ||
-                        (values?.volumeIsEjectable == true) ||
-                        (values?.volumeIsRemovable == true) ||
-                        (values?.volumeIsInternal == false) ||
-                        (values?.volumeIsLocal == false)
-                    )
-                    let isNetworkVolume = (values?.volumeIsLocal == false)
-                    let fallbackSymbol = isNetworkVolume ? "externaldrive.connected.to.line.below" : "externaldrive"
-                    items.append(.location(title: name, url: std, isFavorite: false, isCustom: false, symbolFallback: fallbackSymbol, usesItemIcon: true, isEjectable: isEjectable, volumeCapacity: VolumeCapacityInfo.read(for: std)))
-                }
-            }
-
-            items.append(.airDrop)
-            items.append(.trash)
+        if !locCollapsed { items += locationSnapshot + [.airDrop, .trash] }
+        if !tagSnapshot.isEmpty {
+            let tagsCollapsed = collapsedSections.contains(SectionID.tags.rawValue)
+            items.append(.header(.tags, isCollapsed: tagsCollapsed))
+            if !tagsCollapsed { items += tagSnapshot.map(Row.tag) }
         }
-
-        // 3. 标签 (Collapsible)
-        let tags = FinderTagStore.allTags(forceReload: true)
-        if !tags.isEmpty {
-            let tagCollapsed = collapsedSections.contains(SectionID.tags.rawValue)
-            items.append(.header(.tags, isCollapsed: tagCollapsed))
-            if !tagCollapsed {
-                for tag in tags {
-                    items.append(.tag(tag))
-                }
-            }
-        }
-
+        guard rows != items else { return }
+        let selection = tableView.selectedRow
+        let oldSelection = rows.indices.contains(selection) ? rows[selection] : nil
         self.rows = items
         tableView.reloadData()
+        if let oldSelection, let index = items.firstIndex(where: { sameRowIdentity($0, oldSelection) }) {
+            tableView.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
+        }
+    }
+
+    private func sameRowIdentity(_ lhs: Row, _ rhs: Row) -> Bool {
+        if case .location(_, let a, let favA, _, _, _, _, _) = lhs,
+           case .location(_, let b, let favB, _, _, _, _, _) = rhs {
+            return a == b && favA == favB
+        }
+        return lhs == rhs
+    }
+
+    nonisolated private static func readLocationRows(language: AppLanguage) -> [Row] {
+        let fm = FileManager.default
+        let home = fm.homeDirectoryForCurrentUser
+        func local(_ zh: String, _ en: String) -> String { language == .en ? en : zh }
+        var items: [Row] = []
+        var addedLocationPaths = Set<String>()
+
+        let icloudURL = home.appendingPathComponent("Library/Mobile Documents/com~apple~CloudDocs").standardizedFileURL
+        if fm.fileExists(atPath: icloudURL.path) {
+            addedLocationPaths.insert(icloudURL.path)
+            items.append(.location(title: local("iCloud 云盘", "iCloud Drive"), url: icloudURL, isFavorite: false, isCustom: false, symbolFallback: "icloud"))
+        }
+
+        let cloudStorageDir = home.appendingPathComponent("Library/CloudStorage")
+        if let providers = try? fm.contentsOfDirectory(
+            at: cloudStorageDir,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) {
+            for provider in providers.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+                let std = provider.standardizedFileURL
+                guard !addedLocationPaths.contains(std.path) else { continue }
+                addedLocationPaths.insert(std.path)
+                let rawName = provider.lastPathComponent
+                let cleanName: String
+                if let dashIdx = rawName.firstIndex(of: "-") {
+                    cleanName = String(rawName[..<dashIdx])
+                } else {
+                    cleanName = rawName
+                }
+                items.append(.location(title: cleanName, url: std, isFavorite: false, isCustom: false, symbolFallback: nil, usesItemIcon: true))
+            }
+        }
+
+        let homeStd = home.standardizedFileURL
+        addedLocationPaths.insert(homeStd.path)
+        items.append(.location(title: homeStd.lastPathComponent, url: homeStd, isFavorite: false, isCustom: false, symbolFallback: "house"))
+
+        addedLocationPaths.insert("/")
+        let rootURL = URL(fileURLWithPath: "/")
+        items.append(.location(title: "Macintosh HD", url: rootURL, isFavorite: false, isCustom: false, symbolFallback: "internaldrive", usesItemIcon: true, volumeCapacity: VolumeCapacityInfo.read(for: rootURL)))
+
+        let volumeKeys: [URLResourceKey] = [.volumeNameKey, .volumeIsEjectableKey, .volumeIsRemovableKey, .volumeIsInternalKey, .volumeIsLocalKey, .volumeIsRootFileSystemKey]
+        if let mounted = fm.mountedVolumeURLs(includingResourceValuesForKeys: volumeKeys, options: [.skipHiddenVolumes]) {
+            for vol in mounted {
+                let std = vol.standardizedFileURL
+                guard !addedLocationPaths.contains(std.path) else { continue }
+                addedLocationPaths.insert(std.path)
+                let values = try? std.resourceValues(forKeys: Set(volumeKeys))
+                let name = values?.volumeName ?? std.lastPathComponent
+                let isRoot = (std.path == "/") || (values?.volumeIsRootFileSystem == true)
+                let isEjectable = !isRoot && (
+                    std.path.hasPrefix("/Volumes/") ||
+                    (values?.volumeIsEjectable == true) ||
+                    (values?.volumeIsRemovable == true) ||
+                    (values?.volumeIsInternal == false) ||
+                    (values?.volumeIsLocal == false)
+                )
+                let isNetworkVolume = (values?.volumeIsLocal == false)
+                let fallbackSymbol = isNetworkVolume ? "externaldrive.connected.to.line.below" : "externaldrive"
+                items.append(.location(title: name, url: std, isFavorite: false, isCustom: false, symbolFallback: fallbackSymbol, usesItemIcon: true, isEjectable: isEjectable, volumeCapacity: VolumeCapacityInfo.read(for: std)))
+            }
+        }
+
+        return items
     }
 
     struct FavoriteEntry {
@@ -375,15 +420,29 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
     }
 
     private func resolvedFavoriteEntries() -> [FavoriteEntry] {
-        Self.resolvedFavoriteEntries()
+        // Reordering uses the displayed snapshot, avoiding a second Finder bookmark read.
+        // Apply any new persisted order immediately while the asynchronous refresh catches up.
+        let order = AppStorage.defaults.stringArray(forKey: Self.favoriteOrderKey) ?? []
+        let byPath = Dictionary(uniqueKeysWithValues: favoriteSnapshot.map { ($0.url.path, $0) })
+        var used = Set<String>()
+        let ordered = order.compactMap { path -> FavoriteEntry? in
+            guard used.insert(path).inserted else { return nil }
+            return byPath[path]
+        }
+        return ordered + favoriteSnapshot.filter { !used.contains($0.url.path) }
     }
 
     static func resolvedFavoriteEntries(defaults: UserDefaults = .standard) -> [FavoriteEntry] {
+        resolveFavorites(hidden: Set(defaults.stringArray(forKey: hiddenFavoritesKey) ?? []),
+                         customPaths: defaults.stringArray(forKey: customBookmarksKey) ?? [],
+                         savedOrder: defaults.stringArray(forKey: favoriteOrderKey) ?? [],
+                         language: AppSettings.shared.language)
+    }
+
+    nonisolated private static func resolveFavorites(hidden: Set<String>, customPaths: [String], savedOrder: [String], language: AppLanguage) -> [FavoriteEntry] {
         let fm = FileManager.default
         let home = fm.homeDirectoryForCurrentUser
-        let hidden = Set(defaults.stringArray(forKey: hiddenFavoritesKey) ?? [])
-        let customPaths = defaults.stringArray(forKey: customBookmarksKey) ?? []
-        let savedOrder = defaults.stringArray(forKey: favoriteOrderKey) ?? []
+        func local(_ zh: String, _ en: String) -> String { language == .en ? en : zh }
 
         var entriesByPath: [String: FavoriteEntry] = [:]
         var naturalOrder: [String] = []
@@ -396,7 +455,7 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
                       !hidden.contains(std.path),
                       entriesByPath[std.path] == nil else { continue }
                 entriesByPath[std.path] = FavoriteEntry(
-                    title: displayName(for: std),
+                    title: displayName(for: std, language: language),
                     url: std,
                     isCustom: false,
                     symbolFallback: nil
@@ -405,13 +464,13 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
             }
         } else {
             let defaults: [(String, URL, String?)] = [
-                (L("应用程序", "Applications"), URL(fileURLWithPath: "/Applications"), "app.badge"),
-                (L("桌面", "Desktop"), home.appendingPathComponent("Desktop"), "menubar.dock.rectangle"),
-                (L("文稿", "Documents"), home.appendingPathComponent("Documents"), "doc"),
-                (L("下载", "Downloads"), home.appendingPathComponent("Downloads"), "arrow.down.circle"),
-                (L("影片", "Movies"), home.appendingPathComponent("Movies"), "film"),
-                (L("音乐", "Music"), home.appendingPathComponent("Music"), "music.note"),
-                (L("图片", "Pictures"), home.appendingPathComponent("Pictures"), "photo")
+                (local("应用程序", "Applications"), URL(fileURLWithPath: "/Applications"), "app.badge"),
+                (local("桌面", "Desktop"), home.appendingPathComponent("Desktop"), "menubar.dock.rectangle"),
+                (local("文稿", "Documents"), home.appendingPathComponent("Documents"), "doc"),
+                (local("下载", "Downloads"), home.appendingPathComponent("Downloads"), "arrow.down.circle"),
+                (local("影片", "Movies"), home.appendingPathComponent("Movies"), "film"),
+                (local("音乐", "Music"), home.appendingPathComponent("Music"), "music.note"),
+                (local("图片", "Pictures"), home.appendingPathComponent("Pictures"), "photo")
             ]
             for (title, url, sym) in defaults {
                 let std = url.standardizedFileURL
@@ -433,7 +492,7 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
             guard fm.fileExists(atPath: url.path),
                   entriesByPath[url.path] == nil else { continue }
             entriesByPath[url.path] = FavoriteEntry(
-                title: displayName(for: url),
+                title: displayName(for: url, language: language),
                 url: url,
                 isCustom: true,
                 symbolFallback: nil
@@ -463,7 +522,7 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
         return ordered
     }
 
-    private static func finderFavoriteCandidateFiles() -> [URL] {
+    nonisolated private static func finderFavoriteCandidateFiles() -> [URL] {
         let baseDir = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/com.apple.sharedfilelist")
         let prefix = "com.apple.LSSharedFileList.FavoriteItems.sfl"
@@ -485,18 +544,7 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
         return ["sfl4", "sfl3", "sfl2"].map { baseDir.appendingPathComponent("com.apple.LSSharedFileList.FavoriteItems.\($0)") }
     }
 
-    private func finderFavoritesFileSignature() -> String? {
-        for fileURL in Self.finderFavoriteCandidateFiles() {
-            if let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path) {
-                let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
-                let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
-                return "\(fileURL.lastPathComponent)|\(mtime)|\(size)"
-            }
-        }
-        return nil
-    }
-
-    private static func loadFinderFavoriteURLs() -> [URL] {
+    nonisolated private static func loadFinderFavoriteURLs() -> [URL] {
         for fileURL in finderFavoriteCandidateFiles() {
             guard let data = try? Data(contentsOf: fileURL) else { continue }
             guard let unarchiver = try? NSKeyedUnarchiver(forReadingFrom: data) else { continue }
@@ -529,20 +577,21 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
         return []
     }
 
-    private static func displayName(for url: URL) -> String {
+    nonisolated private static func displayName(for url: URL, language: AppLanguage) -> String {
+        func local(_ zh: String, _ en: String) -> String { language == .en ? en : zh }
         let home = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL
         let std = url.standardizedFileURL
         if std == home { return home.lastPathComponent }
-        if std.path == "/Applications" { return L("应用程序", "Applications") }
-        if std == home.appendingPathComponent(".Trash").standardizedFileURL { return L("废纸篓", "Trash") }
+        if std.path == "/Applications" { return local("应用程序", "Applications") }
+        if std == home.appendingPathComponent(".Trash").standardizedFileURL { return local("废纸篓", "Trash") }
         if std.deletingLastPathComponent().standardizedFileURL == home {
             switch std.lastPathComponent {
-            case "Desktop": return L("桌面", "Desktop")
-            case "Documents": return L("文稿", "Documents")
-            case "Downloads": return L("下载", "Downloads")
-            case "Movies": return L("影片", "Movies")
-            case "Music": return L("音乐", "Music")
-            case "Pictures": return L("图片", "Pictures")
+            case "Desktop": return local("桌面", "Desktop")
+            case "Documents": return local("文稿", "Documents")
+            case "Downloads": return local("下载", "Downloads")
+            case "Movies": return local("影片", "Movies")
+            case "Music": return local("音乐", "Music")
+            case "Pictures": return local("图片", "Pictures")
             default: break
             }
         }
@@ -709,7 +758,20 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
         return item
     }
 
+    func tableView(_ tableView: NSTableView, draggingSession session: NSDraggingSession, willBeginAt screenPoint: NSPoint, forRowIndexes rowIndexes: IndexSet) {
+        isSourceDragging = true
+    }
+
+    func tableView(_ tableView: NSTableView, draggingSession session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
+        isSourceDragging = false
+        isDropTracking = false
+        clearHoverDropState()
+        publishLocations()
+    }
+
     func tableView(_ tableView: NSTableView, validateDrop info: NSDraggingInfo, proposedRow row: Int, proposedDropOperation dropOperation: NSTableView.DropOperation) -> NSDragOperation {
+        guard hasLocationSnapshot else { return [] }
+        isDropTracking = true
         if info.draggingPasteboard.types?.contains(Self.favoriteRowPasteboardType) == true {
             clearHoverDropState()
             guard let bounds = favoriteRowBounds() else { return [] }
@@ -756,6 +818,11 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
     }
 
     func tableView(_ tableView: NSTableView, acceptDrop info: NSDraggingInfo, row: Int, dropOperation: NSTableView.DropOperation) -> Bool {
+        guard hasLocationSnapshot else { return false }
+        defer {
+            isDropTracking = false
+            publishLocations()
+        }
         let wasHoverArmed = hoverDropArmed && hoverDropRow == row
         clearHoverDropState()
 

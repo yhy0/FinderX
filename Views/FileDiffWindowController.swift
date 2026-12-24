@@ -63,6 +63,11 @@ final class FileDiffWindowController: NSWindowController, NSWindowDelegate, NSTa
     private let floatingCounterLabel = NSTextField(labelWithString: "")
 
     private var displayMode: DisplayMode = .unifiedGit
+    private var comparisonTask: Task<Void, Never>?
+    private var comparisonGeneration = 0
+    private var comparedFiles: (ComparedDiffFile, ComparedDiffFile)?
+    private var overwriteTask: Task<Void, Never>?
+    private var isClosing = false
     private var allRows: [FileDiffRow] = []
     private var visibleSideRows: [FileDiffRow] = []
     private var visibleUnifiedLines: [UnifiedLine] = []
@@ -106,6 +111,16 @@ final class FileDiffWindowController: NSWindowController, NSWindowDelegate, NSTa
     required init?(coder: NSCoder) { nil }
 
     func windowWillClose(_ notification: Notification) {
+        isClosing = true
+        overwriteTask?.cancel()
+        comparisonGeneration &+= 1
+        comparisonTask?.cancel()
+        comparisonTask = nil
+        loadingSpinner.stopAnimation(nil)
+        allRows = []
+        visibleSideRows = []
+        visibleUnifiedLines = []
+        diffRowIndices = []
         Self.openControllers.removeAll { $0 === self }
     }
 
@@ -392,10 +407,31 @@ final class FileDiffWindowController: NSWindowController, NSWindowDelegate, NSTa
         scrollView.isHidden = true
         binaryCard.isHidden = true
 
+        comparedFiles = nil
+        copyLeftToRightButton.isEnabled = false
+        copyRightToLeftButton.isEnabled = false
         let l = leftURL
         let r = rightURL
-        Task {
+        comparisonTask?.cancel()
+        comparisonGeneration &+= 1
+        let generation = comparisonGeneration
+        comparisonTask = Task { [weak self] in
+            let snapshots = await Task.detached(priority: .userInitiated) {
+                try? (ComparedDiffFile(l), ComparedDiffFile(r))
+            }.value
             let result = await FileDiffEngine.compareFiles(leftURL: l, rightURL: r)
+            let verified = await Task.detached(priority: .userInitiated) {
+                guard let snapshots else { return false }
+                do { try snapshots.0.validate(); try snapshots.1.validate(); return true }
+                catch { return false }
+            }.value
+            guard !Task.isCancelled, let self, self.comparisonGeneration == generation else { return }
+            self.comparisonTask = nil
+            if verified, let snapshots, snapshots.0.version.identity != snapshots.1.version.identity {
+                self.comparedFiles = snapshots
+                copyLeftToRightButton.isEnabled = true
+                copyRightToLeftButton.isEnabled = true
+            }
             loadingSpinner.stopAnimation(nil)
             loadingSpinner.isHidden = true
 
@@ -444,6 +480,23 @@ final class FileDiffWindowController: NSWindowController, NSWindowDelegate, NSTa
                 \(L("右侧 SHA256：", "Right SHA256:"))\(rHash ?? "-")
                 """
 
+            case .cancelled:
+                return
+
+            case .tooComplex(let lLines, let rLines):
+                allRows = []
+                visibleSideRows = []
+                visibleUnifiedLines = []
+                scrollView.isHidden = true
+                binaryCard.isHidden = false
+                onlyDiffsCheckbox.isEnabled = false
+                modeSegmented.isEnabled = false
+                prevDiffButton.isEnabled = false
+                nextDiffButton.isEnabled = false
+                statsLabel.stringValue = L("差异过于复杂，已跳过逐行对比", "Line diff exceeded the workload budget")
+                binaryTitleLabel.stringValue = L("行数或差异范围过大", "Too many lines or changes")
+                binaryDetailLabel.stringValue = L("左侧 \(lLines) 行 · 右侧 \(rLines) 行\n可在外部编辑器进一步查看。", "Left \(lLines) lines · Right \(rLines) lines\nOpen in an external editor for more detail.")
+
             case .tooLarge(let lSize, let rSize):
                 allRows = []
                 visibleSideRows = []
@@ -480,11 +533,13 @@ final class FileDiffWindowController: NSWindowController, NSWindowDelegate, NSTa
 
         switch displayMode {
         case .unifiedGit:
+            visibleSideRows = []
             visibleUnifiedLines = buildUnifiedGitLines(from: allRows, hunksOnly: onlyDiffs, contextLines: 3)
             diffRowIndices = visibleUnifiedLines.enumerated().compactMap { idx, line in
                 (line.kind == .added || line.kind == .removed) ? idx : nil
             }
         case .sideBySide:
+            visibleUnifiedLines = []
             if onlyDiffs {
                 visibleSideRows = allRows.filter { $0.kind != .equal }
             } else {
@@ -706,7 +761,9 @@ final class FileDiffWindowController: NSWindowController, NSWindowDelegate, NSTa
     }
 
     private func confirmAndCopy(source: URL, destination: URL, directionLabel: String) {
-        guard let win = window else { return }
+        guard let win = window, let snapshots = comparedFiles, overwriteTask == nil else { return }
+        let from = source == leftURL ? snapshots.0 : snapshots.1
+        let to = source == leftURL ? snapshots.1 : snapshots.0
         AlertPresenter.confirm(
             title: L("确认覆盖文件（\(directionLabel)）？", "Overwrite File (\(directionLabel))?"),
             message: L(
@@ -717,24 +774,25 @@ final class FileDiffWindowController: NSWindowController, NSWindowDelegate, NSTa
             style: .informational,
             in: win
         ) { [weak self] in
-            guard let self else { return }
-            Task {
+            guard let self, !self.isClosing, self.overwriteTask == nil else { return }
+            self.copyLeftToRightButton.isEnabled = false
+            self.copyRightToLeftButton.isEnabled = false
+            self.overwriteTask = Task { [weak self] in
                 do {
-                    try await Task.detached(priority: .userInitiated) {
-                        let fm = FileManager.default
-                        let tempURL = destination.deletingLastPathComponent().appendingPathComponent(".finderx_diff_\(UUID().uuidString)")
-                        try fm.copyItem(at: source, to: tempURL)
-                        do {
-                            _ = try fm.replaceItemAt(destination, withItemAt: tempURL)
-                        } catch {
-                            try? fm.removeItem(at: tempURL)
-                            throw error
-                        }
-                    }.value
+                    try await DirectoryDiffService.overwriteComparedFile(source: from, destination: to)
+                    guard let self else { return }
+                    self.overwriteTask = nil
                     self.onCopied?()
-                    self.runDiff()
+                    if !self.isClosing { self.runDiff() }
                 } catch {
-                    NSSound.beep()
+                    guard let self else { return }
+                    self.overwriteTask = nil
+                    if !self.isClosing, let window = self.window {
+                        AlertPresenter.showWarning(
+                            title: L("覆盖未完成，请重新对比", "Overwrite Uncompleted — Compare Again"),
+                            message: error.localizedDescription, in: window)
+                        self.runDiff()
+                    }
                 }
             }
         }

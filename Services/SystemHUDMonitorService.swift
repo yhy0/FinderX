@@ -44,7 +44,8 @@ final class SystemHUDMonitorService {
                 forName: .appSettingsDidChange,
                 object: nil,
                 queue: .main
-            ) { [weak self] _ in
+            ) { [weak self] note in
+                guard note.affectsSettingsDomain(.hud) else { return }
                 Task { @MainActor in
                     self?.syncEnabledState()
                 }

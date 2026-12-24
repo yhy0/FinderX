@@ -38,7 +38,7 @@ final class ShelfAutoCaptureService {
     private var pendingScreenshotWork: [String: DispatchWorkItem] = [:]
 
     // Pasteboard watcher (handles both clipboard screenshots & copied local files)
-    private var pasteboardTimer: Timer?
+    private var isWatchingPasteboard = false
     private var lastObservedPasteboardChangeCount: Int = -1
 
     // Deduplication (by path and by image content hash so file + clipboard never double-trigger)
@@ -57,7 +57,7 @@ final class ShelfAutoCaptureService {
 
     private init() {
         NotificationCenter.default.addObserver(
-            self, selector: #selector(settingsDidChange), name: .appSettingsDidChange, object: nil
+            self, selector: #selector(settingsDidChange(_:)), name: .appSettingsDidChange, object: nil
         )
     }
 
@@ -82,8 +82,8 @@ final class ShelfAutoCaptureService {
         stopPasteboardWatcher()
     }
 
-    @objc private func settingsDidChange() {
-        guard isStarted else { return }
+    @objc private func settingsDidChange(_ note: Notification) {
+        guard isStarted, note.affectsSettings(.fileShelfAutoCaptureScreenshots, .fileShelfAutoCaptureCopiedFiles) else { return }
         syncWatchers()
     }
 
@@ -249,27 +249,22 @@ final class ShelfAutoCaptureService {
     // MARK: - Pasteboard Watcher (Clipboard Screenshots + Copied Local Files)
 
     private func startPasteboardWatcherIfNeeded() {
-        guard pasteboardTimer == nil else { return }
-        lastObservedPasteboardChangeCount = NSPasteboard.general.changeCount
-        let timer = Timer(timeInterval: 0.45, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.pollPasteboard()
-            }
+        guard !isWatchingPasteboard else { return }
+        lastObservedPasteboardChangeCount = PasteboardChangeWatcher.shared.subscribe(.shelf) { [weak self] count in
+            self?.pollPasteboard(changeCount: count)
         }
-        RunLoop.main.add(timer, forMode: .common)
-        pasteboardTimer = timer
+        isWatchingPasteboard = true
     }
 
     private func stopPasteboardWatcher() {
-        pasteboardTimer?.invalidate()
-        pasteboardTimer = nil
+        PasteboardChangeWatcher.shared.unsubscribe(.shelf)
+        isWatchingPasteboard = false
     }
 
-    private func pollPasteboard() {
-        let pb = NSPasteboard.general
-        let currentCount = pb.changeCount
+    private func pollPasteboard(changeCount currentCount: Int) {
         guard currentCount != lastObservedPasteboardChangeCount else { return }
         lastObservedPasteboardChangeCount = currentCount
+        let pb = NSPasteboard.general
 
         // 跳过由文件暂存架或剪贴板历史自身写回触发的复制，防止自我循环
         if currentCount == FileShelfService.shared.lastSelfPasteboardChangeCount

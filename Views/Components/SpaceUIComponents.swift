@@ -15,6 +15,7 @@ final class VolumeCapacityBar: NSView {
     var semanticMode: SemanticMode = .usage { didSet { if oldValue != semanticMode { needsDisplay = true } } }
     var fraction: Double = 0 {
         didSet {
+            guard oldValue != fraction else { return }
             let delta = abs(fraction - oldValue)
             needsDisplay = true
             if delta >= 0.12 && fraction > 0.01 {
@@ -171,7 +172,7 @@ final class SpaceRoundedCardView: NSView {
         updateColors()
         NotificationCenter.default.addObserver(
             self,
-            selector: #selector(settingsDidChange),
+            selector: #selector(settingsDidChange(_:)),
             name: .appSettingsDidChange,
             object: nil
         )
@@ -183,7 +184,8 @@ final class SpaceRoundedCardView: NSView {
         NotificationCenter.default.removeObserver(self)
     }
 
-    @objc private func settingsDidChange() {
+    @objc private func settingsDidChange(_ notification: Notification) {
+        guard notification.affectsSettingsDomain(.appearance) else { return }
         updateColors()
     }
 
@@ -353,10 +355,9 @@ final class SpaceRoundedCardView: NSView {
             host.cornerRadius = cornerRadius
         }
         CATransaction.commit()
-        if let rim = rimGlintView, subviews.last !== rim {
+        if let rim = rimGlintView, let flow = flowBorderView,
+           subviews.count < 2 || subviews[subviews.count - 2] !== rim || subviews.last !== flow {
             addSubview(rim, positioned: .above, relativeTo: nil)
-        }
-        if let flow = flowBorderView, subviews.last !== flow {
             addSubview(flow, positioned: .above, relativeTo: nil)
         }
     }
@@ -374,6 +375,7 @@ final class SpaceRoundedCardView: NSView {
 
     /// Tints the hover-only lens spotlight and rim glint on interactive cards while keeping the resting surface flat and clean.
     func setAmbientTint(_ color: NSColor?, intensity: CGFloat = 1.0, animated: Bool = true) {
+        guard ambientTintColor != color else { return }
         ambientTintColor = color
         rimGlintView?.setTintColor(color ?? .controlAccentColor)
         flowBorderView?.setTintColor(color)
@@ -1037,15 +1039,58 @@ final class GlassListRowView: NSTableRowView {
 
 /// 统一的轻量折线面积趋势图（供系统状态大盘与桌面监控小组件共享）。
 /// 支持采样帧之间的平滑曲线插值过渡，避免数值更新时折线硬跳。
+/// One 60Hz, short-lived render clock shared by live charts. It is idle when no
+/// interpolation is pending, and never drives sensor acquisition.
+@MainActor
+final class StatusGraphMotionClock: NSObject {
+    static let shared = StatusGraphMotionClock()
+    private var callbacks: [ObjectIdentifier: () -> Bool] = [:]
+    private var timer: Timer?
+
+    func register(_ owner: AnyObject, _ step: @escaping () -> Bool) {
+        callbacks[ObjectIdentifier(owner)] = step
+        guard timer == nil else { return }
+        let next = Timer(timeInterval: 1.0 / 60.0, target: self, selector: #selector(tick), userInfo: nil, repeats: true)
+        next.tolerance = 0.001
+        RunLoop.main.add(next, forMode: .common)
+        timer = next
+    }
+
+    func unregister(_ owner: AnyObject) {
+        callbacks.removeValue(forKey: ObjectIdentifier(owner))
+        stopIfIdle()
+    }
+
+    @objc private func tick() {
+        for (key, step) in Array(callbacks) where callbacks[key] != nil {
+            if !step() { callbacks.removeValue(forKey: key) }
+        }
+        stopIfIdle()
+    }
+
+    private func stopIfIdle() {
+        guard callbacks.isEmpty else { return }
+        timer?.invalidate()
+        timer = nil
+    }
+}
+
 final class TelemetrySparklineView: NSView {
     var values: [Double] = [] {
         didSet {
             if oldValue == values { return }
-            if FinderMotion.shouldReduceMotion || window == nil || displayValues.count != values.count || values.count < 2 {
+            if FinderMotion.shouldReduceMotion || !canAnimateChart || displayValues.count != values.count || values.count < 2 {
                 stopInterpolation()
                 displayValues = values
                 needsDisplay = true
             } else {
+                // A new telemetry sample shifts time forward. Move the old history
+                // left and append the new sample rather than changing old samples vertically.
+                if oldValue.count == values.count, Array(oldValue.dropFirst()) == Array(values.dropLast()),
+                   displayValues == oldValue, let last = values.last {
+                    scrollingHistory = oldValue + [last]
+                    scrollProgress = 0
+                } else { scrollingHistory = nil }
                 startValues = displayValues
                 targetValues = values
                 animStartTime = CACurrentMediaTime()
@@ -1059,7 +1104,11 @@ final class TelemetrySparklineView: NSView {
     private var displayValues: [Double] = []
     private var startValues: [Double] = []
     private var targetValues: [Double] = []
-    private var animTimer: Timer?
+    private var scrollingHistory: [Double]?
+    private var scrollProgress: Double = 0
+    private var canAnimateChart: Bool {
+        !isHiddenOrHasHiddenAncestor && window?.isVisible == true && window?.occlusionState.contains(.visible) == true
+    }
     private var animStartTime: CFTimeInterval = 0
     private let animDuration: CFTimeInterval = 0.28
 
@@ -1072,34 +1121,35 @@ final class TelemetrySparklineView: NSView {
     }
 
     private func stopInterpolation() {
-        animTimer?.invalidate()
-        animTimer = nil
+        StatusGraphMotionClock.shared.unregister(self)
+        scrollingHistory = nil
     }
 
     private func startInterpolationIfNeeded() {
-        guard animTimer == nil else { return }
-        let timer = Timer(timeInterval: 1.0 / 60.0, target: self, selector: #selector(stepInterpolation), userInfo: nil, repeats: true)
-        RunLoop.main.add(timer, forMode: .common)
-        animTimer = timer
+        StatusGraphMotionClock.shared.register(self) { [weak self] in self?.stepInterpolation() ?? false }
     }
 
-    @objc private func stepInterpolation() {
+    private func stepInterpolation() -> Bool {
+        guard canAnimateChart, !FinderMotion.shouldReduceMotion else {
+            displayValues = values
+            scrollingHistory = nil
+            needsDisplay = true
+            return false
+        }
         let elapsed = CACurrentMediaTime() - animStartTime
         let rawT = min(1.0, max(0.0, elapsed / animDuration))
-        // Ease-out cubic for continuous fluid curve flow
         let eased = 1.0 - pow(1.0 - rawT, 3.0)
+        scrollProgress = eased
         if startValues.count == targetValues.count {
-            displayValues = zip(startValues, targetValues).map { s, t in
-                s + (t - s) * eased
-            }
-        } else {
-            displayValues = targetValues
-        }
+            displayValues = zip(startValues, targetValues).map { s, t in s + (t - s) * eased }
+        } else { displayValues = targetValues }
         needsDisplay = true
         if rawT >= 1.0 {
             displayValues = targetValues
-            stopInterpolation()
+            scrollingHistory = nil
+            return false
         }
+        return true
     }
 
     override func viewDidChangeEffectiveAppearance() {
@@ -1108,18 +1158,22 @@ final class TelemetrySparklineView: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        let plotted = displayValues.count >= 2 ? displayValues : values
+        let plotted = scrollingHistory ?? (displayValues.count >= 2 ? displayValues : values)
         guard plotted.count >= 2 else { return }
         let bounds = self.bounds.insetBy(dx: 1, dy: 2)
         guard bounds.width > 4, bounds.height > 4 else { return }
 
         let ceiling = max(maxValue ?? (plotted.max() ?? 1), 1)
-        let stepX = bounds.width / CGFloat(max(plotted.count - 1, 1))
+        let stepX = bounds.width / CGFloat(max((scrollingHistory == nil ? plotted.count : plotted.count - 1) - 1, 1))
+        let offsetX = scrollingHistory == nil ? 0 : CGFloat(scrollProgress) * stepX
+        NSGraphicsContext.saveGraphicsState()
+        NSBezierPath(rect: bounds).addClip()
+        defer { NSGraphicsContext.restoreGraphicsState() }
 
         let linePath = NSBezierPath()
         let fillPath = NSBezierPath()
         for (idx, val) in plotted.enumerated() {
-            let x = bounds.minX + CGFloat(idx) * stepX
+            let x = bounds.minX + CGFloat(idx) * stepX - offsetX
             let norm = min(1, max(0, val / ceiling))
             let y = bounds.minY + CGFloat(norm) * bounds.height
             let pt = NSPoint(x: x, y: y)
@@ -1132,7 +1186,7 @@ final class TelemetrySparklineView: NSView {
                 fillPath.line(to: pt)
             }
         }
-        fillPath.line(to: NSPoint(x: bounds.maxX, y: bounds.minY))
+        fillPath.line(to: NSPoint(x: bounds.minX + CGFloat(plotted.count - 1) * stepX - offsetX, y: bounds.minY))
         fillPath.close()
 
         let resolvedColor = lineColor ?? .controlAccentColor
@@ -1226,7 +1280,7 @@ final class SpacePathFooterBar: NSView {
         updateAppearance()
         NotificationCenter.default.addObserver(
             self,
-            selector: #selector(settingsDidChange),
+            selector: #selector(settingsDidChange(_:)),
             name: .appSettingsDidChange,
             object: nil
         )
@@ -1236,7 +1290,8 @@ final class SpacePathFooterBar: NSView {
         NotificationCenter.default.removeObserver(self)
     }
 
-    @objc private func settingsDidChange() {
+    @objc private func settingsDidChange(_ notification: Notification) {
+        guard notification.affectsSettingsDomain(.appearance, .typography, .language) else { return }
         updateAppearance()
     }
 

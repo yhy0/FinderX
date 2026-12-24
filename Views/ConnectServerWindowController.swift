@@ -26,6 +26,7 @@ final class ConnectServerWindowController: NSWindowController,
 
     private var favorites: [String] = []
     private var isConnecting = false
+    private var requestGeneration = 0
 
     private init() {
         let panel = NSPanel(
@@ -48,6 +49,13 @@ final class ConnectServerWindowController: NSWindowController,
     }
 
     func present(onMounted: @escaping (URL) -> Void) {
+        // A new invocation must not inherit the previous window's active request or credentials.
+        requestGeneration &+= 1
+        if isConnecting {
+            NetworkServerService.shared.cancelActiveMount()
+            setConnecting(false)
+        }
+        redactAddressField()
         self.onMounted = onMounted
         refreshLocalization()
         reloadFavorites()
@@ -288,10 +296,12 @@ final class ConnectServerWindowController: NSWindowController,
         guard !raw.isEmpty else { return }
         switch NetworkServerService.validateAndNormalize(raw) {
         case .success(let url):
-            NetworkServerService.shared.addFavorite(url.absoluteString)
-            addressField.stringValue = url.absoluteString
+            let display = NetworkServerService.canonicalDisplayString(url.absoluteString)
+            NetworkServerService.shared.addFavorite(display)
+            redactAddressField()
+            addressField.stringValue = display
             reloadFavorites()
-            if let idx = favorites.firstIndex(of: url.absoluteString) {
+            if let idx = favorites.firstIndex(of: display) {
                 favoritesTable.selectRowIndexes(IndexSet(integer: idx), byExtendingSelection: false)
                 favoritesTable.scrollRowToVisible(idx)
             }
@@ -342,7 +352,7 @@ final class ConnectServerWindowController: NSWindowController,
 
     @objc private func favoritesDoubleClicked() {
         let row = favoritesTable.clickedRow
-        guard favorites.indices.contains(row) else { return }
+        guard !isConnecting, favorites.indices.contains(row) else { return }
         addressField.stringValue = favorites[row]
         updateButtons()
         connectClicked()
@@ -350,7 +360,9 @@ final class ConnectServerWindowController: NSWindowController,
 
     @objc private func cancelClicked() {
         if isConnecting {
+            requestGeneration &+= 1
             NetworkServerService.shared.cancelActiveMount()
+            redactAddressField()
             setConnecting(false, statusMessage: L("已取消连接", "Connection cancelled"), isError: false)
         } else {
             window?.close()
@@ -361,16 +373,20 @@ final class ConnectServerWindowController: NSWindowController,
         let raw = addressField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !raw.isEmpty, !isConnecting else { return }
 
+        requestGeneration &+= 1
+        let request = requestGeneration
+        // Capture the original URL only for this request, then remove userinfo from the
+        // long-lived field editor before handing it off to native authentication.
         setConnecting(true, statusMessage: L("正在连接…", "Connecting…"))
+        redactAddressField()
         NetworkServerService.shared.mount(rawAddress: raw) { [weak self] result in
-            guard let self else { return }
+            guard let self, self.requestGeneration == request, self.isConnecting else { return }
             switch result {
             case .mounted(let urls):
+                let open = self.onMounted
                 self.setConnecting(false)
                 self.window?.close()
-                if let first = urls.first {
-                    self.onMounted?(first)
-                }
+                if let first = urls.first { open?(first) }
             case .cancelled:
                 self.setConnecting(false, statusMessage: L("已取消连接", "Connection cancelled"), isError: false)
             case .failed(let message):
@@ -379,13 +395,30 @@ final class ConnectServerWindowController: NSWindowController,
         }
     }
 
+    private func redactAddressField() {
+        let raw = addressField.stringValue
+        let sanitized = NetworkServerService.canonicalDisplayString(raw)
+        if let window, addressField.currentEditor() != nil {
+            window.endEditing(for: addressField)
+        }
+        // Let the user correct a malformed address or unsupported scheme. Only retain
+        // that raw draft if it has no possible userinfo/query/fragment delimiters.
+        // Persisted recents/favorites still always go through strict canonicalization.
+        let lower = raw.lowercased()
+        let potentiallySensitive = ["@", "?", "#", "%40", "%3f", "%23"].contains { lower.contains($0) }
+        addressField.stringValue = sanitized.isEmpty && !potentiallySensitive ? raw : sanitized
+    }
+
     // MARK: - NSWindowDelegate & NSTextFieldDelegate
 
     func windowWillClose(_ notification: Notification) {
+        requestGeneration &+= 1
         if isConnecting {
             NetworkServerService.shared.cancelActiveMount()
             setConnecting(false)
         }
+        redactAddressField()
+        onMounted = nil
     }
 
     func controlTextDidChange(_ obj: Notification) {
@@ -436,7 +469,7 @@ final class ConnectServerWindowController: NSWindowController,
 
     func tableViewSelectionDidChange(_ notification: Notification) {
         let row = favoritesTable.selectedRow
-        if favorites.indices.contains(row) {
+        if !isConnecting, favorites.indices.contains(row) {
             addressField.stringValue = favorites[row]
         }
         updateButtons()

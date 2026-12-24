@@ -59,12 +59,12 @@ final class HTMLPreviewView: NSView, WKNavigationDelegate {
     private var jsonlState: JSONLPreviewState?
     private var isLoadingMore = false
 
-    var onStreamStateChanged: ((CodeDocument, Int?) -> Void)?
+    var onStreamStateChanged: ((CodeDocument, Int?, Bool) -> Void)?
 
     convenience init(
         file: URL, format: RenderedPreviewFormat,
         loadingText: String, failureText: String,
-        onStreamStateChanged: ((CodeDocument, Int?) -> Void)? = nil
+        onStreamStateChanged: ((CodeDocument, Int?, Bool) -> Void)? = nil
     ) {
         self.init(
             file: file.standardizedFileURL,
@@ -96,7 +96,7 @@ final class HTMLPreviewView: NSView, WKNavigationDelegate {
         file: URL?, markdownText: String?, baseDirectory: URL?,
         format: RenderedPreviewFormat,
         loadingText: String, failureText: String,
-        onStreamStateChanged: ((CodeDocument, Int?) -> Void)?
+        onStreamStateChanged: ((CodeDocument, Int?, Bool) -> Void)?
     ) {
         self.file = file
         self.baseDirectory = baseDirectory
@@ -152,17 +152,17 @@ final class HTMLPreviewView: NSView, WKNavigationDelegate {
             case .markdown:
                 let result: (html: String, doc: CodeDocument?)?
                 if let text = markdownText {
-                    result = await Task.detached(priority: .userInitiated) {
-                        guard let html = MarkdownPreview.page(forMarkdown: text, baseDirectory: baseDirectory) else { return nil }
+                    result = await Self.runPreviewWorker {
+                        guard !Task.isCancelled, let html = MarkdownPreview.page(forMarkdown: text, baseDirectory: baseDirectory) else { return nil }
                         return (html, nil)
-                    }.value
+                    }
                 } else if let documentURL = file {
-                    result = await Task.detached(priority: .userInitiated) {
-                        guard let doc = try? CodeDocument.read(documentURL, language: .markdown),
+                    result = await Self.runPreviewWorker {
+                        guard !Task.isCancelled, let doc = try? CodeDocument.read(documentURL, language: .markdown),
                               let html = MarkdownPreview.page(for: doc, baseDirectory: baseDirectory)
                         else { return nil }
                         return (html, doc)
-                    }.value
+                    }
                 } else {
                     result = nil
                 }
@@ -173,7 +173,7 @@ final class HTMLPreviewView: NSView, WKNavigationDelegate {
                 }
                 markdownDocument = result.doc
                 if let doc = result.doc {
-                    onStreamStateChanged?(doc, nil)
+                    onStreamStateChanged?(doc, nil, doc.loadedBytes >= Int64(CodeDocument.maximumRenderedPreviewBytes))
                 }
                 webView.loadHTMLString(result.html, baseURL: baseDirectory)
             case .jsonl:
@@ -181,20 +181,27 @@ final class HTMLPreviewView: NSView, WKNavigationDelegate {
                     self?.showFailure()
                     return
                 }
-                let result: (html: String, state: JSONLPreviewState)? = await Task.detached(priority: .userInitiated) {
-                    guard let state = JSONLPreview.loadInitial(from: documentURL) else { return nil }
+                let result: (html: String, state: JSONLPreviewState)? = await Self.runPreviewWorker {
+                    guard !Task.isCancelled, let state = JSONLPreview.loadInitial(from: documentURL) else { return nil }
                     return (JSONLPreview.renderHTML(for: state), state)
-                }.value
+                }
                 guard !Task.isCancelled, let self else { return }
                 guard let result else {
                     showFailure()
                     return
                 }
                 jsonlState = result.state
-                onStreamStateChanged?(result.state.document, result.state.records.count)
+                onStreamStateChanged?(result.state.document, result.state.records.count,
+                    result.state.document.loadedBytes >= Int64(CodeDocument.maximumRenderedPreviewBytes)
+                    || result.state.totalPhysicalLinesLoaded >= JSONLPreview.maximumPreviewRecords)
                 webView.loadHTMLString(result.html, baseURL: nil)
             }
         }
+    }
+
+    private nonisolated static func runPreviewWorker<T>(_ work: @escaping @Sendable () -> T) async -> T {
+        let worker = Task.detached(priority: .userInitiated) { work() }
+        return await withTaskCancellationHandler(operation: { await worker.value }, onCancel: { worker.cancel() })
     }
 
     required init?(coder: NSCoder) { nil }
@@ -206,39 +213,62 @@ final class HTMLPreviewView: NSView, WKNavigationDelegate {
             return
         case .markdown:
             guard let current = markdownDocument, current.isTruncated else { return }
+            let remaining = CodeDocument.maximumRenderedPreviewBytes - Int(current.loadedBytes)
+            guard remaining > 0 else { return }
             isLoadingMore = true
             let baseDir = baseDirectory
             loading = Task { [weak self] in
-                let result: (html: String, doc: CodeDocument)? = await Task.detached(priority: .userInitiated) {
-                    guard let next = try? CodeDocument.read(
+                let result: (html: String, doc: CodeDocument)? = await Self.runPreviewWorker {
+                    guard !Task.isCancelled, let next = try? CodeDocument.read(
                         documentURL,
                         language: .markdown,
+                        maxBytes: min(remaining, CodeDocument.defaultChunkBytes),
                         offset: UInt64(current.loadedBytes)
                     ) else { return nil }
                     let merged = current.appending(next)
-                    guard let html = MarkdownPreview.page(for: merged, baseDirectory: baseDir) else { return nil }
+                    guard !Task.isCancelled, let html = MarkdownPreview.page(for: merged, baseDirectory: baseDir) else { return nil }
                     return (html, merged)
-                }.value
+                }
                 guard !Task.isCancelled, let self else { return }
                 isLoadingMore = false
-                guard let result else { return }
+                guard let result else {
+                    onStreamStateChanged?(current, nil, false)
+                    return
+                }
+                guard result.doc.loadedBytes > current.loadedBytes else {
+                    onStreamStateChanged?(current, nil, true)
+                    return
+                }
                 markdownDocument = result.doc
-                onStreamStateChanged?(result.doc, nil)
+                onStreamStateChanged?(result.doc, nil, result.doc.loadedBytes >= Int64(CodeDocument.maximumRenderedPreviewBytes))
                 webView.loadHTMLString(result.html, baseURL: baseDir)
             }
         case .jsonl:
-            guard let current = jsonlState, current.document.isTruncated else { return }
+            guard let current = jsonlState, current.document.isTruncated,
+                  current.totalPhysicalLinesLoaded < JSONLPreview.maximumPreviewRecords else { return }
+            let remaining = CodeDocument.maximumRenderedPreviewBytes - Int(current.document.loadedBytes)
+            guard remaining > 0 else { return }
             isLoadingMore = true
             loading = Task { [weak self] in
-                let result: (html: String, state: JSONLPreviewState)? = await Task.detached(priority: .userInitiated) {
-                    guard let nextState = JSONLPreview.loadMore(from: documentURL, state: current) else { return nil }
+                let result: (html: String, state: JSONLPreviewState)? = await Self.runPreviewWorker {
+                    guard !Task.isCancelled, let nextState = JSONLPreview.loadMore(from: documentURL, state: current,
+                        maxBytes: min(remaining, CodeDocument.defaultChunkBytes)) else { return nil }
                     return (JSONLPreview.renderHTML(for: nextState), nextState)
-                }.value
+                }
                 guard !Task.isCancelled, let self else { return }
                 isLoadingMore = false
-                guard let result else { return }
+                guard let result else {
+                    onStreamStateChanged?(current.document, current.records.count, false)
+                    return
+                }
+                guard result.state.document.loadedBytes > current.document.loadedBytes else {
+                    onStreamStateChanged?(current.document, current.records.count, true)
+                    return
+                }
                 jsonlState = result.state
-                onStreamStateChanged?(result.state.document, result.state.records.count)
+                onStreamStateChanged?(result.state.document, result.state.records.count,
+                    result.state.document.loadedBytes >= Int64(CodeDocument.maximumRenderedPreviewBytes)
+                    || result.state.totalPhysicalLinesLoaded >= JSONLPreview.maximumPreviewRecords)
                 webView.loadHTMLString(result.html, baseURL: nil)
             }
         }

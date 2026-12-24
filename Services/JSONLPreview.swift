@@ -46,6 +46,8 @@ enum JSONLPreview {
         "ts", "message", "msg", "title", "error"
     ]
     private static let maxRecordDisplayChars = 32_768
+    static let maximumPreviewRecords = 4000
+    private static let recordsPerChunk = 1000
     private static let autoExpandLimit = 25
     private static let autoExpandMaxChars = 4_000
 
@@ -54,7 +56,8 @@ enum JSONLPreview {
         maxBytes: Int = CodeDocument.defaultChunkBytes
     ) -> JSONLPreviewState? {
         guard let document = try? CodeDocument.read(
-            url, language: .json, maxBytes: maxBytes, offset: 0, alignToNewline: true
+            url, language: .json, maxBytes: maxBytes, offset: 0, alignToNewline: true,
+            maxLines: recordsPerChunk
         ) else { return nil }
         let parsed = parseLines(document.text, startingLine: 1)
         return JSONLPreviewState(
@@ -70,12 +73,15 @@ enum JSONLPreview {
         maxBytes: Int = CodeDocument.defaultChunkBytes
     ) -> JSONLPreviewState? {
         guard state.document.isTruncated else { return state }
+        let remaining = maximumPreviewRecords - state.totalPhysicalLinesLoaded
+        guard remaining > 0 else { return state }
         guard let nextChunk = try? CodeDocument.read(
             url,
             language: .json,
             maxBytes: maxBytes,
             offset: UInt64(state.document.loadedBytes),
-            alignToNewline: true
+            alignToNewline: true,
+            maxLines: min(remaining, recordsPerChunk)
         ) else { return nil }
         let parsed = parseLines(nextChunk.text, startingLine: state.totalPhysicalLinesLoaded + 1)
         return JSONLPreviewState(

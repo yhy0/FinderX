@@ -55,7 +55,7 @@ macOS 会用代码签名的指定要求识别更新前后的应用。临时签�
 
 ## 空格预览和回归测试
 
-文件分区和聚焦搜索共同使用 `FilePreviewController`。单个受支持的 UTF-8 源文件在只读 AppKit 文本视图中高亮，源码读取上限为 256 KiB。其他类型和多选交给系统 Quick Look。单个 HTML 文件默认在 WebKit 显示网页，也可切换到源码或在默认浏览器中打开。网页预览允许读取同目录中的资源，并关闭页面脚本和远程内容加载。
+文件分区和聚焦搜索共同使用 `FilePreviewController`。单个受支持的 UTF-8 源文件在只读 AppKit 文本视图中高亮，源码首段读取上限为 256 KiB，继续加载有 2 MiB 累计预览预算（Markdown/JSONL 渲染预算 1 MiB；JSONL 另有累计 4000 行保护）。其他类型和多选交给系统 Quick Look。单个 HTML 文件默认在 WebKit 显示网页，也可切换到源码或在默认浏览器中打开。网页预览允许读取同目录中的资源，并关闭页面脚本和远程内容加载。
 
 `markdown-it` 15.0.3 随应用和扩展打包。Markdown 默认显示离线排版结果，支持表格、本地图片和高亮代码块。原始 HTML 按文本显示，网页视图使用与 HTML 预览相同的脚本和远程内容限制。
 
@@ -63,4 +63,4 @@ macOS 会用代码签名的指定要求识别更新前后的应用。临时签�
 
 内置代码高亮资源来自 [@highlightjs/cdn-assets 11.11.1](https://www.npmjs.com/package/@highlightjs/cdn-assets/v/11.11.1)。JavaScriptCore 执行打包的规则，源文件作为文本传入。资源和 BSD-3-Clause 许可证随应用分发，运行时从本地读取。
 
-`swift test` 执行 `Tests/RegressionTests` 中的回归测试。签名、默认文件夹处理器和目录权限涉及系统状态，自动测试只修改临时目录中的仿真偏好。基准继续用 `bash Tests/run_benchmark.sh` 单独运行。
+`swift test` 执行 `Tests/RegressionTests` 中的回归测试。签名、默认文件夹处理器和目录权限涉及系统状态，自动测试只修改临时目录中的仿真偏好。基准用 `bash Tests/run_benchmark.sh` 单独运行（实际 FinderX SwiftPM 模块、合成临时文件，不接触用户目录；`--full` 额外运行原生界面性能 fixture，默认只报告时间预算而不因机器差异误报失败）。

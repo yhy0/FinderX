@@ -32,7 +32,7 @@ private final class SinglePaneContentViewController: NSViewController {
             pane.view.trailingAnchor.constraint(equalTo: view.trailingAnchor)
         ])
         NotificationCenter.default.addObserver(
-            self, selector: #selector(settingsDidChange), name: .appSettingsDidChange, object: nil
+            self, selector: #selector(settingsDidChange(_:)), name: .appSettingsDidChange, object: nil
         )
     }
 
@@ -40,7 +40,8 @@ private final class SinglePaneContentViewController: NSViewController {
         NotificationCenter.default.removeObserver(self)
     }
 
-    @objc private func settingsDidChange() {
+    @objc private func settingsDidChange(_ note: Notification) {
+        guard note.affectsSettingsDomain(.appearance) else { return }
         backdrop.applyCurrentSettings()
     }
 

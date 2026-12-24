@@ -268,6 +268,7 @@ enum StorybookPetRenderer {
     private static let thumbnailCache: NSCache<NSString, NSImage> = {
         let c = NSCache<NSString, NSImage>()
         c.countLimit = 96
+        c.totalCostLimit = 10 * 1024 * 1024
         return c
     }()
     private static let thumbnailRenderQueue = DispatchQueue(label: "com.local.FinderX.StorybookPetThumbnail", qos: .userInitiated, attributes: .concurrent)
@@ -503,7 +504,7 @@ enum StorybookPetRenderer {
             return NSImage(size: size)
         }
         let img = NSImage(cgImage: cgImage, size: size)
-        thumbnailCache.setObject(img, forKey: key)
+        thumbnailCache.setObject(img, forKey: key, cost: cgImage.bytesPerRow * cgImage.height)
         return img
     }
 

@@ -83,7 +83,7 @@ final class StartupItemsView: NSView, NSTableViewDataSource, NSTableViewDelegate
     }
 
     func rescan() {
-        guard !isScanning else { return }
+        guard !isScanning, busyIDs.isEmpty else { return }
         isScanning = true
         if !hasLoadedOnce {
             statusOverlay.isHidden = true
@@ -332,8 +332,8 @@ final class StartupItemsView: NSView, NSTableViewDataSource, NSTableViewDelegate
 
         selectBrokenBtn.isHidden = (brokenCount == 0)
         clearChecksBtn.isHidden = (checkedCount == 0)
-        trashBtn.isEnabled = (checkedCount > 0)
-        refreshBtn.isEnabled = !isScanning
+        trashBtn.isEnabled = checkedCount > 0 && !isScanning && busyIDs.isEmpty
+        refreshBtn.isEnabled = !isScanning && busyIDs.isEmpty
     }
 
     // MARK: - 工具栏与交互动作
@@ -387,6 +387,7 @@ final class StartupItemsView: NSView, NSTableViewDataSource, NSTableViewDelegate
     }
 
     private func confirmAndTrash(_ targets: [StartupItem]) {
+        guard !isScanning, busyIDs.isEmpty, !targets.isEmpty else { return }
         let names = targets.prefix(6).map { "• \($0.label)" }.joined(separator: "\n")
         let more = targets.count > 6 ? L("\n…等共 \(targets.count) 项", "\n…and \(targets.count - 6) more") : ""
         let needAdmin = targets.contains(where: \.requiresAdminForTrash)
@@ -403,23 +404,30 @@ final class StartupItemsView: NSView, NSTableViewDataSource, NSTableViewDelegate
             in: window,
             alwaysConfirm: true
         ) { [weak self] in
-            guard let self else { return }
+            guard let self, !self.isScanning, self.busyIDs.isEmpty else { return }
+            self.busyIDs.formUnion(targets.map(\.id))
+            self.tableView.reloadData()
+            self.updateActionBar()
             DispatchQueue.global(qos: .userInitiated).async {
-                let result = Result { try StartupItemsScanner.moveItemsToTrash(targets) }
+                let report = StartupItemsScanner.moveItemsToTrash(targets)
                 DispatchQueue.main.async {
-                    switch result {
-                    case .success(let count):
-                        for t in targets { self.checkedIDs.remove(t.id) }
-                        self.onOperationCompleted?(L("已停止并清理 \(count) 个启动项", "Removed \(count) startup item(s)"))
-                        self.rescan()
-                    case .failure(let err):
-                        AlertPresenter.showError(
-                            title: L("清理启动项失败", "Failed to Remove Startup Items"),
-                            error: err,
-                            in: self.window
-                        )
-                        self.rescan()
+                    self.busyIDs.subtract(targets.map(\.id))
+                    self.checkedIDs.subtract(report.removedIDs)
+                    let count = report.removedIDs.count
+                    if count > 0 || report.cancelled {
+                        let summary = report.cancelled
+                            ? L("已移除 \(count) 项；管理员授权已取消", "Removed \(count); admin authorization cancelled")
+                            : L("已核实移除 \(count) 个启动项", "Verified removal of \(count) startup item(s)")
+                        self.onOperationCompleted?(summary)
                     }
+                    if !report.failures.isEmpty {
+                        let detail = L("已移除 \(count) 项，以下操作未成功或无法核实：", "Removed \(count); the following failed or could not be verified:") + "\n" + report.failures.prefix(8).joined(separator: "\n")
+                        AlertPresenter.showError(title: L("部分启动项未清理", "Some Startup Items Were Not Removed"),
+                                                 error: NSError(domain: "FinderX.StartupItems", code: 1, userInfo: [NSLocalizedDescriptionKey: detail]),
+                                                 in: self.window)
+                    }
+                    self.updateActionBar()
+                    self.rescan()
                 }
             }
         }
@@ -447,22 +455,28 @@ final class StartupItemsView: NSView, NSTableViewDataSource, NSTableViewDelegate
     }
 
     private func toggleItemState(_ item: StartupItem, enabled: Bool) {
-        guard !busyIDs.contains(item.id) else { return }
+        guard busyIDs.isEmpty, !isScanning, item.canToggleState else { return }
         busyIDs.insert(item.id)
         tableView.reloadData()
+        updateActionBar()
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let result = Result { try StartupItemsScanner.setEnabled(item, enabled: enabled) }
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.busyIDs.remove(item.id)
-                if case .failure(let error) = result {
-                    AlertPresenter.showError(
-                        title: L("无法切换「\(item.displayName)」状态", "Could Not Toggle “\(item.displayName)”"),
-                        error: error,
-                        in: self.window
-                    )
+                switch result {
+                case .success(let report):
+                    if let warning = report.warning {
+                        AlertPresenter.showError(title: L("配置已核实，服务状态需确认", "Configuration Verified; Service State Needs Attention"),
+                                                 error: NSError(domain: "FinderX.StartupItems", code: 1, userInfo: [NSLocalizedDescriptionKey: warning]), in: self.window)
+                    }
+                case .failure(let error):
+                    if (error as NSError).code != -128 {
+                        AlertPresenter.showError(title: L("无法切换「\(item.displayName)」状态", "Could Not Toggle “\(item.displayName)”"), error: error, in: self.window)
+                    }
                 }
+                self.updateActionBar()
                 self.rescan()
             }
         }
@@ -636,7 +650,7 @@ final class StartupItemsView: NSView, NSTableViewDataSource, NSTableViewDelegate
             let cell = (tableView.makeView(withIdentifier: id, owner: nil) as? StartupCheckCell) ?? StartupCheckCell(identifier: id)
             cell.checkbox.target = self
             cell.checkbox.action = #selector(rowCheckClicked(_:))
-            cell.checkbox.isEnabled = item.canDeleteFile
+            cell.checkbox.isEnabled = item.canDeleteFile && busyIDs.isEmpty && !isScanning
             cell.checkbox.state = checkedIDs.contains(item.id) ? .on : .off
             cell.checkbox.toolTip = nil
             return cell
@@ -690,10 +704,12 @@ final class StartupItemsView: NSView, NSTableViewDataSource, NSTableViewDelegate
             cell.toggle.target = self
             cell.toggle.action = #selector(rowSwitchToggled(_:))
             cell.toggle.state = item.state.isEnabledOrRunning ? .on : .off
-            cell.toggle.isEnabled = item.canToggleState && !busyIDs.contains(item.id)
-            cell.toggle.toolTip = item.requiresAdminForToggle
-                ? L("系统守护服务（切换需要管理员授权）", "System daemon (requires administrator authorization)")
-                : L("启用或停用此启动项", "Enable or disable startup item")
+            cell.toggle.isEnabled = item.canToggleState && busyIDs.isEmpty && !isScanning
+            cell.toggle.toolTip = item.itemURL.pathExtension.lowercased() != "plist"
+                ? L("现代登录项请在系统设置中管理", "Manage modern login items in System Settings")
+                : item.requiresAdminForToggle
+                    ? L("系统守护服务（切换需要管理员授权）", "System daemon (requires administrator authorization)")
+                    : L("启用或停用此启动项", "Enable or disable startup item")
             return cell
 
         default:

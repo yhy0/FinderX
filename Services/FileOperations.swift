@@ -1,6 +1,49 @@
 import AppKit
 import Foundation
 
+/// Latest-wins progress relay. Thousands of tiny files should not queue thousands
+/// of main-thread updates. Completion still flushes the actual final event exactly once.
+final class FileTransferProgressRelay: @unchecked Sendable {
+    private let lock = NSLock()
+    private let interval: TimeInterval
+    private let onProgress: @MainActor (FileTransferProgress) -> Void
+    private var latest: FileTransferProgress?
+    private var scheduled = false
+    private var closed = false
+
+    init(interval: TimeInterval = 0.10, onProgress: @escaping @MainActor (FileTransferProgress) -> Void) {
+        self.interval = interval; self.onProgress = onProgress
+    }
+
+    func offer(_ progress: FileTransferProgress) {
+        lock.lock()
+        guard !closed else { lock.unlock(); return }
+        latest = progress
+        let shouldSchedule = !scheduled
+        scheduled = true
+        lock.unlock()
+        guard shouldSchedule else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + interval) { [weak self] in self?.deliver() }
+    }
+
+    @MainActor private func deliver() {
+        lock.lock()
+        guard !closed else { lock.unlock(); return }
+        let value = latest; latest = nil; scheduled = false
+        lock.unlock()
+        if let value { onProgress(value) }
+    }
+
+    @MainActor func finish() {
+        lock.lock()
+        guard !closed else { lock.unlock(); return }
+        closed = true
+        let value = latest; latest = nil; scheduled = false
+        lock.unlock()
+        if let value { onProgress(value) }
+    }
+}
+
 enum NewFileTemplate: CaseIterable {
     case folder
     case plainText
@@ -285,17 +328,13 @@ enum FileOperations {
     ) -> Bool {
         let cut = request.cut
         if let cut, !cut.clipboard.beginCutTransfer(changeCount: cut.changeCount) { return false }
+        let relay = FileTransferProgressRelay(onProgress: onProgress)
         performMutation({
-            var lastUpdate = -Double.infinity
-            var lastFile: String?
-            return try FileTransfer.perform(request, control: control, resolveConflict: resolveConflict) { progress in
-                let now = ProcessInfo.processInfo.systemUptime
-                guard lastFile != progress.currentFile || now - lastUpdate >= 0.1 else { return }
-                lastUpdate = now
-                lastFile = progress.currentFile
-                DispatchQueue.main.async { onProgress(progress) }
+            try FileTransfer.perform(request, control: control, resolveConflict: resolveConflict) { progress in
+                relay.offer(progress)
             }
         }, completion: { result in
+            relay.finish()
             if let cut {
                 let remaining: [URL]
                 switch result {

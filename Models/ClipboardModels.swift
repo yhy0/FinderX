@@ -162,12 +162,6 @@ struct ClipboardItem: Identifiable, Equatable, Sendable {
         "png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "tiff", "tif", "bmp"
     ]
 
-    private static let thumbnailDecodeQueue = DispatchQueue(
-        label: "com.local.FinderX.clipboard.thumb",
-        qos: .userInitiated,
-        attributes: .concurrent
-    )
-
     var singleExistingImageFileURL: URL? {
         guard kind == .file else { return nil }
         let urls = resolvedFileURLs()
@@ -188,45 +182,40 @@ struct ClipboardItem: Identifiable, Equatable, Sendable {
         return Self.imageFileExtensions.contains(first.pathExtension.lowercased())
     }
 
-    /// 纯内存缓存命中查询（不触发任何 FileManager 或磁盘读取，适合滑动复用主线程直接调用）。
+    fileprivate func thumbnailKey(maxPixelSize: Int) -> String {
+        "\(contentID)|\(min(1024, max(1, maxPixelSize)))"
+    }
+
+    /// Memory-only cache lookup for visible card reuse; no disk I/O.
     func cachedThumbnailImage(maxPixelSize: Int = 260) -> NSImage? {
-        let cacheKey = "\(contentID)|\(maxPixelSize)"
-        return ClipboardImageThumbnailCache.image(forKey: cacheKey)
+        ClipboardImageThumbnailCache.image(forKey: thumbnailKey(maxPixelSize: maxPixelSize))
     }
 
-    /// 在后台并发队列异步解码下采样缩略图并回到主线程回调，避免滑动时阻塞主线程。
-    func loadThumbnailImageAsync(maxPixelSize: Int = 260, completion: @escaping @MainActor (NSImage?) -> Void) {
-        if let cached = cachedThumbnailImage(maxPixelSize: maxPixelSize) {
-            Task { @MainActor in completion(cached) }
-            return
-        }
-        let item = self
-        Self.thumbnailDecodeQueue.async {
-            let thumb = item.resolvedThumbnailImage(maxPixelSize: maxPixelSize)
-            Task { @MainActor in
-                completion(thumb)
-            }
-        }
+    /// The drawer explicitly cancels obsolete subscribers during reuse and dismissal.
+    @MainActor @discardableResult
+    func loadThumbnailImageAsync(maxPixelSize: Int = 260, completion: @escaping @MainActor (NSImage?) -> Void) -> ClipboardThumbnailRequest {
+        ClipboardThumbnailLoader.shared.request(item: self, maxPixelSize: maxPixelSize, completion: completion)
     }
 
-    /// 下采样缩略图匹配卡片真实显示尺寸（避免在内存中解码高分辨率大图，单张位图内存降低 ~70%）。
     func resolvedThumbnailImage(maxPixelSize: Int = 260) -> NSImage? {
-        let cacheKey = "\(contentID)|\(maxPixelSize)"
-        if let cached = ClipboardImageThumbnailCache.image(forKey: cacheKey) {
-            return cached
-        }
+        let cacheKey = thumbnailKey(maxPixelSize: maxPixelSize)
+        if let cached = ClipboardImageThumbnailCache.image(forKey: cacheKey) { return cached }
+        guard let cgThumb = decodeThumbnailCGImage(maxPixelSize: maxPixelSize) else { return nil }
+        let thumb = NSImage(cgImage: cgThumb, size: NSSize(width: cgThumb.width, height: cgThumb.height))
+        ClipboardImageThumbnailCache.store(thumb, forKey: cacheKey, cost: cgThumb.bytesPerRow * cgThumb.height)
+        return thumb
+    }
 
+    fileprivate func decodeThumbnailCGImage(maxPixelSize: Int) -> CGImage? {
         let imageFileURL: URL?
         if kind == .image {
             imageFileURL = (filePath != nil && !filePath!.isEmpty && FileManager.default.fileExists(atPath: filePath!))
-                ? URL(fileURLWithPath: filePath!)
-                : nil
+                ? URL(fileURLWithPath: filePath!) : nil
         } else if let fileURL = singleExistingImageFileURL {
             imageFileURL = fileURL
         } else {
             return nil
         }
-
         let source: CGImageSource?
         if let imageFileURL {
             source = CGImageSourceCreateWithURL(imageFileURL as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary)
@@ -239,15 +228,11 @@ struct ClipboardItem: Identifiable, Equatable, Sendable {
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceShouldCacheImmediately: false,
-            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: min(1024, max(1, maxPixelSize))
         ]
-        guard let cgThumb = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
-            return kind == .image ? resolvedImage() : nil
-        }
-        let thumb = NSImage(cgImage: cgThumb, size: NSSize(width: cgThumb.width, height: cgThumb.height))
-        ClipboardImageThumbnailCache.store(thumb, forKey: cacheKey, cost: cgThumb.width * cgThumb.height * 4)
-        return thumb
+        // Do not fall back to full-resolution image on a thumbnail failure.
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
     }
 
     func parsedColor() -> NSColor? {
@@ -534,6 +519,93 @@ enum ClipboardQuickPasteModifier: Int, CaseIterable {
         case .option: return .option
         case .control: return .control
         }
+    }
+}
+
+/// Explicit cancellation avoids a recycled card retaining a callback or obsolete image.
+@MainActor
+final class ClipboardThumbnailRequest {
+    private var cancelHandler: (() -> Void)?
+    fileprivate init(_ cancelHandler: (() -> Void)? = nil) { self.cancelHandler = cancelHandler }
+    func cancel() {
+        cancelHandler?()
+        cancelHandler = nil
+    }
+}
+
+/// At most two decodes run concurrently; all subscribers to one content/size key
+/// share that decode. A dismissed drawer never repopulates the decoded-image cache.
+@MainActor
+final class ClipboardThumbnailLoader {
+    static let shared = ClipboardThumbnailLoader()
+    private struct Flight {
+        let generation: UUID
+        let operation: BlockOperation
+        var callbacks: [UUID: @MainActor (NSImage?) -> Void]
+    }
+    private var flights: [String: Flight] = [:]
+    private let queue: OperationQueue = {
+        let queue = OperationQueue()
+        queue.name = "com.local.FinderX.clipboard.thumb"
+        queue.qualityOfService = .userInitiated
+        queue.maxConcurrentOperationCount = 2
+        return queue
+    }()
+    private(set) var decodeStarts = 0
+    var inFlightCount: Int { flights.count }
+
+    @discardableResult
+    func request(item: ClipboardItem, maxPixelSize: Int = 260, completion: @escaping @MainActor (NSImage?) -> Void) -> ClipboardThumbnailRequest {
+        let key = item.thumbnailKey(maxPixelSize: maxPixelSize)
+        if let cached = ClipboardImageThumbnailCache.image(forKey: key) {
+            completion(cached)
+            return ClipboardThumbnailRequest()
+        }
+        let subscriber = UUID()
+        if var flight = flights[key] {
+            flight.callbacks[subscriber] = completion
+            flights[key] = flight
+        } else {
+            let generation = UUID()
+            let operation = BlockOperation { [weak self] in
+                let decoded = item.decodeThumbnailCGImage(maxPixelSize: maxPixelSize)
+                Task { @MainActor [weak self] in
+                    self?.finish(key: key, generation: generation, image: decoded)
+                }
+            }
+            flights[key] = Flight(generation: generation, operation: operation, callbacks: [subscriber: completion])
+            decodeStarts += 1
+            queue.addOperation(operation)
+        }
+        return ClipboardThumbnailRequest { [weak self] in self?.cancel(key: key, subscriber: subscriber) }
+    }
+
+    private func cancel(key: String, subscriber: UUID) {
+        guard var flight = flights[key], flight.callbacks.removeValue(forKey: subscriber) != nil else { return }
+        // A running decode can serve a new subscriber if its card reappears, but no
+        // obsolete callback survives. Cancel queued work that no longer has demand.
+        if flight.callbacks.isEmpty && !flight.operation.isExecuting {
+            flight.operation.cancel()
+            flights.removeValue(forKey: key)
+        } else {
+            flights[key] = flight
+        }
+    }
+
+    private func finish(key: String, generation: UUID, image: CGImage?) {
+        guard let flight = flights[key], flight.generation == generation else { return }
+        flights.removeValue(forKey: key)
+        guard !flight.callbacks.isEmpty else { return }
+        let thumbnail = image.map { NSImage(cgImage: $0, size: NSSize(width: $0.width, height: $0.height)) }
+        if let image, let thumbnail {
+            ClipboardImageThumbnailCache.store(thumbnail, forKey: key, cost: image.bytesPerRow * image.height)
+        }
+        for callback in flight.callbacks.values { callback(thumbnail) }
+    }
+
+    func cancelAll() {
+        for flight in flights.values { flight.operation.cancel() }
+        flights.removeAll()
     }
 }
 

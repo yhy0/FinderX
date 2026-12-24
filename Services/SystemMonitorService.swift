@@ -5,15 +5,31 @@ import Foundation
 import IOKit
 import IOKit.ps
 
+struct ProcessStartIdentity: Equatable, Hashable, Sendable {
+    let seconds: UInt64
+    let microseconds: UInt64
+    let uid: UInt32
+
+    static func read(pid: Int32) -> Self? {
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.stride)
+        guard pid > 1, proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size else { return nil }
+        return Self(seconds: info.pbi_start_tvsec, microseconds: info.pbi_start_tvusec, uid: info.pbi_uid)
+    }
+
+    func matches(pid: Int32) -> Bool { Self.read(pid: pid) == self }
+}
+
 struct SystemProcessUsage: Equatable {
     let pid: Int32
     let name: String
     let executablePath: String
     let cpuPercent: Double
     let memoryBytes: Int64
+    var startIdentity: ProcessStartIdentity? = nil
 
     var appBundleURL: URL? {
-        if let app = NSRunningApplication(processIdentifier: pid), let url = app.bundleURL {
+        if startIdentity?.matches(pid: pid) == true, let app = NSRunningApplication(processIdentifier: pid), let url = app.bundleURL {
             return url
         }
         var url = URL(fileURLWithPath: executablePath)
@@ -314,6 +330,74 @@ struct SystemTelemetrySnapshot {
     let topMemoryProcesses: [SystemProcessUsage]
     let allProcesses: [SystemProcessUsage]
 
+    /// Compact desktop consumers never own the full process table, even when a full subscriber exists.
+    func compactProjection() -> Self {
+        guard !allProcesses.isEmpty else { return self }
+        return Self(
+            chipModel: chipModel,
+            osVersionString: osVersionString,
+            cpuCoreCount: cpuCoreCount,
+            healthScore: healthScore,
+            healthLabel: healthLabel,
+            healthHint: healthHint,
+            cpuPercent: cpuPercent,
+            cpuUserPercent: cpuUserPercent,
+            cpuSystemPercent: cpuSystemPercent,
+            perCoreCPUUsage: perCoreCPUUsage,
+            cpuHistory: cpuHistory,
+            gpuPercent: gpuPercent,
+            gpuTempCelsius: gpuTempCelsius,
+            gpuHistory: gpuHistory,
+            memoryUsedBytes: memoryUsedBytes,
+            memoryTotalBytes: memoryTotalBytes,
+            memoryAppBytes: memoryAppBytes,
+            memoryWiredBytes: memoryWiredBytes,
+            memoryCompressedBytes: memoryCompressedBytes,
+            memoryFraction: memoryFraction,
+            memoryPressure: memoryPressure,
+            memoryHistory: memoryHistory,
+            swapUsedBytes: swapUsedBytes,
+            swapTotalBytes: swapTotalBytes,
+            diskAvailableBytes: diskAvailableBytes,
+            diskTotalBytes: diskTotalBytes,
+            diskUsedFraction: diskUsedFraction,
+            diskReadBytesPerSec: diskReadBytesPerSec,
+            diskWriteBytesPerSec: diskWriteBytesPerSec,
+            diskHealth: diskHealth,
+            networkType: networkType,
+            netDownBytesPerSec: netDownBytesPerSec,
+            netUpBytesPerSec: netUpBytesPerSec,
+            netHistory: netHistory,
+            cpuTempCelsius: cpuTempCelsius,
+            fanRPM: fanRPM,
+            fanMinRPM: fanMinRPM,
+            fanMaxRPM: fanMaxRPM,
+            fanPercent: fanPercent,
+            fanCount: fanCount,
+            fans: fans,
+            fanControlMode: fanControlMode,
+            fanTargetPercent: fanTargetPercent,
+            fanControlAuthRequired: fanControlAuthRequired,
+            fanHelperInstalled: fanHelperInstalled,
+            fanControlStatusMessage: fanControlStatusMessage,
+            thermalState: thermalState,
+            batteryPercent: batteryPercent,
+            isCharging: isCharging,
+            isExternalPowerConnected: isExternalPowerConnected,
+            batteryCycleCount: batteryCycleCount,
+            batteryHealthPercent: batteryHealthPercent,
+            batteryPowerWatts: batteryPowerWatts,
+            adapterWatts: adapterWatts,
+            systemPowerWatts: systemPowerWatts,
+            loadAverage1m: loadAverage1m,
+            uptimeSeconds: uptimeSeconds,
+            totalProcessCount: totalProcessCount,
+            topCPUProcesses: topCPUProcesses,
+            topMemoryProcesses: topMemoryProcesses,
+            allProcesses: []
+        )
+    }
+
     private static let memoryGBFormatter: ByteCountFormatter = {
         let f = ByteCountFormatter()
         f.countStyle = .memory
@@ -488,7 +572,7 @@ final class SystemMonitorService {
         let token = UUID()
         subscribers[token] = Subscriber(mode: mode, handler: handler)
         if let latest {
-            handler(latest)
+            handler(mode == .full ? latest : latest.compactProjection())
         }
         if timer == nil {
             stopBackgroundFanHeartbeat()
@@ -504,9 +588,10 @@ final class SystemMonitorService {
         if subscribers.isEmpty {
             stop()
             syncBackgroundFanHeartbeat()
-        } else if !hasFullSubscriber && !latestAllProcesses.isEmpty {
-            // 大盘关闭仅剩桌面小组件时，立即回收进程大表内存
+        } else if !hasFullSubscriber {
+            // Both the backing array and published snapshot must release the full list.
             latestAllProcesses.removeAll(keepingCapacity: false)
+            latest = latest?.compactProjection()
             Self.clearProcessPathCache()
         }
     }
@@ -652,7 +737,7 @@ final class SystemMonitorService {
     }
 
     static func terminateProcess(_ process: SystemProcessUsage, force: Bool) {
-        guard !process.isSystemCritical else { return }
+        guard !process.isSystemCritical, let identity = process.startIdentity, identity.uid == getuid(), identity.matches(pid: process.pid) else { return }
         DebugLog.info("Process", "Terminating pid=\(process.pid) name=\(process.name) force=\(force)")
         if let running = NSRunningApplication(processIdentifier: process.pid) {
             if force {
@@ -662,6 +747,7 @@ final class SystemMonitorService {
             }
             return
         }
+        guard process.startIdentity?.matches(pid: process.pid) == true else { return }
         kill(process.pid, force ? SIGKILL : SIGTERM)
     }
 
@@ -692,7 +778,6 @@ final class SystemMonitorService {
         timer?.invalidate()
         timer = nil
         sampleGeneration &+= 1
-        isSamplingTelemetry = false
         let sampler = self.sampler
         sampleQueue.async { sampler.reset() }
         cpuHistory.removeAll(keepingCapacity: false)
@@ -704,7 +789,7 @@ final class SystemMonitorService {
         latestTopMem.removeAll(keepingCapacity: false)
         latestAllProcesses.removeAll(keepingCapacity: false)
         latest = nil
-        Self.resetProcessSamplerState()
+        if !isSamplingProcesses { Self.resetProcessSamplerState() }
     }
 
     private func sampleNow() {
@@ -746,7 +831,10 @@ final class SystemMonitorService {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.isSamplingTelemetry = false
-                guard gen == self.sampleGeneration, !self.subscribers.isEmpty else { return }
+                guard gen == self.sampleGeneration, !self.subscribers.isEmpty else {
+                    if !self.subscribers.isEmpty { self.sampleNow() }
+                    return
+                }
                 self.applyRawSample(raw)
             }
         }
@@ -865,9 +953,15 @@ final class SystemMonitorService {
             topMemoryProcesses: latestTopMem,
             allProcesses: latestAllProcesses
         )
-        latest = snapshot
-        for sub in subscribers.values {
-            sub.handler(snapshot)
+        publishSnapshot(snapshot)
+    }
+
+    private func publishSnapshot(_ snapshot: SystemTelemetrySnapshot) {
+        let compact = snapshot.compactProjection()
+        latest = hasFullSubscriber ? snapshot : compact
+        // A callback can unsubscribe while being invoked; iterate on a value snapshot.
+        for (id, sub) in Array(subscribers) where subscribers[id] != nil {
+            sub.handler(sub.mode == .full ? snapshot : compact)
         }
     }
 
@@ -946,7 +1040,7 @@ final class SystemMonitorService {
     nonisolated private static let processSampleLock = NSLock()
     nonisolated(unsafe) private static var prevProcTicksByPID: [pid_t: UInt64] = [:]
     nonisolated(unsafe) private static var prevProcSampleTimeNs: UInt64 = 0
-    nonisolated(unsafe) private static var cachedProcPaths: [pid_t: String] = [:]
+    nonisolated(unsafe) private static var cachedProcPaths: [pid_t: (ProcessStartIdentity, String)] = [:]
     nonisolated private static let timebaseInfo: mach_timebase_info_data_t = {
         var info = mach_timebase_info_data_t(numer: 1, denom: 1)
         mach_timebase_info(&info)
@@ -968,8 +1062,9 @@ final class SystemMonitorService {
     }
 
     private func refreshTopProcessesAsync() {
-        guard !isSamplingProcesses else { return }
+        guard !isSamplingProcesses, !subscribers.isEmpty else { return }
         isSamplingProcesses = true
+        let generation = sampleGeneration
         let includeFullTable = hasFullSubscriber
         var appNamesByPID: [pid_t: String] = [:]
         let runningApps = NSWorkspace.shared.runningApplications
@@ -988,8 +1083,15 @@ final class SystemMonitorService {
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.isSamplingProcesses = false
+                guard generation == self.sampleGeneration, !self.subscribers.isEmpty else {
+                    Self.resetProcessSamplerState()
+                    if !self.subscribers.isEmpty { self.refreshTopProcessesAsync() }
+                    return
+                }
+                let keepFull = includeFullTable && self.hasFullSubscriber
                 self.latestTotalProcessCount = sampled.totalCount
-                self.latestAllProcesses = includeFullTable ? sampled.fullList : []
+                self.latestAllProcesses = keepFull ? sampled.fullList : []
+                if includeFullTable && !keepFull { Self.clearProcessPathCache() }
                 self.latestTopCPU = sampled.topCPU
                 self.latestTopMem = sampled.topMem
                 if let current = self.latest {
@@ -1054,13 +1156,12 @@ final class SystemMonitorService {
                         totalProcessCount: sampled.totalCount,
                         topCPUProcesses: sampled.topCPU,
                         topMemoryProcesses: sampled.topMem,
-                        allProcesses: includeFullTable ? sampled.fullList : []
+                        allProcesses: self.latestAllProcesses
                     )
-                    self.latest = updated
-                    for sub in self.subscribers.values {
-                        sub.handler(updated)
-                    }
+                    self.publishSnapshot(updated)
                 }
+                // A full dashboard may have joined during a compact scan.
+                if !includeFullTable && self.hasFullSubscriber { self.refreshTopProcessesAsync() }
             }
         }
     }
@@ -1070,11 +1171,16 @@ final class SystemMonitorService {
     private func refreshDiskHealthAsync(smcDiskTemp: Double? = nil) {
         guard !isSamplingDiskHealth else { return }
         isSamplingDiskHealth = true
+        let generation = sampleGeneration
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let health = AppleNVMeSMARTReader.readPrimaryDiskHealth(smcDiskTemp: smcDiskTemp)
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.isSamplingDiskHealth = false
+                guard generation == self.sampleGeneration else {
+                    if !self.subscribers.isEmpty { self.refreshDiskHealthAsync() }
+                    return
+                }
                 self.latestDiskHealth = health
                 if let h = health {
                     let sig = "\(h.modelName)|\(h.smartStatus)|\(h.lifeRemainingPercent.map(String.init) ?? "nil")|\(h.dataSource)"
@@ -1159,10 +1265,7 @@ final class SystemMonitorService {
                     topMemoryProcesses: current.topMemoryProcesses,
                     allProcesses: current.allProcesses
                 )
-                self.latest = updated
-                for sub in self.subscribers.values {
-                    sub.handler(updated)
-                }
+                self.publishSnapshot(updated)
             }
         }
     }
@@ -1255,9 +1358,7 @@ final class SystemMonitorService {
         prevProcSampleTimeNs = snap.timeNs
 
         // 清理已退出进程的路径缓存，防止长期运行字典增长
-        if cachedProcPaths.count > snap.metrics.count + 64 {
-            cachedProcPaths = cachedProcPaths.filter { nextTicks[$0.key] != nil }
-        }
+        cachedProcPaths = cachedProcPaths.filter { nextTicks[$0.key] != nil }
         processSampleLock.unlock()
 
         let byCPURaw = rawMetrics.sorted {
@@ -1279,13 +1380,15 @@ final class SystemMonitorService {
         var nameBuffer = [CChar](repeating: 0, count: 256)
 
         func materialize(_ raw: RawProcMetric) -> SystemProcessUsage? {
+            // A PID can be reused; only cache a path for the same process birth identity.
+            let identity = ProcessStartIdentity.read(pid: raw.pid)
             processSampleLock.lock()
             let cachedPath = cachedProcPaths[raw.pid]
             processSampleLock.unlock()
 
             let resolvedPath: String
-            if let cachedPath {
-                resolvedPath = cachedPath
+            if let cachedPath, let identity, cachedPath.0 == identity {
+                resolvedPath = cachedPath.1
             } else {
                 var p = ""
                 if proc_pidpath(raw.pid, &pathBuffer, UInt32(pathBuffer.count)) > 0 {
@@ -1295,7 +1398,7 @@ final class SystemMonitorService {
                 }
                 guard !p.isEmpty else { return nil }
                 processSampleLock.lock()
-                cachedProcPaths[raw.pid] = p
+                if let identity { cachedProcPaths[raw.pid] = (identity, p) }
                 processSampleLock.unlock()
                 resolvedPath = p
             }
@@ -1313,7 +1416,8 @@ final class SystemMonitorService {
                 name: name,
                 executablePath: resolvedPath,
                 cpuPercent: raw.cpuPercent,
-                memoryBytes: raw.memBytes
+                memoryBytes: raw.memBytes,
+                startIdentity: identity
             )
         }
 

@@ -40,6 +40,7 @@ final class FilePreviewController: NSObject, @preconcurrency QLPreviewPanelDataS
     private var activeSourceFile: (url: URL, language: CodeLanguage)?
     private var loadedSourceDocument: CodeDocument?
     private var isLoadingMoreSource = false
+    private var sourceLoadControl: FileOperationCancellation?
     private var onStepPreview: ((Int) -> [URL]?)?
     private var allowHorizontalStep = false
     private var sourceFrameProvider: (() -> NSRect?)?
@@ -49,6 +50,7 @@ final class FilePreviewController: NSObject, @preconcurrency QLPreviewPanelDataS
     private func ensureCodePanel() -> CodePreviewPanel {
         if let codePanel { return codePanel }
         let created = CodePreviewPanel()
+        created.onDismiss = { [weak self] in self?.resetSourceStreamingState() }
         codePanel = created
         return created
     }
@@ -94,6 +96,8 @@ final class FilePreviewController: NSObject, @preconcurrency QLPreviewPanelDataS
     }
 
     private func resetSourceStreamingState() {
+        sourceLoadControl?.cancel()
+        sourceLoadControl = nil
         activeSourceFile = nil
         loadedSourceDocument = nil
         isLoadingMoreSource = false
@@ -227,14 +231,22 @@ final class FilePreviewController: NSObject, @preconcurrency QLPreviewPanelDataS
 
     private func loadSource(from file: URL, language: CodeLanguage, usesSystemFallback: Bool) {
         let request = generation
+        sourceLoadControl?.cancel()
+        let control = FileOperationCancellation()
+        sourceLoadControl = control
         activeSourceFile = (file, language)
         loadedSourceDocument = nil
         isLoadingMoreSource = false
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard !control.isCancelled else { return }
             let document = try? CodeDocument.read(file, language: language)
-            let tokens = document.map { CodeHighlighter.shared.tokens(for: $0) } ?? []
+            guard !control.isCancelled else { return }
+            let tokens = document.map { CodeHighlighter.shared.tokens(for: $0, isCancelled: { control.isCancelled }) } ?? []
+            guard !control.isCancelled else { return }
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.generation == request, let panel = self.codePanel, panel.isVisible else { return }
+                guard let self, !control.isCancelled, self.sourceLoadControl === control,
+                      self.generation == request, let panel = self.codePanel, panel.isVisible else { return }
+                self.sourceLoadControl = nil
                 if let document {
                     self.loadedSourceDocument = document
                     panel.render(document, tokens: tokens)
@@ -252,21 +264,36 @@ final class FilePreviewController: NSObject, @preconcurrency QLPreviewPanelDataS
               let target = activeSourceFile,
               let current = loadedSourceDocument,
               current.isTruncated else { return }
+        let remaining = CodeDocument.maximumSourcePreviewBytes - Int(current.loadedBytes)
+        guard remaining > 0 else { codePanel?.showSourcePreviewLimit(); return }
+        let maxBytes = min(remaining, CodeDocument.defaultChunkBytes)
         let request = generation
         let offset = UInt64(current.loadedBytes)
+        let control = FileOperationCancellation()
+        sourceLoadControl?.cancel()
+        sourceLoadControl = control
         isLoadingMoreSource = true
         codePanel?.setLoadMoreBusy(true)
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let chunk = try? CodeDocument.read(target.url, language: target.language, offset: offset)
-            let tokens = chunk.map { CodeHighlighter.shared.tokens(for: $0) } ?? []
+            guard !control.isCancelled else { return }
+            let chunk = try? CodeDocument.read(target.url, language: target.language, maxBytes: maxBytes, offset: offset)
+            guard !control.isCancelled else { return }
+            let tokens = chunk.map { CodeHighlighter.shared.tokens(for: $0, isCancelled: { control.isCancelled }) } ?? []
+            guard !control.isCancelled else { return }
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.generation == request, let panel = self.codePanel, panel.isVisible else { return }
+                guard let self, !control.isCancelled, self.sourceLoadControl === control,
+                      self.generation == request, let panel = self.codePanel, panel.isVisible else { return }
+                self.sourceLoadControl = nil
                 self.isLoadingMoreSource = false
                 panel.setLoadMoreBusy(false)
                 guard let chunk else { return }
+                guard chunk.loadedBytes > Int64(offset) else { panel.showSourcePreviewLimit(); return }
                 let merged = current.appending(chunk)
                 self.loadedSourceDocument = merged
                 panel.append(chunk, mergedDocument: merged, tokens: tokens)
+                if merged.isTruncated && merged.loadedBytes >= Int64(CodeDocument.maximumSourcePreviewBytes) {
+                    panel.showSourcePreviewLimit()
+                }
             }
         }
     }
@@ -328,6 +355,7 @@ private final class CodePreviewPanel: NSPanel {
     private var sourceIsTruncated: Bool = false
 
     var onLoadMoreSource: (() -> Void)?
+    var onDismiss: (() -> Void)?
     var onStepPreview: ((Int) -> Void)?
     var allowHorizontalStep = false
 
@@ -430,9 +458,9 @@ private final class CodePreviewPanel: NSPanel {
             file: file, format: format,
             loadingText: L("正在加载预览…", "Loading preview…"),
             failureText: L("无法预览此文档。", "This document couldn’t be previewed."),
-            onStreamStateChanged: { [weak self] doc, recordCount in
+            onStreamStateChanged: { [weak self] doc, recordCount, budgetReached in
                 guard let self else { return }
-                self.renderedIsTruncated = doc.isTruncated
+                self.renderedIsTruncated = doc.isTruncated && !budgetReached
                 if let recordCount {
                     self.renderedSummaryText = doc.isTruncated
                         ? L("\(format.displayTitle) · \(recordCount) 条 · \(doc.formattedByteProgress)",
@@ -443,6 +471,9 @@ private final class CodePreviewPanel: NSPanel {
                     self.renderedSummaryText = doc.isTruncated
                         ? "\(format.displayTitle) · \(doc.formattedByteProgress)"
                         : format.displayTitle
+                }
+                if budgetReached && doc.isTruncated {
+                    self.renderedSummaryText += L(" · 已达预览上限", " · Preview limit reached")
                 }
                 self.setLoadMoreBusy(false)
                 self.syncHeaderState()
@@ -477,6 +508,12 @@ private final class CodePreviewPanel: NSPanel {
     func setLoadMoreBusy(_ busy: Bool) {
         loadMoreButton.isEnabled = !busy
         loadMoreButton.title = busy ? L("加载中…", "Loading…") : L("加载更多", "Load More")
+    }
+
+    func showSourcePreviewLimit() {
+        sourceSummaryText += L(" · 已达预览上限", " · Preview limit reached")
+        sourceIsTruncated = false
+        syncHeaderState()
     }
 
     func showUnavailableSource() {
@@ -558,6 +595,7 @@ private final class CodePreviewPanel: NSPanel {
     }
 
     override func orderOut(_ sender: Any?) {
+        onDismiss?()
         discardRenderedPreview()
         textView.string = ""
         CodeHighlighter.shared.releaseIdleContext()
@@ -565,6 +603,7 @@ private final class CodePreviewPanel: NSPanel {
     }
 
     override func close() {
+        onDismiss?()
         discardRenderedPreview()
         textView.string = ""
         CodeHighlighter.shared.releaseIdleContext()

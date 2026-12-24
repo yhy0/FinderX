@@ -69,7 +69,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         syncToolbarTitleForActiveTab()
         FileWindowSizing.applyInitialFrame(initialRect, to: window, autosaveName: Self.frameAutosaveName)
         NotificationCenter.default.addObserver(
-            self, selector: #selector(updatePreferenceToolbarItems), name: .appSettingsDidChange, object: nil
+            self, selector: #selector(toolbarSettingsDidChange(_:)), name: .appSettingsDidChange, object: nil
         )
         NotificationCenter.default.addObserver(
             self, selector: #selector(updatePreferenceToolbarItems), name: .appEffectiveAppearanceDidChange, object: nil
@@ -190,6 +190,19 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         workspaceInspector.windowResized()
     }
 
+    func windowDidMiniaturize(_ notification: Notification) {
+        tabHostVC.setWindowPresentationActive(false)
+    }
+
+    func windowDidDeminiaturize(_ notification: Notification) {
+        tabHostVC.setWindowPresentationActive(window?.occlusionState.contains(.visible) == true)
+    }
+
+    func windowDidChangeOcclusionState(_ notification: Notification) {
+        guard let window else { return }
+        tabHostVC.setWindowPresentationActive(!window.isMiniaturized && window.occlusionState.contains(.visible))
+    }
+
     func windowWillClose(_ notification: Notification) {
         tabHostVC.persistSession()
         tabHostVC.stopBackgroundTasks()
@@ -220,6 +233,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         languageToolbarItem?.toolTip = lang == .zhHans
             ? "切换界面语言：当前中文（点击切换为 English）"
             : "Switch Language: English (Click for 中文)"
+    }
+
+    @objc private func toolbarSettingsDidChange(_ note: Notification) {
+        guard note.affectsSettings(.appearance, .language, .showHiddenFilesGlobal, .fileShelfTTLSeconds) else { return }
+        updatePreferenceToolbarItems()
     }
 
     @objc private func updatePreferenceToolbarItems() {

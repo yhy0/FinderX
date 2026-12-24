@@ -47,6 +47,8 @@ final class DesktopBoxWidgetPanel: DesktopWidgetBasePanel, NSTableViewDataSource
 
     private var directoryURL: URL
     private var observation: (url: URL, token: UUID)?
+    private var visibilityObserver: NSObjectProtocol?
+    private var isOrganizing = false
     private var allItems: [FileItem] = []
     private var visibleItems: [FileItem] = []
     private var filterKind: FilterKind = .all
@@ -74,12 +76,27 @@ final class DesktopBoxWidgetPanel: DesktopWidgetBasePanel, NSTableViewDataSource
         bodyContainer.isHidden = isCollapsed
         collapseButton.image = NSImage(systemSymbolName: isCollapsed ? "chevron.down" : "chevron.up", accessibilityDescription: nil)
         restoreOrDefaultPosition()
-        startObserving()
+        visibilityObserver = NotificationCenter.default.addObserver(forName: NSWindow.didChangeOcclusionStateNotification, object: self, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.reconcileVisibility() }
+        }
     }
 
     func stopAndClose() {
+        if let visibilityObserver { NotificationCenter.default.removeObserver(visibilityObserver); self.visibilityObserver = nil }
         stopObserving()
+        allItems = []; visibleItems = []
+        tableView.reloadData()
         orderOut(nil)
+    }
+
+    func reconcileVisibility() {
+        let active = isVisible && occlusionState.contains(.visible) && !isCollapsed
+        if active, observation == nil { startObserving() }
+        else if !active, observation != nil {
+            stopObserving()
+            allItems = []; visibleItems = []
+            tableView.reloadData()
+        }
     }
 
     func applySettings() {
@@ -87,7 +104,8 @@ final class DesktopBoxWidgetPanel: DesktopWidgetBasePanel, NSTableViewDataSource
         let configured = URL(fileURLWithPath: AppSettings.shared.desktopBoxDirectoryPath).standardizedFileURL
         if configured != directoryURL {
             directoryURL = configured
-            startObserving()
+            stopObserving()
+            reconcileVisibility()
         }
         rebuildFolderPopup()
         organizeButton.title = L("整理", "Tidy")
@@ -354,7 +372,8 @@ final class DesktopBoxWidgetPanel: DesktopWidgetBasePanel, NSTableViewDataSource
             AppSettings.shared.desktopBoxDirectoryPath = url.path
             directoryURL = url.standardizedFileURL
             undoButton.isHidden = true
-            startObserving()
+            stopObserving()
+            reconcileVisibility()
         } else if (rep as? String) == "choose" {
             let panel = NSOpenPanel()
             panel.canChooseFiles = false
@@ -366,7 +385,8 @@ final class DesktopBoxWidgetPanel: DesktopWidgetBasePanel, NSTableViewDataSource
                 directoryURL = picked.standardizedFileURL
                 undoButton.isHidden = true
                 rebuildFolderPopup()
-                startObserving()
+                stopObserving()
+                reconcileVisibility()
             } else {
                 rebuildFolderPopup()
             }
@@ -379,16 +399,32 @@ final class DesktopBoxWidgetPanel: DesktopWidgetBasePanel, NSTableViewDataSource
     }
 
     @objc private func organizeClicked() {
-        do {
-            let moved = try DesktopOrganizer.organizeByCategory(in: directoryURL)
-            if moved > 0 {
-                undoButton.isHidden = false
-                updateFooter(L("已按类型整理 \(moved) 个文件（可点撤销还原）", "Organized \(moved) files (click undo to restore)"))
-            } else {
-                updateFooter(L("当前目录没有需要整理的散落文件", "No loose files to organize"))
+        guard !isOrganizing else { return }
+        isOrganizing = true
+        organizeButton.isEnabled = false
+        let target = directoryURL
+        updateFooter(L("正在整理文件…", "Organizing files…"))
+        DesktopOrganizer.organizeByCategory(in: target) { [weak self] result in
+            guard let self else { return }
+            self.isOrganizing = false
+            self.organizeButton.isEnabled = true
+            switch result {
+            case .success(let report):
+                let moved = report.changes.count
+                if moved > 0 { self.undoButton.isHidden = false }
+                if report.failedCount > 0 {
+                    self.updateFooter(L("已整理 \(moved) 项，失败 \(report.failedCount) 项（成功项可撤销）", "Organized \(moved), failed \(report.failedCount) (successful moves undoable)"))
+                    self.footerLabel.toolTip = report.failures.joined(separator: "\n")
+                } else if moved > 0 {
+                    self.updateFooter(L("已按类型整理 \(moved) 个文件（可点撤销还原）", "Organized \(moved) files (click undo to restore)"))
+                    self.footerLabel.toolTip = nil
+                } else {
+                    self.updateFooter(L("当前目录没有需要整理的散落文件", "No loose files to organize"))
+                    self.footerLabel.toolTip = nil
+                }
+            case .failure(let error):
+                self.updateFooter(L("整理失败：\(error.localizedDescription)", "Organize failed: \(error.localizedDescription)"))
             }
-        } catch {
-            updateFooter(L("整理失败：\(error.localizedDescription)", "Organize failed: \(error.localizedDescription)"))
         }
     }
 
@@ -406,12 +442,14 @@ final class DesktopBoxWidgetPanel: DesktopWidgetBasePanel, NSTableViewDataSource
     @objc private func toggleCollapse() {
         isCollapsed.toggle()
         AppStorage.desktopBoxCollapsed = isCollapsed
-        bodyContainer.isHidden = isCollapsed
+        if !isCollapsed { bodyContainer.isHidden = false }
         collapseButton.image = NSImage(systemSymbolName: isCollapsed ? "chevron.down" : "chevron.up", accessibilityDescription: nil)
         let targetHeight = isCollapsed ? collapsedHeight : expandedHeight
         let topY = frame.maxY
         let newFrame = NSRect(x: frame.minX, y: topY - targetHeight, width: frame.width, height: targetHeight)
-        setFrame(newFrame, display: true, animate: true)
+        setFrame(newFrame, display: true, animate: !FinderMotion.shouldReduceMotion)
+        bodyContainer.isHidden = isCollapsed
+        reconcileVisibility()
     }
 
     @objc private func rowDoubleClicked() {

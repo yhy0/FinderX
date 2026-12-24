@@ -53,6 +53,46 @@ final class PixelInputHeatmapView: NSView {
 
     // Bottom ranking card
     private let topKeysStack = NSStackView()
+    private var topKeyRows: [TopKeyRow] = []
+    private var emptyTopKeysLabel: NSTextField?
+    @MainActor private final class TopKeyBar: NSView {
+        let fill = NSView()
+        var fraction: CGFloat = 0 { didSet { if oldValue != fraction { needsLayout = true } } }
+        override init(frame: NSRect) {
+            super.init(frame: frame)
+            wantsLayer = true; fill.wantsLayer = true
+            addSubview(fill)
+            translatesAutoresizingMaskIntoConstraints = false
+            heightAnchor.constraint(equalToConstant: 8).isActive = true
+        }
+        required init?(coder: NSCoder) { nil }
+        override func layout() {
+            super.layout()
+            fill.frame = NSRect(x: 0, y: 0, width: bounds.width * fraction, height: bounds.height)
+        }
+    }
+    @MainActor private final class TopKeyRow {
+        let badge = NSTextField(labelWithString: "")
+        let count = NSTextField(labelWithString: "")
+        let bar = TopKeyBar(frame: .zero)
+        let row: NSStackView
+        init(rank: Int) {
+            let rankLabel = NSTextField(labelWithString: "\(rank).")
+            rankLabel.font = .monospacedDigitSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .medium)
+            rankLabel.textColor = .tertiaryLabelColor; rankLabel.alignment = .right
+            rankLabel.widthAnchor.constraint(equalToConstant: 18).isActive = true
+            badge.font = .monospacedSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .bold)
+            badge.alignment = .center; badge.textColor = .white; badge.wantsLayer = true
+            badge.layer?.cornerRadius = 3; badge.layer?.borderWidth = 1
+            badge.layer?.borderColor = NSColor.black.withAlphaComponent(0.35).cgColor
+            badge.widthAnchor.constraint(equalToConstant: 44).isActive = true
+            count.font = .monospacedDigitSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .medium)
+            count.textColor = .secondaryLabelColor; count.alignment = .right
+            count.setContentHuggingPriority(.required, for: .horizontal)
+            row = NSStackView(views: [rankLabel, badge, bar, count])
+            row.orientation = .horizontal; row.alignment = .centerY; row.spacing = 6
+        }
+    }
     private let peakHintLabel = NSTextField(labelWithString: "")
 
     override init(frame frameRect: NSRect) {
@@ -409,7 +449,7 @@ final class PixelInputHeatmapView: NSView {
         }
 
         // Top Key info
-        let sortedKeys = agg.keyCodeCounts.sorted { $0.value > $1.value }
+        let sortedKeys = agg.keyCodeCounts.sorted { $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value }
         let topKeySummary: String
         if let first = sortedKeys.first {
             let name = PixelKeyboardLayout.displayName(for: first.key)
@@ -517,113 +557,40 @@ final class PixelInputHeatmapView: NSView {
     }
 
     private func rebuildTopKeysList(sortedKeys: [(key: UInt16, value: Int)], totalKeystrokes: Int) {
-        for v in topKeysStack.arrangedSubviews {
-            topKeysStack.removeArrangedSubview(v)
-            v.removeFromSuperview()
-        }
-        if sortedKeys.isEmpty {
-            let empty = NSTextField(labelWithString: L("暂无按键记录，敲击键盘后将自动统计排行", "No keystrokes recorded yet — start typing to populate rankings"))
+        if topKeyRows.isEmpty {
+            topKeyRows = (1...10).map { TopKeyRow(rank: $0) }
+            let empty = NSTextField(labelWithString: "")
             empty.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
             empty.textColor = .secondaryLabelColor
             topKeysStack.addArrangedSubview(empty)
-            return
+            emptyTopKeysLabel = empty
+            for i in 0..<5 {
+                let pair = NSStackView(views: [topKeyRows[i].row, topKeyRows[i + 5].row])
+                pair.orientation = .horizontal; pair.distribution = .fillEqually; pair.spacing = 24
+                topKeysStack.addArrangedSubview(pair)
+                pair.widthAnchor.constraint(equalTo: topKeysStack.widthAnchor).isActive = true
+            }
         }
-
+        emptyTopKeysLabel?.stringValue = L("暂无按键记录，敲击键盘后将自动统计排行", "No keystrokes recorded yet — start typing to populate rankings")
+        emptyTopKeysLabel?.isHidden = !sortedKeys.isEmpty
+        for pair in topKeysStack.arrangedSubviews where pair !== emptyTopKeysLabel { pair.isHidden = sortedKeys.isEmpty }
         let maxCount = max(sortedKeys.first?.value ?? 1, 1)
-        let isDark = isDarkAppearance
-
-        // Full-width 2 columns x 5 rows with generous spacing
-        for rowIdx in 0..<5 {
-            let leftIdx = rowIdx
-            let rightIdx = rowIdx + 5
-            let rowStack = NSStackView()
-            rowStack.orientation = .horizontal
-            rowStack.distribution = .fillEqually
-            rowStack.spacing = 24
-
-            if leftIdx < sortedKeys.count {
-                rowStack.addArrangedSubview(makeTopKeyRowItem(
-                    rank: leftIdx + 1,
-                    keyCode: sortedKeys[leftIdx].key,
-                    count: sortedKeys[leftIdx].value,
-                    maxCount: maxCount,
-                    total: totalKeystrokes,
-                    isDark: isDark
-                ))
-            } else {
-                rowStack.addArrangedSubview(NSView())
-            }
-
-            if rightIdx < sortedKeys.count {
-                rowStack.addArrangedSubview(makeTopKeyRowItem(
-                    rank: rightIdx + 1,
-                    keyCode: sortedKeys[rightIdx].key,
-                    count: sortedKeys[rightIdx].value,
-                    maxCount: maxCount,
-                    total: totalKeystrokes,
-                    isDark: isDark
-                ))
-            } else {
-                rowStack.addArrangedSubview(NSView())
-            }
-
-            topKeysStack.addArrangedSubview(rowStack)
-            rowStack.widthAnchor.constraint(equalTo: topKeysStack.widthAnchor).isActive = true
+        let dark = isDarkAppearance
+        for (index, row) in topKeyRows.enumerated() {
+            guard sortedKeys.indices.contains(index) else { row.row.alphaValue = 0; continue }
+            row.row.alphaValue = 1
+            let item = sortedKeys[index]
+            let color = PixelHeatPalette.fillColor(forLevel: PixelHeatPalette.level(count: item.value, maxCount: maxCount), isDark: dark)
+            let title = PixelKeyboardLayout.shortLabel(for: item.key)
+            if row.badge.stringValue != title { row.badge.stringValue = title }
+            row.badge.layer?.backgroundColor = color.cgColor
+            row.bar.layer?.backgroundColor = NSColor.separatorColor.withAlphaComponent(0.22).cgColor
+            row.bar.fill.layer?.backgroundColor = color.cgColor
+            row.bar.fraction = max(0.06, min(1, CGFloat(item.value) / CGFloat(maxCount)))
+            let pct = Double(item.value) / Double(max(totalKeystrokes, 1)) * 100.0
+            let text = "\(Self.formatCount(item.value)) (\(String(format: "%.0f%%", pct)))"
+            if row.count.stringValue != text { row.count.stringValue = text }
         }
-    }
-
-    private func makeTopKeyRowItem(rank: Int, keyCode: UInt16, count: Int, maxCount: Int, total: Int, isDark: Bool) -> NSView {
-        let level = PixelHeatPalette.level(count: count, maxCount: maxCount)
-        let fillColor = PixelHeatPalette.fillColor(forLevel: level, isDark: isDark)
-
-        let rankLbl = NSTextField(labelWithString: "\(rank).")
-        rankLbl.font = .monospacedDigitSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .medium)
-        rankLbl.textColor = .tertiaryLabelColor
-        rankLbl.alignment = .right
-        rankLbl.widthAnchor.constraint(equalToConstant: 18).isActive = true
-
-        let badge = NSTextField(labelWithString: PixelKeyboardLayout.shortLabel(for: keyCode))
-        badge.font = .monospacedSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .bold)
-        badge.alignment = .center
-        badge.textColor = .white
-        badge.wantsLayer = true
-        badge.layer?.backgroundColor = fillColor.cgColor
-        badge.layer?.cornerRadius = 3
-        badge.layer?.borderWidth = 1
-        badge.layer?.borderColor = NSColor.black.withAlphaComponent(0.35).cgColor
-        badge.widthAnchor.constraint(equalToConstant: 44).isActive = true
-
-        let barContainer = NSView()
-        barContainer.wantsLayer = true
-        barContainer.layer?.backgroundColor = NSColor.separatorColor.withAlphaComponent(0.22).cgColor
-        barContainer.translatesAutoresizingMaskIntoConstraints = false
-        barContainer.heightAnchor.constraint(equalToConstant: 8).isActive = true
-
-        let barFill = NSView()
-        barFill.wantsLayer = true
-        barFill.layer?.backgroundColor = fillColor.cgColor
-        barFill.translatesAutoresizingMaskIntoConstraints = false
-        barContainer.addSubview(barFill)
-        let frac = max(0.06, min(1.0, CGFloat(count) / CGFloat(maxCount)))
-        NSLayoutConstraint.activate([
-            barFill.leadingAnchor.constraint(equalTo: barContainer.leadingAnchor),
-            barFill.topAnchor.constraint(equalTo: barContainer.topAnchor),
-            barFill.bottomAnchor.constraint(equalTo: barContainer.bottomAnchor),
-            barFill.widthAnchor.constraint(equalTo: barContainer.widthAnchor, multiplier: frac)
-        ])
-
-        let pct = Double(count) / Double(max(total, 1)) * 100.0
-        let countLbl = NSTextField(labelWithString: "\(Self.formatCount(count)) (\(String(format: "%.0f%%", pct)))")
-        countLbl.font = .monospacedDigitSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .medium)
-        countLbl.textColor = .secondaryLabelColor
-        countLbl.alignment = .right
-        countLbl.setContentHuggingPriority(.required, for: .horizontal)
-
-        let row = NSStackView(views: [rankLbl, badge, barContainer, countLbl])
-        row.orientation = .horizontal
-        row.alignment = .centerY
-        row.spacing = 6
-        return row
     }
 
     // MARK: - Actions & Formatting

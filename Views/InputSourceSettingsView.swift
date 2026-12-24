@@ -21,7 +21,7 @@ final class InputSourceSettingsView: NSView {
             self, selector: #selector(syncFromSettings), name: NSApplication.didBecomeActiveNotification, object: nil
         )
         NotificationCenter.default.addObserver(
-            self, selector: #selector(syncFromSettings), name: .appSettingsDidChange, object: nil
+            self, selector: #selector(relevantSettingsDidChange(_:)), name: .appSettingsDidChange, object: nil
         )
     }
 
@@ -128,6 +128,11 @@ final class InputSourceSettingsView: NSView {
     }
 
     // MARK: - Sync
+
+    @objc private func relevantSettingsDidChange(_ note: Notification) {
+        guard note.affectsSettingsDomain(.inputSource, .language) else { return }
+        syncFromSettings()
+    }
 
     @objc func syncFromSettings() {
         AppInputSourceService.shared.seedDefaultRulesIfNeeded()

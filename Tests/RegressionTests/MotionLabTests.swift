@@ -1,0 +1,250 @@
+import AppKit
+import QuartzCore
+import XCTest
+@testable import FinderX
+
+final class MotionLabTests: XCTestCase {
+    func testFrameMeterReportsObservedCadenceAndPercentile() {
+        let result = MotionLabFrameReport.calculate([1, 1.01, 1.02, 1.05, 1.06], targetFPS: 120)
+        XCTAssertEqual(result.frames, 5)
+        XCTAssertEqual(result.fps, 4.0 / 0.06, accuracy: 0.01)
+        XCTAssertEqual(result.p95Milliseconds, 30, accuracy: 0.01)
+        XCTAssertEqual(result.maxMilliseconds, 30, accuracy: 0.01)
+        XCTAssertEqual(MotionLabFrameReport.calculate([], targetFPS: 60).fps, 0)
+    }
+
+    func testResourceReportUsesCumulativeCPUAndSampledFootprint() throws {
+        let start = MotionLabResourceSample(time: 10, cpuSeconds: 2, footprintMiB: 120, rssMiB: 200)
+        let end = MotionLabResourceSample(time: 14, cpuSeconds: 3, footprintMiB: 130, rssMiB: 210)
+        let report = try XCTUnwrap(MotionLabResourceReport.calculate(start: start, end: end, sampledPeak: 175))
+        XCTAssertEqual(report.cpuPercent, 25)
+        XCTAssertEqual(report.initialFootprintMiB, 120)
+        XCTAssertEqual(report.peakFootprintMiB, 175)
+        XCTAssertEqual(report.finalFootprintMiB, 130)
+        XCTAssertEqual(report.finalRSSMiB, 210)
+        XCTAssertNil(MotionLabResourceReport.calculate(start: end, end: start, sampledPeak: 175))
+    }
+
+    @MainActor
+    func testTransientSnapshotScaleIsBoundedWithoutUpscaling() {
+        XCTAssertEqual(MotionSnapshotCapture.scale(for: 1, size: CGSize(width: 1040, height: 600)), 1)
+        XCTAssertEqual(MotionSnapshotCapture.scale(for: 2, size: CGSize(width: 1040, height: 600)), 1.5, accuracy: 0.001)
+        XCTAssertEqual(MotionSnapshotCapture.scale(for: 2, size: CGSize(width: 3000, height: 1500)), 1)
+    }
+
+    @MainActor
+    func testOffscreenWorkspaceKeepsLiveHostsForAllLayouts() throws {
+        let temporary = FileManager.default.temporaryDirectory.appendingPathComponent("FinderXLiveGeometry-\(UUID())", isDirectory: true)
+        try FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        let grid = QuadGridViewController(initialLayout: .four, initialPanePaths: Array(repeating: temporary.path, count: 4))
+        grid.view.frame = CGRect(x: 0, y: 0, width: 1040, height: 600)
+        grid.view.layoutSubtreeIfNeeded()
+        let hosts = try grid.panes.map { try XCTUnwrap($0.view.superview) }
+        defer { grid.setTabActive(false) }
+        for layout in WorkspaceLayout.allCases {
+            grid.setLayout(layout)
+            XCTAssertEqual(hosts.filter { !$0.isHidden }.count, layout.rawValue)
+            XCTAssertFalse(grid.view.subviews.contains { $0 is MotionTransitionShieldView })
+            if layout.rawValue > 1 {
+                let index = layout.rawValue - 1
+                grid.toggleFocusMaximize(paneIndex: index)
+                XCTAssertEqual(hosts.filter { !$0.isHidden }.count, 1)
+                XCTAssertFalse(hosts[index].isHidden)
+                grid.toggleFocusMaximize(paneIndex: index)
+                XCTAssertEqual(hosts.filter { !$0.isHidden }.count, layout.rawValue)
+            }
+            for (idx, pane) in grid.panes.enumerated() { XCTAssertTrue(pane.view.superview === hosts[idx]) }
+        }
+    }
+
+    @MainActor
+    func testTransitionShieldBlocksTransparentLiveControlsAndReleasesOnRemoval() {
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: 400, height: 200))
+        let live = NSView(frame: root.bounds)
+        let button = NSButton(frame: NSRect(x: 20, y: 20, width: 110, height: 28))
+        live.addSubview(button)
+        root.addSubview(live)
+        live.alphaValue = 0
+        let point = NSPoint(x: 40, y: 30)
+        XCTAssertTrue(root.hitTest(point) === button)
+        let shield = MotionTransitionShieldView(frame: root.bounds)
+        root.addSubview(shield, positioned: .above, relativeTo: live)
+        XCTAssertTrue(root.hitTest(point) === shield)
+        shield.removeFromSuperview()
+        live.alphaValue = 1
+        XCTAssertTrue(root.hitTest(point) === button)
+    }
+}
+
+/// Opt-in benchmark opens a nonactivating panel containing the *actual* workspace with
+/// generated temporary files. It does not use the user's workspace or persist the layout.
+/// Run explicitly: FINDERX_MOTION_BENCHMARK=1 swift test --filter MotionWorkspaceBenchmarkTests
+final class MotionWorkspaceBenchmarkTests: XCTestCase {
+    @MainActor
+    func testDisplayLinkCadenceForRealWorkspace() throws {
+        guard ProcessInfo.processInfo.environment["FINDERX_MOTION_BENCHMARK"] == "1" else {
+            throw XCTSkip("Opt-in visible workspace benchmark")
+        }
+        guard !FinderMotion.shouldReduceMotion else {
+            throw XCTSkip("Reduce Motion is enabled")
+        }
+        _ = NSApplication.shared
+        guard let screen = NSScreen.main ?? NSScreen.screens.first else { throw XCTSkip("No display") }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("FinderXMotionBenchmark-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        var paths: [String] = []
+        for i in 0..<4 {
+            let folder = root.appendingPathComponent("Pane-\(i)", isDirectory: true)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            for file in 0..<24 {
+                try Data("Motion test\n".utf8).write(to: folder.appendingPathComponent("Fixture-\(file).txt"))
+            }
+            paths.append(folder.path)
+        }
+        let storedBrowsingMode = AppStorage.filePaneBrowsingModeRaw
+        defer { AppStorage.filePaneBrowsingModeRaw = storedBrowsingMode }
+        let grid = QuadGridViewController(initialLayout: .one, initialPanePaths: paths, syncToGlobalStorage: false)
+        let vf = screen.visibleFrame
+        let width = min(1040, vf.width - 24), height = min(600, vf.height - 48)
+        let panel = NSPanel(contentRect: NSRect(x: vf.maxX-width-12, y: vf.minY+20, width: width, height: height),
+                            styleMask: [.titled,.nonactivatingPanel], backing: .buffered, defer: false, screen: screen)
+        panel.title = "Finder X · Workspace benchmark (temporary fixtures)"
+        panel.isFloatingPanel = true
+        panel.hidesOnDeactivate = false
+        panel.isReleasedWhenClosed = false
+        grid.view.frame = CGRect(x: 0, y: 0, width: width, height: height)
+        panel.contentViewController = grid
+        panel.orderFrontRegardless()
+        grid.view.layoutSubtreeIfNeeded()
+        grid.setLayout(.four)
+        defer { grid.setTabActive(false); panel.orderOut(nil); panel.close() }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.45))
+        // Verify the same actual view instances stay mounted; NSSplitView owns only divider geometry.
+        let hosts = try grid.panes.map { try XCTUnwrap($0.view.superview) }
+        let slots = try XCTUnwrap(grid.view.subviews.compactMap { $0 as? NSSplitView }.first)
+        let top = try XCTUnwrap(slots.arrangedSubviews.first as? NSSplitView)
+        let canvas = try XCTUnwrap(hosts[0].superview)
+        func visibleHosts() -> [NSView] { hosts.filter { !$0.isHidden } }
+        func assertLayout() {
+            XCTAssertEqual(visibleHosts().count, grid.focusedPaneIndex == nil ? grid.layout.rawValue : 1)
+            for host in visibleHosts() {
+                XCTAssertGreaterThan(host.frame.width, 10)
+                XCTAssertGreaterThan(host.frame.height, 10)
+                XCTAssertEqual(host.subviews.first?.frame.size, host.bounds.size)
+            }
+            for (idx, pane) in grid.panes.enumerated() { XCTAssertTrue(pane.view.superview === hosts[idx]) }
+            XCTAssertFalse(grid.view.subviews.contains { $0 is MotionTransitionShieldView })
+        }
+        assertLayout()
+        let fullWidth = canvas.bounds.width
+        let original = hosts[0].frame
+        top.setPosition(fullWidth * 0.4, ofDividerAt: 0)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        let custom = hosts[0].frame
+        XCTAssertNotEqual(original.width, custom.width)
+        let dividerPoint = canvas.convert(CGPoint(x: custom.maxX + top.dividerThickness / 2, y: custom.midY), to: grid.view.superview)
+        XCTAssertTrue(grid.view.hitTest(dividerPoint) === top, "Pane canvas must pass native divider input through")
+        grid.toggleFocusMaximize(paneIndex: 3)
+        XCTAssertTrue(grid.view.subviews.contains { $0 is MotionTransitionShieldView })
+        XCTAssertNotNil(hosts[3].layer?.animation(forKey: "fx.paneBounds"))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.06))
+        let incoming = try XCTUnwrap(hosts[3].layer?.presentation())
+        let midway = incoming.bounds.size
+        XCTAssertGreaterThan(midway.width, 10)
+        grid.toggleFocusMaximize(paneIndex: 3)
+        let reverse = try XCTUnwrap(hosts[3].layer?.animation(forKey: "fx.paneBounds") as? CABasicAnimation)
+        let reverseStart = try XCTUnwrap(reverse.fromValue as? NSValue).rectValue.size
+        XCTAssertEqual(reverseStart.width, midway.width, accuracy: 24)
+        XCTAssertEqual(reverseStart.height, midway.height, accuracy: 24)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+        assertLayout()
+        XCTAssertEqual(hosts[0].frame.width, custom.width, accuracy: 2)
+        // Repeat in one turn before Core Animation has presented the first transaction.
+        let settledSize = hosts[3].frame.size
+        grid.toggleFocusMaximize(paneIndex: 3)
+        grid.toggleFocusMaximize(paneIndex: 3)
+        let immediate = try XCTUnwrap(hosts[3].layer?.animation(forKey: "fx.paneBounds") as? CABasicAnimation)
+        let immediateStart = try XCTUnwrap(immediate.fromValue as? NSValue).rectValue.size
+        XCTAssertEqual(immediateStart.width, settledSize.width, accuracy: 24)
+        XCTAssertEqual(immediateStart.height, settledSize.height, accuracy: 24)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+        assertLayout()
+        grid.setLayout(.one)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+        assertLayout()
+        grid.setLayout(.four)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+        assertLayout()
+        let levels = Array(Set([min(60,screen.maximumFramesPerSecond), screen.maximumFramesPerSecond])).sorted()
+        // Compare idle vs actual transitions under the same workload and screen. A long wall
+        // interval overlapping synchronous setup is distinct from a long display timestamp
+        // interval while no setup is happening; neither alone proves a GPU bottleneck.
+        func measure(rate: Int, name: String, action: ((Int) -> Void)? = nil) throws {
+            let meter = MotionLabFrameMeter()
+            var result: MotionLabFrameReport?
+            var samples: [(wall: Double, display: Double, target: Double)] = []
+            var setup: [(start: Double, end: Double)] = []
+            var step = 0
+            let timer = Timer(timeInterval: 0.52, repeats: true) { _ in
+                MainActor.assumeIsolated {
+                    guard let action else { return }
+                    let before = CACurrentMediaTime()
+                    action(step)
+                    step += 1
+                    setup.append((before, CACurrentMediaTime()))
+                }
+            }
+            guard meter.start(view: grid.view, requestedFPS: rate, seconds: 3.5, onSample: { wall, display, target in
+                samples.append((wall,display,target))
+            }, completion: { result = $0 }) else { throw XCTSkip("Display link unavailable") }
+            RunLoop.main.add(timer, forMode: .common)
+            let deadline = Date().addingTimeInterval(5)
+            while result == nil, Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+            timer.invalidate()
+            meter.stop()
+            let report = try XCTUnwrap(result)
+            let resources = try XCTUnwrap(report.resources)
+            print(String(format:"FinderX fixture resources %@ %dHz: CPU %.1f%% of one core, footprint start %.1f MiB, sampled peak %.1f MiB, end %.1f MiB, RSS %.1f MiB",name,rate,resources.cpuPercent,resources.initialFootprintMiB,resources.peakFootprintMiB,resources.finalFootprintMiB,resources.finalRSSMiB))
+            XCTAssertGreaterThan(report.frames, 1)
+            let threshold = 1.5 / Double(rate)
+            var lateSetup = 0, lateDuringAnimation = 0, lateOutsideAnimation = 0, lateDisplay = 0
+            for (a,b) in zip(samples,samples.dropFirst()) {
+                if b.display-a.display > threshold { lateDisplay += 1 }
+                guard b.wall-a.wall > threshold else { continue }
+                if setup.contains(where: { $0.start < b.wall && $0.end > a.wall }) { lateSetup += 1 }
+                else if setup.contains(where: { $0.end < b.wall && $0.end+0.28 > a.wall }) { lateDuringAnimation += 1 }
+                else { lateOutsideAnimation += 1 }
+            }
+            let maxSetup = setup.map { ($0.end-$0.start)*1000 }.max() ?? 0
+            print(String(format:"FinderX motion %@ target %d Hz: %.2f fps P95 %.2fms max %.2fms | setup max %.2fms | late intervals setup=%d animate=%d outside=%d display=%d (%d samples)",
+                         name,rate,report.fps,report.p95Milliseconds,report.maxMilliseconds,maxSetup,
+                         lateSetup,lateDuringAnimation,lateOutsideAnimation,lateDisplay,report.frames))
+        }
+        for rate in levels {
+            try measure(rate: rate,name: "idle")
+            try measure(rate: rate,name: "layout-focus") { step in
+                switch step % 4 {
+                case 0: grid.setLayout(.two)
+                case 1: grid.setLayout(.four)
+                case 2: grid.toggleFocusMaximize(paneIndex: 0)
+                default: grid.toggleFocusMaximize(paneIndex: 0)
+                }
+            }
+            if let focused = grid.focusedPaneIndex { grid.toggleFocusMaximize(paneIndex: focused) }
+            grid.setLayout(.four)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.35))
+        }
+        if let rate = levels.last {
+            grid.setActivePane(index: 0, focus: false)
+            try measure(rate: rate,name: "directory-and-view") { step in
+                switch step % 4 {
+                case 0: grid.activePane.navigate(to: URL(fileURLWithPath: paths[1]))
+                case 1: grid.activePane.setBrowsingMode(.thumbnails)
+                case 2: grid.activePane.navigate(to: URL(fileURLWithPath: paths[0]))
+                default: grid.activePane.setBrowsingMode(.list)
+                }
+            }
+        }
+    }
+}

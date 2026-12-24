@@ -421,7 +421,7 @@ enum FileTransfer {
         }
     }
 
-    private static func copy(
+    static func copy(
         _ source: URL, to destination: URL, control: FileOperationCancellation, verifySource: Bool = false,
         progress: @escaping (String, Int64, Int64?) -> Void
     ) throws {

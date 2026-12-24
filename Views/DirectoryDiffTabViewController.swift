@@ -11,7 +11,7 @@ final class DirectoryDiffTabViewController: NSViewController, NSTableViewDataSou
     var onRevealInFinderX: ((URL, [URL]) -> Void)?
     var openWorkspaceDirectoriesProvider: (() -> [URL])?
 
-    private enum FilterMode: Int, CaseIterable {
+    private enum FilterMode: Int, CaseIterable, Sendable {
         case allDiffs = 0
         case leftOnly = 1
         case rightOnly = 2
@@ -72,8 +72,21 @@ final class DirectoryDiffTabViewController: NSViewController, NSTableViewDataSou
     private var summary: DirectoryDiffSummary?
     private var filteredEntries: [DirectoryDiffEntry] = []
     private var scanTask: Task<Void, Never>?
+    private var scanGeneration = 0
+    private var hasCompleteSummary = false
+    private var presentationActive = true
+    private var latestProgress: DirectoryDiffProgress?
+    private var filterTask: Task<Void, Never>?
+    private var filterGeneration = 0
+
+    // Provisional rows are informative only; writing/mirroring requires a completed
+    // comparison of both trees, not a left-only or partial progress snapshot.
+    private var canWriteDiff: Bool { hasCompleteSummary && !isScanning && !isSyncing }
+
     private var isScanning = false
     private var isSyncing = false
+    private var syncTask: Task<Void, Never>?
+    private var syncGeneration = 0
 
     private static var byteFormatter: ByteCountFormatter { DisplayFormatters.fileByteFormatter }
     private static var dateFormatter: DateFormatter { DisplayFormatters.shortDateTimeFormatter }
@@ -89,6 +102,8 @@ final class DirectoryDiffTabViewController: NSViewController, NSTableViewDataSou
 
     deinit {
         scanTask?.cancel()
+        syncTask?.cancel()
+        filterTask?.cancel()
         NotificationCenter.default.removeObserver(self)
     }
 
@@ -105,7 +120,7 @@ final class DirectoryDiffTabViewController: NSViewController, NSTableViewDataSou
         updateSyncModeHint()
         enterIdleState(message: nil)
         NotificationCenter.default.addObserver(
-            self, selector: #selector(settingsDidChange), name: .appSettingsDidChange, object: nil
+            self, selector: #selector(settingsDidChange(_:)), name: .appSettingsDidChange, object: nil
         )
     }
 
@@ -115,6 +130,7 @@ final class DirectoryDiffTabViewController: NSViewController, NSTableViewDataSou
     }
 
     func updateFolders(left: URL, right: URL) {
+        guard !isSyncing else { return }
         self.leftURL = left.standardizedFileURL
         self.rightURL = right.standardizedFileURL
         if isViewLoaded {
@@ -127,13 +143,21 @@ final class DirectoryDiffTabViewController: NSViewController, NSTableViewDataSou
 
     func stopComparison(silent: Bool = false) {
         let wasScanning = isScanning
+        if isSyncing {
+            syncTask?.cancel()
+            hasCompleteSummary = false
+        }
+        scanGeneration &+= 1
+        if wasScanning { hasCompleteSummary = false }
+        latestProgress = nil
         scanTask?.cancel()
         scanTask = nil
         isScanning = false
         if isViewLoaded {
             scanMotion.cancelScan()
             updateCompareButtonState()
-            syncExecuteButton.isEnabled = (summary?.totalDiffCount ?? 0) > 0 && !isSyncing
+            syncExecuteButton.isEnabled = canWriteDiff && (summary?.totalDiffCount ?? 0) > 0
+            if wasScanning { tableView.reloadData() }
             if !silent && wasScanning {
                 summaryLabel.textColor = .secondaryLabelColor
                 summaryLabel.stringValue = L("已停止对比，点击「开始对比」可重新扫描", "Comparison stopped — click Start Compare to rescan")
@@ -451,7 +475,12 @@ final class DirectoryDiffTabViewController: NSViewController, NSTableViewDataSou
     }
 
     private func updateCompareButtonState() {
-        if isScanning {
+        if isSyncing {
+            compareButton.title = L("取消同步", "Cancel Sync")
+            compareButton.setSymbol("stop.fill")
+            compareButton.tone = .subtle
+            compareButton.isEnabled = true
+        } else if isScanning {
             compareButton.title = L("停止对比", "Stop")
             compareButton.setSymbol("stop.fill")
             compareButton.tone = .subtle
@@ -470,6 +499,10 @@ final class DirectoryDiffTabViewController: NSViewController, NSTableViewDataSou
     }
 
     private func enterIdleState(message: String?) {
+        hasCompleteSummary = false
+        filterGeneration &+= 1
+        filterTask?.cancel()
+        filterTask = nil
         summary = nil
         filteredEntries = []
         tableView.reloadData()
@@ -491,14 +524,25 @@ final class DirectoryDiffTabViewController: NSViewController, NSTableViewDataSou
     // MARK: - Comparison & Real-Time Streaming
 
     func runComparison() {
+        guard !isSyncing else { return }
         scanTask?.cancel()
+        scanGeneration &+= 1
+        let generation = scanGeneration
+        hasCompleteSummary = false
         isScanning = true
-        scanMotion.beginScan(indeterminate: true)
-        updateCompareButtonState()
-        syncExecuteButton.isEnabled = false
-        emptyStateLabel.isHidden = true
-        summaryLabel.textColor = .secondaryLabelColor
-        summaryLabel.stringValue = L("正在扫描左侧目录…", "Scanning left folder…")
+        latestProgress = nil
+        filterGeneration &+= 1
+        filterTask?.cancel()
+        filterTask = nil
+        if presentationActive {
+            tableView.reloadData() // disable old row write affordances immediately
+            scanMotion.beginScan(indeterminate: true)
+            updateCompareButtonState()
+            syncExecuteButton.isEnabled = false
+            emptyStateLabel.isHidden = true
+            summaryLabel.textColor = .secondaryLabelColor
+            summaryLabel.stringValue = L("正在扫描左侧目录…", "Scanning left folder…")
+        }
 
         let l = leftURL
         let r = rightURL
@@ -506,7 +550,7 @@ final class DirectoryDiffTabViewController: NSViewController, NSTableViewDataSou
         let onProgress: @Sendable (DirectoryDiffProgress) -> Void = { [weak self] progress in
             guard let self else { return }
             Task { @MainActor in
-                guard self.isScanning else { return }
+                guard self.isScanning, self.scanGeneration == generation else { return }
                 self.handleLiveProgress(progress)
             }
         }
@@ -515,32 +559,75 @@ final class DirectoryDiffTabViewController: NSViewController, NSTableViewDataSou
             let result = await DirectoryDiffService.compare(leftRoot: l, rightRoot: r, options: opts) { progress in
                 onProgress(progress)
             }
-            guard !Task.isCancelled, let self else { return }
+            guard !Task.isCancelled, let self, self.scanGeneration == generation else { return }
+            self.scanTask = nil
             self.isScanning = false
+            self.hasCompleteSummary = result.canSynchronize
             self.summary = result
-            self.scanMotion.finishScan()
-            self.updateCompareButtonState()
-            self.syncExecuteButton.isEnabled = result.totalDiffCount > 0 && !self.isSyncing
-
-            let ms = String(format: "%.2fs", result.elapsedSeconds)
-            if result.totalDiffCount == 0 {
-                self.summaryLabel.stringValue = L(
-                    "两个目录完全一致（共 \(result.sameCount) 项 · \(ms)）",
-                    "Directories are identical (\(result.sameCount) items · \(ms))"
-                )
-                self.summaryLabel.textColor = .systemGreen
-            } else {
-                self.summaryLabel.stringValue = L(
-                    "共 \(result.totalDiffCount) 处差异：仅左侧 \(result.leftOnlyCount) · 仅右侧 \(result.rightOnlyCount) · 不同/较新 \(result.differentCount) · 一致 \(result.sameCount)（\(ms)）",
-                    "\(result.totalDiffCount) diffs: Left only \(result.leftOnlyCount) · Right only \(result.rightOnlyCount) · Changed \(result.differentCount) · Identical \(result.sameCount) (\(ms))"
-                )
-                self.summaryLabel.textColor = .secondaryLabelColor
-            }
-            self.applyFilterAndReload()
+            self.latestProgress = nil
+            if self.presentationActive { self.presentCompletedSummary(result, animate: true) }
         }
     }
 
+    /// Hidden/minimized tabs keep their intentional scan/sync worker, but no longer
+    /// redraw tables or run progress animations until presentation resumes.
+    func setPresentationActive(_ active: Bool) {
+        guard presentationActive != active else { return }
+        presentationActive = active
+        guard isViewLoaded else { return }
+        if !active {
+            filterGeneration &+= 1
+            filterTask?.cancel()
+            filterTask = nil
+            scanMotion.cancelScan()
+            return
+        }
+        updateCompareButtonState()
+        syncExecuteButton.isEnabled = canWriteDiff && (summary?.totalDiffCount ?? 0) > 0
+        if isScanning {
+            scanMotion.beginScan(indeterminate: true)
+            if let latestProgress { handleLiveProgress(latestProgress) }
+            else {
+                summaryLabel.stringValue = L("正在扫描目录…", "Scanning folders…")
+                tableView.reloadData()
+            }
+        } else if isSyncing {
+            scanMotion.beginScan(indeterminate: true)
+        } else if hasCompleteSummary, let summary {
+            presentCompletedSummary(summary, animate: false)
+        } else {
+            applyFilterAndReload(preserveScroll: true)
+        }
+    }
+
+    private func presentCompletedSummary(_ result: DirectoryDiffSummary, animate: Bool) {
+        if animate { scanMotion.finishScan() } else { scanMotion.cancelScan() }
+        updateCompareButtonState()
+        syncExecuteButton.isEnabled = canWriteDiff && result.totalDiffCount > 0
+        let ms = String(format: "%.2fs", result.elapsedSeconds)
+        if !result.canSynchronize {
+            summaryLabel.stringValue = L("扫描不完整、根目录重叠或已变化，已禁止同步。请重新对比。", "Incomplete comparison, overlapping or changed roots; sync blocked. Compare again.")
+            summaryLabel.textColor = .systemOrange
+        } else if result.totalDiffCount == 0 {
+            summaryLabel.stringValue = L(
+                "两个目录完全一致（共 \(result.sameCount) 项 · \(ms)）",
+                "Directories are identical (\(result.sameCount) items · \(ms))"
+            )
+            summaryLabel.textColor = .systemGreen
+        } else {
+            summaryLabel.stringValue = L(
+                "共 \(result.totalDiffCount) 处差异：仅左侧 \(result.leftOnlyCount) · 仅右侧 \(result.rightOnlyCount) · 不同/较新 \(result.differentCount) · 一致 \(result.sameCount)（\(ms)）",
+                "\(result.totalDiffCount) diffs: Left only \(result.leftOnlyCount) · Right only \(result.rightOnlyCount) · Changed \(result.differentCount) · Identical \(result.sameCount) (\(ms))"
+            )
+            summaryLabel.textColor = .secondaryLabelColor
+        }
+        applyFilterAndReload()
+    }
+
     private func handleLiveProgress(_ progress: DirectoryDiffProgress) {
+        latestProgress = progress
+        if let partial = progress.partialSummary { summary = partial }
+        guard presentationActive else { return }
         let tail = progress.currentPath.map { " · \($0)" } ?? ""
         switch progress.phase {
         case .scanningLeft:
@@ -565,42 +652,68 @@ final class DirectoryDiffTabViewController: NSViewController, NSTableViewDataSou
                 "Comparing items (\(progress.comparedCount) / \(progress.totalToCompare))\(tail)"
             )
         }
-        if let partial = progress.partialSummary {
-            self.summary = partial
-            self.applyFilterAndReload(preserveScroll: true)
-        }
+        if progress.partialSummary != nil { applyFilterAndReload(preserveScroll: true) }
     }
 
     private func applyFilterAndReload(preserveScroll: Bool = false) {
+        guard presentationActive else { return }
+        filterGeneration &+= 1
+        let generation = filterGeneration
+        filterTask?.cancel()
+        filterTask = nil
         guard let summary else {
             filteredEntries = []
             tableView.reloadData()
             return
         }
-
-        let prevScrollOrigin = scrollView.contentView.bounds.origin
+        let mode = filterMode
         let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        filteredEntries = summary.entries.filter { entry in
-            switch filterMode {
-            case .allDiffs:
-                guard entry.status.isDifference else { return false }
-            case .leftOnly:
-                guard entry.status == .leftOnly else { return false }
-            case .rightOnly:
-                guard entry.status == .rightOnly else { return false }
-            case .modified:
-                guard entry.status == .leftNewer || entry.status == .rightNewer || entry.status == .different else { return false }
-            case .allIncludingSame:
-                break
+        let filter: @Sendable () -> [DirectoryDiffEntry] = {
+            var output: [DirectoryDiffEntry] = []
+            for entry in summary.entries {
+                if Task.isCancelled { return [] }
+                switch mode {
+                case .allDiffs:
+                    guard entry.status.isDifference else { continue }
+                case .leftOnly:
+                    guard entry.status == .leftOnly else { continue }
+                case .rightOnly:
+                    guard entry.status == .rightOnly else { continue }
+                case .modified:
+                    guard entry.status == .leftNewer || entry.status == .rightNewer || entry.status == .different else { continue }
+                case .allIncludingSame:
+                    break
+                }
+                if !query.isEmpty && !entry.relativePath.lowercased().contains(query) { continue }
+                output.append(entry)
             }
-            if !query.isEmpty {
-                return entry.relativePath.lowercased().contains(query)
-            }
-            return true
+            return output
         }
 
-        emptyStateLabel.isHidden = !filteredEntries.isEmpty || isScanning
-        if filteredEntries.isEmpty && !isScanning {
+        if summary.entries.count > 2000 {
+            // Large completed scans filter off-main. Cancelling a previous request
+            // stops the worker, and a generation prevents late result publication.
+            let worker = Task.detached(priority: .userInitiated, operation: filter)
+            filterTask = Task { [weak self] in
+                let entries = await withTaskCancellationHandler(operation: {
+                    await worker.value
+                }, onCancel: { worker.cancel() })
+                guard !Task.isCancelled, let self, self.filterGeneration == generation else { return }
+                self.filterTask = nil
+                self.installFilteredEntries(entries, summary: summary, preserveScroll: preserveScroll)
+            }
+        } else {
+            installFilteredEntries(filter(), summary: summary, preserveScroll: preserveScroll)
+        }
+    }
+
+    private func installFilteredEntries(_ entries: [DirectoryDiffEntry], summary: DirectoryDiffSummary, preserveScroll: Bool) {
+        let prevScrollOrigin = scrollView.contentView.bounds.origin
+        let selectedPath = filteredEntries.indices.contains(tableView.selectedRow)
+            ? filteredEntries[tableView.selectedRow].relativePath : nil
+        filteredEntries = entries
+        emptyStateLabel.isHidden = !entries.isEmpty || isScanning
+        if entries.isEmpty && !isScanning {
             if summary.totalDiffCount == 0 && filterMode != .allIncludingSame {
                 emptyStateLabel.stringValue = L("两个目录没有任何差异，已完全一致", "No differences found — folders are identical")
             } else {
@@ -608,18 +721,26 @@ final class DirectoryDiffTabViewController: NSViewController, NSTableViewDataSou
             }
         }
         tableView.reloadData()
+        if let selectedPath, let row = entries.firstIndex(where: { $0.relativePath == selectedPath }) {
+            tableView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+        } else {
+            tableView.deselectAll(nil)
+            pathFooter.setURL(nil)
+        }
         if preserveScroll {
             scrollView.contentView.scroll(to: prevScrollOrigin)
             scrollView.reflectScrolledClipView(scrollView.contentView)
-        } else {
-            pathFooter.setURL(nil)
         }
     }
 
     // MARK: - Actions
 
     @objc private func compareAction() {
-        if isScanning {
+        if isSyncing {
+            syncTask?.cancel()
+            compareButton.isEnabled = false
+            summaryLabel.stringValue = L("正在取消同步…", "Cancelling sync…")
+        } else if isScanning {
             stopComparison()
         } else {
             runComparison()
@@ -627,6 +748,7 @@ final class DirectoryDiffTabViewController: NSViewController, NSTableViewDataSou
     }
 
     private func setLeftFolder(_ url: URL) {
+        guard !isSyncing else { return }
         let target = url.standardizedFileURL
         guard target != leftURL else { return }
         leftURL = target
@@ -637,6 +759,7 @@ final class DirectoryDiffTabViewController: NSViewController, NSTableViewDataSou
     }
 
     private func setRightFolder(_ url: URL) {
+        guard !isSyncing else { return }
         let target = url.standardizedFileURL
         guard target != rightURL else { return }
         rightURL = target
@@ -757,19 +880,25 @@ final class DirectoryDiffTabViewController: NSViewController, NSTableViewDataSou
     }
 
     @objc private func previewAndSyncAction() {
-        guard let summary, !isSyncing else { return }
+        guard canWriteDiff, let summary else { return }
+        let generation = scanGeneration
         let mode = DirectorySyncMode(rawValue: syncModePopup.indexOfSelectedItem) ?? .leftToRightUpdate
         let plan = DirectoryDiffService.buildSyncPlan(
             entries: summary.entries,
             leftRoot: leftURL,
             rightRoot: rightURL,
-            mode: mode
+            mode: mode,
+            leftSnapshot: summary.leftRootSnapshot,
+            rightSnapshot: summary.rightRootSnapshot
         )
 
         let alert = NSAlert()
         if plan.operations.isEmpty {
-            alert.alertStyle = plan.skippedConflictCount > 0 ? .warning : .informational
-            if plan.skippedConflictCount > 0 {
+            alert.alertStyle = (plan.skippedConflictCount + plan.skippedSafetyCount) > 0 ? .warning : .informational
+            if plan.skippedSafetyCount > 0 {
+                alert.messageText = L("部分项目已被安全保护", "Items Protected by Safety Checks")
+                alert.informativeText = L("目录或项目身份无法确认，已跳过 \(plan.skippedSafetyCount) 项。请重新对比后处理。", "Could not verify items; \(plan.skippedSafetyCount) skipped. Compare again.")
+            } else if plan.skippedConflictCount > 0 {
                 alert.messageText = L("存在 \(plan.skippedConflictCount) 项冲突需手动处理", "\(plan.skippedConflictCount) Conflict(s) Require Manual Review")
                 alert.informativeText = L(
                     "「\(mode.title)」无法自动判断修改时间相近但内容不同的 \(plan.skippedConflictCount) 个文件，请直接在列表中查看差异并手动选择同步方向。",
@@ -784,7 +913,7 @@ final class DirectoryDiffTabViewController: NSViewController, NSTableViewDataSou
             return
         }
 
-        alert.alertStyle = (plan.trashCount > 0 || plan.skippedConflictCount > 0) ? .warning : .informational
+        alert.alertStyle = (plan.trashCount > 0 || plan.skippedConflictCount > 0 || plan.skippedSafetyCount > 0) ? .warning : .informational
         alert.messageText = L("确认执行「\(mode.title)」？", "Confirm “\(mode.title)”?")
 
         var lines: [String] = []
@@ -803,6 +932,9 @@ final class DirectoryDiffTabViewController: NSViewController, NSTableViewDataSou
         if plan.skippedConflictCount > 0 {
             lines.append(L("• 跳过冲突项（需手动决定方向）：\(plan.skippedConflictCount) 项", "• Skipped conflicts (manual review): \(plan.skippedConflictCount) item(s)"))
         }
+        if plan.skippedSafetyCount > 0 {
+            lines.append(L("• 安全保护跳过：\(plan.skippedSafetyCount) 项", "• Protected items skipped: \(plan.skippedSafetyCount)"))
+        }
         let sizeStr = Self.byteFormatter.string(fromByteCount: plan.totalTransferBytes)
         lines.append(L("• 预计传输体积：\(sizeStr)", "• Estimated transfer: \(sizeStr)"))
 
@@ -811,7 +943,8 @@ final class DirectoryDiffTabViewController: NSViewController, NSTableViewDataSou
         alert.addButton(withTitle: L("取消", "Cancel"))
 
         let runSync: (NSApplication.ModalResponse) -> Void = { [weak self] resp in
-            guard resp == .alertFirstButtonReturn, let self else { return }
+            guard resp == .alertFirstButtonReturn, let self,
+                  self.canWriteDiff, self.scanGeneration == generation else { return }
             self.executeSync(plan)
         }
         if let win = view.window {
@@ -822,22 +955,29 @@ final class DirectoryDiffTabViewController: NSViewController, NSTableViewDataSou
     }
 
     private func executeSync(_ plan: SyncActionPlan) {
+        guard canWriteDiff else { return }
         isSyncing = true
+        syncGeneration &+= 1
+        let syncID = syncGeneration
+        tableView.reloadData()
         syncExecuteButton.isEnabled = false
-        compareButton.isEnabled = false
+        updateCompareButtonState()
         scanMotion.beginScan(indeterminate: true)
         summaryLabel.stringValue = L("正在同步 \(plan.operations.count) 项…", "Syncing \(plan.operations.count) item(s)…")
 
-        Task { [weak self] in
+        syncTask = Task { [weak self] in
             let res = await DirectoryDiffService.executeSyncPlan(plan)
-            guard let self else { return }
+            guard let self, self.syncGeneration == syncID else { return }
+            self.syncTask = nil
             self.isSyncing = false
-            self.runComparison()
-            if res.failedCount > 0 {
+            self.hasCompleteSummary = false
+            if self.view.window != nil { self.runComparison() }
+            if let window = self.view.window, (res.failedCount > 0 || res.cancelled || res.skippedSafetyCount > 0) {
                 AlertPresenter.showWarning(
-                    title: L("同步完成，但有 \(res.failedCount) 项失败", "Sync finished with \(res.failedCount) error(s)"),
-                    message: res.firstError ?? "",
-                    in: self.view.window
+                    title: res.cancelled ? L("同步已取消", "Sync Cancelled") : L("同步有未完成项目", "Sync Has Uncompleted Items"),
+                    message: L("成功：\(res.succeededCount) · 失败：\(res.failedCount) · 取消：\(res.cancelledCount) · 安全跳过：\(res.skippedSafetyCount)\n\(res.firstError ?? "")",
+                               "Succeeded: \(res.succeededCount) · Failed: \(res.failedCount) · Cancelled: \(res.cancelledCount) · Protected: \(res.skippedSafetyCount)\n\(res.firstError ?? "")"),
+                    in: window
                 )
             }
         }
@@ -876,14 +1016,42 @@ final class DirectoryDiffTabViewController: NSViewController, NSTableViewDataSou
     }
 
     private func copySingleEntry(_ entry: DirectoryDiffEntry, toRight: Bool) {
+        // A menu can outlive a scan or a path change. Use only an entry verified
+        // against the current completed summary, and serialize write operations.
+        guard canWriteDiff, let current = summary?.entries.first(where: {
+            $0.relativePath == entry.relativePath && $0.leftURL == entry.leftURL && $0.rightURL == entry.rightURL
+        }), current.status.isDifference, (toRight ? current.leftURL : current.rightURL) != nil else { return }
+        guard let snapshot = summary else { return }
         let lRoot = leftURL
         let rRoot = rightURL
-        Task { [weak self] in
+        isSyncing = true
+        syncGeneration &+= 1
+        let syncID = syncGeneration
+        syncExecuteButton.isEnabled = false
+        updateCompareButtonState()
+        tableView.reloadData()
+        syncTask = Task { [weak self] in
             do {
-                try await DirectoryDiffService.copySingleEntry(entry, toRight: toRight, leftRoot: lRoot, rightRoot: rRoot)
-                self?.runComparison()
+                try await DirectoryDiffService.copySingleEntry(current, toRight: toRight, leftRoot: lRoot, rightRoot: rRoot,
+                                                               comparedEntries: snapshot.entries, leftSnapshot: snapshot.leftRootSnapshot,
+                                                               rightSnapshot: snapshot.rightRootSnapshot)
+                guard let self, self.syncGeneration == syncID else { return }
+                self.syncTask = nil
+                self.isSyncing = false
+                self.hasCompleteSummary = false
+                if self.view.window != nil { self.runComparison() }
             } catch {
-                NSSound.beep()
+                guard let self, self.syncGeneration == syncID else { return }
+                self.syncTask = nil
+                self.isSyncing = false
+                self.hasCompleteSummary = false
+                self.updateCompareButtonState()
+                self.syncExecuteButton.isEnabled = false
+                self.tableView.reloadData()
+                if self.view.window != nil {
+                    AlertPresenter.showWarning(title: L("复制未完成，请重新对比", "Copy Uncompleted — Compare Again"),
+                                               message: error.localizedDescription, in: self.view.window)
+                }
             }
         }
     }
@@ -902,13 +1070,13 @@ final class DirectoryDiffTabViewController: NSViewController, NSTableViewDataSou
             menu.addItem(.separator())
         }
 
-        if entry.leftURL != nil {
+        if canWriteDiff, entry.status.isDifference, entry.leftURL != nil {
             let copyR = NSMenuItem(title: L("复制到右侧 (→)", "Copy to Right (→)"), action: #selector(ctxCopyRight(_:)), keyEquivalent: "")
             copyR.target = self
             copyR.representedObject = entry
             menu.addItem(copyR)
         }
-        if entry.rightURL != nil {
+        if canWriteDiff, entry.status.isDifference, entry.rightURL != nil {
             let copyL = NSMenuItem(title: L("复制到左侧 (←)", "Copy to Left (←)"), action: #selector(ctxCopyLeft(_:)), keyEquivalent: "")
             copyL.target = self
             copyL.representedObject = entry
@@ -957,7 +1125,8 @@ final class DirectoryDiffTabViewController: NSViewController, NSTableViewDataSou
         }
     }
 
-    @objc private func settingsDidChange() {
+    @objc private func settingsDidChange(_ note: Notification) {
+        guard note.affectsSettingsDomain(.appearance, .language, .typography, .fileBrowser) else { return }
         leftSideLabel.stringValue = L("左", "L")
         rightSideLabel.stringValue = L("右", "R")
         leftPickerButton.toolTip = L("选择文件夹或工作区已打开的目录", "Choose Folder or Open Workspace Folder")
@@ -1041,8 +1210,8 @@ final class DirectoryDiffTabViewController: NSViewController, NSTableViewDataSou
             cell.configure(
                 badgeText: entry.status.badgeText,
                 badgeColor: badgeColor(for: entry.status),
-                canCopyToRight: entry.leftURL != nil && entry.status != .same,
-                canCopyToLeft: entry.rightURL != nil && entry.status != .same,
+                canCopyToRight: canWriteDiff && entry.leftURL != nil && entry.status != .same,
+                canCopyToLeft: canWriteDiff && entry.rightURL != nil && entry.status != .same,
                 canDiff: !entry.isDirectory && entry.leftURL != nil && entry.rightURL != nil
             )
             return cell

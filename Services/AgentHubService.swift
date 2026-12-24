@@ -121,8 +121,10 @@ enum AgentHubService {
         let modTime: TimeInterval
         let fileSize: Int64
         let entries: [AgentPromptEntry]
+        let cost: Int
     }
 
+    private static let promptCacheByteBudget = 8 * 1024 * 1024
     private static let promptCacheLock = NSLock()
     private nonisolated(unsafe) static var promptFileCache: [String: CachedPromptFile] = [:]
 
@@ -144,8 +146,14 @@ enum AgentHubService {
     }
 
     private static func storeCachedPromptEntries(path: String, modTime: TimeInterval, fileSize: Int64, entries: [AgentPromptEntry]) {
+        let cost = entries.reduce(0) { $0 + $1.promptText.utf8.count + 256 }
+        guard cost <= promptCacheByteBudget, !Task.isCancelled else { return }
         promptCacheLock.lock()
-        promptFileCache[path] = CachedPromptFile(modTime: modTime, fileSize: fileSize, entries: entries)
+        let existingCost = promptFileCache[path]?.cost ?? 0
+        if promptFileCache.values.reduce(0, { $0 + $1.cost }) - existingCost + cost > promptCacheByteBudget {
+            promptFileCache.removeAll(keepingCapacity: false)
+        }
+        promptFileCache[path] = CachedPromptFile(modTime: modTime, fileSize: fileSize, entries: entries, cost: cost)
         promptCacheLock.unlock()
     }
 
@@ -164,10 +172,11 @@ enum AgentHubService {
             var all: [AgentPromptEntry] = []
             var activePaths: Set<String> = []
             for await part in group {
+                if Task.isCancelled { group.cancelAll(); continue }
                 all.append(contentsOf: part.entries)
                 activePaths.formUnion(part.activePaths)
             }
-            prunePromptCache(keeping: activePaths)
+            if !Task.isCancelled { prunePromptCache(keeping: activePaths) }
             return all.sorted { $0.timestamp > $1.timestamp }
         }
     }
@@ -196,7 +205,7 @@ enum AgentHubService {
         var results: [AgentPromptEntry] = []
 
         for file in files {
-            if results.count >= limit { break }
+            if Task.isCancelled || results.count >= limit { break }
             let fileURL = file.url
             let path = fileURL.path
             let modTime = file.modDate.timeIntervalSinceReferenceDate
@@ -295,7 +304,7 @@ enum AgentHubService {
         var results: [AgentPromptEntry] = []
 
         for file in files {
-            if results.count >= limit { break }
+            if Task.isCancelled || results.count >= limit { break }
             let fileURL = file.url
             let path = fileURL.path
             let modTime = file.modDate.timeIntervalSinceReferenceDate
@@ -361,7 +370,7 @@ enum AgentHubService {
         let activePaths = Set(files.map { $0.url.path })
         var results: [AgentPromptEntry] = []
         for file in files {
-            if results.count >= limit { break }
+            if Task.isCancelled || results.count >= limit { break }
             let fileURL = file.url
             let path = fileURL.path
             let modTime = file.modDate.timeIntervalSinceReferenceDate
@@ -408,6 +417,7 @@ enum AgentHubService {
         let activePaths = Set(files.map { $0.url.path })
         var results: [AgentPromptEntry] = []
         for file in files.prefix(limit) {
+            if Task.isCancelled { break }
             let fileURL = file.url
             let path = fileURL.path
             let modTime = file.modDate.timeIntervalSinceReferenceDate
@@ -475,13 +485,19 @@ enum AgentHubService {
         ]
     }
 
+    private static func cancellableScan<T: Sendable>(_ work: @escaping @Sendable () -> T) async -> T {
+        let task = Task.detached(priority: .utility, operation: work)
+        return await withTaskCancellationHandler(operation: { await task.value }, onCancel: { task.cancel() })
+    }
+
     static func scanSkills() async -> [AgentSkillItem] {
-        await Task.detached(priority: .userInitiated) {
+        await cancellableScan {
             let fm = FileManager.default
             let hubPrefix = hubSkillsURL.standardizedFileURL.path
             var items: [AgentSkillItem] = []
 
             for (product, rootURL) in skillDirectories() {
+                if Task.isCancelled { break }
                 guard let children = try? fm.contentsOfDirectory(
                     at: rootURL,
                     includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
@@ -489,6 +505,7 @@ enum AgentHubService {
                 ) else { continue }
 
                 for child in children.sorted(by: { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }) {
+                    if Task.isCancelled { break }
                     let symlinkDest = try? fm.destinationOfSymbolicLink(atPath: child.path)
                     let isSymlink = symlinkDest != nil
                     let resolvedURL = child.resolvingSymlinksInPath()
@@ -514,107 +531,107 @@ enum AgentHubService {
                 }
             }
             return items
-        }.value
-    }
-
-    /// Checks whether `linkURL` is a symlink resolving to `targetURL` (supports both absolute and relative targets).
-    private static func isSymlink(_ linkURL: URL, pointingTo targetURL: URL) -> Bool {
-        let fm = FileManager.default
-        guard let rawDest = try? fm.destinationOfSymbolicLink(atPath: linkURL.path) else { return false }
-        let resolvedDest = URL(fileURLWithPath: rawDest, relativeTo: linkURL.deletingLastPathComponent()).standardizedFileURL
-        return resolvedDest.path == targetURL.standardizedFileURL.path
-    }
-
-    /// Safely replaces an existing item at `url`: removes symlinks directly, or moves real files/directories to `<url>.bak`.
-    @discardableResult
-    private static func backupOrRemoveExisting(at url: URL) throws -> Bool {
-        let fm = FileManager.default
-        let isLink = (try? fm.destinationOfSymbolicLink(atPath: url.path)) != nil
-        guard isLink || fm.fileExists(atPath: url.path) else { return false }
-        if isLink {
-            try fm.removeItem(at: url)
-            return false
         }
-        let backup = url.appendingPathExtension("bak")
-        if fm.fileExists(atPath: backup.path) || (try? fm.destinationOfSymbolicLink(atPath: backup.path)) != nil {
-            try? fm.removeItem(at: backup)
-        }
-        try fm.moveItem(at: url, to: backup)
-        return true
     }
 
-    /// Moves/copies an agent's skill into `~/.agents/skills/<name>` and replaces the agent copy with a symlink.
+    private struct PlannedHubLink {
+        let url: URL
+        let expected: AgentHubEntryStamp?
+    }
+
+    private static func validatedSkillName(_ name: String) throws {
+        guard !name.isEmpty, name != ".", name != "..", !name.contains("/") else {
+            throw AgentHubMutationError(message: L("无效技能名称", "Invalid skill name"))
+        }
+    }
+
+    private static func backupSummary(_ tx: AgentHubMutation) -> String {
+        guard !tx.backups.isEmpty else { return "" }
+        let paths = tx.backups.map(\.path).joined(separator: " · ")
+        return L("。原对象保留在唯一备份：\(paths)", ". Originals preserved in unique backups: \(paths)")
+    }
+
+    private static func conflict(_ existing: URL, reference: URL) -> AgentHubMutationError {
+        AgentHubMutationError(message: L("同名内容冲突，未修改任何文件：\(existing.path) 与 \(reference.path)。请先手动合并或重命名。",
+                                          "Conflicting same-named content; no files changed: \(existing.path) and \(reference.path). Merge or rename first."))
+    }
+
+    private static func preflightLink(at url: URL, hub: URL, compareWith reference: URL?, directory: Bool, root: URL) throws -> PlannedHubLink? {
+        // Parent directories may themselves be symlinks into the hub.
+        if AgentHubMutation.canonicalEntryPath(url) == AgentHubMutation.canonicalEntryPath(hub) { return nil }
+        if AgentHubMutation.sameLink(url, target: hub) { return nil }
+        // Existing hub symlinks must not resolve into the object being replaced.
+        if try AgentHubMutation.stamp(hub) != nil {
+            let resolvedHub = try AgentHubMutation.resolveExisting(hub, directory: directory).standardizedFileURL.path
+            let canonicalDestination = AgentHubMutation.canonicalEntryPath(url)
+            guard resolvedHub != canonicalDestination, !resolvedHub.hasPrefix(canonicalDestination + "/") else {
+                throw AgentHubMutationError(message: L("统一中心实际指向将被替换的来源，不能建立循环软链：\(url.path)", "Hub resolves to the source being replaced; refusing a circular symlink: \(url.path)"))
+            }
+        }
+        try AgentHubMutation.assertDestination(url, under: root)
+        let expected = try AgentHubMutation.stamp(url)
+        if expected != nil, let reference {
+            let existing = try AgentHubMutation.resolveExisting(url, directory: directory)
+            try AgentHubMutation.assertDestination(existing, under: root)
+            guard try AgentHubMutation.equivalent(existing, reference) else { throw conflict(url, reference: hub) }
+        }
+        return PlannedHubLink(url: url, expected: expected)
+    }
+
+    /// The combined sync action preflights the selected source and every detected
+    /// installation before copying or replacing anything. A conflict in another
+    /// agent therefore cannot leave the selected skill half-unified.
     static func unifySkillToHub(_ skill: AgentSkillItem) throws -> String {
-        guard skill.product != .sharedHub else {
-            return L("该 Skill 已位于统一中心 ~/.agents/skills。", "Skill is already inside ~/.agents/skills.")
-        }
-        let fm = FileManager.default
-        try fm.createDirectory(at: hubSkillsURL, withIntermediateDirectories: true)
+        try synchronizeSkill(skillName: skill.name, selectedSource: skill.product == .sharedHub ? nil : skill.directoryURL, allAgents: false, home: homeURL)
+    }
 
-        let hubTarget = hubSkillsURL.appendingPathComponent(skill.name, isDirectory: true)
-        if isSymlink(skill.directoryURL, pointingTo: hubTarget) {
-            return L("「\(skill.name)」已软链到 ~/.agents/skills。", "“\(skill.name)” is already symlinked to ~/.agents/skills.")
-        }
+    static func unifyAndLinkSkillToInstalledAgents(_ skill: AgentSkillItem) throws -> String {
+        try synchronizeSkill(skillName: skill.name, selectedSource: skill.product == .sharedHub ? nil : skill.directoryURL, allAgents: true, home: homeURL)
+    }
 
-        let hubAlreadyExisted = fm.fileExists(atPath: hubTarget.path)
-        if !hubAlreadyExisted {
-            let resolvedSource = skill.directoryURL.resolvingSymlinksInPath()
-            try fm.copyItem(at: resolvedSource, to: hubTarget)
-            // Source was just copied into hub, so replacing original with symlink is lossless.
-            if fm.fileExists(atPath: skill.directoryURL.path) || (try? fm.destinationOfSymbolicLink(atPath: skill.directoryURL.path)) != nil {
-                try fm.removeItem(at: skill.directoryURL)
+    static func linkHubSkillToInstalledAgents(skillName: String) throws -> String {
+        try synchronizeSkill(skillName: skillName, selectedSource: nil, allAgents: true, home: homeURL)
+    }
+
+    static func synchronizeSkill(skillName: String, selectedSource: URL?, allAgents: Bool, home: URL) throws -> String {
+        try validatedSkillName(skillName)
+        let hub = home.appendingPathComponent(".agents/skills", isDirectory: true).appendingPathComponent(skillName, isDirectory: true)
+        try AgentHubMutation.assertDestination(hub, under: home)
+        let hubExists = try AgentHubMutation.stamp(hub) != nil
+        let source = try selectedSource.map { try AgentHubMutation.resolveExisting($0, directory: true) }
+        if let source { try AgentHubMutation.assertDestination(source, under: home) }
+        let reference: URL
+        if hubExists {
+            reference = try AgentHubMutation.resolveExisting(hub, directory: true)
+            try AgentHubMutation.assertDestination(reference, under: home)
+            if let source, !(try AgentHubMutation.equivalent(source, reference)) {
+                throw conflict(selectedSource ?? source, reference: hub)
             }
         } else {
-            // Hub already had a same-named skill: back up local directory to .bak instead of deleting it.
-            _ = try backupOrRemoveExisting(at: skill.directoryURL)
+            guard let source else { throw AgentHubMutationError(message: L("统一中心中未找到该技能", "Skill not found in hub")) }
+            reference = source
         }
-        try fm.createSymbolicLink(atPath: skill.directoryURL.path, withDestinationPath: hubTarget.path)
-        if hubAlreadyExisted && !skill.isSymlink {
-            return L("~/.agents/skills 已存在同名「\(skill.name)」，原目录已备份为 .bak 并建立软连接。",
-                     "Hub already contained “\(skill.name)”; backed up local copy to .bak and created symlink.")
-        }
-        return L("已将「\(skill.name)」归集至 ~/.agents/skills 并为 \(skill.product.shortBadge) 建立软连接。",
-                 "Unified “\(skill.name)” into ~/.agents/skills and symlinked for \(skill.product.shortBadge).")
-    }
-
-    /// Links a hub skill (`~/.agents/skills/<name>`) into all detected agent skill folders.
-    static func linkHubSkillToInstalledAgents(skillName: String) throws -> String {
-        let fm = FileManager.default
-        let hubTarget = hubSkillsURL.appendingPathComponent(skillName, isDirectory: true)
-        guard fm.fileExists(atPath: hubTarget.path) else {
-            throw NSError(domain: "AgentHub", code: 1, userInfo: [NSLocalizedDescriptionKey: L("~/.agents/skills 中未找到该技能", "Skill not found in ~/.agents/skills")])
-        }
-
-        let agentTargets: [(AgentProduct, URL, URL)] = [
-            (.claude, homeURL.appendingPathComponent(".claude"), homeURL.appendingPathComponent(".claude/skills")),
-            (.codex, homeURL.appendingPathComponent(".codex"), homeURL.appendingPathComponent(".codex/skills")),
-            (.cursor, homeURL.appendingPathComponent(".cursor"), homeURL.appendingPathComponent(".cursor/skills")),
-            (.gemini, homeURL.appendingPathComponent(".gemini"), homeURL.appendingPathComponent(".gemini/skills")),
-            (.antigravity, homeURL.appendingPathComponent(".gemini/antigravity"), homeURL.appendingPathComponent(".gemini/antigravity/skills"))
-        ]
-
-        var linkedNames: [String] = []
-        var backedUpAny = false
-        for (prod, rootDir, skillsDir) in agentTargets {
-            guard fm.fileExists(atPath: rootDir.path) else { continue }
-            try fm.createDirectory(at: skillsDir, withIntermediateDirectories: true)
-            let linkURL = skillsDir.appendingPathComponent(skillName)
-            if isSymlink(linkURL, pointingTo: hubTarget) {
-                continue
+        var destinations: [URL] = []
+        if let selectedSource { destinations.append(selectedSource) }
+        if allAgents {
+            let roots = [".claude", ".codex", ".cursor", ".gemini", ".gemini/antigravity"]
+            for path in roots {
+                let root = home.appendingPathComponent(path, isDirectory: true)
+                guard try AgentHubMutation.stamp(root) != nil else { continue }
+                _ = try AgentHubMutation.resolveExisting(root, directory: true)
+                destinations.append(root.appendingPathComponent("skills", isDirectory: true).appendingPathComponent(skillName))
             }
-            if try backupOrRemoveExisting(at: linkURL) {
-                backedUpAny = true
-            }
-            try fm.createSymbolicLink(atPath: linkURL.path, withDestinationPath: hubTarget.path)
-            linkedNames.append(prod.shortBadge)
         }
-
-        if linkedNames.isEmpty {
-            return L("所有已安装 Agent 均已软链到 ~/.agents/skills/\(skillName)。", "All installed agents are already linked to \(skillName).")
+        var seen: Set<String> = []
+        let links = try destinations.compactMap { url -> PlannedHubLink? in
+            guard seen.insert(AgentHubMutation.canonicalEntryPath(url)).inserted else { return nil }
+            return try preflightLink(at: url, hub: hub, compareWith: reference, directory: true, root: home)
         }
-        let backupNote = backedUpAny ? L("（同名本地目录已备份为 .bak）", " (existing local copies backed up to .bak)") : ""
-        return L("已将「\(skillName)」软链同步到：\(linkedNames.joined(separator: "、"))\(backupNote)。",
-                 "Symlinked “\(skillName)” to: \(linkedNames.joined(separator: ", "))\(backupNote).")
+        return try AgentHubMutation.transaction(root: home) { tx in
+            if !hubExists { try tx.installCopy(from: reference, at: hub) }
+            for link in links { try tx.installLink(at: link.url, target: hub, expected: link.expected) }
+            return L("「\(skillName)」统一中心已就绪，新增 \(links.count) 个软链", "Hub skill ‘\(skillName)’ ready; \(links.count) symlinks installed") + backupSummary(tx)
+        }
     }
 
     private static func parseSkillDescription(from skillMD: URL) -> String {
@@ -639,7 +656,7 @@ enum AgentHubService {
     // MARK: - 3. Instruction / Rule Files (CLAUDE.md / GEMINI.md / AGENTS.md)
 
     static func scanRuleFiles() async -> [AgentRuleFileItem] {
-        await Task.detached(priority: .userInitiated) {
+        await cancellableScan {
             let fm = FileManager.default
             let hubRulePath = hubAgentsRuleURL.standardizedFileURL.path
 
@@ -674,35 +691,37 @@ enum AgentHubService {
                     modifiedAt: mod
                 )
             }
-        }.value
+        }
     }
 
     static func symlinkRuleToHub(_ rule: AgentRuleFileItem) throws -> String {
-        guard rule.product != .sharedHub else {
-            return L("此文件本身即为统一指令源 ~/.agents/AGENTS.md。", "This file is already the hub ~/.agents/AGENTS.md.")
+        guard rule.product != .sharedHub else { return L("该文件已位于统一中心。", "Rule already resides in the hub.") }
+        let hub = hubAgentsRuleURL
+        try AgentHubMutation.assertDestination(hub, under: homeURL)
+        let hubExists = try AgentHubMutation.stamp(hub) != nil
+        let sourceExists = try AgentHubMutation.stamp(rule.fileURL) != nil
+        let source = sourceExists ? try AgentHubMutation.resolveExisting(rule.fileURL, directory: false) : nil
+        if let source { try AgentHubMutation.assertDestination(source, under: homeURL) }
+        let reference = hubExists ? try AgentHubMutation.resolveExisting(hub, directory: false) : source
+        if let reference { try AgentHubMutation.assertDestination(reference, under: homeURL) }
+        if let source, let reference, !(try AgentHubMutation.equivalent(source, reference)) {
+            throw conflict(rule.fileURL, reference: hub)
         }
-        let fm = FileManager.default
-        try fm.createDirectory(at: hubRootURL, withIntermediateDirectories: true)
-        try fm.createDirectory(at: rule.fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-
-        if !fm.fileExists(atPath: hubAgentsRuleURL.path) {
-            if rule.exists, let content = try? String(contentsOf: rule.fileURL, encoding: .utf8) {
-                try content.write(to: hubAgentsRuleURL, atomically: true, encoding: .utf8)
-            } else {
-                try "# Global AI Agent Instructions\n\n".write(to: hubAgentsRuleURL, atomically: true, encoding: .utf8)
+        let link = try preflightLink(at: rule.fileURL, hub: hub, compareWith: reference, directory: false, root: homeURL)
+        return try AgentHubMutation.transaction(root: homeURL) { tx in
+            if !hubExists {
+                if let source { try tx.installCopy(from: source, at: hub) }
+                else { try tx.installData(Data("# Global AI Agent Instructions\n\n".utf8), at: hub, expected: nil) }
             }
+            if let link { try tx.installLink(at: link.url, target: hub, expected: link.expected) }
+            return L("已统一 \(rule.fileName) 至 ~/.agents/AGENTS.md", "Unified \(rule.fileName) with ~/.agents/AGENTS.md") + backupSummary(tx)
         }
-
-        _ = try backupOrRemoveExisting(at: rule.fileURL)
-        try fm.createSymbolicLink(atPath: rule.fileURL.path, withDestinationPath: hubAgentsRuleURL.path)
-        return L("已将 \(rule.product.shortBadge) 的 \(rule.fileName) 软链到 ~/.agents/AGENTS.md（原文件已备份为 .bak）。",
-                 "Symlinked \(rule.product.shortBadge) \(rule.fileName) to ~/.agents/AGENTS.md (.bak backup created).")
     }
 
     // MARK: - 4. MCP Unified Management & ~/.agents/mcp.json Symlink
 
     static func scanMCPServers() async -> [AgentMCPServerItem] {
-        await Task.detached(priority: .userInitiated) {
+        await cancellableScan {
             let fm = FileManager.default
             let hubPath = hubMCPFileURL.standardizedFileURL.path
             var results: [AgentMCPServerItem] = []
@@ -717,6 +736,7 @@ enum AgentHubService {
             ]
 
             for (product, url) in jsonSources {
+                if Task.isCancelled { break }
                 let isLink = (try? fm.destinationOfSymbolicLink(atPath: url.path)) != nil
                 let resolved = url.resolvingSymlinksInPath()
                 let linkedToHub = isLink && resolved.standardizedFileURL.path == hubPath
@@ -750,7 +770,7 @@ enum AgentHubService {
             }
 
             return results
-        }.value
+        }
     }
 
     private static func parseCodexTomlMCP(text: String, configURL: URL) -> [AgentMCPServerItem] {
@@ -799,82 +819,106 @@ enum AgentHubService {
         return out
     }
 
-    /// Merges all discovered JSON `mcpServers` entries across agents into `~/.agents/mcp.json`.
+    /// Consolidating a hub never alters source files, and a standalone link is
+    /// published only after its full configuration has been validated and merged.
     static func consolidateMCPToHub() throws -> String {
-        let fm = FileManager.default
-        try fm.createDirectory(at: hubRootURL, withIntermediateDirectories: true)
-
-        var merged: [String: Any] = [:]
-        if let existingData = try? Data(contentsOf: hubMCPFileURL),
-           let root = try? JSONSerialization.jsonObject(with: existingData) as? [String: Any],
-           let existingServers = root["mcpServers"] as? [String: Any] {
-            merged = existingServers
-        }
-
-        let sources: [URL] = [
-            homeURL.appendingPathComponent(".claude.json"),
-            homeURL.appendingPathComponent(".claude/settings.json"),
-            homeURL.appendingPathComponent(".cursor/mcp.json"),
-            homeURL.appendingPathComponent(".gemini/settings.json"),
-            homeURL.appendingPathComponent(".gemini/antigravity/mcp_config.json")
-        ]
-
-        var addedCount = 0
-        for src in sources {
-            let resolved = src.resolvingSymlinksInPath()
-            guard let data = try? Data(contentsOf: resolved),
-                  let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let servers = root["mcpServers"] as? [String: Any] else { continue }
-            for (k, v) in servers {
-                if merged[k] == nil {
-                    merged[k] = v
-                    addedCount += 1
-                }
-            }
-        }
-
-        let outObj: [String: Any] = ["mcpServers": merged]
-        let outData = try JSONSerialization.data(withJSONObject: outObj, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
-        try outData.write(to: hubMCPFileURL, options: .atomic)
-        return L("已汇总共 \(merged.count) 个 MCP 服务到 ~/.agents/mcp.json（新增 \(addedCount) 个）。",
-                 "Consolidated \(merged.count) MCP servers into ~/.agents/mcp.json (\(addedCount) added).")
+        try synchronizeMCP(linkStandalone: false, home: homeURL)
     }
 
-    /// Symlinks standalone JSON MCP config files (Cursor / Antigravity) to `~/.agents/mcp.json` with `.bak` backup.
     static func symlinkStandaloneMCPConfigsToHub() throws -> String {
-        let fm = FileManager.default
-        if !fm.fileExists(atPath: hubMCPFileURL.path) {
-            _ = try consolidateMCPToHub()
+        try synchronizeMCP(linkStandalone: true, home: homeURL)
+    }
+
+    static func synchronizeMCP(linkStandalone: Bool, home: URL) throws -> String {
+        let hub = home.appendingPathComponent(".agents/mcp.json")
+        try AgentHubMutation.assertDestination(hub, under: home)
+        let hubStamp = try AgentHubMutation.stamp(hub)
+        if let hubStamp, !hubStamp.isRegular {
+            throw AgentHubMutationError(message: L("统一 MCP 配置不是普通文件，请先检查：\(hub.path)", "Hub MCP config is not a regular file; inspect it first: \(hub.path)"))
         }
-
-        let targets: [(String, URL, URL)] = [
-            ("Cursor", homeURL.appendingPathComponent(".cursor"), homeURL.appendingPathComponent(".cursor/mcp.json")),
-            ("Antigravity", homeURL.appendingPathComponent(".gemini/antigravity"), homeURL.appendingPathComponent(".gemini/antigravity/mcp_config.json"))
-        ]
-
-        var linked: [String] = []
-        for (label, parentDir, fileURL) in targets {
-            guard fm.fileExists(atPath: parentDir.path) else { continue }
-            if isSymlink(fileURL, pointingTo: hubMCPFileURL) {
-                continue
+        let hubSource = try hubStamp.map { _ in AgentHubMCPMergePlan.Source(url: hub, data: try Data(contentsOf: hub), mergeRootExtras: false) }
+        let standalone = [home.appendingPathComponent(".cursor/mcp.json"),
+                          home.appendingPathComponent(".gemini/antigravity/mcp_config.json")]
+        let all = [home.appendingPathComponent(".claude.json"), home.appendingPathComponent(".claude/settings.json"),
+                   home.appendingPathComponent(".gemini/settings.json")] + standalone
+        let standalonePaths = Set(standalone.map(\.path))
+        var sources: [AgentHubMCPMergePlan.Source] = []
+        var observed: [(URL, AgentHubEntryStamp)] = []
+        for file in all {
+            guard let stamp = try AgentHubMutation.stamp(file) else { continue }
+            let resolved = try AgentHubMutation.resolveExisting(file, directory: false)
+            if resolved.standardizedFileURL.path == hub.standardizedFileURL.path { continue }
+            try AgentHubMutation.assertDestination(resolved, under: home)
+            guard let resolvedStamp = try AgentHubMutation.stamp(resolved) else { throw AgentHubMutationError(message: "Source disappeared: \(file.path)") }
+            let data = try Data(contentsOf: resolved)
+            guard try AgentHubMutation.stamp(file) == stamp, try AgentHubMutation.stamp(resolved) == resolvedStamp else {
+                throw AgentHubMutationError(message: L("MCP 文件读取时已变化，请刷新：\(file.path)", "MCP file changed while reading: \(file.path)"))
             }
-            _ = try backupOrRemoveExisting(at: fileURL)
-            try fm.createSymbolicLink(atPath: fileURL.path, withDestinationPath: hubMCPFileURL.path)
-            linked.append(label)
+            sources.append(.init(url: file, data: data, mergeRootExtras: linkStandalone && standalonePaths.contains(file.path)))
+            observed.append((file, stamp))
+            observed.append((resolved, resolvedStamp))
         }
+        let plan = try AgentHubMCPMergePlan.build(hub: hubSource, sources: sources)
+        let links: [PlannedHubLink] = try linkStandalone ? standalone.compactMap { file in
+            let parent = file.deletingLastPathComponent()
+            guard try AgentHubMutation.stamp(parent) != nil else { return nil }
+            _ = try AgentHubMutation.resolveExisting(parent, directory: true)
+            let link = try preflightLink(at: file, hub: hub, compareWith: nil, directory: false, root: home)
+            if let expected = link?.expected, !observed.contains(where: { $0.0 == file && $0.1 == expected }) {
+                throw AgentHubMutationError(message: L("独立 MCP 配置在合并预检后出现或变化，请重试：\(file.path)", "Standalone MCP appeared or changed after merge preflight: \(file.path)"))
+            }
+            return link
+        } : []
+        return try AgentHubMutation.transaction(root: home) { tx in
+            guard try AgentHubMutation.stamp(hub) == hubStamp else {
+                throw AgentHubMutationError(message: L("统一 MCP 已变化，请刷新重试", "Hub MCP changed; refresh and retry"))
+            }
+            for (url, stamp) in observed {
+                guard try AgentHubMutation.stamp(url) == stamp else {
+                    throw AgentHubMutationError(message: L("MCP 来源已变化，请重试：\(url.path)", "MCP source changed; retry: \(url.path)"))
+                }
+            }
+            if hubStamp == nil || plan.changed { try tx.installData(try plan.encoded, at: hub, expected: hubStamp) }
+            for link in links { try tx.installLink(at: link.url, target: hub, expected: link.expected) }
+            return L("统一 MCP：\(plan.serverCount) 个服务（新增 \(plan.addedCount)），新增 \(links.count) 个软链",
+                     "Unified MCP: \(plan.serverCount) servers (\(plan.addedCount) added), \(links.count) new symlinks") + backupSummary(tx)
+        }
+    }
 
-        if linked.isEmpty {
-            return L("Cursor / Antigravity 的独立 MCP 配置均已软链到 ~/.agents/mcp.json。",
-                     "Standalone Cursor / Antigravity MCP configs are already linked to ~/.agents/mcp.json.")
+    /// Snapshot the actual editable target, resolving a supported link only to a
+    /// regular file inside the user's home. Explicit saves alone create backups.
+    static func editableTarget(_ url: URL, home: URL = AgentHubService.homeURL) throws -> (URL, AgentHubEntryStamp?) {
+        let resolved: URL
+        if try AgentHubMutation.stamp(url) != nil { resolved = try AgentHubMutation.resolveExisting(url, directory: false) }
+        else { resolved = url }
+        try AgentHubMutation.assertDestination(resolved, under: home)
+        return (resolved, try AgentHubMutation.stamp(resolved))
+    }
+
+    static func saveEditableText(at url: URL, text: String, renderedText: String,
+                                 expected: AgentHubEntryStamp?, validateMCP: Bool, home: URL = AgentHubService.homeURL) throws -> String {
+        let (target, current) = try editableTarget(url, home: home)
+        guard current == expected else {
+            throw AgentHubMutationError(message: L("文件已被外部修改，请重新打开后再保存：\(url.path)", "File changed externally. Reopen before saving: \(url.path)"))
         }
-        return L("已将 \(linked.joined(separator: "、")) 的 MCP 配置软链到 ~/.agents/mcp.json（原配置已备份 .bak）。",
-                 "Symlinked \(linked.joined(separator: ", ")) MCP config to ~/.agents/mcp.json (.bak created).")
+        if current != nil {
+            guard try String(contentsOf: target, encoding: .utf8) == renderedText else {
+                throw AgentHubMutationError(message: L("文件内容已变化，请重新打开后再保存：\(url.path)", "File contents changed. Reopen before saving: \(url.path)"))
+            }
+            if text == renderedText { return L("内容未变化，无需保存", "No changes to save") }
+        }
+        let data = Data(text.utf8)
+        if validateMCP { _ = try AgentHubMCPMergePlan.parse(data, at: target) }
+        return try AgentHubMutation.transaction(root: home) { tx in
+            try tx.installData(data, at: target, expected: expected)
+            return L("已保存 \(url.lastPathComponent)", "Saved \(url.lastPathComponent)") + backupSummary(tx)
+        }
     }
 
     // MARK: - 5. Agent Artifacts Explorer
 
     static func scanArtifacts(maxCount: Int = 200) async -> [AgentArtifactItem] {
-        await Task.detached(priority: .userInitiated) {
+        await cancellableScan {
             let roots: [(AgentProduct, URL)] = [
                 (.antigravity, homeURL.appendingPathComponent(".gemini/antigravity/brain", isDirectory: true)),
                 (.claude, homeURL.appendingPathComponent(".claude/plans", isDirectory: true)),
@@ -888,6 +932,7 @@ enum AgentHubService {
             var items: [AgentArtifactItem] = []
 
             for (product, root) in roots {
+                if Task.isCancelled { break }
                 guard fm.fileExists(atPath: root.path),
                       let enumerator = fm.enumerator(
                         at: root,
@@ -895,7 +940,7 @@ enum AgentHubService {
                         options: [.skipsHiddenFiles]
                       ) else { continue }
 
-                while let url = enumerator.nextObject() as? URL {
+                while !Task.isCancelled, let url = enumerator.nextObject() as? URL {
                     let ext = url.pathExtension.lowercased()
                     guard allowedExts.contains(ext),
                           let vals = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]),
@@ -913,10 +958,13 @@ enum AgentHubService {
                         modifiedAt: vals.contentModificationDate ?? .distantPast,
                         isImage: imageExts.contains(ext)
                     ))
+                    if items.count > max(2, maxCount * 2) {
+                        items = Array(items.sorted { $0.modifiedAt > $1.modifiedAt }.prefix(maxCount))
+                    }
                 }
             }
             return Array(items.sorted { $0.modifiedAt > $1.modifiedAt }.prefix(maxCount))
-        }.value
+        }
     }
 
     // MARK: - Streaming & Utility Helpers
@@ -929,7 +977,7 @@ enum AgentHubService {
         var carry = Data()
         var totalRead = 0
 
-        while totalRead < maxBytesToScan {
+        while !Task.isCancelled && totalRead < maxBytesToScan {
             let chunk: Data
             do {
                 guard let next = try handle.read(upToCount: 65_536), !next.isEmpty else { break }
@@ -950,14 +998,14 @@ enum AgentHubService {
                         return keepGoing
                     }
                 }
-                if !shouldContinue { return }
+                if Task.isCancelled || !shouldContinue { return }
                 start = chunk.index(after: nl)
             }
             if start < chunk.endIndex && carry.count < 2 * 1024 * 1024 {
                 carry.append(chunk[start..<chunk.endIndex])
             }
         }
-        if !carry.isEmpty {
+        if !Task.isCancelled && !carry.isEmpty {
             _ = onLine(carry)
         }
     }
@@ -974,10 +1022,14 @@ enum AgentHubService {
 
         var matched: [(url: URL, modDate: Date, fileSize: Int64)] = []
         for case let url as URL in enumerator {
+            if Task.isCancelled { break }
             guard extensions.contains(url.pathExtension.lowercased()),
                   let vals = try? url.resourceValues(forKeys: keys),
                   vals.isRegularFile == true else { continue }
             matched.append((url, vals.contentModificationDate ?? .distantPast, Int64(vals.fileSize ?? 0)))
+            if matched.count > max(2, maxCount * 2) {
+                matched = Array(matched.sorted { $0.modDate > $1.modDate }.prefix(maxCount))
+            }
         }
         return Array(matched.sorted { $0.modDate > $1.modDate }.prefix(maxCount))
     }

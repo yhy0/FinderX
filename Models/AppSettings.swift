@@ -121,6 +121,157 @@ enum AppFontWeight: String, CaseIterable {
     }
 }
 
+// A setting change carries identities only, never preference values. Legacy notifications
+// without key information intentionally invalidate all consumers for compatibility.
+enum AppSettingsDomain: String, CaseIterable {
+    case appearance, language, typography, fileBrowser, cleanup, inputStats, quota, fileDialog, debug, spotlight, hud, desktop, clipboard, dock, inputSource, battery, shelf, presence, general
+}
+
+enum AppSettingsKey: String, CaseIterable {
+    case enterKeyAction
+    case backspaceKeyAction
+    case confirmBeforeTrash
+    case calculateFolderSizes
+    case openExternalPathsInSinglePane
+    case replacesFinderContextMenu
+    case fileDialogCompanionEnabled
+    case showMenuBarIcon
+    case hasCompletedOnboarding
+    case showHiddenFilesGlobal
+    case fontFamilyName
+    case fontSize
+    case fontWeight
+    case terminalAppPath
+    case editorAppPath
+    case language
+    case appearance
+    case backgroundMaterial
+    case glassTranslucency
+    case spaceOldFileDays
+    case spaceActiveProjectDays
+    case thumbnailItemSize
+    case ignoredOrphanPaths
+    case ignoredJunkPaths
+    case customPurgePaths
+    case desktopWidgetsEnabled
+    case showSystemMonitorWidget
+    case showDesktopBoxWidget
+    case showProductivityWidget
+    case desktopWidgetsLocked
+    case systemMonitorWidgetOrigin
+    case desktopBoxWidgetOrigin
+    case productivityWidgetOrigin
+    case desktopBoxDirectoryPath
+    case hideNativeDesktopIcons
+    case inputStatsEnabled
+    case llmQuotaEnabled
+    case openRouterAPIKey
+    case showPixelPet
+    case pixelPetOrigin
+    case pixelPetTheme
+    case pixelPetScale
+    case pixelPetAutoRoam
+    case pixelPetAvoidCursor
+    case pixelPetAudioRhythm
+    case pixelPetZodiacShichenAutoSwitch
+    case pixelPetVisualStyle
+    case dragonExpressionMode
+    case clipboardEnabled
+    case clipboardDirectPaste
+    case clipboardPasteAsPlainText
+    case clipboardRemoveTrailingNewline
+    case clipboardRetentionDays
+    case clipboardIgnoreSensitive
+    case clipboardIgnoreEphemeral
+    case clipboardShowDuringScreenShare
+    case clipboardSoundEnabled
+    case clipboardQuickPasteModifier
+    case clipboardHotKey
+    case clipboardIgnoredApps
+    case dockClickMinimizeEnabled
+    case dockClickBehavior
+    case dockClickFallbackToHide
+    case dockClickExcludedApps
+    case appInputSourceAutoSwitchEnabled
+    case appInputSourceShowIndicator
+    case appInputSourceIndicatorPosition
+    case appInputSourceRules
+    case hasSeededDefaultInputSourceRules
+    case debugLoggingEnabled
+    case batteryKeepAwakeEnabled
+    case batteryLowProtectionEnabled
+    case batteryLowProtectionThreshold
+    case batteryPowerAlertsEnabled
+    case batteryChargeLimitEnabled
+    case batteryChargeLimitPercent
+    case spotlightGlobalHotKeyEnabled
+    case spotlightHotKey
+    case windowManagementEnabled
+    case windowManagementShortcuts
+    case fileShelfTTLSeconds
+    case fileShelfAutoCaptureScreenshots
+    case fileShelfAutoCaptureCopiedFiles
+    case dynamicIslandHUDEnabled
+    case systemMediaVolumeHUDEnabled
+    case presenceEnabled
+    case presenceTrustedDevices
+    case presenceLockOnAwayEnabled
+    case presenceWakeOnApproachEnabled
+    case presencePauseMediaOnAway
+    case presenceManualLockGuardEnabled
+    case presenceMatchMode
+    case presenceNearThresholdDBm
+    case presenceAwayThresholdDBm
+    case presenceAwayConfirmSeconds
+    case presenceSignalLossTimeoutSeconds
+
+    var storageKey: String { "FinderX." + rawValue }
+    var domain: AppSettingsDomain {
+        switch self {
+        case .appearance, .backgroundMaterial, .glassTranslucency: return .appearance
+        case .language: return .language
+        case .fontFamilyName, .fontSize, .fontWeight, .thumbnailItemSize: return .typography
+        case .enterKeyAction, .backspaceKeyAction, .confirmBeforeTrash, .calculateFolderSizes, .openExternalPathsInSinglePane, .replacesFinderContextMenu, .showHiddenFilesGlobal, .terminalAppPath, .editorAppPath: return .fileBrowser
+        case .spaceOldFileDays, .spaceActiveProjectDays, .ignoredOrphanPaths, .ignoredJunkPaths, .customPurgePaths: return .cleanup
+        case .inputStatsEnabled: return .inputStats
+        case .llmQuotaEnabled, .openRouterAPIKey: return .quota
+        case .fileDialogCompanionEnabled: return .fileDialog
+        case .debugLoggingEnabled: return .debug
+        case .spotlightGlobalHotKeyEnabled, .spotlightHotKey, .windowManagementEnabled, .windowManagementShortcuts: return .spotlight
+        case .dynamicIslandHUDEnabled, .systemMediaVolumeHUDEnabled: return .hud
+        case .desktopWidgetsEnabled, .desktopWidgetsLocked, .desktopBoxWidgetOrigin, .desktopBoxDirectoryPath, .showSystemMonitorWidget, .showDesktopBoxWidget, .showProductivityWidget, .systemMonitorWidgetOrigin, .productivityWidgetOrigin, .hideNativeDesktopIcons, .showPixelPet, .pixelPetOrigin, .pixelPetTheme, .pixelPetScale, .pixelPetAutoRoam, .pixelPetAvoidCursor, .pixelPetAudioRhythm, .pixelPetZodiacShichenAutoSwitch, .pixelPetVisualStyle, .dragonExpressionMode: return .desktop
+        case .clipboardEnabled, .clipboardDirectPaste, .clipboardPasteAsPlainText, .clipboardRemoveTrailingNewline, .clipboardRetentionDays, .clipboardIgnoreSensitive, .clipboardIgnoreEphemeral, .clipboardShowDuringScreenShare, .clipboardSoundEnabled, .clipboardQuickPasteModifier, .clipboardHotKey, .clipboardIgnoredApps: return .clipboard
+        case .dockClickMinimizeEnabled, .dockClickBehavior, .dockClickFallbackToHide, .dockClickExcludedApps: return .dock
+        case .appInputSourceAutoSwitchEnabled, .appInputSourceShowIndicator, .appInputSourceIndicatorPosition, .appInputSourceRules, .hasSeededDefaultInputSourceRules: return .inputSource
+        case .batteryKeepAwakeEnabled, .batteryLowProtectionEnabled, .batteryLowProtectionThreshold, .batteryPowerAlertsEnabled, .batteryChargeLimitEnabled, .batteryChargeLimitPercent: return .battery
+        case .fileShelfTTLSeconds, .fileShelfAutoCaptureScreenshots, .fileShelfAutoCaptureCopiedFiles: return .shelf
+        case .presenceEnabled, .presenceTrustedDevices, .presenceLockOnAwayEnabled, .presenceWakeOnApproachEnabled, .presencePauseMediaOnAway, .presenceManualLockGuardEnabled, .presenceMatchMode, .presenceNearThresholdDBm, .presenceAwayThresholdDBm, .presenceAwayConfirmSeconds, .presenceSignalLossTimeoutSeconds: return .presence
+        case .showMenuBarIcon, .hasCompletedOnboarding: return .general
+        }
+    }
+}
+
+extension Notification {
+    static let appSettingsChangedKeysUserInfoKey = "FinderX.changedSettingsKeys"
+
+    var changedSettingsKeys: Set<AppSettingsKey>? {
+        guard name == .appSettingsDidChange,
+              let names = userInfo?[Self.appSettingsChangedKeysUserInfoKey] as? [String] else { return nil }
+        let keys = Set(names.compactMap(AppSettingsKey.init(rawValue:)))
+        return keys.count == Set(names).count ? keys : nil
+    }
+
+    func affectsSettings(_ keys: AppSettingsKey...) -> Bool {
+        guard let changedSettingsKeys else { return true }
+        return !changedSettingsKeys.isDisjoint(with: keys)
+    }
+
+    func affectsSettingsDomain(_ domains: AppSettingsDomain...) -> Bool {
+        guard let changedSettingsKeys else { return true }
+        return changedSettingsKeys.contains { domains.contains($0.domain) }
+    }
+}
+
 final class AppSettings {
     static let shared = AppSettings()
     static let bundleIdentifier = "com.local.FinderX"
@@ -156,97 +307,14 @@ final class AppSettings {
         "/System/Applications/TextEdit.app"
     ]
 
-    private let defaults = UserDefaults.standard
+    private let defaults: UserDefaults
+    private let notificationCenter: NotificationCenter
 
-    private enum Keys {
-        static let enterKeyAction = "FinderX.enterKeyAction"
-        static let backspaceKeyAction = "FinderX.backspaceKeyAction"
-        static let confirmBeforeTrash = "FinderX.confirmBeforeTrash"
-        static let calculateFolderSizes = "FinderX.calculateFolderSizes"
-        static let openExternalPathsInSinglePane = "FinderX.openExternalPathsInSinglePane"
-        static let replacesFinderContextMenu = "FinderX.replacesFinderContextMenu"
-        static let fileDialogCompanionEnabled = "FinderX.fileDialogCompanionEnabled"
-        static let showMenuBarIcon = "FinderX.showMenuBarIcon"
-        static let hasCompletedOnboarding = "FinderX.hasCompletedOnboarding"
-        static let showHiddenFilesGlobal = "FinderX.showHiddenFilesGlobal"
-        static let fontFamilyName = "FinderX.fontFamilyName"
-        static let fontSize = "FinderX.fontSize"
-        static let fontWeight = "FinderX.fontWeight"
-        static let terminalAppPath = "FinderX.terminalAppPath"
-        static let editorAppPath = "FinderX.editorAppPath"
-        static let language = "FinderX.language"
-        static let appearance = "FinderX.appearance"
-        static let backgroundMaterial = "FinderX.backgroundMaterial"
-        static let glassTranslucency = "FinderX.glassTranslucency"
-        static let spaceOldFileDays = "FinderX.spaceOldFileDays"
-        static let spaceActiveProjectDays = "FinderX.spaceActiveProjectDays"
-        static let thumbnailItemSize = "FinderX.thumbnailItemSize"
-        static let ignoredOrphanPaths = "FinderX.ignoredOrphanPaths"
-        static let ignoredJunkPaths = "FinderX.ignoredJunkPaths"
-        static let customPurgePaths = "FinderX.customPurgePaths"
-        static let desktopWidgetsEnabled = "FinderX.desktopWidgetsEnabled"
-        static let showSystemMonitorWidget = "FinderX.showSystemMonitorWidget"
-        static let showDesktopBoxWidget = "FinderX.showDesktopBoxWidget"
-        static let showProductivityWidget = "FinderX.showProductivityWidget"
-        static let desktopWidgetsLocked = "FinderX.desktopWidgetsLocked"
-        static let systemMonitorWidgetOrigin = "FinderX.systemMonitorWidgetOrigin"
-        static let desktopBoxWidgetOrigin = "FinderX.desktopBoxWidgetOrigin"
-        static let productivityWidgetOrigin = "FinderX.productivityWidgetOrigin"
-        static let desktopBoxDirectoryPath = "FinderX.desktopBoxDirectoryPath"
-        static let hideNativeDesktopIcons = "FinderX.hideNativeDesktopIcons"
-        static let inputStatsEnabled = "FinderX.inputStatsEnabled"
-        static let llmQuotaEnabled = "FinderX.llmQuotaEnabled"
-        static let openRouterAPIKey = "FinderX.openRouterAPIKey"
-        static let showPixelPet = "FinderX.showPixelPet"
-        static let pixelPetOrigin = "FinderX.pixelPetOrigin"
-        static let pixelPetTheme = "FinderX.pixelPetTheme"
-        static let pixelPetScale = "FinderX.pixelPetScale"
-        static let pixelPetAutoRoam = "FinderX.pixelPetAutoRoam"
-        static let pixelPetAvoidCursor = "FinderX.pixelPetAvoidCursor"
-        static let pixelPetAudioRhythm = "FinderX.pixelPetAudioRhythm"
-        static let pixelPetZodiacShichenAutoSwitch = "FinderX.pixelPetZodiacShichenAutoSwitch"
-        static let pixelPetVisualStyle = "FinderX.pixelPetVisualStyle"
-        static let dragonExpressionMode = "FinderX.dragonExpressionMode"
-        static let clipboardEnabled = "FinderX.clipboardEnabled"
-        static let clipboardDirectPaste = "FinderX.clipboardDirectPaste"
-        static let clipboardPasteAsPlainText = "FinderX.clipboardPasteAsPlainText"
-        static let clipboardRemoveTrailingNewline = "FinderX.clipboardRemoveTrailingNewline"
-        static let clipboardRetentionDays = "FinderX.clipboardRetentionDays"
-        static let clipboardIgnoreSensitive = "FinderX.clipboardIgnoreSensitive"
-        static let clipboardIgnoreEphemeral = "FinderX.clipboardIgnoreEphemeral"
-        static let clipboardShowDuringScreenShare = "FinderX.clipboardShowDuringScreenShare"
-        static let clipboardSoundEnabled = "FinderX.clipboardSoundEnabled"
-        static let clipboardQuickPasteModifier = "FinderX.clipboardQuickPasteModifier"
-        static let clipboardHotKey = "FinderX.clipboardHotKey"
-        static let clipboardIgnoredApps = "FinderX.clipboardIgnoredApps"
-        static let dockClickMinimizeEnabled = "FinderX.dockClickMinimizeEnabled"
-        static let dockClickBehavior = "FinderX.dockClickBehavior"
-        static let dockClickFallbackToHide = "FinderX.dockClickFallbackToHide"
-        static let dockClickExcludedApps = "FinderX.dockClickExcludedApps"
-        static let appInputSourceAutoSwitchEnabled = "FinderX.appInputSourceAutoSwitchEnabled"
-        static let appInputSourceShowIndicator = "FinderX.appInputSourceShowIndicator"
-        static let appInputSourceIndicatorPosition = "FinderX.appInputSourceIndicatorPosition"
-        static let appInputSourceRules = "FinderX.appInputSourceRules"
-        static let hasSeededDefaultInputSourceRules = "FinderX.hasSeededDefaultInputSourceRules"
-        static let debugLoggingEnabled = "FinderX.debugLoggingEnabled"
-        static let batteryKeepAwakeEnabled = "FinderX.batteryKeepAwakeEnabled"
-        static let batteryLowProtectionEnabled = "FinderX.batteryLowProtectionEnabled"
-        static let batteryLowProtectionThreshold = "FinderX.batteryLowProtectionThreshold"
-        static let batteryPowerAlertsEnabled = "FinderX.batteryPowerAlertsEnabled"
-        static let batteryChargeLimitEnabled = "FinderX.batteryChargeLimitEnabled"
-        static let batteryChargeLimitPercent = "FinderX.batteryChargeLimitPercent"
-        static let spotlightGlobalHotKeyEnabled = "FinderX.spotlightGlobalHotKeyEnabled"
-        static let spotlightHotKey = "FinderX.spotlightHotKey"
-        static let windowManagementEnabled = "FinderX.windowManagementEnabled"
-        static let windowManagementShortcuts = "FinderX.windowManagementShortcuts"
-        static let fileShelfTTLSeconds = "FinderX.fileShelfTTLSeconds"
-        static let fileShelfAutoCaptureScreenshots = "FinderX.fileShelfAutoCaptureScreenshots"
-        static let fileShelfAutoCaptureCopiedFiles = "FinderX.fileShelfAutoCaptureCopiedFiles"
-        static let dynamicIslandHUDEnabled = "FinderX.dynamicIslandHUDEnabled"
-        static let systemMediaVolumeHUDEnabled = "FinderX.systemMediaVolumeHUDEnabled"
-    }
+    private typealias Keys = AppSettingsKey
 
-    private init() {
+    init(defaults: UserDefaults = .standard, notificationCenter: NotificationCenter = .default) {
+        self.defaults = defaults
+        self.notificationCenter = notificationCenter
         let defaultTerminal = Self.firstExistingPath(Self.knownTerminalPaths) ?? "/System/Applications/Utilities/Terminal.app"
         let defaultEditor = Self.firstExistingPath(Self.knownEditorPaths) ?? "/System/Applications/TextEdit.app"
         let defaultMaterial: AppBackgroundMaterial
@@ -257,76 +325,86 @@ final class AppSettings {
         }
 
         defaults.register(defaults: [
-            Keys.enterKeyAction: EnterKeyAction.rename.rawValue,
-            Keys.backspaceKeyAction: BackspaceKeyAction.moveToTrash.rawValue,
-            Keys.confirmBeforeTrash: true,
-            Keys.calculateFolderSizes: false,
-            Keys.openExternalPathsInSinglePane: true,
-            Keys.fileDialogCompanionEnabled: false,
-            Keys.showMenuBarIcon: false,
-            Keys.hasCompletedOnboarding: false,
-            Keys.showHiddenFilesGlobal: true,
-            Keys.fontFamilyName: "",
-            Keys.fontSize: 13.0,
-            Keys.fontWeight: AppFontWeight.regular.rawValue,
-            Keys.terminalAppPath: defaultTerminal,
-            Keys.editorAppPath: defaultEditor,
-            Keys.language: AppLanguage.zhHans.rawValue,
-            Keys.appearance: AppAppearance.system.rawValue,
-            Keys.backgroundMaterial: defaultMaterial.rawValue,
-            Keys.glassTranslucency: 0.55,
-            Keys.spaceOldFileDays: 90,
-            Keys.spaceActiveProjectDays: 14,
-            Keys.thumbnailItemSize: 96.0,
-            Keys.desktopWidgetsEnabled: false,
-            Keys.showSystemMonitorWidget: true,
-            Keys.showDesktopBoxWidget: true,
-            Keys.showProductivityWidget: true,
-            Keys.desktopWidgetsLocked: false,
-            Keys.hideNativeDesktopIcons: false,
-            Keys.inputStatsEnabled: true,
-            Keys.llmQuotaEnabled: true,
-            Keys.openRouterAPIKey: "",
-            Keys.showPixelPet: false,
-            Keys.pixelPetTheme: PixelPetTheme.zodiacDragon.rawValue,
-            Keys.pixelPetScale: PixelPetScale.medium.rawValue,
-            Keys.pixelPetAutoRoam: true,
-            Keys.pixelPetAvoidCursor: true,
-            Keys.pixelPetAudioRhythm: false,
-            Keys.pixelPetZodiacShichenAutoSwitch: false,
-            Keys.pixelPetVisualStyle: PetVisualStyle.layeredPaper.rawValue,
-            Keys.dragonExpressionMode: DragonExpressionMode.auto.rawValue,
-            Keys.clipboardEnabled: true,
-            Keys.clipboardDirectPaste: true,
-            Keys.clipboardPasteAsPlainText: false,
-            Keys.clipboardRemoveTrailingNewline: false,
-            Keys.clipboardRetentionDays: ClipboardRetentionOption.forever.rawValue,
-            Keys.clipboardIgnoreSensitive: true,
-            Keys.clipboardIgnoreEphemeral: true,
-            Keys.batteryKeepAwakeEnabled: false,
-            Keys.batteryLowProtectionEnabled: true,
-            Keys.batteryLowProtectionThreshold: 20,
-            Keys.batteryPowerAlertsEnabled: true,
-            Keys.batteryChargeLimitEnabled: false,
-            Keys.batteryChargeLimitPercent: 80,
-            Keys.clipboardShowDuringScreenShare: true,
-            Keys.clipboardSoundEnabled: false,
-            Keys.clipboardQuickPasteModifier: 0,
-            Keys.dockClickMinimizeEnabled: true,
-            Keys.dockClickBehavior: DockClickBehavior.minimizeWindows.rawValue,
-            Keys.dockClickFallbackToHide: true,
-            Keys.appInputSourceAutoSwitchEnabled: true,
-            Keys.appInputSourceShowIndicator: true,
-            Keys.appInputSourceIndicatorPosition: InputSourceIndicatorPosition.topCenter.rawValue,
-            Keys.hasSeededDefaultInputSourceRules: false,
-            Keys.debugLoggingEnabled: false,
-            Keys.spotlightGlobalHotKeyEnabled: true,
-            Keys.windowManagementEnabled: true,
-            Keys.fileShelfTTLSeconds: 300,
-            Keys.fileShelfAutoCaptureScreenshots: true,
-            Keys.fileShelfAutoCaptureCopiedFiles: true,
-            Keys.dynamicIslandHUDEnabled: true,
-            Keys.systemMediaVolumeHUDEnabled: true
+            Keys.enterKeyAction.storageKey: EnterKeyAction.rename.rawValue,
+            Keys.backspaceKeyAction.storageKey: BackspaceKeyAction.moveToTrash.rawValue,
+            Keys.confirmBeforeTrash.storageKey: true,
+            Keys.calculateFolderSizes.storageKey: false,
+            Keys.openExternalPathsInSinglePane.storageKey: true,
+            Keys.fileDialogCompanionEnabled.storageKey: false,
+            Keys.showMenuBarIcon.storageKey: false,
+            Keys.hasCompletedOnboarding.storageKey: false,
+            Keys.showHiddenFilesGlobal.storageKey: true,
+            Keys.fontFamilyName.storageKey: "",
+            Keys.fontSize.storageKey: 13.0,
+            Keys.fontWeight.storageKey: AppFontWeight.regular.rawValue,
+            Keys.terminalAppPath.storageKey: defaultTerminal,
+            Keys.editorAppPath.storageKey: defaultEditor,
+            Keys.language.storageKey: AppLanguage.zhHans.rawValue,
+            Keys.appearance.storageKey: AppAppearance.system.rawValue,
+            Keys.backgroundMaterial.storageKey: defaultMaterial.rawValue,
+            Keys.glassTranslucency.storageKey: 0.55,
+            Keys.spaceOldFileDays.storageKey: 90,
+            Keys.spaceActiveProjectDays.storageKey: 14,
+            Keys.thumbnailItemSize.storageKey: 96.0,
+            Keys.desktopWidgetsEnabled.storageKey: false,
+            Keys.showSystemMonitorWidget.storageKey: true,
+            Keys.showDesktopBoxWidget.storageKey: true,
+            Keys.showProductivityWidget.storageKey: true,
+            Keys.desktopWidgetsLocked.storageKey: false,
+            Keys.hideNativeDesktopIcons.storageKey: false,
+            Keys.inputStatsEnabled.storageKey: true,
+            Keys.llmQuotaEnabled.storageKey: true,
+            Keys.openRouterAPIKey.storageKey: "",
+            Keys.showPixelPet.storageKey: false,
+            Keys.pixelPetTheme.storageKey: PixelPetTheme.zodiacDragon.rawValue,
+            Keys.pixelPetScale.storageKey: PixelPetScale.medium.rawValue,
+            Keys.pixelPetAutoRoam.storageKey: true,
+            Keys.pixelPetAvoidCursor.storageKey: true,
+            Keys.pixelPetAudioRhythm.storageKey: false,
+            Keys.pixelPetZodiacShichenAutoSwitch.storageKey: false,
+            Keys.pixelPetVisualStyle.storageKey: PetVisualStyle.layeredPaper.rawValue,
+            Keys.dragonExpressionMode.storageKey: DragonExpressionMode.auto.rawValue,
+            Keys.clipboardEnabled.storageKey: true,
+            Keys.clipboardDirectPaste.storageKey: true,
+            Keys.clipboardPasteAsPlainText.storageKey: false,
+            Keys.clipboardRemoveTrailingNewline.storageKey: false,
+            Keys.clipboardRetentionDays.storageKey: ClipboardRetentionOption.forever.rawValue,
+            Keys.clipboardIgnoreSensitive.storageKey: true,
+            Keys.clipboardIgnoreEphemeral.storageKey: true,
+            Keys.batteryKeepAwakeEnabled.storageKey: false,
+            Keys.batteryLowProtectionEnabled.storageKey: true,
+            Keys.batteryLowProtectionThreshold.storageKey: 20,
+            Keys.batteryPowerAlertsEnabled.storageKey: true,
+            Keys.batteryChargeLimitEnabled.storageKey: false,
+            Keys.batteryChargeLimitPercent.storageKey: 80,
+            Keys.clipboardShowDuringScreenShare.storageKey: true,
+            Keys.clipboardSoundEnabled.storageKey: false,
+            Keys.clipboardQuickPasteModifier.storageKey: 0,
+            Keys.dockClickMinimizeEnabled.storageKey: true,
+            Keys.dockClickBehavior.storageKey: DockClickBehavior.minimizeWindows.rawValue,
+            Keys.dockClickFallbackToHide.storageKey: true,
+            Keys.appInputSourceAutoSwitchEnabled.storageKey: true,
+            Keys.appInputSourceShowIndicator.storageKey: true,
+            Keys.appInputSourceIndicatorPosition.storageKey: InputSourceIndicatorPosition.topCenter.rawValue,
+            Keys.hasSeededDefaultInputSourceRules.storageKey: false,
+            Keys.debugLoggingEnabled.storageKey: false,
+            Keys.spotlightGlobalHotKeyEnabled.storageKey: true,
+            Keys.windowManagementEnabled.storageKey: true,
+            Keys.fileShelfTTLSeconds.storageKey: 300,
+            Keys.fileShelfAutoCaptureScreenshots.storageKey: true,
+            Keys.fileShelfAutoCaptureCopiedFiles.storageKey: true,
+            Keys.dynamicIslandHUDEnabled.storageKey: true,
+            Keys.systemMediaVolumeHUDEnabled.storageKey: true,
+            Keys.presenceEnabled.storageKey: false,
+            Keys.presenceLockOnAwayEnabled.storageKey: true,
+            Keys.presenceWakeOnApproachEnabled.storageKey: false,
+            Keys.presencePauseMediaOnAway.storageKey: false,
+            Keys.presenceManualLockGuardEnabled.storageKey: true,
+            Keys.presenceMatchMode.storageKey: PresenceDeviceMatchMode.anyTrustedNear.rawValue,
+            Keys.presenceNearThresholdDBm.storageKey: -58,
+            Keys.presenceAwayThresholdDBm.storageKey: -75,
+            Keys.presenceAwayConfirmSeconds.storageKey: 6.0,
+            Keys.presenceSignalLossTimeoutSeconds.storageKey: 15.0
         ])
     }
 
@@ -343,159 +421,141 @@ final class AppSettings {
     }
 
     var enterKeyAction: EnterKeyAction {
-        get { EnterKeyAction(rawValue: defaults.string(forKey: Keys.enterKeyAction) ?? "") ?? .rename }
+        get { EnterKeyAction(rawValue: defaults.string(forKey: Keys.enterKeyAction.storageKey) ?? "") ?? .rename }
         set {
-            defaults.set(newValue.rawValue, forKey: Keys.enterKeyAction)
-            notifyChanged()
+            setAndNotify(newValue.rawValue, key: .enterKeyAction)
         }
     }
 
     var backspaceKeyAction: BackspaceKeyAction {
-        get { BackspaceKeyAction(rawValue: defaults.string(forKey: Keys.backspaceKeyAction) ?? "") ?? .moveToTrash }
+        get { BackspaceKeyAction(rawValue: defaults.string(forKey: Keys.backspaceKeyAction.storageKey) ?? "") ?? .moveToTrash }
         set {
-            defaults.set(newValue.rawValue, forKey: Keys.backspaceKeyAction)
-            notifyChanged()
+            setAndNotify(newValue.rawValue, key: .backspaceKeyAction)
         }
     }
 
     var confirmBeforeTrash: Bool {
-        get { defaults.bool(forKey: Keys.confirmBeforeTrash) }
+        get { defaults.bool(forKey: Keys.confirmBeforeTrash.storageKey) }
         set {
-            defaults.set(newValue, forKey: Keys.confirmBeforeTrash)
-            notifyChanged()
+            setAndNotify(newValue, key: .confirmBeforeTrash)
         }
     }
 
     var calculateFolderSizes: Bool {
-        get { defaults.bool(forKey: Keys.calculateFolderSizes) }
+        get { defaults.bool(forKey: Keys.calculateFolderSizes.storageKey) }
         set {
-            defaults.set(newValue, forKey: Keys.calculateFolderSizes)
-            notifyChanged()
+            setAndNotify(newValue, key: .calculateFolderSizes)
         }
     }
 
     var openExternalPathsInSinglePane: Bool {
-        get { defaults.bool(forKey: Keys.openExternalPathsInSinglePane) }
+        get { defaults.bool(forKey: Keys.openExternalPathsInSinglePane.storageKey) }
         set {
-            defaults.set(newValue, forKey: Keys.openExternalPathsInSinglePane)
-            notifyChanged()
+            setAndNotify(newValue, key: .openExternalPathsInSinglePane)
         }
     }
 
     var replacesFinderContextMenu: Bool {
-        get { defaults.bool(forKey: Keys.replacesFinderContextMenu) }
+        get { defaults.bool(forKey: Keys.replacesFinderContextMenu.storageKey) }
         set {
-            defaults.set(newValue, forKey: Keys.replacesFinderContextMenu)
-            notifyChanged()
+            setAndNotify(newValue, key: .replacesFinderContextMenu)
         }
     }
 
     var fileDialogCompanionEnabled: Bool {
-        get { defaults.bool(forKey: Keys.fileDialogCompanionEnabled) }
+        get { defaults.bool(forKey: Keys.fileDialogCompanionEnabled.storageKey) }
         set {
-            defaults.set(newValue, forKey: Keys.fileDialogCompanionEnabled)
-            notifyChanged()
+            setAndNotify(newValue, key: .fileDialogCompanionEnabled)
         }
     }
 
     var showMenuBarIcon: Bool {
-        get { defaults.bool(forKey: Keys.showMenuBarIcon) }
+        get { defaults.bool(forKey: Keys.showMenuBarIcon.storageKey) }
         set {
-            defaults.set(newValue, forKey: Keys.showMenuBarIcon)
-            notifyChanged()
+            setAndNotify(newValue, key: .showMenuBarIcon)
         }
     }
 
     var hasCompletedOnboarding: Bool {
-        get { defaults.bool(forKey: Keys.hasCompletedOnboarding) }
-        set { defaults.set(newValue, forKey: Keys.hasCompletedOnboarding) }
+        get { defaults.bool(forKey: Keys.hasCompletedOnboarding.storageKey) }
+        set { defaults.set(newValue, forKey: Keys.hasCompletedOnboarding.storageKey) }
     }
 
     var showHiddenFilesGlobal: Bool {
-        get { defaults.bool(forKey: Keys.showHiddenFilesGlobal) }
+        get { defaults.bool(forKey: Keys.showHiddenFilesGlobal.storageKey) }
         set {
-            defaults.set(newValue, forKey: Keys.showHiddenFilesGlobal)
-            notifyChanged()
+            setAndNotify(newValue, key: .showHiddenFilesGlobal)
         }
     }
 
     var terminalAppPath: String {
-        get { defaults.string(forKey: Keys.terminalAppPath) ?? "/System/Applications/Utilities/Terminal.app" }
+        get { defaults.string(forKey: Keys.terminalAppPath.storageKey) ?? "/System/Applications/Utilities/Terminal.app" }
         set {
-            defaults.set(newValue, forKey: Keys.terminalAppPath)
-            notifyChanged()
+            setAndNotify(newValue, key: .terminalAppPath)
         }
     }
 
     var editorAppPath: String {
-        get { defaults.string(forKey: Keys.editorAppPath) ?? "/System/Applications/TextEdit.app" }
+        get { defaults.string(forKey: Keys.editorAppPath.storageKey) ?? "/System/Applications/TextEdit.app" }
         set {
-            defaults.set(newValue, forKey: Keys.editorAppPath)
-            notifyChanged()
+            setAndNotify(newValue, key: .editorAppPath)
         }
     }
 
     var language: AppLanguage {
-        get { AppLanguage(rawValue: defaults.string(forKey: Keys.language) ?? "") ?? .zhHans }
+        get { AppLanguage(rawValue: defaults.string(forKey: Keys.language.storageKey) ?? "") ?? .zhHans }
         set {
-            defaults.set(newValue.rawValue, forKey: Keys.language)
-            notifyChanged()
+            setAndNotify(newValue.rawValue, key: .language)
         }
     }
 
     var appearance: AppAppearance {
-        get { AppAppearance(rawValue: defaults.string(forKey: Keys.appearance) ?? "") ?? .system }
+        get { AppAppearance(rawValue: defaults.string(forKey: Keys.appearance.storageKey) ?? "") ?? .system }
         set {
             guard appearance != newValue else { return }
-            defaults.set(newValue.rawValue, forKey: Keys.appearance)
-            notifyChanged()
+            setAndNotify(newValue.rawValue, key: .appearance)
         }
     }
 
     var backgroundMaterial: AppBackgroundMaterial {
-        get { AppBackgroundMaterial(rawValue: defaults.string(forKey: Keys.backgroundMaterial) ?? "") ?? .liquidGlass }
+        get { AppBackgroundMaterial(rawValue: defaults.string(forKey: Keys.backgroundMaterial.storageKey) ?? "") ?? .liquidGlass }
         set {
-            defaults.set(newValue.rawValue, forKey: Keys.backgroundMaterial)
-            notifyChanged()
+            setAndNotify(newValue.rawValue, key: .backgroundMaterial)
         }
     }
 
     /// 0.0 (more solid / higher contrast) ... 1.0 (more transparent / glassy)
     var glassTranslucency: CGFloat {
         get {
-            let val = CGFloat(defaults.double(forKey: Keys.glassTranslucency))
+            let val = CGFloat(defaults.double(forKey: Keys.glassTranslucency.storageKey))
             return max(0.0, min(1.0, val))
         }
         set {
-            defaults.set(Double(max(0.0, min(1.0, newValue))), forKey: Keys.glassTranslucency)
-            notifyChanged()
+            setAndNotify(Double(max(0.0, min(1.0, newValue))), key: .glassTranslucency)
         }
     }
 
     var fontFamilyName: String {
-        get { defaults.string(forKey: Keys.fontFamilyName) ?? "" }
+        get { defaults.string(forKey: Keys.fontFamilyName.storageKey) ?? "" }
         set {
-            defaults.set(newValue, forKey: Keys.fontFamilyName)
-            notifyChanged()
+            setAndNotify(newValue, key: .fontFamilyName)
         }
     }
 
     var fontSize: CGFloat {
         get {
-            let val = CGFloat(defaults.double(forKey: Keys.fontSize))
+            let val = CGFloat(defaults.double(forKey: Keys.fontSize.storageKey))
             return max(10, min(22, val > 0 ? val : 13))
         }
         set {
-            defaults.set(Double(max(10, min(22, newValue))), forKey: Keys.fontSize)
-            notifyChanged()
+            setAndNotify(Double(max(10, min(22, newValue))), key: .fontSize)
         }
     }
 
     var fontWeight: AppFontWeight {
-        get { AppFontWeight(rawValue: defaults.string(forKey: Keys.fontWeight) ?? "") ?? .regular }
+        get { AppFontWeight(rawValue: defaults.string(forKey: Keys.fontWeight.storageKey) ?? "") ?? .regular }
         set {
-            defaults.set(newValue.rawValue, forKey: Keys.fontWeight)
-            notifyChanged()
+            setAndNotify(newValue.rawValue, key: .fontWeight)
         }
     }
 
@@ -505,31 +565,28 @@ final class AppSettings {
 
     var spaceOldFileDays: Int {
         get {
-            let v = defaults.integer(forKey: Keys.spaceOldFileDays)
+            let v = defaults.integer(forKey: Keys.spaceOldFileDays.storageKey)
             return v > 0 ? v : 90
         }
         set {
-            defaults.set(max(1, newValue), forKey: Keys.spaceOldFileDays)
-            notifyChanged()
+            setAndNotify(max(1, newValue), key: .spaceOldFileDays)
         }
     }
 
     var spaceActiveProjectDays: Int {
         get {
-            let v = defaults.integer(forKey: Keys.spaceActiveProjectDays)
+            let v = defaults.integer(forKey: Keys.spaceActiveProjectDays.storageKey)
             return v > 0 ? v : 14
         }
         set {
-            defaults.set(max(1, newValue), forKey: Keys.spaceActiveProjectDays)
-            notifyChanged()
+            setAndNotify(max(1, newValue), key: .spaceActiveProjectDays)
         }
     }
 
     var ignoredOrphanPaths: [String] {
-        get { defaults.stringArray(forKey: Keys.ignoredOrphanPaths) ?? [] }
+        get { defaults.stringArray(forKey: Keys.ignoredOrphanPaths.storageKey) ?? [] }
         set {
-            defaults.set(newValue, forKey: Keys.ignoredOrphanPaths)
-            notifyChanged()
+            setAndNotify(newValue, key: .ignoredOrphanPaths)
         }
     }
 
@@ -543,10 +600,9 @@ final class AppSettings {
     }
 
     var ignoredJunkPaths: [String] {
-        get { defaults.stringArray(forKey: Keys.ignoredJunkPaths) ?? [] }
+        get { defaults.stringArray(forKey: Keys.ignoredJunkPaths.storageKey) ?? [] }
         set {
-            defaults.set(newValue, forKey: Keys.ignoredJunkPaths)
-            notifyChanged()
+            setAndNotify(newValue, key: .ignoredJunkPaths)
         }
     }
 
@@ -565,10 +621,9 @@ final class AppSettings {
     }
 
     var customPurgePaths: [String] {
-        get { defaults.stringArray(forKey: Keys.customPurgePaths) ?? [] }
+        get { defaults.stringArray(forKey: Keys.customPurgePaths.storageKey) ?? [] }
         set {
-            defaults.set(newValue, forKey: Keys.customPurgePaths)
-            notifyChanged()
+            setAndNotify(newValue, key: .customPurgePaths)
         }
     }
 
@@ -587,461 +642,414 @@ final class AppSettings {
     }
 
     var desktopWidgetsEnabled: Bool {
-        get { defaults.bool(forKey: Keys.desktopWidgetsEnabled) }
+        get { defaults.bool(forKey: Keys.desktopWidgetsEnabled.storageKey) }
         set {
-            defaults.set(newValue, forKey: Keys.desktopWidgetsEnabled)
-            notifyChanged()
+            setAndNotify(newValue, key: .desktopWidgetsEnabled)
         }
     }
 
     var showSystemMonitorWidget: Bool {
-        get { defaults.bool(forKey: Keys.showSystemMonitorWidget) }
+        get { defaults.bool(forKey: Keys.showSystemMonitorWidget.storageKey) }
         set {
-            defaults.set(newValue, forKey: Keys.showSystemMonitorWidget)
-            notifyChanged()
+            setAndNotify(newValue, key: .showSystemMonitorWidget)
         }
     }
 
     var showDesktopBoxWidget: Bool {
-        get { defaults.bool(forKey: Keys.showDesktopBoxWidget) }
+        get { defaults.bool(forKey: Keys.showDesktopBoxWidget.storageKey) }
         set {
-            defaults.set(newValue, forKey: Keys.showDesktopBoxWidget)
-            notifyChanged()
+            setAndNotify(newValue, key: .showDesktopBoxWidget)
         }
     }
 
     var desktopWidgetsLocked: Bool {
-        get { defaults.bool(forKey: Keys.desktopWidgetsLocked) }
+        get { defaults.bool(forKey: Keys.desktopWidgetsLocked.storageKey) }
         set {
-            defaults.set(newValue, forKey: Keys.desktopWidgetsLocked)
-            notifyChanged()
+            setAndNotify(newValue, key: .desktopWidgetsLocked)
         }
     }
 
     var systemMonitorWidgetOrigin: NSPoint? {
         get {
-            guard let raw = defaults.string(forKey: Keys.systemMonitorWidgetOrigin) else { return nil }
+            guard let raw = defaults.string(forKey: Keys.systemMonitorWidgetOrigin.storageKey) else { return nil }
             let pt = NSPointFromString(raw)
             return pt == .zero && raw != "{0, 0}" ? nil : pt
         }
         set {
             if let newValue {
-                defaults.set(NSStringFromPoint(newValue), forKey: Keys.systemMonitorWidgetOrigin)
+                defaults.set(NSStringFromPoint(newValue), forKey: Keys.systemMonitorWidgetOrigin.storageKey)
             } else {
-                defaults.removeObject(forKey: Keys.systemMonitorWidgetOrigin)
+                defaults.removeObject(forKey: Keys.systemMonitorWidgetOrigin.storageKey)
             }
         }
     }
 
     var desktopBoxWidgetOrigin: NSPoint? {
         get {
-            guard let raw = defaults.string(forKey: Keys.desktopBoxWidgetOrigin) else { return nil }
+            guard let raw = defaults.string(forKey: Keys.desktopBoxWidgetOrigin.storageKey) else { return nil }
             let pt = NSPointFromString(raw)
             return pt == .zero && raw != "{0, 0}" ? nil : pt
         }
         set {
             if let newValue {
-                defaults.set(NSStringFromPoint(newValue), forKey: Keys.desktopBoxWidgetOrigin)
+                defaults.set(NSStringFromPoint(newValue), forKey: Keys.desktopBoxWidgetOrigin.storageKey)
             } else {
-                defaults.removeObject(forKey: Keys.desktopBoxWidgetOrigin)
+                defaults.removeObject(forKey: Keys.desktopBoxWidgetOrigin.storageKey)
             }
         }
     }
 
     var desktopBoxDirectoryPath: String {
         get {
-            if let saved = defaults.string(forKey: Keys.desktopBoxDirectoryPath), !saved.isEmpty {
+            if let saved = defaults.string(forKey: Keys.desktopBoxDirectoryPath.storageKey), !saved.isEmpty {
                 return saved
             }
             return FileManager.default.urls(for: .desktopDirectory, in: .userDomainMask).first?.path
                 ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Desktop").path
         }
         set {
-            defaults.set(newValue, forKey: Keys.desktopBoxDirectoryPath)
-            notifyChanged()
+            setAndNotify(newValue, key: .desktopBoxDirectoryPath)
         }
     }
 
     var showProductivityWidget: Bool {
-        get { defaults.bool(forKey: Keys.showProductivityWidget) }
+        get { defaults.bool(forKey: Keys.showProductivityWidget.storageKey) }
         set {
-            defaults.set(newValue, forKey: Keys.showProductivityWidget)
-            notifyChanged()
+            setAndNotify(newValue, key: .showProductivityWidget)
         }
     }
 
     var productivityWidgetOrigin: NSPoint? {
         get {
-            guard let raw = defaults.string(forKey: Keys.productivityWidgetOrigin) else { return nil }
+            guard let raw = defaults.string(forKey: Keys.productivityWidgetOrigin.storageKey) else { return nil }
             let pt = NSPointFromString(raw)
             return pt == .zero && raw != "{0, 0}" ? nil : pt
         }
         set {
             if let newValue {
-                defaults.set(NSStringFromPoint(newValue), forKey: Keys.productivityWidgetOrigin)
+                defaults.set(NSStringFromPoint(newValue), forKey: Keys.productivityWidgetOrigin.storageKey)
             } else {
-                defaults.removeObject(forKey: Keys.productivityWidgetOrigin)
+                defaults.removeObject(forKey: Keys.productivityWidgetOrigin.storageKey)
             }
         }
     }
 
     var hideNativeDesktopIcons: Bool {
-        get { defaults.bool(forKey: Keys.hideNativeDesktopIcons) }
+        get { defaults.bool(forKey: Keys.hideNativeDesktopIcons.storageKey) }
         set {
-            defaults.set(newValue, forKey: Keys.hideNativeDesktopIcons)
-            notifyChanged()
+            setAndNotify(newValue, key: .hideNativeDesktopIcons)
         }
     }
 
     // MARK: - Input Stats, LLM Quota & Pixel Pet Settings
 
     var inputStatsEnabled: Bool {
-        get { defaults.bool(forKey: Keys.inputStatsEnabled) }
+        get { defaults.bool(forKey: Keys.inputStatsEnabled.storageKey) }
         set {
-            defaults.set(newValue, forKey: Keys.inputStatsEnabled)
-            notifyChanged()
+            setAndNotify(newValue, key: .inputStatsEnabled)
         }
     }
 
     var llmQuotaEnabled: Bool {
-        get { defaults.bool(forKey: Keys.llmQuotaEnabled) }
+        get { defaults.bool(forKey: Keys.llmQuotaEnabled.storageKey) }
         set {
-            defaults.set(newValue, forKey: Keys.llmQuotaEnabled)
-            notifyChanged()
+            setAndNotify(newValue, key: .llmQuotaEnabled)
         }
     }
 
     var openRouterAPIKey: String {
-        get { defaults.string(forKey: Keys.openRouterAPIKey) ?? "" }
+        get { defaults.string(forKey: Keys.openRouterAPIKey.storageKey) ?? "" }
         set {
-            defaults.set(newValue, forKey: Keys.openRouterAPIKey)
-            notifyChanged()
+            setAndNotify(newValue, key: .openRouterAPIKey)
         }
     }
 
     var showPixelPet: Bool {
-        get { defaults.bool(forKey: Keys.showPixelPet) }
+        get { defaults.bool(forKey: Keys.showPixelPet.storageKey) }
         set {
-            defaults.set(newValue, forKey: Keys.showPixelPet)
-            notifyChanged()
+            setAndNotify(newValue, key: .showPixelPet)
         }
     }
 
     var pixelPetOrigin: NSPoint? {
         get {
-            guard let raw = defaults.string(forKey: Keys.pixelPetOrigin) else { return nil }
+            guard let raw = defaults.string(forKey: Keys.pixelPetOrigin.storageKey) else { return nil }
             let pt = NSPointFromString(raw)
             return pt == .zero && raw != "{0, 0}" ? nil : pt
         }
         set {
             if let newValue {
-                defaults.set(NSStringFromPoint(newValue), forKey: Keys.pixelPetOrigin)
+                defaults.set(NSStringFromPoint(newValue), forKey: Keys.pixelPetOrigin.storageKey)
             } else {
-                defaults.removeObject(forKey: Keys.pixelPetOrigin)
+                defaults.removeObject(forKey: Keys.pixelPetOrigin.storageKey)
             }
         }
     }
 
     var pixelPetTheme: PixelPetTheme {
-        get { PixelPetTheme(rawValue: defaults.string(forKey: Keys.pixelPetTheme) ?? "") ?? .zodiacDragon }
+        get { PixelPetTheme(rawValue: defaults.string(forKey: Keys.pixelPetTheme.storageKey) ?? "") ?? .zodiacDragon }
         set {
-            defaults.set(newValue.rawValue, forKey: Keys.pixelPetTheme)
-            notifyChanged()
+            setAndNotify(newValue.rawValue, key: .pixelPetTheme)
         }
     }
 
     var pixelPetScale: PixelPetScale {
-        get { PixelPetScale(rawValue: defaults.integer(forKey: Keys.pixelPetScale)) ?? .medium }
+        get { PixelPetScale(rawValue: defaults.integer(forKey: Keys.pixelPetScale.storageKey)) ?? .medium }
         set {
-            defaults.set(newValue.rawValue, forKey: Keys.pixelPetScale)
-            notifyChanged()
+            setAndNotify(newValue.rawValue, key: .pixelPetScale)
         }
     }
 
     var pixelPetAutoRoam: Bool {
-        get { defaults.bool(forKey: Keys.pixelPetAutoRoam) }
+        get { defaults.bool(forKey: Keys.pixelPetAutoRoam.storageKey) }
         set {
-            defaults.set(newValue, forKey: Keys.pixelPetAutoRoam)
-            notifyChanged()
+            setAndNotify(newValue, key: .pixelPetAutoRoam)
         }
     }
 
     var pixelPetAvoidCursor: Bool {
-        get { defaults.bool(forKey: Keys.pixelPetAvoidCursor) }
+        get { defaults.bool(forKey: Keys.pixelPetAvoidCursor.storageKey) }
         set {
-            defaults.set(newValue, forKey: Keys.pixelPetAvoidCursor)
-            notifyChanged()
+            setAndNotify(newValue, key: .pixelPetAvoidCursor)
         }
     }
 
     var pixelPetAudioRhythm: Bool {
-        get { defaults.bool(forKey: Keys.pixelPetAudioRhythm) }
+        get { defaults.bool(forKey: Keys.pixelPetAudioRhythm.storageKey) }
         set {
-            defaults.set(newValue, forKey: Keys.pixelPetAudioRhythm)
-            notifyChanged()
+            setAndNotify(newValue, key: .pixelPetAudioRhythm)
         }
     }
 
     var pixelPetZodiacShichenAutoSwitch: Bool {
-        get { defaults.bool(forKey: Keys.pixelPetZodiacShichenAutoSwitch) }
+        get { defaults.bool(forKey: Keys.pixelPetZodiacShichenAutoSwitch.storageKey) }
         set {
-            defaults.set(newValue, forKey: Keys.pixelPetZodiacShichenAutoSwitch)
-            notifyChanged()
+            setAndNotify(newValue, key: .pixelPetZodiacShichenAutoSwitch)
         }
     }
 
     var pixelPetVisualStyle: PetVisualStyle {
-        get { PetVisualStyle(rawValue: defaults.string(forKey: Keys.pixelPetVisualStyle) ?? "") ?? .layeredPaper }
+        get { PetVisualStyle(rawValue: defaults.string(forKey: Keys.pixelPetVisualStyle.storageKey) ?? "") ?? .layeredPaper }
         set {
-            defaults.set(newValue.rawValue, forKey: Keys.pixelPetVisualStyle)
-            notifyChanged()
+            setAndNotify(newValue.rawValue, key: .pixelPetVisualStyle)
         }
     }
 
     var dragonExpressionMode: DragonExpressionMode {
-        get { DragonExpressionMode(rawValue: defaults.string(forKey: Keys.dragonExpressionMode) ?? "") ?? .auto }
+        get { DragonExpressionMode(rawValue: defaults.string(forKey: Keys.dragonExpressionMode.storageKey) ?? "") ?? .auto }
         set {
-            defaults.set(newValue.rawValue, forKey: Keys.dragonExpressionMode)
-            notifyChanged()
+            setAndNotify(newValue.rawValue, key: .dragonExpressionMode)
         }
     }
 
     func resetDesktopWidgetPositions() {
-        defaults.removeObject(forKey: Keys.systemMonitorWidgetOrigin)
-        defaults.removeObject(forKey: Keys.desktopBoxWidgetOrigin)
-        defaults.removeObject(forKey: Keys.productivityWidgetOrigin)
-        defaults.removeObject(forKey: Keys.pixelPetOrigin)
-        notifyChanged()
+        updateSettings([(.systemMonitorWidgetOrigin, nil), (.desktopBoxWidgetOrigin, nil),
+                        (.productivityWidgetOrigin, nil), (.pixelPetOrigin, nil)])
     }
 
     // MARK: - Clipboard History Settings
 
     var clipboardEnabled: Bool {
-        get { defaults.bool(forKey: Keys.clipboardEnabled) }
+        get { defaults.bool(forKey: Keys.clipboardEnabled.storageKey) }
         set {
-            defaults.set(newValue, forKey: Keys.clipboardEnabled)
-            notifyChanged()
+            setAndNotify(newValue, key: .clipboardEnabled)
         }
     }
 
     var clipboardDirectPaste: Bool {
-        get { defaults.bool(forKey: Keys.clipboardDirectPaste) }
+        get { defaults.bool(forKey: Keys.clipboardDirectPaste.storageKey) }
         set {
-            defaults.set(newValue, forKey: Keys.clipboardDirectPaste)
-            notifyChanged()
+            setAndNotify(newValue, key: .clipboardDirectPaste)
         }
     }
 
     var clipboardPasteAsPlainText: Bool {
-        get { defaults.bool(forKey: Keys.clipboardPasteAsPlainText) }
+        get { defaults.bool(forKey: Keys.clipboardPasteAsPlainText.storageKey) }
         set {
-            defaults.set(newValue, forKey: Keys.clipboardPasteAsPlainText)
-            notifyChanged()
+            setAndNotify(newValue, key: .clipboardPasteAsPlainText)
         }
     }
 
     var clipboardRemoveTrailingNewline: Bool {
-        get { defaults.bool(forKey: Keys.clipboardRemoveTrailingNewline) }
+        get { defaults.bool(forKey: Keys.clipboardRemoveTrailingNewline.storageKey) }
         set {
-            defaults.set(newValue, forKey: Keys.clipboardRemoveTrailingNewline)
-            notifyChanged()
+            setAndNotify(newValue, key: .clipboardRemoveTrailingNewline)
         }
     }
 
     var clipboardRetentionDays: Int {
         get {
-            guard defaults.object(forKey: Keys.clipboardRetentionDays) != nil else { return ClipboardRetentionOption.forever.rawValue }
-            return max(0, defaults.integer(forKey: Keys.clipboardRetentionDays))
+            guard defaults.object(forKey: Keys.clipboardRetentionDays.storageKey) != nil else { return ClipboardRetentionOption.forever.rawValue }
+            return max(0, defaults.integer(forKey: Keys.clipboardRetentionDays.storageKey))
         }
         set {
-            defaults.set(max(0, newValue), forKey: Keys.clipboardRetentionDays)
-            notifyChanged()
+            setAndNotify(max(0, newValue), key: .clipboardRetentionDays)
         }
     }
 
     var clipboardIgnoreSensitive: Bool {
-        get { defaults.bool(forKey: Keys.clipboardIgnoreSensitive) }
+        get { defaults.bool(forKey: Keys.clipboardIgnoreSensitive.storageKey) }
         set {
-            defaults.set(newValue, forKey: Keys.clipboardIgnoreSensitive)
-            notifyChanged()
+            setAndNotify(newValue, key: .clipboardIgnoreSensitive)
         }
     }
 
     var clipboardIgnoreEphemeral: Bool {
-        get { defaults.bool(forKey: Keys.clipboardIgnoreEphemeral) }
+        get { defaults.bool(forKey: Keys.clipboardIgnoreEphemeral.storageKey) }
         set {
-            defaults.set(newValue, forKey: Keys.clipboardIgnoreEphemeral)
-            notifyChanged()
+            setAndNotify(newValue, key: .clipboardIgnoreEphemeral)
         }
     }
 
     var clipboardShowDuringScreenShare: Bool {
-        get { defaults.bool(forKey: Keys.clipboardShowDuringScreenShare) }
+        get { defaults.bool(forKey: Keys.clipboardShowDuringScreenShare.storageKey) }
         set {
-            defaults.set(newValue, forKey: Keys.clipboardShowDuringScreenShare)
-            notifyChanged()
+            setAndNotify(newValue, key: .clipboardShowDuringScreenShare)
         }
     }
 
     var clipboardSoundEnabled: Bool {
-        get { defaults.bool(forKey: Keys.clipboardSoundEnabled) }
+        get { defaults.bool(forKey: Keys.clipboardSoundEnabled.storageKey) }
         set {
-            defaults.set(newValue, forKey: Keys.clipboardSoundEnabled)
-            notifyChanged()
+            setAndNotify(newValue, key: .clipboardSoundEnabled)
         }
     }
 
     var clipboardQuickPasteModifier: ClipboardQuickPasteModifier {
-        get { ClipboardQuickPasteModifier(rawValue: defaults.integer(forKey: Keys.clipboardQuickPasteModifier)) ?? .command }
+        get { ClipboardQuickPasteModifier(rawValue: defaults.integer(forKey: Keys.clipboardQuickPasteModifier.storageKey)) ?? .command }
         set {
-            defaults.set(newValue.rawValue, forKey: Keys.clipboardQuickPasteModifier)
-            notifyChanged()
+            setAndNotify(newValue.rawValue, key: .clipboardQuickPasteModifier)
         }
     }
 
     var clipboardHotKey: ClipboardShortcut {
         get {
-            guard let data = defaults.data(forKey: Keys.clipboardHotKey),
+            guard let data = defaults.data(forKey: Keys.clipboardHotKey.storageKey),
                   let decoded = try? JSONDecoder().decode(ClipboardShortcut.self, from: data) else {
                 return .defaultDrawerShortcut
             }
             return decoded
         }
         set {
-            if let data = try? JSONEncoder().encode(newValue) {
-                defaults.set(data, forKey: Keys.clipboardHotKey)
-            }
-            notifyChanged()
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            if let data = try? encoder.encode(newValue) { setAndNotify(data, key: .clipboardHotKey) }
         }
     }
 
     var clipboardIgnoredApps: [ClipboardIgnoredApp] {
         get {
-            guard let data = defaults.data(forKey: Keys.clipboardIgnoredApps),
+            guard let data = defaults.data(forKey: Keys.clipboardIgnoredApps.storageKey),
                   let decoded = try? JSONDecoder().decode([ClipboardIgnoredApp].self, from: data) else {
                 return ClipboardIgnoredApp.defaultApps
             }
             return decoded
         }
         set {
-            if let data = try? JSONEncoder().encode(newValue) {
-                defaults.set(data, forKey: Keys.clipboardIgnoredApps)
-            }
-            notifyChanged()
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            if let data = try? encoder.encode(newValue) { setAndNotify(data, key: .clipboardIgnoredApps) }
         }
     }
 
     // MARK: - Dock Click Minimize & Per-App Input Source Settings
 
     var dockClickMinimizeEnabled: Bool {
-        get { defaults.bool(forKey: Keys.dockClickMinimizeEnabled) }
+        get { defaults.bool(forKey: Keys.dockClickMinimizeEnabled.storageKey) }
         set {
-            defaults.set(newValue, forKey: Keys.dockClickMinimizeEnabled)
-            notifyChanged()
+            setAndNotify(newValue, key: .dockClickMinimizeEnabled)
         }
     }
 
     var dockClickBehavior: DockClickBehavior {
-        get { DockClickBehavior(rawValue: defaults.string(forKey: Keys.dockClickBehavior) ?? "") ?? .minimizeWindows }
+        get { DockClickBehavior(rawValue: defaults.string(forKey: Keys.dockClickBehavior.storageKey) ?? "") ?? .minimizeWindows }
         set {
-            defaults.set(newValue.rawValue, forKey: Keys.dockClickBehavior)
-            notifyChanged()
+            setAndNotify(newValue.rawValue, key: .dockClickBehavior)
         }
     }
 
     var dockClickFallbackToHide: Bool {
-        get { defaults.bool(forKey: Keys.dockClickFallbackToHide) }
+        get { defaults.bool(forKey: Keys.dockClickFallbackToHide.storageKey) }
         set {
-            defaults.set(newValue, forKey: Keys.dockClickFallbackToHide)
-            notifyChanged()
+            setAndNotify(newValue, key: .dockClickFallbackToHide)
         }
     }
 
     var dockClickExcludedApps: [DockClickExcludedApp] {
         get {
-            guard let data = defaults.data(forKey: Keys.dockClickExcludedApps),
+            guard let data = defaults.data(forKey: Keys.dockClickExcludedApps.storageKey),
                   let decoded = try? JSONDecoder().decode([DockClickExcludedApp].self, from: data) else {
                 return []
             }
             return decoded
         }
         set {
-            if let data = try? JSONEncoder().encode(newValue) {
-                defaults.set(data, forKey: Keys.dockClickExcludedApps)
-            }
-            notifyChanged()
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            if let data = try? encoder.encode(newValue) { setAndNotify(data, key: .dockClickExcludedApps) }
         }
     }
 
     var appInputSourceAutoSwitchEnabled: Bool {
-        get { defaults.bool(forKey: Keys.appInputSourceAutoSwitchEnabled) }
+        get { defaults.bool(forKey: Keys.appInputSourceAutoSwitchEnabled.storageKey) }
         set {
-            defaults.set(newValue, forKey: Keys.appInputSourceAutoSwitchEnabled)
-            notifyChanged()
+            setAndNotify(newValue, key: .appInputSourceAutoSwitchEnabled)
         }
     }
 
     var appInputSourceShowIndicator: Bool {
-        get { defaults.bool(forKey: Keys.appInputSourceShowIndicator) }
+        get { defaults.bool(forKey: Keys.appInputSourceShowIndicator.storageKey) }
         set {
-            defaults.set(newValue, forKey: Keys.appInputSourceShowIndicator)
-            notifyChanged()
+            setAndNotify(newValue, key: .appInputSourceShowIndicator)
         }
     }
 
     var appInputSourceIndicatorPosition: InputSourceIndicatorPosition {
-        get { InputSourceIndicatorPosition(rawValue: defaults.string(forKey: Keys.appInputSourceIndicatorPosition) ?? "") ?? .topCenter }
+        get { InputSourceIndicatorPosition(rawValue: defaults.string(forKey: Keys.appInputSourceIndicatorPosition.storageKey) ?? "") ?? .topCenter }
         set {
-            defaults.set(newValue.rawValue, forKey: Keys.appInputSourceIndicatorPosition)
-            notifyChanged()
+            setAndNotify(newValue.rawValue, key: .appInputSourceIndicatorPosition)
         }
     }
 
     var appInputSourceRules: [AppInputSourceRule] {
         get {
-            guard let data = defaults.data(forKey: Keys.appInputSourceRules),
+            guard let data = defaults.data(forKey: Keys.appInputSourceRules.storageKey),
                   let decoded = try? JSONDecoder().decode([AppInputSourceRule].self, from: data) else {
                 return []
             }
             return decoded
         }
         set {
-            if let data = try? JSONEncoder().encode(newValue) {
-                defaults.set(data, forKey: Keys.appInputSourceRules)
-            }
-            notifyChanged()
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            if let data = try? encoder.encode(newValue) { setAndNotify(data, key: .appInputSourceRules) }
         }
     }
 
     var hasSeededDefaultInputSourceRules: Bool {
-        get { defaults.bool(forKey: Keys.hasSeededDefaultInputSourceRules) }
-        set { defaults.set(newValue, forKey: Keys.hasSeededDefaultInputSourceRules) }
+        get { defaults.bool(forKey: Keys.hasSeededDefaultInputSourceRules.storageKey) }
+        set { defaults.set(newValue, forKey: Keys.hasSeededDefaultInputSourceRules.storageKey) }
     }
 
     var debugLoggingEnabled: Bool {
-        get { defaults.bool(forKey: Keys.debugLoggingEnabled) }
+        get { defaults.bool(forKey: Keys.debugLoggingEnabled.storageKey) }
         set {
-            defaults.set(newValue, forKey: Keys.debugLoggingEnabled)
-            notifyChanged()
+            setAndNotify(newValue, key: .debugLoggingEnabled)
         }
     }
 
     var thumbnailItemSize: CGFloat {
         get {
-            let v = CGFloat(defaults.double(forKey: Keys.thumbnailItemSize))
+            let v = CGFloat(defaults.double(forKey: Keys.thumbnailItemSize.storageKey))
             return max(64, min(180, v > 0 ? v : 96))
         }
         set {
-            defaults.set(Double(max(64, min(180, newValue))), forKey: Keys.thumbnailItemSize)
-            notifyChanged()
+            setAndNotify(Double(max(64, min(180, newValue))), key: .thumbnailItemSize)
         }
     }
 
     func resetFontToDefault() {
-        defaults.set("", forKey: Keys.fontFamilyName)
-        defaults.set(13.0, forKey: Keys.fontSize)
-        defaults.set(AppFontWeight.regular.rawValue, forKey: Keys.fontWeight)
-        notifyChanged()
+        updateSettings([(.fontFamilyName, ""), (.fontSize, 13.0), (.fontWeight, AppFontWeight.regular.rawValue)])
     }
 
     func listFont(sizeDelta: CGFloat = 0, monospacedDigits: Bool = false) -> NSFont {
@@ -1079,88 +1087,84 @@ final class AppSettings {
     // MARK: - Smart Battery Life Guard & Keep-Awake
 
     var batteryKeepAwakeEnabled: Bool {
-        get { defaults.bool(forKey: Keys.batteryKeepAwakeEnabled) }
-        set { defaults.set(newValue, forKey: Keys.batteryKeepAwakeEnabled); notifyChanged() }
+        get { defaults.bool(forKey: Keys.batteryKeepAwakeEnabled.storageKey) }
+        set { setAndNotify(newValue, key: .batteryKeepAwakeEnabled) }
     }
 
     var batteryLowProtectionEnabled: Bool {
-        get { defaults.bool(forKey: Keys.batteryLowProtectionEnabled) }
-        set { defaults.set(newValue, forKey: Keys.batteryLowProtectionEnabled); notifyChanged() }
+        get { defaults.bool(forKey: Keys.batteryLowProtectionEnabled.storageKey) }
+        set { setAndNotify(newValue, key: .batteryLowProtectionEnabled) }
     }
 
     var batteryLowProtectionThreshold: Int {
         get {
-            let v = defaults.integer(forKey: Keys.batteryLowProtectionThreshold)
+            let v = defaults.integer(forKey: Keys.batteryLowProtectionThreshold.storageKey)
             return v == 0 ? 20 : max(10, min(50, v))
         }
-        set { defaults.set(max(10, min(50, newValue)), forKey: Keys.batteryLowProtectionThreshold); notifyChanged() }
+        set { setAndNotify(max(10, min(50, newValue)), key: .batteryLowProtectionThreshold) }
     }
 
     var batteryPowerAlertsEnabled: Bool {
-        get { defaults.bool(forKey: Keys.batteryPowerAlertsEnabled) }
-        set { defaults.set(newValue, forKey: Keys.batteryPowerAlertsEnabled); notifyChanged() }
+        get { defaults.bool(forKey: Keys.batteryPowerAlertsEnabled.storageKey) }
+        set { setAndNotify(newValue, key: .batteryPowerAlertsEnabled) }
     }
 
     var batteryChargeLimitEnabled: Bool {
-        get { defaults.bool(forKey: Keys.batteryChargeLimitEnabled) }
-        set { defaults.set(newValue, forKey: Keys.batteryChargeLimitEnabled); notifyChanged() }
+        get { defaults.bool(forKey: Keys.batteryChargeLimitEnabled.storageKey) }
+        set { setAndNotify(newValue, key: .batteryChargeLimitEnabled) }
     }
 
     var batteryChargeLimitPercent: Int {
         get {
-            let v = defaults.integer(forKey: Keys.batteryChargeLimitPercent)
+            let v = defaults.integer(forKey: Keys.batteryChargeLimitPercent.storageKey)
             return v == 0 ? 80 : max(60, min(95, v))
         }
-        set { defaults.set(max(60, min(95, newValue)), forKey: Keys.batteryChargeLimitPercent); notifyChanged() }
+        set { setAndNotify(max(60, min(95, newValue)), key: .batteryChargeLimitPercent) }
     }
 
     // MARK: - Global Spotlight Command Palette & Window Management
 
     var spotlightGlobalHotKeyEnabled: Bool {
-        get { defaults.bool(forKey: Keys.spotlightGlobalHotKeyEnabled) }
+        get { defaults.bool(forKey: Keys.spotlightGlobalHotKeyEnabled.storageKey) }
         set {
-            defaults.set(newValue, forKey: Keys.spotlightGlobalHotKeyEnabled)
-            notifyChanged()
+            setAndNotify(newValue, key: .spotlightGlobalHotKeyEnabled)
         }
     }
 
     var spotlightHotKey: ClipboardShortcut {
         get {
-            guard let data = defaults.data(forKey: Keys.spotlightHotKey),
+            guard let data = defaults.data(forKey: Keys.spotlightHotKey.storageKey),
                   let decoded = try? JSONDecoder().decode(ClipboardShortcut.self, from: data) else {
                 return .defaultSpotlightShortcut
             }
             return decoded
         }
         set {
-            if let data = try? JSONEncoder().encode(newValue) {
-                defaults.set(data, forKey: Keys.spotlightHotKey)
-            }
-            notifyChanged()
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            if let data = try? encoder.encode(newValue) { setAndNotify(data, key: .spotlightHotKey) }
         }
     }
 
     var windowManagementEnabled: Bool {
-        get { defaults.bool(forKey: Keys.windowManagementEnabled) }
+        get { defaults.bool(forKey: Keys.windowManagementEnabled.storageKey) }
         set {
-            defaults.set(newValue, forKey: Keys.windowManagementEnabled)
-            notifyChanged()
+            setAndNotify(newValue, key: .windowManagementEnabled)
         }
     }
 
     var windowManagementShortcuts: [String: ClipboardShortcut] {
         get {
-            guard let data = defaults.data(forKey: Keys.windowManagementShortcuts),
+            guard let data = defaults.data(forKey: Keys.windowManagementShortcuts.storageKey),
                   let decoded = try? JSONDecoder().decode([String: ClipboardShortcut].self, from: data) else {
                 return [:]
             }
             return decoded
         }
         set {
-            if let data = try? JSONEncoder().encode(newValue) {
-                defaults.set(data, forKey: Keys.windowManagementShortcuts)
-            }
-            notifyChanged()
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            if let data = try? encoder.encode(newValue) { setAndNotify(data, key: .windowManagementShortcuts) }
         }
     }
 
@@ -1175,8 +1179,7 @@ final class AppSettings {
     }
 
     func resetWindowManagementShortcuts() {
-        defaults.removeObject(forKey: Keys.windowManagementShortcuts)
-        notifyChanged()
+        setAndNotify(nil, key: .windowManagementShortcuts)
     }
 
     // MARK: - File Shelf Lifecycle & Auto-Capture
@@ -1195,50 +1198,173 @@ final class AppSettings {
     /// 仅移除暂存架列表记录，绝不删除或改动原文件。
     var fileShelfTTLSeconds: Int {
         get {
-            guard defaults.object(forKey: Keys.fileShelfTTLSeconds) != nil else { return 300 }
-            return max(0, defaults.integer(forKey: Keys.fileShelfTTLSeconds))
+            guard defaults.object(forKey: Keys.fileShelfTTLSeconds.storageKey) != nil else { return 300 }
+            return max(0, defaults.integer(forKey: Keys.fileShelfTTLSeconds.storageKey))
         }
         set {
-            defaults.set(max(0, newValue), forKey: Keys.fileShelfTTLSeconds)
-            notifyChanged()
+            setAndNotify(max(0, newValue), key: .fileShelfTTLSeconds)
         }
     }
 
     var fileShelfAutoCaptureScreenshots: Bool {
-        get { defaults.bool(forKey: Keys.fileShelfAutoCaptureScreenshots) }
+        get { defaults.bool(forKey: Keys.fileShelfAutoCaptureScreenshots.storageKey) }
         set {
-            defaults.set(newValue, forKey: Keys.fileShelfAutoCaptureScreenshots)
-            notifyChanged()
+            setAndNotify(newValue, key: .fileShelfAutoCaptureScreenshots)
         }
     }
 
     var fileShelfAutoCaptureCopiedFiles: Bool {
-        get { defaults.bool(forKey: Keys.fileShelfAutoCaptureCopiedFiles) }
+        get { defaults.bool(forKey: Keys.fileShelfAutoCaptureCopiedFiles.storageKey) }
         set {
-            defaults.set(newValue, forKey: Keys.fileShelfAutoCaptureCopiedFiles)
-            notifyChanged()
+            setAndNotify(newValue, key: .fileShelfAutoCaptureCopiedFiles)
         }
     }
 
     // MARK: - Dynamic Island & System HUD
 
     var dynamicIslandHUDEnabled: Bool {
-        get { defaults.bool(forKey: Keys.dynamicIslandHUDEnabled) }
+        get { defaults.bool(forKey: Keys.dynamicIslandHUDEnabled.storageKey) }
         set {
-            defaults.set(newValue, forKey: Keys.dynamicIslandHUDEnabled)
-            notifyChanged()
+            setAndNotify(newValue, key: .dynamicIslandHUDEnabled)
         }
     }
 
     var systemMediaVolumeHUDEnabled: Bool {
-        get { defaults.bool(forKey: Keys.systemMediaVolumeHUDEnabled) }
+        get { defaults.bool(forKey: Keys.systemMediaVolumeHUDEnabled.storageKey) }
         set {
-            defaults.set(newValue, forKey: Keys.systemMediaVolumeHUDEnabled)
-            notifyChanged()
+            setAndNotify(newValue, key: .systemMediaVolumeHUDEnabled)
         }
     }
 
-    private func notifyChanged() {
-        NotificationCenter.default.post(name: .appSettingsDidChange, object: nil)
+    // MARK: - Device Presence (BLE Proximity)
+
+    var presenceEnabled: Bool {
+        get { defaults.bool(forKey: Keys.presenceEnabled.storageKey) }
+        set {
+            setAndNotify(newValue, key: .presenceEnabled)
+        }
+    }
+
+    var presenceTrustedDevices: [PresenceTrustedDevice] {
+        get {
+            guard let data = defaults.data(forKey: Keys.presenceTrustedDevices.storageKey),
+                  let decoded = try? JSONDecoder().decode([PresenceTrustedDevice].self, from: data) else {
+                return []
+            }
+            return decoded
+        }
+        set {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            if let data = try? encoder.encode(newValue) { setAndNotify(data, key: .presenceTrustedDevices) }
+        }
+    }
+
+    var presenceLockOnAwayEnabled: Bool {
+        get { defaults.bool(forKey: Keys.presenceLockOnAwayEnabled.storageKey) }
+        set {
+            setAndNotify(newValue, key: .presenceLockOnAwayEnabled)
+        }
+    }
+
+    var presenceWakeOnApproachEnabled: Bool {
+        get { defaults.bool(forKey: Keys.presenceWakeOnApproachEnabled.storageKey) }
+        set {
+            setAndNotify(newValue, key: .presenceWakeOnApproachEnabled)
+        }
+    }
+
+    var presencePauseMediaOnAway: Bool {
+        get { defaults.bool(forKey: Keys.presencePauseMediaOnAway.storageKey) }
+        set {
+            setAndNotify(newValue, key: .presencePauseMediaOnAway)
+        }
+    }
+
+    var presenceManualLockGuardEnabled: Bool {
+        get { defaults.bool(forKey: Keys.presenceManualLockGuardEnabled.storageKey) }
+        set {
+            setAndNotify(newValue, key: .presenceManualLockGuardEnabled)
+        }
+    }
+
+    var presenceMatchMode: PresenceDeviceMatchMode {
+        get { PresenceDeviceMatchMode(rawValue: defaults.string(forKey: Keys.presenceMatchMode.storageKey) ?? "") ?? .anyTrustedNear }
+        set {
+            setAndNotify(newValue.rawValue, key: .presenceMatchMode)
+        }
+    }
+
+    var presenceNearThresholdDBm: Int {
+        get {
+            let v = defaults.integer(forKey: Keys.presenceNearThresholdDBm.storageKey)
+            return v == 0 ? -58 : max(-85, min(-35, v))
+        }
+        set {
+            setPresenceThresholds(near: newValue, away: presenceAwayThresholdDBm)
+        }
+    }
+
+    var presenceAwayThresholdDBm: Int {
+        get {
+            let v = defaults.integer(forKey: Keys.presenceAwayThresholdDBm.storageKey)
+            return v == 0 ? -75 : max(-95, min(-45, v))
+        }
+        set {
+            setPresenceThresholds(near: presenceNearThresholdDBm, away: newValue)
+        }
+    }
+
+    var presenceAwayConfirmSeconds: TimeInterval {
+        get {
+            let v = defaults.double(forKey: Keys.presenceAwayConfirmSeconds.storageKey)
+            return v > 0 ? max(2.0, min(60.0, v)) : 6.0
+        }
+        set {
+            setAndNotify(max(2.0, min(60.0, newValue)), key: .presenceAwayConfirmSeconds)
+        }
+    }
+
+    var presenceSignalLossTimeoutSeconds: TimeInterval {
+        get {
+            let v = defaults.double(forKey: Keys.presenceSignalLossTimeoutSeconds.storageKey)
+            return v > 0 ? max(5.0, min(120.0, v)) : 15.0
+        }
+        set {
+            setAndNotify(max(5.0, min(120.0, newValue)), key: .presenceSignalLossTimeoutSeconds)
+        }
+    }
+
+    /// Apply both thresholds before notifying Presence. Maintain the 6dB hysteresis even
+    /// between the two writes for any observer reading the settings concurrently.
+    func setPresenceThresholds(near: Int, away: Int) {
+        let n = max(-85, min(-35, near))
+        let a = min(max(-95, min(-45, away)), n - 6)
+        if n < presenceAwayThresholdDBm + 6 {
+            updateSettings([(.presenceAwayThresholdDBm, a), (.presenceNearThresholdDBm, n)])
+        } else {
+            updateSettings([(.presenceNearThresholdDBm, n), (.presenceAwayThresholdDBm, a)])
+        }
+    }
+
+    private func setAndNotify(_ value: Any?, key: AppSettingsKey) {
+        updateSettings([(key, value)])
+    }
+
+    private func updateSettings(_ updates: [(AppSettingsKey, Any?)]) {
+        var changed: Set<AppSettingsKey> = []
+        for (key, value) in updates {
+            let previous = defaults.object(forKey: key.storageKey)
+            // Foundation property-list values bridge to NSObject, including NSNumber,
+            // arrays and NSData. Avoid unnecessary persistence and observer fan-out.
+            if let old = previous as? NSObject, let value, old.isEqual(value) { continue }
+            if previous == nil && value == nil { continue }
+            if let value { defaults.set(value, forKey: key.storageKey) }
+            else { defaults.removeObject(forKey: key.storageKey) }
+            changed.insert(key)
+        }
+        guard !changed.isEmpty else { return }
+        notificationCenter.post(name: .appSettingsDidChange, object: nil,
+                                userInfo: [Notification.appSettingsChangedKeysUserInfoKey: changed.map(\.rawValue).sorted()])
     }
 }

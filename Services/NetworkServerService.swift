@@ -16,9 +16,27 @@ final class NetworkServerService {
         case failed(String)
     }
 
-    private var activeRequestID: AsyncRequestID?
+    /// The adapter owns the native request handle; the service owns the logical request.
+    /// Tests inject a synchronous or delayed fake without touching NetFS.
+    struct MountStart {
+        let status: Int32
+        let cancel: (() -> Void)?
+    }
+    typealias Mounter = @MainActor (URL, @escaping @MainActor (Int32, [String]) -> Void) -> MountStart
 
-    private init() {}
+    private let defaults: UserDefaults
+    private let mounter: Mounter
+    private var activeToken: UUID?
+    private var cancelRequest: (() -> Void)?
+
+    init(defaults: UserDefaults = AppStorage.defaults, mounter: Mounter? = nil) {
+        self.defaults = defaults
+        self.mounter = mounter ?? Self.startNativeMount
+        // Migrate legacy URL userinfo when the service is first used in the actual app.
+        // No migration takes place outside this initialization/read boundary.
+        _ = sanitizedList(key: AppStorageKeys.favoriteServerURLs)
+        _ = sanitizedList(key: AppStorageKeys.recentServerURLs, limit: Self.maxRecentCount)
+    }
 
     // MARK: - Remote Volume Detection
 
@@ -32,11 +50,23 @@ final class NetworkServerService {
     // MARK: - Favorites & Recents
 
     var favoriteServers: [String] {
-        AppStorage.favoriteServerURLs
+        sanitizedList(key: AppStorageKeys.favoriteServerURLs)
     }
 
     var recentServers: [String] {
-        AppStorage.recentServerURLs
+        sanitizedList(key: AppStorageKeys.recentServerURLs, limit: Self.maxRecentCount)
+    }
+
+    private func sanitizedList(key: String, limit: Int? = nil) -> [String] {
+        let original = defaults.stringArray(forKey: key) ?? []
+        var seen = Set<String>()
+        var safe = original.compactMap { raw -> String? in
+            let address = Self.canonicalDisplayString(raw)
+            return !address.isEmpty && seen.insert(address).inserted ? address : nil
+        }
+        if let limit { safe = Array(safe.prefix(limit)) }
+        if safe != original { defaults.set(safe, forKey: key) }
+        return safe
     }
 
     func addFavorite(_ rawAddress: String) {
@@ -45,14 +75,15 @@ final class NetworkServerService {
         var list = favoriteServers
         if !list.contains(normalized) {
             list.append(normalized)
-            AppStorage.favoriteServerURLs = list
+            defaults.set(list, forKey: AppStorageKeys.favoriteServerURLs)
         }
     }
 
     func removeFavorite(_ address: String) {
+        let normalized = Self.canonicalDisplayString(address)
         var list = favoriteServers
-        list.removeAll { $0 == address }
-        AppStorage.favoriteServerURLs = list
+        list.removeAll { $0 == normalized }
+        defaults.set(list, forKey: AppStorageKeys.favoriteServerURLs)
     }
 
     func recordRecent(_ rawAddress: String) {
@@ -60,25 +91,26 @@ final class NetworkServerService {
         guard !normalized.isEmpty else { return }
         var list = recentServers.filter { $0 != normalized }
         list.insert(normalized, at: 0)
-        if list.count > Self.maxRecentCount {
-            list = Array(list.prefix(Self.maxRecentCount))
-        }
-        AppStorage.recentServerURLs = list
+        defaults.set(Array(list.prefix(Self.maxRecentCount)), forKey: AppStorageKeys.recentServerURLs)
     }
 
     func clearRecents() {
-        AppStorage.recentServerURLs = []
+        defaults.set([String](), forKey: AppStorageKeys.recentServerURLs)
     }
 
     // MARK: - URL Parsing & Normalization
 
+    /// Persist and present only the server location. Strip all userinfo as well as
+    /// query/fragment values (which may contain credentials or WebDAV auth tokens).
+    /// The unmodified URL is passed directly to NetFS only for the active mount.
     static func canonicalDisplayString(_ raw: String) -> String {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return "" }
-        if trimmed.contains("://") {
-            return trimmed
-        }
-        return "smb://\(trimmed)"
+        guard case .success(let url) = validateAndNormalize(raw),
+              var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return "" }
+        components.user = nil
+        components.password = nil
+        components.query = nil
+        components.fragment = nil
+        return components.url?.absoluteString ?? ""
     }
 
     static func validateAndNormalize(_ raw: String) -> Result<URL, NSError> {
@@ -116,59 +148,71 @@ final class NetworkServerService {
 
     // MARK: - NetFS Mounting
 
-    var isMounting: Bool { activeRequestID != nil }
+    var isMounting: Bool { activeToken != nil }
 
     func cancelActiveMount() {
-        guard let req = activeRequestID else { return }
-        _ = NetFSMountURLCancel(req)
-        activeRequestID = nil
+        // Retire ownership before invoking native cancellation: it may synchronously
+        // trigger an adapter callback, and must never complete a replacement request.
+        activeToken = nil
+        let cancel = cancelRequest
+        cancelRequest = nil
+        cancel?()
     }
 
     func mount(rawAddress: String, completion: @escaping @MainActor (MountResult) -> Void) {
         cancelActiveMount()
-
         let url: URL
         switch Self.validateAndNormalize(rawAddress) {
-        case .success(let validURL):
-            url = validURL
+        case .success(let validURL): url = validURL
         case .failure(let error):
             completion(.failed(error.localizedDescription))
             return
         }
-
-        let displayString = url.absoluteString
-        var requestID: AsyncRequestID?
-        let status = NetFSMountURLAsync(
-            url as CFURL,
-            nil,
-            nil,
-            nil,
-            nil,
-            nil,
-            &requestID,
-            DispatchQueue.main
-        ) { [weak self] mountStatus, _, mountpoints in
-            Task { @MainActor [weak self] in
-                self?.activeRequestID = nil
-                if mountStatus == 0 {
-                    self?.recordRecent(displayString)
-                    let rawPaths = (mountpoints as? [String]) ?? []
-                    let urls = rawPaths.map { URL(fileURLWithPath: $0).standardizedFileURL }
-                    completion(.mounted(urls))
-                } else if mountStatus == ECANCELED || mountStatus == -128 {
-                    completion(.cancelled)
-                } else {
-                    completion(.failed(Self.describeMountError(mountStatus, url: url)))
-                }
+        let display = Self.canonicalDisplayString(rawAddress)
+        let token = UUID()
+        activeToken = token
+        var didFinish = false
+        let started = mounter(url) { [weak self] status, paths in
+            didFinish = true
+            guard let self, self.activeToken == token else { return }
+            self.activeToken = nil
+            self.cancelRequest = nil
+            if status == 0 {
+                self.recordRecent(display)
+                completion(.mounted(paths.map { URL(fileURLWithPath: $0).standardizedFileURL }))
+            } else if status == ECANCELED || status == -128 {
+                completion(.cancelled)
+            } else {
+                completion(.failed(Self.describeMountError(status, url: url)))
             }
         }
-
-        if status != 0 {
-            activeRequestID = nil
-            completion(.failed(Self.describeMountError(status, url: url)))
-        } else {
-            activeRequestID = requestID
+        // A fake/native adapter may finish before start returns, or a completion may
+        // start a new request reentrantly. Do not install an already-retired handle.
+        guard activeToken == token else {
+            if !didFinish && started.status == 0 { started.cancel?() }
+            return
         }
+        if started.status != 0 {
+            activeToken = nil
+            cancelRequest = nil
+            completion(.failed(Self.describeMountError(started.status, url: url)))
+        } else {
+            cancelRequest = started.cancel
+        }
+    }
+
+    private static func startNativeMount(_ url: URL, completion: @escaping @MainActor (Int32, [String]) -> Void) -> MountStart {
+        var requestID: AsyncRequestID?
+        let status = NetFSMountURLAsync(
+            url as CFURL, nil, nil, nil, nil, nil, &requestID, DispatchQueue.main
+        ) { mountStatus, _, mountpoints in
+            let paths = (mountpoints as? [String]) ?? []
+            Task { @MainActor in completion(mountStatus, paths) }
+        }
+        let cancel = requestID.map { req in
+            { _ = NetFSMountURLCancel(req) }
+        }
+        return MountStart(status: status, cancel: cancel)
     }
 
     private static func makeError(_ message: String) -> NSError {
@@ -176,7 +220,7 @@ final class NetworkServerService {
     }
 
     private static func describeMountError(_ code: Int32, url: URL) -> String {
-        let host = url.host ?? url.absoluteString
+        let host = url.host ?? L("服务器", "server")
         switch code {
         case EHOSTUNREACH, ENETUNREACH, EHOSTDOWN:
             return L("无法连接到服务器“\(host)”，请检查网络或服务器是否在线。", "Cannot reach server “\(host)”. Check your network and verify the server is online.")

@@ -32,13 +32,15 @@ enum StartupItemScope: Int, CaseIterable, Sendable {
 enum StartupItemState: Equatable, Sendable {
     case running(pid: Int32, memoryBytes: Int64?)
     case enabled(lastExitStatus: Int?)
+    case configured
+    case unknown
     case disabled
     case broken
 
     var isEnabledOrRunning: Bool {
         switch self {
-        case .running, .enabled: return true
-        case .disabled, .broken: return false
+        case .running, .enabled, .configured: return true
+        case .disabled, .broken, .unknown: return false
         }
     }
 
@@ -56,8 +58,8 @@ enum StartupItemState: Equatable, Sendable {
         switch self {
         case .broken: return 0
         case .running: return 1
-        case .enabled: return 2
-        case .disabled: return 3
+        case .enabled, .configured: return 2
+        case .disabled, .unknown: return 3
         }
     }
 
@@ -72,7 +74,9 @@ enum StartupItemState: Equatable, Sendable {
             if let code, code != 0 {
                 return L("已启用 (退出 \(code))", "Enabled (Exit \(code))")
             }
-            return L("已启用", "Enabled")
+            return L("已加载", "Loaded")
+        case .configured: return L("已配置 · 加载未核实", "Configured · Load Unverified")
+        case .unknown: return L("状态未核实", "Unverified")
         case .disabled:
             return L("已停用", "Disabled")
         case .broken:
@@ -85,10 +89,41 @@ enum StartupItemState: Equatable, Sendable {
         case .running: return .systemGreen
         case .enabled(let code):
             return (code != nil && code != 0) ? .systemOrange : .controlAccentColor
-        case .disabled: return .secondaryLabelColor
+        case .configured, .unknown, .disabled: return .secondaryLabelColor
         case .broken: return .systemRed
         }
     }
+}
+
+/// lstat identity snapshots the directory entry itself, including broken symlinks.
+struct StartupFileIdentity: Equatable, Sendable {
+    let device: Int64
+    let inode: UInt64
+    let birth: Int64
+    let birthNanos: Int64
+    let modified: Int64
+    let modifiedNanos: Int64
+    let size: Int64
+    let mode: UInt32
+
+    static func read(_ url: URL) -> Self? {
+        guard let st = try? fileStatus(at: url) else { return nil }
+        return Self(device: Int64(st.st_dev), inode: UInt64(st.st_ino), birth: Int64(st.st_birthtimespec.tv_sec), birthNanos: Int64(st.st_birthtimespec.tv_nsec), modified: Int64(st.st_mtimespec.tv_sec), modifiedNanos: Int64(st.st_mtimespec.tv_nsec), size: Int64(st.st_size), mode: UInt32(st.st_mode))
+    }
+    // Restricted privileged shell checks the same inode/birth plus coarse mtime/size
+    // after the authorization dialog. The UI side checks nanoseconds as well.
+    var shellStamp: String { "\(device):\(inode):\(birth):\(modified):\(size)" }
+    var isSymbolicLink: Bool { mode & UInt32(S_IFMT) == UInt32(S_IFLNK) }
+    var isRegular: Bool { mode & UInt32(S_IFMT) == UInt32(S_IFREG) }
+}
+
+struct StartupCommandResult {
+    let exitCode: Int32
+    let stdout: String
+    let stderr: String
+    var timedOut = false
+    var succeeded: Bool { exitCode == 0 && !timedOut }
+    var cancelled: Bool { stderr.contains("(-128)") }
 }
 
 struct StartupItem: Identifiable, Equatable, Sendable {
@@ -103,22 +138,24 @@ struct StartupItem: Identifiable, Equatable, Sendable {
     let triggerSummary: String
     let modificationDate: Date?
     var state: StartupItemState
+    var fileIdentity: StartupFileIdentity? = nil
 
     var canDeleteFile: Bool {
-        scope != .appEmbedded
+        scope != .appEmbedded && fileIdentity != nil
     }
 
     var canToggleState: Bool {
-        if state.isBroken { return false }
-        return true
+        guard !state.isBroken, state != .unknown, let fileIdentity, fileIdentity.isRegular else { return false }
+        // Modern bundled LoginItems are owned by ServiceManagement, not launchctl.
+        return itemURL.pathExtension.lowercased() == "plist"
     }
 
     var requiresAdminForToggle: Bool {
-        scope == .systemDaemon
+        scope == .systemDaemon || (scope == .appEmbedded && itemURL.deletingLastPathComponent().lastPathComponent == "LaunchDaemons")
     }
 
     var requiresAdminForTrash: Bool {
-        !FileManager.default.isWritableFile(atPath: itemURL.deletingLastPathComponent().path)
+        scope == .systemDaemon || !FileManager.default.isWritableFile(atPath: itemURL.deletingLastPathComponent().path)
     }
 }
 
@@ -233,98 +270,199 @@ enum StartupItemsScanner {
 
     // MARK: - 启用 / 停用控制
 
-    static func setEnabled(_ item: StartupItem, enabled: Bool) throws {
-        DebugLog.info("StartupItems", "Setting label=\(item.label) scope=\(item.scope) enabled=\(enabled)")
-        let uid = getuid()
-        if item.scope == .systemDaemon || (item.scope == .appEmbedded && item.itemURL.path.contains("/LaunchDaemons/")) {
-            do {
-                try toggleSystemDaemonWithAdmin(item: item, enabled: enabled)
-            } catch {
-                DebugLog.error("StartupItems", "Admin toggle failed label=\(item.label) err=\(error.localizedDescription)")
-                throw error
-            }
-            return
+    typealias CommandRunner = (_ executable: String, _ arguments: [String], _ timeout: TimeInterval?) -> StartupCommandResult
+
+    struct TrashReport {
+        var removedIDs: Set<String> = []
+        var failures: [String] = []
+        var cancelled = false
+    }
+
+    enum ServiceLoadState: Equatable { case loaded, absent, unknown }
+
+    struct ToggleReport {
+        let configuredEnabled: Bool
+        let loadState: ServiceLoadState
+        let warning: String?
+    }
+
+    static func loadState(_ result: StartupCommandResult) -> ServiceLoadState {
+        if result.succeeded { return .loaded }
+        guard !result.timedOut else { return .unknown }
+        let text = (result.stderr + " " + result.stdout).lowercased()
+        if text.contains("could not find service") || text.contains("could not find specified service") || text.contains("no such process") {
+            return .absent
         }
+        return .unknown
+    }
 
-        let domain = "gui/\(uid)"
-        let serviceTarget = "\(domain)/\(item.label)"
+    private static func operationError(_ message: String, code: Int = 1) -> NSError {
+        NSError(domain: "FinderX.StartupItems", code: code, userInfo: [NSLocalizedDescriptionKey: message])
+    }
 
-        if item.itemURL.pathExtension.lowercased() == "plist" && item.scope != .appEmbedded {
-            if enabled {
-                _ = runCommand("/bin/launchctl", arguments: ["enable", serviceTarget])
-                let boot = runCommand("/bin/launchctl", arguments: ["bootstrap", domain, item.itemURL.path])
-                // 若服务原本已加载（exit 37 / 5），尝试 kickstart 或视为成功
-                if boot.exitCode != 0 && boot.exitCode != 37 {
-                    _ = runCommand("/bin/launchctl", arguments: ["load", "-w", item.itemURL.path])
-                }
-            } else {
-                _ = runCommand("/bin/launchctl", arguments: ["bootout", domain, item.itemURL.path])
-                _ = runCommand("/bin/launchctl", arguments: ["bootout", serviceTarget])
-                let dis = runCommand("/bin/launchctl", arguments: ["disable", serviceTarget])
-                if dis.exitCode != 0 {
-                    DebugLog.error("StartupItems", "launchctl disable failed label=\(item.label) code=\(dis.exitCode) stderr=\(dis.stderr)")
-                    throw NSError(
-                        domain: "FinderX.StartupItems",
-                        code: Int(dis.exitCode),
-                        userInfo: [NSLocalizedDescriptionKey: dis.stderr.isEmpty ? L("停用启动项失败", "Failed to disable startup item") : dis.stderr]
-                    )
-                }
-            }
-        } else {
-            // 应用内嵌 SMAppService / LoginItem
-            let action = enabled ? "enable" : "disable"
-            let res = runCommand("/bin/launchctl", arguments: [action, serviceTarget])
-            if !enabled {
-                _ = runCommand("/bin/launchctl", arguments: ["kill", "SIGTERM", serviceTarget])
-            }
-            if res.exitCode != 0 {
-                DebugLog.warn("StartupItems", "launchctl \(action) embedded item failed label=\(item.label) code=\(res.exitCode) stderr=\(res.stderr)")
-                throw NSError(
-                    domain: "FinderX.StartupItems",
-                    code: Int(res.exitCode),
-                    userInfo: [
-                        NSLocalizedDescriptionKey: L(
-                            "该项由现代系统服务托管，请在「系统设置 → 通用 → 登录项与扩展」中切换开关",
-                            "Managed by macOS Login Items; toggle it in System Settings → General → Login Items"
-                        ),
-                    ]
-                )
-            }
+    private static func checked(_ result: StartupCommandResult, _ operation: String) throws {
+        guard result.succeeded else {
+            let detail = result.stderr.isEmpty ? result.stdout : result.stderr
+            throw operationError("\(operation): \(result.timedOut ? L("超时", "Timed out") : detail.isEmpty ? "exit \(result.exitCode)" : detail)", code: result.cancelled ? -128 : Int(result.exitCode))
         }
     }
 
-    /// 安全移除启动项配置文件（先卸载运行中的服务，必要时请求管理员权限移入废纸篓）。
-    static func moveItemsToTrash(_ items: [StartupItem]) throws -> Int {
-        let deletable = items.filter(\.canDeleteFile)
-        guard !deletable.isEmpty else { return 0 }
+    private static func domain(for item: StartupItem, uid: uid_t = getuid()) -> String {
+        item.requiresAdminForToggle ? "system" : "gui/\(uid)"
+    }
 
-        let uid = getuid()
-        var normalItems: [StartupItem] = []
-        var adminItems: [StartupItem] = []
+    // Strict allowlist: only direct .plist children of supported launch directories,
+    // or a structurally verified embedded plist under an app scanned in Applications.
+    static func isAllowedPath(_ url: URL, scope: StartupItemScope, home: URL) -> Bool {
+        guard url.isFileURL, url.path == url.standardizedFileURL.path, url.pathExtension.lowercased() == "plist" else { return false }
+        let parent = url.deletingLastPathComponent().standardizedFileURL
+        guard parent.resolvingSymlinksInPath().path == parent.path else { return false }
+        switch scope {
+        case .userAgent: return parent.path == home.appendingPathComponent("Library/LaunchAgents").standardizedFileURL.path
+        case .globalAgent: return parent.path == "/Library/LaunchAgents"
+        case .systemDaemon: return parent.path == "/Library/LaunchDaemons"
+        case .appEmbedded:
+            guard ["LaunchAgents", "LaunchDaemons"].contains(parent.lastPathComponent) else { return false }
+            let library = parent.deletingLastPathComponent(), contents = library.deletingLastPathComponent()
+            let app = contents.deletingLastPathComponent()
+            guard library.lastPathComponent == "Library", contents.lastPathComponent == "Contents", app.pathExtension.lowercased() == "app" else { return false }
+            let root = app.deletingLastPathComponent().path
+            return root == "/Applications" || root == home.appendingPathComponent("Applications").standardizedFileURL.path
+        }
+    }
 
-        for item in deletable {
-            if item.requiresAdminForTrash {
-                adminItems.append(item)
-            } else {
-                normalItems.append(item)
+    private static func validate(_ item: StartupItem, forToggle: Bool) throws -> StartupFileIdentity {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        guard isAllowedPath(item.itemURL, scope: item.scope, home: home), !item.label.isEmpty,
+              !item.label.contains("/"), item.label.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }),
+              let identity = item.fileIdentity, StartupFileIdentity.read(item.itemURL) == identity else {
+            throw operationError(L("启动项路径或身份已变化，请刷新后重试。", "Startup item path or identity changed; refresh and retry."))
+        }
+        if forToggle && !identity.isRegular { throw operationError(L("仅能切换真实 plist 文件。", "Only regular plist files may be toggled.")) }
+        guard identity.isRegular || identity.isSymbolicLink else { throw operationError(L("不是可移除的配置文件。", "Not a removable configuration file.")) }
+        if forToggle || !item.state.isBroken {
+            guard let data = try? Data(contentsOf: item.itemURL),
+                  let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+                  let label = plist["Label"] as? String, label == item.label else {
+                throw operationError(L("配置中的 Label 无法核实。", "The plist Label cannot be verified."))
             }
         }
+        return identity
+    }
 
-        var removedCount = 0
-
-        for item in normalItems {
-            _ = runCommand("/bin/launchctl", arguments: ["bootout", "gui/\(uid)", item.itemURL.path])
-            try FileOperations.moveToTrash(urls: [item.itemURL])
-            removedCount += 1
+    static func setEnabled(_ item: StartupItem, enabled: Bool) throws -> ToggleReport {
+        let identity = try validate(item, forToggle: true)
+        let domain = domain(for: item)
+        let target = "\(domain)/\(item.label)"
+        if item.requiresAdminForToggle {
+            let before = loadState(runCommand("/bin/launchctl", arguments: ["print", target], timeout: 8))
+            guard before != .unknown, !(enabled && before == .absent && item.scope == .appEmbedded) else {
+                throw operationError(L("无法核实已注册服务，请使用系统登录项设置。", "Cannot verify registered service; use System Settings → Login Items."))
+            }
+            let guardScript = identityShellCheck(item.itemURL.path, identity: identity)
+            let command = toggleShellScript(domain: domain, target: target, plist: item.scope == .appEmbedded ? nil : item.itemURL.path, enabled: enabled, identityCheck: guardScript)
+            var warning: String?
+            do {
+                _ = try validate(item, forToggle: true)
+                try runAdminShellScript("export LC_ALL=C; " + command)
+            }
+            catch {
+                if (error as NSError).code == -128 { throw error }
+                // A failed privileged batch may already have applied its first step.
+                // Report that explicitly if the persistent policy can be verified.
+                warning = error.localizedDescription
+            }
+            return try verifyToggle(domain: domain, target: target, label: item.label, enabled: enabled, priorWarning: warning, runner: runCommand)
+        } else {
+            return try performToggle(domain: domain, label: item.label, plist: item.scope == .appEmbedded ? nil : item.itemURL.path,
+                                     enabled: enabled, validateBeforeMutation: { _ = try validate(item, forToggle: true) }, runner: runCommand)
         }
+    }
 
-        if !adminItems.isEmpty {
-            try trashProtectedItemsWithAdmin(adminItems, uid: uid)
-            removedCount += adminItems.count
+    /// Deterministic command policy; only a confirmed already-loaded job may excuse a bootstrap failure.
+    @discardableResult
+    static func performToggle(domain: String, label: String, plist: String?, enabled: Bool, validateBeforeMutation: () throws -> Void = {}, runner: CommandRunner) throws -> ToggleReport {
+        let target = "\(domain)/\(label)"
+        let before = loadState(runner("/bin/launchctl", ["print", target], 8))
+        guard before != .unknown else { throw operationError(L("无法确认服务加载状态。", "Unable to verify service load state.")) }
+        if enabled && before == .absent && plist == nil {
+            throw operationError(L("现代服务未注册，请在系统设置的登录项与扩展中启用。", "Service is not registered; enable it in System Settings → Login Items & Extensions."))
         }
+        try validateBeforeMutation()
+        var warning: String?
+        let action = runner("/bin/launchctl", [enabled ? "enable" : "disable", target], 8)
+        do { try checked(action, enabled ? "launchctl enable" : "launchctl disable") }
+        catch { warning = error.localizedDescription }
+        if action.succeeded {
+            if enabled && before == .absent, let plist {
+                do { try validateBeforeMutation() } catch {
+                    return try verifyToggle(domain: domain, target: target, label: label, enabled: enabled, priorWarning: error.localizedDescription, runner: runner)
+                }
+                let boot = runner("/bin/launchctl", ["bootstrap", domain, plist], 12)
+                if !boot.succeeded && loadState(runner("/bin/launchctl", ["print", target], 8)) != .loaded {
+                    do { try checked(boot, "launchctl bootstrap") } catch { warning = error.localizedDescription }
+                }
+            } else if !enabled && before == .loaded {
+                do { try validateBeforeMutation() } catch {
+                    return try verifyToggle(domain: domain, target: target, label: label, enabled: enabled, priorWarning: error.localizedDescription, runner: runner)
+                }
+                let bootout = runner("/bin/launchctl", ["bootout", target], 12)
+                if !bootout.succeeded && loadState(runner("/bin/launchctl", ["print", target], 8)) != .absent {
+                    do { try checked(bootout, "launchctl bootout") } catch { warning = error.localizedDescription }
+                }
+            }
+        }
+        return try verifyToggle(domain: domain, target: target, label: label, enabled: enabled, priorWarning: warning, runner: runner)
+    }
 
-        DebugLog.info("StartupItems", "Moved \(removedCount) startup item(s) to Trash (normal=\(normalItems.count), admin=\(adminItems.count))")
-        return removedCount
+    private static func verifyToggle(domain: String, target: String, label: String, enabled: Bool, priorWarning: String?, runner: CommandRunner) throws -> ToggleReport {
+        let override = runner("/bin/launchctl", ["print-disabled", domain], 8)
+        try checked(override, "launchctl print-disabled")
+        let state = loadState(runner("/bin/launchctl", ["print", target], 8))
+        guard parseDisabledMap(override.stdout)[label] == !enabled else {
+            throw operationError([L("无法核实持久启停配置。", "Could not verify the persistent enable/disable configuration."), priorWarning].compactMap { $0 }.joined(separator: "\n"))
+        }
+        // Loaded means registered with launchd, not currently executing; demand jobs
+        // frequently have no live PID. Persistent configuration is independently real.
+        var warnings = [priorWarning].compactMap { $0 }
+        if state != (enabled ? .loaded : .absent) {
+            warnings.append(enabled
+                ? L("启用配置已核实；服务加载状态尚未核实。", "Enable configuration verified; service loading is not verified.")
+                : L("停用配置已核实；服务卸载状态尚未核实。", "Disable configuration verified; service unloading is not verified."))
+        }
+        return ToggleReport(configuredEnabled: enabled, loadState: state, warning: warnings.isEmpty ? nil : warnings.joined(separator: "\n"))
+    }
+
+    /// Unload a known job before trashing its configuration. Broken symlinks do not
+    /// authorize bootout of a guessed label. Continue independent items on failure.
+    static func moveItemsToTrash(_ items: [StartupItem]) -> TrashReport {
+        var report = TrashReport()
+        var admin: [(StartupItem, StartupFileIdentity)] = []
+        for item in items where item.canDeleteFile {
+            do {
+                let identity = try validate(item, forToggle: false)
+                if item.requiresAdminForTrash { admin.append((item, identity)); continue }
+                let target = "\(domain(for: item))/\(item.label)"
+                let before = loadState(runCommand("/bin/launchctl", arguments: ["print", target], timeout: 8))
+                if before == .loaded && !item.state.isBroken {
+                    _ = try validate(item, forToggle: false)
+                    let result = runCommand("/bin/launchctl", arguments: ["bootout", target], timeout: 12)
+                    if !result.succeeded && loadState(runCommand("/bin/launchctl", arguments: ["print", target], timeout: 8)) != .absent { try checked(result, "launchctl bootout") }
+                }
+                guard loadState(runCommand("/bin/launchctl", arguments: ["print", target], timeout: 8)) == .absent,
+                      StartupFileIdentity.read(item.itemURL) == identity else { throw operationError(L("服务未确认卸载或文件已变化。", "Service unload or configuration identity not verified.")) }
+                _ = try validate(item, forToggle: false)
+                var destination: NSURL?
+                try FileManager.default.trashItem(at: item.itemURL, resultingItemURL: &destination)
+                guard let dest = destination as URL?, StartupFileIdentity.read(dest) == identity, StartupFileIdentity.read(item.itemURL) == nil else {
+                    throw operationError(L("无法核实废纸篓中的实际文件。", "Could not verify the actual trashed file."))
+                }
+                report.removedIDs.insert(item.id)
+                FileOperations.notifyChange(in: item.itemURL.deletingLastPathComponent())
+            } catch { report.failures.append("\(item.label): \(error.localizedDescription)") }
+        }
+        if !admin.isEmpty { trashProtectedItemsWithAdmin(admin, report: &report) }
+        return report
     }
 
     // MARK: - 内部扫描解析实现
@@ -371,7 +509,7 @@ enum StartupItemsScanner {
         _ directory: URL,
         scope: StartupItemScope,
         hostApp: URL?,
-        disabledMap: [String: Bool],
+        disabledMap: [String: Bool]?,
         userLaunchList: [String: (pid: Int32?, exitStatus: Int?)],
         liveProcesses: LiveProcessSnapshot,
         appIndex: [InstalledAppEntry]
@@ -387,6 +525,7 @@ enum StartupItemsScanner {
 
         var items: [StartupItem] = []
         for url in urls where url.pathExtension.lowercased() == "plist" {
+            let identity = StartupFileIdentity.read(url)
             guard let data = try? Data(contentsOf: url),
                   let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any]
             else {
@@ -405,7 +544,8 @@ enum StartupItemsScanner {
                         commandSummary: L("断链符号链接（目标配置文件已丢失）", "Broken symlink (target plist missing)"),
                         triggerSummary: L("失效链接", "Broken Symlink"),
                         modificationDate: vals?.contentModificationDate,
-                        state: .broken
+                        state: .broken,
+                        fileIdentity: identity
                     ))
                 }
                 continue
@@ -430,7 +570,7 @@ enum StartupItemsScanner {
             }()
 
             let plistDisabled = (plist["Disabled"] as? Bool) ?? false
-            let overrideDisabled = disabledMap[label]
+            let overrideDisabled = disabledMap?[label]
             let isEffectivelyDisabled = overrideDisabled ?? plistDisabled
 
             let state: StartupItemState
@@ -438,14 +578,13 @@ enum StartupItemsScanner {
                 state = .broken
             } else if let listEntry = userLaunchList[label], let pid = listEntry.pid, pid > 0 {
                 state = .running(pid: pid, memoryBytes: liveProcesses.byPID[pid])
-            } else if let execPath, let matchedProc = liveProcesses.byExecutablePath[execPath] {
-                state = .running(pid: matchedProc.pid, memoryBytes: matchedProc.memoryBytes)
-            } else if isEffectivelyDisabled {
+            } else if isEffectivelyDisabled, disabledMap != nil {
                 state = .disabled
-            } else {
-                let exitStatus = userLaunchList[label]?.exitStatus
-                state = .enabled(lastExitStatus: exitStatus)
-            }
+            } else if let entry = userLaunchList[label] {
+                state = .enabled(lastExitStatus: entry.exitStatus)
+            } else if disabledMap == nil {
+                state = .unknown
+            } else { state = .configured }
 
             items.append(StartupItem(
                 id: url.path,
@@ -458,7 +597,8 @@ enum StartupItemsScanner {
                 commandSummary: cmdSummary,
                 triggerSummary: triggerSummary,
                 modificationDate: modDate,
-                state: state
+                state: state,
+                fileIdentity: StartupFileIdentity.read(url) == identity ? identity : nil
             ))
         }
         return items
@@ -467,7 +607,7 @@ enum StartupItemsScanner {
     private static func scanEmbeddedLoginItems(
         _ directory: URL,
         hostApp: URL,
-        disabledMap: [String: Bool],
+        disabledMap: [String: Bool]?,
         userLaunchList: [String: (pid: Int32?, exitStatus: Int?)],
         liveProcesses: LiveProcessSnapshot
     ) -> [StartupItem] {
@@ -495,13 +635,13 @@ enum StartupItemsScanner {
             let state: StartupItemState
             if let entry = userLaunchList[bundleID], let pid = entry.pid, pid > 0 {
                 state = .running(pid: pid, memoryBytes: liveProcesses.byPID[pid])
-            } else if let matched = liveProcesses.byExecutablePath[execPath] {
-                state = .running(pid: matched.pid, memoryBytes: matched.memoryBytes)
-            } else if disabledMap[bundleID] == true {
+            } else if disabledMap?[bundleID] == true {
                 state = .disabled
-            } else {
-                state = .enabled(lastExitStatus: nil)
-            }
+            } else if let entry = userLaunchList[bundleID] {
+                state = .enabled(lastExitStatus: entry.exitStatus)
+            } else if disabledMap == nil {
+                state = .unknown
+            } else { state = .configured }
 
             items.append(StartupItem(
                 id: loginApp.path,
@@ -514,7 +654,8 @@ enum StartupItemsScanner {
                 commandSummary: execPath,
                 triggerSummary: L("登录助手 (LoginItem)", "Login Helper"),
                 modificationDate: modDate,
-                state: state
+                state: state,
+                fileIdentity: StartupFileIdentity.read(loginApp)
             ))
         }
         return items
@@ -605,9 +746,13 @@ enum StartupItemsScanner {
 
     // MARK: - launchctl 与原生进程批量状态查询
 
-    private static func queryDisabledMap(domain: String) -> [String: Bool] {
-        let out = runCommand("/bin/launchctl", arguments: ["print-disabled", domain]).stdout
-        guard !out.isEmpty else { return [:] }
+    private static func queryDisabledMap(domain: String) -> [String: Bool]? {
+        let result = runCommand("/bin/launchctl", arguments: ["print-disabled", domain], timeout: 8)
+        guard result.succeeded else { return nil }
+        return parseDisabledMap(result.stdout)
+    }
+
+    static func parseDisabledMap(_ out: String) -> [String: Bool] {
         var map: [String: Bool] = [:]
         for line in out.split(separator: "\n") {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
@@ -625,8 +770,9 @@ enum StartupItemsScanner {
     }
 
     private static func queryUserLaunchctlList() -> [String: (pid: Int32?, exitStatus: Int?)] {
-        let out = runCommand("/bin/launchctl", arguments: ["list"]).stdout
-        guard !out.isEmpty else { return [:] }
+        let commandResult = runCommand("/bin/launchctl", arguments: ["list"], timeout: 8)
+        guard commandResult.succeeded else { return [:] }
+        let out = commandResult.stdout
         var result: [String: (pid: Int32?, exitStatus: Int?)] = [:]
         for line in out.split(separator: "\n").dropFirst() {
             let cols = line.split(maxSplits: 2, omittingEmptySubsequences: true, whereSeparator: { $0 == "\t" || $0 == " " })
@@ -671,87 +817,130 @@ enum StartupItemsScanner {
         return LiveProcessSnapshot(byPID: byPID, byExecutablePath: byPath)
     }
 
-    private static func runCommand(_ executable: String, arguments: [String]) -> (exitCode: Int32, stdout: String, stderr: String) {
+    /// These read drains run concurrently, so neither pipe can fill and deadlock the child.
+    static func runCommand(_ executable: String, arguments: [String], timeout: TimeInterval? = 15) -> StartupCommandResult {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: executable)
         proc.arguments = arguments
-        let outPipe = Pipe()
-        let errPipe = Pipe()
+        var env = ProcessInfo.processInfo.environment
+        env["LC_ALL"] = "C"
+        proc.environment = env
+        let outPipe = Pipe(), errPipe = Pipe()
         proc.standardOutput = outPipe
         proc.standardError = errPipe
-        do {
-            try proc.run()
-        } catch {
-            return (-1, "", error.localizedDescription)
+        do { try proc.run() } catch { return StartupCommandResult(exitCode: -1, stdout: "", stderr: error.localizedDescription) }
+        let buffer = StartupCommandBuffer()
+        let drains = DispatchGroup()
+        for (pipe, error) in [(outPipe, false), (errPipe, true)] {
+            drains.enter()
+            DispatchQueue.global(qos: .utility).async {
+                buffer.store(pipe.fileHandleForReading.readDataToEndOfFile(), isError: error)
+                drains.leave()
+            }
         }
-        let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+        let timer: DispatchSourceTimer? = timeout.map { timeout in
+            let t = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+            t.schedule(deadline: .now() + timeout)
+            t.setEventHandler {
+                guard proc.isRunning else { return }
+                buffer.markTimedOut()
+                proc.terminate()
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1) {
+                    if proc.isRunning { Darwin.kill(proc.processIdentifier, SIGKILL) }
+                }
+            }
+            t.resume()
+            return t
+        }
         proc.waitUntilExit()
-        return (
-            proc.terminationStatus,
-            String(data: outData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
-            String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        )
+        timer?.cancel()
+        if drains.wait(timeout: .now() + 2) == .timedOut { buffer.markTimedOut() }
+        return buffer.result(exitCode: proc.terminationStatus)
     }
 
-    // MARK: - 管理员权限操作（针对 /Library/LaunchDaemons 等系统级服务）
-
-    private static func shellQuoted(_ raw: String) -> String {
+    static func shellQuoted(_ raw: String) -> String {
         "'" + raw.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
-    private static func appleScriptEscaped(_ raw: String) -> String {
-        raw
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
+    private static func identityShellCheck(_ path: String, identity: StartupFileIdentity) -> String {
+        "\"$(/usr/bin/stat -f '%d:%i:%B:%m:%z' \(shellQuoted(path)))\" = \(shellQuoted(identity.shellStamp))"
     }
 
-    private static func toggleSystemDaemonWithAdmin(item: StartupItem, enabled: Bool) throws {
-        let target = shellQuoted("system/\(item.label)")
-        let plist = shellQuoted(item.itemURL.path)
-        let shellScript: String
+    private static let absentShellFunction = """
+    fx_absent() { output=$(/bin/launchctl print "$1" 2>&1); code=$?; if [ "$code" -eq 0 ]; then return 1; fi; case "$output" in *'Could not find service'*|*'Could not find specified service'*|*'No such process'*) return 0 ;; *) return 2 ;; esac; };
+    """
+
+    private static func toggleShellScript(domain: String, target: String, plist: String?, enabled: Bool, identityCheck: String) -> String {
+        let target = shellQuoted(target)
+        let guardCommand = "/bin/test \(identityCheck) || exit 73; "
+        let prefix = absentShellFunction + " " + guardCommand + "/bin/launchctl \(enabled ? "enable" : "disable") \(target) || exit 74; "
         if enabled {
-            if item.scope == .systemDaemon {
-                shellScript = "/bin/launchctl enable \(target); /bin/launchctl bootstrap system \(plist) >/dev/null 2>&1 || true"
-            } else {
-                shellScript = "/bin/launchctl enable \(target)"
+            if let plist {
+                return prefix + "if ! /bin/launchctl print \(target) >/dev/null 2>&1; then fx_absent \(target) || exit 75; \(guardCommand)/bin/launchctl bootstrap \(shellQuoted(domain)) \(shellQuoted(plist)) || /bin/launchctl print \(target) >/dev/null 2>&1 || exit 76; fi; /bin/launchctl print \(target) >/dev/null 2>&1"
             }
-        } else {
-            if item.scope == .systemDaemon {
-                shellScript = "/bin/launchctl bootout system \(plist) >/dev/null 2>&1 || /bin/launchctl bootout \(target) >/dev/null 2>&1 || true; /bin/launchctl disable \(target)"
-            } else {
-                shellScript = "/bin/launchctl disable \(target); /bin/launchctl kill SIGTERM \(target) >/dev/null 2>&1 || true"
-            }
+            return prefix + "/bin/launchctl print \(target) >/dev/null 2>&1"
         }
-        try runAdminShellScript(shellScript)
+        return prefix + "if /bin/launchctl print \(target) >/dev/null 2>&1; then \(guardCommand)/bin/launchctl bootout \(target) || fx_absent \(target) || exit 76; fi; fx_absent \(target)"
     }
 
-    private static func trashProtectedItemsWithAdmin(_ items: [StartupItem], uid: uid_t) throws {
-        let userTrash = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".Trash").path
-        var commands: [String] = []
-        let ts = Int(Date().timeIntervalSince1970)
-        for (idx, item) in items.enumerated() {
-            let plist = shellQuoted(item.itemURL.path)
-            if item.scope == .systemDaemon {
-                commands.append("/bin/launchctl bootout system \(plist) >/dev/null 2>&1 || true")
-            } else {
-                commands.append("/bin/launchctl bootout gui/\(uid) \(plist) >/dev/null 2>&1 || true")
-            }
-            let destName = "\(item.itemURL.deletingPathExtension().lastPathComponent)-\(ts)-\(idx).plist"
-            let dest = shellQuoted("\(userTrash)/\(destName)")
-            commands.append("/bin/mv -f \(plist) \(dest) && /usr/sbin/chown \(uid) \(dest)")
+    /// Unique no-clobber destination in the user's Trash. Never follow a category/file
+    /// symlink, never copy/delete across filesystems, and verify each moved inode.
+    private static func trashProtectedItemsWithAdmin(_ items: [(StartupItem, StartupFileIdentity)], report: inout TrashReport) {
+        let trash = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".Trash", isDirectory: true)
+        guard let trashIdentity = StartupFileIdentity.read(trash), !trashIdentity.isSymbolicLink,
+              trashIdentity.mode & UInt32(S_IFMT) == UInt32(S_IFDIR) else {
+            report.failures.append(contentsOf: items.map { "\($0.0.label): " + L("无法核实用户废纸篓。", "Unable to verify user Trash.") }); return
         }
-        try runAdminShellScript(commands.joined(separator: "; "))
+        var plan: [(StartupItem, StartupFileIdentity, URL)] = []
+        var commands: [String] = []
+        for (item, identity) in items {
+            guard identity.device == trashIdentity.device, StartupFileIdentity.read(item.itemURL) == identity else {
+                report.failures.append("\(item.label): " + L("文件已变化或不在同一卷。", "File changed or is not on the same volume.")); continue
+            }
+            let destination = trash.appendingPathComponent("FinderX-\(UUID().uuidString)-\(item.itemURL.lastPathComponent)")
+            let source = shellQuoted(item.itemURL.path), dest = shellQuoted(destination.path)
+            let target = shellQuoted("\(domain(for: item))/\(item.label)")
+            let unload = item.state.isBroken ? "fx_absent \(target)" : "( if /bin/launchctl print \(target) >/dev/null 2>&1; then /bin/launchctl bootout \(target) || fx_absent \(target) || exit 76; fi; fx_absent \(target) )"
+            commands.append("if /bin/test \(identityShellCheck(item.itemURL.path, identity: identity)) && \(unload) && /bin/test \(identityShellCheck(item.itemURL.path, identity: identity)) && [ ! -e \(dest) ] && [ ! -L \(dest) ] && /bin/mv -n \(source) \(dest) && /bin/test \(identityShellCheck(destination.path, identity: identity)); then /bin/echo OK; else /bin/echo FAILED; fi")
+            plan.append((item, identity, destination))
+        }
+        guard !plan.isEmpty else { return }
+        var adminError: Error?
+        do {
+            // Trash identity check excludes directory mtime/size, which necessarily changes
+            // during the batch: device/inode/birth remain fixed.
+            let trashStamp = "\(trashIdentity.device):\(trashIdentity.inode):\(trashIdentity.birth)"
+            let trashCheck = "[ ! -L \(shellQuoted(trash.path)) ] && [ \"$(/usr/bin/stat -f '%d:%i:%B' \(shellQuoted(trash.path)))\" = \(shellQuoted(trashStamp)) ] || exit 73; "
+            try runAdminShellScript("export LC_ALL=C; " + trashCheck + absentShellFunction + commands.joined(separator: "; "))
+        } catch { adminError = error; report.cancelled = (error as NSError).code == -128 }
+        // Never infer successes from an overall AppleScript exit code. Confirm each file.
+        for (item, identity, destination) in plan {
+            if StartupFileIdentity.read(item.itemURL) == nil, StartupFileIdentity.read(destination) == identity {
+                report.removedIDs.insert(item.id)
+                FileOperations.notifyChange(in: item.itemURL.deletingLastPathComponent())
+            } else if !report.cancelled {
+                report.failures.append("\(item.label): \(adminError?.localizedDescription ?? L("未核实卸载和移入废纸篓。", "Unload and trash move not verified."))")
+            }
+        }
     }
 
     private static func runAdminShellScript(_ command: String) throws {
-        let src = "do shell script \"\(appleScriptEscaped(command))\" with administrator privileges"
-        var errDict: NSDictionary?
-        let script = NSAppleScript(source: src)
-        let res = script?.executeAndReturnError(&errDict)
-        if res == nil || errDict != nil {
-            let msg = (errDict?[NSAppleScript.errorMessage] as? String) ?? L("管理员授权已取消或执行失败", "Administrator authorization cancelled or failed")
-            throw NSError(domain: "FinderX.StartupItems", code: -128, userInfo: [NSLocalizedDescriptionKey: msg])
-        }
+        // Pass the command as an argv value, not interpolated into AppleScript source.
+        // Interactive OS authorization has no imposed timeout. Every command in the
+        // script is assembled from an allowlisted item and shell-quoted constants.
+        let source = "on run argv\n do shell script (item 1 of argv) with administrator privileges\nend run"
+        let result = runCommand("/usr/bin/osascript", arguments: ["-e", source, "--", command], timeout: nil)
+        try checked(result, L("管理员操作", "Administrator operation"))
+    }
+}
+
+private final class StartupCommandBuffer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stdout = Data(), stderr = Data(), timedOut = false
+    func store(_ data: Data, isError: Bool) { lock.lock(); defer { lock.unlock() }; if isError { stderr = data } else { stdout = data } }
+    func markTimedOut() { lock.lock(); timedOut = true; lock.unlock() }
+    func result(exitCode: Int32) -> StartupCommandResult {
+        lock.lock(); defer { lock.unlock() }
+        return StartupCommandResult(exitCode: exitCode, stdout: String(decoding: stdout, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines), stderr: String(decoding: stderr, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines), timedOut: timedOut)
     }
 }

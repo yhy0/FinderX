@@ -106,13 +106,13 @@ final class GlassRimGlintView: NSView {
 
         NSWorkspace.shared.notificationCenter.addObserver(
             self,
-            selector: #selector(environmentDidChange),
+            selector: #selector(environmentDidChange(_:)),
             name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
             object: nil
         )
         NotificationCenter.default.addObserver(
             self,
-            selector: #selector(environmentDidChange),
+            selector: #selector(environmentDidChange(_:)),
             name: .appSettingsDidChange,
             object: nil
         )
@@ -304,7 +304,8 @@ final class GlassRimGlintView: NSView {
         syncVisibility(animated: true)
     }
 
-    @objc private func environmentDidChange() {
+    @objc private func environmentDidChange(_ note: Notification) {
+        guard note.affectsSettingsDomain(.appearance) else { return }
         if !canRenderGlint {
             isPointerInside = false
             isNearRim = false
@@ -643,7 +644,7 @@ final class GlassSurfaceView: NSView {
         )
         NotificationCenter.default.addObserver(
             self,
-            selector: #selector(settingsDidChange),
+            selector: #selector(settingsDidChange(_:)),
             name: .appSettingsDidChange,
             object: nil
         )
@@ -664,7 +665,8 @@ final class GlassSurfaceView: NSView {
         NotificationCenter.default.removeObserver(self)
     }
 
-    @objc private func settingsDidChange() {
+    @objc private func settingsDidChange(_ note: Notification) {
+        guard note.affectsSettingsDomain(.appearance) else { return }
         applyCurrentSettings()
     }
 

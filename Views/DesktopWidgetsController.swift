@@ -18,7 +18,7 @@ final class DesktopWidgetsController {
 
     private init() {
         NotificationCenter.default.addObserver(
-            self, selector: #selector(settingsDidChange), name: .appSettingsDidChange, object: nil
+            self, selector: #selector(settingsDidChange(_:)), name: .appSettingsDidChange, object: nil
         )
         NotificationCenter.default.addObserver(
             self,
@@ -68,6 +68,7 @@ final class DesktopWidgetsController {
             }
             monitorPanel?.applySettings()
             monitorPanel?.orderFront(nil)
+            monitorPanel?.reconcileVisibility()
         } else {
             monitorPanel?.stopAndClose()
             monitorPanel = nil
@@ -83,6 +84,7 @@ final class DesktopWidgetsController {
             }
             boxPanel?.applySettings()
             boxPanel?.orderFront(nil)
+            boxPanel?.reconcileVisibility()
         } else {
             boxPanel?.stopAndClose()
             boxPanel = nil
@@ -94,6 +96,7 @@ final class DesktopWidgetsController {
             }
             productivityPanel?.applySettings()
             productivityPanel?.orderFront(nil)
+            productivityPanel?.reconcileVisibility()
         } else {
             productivityPanel?.stopAndClose()
             productivityPanel = nil
@@ -132,7 +135,11 @@ final class DesktopWidgetsController {
         pixelPetPanel?.resetToDefaultPosition()
     }
 
-    @objc private func settingsDidChange() {
+    @objc private func settingsDidChange(_ notification: Notification) {
+        guard notification.affectsSettingsDomain(.desktop, .appearance, .language, .inputStats, .quota, .typography) else { return }
+        // Dragging a card writes its saved origin; never re-render every card in that path.
+        let originKeys: Set<AppSettingsKey> = [.desktopBoxWidgetOrigin, .systemMonitorWidgetOrigin, .productivityWidgetOrigin, .pixelPetOrigin]
+        if let changed = notification.changedSettingsKeys, changed.isSubset(of: originKeys) { return }
         refresh()
     }
 

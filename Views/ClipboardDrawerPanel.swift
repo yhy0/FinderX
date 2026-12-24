@@ -114,6 +114,8 @@ private final class ClipboardHorizontalScrollView: NSScrollView {
 
     private var wheelTargetX: CGFloat = 0
     private var wheelAnimTimer: Timer?
+    private var wheelDisplayLink: AnyObject?
+    private var wheelAnimationActive: Bool { wheelAnimTimer != nil || wheelDisplayLink != nil }
     private var lastAnimTimestamp: CFTimeInterval = 0
     private var rubberBandOverscroll: CGFloat = 0
     private let maxRubberBandOffset: CGFloat = 34
@@ -126,9 +128,17 @@ private final class ClipboardHorizontalScrollView: NSScrollView {
     }
 
     func stopSmoothScroll() {
+        stopWheelClock()
+        resetRubberBand(animated: false)
+    }
+
+    private func stopWheelClock() {
         wheelAnimTimer?.invalidate()
         wheelAnimTimer = nil
-        resetRubberBand(animated: false)
+        if #available(macOS 14.0, *), let link = wheelDisplayLink as? CADisplayLink {
+            link.invalidate()
+        }
+        wheelDisplayLink = nil
     }
 
     /// Unified 120Hz frame-rate-independent horizontal smooth scroll shared by mouse wheel and keyboard navigation.
@@ -201,8 +211,7 @@ private final class ClipboardHorizontalScrollView: NSScrollView {
             let currentOrigin = clip.bounds.origin
             let maxX = max(0, (documentView?.bounds.width ?? 0) - clip.bounds.width)
             if event.hasPreciseScrollingDeltas {
-                wheelAnimTimer?.invalidate()
-                wheelAnimTimer = nil
+                stopWheelClock()
                 let delta = -event.scrollingDeltaY
                 if rubberBandOverscroll != 0 && event.momentumPhase.isEmpty {
                     let nextOverscroll = rubberBandOverscroll + delta
@@ -240,7 +249,7 @@ private final class ClipboardHorizontalScrollView: NSScrollView {
                 }
             } else {
                 resetRubberBand(animated: false)
-                let base = wheelAnimTimer != nil ? wheelTargetX : currentOrigin.x
+                let base = wheelAnimationActive ? wheelTargetX : currentOrigin.x
                 wheelTargetX = max(0, min(maxX, base - event.scrollingDeltaY * 32))
                 startSmoothScrollIfNeeded()
             }
@@ -251,12 +260,23 @@ private final class ClipboardHorizontalScrollView: NSScrollView {
     }
 
     private func startSmoothScrollIfNeeded() {
-        guard wheelAnimTimer == nil else { return }
+        guard !wheelAnimationActive else { return }
         lastAnimTimestamp = CACurrentMediaTime()
-        let timer = Timer(timeInterval: 1.0 / 120.0, target: self, selector: #selector(stepSmoothScroll), userInfo: nil, repeats: true)
-        RunLoop.main.add(timer, forMode: .common)
-        wheelAnimTimer = timer
+        if #available(macOS 14.0, *), let screen = window?.screen {
+            let link = displayLink(target: self, selector: #selector(stepDisplayLink(_:)))
+            let maximum = Float(max(1, screen.maximumFramesPerSecond))
+            link.preferredFrameRateRange = CAFrameRateRange(minimum: min(60, maximum), maximum: maximum, preferred: maximum)
+            wheelDisplayLink = link
+            link.add(to: .main, forMode: .common)
+        } else {
+            let timer = Timer(timeInterval: 1.0 / 60.0, target: self, selector: #selector(stepSmoothScroll), userInfo: nil, repeats: true)
+            RunLoop.main.add(timer, forMode: .common)
+            wheelAnimTimer = timer
+        }
     }
+
+    @available(macOS 14.0, *)
+    @objc private func stepDisplayLink(_ link: CADisplayLink) { stepSmoothScroll() }
 
     @objc private func stepSmoothScroll() {
         let clip = contentView
@@ -443,6 +463,7 @@ private final class ClipboardCardItem: NSCollectionViewItem, NSTextFieldDelegate
     private let quickPinBtn = NSButton()
 
     private var currentItem: ClipboardItem?
+    private var thumbnailRequest: ClipboardThumbnailRequest?
     private var isScrollSuppressed = false
 
     override func loadView() {
@@ -792,6 +813,7 @@ private final class ClipboardCardItem: NSCollectionViewItem, NSTextFieldDelegate
 
     override func prepareForReuse() {
         super.prepareForReuse()
+        cancelThumbnailRequest()
         currentItem = nil
         imageBodyView.image = nil
         if isEditingTitle {
@@ -920,7 +942,13 @@ private final class ClipboardCardItem: NSCollectionViewItem, NSTextFieldDelegate
         })
     }
 
+    func cancelThumbnailRequest() {
+        thumbnailRequest?.cancel()
+        thumbnailRequest = nil
+    }
+
     func configure(with item: ClipboardItem, index: Int, quickModifier: ClipboardQuickPasteModifier) {
+        cancelThumbnailRequest()
         currentItem = item
 
         let bannerColor = ClipboardHeaderColorCache.shared.headerColor(for: item)
@@ -985,7 +1013,7 @@ private final class ClipboardCardItem: NSCollectionViewItem, NSTextFieldDelegate
                 imageBodyView.image = cached
             } else {
                 let expectedEventID = item.eventID
-                item.loadThumbnailImageAsync { [weak self] thumb in
+                thumbnailRequest = item.loadThumbnailImageAsync { [weak self] thumb in
                     guard let self, self.currentItem?.eventID == expectedEventID else { return }
                     self.imageBodyView.image = thumb
                 }
@@ -1019,7 +1047,7 @@ private final class ClipboardCardItem: NSCollectionViewItem, NSTextFieldDelegate
                 }
                 if item.mayHaveImageThumbnail {
                     let expectedEventID = item.eventID
-                    item.loadThumbnailImageAsync { [weak self] thumb in
+                    thumbnailRequest = item.loadThumbnailImageAsync { [weak self] thumb in
                         guard let self, self.currentItem?.eventID == expectedEventID, let thumb else { return }
                         self.fileIconView.isHidden = true
                         self.fileTitleLabel.isHidden = true
@@ -1232,6 +1260,11 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
     private var wheelScrollIdleTimer: Timer?
     private var lastWheelScrollActivityTime: CFTimeInterval = 0
     private var reloadGeneration: Int = 0
+    private var reloadTask: Task<Void, Never>?
+    private var isReplacingQuery = false
+    private var transitionGeneration = 0
+    private var transitionShield: MotionTransitionShieldView?
+    private var needsEntranceStagger = false
     private var lastEdgeMaskState: (leading: Bool, trailing: Bool, size: CGSize) = (false, false, .zero)
 
     private override init() {
@@ -1240,7 +1273,7 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
             self, selector: #selector(historyDidChange), name: .clipboardHistoryDidChange, object: nil
         )
         NotificationCenter.default.addObserver(
-            self, selector: #selector(settingsDidChange), name: .appSettingsDidChange, object: nil
+            self, selector: #selector(settingsDidChange(_:)), name: .appSettingsDidChange, object: nil
         )
         NotificationCenter.default.addObserver(
             self, selector: #selector(screenParametersDidChange), name: NSApplication.didChangeScreenParametersNotification, object: nil
@@ -1252,6 +1285,7 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
 
     deinit {
         wheelScrollIdleTimer?.invalidate()
+        reloadTask?.cancel()
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         NotificationCenter.default.removeObserver(self)
     }
@@ -1386,12 +1420,14 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
         backingReleaseTask = nil
         ensurePanelBuilt()
         guard let panel, let contentContainer else { return }
-
-        previousApp = NSWorkspace.shared.frontmostApplication
-        if previousApp?.bundleIdentifier == Bundle.main.bundleIdentifier {
-            previousKeyWindow = NSApp.keyWindow === panel ? previousKeyWindow : NSApp.keyWindow
-        } else {
-            previousKeyWindow = nil
+        let wasVisible = panel.isVisible
+        if !wasVisible {
+            previousApp = NSWorkspace.shared.frontmostApplication
+            if previousApp?.bundleIdentifier == Bundle.main.bundleIdentifier {
+                previousKeyWindow = NSApp.keyWindow === panel ? previousKeyWindow : NSApp.keyWindow
+            } else {
+                previousKeyWindow = nil
+            }
         }
         let screen = preferredScreen()
         let layout = computeDrawerLayout(on: screen)
@@ -1399,45 +1435,25 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
 
         glassBackdrop?.applyCurrentSettings()
         panel.sharingType = AppSettings.shared.clipboardShowDuringScreenShare ? .readOnly : .none
-        reloadItems(selectFirst: true)
-
         targetVisible = true
         panel.setFrame(layout.frame, display: false)
-        panel.alphaValue = 0.0
+        contentContainer.setFrameOrigin(.zero)
+        panel.alphaValue = 1.0
         panel.orderFrontRegardless()
         panel.makeKey()
         panel.makeFirstResponder(collectionView)
-
-        if FinderMotion.shouldReduceMotion {
-            contentContainer.setFrameOrigin(.zero)
-            panel.alphaValue = 1.0
-        } else {
-            contentContainer.setFrameOrigin(.zero)
-            contentContainer.wantsLayer = true
-            if let layer = contentContainer.layer {
-                let slide = FinderMotion.makeSpring(
-                    keyPath: "transform.translation.y",
-                    preset: .gentle,
-                    from: -layout.frame.height * 0.42,
-                    to: 0
-                )
-                layer.add(slide, forKey: "finderMotion.drawerSlide")
-            }
-            FinderMotion.fadeWindow(panel, to: 1.0, duration: FinderMotion.Duration.standard, timing: FinderMotion.Timing.easeOut)
-            collectionView.layoutSubtreeIfNeeded()
-            let visibleViews = collectionView.visibleItems()
-                .sorted { $0.view.frame.minX < $1.view.frame.minX }
-                .map(\.view)
-            FinderMotion.staggerEntrance(
-                visibleViews,
-                stepDelay: 0.022,
-                maxTotalDelay: 0.16,
-                yOffset: 8,
-                preset: .snappy
-            )
-        }
-
+        needsEntranceStagger = !FinderMotion.shouldReduceMotion && !wasVisible
+        reloadItems(selectFirst: true)
+        transitionDrawer(open: true, fromHidden: !wasVisible)
         installOutsideClickMonitor()
+    }
+
+    private func cancelReload() {
+        reloadGeneration &+= 1
+        reloadTask?.cancel()
+        reloadTask = nil
+        isReplacingQuery = false
+        isLoadingPage = false
     }
 
     func dismiss(immediate: Bool = false, completion: (@MainActor () -> Void)? = nil) {
@@ -1446,32 +1462,105 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
         setCardsScrolling(false)
         commitActiveTitleEditingIfNeeded()
         removeOutsideClickMonitor()
-        guard targetVisible, let panel, let contentContainer else {
+        guard targetVisible, let panel else {
             targetVisible = false
             completion?()
             return
         }
         targetVisible = false
-        if immediate {
-            panel.alphaValue = 0.0
+        needsEntranceStagger = false
+        cancelReload()
+        // Cancel offscreen thumbnail subscribers; their in-flight shared decode can finish
+        // without updating released/recycled cards.
+        for case let card as ClipboardCardItem in collectionView.visibleItems() { card.cancelThumbnailRequest() }
+        ClipboardThumbnailLoader.shared.cancelAll()
+        transitionDrawer(open: false, immediate: immediate) { [weak self, weak panel] in
+            guard let self, let panel, !self.targetVisible else { return }
             panel.orderOut(nil)
-            scheduleBackingRelease()
+            self.scheduleBackingRelease()
+            completion?()
+        }
+    }
+
+    private func transitionDrawer(open: Bool, fromHidden: Bool = false, immediate: Bool = false,
+                                  completion: (@MainActor () -> Void)? = nil) {
+        transitionGeneration &+= 1
+        let generation = transitionGeneration
+        transitionShield?.removeFromSuperview()
+        transitionShield = nil
+        guard let panel, let contentContainer, let layer = contentContainer.layer else {
             completion?()
             return
         }
-        NSAnimationContext.runAnimationGroup({ ctx in
-            ctx.duration = 0.15
-            ctx.timingFunction = FinderMotion.Timing.easeIn
-            contentContainer.animator().setFrameOrigin(NSPoint(x: 0, y: -Self.drawerHeight))
-            panel.animator().alphaValue = 0.0
-        }, completionHandler: { [weak self] in
+        let hiddenOffset = -panel.frame.height * 0.42
+        // Both directions animate the same model/presentation layer fields; capture before
+        // removing a previous animation so rapid reversal starts where it is actually visible.
+        let fromY = fromHidden ? hiddenOffset : (layer.presentation()?.transform.m42 ?? layer.transform.m42)
+        let fromOpacity: Float = fromHidden ? 0 : (layer.presentation()?.opacity ?? layer.opacity)
+        layer.removeAnimation(forKey: "finderMotion.drawerPosition")
+        layer.removeAnimation(forKey: "finderMotion.drawerOpacity")
+        layer.removeAnimation(forKey: "finderMotion.drawerSlide")
+        let toY: CGFloat = open ? 0 : hiddenOffset
+        let toOpacity: Float = open ? 1 : 0
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.transform = CATransform3DMakeTranslation(0, toY, 0)
+        layer.opacity = toOpacity
+        CATransaction.commit()
+        if immediate || FinderMotion.shouldReduceMotion {
+            completion?()
+            return
+        }
+        // Do not let hit-testing against the destination activate a card under a moving
+        // drawer. First pointer gesture settles an opening transition and is consumed.
+        if let host = panel.contentView {
+            let shield = MotionTransitionShieldView(frame: host.bounds)
+            shield.autoresizingMask = [.width, .height]
+            host.addSubview(shield, positioned: .above, relativeTo: contentContainer)
+            transitionShield = shield
+            if open {
+                shield.onInterrupt = { [weak self] in self?.settleOpeningTransition() }
+            }
+        }
+        let position: CABasicAnimation
+        if open {
+            position = FinderMotion.makeSpring(keyPath: "transform.translation.y", preset: .gentle,
+                                               from: fromY, to: toY)
+        } else {
+            let fadeOut = CABasicAnimation(keyPath: "transform.translation.y")
+            fadeOut.fromValue = fromY
+            fadeOut.toValue = toY
+            fadeOut.duration = 0.15
+            fadeOut.timingFunction = FinderMotion.Timing.easeIn
+            position = fadeOut
+        }
+        let opacity = CABasicAnimation(keyPath: "opacity")
+        opacity.fromValue = fromOpacity
+        opacity.toValue = toOpacity
+        opacity.duration = open ? FinderMotion.Duration.standard : 0.15
+        opacity.timingFunction = open ? FinderMotion.Timing.easeOut : FinderMotion.Timing.easeIn
+        CATransaction.begin()
+        CATransaction.setCompletionBlock { [weak self] in
             Task { @MainActor in
-                guard let self, !self.targetVisible else { return }
-                panel.orderOut(nil)
-                self.scheduleBackingRelease()
+                guard let self, self.transitionGeneration == generation else { return }
+                self.transitionShield?.removeFromSuperview()
+                self.transitionShield = nil
                 completion?()
             }
-        })
+        }
+        layer.add(position, forKey: "finderMotion.drawerPosition")
+        layer.add(opacity, forKey: "finderMotion.drawerOpacity")
+        CATransaction.commit()
+    }
+
+    private func settleOpeningTransition() {
+        guard targetVisible, transitionShield != nil else { return }
+        transitionGeneration &+= 1
+        transitionShield?.removeFromSuperview()
+        transitionShield = nil
+        contentContainer?.layer?.removeAnimation(forKey: "finderMotion.drawerPosition")
+        contentContainer?.layer?.removeAnimation(forKey: "finderMotion.drawerOpacity")
+        needsEntranceStagger = false
     }
 
     // MARK: - Build UI
@@ -1748,28 +1837,54 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
         }
     }
 
-    private func reloadItems(selectFirst: Bool = false) {
+    private func reloadItems(selectFirst: Bool = false, debounce: Bool = false) {
         reloadGeneration &+= 1
-        let previousSelectedIDs = Set(selectedItems().map(\.eventID))
+        reloadTask?.cancel()
+        let generation = reloadGeneration
         let (kind, pinnedOnly) = currentFilterParams()
-        totalMatchingCount = ClipboardDatabase.shared.countItems(
-            kind: kind,
-            pinnedOnly: pinnedOnly,
-            sourceAppName: selectedSourceApp,
-            search: searchQuery
-        )
-        items = ClipboardDatabase.shared.fetchItems(
-            limit: Self.pageSize,
-            offset: 0,
-            kind: kind,
-            pinnedOnly: pinnedOnly,
-            sourceAppName: selectedSourceApp,
-            search: searchQuery
-        )
-        hasMoreItems = items.count < totalMatchingCount
-        isLoadingPage = false
+        let source = selectedSourceApp
+        let query = searchQuery
+        // Keep the existing page extent for live history updates so a reader far down the
+        // drawer does not jump to the first page on every new clipboard item.
+        let replace = selectFirst || isReplacingQuery
+        let limit = replace ? Self.pageSize : max(Self.pageSize, items.count)
+        isReplacingQuery = replace
+        isLoadingPage = true
+        reloadTask = Task { [weak self] in
+            if debounce {
+                do { try await Task.sleep(for: .milliseconds(130)) } catch { return }
+            }
+            guard !Task.isCancelled else { return }
+            let page = await ClipboardDatabase.sharedDrawerPageAsync(limit: limit, kind: kind,
+                pinnedOnly: pinnedOnly, sourceAppName: source, search: query)
+            guard let self, !Task.isCancelled, self.reloadGeneration == generation, self.targetVisible else { return }
+            if self.isEditingTitle {
+                self.pendingReloadAfterTitleEdit = true
+                self.isLoadingPage = false
+                self.isReplacingQuery = false
+                return
+            }
+            self.applyDrawerPage(page, selectFirst: replace)
+            self.isReplacingQuery = false
+            self.isLoadingPage = false
+            self.reloadTask = nil
+        }
+    }
 
-        refreshSourceAppPopup()
+    private func applyDrawerPage(_ page: ClipboardDatabase.DrawerPage, selectFirst: Bool) {
+        let previous = items
+        let previousSelectedIDs = Set(selectedItems().map(\.eventID))
+        let oldOrigin = scrollView.contentView.bounds.origin
+        let visibleAnchor = collectionView.visibleItems().min(by: { $0.view.frame.minX < $1.view.frame.minX })
+        let anchorIndex = visibleAnchor.flatMap { collectionView.indexPath(for: $0)?.item }
+        let anchorID = anchorIndex.flatMap { previous.indices.contains($0) ? previous[$0].eventID : nil }
+        let anchorOffset = visibleAnchor.map { $0.view.frame.minX - oldOrigin.x } ?? 0
+        let oldIDs = previous.map(\.eventID)
+        let newIDs = page.items.map(\.eventID)
+        totalMatchingCount = page.total
+        items = page.items
+        hasMoreItems = items.count < totalMatchingCount
+        refreshSourceAppPopup(page.sourceApps)
         let formattedTotal = DisplayFormatters.decimal(totalMatchingCount)
         countLabel.stringValue = L("共 \(formattedTotal) 条", "\(formattedTotal) items")
         emptyLabel.isHidden = !items.isEmpty
@@ -1782,9 +1897,17 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
                 emptyLabel.stringValue = L("暂无剪贴板历史，复制任意文本、图片或文件后将自动记录", "No clipboard history yet. Copy text, images, or files to start.")
             }
         }
-
-        collectionView.reloadData()
+        // Stable identity: metadata-only changes reload the changed cards, not the whole
+        // collection. Structural changes use AppKit's safe reload and reconstruct the
+        // reader's anchor/selection by event ID, not by stale index.
+        if !selectFirst && oldIDs == newIDs {
+            let changed = Set(items.indices.filter { previous[$0] != items[$0] }.map { IndexPath(item: $0, section: 0) })
+            if !changed.isEmpty { collectionView.reloadItems(at: changed) }
+        } else {
+            collectionView.reloadData()
+        }
         guard !items.isEmpty else {
+            needsEntranceStagger = false
             updateHorizontalScrollEdgeFade()
             return
         }
@@ -1797,7 +1920,24 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
             let restored = Set(items.enumerated().compactMap { idx, item in
                 previousSelectedIDs.contains(item.eventID) ? IndexPath(item: idx, section: 0) : nil
             })
-            collectionView.selectionIndexPaths = restored.isEmpty ? [IndexPath(item: 0, section: 0)] : restored
+            let selection: Set<IndexPath> = restored.isEmpty ? [IndexPath(item: 0, section: 0)] : restored
+            if selection != collectionView.selectionIndexPaths { collectionView.selectionIndexPaths = selection }
+            if oldIDs != newIDs, oldOrigin.x <= 2 {
+                // At the leading edge, follow new history instead of hiding the latest
+                // item to keep the previous card visually anchored.
+                scrollView.smoothScrollTo(x: 0, animated: false)
+            } else if oldIDs != newIDs, let anchorID, let index = items.firstIndex(where: { $0.eventID == anchorID }) {
+                collectionView.layoutSubtreeIfNeeded()
+                if let frame = collectionView.layoutAttributesForItem(at: IndexPath(item: index, section: 0))?.frame {
+                    scrollView.smoothScrollTo(x: frame.minX - anchorOffset, animated: false)
+                }
+            }
+        }
+        if needsEntranceStagger {
+            needsEntranceStagger = false
+            collectionView.layoutSubtreeIfNeeded()
+            FinderMotion.staggerEntrance(collectionView.visibleItems().sorted { $0.view.frame.minX < $1.view.frame.minX }.map(\.view),
+                                         stepDelay: 0.022, maxTotalDelay: 0.16, yOffset: 8, preset: .snappy)
         }
         updateHorizontalScrollEdgeFade()
     }
@@ -1934,8 +2074,7 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
         }
     }
 
-    private func refreshSourceAppPopup() {
-        let apps = ClipboardDatabase.shared.distinctSourceApps()
+    private func refreshSourceAppPopup(_ apps: [String]) {
         availableSourceApps = apps
         if let current = selectedSourceApp, apps.contains(current) {
             appFilterButton.title = current
@@ -1964,7 +2103,7 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
     }
 
     private func paste(_ targets: [ClipboardItem], asPlainText: Bool = false, copyOnly: Bool = false) {
-        guard !targets.isEmpty else { return }
+        guard targetVisible, !isReplacingQuery, !targets.isEmpty else { return }
         suppressNextHistoryReload = true
         let ok = ClipboardMonitorService.shared.writeToPasteboard(targets, asPlainText: asPlainText)
         suppressNextHistoryReload = false
@@ -2020,6 +2159,7 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
     // MARK: - Reuse Finder X Built-in FilePreviewController (Spacebar Preview)
 
     private func toggleQuickPreview(for item: ClipboardItem? = nil) {
+        guard targetVisible, !isReplacingQuery else { return }
         guard let target = item ?? selectedItems().first else { return }
         let urls = previewURLs(for: target)
         guard !urls.isEmpty else { return }
@@ -2110,6 +2250,8 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
     // MARK: - Keyboard Handling
 
     private func handleKeyEvent(_ event: NSEvent) -> Bool {
+        guard targetVisible else { return true }
+        if transitionShield != nil { settleOpeningTransition() }
         // 原地编辑标题时将按键完全交给输入框及输入法，避免误触发粘贴/删除/预览/关闭抽屉
         if isEditingTitle {
             return false
@@ -2134,6 +2276,14 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
         // Cmd+F: focus search field
         if flags == .command && chars == "f" {
             panel?.makeFirstResponder(searchField)
+            return true
+        }
+
+        // While a new query is pending, text input remains native but stale cards cannot
+        // be pasted, deleted, or previewed by keyboard.
+        if isReplacingQuery {
+            let editingSearch = (panel?.firstResponder as? NSTextView)?.delegate === searchField
+            if editingSearch && ![36, 76, 125].contains(keyCode) { return false }
             return true
         }
 
@@ -2459,8 +2609,9 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
     }
 
     @objc private func searchChanged() {
+        guard searchQuery != searchField.stringValue else { return }
         searchQuery = searchField.stringValue
-        reloadItems(selectFirst: true)
+        reloadItems(selectFirst: true, debounce: true)
     }
 
     @objc private func togglePinDrawerClicked() {
@@ -2491,10 +2642,11 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
             pendingReloadAfterTitleEdit = true
             return
         }
-        reloadItems(selectFirst: false)
+        reloadItems(selectFirst: false, debounce: isReplacingQuery)
     }
 
-    @objc private func settingsDidChange() {
+    @objc private func settingsDidChange(_ note: Notification) {
+        guard note.affectsSettingsDomain(.clipboard, .appearance, .language, .typography) else { return }
         glassBackdrop?.applyCurrentSettings()
         panel?.sharingType = AppSettings.shared.clipboardShowDuringScreenShare ? .readOnly : .none
         if targetVisible {
@@ -2580,8 +2732,9 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
             self?.paste([item], asPlainText: false, copyOnly: false)
         }
         cell.onTogglePin = { [weak self] in
+            guard let self, self.targetVisible, !self.isReplacingQuery else { return }
             _ = ClipboardDatabase.shared.togglePin(eventID: item.eventID)
-            self?.reloadItems(selectFirst: false)
+            self.reloadItems(selectFirst: false)
         }
         cell.onPastePlain = { [weak self] in
             if item.kind == .file || item.kind == .image {
@@ -2591,16 +2744,18 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
             }
         }
         cell.onCopyOCR = { [weak self] in
+            guard let self, self.targetVisible, !self.isReplacingQuery else { return }
             guard let ocr = item.ocrText, !ocr.isEmpty else { return }
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(ocr, forType: .string)
-            self?.dismiss()
+            self.dismiss()
         }
         cell.onPreview = { [weak self] in
             self?.toggleQuickPreview(for: item)
         }
         cell.onContextMenu = { [weak self] _ in
-            self?.buildContextMenu(for: item)
+            guard let self, self.targetVisible, !self.isReplacingQuery else { return nil }
+            return self.buildContextMenu(for: item)
         }
         cell.onCommitCustomTitle = { [weak self] newTitle in
             self?.commitCustomTitle(for: item.eventID, title: newTitle)

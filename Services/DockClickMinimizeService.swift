@@ -271,7 +271,6 @@ enum DockClickDecisionPolicy {
 
 // MARK: - Dock AX Inspector & Window Minimizer
 
-@MainActor
 private final class DockAXInspector {
     private static let dockBundleIdentifier = "com.apple.dock"
     private static let isApplicationRunningAttribute = "AXIsApplicationRunning"
@@ -280,7 +279,7 @@ private final class DockAXInspector {
     private var cachedDockElement: AXUIElement?
     private var bundleIdentifierCache: [URL: String?] = [:]
 
-    func activeDisplayBounds() -> [CGRect] {
+    static func activeDisplayBounds() -> [CGRect] {
         var displayCount: UInt32 = 0
         guard CGGetActiveDisplayList(0, nil, &displayCount) == .success, displayCount > 0 else {
             return []
@@ -329,7 +328,9 @@ private final class DockAXInspector {
     }
 
     private func extractDockItem(from element: AXUIElement) -> DockItemSnapshot {
+        AXUIElementSetMessagingTimeout(element, 0.15)
         let target = findDockItemAncestor(startingAt: element) ?? element
+        AXUIElementSetMessagingTimeout(target, 0.15)
         let subrole = copyString(kAXSubroleAttribute, from: target)
         let title = copyString(kAXTitleAttribute, from: target)
         let isRunning = copyBool(Self.isApplicationRunningAttribute, from: target) ?? false
@@ -348,6 +349,7 @@ private final class DockAXInspector {
         var current: AXUIElement? = element
         for _ in 0..<4 {
             guard let node = current else { break }
+            AXUIElementSetMessagingTimeout(node, 0.15)
             if copyString(kAXRoleAttribute, from: node) == "AXDockItem" {
                 return node
             }
@@ -401,7 +403,6 @@ private struct DockAppWindowState {
     let hasMinimizedStandardWindow: Bool
 }
 
-@MainActor
 private enum DockWindowActionExecutor {
     private static let fullScreenAttribute = "AXFullScreen"
     private static let minimizableSubroles: Set<String> = [
@@ -454,6 +455,7 @@ private enum DockWindowActionExecutor {
         var fullscreenCount = 0
 
         for window in windows {
+            AXUIElementSetMessagingTimeout(window, 0.15)
             if let subrole = copyString(kAXSubroleAttribute, from: window),
                !minimizableSubroles.contains(subrole) {
                 continue
@@ -500,10 +502,11 @@ private enum DockWindowActionExecutor {
         _ behavior: DockClickBehavior,
         on app: NSRunningApplication,
         fallbackToHide: Bool,
-        cachedMinimizedWindows: [AXUIElement] = []
+        cachedMinimizedWindows: [AXUIElement] = [],
+        shouldProceed: () -> Bool = { true }
     ) -> [AXUIElement] {
         let state = windowState(for: app.processIdentifier, cachedMinimizedWindows: cachedMinimizedWindows)
-        guard state.hasVisibleStandardWindow else { return [] }
+        guard state.hasVisibleStandardWindow, shouldProceed() else { return [] }
         let effectiveBehavior: DockClickBehavior
         if behavior == .minimizeWindows && isStageManagerEnabled {
             effectiveBehavior = .hideApplication
@@ -516,15 +519,17 @@ private enum DockWindowActionExecutor {
             _ = app.hide()
             return []
         case .minimizeWindows:
-            return minimizeVisibleWindows(of: app, fallbackToHide: fallbackToHide)
+            return minimizeVisibleWindows(of: app, fallbackToHide: fallbackToHide, shouldProceed: shouldProceed)
         }
     }
 
     @discardableResult
     static func restoreMinimizedWindows(
         of app: NSRunningApplication,
-        cachedWindows: [AXUIElement] = []
+        cachedWindows: [AXUIElement] = [],
+        shouldProceed: () -> Bool = { true }
     ) -> [AXUIElement] {
+        guard shouldProceed() else { return [] }
         if app.isHidden {
             _ = app.unhide()
         }
@@ -535,6 +540,7 @@ private enum DockWindowActionExecutor {
         if AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &windowsRef) == .success,
            let axWindows = windowsRef as? [AXUIElement] {
             for window in axWindows {
+                AXUIElementSetMessagingTimeout(window, 0.15)
                 if let subrole = copyString(kAXSubroleAttribute, from: window),
                    !minimizableSubroles.contains(subrole) {
                     continue
@@ -554,6 +560,8 @@ private enum DockWindowActionExecutor {
 
         var restoredWindows: [AXUIElement] = []
         for window in candidates {
+            guard shouldProceed() else { return restoredWindows }
+            AXUIElementSetMessagingTimeout(window, 0.15)
             if AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanFalse) == .success {
                 restoredWindows.append(window)
             }
@@ -569,7 +577,7 @@ private enum DockWindowActionExecutor {
             _ = AXUIElementPerformAction(window, kAXRaiseAction as CFString)
         }
 
-        if restoredWindows.isEmpty, let bundleURL = app.bundleURL {
+        if restoredWindows.isEmpty, shouldProceed(), let bundleURL = app.bundleURL {
             let openConfig = NSWorkspace.OpenConfiguration()
             openConfig.activates = true
             NSWorkspace.shared.openApplication(at: bundleURL, configuration: openConfig, completionHandler: nil)
@@ -597,12 +605,12 @@ private enum DockWindowActionExecutor {
         }
     }
 
-    private static func minimizeVisibleWindows(of app: NSRunningApplication, fallbackToHide: Bool) -> [AXUIElement] {
+    private static func minimizeVisibleWindows(of app: NSRunningApplication, fallbackToHide: Bool, shouldProceed: () -> Bool) -> [AXUIElement] {
         let appElement = makeAXApp(app.processIdentifier)
         var windowsRef: CFTypeRef?
         let status = AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &windowsRef)
         guard status == .success, let windows = windowsRef as? [AXUIElement], !windows.isEmpty else {
-            if fallbackToHide { _ = app.hide() }
+            if fallbackToHide, shouldProceed() { _ = app.hide() }
             return []
         }
 
@@ -611,6 +619,7 @@ private enum DockWindowActionExecutor {
         var fullscreenCount = 0
 
         for window in windows {
+            AXUIElementSetMessagingTimeout(window, 0.15)
             if let subrole = copyString(kAXSubroleAttribute, from: window),
                !minimizableSubroles.contains(subrole) {
                 continue
@@ -629,12 +638,13 @@ private enum DockWindowActionExecutor {
                   settable.boolValue else {
                 continue
             }
+            guard shouldProceed() else { return minimizedWindows }
             if AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanTrue) == .success {
                 minimizedWindows.append(window)
             }
         }
 
-        if minimizedWindows.isEmpty && fullscreenCount == 0 && alreadyMinimizedCount == 0 && fallbackToHide {
+        if minimizedWindows.isEmpty && fullscreenCount == 0 && alreadyMinimizedCount == 0 && fallbackToHide && shouldProceed() {
             _ = app.hide()
         }
 
@@ -666,347 +676,256 @@ private enum DockWindowActionExecutor {
     }
 }
 
+// MARK: - Passive event intake and serial AX work
+
+/// AX queries can take hundreds of milliseconds. Keep them off both the main
+/// thread and the passive event-tap run loop. The generation is checked again at
+/// each mutation so disabling the feature invalidates already queued actions.
+private final class DockClickWorker: @unchecked Sendable {
+    private struct LastTriggerRecord { let timestamp: TimeInterval; let intent: DockMouseDownIntent }
+    private let queue = DispatchQueue(label: "com.local.FinderX.dockClick.ax", qos: .userInitiated)
+    private let lock = NSLock()
+    private var generation: UInt64 = 0
+    private var clickGeneration: UInt64 = 0
+    private var config = DockClickPolicyConfig()
+    private let inspector = DockAXInspector()
+    private var pendingDown: DockMouseDownRecord?
+    private var lastTriggeredByPID: [pid_t: LastTriggerRecord] = [:]
+    private var minimizedByPID: [pid_t: [AXUIElement]] = [:]
+    private var pendingAction: DispatchWorkItem?
+
+    func configure(_ next: DockClickPolicyConfig) {
+        lock.lock()
+        let changed = config != next
+        if changed { generation &+= 1 }
+        config = next
+        lock.unlock()
+        if changed {
+            queue.async { [self] in
+                pendingDown = nil
+                pendingAction?.cancel(); pendingAction = nil
+                if !next.isEnabled { lastTriggeredByPID.removeAll(); minimizedByPID.removeAll() }
+            }
+        }
+    }
+
+    func invalidate(pid: pid_t? = nil) {
+        queue.async { [self] in
+            if let pid { lastTriggeredByPID.removeValue(forKey: pid); minimizedByPID.removeValue(forKey: pid) }
+            else { inspector.invalidateCache(); pendingDown = nil; pendingAction?.cancel(); pendingAction = nil }
+        }
+    }
+
+    private func active(_ token: UInt64, click: UInt64? = nil) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return config.isEnabled && generation == token && (click == nil || clickGeneration == click)
+    }
+
+    func receive(type: CGEventType, point: CGPoint, modifiers: DockClickModifierMask, count: Int64) {
+        let timestamp = ProcessInfo.processInfo.systemUptime
+        lock.lock()
+        if type == .leftMouseDown { clickGeneration &+= 1 }
+        let policy = config, token = generation, click = clickGeneration
+        lock.unlock()
+        guard policy.isEnabled else { return }
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            queue.async { [self] in pendingDown = nil }
+            return
+        }
+        let isDown = type == .leftMouseDown
+        guard isDown || type == .leftMouseUp else { return }
+        // Capture the pre-click frontmost identity on the passive tap, before its
+        // asynchronous AX probe could observe the Dock's native activation.
+        let nearEdge = isDown && DockClickDecisionPolicy.isNearAnyScreenEdge(point: point, screenBounds: DockAXInspector.activeDisplayBounds())
+        let front = nearEdge ? NSWorkspace.shared.frontmostApplication.map(Self.snapshot) : nil
+        let running = nearEdge ? NSWorkspace.shared.runningApplications.filter { !$0.isTerminated }.map(Self.snapshot) : []
+        let frontAtRelease = isDown ? nil : NSWorkspace.shared.frontmostApplication?.processIdentifier
+        queue.async { [self] in
+            guard active(token, click: click) else { return }
+            if isDown {
+                pendingDown = nil
+                guard nearEdge, modifiers.intersection(.anyBlocking).isEmpty,
+                      ProcessInfo.processInfo.systemUptime - timestamp < 0.7,
+                      let item = inspector.dockItem(at: point), item.isApplicationDockItem, item.isRunning else { return }
+                let clicked = front.flatMap { DockClickDecisionPolicy.matches(dockItem: item, runningApp: $0) ? $0 : nil }
+                    ?? running.first(where: { DockClickDecisionPolicy.matches(dockItem: item, runningApp: $0) })
+                let state = clicked.map { DockWindowActionExecutor.windowState(for: $0.processIdentifier, cachedMinimizedWindows: minimizedByPID[$0.processIdentifier] ?? []) }
+                    ?? DockAppWindowState(hasVisibleStandardWindow: false, hasMinimizedStandardWindow: false)
+                let decision = DockClickDecisionPolicy.evaluateMouseDown(location: point, timestamp: timestamp, clickCount: count,
+                    modifiers: modifiers, dockItem: item, frontmostApp: front, clickedApp: clicked,
+                    hasVisibleWindow: state.hasVisibleStandardWindow, hasMinimizedWindow: state.hasMinimizedStandardWindow, config: policy)
+                if case .success(let record) = decision { pendingDown = record }
+            } else {
+                guard let down = pendingDown else { return }
+                pendingDown = nil
+                guard ProcessInfo.processInfo.systemUptime - timestamp < 0.7,
+                      timestamp - down.timestamp <= policy.maxClickDuration,
+                      hypot(point.x - down.location.x, point.y - down.location.y) <= policy.maxDragDistance else { return }
+                let last = lastTriggeredByPID[down.targetApp.processIdentifier]
+                let decision = DockClickDecisionPolicy.evaluateMouseUp(downRecord: down, upLocation: point, upTimestamp: timestamp,
+                    modifiers: modifiers, releaseDockItem: inspector.dockItem(at: point), lastTriggeredTimestamp: last?.timestamp,
+                    lastTriggeredIntent: last?.intent, config: policy)
+                switch decision {
+                case .perform(let target, let behavior):
+                    lastTriggeredByPID[target.processIdentifier] = LastTriggerRecord(timestamp: timestamp, intent: .minimizeOrHide)
+                    schedule(target: target, behavior: behavior, fallback: policy.fallbackToHideWhenUnminimizable, token: token, click: click, frontAtRelease: frontAtRelease, timestamp: timestamp)
+                case .restoreMinimized(let target):
+                    lastTriggeredByPID[target.processIdentifier] = LastTriggerRecord(timestamp: timestamp, intent: .restoreMinimized)
+                    schedule(target: target, behavior: nil, fallback: false, token: token, click: click, frontAtRelease: frontAtRelease, timestamp: timestamp)
+                case .ignore: break
+                }
+            }
+        }
+    }
+
+    private func schedule(target: DockRunningAppSnapshot, behavior: DockClickBehavior?, fallback: Bool, token: UInt64, click: UInt64, frontAtRelease: pid_t?, timestamp: TimeInterval) {
+        pendingAction?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.active(token, click: click), ProcessInfo.processInfo.systemUptime - timestamp < 0.8,
+                  let app = NSRunningApplication(processIdentifier: target.processIdentifier), !app.isTerminated,
+                  Self.snapshot(app).bundleIdentifier == target.bundleIdentifier else { return }
+            let valid = { self.active(token, click: click) && !app.isTerminated && ProcessInfo.processInfo.systemUptime - timestamp < 1.2 }
+            let cached = self.minimizedByPID[target.processIdentifier] ?? []
+            if let behavior {
+                let stillFront = { valid() && NSWorkspace.shared.frontmostApplication?.processIdentifier == target.processIdentifier }
+                guard stillFront() else { return }
+                let minimized = DockWindowActionExecutor.perform(behavior, on: app, fallbackToHide: fallback,
+                    cachedMinimizedWindows: cached, shouldProceed: stillFront)
+                if !minimized.isEmpty { self.minimizedByPID[target.processIdentifier] = minimized }
+            } else {
+                let state = DockWindowActionExecutor.windowState(for: app.processIdentifier, cachedMinimizedWindows: cached)
+                guard valid(), !state.hasVisibleStandardWindow else { self.minimizedByPID.removeValue(forKey: target.processIdentifier); return }
+                // Native Dock activation may already have occurred. Do not steal focus if the
+                // user has switched to a different app while the AX probe was pending.
+                let currentFront = NSWorkspace.shared.frontmostApplication?.processIdentifier
+                guard currentFront == target.processIdentifier || currentFront == frontAtRelease else { return }
+                let restored = DockWindowActionExecutor.restoreMinimizedWindows(of: app, cachedWindows: cached, shouldProceed: valid)
+                self.minimizedByPID.removeValue(forKey: target.processIdentifier)
+                if !restored.isEmpty {
+                    self.queue.asyncAfter(deadline: .now() + 0.09) {
+                        guard valid(), NSWorkspace.shared.frontmostApplication?.processIdentifier == target.processIdentifier else { return }
+                        DockWindowActionExecutor.raiseRestoredWindows(restored, of: app)
+                    }
+                }
+            }
+        }
+        pendingAction = work
+        queue.asyncAfter(deadline: .now() + 0.045, execute: work)
+    }
+
+    private static func snapshot(_ app: NSRunningApplication) -> DockRunningAppSnapshot {
+        DockRunningAppSnapshot(processIdentifier: app.processIdentifier, bundleIdentifier: app.bundleIdentifier,
+            bundleURL: app.bundleURL, localizedName: app.localizedName, isHidden: app.isHidden)
+    }
+}
+
+/// A listen-only tap never consumes system clicks. Its separate RunLoop stays
+/// responsive even when Finder X is laying out panes, drawing, or waiting for AX.
+private final class DockClickTapRunner: @unchecked Sendable {
+    let worker: DockClickWorker
+    private let lock = NSLock()
+    private var tap: CFMachPort?
+    private var runLoop: CFRunLoop?
+    private var stopped = false
+    init(worker: DockClickWorker) { self.worker = worker }
+    func start(completion: @escaping @Sendable (Bool) -> Void) {
+        let thread = Thread { [self] in
+            Thread.current.name = "com.local.FinderX.DockClickEventTap"
+            let mask = (CGEventMask(1) << CGEventType.leftMouseDown.rawValue) | (CGEventMask(1) << CGEventType.leftMouseUp.rawValue)
+            let refcon = Unmanaged.passUnretained(self).toOpaque()
+            guard let tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .listenOnly,
+                eventsOfInterest: mask, callback: { _, type, event, refcon in
+                    if let refcon {
+                        let runner = Unmanaged<DockClickTapRunner>.fromOpaque(refcon).takeUnretainedValue()
+                        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput { runner.reenable() }
+                        runner.worker.receive(type: type, point: event.location, modifiers: DockClickModifierMask(cgEventFlags: event.flags),
+                            count: event.getIntegerValueField(.mouseEventClickState))
+                    }
+                    return Unmanaged.passUnretained(event)
+                }, userInfo: refcon) else { completion(false); return }
+            let loop = CFRunLoopGetCurrent()
+            let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
+            lock.lock()
+            if stopped { lock.unlock(); CFMachPortInvalidate(tap); completion(false); return }
+            self.tap = tap; runLoop = loop
+            CFRunLoopAddSource(loop, source, .commonModes)
+            CGEvent.tapEnable(tap: tap, enable: true)
+            lock.unlock()
+            completion(true)
+            CFRunLoopRun()
+            CFRunLoopRemoveSource(loop, source, .commonModes)
+            CFMachPortInvalidate(tap)
+        }
+        thread.qualityOfService = .userInitiated
+        thread.start()
+    }
+    func reenable() {
+        lock.lock(); defer { lock.unlock() }
+        if !stopped, let tap { CGEvent.tapEnable(tap: tap, enable: true) }
+    }
+    func stop() {
+        lock.lock(); defer { lock.unlock() }
+        stopped = true
+        if let tap { CGEvent.tapEnable(tap: tap, enable: false); CFMachPortInvalidate(tap) }
+        if let runLoop { CFRunLoopStop(runLoop); CFRunLoopWakeUp(runLoop) }
+        tap = nil; runLoop = nil
+    }
+}
+
 // MARK: - Service Singleton
 
 @MainActor
 final class DockClickMinimizeService {
     static let shared = DockClickMinimizeService()
     static let statusDidChange = Notification.Name("FinderX.dockClickMinimizeStatusDidChange")
-
-    private struct LastTriggerRecord {
-        let timestamp: TimeInterval
-        let intent: DockMouseDownIntent
-    }
-
-    private let inspector = DockAXInspector()
-    private var eventTap: CFMachPort?
-    private var runLoopSource: CFRunLoopSource?
-    private var wakeObserver: NSObjectProtocol?
-    private var pendingDownRecord: DockMouseDownRecord?
-    private var lastTriggeredByPID: [pid_t: LastTriggerRecord] = [:]
-    private var minimizedWindowsByPID: [pid_t: [AXUIElement]] = [:]
-    private var pendingActionTask: Task<Void, Never>?
-
+    private let worker = DockClickWorker()
+    private var runner: DockClickTapRunner?
+    private var workspaceObservers: [NSObjectProtocol] = []
+    private var generation: UInt64 = 0
     private(set) var isRunning = false {
-        didSet {
-            if isRunning != oldValue {
-                NotificationCenter.default.post(name: Self.statusDidChange, object: nil)
-            }
-        }
+        didSet { if isRunning != oldValue { NotificationCenter.default.post(name: Self.statusDidChange, object: nil) } }
     }
-
     private init() {}
 
     func syncRunningState() {
-        let enabled = AppSettings.shared.dockClickMinimizeEnabled
-        guard enabled else {
-            stop()
-            return
+        let s = AppSettings.shared
+        guard s.dockClickMinimizeEnabled, PermissionManager.isGranted(.accessibility) else { stop(); return }
+        worker.configure(DockClickPolicyConfig(isEnabled: true, behavior: s.dockClickBehavior,
+            fallbackToHideWhenUnminimizable: s.dockClickFallbackToHide,
+            excludedBundleIdentifiers: Set(s.dockClickExcludedApps.compactMap { $0.bundleIdentifier?.lowercased() })))
+        guard runner == nil else { return }
+        generation &+= 1
+        let token = generation
+        let newRunner = DockClickTapRunner(worker: worker)
+        runner = newRunner
+        newRunner.start { [weak self] success in
+            DispatchQueue.main.async {
+                guard let self, self.generation == token else { newRunner.stop(); return }
+                self.isRunning = success
+                if !success { self.runner = nil }
+            }
         }
-        guard PermissionManager.isGranted(.accessibility) else {
-            stopEventTapOnly()
-            isRunning = false
-            return
-        }
-        startIfNeeded()
+        installWorkspaceObservers()
     }
 
     func stop() {
-        pendingActionTask?.cancel()
-        pendingActionTask = nil
-        pendingDownRecord = nil
-        minimizedWindowsByPID.removeAll()
-        if let wakeObserver {
-            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
-            self.wakeObserver = nil
-        }
-        stopEventTapOnly()
+        generation &+= 1
+        worker.configure(DockClickPolicyConfig())
+        runner?.stop(); runner = nil
+        for observer in workspaceObservers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
+        workspaceObservers.removeAll()
         isRunning = false
     }
 
-    private func startIfNeeded() {
-        if let tap = eventTap {
-            CGEvent.tapEnable(tap: tap, enable: true)
-            isRunning = true
-            return
-        }
-
-        let mask =
-            (CGEventMask(1) << CGEventType.leftMouseDown.rawValue)
-            | (CGEventMask(1) << CGEventType.leftMouseUp.rawValue)
-        let userInfo = Unmanaged.passUnretained(self).toOpaque()
-
-        guard let tap = CGEvent.tapCreate(
-            tap: .cgSessionEventTap,
-            place: .tailAppendEventTap,
-            options: .defaultTap,
-            eventsOfInterest: mask,
-            callback: Self.eventTapCallback,
-            userInfo: userInfo
-        ) else {
-            DebugLog.info("DockClick", "Failed to create CGEventTap for Dock click minimize")
-            isRunning = false
-            return
-        }
-
-        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
-        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
-        CGEvent.tapEnable(tap: tap, enable: true)
-
-        eventTap = tap
-        runLoopSource = source
-        installWakeObserver()
-        isRunning = true
-        DebugLog.info("DockClick", "Dock click minimize listener started")
-    }
-
-    private func stopEventTapOnly() {
-        if let tap = eventTap {
-            CGEvent.tapEnable(tap: tap, enable: false)
-            CFMachPortInvalidate(tap)
-        }
-        if let source = runLoopSource {
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
-        }
-        eventTap = nil
-        runLoopSource = nil
-    }
-
-    private func installWakeObserver() {
-        guard wakeObserver == nil else { return }
-        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.didWakeNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated {
-                self?.handleSystemWake()
-            }
-        }
-    }
-
-    private func handleSystemWake() {
-        inspector.invalidateCache()
-        pendingDownRecord = nil
-        guard AppSettings.shared.dockClickMinimizeEnabled, PermissionManager.isGranted(.accessibility) else { return }
-        if let tap = eventTap {
-            CGEvent.tapEnable(tap: tap, enable: true)
-        } else {
-            startIfNeeded()
-        }
-    }
-
-    private func currentPolicyConfig() -> DockClickPolicyConfig {
-        let s = AppSettings.shared
-        let excludedIDs = Set(s.dockClickExcludedApps.compactMap { $0.bundleIdentifier?.lowercased() })
-        return DockClickPolicyConfig(
-            isEnabled: s.dockClickMinimizeEnabled,
-            behavior: s.dockClickBehavior,
-            fallbackToHideWhenUnminimizable: s.dockClickFallbackToHide,
-            excludedBundleIdentifiers: excludedIDs
-        )
-    }
-
-    private static let eventTapCallback: CGEventTapCallBack = { _, type, event, userInfo in
-        guard let userInfo else { return Unmanaged.passUnretained(event) }
-        let location = event.location
-        let modifiers = DockClickModifierMask(cgEventFlags: event.flags)
-        let clickCount = event.getIntegerValueField(.mouseEventClickState)
-
-        let service = Unmanaged<DockClickMinimizeService>.fromOpaque(userInfo).takeUnretainedValue()
-        MainActor.assumeIsolated {
-            service.handleEvent(type: type, location: location, modifiers: modifiers, clickCount: clickCount)
-        }
-        return Unmanaged.passUnretained(event)
-    }
-
-    private func handleEvent(
-        type: CGEventType,
-        location: CGPoint,
-        modifiers: DockClickModifierMask,
-        clickCount: Int64
-    ) {
-        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            if let tap = eventTap {
-                CGEvent.tapEnable(tap: tap, enable: true)
-            }
-            pendingDownRecord = nil
-            return
-        }
-
-        switch type {
-        case .leftMouseDown:
-            handleMouseDown(location: location, modifiers: modifiers, clickCount: clickCount)
-        case .leftMouseUp:
-            handleMouseUp(location: location, modifiers: modifiers)
-        default:
-            break
-        }
-    }
-
-    private func handleMouseDown(location: CGPoint, modifiers: DockClickModifierMask, clickCount: Int64) {
-        pendingDownRecord = nil
-        let config = currentPolicyConfig()
-        guard config.isEnabled else { return }
-
-        let bounds = inspector.activeDisplayBounds()
-        guard DockClickDecisionPolicy.isNearAnyScreenEdge(point: location, screenBounds: bounds) else {
-            return
-        }
-
-        let dockItem = inspector.dockItem(at: location)
-        guard let dockItem, dockItem.isApplicationDockItem, dockItem.isRunning else { return }
-
-        let frontmost = currentFrontmostSnapshot()
-        let clickedApp: DockRunningAppSnapshot?
-        if let frontmost, DockClickDecisionPolicy.matches(dockItem: dockItem, runningApp: frontmost) {
-            clickedApp = frontmost
-        } else {
-            clickedApp = runningAppSnapshot(matching: dockItem)
-        }
-
-        let windowState: DockAppWindowState = clickedApp.map { app in
-            let cached = minimizedWindowsByPID[app.processIdentifier] ?? []
-            return DockWindowActionExecutor.windowState(for: app.processIdentifier, cachedMinimizedWindows: cached)
-        } ?? DockAppWindowState(hasVisibleStandardWindow: false, hasMinimizedStandardWindow: false)
-
-        let result = DockClickDecisionPolicy.evaluateMouseDown(
-            location: location,
-            timestamp: ProcessInfo.processInfo.systemUptime,
-            clickCount: clickCount,
-            modifiers: modifiers,
-            dockItem: dockItem,
-            frontmostApp: frontmost,
-            clickedApp: clickedApp,
-            hasVisibleWindow: windowState.hasVisibleStandardWindow,
-            hasMinimizedWindow: windowState.hasMinimizedStandardWindow,
-            config: config
-        )
-
-        switch result {
-        case .success(let record):
-            pendingDownRecord = record
-            DebugLog.info(
-                "DockClick",
-                "mouseDown accepted: app=\(record.targetApp.localizedName ?? record.targetApp.bundleIdentifier ?? "unknown"), intent=\(record.intent), visible=\(windowState.hasVisibleStandardWindow), minimized=\(windowState.hasMinimizedStandardWindow)"
-            )
-        case .failure(let reason):
-            if reason != .notFrontmostApp {
-                DebugLog.info(
-                    "DockClick",
-                    "mouseDown ignored: app=\(clickedApp?.localizedName ?? dockItem.title ?? "unknown"), reason=\(reason.rawValue), visible=\(windowState.hasVisibleStandardWindow), minimized=\(windowState.hasMinimizedStandardWindow)"
-                )
-            }
-        }
-    }
-
-    private func handleMouseUp(location: CGPoint, modifiers: DockClickModifierMask) {
-        guard let downRecord = pendingDownRecord else { return }
-        pendingDownRecord = nil
-
-        let config = currentPolicyConfig()
-        let upTimestamp = ProcessInfo.processInfo.systemUptime
-        let releaseDockItem = inspector.dockItem(at: location)
-        let lastRecord = lastTriggeredByPID[downRecord.targetApp.processIdentifier]
-
-        let decision = DockClickDecisionPolicy.evaluateMouseUp(
-            downRecord: downRecord,
-            upLocation: location,
-            upTimestamp: upTimestamp,
-            modifiers: modifiers,
-            releaseDockItem: releaseDockItem,
-            lastTriggeredTimestamp: lastRecord?.timestamp,
-            lastTriggeredIntent: lastRecord?.intent,
-            config: config
-        )
-
-        switch decision {
-        case .perform(let target, let behavior):
-            lastTriggeredByPID[target.processIdentifier] = LastTriggerRecord(timestamp: upTimestamp, intent: .minimizeOrHide)
-            scheduleWindowAction(for: target, behavior: behavior, fallbackToHide: config.fallbackToHideWhenUnminimizable)
-        case .restoreMinimized(let target):
-            lastTriggeredByPID[target.processIdentifier] = LastTriggerRecord(timestamp: upTimestamp, intent: .restoreMinimized)
-            scheduleRestoreMinimizedAction(for: target)
-        case .ignore(let reason):
-            DebugLog.info("DockClick", "mouseUp ignored: app=\(downRecord.targetApp.localizedName ?? "unknown"), reason=\(reason.rawValue)")
-        }
-    }
-
-    private func scheduleWindowAction(
-        for target: DockRunningAppSnapshot,
-        behavior: DockClickBehavior,
-        fallbackToHide: Bool
-    ) {
-        pendingActionTask?.cancel()
-        pendingActionTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 45_000_000)
-            guard !Task.isCancelled, let self else { return }
-            guard let frontmost = NSWorkspace.shared.frontmostApplication,
-                  frontmost.processIdentifier == target.processIdentifier else {
-                return
-            }
-            let cached = self.minimizedWindowsByPID[target.processIdentifier] ?? []
-            let minimized = DockWindowActionExecutor.perform(
-                behavior,
-                on: frontmost,
-                fallbackToHide: fallbackToHide,
-                cachedMinimizedWindows: cached
-            )
-            if !minimized.isEmpty {
-                self.minimizedWindowsByPID[target.processIdentifier] = minimized
-            }
-        }
-    }
-
-    private func scheduleRestoreMinimizedAction(for target: DockRunningAppSnapshot) {
-        pendingActionTask?.cancel()
-        pendingActionTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 45_000_000)
-            guard !Task.isCancelled, let self else { return }
-            guard let app = NSRunningApplication(processIdentifier: target.processIdentifier), !app.isTerminated else {
-                self.minimizedWindowsByPID.removeValue(forKey: target.processIdentifier)
-                return
-            }
-            let cached = self.minimizedWindowsByPID[target.processIdentifier] ?? []
-            let state = DockWindowActionExecutor.windowState(for: app.processIdentifier, cachedMinimizedWindows: cached)
-            // If macOS Dock already restored a standard window natively, avoid interfering.
-            guard !state.hasVisibleStandardWindow else {
-                self.minimizedWindowsByPID.removeValue(forKey: target.processIdentifier)
-                return
-            }
-            let restored = DockWindowActionExecutor.restoreMinimizedWindows(of: app, cachedWindows: cached)
-            self.minimizedWindowsByPID.removeValue(forKey: target.processIdentifier)
-            DebugLog.info("DockClick", "restoreMinimized executed: app=\(app.localizedName ?? "unknown"), restoredCount=\(restored.count)")
-            if !restored.isEmpty {
-                try? await Task.sleep(nanoseconds: 90_000_000)
-                guard !Task.isCancelled else { return }
-                DockWindowActionExecutor.raiseRestoredWindows(restored, of: app)
-            }
-        }
-    }
-
-    private func currentFrontmostSnapshot() -> DockRunningAppSnapshot? {
-        guard let app = NSWorkspace.shared.frontmostApplication else { return nil }
-        return snapshot(from: app)
-    }
-
-    private func runningAppSnapshot(matching dockItem: DockItemSnapshot) -> DockRunningAppSnapshot? {
-        for app in NSWorkspace.shared.runningApplications where !app.isTerminated {
-            let snap = snapshot(from: app)
-            if DockClickDecisionPolicy.matches(dockItem: dockItem, runningApp: snap) {
-                return snap
-            }
-        }
-        return nil
-    }
-
-    private func snapshot(from app: NSRunningApplication) -> DockRunningAppSnapshot {
-        DockRunningAppSnapshot(
-            processIdentifier: app.processIdentifier,
-            bundleIdentifier: app.bundleIdentifier,
-            bundleURL: app.bundleURL,
-            localizedName: app.localizedName,
-            isHidden: app.isHidden
-        )
+    private func installWorkspaceObservers() {
+        guard workspaceObservers.isEmpty else { return }
+        let nc = NSWorkspace.shared.notificationCenter
+        workspaceObservers.append(nc.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.worker.invalidate(); self?.runner?.reenable() }
+        })
+        workspaceObservers.append(nc.addObserver(forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main) { [weak self] note in
+            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+            MainActor.assumeIsolated { self?.worker.invalidate(pid: app.processIdentifier) }
+        })
     }
 }

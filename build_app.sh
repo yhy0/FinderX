@@ -168,7 +168,7 @@ else
         echo "Building $DISPLAY_NAME v${APP_VERSION} (native $ARCH release)..."
     fi
 
-    compile_binary "$STAGE_BUNDLE/Contents/MacOS/$EXEC_NAME" -framework WebKit -framework Security -framework ServiceManagement -framework FinderSync -framework IOKit -framework CoreAudio -framework AudioToolbox -I "$PROJECT_DIR/CArchive" -I "$PROJECT_DIR/CNVMeSMART" -larchive -lsqlite3 "${SWIFT_FILES[@]}"
+    compile_binary "$STAGE_BUNDLE/Contents/MacOS/$EXEC_NAME" -framework WebKit -framework Security -framework ServiceManagement -framework FinderSync -framework IOKit -framework CoreAudio -framework AudioToolbox -framework CoreBluetooth -framework IOBluetooth -I "$PROJECT_DIR/CArchive" -I "$PROJECT_DIR/CNVMeSMART" -larchive -lsqlite3 "${SWIFT_FILES[@]}"
     mkdir -p "$STAGE_BUNDLE/Contents/Helpers"
     if [[ "$UNIVERSAL" == "1" ]]; then
         clang -O2 -Wl,-dead_strip -arch arm64 -mmacosx-version-min=13.0 -isysroot "$SDK_PATH" -framework CoreFoundation -framework IOKit -I "$PROJECT_DIR/CNVMeSMART" "$PROJECT_DIR/CNVMeSMART/fan_helper.c" -o "$TMP_DIR/FinderXFanHelper-arm64"
@@ -254,6 +254,8 @@ cat > "$STAGE_BUNDLE/Contents/Info.plist" << EOF
     <string>Finder X 需要访达自动化权限来显示原生简介、打开废纸篓，并在使用自定义右键菜单时识别当前文件夹。</string>
     <key>NSAudioCaptureUsageDescription</key>
     <string>Finder X 需要系统音频捕获权限，仅用于实时分析音乐节拍驱动桌面宠物律动，不会录制或保存任何音频。</string>
+    <key>NSBluetoothAlwaysUsageDescription</key>
+    <string>Finder X 需要蓝牙权限以被动感知已绑定可信设备的信号强度，用于离开自动锁屏与可选靠近唤醒，不会收集位置或发送任何数据。</string>
 ${ICON_PLIST_ENTRY}
     <key>NSServices</key>
     <array>

@@ -57,7 +57,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         DebugLog.info("Lifecycle", "Finder X launched (v\(ver) build=\(build), macOS \(ProcessInfo.processInfo.operatingSystemVersionString))")
         DebugLog.syncRuntimeMonitoring()
         NotificationCenter.default.addObserver(
-            self, selector: #selector(settingsDidChange), name: .appSettingsDidChange, object: nil
+            self, selector: #selector(settingsDidChange(_:)), name: .appSettingsDidChange, object: nil
         )
         DistributedNotificationCenter.default().addObserver(
             self,
@@ -111,6 +111,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         LLMQuotaService.shared.syncRunningState()
         SystemMonitorService.shared.activateSavedFanControlIfNeeded()
         BatteryGuardService.shared.start()
+        BluetoothPresenceService.shared.syncRunningState()
         updateStatusItemVisibility()
         AppUpdater.shared.start()
         installMemoryPressureResponder()
@@ -247,7 +248,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     private var hasActiveBackgroundCapability: Bool {
         let s = AppSettings.shared
-        return s.clipboardEnabled || s.desktopWidgetsEnabled || s.showPixelPet || s.showMenuBarIcon || s.replacesFinderContextMenu || s.fileDialogCompanionEnabled || s.dockClickMinimizeEnabled || s.appInputSourceAutoSwitchEnabled
+        return s.clipboardEnabled || s.desktopWidgetsEnabled || s.showPixelPet || s.showMenuBarIcon || s.replacesFinderContextMenu || s.fileDialogCompanionEnabled || s.dockClickMinimizeEnabled || s.appInputSourceAutoSwitchEnabled || s.presenceEnabled
     }
 
     private func isLaunchedAsLoginItemEvent() -> Bool {
@@ -273,26 +274,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         NotificationCenter.default.removeObserver(self)
     }
 
-    @objc private func settingsDidChange() {
-        applyAppearance()
-        updateStatusItemVisibility()
-        syncClipboardRuntime()
-        syncSpotlightAndWindowRuntime()
-        GlobalInputStatsService.shared.syncRunningState()
-        LLMQuotaService.shared.syncRunningState()
-        FileDialogCompanionService.shared.syncRunningState()
-        DockClickMinimizeService.shared.syncRunningState()
-        AppInputSourceService.shared.syncRunningState()
-        DebugLog.syncRuntimeMonitoring()
-        if AppSettings.shared.language != appliedMenuLanguage {
+    @objc private func settingsDidChange(_ note: Notification) {
+        if note.affectsSettings(.appearance) { applyAppearance() }
+        if note.affectsSettings(.showMenuBarIcon, .language) { updateStatusItemVisibility() }
+        if note.affectsSettings(.clipboardEnabled, .clipboardHotKey) { syncClipboardRuntime() }
+        if note.affectsSettingsDomain(.spotlight) { syncSpotlightAndWindowRuntime() }
+        if note.affectsSettings(.inputStatsEnabled, .showPixelPet) { GlobalInputStatsService.shared.syncRunningState() }
+        if note.affectsSettingsDomain(.quota) { LLMQuotaService.shared.syncRunningState() }
+        if note.affectsSettingsDomain(.fileDialog) { FileDialogCompanionService.shared.syncRunningState() }
+        if note.affectsSettingsDomain(.dock) { DockClickMinimizeService.shared.syncRunningState() }
+        if note.affectsSettingsDomain(.inputSource) { AppInputSourceService.shared.syncRunningState() }
+        if note.affectsSettingsDomain(.presence) { BluetoothPresenceService.shared.syncRunningState() }
+        if note.affectsSettingsDomain(.debug) { DebugLog.syncRuntimeMonitoring() }
+        if note.affectsSettingsDomain(.language), AppSettings.shared.language != appliedMenuLanguage {
             appliedMenuLanguage = AppSettings.shared.language
             setupMainMenu()
         }
     }
 
     private func syncClipboardRuntime() {
+        ClipboardMonitorService.shared.startIfEnabled()
         if AppSettings.shared.clipboardEnabled {
-            ClipboardMonitorService.shared.startIfEnabled()
             let desiredHotKey = AppSettings.shared.clipboardHotKey
             if registeredClipboardHotKey != desiredHotKey {
                 if GlobalHotKeyService.shared.register(key: "clipboard_drawer", shortcut: desiredHotKey, handler: {
@@ -302,7 +304,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                 }
             }
         } else {
-            ClipboardMonitorService.shared.stopListening()
             if registeredClipboardHotKey != nil {
                 GlobalHotKeyService.shared.unregister(key: "clipboard_drawer")
                 registeredClipboardHotKey = nil
@@ -415,6 +416,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         FileDialogCompanionService.shared.syncRunningState()
         DockClickMinimizeService.shared.syncRunningState()
         AppInputSourceService.shared.syncRunningState()
+        BluetoothPresenceService.shared.syncRunningState()
         AppUpdater.shared.checkIfDue()
     }
 
@@ -458,6 +460,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         FileDialogCompanionService.shared.stop()
         DockClickMinimizeService.shared.stop()
         AppInputSourceService.shared.stop()
+        BluetoothPresenceService.shared.stop()
         BatteryGuardService.shared.stop()
         AppUpdater.shared.shutdown()
         let ws = NSWorkspace.shared.notificationCenter
@@ -476,6 +479,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             && !AppSettings.shared.fileDialogCompanionEnabled
             && !AppSettings.shared.dockClickMinimizeEnabled
             && !AppSettings.shared.appInputSourceAutoSwitchEnabled
+            && !AppSettings.shared.presenceEnabled
             && !AppSettings.shared.showMenuBarIcon
             && !AppSettings.shared.desktopWidgetsEnabled
             && !AppSettings.shared.showPixelPet
@@ -1020,6 +1024,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         viewMenu.addItem(withTitle: L("均分当前布局", "Equalize Current Layout"), action: #selector(menuEqualSplit), keyEquivalent: "0")
         let hiddenItem = viewMenu.addItem(withTitle: L("显示/隐藏隐藏文件", "Show/Hide Hidden Files"), action: #selector(menuToggleHidden), keyEquivalent: ".")
         hiddenItem.keyEquivalentModifierMask = [.command, .shift]
+        viewMenu.addItem(.separator())
+        let motionLabItem = viewMenu.addItem(withTitle: L("动效实验室…", "Motion Lab…"), action: #selector(menuOpenMotionLab), keyEquivalent: "")
+        motionLabItem.target = self
         viewMenuItem.submenu = viewMenu
         mainMenu.addItem(viewMenuItem)
 
@@ -1095,6 +1102,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             return NSApp.keyWindow != nil
         }
         return true
+    }
+
+    @objc private func menuOpenMotionLab() {
+        MotionLabWindowController.shared.present(nil)
     }
 
     @objc private func menuUndo() {

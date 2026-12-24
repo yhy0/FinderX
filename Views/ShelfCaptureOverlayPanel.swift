@@ -14,6 +14,9 @@ final class ShelfCaptureOverlayController: NSObject {
 
     private var flightPanels: [UInt32: NSPanel] = [:]
     private var activeFlightCounts: [UInt32: Int] = [:]
+    private var activeFrameTracks: [UInt32: Set<UUID>] = [:]
+    private var releaseWork: [UInt32: DispatchWorkItem] = [:]
+    private let idlePanelTTL: TimeInterval = 1.0
 
     private static let imageExtensions: Set<String> = [
         "png", "jpg", "jpeg", "webp", "heic", "heif", "gif", "tiff", "tif", "bmp"
@@ -21,13 +24,48 @@ final class ShelfCaptureOverlayController: NSObject {
 
     private override init() {
         super.init()
+        NotificationCenter.default.addObserver(self, selector: #selector(displayConfigurationChanged),
+                                               name: NSApplication.didChangeScreenParametersNotification, object: nil)
+    }
+
+    /// orderOut alone may retain the full-screen backing surface. Reuse for a short burst,
+    /// then detach the backing view and close the entire panel. Disconnect/resize is immediate.
+    private func scheduleIdlePanelRelease(_ screenID: UInt32) {
+        releaseWork.removeValue(forKey: screenID)?.cancel()
+        flightPanels[screenID]?.orderOut(nil)
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, (self.activeFlightCounts[screenID] ?? 0) == 0 else { return }
+            self.releasePanel(screenID)
+        }
+        releaseWork[screenID] = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + idlePanelTTL, execute: work)
+    }
+
+    private func releasePanel(_ screenID: UInt32) {
+        releaseWork.removeValue(forKey: screenID)?.cancel()
+        for token in activeFrameTracks.removeValue(forKey: screenID) ?? [] {
+            FileObjectFrameClock.shared.stop(token)
+        }
+        activeFlightCounts.removeValue(forKey: screenID)
+        guard let panel = flightPanels.removeValue(forKey: screenID) else { return }
+        panel.orderOut(nil)
+        panel.contentView = nil
+        panel.close()
+    }
+
+    @objc private func displayConfigurationChanged() {
+        let screens = Dictionary(NSScreen.screens.map { (screenIdentifier(for: $0), $0.frame) }, uniquingKeysWith: { first, _ in first })
+        for (id, panel) in Array(flightPanels) where screens[id] != panel.frame {
+            // Current flight geometry belongs to the old backing coordinate space; acceptance
+            // is already complete, so only cancel its transient visual, not the file staging.
+            releasePanel(id)
+        }
     }
 
     func present(urls: [URL], kind: ShelfCaptureKind) {
+        // A visual arrival can only be emitted for URLs that the shelf accepted.
+        let urls = stage(urls: urls)
         guard !urls.isEmpty else { return }
-
-        // 1. 立即写入暂存架并展开暂存架面板，使目标落点可见且随时可操作
-        FileShelfService.shared.add(urls: urls)
         FileShelfController.shared.show()
 
         if FinderMotion.shouldReduceMotion {
@@ -64,15 +102,16 @@ final class ShelfCaptureOverlayController: NSObject {
     }
 
     /// 从指定屏幕坐标发射液态水滴飞入暂存架（供文件列表/悬浮批量操作岛统一空间连续性使用）。
-    func flyToShelf(urls: [URL], from originScreenPoint: NSPoint) {
-        guard !urls.isEmpty else { return }
-        FileShelfService.shared.add(urls: urls)
+    @discardableResult
+    func flyToShelf(urls: [URL], from originScreenPoint: NSPoint) -> Bool {
+        let urls = stage(urls: urls)
+        guard !urls.isEmpty else { return false }
         FileShelfController.shared.show()
 
         if FinderMotion.shouldReduceMotion {
             FinderHaptics.alignment()
             FileShelfController.shared.pulseForIncomingItem()
-            return
+            return true
         }
 
         let targetScreenPoint = FileShelfController.shared.shelfTargetScreenPoint()
@@ -83,20 +122,26 @@ final class ShelfCaptureOverlayController: NSObject {
         guard let screen else {
             FinderHaptics.alignment()
             FileShelfController.shared.pulseForIncomingItem()
-            return
+            return true
         }
 
         let clampedOrigin = NSPoint(
-            x: min(max(originScreenPoint.x, screen.frame.minX + 36), screen.frame.maxX - 36),
-            y: min(max(originScreenPoint.y, screen.frame.minY + 36), screen.frame.maxY - 36)
+            x: min(max(originScreenPoint.x, screen.frame.minX + 20), screen.frame.maxX - 20),
+            y: min(max(originScreenPoint.y, screen.frame.minY + 20), screen.frame.maxY - 20)
         )
-        launchLiquidDroplet(
-            primaryURL: urls[0],
-            count: urls.count,
-            from: clampedOrigin,
-            to: targetScreenPoint,
-            on: screen
-        )
+        launchLiquidDroplet(primaryURL: urls[0], count: urls.count, from: clampedOrigin,
+                            to: targetScreenPoint, on: screen)
+        return true
+    }
+
+    private func stage(urls: [URL]) -> [URL] {
+        // FileShelfService validates existence and updates existing item lifecycle. A duplicate
+        // valid item remains a successful staging action; a missing file is not an arrival.
+        let valid = urls.map(\.standardizedFileURL).filter { $0.isFileURL && FileManager.default.fileExists(atPath: $0.path) }
+        guard !valid.isEmpty else { return [] }
+        FileShelfService.shared.add(urls: valid)
+        var seen = Set<String>()
+        return valid.filter { FileShelfService.shared.indexForPath($0.path) != nil && seen.insert($0.path).inserted }
     }
 
     private func computeLaunchOrigin(kind: ShelfCaptureKind, target: NSPoint, on screen: NSScreen) -> NSPoint {
@@ -126,12 +171,10 @@ final class ShelfCaptureOverlayController: NSObject {
 
     private func ensureFlightPanel(for screen: NSScreen) -> (UInt32, NSPanel) {
         let screenID = screenIdentifier(for: screen)
+        releaseWork.removeValue(forKey: screenID)?.cancel()
         if let existing = flightPanels[screenID] {
-            if existing.frame != screen.frame {
-                existing.setFrame(screen.frame, display: false)
-                existing.contentView?.frame = NSRect(origin: .zero, size: screen.frame.size)
-            }
-            return (screenID, existing)
+            if existing.frame == screen.frame { return (screenID, existing) }
+            releasePanel(screenID)
         }
 
         let p = NSPanel(
@@ -165,17 +208,29 @@ final class ShelfCaptureOverlayController: NSObject {
         to endScreen: NSPoint,
         on screen: NSScreen
     ) {
-        let (screenID, p) = ensureFlightPanel(for: screen)
-        guard let hostLayer = p.contentView?.layer else {
+        guard let plannedFrame = FileShelfController.shared.shelfMergeFrame(predicted: true),
+              let plannedContact = ShelfLiquidMergeGeometry.contact(shelf: plannedFrame, display: screen.frame, origin: startScreen) else {
+            FinderHaptics.alignment()
             FileShelfController.shared.pulseForIncomingItem(from: endScreen)
             return
         }
-
+        let (screenID, p) = ensureFlightPanel(for: screen)
+        guard let hostLayer = p.contentView?.layer else {
+            if (activeFlightCounts[screenID] ?? 0) == 0 { scheduleIdlePanelRelease(screenID) }
+            FileShelfController.shared.pulseForIncomingItem(from: endScreen)
+            return
+        }
         p.orderFrontRegardless()
         activeFlightCounts[screenID, default: 0] += 1
 
-        let start = CGPoint(x: startScreen.x - screen.frame.minX, y: startScreen.y - screen.frame.minY)
-        let end = CGPoint(x: endScreen.x - screen.frame.minX, y: endScreen.y - screen.frame.minY)
+        func local(_ point: CGPoint) -> CGPoint {
+            CGPoint(x: point.x - screen.frame.minX, y: point.y - screen.frame.minY)
+        }
+        // A direct drop already inside the shelf begins at the nearest usable rim; it should
+        // not perform a long loop out and back from the accepted row.
+        let visualOrigin = plannedFrame.contains(startScreen)
+            ? plannedContact.point(outward: plannedContact.radius * 1.72) : startScreen
+        let start = local(visualOrigin)
 
         // 先用轻量图标立即起飞，避免大图在主线程同步解码造成掉帧
         let initialIcon = FileIconCache.shared.icon(forPath: primaryURL.path, pointSize: 64)
@@ -228,8 +283,12 @@ final class ShelfCaptureOverlayController: NSObject {
         }
 
         let appearance = p.effectiveAppearance
+        var liquidFill = NSColor.controlBackgroundColor.withAlphaComponent(0.78).cgColor
+        var liquidSeam = NSColor.controlBackgroundColor.withAlphaComponent(0.24).cgColor
         appearance.performAsCurrentDrawingAppearance {
-            droplet.backgroundColor = NSColor.controlBackgroundColor.withAlphaComponent(0.78).cgColor
+            liquidFill = NSColor.controlBackgroundColor.withAlphaComponent(0.78).cgColor
+            liquidSeam = NSColor.controlBackgroundColor.withAlphaComponent(0.24).cgColor
+            droplet.backgroundColor = liquidFill
             droplet.borderColor = NSColor.white.withAlphaComponent(0.65).cgColor
             droplet.shadowColor = NSColor.black.cgColor
             glossLayer.colors = [
@@ -258,68 +317,193 @@ final class ShelfCaptureOverlayController: NSObject {
             }
         }
 
-        // 构造自然抛物弧线路径
-        let midX = (start.x + end.x) * 0.5
-        let arcLift = min(130, max(54, hypot(end.x - start.x, end.y - start.y) * 0.24))
-        let controlPoint = CGPoint(x: midX, y: max(start.y, end.y) + arcLift)
+        // A single surface silhouette. The fill, open rim and highlight use the same changing
+        // Bezier contour; the gradient fades into the real shelf material without a closing seam.
+        let bridge = CALayer()
+        bridge.opacity = 0
+        let bridgeFill = CAGradientLayer()
+        bridgeFill.colors = [liquidSeam, liquidFill, liquidFill]
+        bridgeFill.locations = [0, 0.20, 1]
+        let bridgeMask = CAShapeLayer()
+        bridgeMask.fillColor = NSColor.white.cgColor
+        bridgeFill.mask = bridgeMask
+        bridge.addSublayer(bridgeFill)
+        let bridgeGloss = CAGradientLayer()
+        bridgeGloss.colors = [NSColor.white.withAlphaComponent(0.24).cgColor, NSColor.clear.cgColor]
+        bridgeGloss.startPoint = CGPoint(x: 0.45, y: 1)
+        bridgeGloss.endPoint = CGPoint(x: 0.55, y: 0)
+        let glossMask = CAShapeLayer()
+        glossMask.fillColor = NSColor.white.cgColor
+        bridgeGloss.mask = glossMask
+        bridge.addSublayer(bridgeGloss)
+        let bridgeRim = CAShapeLayer()
+        bridgeRim.fillColor = nil
+        bridgeRim.strokeColor = NSColor.white.withAlphaComponent(0.64).cgColor
+        bridgeRim.lineWidth = 1.4
+        bridgeRim.lineCap = .round
+        bridgeRim.lineJoin = .round
+        bridge.addSublayer(bridgeRim)
+        hostLayer.insertSublayer(bridge, below: droplet)
 
-        let path = CGMutablePath()
-        path.move(to: start)
-        path.addQuadCurve(to: end, control: controlPoint)
-
-        let duration: CFTimeInterval = 0.48
-
-        let posAnim = CAKeyframeAnimation(keyPath: "position")
-        posAnim.path = path
-        posAnim.duration = duration
-        posAnim.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 0.05, 0.26, 1.0)
-
-        // 水滴缩放：起飞轻弹膨胀 -> 飞行收束 -> 融入瞬间缩成小液珠
-        let scaleAnim = CAKeyframeAnimation(keyPath: "transform.scale")
-        scaleAnim.values = [0.58, 1.08, 0.88, 0.42, 0.14]
-        scaleAnim.keyTimes = [0.0, 0.20, 0.55, 0.84, 1.0]
-        scaleAnim.duration = duration
-        scaleAnim.timingFunction = CAMediaTimingFunction(controlPoints: 0.20, 0.0, 0.22, 1.0)
-
-        // 圆角由圆角卡片过渡为正圆水滴
-        let radiusAnim = CABasicAnimation(keyPath: "cornerRadius")
-        radiusAnim.fromValue = 20.0
-        radiusAnim.toValue = dropletSize * 0.5
-        radiusAnim.duration = duration * 0.85
-
-        // 落地前最后 18% 平滑融入透明
-        let opacityAnim = CAKeyframeAnimation(keyPath: "opacity")
-        opacityAnim.values = [0.0, 1.0, 1.0, 0.0]
-        opacityAnim.keyTimes = [0.0, 0.12, 0.80, 1.0]
-        opacityAnim.duration = duration
-
-        let group = CAAnimationGroup()
-        group.animations = [posAnim, scaleAnim, radiusAnim, opacityAnim]
-        group.duration = duration
-        group.fillMode = .forwards
-        group.isRemovedOnCompletion = false
-
-        droplet.position = end
-        droplet.opacity = 0
-        droplet.add(group, forKey: "finderx.droplet.flyIn")
-
-        // 落地瞬间触发触控板微震动 + 暂存架水滴吸收波纹 + 弹性脉冲
-        DispatchQueue.main.asyncAfter(deadline: .now() + duration * 0.84) {
-            FinderHaptics.alignment()
-            FileShelfController.shared.pulseForIncomingItem(from: endScreen)
-        }
-
-        // 动画结束后清理水滴图层；若该屏幕无并发飞行则隐藏其透明画布窗口
-        DispatchQueue.main.asyncAfter(deadline: .now() + duration + 0.04) { [weak self] in
+        let horizontalOrVerticalDistance = hypot(visualOrigin.x - plannedContact.anchor.x, visualOrigin.y - plannedContact.anchor.y)
+        let flightDuration: CFTimeInterval = horizontalOrVerticalDistance < 140 ? 0.18 : 0.34
+        let contactDuration: CFTimeInterval = 0.27
+        let started = CACurrentMediaTime()
+        var preferredEdge = plannedContact.edge
+        var lastContactFrame: NSRect?
+        var cachedContact: ShelfLiquidMergeGeometry.Contact?
+        var lastMergeStamp: FileShelfController.MergeLayoutStamp?
+        var cachedIconRect: NSRect?
+        var iconLookupRetried = false
+        var frameToken: UUID?
+        var didContact = false
+        var finished = false
+        let finish: (NSPoint?) -> Void = { [weak self] impact in
+            guard !finished else { return }
+            finished = true
             droplet.removeAllAnimations()
             droplet.removeFromSuperlayer()
+            bridge.removeFromSuperlayer()
+            // Acceptance precedes every visual. If the user removed the item midflight,
+            // do not celebrate an object that is no longer in the shelf.
+            if let impact, FileShelfService.shared.indexForPath(primaryURL.standardizedFileURL.path) != nil {
+                FinderHaptics.alignment()
+                FileShelfController.shared.pulseForIncomingItem(from: impact, edgeContact: true)
+            }
             guard let self else { return }
+            if let frameToken { self.activeFrameTracks[screenID]?.remove(frameToken) }
             let remaining = max(0, (self.activeFlightCounts[screenID] ?? 1) - 1)
             self.activeFlightCounts[screenID] = remaining
-            if remaining == 0 {
-                self.flightPanels[screenID]?.orderOut(nil)
-            }
+            if remaining == 0 { self.scheduleIdlePanelRelease(screenID) }
         }
+        func ease(_ t: CGFloat) -> CGFloat { t * t * (3 - 2 * t) }
+        func mix(_ a: CGFloat, _ b: CGFloat, _ t: CGFloat) -> CGFloat { a + (b - a) * t }
+        func mixPoint(_ a: CGPoint, _ b: CGPoint, _ t: CGFloat) -> CGPoint {
+            CGPoint(x: mix(a.x, b.x, t), y: mix(a.y, b.y, t))
+        }
+
+        // Shared native display clock: follow the actual target display, not a fixed 60Hz
+        // timer. The contact candidate is cached until live shelf geometry actually changes.
+        let track = FileObjectFrameClock.shared.begin(screen: screen, duration: flightDuration + contactDuration) { now in
+            guard !finished else { return false }
+            guard let liveFrame = FileShelfController.shared.shelfMergeFrame() else {
+                finish(nil); return false
+            }
+            if FinderMotion.shouldReduceMotion {
+                finish(FileShelfController.shared.shelfTargetScreenPoint()); return false
+            }
+            if liveFrame != lastContactFrame {
+                lastContactFrame = liveFrame
+                cachedContact = ShelfLiquidMergeGeometry.contact(shelf: liveFrame, display: screen.frame,
+                    origin: startScreen, preferred: preferredEdge)
+            }
+            var contact = cachedContact
+            // During a shelf expansion a tiny transitional rect may lack a usable side.
+            // The predicted edge is only a flight target; a contact contour must always
+            // attach to the live rect, or skip it instead of connecting to empty space.
+            let elapsed = now - started
+            if contact == nil && elapsed < flightDuration { contact = plannedContact }
+            guard let contact else {
+                finish(FileShelfController.shared.shelfTargetScreenPoint()); return false
+            }
+            preferredEdge = contact.edge
+            let normal = contact.edge.outward
+            let radius = contact.radius
+            let end = local(contact.point(outward: radius))
+            let finalScale = radius / (dropletSize * 0.5)
+
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            if elapsed < flightDuration {
+                let raw = CGFloat(min(1, elapsed / flightDuration))
+                // Ease into contact, not a bounce away from the shelf. The final circle's
+                // radius matches the opening shape's belly for a seamless handoff.
+                let t = 1 - pow(1 - raw, 2.4)
+                let distance = hypot(end.x - start.x, end.y - start.y)
+                let lift = min(110, max(4, distance * 0.22))
+                let control = CGPoint(x: (start.x + end.x) * 0.5, y: max(start.y, end.y) + lift)
+                let u = 1 - t
+                droplet.position = CGPoint(x: u * u * start.x + 2 * u * t * control.x + t * t * end.x,
+                                           y: u * u * start.y + 2 * u * t * control.y + t * t * end.y)
+                let startScale: CGFloat = horizontalOrVerticalDistance < 140 ? finalScale * 0.86 : 0.60
+                let rise = horizontalOrVerticalDistance < 140 ? 0.06 : 0.22
+                let scale = mix(startScale, finalScale, t) + CGFloat(rise) * sin(.pi * t)
+                droplet.transform = CATransform3DMakeScale(scale, scale, 1)
+                droplet.cornerRadius = mix(20, dropletSize * 0.5, t)
+                glossLayer.cornerRadius = droplet.cornerRadius
+                droplet.opacity = Float(min(1, raw * 8))
+            } else {
+                let progress = CGFloat(min(1, (elapsed - flightDuration) / contactDuration))
+                if !didContact {
+                    didContact = true
+                    // Replace only the drop material. The exact same thumbnail/icon layer
+                    // continues its journey; the live file shelf remains fully interactive.
+                    droplet.backgroundColor = NSColor.clear.cgColor
+                    droplet.borderColor = NSColor.clear.cgColor
+                    droplet.shadowOpacity = 0
+                    glossLayer.opacity = 0
+                }
+                let extent = radius * 2 + 5
+                let anchor = local(contact.anchor)
+                let bridgeFrame = CGRect(x: anchor.x - extent, y: anchor.y - extent,
+                                         width: extent * 2, height: extent * 2)
+                if bridge.frame != bridgeFrame {
+                    bridge.frame = bridgeFrame
+                    bridgeFill.frame = bridge.bounds
+                    bridgeMask.frame = bridgeFill.bounds
+                    bridgeGloss.frame = bridge.bounds
+                    glossMask.frame = bridgeGloss.bounds
+                    bridgeRim.frame = bridge.bounds
+                }
+                bridge.opacity = Float(1 - ease(max(0, (progress - 0.82) / 0.18)))
+                let localAnchor = CGPoint(x: extent, y: extent)
+                let localContact = ShelfLiquidMergeGeometry.Contact(edge: contact.edge, anchor: localAnchor, radius: radius)
+                let contour = ShelfLiquidMergeGeometry.contour(contact: localContact, progress: progress)
+                bridgeMask.path = contour.fill
+                glossMask.path = contour.fill
+                let gradientStart = CGPoint(x: 0.5 - normal.dx * 0.015, y: 0.5 - normal.dy * 0.015)
+                let gradientEnd = CGPoint(x: 0.5 + normal.dx * 0.48, y: 0.5 + normal.dy * 0.48)
+                if bridgeFill.startPoint != gradientStart { bridgeFill.startPoint = gradientStart }
+                if bridgeFill.endPoint != gradientEnd { bridgeFill.endPoint = gradientEnd }
+                bridgeRim.path = contour.openOutline
+                bridgeRim.lineWidth = mix(1.4, 0.65, progress)
+                bridgeRim.opacity = Float(1 - progress * 0.35)
+
+                let stamp = FileShelfController.shared.shelfMergeLayoutStamp()
+                if stamp != lastMergeStamp {
+                    lastMergeStamp = stamp
+                    cachedIconRect = FileShelfController.shared.shelfMergeIconRect(for: primaryURL)
+                    iconLookupRetried = false
+                } else if cachedIconRect == nil, !iconLookupRetried, progress > 0.25 {
+                    // One retry for a just-materialized cell, not an O(n) row scan every frame.
+                    cachedIconRect = FileShelfController.shared.shelfMergeIconRect(for: primaryURL)
+                    iconLookupRetried = true
+                }
+                let iconDestination = cachedIconRect
+                let fallback = contact.point(outward: -min(30, (contact.edge == .left || contact.edge == .right ? liveFrame.width : liveFrame.height) * 0.30))
+                let target = local(iconDestination.map { CGPoint(x: $0.midX, y: $0.midY) } ?? fallback)
+                let settle = ease(progress)
+                let bellyCenter = CGPoint(x: bridgeFrame.minX + contour.bellyCenter.x, y: bridgeFrame.minY + contour.bellyCenter.y)
+                let iconEdge = iconDestination.map { min($0.width, $0.height) } ?? 18
+                let iconScale = min(finalScale, iconEdge / (dropletSize - 14))
+                droplet.position = mixPoint(bellyCenter, target, settle)
+                let scale = mix(finalScale, iconScale, settle)
+                droplet.transform = CATransform3DMakeScale(scale, scale, 1)
+                droplet.opacity = Float(1 - ease(max(0, (progress - 0.72) / 0.28)))
+                badgeLayer?.opacity = Float(1 - ease(min(1, progress * 2)))
+            }
+            CATransaction.commit()
+            if elapsed >= flightDuration + contactDuration {
+                finish(contact.anchor)
+                return false
+            }
+            return true
+        }
+        frameToken = track
+        activeFrameTracks[screenID, default: []].insert(track)
+        // Initial model frame is visible immediately, before the first native display tick.
+        droplet.transform = CATransform3DMakeScale(0.55, 0.55, 1)
+        droplet.opacity = 0
     }
 
     private nonisolated static func decodeThumbnailCGImage(for url: URL, maxPixelSize: CGFloat) -> CGImage? {

@@ -1,11 +1,12 @@
 import AppKit
-import AVFoundation
+import Darwin
+@preconcurrency import AVFoundation
 import Foundation
 import ImageIO
 import PDFKit
 import UniformTypeIdentifiers
 
-enum MediaImageFormat: String {
+enum MediaImageFormat: String, Sendable {
     case png
     case jpeg
     case heic
@@ -39,7 +40,7 @@ enum MediaImageFormat: String {
     }
 }
 
-enum MediaQuickAction {
+enum MediaQuickAction: Sendable {
     case convertImage(MediaImageFormat)
     case compressImageStandard
     case compressImageCompact
@@ -90,7 +91,7 @@ enum MediaQuickAction {
     }
 }
 
-struct MediaQuickActionResult {
+struct MediaQuickActionResult: Sendable {
     let outputURLs: [URL]
     let inputTotalBytes: Int64
     let outputTotalBytes: Int64
@@ -99,7 +100,7 @@ struct MediaQuickActionResult {
 
     var summaryText: String {
         if outputURLs.isEmpty {
-            return L("媒体处理未生成文件，请检查源格式或权限。", "Media action produced no output.")
+            return L("未生成输出。请检查格式、权限、文件是否变化或像素／页数／字节安全上限；原文件未修改。", "No output. Check format, permissions, source changes, or pixel/page/byte safety limits; originals were not modified.")
         }
         let countStr = L("已生成 \(outputURLs.count) 项", "Created \(outputURLs.count) item(s)")
         var parts = [countStr]
@@ -114,13 +115,30 @@ struct MediaQuickActionResult {
             }
         }
         if failedCount > 0 {
-            parts.append(L("\(failedCount) 项失败", "\(failedCount) failed"))
+            parts.append(L("\(failedCount) 项未完成（格式、权限、文件变化或安全上限）", "\(failedCount) not completed (format, permission, changed file, or safety limit)"))
         }
         return parts.joined(separator: " · ")
     }
 }
 
+/// Serialize expensive user requests. Every invocation still gets its own result/HUD completion,
+/// but several large image/PDF decoders never compete for the same memory budget.
+private actor MediaQuickActionGate {
+    private var active = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func acquire() async {
+        if !active { active = true; return }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+    func release() {
+        if waiters.isEmpty { active = false }
+        else { waiters.removeFirst().resume() }
+    }
+}
+
 enum MediaQuickActionService {
+    private static let gate = MediaQuickActionGate()
     private static let imageExtensions: Set<String> = [
         "png", "jpg", "jpeg", "heic", "heif", "webp", "tiff", "tif", "bmp", "gif", "avif"
     ]
@@ -193,7 +211,7 @@ enum MediaQuickActionService {
 
         Task {
             let result = await execute(action: action, urls: urls)
-            hud.showCompletion(result.summaryText, isError: result.outputURLs.isEmpty)
+            hud.showCompletion(result.summaryText, isError: result.outputURLs.isEmpty || result.failedCount > 0)
             if !result.outputURLs.isEmpty {
                 onComplete?(result.outputURLs)
             }
@@ -201,27 +219,31 @@ enum MediaQuickActionService {
     }
 
     private static func execute(action: MediaQuickAction, urls: [URL]) async -> MediaQuickActionResult {
+        await gate.acquire()
+        let result: MediaQuickActionResult
         switch action {
         case .extractAudioM4A:
-            return await runAVExport(urls: urls, preset: AVAssetExportPresetAppleM4A, fileType: .m4a, suffix: "_audio", ext: "m4a")
+            result = await runAVExport(urls: urls, preset: AVAssetExportPresetAppleM4A, fileType: .m4a, suffix: "_audio", ext: "m4a")
         case .compressVideo720p:
-            return await runAVExport(urls: urls, preset: AVAssetExportPreset1280x720, fileType: .mp4, suffix: "_720p", ext: "mp4")
+            result = await runAVExport(urls: urls, preset: AVAssetExportPreset1280x720, fileType: .mp4, suffix: "_720p", ext: "mp4")
         default:
-            return await Task.detached(priority: .userInitiated) {
-                executeSync(action: action, urls: urls)
-            }.value
+            let worker = Task.detached(priority: .userInitiated) { executeSync(action: action, urls: urls) }
+            result = await withTaskCancellationHandler(operation: { await worker.value }, onCancel: { worker.cancel() })
         }
+        await gate.release()
+        return result
     }
 
-    private static func executeSync(action: MediaQuickAction, urls: [URL]) -> MediaQuickActionResult {
-        let inputBytes = urls.reduce(Int64(0)) { $0 + fileSize(of: $1) }
+    /// Pure file workflow entry (no HUD). Used by synthetic-fixture regression tests as well.
+    static func executeSync(action: MediaQuickAction, urls: [URL]) -> MediaQuickActionResult {
+        let inputBytes = totalFileSize(of: urls)
         var outputs: [URL] = []
         var failed = 0
 
         switch action {
         case .convertImage(let format):
             for url in urls {
-                if let out = convertImage(url, to: format) {
+                if !Task.isCancelled, let out = autoreleasepool(invoking: { convertImage(url, to: format) }) {
                     outputs.append(out)
                 } else {
                     failed += 1
@@ -230,7 +252,7 @@ enum MediaQuickActionService {
 
         case .compressImageStandard:
             for url in urls {
-                if let out = compressImage(url, quality: 0.75, maxPixelDimension: nil, suffix: "_compressed") {
+                if !Task.isCancelled, let out = autoreleasepool(invoking: { compressImage(url, quality: 0.75, maxPixelDimension: nil, suffix: "_compressed") }) {
                     outputs.append(out)
                 } else {
                     failed += 1
@@ -239,7 +261,7 @@ enum MediaQuickActionService {
 
         case .compressImageCompact:
             for url in urls {
-                if let out = compressImage(url, quality: 0.72, maxPixelDimension: 1920, suffix: "_compact") {
+                if !Task.isCancelled, let out = autoreleasepool(invoking: { compressImage(url, quality: 0.72, maxPixelDimension: 1920, suffix: "_compact") }) {
                     outputs.append(out)
                 } else {
                     failed += 1
@@ -248,7 +270,7 @@ enum MediaQuickActionService {
 
         case .stripImageMetadata:
             for url in urls {
-                if let out = stripMetadata(from: url) {
+                if !Task.isCancelled, let out = autoreleasepool(invoking: { stripMetadata(from: url) }) {
                     outputs.append(out)
                 } else {
                     failed += 1
@@ -256,14 +278,14 @@ enum MediaQuickActionService {
             }
 
         case .imagesToPDF:
-            if let out = combineImagesToPDF(urls) {
+            if !Task.isCancelled, let out = autoreleasepool(invoking: { combineImagesToPDF(urls) }) {
                 outputs.append(out)
             } else {
                 failed += 1
             }
 
         case .mergePDFs:
-            if let out = mergePDFs(urls) {
+            if !Task.isCancelled, let out = autoreleasepool(invoking: { mergePDFs(urls) }) {
                 outputs.append(out)
             } else {
                 failed += 1
@@ -271,7 +293,7 @@ enum MediaQuickActionService {
 
         case .pdfToPNGs:
             for url in urls {
-                if let folder = exportPDFToPNGs(url) {
+                if !Task.isCancelled, let folder = autoreleasepool(invoking: { exportPDFToPNGs(url) }) {
                     outputs.append(folder)
                 } else {
                     failed += 1
@@ -280,7 +302,7 @@ enum MediaQuickActionService {
 
         case .compressPDF:
             for url in urls {
-                if let out = compressPDF(url) {
+                if !Task.isCancelled, let out = autoreleasepool(invoking: { compressPDF(url) }) {
                     outputs.append(out)
                 } else {
                     failed += 1
@@ -291,7 +313,7 @@ enum MediaQuickActionService {
             break
         }
 
-        let outputBytes = outputs.reduce(Int64(0)) { $0 + fileSize(of: $1) }
+        let outputBytes = totalFileSize(of: outputs)
         let isCompression: Bool
         switch action {
         case .compressImageStandard, .compressImageCompact, .compressPDF, .compressVideo720p:
@@ -310,282 +332,296 @@ enum MediaQuickActionService {
 
     // MARK: - ImageIO Operations
 
+    private struct ImageInput {
+        let source: CGImageSource
+        let properties: [CFString: Any]
+        let pixelCount: Int64
+        let version: MediaInputVersion
+    }
+
+    /// Read metadata first with caching disabled. A declared oversized image is never submitted
+    /// for full decode; the compact action may process a larger source via ImageIO downsampling.
+    private static func imageInput(_ url: URL, downsample: Bool = false) -> ImageInput? {
+        guard let version = MediaInputVersion(url), version.size <= MediaResourceBudget.maxInputBytes,
+              let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
+              CGImageSourceGetCount(source) > 0,
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.doubleValue,
+              let height = (properties[kCGImagePropertyPixelHeight] as? NSNumber)?.doubleValue,
+              width.isFinite, height.isFinite, width >= 1, height >= 1,
+              width <= Double(MediaResourceBudget.maxImageDimension), height <= Double(MediaResourceBudget.maxImageDimension) else { return nil }
+        let pixels = Int64(ceil(width)) * Int64(ceil(height))
+        let depth = (properties[kCGImagePropertyDepth] as? NSNumber)?.intValue ?? 8
+        guard depth > 0, depth <= 16,
+              pixels <= (downsample ? MediaResourceBudget.maxThumbnailSourcePixels : MediaResourceBudget.maxImagePixels),
+              downsample || pixels <= MediaResourceBudget.maxDecodedImageBytes / (depth > 8 ? 8 : 4) else { return nil }
+        return ImageInput(source: source, properties: properties, pixelCount: pixels, version: version)
+    }
+
+    private static func validateDecodedImage(_ image: CGImage) -> Bool {
+        guard image.width > 0, image.height > 0,
+              image.width <= MediaResourceBudget.maxImageDimension, image.height <= MediaResourceBudget.maxImageDimension,
+              Int64(image.width) * Int64(image.height) <= MediaResourceBudget.maxImagePixels else { return false }
+        let (bytes, overflow) = Int64(image.bytesPerRow).multipliedReportingOverflow(by: Int64(image.height))
+        return !overflow && bytes <= MediaResourceBudget.maxDecodedImageBytes
+    }
+
+    private static func decodedImage(_ input: ImageInput) -> CGImage? {
+        guard let image = CGImageSourceCreateImageAtIndex(input.source, 0,
+                [kCGImageSourceShouldCacheImmediately: true] as CFDictionary), validateDecodedImage(image) else { return nil }
+        return image
+    }
+
     private static func imageHasAlpha(_ image: CGImage) -> Bool {
         switch image.alphaInfo {
-        case .none, .noneSkipFirst, .noneSkipLast:
-            return false
-        default:
-            return true
+        case .none, .noneSkipFirst, .noneSkipLast: return false
+        default: return true
         }
     }
 
-    private static func flattenOntoWhiteBackground(_ image: CGImage) -> CGImage {
+    private static func flattenOntoWhiteBackground(_ image: CGImage) -> CGImage? {
         guard imageHasAlpha(image) else { return image }
-        let w = image.width
-        let h = image.height
-        guard w > 0, h > 0,
-              let ctx = CGContext(
-                data: nil,
-                width: w,
-                height: h,
-                bitsPerComponent: 8,
-                bytesPerRow: 0,
-                space: CGColorSpaceCreateDeviceRGB(),
-                bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
-              ) else {
-            return image
-        }
-        ctx.setFillColor(NSColor.white.cgColor)
+        let w = image.width, h = image.height
+        guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return nil }
+        ctx.setFillColor(CGColor(gray: 1, alpha: 1))
         ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
         ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
-        return ctx.makeImage() ?? image
+        return ctx.makeImage()
+    }
+
+    /// All ImageIO writers target the private staged payload. Finalize failure leaves no final
+    /// name behind; exclusive publication never replaces even a dangling symbolic link.
+    private static func writeImage(_ image: CGImage, format: MediaImageFormat, options: [CFString: Any],
+                                   directory: URL, baseName: String, version: MediaInputVersion) -> URL? {
+        MediaOutputPublication.file(in: directory, baseName: baseName, ext: format.fileExtension) { temporary in
+            guard let dest = CGImageDestinationCreateWithURL(temporary as CFURL, format.utType.identifier as CFString, 1, nil) else { return false }
+            CGImageDestinationAddImage(dest, image, options as CFDictionary)
+            return CGImageDestinationFinalize(dest) && version.isCurrent
+        }
     }
 
     private static func convertImage(_ sourceURL: URL, to format: MediaImageFormat) -> URL? {
-        guard let source = CGImageSourceCreateWithURL(sourceURL as CFURL, nil),
-              let rawImage = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
-            return nil
-        }
-
-        let cgImage = (format == .jpeg) ? flattenOntoWhiteBackground(rawImage) : rawImage
-        let baseName = sourceURL.deletingPathExtension().lastPathComponent
-        let destDir = sourceURL.deletingLastPathComponent()
-        let destURL = uniqueURL(in: destDir, baseName: baseName, ext: format.fileExtension)
-
-        guard let dest = CGImageDestinationCreateWithURL(destURL as CFURL, format.utType.identifier as CFString, 1, nil) else {
-            return nil
-        }
-
+        guard let input = imageInput(sourceURL), let raw = decodedImage(input),
+              let image = (format == .jpeg ? flattenOntoWhiteBackground(raw) : raw) else { return nil }
         var options: [CFString: Any] = [:]
-        if format == .jpeg {
-            options[kCGImageDestinationLossyCompressionQuality] = 0.85
-        } else if format == .heic {
-            options[kCGImageDestinationLossyCompressionQuality] = 0.82
-        }
-        // Preserve orientation if present
-        if let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-           let orientation = props[kCGImagePropertyOrientation] {
-            options[kCGImagePropertyOrientation] = orientation
-        }
-
-        CGImageDestinationAddImage(dest, cgImage, options as CFDictionary)
-        return CGImageDestinationFinalize(dest) ? destURL : nil
+        if format == .jpeg { options[kCGImageDestinationLossyCompressionQuality] = 0.85 }
+        else if format == .heic { options[kCGImageDestinationLossyCompressionQuality] = 0.82 }
+        if let orientation = input.properties[kCGImagePropertyOrientation] { options[kCGImagePropertyOrientation] = orientation }
+        return writeImage(image, format: format, options: options, directory: sourceURL.deletingLastPathComponent(),
+                          baseName: sourceURL.deletingPathExtension().lastPathComponent, version: input.version)
     }
 
     private static func compressImage(_ sourceURL: URL, quality: CGFloat, maxPixelDimension: CGFloat?, suffix: String) -> URL? {
-        guard let source = CGImageSourceCreateWithURL(sourceURL as CFURL, nil) else { return nil }
-
+        guard let input = imageInput(sourceURL, downsample: maxPixelDimension != nil) else { return nil }
         let cgImage: CGImage?
         if let maxDim = maxPixelDimension {
-            let thumbOpts: [CFString: Any] = [
+            let options: [CFString: Any] = [
                 kCGImageSourceCreateThumbnailFromImageAlways: true,
                 kCGImageSourceShouldCacheImmediately: true,
                 kCGImageSourceCreateThumbnailWithTransform: true,
                 kCGImageSourceThumbnailMaxPixelSize: Int(maxDim)
             ]
-            cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOpts as CFDictionary)
-        } else {
-            cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil)
-        }
-        guard let rawImage = cgImage else { return nil }
-
+            cgImage = CGImageSourceCreateThumbnailAtIndex(input.source, 0, options as CFDictionary)
+        } else { cgImage = decodedImage(input) }
+        guard let raw = cgImage, validateDecodedImage(raw) else { return nil }
         let ext = sourceURL.pathExtension.lowercased()
-        let hasAlpha = imageHasAlpha(rawImage)
-        let outFormat: MediaImageFormat
-        if ext == "heic" || ext == "heif" {
-            outFormat = .heic
-        } else if hasAlpha && maxPixelDimension != nil && (ext == "png" || ext == "webp") {
-            outFormat = .png
-        } else {
-            outFormat = .jpeg
-        }
-        let finalImage = (outFormat == .jpeg) ? flattenOntoWhiteBackground(rawImage) : rawImage
-        let baseName = sourceURL.deletingPathExtension().lastPathComponent + suffix
-        let destURL = uniqueURL(in: sourceURL.deletingLastPathComponent(), baseName: baseName, ext: outFormat.fileExtension)
-
-        guard let dest = CGImageDestinationCreateWithURL(destURL as CFURL, outFormat.utType.identifier as CFString, 1, nil) else {
-            return nil
-        }
+        let format: MediaImageFormat
+        if ext == "heic" || ext == "heif" { format = .heic }
+        else if imageHasAlpha(raw) && maxPixelDimension != nil && (ext == "png" || ext == "webp") { format = .png }
+        else { format = .jpeg }
+        guard let image = (format == .jpeg ? flattenOntoWhiteBackground(raw) : raw) else { return nil }
         var options: [CFString: Any] = [:]
-        if outFormat == .jpeg || outFormat == .heic {
-            options[kCGImageDestinationLossyCompressionQuality] = quality
-        }
-        if maxPixelDimension == nil,
-           let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-           let orientation = props[kCGImagePropertyOrientation] {
+        if format == .jpeg || format == .heic { options[kCGImageDestinationLossyCompressionQuality] = quality }
+        if maxPixelDimension == nil, let orientation = input.properties[kCGImagePropertyOrientation] {
             options[kCGImagePropertyOrientation] = orientation
         }
-        CGImageDestinationAddImage(dest, finalImage, options as CFDictionary)
-        return CGImageDestinationFinalize(dest) ? destURL : nil
+        return writeImage(image, format: format, options: options, directory: sourceURL.deletingLastPathComponent(),
+                          baseName: sourceURL.deletingPathExtension().lastPathComponent + suffix, version: input.version)
     }
 
     private static func stripMetadata(from sourceURL: URL) -> URL? {
-        guard let source = CGImageSourceCreateWithURL(sourceURL as CFURL, nil),
-              let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
-            return nil
+        guard let input = imageInput(sourceURL), let image = decodedImage(input) else { return nil }
+        let format: MediaImageFormat
+        switch sourceURL.pathExtension.lowercased() {
+        case "png": format = .png
+        case "heic", "heif": format = .heic
+        case "tiff", "tif": format = .tiff
+        default: format = .jpeg
         }
-
-        let ext = sourceURL.pathExtension.lowercased()
-        let outFormat: MediaImageFormat
-        switch ext {
-        case "png": outFormat = .png
-        case "heic", "heif": outFormat = .heic
-        case "tiff", "tif": outFormat = .tiff
-        default: outFormat = .jpeg
-        }
-
-        let baseName = sourceURL.deletingPathExtension().lastPathComponent + "_clean"
-        let destURL = uniqueURL(in: sourceURL.deletingLastPathComponent(), baseName: baseName, ext: outFormat.fileExtension)
-        guard let dest = CGImageDestinationCreateWithURL(destURL as CFURL, outFormat.utType.identifier as CFString, 1, nil) else {
-            return nil
-        }
-
-        // Write only pixels + orientation + quality (omit EXIF, GPS, IPTC, TIFF camera tags)
+        // Preserve the established EXIF/GPS stripping semantics: pixels, orientation and
+        // compression quality only. Never copy the original metadata dictionary.
         var options: [CFString: Any] = [:]
-        if outFormat == .jpeg || outFormat == .heic {
-            options[kCGImageDestinationLossyCompressionQuality] = 0.90
-        }
-        if let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-           let orientation = props[kCGImagePropertyOrientation] {
-            options[kCGImagePropertyOrientation] = orientation
-        }
-        CGImageDestinationAddImage(dest, cgImage, options as CFDictionary)
-        return CGImageDestinationFinalize(dest) ? destURL : nil
+        if format == .jpeg || format == .heic { options[kCGImageDestinationLossyCompressionQuality] = 0.90 }
+        if let orientation = input.properties[kCGImagePropertyOrientation] { options[kCGImagePropertyOrientation] = orientation }
+        return writeImage(image, format: format, options: options, directory: sourceURL.deletingLastPathComponent(),
+                          baseName: sourceURL.deletingPathExtension().lastPathComponent + "_clean", version: input.version)
     }
 
     // MARK: - PDFKit Operations
 
-    private static func combineImagesToPDF(_ urls: [URL]) -> URL? {
-        guard let first = urls.first else { return nil }
-        let pdf = PDFDocument()
-        var pageIndex = 0
-        for url in urls {
-            guard let img = NSImage(contentsOf: url),
-                  let page = PDFPage(image: img) else { continue }
-            pdf.insert(page, at: pageIndex)
-            pageIndex += 1
+    private struct PDFInput {
+        let doc: PDFDocument
+        let version: MediaInputVersion
+    }
+
+    private static func pdfInput(_ url: URL) -> PDFInput? {
+        guard let version = MediaInputVersion(url), version.size <= MediaResourceBudget.maxInputBytes,
+              let document = PDFDocument(url: url), !document.isLocked,
+              document.pageCount > 0, document.pageCount <= MediaResourceBudget.maxPDFPages else { return nil }
+        return PDFInput(doc: document, version: version)
+    }
+
+    private static func writePDF(_ doc: PDFDocument, directory: URL, baseName: String,
+                                 versions: [MediaInputVersion]) -> URL? {
+        MediaOutputPublication.file(in: directory, baseName: baseName, ext: "pdf") { temporary in
+            !Task.isCancelled && doc.write(to: temporary) && versions.allSatisfy(\.isCurrent)
         }
-        guard pageIndex > 0 else { return nil }
-        let baseName = urls.count == 1
-            ? first.deletingPathExtension().lastPathComponent
+    }
+
+    private static func combineImagesToPDF(_ urls: [URL]) -> URL? {
+        guard let first = urls.first, urls.count <= MediaResourceBudget.maxRasterPDFPages else { return nil }
+        let pdf = PDFDocument()
+        var retainedPixels: Int64 = 0
+        var inputBytes: Int64 = 0
+        var versions: [MediaInputVersion] = []
+        for url in urls {
+            guard !Task.isCancelled, let input = imageInput(url),
+                  MediaResourceBudget.accumulating(input.pixelCount, into: &retainedPixels, limit: MediaResourceBudget.maxRetainedRasterPixels),
+                  MediaResourceBudget.accumulating(input.version.size, into: &inputBytes, limit: MediaResourceBudget.maxInputBytes) else { return nil }
+            let page: PDFPage? = autoreleasepool {
+                // Decode a single first frame with the source orientation, not all GIF/TIFF
+                // representations retained by NSImage(contentsOf:). Keep its physical DPI size.
+                let width = (input.properties[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? 1
+                let height = (input.properties[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? 1
+                let options: [CFString: Any] = [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceShouldCacheImmediately: true,
+                    kCGImageSourceThumbnailMaxPixelSize: max(width, height)
+                ]
+                guard let cg = CGImageSourceCreateThumbnailAtIndex(input.source, 0, options as CFDictionary), validateDecodedImage(cg) else { return nil }
+                let dx = (input.properties[kCGImagePropertyDPIWidth] as? NSNumber)?.doubleValue ?? 72
+                let dy = (input.properties[kCGImagePropertyDPIHeight] as? NSNumber)?.doubleValue ?? 72
+                let dpiX = dx.isFinite && dx >= 12 && dx <= 1_200 ? dx : 72
+                let dpiY = dy.isFinite && dy >= 12 && dy <= 1_200 ? dy : 72
+                let rotated = [5, 6, 7, 8].contains((input.properties[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1)
+                let size = NSSize(width: Double(cg.width) * 72 / (rotated ? dpiY : dpiX),
+                                  height: Double(cg.height) * 72 / (rotated ? dpiX : dpiY))
+                return PDFPage(image: NSImage(cgImage: cg, size: size))
+            }
+            guard let page else { return nil }
+            pdf.insert(page, at: pdf.pageCount)
+            versions.append(input.version)
+        }
+        let baseName = urls.count == 1 ? first.deletingPathExtension().lastPathComponent
             : "\(first.deletingPathExtension().lastPathComponent)_combined"
-        let destURL = uniqueURL(in: first.deletingLastPathComponent(), baseName: baseName, ext: "pdf")
-        return pdf.write(to: destURL) ? destURL : nil
+        return writePDF(pdf, directory: first.deletingLastPathComponent(), baseName: baseName, versions: versions)
     }
 
     private static func mergePDFs(_ urls: [URL]) -> URL? {
-        guard let first = urls.first, urls.count >= 2 else { return nil }
+        guard let first = urls.first, urls.count >= 2, urls.count <= MediaResourceBudget.maxPDFPages else { return nil }
         let merged = PDFDocument()
-        var cursor = 0
+        var bytes: Int64 = 0
+        var versions: [MediaInputVersion] = []
         for url in urls {
-            guard let doc = PDFDocument(url: url) else { continue }
-            for idx in 0..<doc.pageCount {
-                if let page = doc.page(at: idx) {
-                    merged.insert(page, at: cursor)
-                    cursor += 1
-                }
+            guard !Task.isCancelled, let input = pdfInput(url),
+                  input.doc.pageCount <= MediaResourceBudget.maxPDFPages - merged.pageCount,
+                  MediaResourceBudget.accumulating(input.version.size, into: &bytes, limit: MediaResourceBudget.maxInputBytes) else { return nil }
+            for index in 0..<input.doc.pageCount {
+                guard !Task.isCancelled, let page = input.doc.page(at: index) else { return nil }
+                merged.insert(page, at: merged.pageCount)
             }
+            versions.append(input.version)
         }
-        guard cursor > 0 else { return nil }
-        let baseName = "\(first.deletingPathExtension().lastPathComponent)_merged"
-        let destURL = uniqueURL(in: first.deletingLastPathComponent(), baseName: baseName, ext: "pdf")
-        return merged.write(to: destURL) ? destURL : nil
+        return writePDF(merged, directory: first.deletingLastPathComponent(),
+                        baseName: first.deletingPathExtension().lastPathComponent + "_merged", versions: versions)
+    }
+
+    private struct PageRasterPlan {
+        let box: CGRect
+        let size: MediaResourceBudget.RasterSize
+    }
+
+    /// Preflight the entire document before drawing any page. A bad later page cannot result
+    /// in an apparently successful but incomplete PDF or PNG directory.
+    private static func rasterPlan(_ doc: PDFDocument, scale: CGFloat, totalLimit: Int64) -> [PageRasterPlan]? {
+        guard doc.pageCount <= MediaResourceBudget.maxRasterPDFPages else { return nil }
+        var plan: [PageRasterPlan] = []
+        var total: Int64 = 0
+        for index in 0..<doc.pageCount {
+            guard !Task.isCancelled, let page = doc.page(at: index) else { return nil }
+            let box = page.bounds(for: .mediaBox)
+            guard box.origin.x.isFinite, box.origin.y.isFinite,
+                  let size = MediaResourceBudget.rasterSize(width: box.width, height: box.height, scale: scale),
+                  MediaResourceBudget.accumulating(size.pixels, into: &total, limit: totalLimit) else { return nil }
+            plan.append(PageRasterPlan(box: box, size: size))
+        }
+        return plan
+    }
+
+    private static func renderPage(_ page: PDFPage, plan: PageRasterPlan, scale: CGFloat, alpha: CGImageAlphaInfo) -> CGImage? {
+        let w = plan.size.width, h = plan.size.height
+        guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: alpha.rawValue) else { return nil }
+        ctx.setFillColor(CGColor(gray: 1, alpha: 1))
+        ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+        ctx.scaleBy(x: scale, y: scale)
+        ctx.translateBy(x: -plan.box.origin.x, y: -plan.box.origin.y)
+        page.draw(with: .mediaBox, to: ctx)
+        return ctx.makeImage()
     }
 
     private static func exportPDFToPNGs(_ pdfURL: URL) -> URL? {
-        guard let doc = PDFDocument(url: pdfURL), doc.pageCount > 0 else { return nil }
-        let folderBase = "\(pdfURL.deletingPathExtension().lastPathComponent)_pages"
-        let outDir = uniqueDirectoryURL(in: pdfURL.deletingLastPathComponent(), baseName: folderBase)
-        do {
-            try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
-        } catch {
-            return nil
-        }
-
         let scale: CGFloat = 2.0
-        var exported = 0
-        for idx in 0..<doc.pageCount {
-            autoreleasepool {
-                guard let page = doc.page(at: idx) else { return }
-                let box = page.bounds(for: .mediaBox)
-                let w = max(1, Int(ceil(box.width * scale)))
-                let h = max(1, Int(ceil(box.height * scale)))
-                guard let ctx = CGContext(
-                    data: nil,
-                    width: w,
-                    height: h,
-                    bitsPerComponent: 8,
-                    bytesPerRow: 0,
-                    space: CGColorSpaceCreateDeviceRGB(),
-                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-                ) else { return }
-
-                ctx.setFillColor(NSColor.white.cgColor)
-                ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
-                ctx.scaleBy(x: scale, y: scale)
-                ctx.translateBy(x: -box.origin.x, y: -box.origin.y)
-                page.draw(with: .mediaBox, to: ctx)
-
-                guard let cgImg = ctx.makeImage() else { return }
-                let pageFile = outDir.appendingPathComponent(String(format: "page_%03d.png", idx + 1))
-                if let dest = CGImageDestinationCreateWithURL(pageFile as CFURL, UTType.png.identifier as CFString, 1, nil) {
-                    CGImageDestinationAddImage(dest, cgImg, nil)
-                    if CGImageDestinationFinalize(dest) {
-                        exported += 1
-                    }
-                }
+        guard let input = pdfInput(pdfURL), let plans = rasterPlan(input.doc, scale: scale, totalLimit: MediaResourceBudget.maxTotalRasterPixels),
+              let stage = try? MediaOutputPublication(directory: pdfURL.deletingLastPathComponent()) else { return nil }
+        defer { stage.cleanup() }
+        let outDir = stage.payload(ext: nil)
+        do { try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: false) }
+        catch { return nil }
+        var outputBytes: Int64 = 0
+        for (index, plan) in plans.enumerated() {
+            guard !Task.isCancelled else { return nil }
+            let success = autoreleasepool { () -> Bool in
+                guard let page = input.doc.page(at: index),
+                      let image = renderPage(page, plan: plan, scale: scale, alpha: .premultipliedLast) else { return false }
+                let pageFile = outDir.appendingPathComponent(String(format: "page_%03d.png", index + 1))
+                guard let dest = CGImageDestinationCreateWithURL(pageFile as CFURL, UTType.png.identifier as CFString, 1, nil) else { return false }
+                CGImageDestinationAddImage(dest, image, nil)
+                guard CGImageDestinationFinalize(dest), let status = try? fileStatus(at: pageFile), status.st_size > 0 else { return false }
+                return MediaResourceBudget.accumulating(Int64(status.st_size), into: &outputBytes, limit: MediaResourceBudget.maxOutputBytes)
             }
+            guard success else { return nil }
         }
-        return exported > 0 ? outDir : nil
+        guard input.version.isCurrent else { return nil }
+        return try? stage.publishDirectory(outDir, baseName: pdfURL.deletingPathExtension().lastPathComponent + "_pages", expectedFiles: plans.count)
     }
 
     private static func compressPDF(_ pdfURL: URL) -> URL? {
-        guard let doc = PDFDocument(url: pdfURL), doc.pageCount > 0 else { return nil }
-        let baseName = "\(pdfURL.deletingPathExtension().lastPathComponent)_compressed"
-        let destURL = uniqueURL(in: pdfURL.deletingLastPathComponent(), baseName: baseName, ext: "pdf")
-
-        let outDoc = PDFDocument()
-        let scale: CGFloat = 150.0 / 72.0 // 150 DPI crisp screen/print balance
-        var added = 0
-        for idx in 0..<doc.pageCount {
-            autoreleasepool {
-                guard let page = doc.page(at: idx) else { return }
-                let box = page.bounds(for: .mediaBox)
-                let w = max(1, Int(ceil(box.width * scale)))
-                let h = max(1, Int(ceil(box.height * scale)))
-                guard let ctx = CGContext(
-                    data: nil,
-                    width: w,
-                    height: h,
-                    bitsPerComponent: 8,
-                    bytesPerRow: 0,
-                    space: CGColorSpaceCreateDeviceRGB(),
-                    bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
-                ) else { return }
-
-                ctx.setFillColor(NSColor.white.cgColor)
-                ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
-                ctx.scaleBy(x: scale, y: scale)
-                ctx.translateBy(x: -box.origin.x, y: -box.origin.y)
-                page.draw(with: .mediaBox, to: ctx)
-
-                guard let cgImg = ctx.makeImage() else { return }
-                let jpegData = NSMutableData()
-                guard let imgDest = CGImageDestinationCreateWithData(jpegData as CFMutableData, UTType.jpeg.identifier as CFString, 1, nil) else {
-                    return
-                }
-                CGImageDestinationAddImage(imgDest, cgImg, [kCGImageDestinationLossyCompressionQuality: 0.65] as CFDictionary)
-                guard CGImageDestinationFinalize(imgDest),
-                      let nsImg = NSImage(data: jpegData as Data),
-                      let outPage = PDFPage(image: nsImg) else {
-                    return
-                }
-                outDoc.insert(outPage, at: added)
-                added += 1
+        let scale: CGFloat = 150.0 / 72.0
+        guard let input = pdfInput(pdfURL),
+              let plans = rasterPlan(input.doc, scale: scale, totalLimit: MediaResourceBudget.maxRetainedRasterPixels) else { return nil }
+        let output = PDFDocument()
+        var bytes: Int64 = 0
+        for (index, plan) in plans.enumerated() {
+            guard !Task.isCancelled else { return nil }
+            let outputPage: PDFPage? = autoreleasepool {
+                guard let page = input.doc.page(at: index),
+                      let cg = renderPage(page, plan: plan, scale: scale, alpha: .noneSkipLast) else { return nil }
+                let jpeg = NSMutableData()
+                guard let destination = CGImageDestinationCreateWithData(jpeg as CFMutableData, UTType.jpeg.identifier as CFString, 1, nil) else { return nil }
+                CGImageDestinationAddImage(destination, cg, [kCGImageDestinationLossyCompressionQuality: 0.65] as CFDictionary)
+                guard CGImageDestinationFinalize(destination),
+                      MediaResourceBudget.accumulating(Int64(jpeg.length), into: &bytes, limit: MediaResourceBudget.maxOutputBytes),
+                      let image = NSImage(data: jpeg as Data) else { return nil }
+                return PDFPage(image: image)
             }
+            guard let outputPage else { return nil }
+            output.insert(outputPage, at: output.pageCount)
         }
-        guard added > 0 else { return nil }
-        return outDoc.write(to: destURL) ? destURL : nil
+        return writePDF(output, directory: pdfURL.deletingLastPathComponent(),
+                        baseName: pdfURL.deletingPathExtension().lastPathComponent + "_compressed", versions: [input.version])
     }
 
     // MARK: - AVFoundation Operations
@@ -597,36 +633,47 @@ enum MediaQuickActionService {
         suffix: String,
         ext: String
     ) async -> MediaQuickActionResult {
-        let inputBytes = urls.reduce(Int64(0)) { $0 + fileSize(of: $1) }
+        let inputBytes = totalFileSize(of: urls)
         var outputs: [URL] = []
         var failed = 0
 
         for url in urls {
+            guard !Task.isCancelled, let version = MediaInputVersion(url),
+                  let stage = try? MediaOutputPublication(directory: url.deletingLastPathComponent()) else {
+                failed += 1
+                continue
+            }
+            defer { stage.cleanup() }
             let asset = AVURLAsset(url: url)
             guard let session = AVAssetExportSession(asset: asset, presetName: preset) else {
                 failed += 1
                 continue
             }
             let baseName = url.deletingPathExtension().lastPathComponent + suffix
-            let destURL = uniqueURL(in: url.deletingLastPathComponent(), baseName: baseName, ext: ext)
-            session.outputURL = destURL
+            let temporary = stage.payload(ext: ext)
+            session.outputURL = temporary
             session.outputFileType = fileType
             session.shouldOptimizeForNetworkUse = true
 
-            await withCheckedContinuation { continuation in
-                session.exportAsynchronously {
-                    continuation.resume()
+            await withTaskCancellationHandler(operation: {
+                await withCheckedContinuation { continuation in
+                    session.exportAsynchronously { continuation.resume() }
+                    if Task.isCancelled { session.cancelExport() }
                 }
-            }
-            if session.status == .completed {
-                outputs.append(destURL)
+            }, onCancel: { session.cancelExport() })
+            // Do not impose an AV truncation limit that could produce a misleading shortened
+            // success. A full completed export must instead pass our byte budget and identity
+            // validation before its exclusive publication; any partial encoder output is private.
+            if !Task.isCancelled, session.status == .completed, version.isCurrent,
+               let published = try? stage.publishFile(temporary, baseName: baseName, ext: ext,
+                                                       maximumBytes: MediaResourceBudget.maxAVOutputBytes) {
+                outputs.append(published)
             } else {
-                try? FileManager.default.removeItem(at: destURL)
                 failed += 1
             }
         }
 
-        let outputBytes = outputs.reduce(Int64(0)) { $0 + fileSize(of: $1) }
+        let outputBytes = totalFileSize(of: outputs)
         return MediaQuickActionResult(
             outputURLs: outputs,
             inputTotalBytes: inputBytes,
@@ -638,32 +685,16 @@ enum MediaQuickActionService {
 
     // MARK: - Helpers
 
-    private static func uniqueURL(in dir: URL, baseName: String, ext: String) -> URL {
-        let fm = FileManager.default
-        var candidate = dir.appendingPathComponent("\(baseName).\(ext)")
-        var counter = 2
-        while fm.fileExists(atPath: candidate.path) {
-            candidate = dir.appendingPathComponent("\(baseName) \(counter).\(ext)")
-            counter += 1
+    private static func totalFileSize(of urls: [URL]) -> Int64 {
+        var total: Int64 = 0
+        for url in urls {
+            // Input symlinks are intentionally followed read-only. Never use the resulting
+            // location for an output or removal operation.
+            let resolved = url.resolvingSymlinksInPath()
+            guard let status = try? fileStatus(at: resolved), status.st_mode & S_IFMT == S_IFREG else { continue }
+            if !MediaResourceBudget.accumulating(max(0, Int64(status.st_size)), into: &total, limit: Int64.max) { return Int64.max }
         }
-        return candidate
-    }
-
-    private static func uniqueDirectoryURL(in dir: URL, baseName: String) -> URL {
-        let fm = FileManager.default
-        var candidate = dir.appendingPathComponent(baseName, isDirectory: true)
-        var counter = 2
-        while fm.fileExists(atPath: candidate.path) {
-            candidate = dir.appendingPathComponent("\(baseName) \(counter)", isDirectory: true)
-            counter += 1
-        }
-        return candidate
-    }
-
-    private static func fileSize(of url: URL) -> Int64 {
-        let vals = try? url.resourceValues(forKeys: [.fileSizeKey, .isDirectoryKey])
-        if vals?.isDirectory == true { return 0 }
-        return Int64(vals?.fileSize ?? 0)
+        return total
     }
 }
 

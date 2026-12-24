@@ -442,6 +442,12 @@ final class WorkspaceTabHostViewController: NSViewController {
     private var nextWorkspaceNumber = 1
     private var isRestoring = false
     private var isFullScreen = false
+    private var windowPresentationActive = true
+    private var pendingSessionPersistence: DispatchWorkItem?
+    private var tabMotionGeneration = 0
+    private weak var tabMotionLayer: CALayer?
+    private var tabMotionShield: MotionTransitionShieldView?
+    private var tabMotionKeyMonitor: Any?
 
     private var activeEntry: TabEntry {
         tabs.first(where: { $0.id == activeTabID }) ?? tabs[0]
@@ -566,7 +572,7 @@ final class WorkspaceTabHostViewController: NSViewController {
         super.viewDidLoad()
         setupUI()
         NotificationCenter.default.addObserver(
-            self, selector: #selector(settingsDidChange), name: .appSettingsDidChange, object: nil
+            self, selector: #selector(settingsDidChange(_:)), name: .appSettingsDidChange, object: nil
         )
     }
 
@@ -576,6 +582,8 @@ final class WorkspaceTabHostViewController: NSViewController {
     }
 
     deinit {
+        pendingSessionPersistence?.cancel()
+        if let tabMotionKeyMonitor { NSEvent.removeMonitor(tabMotionKeyMonitor) }
         NotificationCenter.default.removeObserver(self)
     }
 
@@ -712,7 +720,16 @@ final class WorkspaceTabHostViewController: NSViewController {
         return fallback
     }
 
+    private func scheduleSessionPersistence() {
+        guard !isRestoring else { return }
+        pendingSessionPersistence?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.persistSession() }
+        pendingSessionPersistence = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18, execute: work)
+    }
+
     func persistSession() {
+        pendingSessionPersistence?.cancel(); pendingSessionPersistence = nil
         guard !isRestoring, !tabs.isEmpty else { return }
         let items: [PersistedTabItem] = tabs.map { entry in
             switch entry.kind {
@@ -767,6 +784,7 @@ final class WorkspaceTabHostViewController: NSViewController {
     }
 
     func stopBackgroundTasks() {
+        cancelTabMotion()
         spaceTabVC?.stopAllScans()
         for entry in tabs where entry.kind.viewController.isViewLoaded {
             switch entry.kind {
@@ -816,7 +834,7 @@ final class WorkspaceTabHostViewController: NSViewController {
             self.onWorkspaceInspectionChanged?(pane)
         }
         grid.onStateChanged = { [weak self] in
-            self?.persistSession()
+            self?.scheduleSessionPersistence()
         }
         return grid
     }
@@ -827,7 +845,7 @@ final class WorkspaceTabHostViewController: NSViewController {
             guard let self else { return }
             self.refreshTabPills()
             self.onSpaceDirectoryChanged?(vc.currentDirectory)
-            self.persistSession()
+            self.scheduleSessionPersistence()
         }
         vc.onSelectionChanged = { [weak self] in
             self?.onSpaceSelectionChanged?()
@@ -856,7 +874,7 @@ final class WorkspaceTabHostViewController: NSViewController {
             if self.activeTabID == tabID {
                 self.onFolderPaneChanged?(changedPane)
             }
-            self.persistSession()
+            self.scheduleSessionPersistence()
         }
         pane.onInspectionChanged = { [weak self] changedPane in
             guard let self, self.activeTabID == tabID else { return }
@@ -1049,7 +1067,7 @@ final class WorkspaceTabHostViewController: NSViewController {
         vc.onDirectoriesChanged = { [weak self] _, _ in
             self?.refreshTabPills()
             self?.onTabChanged?()
-            self?.persistSession()
+            self?.scheduleSessionPersistence()
         }
         vc.onRevealInFinderX = { [weak self] dir, sel in
             self?.openFolderTab(for: dir, selecting: sel)
@@ -1700,60 +1718,95 @@ final class WorkspaceTabHostViewController: NSViewController {
         }
     }
 
+    /// Window occlusion/minimization is separate from tab inactivity: do not discard the
+    /// user's live selection on a merely obscured window; defer render-only work.
+    func setWindowPresentationActive(_ active: Bool) {
+        guard windowPresentationActive != active else { return }
+        windowPresentationActive = active
+        if !active { cancelTabMotion() }
+        guard isViewLoaded else { return }
+        for entry in tabs where entry.kind.viewController.isViewLoaded {
+            let show = active && entry.id == activeTabID
+            switch entry.kind {
+            case .space(let vc): vc.setTabActive(show)
+            case .workspace(let grid): grid.setPresentationActive(show)
+            case .folder(let pane): pane.setPresentationActive(show)
+            case .diff(let vc): vc.setPresentationActive(show)
+            }
+        }
+    }
+
+    private func cancelTabMotion() {
+        tabMotionGeneration &+= 1
+        tabMotionLayer?.removeAnimation(forKey: "finderx.tab.liveSlide")
+        tabMotionLayer?.removeAnimation(forKey: "finderx.tab.liveFade")
+        tabMotionLayer = nil
+        tabMotionShield?.onInterrupt = nil
+        tabMotionShield?.removeFromSuperview(); tabMotionShield = nil
+        if let tabMotionKeyMonitor { NSEvent.removeMonitor(tabMotionKeyMonitor); self.tabMotionKeyMonitor = nil }
+    }
+
     private func updateTabPresentation(animated: Bool, animateContentTransition: Bool = false) {
+        cancelTabMotion()
         updateIndicatorAppearance()
         attachTabViewIfNeeded(activeEntry)
-
         for entry in tabs {
             let isCurrent = (entry.id == activeTabID)
-            entry.pill.setActive(isCurrent, animated: animated)
+            let show = isCurrent && windowPresentationActive
+            entry.pill.setActive(isCurrent, animated: animated && windowPresentationActive)
             let childVC = entry.kind.viewController
             guard childVC.parent === self, childVC.isViewLoaded else { continue }
             childVC.view.isHidden = !isCurrent
             switch entry.kind {
-            case .space(let vc):
-                vc.setTabActive(isCurrent)
+            case .space(let vc): vc.setTabActive(show)
             case .workspace(let grid):
+                grid.setPresentationActive(show)
                 grid.setTabActive(isCurrent)
             case .folder(let pane):
+                pane.setPresentationActive(show)
                 pane.setUpdatesPaused(!isCurrent)
-            case .diff:
-                break
+            case .diff(let vc): vc.setPresentationActive(show)
             }
         }
 
         let incomingView = activeEntry.kind.viewController.view
-        if animateContentTransition && !FinderMotion.shouldReduceMotion {
-            incomingView.alphaValue = 0.0
-            incomingView.layer?.removeAllAnimations()
-            let slide = FinderMotion.makeSpring(
-                keyPath: "transform.translation.y",
-                preset: .snappy,
-                from: -5.0,
-                to: 0.0
-            )
-            incomingView.layer?.add(slide, forKey: "tabSlide")
-
-            NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0.16
-                ctx.timingFunction = FinderMotion.Timing.easeOut
-                incomingView.animator().alphaValue = 1.0
+        incomingView.alphaValue = 1
+        if animateContentTransition, windowPresentationActive, !FinderMotion.shouldReduceMotion,
+           let layer = incomingView.layer, view.window?.isVisible == true {
+            let shield = MotionTransitionShieldView(frame: contentContainer.bounds)
+            shield.autoresizingMask = [.width, .height]
+            shield.setAccessibilityElement(false)
+            contentContainer.addSubview(shield, positioned: .above, relativeTo: incomingView)
+            tabMotionShield = shield
+            tabMotionLayer = layer
+            shield.onInterrupt = { [weak self] in self?.cancelTabMotion() }
+            tabMotionKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                if let self, event.window === self.view.window { self.cancelTabMotion() }
+                return event
             }
-        } else {
-            incomingView.alphaValue = 1.0
+            let token = tabMotionGeneration
+            CATransaction.begin()
+            CATransaction.setCompletionBlock { [weak self] in
+                guard let self, self.tabMotionGeneration == token else { return }
+                self.cancelTabMotion()
+            }
+            let slide = FinderMotion.makeSpring(keyPath: "transform.translation.y", preset: .snappy, from: -5.0, to: 0.0)
+            layer.add(slide, forKey: "finderx.tab.liveSlide")
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.fromValue = 0.80; fade.toValue = 1.0; fade.duration = 0.16; fade.timingFunction = FinderMotion.Timing.easeOut
+            layer.add(fade, forKey: "finderx.tab.liveFade")
+            CATransaction.commit()
         }
-
-        DispatchQueue.main.async { [weak self] in
-            self?.positionActiveIndicator(animated: animated)
-        }
+        DispatchQueue.main.async { [weak self] in self?.positionActiveIndicator(animated: animated && (self?.windowPresentationActive ?? false)) }
     }
 
-    @objc private func settingsDidChange() {
-        backdrop.applyCurrentSettings()
+    @objc private func settingsDidChange(_ note: Notification) {
+        // GlassSurfaceView independently applies appearance. Do not restart tabs on sliders.
+        guard note.affectsSettingsDomain(.language) else { return }
         addWorkspaceButton.toolTip = L("新建工作区标签页", "New Workspace Tab")
         tabManagerButton.toolTip = L("管理标签页（切换、重命名、固定与颜色标记）", "Manage Tabs (Switch, Rename, Pin & Color Tags)")
         refreshTabPills()
         updateIndicatorAppearance()
-        updateTabPresentation(animated: false)
+        positionActiveIndicator(animated: false)
     }
 }

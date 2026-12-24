@@ -8,7 +8,7 @@ private final class PerCoreCPUBarsView: NSView {
     var coreUsages: [Double] = [] {
         didSet {
             if oldValue == coreUsages { return }
-            if FinderMotion.shouldReduceMotion || window == nil || displayUsages.count != coreUsages.count {
+            if FinderMotion.shouldReduceMotion || !canAnimateChart || displayUsages.count != coreUsages.count {
                 stopInterpolation()
                 displayUsages = coreUsages
                 needsDisplay = true
@@ -24,7 +24,9 @@ private final class PerCoreCPUBarsView: NSView {
     private var displayUsages: [Double] = []
     private var startUsages: [Double] = []
     private var targetUsages: [Double] = []
-    private var animTimer: Timer?
+    private var canAnimateChart: Bool {
+        !isHiddenOrHasHiddenAncestor && window?.isVisible == true && window?.occlusionState.contains(.visible) == true
+    }
     private var animStartTime: CFTimeInterval = 0
     private let animDuration: CFTimeInterval = 0.26
 
@@ -37,31 +39,31 @@ private final class PerCoreCPUBarsView: NSView {
     }
 
     private func stopInterpolation() {
-        animTimer?.invalidate()
-        animTimer = nil
+        StatusGraphMotionClock.shared.unregister(self)
     }
 
     private func startInterpolationIfNeeded() {
-        guard animTimer == nil else { return }
-        let timer = Timer(timeInterval: 1.0 / 60.0, target: self, selector: #selector(stepInterpolation), userInfo: nil, repeats: true)
-        RunLoop.main.add(timer, forMode: .common)
-        animTimer = timer
+        StatusGraphMotionClock.shared.register(self) { [weak self] in self?.stepInterpolation() ?? false }
     }
 
-    @objc private func stepInterpolation() {
+    private func stepInterpolation() -> Bool {
+        guard canAnimateChart, !FinderMotion.shouldReduceMotion else {
+            displayUsages = coreUsages
+            needsDisplay = true
+            return false
+        }
         let elapsed = CACurrentMediaTime() - animStartTime
         let rawT = min(1.0, max(0.0, elapsed / animDuration))
         let eased = 1.0 - pow(1.0 - rawT, 3.0)
         if startUsages.count == targetUsages.count {
             displayUsages = zip(startUsages, targetUsages).map { s, t in s + (t - s) * eased }
-        } else {
-            displayUsages = targetUsages
-        }
+        } else { displayUsages = targetUsages }
         needsDisplay = true
         if rawT >= 1.0 {
             displayUsages = targetUsages
-            stopInterpolation()
+            return false
         }
+        return true
     }
 
     override func viewDidChangeEffectiveAppearance() {
@@ -215,7 +217,13 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
     private let portsScroll = NSScrollView()
     private let portsTable = ContextMenuTableView()
     private let procPathFooterBar = SpacePathFooterBar()
-    private var selectedProcessPID: Int32?
+    private struct ProcessRowID: Hashable {
+        let pid: Int32
+        let identity: ProcessStartIdentity?
+        init(_ process: SystemProcessUsage) { pid = process.pid; identity = process.startIdentity }
+    }
+    private var selectedProcessID: ProcessRowID?
+    private var restoringProcessSelection = false
     private var selectedPortID: String?
 
     override init(frame: NSRect) {
@@ -234,12 +242,6 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
         if tableMode == .ports {
             refreshPortsNow()
             startPortsAutoRefreshIfNeeded()
-        } else if allPorts.isEmpty && !isFetchingPorts {
-            // 后台轻度预热监听端口列表，切到端口页时无需冷等
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
-                guard let self, self.telemetryToken != nil, self.allPorts.isEmpty, !self.isFetchingPorts else { return }
-                self.refreshPortsNow()
-            }
         }
     }
 
@@ -278,6 +280,9 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
     func stopMonitoring() {
         diskHealthPopover?.performClose(nil)
         fanControlPopover?.performClose(nil)
+        batteryGuardPopover?.performClose(nil)
+        batteryGuardController = nil
+        batteryGuardPopover = nil
         stopPortsPolling(cancelInFlight: true)
         lastPortsFetchAt = nil
         processesNeedsRebuild = false
@@ -286,7 +291,7 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
         visibleProcesses.removeAll(keepingCapacity: false)
         allPorts.removeAll(keepingCapacity: false)
         visiblePorts.removeAll(keepingCapacity: false)
-        selectedProcessPID = nil
+        selectedProcessID = nil
         selectedPortID = nil
         latestSnapshot = nil
         procTable.reloadData()
@@ -738,6 +743,13 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
 
     // MARK: - Render Live Telemetry
 
+    #if DEBUG
+    /// Native-view benchmark input only. No subscription, OS sampling or port discovery.
+    func renderMotionFixture(_ snapshot: SystemTelemetrySnapshot) {
+        render(snapshot)
+    }
+    #endif
+
     private func render(_ s: SystemTelemetrySnapshot) {
         latestSnapshot = s
 
@@ -1011,11 +1023,10 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
         }
 
         // Processes
-        allProcesses = s.allProcesses
-        if tableMode == .processes {
-            rebuildVisibleProcesses()
-        } else {
-            processesNeedsRebuild = true
+        if allProcesses != s.allProcesses {
+            allProcesses = s.allProcesses
+            if tableMode == .processes { rebuildVisibleProcesses() }
+            else { processesNeedsRebuild = true }
         }
     }
 
@@ -1031,25 +1042,67 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
         }
         switch sortColumn {
         case .cpu:
-            list.sort { sortAscending ? ($0.cpuPercent < $1.cpuPercent) : ($0.cpuPercent > $1.cpuPercent) }
+            list.sort { a, b in a.cpuPercent == b.cpuPercent ? a.pid < b.pid : (sortAscending ? a.cpuPercent < b.cpuPercent : a.cpuPercent > b.cpuPercent) }
         case .memory:
-            list.sort { sortAscending ? ($0.memoryBytes < $1.memoryBytes) : ($0.memoryBytes > $1.memoryBytes) }
+            list.sort { a, b in a.memoryBytes == b.memoryBytes ? a.pid < b.pid : (sortAscending ? a.memoryBytes < b.memoryBytes : a.memoryBytes > b.memoryBytes) }
         case .name:
             list.sort {
                 let cmp = $0.name.localizedStandardCompare($1.name)
-                return sortAscending ? (cmp == .orderedAscending) : (cmp == .orderedDescending)
+                return cmp == .orderedSame ? $0.pid < $1.pid : (sortAscending ? (cmp == .orderedAscending) : (cmp == .orderedDescending))
             }
         case .pid:
             list.sort { sortAscending ? ($0.pid < $1.pid) : ($0.pid > $1.pid) }
         }
-        visibleProcesses = list
-        procTable.reloadData()
-        if let pid = selectedProcessPID, let idx = visibleProcesses.firstIndex(where: { $0.pid == pid }) {
-            procTable.selectRowIndexes(IndexSet(integer: idx), byExtendingSelection: false)
-        }
+        applyProcessRows(list)
         if tableMode == .processes {
             updateTableHeaderCount()
             updateProcessPathFooter()
+        }
+    }
+
+    /// Stable identities keep selection and the scroll anchor even when usage sorting changes.
+    /// Updating unchanged positions only reloads the affected rows, not the entire table.
+    private func applyProcessRows(_ list: [SystemProcessUsage]) {
+        let previous = visibleProcesses
+        guard previous != list || procTable.numberOfRows != list.count else { return }
+        let oldIDs = previous.map(ProcessRowID.init)
+        let newIDs = list.map(ProcessRowID.init)
+        let anchorRow = procTable.row(at: procTable.visibleRect.origin)
+        let anchorID = oldIDs.indices.contains(anchorRow) ? oldIDs[anchorRow] : nil
+        let anchorOffset = oldIDs.indices.contains(anchorRow) ? procTable.visibleRect.minY - procTable.rect(ofRow: anchorRow).minY : 0
+        let selection = selectedProcessID
+        restoringProcessSelection = true
+        defer { restoringProcessSelection = false }
+        visibleProcesses = list
+        if oldIDs == newIDs, procTable.numberOfRows == list.count {
+            let changed = IndexSet(list.indices.filter { previous[$0] != list[$0] })
+            if !changed.isEmpty { procTable.reloadData(forRowIndexes: changed, columnIndexes: IndexSet(integersIn: 0..<procTable.numberOfColumns)) }
+        } else if procTable.numberOfRows == previous.count, Set(oldIDs).count == oldIDs.count, Set(newIDs).count == newIDs.count {
+            // Diff the stable keys; no moving-row animation that could invite a click on the wrong process.
+            let difference = newIDs.difference(from: oldIDs)
+            let removals = IndexSet(difference.removals.compactMap { if case .remove(let offset, _, _) = $0 { return offset }; return nil })
+            let insertions = IndexSet(difference.insertions.compactMap { if case .insert(let offset, _, _) = $0 { return offset }; return nil })
+            procTable.beginUpdates()
+            if !removals.isEmpty { procTable.removeRows(at: removals, withAnimation: []) }
+            if !insertions.isEmpty { procTable.insertRows(at: insertions, withAnimation: []) }
+            procTable.endUpdates()
+            let oldByID = Dictionary(uniqueKeysWithValues: zip(oldIDs, previous))
+            let changed = IndexSet(list.indices.filter { index in oldByID[newIDs[index]].map { $0 != list[index] } ?? false })
+            if !changed.isEmpty { procTable.reloadData(forRowIndexes: changed, columnIndexes: IndexSet(integersIn: 0..<procTable.numberOfColumns)) }
+        } else {
+            procTable.reloadData()
+        }
+        if let selection, let idx = newIDs.firstIndex(of: selection) {
+            procTable.selectRowIndexes(IndexSet(integer: idx), byExtendingSelection: false)
+        } else {
+            selectedProcessID = nil
+            procTable.deselectAll(nil)
+        }
+        if let anchorID, let idx = newIDs.firstIndex(of: anchorID) {
+            let clip = procScroll.contentView
+            let y = procTable.rect(ofRow: idx).minY + anchorOffset
+            clip.scroll(to: NSPoint(x: clip.bounds.minX, y: y))
+            procScroll.reflectScrolledClipView(clip)
         }
     }
 
@@ -1169,7 +1222,7 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
     }
 
     private func refreshPortsNow() {
-        portsFetchTask?.cancel()
+        guard telemetryToken != nil, tableMode == .ports, !isFetchingPorts else { return }
         isFetchingPorts = true
         if tableMode == .ports {
             updateTableHeaderCount()
@@ -1210,6 +1263,7 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
                 self.refreshPortsNow()
             }
         }
+        portsRefreshTimer?.tolerance = 1.0
     }
 
     // MARK: - Actions & Context Menu
@@ -1501,7 +1555,7 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
 
     @objc private func contextQuitPort(_ sender: NSMenuItem) {
         guard let entry = sender.representedObject as? ListeningPortEntry else { return }
-        PortManagerService.terminateProcess(pid: entry.pid, force: false)
+        PortManagerService.terminateProcess(entry, force: false)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
             self?.refreshPortsNow()
         }
@@ -1516,7 +1570,7 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
         alert.addButton(withTitle: L("强制结束", "Force Quit"))
         alert.addButton(withTitle: L("取消", "Cancel"))
         if alert.runModal() == .alertFirstButtonReturn {
-            PortManagerService.terminateProcess(pid: entry.pid, force: true)
+            PortManagerService.terminateProcess(entry, force: true)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
                 self?.refreshPortsNow()
             }
@@ -1538,7 +1592,7 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
             selectedPortID = visiblePorts.indices.contains(row) ? visiblePorts[row].id : nil
         } else {
             let row = procTable.selectedRow
-            selectedProcessPID = visibleProcesses.indices.contains(row) ? visibleProcesses[row].pid : nil
+            if !restoringProcessSelection { selectedProcessID = visibleProcesses.indices.contains(row) ? ProcessRowID(visibleProcesses[row]) : nil }
         }
         updateProcessPathFooter()
     }
@@ -2465,7 +2519,8 @@ private final class BatteryGuardPopoverController: NSViewController {
             forName: .appSettingsDidChange,
             object: nil,
             queue: .main
-        ) { [weak self] _ in
+        ) { [weak self] notification in
+            guard notification.affectsSettingsDomain(.battery, .language, .appearance) else { return }
             Task { @MainActor in self?.syncUI() }
         }
         syncUI()

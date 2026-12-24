@@ -14,6 +14,7 @@ struct ListeningPortEntry: Identifiable, Hashable {
     let executablePath: String
     let revealURL: URL
     let isSystemCritical: Bool
+    var startIdentity: ProcessStartIdentity? = nil
 }
 
 enum PortManagerService {
@@ -23,24 +24,44 @@ enum PortManagerService {
         "mDNSResponder", "configd", "syslogd", "UserEventAgent"
     ]
 
-    /// Queries listening TCP ports via `/usr/sbin/lsof -nP -iTCP -sTCP:LISTEN -F pcLPn` off the main thread.
+    private static let broker = PortScanBroker()
+
+    /// Coalesce all callers (dashboard, search) to one lsof. A disappearing caller
+    /// detaches its own continuation; when the last caller leaves the subprocess is cancelled.
     static func fetchListeningPorts() async -> [ListeningPortEntry] {
-        await Task.detached(priority: .userInitiated) {
-            let output = runProcessWithTimeout(
-                executable: "/usr/sbin/lsof",
-                arguments: ["-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pcLPn"],
-                timeout: 4.5
-            )
+        let id = UUID()
+        return await withTaskCancellationHandler(operation: {
+            await broker.request(id: id)
+        }, onCancel: {
+            Task { await broker.cancel(id: id) }
+        })
+    }
+
+    fileprivate static func scan() async -> [ListeningPortEntry] {
+        let runner = PortProcessRunner()
+        return await withTaskCancellationHandler(operation: {
+            guard !Task.isCancelled else { return [] }
+            let output = runner.run(executable: "/usr/sbin/lsof",
+                                    arguments: ["-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pcLPn"], timeout: 4.5)
+            guard !Task.isCancelled else { return [] }
             return parseLsofOutput(output)
-        }.value
+        }, onCancel: { runner.cancel() })
     }
 
     @discardableResult
-    static func terminateProcess(pid: Int32, force: Bool) -> Bool {
-        guard pid > 1, pid != getpid() else { return false }
+    static func terminateProcess(_ entry: ListeningPortEntry, force: Bool) -> Bool {
+        guard !entry.isSystemCritical, let identity = entry.startIdentity,
+              identity.matches(pid: entry.pid) else { return false }
+        return terminateProcess(pid: entry.pid, expectedIdentity: identity, force: force)
+    }
+
+    @discardableResult
+    static func terminateProcess(pid: Int32, expectedIdentity: ProcessStartIdentity?, force: Bool) -> Bool {
+        guard pid > 1, pid != getpid(), let expectedIdentity, expectedIdentity.uid == getuid(), expectedIdentity.matches(pid: pid) else { return false }
         if !force, let app = NSRunningApplication(processIdentifier: pid) {
             if app.terminate() { return true }
         }
+        guard expectedIdentity.matches(pid: pid) else { return false }
         return Darwin.kill(pid, force ? SIGKILL : SIGTERM) == 0
     }
 
@@ -91,7 +112,8 @@ enum PortManagerService {
                     userName: currentUser.isEmpty ? "—" : currentUser,
                     executablePath: resolved.path,
                     revealURL: resolved.revealURL,
-                    isSystemCritical: critical
+                    isSystemCritical: critical,
+                    startIdentity: ProcessStartIdentity.read(pid: currentPID)
                 )
                 results.append(entry)
             default:
@@ -167,34 +189,90 @@ enum PortManagerService {
         return false
     }
 
-    private static func runProcessWithTimeout(executable: String, arguments: [String], timeout: TimeInterval) -> String {
+}
+
+actor PortScanBroker {
+    private var waiters: [UUID: CheckedContinuation<[ListeningPortEntry], Never>] = [:]
+    private var worker: Task<Void, Never>?
+    private var cancelling = false
+    private let scan: @Sendable () async -> [ListeningPortEntry]
+
+    init(scan: @escaping @Sendable () async -> [ListeningPortEntry] = { await PortManagerService.scan() }) {
+        self.scan = scan
+    }
+
+    func request(id: UUID) async -> [ListeningPortEntry] {
+        guard !Task.isCancelled else { return [] }
+        return await withCheckedContinuation { continuation in
+            waiters[id] = continuation
+            startIfNeeded()
+        }
+    }
+
+    func cancel(id: UUID) {
+        guard let waiter = waiters.removeValue(forKey: id) else { return }
+        waiter.resume(returning: [])
+        if waiters.isEmpty, let worker {
+            cancelling = true
+            worker.cancel()
+        }
+    }
+
+    private func startIfNeeded() {
+        guard worker == nil, !waiters.isEmpty else { return }
+        let scan = self.scan
+        worker = Task.detached(priority: .utility) { [weak self] in
+            let result = await scan()
+            await self?.finish(result)
+        }
+    }
+
+    private func finish(_ result: [ListeningPortEntry]) {
+        worker = nil
+        if cancelling {
+            // New waiters might have arrived while the previous lsof was terminating.
+            cancelling = false
+            startIfNeeded()
+            return
+        }
+        let completed = Array(waiters.values)
+        waiters.removeAll()
+        for waiter in completed { waiter.resume(returning: result) }
+    }
+}
+
+private final class PortProcessRunner: @unchecked Sendable {
+    private let lock = NSLock()
+    private var process: Process?
+    private var cancelled = false
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        if let process, process.isRunning { process.terminate() }
+        lock.unlock()
+    }
+
+    func run(executable: String, arguments: [String], timeout: TimeInterval) -> String {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: executable)
         proc.arguments = arguments
-
-        let outPipe = Pipe()
-        proc.standardOutput = outPipe
+        let output = Pipe()
+        proc.standardOutput = output
         proc.standardError = FileHandle.nullDevice
-
-        do {
-            try proc.run()
-        } catch {
-            return ""
-        }
-
+        lock.lock()
+        if cancelled { lock.unlock(); return "" }
+        do { try proc.run() } catch { lock.unlock(); return "" }
+        process = proc
+        lock.unlock()
         let killTimer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
         killTimer.schedule(deadline: .now() + timeout)
-        killTimer.setEventHandler {
-            if proc.isRunning {
-                proc.terminate()
-            }
-        }
+        killTimer.setEventHandler { [weak self] in self?.cancel() }
         killTimer.resume()
-
-        let data = outPipe.fileHandleForReading.readDataToEndOfFile()
+        let data = output.fileHandleForReading.readDataToEndOfFile()
         proc.waitUntilExit()
         killTimer.cancel()
-
-        return String(data: data, encoding: .utf8) ?? ""
+        lock.lock(); process = nil; let wasCancelled = cancelled; lock.unlock()
+        return wasCancelled ? "" : (String(data: data, encoding: .utf8) ?? "")
     }
 }

@@ -66,13 +66,33 @@ private enum CommandPaletteMode: Int, CaseIterable {
     }
 }
 
-private enum CommandResultItem {
+private enum CommandResultItem: Equatable {
     case calculator(InlineCalculator.CalcResult)
     case app(InstalledAppEntry)
     case port(ListeningPortEntry)
     case process(QuickProcessEntry)
     case windowAction(WindowSnapAction)
     case file(FileItem)
+
+    var stableID: String {
+        switch self {
+        case .calculator(let calc): return "calc:\(calc.expression):\(calc.copyValue)"
+        case .app(let app): return "app:\(app.url.standardizedFileURL.path)"
+        case .port(let port):
+            let identity = port.startIdentity.map { "\($0.seconds):\($0.microseconds):\($0.uid)" } ?? "unknown"
+            return "port:\(port.id):\(identity)"
+        case .process(let proc):
+            let identity = proc.startIdentity.map { "\($0.seconds):\($0.microseconds):\($0.uid)" } ?? "unknown"
+            return "process:\(proc.pid):\(identity)"
+        case .windowAction(let action): return "window:\(action.rawValue)"
+        case .file(let item): return "file:\(item.url.standardizedFileURL.path)"
+        }
+    }
+
+    var rowHeight: CGFloat {
+        if case .calculator = self { return 62 }
+        return 50
+    }
 
     var fileItem: FileItem? {
         if case .file(let item) = self { return item }
@@ -248,7 +268,8 @@ private final class SpotlightFilterPillButton: NSButton {
 
 private final class SpotlightResultRowView: NSView {
     override var mouseDownCanMoveWindow: Bool { false }
-    let index: Int
+    private(set) var index: Int
+    private var representedItem: CommandResultItem
     private let bgLayer = CALayer()
     private let iconContainer = NSView()
     private let iconView = NSImageView()
@@ -272,6 +293,7 @@ private final class SpotlightResultRowView: NSView {
 
     init(index: Int, item: CommandResultItem) {
         self.index = index
+        self.representedItem = item
         let isHero = {
             if case .calculator = item { return true }
             return false
@@ -330,8 +352,6 @@ private final class SpotlightResultRowView: NSView {
 
         let iconSize: CGFloat = isHero ? 36 : 32
         NSLayoutConstraint.activate([
-            heightAnchor.constraint(equalToConstant: isHero ? 62 : 50),
-
             iconContainer.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 18),
             iconContainer.centerYAnchor.constraint(equalTo: centerYAnchor),
             iconContainer.widthAnchor.constraint(equalToConstant: iconSize),
@@ -368,7 +388,16 @@ private final class SpotlightResultRowView: NSView {
         trailingLabel.setContentHuggingPriority(.required, for: .horizontal)
     }
 
+    func update(index: Int, item: CommandResultItem) {
+        self.index = index
+        guard representedItem != item else { return }
+        representedItem = item
+        configure(with: item)
+    }
+
     private func configure(with item: CommandResultItem) {
+        accentTint = nil
+        subtitleLabel.toolTip = nil
         iconView.contentTintColor = nil
         iconContainer.layer?.backgroundColor = nil
         badgeContainer.isHidden = false
@@ -438,7 +467,15 @@ private final class SpotlightResultRowView: NSView {
             if file.isNavigableFolder, let primaryTagColor = accentTint {
                 iconView.image = FinderTagStore.tintedFolderIcon(color: primaryTagColor, size: 32)
             } else {
-                iconView.image = FileIconCache.shared.icon(forPath: file.url.path, pointSize: 32)
+                if file.isPackage || file.url.path == "/" || file.url.deletingLastPathComponent().path == "/Volumes" {
+                    iconView.image = FileIconCache.shared.icon(forPath: file.url.path, pointSize: 32)
+                } else {
+                    let ext = file.url.pathExtension.lowercased()
+                    let key = file.isNavigableFolder ? "__folder__" : (ext.isEmpty ? "__file_no_ext__" : "ext:\(ext)")
+                    iconView.image = FileIconCache.shared.icon(forKey: key, pointSize: 32) {
+                        NSWorkspace.shared.icon(forFile: file.url.path)
+                    }
+                }
             }
             titleLabel.font = .systemFont(ofSize: 13.5, weight: .medium)
             titleLabel.stringValue = file.name
@@ -547,7 +584,8 @@ private final class SpotlightResultRowView: NSView {
 
 private final class SpotlightAppTileView: NSView {
     override var mouseDownCanMoveWindow: Bool { false }
-    let index: Int
+    private(set) var index: Int
+    private var representedApp: InstalledAppEntry
     private let bgLayer = CALayer()
     private let flowBorderView = BorderFlowLightView(cornerRadius: 14, restingLineWidth: 1.25)
     private let iconView = NSImageView()
@@ -568,6 +606,7 @@ private final class SpotlightAppTileView: NSView {
 
     init(index: Int, app: InstalledAppEntry) {
         self.index = index
+        self.representedApp = app
         super.init(frame: NSRect(x: 0, y: 0, width: 102, height: 96))
         wantsLayer = true
         toolTip = "\(app.displayName)\n\(app.url.path)"
@@ -623,6 +662,15 @@ private final class SpotlightAppTileView: NSView {
     }
 
     required init?(coder: NSCoder) { nil }
+
+    func update(index: Int, app: InstalledAppEntry) {
+        self.index = index
+        guard representedApp != app else { return }
+        representedApp = app
+        toolTip = "\(app.displayName)\n\(app.url.path)"
+        iconView.image = FileIconCache.shared.icon(forPath: app.url.path, pointSize: 52)
+        nameLabel.stringValue = app.displayName
+    }
 
     override func layout() {
         super.layout()
@@ -718,7 +766,6 @@ private final class SpotlightSectionHeaderView: NSView {
         label.translatesAutoresizingMaskIntoConstraints = false
         addSubview(label)
         NSLayoutConstraint.activate([
-            heightAnchor.constraint(equalToConstant: 26),
             label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 18),
             label.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -3)
         ])
@@ -746,6 +793,7 @@ private final class SpotlightPreviewPaneView: NSView {
     private let copyBtn = SpacePillButton(title: L("路径", "Path"), symbol: "doc.on.doc", tone: .subtle)
     private let actionsRow = NSStackView()
     private var currentPathToken: String?
+    private var thumbnailTask: Task<Void, Never>?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -858,8 +906,14 @@ private final class SpotlightPreviewPaneView: NSView {
     }
 
     func update(with item: CommandResultItem?) {
+        thumbnailTask?.cancel()
+        thumbnailTask = nil
         guard let item else {
             currentPathToken = nil
+            thumbImageView.image = nil
+            titleLabel.stringValue = ""
+            metaLabel.stringValue = ""
+            pathLabel.stringValue = ""
             return
         }
         switch item {
@@ -961,16 +1015,19 @@ private final class SpotlightPreviewPaneView: NSView {
         let imageExts: Set<String> = ["png", "jpg", "jpeg", "heic", "webp", "gif", "tiff", "bmp"]
         guard imageExts.contains(ext) else { return }
         let token = url.path
-        Task.detached(priority: .userInitiated) {
+        let worker = Task.detached(priority: .userInitiated) {
+            guard !Task.isCancelled else { return nil as CGImage? }
             let loaded = Self.makeScaledThumbnail(at: url, maxSide: 320)
-            await MainActor.run { [weak self] in
-                guard let self, self.currentPathToken == token, let loaded else { return }
-                self.thumbImageView.image = loaded
-            }
+            return Task.isCancelled ? nil : loaded
+        }
+        thumbnailTask = Task { [weak self] in
+            let loaded = await withTaskCancellationHandler(operation: { await worker.value }, onCancel: { worker.cancel() })
+            guard !Task.isCancelled, let self, self.currentPathToken == token, let loaded else { return }
+            self.thumbImageView.image = NSImage(cgImage: loaded, size: NSSize(width: loaded.width, height: loaded.height))
         }
     }
 
-    private nonisolated static func makeScaledThumbnail(at url: URL, maxSide: CGFloat) -> NSImage? {
+    private nonisolated static func makeScaledThumbnail(at url: URL, maxSide: CGFloat) -> CGImage? {
         guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
         let opts: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
@@ -978,7 +1035,7 @@ private final class SpotlightPreviewPaneView: NSView {
             kCGImageSourceThumbnailMaxPixelSize: maxSide
         ]
         guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) else { return nil }
-        return NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+        return cg
     }
 
     @objc private func openClicked() { onOpenPrimary?() }
@@ -1020,9 +1077,24 @@ final class SpotlightSearchPanel: NSPanel,
     private var searchNameEnabled: Bool = true
     private var searchContentsEnabled: Bool = true
     private var selectedIndex: Int = -1
+    private var selectionLost = false
     private var programmaticFrameUpdateDepth: Int = 0
+    private var presentationGeneration = 0
+    private var queryGeneration = 0
 
     private var metadataQuery: NSMetadataQuery?
+    private struct FileCandidate: Sendable {
+        let url: URL
+        let date: Date?
+    }
+    private struct CachedFileCandidate: Sendable {
+        let date: Date?
+        let item: FileItem
+    }
+    private var cachedFileCandidates: [URL: CachedFileCandidate] = [:]
+    private var materializationTask: Task<Void, Never>?
+    private var materializationGeneration = 0
+    private var isMaterializingResults = false
     private var fileResults: [FileItem] = []
     private var displayItems: [CommandResultItem] = []
     private var cachedPorts: [ListeningPortEntry] = []
@@ -1047,9 +1119,28 @@ final class SpotlightSearchPanel: NSPanel,
     private var transientStatusMessage: String?
 
     // Rendered view references for selection updates without full rebuild
-    private var rowViews: [SpotlightResultRowView] = []
-    private var appTileViews: [SpotlightAppTileView] = []
-    private var contextMenuIndex: Int = -1
+    // Persist only visible glass rows/tiles (plus overscan), keyed by item ID.
+    // A lightweight geometry list can represent arbitrarily many search results.
+    private struct ResultLayout {
+        let id: String
+        let index: Int?
+        let header: String?
+        let rect: NSRect
+    }
+    private var rowViews: [String: SpotlightResultRowView] = [:]
+    private var appTileViews: [String: SpotlightAppTileView] = [:]
+    private var headerViews: [String: SpotlightSectionHeaderView] = [:]
+    private var resultLayout: [ResultLayout] = []
+    private var resultFrames: [Int: NSRect] = [:]
+    private var resultLayoutWidth: CGFloat = -1
+    private var renderingResults = false
+    private var renderedPreviewItem: CommandResultItem?
+    private var contextMenuIdentity: String?
+    private var contextMenuGeneration = -1
+    private var contextMenuIndex: Int {
+        guard contextMenuGeneration == queryGeneration, let id = contextMenuIdentity else { return -1 }
+        return displayItems.firstIndex(where: { $0.stableID == id }) ?? -1
+    }
 
     // Root container & Glass surfaces
     private let rootContainer = NSView()
@@ -1081,6 +1172,7 @@ final class SpotlightSearchPanel: NSPanel,
     private let topDivider = SoftSeparatorView(axis: .horizontal)
     private let scrollView = NSScrollView()
     private let resultsDocumentView = FlippedDocumentView()
+    private var resultsHeightConstraint: NSLayoutConstraint!
     private let previewDivider = SoftSeparatorView(axis: .vertical)
     private let previewPane = SpotlightPreviewPaneView()
     private var previewWidthConstraint: NSLayoutConstraint!
@@ -1153,7 +1245,7 @@ final class SpotlightSearchPanel: NSPanel,
             self, selector: #selector(applicationDidResignActive), name: NSApplication.didResignActiveNotification, object: nil
         )
         NotificationCenter.default.addObserver(
-            self, selector: #selector(handleAppSettingsDidChange), name: .appSettingsDidChange, object: nil
+            self, selector: #selector(handleAppSettingsDidChange(_:)), name: .appSettingsDidChange, object: nil
         )
         NotificationCenter.default.addObserver(
             self, selector: #selector(handleWindowDidMove), name: NSWindow.didMoveNotification, object: self
@@ -1163,6 +1255,26 @@ final class SpotlightSearchPanel: NSPanel,
     deinit {
         NotificationCenter.default.removeObserver(self)
     }
+
+    #if DEBUG
+    // Synthetic test fixture seam: no NSMetadataQuery, app-index scan or action.
+    func installSyntheticSearchResultsForBenchmark(_ files: [FileItem]) {
+        stopQuery()
+        currentMode = .files
+        fileResults = files
+        setExpanded(true, animated: false)
+        rebuildDisplayItems()
+    }
+
+    func selectSyntheticResultForBenchmark(at index: Int) {
+        selectItem(at: index, scrollIntoView: true)
+    }
+
+    var mountedSearchResultCountForBenchmark: Int { rowViews.count + appTileViews.count }
+    var selectedSearchResultIDForBenchmark: String? {
+        displayItems.indices.contains(selectedIndex) ? displayItems[selectedIndex].stableID : nil
+    }
+    #endif
 
     // MARK: - Public API (Preserved for AppDelegate / MainWindowController / Tests)
 
@@ -1228,8 +1340,10 @@ final class SpotlightSearchPanel: NSPanel,
         isNavigatingResults = false
         searchInput.stringValue = ""
         fileResults = []
+        cachedFileCandidates = [:]
         displayItems = []
         selectedIndex = -1
+        selectionLost = false
         setExpanded(false, animated: false)
 
         updatePresentationStyle()
@@ -1354,6 +1468,16 @@ final class SpotlightSearchPanel: NSPanel,
         stopQuery()
         systemFetchTask?.cancel()
         systemFetchTask = nil
+        isFetchingSystem = false
+        fileResults = []
+        cachedFileCandidates = [:]
+        displayItems = []
+        selectedIndex = -1
+        selectionLost = false
+        contextMenuIdentity = nil
+        clearVirtualResultViews()
+        renderedPreviewItem = nil
+        previewPane.update(with: nil)
         isNavigatingResults = false
         FilePreviewController.shared.closeEntryPreviewIfOwned(by: self)
         if let outsideClickMonitor {
@@ -1602,6 +1726,8 @@ final class SpotlightSearchPanel: NSPanel,
 
         resultsDocumentView.translatesAutoresizingMaskIntoConstraints = false
         scrollView.documentView = resultsDocumentView
+        resultsHeightConstraint = resultsDocumentView.heightAnchor.constraint(equalToConstant: 1)
+        resultsHeightConstraint.isActive = true
 
         previewDivider.translatesAutoresizingMaskIntoConstraints = false
         previewDivider.isHidden = true
@@ -1681,7 +1807,9 @@ final class SpotlightSearchPanel: NSPanel,
         NSLayoutConstraint.activate([
             expandedContainer.topAnchor.constraint(equalTo: topBar.bottomAnchor),
             expandedContainer.leadingAnchor.constraint(equalTo: host.leadingAnchor),
-            expandedContainer.trailingAnchor.constraint(equalTo: host.trailingAnchor),
+            // Lay out the expanded body once at its final width. The glass host
+            // clips it during the morph instead of reflowing every result on every tick.
+            expandedContainer.widthAnchor.constraint(equalToConstant: Self.expandedWindowWidth - 8),
             // 固定展开体高度并由 host 裁切，避免收起动画压爆 subHeaderBar / footerStack 约束
             expandedContainer.heightAnchor.constraint(equalToConstant: Self.expandedWindowHeight - 8 - Self.collapsedBarHeight),
 
@@ -1784,6 +1912,8 @@ final class SpotlightSearchPanel: NSPanel,
     private func setExpanded(_ expanded: Bool, animated: Bool) {
         let wasExpanded = isExpanded
         isExpanded = expanded
+        presentationGeneration &+= 1
+        let generation = presentationGeneration
 
         let targetWinW = expanded ? Self.expandedWindowWidth : Self.collapsedWindowWidth
         let targetWinH = expanded ? Self.expandedWindowHeight : Self.collapsedWindowHeight
@@ -1813,8 +1943,9 @@ final class SpotlightSearchPanel: NSPanel,
 
         if animated && !FinderMotion.shouldReduceMotion {
             if expanded {
+                let wasHidden = expandedContainer.isHidden
                 expandedContainer.isHidden = false
-                expandedContainer.alphaValue = 0.0
+                if wasHidden { expandedContainer.alphaValue = 0.0 }
                 expandedContainer.wantsLayer = true
                 if let layer = expandedContainer.layer {
                     let glide = FinderMotion.makeSpring(
@@ -1840,9 +1971,13 @@ final class SpotlightSearchPanel: NSPanel,
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     self.programmaticFrameUpdateDepth = max(0, self.programmaticFrameUpdateDepth - 1)
+                    guard self.presentationGeneration == generation else { return }
                     if !self.isExpanded {
                         self.expandedContainer.isHidden = true
                         self.expandedContainer.alphaValue = 1.0
+                        self.clearVirtualResultViews()
+                        self.renderedPreviewItem = nil
+                        self.previewPane.update(with: nil)
                     }
                 }
             })
@@ -1856,6 +1991,11 @@ final class SpotlightSearchPanel: NSPanel,
             expandedContainer.isHidden = !expanded
             expandedContainer.alphaValue = expanded ? 1.0 : 0.0
             setFrameProgrammatically(targetRect, display: true)
+            if !expanded {
+                clearVirtualResultViews()
+                renderedPreviewItem = nil
+                previewPane.update(with: nil)
+            }
         }
     }
 
@@ -1875,6 +2015,13 @@ final class SpotlightSearchPanel: NSPanel,
 
     private func enterMode(_ mode: CommandPaletteMode) {
         currentMode = mode
+        stopQuery()
+        fileResults = []
+        cachedFileCandidates = [:]
+        displayItems = []
+        selectedIndex = -1
+        selectionLost = false
+        clearVirtualResultViews()
         isNavigatingResults = false
         transientStatusMessage = nil
         selectedIndex = -1
@@ -1891,8 +2038,10 @@ final class SpotlightSearchPanel: NSPanel,
         searchInput.stringValue = ""
         clearButton.isHidden = true
         fileResults = []
+        cachedFileCandidates = [:]
         displayItems = []
         selectedIndex = -1
+        selectionLost = false
         transientStatusMessage = nil
         setExpanded(false, animated: true)
         makeFirstResponder(searchInput)
@@ -1900,10 +2049,12 @@ final class SpotlightSearchPanel: NSPanel,
 
     // MARK: - Presentation & Style Updates
 
-    @objc private func handleAppSettingsDidChange() {
+    @objc private func handleAppSettingsDidChange(_ note: Notification) {
+        guard note.affectsSettingsDomain(.spotlight, .appearance, .language, .typography) else { return }
         updatePresentationStyle()
         if isExpanded {
-            renderDisplayItems()
+            clearVirtualResultViews()
+            rebuildDisplayItems()
         }
     }
 
@@ -2041,6 +2192,7 @@ final class SpotlightSearchPanel: NSPanel,
     }
 
     @objc private func loadMoreResults() {
+        guard !isMaterializingResults, !isGatheringResults, !isAutoLoadingMore else { return }
         isAutoLoadingMore = true
         visibleLimit += pageSize
         if diskMode {
@@ -2053,8 +2205,10 @@ final class SpotlightSearchPanel: NSPanel,
     }
 
     @objc private func handleResultsScrollBoundsChanged() {
-        guard isExpanded, (currentMode == .files || currentMode == .all) else { return }
-        guard hasMoreResults, !isGatheringResults, !isAutoLoadingMore else { return }
+        guard isExpanded, !renderingResults else { return }
+        renderVisibleResults()
+        guard currentMode == .files || currentMode == .all else { return }
+        guard hasMoreResults, !isGatheringResults, !isMaterializingResults, !isAutoLoadingMore else { return }
         let visibleRect = scrollView.contentView.bounds
         let docHeight = resultsDocumentView.bounds.height
         guard docHeight > visibleRect.height + 40 else { return }
@@ -2070,6 +2224,16 @@ final class SpotlightSearchPanel: NSPanel,
         isNavigatingResults = false
         clearButton.isHidden = text.isEmpty
         transientStatusMessage = nil
+        // The previous query is invalid immediately, not after the debounce.
+        // Never leave yesterday's file candidate selectable under a new keyword.
+        stopQuery()
+        fileResults = []
+        cachedFileCandidates = [:]
+        displayItems = []
+        selectedIndex = -1
+        selectionLost = false
+        contextMenuIdentity = nil
+        scrollView.contentView.scroll(to: .zero)
 
         if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !isExpanded {
             setExpanded(true, animated: true)
@@ -2090,7 +2254,8 @@ final class SpotlightSearchPanel: NSPanel,
     func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
         if commandSelector == #selector(NSResponder.insertNewline(_:)) {
             if isExpanded, !displayItems.isEmpty {
-                let idx = (selectedIndex >= 0 && selectedIndex < displayItems.count) ? selectedIndex : 0
+                guard displayItems.indices.contains(selectedIndex) else { return true }
+                let idx = selectedIndex
                 let forceKill = NSEvent.modifierFlags.contains(.option)
                 activateItem(at: idx, forceKill: forceKill)
             } else if !searchInput.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -2224,6 +2389,15 @@ final class SpotlightSearchPanel: NSPanel,
     // MARK: - Search Engine
 
     private func stopQuery() {
+        queryGeneration &+= 1
+        contextMenuIdentity = nil
+        materializationGeneration &+= 1
+        materializationTask?.cancel()
+        materializationTask = nil
+        isMaterializingResults = false
+        systemFetchTask?.cancel()
+        systemFetchTask = nil
+        isFetchingSystem = false
         debounceTimer?.invalidate()
         debounceTimer = nil
         isGatheringResults = false
@@ -2240,7 +2414,15 @@ final class SpotlightSearchPanel: NSPanel,
 
     private func runSearch(resetLimit: Bool = true) {
         stopQuery()
-        if resetLimit { visibleLimit = pageSize }
+        if resetLimit {
+            visibleLimit = pageSize
+            fileResults = []
+            cachedFileCandidates = [:]
+            displayItems = []
+            selectedIndex = -1
+            selectionLost = false
+            scrollView.contentView.scroll(to: .zero)
+        }
         totalMatches = nil
         hasMoreResults = false
         unreadableFolders = 0
@@ -2253,8 +2435,10 @@ final class SpotlightSearchPanel: NSPanel,
         switch currentMode {
         case .apps:
             fileResults = []
+            let generation = queryGeneration
             InstalledAppsIndex.shared.ensureLoaded { [weak self] in
-                self?.rebuildDisplayItems()
+                guard let self, self.isVisible, self.queryGeneration == generation else { return }
+                self.rebuildDisplayItems()
             }
             rebuildDisplayItems()
             return
@@ -2346,19 +2530,18 @@ final class SpotlightSearchPanel: NSPanel,
             onProgress: { [weak self] partial in
                 guard let self, self.diskSearch === control else { return }
                 self.unreadableFolders = partial.unreadable
-                self.fileResults = partial.matches.compactMap { FileItem(url: $0) }
-                self.rebuildDisplayItems(emptyMessage: L("正在扫描文件名…", "Scanning filenames…"))
+                self.materializeFileResults(partial.matches.map { FileCandidate(url: $0, date: nil) },
+                                            emptyMessage: L("正在扫描文件名…", "Scanning filenames…"))
             },
             completion: { [weak self] result in
                 guard let self, self.diskSearch === control else { return }
                 self.isGatheringResults = false
                 self.hasMoreResults = result.hasMore
                 self.unreadableFolders = result.unreadable
-                self.fileResults = result.matches.compactMap { FileItem(url: $0) }
                 let empty = result.unreadable > 0
                     ? L("已扫描目录中未找到匹配文件（部分目录无法读取）", "No matches in scanned folders (some unreadable)")
                     : L("未找到匹配的文件名", "No matching filenames")
-                self.rebuildDisplayItems(emptyMessage: empty)
+                self.materializeFileResults(result.matches.map { FileCandidate(url: $0, date: nil) }, emptyMessage: empty)
             }
         )
     }
@@ -2378,24 +2561,58 @@ final class SpotlightSearchPanel: NSPanel,
         query.disableUpdates()
         defer { query.enableUpdates() }
 
-        var items: [FileItem] = []
+        var candidates: [FileCandidate] = []
         totalMatches = query.resultCount
         hasMoreResults = query.resultCount > visibleLimit
         let limit = min(query.resultCount, visibleLimit)
-        items.reserveCapacity(limit)
-
+        candidates.reserveCapacity(limit)
+        // NSMetadataQuery data is copied while updates are disabled; resourceValues
+        // and xattr access by FileItem are performed off-main and reused by path/date.
         for i in 0..<limit {
             guard let mdItem = query.result(at: i) as? NSMetadataItem,
-                  let path = mdItem.value(forAttribute: NSMetadataItemPathKey) as? String else {
-                continue
-            }
-            if let fileItem = FileItem(url: URL(fileURLWithPath: path)) {
-                items.append(fileItem)
-            }
+                  let path = mdItem.value(forAttribute: NSMetadataItemPathKey) as? String else { continue }
+            let date = mdItem.value(forAttribute: NSMetadataItemFSContentChangeDateKey) as? Date
+            candidates.append(FileCandidate(url: URL(fileURLWithPath: path), date: date))
         }
+        materializeFileResults(candidates, emptyMessage: emptyMessage)
+    }
 
-        fileResults = items
-        rebuildDisplayItems(emptyMessage: emptyMessage)
+    private func materializeFileResults(_ candidates: [FileCandidate], emptyMessage: String) {
+        materializationGeneration &+= 1
+        let generation = materializationGeneration
+        let query = queryGeneration
+        materializationTask?.cancel()
+        isMaterializingResults = true
+        let previous = cachedFileCandidates
+        let worker = Task.detached(priority: .userInitiated) {
+            var cache: [URL: CachedFileCandidate] = [:]
+            var items: [FileItem] = []
+            items.reserveCapacity(candidates.count)
+            for candidate in candidates {
+                if Task.isCancelled { break }
+                let url = candidate.url.standardizedFileURL
+                if cache[url] != nil { continue }
+                let cached: CachedFileCandidate
+                if let hit = previous[url], hit.date == candidate.date {
+                    cached = hit
+                } else if let loaded = FileItem(url: url) {
+                    cached = CachedFileCandidate(date: candidate.date, item: loaded)
+                } else { continue }
+                cache[url] = cached
+                items.append(cached.item)
+            }
+            return (items, cache)
+        }
+        materializationTask = Task { [weak self] in
+            let result = await withTaskCancellationHandler(operation: { await worker.value }, onCancel: { worker.cancel() })
+            guard !Task.isCancelled, let self, self.queryGeneration == query,
+                  self.materializationGeneration == generation, self.isVisible, self.isExpanded else { return }
+            self.isMaterializingResults = false
+            self.materializationTask = nil
+            self.fileResults = result.0
+            self.cachedFileCandidates = result.1
+            self.rebuildDisplayItems(emptyMessage: emptyMessage)
+        }
     }
 
     // MARK: - Build & Render Results (Pure Glass Views, Zero NSTableView)
@@ -2444,11 +2661,17 @@ final class SpotlightSearchPanel: NSPanel,
             }
         }
 
-        displayItems = items
-        if items.isEmpty {
+        let previousID = displayItems.indices.contains(selectedIndex) ? displayItems[selectedIndex].stableID : nil
+        // Duplicate metadata results or app paths cannot create duplicate mounted IDs.
+        var seen = Set<String>()
+        displayItems = items.filter { seen.insert($0.stableID).inserted }
+        if displayItems.isEmpty {
             selectedIndex = -1
-        } else if selectedIndex < 0 || selectedIndex >= items.count {
-            selectedIndex = 0
+        } else if let previousID {
+            selectedIndex = displayItems.firstIndex(where: { $0.stableID == previousID }) ?? -1
+            if selectedIndex < 0 { selectionLost = true }
+        } else {
+            selectedIndex = selectionLost ? -1 : 0
         }
 
         if let emptyMessage {
@@ -2466,180 +2689,154 @@ final class SpotlightSearchPanel: NSPanel,
         updateStatusText()
     }
 
-    private func renderDisplayItems() {
-        let preservedOrigin = isAutoLoadingMore ? scrollView.contentView.bounds.origin : nil
-        isAutoLoadingMore = false
-
-        for sub in resultsDocumentView.subviews {
-            sub.removeFromSuperview()
-        }
+    private func clearVirtualResultViews() {
+        for subview in resultsDocumentView.subviews { subview.removeFromSuperview() }
         rowViews.removeAll()
         appTileViews.removeAll()
+        headerViews.removeAll()
+        resultLayout.removeAll()
+        resultFrames.removeAll()
+        resultLayoutWidth = -1
+        resultsHeightConstraint?.constant = 1
+    }
 
-        guard !displayItems.isEmpty else {
-            updatePreviewPane()
-            return
-        }
-
-        if currentMode == .apps {
-            renderAppsGrid()
-        } else {
-            renderGlassList()
-        }
-        if let preservedOrigin {
-            resultsDocumentView.layoutSubtreeIfNeeded()
-            let maxY = max(0, resultsDocumentView.bounds.height - scrollView.contentView.bounds.height)
-            scrollView.contentView.scroll(to: NSPoint(x: 0, y: min(preservedOrigin.y, maxY)))
-            scrollView.reflectScrolledClipView(scrollView.contentView)
-        }
+    private func renderDisplayItems() {
+        isAutoLoadingMore = false
         updatePreviewPane()
+        rebuildResultGeometry()
+        renderVisibleResults()
     }
 
-    private func renderAppsGrid() {
-        let gridStack = NSStackView()
-        gridStack.orientation = .vertical
-        gridStack.alignment = .leading
-        gridStack.spacing = 8
-        gridStack.edgeInsets = NSEdgeInsets(top: 10, left: 16, bottom: 14, right: 16)
-        gridStack.translatesAutoresizingMaskIntoConstraints = false
-        resultsDocumentView.addSubview(gridStack)
-
-        NSLayoutConstraint.activate([
-            gridStack.topAnchor.constraint(equalTo: resultsDocumentView.topAnchor),
-            gridStack.leadingAnchor.constraint(equalTo: resultsDocumentView.leadingAnchor),
-            gridStack.trailingAnchor.constraint(equalTo: resultsDocumentView.trailingAnchor),
-            gridStack.bottomAnchor.constraint(equalTo: resultsDocumentView.bottomAnchor)
-        ])
-
-        let cols = Self.appsGridColumns
-        var rowStack: NSStackView?
-        var firstColumnViewInRow: NSView?
-
-        for (idx, item) in displayItems.enumerated() {
-            guard case .app(let app) = item else { continue }
-            if idx % cols == 0 {
-                let row = NSStackView()
-                row.orientation = .horizontal
-                row.alignment = .top
-                row.distribution = .fillEqually
-                row.spacing = 6
-                row.translatesAutoresizingMaskIntoConstraints = false
-                gridStack.addArrangedSubview(row)
-                row.widthAnchor.constraint(equalTo: gridStack.widthAnchor, constant: -32).isActive = true
-                rowStack = row
-                firstColumnViewInRow = nil
+    private func rebuildResultGeometry() {
+        // The body is fixed at its expanded width even during the capsule animation.
+        // Reserve preview width from the layout model instead of chasing animated frames.
+        let width = max(1, Self.expandedWindowWidth - 8 - previewWidthConstraint.constant - 1)
+        resultLayoutWidth = width
+        resultLayout = []
+        resultFrames = [:]
+        if currentMode == .apps {
+            let cols = Self.appsGridColumns
+            let tileWidth = max(1, (width - 32 - CGFloat(cols - 1) * 6) / CGFloat(cols))
+            for (idx, item) in displayItems.enumerated() {
+                let row = idx / cols, col = idx % cols
+                let rect = NSRect(x: 16 + CGFloat(col) * (tileWidth + 6), y: 10 + CGFloat(row) * 104,
+                                  width: tileWidth, height: 96)
+                resultLayout.append(ResultLayout(id: item.stableID, index: idx, header: nil, rect: rect))
+                resultFrames[idx] = rect
             }
+            let rows = (displayItems.count + cols - 1) / cols
+            resultsHeightConstraint.constant = max(1, 10 + CGFloat(rows) * 104 + 6)
+        } else {
+            var y: CGFloat = 6
+            var lastCategory: String?
+            for (idx, item) in displayItems.enumerated() {
+                if currentMode == .all, item.categoryTitle != lastCategory {
+                    let rect = NSRect(x: 0, y: y, width: width, height: 26)
+                    resultLayout.append(ResultLayout(id: "header:\(item.categoryTitle):\(item.stableID)",
+                                                     index: nil, header: item.categoryTitle, rect: rect))
+                    lastCategory = item.categoryTitle
+                    y += 28
+                }
+                let rect = NSRect(x: 0, y: y, width: width, height: item.rowHeight)
+                resultLayout.append(ResultLayout(id: item.stableID, index: idx, header: nil, rect: rect))
+                resultFrames[idx] = rect
+                y += item.rowHeight + 2
+            }
+            resultsHeightConstraint.constant = max(1, y + 8)
+        }
+    }
 
-            let tile = SpotlightAppTileView(index: idx, app: app)
-            tile.isSelected = (idx == selectedIndex)
-            tile.onSelect = { [weak self] i in
-                self?.selectItem(at: i, scrollIntoView: false)
+    private func renderVisibleResults() {
+        guard !renderingResults else { return }
+        renderingResults = true
+        defer { renderingResults = false }
+        let clip = scrollView.contentView.bounds
+        let viewportHeight = max(clip.height, 340)
+        let visible = NSRect(x: 0, y: max(0, clip.minY - 120),
+                             width: resultLayoutWidth, height: viewportHeight + 240)
+        // Sorted geometries: locate the first possibly visible row in O(log n).
+        var lower = 0, upper = resultLayout.count
+        while lower < upper {
+            let mid = (lower + upper) / 2
+            if resultLayout[mid].rect.maxY < visible.minY { lower = mid + 1 } else { upper = mid }
+        }
+        var active = Set<String>()
+        var idx = lower
+        while idx < resultLayout.count && resultLayout[idx].rect.minY <= visible.maxY {
+            let element = resultLayout[idx]
+            idx += 1
+            active.insert(element.id)
+            if let header = element.header {
+                let v = headerViews[element.id] ?? {
+                    let created = SpotlightSectionHeaderView(title: header)
+                    resultsDocumentView.addSubview(created)
+                    headerViews[element.id] = created
+                    return created
+                }()
+                if v.frame != element.rect { v.frame = element.rect }
+                continue
             }
-            tile.onActivate = { [weak self] i in
-                self?.activateItem(at: i, forceKill: false)
-            }
-            tile.onContextMenu = { [weak self] i, event, view in
-                self?.showContextMenu(forIndex: i, event: event, in: view)
-            }
-            tile.translatesAutoresizingMaskIntoConstraints = false
-            tile.heightAnchor.constraint(equalToConstant: 96).isActive = true
-            rowStack?.addArrangedSubview(tile)
-            if let first = firstColumnViewInRow {
-                tile.widthAnchor.constraint(equalTo: first.widthAnchor).isActive = true
+            guard let index = element.index, displayItems.indices.contains(index) else { continue }
+            let item = displayItems[index]
+            if currentMode == .apps, case .app(let app) = item {
+                let tile = appTileViews[element.id] ?? {
+                    let created = SpotlightAppTileView(index: index, app: app)
+                    created.onSelect = { [weak self] i in self?.selectItem(at: i, scrollIntoView: false) }
+                    created.onActivate = { [weak self] i in self?.activateItem(at: i, forceKill: false) }
+                    created.onContextMenu = { [weak self] i, event, view in self?.showContextMenu(forIndex: i, event: event, in: view) }
+                    resultsDocumentView.addSubview(created)
+                    appTileViews[element.id] = created
+                    return created
+                }()
+                tile.update(index: index, app: app)
+                if tile.frame != element.rect { tile.frame = element.rect }
+                tile.isSelected = index == selectedIndex
             } else {
-                firstColumnViewInRow = tile
-            }
-            appTileViews.append(tile)
-        }
-
-        // Pad last row with invisible spacers so tiles stay aligned in 6 equal columns
-        let remainder = displayItems.count % cols
-        if remainder != 0, let lastRow = rowStack {
-            for _ in 0..<(cols - remainder) {
-                let spacer = NSView()
-                spacer.translatesAutoresizingMaskIntoConstraints = false
-                spacer.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-                spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-                spacer.heightAnchor.constraint(equalToConstant: 96).isActive = true
-                lastRow.addArrangedSubview(spacer)
-                if let first = firstColumnViewInRow {
-                    spacer.widthAnchor.constraint(equalTo: first.widthAnchor).isActive = true
-                }
+                let row = rowViews[element.id] ?? {
+                    let created = SpotlightResultRowView(index: index, item: item)
+                    created.onSelect = { [weak self] i in
+                        self?.isNavigatingResults = true
+                        self?.selectItem(at: i, scrollIntoView: false)
+                    }
+                    created.onActivate = { [weak self] i, force in self?.activateItem(at: i, forceKill: force) }
+                    created.onContextMenu = { [weak self] i, event, view in self?.showContextMenu(forIndex: i, event: event, in: view) }
+                    resultsDocumentView.addSubview(created)
+                    rowViews[element.id] = created
+                    return created
+                }()
+                row.update(index: index, item: item)
+                if row.frame != element.rect { row.frame = element.rect }
+                row.isSelected = index == selectedIndex
             }
         }
-    }
-
-    private func renderGlassList() {
-        let listStack = NSStackView()
-        listStack.orientation = .vertical
-        listStack.alignment = .leading
-        listStack.spacing = 2
-        listStack.edgeInsets = NSEdgeInsets(top: 6, left: 0, bottom: 10, right: 0)
-        listStack.translatesAutoresizingMaskIntoConstraints = false
-        resultsDocumentView.addSubview(listStack)
-
-        NSLayoutConstraint.activate([
-            listStack.topAnchor.constraint(equalTo: resultsDocumentView.topAnchor),
-            listStack.leadingAnchor.constraint(equalTo: resultsDocumentView.leadingAnchor),
-            listStack.trailingAnchor.constraint(equalTo: resultsDocumentView.trailingAnchor),
-            listStack.bottomAnchor.constraint(equalTo: resultsDocumentView.bottomAnchor)
-        ])
-
-        var lastCategory: String?
-        let showSections = (currentMode == .all)
-
-        for (idx, item) in displayItems.enumerated() {
-            if showSections {
-                let cat = item.categoryTitle
-                if cat != lastCategory {
-                    let header = SpotlightSectionHeaderView(title: cat)
-                    header.translatesAutoresizingMaskIntoConstraints = false
-                    listStack.addArrangedSubview(header)
-                    header.widthAnchor.constraint(equalTo: listStack.widthAnchor).isActive = true
-                    lastCategory = cat
-                }
-            }
-
-            let row = SpotlightResultRowView(index: idx, item: item)
-            row.isSelected = (idx == selectedIndex)
-            row.onSelect = { [weak self] i in
-                self?.isNavigatingResults = true
-                self?.selectItem(at: i, scrollIntoView: false)
-            }
-            row.onActivate = { [weak self] i, force in
-                self?.activateItem(at: i, forceKill: force)
-            }
-            row.onContextMenu = { [weak self] i, event, view in
-                self?.showContextMenu(forIndex: i, event: event, in: view)
-            }
-            row.translatesAutoresizingMaskIntoConstraints = false
-            listStack.addArrangedSubview(row)
-            row.widthAnchor.constraint(equalTo: listStack.widthAnchor).isActive = true
-            rowViews.append(row)
+        // Mutate keys from a copy so removal doesn't invalidate dictionary iteration.
+        for id in Array(rowViews.keys) where !active.contains(id) { rowViews.removeValue(forKey: id)?.removeFromSuperview() }
+        for id in Array(appTileViews.keys) where !active.contains(id) { appTileViews.removeValue(forKey: id)?.removeFromSuperview() }
+        for id in Array(headerViews.keys) where !active.contains(id) { headerViews.removeValue(forKey: id)?.removeFromSuperview() }
+        if currentMode == .apps {
+            for row in rowViews.values { row.removeFromSuperview() }
+            rowViews.removeAll()
+        } else {
+            for tile in appTileViews.values { tile.removeFromSuperview() }
+            appTileViews.removeAll()
         }
     }
 
     private func selectItem(at index: Int, scrollIntoView: Bool) {
-        guard index >= 0 && index < displayItems.count else { return }
-        let old = selectedIndex
+        guard displayItems.indices.contains(index) else { return }
+        let previousID = displayItems.indices.contains(selectedIndex) ? displayItems[selectedIndex].stableID : nil
         selectedIndex = index
-
-        if currentMode == .apps {
-            if old >= 0 && old < appTileViews.count { appTileViews[old].isSelected = false }
-            if index < appTileViews.count {
-                appTileViews[index].isSelected = true
-                if scrollIntoView {
-                    appTileViews[index].scrollToVisible(appTileViews[index].bounds.insetBy(dx: 0, dy: -16))
-                }
-            }
-        } else {
-            if old >= 0 && old < rowViews.count { rowViews[old].isSelected = false }
-            if index < rowViews.count {
-                rowViews[index].isSelected = true
-                if scrollIntoView {
-                    rowViews[index].scrollToVisible(rowViews[index].bounds.insetBy(dx: 0, dy: -16))
-                }
-            }
+        selectionLost = false
+        let id = displayItems[index].stableID
+        if let previousID {
+            rowViews[previousID]?.isSelected = false
+            appTileViews[previousID]?.isSelected = false
+        }
+        rowViews[id]?.isSelected = true
+        appTileViews[id]?.isSelected = true
+        if scrollIntoView, let rect = resultFrames[index] {
+            resultsDocumentView.scrollToVisible(rect.insetBy(dx: 0, dy: -16))
+            renderVisibleResults()
         }
         updatePreviewPane()
     }
@@ -2652,10 +2849,15 @@ final class SpotlightSearchPanel: NSPanel,
         previewDivider.isHidden = !shouldShow
         previewPane.isHidden = !shouldShow
         previewWidthConstraint.constant = shouldShow ? 236 : 0
-        if shouldShow {
-            previewPane.update(with: displayItems[selectedIndex])
-        } else {
-            previewPane.update(with: nil)
+        let item = shouldShow ? displayItems[selectedIndex] : nil
+        if renderedPreviewItem != item {
+            renderedPreviewItem = item
+            previewPane.update(with: item)
+        }
+        let width = max(1, Self.expandedWindowWidth - 8 - previewWidthConstraint.constant - 1)
+        if abs(width - resultLayoutWidth) > 0.5 {
+            rebuildResultGeometry()
+            renderVisibleResults()
         }
     }
 
@@ -2708,7 +2910,7 @@ final class SpotlightSearchPanel: NSPanel,
         }
         statusLabel.stringValue = parts.joined(separator: " · ")
         statusLabel.toolTip = statusLabel.stringValue
-        moreButton.isHidden = !((currentMode == .files || currentMode == .all) && hasMoreResults && !isGatheringResults)
+        moreButton.isHidden = !((currentMode == .files || currentMode == .all) && hasMoreResults && !isGatheringResults && !isMaterializingResults)
     }
 
     private func isPortQuery(_ lower: String) -> Bool {
@@ -2766,12 +2968,13 @@ final class SpotlightSearchPanel: NSPanel,
         }
         systemFetchTask?.cancel()
         isFetchingSystem = true
-        updateStatusText()
+        rebuildDisplayItems()
+        let generation = queryGeneration
         systemFetchTask = Task { [weak self] in
             async let portsTask = PortManagerService.fetchListeningPorts()
             async let procsTask = QuickProcessScanner.fetchProcesses()
             let (ports, procs) = await (portsTask, procsTask)
-            guard !Task.isCancelled, let self else { return }
+            guard !Task.isCancelled, let self, self.queryGeneration == generation, self.isVisible else { return }
             self.cachedPorts = ports
             self.cachedProcesses = procs
             self.isFetchingSystem = false
@@ -2801,10 +3004,23 @@ final class SpotlightSearchPanel: NSPanel,
             }
 
         case .port(let port):
-            terminateTarget(pid: port.pid, name: "\(port.processName) (:\(port.port))", force: forceKill)
+            guard !port.isSystemCritical, let identity = port.startIdentity, identity.uid == getuid() else {
+                flashStatus(L("无法安全确认该进程", "Cannot safely identify this process"))
+                return
+            }
+            terminateTarget(pid: port.pid, name: "\(port.processName) (:\(port.port))", force: forceKill,
+                            action: { PortManagerService.terminateProcess(port, force: forceKill) })
 
         case .process(let proc):
-            terminateTarget(pid: proc.pid, name: proc.name, force: forceKill)
+            let protectedNames: Set<String> = ["kernel_task", "launchd", "WindowServer", "loginwindow", "Finder", "SystemUIServer", "Dock", "ControlCenter", "mDNSResponder", "configd", "syslogd", "UserEventAgent"]
+            guard let identity = proc.startIdentity, identity.uid == getuid(),
+                  !protectedNames.contains(proc.name),
+                  !(proc.executablePath?.hasPrefix("/System/Library/CoreServices/") ?? false) else {
+                flashStatus(L("无法安全确认该进程", "Cannot safely identify this process"))
+                return
+            }
+            terminateTarget(pid: proc.pid, name: proc.name, force: forceKill,
+                            action: { PortManagerService.terminateProcess(pid: proc.pid, expectedIdentity: identity, force: forceKill) })
 
         case .windowAction(let action):
             let target = previousFrontmostApp
@@ -2813,7 +3029,9 @@ final class SpotlightSearchPanel: NSPanel,
                 if let target, action != .sideBySideWithFinderX {
                     target.activate(options: [])
                 }
-                _ = WindowManagementService.shared.perform(action, targetApp: target)
+                Task { @MainActor in
+                    _ = await WindowManagementService.shared.perform(action, targetApp: target)
+                }
             }
 
         case .file(let item):
@@ -2822,8 +3040,8 @@ final class SpotlightSearchPanel: NSPanel,
         }
     }
 
-    private func terminateTarget(pid: Int32, name: String, force: Bool) {
-        let ok = PortManagerService.terminateProcess(pid: pid, force: force)
+    private func terminateTarget(pid: Int32, name: String, force: Bool, action: () -> Bool) {
+        let ok = action()
         if ok {
             let verb = force ? L("已强制终止", "Force killed") : L("已结束进程", "Terminated")
             flashStatus("\(verb)：\(name) (PID \(pid))")
@@ -2849,7 +3067,8 @@ final class SpotlightSearchPanel: NSPanel,
 
     private func showContextMenu(forIndex index: Int, event: NSEvent, in view: NSView) {
         guard index >= 0 && index < displayItems.count else { return }
-        contextMenuIndex = index
+        contextMenuIdentity = displayItems[index].stableID
+        contextMenuGeneration = queryGeneration
         let menu = NSMenu()
         menu.delegate = self
         menuNeedsUpdate(menu)

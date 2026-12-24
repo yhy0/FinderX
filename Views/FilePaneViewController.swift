@@ -19,6 +19,10 @@ final class FileNode: NSObject {
     let lowercaseName: String
     var children: [FileNode]?
     var childrenError: Error?
+    var childrenLoadOperation: Operation?
+    var childrenLoadID: UUID?
+    var requestedExpanded = false
+    deinit { childrenLoadOperation?.cancel() }
 
     init(item: FileItem) {
         self.item = item
@@ -342,6 +346,16 @@ final class FilePaneViewController: NSViewController,
     private var forwardHistory: [URL] = []
     private var directoryObservation: (url: URL, token: UUID)?
     private var updatesPaused = false
+    private var presentationActive = true
+    private var deferredDirectorySnapshot: DirectoryContents.Snapshot?
+    private struct SuspendedBrowsingState {
+        let url: URL
+        let selected: [URL]
+        let expanded: [URL]
+        let listOrigin: NSPoint
+        let gridOrigin: NSPoint?
+    }
+    private var suspendedBrowsingState: SuspendedBrowsingState?
     private var directoryError: Error?
     private var isLoadingDirectory = false
     private var isCurrentDirectoryRemote = false
@@ -349,8 +363,20 @@ final class FilePaneViewController: NSViewController,
     private var pendingExpansion: [URL] = []
     private var pendingRenameURL: URL?
     private var pendingArrivalHighlightURLs: Set<URL> = []
+    private var pendingArrivalDeadline: CFTimeInterval = 0
     private var virtualQuery: NSMetadataQuery?
     private var statusToastTimer: Timer?
+    private var capacityQueryID: UUID?
+    private var capacityOperation: Operation?
+    private var capacityCache: (url: URL, text: String, checkedAt: TimeInterval)?
+    private static let capacityQueue: OperationQueue = {
+        let queue = OperationQueue(); queue.name = "FinderX.VolumeCapacity"; queue.maxConcurrentOperationCount = 2
+        queue.qualityOfService = .utility; return queue
+    }()
+    private static let childReadQueue: OperationQueue = {
+        let queue = OperationQueue(); queue.name = "FinderX.OutlineChildren"; queue.maxConcurrentOperationCount = 2
+        queue.qualityOfService = .userInitiated; return queue
+    }()
     private var batchRenameSheet: BatchRenameSheet?
     private var renameEditor: (item: FileItem, field: NSTextField, ancestors: [URL])?
     private var refreshAfterEditing = false
@@ -397,6 +423,9 @@ final class FilePaneViewController: NSViewController,
     private let scrollView = NSScrollView()
     private let scrollEdgeMask = CAGradientLayer()
     private let outlineView = FileOutlineView()
+    private let paneFluidMotion = PaneFluidMotion()
+    private var pendingDirectoryMotion: (url: URL, context: PaneFluidMotion.Context, direction: PaneFluidMotion.Direction)?
+    private var isRestoringOutlineExpansion = false
 
     private let statusPill = FloatingGlassPillView(cornerRadius: 13, enablesRimGlint: false)
     private let hiddenToggleButton = NSButton()
@@ -422,6 +451,7 @@ final class FilePaneViewController: NSViewController,
     private var lastDragIntentKey: String = ""
     private let dropZoneOverlayLayer = CAShapeLayer()
     private var isDropZoneHighlighted = false
+    private var lastDropZoneTint: NSColor?
 
     private let initialSelection: [URL]
 
@@ -841,6 +871,9 @@ final class FilePaneViewController: NSViewController,
     }
 
     private func setDropZoneHighlighted(_ highlighted: Bool, tint: NSColor) {
+        if isDropZoneHighlighted == highlighted,
+           lastDropZoneTint == tint, dropZoneOverlayLayer.frame == view.bounds { return }
+        lastDropZoneTint = tint
         view.wantsLayer = true
         guard let hostLayer = view.layer else { return }
         if dropZoneOverlayLayer.superlayer == nil {
@@ -903,9 +936,8 @@ final class FilePaneViewController: NSViewController,
         let folderName = targetURL.lastPathComponent.isEmpty ? targetURL.path : targetURL.lastPathComponent
         let key = "\(isCopy ? "copy" : "move")|\(targetURL.path)"
         if key != lastDragIntentKey {
-            if !lastDragIntentKey.isEmpty {
-                FinderHaptics.levelChange()
-            }
+            if lastDragIntentKey.isEmpty { FinderHaptics.alignment() }
+            else { FinderHaptics.levelChange() }
             lastDragIntentKey = key
             let symbol = isCopy ? "plus.circle.fill" : "arrow.down.circle.fill"
             let cfg = NSImage.SymbolConfiguration(pointSize: 12, weight: .semibold)
@@ -915,6 +947,7 @@ final class FilePaneViewController: NSViewController,
                 ? L("复制到「\(folderName)」", "Copy to “\(folderName)”")
                 : L("移动到「\(folderName)」", "Move to “\(folderName)”")
             dragIntentPill.setSoftAccentTint(true, color: tint, animated: !dragIntentPill.isHidden)
+            FinderMotion.triggerSymbolFeedback(on: dragIntentIcon, kind: .pop)
         }
         if dragIntentPill.isHidden {
             dragIntentPill.applyCurrentSettings()
@@ -1057,7 +1090,7 @@ final class FilePaneViewController: NSViewController,
         )
         NotificationCenter.default.addObserver(
             self,
-            selector: #selector(settingsDidChange),
+            selector: #selector(settingsDidChange(_:)),
             name: .appSettingsDidChange,
             object: nil
         )
@@ -1074,7 +1107,12 @@ final class FilePaneViewController: NSViewController,
         spaceAnalysis.invalidate(containing: directory)
     }
 
-    @objc private func settingsDidChange() {
+    @objc private func settingsDidChange(_ note: Notification) {
+        if note.affectsSettings(.showHiddenFilesGlobal) { setShowHiddenFiles(AppSettings.shared.showHiddenFilesGlobal) }
+        if note.affectsSettingsDomain(.language) { capacityCache = nil }
+        // Keyboard preferences are read on demand, not a reason to re-render a directory.
+        guard note.affectsSettingsDomain(.typography, .language)
+                || note.affectsSettings(.calculateFolderSizes) else { return }
         outlineView.rowHeight = AppSettings.shared.listRowHeight
         for col in outlineView.tableColumns {
             if let sortCol = FileSortColumn(rawValue: col.identifier.rawValue) {
@@ -1200,10 +1238,51 @@ final class FilePaneViewController: NSViewController,
             focusTable()
             return
         }
+        paneFluidMotion.cancel()
+        pendingDirectoryMotion = nil
+        let previous = captureBrowsingMotion(includeIcons: true)
         let selected = selectedFileItems().map(\.url)
         browsingMode = mode
         AppStorage.filePaneBrowsingModeRaw = (mode == .thumbnails) ? 1 : 0
         updateBrowsingPresentation(selection: selected)
+        view.layoutSubtreeIfNeeded()
+        if let previous, let browser = motionBrowser {
+            paneFluidMotion.animate(from: previous, direction: .reflow,
+                                    destinationIcons: visibleMotionIconFrames(), in: view, above: browser)
+        }
+    }
+
+    private var motionBrowser: NSView? {
+        switch browsingMode {
+        case .list: return scrollView
+        case .thumbnails: return thumbnails
+        case .space: return nil
+        }
+    }
+
+    private func captureBrowsingMotion(includeIcons: Bool = false) -> PaneFluidMotion.Context? {
+        guard isViewLoaded, !updatesPaused, presentationActive, let browser = motionBrowser else { return nil }
+        return paneFluidMotion.capture(browser: browser, in: view, topInset: Self.floatingTopInset,
+                                       bottomInset: Self.floatingBottomInset,
+                                       icons: includeIcons ? visibleMotionIconFrames() : [:])
+    }
+
+    private func visibleMotionIconFrames() -> [URL: PaneFluidMotion.Icon] {
+        if browsingMode == .thumbnails { return thumbnails?.transitionIcons(in: view) ?? [:] }
+        guard browsingMode == .list, let name = outlineView.outlineTableColumn,
+              outlineView.numberOfRows > 0 else { return [:] }
+        let column = outlineView.column(withIdentifier: name.identifier)
+        guard column >= 0 else { return [:] }
+        let range = outlineView.rows(in: outlineView.visibleRect)
+        guard range.location != NSNotFound, range.length > 0 else { return [:] }
+        var frames: [URL: PaneFluidMotion.Icon] = [:]
+        for row in range.location..<min(outlineView.numberOfRows, NSMaxRange(range)) {
+            guard let node = outlineView.item(atRow: row) as? FileNode,
+                  let cell = outlineView.view(atColumn: column, row: row, makeIfNecessary: false) as? NSTableCellView,
+                  let image = cell.imageView else { continue }
+            frames[node.item.url.standardizedFileURL] = .init(rect: view.convert(image.bounds, from: image), image: image.image)
+        }
+        return frames
     }
 
     private func updateBrowsingPresentation(selection: [URL]) {
@@ -1252,6 +1331,10 @@ final class FilePaneViewController: NSViewController,
         browser.onSelection = { [weak self] in self?.browsingSelectionChanged() }
         browser.onOpen = { [weak self] item in self?.openItems([item]) }
         browser.onDrop = { [weak self] info, destination in self?.acceptFileDrop(info, in: destination) ?? false }
+        browser.onDropFeedback = { [weak self] operation, destination in
+            guard let self else { return }
+            self.showDragIntent(operation: operation, targetURL: destination ?? self.currentDirectory)
+        }
         browser.menuProvider = { [weak self] hasSelection in self?.browsingMenu(hasSelection: hasSelection) }
         attachBrowser(browser)
         thumbnails = browser
@@ -1309,6 +1392,8 @@ final class FilePaneViewController: NSViewController,
     }
 
     func showRecents() {
+        paneFluidMotion.cancel()
+        pendingDirectoryMotion = nil
         if browsingMode == .space { setBrowsingMode(.list) }
         hideFilterField()
         stopVirtualQuery()
@@ -1331,6 +1416,8 @@ final class FilePaneViewController: NSViewController,
     }
 
     func showFinderTag(_ tag: FinderTag) {
+        paneFluidMotion.cancel()
+        pendingDirectoryMotion = nil
         if browsingMode == .space { setBrowsingMode(.list) }
         hideFilterField()
         stopVirtualQuery()
@@ -1394,9 +1481,16 @@ final class FilePaneViewController: NSViewController,
         applyFilterAndSort()
     }
 
-    private func loadDirectory(_ url: URL, pushHistory: Bool, selecting selection: [URL] = []) {
-        stopVirtualQuery()
+    private func loadDirectory(_ url: URL, pushHistory: Bool, selecting selection: [URL] = [],
+                               motion explicitDirection: PaneFluidMotion.Direction? = nil) {
         let target = url.standardizedFileURL
+        paneFluidMotion.cancel()
+        let previous = (target != currentDirectory || paneMode != .directory(target)) ? captureBrowsingMotion() : nil
+        let oldParts = currentDirectory.pathComponents
+        let newParts = target.pathComponents
+        let isAncestor = newParts.count < oldParts.count && oldParts.starts(with: newParts)
+        let direction = explicitDirection ?? (isAncestor ? .backward : .forward)
+        stopVirtualQuery()
         let previousDirectory: URL?
         if case .directory(let previous) = paneMode, previous.path != target.path {
             previousDirectory = previous
@@ -1409,6 +1503,12 @@ final class FilePaneViewController: NSViewController,
         }
 
         if currentDirectory != target {
+            capacityOperation?.cancel(); capacityOperation = nil
+            capacityQueryID = nil
+            capacityCache = nil
+            deferredDirectorySnapshot = nil
+            suspendedBrowsingState = nil
+            pendingArrivalHighlightURLs.removeAll()
             spaceAnalysis.leave(currentDirectory, discard: true)
         }
         currentDirectory = target
@@ -1430,6 +1530,9 @@ final class FilePaneViewController: NSViewController,
         isLoadingDirectory = true
         allItems = []
         applyFilterAndSort(preserveSelection: false)
+        // A cached DirectoryContents snapshot may arrive synchronously; install the
+        // intent first. The real content animates only after the actual result arrives.
+        pendingDirectoryMotion = previous.map { (target, $0, direction) }
         startWatching(url: target)
         onDirectoryChanged?(self, target)
     }
@@ -1455,6 +1558,24 @@ final class FilePaneViewController: NSViewController,
         updatesPaused = paused
         guard isViewLoaded else { return }
         if paused {
+            if case .directory = paneMode {
+                var expanded: [URL] = []
+                func collect(_ nodes: [FileNode]) {
+                    for node in nodes where node.requestedExpanded {
+                        expanded.append(node.item.url)
+                        if let children = node.children { collect(children) }
+                    }
+                }
+                collect(rootNodes)
+                suspendedBrowsingState = SuspendedBrowsingState(url: currentDirectory,
+                    selected: selectedFileItems().map(\.url), expanded: expanded,
+                    listOrigin: scrollView.contentView.bounds.origin, gridOrigin: thumbnails?.contentView.bounds.origin)
+            }
+            deferredDirectorySnapshot = nil
+            pendingDirectoryMotion = nil
+            capacityOperation?.cancel(); capacityOperation = nil
+            capacityQueryID = nil
+            paneFluidMotion.cancel()
             hideFilterField()
             removeDirectoryObservation()
             stopVirtualQuery()
@@ -1467,10 +1588,27 @@ final class FilePaneViewController: NSViewController,
             outlineView.reloadData()
             thumbnails?.display([], selection: [], scrollToSelection: false)
         } else if case .directory(let url) = paneMode {
+            if let state = suspendedBrowsingState, state.url == url {
+                pendingSelection = state.selected; pendingExpansion = state.expanded
+            }
             startWatching(url: url)
             if browsingMode == .space { spaceAnalysis.open(url) }
         } else {
             refreshDirectory()
+        }
+    }
+
+    /// Focus-hidden/occluded panes keep their data/selection. Only UI application of
+    /// directory changes is deferred and the newest snapshot replaces earlier ones.
+    func setPresentationActive(_ active: Bool) {
+        guard presentationActive != active else { return }
+        presentationActive = active
+        if !active {
+            paneFluidMotion.cancel(); pendingDirectoryMotion = nil
+            capacityOperation?.cancel(); capacityOperation = nil; capacityQueryID = nil
+        } else if !updatesPaused, let snapshot = deferredDirectorySnapshot {
+            deferredDirectorySnapshot = nil
+            applyDirectorySnapshot(snapshot)
         }
     }
 
@@ -1502,6 +1640,8 @@ final class FilePaneViewController: NSViewController,
     }
 
     private func applyDirectorySnapshot(_ snapshot: DirectoryContents.Snapshot) {
+        guard !updatesPaused else { return }
+        guard presentationActive else { deferredDirectorySnapshot = snapshot; return }
         if renameEditor != nil {
             refreshAfterEditing = true
             return
@@ -1523,6 +1663,23 @@ final class FilePaneViewController: NSViewController,
         pendingSelection = nil
         pendingExpansion = []
         applyFilterAndSort(selecting: selection, expanding: expansion)
+        if let state = suspendedBrowsingState, state.url == currentDirectory {
+            suspendedBrowsingState = nil
+            func restoreScroll(_ scroll: NSScrollView, origin: NSPoint) {
+                let clip = scroll.contentView
+                let proposed = CGRect(origin: origin, size: clip.bounds.size)
+                clip.scroll(to: clip.constrainBoundsRect(proposed).origin)
+                scroll.reflectScrolledClipView(clip)
+            }
+            restoreScroll(scrollView, origin: state.listOrigin)
+            if let thumbnail = thumbnails, let origin = state.gridOrigin { restoreScroll(thumbnail, origin: origin) }
+        }
+        if let pending = pendingDirectoryMotion, pending.url == currentDirectory {
+            pendingDirectoryMotion = nil
+            if directoryError == nil, let browser = motionBrowser {
+                paneFluidMotion.animate(from: pending.context, direction: pending.direction, in: view, above: browser)
+            }
+        }
     }
 
     private func applyFilterAndSort(preserveSelection: Bool = true, selecting selection: [URL]? = nil, expanding expansion: [URL] = []) {
@@ -1539,6 +1696,7 @@ final class FilePaneViewController: NSViewController,
         if preserveSelection, selection == nil, expansion.isEmpty,
            visible.elementsEqual(rootNodes, by: { $0 === $1 }) {
             updateStatusBar()
+            settlePendingFileArrivals()
             return
         }
         let selected = selection ?? (preserveSelection ? selectedOutlineItems().map(\.url) : [])
@@ -1550,6 +1708,7 @@ final class FilePaneViewController: NSViewController,
         } : []
         rootNodes = visible
         outlineView.reloadData()
+        isRestoringOutlineExpansion = true
         for folder in expanded + expansion {
             if let node = (0..<outlineView.numberOfRows).lazy
                 .compactMap({ self.outlineView.item(atRow: $0) as? FileNode })
@@ -1557,28 +1716,13 @@ final class FilePaneViewController: NSViewController,
                 outlineView.expandItem(node)
             }
         }
+        isRestoringOutlineExpansion = false
         selectURLs(selected, scroll: selection != nil)
         if browsingMode == .thumbnails {
             thumbnails?.display(visible.map(\.item), selection: thumbnailSelection, scrollToSelection: selection != nil)
         }
         browsingSelectionChanged()
-        if !pendingArrivalHighlightURLs.isEmpty {
-            let targets = pendingArrivalHighlightURLs
-            pendingArrivalHighlightURLs.removeAll()
-            if browsingMode == .list {
-                var flashedAny = false
-                for row in 0..<outlineView.numberOfRows {
-                    guard let node = outlineView.item(atRow: row) as? FileNode,
-                          targets.contains(node.item.url.standardizedFileURL),
-                          let rowView = outlineView.rowView(atRow: row, makeIfNecessary: false) else { continue }
-                    FinderMotion.animateArrivalHighlight(on: rowView)
-                    flashedAny = true
-                }
-                if flashedAny {
-                    FinderHaptics.alignment()
-                }
-            }
-        }
+        settlePendingFileArrivals()
         if let renameURL = pendingRenameURL,
            let node = rootNodes.first(where: { $0.item.url.standardizedFileURL == renameURL }) {
             pendingRenameURL = nil
@@ -1586,6 +1730,40 @@ final class FilePaneViewController: NSViewController,
                 self?.renameItem(node.item)
             }
         }
+    }
+
+    /// Only transfer reports / successfully delivered file promises enqueue these URLs. Delay
+    /// feedback until the corresponding real row/cell exists in the directory snapshot.
+    private func settlePendingFileArrivals() {
+        guard !pendingArrivalHighlightURLs.isEmpty else { return }
+        guard CACurrentMediaTime() <= pendingArrivalDeadline else {
+            pendingArrivalHighlightURLs.removeAll()
+            return
+        }
+        let targets = pendingArrivalHighlightURLs
+        guard view.window?.isVisible == true, !view.isHiddenOrHasHiddenAncestor else { return }
+        view.layoutSubtreeIfNeeded()
+        var flashed = false
+        if browsingMode == .list {
+            let visibleRows = outlineView.rows(in: outlineView.visibleRect)
+            if visibleRows.location != NSNotFound {
+                let nameColumn = outlineView.tableColumns.firstIndex(where: { $0.identifier.rawValue == FileSortColumn.name.rawValue }) ?? 0
+                for row in visibleRows.location..<min(NSMaxRange(visibleRows), outlineView.numberOfRows) {
+                    guard let node = outlineView.item(atRow: row) as? FileNode else { continue }
+                    let url = node.item.url.standardizedFileURL
+                    guard targets.contains(url), let rowView = outlineView.rowView(atRow: row, makeIfNecessary: false) else { continue }
+                    let icon = (outlineView.view(atColumn: nameColumn, row: row, makeIfNecessary: false) as? NSTableCellView)?.imageView
+                    let iconRect = icon.map { $0.convert($0.bounds, to: rowView) }
+                    FileObjectMotion.settleArrival(on: rowView, url: url, iconRect: iconRect)
+                    pendingArrivalHighlightURLs.remove(url)
+                    flashed = true
+                }
+            }
+        } else if browsingMode == .thumbnails {
+            flashed = thumbnails?.settleArrivals(targets) ?? false
+            if flashed { pendingArrivalHighlightURLs.removeAll() }
+        }
+        if flashed { FinderHaptics.alignment() }
     }
 
     @objc private func chooseDirectory() {
@@ -1639,23 +1817,51 @@ final class FilePaneViewController: NSViewController,
             return
         }
         let selected = selectedFileItems()
-        let freeSpace = FileOperations.availableDiskSpaceString(for: currentDirectory)
+        let freeSpace = currentFreeSpaceText()
 
         var totalSelectedSize: Int64 = 0
         if selected.isEmpty {
-            statusLabel.stringValue = L("\(total) 个项目，\(freeSpace)", "\(total) items, \(freeSpace)")
+            statusLabel.stringValue = L("\(total) 个项目", "\(total) items") + (freeSpace.isEmpty ? "" : " · " + freeSpace)
         } else {
             totalSelectedSize = selected.compactMap { item in
                 item.fileSize ?? FolderSizeCalculator.shared.cachedSize(for: item.url, modifiedAt: item.modificationDate)
             }.reduce(0, +)
             let sizePart = totalSelectedSize > 0 ? " " + FileItem.formattedSize(totalSelectedSize) : ""
             statusLabel.stringValue = L(
-                "选择了 \(selected.count) 项\(sizePart) (共 \(total) 项)，\(freeSpace)",
-                "\(selected.count) selected\(sizePart) (of \(total)), \(freeSpace)"
-            )
+                "选择了 \(selected.count) 项\(sizePart) (共 \(total) 项)",
+                "\(selected.count) selected\(sizePart) (of \(total))"
+            ) + (freeSpace.isEmpty ? "" : " · " + freeSpace)
         }
         statusLabel.textColor = .secondaryLabelColor
         updateSelectionActionPill(selected: selected, selectedSize: totalSelectedSize)
+    }
+
+    /// Volume queries can block on remote drives. Selection changes reuse the last
+    /// snapshot; a bounded worker refreshes at most every 15 seconds per directory.
+    private func currentFreeSpaceText() -> String {
+        let url = currentDirectory
+        let now = ProcessInfo.processInfo.systemUptime
+        let cached = capacityCache.flatMap { $0.url == url ? $0 : nil }
+        if !updatesPaused, presentationActive, capacityQueryID == nil, cached.map({ now - $0.checkedAt >= 15 }) ?? true {
+            let id = UUID()
+            capacityQueryID = id
+            let operation = BlockOperation()
+            capacityOperation = operation
+            operation.addExecutionBlock { [weak self, weak operation] in
+                guard operation?.isCancelled == false else { return }
+                let info = VolumeCapacityInfo.read(for: url)
+                guard operation?.isCancelled == false else { return }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.capacityQueryID == id else { return }
+                    self.capacityQueryID = nil; self.capacityOperation = nil
+                    guard self.currentDirectory == url, !self.updatesPaused, self.presentationActive else { return }
+                    self.capacityCache = (url, info?.shortFreeText ?? "", ProcessInfo.processInfo.systemUptime)
+                    self.updateStatusBar()
+                }
+            }
+            Self.capacityQueue.addOperation(operation)
+        }
+        return cached?.text ?? ""
     }
 
     private func showStatusToast(_ message: String) {
@@ -1689,14 +1895,14 @@ final class FilePaneViewController: NSViewController,
         onActivate?(self)
         guard let prev = backHistory.popLast() else { return }
         forwardHistory.append(currentDirectory)
-        loadDirectory(prev, pushHistory: false)
+        loadDirectory(prev, pushHistory: false, motion: .backward)
     }
 
     @objc func goForward() {
         onActivate?(self)
         guard let next = forwardHistory.popLast() else { return }
         backHistory.append(currentDirectory)
-        loadDirectory(next, pushHistory: false)
+        loadDirectory(next, pushHistory: false, motion: .forward)
     }
 
     @objc func goUp() {
@@ -1813,10 +2019,10 @@ final class FilePaneViewController: NSViewController,
                 if keyCode == 124 {
                     if node.item.isNavigableFolder {
                         if !outlineView.isItemExpanded(node) {
-                            outlineView.expandItem(node, expandChildren: flags == .option)
+                            setOutlineExpanded(node, expanded: true, recursive: flags == .option)
                             return true
                         } else if flags == .option {
-                            outlineView.expandItem(node, expandChildren: true)
+                            setOutlineExpanded(node, expanded: true, recursive: true)
                             return true
                         } else if outlineView.numberOfChildren(ofItem: node) > 0, row + 1 < outlineView.numberOfRows {
                             outlineView.selectRowIndexes(IndexSet(integer: row + 1), byExtendingSelection: false)
@@ -1826,7 +2032,7 @@ final class FilePaneViewController: NSViewController,
                     }
                 } else {
                     if outlineView.isItemExpanded(node) {
-                        outlineView.collapseItem(node, collapseChildren: flags == .option)
+                        setOutlineExpanded(node, expanded: false, recursive: flags == .option)
                         return true
                     } else if let parent = outlineView.parent(forItem: node) {
                         let parentRow = outlineView.row(forItem: parent)
@@ -2007,10 +2213,12 @@ final class FilePaneViewController: NSViewController,
     }
 
     func setFocusZoomState(visible: Bool, maximized: Bool) {
-        focusZoomButton.isHidden = !visible
-        focusZoomWidthConstraint?.constant = visible ? 20 : 0
-        let symbol = maximized ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right"
         let tip = maximized ? L("恢复多分区布局", "Restore Multi-Pane Layout") : L("专注放大当前分区", "Focus Zoom Pane")
+        let width: CGFloat = visible ? 20 : 0
+        guard focusZoomButton.toolTip != tip || focusZoomButton.isHidden == visible || focusZoomWidthConstraint?.constant != width else { return }
+        focusZoomButton.isHidden = !visible
+        focusZoomWidthConstraint?.constant = width
+        let symbol = maximized ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right"
         focusZoomButton.image = NSImage(systemSymbolName: symbol, accessibilityDescription: tip)
         focusZoomButton.contentTintColor = maximized ? .controlAccentColor : .secondaryLabelColor
         focusZoomButton.toolTip = tip
@@ -2233,9 +2441,17 @@ final class FilePaneViewController: NSViewController,
         let currentPath = currentDirectory.path
         if path == currentPath {
             let displayedURLs = urls.map { currentDirectory.appendingPathComponent($0.lastPathComponent) }
-            pendingArrivalHighlightURLs = Set(displayedURLs.map(\.standardizedFileURL))
+            pendingArrivalDeadline = CACurrentMediaTime() + 2
+            pendingArrivalHighlightURLs.formUnion(displayedURLs.map(\.standardizedFileURL))
             reloadFilesFromDisk(selecting: displayedURLs)
         } else if path.hasPrefix(currentPath.hasSuffix("/") ? currentPath : currentPath + "/") {
+            // Dropping into a folder represented by a visible row/cell acknowledges the folder
+            // only after real destinations were reported; never show a leaf that is not in view.
+            let remaining = directory.standardizedFileURL.pathComponents.dropFirst(currentDirectory.pathComponents.count)
+            if let first = remaining.first {
+                pendingArrivalDeadline = CACurrentMediaTime() + 2
+                pendingArrivalHighlightURLs.insert(currentDirectory.appendingPathComponent(first).standardizedFileURL)
+            }
             reloadFilesFromDisk()
         }
     }
@@ -2736,18 +2952,64 @@ final class FilePaneViewController: NSViewController,
 
     // MARK: - NSOutlineViewDataSource
 
-    func outlineView(_ outlineView: NSOutlineView, numberOfChildrenOfItem item: Any?) -> Int {
-        guard let node = item as? FileNode else {
-            return rootNodes.count
+    private func readOutlineChildrenSynchronously(_ node: FileNode) {
+        do {
+            let items = try DirectoryReader.items(at: node.item.url).filter { showHiddenFiles || !$0.isHidden }
+            node.children = FileItem.sort(items, by: sortColumn, ascending: sortAscending, foldersFirst: true).map(FileNode.init(item:))
+            node.childrenError = nil
+        } catch {
+            node.children = []
+            node.childrenError = error
         }
-        if node.children == nil && node.item.isNavigableFolder {
-            do {
-                let items = try DirectoryReader.items(at: node.item.url).filter { showHiddenFiles || !$0.isHidden }
-                let children = FileItem.sort(items, by: sortColumn, ascending: sortAscending, foldersFirst: true)
-                node.children = children.map { FileNode(item: $0) }
-            } catch {
-                node.children = []
-                node.childrenError = error
+    }
+
+    /// Expanding one ordinary directory does not enumerate the filesystem on AppKit's
+    /// data-source thread. The rare explicit recursive expansion / restoring a selected
+    /// nested path keeps its deterministic synchronous semantics.
+    private func requestOutlineChildren(_ node: FileNode) {
+        guard node.children == nil, node.childrenLoadOperation == nil, node.item.isNavigableFolder else { return }
+        let id = UUID(), url = node.item.url, directory = currentDirectory
+        let hidden = showHiddenFiles, column = sortColumn, ascending = sortAscending
+        let operation = BlockOperation()
+        node.childrenLoadID = id
+        node.childrenLoadOperation = operation
+        operation.addExecutionBlock { [weak self, weak node, weak operation] in
+            guard operation?.isCancelled == false, node != nil else { return }
+            let result = Result { () -> [FileItem] in
+                let items = try DirectoryReader.items(at: url).filter { hidden || !$0.isHidden }
+                return FileItem.sort(items, by: column, ascending: ascending, foldersFirst: true)
+            }
+            guard operation?.isCancelled == false else { return }
+            DispatchQueue.main.async { [weak self, weak node] in
+                guard let self, let node, node.childrenLoadID == id else { return }
+                node.childrenLoadOperation = nil; node.childrenLoadID = nil
+                guard self.currentDirectory == directory, !self.updatesPaused,
+                      self.outlineView.row(forItem: node) >= 0 else { return }
+                guard self.showHiddenFiles == hidden, self.sortColumn == column, self.sortAscending == ascending else {
+                    if node.requestedExpanded { self.requestOutlineChildren(node) }
+                    return
+                }
+                switch result {
+                case .success(let items): node.children = items.map(FileNode.init(item:)); node.childrenError = nil
+                case .failure(let error): node.children = []; node.childrenError = error
+                }
+                guard node.requestedExpanded else { return }
+                self.outlineView.reloadItem(node, reloadChildren: true)
+                if !self.outlineView.isItemExpanded(node) { self.outlineView.expandItem(node) }
+                if let error = node.childrenError { self.showStatusToast(error.localizedDescription) }
+            }
+        }
+        Self.childReadQueue.addOperation(operation)
+    }
+
+    func outlineView(_ outlineView: NSOutlineView, numberOfChildrenOfItem item: Any?) -> Int {
+        guard let node = item as? FileNode else { return rootNodes.count }
+        if node.children == nil, node.item.isNavigableFolder {
+            if isRestoringOutlineExpansion {
+                node.childrenLoadOperation?.cancel(); node.childrenLoadOperation = nil; node.childrenLoadID = nil
+                readOutlineChildrenSynchronously(node)
+            } else if node.requestedExpanded || outlineView.isItemExpanded(node) {
+                requestOutlineChildren(node)
             }
         }
         return node.children?.count ?? 0
@@ -2783,6 +3045,7 @@ final class FilePaneViewController: NSViewController,
     func outlineView(_ outlineView: NSOutlineView, draggingSession session: NSDraggingSession, willBeginAt screenPoint: NSPoint, forItems draggedItems: [Any]) {
         let paths = draggedItems.compactMap { ($0 as? FileNode)?.item.url.standardizedFileURL.path }
         guard !paths.isEmpty else { return }
+        FileObjectMotion.configureDrag(session, count: paths.count)
         let legacyFilenamesType = NSPasteboard.PasteboardType("NSFilenamesPboardType")
         session.draggingPasteboard.addTypes([legacyFilenamesType, .string], owner: nil)
         session.draggingPasteboard.setPropertyList(paths, forType: legacyFilenamesType)
@@ -2805,7 +3068,7 @@ final class FilePaneViewController: NSViewController,
             self.springLoadWorkItem = nil
             self.springLoadTarget = nil
             if self.outlineView.row(forItem: node) >= 0, !self.outlineView.isItemExpanded(node) {
-                self.outlineView.expandItem(node)
+                self.setOutlineExpanded(node, expanded: true, recursive: false)
             }
         }
         springLoadWorkItem = work
@@ -2895,6 +3158,36 @@ final class FilePaneViewController: NSViewController,
 
     // MARK: - NSOutlineViewDelegate
 
+    private func setOutlineExpanded(_ node: FileNode, expanded: Bool, recursive: Bool) {
+        paneFluidMotion.cancel()
+        if recursive && expanded {
+            // Recursive expand is explicitly requested; preserve deep selection semantics.
+            let previous = isRestoringOutlineExpansion
+            isRestoringOutlineExpansion = true
+            outlineView.expandItem(node, expandChildren: true)
+            isRestoringOutlineExpansion = previous
+            return
+        }
+        if expanded {
+            node.requestedExpanded = true
+            requestOutlineChildren(node)
+        }
+        guard !FinderMotion.shouldReduceMotion, outlineView.window != nil else {
+            if expanded { outlineView.expandItem(node, expandChildren: recursive) }
+            else { outlineView.collapseItem(node, collapseChildren: recursive) }
+            return
+        }
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = FinderMotion.Duration.standard
+            context.timingFunction = FinderMotion.Timing.easeOutExpo
+            context.allowsImplicitAnimation = true
+            // AppKit animates row insertion/removal and neighboring row movement, retaining
+            // the native outline data source, row geometry, disclosure and keyboard behavior.
+            if expanded { outlineView.animator().expandItem(node, expandChildren: recursive) }
+            else { outlineView.animator().collapseItem(node, collapseChildren: recursive) }
+        }
+    }
+
     func outlineView(_ outlineView: NSOutlineView, rowViewForItem item: Any) -> NSTableRowView? {
         GlassListRowView()
     }
@@ -2903,9 +3196,38 @@ final class FilePaneViewController: NSViewController,
         if browsingMode == .list { browsingSelectionChanged() }
     }
 
+    func outlineViewItemWillExpand(_ notification: Notification) {
+        guard let node = notification.userInfo?["NSObject"] as? FileNode else { return }
+        node.requestedExpanded = true
+        if !isRestoringOutlineExpansion { requestOutlineChildren(node) }
+    }
+
+    func outlineViewItemWillCollapse(_ notification: Notification) {
+        guard let node = notification.userInfo?["NSObject"] as? FileNode else { return }
+        node.requestedExpanded = false
+        node.childrenLoadOperation?.cancel(); node.childrenLoadOperation = nil; node.childrenLoadID = nil
+    }
+
     func outlineViewItemDidExpand(_ notification: Notification) {
-        if let node = notification.userInfo?["NSObject"] as? FileNode, let error = node.childrenError {
-            showStatusToast(error.localizedDescription)
+        guard let node = notification.userInfo?["NSObject"] as? FileNode else { return }
+        if let error = node.childrenError { showStatusToast(error.localizedDescription) }
+        guard !isRestoringOutlineExpansion, !FinderMotion.shouldReduceMotion, outlineView.window != nil else { return }
+        let parentRow = outlineView.row(forItem: node)
+        guard parentRow >= 0 else { return }
+        // Native disclosure motion handles spatial layout. A tiny opacity-only reveal
+        // emphasizes newly exposed child rows; their actual hit rectangles never move here.
+        let limit = min(outlineView.numberOfRows, parentRow + 9)
+        guard parentRow + 1 < limit else { return }
+        for row in (parentRow + 1)..<limit {
+            guard let item = outlineView.item(atRow: row), outlineView.parent(forItem: item) as? FileNode === node,
+                  let rowView = outlineView.rowView(atRow: row, makeIfNecessary: false) else { continue }
+            rowView.wantsLayer = true
+            let reveal = CABasicAnimation(keyPath: "opacity")
+            reveal.fromValue = 0.55
+            reveal.toValue = 1.0
+            reveal.duration = FinderMotion.Duration.quick
+            reveal.timingFunction = FinderMotion.Timing.easeOut
+            rowView.layer?.add(reveal, forKey: "navigation.childReveal")
         }
     }
 

@@ -112,7 +112,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         setupUI()
         syncFromSettings()
         NotificationCenter.default.addObserver(
-            self, selector: #selector(syncAppearance), name: .appSettingsDidChange, object: nil
+            self, selector: #selector(settingsAppearanceDidChange(_:)), name: .appSettingsDidChange, object: nil
         )
         NotificationCenter.default.addObserver(
             self, selector: #selector(updateFinderRightClickStatus), name: FinderRightClickMenu.statusDidChange, object: nil
@@ -918,6 +918,13 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     }
 
     // MARK: - Actions
+
+    @objc private func settingsAppearanceDidChange(_ note: Notification) {
+        guard note.affectsSettings(.appearance) else { return }
+        if let index = AppAppearance.allCases.firstIndex(of: AppSettings.shared.appearance) {
+            appearancePopup.selectItem(at: index)
+        }
+    }
 
     @objc private func syncAppearance() {
         if let index = AppAppearance.allCases.firstIndex(of: AppSettings.shared.appearance) {

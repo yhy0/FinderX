@@ -645,6 +645,7 @@ struct QuickProcessEntry: Equatable {
     let memoryBytes: UInt64
     let executablePath: String?
     let bundleURL: URL?
+    var startIdentity: ProcessStartIdentity? = nil
 }
 
 enum QuickProcessScanner {
@@ -693,7 +694,8 @@ enum QuickProcessScanner {
                                 cpuPercent: cpu,
                                 memoryBytes: rssKB * 1024,
                                 executablePath: comm,
-                                bundleURL: appInfo?.bundleURL
+                                bundleURL: appInfo?.bundleURL,
+                                startIdentity: ProcessStartIdentity.read(pid: pid)
                             ))
                         }
                     }

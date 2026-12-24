@@ -46,7 +46,7 @@ enum MaintenanceTaskKind: String, CaseIterable, Identifiable, Sendable {
 
     var group: MaintenanceTaskGroup {
         switch self {
-        case .refreshQuickLookCache, .cleanOldSavedStates, .lintAndRepairCorruptPlists,
+        case .refreshQuickLookCache, .cleanOldSavedStates,
              .cleanQuarantineDatabase, .vacuumAppDatabases, .disableNetworkDSStore,
              .cleanHomeDSStore:
             return .userMaintenance
@@ -55,7 +55,7 @@ enum MaintenanceTaskKind: String, CaseIterable, Identifiable, Sendable {
              .cleanOldMacOSInstallers:
             return .systemAdminCleanup
         case .auditLocalAPFSSnapshots, .auditBrokenLaunchDaemons,
-             .auditOrphanDevServers, .auditLaunchAgents:
+             .auditOrphanDevServers, .auditLaunchAgents, .lintAndRepairCorruptPlists:
             return .readOnlyAudit
         }
     }
@@ -69,7 +69,7 @@ enum MaintenanceTaskKind: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .auditLocalAPFSSnapshots, .auditBrokenLaunchDaemons,
              .auditOrphanDevServers, .auditLaunchAgents,
-             .refreshQuickLookCache:
+             .lintAndRepairCorruptPlists:
             return false
         default:
             return true
@@ -102,7 +102,7 @@ enum MaintenanceTaskKind: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .refreshQuickLookCache: return L("刷新 QuickLook 缩略图缓存", "Refresh QuickLook Cache")
         case .cleanOldSavedStates: return L("清理 30 天+ 窗口恢复状态", "Clean 30d+ Saved App States")
-        case .lintAndRepairCorruptPlists: return L("检查并修复损坏的偏好设置 (plist)", "Check & Repair Corrupt Plists")
+        case .lintAndRepairCorruptPlists: return L("检查用户偏好设置 (plist)", "Audit User Preference Plists")
         case .cleanQuarantineDatabase: return L("清理下载隔离历史记录", "Clean Quarantine Events DB")
         case .vacuumAppDatabases: return L("压缩优化 Safari / Mail / Messages 数据库", "VACUUM Safari / Mail / Messages DBs")
         case .disableNetworkDSStore: return L("禁止网络共享盘生成 .DS_Store", "Disable .DS_Store on Network Drives")
@@ -127,7 +127,7 @@ enum MaintenanceTaskKind: String, CaseIterable, Identifiable, Sendable {
         case .cleanOldSavedStates:
             return L("将 ~/Library/Saved Application State 中超过 30 天未更新的窗口状态移入废纸篓", "Trashes Saved Application State folders untouched for >30 days")
         case .lintAndRepairCorruptPlists:
-            return L("使用 plutil 校验 ~/Library/Preferences/*.plist，将损坏的非系统配置移入废纸篓", "Runs plutil -lint on user preferences and trashes corrupt non-Apple plists")
+            return L("只读校验；仅双重确认损坏的非系统配置可逐项选择、复检并移入废纸篓（可恢复）", "Read-only audit; separately select, revalidate, and Trash confirmed corrupt non-Apple plists")
         case .cleanQuarantineDatabase:
             return L("永久清空系统下载历史隔离库（QuarantineEventsV2），释放记录并保护隐私", "Permanently clears LSQuarantineEvent history rows via sqlite3")
         case .vacuumAppDatabases:
@@ -160,10 +160,69 @@ enum MaintenanceTaskKind: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+struct MaintenanceProcessResult: Sendable {
+    enum Completion: Sendable, Equatable { case exited, timedOut, launchFailed, signalled }
+    let exitCode: Int32
+    let output: String
+    let completion: Completion
+    var succeeded: Bool { completion == .exited && exitCode == 0 }
+}
+
+/// Includes content-change metadata, not merely the path/inode. A replaced or edited
+/// preference must be audited again before it can become a repair candidate.
+struct MaintenanceFileStamp: Equatable, Sendable {
+    let device: Int64, inode: UInt64, size: Int64
+    let birthSeconds: Int, birthNanoseconds: Int
+    let modificationSeconds: Int, modificationNanoseconds: Int
+    let changeSeconds: Int, changeNanoseconds: Int
+    let owner: UInt32, mode: UInt16
+
+    init(_ st: stat) {
+        device = Int64(st.st_dev); inode = UInt64(st.st_ino); size = Int64(st.st_size)
+        birthSeconds = st.st_birthtimespec.tv_sec; birthNanoseconds = st.st_birthtimespec.tv_nsec
+        modificationSeconds = st.st_mtimespec.tv_sec; modificationNanoseconds = st.st_mtimespec.tv_nsec
+        changeSeconds = st.st_ctimespec.tv_sec; changeNanoseconds = st.st_ctimespec.tv_nsec
+        owner = st.st_uid; mode = st.st_mode
+    }
+    func sameIdentity(as other: Self) -> Bool {
+        device == other.device && inode == other.inode && birthSeconds == other.birthSeconds && birthNanoseconds == other.birthNanoseconds && owner == other.owner
+    }
+    // Rename legitimately changes ctime. All identity, birth, content and mode fields
+    // must still match after taking possession inside the private staging directory.
+    func matchesAfterRename(_ other: Self) -> Bool {
+        sameIdentity(as: other) && size == other.size && modificationSeconds == other.modificationSeconds
+            && modificationNanoseconds == other.modificationNanoseconds && mode == other.mode
+    }
+    static func read(_ url: URL, kind: mode_t) -> Self? {
+        var st = stat()
+        guard lstat(url.path, &st) == 0, (st.st_mode & S_IFMT) == kind else { return nil }
+        return Self(st)
+    }
+}
+
+struct PlistRepairCandidate: Identifiable, Sendable {
+    let url: URL
+    let root: URL
+    let rootStamp: MaintenanceFileStamp
+    let stamp: MaintenanceFileStamp
+    let reason: String
+    var id: String { url.path }
+}
+
 struct MaintenanceTaskResult: Sendable {
+    enum Outcome: Sendable, Equatable { case completed, partial, failed, skipped, audit }
     let task: MaintenanceTaskKind
     let success: Bool
     let message: String
+    let outcome: Outcome
+    let plistCandidates: [PlistRepairCandidate]
+
+    init(task: MaintenanceTaskKind, success: Bool, message: String, outcome: Outcome? = nil,
+         plistCandidates: [PlistRepairCandidate] = []) {
+        self.task = task; self.success = success; self.message = message
+        self.outcome = outcome ?? (success ? .completed : .failed)
+        self.plistCandidates = plistCandidates
+    }
 }
 
 enum SystemMaintenanceService {
@@ -190,20 +249,21 @@ enum SystemMaintenanceService {
         case .refreshQuickLookCache:
             let r1 = runProcess("/usr/bin/qlmanage", arguments: ["-r", "cache"])
             let r2 = runProcess("/usr/bin/qlmanage", arguments: ["-r"])
-            let ok = (r1.exitCode == 0 && r2.exitCode == 0)
+            let ok = (r1.succeeded && r2.succeeded)
             return MaintenanceTaskResult(
                 task: task,
                 success: ok,
                 message: ok
                     ? L("QuickLook 缩略图与生成器缓存已刷新", "QuickLook thumbnail & generator caches refreshed")
-                    : L("刷新失败：\(r1.output) \(r2.output)", "Failed: \(r1.output) \(r2.output)")
+                    : L("刷新未全部完成：\(r1.output) \(r2.output)", "Refresh incomplete: \(r1.output) \(r2.output)"),
+                outcome: ok ? .completed : (r1.succeeded || r2.succeeded) ? .partial : .failed
             )
 
         case .cleanOldSavedStates:
             return cleanOldSavedStatesSync(runningApps: runningApps)
 
         case .lintAndRepairCorruptPlists:
-            return lintAndRepairPlistsSync()
+            return auditPlists(in: preferencesRoot(), runner: { runProcess("/usr/bin/plutil", arguments: ["-lint", $0.path], timeoutSec: 5) })
 
         case .cleanQuarantineDatabase:
             return cleanQuarantineDBSync()
@@ -215,8 +275,8 @@ enum SystemMaintenanceService {
             let r = runProcess("/usr/bin/defaults", arguments: ["write", "com.apple.desktopservices", "DSDontWriteNetworkStores", "-bool", "true"])
             return MaintenanceTaskResult(
                 task: task,
-                success: r.exitCode == 0,
-                message: r.exitCode == 0
+                success: r.succeeded,
+                message: r.succeeded
                     ? L("已开启禁止网络盘生成 .DS_Store（重新连接网络盘或重启访达后生效）", "Disabled .DS_Store creation on network volumes")
                     : L("设置失败：\(r.output)", "Failed: \(r.output)")
             )
@@ -225,11 +285,14 @@ enum SystemMaintenanceService {
             return cleanHomeDSStoreSync()
 
         case .flushDNSCache:
-            if isVPNActive() {
+            guard let vpnActive = isVPNActive() else {
+                return .init(task: task, success: false, message: L("无法确认 VPN 状态，未刷新 DNS 缓存", "Couldn't establish VPN status; DNS cache not flushed"), outcome: .skipped)
+            }
+            if vpnActive {
                 return MaintenanceTaskResult(
                     task: task,
                     success: true,
-                    message: L("检测到活跃 VPN 连接，出于网络稳定性已自动跳过 DNS 缓存刷新", "Active VPN detected; skipped DNS cache flush for stability")
+                    message: L("检测到活跃 VPN 连接，出于网络稳定性已自动跳过 DNS 缓存刷新", "Active VPN detected; skipped DNS cache flush for stability"), outcome: .skipped
                 )
             }
             let cmd = "/usr/bin/dscacheutil -flushcache && /usr/bin/killall -HUP mDNSResponder"
@@ -244,9 +307,11 @@ enum SystemMaintenanceService {
 
         case .refreshIconAndFontCache:
             let cmd = """
-            rm -rf /Library/Caches/com.apple.iconservices.store
-            [ -x /usr/bin/atsutil ] && /usr/bin/atsutil databases -remove || true
-            /usr/bin/killall -HUP iconservicesagent 2>/dev/null || true
+            rc=0
+            /bin/rm -rf /Library/Caches/com.apple.iconservices.store || rc=1
+            if [ -x /usr/bin/atsutil ]; then /usr/bin/atsutil databases -remove || rc=1; fi
+            if /usr/bin/pgrep -x iconservicesagent >/dev/null; then /usr/bin/killall -HUP iconservicesagent || rc=1; fi
+            exit $rc
             """
             let r = runAdminShell(cmd)
             return MaintenanceTaskResult(
@@ -271,10 +336,10 @@ enum SystemMaintenanceService {
         case .cleanSystemCachesAndLogs:
             let cmd = """
             rc=0
-            [ -d /Library/Caches ] && find /Library/Caches -maxdepth 2 -type f \\( -name '*.cache' -o -name '*.log' \\) -mtime +7 -delete || rc=1
-            [ -d /Library/Logs/DiagnosticReports ] && find /Library/Logs/DiagnosticReports -type f -mtime +7 -delete || rc=1
-            [ -d /private/var/log ] && find /private/var/log -maxdepth 2 -type f -name '*.log*' -mtime +7 -delete || rc=1
-            [ -f /Library/Logs/adobegc.log ] && find /Library/Logs -maxdepth 1 -type f -name 'adobegc.log' -mtime +7 -delete || true
+            if [ -d /Library/Caches ]; then find /Library/Caches -maxdepth 2 -type f \\( -name '*.cache' -o -name '*.log' \\) -mtime +7 -delete || rc=1; fi
+            if [ -d /Library/Logs/DiagnosticReports ]; then find /Library/Logs/DiagnosticReports -type f -mtime +7 -delete || rc=1; fi
+            if [ -d /private/var/log ]; then find /private/var/log -maxdepth 2 -type f -name '*.log*' -mtime +7 -delete || rc=1; fi
+            if [ -f /Library/Logs/adobegc.log ]; then find /Library/Logs -maxdepth 1 -type f -name 'adobegc.log' -mtime +7 -delete || rc=1; fi
             exit $rc
             """
             let r = runAdminShell(cmd)
@@ -308,19 +373,19 @@ enum SystemMaintenanceService {
 
     // MARK: - Safety Guards (VPN, Network Volumes, Time Machine State)
 
-    private static func isVPNActive() -> Bool {
+    private static func isVPNActive() -> Bool? {
         let nc = runProcess("/usr/sbin/scutil", arguments: ["--nc", "list"], timeoutSec: 5)
-        if nc.exitCode == 0 && nc.output.contains("(Connected)") {
+        if nc.succeeded && nc.output.contains("(Connected)") {
             return true
         }
         let nwi = runProcess("/usr/sbin/scutil", arguments: ["--nwi"], timeoutSec: 5)
-        if nwi.exitCode == 0 {
+        if nwi.succeeded {
             let lower = nwi.output.lowercased()
             if lower.contains("utun") && (lower.contains("dns") || lower.contains("scoped")) {
                 return true
             }
         }
-        return false
+        return nc.succeeded && nwi.succeeded ? false : nil
     }
 
     private static func isLocalVolumePath(_ path: String) -> Bool {
@@ -329,19 +394,19 @@ enum SystemMaintenanceService {
         return (fs.f_flags & UInt32(MNT_LOCAL)) != 0
     }
 
-    private static func isTimeMachineRunning() -> Bool {
+    private static func isTimeMachineRunning() -> Bool? {
         let status = runProcess("/usr/bin/tmutil", arguments: ["status"], timeoutSec: 5)
-        if status.exitCode == 0 && status.output.contains("Running = 1") {
+        if status.succeeded && status.output.contains("Running = 1") {
             return true
         }
         let ps = runProcess("/bin/ps", arguments: ["-axo", "comm="], timeoutSec: 5)
-        if ps.exitCode == 0 {
+        if ps.succeeded {
             for line in ps.output.components(separatedBy: .newlines) {
                 let name = (line.trimmingCharacters(in: .whitespacesAndNewlines) as NSString).lastPathComponent
                 if name == "backupd" { return true }
             }
         }
-        return false
+        return status.succeeded && status.output.contains("Running = 0") && ps.succeeded ? false : nil
     }
 
     // MARK: - User-Space Implementations
@@ -352,61 +417,220 @@ enum SystemMaintenanceService {
         let root = "\(home)/Library/Saved Application State"
         let cutoffSec = Int(Date().timeIntervalSince1970) - 30 * 86400
         guard let children = try? fm.contentsOfDirectory(atPath: root) else {
-            return MaintenanceTaskResult(task: .cleanOldSavedStates, success: true, message: L("未发现超过 30 天的窗口状态", "No 30d+ saved states found"))
+            return MaintenanceTaskResult(task: .cleanOldSavedStates, success: false, message: L("无法读取窗口状态目录，未进行清理", "Couldn't read saved-state directory; nothing changed"))
         }
         var cleaned = 0
         var skipped = 0
+        var failed = 0
         for name in children where name.hasSuffix(".savedState") && !name.hasPrefix("com.apple.") {
             let fullPath = "\(root)/\(name)"
             var st = stat()
-            guard lstat(fullPath, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else { continue }
+            guard lstat(fullPath, &st) == 0 else { failed += 1; continue }
+            guard (st.st_mode & S_IFMT) == S_IFDIR else { continue }
             guard st.st_mtimespec.tv_sec < cutoffSec else { continue }
             let token = name.replacingOccurrences(of: ".savedState", with: "")
             if runningApps.matchingRunningAppDisplayName(forTokens: [token]) != nil {
                 skipped += 1
                 continue
             }
-            if (try? fm.trashItem(at: URL(fileURLWithPath: fullPath), resultingItemURL: nil)) != nil {
-                cleaned += 1
-            }
+            let url = URL(fileURLWithPath: fullPath)
+            guard MaintenanceFileStamp.read(url, kind: S_IFDIR) == MaintenanceFileStamp(st) else { skipped += 1; continue }
+            do { try fm.trashItem(at: url, resultingItemURL: nil); cleaned += 1 }
+            catch { failed += 1 }
         }
-        return MaintenanceTaskResult(
-            task: .cleanOldSavedStates,
-            success: true,
-            message: cleaned == 0
-                ? L("未发现需要清理的 30 天+ 窗口状态", "No 30d+ saved states needed cleanup")
-                : L("已将 \(cleaned) 个超过 30 天的窗口状态移入废纸篓\(skipped > 0 ? "（跳过 \(skipped) 个运行中应用）" : "")", "Moved \(cleaned) stale saved state(s) to Trash")
-        )
+        return MaintenanceTaskResult(task: .cleanOldSavedStates, success: failed == 0,
+            message: L("窗口状态：已移入废纸篓 \(cleaned)，跳过 \(skipped)，失败 \(failed)", "Saved states: moved \(cleaned) to Trash, skipped \(skipped), failed \(failed)"),
+            outcome: failed > 0 ? (cleaned > 0 ? .partial : .failed) : cleaned > 0 ? .completed : .skipped)
     }
 
-    private static func lintAndRepairPlistsSync() -> MaintenanceTaskResult {
-        let fm = FileManager()
-        let home = fm.homeDirectoryForCurrentUser.path
-        let prefsDir = "\(home)/Library/Preferences"
-        guard let children = try? fm.contentsOfDirectory(atPath: prefsDir) else {
-            return MaintenanceTaskResult(task: .lintAndRepairCorruptPlists, success: true, message: L("无法读取 Preferences 目录", "Couldn't read Preferences"))
-        }
-        var checked = 0
-        var repaired = 0
-        for name in children where name.hasSuffix(".plist") && !name.hasPrefix("com.apple.") && !name.hasPrefix(".") {
-            let fullPath = "\(prefsDir)/\(name)"
-            var st = stat()
-            guard lstat(fullPath, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { continue }
-            checked += 1
-            let res = runProcess("/usr/bin/plutil", arguments: ["-lint", fullPath], timeoutSec: 5)
-            if res.exitCode != 0 {
-                if (try? fm.trashItem(at: URL(fileURLWithPath: fullPath), resultingItemURL: nil)) != nil {
-                    repaired += 1
-                }
+    // MARK: - Preference audit (no mutation until separately selected and confirmed)
+
+    typealias PlistLintRunner = (URL) -> MaintenanceProcessResult
+    typealias ConfirmedPlistTrash = (URL, MaintenanceFileStamp, Data) throws -> Void
+    private static let maxPreferenceBytes = 16 * 1024 * 1024
+
+    private static func preferencesRoot() -> URL {
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Preferences", isDirectory: true).standardizedFileURL
+    }
+    private static func eligiblePreference(_ url: URL, root: URL) -> Bool {
+        let name = url.lastPathComponent.lowercased()
+        return url.deletingLastPathComponent().standardizedFileURL.path == root.standardizedFileURL.path
+            && name.hasSuffix(".plist") && !name.hasPrefix("com.apple.") && !name.hasPrefix(".")
+    }
+
+    /// Nonzero alone is NEVER evidence. Accept only a normal parser exit with a known
+    /// syntax/format diagnostic. Permission, timeout, launch failure and ambiguous output
+    /// remain inconclusive even if their exit status happens to be 1.
+    static func hasExplicitPlistParseError(_ result: MaintenanceProcessResult, path: String? = nil) -> Bool {
+        guard result.completion == .exited, result.exitCode == 1 else { return false }
+        // plutil prefixes diagnostics with the filename; a diagnostic-looking filename
+        // is not itself parser evidence.
+        let text = (path.map { result.output.replacingOccurrences(of: $0, with: "<file>") } ?? result.output).lowercased()
+        let blockers = ["permission denied", "operation not permitted", "access denied", "not authorized", "could not open", "cannot open", "couldn't open",
+                        "could not read", "cannot read", "couldn't read", "no such file", "not a regular file", "timed out", "timeout", "resource temporarily unavailable", "i/o error", "input/output error", "sandbox", "usage:", "unknown option", "invalid option", "file does not exist"]
+        guard !blockers.contains(where: { text.contains($0) }) else { return false }
+        let syntax = ["unexpected character", "unexpected end", "unexpected token", "unexpected eof", "encountered unknown tag", "unknown tag", "malformed xml", "malformed plist", "malformed property list", "invalid xml", "xml parser error", "xml parse error", "missing semicolon", "missing close tag", "missing closing", "mismatched tag", "invalid character", "invalid binary plist", "binary plist is corrupt", "invalid plist structure", "invalid property list format", "empty property list", "no xml content found"]
+        return syntax.contains(where: { text.contains($0) })
+    }
+
+    /// Read through a no-follow descriptor, bound memory and verify metadata before and
+    /// after the parser sees the bytes. IO failure or a raced edit is inconclusive.
+    private static func readStablePreference(_ url: URL, stamp: MaintenanceFileStamp) -> Data? {
+        guard stamp.size >= 0, stamp.size <= Int64(maxPreferenceBytes), stamp.owner == getuid() else { return nil }
+        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        guard fd >= 0 else { return nil }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? handle.close() }
+        var st = stat()
+        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, MaintenanceFileStamp(st) == stamp else { return nil }
+        var bytes = Data()
+        do {
+            while bytes.count <= maxPreferenceBytes {
+                guard let part = try handle.read(upToCount: min(65536, maxPreferenceBytes+1-bytes.count)), !part.isEmpty else { break }
+                bytes.append(part)
             }
+        } catch { return nil }
+        guard bytes.count <= maxPreferenceBytes, Int64(bytes.count) == stamp.size,
+              fstat(fd, &st) == 0, MaintenanceFileStamp(st) == stamp,
+              MaintenanceFileStamp.read(url, kind: S_IFREG) == stamp else { return nil }
+        return bytes
+    }
+
+    private static func independentlyRejected(_ bytes: Data) -> Bool {
+        do { _ = try PropertyListSerialization.propertyList(from: bytes, options: [], format: nil); return false }
+        catch { return true }
+    }
+
+    /// Dependency-injected tool runner and root for deterministic tests. This API does
+    /// not accept a mutation closure: a read-only audit cannot remove any preferences.
+    static func auditPlists(in inputRoot: URL, runner: PlistLintRunner) -> MaintenanceTaskResult {
+        let root = inputRoot.standardizedFileURL
+        guard let rootStamp = MaintenanceFileStamp.read(root, kind: S_IFDIR),
+              let paths = try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else {
+            return .init(task: .lintAndRepairCorruptPlists, success: false,
+                         message: L("无法读取 Preferences 目录，未检查或修改任何文件", "Couldn't read Preferences; no files checked or changed"))
         }
-        return MaintenanceTaskResult(
-            task: .lintAndRepairCorruptPlists,
-            success: true,
-            message: repaired == 0
-                ? L("已检查 \(checked) 个用户偏好设置，全部完好无损", "Checked \(checked) user plists — all valid")
-                : L("已检查 \(checked) 个偏好设置，将 \(repaired) 个损坏的 plist 移入废纸篓", "Checked \(checked) plists, moved \(repaired) corrupt file(s) to Trash")
-        )
+        var valid = 0, unknown = 0
+        var unknownNames: [String] = []
+        var candidates: [PlistRepairCandidate] = []
+        func inconclusive(_ url: URL) {
+            unknown += 1
+            if unknownNames.count < 12 { unknownNames.append(url.lastPathComponent) }
+        }
+        for url in paths.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) where eligiblePreference(url, root: root) {
+            guard let liveRoot = MaintenanceFileStamp.read(root, kind: S_IFDIR), rootStamp.sameIdentity(as: liveRoot),
+                  let stamp = MaintenanceFileStamp.read(url, kind: S_IFREG),
+                  let bytes = readStablePreference(url, stamp: stamp) else { inconclusive(url); continue }
+            let lint = runner(url)
+            guard MaintenanceFileStamp.read(url, kind: S_IFREG) == stamp,
+                  let afterRoot = MaintenanceFileStamp.read(root, kind: S_IFDIR), rootStamp.sameIdentity(as: afterRoot) else { inconclusive(url); continue }
+            let rejected = independentlyRejected(bytes)
+            if lint.succeeded && !rejected { valid += 1 }
+            else if hasExplicitPlistParseError(lint, path: url.path) && rejected {
+                candidates.append(.init(url: url, root: root, rootStamp: rootStamp, stamp: stamp,
+                                        reason: L("plutil 与系统 plist 解析器均拒绝该文件", "Both plutil and the system property-list parser rejected this file")))
+            } else { inconclusive(url) }
+        }
+        let summary = L("只读检查：有效 \(valid)，明确损坏候选 \(candidates.count)，无法确认 \(unknown)。未修改任何文件。",
+                        "Read-only audit: \(valid) valid, \(candidates.count) confirmed corrupt candidate(s), \(unknown) inconclusive. No files changed.")
+        let extra = unknownNames.isEmpty ? "" : "\n" + L("无法确认（不会移除）：", "Inconclusive (never removed): ") + unknownNames.joined(separator: ", ")
+        return .init(task: .lintAndRepairCorruptPlists, success: unknown == 0,
+                     message: summary + extra, outcome: unknown == 0 ? .audit : .partial, plistCandidates: candidates)
+    }
+
+    /// A second, explicit intent is required. Callers must supply selected candidates
+    /// from a prior audit, never a string path or an unverified nonzero process result.
+    static func repairConfirmedPlists(
+        _ approved: [PlistRepairCandidate], in inputRoot: URL, runner: PlistLintRunner,
+        isRunningApp: (URL) -> Bool = { _ in false }, trash: ConfirmedPlistTrash,
+        explicitlyConfirmed: Bool
+    ) -> MaintenanceTaskResult {
+        guard explicitlyConfirmed, !approved.isEmpty else {
+            return .init(task: .lintAndRepairCorruptPlists, success: true, message: L("未确认任何项目，未修改文件", "No items confirmed; no files changed"), outcome: .skipped)
+        }
+        let root = inputRoot.standardizedFileURL
+        var moved = 0
+        var refused: [String] = [], failures: [String] = []
+        var seen = Set<String>()
+        for item in approved where seen.insert(item.id).inserted {
+            guard item.root.path == root.path, eligiblePreference(item.url, root: root),
+                  let liveRoot = MaintenanceFileStamp.read(root, kind: S_IFDIR), item.rootStamp.sameIdentity(as: liveRoot),
+                  MaintenanceFileStamp.read(item.url, kind: S_IFREG) == item.stamp,
+                  !isRunningApp(item.url), let bytes = readStablePreference(item.url, stamp: item.stamp), independentlyRejected(bytes),
+                  hasExplicitPlistParseError(runner(item.url), path: item.url.path),
+                  MaintenanceFileStamp.read(item.url, kind: S_IFREG) == item.stamp,
+                  let afterRoot = MaintenanceFileStamp.read(root, kind: S_IFDIR), item.rootStamp.sameIdentity(as: afterRoot),
+                  !isRunningApp(item.url) else { refused.append(item.url.lastPathComponent); continue }
+            do { try trash(item.url, item.stamp, bytes); moved += 1 }
+            catch { failures.append("\(item.url.lastPathComponent): \(error.localizedDescription)") }
+        }
+        let summary = L("已将 \(moved) 个选定且复检通过的偏好文件移入废纸篓（可恢复）。跳过 \(refused.count)，失败 \(failures.count)。",
+                        "Moved \(moved) selected revalidated preference file(s) to Trash (recoverable). Skipped \(refused.count), failed \(failures.count).")
+        let details = (refused.isEmpty ? "" : "\n" + L("文件变化、运行中或复检未通过：", "Changed, running or revalidation failed: ") + refused.prefix(12).joined(separator: ", "))
+            + (failures.isEmpty ? "" : "\n" + L("无法移入废纸篓：", "Couldn't move to Trash: ") + failures.prefix(12).joined(separator: ", "))
+        let complete = refused.isEmpty && failures.isEmpty
+        return .init(task: .lintAndRepairCorruptPlists, success: complete, message: summary + details,
+                     outcome: complete ? .completed : moved > 0 ? .partial : .failed)
+    }
+
+    /// Take possession with an exclusive same-volume rename into a private sibling. Verify
+    /// the actual moved inode and content metadata before publication. If publication
+    /// fails, restore exclusively; an unexpected replacement is never overwritten.
+    /// The injected publisher can be tested using a temporary directory, never real Trash.
+    static func stageConfirmedPreference(_ url: URL, stamp: MaintenanceFileStamp, expectedBytes: Data? = nil, publish: (URL) throws -> Void) throws {
+        let parent = url.deletingLastPathComponent()
+        let stage = parent.appendingPathComponent(".finderx-plist-review-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: stage, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { _ = rmdir(stage.path) } // Only remove an empty directory; never recursively delete recovery data.
+        guard let stageStamp = MaintenanceFileStamp.read(stage, kind: S_IFDIR), stageStamp.device == stamp.device,
+              stageStamp.owner == getuid(), (stageStamp.mode & 0o077) == 0 else {
+            throw NSError(domain: "FinderX.PreferenceRepair", code: 1, userInfo: [NSLocalizedDescriptionKey: L("无法创建安全的同卷暂存区", "Couldn't create private same-volume staging area")])
+        }
+        let moving = stage.appendingPathComponent(url.lastPathComponent)
+        try renameExclusive(url, to: moving)
+        func restoreOrReport(_ error: Error) throws -> Never {
+            do { try renameExclusive(moving, to: url) }
+            catch {
+                throw NSError(domain: "FinderX.PreferenceRepair", code: 2, userInfo: [NSLocalizedDescriptionKey:
+                    L("未确认操作完成，无法原位恢复；请检查废纸篓或手动恢复暂存文件：\(moving.path)", "Operation unconfirmed and original path couldn't be restored; check Trash or recover staged file: \(moving.path)")])
+            }
+            throw error
+        }
+        guard let movedStamp = MaintenanceFileStamp.read(moving, kind: S_IFREG), stamp.matchesAfterRename(movedStamp) else {
+            try restoreOrReport(NSError(domain: "FinderX.PreferenceRepair", code: 3, userInfo: [NSLocalizedDescriptionKey: L("文件在最终移动时发生变化，已恢复原位", "File changed during the final move; restored in place")]))
+        }
+        if let expectedBytes, readStablePreference(moving, stamp: movedStamp) != expectedBytes {
+            try restoreOrReport(NSError(domain: "FinderX.PreferenceRepair", code: 6, userInfo: [NSLocalizedDescriptionKey: L("暂存文件内容与复检不一致，已恢复原位", "Staged bytes differ from revalidation; restored in place")]))
+        }
+        do { try publish(moving) }
+        catch { try restoreOrReport(error) }
+        // A publisher that leaves the source in place cannot be counted as success.
+        var existing = stat()
+        if lstat(moving.path, &existing) == 0 {
+            try restoreOrReport(NSError(domain: "FinderX.PreferenceRepair", code: 4, userInfo: [NSLocalizedDescriptionKey: L("无法确认文件已移入废纸篓", "Couldn't verify the file left staging")]))
+        }
+        guard errno == ENOENT else {
+            throw NSError(domain: "FinderX.PreferenceRepair", code: 5, userInfo: [NSLocalizedDescriptionKey: L("无法确认暂存文件状态，请检查废纸篓与暂存区", "Couldn't verify staging state; check Trash and staging area")])
+        }
+    }
+
+    static func repairSelectedPreferences(
+        _ confirmed: [PlistRepairCandidate], explicitlyConfirmed: Bool,
+        completion: @escaping @MainActor (MaintenanceTaskResult) -> Void
+    ) {
+        queue.async {
+            let result = repairConfirmedPlists(confirmed, in: preferencesRoot(), runner: { runProcess("/usr/bin/plutil", arguments: ["-lint", $0.path], timeoutSec: 5) },
+                isRunningApp: { url in
+                    let token = url.deletingPathExtension().lastPathComponent
+                    return JunkCleanupScanner.RunningAppSnapshot.capture().matchingRunningAppDisplayName(forTokens: [token]) != nil
+                }, trash: { url, stamp, bytes in
+                    try stageConfirmedPreference(url, stamp: stamp, expectedBytes: bytes) { staged in
+                        var resulting: NSURL?
+                        try FileManager.default.trashItem(at: staged, resultingItemURL: &resulting)
+                    }
+                }, explicitlyConfirmed: explicitlyConfirmed)
+            DispatchQueue.main.async { completion(result) }
+        }
     }
 
     private static func cleanQuarantineDBSync() -> MaintenanceTaskResult {
@@ -415,14 +639,19 @@ enum SystemMaintenanceService {
         guard FileManager.default.fileExists(atPath: dbPath) else {
             return MaintenanceTaskResult(task: .cleanQuarantineDatabase, success: true, message: L("未发现隔离记录数据库", "Quarantine database not found"))
         }
-        let r = runProcess("/usr/bin/sqlite3", arguments: [dbPath, "DELETE FROM LSQuarantineEvent; VACUUM;"])
-        return MaintenanceTaskResult(
-            task: .cleanQuarantineDatabase,
-            success: r.exitCode == 0,
-            message: r.exitCode == 0
-                ? L("下载隔离历史记录已清空并压缩", "Quarantine history cleared and vacuumed")
-                : L("清理失败：\(r.output)", "Failed: \(r.output)")
-        )
+        let url = URL(fileURLWithPath: dbPath)
+        guard MaintenanceFileStamp.read(url, kind: S_IFREG) != nil else {
+            return .init(task: .cleanQuarantineDatabase, success: false, message: L("隔离库异常或不可读取，未修改", "Quarantine database invalid or unreadable; not changed"))
+        }
+        let deletion = runProcess("/usr/bin/sqlite3", arguments: ["-batch", "-bail", dbPath, "BEGIN IMMEDIATE; DELETE FROM LSQuarantineEvent; COMMIT;"])
+        guard deletion.succeeded else {
+            return .init(task: .cleanQuarantineDatabase, success: false, message: L("隔离历史清理未确认完成：\(deletion.output)", "Quarantine deletion not confirmed: \(deletion.output)"))
+        }
+        let vacuum = runProcess("/usr/bin/sqlite3", arguments: ["-batch", "-bail", dbPath, "VACUUM;"])
+        return .init(task: .cleanQuarantineDatabase, success: vacuum.succeeded,
+                     message: vacuum.succeeded ? L("下载隔离历史记录已清空并压缩", "Quarantine history cleared and vacuumed")
+                         : L("历史记录已经清空，但压缩未完成：\(vacuum.output)", "History cleared, but VACUUM did not complete: \(vacuum.output)"),
+                     outcome: vacuum.succeeded ? .completed : .partial)
     }
 
     private static func vacuumAppDatabasesSync(runningApps: JunkCleanupScanner.RunningAppSnapshot) -> MaintenanceTaskResult {
@@ -462,23 +691,32 @@ enum SystemMaintenanceService {
                 continue
             }
             // Check freelist_count first; skip if already compact
-            let fl = runProcess("/usr/bin/sqlite3", arguments: [t.dbPath, "PRAGMA freelist_count;"], timeoutSec: 10)
-            guard fl.exitCode == 0 else {
+            let fl = runProcess("/usr/bin/sqlite3", arguments: ["-readonly", "-batch", "-bail", t.dbPath, "PRAGMA freelist_count;"], timeoutSec: 10)
+            guard fl.succeeded else {
                 failed.append("\(t.appLabel): \(fl.output)")
                 continue
             }
-            if let freePages = Int(fl.output.trimmingCharacters(in: .whitespacesAndNewlines)), freePages == 0 {
+            guard let freePages = Int(fl.output.trimmingCharacters(in: .whitespacesAndNewlines)), freePages >= 0 else {
+                failed.append("\(t.appLabel): \(L("无法确认空闲页数", "unknown free page count"))")
+                continue
+            }
+            if freePages == 0 {
                 skipped.append("\(t.appLabel)(\(L("无需压缩", "already compact")))")
                 continue
             }
             // Integrity quick_check before VACUUM
-            let qc = runProcess("/usr/bin/sqlite3", arguments: [t.dbPath, "PRAGMA quick_check;"], timeoutSec: 15)
-            guard qc.exitCode == 0 && qc.output.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "ok" else {
+            let qc = runProcess("/usr/bin/sqlite3", arguments: ["-readonly", "-batch", "-bail", t.dbPath, "PRAGMA quick_check;"], timeoutSec: 15)
+            guard qc.succeeded && qc.output.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "ok" else {
                 failed.append("\(t.appLabel): \(L("完整性校验未通过，已跳过", "integrity check failed"))")
                 continue
             }
-            let r = runProcess("/usr/bin/sqlite3", arguments: [t.dbPath, "VACUUM;"], timeoutSec: 45)
-            if r.exitCode == 0 {
+            guard MaintenanceFileStamp.read(URL(fileURLWithPath: t.dbPath), kind: S_IFREG) == MaintenanceFileStamp(st),
+                  JunkCleanupScanner.RunningAppSnapshot.capture().matchingRunningAppDisplayName(forTokens: t.guards) == nil else {
+                skipped.append("\(t.appLabel)(\(L("已变化或应用重新启动", "changed or app relaunched")))")
+                continue
+            }
+            let r = runProcess("/usr/bin/sqlite3", arguments: ["-batch", "-bail", t.dbPath, "VACUUM;"], timeoutSec: 45)
+            if r.succeeded {
                 vacuumed.append(t.appLabel)
             } else {
                 failed.append("\(t.appLabel): \(r.output)")
@@ -498,19 +736,28 @@ enum SystemMaintenanceService {
         let msg = parts.isEmpty
             ? L("未发现可优化的本地数据库", "No eligible app databases found")
             : parts.joined(separator: " · ")
-        return MaintenanceTaskResult(task: .vacuumAppDatabases, success: failed.isEmpty, message: msg)
+        return MaintenanceTaskResult(task: .vacuumAppDatabases, success: failed.isEmpty, message: msg,
+                                     outcome: failed.isEmpty ? (vacuumed.isEmpty ? .skipped : .completed) : (vacuumed.isEmpty ? .failed : .partial))
     }
 
     private static func cleanHomeDSStoreSync() -> MaintenanceTaskResult {
         let fm = FileManager()
         let home = fm.homeDirectoryForCurrentUser.path
         var stack: [(path: String, depth: Int)] = [(home, 0)]
-        var trashed = 0
+        var trashed = 0, failed = 0
+        var rootStatus = stat()
+        guard lstat(home, &rootStatus) == 0, (rootStatus.st_mode & S_IFMT) == S_IFDIR else {
+            return .init(task: .cleanHomeDSStore, success: false, message: L("无法读取主目录，未清理", "Couldn't read Home; nothing changed"))
+        }
         let maxDepth = 5
         while !stack.isEmpty {
             let (dir, depth) = stack.removeLast()
-            guard let dirPtr = opendir(dir) else { continue }
+            var before = stat()
+            guard lstat(dir, &before) == 0, (before.st_mode & S_IFMT) == S_IFDIR, before.st_dev == rootStatus.st_dev else { failed += 1; continue }
+            guard let dirPtr = opendir(dir) else { failed += 1; continue }
             let fd = dirfd(dirPtr)
+            var after = stat()
+            guard fstat(fd, &after) == 0, MaintenanceFileStamp(before).sameIdentity(as: MaintenanceFileStamp(after)) else { closedir(dirPtr); failed += 1; continue }
             while let ent = readdir(dirPtr) {
                 let name = withUnsafePointer(to: &ent.pointee.d_name) { ptr in
                     ptr.withMemoryRebound(to: CChar.self, capacity: Int(ent.pointee.d_namlen) + 1) { String(cString: $0) }
@@ -518,13 +765,15 @@ enum SystemMaintenanceService {
                 if name == "." || name == ".." { continue }
                 let fullPath = "\(dir)/\(name)"
                 var st = stat()
-                guard fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW) == 0 else { continue }
+                guard fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW) == 0 else { failed += 1; continue }
+                guard st.st_dev == rootStatus.st_dev else { continue }
                 let modeType = st.st_mode & S_IFMT
                 if modeType == S_IFLNK { continue }
                 if name == ".DS_Store" && modeType == S_IFREG {
-                    if (try? fm.trashItem(at: URL(fileURLWithPath: fullPath), resultingItemURL: nil)) != nil {
-                        trashed += 1
-                    }
+                    let url = URL(fileURLWithPath: fullPath)
+                    guard MaintenanceFileStamp.read(url, kind: S_IFREG) == MaintenanceFileStamp(st) else { failed += 1; continue }
+                    do { try fm.trashItem(at: url, resultingItemURL: nil); trashed += 1 }
+                    catch { failed += 1 }
                 } else if modeType == S_IFDIR && depth < maxDepth {
                     if name == "Library" || name == ".Trash" || name == ".git" || name.hasPrefix(".") { continue }
                     let lower = fullPath.lowercased()
@@ -536,17 +785,19 @@ enum SystemMaintenanceService {
         }
         return MaintenanceTaskResult(
             task: .cleanHomeDSStore,
-            success: true,
-            message: trashed == 0
-                ? L("未发现需要清理的 .DS_Store 文件", "No .DS_Store files found")
-                : L("已将 \(trashed) 个 .DS_Store 元数据文件移入废纸篓", "Moved \(trashed) .DS_Store file(s) to Trash")
+            success: failed == 0,
+            message: L(".DS_Store：已移入废纸篓 \(trashed)，无法读取或处理 \(failed)", ".DS_Store: moved \(trashed) to Trash; \(failed) unreadable or failed"),
+            outcome: failed == 0 ? (trashed > 0 ? .completed : .skipped) : (trashed > 0 ? .partial : .failed)
         )
     }
 
     // MARK: - Admin-Privileged Implementations
 
     private static func cleanTimeMachineFailedBackupsSync() -> MaintenanceTaskResult {
-        if isTimeMachineRunning() {
+        guard let timeMachineRunning = isTimeMachineRunning() else {
+            return .init(task: .cleanTimeMachineFailedBackups, success: false, message: L("无法确认时间机器处于空闲状态，未清理备份", "Couldn't establish Time Machine is idle; backups not changed"), outcome: .skipped)
+        }
+        if timeMachineRunning {
             return MaintenanceTaskResult(
                 task: .cleanTimeMachineFailedBackups,
                 success: false,
@@ -622,13 +873,14 @@ enum SystemMaintenanceService {
             }
 
             // Verify Apple code signature
-            let sig = runProcess("/usr/bin/codesign", arguments: ["-dv", fullPath], timeoutSec: 10)
-            guard sig.exitCode == 0 && sig.output.contains("Authority=Software Signing") && sig.output.contains("Apple") else {
+            let sig = runProcess("/usr/bin/codesign", arguments: ["--verify", "--strict", "-R=anchor apple", fullPath], timeoutSec: 30)
+            guard sig.succeeded else {
                 continue
             }
 
             // Exclude installers matching the currently running macOS major version (recovery safety)
-            if let installerMajor = readMacOSInstallerMajorVersion(at: fullPath), installerMajor == currentMajor {
+            guard let installerMajor = readMacOSInstallerMajorVersion(at: fullPath) else { continue }
+            if installerMajor == currentMajor {
                 skippedCurrent += 1
                 continue
             }
@@ -683,7 +935,7 @@ enum SystemMaintenanceService {
             )
         }
         let res = runProcess("/usr/bin/tmutil", arguments: ["listlocalsnapshots", "/"], timeoutSec: 10)
-        guard res.exitCode == 0 else {
+        guard res.succeeded else {
             return MaintenanceTaskResult(task: .auditLocalAPFSSnapshots, success: false, message: L("无法查询本地快照：\(res.output)", "Couldn't list local snapshots: \(res.output)"))
         }
         let snapshots = res.output.components(separatedBy: .newlines)
@@ -742,7 +994,7 @@ enum SystemMaintenanceService {
 
     private static func auditOrphanDevServersSync() -> MaintenanceTaskResult {
         let res = runProcess("/bin/ps", arguments: ["-axo", "pid=,ppid=,command="])
-        guard res.exitCode == 0 else {
+        guard res.succeeded else {
             return MaintenanceTaskResult(task: .auditOrphanDevServers, success: false, message: L("无法读取进程列表", "Couldn't inspect processes"))
         }
         let devKeywords = ["vite", "next-server", "webpack", "uvicorn", "gunicorn", "flask", "rails server", "ts-node", "nodemon"]
@@ -822,7 +1074,7 @@ enum SystemMaintenanceService {
         }
     }
 
-    private static func runProcess(_ executable: String, arguments: [String], timeoutSec: Int? = 30) -> (exitCode: Int32, output: String) {
+    private static func runProcess(_ executable: String, arguments: [String], timeoutSec: Int? = 30) -> MaintenanceProcessResult {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: executable)
         proc.arguments = arguments
@@ -842,16 +1094,21 @@ enum SystemMaintenanceService {
             }
             if let timeoutSec {
                 if group.wait(timeout: .now() + .seconds(timeoutSec)) == .timedOut {
-                    proc.terminate()
-                    return (-1, L("执行超时", "Timed out"))
+                    if proc.isRunning { proc.terminate() }
+                    // Do not treat a timeout as a completed parser or successful mutation.
+                    // Allow normal termination first; if a direct child ignores SIGTERM, stop it.
+                    if group.wait(timeout: .now() + .seconds(1)) == .timedOut, proc.isRunning {
+                        Darwin.kill(proc.processIdentifier, SIGKILL)
+                    }
+                    return .init(exitCode: -1, output: L("执行超时（可能存在已执行的部分步骤）", "Timed out; partial work may have occurred"), completion: .timedOut)
                 }
             } else {
                 group.wait()
             }
             let text = String(data: box.get(), encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            return (proc.terminationStatus, text)
+            return .init(exitCode: proc.terminationStatus, output: text, completion: proc.terminationReason == .exit ? .exited : .signalled)
         } catch {
-            return (-1, error.localizedDescription)
+            return .init(exitCode: -1, output: error.localizedDescription, completion: .launchFailed)
         }
     }
 
@@ -862,13 +1119,13 @@ enum SystemMaintenanceService {
         let script = "do shell script \"\(escaped)\" with administrator privileges"
         // Do not impose an artificial kill timer while waiting for interactive password input.
         let r = runProcess("/usr/bin/osascript", arguments: ["-e", script], timeoutSec: nil)
-        if r.exitCode == 0 {
+        if r.succeeded {
             return (true, r.output)
         }
         if r.output.localizedCaseInsensitiveContains("User canceled") || r.output.contains("-128") {
             return (false, L("已取消管理员授权", "Administrator authorization cancelled"))
         }
-        return (false, r.output.isEmpty ? L("管理员命令执行失败", "Admin command failed") : r.output)
+        return (false, L("管理员命令未确认全部完成，部分步骤可能已执行。", "Admin command incomplete; some steps may already have run.") + (r.output.isEmpty ? "" : "\n" + r.output))
     }
 
     private static func shellQuote(_ path: String) -> String {

@@ -23,6 +23,8 @@ final class LLMQuotaService {
     private var subscribers: [UUID: (LLMQuotaBundle) -> Void] = [:]
     private var refreshTimer: Timer?
     private var isRefreshing = false
+    private var refreshTask: Task<Void, Never>?
+    private var refreshGeneration: UInt64 = 0
     private(set) var latestBundle = LLMQuotaBundle(providers: [], updatedAt: .distantPast, isRefreshing: false)
 
     private let adapters: [any LLMQuotaAdapter] = [
@@ -46,6 +48,7 @@ final class LLMQuotaService {
 
     func unsubscribe(_ id: UUID) {
         subscribers.removeValue(forKey: id)
+        if subscribers.isEmpty { stop() }
     }
 
     /// Strict on-demand policy: never run background log-scanning timers at app launch or idle.
@@ -58,10 +61,20 @@ final class LLMQuotaService {
     func stop() {
         refreshTimer?.invalidate()
         refreshTimer = nil
+        refreshGeneration &+= 1
+        refreshTask?.cancel()
+        refreshTask = nil
+        if isRefreshing {
+            isRefreshing = false
+            latestBundle = LLMQuotaBundle(providers: latestBundle.providers, updatedAt: latestBundle.updatedAt, isRefreshing: false)
+            publish()
+        }
     }
 
     func refreshNow() {
         guard !isRefreshing else { return }
+        refreshGeneration &+= 1
+        let generation = refreshGeneration
         isRefreshing = true
         latestBundle = LLMQuotaBundle(
             providers: latestBundle.providers,
@@ -71,26 +84,35 @@ final class LLMQuotaService {
         publish()
 
         let currentAdapters = adapters
-        Task.detached(priority: .utility) {
+        refreshTask = Task.detached(priority: .utility) {
             var results: [LLMProviderQuotaSnapshot] = []
             results.reserveCapacity(currentAdapters.count)
             await withTaskGroup(of: (Int, LLMProviderQuotaSnapshot).self) { group in
-                for (index, adapter) in currentAdapters.enumerated() {
-                    group.addTask {
-                        let snap = await adapter.fetchSnapshot()
-                        return (index, snap)
-                    }
+                // Bound simultaneous provider scans and network/parsing work.
+                var next = 0
+                for index in 0..<min(2, currentAdapters.count) {
+                    let adapter = currentAdapters[index]
+                    group.addTask { (index, await adapter.fetchSnapshot()) }
+                    next += 1
                 }
                 var indexed: [(Int, LLMProviderQuotaSnapshot)] = []
                 for await pair in group {
+                    guard !Task.isCancelled else { group.cancelAll(); continue }
                     indexed.append(pair)
+                    if next < currentAdapters.count {
+                        let index = next, adapter = currentAdapters[next]
+                        next += 1
+                        group.addTask { (index, await adapter.fetchSnapshot()) }
+                    }
                 }
                 results = indexed.sorted { $0.0 < $1.0 }.map(\.1)
             }
 
+            guard !Task.isCancelled else { return }
             let finalResults = results
             await MainActor.run { [weak self] in
-                guard let self else { return }
+                guard let self, self.refreshGeneration == generation else { return }
+                self.refreshTask = nil
                 self.isRefreshing = false
                 self.latestBundle = LLMQuotaBundle(
                     providers: finalResults,
@@ -172,6 +194,7 @@ private struct ClaudeQuotaAdapter: LLMQuotaAdapter {
 
         let jsonlFiles = collectRecentJSONLFiles(in: projectsDir, modifiedAfter: sevenDaysAgo)
         for fileURL in jsonlFiles {
+            if Task.isCancelled { break }
             parseClaudeJSONL(
                 url: fileURL,
                 fiveHoursAgo: fiveHoursAgo,
@@ -288,7 +311,7 @@ private struct ClaudeQuotaAdapter: LLMQuotaAdapter {
         }
 
         // Stream in 64 KB chunks so multi-hundred-MB Claude logs never spike RAM or peg CPU.
-        while true {
+        while !Task.isCancelled {
             let chunk: Data
             do {
                 guard let next = try handle.read(upToCount: 65_536), !next.isEmpty else { break }
@@ -300,15 +323,16 @@ private struct ClaudeQuotaAdapter: LLMQuotaAdapter {
             while let nl = chunk[start...].firstIndex(of: newlineByte) {
                 if carry.isEmpty {
                     if nl > start {
-                        processLine(chunk[start..<nl])
+                        autoreleasepool { processLine(chunk[start..<nl]) }
                     }
                 } else {
                     carry.append(chunk[start..<nl])
                     if !carry.isEmpty {
-                        processLine(carry)
+                        autoreleasepool { processLine(carry) }
                         carry.removeAll(keepingCapacity: true)
                     }
                 }
+                if Task.isCancelled { break }
                 start = chunk.index(after: nl)
             }
             if start < chunk.endIndex {
@@ -317,8 +341,8 @@ private struct ClaudeQuotaAdapter: LLMQuotaAdapter {
                 }
             }
         }
-        if !carry.isEmpty {
-            processLine(carry)
+        if !Task.isCancelled, !carry.isEmpty {
+            autoreleasepool { processLine(carry) }
         }
     }
 
@@ -1008,6 +1032,7 @@ private func collectRecentJSONLFiles(
 
     var matched: [(URL, Date)] = []
     for case let fileURL as URL in enumerator {
+        if Task.isCancelled { break }
         guard extensions.contains(fileURL.pathExtension.lowercased()),
               let vals = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .contentModificationDateKey]),
               vals.isRegularFile == true,

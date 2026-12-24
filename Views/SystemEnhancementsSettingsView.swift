@@ -39,7 +39,7 @@ final class SystemEnhancementsSettingsView: NSView {
             self, selector: #selector(syncFromSettings), name: NSApplication.didBecomeActiveNotification, object: nil
         )
         NotificationCenter.default.addObserver(
-            self, selector: #selector(syncFromSettings), name: .appSettingsDidChange, object: nil
+            self, selector: #selector(relevantSettingsDidChange(_:)), name: .appSettingsDidChange, object: nil
         )
     }
 
@@ -225,6 +225,11 @@ final class SystemEnhancementsSettingsView: NSView {
     }
 
     // MARK: - Sync
+
+    @objc private func relevantSettingsDidChange(_ note: Notification) {
+        guard note.affectsSettingsDomain(.shelf, .hud, .dock, .language) else { return }
+        syncFromSettings()
+    }
 
     @objc func syncFromSettings() {
         let s = AppSettings.shared

@@ -112,6 +112,8 @@ final class BatteryGuardService {
     private var wasLowBatteryProtectionActive = false
     private var isSMCChargeInhibited = false
     private var isApplyingSMC = false
+    private var reevaluateAfterSMC = false
+    private var nativeChargePlistModification: Date?
     private var smcHelperSupportsChargeControl = false
     private var nativeChargeLimitPercent: Int?
 
@@ -148,6 +150,7 @@ final class BatteryGuardService {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor in
+                self?.syncPolling()
                 self?.evaluateNow(allowNotifications: false)
             }
         }
@@ -168,14 +171,23 @@ final class BatteryGuardService {
         refreshHelperCapabilityAsync()
         evaluateNow(allowNotifications: false)
 
-        pollTimer?.invalidate()
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 15.0, repeats: true) { [weak self] _ in
+        syncPolling()
+    }
+
+    private func syncPolling() {
+        let settings = AppSettings.shared
+        let needsPoll = hasBattery && (settings.batteryKeepAwakeEnabled || settings.batteryChargeLimitEnabled || settings.batteryPowerAlertsEnabled)
+        guard needsPoll else { pollTimer?.invalidate(); pollTimer = nil; return }
+        guard pollTimer == nil else { return }
+        let timer = Timer.scheduledTimer(withTimeInterval: 15.0, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.readPowerSourceSnapshot()
                 self?.refreshNativeChargeLimit()
                 self?.evaluateNow(allowNotifications: false)
             }
         }
+        timer.tolerance = 1.0
+        pollTimer = timer
     }
 
     func stop() {
@@ -205,6 +217,7 @@ final class BatteryGuardService {
 
     func handlePowerSourceChanged() {
         readPowerSourceSnapshot()
+        syncPolling()
         refreshNativeChargeLimit()
         evaluateNow(allowNotifications: true)
     }
@@ -396,7 +409,8 @@ final class BatteryGuardService {
     }
 
     private func applyChargeInhibitAsync(_ inhibit: Bool) {
-        guard smcHelperSupportsChargeControl, !isApplyingSMC else { return }
+        guard smcHelperSupportsChargeControl else { return }
+        if isApplyingSMC { reevaluateAfterSMC = true; return }
         isApplyingSMC = true
         let limitPercent = AppSettings.shared.batteryChargeLimitPercent
         workerQueue.async { [weak self] in
@@ -411,6 +425,10 @@ final class BatteryGuardService {
                     DebugLog.error("BatteryGuard", "SMC charge inhibit failed (target=\(inhibit))")
                 }
                 self.publishStatus(lowProtectionActive: self.wasLowBatteryProtectionActive)
+                if self.reevaluateAfterSMC {
+                    self.reevaluateAfterSMC = false
+                    self.evaluateNow(allowNotifications: false)
+                }
             }
         }
     }
@@ -498,6 +516,11 @@ final class BatteryGuardService {
 
     private func refreshNativeChargeLimit() {
         let path = "/Library/Preferences/com.apple.powerd.charging.plist"
+        guard hasBattery, let modification = (try? FileManager.default.attributesOfItem(atPath: path)[.modificationDate]) as? Date else {
+            nativeChargeLimitPercent = nil; nativeChargePlistModification = nil; return
+        }
+        guard modification != nativeChargePlistModification else { return }
+        nativeChargePlistModification = modification
         guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
               let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
               let policiesData = plist["policies"] as? Data,

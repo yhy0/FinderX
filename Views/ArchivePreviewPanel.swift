@@ -49,6 +49,8 @@ final class ArchivePreviewPanel: NSPanel,
     private(set) var currentArchiveURL: URL?
     private var currentPassword: String?
     private var inspectionGeneration: UInt64 = 0
+    private var inspectionProgress: Progress?
+    private var extractionProgress: Progress?
     private var quickLookGeneration: UInt64 = 0
     private var tempPreviewRoot: URL?
     private var cachedPreviewFiles: [String: URL] = [:]
@@ -133,7 +135,20 @@ final class ArchivePreviewPanel: NSPanel,
     }
 
     private func cleanupTempPreviewDirectory() {
+        inspectionGeneration &+= 1
+        inspectionProgress?.cancel()
+        inspectionProgress = nil
+        extractionProgress?.cancel()
+        extractionProgress = nil
         quickLookGeneration &+= 1
+        spinner.stopAnimation(nil)
+        allRootNodes = []
+        visibleRootNodes = []
+        outlineView.reloadData()
+        currentArchiveURL = nil
+        currentPassword = nil
+        onExtractAll = nil
+        onExtractSelected = nil
         FilePreviewController.shared.closeEntryPreviewIfOwned(by: self)
         cachedPreviewFiles.removeAll()
         if let root = tempPreviewRoot {
@@ -340,6 +355,10 @@ final class ArchivePreviewPanel: NSPanel,
     }
 
     private func startInspection(for url: URL, explicitPassword: String?) {
+        guard currentArchiveURL == url, isVisible else { return }
+        inspectionProgress?.cancel()
+        let progress = Progress(totalUnitCount: -1)
+        inspectionProgress = progress
         inspectionGeneration &+= 1
         let generation = inspectionGeneration
         spinner.startAnimation(nil)
@@ -350,9 +369,11 @@ final class ArchivePreviewPanel: NSPanel,
         let candidates = ArchivePasswords.candidatePasswords(prioritized: explicitPassword, book: book, autoTryBook: autoTry)
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let result = Result { try LibArchiveEngine.inspect(archiveURL: url, candidatePasswords: candidates) }
+            let result = Result { try LibArchiveEngine.inspect(archiveURL: url, candidatePasswords: candidates, progress: progress) }
+            guard !progress.isCancelled else { return }
             DispatchQueue.main.async {
-                guard let self, self.inspectionGeneration == generation else { return }
+                guard let self, !progress.isCancelled, self.isVisible, self.inspectionGeneration == generation else { return }
+                self.inspectionProgress = nil
                 self.spinner.stopAnimation(nil)
                 switch result {
                 case .success(let inspection):
@@ -403,8 +424,10 @@ final class ArchivePreviewPanel: NSPanel,
         alert.accessoryView = field
         alert.window.initialFirstResponder = field
 
+        let generation = inspectionGeneration
         alert.beginSheetModal(for: self) { [weak self] response in
-            guard let self, response == .alertFirstButtonReturn else { return }
+            guard let self, response == .alertFirstButtonReturn, self.isVisible,
+                  self.inspectionGeneration == generation, self.currentArchiveURL == url else { return }
             let pw = field.stringValue
             guard !pw.isEmpty else { return }
             self.startInspection(for: url, explicitPassword: pw)
@@ -540,6 +563,10 @@ final class ArchivePreviewPanel: NSPanel,
         guard let archiveURL = currentArchiveURL else { return }
         if let cached = cachedPreviewFiles[node.path],
            FileManager.default.fileExists(atPath: cached.path) {
+            extractionProgress?.cancel()
+            extractionProgress = nil
+            quickLookGeneration &+= 1
+            spinner.stopAnimation(nil)
             FilePreviewController.shared.toggle([cached], relativeTo: self)
             return
         }
@@ -557,6 +584,9 @@ final class ArchivePreviewPanel: NSPanel,
 
         let itemDir = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
         let destinationURL = itemDir.appendingPathComponent(node.name)
+        extractionProgress?.cancel()
+        let progress = Progress(totalUnitCount: -1)
+        extractionProgress = progress
         quickLookGeneration &+= 1
         let generation = quickLookGeneration
         let password = currentPassword
@@ -577,11 +607,20 @@ final class ArchivePreviewPanel: NSPanel,
                     entryPath: entryPath,
                     isDirectory: false,
                     to: destinationURL,
-                    candidatePasswords: candidates
+                    candidatePasswords: candidates,
+                    progress: progress
                 )
             }
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.quickLookGeneration == generation else { return }
+                guard let self, !progress.isCancelled, self.isVisible, self.quickLookGeneration == generation else {
+                    let oldRootIsInactive = self?.tempPreviewRoot != root
+                    DispatchQueue.global(qos: .utility).async {
+                        try? FileManager.default.removeItem(at: itemDir)
+                        if oldRootIsInactive { try? FileManager.default.removeItem(at: root) }
+                    }
+                    return
+                }
+                self.extractionProgress = nil
                 self.spinner.stopAnimation(nil)
                 switch result {
                 case .success(let extracted):

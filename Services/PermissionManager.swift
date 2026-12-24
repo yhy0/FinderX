@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import CoreBluetooth
 import FinderSync
 import Foundation
 import Security
@@ -11,6 +12,7 @@ enum PermissionKind: String, CaseIterable {
     case accessibility
     case inputMonitoring
     case automation
+    case bluetooth
     case finderSync
 
     var displayName: String {
@@ -19,6 +21,7 @@ enum PermissionKind: String, CaseIterable {
         case .accessibility: return L("辅助功能", "Accessibility")
         case .inputMonitoring: return L("输入监控", "Input Monitoring")
         case .automation: return L("自动化（访达）", "Automation (Finder)")
+        case .bluetooth: return L("蓝牙", "Bluetooth")
         case .finderSync: return L("访达扩展", "Finder Extension")
         }
     }
@@ -29,6 +32,7 @@ enum PermissionKind: String, CaseIterable {
         case .accessibility: return L("剪贴板直接粘贴、自定义访达右键菜单、文件选择器增强条与 Dock 再次点击收起", "Clipboard direct paste, Finder context menu, file dialog bar & Dock click minimize")
         case .inputMonitoring: return L("全局键鼠次数统计与像素桌宠联动", "Global input stats & pixel pet reactions")
         case .automation: return L("访达简介、废纸篓与当前路径识别", "Finder Get Info, Trash & active folder detection")
+        case .bluetooth: return L("设备临场感知（离开自动锁屏与可选靠近唤醒）", "Device Presence (auto-lock on away & optional wake on approach)")
         case .finderSync: return L("访达右键集成菜单项", "Finder right-click menu items")
         }
     }
@@ -40,6 +44,7 @@ enum PermissionKind: String, CaseIterable {
         case .accessibility: return "Accessibility"
         case .inputMonitoring: return "ListenEvent"
         case .automation: return "AppleEvents"
+        case .bluetooth: return "BluetoothAlways"
         case .finderSync: return nil
         }
     }
@@ -55,6 +60,8 @@ enum PermissionKind: String, CaseIterable {
             raw = "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent"
         case .automation:
             raw = "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation"
+        case .bluetooth:
+            raw = "x-apple.systempreferences:com.apple.preference.security?Privacy_Bluetooth"
         case .finderSync:
             return nil
         }
@@ -102,6 +109,10 @@ enum PermissionManager {
                 PermissionFeatureUsage(name: L("访达隐藏路径栏识别", "Finder Path Detection"), isEnabled: s.replacesFinderContextMenu),
                 PermissionFeatureUsage(name: L("访达简介与废纸篓调用", "Finder Get Info & Trash"), isEnabled: true, isCore: true)
             ]
+        case .bluetooth:
+            return [
+                PermissionFeatureUsage(name: L("设备临场感知 (Presence)", "Device Presence"), isEnabled: s.presenceEnabled)
+            ]
         case .finderSync:
             return [
                 PermissionFeatureUsage(name: L("访达原生右键扩展菜单", "Finder Native Right-Click Items"), isEnabled: true, isCore: true)
@@ -139,6 +150,9 @@ enum PermissionManager {
 
         case .automation:
             return finderAutomationStatus(prompt: false) == noErr
+
+        case .bluetooth:
+            return CBManager.authorization == .allowedAlways
 
         case .finderSync:
             return FIFinderSyncController.isExtensionEnabled
@@ -250,6 +264,8 @@ enum PermissionManager {
                 if status != noErr && status != OSStatus(procNotFound) {
                     stale.append(.automation)
                 }
+            case .bluetooth:
+                if !isGranted(.bluetooth) { stale.append(.bluetooth) }
             case .finderSync:
                 if !isGranted(.finderSync) { stale.append(.finderSync) }
             }
@@ -289,7 +305,7 @@ enum PermissionManager {
                     _ = finderAutomationStatus(prompt: true)
                 }
 
-                let preferredOrder: [PermissionKind] = [.accessibility, .inputMonitoring, .fullDiskAccess, .automation, .finderSync]
+                let preferredOrder: [PermissionKind] = [.accessibility, .inputMonitoring, .fullDiskAccess, .automation, .bluetooth, .finderSync]
                 if let primary = preferredOrder.first(where: { targetKinds.contains($0) }) {
                     openSettings(for: primary)
                 }

@@ -6,6 +6,40 @@ extension Notification.Name {
     static let fileShelfCountdownDidTick = Notification.Name("FinderXFileShelfCountdownDidTick")
 }
 
+/// Identity captured while validating a shelf item, not during every frame/cell render.
+/// Missing metadata intentionally disables stable preview caching for that item.
+struct ShelfPreviewIdentity: Codable, Hashable, Sendable {
+    let path: String
+    let modificationDate: Date
+    let size: Int64
+    let fileNumber: UInt64?
+    let volumeNumber: UInt64?
+
+    var cacheKey: String {
+        "\(path)|\(modificationDate.timeIntervalSinceReferenceDate.bitPattern)|\(size)|\(fileNumber.map(String.init) ?? "-")|\(volumeNumber.map(String.init) ?? "-")"
+    }
+
+    static func read(_ path: String) -> ShelfPreviewIdentity? {
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: path),
+              let date = attributes[.modificationDate] as? Date,
+              let size = attributes[.size] as? NSNumber else { return nil }
+        return Self(path: path, modificationDate: date, size: size.int64Value,
+                    fileNumber: (attributes[.systemFileNumber] as? NSNumber)?.uint64Value,
+                    volumeNumber: (attributes[.systemNumber] as? NSNumber)?.uint64Value)
+    }
+}
+
+enum ShelfLifecycleSchedule {
+    static func oldestUnpinned(in items: [FileShelfItem]) -> Date? {
+        items.lazy.filter { !$0.isPinned }.map(\.addedAt).min()
+    }
+
+    static func deadline(oldest: Date?, ttl: Int, paused: Bool) -> Date? {
+        guard !paused, ttl > 0, let oldest else { return nil }
+        return oldest.addingTimeInterval(TimeInterval(ttl))
+    }
+}
+
 struct FileShelfItem: Identifiable, Codable, Hashable {
     let id: UUID
     let path: String
@@ -13,6 +47,7 @@ struct FileShelfItem: Identifiable, Codable, Hashable {
     var isPinned: Bool
     var cachedIsDirectory: Bool?
     var cachedFileSize: Int64?
+    var cachedPreviewIdentity: ShelfPreviewIdentity?
 
     var url: URL {
         URL(fileURLWithPath: path)
@@ -59,7 +94,8 @@ struct FileShelfItem: Identifiable, Codable, Hashable {
             addedAt: Date(),
             isPinned: false,
             cachedIsDirectory: isDir.boolValue,
-            cachedFileSize: size
+            cachedFileSize: size,
+            cachedPreviewIdentity: ShelfPreviewIdentity.read(std.path)
         )
     }
 }
@@ -70,18 +106,24 @@ final class FileShelfService {
 
     private let storageKey = "FinderX.FileShelfItems.v1"
     private(set) var items: [FileShelfItem] = []
+    private var oldestUnpinnedAddedAt: Date?
+    private var itemIndexByPath: [String: Int] = [:]
+    private(set) var itemsRevision: UInt64 = 0
 
     /// 倒计时是否处于暂停状态（暂停时冻结所有未固定条目的剩余时间）。
     private(set) var isCountdownPaused: Bool = false
     private var pausedAt: Date?
     private var lifecycleTimer: Timer?
+    private var scheduledExpiration: Date?
 
     /// 记录由暂存架主动写入系统剪贴板时的 changeCount，避免自动收束监听产生自我回环。
     private(set) var lastSelfPasteboardChangeCount: Int = -1
 
     var count: Int { items.count }
     var isEmpty: Bool { items.isEmpty }
-    var hasUnpinnedItems: Bool { items.contains { !$0.isPinned } }
+    var hasUnpinnedItems: Bool { oldestUnpinnedAddedAt != nil }
+
+    func indexForPath(_ path: String) -> Int? { itemIndexByPath[path] }
 
     var configuredTTLSeconds: Int {
         AppSettings.shared.fileShelfTTLSeconds
@@ -89,9 +131,12 @@ final class FileShelfService {
 
     private init() {
         load()
+        rebuildDerivedState()
         NotificationCenter.default.addObserver(
             self, selector: #selector(settingsDidChange), name: .appSettingsDidChange, object: nil
         )
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(didWake), name: NSWorkspace.didWakeNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(didWake), name: .NSSystemClockDidChange, object: nil)
         pruneExpiredItemsIfNeeded(notify: false)
         syncLifecycleTimer()
     }
@@ -99,9 +144,20 @@ final class FileShelfService {
     deinit {
         lifecycleTimer?.invalidate()
         NotificationCenter.default.removeObserver(self)
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
     }
 
-    @objc private func settingsDidChange() {
+    @objc private func settingsDidChange(_ notification: Notification) {
+        guard notification.affectsSettingsDomain(.shelf) else { return }
+        pruneExpiredItemsIfNeeded(notify: true)
+        syncLifecycleTimer()
+        NotificationCenter.default.post(name: .fileShelfCountdownDidTick, object: self)
+    }
+
+    @objc private func didWake() {
+        lifecycleTimer?.invalidate()
+        lifecycleTimer = nil
+        scheduledExpiration = nil
         pruneExpiredItemsIfNeeded(notify: true)
         syncLifecycleTimer()
         NotificationCenter.default.post(name: .fileShelfCountdownDidTick, object: self)
@@ -111,7 +167,7 @@ final class FileShelfService {
     func remainingSecondsForNextExpiration(now: Date = Date()) -> Int? {
         let ttl = configuredTTLSeconds
         guard ttl > 0 else { return nil }
-        guard let oldestUnpinned = items.filter({ !$0.isPinned }).map(\.addedAt).min() else {
+        guard let oldestUnpinned = oldestUnpinnedAddedAt else {
             return nil
         }
         let referenceTime = (isCountdownPaused ? (pausedAt ?? now) : now)
@@ -141,6 +197,7 @@ final class FileShelfService {
             pausedAt = Date()
             lifecycleTimer?.invalidate()
             lifecycleTimer = nil
+            scheduledExpiration = nil
         } else {
             if let pausedAt {
                 let now = Date()
@@ -185,28 +242,42 @@ final class FileShelfService {
 
     @discardableResult
     func add(urls: [URL]) -> Int {
-        var existingPaths = Set(items.map(\.path))
-        var addedCount = 0
+        // Existing indices remain stable while we collect new objects. Insert the batch in
+        // reverse order once, matching the old most-recent-first insertion semantics.
+        var newItems: [FileShelfItem] = []
+        var seenNew = Set<String>()
+        var didTouch = false
+        var metadataChanged = false
         let now = Date()
         for rawURL in urls {
             let url = rawURL.standardizedFileURL
             guard url.isFileURL, FileManager.default.fileExists(atPath: url.path) else { continue }
-            if existingPaths.contains(url.path) {
-                // 若文件已在暂存架中且未固定，刷新其生命周期计时，避免刚重新拖入就马上过期
-                if let idx = items.firstIndex(where: { $0.path == url.path && !$0.isPinned }) {
-                    items[idx].addedAt = now
+            if let idx = itemIndexByPath[url.path], items.indices.contains(idx) {
+                // A matching path can now point at a different file. Refresh the preview
+                // identity even when pinned; pinned lifetime remains untouched.
+                do {
+                    if !items[idx].isPinned { items[idx].addedAt = now; didTouch = true }
+                    let identity = ShelfPreviewIdentity.read(url.path)
+                    if identity != items[idx].cachedPreviewIdentity {
+                        items[idx].cachedPreviewIdentity = identity
+                        if items[idx].cachedIsDirectory == false {
+                            items[idx].cachedFileSize = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize).map { Int64($0) }
+                        }
+                        metadataChanged = true
+                    }
                 }
                 continue
             }
-            existingPaths.insert(url.path)
+            guard seenNew.insert(url.path).inserted else { continue }
             var item = FileShelfItem.make(url: url)
             item.addedAt = now
-            items.insert(item, at: firstUnpinnedInsertionIndex())
-            addedCount += 1
+            newItems.append(item)
         }
-        if addedCount > 0 {
+        let addedCount = newItems.count
+        if addedCount > 0 { items.insert(contentsOf: newItems.reversed(), at: firstUnpinnedInsertionIndex()) }
+        if addedCount > 0 || metadataChanged {
             saveAndNotify()
-        } else {
+        } else if didTouch {
             persistOnly()
             NotificationCenter.default.post(name: .fileShelfCountdownDidTick, object: self)
         }
@@ -269,12 +340,16 @@ final class FileShelfService {
             guard FileManager.default.fileExists(atPath: item.path, isDirectory: &isDir) else {
                 return nil
             }
-            if item.cachedIsDirectory == nil || (!isDir.boolValue && item.cachedFileSize == nil) {
+            let identity = ShelfPreviewIdentity.read(item.path)
+            let size: Int64? = isDir.boolValue ? nil
+                : ((identity != item.cachedPreviewIdentity || item.cachedFileSize == nil)
+                    ? (try? item.url.resourceValues(forKeys: [.fileSizeKey]).fileSize).map { Int64($0) }
+                    : item.cachedFileSize)
+            if item.cachedIsDirectory != isDir.boolValue || item.cachedFileSize != size || item.cachedPreviewIdentity != identity {
                 var copy = item
                 copy.cachedIsDirectory = isDir.boolValue
-                if !isDir.boolValue {
-                    copy.cachedFileSize = (try? item.url.resourceValues(forKeys: [.fileSizeKey]).fileSize).map { Int64($0) }
-                }
+                copy.cachedFileSize = size
+                copy.cachedPreviewIdentity = identity
                 updated = true
                 return copy
             }
@@ -301,27 +376,31 @@ final class FileShelfService {
 
     // MARK: - Lifecycle Timer (Strictly clears shelf list entries ONLY; never touches files on disk)
 
+    /// Exactly one wakeup at the nearest expiration. UI countdowns are a separate, visible-
+    /// only concern; the service does not wake once per second when no shelf is on screen.
     private func syncLifecycleTimer() {
-        let shouldRun = !isCountdownPaused && configuredTTLSeconds > 0 && hasUnpinnedItems
-        if shouldRun {
-            guard lifecycleTimer == nil else { return }
-            let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    self?.handleLifecycleTick()
-                }
-            }
-            RunLoop.main.add(timer, forMode: .common)
-            lifecycleTimer = timer
-        } else {
-            lifecycleTimer?.invalidate()
-            lifecycleTimer = nil
+        let deadline = ShelfLifecycleSchedule.deadline(oldest: oldestUnpinnedAddedAt,
+                                                       ttl: configuredTTLSeconds, paused: isCountdownPaused)
+        if deadline == scheduledExpiration, lifecycleTimer != nil { return }
+        lifecycleTimer?.invalidate()
+        lifecycleTimer = nil
+        scheduledExpiration = nil
+        guard let deadline else { return }
+        let timer = Timer(fire: max(deadline, Date()), interval: 0, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated { self?.handleExpiration() }
         }
+        // Never wake earlier than expiry. A small positive tolerance coalesces idle wakes.
+        timer.tolerance = min(0.2, max(0, deadline.timeIntervalSinceNow * 0.02))
+        scheduledExpiration = deadline
+        lifecycleTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
     }
 
-    private func handleLifecycleTick() {
+    private func handleExpiration() {
+        lifecycleTimer = nil
+        scheduledExpiration = nil
         pruneExpiredItemsIfNeeded(notify: true)
         syncLifecycleTimer()
-        NotificationCenter.default.post(name: .fileShelfCountdownDidTick, object: self)
     }
 
     private func pruneExpiredItemsIfNeeded(notify: Bool) {
@@ -354,7 +433,15 @@ final class FileShelfService {
         items = decoded.filter(\.existsOnDisk)
     }
 
+    private func rebuildDerivedState() {
+        oldestUnpinnedAddedAt = ShelfLifecycleSchedule.oldestUnpinned(in: items)
+        itemIndexByPath.removeAll(keepingCapacity: true)
+        for (index, item) in items.enumerated() { itemIndexByPath[item.path] = index }
+        itemsRevision &+= 1
+    }
+
     private func persistOnly() {
+        rebuildDerivedState()
         if let data = try? JSONEncoder().encode(items) {
             UserDefaults.standard.set(data, forKey: storageKey)
         }

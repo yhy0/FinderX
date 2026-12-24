@@ -31,10 +31,15 @@ final class ClipboardDatabase: @unchecked Sendable {
         let fileExtension: String?
     }
 
-    private init() {
+    private convenience init() {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support")
-        self.storageDirectory = appSupport.appendingPathComponent("FinderX/Clipboard", isDirectory: true)
+        self.init(storageDirectory: appSupport.appendingPathComponent("FinderX/Clipboard", isDirectory: true))
+    }
+
+    /// Explicit storage root for isolated fixtures; production uses shared only.
+    init(storageDirectory: URL) {
+        self.storageDirectory = storageDirectory
         self.contentsDirectory = storageDirectory.appendingPathComponent("contents", isDirectory: true)
         self.databaseURL = storageDirectory.appendingPathComponent("clipboard.sqlite3")
 
@@ -450,28 +455,88 @@ final class ClipboardDatabase: @unchecked Sendable {
         sourceAppName: String? = nil,
         search: String? = nil
     ) -> Int {
-        queue.sync {
-            guard let db else { return 0 }
-            let (whereClause, bindings) = buildFilterClause(kind: kind, pinnedOnly: pinnedOnly, sourceAppName: sourceAppName, search: search)
-            let sql = """
-            SELECT COUNT(*)
-            FROM content_events e
-            INNER JOIN contents c ON e.content_id = c.id
-            \(whereClause);
-            """
-            var stmt: OpaquePointer?
-            var total = 0
-            if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
-                for (idx, val) in bindings.enumerated() {
-                    sqlite3_bind_text(stmt, Int32(idx + 1), val, -1, Self.sqliteTransient)
-                }
-                if sqlite3_step(stmt) == SQLITE_ROW {
-                    total = Int(sqlite3_column_int64(stmt, 0))
+        queue.sync { countItemsLocked(kind: kind, pinnedOnly: pinnedOnly, sourceAppName: sourceAppName, search: search) }
+    }
+
+    private func countItemsLocked(kind: ClipboardContentKind?, pinnedOnly: Bool, sourceAppName: String?, search: String?) -> Int {
+        guard let db else { return 0 }
+        let (whereClause, bindings) = buildFilterClause(kind: kind, pinnedOnly: pinnedOnly, sourceAppName: sourceAppName, search: search)
+        let sql = """
+        SELECT COUNT(*)
+        FROM content_events e
+        INNER JOIN contents c ON e.content_id = c.id
+        \(whereClause);
+        """
+        var stmt: OpaquePointer?
+        var total = 0
+        if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+            for (idx, val) in bindings.enumerated() {
+                sqlite3_bind_text(stmt, Int32(idx + 1), val, -1, Self.sqliteTransient)
+            }
+            if sqlite3_step(stmt) == SQLITE_ROW {
+                total = Int(sqlite3_column_int64(stmt, 0))
+            }
+        }
+        sqlite3_finalize(stmt)
+        return total
+    }
+
+    /// A coherent drawer result produced in a single serialized background operation.
+    /// Never run count/first page/source app scans in the AppKit event callback.
+    struct DrawerPage: Sendable {
+        let items: [ClipboardItem]
+        let total: Int
+        let sourceApps: [String]
+    }
+
+    private final class DrawerQueryCancellation: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cancelled = false
+        func cancel() {
+            lock.lock(); cancelled = true; lock.unlock()
+        }
+        var isCancelled: Bool {
+            lock.lock(); defer { lock.unlock() }
+            return cancelled
+        }
+    }
+
+    /// Static async entry point also moves lazy shared-database initialization away
+    /// from the caller's AppKit event callback.
+    static func sharedDrawerPageAsync(
+        limit: Int, kind: ClipboardContentKind?, pinnedOnly: Bool, sourceAppName: String?, search: String?
+    ) async -> DrawerPage {
+        await shared.drawerPageAsync(limit: limit, kind: kind, pinnedOnly: pinnedOnly, sourceAppName: sourceAppName, search: search)
+    }
+
+    func drawerPageAsync(
+        limit: Int,
+        kind: ClipboardContentKind?,
+        pinnedOnly: Bool,
+        sourceAppName: String?,
+        search: String?
+    ) async -> DrawerPage {
+        let cancellation = DrawerQueryCancellation()
+        let empty = DrawerPage(items: [], total: 0, sourceApps: [])
+        return await withTaskCancellationHandler(operation: {
+            await withCheckedContinuation { continuation in
+                queue.async { [weak self] in
+                    guard let self, !cancellation.isCancelled else {
+                        continuation.resume(returning: empty)
+                        return
+                    }
+                    let apps = self.distinctSourceAppsLocked()
+                    guard !cancellation.isCancelled else { continuation.resume(returning: empty); return }
+                    // A source can disappear after deleting history. Use the same effective
+                    // filter for both the count and returned rows.
+                    let source = sourceAppName.flatMap { apps.contains($0) ? $0 : nil }
+                    let total = self.countItemsLocked(kind: kind, pinnedOnly: pinnedOnly, sourceAppName: source, search: search)
+                    guard !cancellation.isCancelled else { continuation.resume(returning: empty); return }
+                    let items = self.fetchItemsLocked(limit: limit, offset: 0, kind: kind, pinnedOnly: pinnedOnly, sourceAppName: source, search: search)
+                    continuation.resume(returning: DrawerPage(items: items, total: total, sourceApps: apps))
                 }
             }
-            sqlite3_finalize(stmt)
-            return total
-        }
+        }, onCancel: { cancellation.cancel() })
     }
 
     func fetchItems(
@@ -600,27 +665,29 @@ final class ClipboardDatabase: @unchecked Sendable {
     }
 
     func distinctSourceApps() -> [String] {
-        queue.sync {
-            guard let db else { return [] }
-            let sql = """
-            SELECT source_app_name, COUNT(*) as cnt
-            FROM content_events
-            WHERE source_app_name != ''
-            GROUP BY source_app_name
-            ORDER BY cnt DESC
-            LIMIT 24;
-            """
-            var stmt: OpaquePointer?
-            var apps: [String] = []
-            if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
-                while sqlite3_step(stmt) == SQLITE_ROW {
-                    let name = readString(stmt, col: 0)
-                    if !name.isEmpty { apps.append(name) }
-                }
+        queue.sync { distinctSourceAppsLocked() }
+    }
+
+    private func distinctSourceAppsLocked() -> [String] {
+        guard let db else { return [] }
+        let sql = """
+        SELECT source_app_name, COUNT(*) as cnt
+        FROM content_events
+        WHERE source_app_name != ''
+        GROUP BY source_app_name
+        ORDER BY cnt DESC
+        LIMIT 24;
+        """
+        var stmt: OpaquePointer?
+        var apps: [String] = []
+        if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                let name = readString(stmt, col: 0)
+                if !name.isEmpty { apps.append(name) }
             }
-            sqlite3_finalize(stmt)
-            return apps
         }
+        sqlite3_finalize(stmt)
+        return apps
     }
 
     func storageStats() -> (itemCount: Int, diskBytes: Int64) {

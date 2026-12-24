@@ -67,6 +67,63 @@ struct InputStatsSnapshot: Equatable {
     let topKeyCategories: [KeyCategoryStat]
 }
 
+/// Independent recording permission and live visual pulse policy. A pet or heatmap
+/// can request a transient pulse without enabling persistent input statistics.
+struct InputRecordingPolicy {
+    static func shouldRecord(enabled: Bool, sessionPaused: Bool, wantsRunning: Bool) -> Bool {
+        enabled && !sessionPaused && wantsRunning
+    }
+    static func acceptsEvents(sessionPaused: Bool, wantsRunning: Bool) -> Bool {
+        !sessionPaused && wantsRunning
+    }
+}
+
+struct QueuedInputEvent: Sendable {
+    let type: CGEventType
+    let keyCode: UInt16
+    let timestamp: Date
+}
+
+/// Thread-safe burst ingress. One pending main drain, no autorepeat work, and the
+/// existing scroll-event counting throttle is applied before any actor hop.
+final class InputEventInbox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var events: [QueuedInputEvent] = []
+    private var scheduled = false
+    private var accepting = false
+    private var lastScrollAt = -Double.infinity
+    func enqueue(type: CGEventType, key: UInt16, repeatKey: Bool, timestamp: Date = Date(), uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
+        guard !repeatKey else { return false }
+        lock.lock(); defer { lock.unlock() }
+        guard accepting else { return false }
+        if type == .scrollWheel {
+            guard uptime - lastScrollAt >= 0.12 else { return false }
+            lastScrollAt = uptime
+        }
+        events.append(QueuedInputEvent(type: type, keyCode: key, timestamp: timestamp))
+        guard !scheduled else { return false }
+        scheduled = true
+        return true
+    }
+    func drain() -> [QueuedInputEvent] {
+        lock.lock(); defer { lock.unlock() }
+        let result = events
+        events.removeAll(keepingCapacity: false)
+        scheduled = false
+        return result
+    }
+    func discard() {
+        lock.lock(); defer { lock.unlock() }
+        events.removeAll(keepingCapacity: false)
+        lastScrollAt = -Double.infinity
+    }
+    func setAccepting(_ value: Bool) {
+        lock.lock(); defer { lock.unlock() }
+        accepting = value
+        if !value { events.removeAll(keepingCapacity: false); lastScrollAt = -Double.infinity }
+    }
+}
+
 // MARK: - Dedicated Background CFRunLoop Event Tap Runner
 
 /// Hosts `CGEventTap` on a dedicated lightweight background `Thread` + `CFRunLoop`
@@ -314,6 +371,7 @@ final class GlobalInputStatsService {
 
     private var tapRunner: EventTapRunner?
     private var isStartingTap = false
+    private var tapStartGeneration: UInt64 = 0
     private var tapCircuitBroken = false
     private var passiveGlobalMouseMonitor: Any?
     private var passiveGlobalKeyMonitor: Any?
@@ -326,10 +384,12 @@ final class GlobalInputStatsService {
     private var pulseSubscribers: [UUID: (InputPulseEvent) -> Void] = [:]
 
     private var recordsByDate: [String: DailyInputRecord] = [:]
+    private var sortedHistoryKeys: [String] = []
     private var lastMousePoint: CGPoint?
     private var stationaryMouseTicks = 0
     private var activeMouseSampleInterval: TimeInterval = 0
-    private var lastScrollCountedAt: TimeInterval = 0
+    private let inputInbox = InputEventInbox()
+    private var wasRecordingEnabled = false
     private var recentKeyTimestamps: [TimeInterval] = []
     private let persistenceQueue = DispatchQueue(label: "com.local.FinderX.GlobalInputStats.persistence", qos: .utility)
     private let secureInputQueue = DispatchQueue(label: "com.local.FinderX.GlobalInputStats.secureInput", qos: .utility)
@@ -392,6 +452,13 @@ final class GlobalInputStatsService {
             self.publishTimer?.invalidate()
             self.publishTimer = nil
             self.lastMousePoint = nil
+            self.inputInbox.setAccepting(false)
+            self.recentKeyTimestamps.removeAll(keepingCapacity: true)
+            self.removePassiveMouseMonitors()
+            self.removePassiveGlobalKeyMonitor()
+            self.tearDownEventTapOnly()
+            self.saveTimer?.invalidate()
+            self.saveTimer = nil
             if self.isDirty {
                 self.saveToDisk()
             }
@@ -408,37 +475,37 @@ final class GlobalInputStatsService {
         }
 
         workspaceTokens.append(ws.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor [weak self] in
+            MainActor.assumeIsolated {
                 self?.isSystemAsleep = true
                 pause()
             }
         })
         workspaceTokens.append(ws.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor [weak self] in
+            MainActor.assumeIsolated {
                 self?.isSystemAsleep = false
                 resumeIfActive(true)
             }
         })
         workspaceTokens.append(ws.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor [weak self] in
+            MainActor.assumeIsolated {
                 self?.isScreenAsleep = true
                 pause()
             }
         })
         workspaceTokens.append(ws.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor [weak self] in
+            MainActor.assumeIsolated {
                 self?.isScreenAsleep = false
                 resumeIfActive(false)
             }
         })
         workspaceTokens.append(ws.addObserver(forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor [weak self] in
+            MainActor.assumeIsolated {
                 self?.isSessionLocked = true
                 pause()
             }
         })
         workspaceTokens.append(ws.addObserver(forName: NSWorkspace.sessionDidBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor [weak self] in
+            MainActor.assumeIsolated {
                 guard let self else { return }
                 self.isSystemAsleep = false
                 self.isScreenAsleep = false
@@ -496,15 +563,28 @@ final class GlobalInputStatsService {
             return
         }
         let s = AppSettings.shared
-        let featureNeedsTap = s.inputStatsEnabled
+        let recordingEnabled = s.inputStatsEnabled
+        if wasRecordingEnabled != recordingEnabled {
+            wasRecordingEnabled = recordingEnabled
+            inputInbox.discard()
+            lastMousePoint = nil
+            if !recordingEnabled {
+                // Flush only already-authorized historical statistics; never pulse-only input.
+                if isDirty { saveToDisk() }
+                recentKeyTimestamps.removeAll(keepingCapacity: true)
+            }
+        }
+        let featureNeedsTap = recordingEnabled
             || s.showPixelPet
             || !snapshotSubscribers.isEmpty
             || !pulseSubscribers.isEmpty
 
         wantsRunning = featureNeedsTap
         if featureNeedsTap {
-            startTimers()
-            startIfPermitted()
+            if !isSessionOrScreenPaused {
+                startTimers()
+                startIfPermitted()
+            }
         } else {
             stop()
         }
@@ -536,7 +616,8 @@ final class GlobalInputStatsService {
     }
 
     func startIfPermitted() {
-        guard !isTerminating else { return }
+        guard !isTerminating, !isSessionOrScreenPaused else { return }
+        inputInbox.setAccepting(wantsRunning)
         startTimers()
         installPassiveMouseMonitorsIfNeeded()
         let axGranted = PermissionManager.isGranted(.accessibility)
@@ -552,15 +633,15 @@ final class GlobalInputStatsService {
         // If Input Monitoring is granted and circuit is healthy, prefer passive .listenOnly CGEventTap.
         if imGranted && !tapCircuitBroken && tapRunner == nil && !isStartingTap {
             isStartingTap = true
+            tapStartGeneration &+= 1
+            let generation = tapStartGeneration
             let runner = EventTapRunner(
                 onEvent: { [weak self] type, keyCode, isAutoRepeat in
-                    DispatchQueue.main.async {
-                        self?.handleEvent(type: type, keyCode: keyCode, isAutoRepeat: isAutoRepeat)
-                    }
+                    self?.enqueueInput(type: type, keyCode: keyCode, isAutoRepeat: isAutoRepeat)
                 },
                 onCircuitBroken: { [weak self] in
                     DispatchQueue.main.async {
-                        guard let self else { return }
+                        guard let self, self.tapStartGeneration == generation else { return }
                         self.tapCircuitBroken = true
                         self.tapRunner = nil
                         if self.wantsRunning && PermissionManager.isGranted(.accessibility) {
@@ -576,8 +657,9 @@ final class GlobalInputStatsService {
                         runner.stop()
                         return
                     }
+                    guard self.tapStartGeneration == generation else { runner.stop(); return }
                     self.isStartingTap = false
-                    guard self.wantsRunning else {
+                    guard self.wantsRunning, !self.isSessionOrScreenPaused else {
                         runner.stop()
                         return
                     }
@@ -608,6 +690,7 @@ final class GlobalInputStatsService {
     }
 
     private func tearDownEventTapOnly() {
+        tapStartGeneration &+= 1
         isStartingTap = false
         tapRunner?.stop()
         tapRunner = nil
@@ -622,15 +705,17 @@ final class GlobalInputStatsService {
             let keyCode = EventTapRunner.normalizedKeyCode(event.keyCode)
             let isRepeat = (eventType == .keyDown) ? event.isARepeat : false
             let rawFlags = UInt64(event.modifierFlags.rawValue)
+            if eventType == .keyDown {
+                self?.enqueueInput(type: .keyDown, keyCode: keyCode, isAutoRepeat: isRepeat)
+                return
+            }
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                if eventType == .keyDown {
-                    self.handleEvent(type: .keyDown, keyCode: keyCode, isAutoRepeat: isRepeat)
-                } else if eventType == .flagsChanged {
+                if eventType == .flagsChanged {
                     let prev = self.lastPassiveModifierRawFlags
                     self.lastPassiveModifierRawFlags = rawFlags
                     if EventTapRunner.isModifierPress(keyCode: keyCode, currentRawFlags: rawFlags, previousRawFlags: prev) {
-                        self.handleEvent(type: .keyDown, keyCode: keyCode, isAutoRepeat: false)
+                        self.enqueueInput(type: .keyDown, keyCode: keyCode, isAutoRepeat: false)
                     }
                 }
             }
@@ -658,9 +743,7 @@ final class GlobalInputStatsService {
                 case .scrollWheel: cgType = .scrollWheel
                 default: return
                 }
-                Task { @MainActor [weak self] in
-                    self?.handleEvent(type: cgType, keyCode: 0, isAutoRepeat: false)
-                }
+                self?.enqueueInput(type: cgType, keyCode: 0, isAutoRepeat: false)
             }
         }
         if passiveLocalMonitor == nil {
@@ -677,9 +760,7 @@ final class GlobalInputStatsService {
                     let prev = self.lastLocalModifierRawFlags
                     self.lastLocalModifierRawFlags = rawFlags
                     if EventTapRunner.isModifierPress(keyCode: keyCode, currentRawFlags: rawFlags, previousRawFlags: prev) {
-                        Task { @MainActor [weak self] in
-                            self?.handleEvent(type: .keyDown, keyCode: keyCode, isAutoRepeat: false)
-                        }
+                        self.enqueueInput(type: .keyDown, keyCode: keyCode, isAutoRepeat: false)
                     }
                     return event
                 }
@@ -693,9 +774,7 @@ final class GlobalInputStatsService {
                 }
                 let keyCode: UInt16 = (event.type == .keyDown) ? EventTapRunner.normalizedKeyCode(event.keyCode) : 0
                 let isRepeat = (event.type == .keyDown) ? event.isARepeat : false
-                Task { @MainActor [weak self] in
-                    self?.handleEvent(type: cgType, keyCode: keyCode, isAutoRepeat: isRepeat)
-                }
+                self.enqueueInput(type: cgType, keyCode: keyCode, isAutoRepeat: isRepeat)
                 return event
             }
         }
@@ -724,6 +803,8 @@ final class GlobalInputStatsService {
         removePassiveMouseMonitors()
         removePassiveGlobalKeyMonitor()
         tearDownEventTapOnly()
+        inputInbox.setAccepting(false)
+        recentKeyTimestamps.removeAll(keepingCapacity: true)
         lastMousePoint = nil
         if isDirty {
             saveToDisk(sync: true)
@@ -843,79 +924,61 @@ final class GlobalInputStatsService {
 
     // MARK: - Event Handling
 
-    private func handleEvent(type: CGEventType, keyCode: UInt16, isAutoRepeat: Bool) {
-        let now = Date()
+    private nonisolated func enqueueInput(type: CGEventType, keyCode: UInt16, isAutoRepeat: Bool) {
+        if inputInbox.enqueue(type: type, key: keyCode, repeatKey: isAutoRepeat) {
+            DispatchQueue.main.async { [weak self] in self?.drainInput() }
+        }
+    }
+
+    private func drainInput() {
+        let events = inputInbox.drain()
+        guard InputRecordingPolicy.acceptsEvents(sessionPaused: isSessionOrScreenPaused, wantsRunning: wantsRunning) else { return }
+        let recording = InputRecordingPolicy.shouldRecord(enabled: AppSettings.shared.inputStatsEnabled,
+                                                          sessionPaused: isSessionOrScreenPaused, wantsRunning: wantsRunning)
+        for event in events { handleEvent(event, recording: recording) }
+    }
+
+    private func handleEvent(_ event: QueuedInputEvent, recording: Bool) {
+        let now = event.timestamp
         let nowTs = now.timeIntervalSince1970
-        let key = Self.dateFormatter.string(from: now)
-        var record = recordsByDate[key] ?? DailyInputRecord(dateKey: key)
-        let hour = Calendar.current.component(.hour, from: now)
-
-        switch type {
+        switch event.type {
         case .keyDown:
-            if isAutoRepeat { return }
-            let normCode = EventTapRunner.normalizedKeyCode(keyCode)
-            record.keystrokes += 1
-            if record.hourlyKeystrokes.indices.contains(hour) {
-                record.hourlyKeystrokes[hour] += 1
+            let normCode = EventTapRunner.normalizedKeyCode(event.keyCode)
+            if recording {
+                let key = Self.dateFormatter.string(from: now)
+                var record = recordsByDate[key] ?? DailyInputRecord(dateKey: key)
+                let hour = Calendar.current.component(.hour, from: now)
+                record.keystrokes += 1
+                if record.hourlyKeystrokes.indices.contains(hour) { record.hourlyKeystrokes[hour] += 1 }
+                record.keyCodeCounts[String(normCode), default: 0] += 1
+                recordsByDate[key] = record
+                isDirty = true
             }
-            let codeKey = String(normCode)
-            record.keyCodeCounts[codeKey, default: 0] += 1
-            recordsByDate[key] = record
-            isDirty = true
-
-            recentKeyTimestamps.append(nowTs)
-            pruneOldKeyTimestamps(now: nowTs)
-            let kpm = currentKeysPerMinute(now: nowTs)
-            emitPulse(InputPulseEvent(
-                kind: .keyDown(keyCode: normCode, isRightHalf: Self.rightHalfKeyCodes.contains(normCode)),
-                timestamp: nowTs,
-                recentKeysPerMinute: kpm
-            ))
-
-        case .leftMouseDown:
-            record.leftClicks += 1
-            recordsByDate[key] = record
-            isDirty = true
-            recordAvoidancePointerEvent(timestamp: nowTs, isClick: true)
-            emitPulse(InputPulseEvent(
-                kind: .mouseClick(isRight: false),
-                timestamp: nowTs,
-                recentKeysPerMinute: currentKeysPerMinute(now: nowTs)
-            ))
-
-        case .rightMouseDown:
-            record.rightClicks += 1
-            recordsByDate[key] = record
-            isDirty = true
-            recordAvoidancePointerEvent(timestamp: nowTs, isClick: true)
-            emitPulse(InputPulseEvent(
-                kind: .mouseClick(isRight: true),
-                timestamp: nowTs,
-                recentKeysPerMinute: currentKeysPerMinute(now: nowTs)
-            ))
-
-        case .scrollWheel:
-            // Throttle high-frequency trackpad momentum scroll events (max ~8/sec)
-            guard nowTs - lastScrollCountedAt >= 0.12 else { return }
-            lastScrollCountedAt = nowTs
-            record.scrollEvents += 1
-            recordsByDate[key] = record
-            isDirty = true
-            recordAvoidancePointerEvent(timestamp: nowTs, isClick: false)
-            emitPulse(InputPulseEvent(
-                kind: .scroll,
-                timestamp: nowTs,
-                recentKeysPerMinute: currentKeysPerMinute(now: nowTs)
-            ))
-
-        default:
-            break
+            if recording || !pulseSubscribers.isEmpty {
+                recentKeyTimestamps.append(nowTs)
+                emitPulse(InputPulseEvent(kind: .keyDown(keyCode: normCode, isRightHalf: Self.rightHalfKeyCodes.contains(normCode)),
+                                          timestamp: nowTs, recentKeysPerMinute: currentKeysPerMinute(now: nowTs)))
+            }
+        case .leftMouseDown, .rightMouseDown, .scrollWheel:
+            if recording {
+                let key = Self.dateFormatter.string(from: now)
+                var record = recordsByDate[key] ?? DailyInputRecord(dateKey: key)
+                if event.type == .leftMouseDown { record.leftClicks += 1 }
+                else if event.type == .rightMouseDown { record.rightClicks += 1 }
+                else { record.scrollEvents += 1 }
+                recordsByDate[key] = record
+                isDirty = true
+            }
+            recordAvoidancePointerEvent(timestamp: nowTs, isClick: event.type != .scrollWheel)
+            let kind: InputPulseKind = event.type == .scrollWheel ? .scroll : .mouseClick(isRight: event.type == .rightMouseDown)
+            emitPulse(InputPulseEvent(kind: kind, timestamp: nowTs, recentKeysPerMinute: currentKeysPerMinute(now: nowTs)))
+        default: break
         }
     }
 
     /// Lightweight cursor travel sampling (~6.6 Hz active, 0.60s stationary backoff, paused when locked/asleep).
     private func sampleMouseDistance() {
-        guard !isSessionOrScreenPaused else { return }
+        guard !isSessionOrScreenPaused, wantsRunning else { return }
         let loc = NSEvent.mouseLocation
         let nowTs = Date().timeIntervalSince1970
         if let screenFrame = screenFrameContaining(point: loc) {
@@ -929,11 +992,14 @@ final class GlobalInputStatsService {
             // Ignore zero movement or sudden cross-display jumps (> 1200pt in one tick)
             if dist > 1.0 && dist < 1200.0 {
                 moved = true
-                let key = Self.dateFormatter.string(from: Date())
-                var record = recordsByDate[key] ?? DailyInputRecord(dateKey: key)
-                record.mouseDistancePixels += dist
-                recordsByDate[key] = record
-                isDirty = true
+                if InputRecordingPolicy.shouldRecord(enabled: AppSettings.shared.inputStatsEnabled,
+                                                     sessionPaused: isSessionOrScreenPaused, wantsRunning: wantsRunning) {
+                    let key = Self.dateFormatter.string(from: Date())
+                    var record = recordsByDate[key] ?? DailyInputRecord(dateKey: key)
+                    record.mouseDistancePixels += dist
+                    recordsByDate[key] = record
+                    isDirty = true
+                }
             }
         }
         lastMousePoint = loc
@@ -1026,7 +1092,10 @@ final class GlobalInputStatsService {
             publishTimer = pTimer
         }
 
-        if saveTimer == nil {
+        if !AppSettings.shared.inputStatsEnabled {
+            saveTimer?.invalidate()
+            saveTimer = nil
+        } else if saveTimer == nil {
             let sTimer = Timer.scheduledTimer(withTimeInterval: 30.0, repeats: true) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     guard let self, self.isDirty else { return }
@@ -1054,7 +1123,10 @@ final class GlobalInputStatsService {
         }
         let recent = Array(recent30.suffix(7))
 
-        var allRecords = recordsByDate.values.sorted { $0.dateKey < $1.dateKey }
+        if sortedHistoryKeys.count != recordsByDate.count {
+            sortedHistoryKeys = recordsByDate.keys.sorted()
+        }
+        var allRecords = sortedHistoryKeys.compactMap { recordsByDate[$0] }
         if recordsByDate[key] == nil {
             allRecords.append(today)
         }

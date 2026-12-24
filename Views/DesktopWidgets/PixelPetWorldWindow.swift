@@ -2,6 +2,49 @@ import AppKit
 import CoreGraphics
 import Foundation
 
+/// Cost-aware LRU for decoded world sprites. Avoids a full-cache flush and the
+/// ensuing main-thread raster burst when actors change poses simultaneously.
+struct WorldSpriteLRU<Key: Hashable> {
+    private struct Entry {
+        let image: CGImage
+        let cost: Int
+        var stamp: UInt64
+    }
+    let byteLimit: Int
+    private var entries: [Key: Entry] = [:]
+    private var stamp: UInt64 = 0
+    private(set) var bytes = 0
+    var count: Int { entries.count }
+
+    init(byteLimit: Int) { self.byteLimit = max(0, byteLimit) }
+
+    mutating func image(for key: Key) -> CGImage? {
+        guard var entry = entries[key] else { return nil }
+        stamp &+= 1
+        entry.stamp = stamp
+        entries[key] = entry
+        return entry.image
+    }
+
+    mutating func insert(_ image: CGImage, for key: Key) {
+        let cost = image.bytesPerRow * image.height
+        if let old = entries.removeValue(forKey: key) { bytes -= old.cost }
+        guard cost <= byteLimit else { return }
+        while bytes + cost > byteLimit, let oldest = entries.min(by: { $0.value.stamp < $1.value.stamp }) {
+            bytes -= oldest.value.cost
+            entries.removeValue(forKey: oldest.key)
+        }
+        stamp &+= 1
+        entries[key] = Entry(image: image, cost: cost, stamp: stamp)
+        bytes += cost
+    }
+
+    mutating func removeAll(keepingCapacity: Bool) {
+        entries.removeAll(keepingCapacity: keepingCapacity)
+        bytes = 0
+    }
+}
+
 // MARK: - Pixel Pet World Controller (Full-Screen Autonomous Multi-Pet Sandbox & Idle Screensaver)
 
 #if !PET_WORLD_SCREENSAVER
@@ -391,8 +434,9 @@ final class PixelPetWorldCanvasView: NSView {
     private var cachedBackdropSize: CGSize = .zero
     private var cachedBackdropStyle: PetVisualStyle?
     private var isGeneratingBackdrop: Bool = false
-    private var actorSpriteCache: [ActorSpriteCacheKey: CGImage] = [:]
-    private var sealedCardSpriteCache: [PixelPetTheme: CGImage] = [:]
+    private var backdropGeneration: UInt64 = 0
+    private var actorSpriteCache = WorldSpriteLRU<ActorSpriteCacheKey>(byteLimit: 32 * 1024 * 1024)
+    private var sealedCardSpriteCache = WorldSpriteLRU<PixelPetTheme>(byteLimit: 8 * 1024 * 1024)
     private var cachedMansionNormalLabels: [PixelPetTheme: (NSAttributedString, CGSize)] = [:]
     private var cachedMansionResonantLabels: [PixelPetTheme: (NSAttributedString, CGSize)] = [:]
     private var cachedBaguaNormalLabels: [BaguaTrigram: (NSAttributedString, CGSize)] = [:]
@@ -448,6 +492,7 @@ final class PixelPetWorldCanvasView: NSView {
         cachedBackdropImage = nil
         cachedBackdropSize = .zero
         isGeneratingBackdrop = false
+        backdropGeneration &+= 1
         actorSpriteCache.removeAll(keepingCapacity: false)
         sealedCardSpriteCache.removeAll(keepingCapacity: false)
         cachedSpriteStyle = nil
@@ -1630,6 +1675,8 @@ final class PixelPetWorldCanvasView: NSView {
         if cachedBackdropImage != nil && cachedBackdropSize == targetSize && cachedBackdropStyle == style { return }
         if isGeneratingBackdrop && cachedBackdropSize == targetSize && cachedBackdropStyle == style { return }
         isGeneratingBackdrop = true
+        backdropGeneration &+= 1
+        let generation = backdropGeneration
         cachedBackdropSize = targetSize
         cachedBackdropStyle = style
         let isDark = isDarkShadowScroll(style)
@@ -1637,7 +1684,7 @@ final class PixelPetWorldCanvasView: NSView {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let img = Self.renderOpaqueBackdropImage(targetSize: targetSize, isDarkShadow: isDark, isInkWash: isInk)
             DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
+                guard let self, self.backdropGeneration == generation else { return }
                 self.isGeneratingBackdrop = false
                 guard self.timer != nil || self.isScreenSaverMode else { return }
                 if self.cachedBackdropSize == targetSize && self.cachedBackdropStyle == style {
@@ -2999,7 +3046,7 @@ final class PixelPetWorldCanvasView: NSView {
     }
 
     private func cachedSealedCardSprite(for theme: PixelPetTheme, style: PetVisualStyle, size: CGSize) -> CGImage? {
-        if let existing = sealedCardSpriteCache[theme] {
+        if let existing = sealedCardSpriteCache.image(for: theme) {
             return existing
         }
         guard let bctx = makeFlippedOffscreenContext(logicalSize: size, scale: 2.0) else {
@@ -3018,7 +3065,7 @@ final class PixelPetWorldCanvasView: NSView {
             dragonExpressionMode: activeExpressionMode
         )
         guard let img = bctx.makeImage() else { return nil }
-        sealedCardSpriteCache[theme] = img
+        sealedCardSpriteCache.insert(img, for: theme)
         return img
     }
 
@@ -3059,13 +3106,10 @@ final class PixelPetWorldCanvasView: NSView {
             lookBack: lookBack,
             pitchBucket: pitchBucket
         )
-        if let cached = actorSpriteCache[key] {
+        if let cached = actorSpriteCache.image(for: key) {
             return cached
         }
 
-        if actorSpriteCache.count >= 240 {
-            actorSpriteCache.removeAll(keepingCapacity: true)
-        }
         guard let bctx = makeFlippedOffscreenContext(logicalSize: baseSize, scale: 1.5) else {
             return nil
         }
@@ -3086,7 +3130,7 @@ final class PixelPetWorldCanvasView: NSView {
             dragonExpressionMode: activeExpressionMode
         )
         guard let img = bctx.makeImage() else { return nil }
-        actorSpriteCache[key] = img
+        actorSpriteCache.insert(img, for: key)
         return img
     }
 

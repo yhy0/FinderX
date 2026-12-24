@@ -36,6 +36,27 @@ final class AppUninstallerView: NSView, NSTableViewDataSource, NSTableViewDelega
     private var selectedApp: InstalledAppInfo?
     private var checkedItemIDs: Set<String> = []
     private var scanControl: FileOperationCancellation?
+    private var focusControl: FileOperationCancellation?
+    private var presentationActive = true
+    private var selectionRefreshInProgress = false
+    private var savedChecks: [String: Set<String>] = [:]
+
+    func setPresentationActive(_ active: Bool) {
+        guard presentationActive != active else { return }
+        presentationActive = active
+        if !active {
+            scanMotion.cancelScan()
+            return
+        }
+        if isScanning { scanMotion.beginScan(indeterminate: true, emptyMessage: L("正在读取已安装应用…", "Reading installed apps…"), showEmptyOverlay: visibleApps.isEmpty) }
+        updateAppsColumnHeader(done: allApps.count, total: allApps.count, scanning: isScanning)
+        applyFilter(preservingSelection: true)
+        if let target = pendingFocusAppURL { selectApp(at: target) }
+    }
+
+    private func rememberChecks() {
+        if let app = selectedApp { savedChecks[app.id] = checkedItemIDs }
+    }
     private var hasLoadedOnce = false
     private var pendingFocusAppURL: URL?
     private var appsIconReloadScheduled = false
@@ -74,16 +95,20 @@ final class AppUninstallerView: NSView, NSTableViewDataSource, NSTableViewDelega
         scanControl?.cancel()
         let control = FileOperationCancellation()
         scanControl = control
-        scanMotion.beginScan(
-            indeterminate: true,
-            emptyMessage: L("正在读取已安装应用…", "Reading installed apps…"),
-            showEmptyOverlay: visibleApps.isEmpty
-        )
+        if presentationActive {
+            scanMotion.beginScan(
+                indeterminate: true,
+                emptyMessage: L("正在读取已安装应用…", "Reading installed apps…"),
+                showEmptyOverlay: visibleApps.isEmpty
+            )
+        }
         updateAppsColumnHeader(done: 0, total: 0, scanning: true)
         let startedAt = ProcessInfo.processInfo.systemUptime
         let startMemMB = DebugLog.isEnabled ? DebugLog.currentFootprintMB() : 0
         AppUninstallerScanner.scanInstalledApps(control: control, progress: { [weak self] done, total, partialApps in
             guard let self, self.scanControl === control else { return }
+            if !partialApps.isEmpty { self.allApps = partialApps }
+            guard self.presentationActive else { return }
             self.updateAppsColumnHeader(done: done, total: total, scanning: true)
             let frac: Double? = total > 0 ? min(0.98, max(0.05, Double(done) / Double(total))) : nil
             if !partialApps.isEmpty {
@@ -104,18 +129,22 @@ final class AppUninstallerView: NSView, NSTableViewDataSource, NSTableViewDelega
             guard let self, self.scanControl === control else { return }
             self.scanControl = nil
             self.hasLoadedOnce = true
-            self.scanMotion.finishScan()
+            if self.presentationActive { self.scanMotion.finishScan() } else { self.scanMotion.cancelScan() }
             self.allApps = apps
             if DebugLog.isEnabled {
                 let elapsedMs = Int((ProcessInfo.processInfo.systemUptime - startedAt) * 1000)
                 let endMemMB = DebugLog.currentFootprintMB()
                 DebugLog.info("AppUninstaller", "Scanned installed apps: count=\(apps.count), elapsed=\(elapsedMs)ms, mem=\(DebugLog.formatMemDelta(startMB: startMemMB, endMB: endMemMB))")
             }
+            guard self.presentationActive else { return }
             self.updateAppsColumnHeader(done: apps.count, total: apps.count, scanning: false)
             self.applyFilter(preservingSelection: true)
             if let pending = self.pendingFocusAppURL {
-                self.pendingFocusAppURL = nil
                 self.selectApp(at: pending)
+                if self.selectedApp?.url.standardizedFileURL == pending {
+                    self.pendingFocusAppURL = nil
+                    self.focusControl?.cancel(); self.focusControl = nil
+                }
             } else if self.selectedApp == nil, !self.visibleApps.isEmpty {
                 self.appsTable.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
                 self.selectAppRow(0)
@@ -139,6 +168,7 @@ final class AppUninstallerView: NSView, NSTableViewDataSource, NSTableViewDelega
     func stopScan() {
         scanControl?.cancel()
         scanControl = nil
+        focusControl?.cancel(); focusControl = nil; pendingFocusAppURL = nil
         scanMotion.cancelScan()
         updateAppsColumnHeader(done: allApps.count, total: allApps.count, scanning: false)
     }
@@ -150,26 +180,25 @@ final class AppUninstallerView: NSView, NSTableViewDataSource, NSTableViewDelega
 
     func focusApp(at appURL: URL) {
         let target = appURL.standardizedFileURL
-        if let idx = visibleApps.firstIndex(where: { $0.url.standardizedFileURL == target }) {
-            appsTable.selectRowIndexes(IndexSet(integer: idx), byExtendingSelection: false)
-            appsTable.scrollRowToVisible(idx)
-            selectAppRow(idx)
+        focusControl?.cancel(); focusControl = nil
+        pendingFocusAppURL = target
+        if visibleApps.contains(where: { $0.url.standardizedFileURL == target }) {
+            selectApp(at: target)
+            pendingFocusAppURL = nil
             return
         }
-        // Immediately inspect this single app so right-click uninstall feels instant!
-        pendingFocusAppURL = target
+        // Only the newest explicit focus request may update selection and model.
         let control = FileOperationCancellation()
+        focusControl = control
         AppUninstallerScanner.inspectSingleApp(at: target, control: control) { [weak self] info in
-            guard let self else { return }
-            if !self.allApps.contains(where: { $0.id == info.id }) {
-                self.allApps.insert(info, at: 0)
-            }
-            self.applyFilter(preservingSelection: false)
+            guard let self, self.focusControl === control, self.pendingFocusAppURL == target else { return }
+            self.focusControl = nil
+            if !self.allApps.contains(where: { $0.id == info.id }) { self.allApps.insert(info, at: 0) }
+            guard self.presentationActive else { return }
+            self.applyFilter(preservingSelection: true)
             self.selectApp(at: target)
         }
-        if !hasLoadedOnce && scanControl == nil {
-            rescan()
-        }
+        if !hasLoadedOnce && scanControl == nil { rescan() }
     }
 
     func syncRowHeight() {
@@ -180,6 +209,8 @@ final class AppUninstallerView: NSView, NSTableViewDataSource, NSTableViewDelega
     private func selectApp(at url: URL) {
         let target = url.standardizedFileURL
         if let idx = visibleApps.firstIndex(where: { $0.url.standardizedFileURL == target }) {
+            selectionRefreshInProgress = true
+            defer { selectionRefreshInProgress = false }
             appsTable.selectRowIndexes(IndexSet(integer: idx), byExtendingSelection: false)
             appsTable.scrollRowToVisible(idx)
             selectAppRow(idx)
@@ -187,6 +218,10 @@ final class AppUninstallerView: NSView, NSTableViewDataSource, NSTableViewDelega
     }
 
     private func applyFilter(preservingSelection: Bool) {
+        rememberChecks()
+        guard presentationActive else { return }
+        selectionRefreshInProgress = true
+        defer { selectionRefreshInProgress = false }
         let prevApp = preservingSelection ? selectedApp : nil
         if filterText.isEmpty {
             visibleApps = allApps
@@ -202,8 +237,10 @@ final class AppUninstallerView: NSView, NSTableViewDataSource, NSTableViewDelega
             let updated = visibleApps[row]
             if updated.appBytes == prevApp.appBytes
                 && updated.associatedItems.count == prevApp.associatedItems.count
-                && updated.associatedBytes == prevApp.associatedBytes {
+                && updated.associatedBytes == prevApp.associatedBytes
+                && Set(updated.associatedItems.map(\.id)) == Set(prevApp.associatedItems.map(\.id)) {
                 selectedApp = updated
+                checkedItemIDs.formIntersection(updated.associatedItems.map(\.id))
                 return
             }
             selectAppRow(row)
@@ -218,6 +255,7 @@ final class AppUninstallerView: NSView, NSTableViewDataSource, NSTableViewDelega
     }
 
     private func selectAppRow(_ row: Int) {
+        rememberChecks()
         guard visibleApps.indices.contains(row) else {
             selectedApp = nil
             checkedItemIDs.removeAll()
@@ -227,8 +265,14 @@ final class AppUninstallerView: NSView, NSTableViewDataSource, NSTableViewDelega
         let app = visibleApps[row]
         selectedApp = app
         // Default check .app bundle + ~/Library leftovers (never auto-check ~/ hidden dotfiles for safety)
-        checkedItemIDs = Set(app.associatedItems.filter { $0.category != .homeHidden }.map(\.id))
+        checkedItemIDs = Self.reconciledChecks(saved: savedChecks[app.id], items: app.associatedItems)
         refreshDetailPanel()
+    }
+
+    static func reconciledChecks(saved: Set<String>?, items: [AppAssociatedItem]) -> Set<String> {
+        // Never silently reselect a deselected item or newly discovered path.
+        if let saved { return saved.intersection(Set(items.map(\.id))) }
+        return Set(items.filter { $0.category != .homeHidden }.map(\.id))
     }
 
     private func refreshDetailPanel() {
@@ -641,6 +685,7 @@ final class AppUninstallerView: NSView, NSTableViewDataSource, NSTableViewDelega
                 self.selectedApp = self.allApps[idx]
             }
             self.checkedItemIDs.subtract(outcome.removedIDs)
+            self.rememberChecks()
             self.applyFilter(preservingSelection: true)
             if !outcome.removedIDs.isEmpty {
                 let msg = L(
@@ -662,6 +707,11 @@ final class AppUninstallerView: NSView, NSTableViewDataSource, NSTableViewDelega
     func tableViewSelectionDidChange(_ notification: Notification) {
         guard let tv = notification.object as? NSTableView else { return }
         if tv === appsTable {
+            guard !selectionRefreshInProgress else { return }
+            if let target = pendingFocusAppURL, visibleApps.indices.contains(appsTable.selectedRow),
+               visibleApps[appsTable.selectedRow].url.standardizedFileURL != target {
+                focusControl?.cancel(); focusControl = nil; pendingFocusAppURL = nil
+            }
             selectAppRow(appsTable.selectedRow)
         } else if tv === assocTable {
             updatePathFooter()

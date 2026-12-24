@@ -115,6 +115,7 @@ final class PaneThumbnailsView: NSScrollView, NSCollectionViewDataSource, NSColl
     var onSelection: (() -> Void)?
     var onOpen: ((FileItem) -> Void)?
     var onDrop: ((NSDraggingInfo, URL?) -> Bool)?
+    var onDropFeedback: ((NSDragOperation, URL?) -> Void)?
     var onActivate: (() -> Void)? { didSet { collection.onActivate = onActivate } }
     var onKeyDown: ((NSEvent) -> Bool)? { didSet { collection.onKeyDown = onKeyDown } }
     var onCommand: ((FileOutlineView.FileCommand) -> Void)? { didSet { collection.onCommand = onCommand } }
@@ -137,6 +138,20 @@ final class PaneThumbnailsView: NSScrollView, NSCollectionViewDataSource, NSColl
         collection.selectionIndexPaths.sorted().compactMap { items.indices.contains($0.item) ? items[$0.item] : nil }
     }
 
+    /// Stable URL-keyed endpoints for the list/grid icon transition. Only capture visible cells.
+    func transitionIcons(in ancestor: NSView) -> [URL: PaneFluidMotion.Icon] {
+        collection.layoutSubtreeIfNeeded()
+        var frames: [URL: PaneFluidMotion.Icon] = [:]
+        let visible = ancestor.convert(contentView.bounds, from: contentView)
+        for case let cell as ThumbnailCell in collection.visibleItems() {
+            guard let index = collection.indexPath(for: cell)?.item, items.indices.contains(index) else { continue }
+            let rect = cell.transitionIconRect(in: ancestor)
+            guard rect.width > 1, rect.height > 1, visible.contains(rect) else { continue }
+            frames[items[index].url.standardizedFileURL] = .init(rect: rect, image: cell.transitionImage)
+        }
+        return frames
+    }
+
     override init(frame: CGRect) {
         super.init(frame: frame)
         borderType = .noBorder
@@ -151,7 +166,7 @@ final class PaneThumbnailsView: NSScrollView, NSCollectionViewDataSource, NSColl
         layout.sectionInset = NSEdgeInsets(top: 9, left: 8, bottom: 9, right: 8)
         collection.collectionViewLayout = layout
         NotificationCenter.default.addObserver(
-            self, selector: #selector(settingsDidChange), name: .appSettingsDidChange, object: nil
+            self, selector: #selector(settingsDidChange(_:)), name: .appSettingsDidChange, object: nil
         )
         collection.backgroundColors = [.clear]
         collection.autoresizingMask = [.width]
@@ -181,7 +196,8 @@ final class PaneThumbnailsView: NSScrollView, NSCollectionViewDataSource, NSColl
         NotificationCenter.default.removeObserver(self)
     }
 
-    @objc private func settingsDidChange() {
+    @objc private func settingsDidChange(_ note: Notification) {
+        guard note.affectsSettings(.thumbnailItemSize) else { return }
         guard let layout = collection.collectionViewLayout as? NSCollectionViewFlowLayout else { return }
         let edge = AppSettings.shared.thumbnailItemSize
         let nextSize = NSSize(width: edge, height: edge + 1)
@@ -230,16 +246,46 @@ final class PaneThumbnailsView: NSScrollView, NSCollectionViewDataSource, NSColl
         items.indices.contains(indexPath.item) ? items[indexPath.item].url as NSURL : nil
     }
 
+    func collectionView(_ collectionView: NSCollectionView, draggingSession session: NSDraggingSession,
+                        willBeginAt screenPoint: NSPoint, forItemsAt indexPaths: Set<IndexPath>) {
+        FileObjectMotion.configureDrag(session, count: indexPaths.count)
+    }
+
+    func collectionView(_ collectionView: NSCollectionView, draggingSession session: NSDraggingSession,
+                        endedAt screenPoint: NSPoint, dragOperation operation: NSDragOperation) {
+        onDropFeedback?([], nil)
+    }
+
     func collectionView(_ collectionView: NSCollectionView, validateDrop info: NSDraggingInfo,
                         proposedIndexPath indexPath: AutoreleasingUnsafeMutablePointer<NSIndexPath>,
                         dropOperation: UnsafeMutablePointer<NSCollectionView.DropOperation>) -> NSDragOperation {
-        fileDropOperation(info)
+        let operation = fileDropOperation(info)
+        let item = (indexPath.pointee as IndexPath).item
+        let destination = dropOperation.pointee == .on && items.indices.contains(item)
+            && items[item].isNavigableFolder ? items[item].url : nil
+        onDropFeedback?(operation, destination)
+        return operation
+    }
+
+    @discardableResult
+    func settleArrivals(_ urls: Set<URL>) -> Bool {
+        collection.layoutSubtreeIfNeeded()
+        var flashed = false
+        for case let cell as ThumbnailCell in collection.visibleItems() {
+            guard let index = collection.indexPath(for: cell)?.item, items.indices.contains(index) else { continue }
+            let url = items[index].url.standardizedFileURL
+            guard urls.contains(url) else { continue }
+            FileObjectMotion.settleArrival(on: cell.view, url: url, iconRect: cell.transitionIconRect(in: cell.view))
+            flashed = true
+        }
+        return flashed
     }
 
     func collectionView(_ collectionView: NSCollectionView, acceptDrop info: NSDraggingInfo,
                         indexPath: IndexPath, dropOperation: NSCollectionView.DropOperation) -> Bool {
         let destination = dropOperation == .on && items.indices.contains(indexPath.item)
             && items[indexPath.item].isNavigableFolder ? items[indexPath.item].url : nil
+        onDropFeedback?([], nil)
         return onDrop?(info, destination) ?? false
     }
 }
@@ -297,6 +343,12 @@ private final class ThumbnailCell: NSCollectionViewItem {
         cancel = FileThumbnailLoader.load(item, edge: 68, scale: view.window?.backingScaleFactor ?? 2) { [weak self] image in
             self?.thumbnail.image = image
         }
+    }
+
+    var transitionImage: NSImage? { thumbnail.image }
+
+    func transitionIconRect(in ancestor: NSView) -> NSRect {
+        ancestor.convert(thumbnail.bounds, from: thumbnail)
     }
 
     private func updateSelection() {

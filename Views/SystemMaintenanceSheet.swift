@@ -4,7 +4,7 @@ import Foundation
 // MARK: - System Maintenance & Admin Cleanup Sheet (Mole Optimize Parity)
 
 @MainActor
-final class SystemMaintenanceSheetController: NSWindowController, NSTableViewDataSource, NSTableViewDelegate {
+final class SystemMaintenanceSheetController: NSWindowController, NSTableViewDataSource, NSTableViewDelegate, NSWindowDelegate {
     private enum RowEntry {
         case sectionHeader(MaintenanceTaskGroup)
         case task(MaintenanceTaskKind)
@@ -13,6 +13,7 @@ final class SystemMaintenanceSheetController: NSWindowController, NSTableViewDat
     private let rows: [RowEntry]
     private var runningTasks = Set<MaintenanceTaskKind>()
     private var resultsByTask: [MaintenanceTaskKind: MaintenanceTaskResult] = [:]
+    private var reviewingPlists = false
 
     private let headerTitle = NSTextField(labelWithString: L("系统维护与高级清理工具箱", "System Maintenance & Admin Cleanup"))
     private let headerSubtitle = NSTextField(labelWithString: L("用户态维护无需密码；系统级清理会弹出 macOS 原生管理员授权窗口。", "User tasks need no password; system tasks prompt for macOS administrator authorization."))
@@ -43,6 +44,7 @@ final class SystemMaintenanceSheetController: NSWindowController, NSTableViewDat
         win.backgroundColor = .clear
         win.isReleasedWhenClosed = false
         super.init(window: win)
+        win.delegate = self
         setupUI(in: win)
     }
 
@@ -151,8 +153,13 @@ final class SystemMaintenanceSheetController: NSWindowController, NSTableViewDat
         ])
     }
 
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        // Closing a sheet must not imply that an already authorized mutation was cancelled.
+        !runningTasks.contains { $0.group != .readOnlyAudit || $0 == .lintAndRepairCorruptPlists && reviewingPlists } && !reviewingPlists
+    }
+
     @objc private func closeClicked() {
-        guard let win = window else { return }
+        guard let win = window, windowShouldClose(win) else { return }
         if let parent = win.sheetParent {
             parent.endSheet(win)
         } else {
@@ -233,9 +240,17 @@ final class SystemMaintenanceSheetController: NSWindowController, NSTableViewDat
 
             if let res = resultsByTask[task] {
                 let firstLine = res.message.components(separatedBy: .newlines).first ?? res.message
-                let resLbl = NSTextField(labelWithString: (res.success ? "✓ " : "✕ ") + firstLine)
+                let appearance: (String, NSColor)
+                switch res.outcome {
+                case .completed: appearance = ("✓ ", .systemGreen)
+                case .audit: appearance = ("ⓘ ", .secondaryLabelColor)
+                case .skipped: appearance = ("– ", .secondaryLabelColor)
+                case .partial: appearance = ("⚠ ", .systemOrange)
+                case .failed: appearance = ("✕ ", .systemRed)
+                }
+                let resLbl = NSTextField(labelWithString: appearance.0 + firstLine)
                 resLbl.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .medium)
-                resLbl.textColor = res.success ? .systemGreen : .systemRed
+                resLbl.textColor = appearance.1
                 resLbl.lineBreakMode = .byTruncatingTail
                 resLbl.toolTip = res.message
                 textStack.addArrangedSubview(resLbl)
@@ -283,9 +298,16 @@ final class SystemMaintenanceSheetController: NSWindowController, NSTableViewDat
                 runBtn.bezelStyle = .rounded
                 runBtn.controlSize = .small
                 runBtn.tag = row
+                runBtn.isEnabled = runningTasks.isEmpty && !reviewingPlists
                 runBtn.setContentHuggingPriority(.required, for: .horizontal)
                 runBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
                 rightBox.addArrangedSubview(runBtn)
+                if task == .lintAndRepairCorruptPlists, let result = resultsByTask[task], !result.plistCandidates.isEmpty {
+                    let review = NSButton(title: L("复核候选", "Review"), target: self, action: #selector(reviewPlistsClicked))
+                    review.bezelStyle = .rounded; review.controlSize = .small
+                    review.isEnabled = runningTasks.isEmpty && !reviewingPlists
+                    rightBox.addArrangedSubview(review)
+                }
             }
 
             let spacer = NSView()
@@ -310,26 +332,116 @@ final class SystemMaintenanceSheetController: NSWindowController, NSTableViewDat
         }
     }
 
+    private func finishTask(_ result: MaintenanceTaskResult) {
+        runningTasks.remove(result.task)
+        resultsByTask[result.task] = result
+        statusLabel.stringValue = "\(result.task.title)：\(result.message.components(separatedBy: .newlines).first ?? result.message)"
+        statusLabel.toolTip = result.message
+        closeButton.isEnabled = window.map { windowShouldClose($0) } ?? true
+        tableView.reloadData()
+    }
+
+    @objc private func reviewPlistsClicked() {
+        guard let result = resultsByTask[.lintAndRepairCorruptPlists] else { return }
+        reviewPlists(result)
+    }
+
+    /// Audit completion never starts a mutation. Even candidates corroborated by two
+    /// independent parsers are all unselected, then a separate confirmation is required.
+    private func reviewPlists(_ result: MaintenanceTaskResult) {
+        guard !reviewingPlists, runningTasks.isEmpty, !result.plistCandidates.isEmpty,
+              let win = window, win.isVisible else { return }
+        reviewingPlists = true
+        closeButton.isEnabled = false; tableView.reloadData()
+        let candidates = result.plistCandidates
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = L("复核明确损坏的偏好文件", "Review confirmed corrupt preferences")
+        alert.informativeText = L("只读检查未修改文件。勾选要移入废纸篓的项目；默认均不选。移走偏好设置可能导致应用重置设置，可从废纸篓手动还原至 Preferences 原位置。",
+                                  "The audit changed nothing. Select individual files to move to Trash; none are preselected. Moving preferences can reset application settings. Restore originals manually from Trash to their Preferences location.")
+        // Cancel is the default, not Continue or a destructive action.
+        alert.addButton(withTitle: L("取消", "Cancel"))
+        alert.addButton(withTitle: L("复核选中项…", "Review selected…"))
+        let checks: [NSButton] = candidates.map { item in
+            let box = NSButton(checkboxWithTitle: item.url.lastPathComponent, target: nil, action: nil)
+            box.state = .off
+            box.toolTip = item.url.path + "\n" + item.reason
+            return box
+        }
+        let document = NSStackView(views: checks)
+        document.orientation = .vertical; document.alignment = .leading; document.spacing = 7
+        let contentHeight = max(38, CGFloat(checks.count) * 24)
+        document.frame = NSRect(x: 0, y: 0, width: 425, height: contentHeight)
+        document.autoresizingMask = [.width]
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 440, height: min(260, contentHeight)))
+        scroll.hasVerticalScroller = true; scroll.autohidesScrollers = true
+        scroll.documentView = document
+        alert.accessoryView = scroll
+        alert.beginSheetModal(for: win) { [weak self] response in
+            guard let self else { return }
+            if response != .alertSecondButtonReturn {
+                self.endPlistReview(); return
+            }
+            let selected = zip(candidates, checks).compactMap { $0.1.state == .on ? $0.0 : nil }
+            guard !selected.isEmpty else { self.endPlistReview(); return }
+            self.confirmPlistRepair(selected)
+        }
+    }
+
+    private func endPlistReview() {
+        reviewingPlists = false
+        closeButton.isEnabled = window.map { windowShouldClose($0) } ?? true
+        tableView.reloadData()
+    }
+
+    private func confirmPlistRepair(_ selected: [PlistRepairCandidate]) {
+        guard let win = window, win.isVisible, reviewingPlists else { endPlistReview(); return }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = L("将选中的 \(selected.count) 个偏好文件移入废纸篓？", "Move \(selected.count) selected preference file(s) to Trash?")
+        alert.informativeText = L("将再次检查文件身份与解析结果。已变化、运行中、无法确认的文件一律跳过。此操作可能重置对应应用设置；原文件保留在废纸篓，可手动恢复。\n\n",
+                                  "File identity and both parser results will be checked again. Changed, running or inconclusive files will be skipped. This may reset application preferences; originals remain in Trash.\n\n")
+            + selected.prefix(12).map { $0.url.lastPathComponent }.joined(separator: "\n")
+        alert.addButton(withTitle: L("取消", "Cancel"))
+        alert.addButton(withTitle: L("确认并移入废纸篓", "Confirm and move to Trash"))
+        alert.beginSheetModal(for: win) { [weak self] response in
+            guard let self else { return }
+            guard response == .alertSecondButtonReturn else { self.endPlistReview(); return }
+            let task = MaintenanceTaskKind.lintAndRepairCorruptPlists
+            self.runningTasks.insert(task)
+            self.statusLabel.stringValue = L("正在复检并处理已确认的偏好文件…", "Revalidating selected preferences…")
+            self.tableView.reloadData()
+            SystemMaintenanceService.repairSelectedPreferences(selected, explicitlyConfirmed: true) { [weak self] outcome in
+                guard let self else { return }
+                self.reviewingPlists = false
+                self.finishTask(outcome)
+                if !outcome.success { AlertPresenter.showWarning(title: task.title, message: outcome.message, in: self.window) }
+            }
+        }
+    }
+
     @objc private func runTaskClicked(_ sender: NSButton) {
         let row = sender.tag
         guard rows.indices.contains(row), case .task(let task) = rows[row] else { return }
-        guard !runningTasks.contains(task) else { return }
+        guard runningTasks.isEmpty, !reviewingPlists else { return }
 
         let startExecution = { [weak self] in
-            guard let self else { return }
+            guard let self, self.runningTasks.isEmpty, !self.reviewingPlists else { return }
             self.runningTasks.insert(task)
             self.statusLabel.stringValue = L("正在执行：\(task.title)…", "Running: \(task.title)…")
+            self.closeButton.isEnabled = self.window.map { self.windowShouldClose($0) } ?? false
             self.tableView.reloadData()
 
             SystemMaintenanceService.run(task: task) { [weak self] result in
                 guard let self else { return }
-                self.runningTasks.remove(task)
-                self.resultsByTask[task] = result
-                self.statusLabel.stringValue = "\(task.title)：\(result.message.components(separatedBy: .newlines).first ?? result.message)"
-                self.tableView.reloadData()
+                self.finishTask(result)
+                if task == .lintAndRepairCorruptPlists && !result.plistCandidates.isEmpty {
+                    self.reviewPlists(result)
+                    return
+                }
 
                 // Show full multi-line reports or failures cleanly (informational for success, warning for failure)
-                if result.message.contains("\n") || !result.success {
+                if self.window?.isVisible == true && (result.message.contains("\n") || !result.success) {
                     if result.success {
                         let infoAlert = NSAlert()
                         infoAlert.alertStyle = .informational

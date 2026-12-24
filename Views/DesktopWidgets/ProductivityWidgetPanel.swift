@@ -14,6 +14,7 @@ private enum ProductivityWidgetMode: Int {
 final class ProductivityWidgetPanel: DesktopWidgetBasePanel {
     private var inputToken: UUID?
     private var quotaToken: UUID?
+    private var visibilityObserver: NSObjectProtocol?
     private var lastInputSnapshot: InputStatsSnapshot?
     private var lastQuotaBundle: LLMQuotaBundle?
     private var mode: ProductivityWidgetMode = .overview
@@ -44,6 +45,13 @@ final class ProductivityWidgetPanel: DesktopWidgetBasePanel {
 
     private let midSeparator = SoftSeparatorView(axis: .horizontal)
     private var mainStack: NSStackView?
+    private struct QuotaCard {
+        let snapshot: LLMProviderQuotaSnapshot
+        let compact: Bool
+        let view: NSView
+    }
+    private var quotaCards: [LLMProviderKind: QuotaCard] = [:]
+    private var quotaEmptyLabel: NSTextField?
 
     init() {
         super.init(size: NSSize(width: 308, height: 320))
@@ -51,17 +59,41 @@ final class ProductivityWidgetPanel: DesktopWidgetBasePanel {
         updatePanelHeightToFit(anchorTop: false)
         ensureVisibleOnCurrentScreens()
 
-        inputToken = GlobalInputStatsService.shared.subscribeSnapshots { [weak self] snap in
-            self?.lastInputSnapshot = snap
-            self?.renderInput(snap)
+        visibilityObserver = NotificationCenter.default.addObserver(forName: NSWindow.didChangeOcclusionStateNotification, object: self, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.reconcileVisibility() }
         }
-        quotaToken = LLMQuotaService.shared.subscribe { [weak self] bundle in
-            self?.lastQuotaBundle = bundle
-            self?.renderQuotas(bundle)
+    }
+
+    func reconcileVisibility() {
+        let visible = isVisible && occlusionState.contains(.visible)
+        let wantsInput = visible && mode != .llmQuota
+        let wantsQuota = visible && mode != .inputStats
+        if wantsInput && inputToken == nil {
+            inputToken = GlobalInputStatsService.shared.subscribeSnapshots { [weak self] snap in
+                guard let self, self.mode != .llmQuota, self.isVisible, self.occlusionState.contains(.visible) else { return }
+                self.lastInputSnapshot = snap
+                self.renderInput(snap)
+            }
+        } else if !wantsInput, let token = inputToken {
+            inputToken = nil
+            GlobalInputStatsService.shared.unsubscribeSnapshots(token)
+            lastInputSnapshot = nil
+        }
+        if wantsQuota && quotaToken == nil {
+            quotaToken = LLMQuotaService.shared.subscribe { [weak self] bundle in
+                guard let self, self.mode != .inputStats, self.isVisible, self.occlusionState.contains(.visible) else { return }
+                self.lastQuotaBundle = bundle
+                self.renderQuotas(bundle)
+            }
+        } else if !wantsQuota, let token = quotaToken {
+            quotaToken = nil
+            LLMQuotaService.shared.unsubscribe(token)
+            lastQuotaBundle = nil
         }
     }
 
     func stopAndClose() {
+        if let visibilityObserver { NotificationCenter.default.removeObserver(visibilityObserver); self.visibilityObserver = nil }
         if let token = inputToken {
             GlobalInputStatsService.shared.unsubscribeSnapshots(token)
             inputToken = nil
@@ -82,8 +114,9 @@ final class ProductivityWidgetPanel: DesktopWidgetBasePanel {
         hourlyChartTitle.stringValue = L("今日 24 小时敲击分布", "Today's 24h Keystroke Activity")
         quotaHeaderLabel.stringValue = L("大模型套餐额度", "LLM Quotas")
         updateLockIcon()
-        if let lastInputSnapshot { renderInput(lastInputSnapshot) }
-        if let lastQuotaBundle { renderQuotas(lastQuotaBundle) }
+        if mode != .llmQuota, isVisible, let lastInputSnapshot { renderInput(lastInputSnapshot) }
+        if mode != .inputStats, isVisible, let lastQuotaBundle { renderQuotas(lastQuotaBundle, force: true) }
+        updatePanelHeightToFit(anchorTop: true)
     }
 
     private func defaultOrigin() -> NSPoint {
@@ -298,6 +331,7 @@ final class ProductivityWidgetPanel: DesktopWidgetBasePanel {
     // MARK: - Rendering
 
     private func renderInput(_ snap: InputStatsSnapshot) {
+        let oldPermissionHidden = permissionBanner.isHidden
         permissionBanner.isHidden = snap.isMonitoring
         keyCountValue.stringValue = Self.formatCompactInt(snap.today.keystrokes)
         clickCountValue.stringValue = Self.formatCompactInt(snap.today.totalClicks)
@@ -321,10 +355,10 @@ final class ProductivityWidgetPanel: DesktopWidgetBasePanel {
             let parts = snap.topKeyCategories.prefix(4).map { "\($0.label) \(Self.formatCompactInt($0.count))" }
             categoryLineLabel.stringValue = parts.joined(separator: " · ")
         }
-        updatePanelHeightToFit(anchorTop: true)
+        if oldPermissionHidden != permissionBanner.isHidden { updatePanelHeightToFit(anchorTop: true) }
     }
 
-    private func renderQuotas(_ bundle: LLMQuotaBundle) {
+    private func renderQuotas(_ bundle: LLMQuotaBundle, force: Bool = false) {
         if bundle.isRefreshing {
             quotaUpdatedLabel.stringValue = L("刷新中…", "Refreshing…")
         } else if bundle.updatedAt != .distantPast {
@@ -334,29 +368,55 @@ final class ProductivityWidgetPanel: DesktopWidgetBasePanel {
             quotaUpdatedLabel.stringValue = ""
         }
 
-        for sub in quotaCardsStack.arrangedSubviews {
-            quotaCardsStack.removeArrangedSubview(sub)
-            sub.removeFromSuperview()
-        }
-
-        let visible = bundle.activeProviders
-        if visible.isEmpty {
-            let empty = NSTextField(wrappingLabelWithString: L(
-                "暂未检测到本机 Claude Code / Codex / Cursor / Gemini 会话日志，或在设置中填写 OpenRouter Key。",
-                "No local Claude Code / Codex / Cursor / Gemini sessions found yet, or add an OpenRouter key in Settings."
-            ))
-            empty.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
-            empty.textColor = .secondaryLabelColor
-            quotaCardsStack.addArrangedSubview(empty)
-            empty.widthAnchor.constraint(equalTo: quotaCardsStack.widthAnchor).isActive = true
-        } else {
-            let maxProviders = (mode == .overview) ? 3 : visible.count
-            for snap in visible.prefix(maxProviders) {
-                let card = makeProviderRow(snap, compact: mode == .overview)
-                quotaCardsStack.addArrangedSubview(card)
-                card.widthAnchor.constraint(equalTo: quotaCardsStack.widthAnchor).isActive = true
+        let visible = Array(bundle.activeProviders.prefix(mode == .overview ? 3 : bundle.activeProviders.count))
+        let compact = mode == .overview
+        let desired = Set(visible.map(\.provider))
+        var structureChanged = false
+        for provider in Array(quotaCards.keys) where !desired.contains(provider) {
+            if let old = quotaCards.removeValue(forKey: provider) {
+                quotaCardsStack.removeArrangedSubview(old.view)
+                old.view.removeFromSuperview()
+                structureChanged = true
             }
         }
+        if visible.isEmpty {
+            if quotaEmptyLabel == nil || force {
+                if let old = quotaEmptyLabel { quotaCardsStack.removeArrangedSubview(old); old.removeFromSuperview() }
+                let empty = NSTextField(wrappingLabelWithString: L(
+                    "暂未检测到本机 Claude Code / Codex / Cursor / Gemini 会话日志，或在设置中填写 OpenRouter Key。",
+                    "No local Claude Code / Codex / Cursor / Gemini sessions found yet, or add an OpenRouter key in Settings."))
+                empty.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
+                empty.textColor = .secondaryLabelColor
+                quotaCardsStack.addArrangedSubview(empty)
+                empty.widthAnchor.constraint(equalTo: quotaCardsStack.widthAnchor).isActive = true
+                quotaEmptyLabel = empty
+                structureChanged = true
+            }
+        } else {
+            if let old = quotaEmptyLabel {
+                quotaCardsStack.removeArrangedSubview(old); old.removeFromSuperview(); quotaEmptyLabel = nil
+                structureChanged = true
+            }
+            for (index, snapshot) in visible.enumerated() {
+                let existing = quotaCards[snapshot.provider]
+                if force || existing?.snapshot != snapshot || existing?.compact != compact {
+                    if let old = existing {
+                        quotaCardsStack.removeArrangedSubview(old.view)
+                        old.view.removeFromSuperview()
+                    }
+                    let card = makeProviderRow(snapshot, compact: compact)
+                    quotaCards[snapshot.provider] = QuotaCard(snapshot: snapshot, compact: compact, view: card)
+                    quotaCardsStack.insertArrangedSubview(card, at: min(index, quotaCardsStack.arrangedSubviews.count))
+                    card.widthAnchor.constraint(equalTo: quotaCardsStack.widthAnchor).isActive = true
+                    structureChanged = true
+                } else if let card = existing?.view, (index >= quotaCardsStack.arrangedSubviews.count || quotaCardsStack.arrangedSubviews[index] !== card) {
+                    quotaCardsStack.removeArrangedSubview(card)
+                    quotaCardsStack.insertArrangedSubview(card, at: min(index, quotaCardsStack.arrangedSubviews.count))
+                    structureChanged = true
+                }
+            }
+        }
+        if !structureChanged { return }
         updatePanelHeightToFit(anchorTop: true)
     }
 
@@ -455,7 +515,7 @@ final class ProductivityWidgetPanel: DesktopWidgetBasePanel {
             midSeparator.isHidden = true
             quotaSection.isHidden = false
         }
-        if let lastQuotaBundle { renderQuotas(lastQuotaBundle) }
+        if mode != .inputStats, let lastQuotaBundle { renderQuotas(lastQuotaBundle, force: true) }
         updatePanelHeightToFit(anchorTop: true)
     }
 
@@ -482,6 +542,7 @@ final class ProductivityWidgetPanel: DesktopWidgetBasePanel {
     @objc private func modeChanged() {
         mode = ProductivityWidgetMode(rawValue: modeSwitch.selectedSegment) ?? .overview
         applyModeVisibility()
+        reconcileVisibility()
         if mode == .llmQuota,
            LLMQuotaService.shared.latestBundle.updatedAt == .distantPast {
             LLMQuotaService.shared.refreshNow()

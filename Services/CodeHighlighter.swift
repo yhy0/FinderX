@@ -47,6 +47,9 @@ enum CodeLanguage: String {
 struct CodeDocument {
     static let maximumBytes = 256 * 1024
     static let defaultChunkBytes = maximumBytes
+    // Keep repeated Load More bounded. This limits preview memory, not file access.
+    static let maximumSourcePreviewBytes = 2 * 1024 * 1024
+    static let maximumRenderedPreviewBytes = 1024 * 1024
 
     let language: CodeLanguage
     let text: String
@@ -90,7 +93,8 @@ struct CodeDocument {
         language: CodeLanguage,
         maxBytes: Int = defaultChunkBytes,
         offset: UInt64 = 0,
-        alignToNewline: Bool = true
+        alignToNewline: Bool = true,
+        maxLines: Int? = nil
     ) throws -> Self? {
         guard maxBytes > 0 else { return nil }
         let attributes = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
@@ -127,6 +131,16 @@ struct CodeDocument {
             }
         }
 
+        if let maxLines, maxLines > 0 {
+            var count = 0
+            for index in slice.indices where slice[index] == 0x0A {
+                count += 1
+                if count == maxLines {
+                    slice = slice.prefix(through: index)
+                    break
+                }
+            }
+        }
         guard let text = String(data: slice, encoding: .utf8) else { return nil }
         // XML 1.0 does not preserve literal CRs in character data.
         let normalized = text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
@@ -303,11 +317,16 @@ final class CodeHighlighter {
         }
     }
 
-    func tokens(for document: CodeDocument) -> [CodeToken] {
-        queue.sync {
+    func tokens(for document: CodeDocument, isCancelled: () -> Bool = { false }) -> [CodeToken] {
+        guard !isCancelled() else { return [] }
+        return queue.sync {
+            // A cancelled request waiting behind another JS evaluation should never
+            // consume a second full tokenization pass.
+            guard !isCancelled() else { return [] }
             guard let markup = ensureEngineLocked()?.invokeMethod("highlight", withArguments: [
                 document.text, ["language": document.language.rawValue, "ignoreIllegals": true]
             ])?.forProperty("value")?.toString() else { return [] }
+            guard !isCancelled() else { return [] }
             let parser = XMLParser(data: Data(("<code>" + markup + "</code>").utf8))
             let collector = HighlightedText()
             parser.delegate = collector

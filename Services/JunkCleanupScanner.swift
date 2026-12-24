@@ -4499,7 +4499,7 @@ enum JunkCleanupScanner {
         completion: @escaping @MainActor ([JunkItem]) -> Void
     ) {
         if !parent.children.isEmpty {
-            DispatchQueue.main.async { completion(parent.children) }
+            DispatchQueue.main.async { if !control.isCancelled { completion(parent.children) } }
             return
         }
         let parentPath = parent.url.path
