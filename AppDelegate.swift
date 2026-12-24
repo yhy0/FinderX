@@ -1,6 +1,10 @@
 import AppKit
 import Foundation
 
+extension Notification.Name {
+    static let finderXReclaimTransientMemory = Notification.Name("FinderXReclaimTransientMemory")
+}
+
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSMenuDelegate {
     static weak var shared: AppDelegate?
@@ -218,10 +222,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         FileShelfController.clearIconCache()
         StorybookPetRenderer.clearThumbnailCache()
         PixelPetSpriteComposer.clearThumbnailCache()
+        PixelPetPanel.releaseOffscreenRenderCache()
+        AgentHubService.clearPromptCache()
         CodeHighlighter.shared.releaseIdleContext()
         FolderSizeCalculator.shared.pruneExpired()
         ClipboardDatabase.shared.releaseMemory()
         URLCache.shared.removeAllCachedResponses()
+        NotificationCenter.default.post(name: .finderXReclaimTransientMemory, object: nil)
     }
 
     func applicationOpenUntitledFile(_ sender: NSApplication) -> Bool {

@@ -1594,7 +1594,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         activeView.alphaValue = 0.0
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = 0.16
-            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            ctx.timingFunction = FinderMotion.Timing.easeOut
             activeView.animator().alphaValue = 1.0
         }
     }
@@ -1607,7 +1607,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         spaceContentContainer.alphaValue = 0.0
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = 0.14
-            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            ctx.timingFunction = FinderMotion.Timing.easeOut
             spaceContentContainer.animator().alphaValue = 1.0
         }
     }

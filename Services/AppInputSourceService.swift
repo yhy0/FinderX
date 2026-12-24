@@ -108,11 +108,7 @@ private final class InputSourceHUDController {
         hideWorkItem?.cancel()
         panel.alphaValue = 0
         panel.orderFrontRegardless()
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.14
-            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            panel.animator().alphaValue = 1
-        }
+        FinderMotion.fadeWindow(panel, to: 1, duration: FinderMotion.Duration.fast, timing: FinderMotion.Timing.easeOut)
 
         let work = DispatchWorkItem { [weak self] in
             self?.fadeOut()
@@ -129,17 +125,13 @@ private final class InputSourceHUDController {
 
     private func fadeOut() {
         guard let panel else { return }
-        NSAnimationContext.runAnimationGroup({ ctx in
-            ctx.duration = 0.22
-            ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
-            panel.animator().alphaValue = 0
-        }, completionHandler: { [weak panel] in
+        FinderMotion.fadeWindow(panel, to: 0, duration: FinderMotion.Duration.exit, timing: FinderMotion.Timing.easeIn) { [weak panel] in
             DispatchQueue.main.async {
                 if let panel, panel.alphaValue <= 0.02 {
                     panel.orderOut(nil)
                 }
             }
-        })
+        }
     }
 
     private func targetScreen() -> NSScreen {

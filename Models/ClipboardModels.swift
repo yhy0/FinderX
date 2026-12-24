@@ -5,7 +5,7 @@ import ImageIO
 
 // MARK: - Content Kind
 
-enum ClipboardContentKind: String, CaseIterable, Codable {
+enum ClipboardContentKind: String, CaseIterable, Codable, Sendable {
     case text
     case richText
     case image
@@ -47,14 +47,14 @@ enum ClipboardContentKind: String, CaseIterable, Codable {
     }
 }
 
-enum ClipboardStorageKind: String, Codable {
+enum ClipboardStorageKind: String, Codable, Sendable {
     case inline
     case file
 }
 
 // MARK: - Clipboard Item Model
 
-struct ClipboardItem: Identifiable, Equatable {
+struct ClipboardItem: Identifiable, Equatable, Sendable {
     let eventID: String
     let contentID: String
     let uniqueHash: String
@@ -73,6 +73,7 @@ struct ClipboardItem: Identifiable, Equatable {
     let createdAt: Date
     var isPinned: Bool
     var categoryTag: String
+    var customTitle: String = ""
 
     var id: String { eventID }
 
@@ -84,6 +85,15 @@ struct ClipboardItem: Identifiable, Equatable {
         if !sourceAppName.isEmpty { return sourceAppName }
         if !sourceBundleID.isEmpty { return sourceBundleID }
         return L("未知应用", "Unknown App")
+    }
+
+    var hasCustomTitle: Bool {
+        !customTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var displayTitle: String {
+        let trimmed = customTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? displayAppName : trimmed
     }
 
     func resolvedData() -> Data? {
@@ -152,6 +162,12 @@ struct ClipboardItem: Identifiable, Equatable {
         "png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "tiff", "tif", "bmp"
     ]
 
+    private static let thumbnailDecodeQueue = DispatchQueue(
+        label: "com.local.FinderX.clipboard.thumb",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
+
     var singleExistingImageFileURL: URL? {
         guard kind == .file else { return nil }
         let urls = resolvedFileURLs()
@@ -163,8 +179,43 @@ struct ClipboardItem: Identifiable, Equatable {
         return first
     }
 
+    /// 零磁盘 I/O 快速判断是否可能需要异步解码图片缩略图。
+    var mayHaveImageThumbnail: Bool {
+        if kind == .image { return true }
+        guard kind == .file else { return false }
+        let urls = resolvedFileURLs()
+        guard urls.count == 1, let first = urls.first else { return false }
+        return Self.imageFileExtensions.contains(first.pathExtension.lowercased())
+    }
+
+    /// 纯内存缓存命中查询（不触发任何 FileManager 或磁盘读取，适合滑动复用主线程直接调用）。
+    func cachedThumbnailImage(maxPixelSize: Int = 260) -> NSImage? {
+        let cacheKey = "\(contentID)|\(maxPixelSize)"
+        return ClipboardImageThumbnailCache.image(forKey: cacheKey)
+    }
+
+    /// 在后台并发队列异步解码下采样缩略图并回到主线程回调，避免滑动时阻塞主线程。
+    func loadThumbnailImageAsync(maxPixelSize: Int = 260, completion: @escaping @MainActor (NSImage?) -> Void) {
+        if let cached = cachedThumbnailImage(maxPixelSize: maxPixelSize) {
+            Task { @MainActor in completion(cached) }
+            return
+        }
+        let item = self
+        Self.thumbnailDecodeQueue.async {
+            let thumb = item.resolvedThumbnailImage(maxPixelSize: maxPixelSize)
+            Task { @MainActor in
+                completion(thumb)
+            }
+        }
+    }
+
     /// 下采样缩略图匹配卡片真实显示尺寸（避免在内存中解码高分辨率大图，单张位图内存降低 ~70%）。
     func resolvedThumbnailImage(maxPixelSize: Int = 260) -> NSImage? {
+        let cacheKey = "\(contentID)|\(maxPixelSize)"
+        if let cached = ClipboardImageThumbnailCache.image(forKey: cacheKey) {
+            return cached
+        }
+
         let imageFileURL: URL?
         if kind == .image {
             imageFileURL = (filePath != nil && !filePath!.isEmpty && FileManager.default.fileExists(atPath: filePath!))
@@ -176,10 +227,6 @@ struct ClipboardItem: Identifiable, Equatable {
             return nil
         }
 
-        let cacheKey = "\(contentID)|\(maxPixelSize)"
-        if let cached = ClipboardImageThumbnailCache.image(forKey: cacheKey) {
-            return cached
-        }
         let source: CGImageSource?
         if let imageFileURL {
             source = CGImageSourceCreateWithURL(imageFileURL as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary)
@@ -494,8 +541,8 @@ enum ClipboardQuickPasteModifier: Int, CaseIterable {
 enum ClipboardImageThumbnailCache {
     private static let cache: NSCache<NSString, NSImage> = {
         let c = NSCache<NSString, NSImage>()
-        c.countLimit = 24
-        c.totalCostLimit = 4 * 1024 * 1024
+        c.countLimit = 64
+        c.totalCostLimit = 12 * 1024 * 1024
         return c
     }()
 

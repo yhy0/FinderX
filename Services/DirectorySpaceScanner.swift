@@ -853,6 +853,7 @@ enum DirectorySpaceScanner {
         var bytes: Int64 = 0
         var visited: Int = 0
         var limited: Bool = false
+        let scanStartTime: TimeInterval = ProcessInfo.processInfo.systemUptime
         var lastProgressUpdate: TimeInterval = ProcessInfo.processInfo.systemUptime
         var lastSnapshotUpdate: TimeInterval = 0
         let entryLimit: Int?
@@ -932,7 +933,8 @@ enum DirectorySpaceScanner {
             var emitProgress: Progress?
             if detailed {
                 let now = ProcessInfo.processInfo.systemUptime
-                if now - lastSnapshotUpdate >= 0.45 {
+                let snapshotInterval: TimeInterval = (now - scanStartTime) < 3.0 ? 0.5 : 1.2
+                if now - lastSnapshotUpdate >= snapshotInterval {
                     lastSnapshotUpdate = now
                     lastProgressUpdate = now
                     let snap = buildSnapshotLocked()

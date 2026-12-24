@@ -346,25 +346,19 @@ final class GlassMorphMenu: NSObject, NSWindowDelegate {
                 rawDY: dy,
                 bounds: layer.bounds
             )
-            layer.removeAnimation(forKey: "finderx.morphMenu.close")
-            layer.transform = CATransform3DIdentity
-
-            let spring = CASpringAnimation(keyPath: "transform")
-            spring.fromValue = NSValue(caTransform3D: startTransform)
-            spring.toValue = NSValue(caTransform3D: CATransform3DIdentity)
-            spring.stiffness = 440
-            spring.damping = 30
-            spring.mass = 0.88
-            spring.initialVelocity = 2.5
-            spring.duration = spring.settlingDuration
-            layer.add(spring, forKey: "finderx.morphMenu.open")
+            FinderMotion.presentTransformSpring(
+                layer: layer,
+                from: startTransform,
+                key: "finderx.morphMenu.open",
+                removeKey: "finderx.morphMenu.close",
+                stiffness: 440,
+                damping: 30,
+                mass: 0.88,
+                initialVelocity: 2.5
+            )
         }
 
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.14
-            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            panel.animator().alphaValue = 1
-        }
+        FinderMotion.fadeWindow(panel, to: 1, duration: FinderMotion.Duration.fast, timing: FinderMotion.Timing.easeOut)
 
         for (idx, row) in rowViews.enumerated() {
             row.alphaValue = 0
@@ -372,8 +366,8 @@ final class GlassMorphMenu: NSObject, NSWindowDelegate {
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak row] in
                 guard let row else { return }
                 NSAnimationContext.runAnimationGroup { ctx in
-                    ctx.duration = 0.14
-                    ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                    ctx.duration = FinderMotion.Duration.fast
+                    ctx.timingFunction = FinderMotion.Timing.easeOut
                     row.animator().alphaValue = 1
                 }
             }
@@ -406,7 +400,6 @@ final class GlassMorphMenu: NSObject, NSWindowDelegate {
         let dy = (anchorScreenRect.midY - menuFrame.midY) * 0.55
 
         if let layer = glassView.layer {
-            let fromTransform = layer.presentation()?.transform ?? layer.transform
             let endTransform = centeredMorphTransform(
                 scaleX: endScaleX,
                 scaleY: endScaleY,
@@ -414,29 +407,20 @@ final class GlassMorphMenu: NSObject, NSWindowDelegate {
                 rawDY: dy,
                 bounds: layer.bounds
             )
-            layer.removeAnimation(forKey: "finderx.morphMenu.open")
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            layer.transform = endTransform
-            CATransaction.commit()
-
-            let anim = CABasicAnimation(keyPath: "transform")
-            anim.fromValue = NSValue(caTransform3D: fromTransform)
-            anim.toValue = NSValue(caTransform3D: endTransform)
-            anim.duration = 0.14
-            anim.timingFunction = CAMediaTimingFunction(controlPoints: 0.4, 0.0, 1.0, 1.0)
-            layer.add(anim, forKey: "finderx.morphMenu.close")
+            FinderMotion.dismissTransform(
+                layer: layer,
+                to: endTransform,
+                key: "finderx.morphMenu.close",
+                removeKey: "finderx.morphMenu.open",
+                duration: FinderMotion.Duration.fast
+            )
         }
 
-        NSAnimationContext.runAnimationGroup({ ctx in
-            ctx.duration = 0.14
-            ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
-            panel.animator().alphaValue = 0
-        }, completionHandler: { [weak self] in
+        FinderMotion.fadeWindow(panel, to: 0, duration: FinderMotion.Duration.fast, timing: FinderMotion.Timing.easeIn) { [weak self] in
             Task { @MainActor [weak self] in
                 self?.finalizeDismissal(key: key, callback: callback)
             }
-        })
+        }
     }
 
     private func finalizeDismissal(key: ObjectIdentifier, callback: (@MainActor () -> Void)?) {

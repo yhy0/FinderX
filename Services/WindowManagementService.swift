@@ -127,6 +127,7 @@ final class WindowManagementService {
     var onBringFinderXWindow: (() -> NSWindow?)?
 
     private var isRegistered = false
+    private var registeredShortcuts: [WindowSnapAction: ClipboardShortcut] = [:]
 
     private init() {}
 
@@ -145,20 +146,28 @@ final class WindowManagementService {
             return
         }
         for action in WindowSnapAction.allCases {
-            GlobalHotKeyService.shared.unregister(key: action.hotKeyIdentifier)
             let shortcut = AppSettings.shared.windowManagementShortcut(for: action)
-            _ = GlobalHotKeyService.shared.register(key: action.hotKeyIdentifier, shortcut: shortcut) {
+            if isRegistered && registeredShortcuts[action] == shortcut {
+                continue
+            }
+            GlobalHotKeyService.shared.unregister(key: action.hotKeyIdentifier)
+            if GlobalHotKeyService.shared.register(key: action.hotKeyIdentifier, shortcut: shortcut, handler: {
                 _ = WindowManagementService.shared.perform(action, targetApp: nil)
+            }) {
+                registeredShortcuts[action] = shortcut
+            } else {
+                registeredShortcuts.removeValue(forKey: action)
             }
         }
         isRegistered = true
     }
 
     func stop() {
-        guard isRegistered else { return }
+        guard isRegistered || !registeredShortcuts.isEmpty else { return }
         for action in WindowSnapAction.allCases {
             GlobalHotKeyService.shared.unregister(key: action.hotKeyIdentifier)
         }
+        registeredShortcuts.removeAll()
         isRegistered = false
     }
 

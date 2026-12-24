@@ -239,7 +239,25 @@ enum XuanPaperTexture {
                 }
             }
         }
-        return ctx.makeImage()
+        guard let tile = ctx.makeImage() else { return nil }
+        let tiledSize = 512
+        guard let tiledCtx = CGContext(
+            data: nil,
+            width: tiledSize,
+            height: tiledSize,
+            bitsPerComponent: 8,
+            bytesPerRow: tiledSize * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return tile
+        }
+        for x in 0..<4 {
+            for y in 0..<4 {
+                tiledCtx.draw(tile, in: CGRect(x: x * 128, y: y * 128, width: 128, height: 128))
+            }
+        }
+        return tiledCtx.makeImage() ?? tile
     }
 }
 
@@ -416,7 +434,7 @@ enum StorybookPetRenderer {
             ctx.saveGState()
             ctx.setBlendMode(.sourceAtop)
             ctx.setAlpha(isInk ? 0.48 : (isFold ? 0.16 : 0.20))
-            ctx.draw(grain, in: CGRect(x: 0, y: 0, width: 128, height: 128), byTiling: true)
+            ctx.draw(grain, in: CGRect(x: 0, y: 0, width: 512, height: 512), byTiling: false)
             ctx.restoreGState()
         }
     }
@@ -1629,30 +1647,27 @@ enum StorybookPetRenderer {
         guard nodes.count >= 4 else { return }
 
         // 1. Serrated Mineral-Teal & Matte-Gold Dorsal Spines along the DORSAL edge (-y in local tangent space!)
+        let spinesFill = CGMutablePath()
+        let spinesRib = CGMutablePath()
         for idx in stride(from: 2, to: nodes.count - 4, by: 2) {
             let s = nodes[idx]
             let finH = max(3.8, s.r * 0.78)
-            ctx.saveGState()
-            ctx.translateBy(x: s.pt.x, y: s.pt.y)
-            ctx.rotate(by: s.ang)
-            let sp = CGMutablePath()
-            sp.move(to: CGPoint(x: 3.2, y: -s.r + 1.0))
-            sp.addQuadCurve(to: CGPoint(x: -7.0, y: -s.r - finH), control: CGPoint(x: 0.8, y: -s.r - finH * 0.85))
-            sp.addQuadCurve(to: CGPoint(x: -4.2, y: -s.r + 1.0), control: CGPoint(x: -3.2, y: -s.r - finH * 0.45))
-            sp.closeSubpath()
-            ctx.addPath(sp)
-            ctx.setFillColor(pal.fringe)
-            ctx.fillPath()
+            let t = CGAffineTransform(translationX: s.pt.x, y: s.pt.y).rotated(by: s.ang)
+            spinesFill.move(to: CGPoint(x: 3.2, y: -s.r + 1.0), transform: t)
+            spinesFill.addQuadCurve(to: CGPoint(x: -7.0, y: -s.r - finH), control: CGPoint(x: 0.8, y: -s.r - finH * 0.85), transform: t)
+            spinesFill.addQuadCurve(to: CGPoint(x: -4.2, y: -s.r + 1.0), control: CGPoint(x: -3.2, y: -s.r - finH * 0.45), transform: t)
+            spinesFill.closeSubpath()
 
-            let rib = CGMutablePath()
-            rib.move(to: CGPoint(x: 0.8, y: -s.r + 0.2))
-            rib.addQuadCurve(to: CGPoint(x: -4.5, y: -s.r - finH * 0.78), control: CGPoint(x: -0.6, y: -s.r - finH * 0.5))
-            ctx.addPath(rib)
-            ctx.setStrokeColor(pal.bright)
-            ctx.setLineWidth(1.0)
-            ctx.strokePath()
-            ctx.restoreGState()
+            spinesRib.move(to: CGPoint(x: 0.8, y: -s.r + 0.2), transform: t)
+            spinesRib.addQuadCurve(to: CGPoint(x: -4.5, y: -s.r - finH * 0.78), control: CGPoint(x: -0.6, y: -s.r - finH * 0.5), transform: t)
         }
+        ctx.addPath(spinesFill)
+        ctx.setFillColor(pal.fringe)
+        ctx.fillPath()
+        ctx.addPath(spinesRib)
+        ctx.setStrokeColor(pal.bright)
+        ctx.setLineWidth(1.0)
+        ctx.strokePath()
 
         // 2. Smooth Tapered Body Ribbon
         var dorsalRail: [CGPoint] = []
@@ -1703,36 +1718,33 @@ enum StorybookPetRenderer {
         ctx.setFillColor(pal.sun.copy(alpha: style == .shadowPlay ? 0.28 : 0.42) ?? pal.sun)
         ctx.fillPath()
 
+        let ribsPath = CGMutablePath()
+        let scalesPath = CGMutablePath()
         for idx in stride(from: 2, to: nodes.count - 1, by: 3) {
             let s = nodes[idx]
-            ctx.saveGState()
-            ctx.translateBy(x: s.pt.x, y: s.pt.y)
-            ctx.rotate(by: s.ang)
+            let t = CGAffineTransform(translationX: s.pt.x, y: s.pt.y).rotated(by: s.ang)
 
             // Clam-plate ventral rib stroke
-            let rib = CGMutablePath()
-            rib.move(to: CGPoint(x: 0, y: s.r * 0.46))
-            rib.addQuadCurve(to: CGPoint(x: -3.2, y: s.r * 1.05), control: CGPoint(x: -1.0, y: s.r * 0.80))
-            ctx.addPath(rib)
-            ctx.setStrokeColor(pal.bright.copy(alpha: 0.85) ?? pal.bright)
-            ctx.setLineWidth(0.9)
-            ctx.strokePath()
+            ribsPath.move(to: CGPoint(x: 0, y: s.r * 0.46), transform: t)
+            ribsPath.addQuadCurve(to: CGPoint(x: -3.2, y: s.r * 1.05), control: CGPoint(x: -1.0, y: s.r * 0.80), transform: t)
 
             // 2-3 staggered rows of delicate antique-gold fish scales
             let rows = (s.r > 7.5) ? [-1, 0, 1] : [-1, 0]
             for row in rows {
                 let yOff = CGFloat(row) * (s.r * 0.34) - s.r * 0.14
                 let xOff: CGFloat = (row % 2 != 0) ? -2.2 : 0.0
-                let sc = CGMutablePath()
-                sc.move(to: CGPoint(x: xOff + 0.5, y: yOff - 2.4))
-                sc.addQuadCurve(to: CGPoint(x: xOff + 0.5, y: yOff + 2.4), control: CGPoint(x: xOff - 4.2, y: yOff))
-                ctx.addPath(sc)
-                ctx.setStrokeColor(pal.bright.copy(alpha: 0.90) ?? pal.bright)
-                ctx.setLineWidth(0.95)
-                ctx.strokePath()
+                scalesPath.move(to: CGPoint(x: xOff + 0.5, y: yOff - 2.4), transform: t)
+                scalesPath.addQuadCurve(to: CGPoint(x: xOff + 0.5, y: yOff + 2.4), control: CGPoint(x: xOff - 4.2, y: yOff), transform: t)
             }
-            ctx.restoreGState()
         }
+        ctx.addPath(ribsPath)
+        ctx.setStrokeColor(pal.bright.copy(alpha: 0.85) ?? pal.bright)
+        ctx.setLineWidth(0.9)
+        ctx.strokePath()
+        ctx.addPath(scalesPath)
+        ctx.setStrokeColor(pal.bright.copy(alpha: 0.90) ?? pal.bright)
+        ctx.setLineWidth(0.95)
+        ctx.strokePath()
         ctx.restoreGState()
     }
 
@@ -1934,7 +1946,7 @@ enum StorybookPetRenderer {
         }
 
         // 1. Branched Deer Antlers (角似鹿)
-        let hornPath = makeDragonHornPath()
+        let hornPath = Self.cachedDragonHornPath
         ctx.saveGState()
         ctx.translateBy(x: -72, y: 8)
         ctx.rotate(by: -0.16)
@@ -1957,10 +1969,10 @@ enum StorybookPetRenderer {
         ctx.strokePath()
 
         // 2. Sweeping Mane + 5 Matte-Gold Flame Streaks
-        let manePath = makeDragonManePath()
+        let manePath = Self.cachedDragonManePath
         paintCut(ctx, path: manePath, style: style, colors: [pal.fringe, pal.dark, pal.fringe], start: CGPoint(x: 88, y: -128), end: CGPoint(x: 179, y: 191), strokeColor: pal.dark, strokeWidth: 5.0, shadowDepth: 1.2)
 
-        let flamePath = makeDragonFlameStreakPath()
+        let flamePath = Self.cachedDragonFlameStreakPath
         let flamePlacements: [(CGFloat, CGFloat, CGFloat, CGFloat)] = [
             (91, -64, -0.03, 0.93),
             (136, -21, 0.11, 1.02),
@@ -1980,7 +1992,7 @@ enum StorybookPetRenderer {
         }
 
         // 3. Sculpted 3-Lobed Face + Expression-Specific Brow Ridge
-        let facePath = makeDragonFacePath()
+        let facePath = Self.cachedDragonFacePath
         paintCut(ctx, path: facePath, style: style, colors: [pal.mid, pal.dark, pal.dark, pal.mid], start: CGPoint(x: -221, y: -81), end: CGPoint(x: 103, y: 143), strokeColor: pal.dark, strokeWidth: 5.0, shadowDepth: 1.4)
 
         let browGold = CGMutablePath()
@@ -2438,6 +2450,11 @@ enum StorybookPetRenderer {
     }
 
     // Sculpted Gongbi Dragon Head Geometry Helpers
+
+    private static let cachedDragonHornPath: CGPath = makeDragonHornPath()
+    private static let cachedDragonManePath: CGPath = makeDragonManePath()
+    private static let cachedDragonFlameStreakPath: CGPath = makeDragonFlameStreakPath()
+    private static let cachedDragonFacePath: CGPath = makeDragonFacePath()
 
     private static func makeDragonHornPath() -> CGPath {
         let p = CGMutablePath()

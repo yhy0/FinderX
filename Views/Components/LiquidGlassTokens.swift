@@ -91,4 +91,51 @@ enum LiquidGlassTokens {
             ? NSColor.white.withAlphaComponent(0.12)
             : NSColor.black.withAlphaComponent(0.10)
     }
+
+    /// Unified shadow / elevation tokens for floating Liquid Glass surfaces and cards.
+    struct ShadowStyle {
+        let opacity: Float
+        let radius: CGFloat
+        let offset: CGSize
+
+        func apply(to layer: CALayer?, color: CGColor = NSColor.black.cgColor) {
+            guard let layer else { return }
+            layer.shadowColor = color
+            layer.shadowOpacity = opacity
+            layer.shadowRadius = radius
+            layer.shadowOffset = offset
+        }
+    }
+
+    enum Elevation {
+        static func floatingPill(isDark: Bool) -> ShadowStyle {
+            ShadowStyle(
+                opacity: isDark ? 0.34 : 0.12,
+                radius: isDark ? 8 : 6,
+                offset: CGSize(width: 0, height: -2)
+            )
+        }
+
+        static func cardIdle(isDark: Bool) -> ShadowStyle {
+            ShadowStyle(
+                opacity: isDark ? 0.18 : 0.09,
+                radius: 5,
+                offset: CGSize(width: 0, height: -2)
+            )
+        }
+
+        static func cardHover(isDark: Bool) -> ShadowStyle {
+            ShadowStyle(
+                opacity: isDark ? 0.22 : 0.16,
+                radius: 10,
+                offset: CGSize(width: 0, height: -4)
+            )
+        }
+
+        static let cardSelected = ShadowStyle(
+            opacity: 0.24,
+            radius: 8,
+            offset: CGSize(width: 0, height: -2)
+        )
+    }
 }

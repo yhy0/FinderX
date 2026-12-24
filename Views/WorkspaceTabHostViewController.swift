@@ -288,7 +288,7 @@ private final class WorkspaceTabPillView: NSView, NSTextFieldDelegate {
 
             CATransaction.begin()
             CATransaction.setAnimationDuration(animated ? 0.16 : 0.0)
-            CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeOut))
+            CATransaction.setAnimationTimingFunction(FinderMotion.Timing.easeOut)
             layer?.backgroundColor = bg
             layer?.borderColor = border
             CATransaction.commit()
@@ -1694,7 +1694,7 @@ final class WorkspaceTabHostViewController: NSViewController {
 
             NSAnimationContext.runAnimationGroup { ctx in
                 ctx.duration = 0.16
-                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                ctx.timingFunction = FinderMotion.Timing.easeOut
                 incomingView.animator().alphaValue = 1.0
             }
         } else {

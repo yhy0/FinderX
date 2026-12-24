@@ -358,9 +358,7 @@ final class GlassRimGlintView: NSView {
         let duration: CFTimeInterval = animated ? (shouldShow ? Self.attackDuration : Self.releaseDuration) : 0.0
         CATransaction.setAnimationDuration(duration)
         CATransaction.setAnimationTimingFunction(
-            shouldShow
-                ? CAMediaTimingFunction(name: .easeOut)
-                : CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+            shouldShow ? FinderMotion.Timing.easeOut : FinderMotion.Timing.easeOutExpo
         )
         if !shouldShow {
             CATransaction.setCompletionBlock { [weak self] in
@@ -745,9 +743,9 @@ final class GlassSurfaceView: NSView {
                 targetColor = NSColor.clear.cgColor
             }
             CATransaction.begin()
-            if animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-                CATransaction.setAnimationDuration(0.18)
-                CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeOut))
+            if animated && !FinderMotion.shouldReduceMotion {
+                CATransaction.setAnimationDuration(FinderMotion.Duration.standard)
+                CATransaction.setAnimationTimingFunction(FinderMotion.Timing.easeOut)
             } else {
                 CATransaction.setDisableActions(true)
             }
@@ -812,6 +810,27 @@ final class GlassSurfaceView: NSView {
             glass.setValue(content, forKey: "contentView")
         }
         return glass
+    }
+
+    /// Builds a consistent `NSVisualEffectView` fallback for surfaces that use `makeNativeEffect`
+    /// directly (e.g. Desktop Widgets, Dynamic Island HUD, Archive Operation Sheet).
+    static func makeFallbackVisualEffect(
+        material: NSVisualEffectView.Material = .hudWindow,
+        blendingMode: NSVisualEffectView.BlendingMode = .behindWindow,
+        cornerRadius: CGFloat,
+        continuousCurve: Bool = true
+    ) -> NSVisualEffectView {
+        let visual = NSVisualEffectView()
+        visual.material = material
+        visual.blendingMode = blendingMode
+        visual.state = .active
+        visual.wantsLayer = true
+        visual.layer?.cornerRadius = cornerRadius
+        if continuousCurve {
+            visual.layer?.cornerCurve = .continuous
+        }
+        visual.layer?.masksToBounds = true
+        return visual
     }
 
     private var prefersNativeContentHosting: Bool {
@@ -1187,10 +1206,7 @@ final class FloatingGlassPillView: NSView {
     private func updateShadow() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
             let isDark = isDarkAppearance
-            layer?.shadowColor = NSColor.black.cgColor
-            layer?.shadowOpacity = isDark ? 0.34 : 0.12
-            layer?.shadowRadius = isDark ? 8 : 6
-            layer?.shadowOffset = CGSize(width: 0, height: -2)
+            LiquidGlassTokens.Elevation.floatingPill(isDark: isDark).apply(to: layer)
         }
         updateShadowPath()
     }

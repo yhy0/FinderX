@@ -147,6 +147,10 @@ final class PixelPetPanel: NSPanel {
 
     // Dragging & pendulum swing physics
     static var isDraggingAnyPet: Bool = false
+
+    static func releaseOffscreenRenderCache() {
+        PixelPetCanvasView.releaseReusableContext()
+    }
     private var dragStartMouse: NSPoint?
     private var dragStartOrigin: NSPoint?
     private var lastDragMouseX: CGFloat = 0
@@ -2247,6 +2251,17 @@ private final class PixelPetCanvasView: NSView {
     }
 
     private static let renderQueue = DispatchQueue(label: "com.local.FinderX.PetCanvasRender", qos: .utility)
+    private nonisolated(unsafe) static var reusableContext: CGContext?
+    private nonisolated(unsafe) static var reusableWidth: Int = 0
+    private nonisolated(unsafe) static var reusableHeight: Int = 0
+
+    static func releaseReusableContext() {
+        renderQueue.async {
+            reusableContext = nil
+            reusableWidth = 0
+            reusableHeight = 0
+        }
+    }
 
     var theme: PixelPetTheme = .zodiacDragon
     var visualStyle: PetVisualStyle = AppSettings.shared.pixelPetVisualStyle
@@ -2445,20 +2460,31 @@ private final class PixelPetCanvasView: NSView {
         let pxW = max(1, Int(ceil(snap.size.width * renderScale)))
         let pxH = max(1, Int(ceil(snap.size.height * renderScale)))
 
-        guard let ctx = CGContext(
-            data: nil,
-            width: pxW,
-            height: pxH,
-            bitsPerComponent: 8,
-            bytesPerRow: pxW * 4,
-            space: StorybookPetRenderer.colorSpace,
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else {
-            return (nil, renderScale)
+        let ctx: CGContext
+        if let existing = Self.reusableContext, Self.reusableWidth == pxW, Self.reusableHeight == pxH {
+            ctx = existing
+        } else {
+            guard let created = CGContext(
+                data: nil,
+                width: pxW,
+                height: pxH,
+                bitsPerComponent: 8,
+                bytesPerRow: pxW * 4,
+                space: StorybookPetRenderer.colorSpace,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else {
+                return (nil, renderScale)
+            }
+            Self.reusableContext = created
+            Self.reusableWidth = pxW
+            Self.reusableHeight = pxH
+            ctx = created
         }
 
         let image: CGImage? = autoreleasepool {
             ctx.clear(CGRect(x: 0, y: 0, width: pxW, height: pxH))
+            ctx.saveGState()
+            defer { ctx.restoreGState() }
             // Match NSView flipped top-left coordinate space
             ctx.translateBy(x: 0, y: CGFloat(pxH))
             ctx.scaleBy(x: renderScale, y: -renderScale)

@@ -116,14 +116,7 @@ private final class ClearLiquidGlassCapsuleView: NSView {
         }
 
         // macOS 13–15 优雅回退：高通透 HUD 毛玻璃 + 精致光学高光描边
-        let visual = NSVisualEffectView()
-        visual.material = .hudWindow
-        visual.blendingMode = .behindWindow
-        visual.state = .active
-        visual.wantsLayer = true
-        visual.layer?.cornerRadius = cornerRadius
-        visual.layer?.cornerCurve = .continuous
-        visual.layer?.masksToBounds = true
+        let visual = GlassSurfaceView.makeFallbackVisualEffect(cornerRadius: cornerRadius)
         visual.translatesAutoresizingMaskIntoConstraints = false
         addSubview(visual)
         NSLayoutConstraint.activate([
@@ -230,7 +223,7 @@ private final class SegmentedLiquidMeterView: NSView {
         CATransaction.begin()
         if animated && !FinderMotion.shouldReduceMotion {
             CATransaction.setAnimationDuration(0.11)
-            CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeOut))
+            CATransaction.setAnimationTimingFunction(FinderMotion.Timing.easeOut)
         } else {
             CATransaction.setDisableActions(true)
         }
@@ -439,7 +432,7 @@ final class DynamicIslandHUD {
             } else {
                 NSAnimationContext.runAnimationGroup { ctx in
                     ctx.duration = 0.24
-                    ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+                    ctx.timingFunction = FinderMotion.Timing.easeOutExpo
                     panel.animator().setFrame(targetFrame, display: true)
                     panel.animator().alphaValue = 1
                 }
@@ -783,7 +776,7 @@ final class DynamicIslandHUD {
                 } else {
                     NSAnimationContext.runAnimationGroup { ctx in
                         ctx.duration = 0.16
-                        ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+                        ctx.timingFunction = FinderMotion.Timing.easeOutExpo
                         fillW.animator().constant = targetFillWidth
                     }
                 }
@@ -899,7 +892,7 @@ final class DynamicIslandHUD {
             anim.duration = durations[idx % durations.count]
             anim.autoreverses = true
             anim.repeatCount = .infinity
-            anim.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            anim.timingFunction = FinderMotion.Timing.easeInEaseOut
             layer.add(anim, forKey: "finderx.hud.eq")
         }
     }
@@ -929,26 +922,16 @@ final class DynamicIslandHUD {
         }
 
         let startTransform = topAnchoredTransform(scaleX: 0.84, scaleY: 0.72, bounds: layer.bounds)
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        layer.transform = CATransform3DIdentity
-        CATransaction.commit()
-
-        let spring = CASpringAnimation(keyPath: "transform")
-        spring.fromValue = NSValue(caTransform3D: startTransform)
-        spring.toValue = NSValue(caTransform3D: CATransform3DIdentity)
-        spring.stiffness = 440
-        spring.damping = 29
-        spring.mass = 0.85
-        spring.initialVelocity = 3.0
-        spring.duration = spring.settlingDuration
-        layer.add(spring, forKey: "finderx.hud.enter")
-
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.16
-            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            panel.animator().alphaValue = 1
-        }
+        FinderMotion.presentTransformSpring(
+            layer: layer,
+            from: startTransform,
+            key: "finderx.hud.enter",
+            stiffness: 440,
+            damping: 29,
+            mass: 0.85,
+            initialVelocity: 3.0
+        )
+        FinderMotion.fadeWindow(panel, to: 1, duration: FinderMotion.Duration.quick, timing: FinderMotion.Timing.easeOut)
     }
 
     private func dismissAnimated() {
@@ -962,33 +945,23 @@ final class DynamicIslandHUD {
         }
 
         if let layer = glassView.layer {
-            let fromTransform = layer.presentation()?.transform ?? layer.transform
             let endTransform = topAnchoredTransform(scaleX: 0.88, scaleY: 0.76, bounds: layer.bounds)
-            layer.removeAnimation(forKey: "finderx.hud.enter")
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            layer.transform = endTransform
-            CATransaction.commit()
-
-            let anim = CABasicAnimation(keyPath: "transform")
-            anim.fromValue = NSValue(caTransform3D: fromTransform)
-            anim.toValue = NSValue(caTransform3D: endTransform)
-            anim.duration = 0.20
-            anim.timingFunction = CAMediaTimingFunction(controlPoints: 0.4, 0.0, 1.0, 1.0)
-            layer.add(anim, forKey: "finderx.hud.exit")
+            FinderMotion.dismissTransform(
+                layer: layer,
+                to: endTransform,
+                key: "finderx.hud.exit",
+                removeKey: "finderx.hud.enter",
+                duration: FinderMotion.Duration.medium
+            )
         }
 
-        NSAnimationContext.runAnimationGroup({ ctx in
-            ctx.duration = 0.20
-            ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
-            panel.animator().alphaValue = 0
-        }, completionHandler: { [weak self] in
+        FinderMotion.fadeWindow(panel, to: 0, duration: FinderMotion.Duration.medium, timing: FinderMotion.Timing.easeIn) { [weak self] in
             Task { @MainActor in
                 guard let self, !self.isVisible else { return }
                 self.panel?.orderOut(nil)
                 self.glassView?.layer?.removeAllAnimations()
                 self.glassView?.layer?.transform = CATransform3DIdentity
             }
-        })
+        }
     }
 }

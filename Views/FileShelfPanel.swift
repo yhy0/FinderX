@@ -849,12 +849,12 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
             scale.fromValue = NSValue(caTransform3D: fromT)
             scale.toValue = NSValue(caTransform3D: toT)
             scale.duration = 0.16
-            scale.timingFunction = CAMediaTimingFunction(name: .easeIn)
+            scale.timingFunction = FinderMotion.Timing.easeIn
             layer.add(scale, forKey: "finderx.shelf.shrink")
         }
         NSAnimationContext.runAnimationGroup({ ctx in
             ctx.duration = 0.16
-            ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
+            ctx.timingFunction = FinderMotion.Timing.easeIn
             p.animator().alphaValue = 0
         }, completionHandler: { [weak self] in
             Task { @MainActor [weak self] in
@@ -909,7 +909,7 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
             ]
             anim.keyTimes = [0, 0.24, 0.56, 0.80, 1.0]
             anim.duration = 0.44
-            anim.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+            anim.timingFunction = FinderMotion.Timing.easeOutExpo
             layer.add(anim, forKey: "finderx.shelf.dropletPulse")
 
             // 2. 从落点扩散开的液态水波涟漪光环
@@ -1122,7 +1122,7 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
 
         NSAnimationContext.runAnimationGroup({ ctx in
             ctx.duration = 0.26
-            ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+            ctx.timingFunction = FinderMotion.Timing.easeOutExpo
             p.animator().setFrame(pillFrame, display: true)
             expandedContainer.animator().alphaValue = 0
             collapsedPillContainer.animator().alphaValue = 1
@@ -1166,7 +1166,7 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
         freezeExpandedLayoutForCollapse(size: targetFrame.size)
         NSAnimationContext.runAnimationGroup({ ctx in
             ctx.duration = 0.26
-            ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+            ctx.timingFunction = FinderMotion.Timing.easeOutExpo
             p.animator().setFrame(targetFrame, display: true)
             collapsedPillContainer.animator().alphaValue = 0
             expandedContainer.animator().alphaValue = 1
@@ -1593,7 +1593,7 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
         anim.fromValue = NSValue(caTransform3D: fromTransform)
         anim.toValue = NSValue(caTransform3D: t)
         anim.duration = 0.18
-        anim.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        anim.timingFunction = FinderMotion.Timing.easeOut
         layer.add(anim, forKey: "finderx.shelf.dropScale")
     }
 

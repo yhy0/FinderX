@@ -548,13 +548,17 @@ private final class SpotlightAppTileView: NSView {
     override var mouseDownCanMoveWindow: Bool { false }
     let index: Int
     private let bgLayer = CALayer()
+    private let flowBorderView = BorderFlowLightView(cornerRadius: 14, restingLineWidth: 1.25)
     private let iconView = NSImageView()
     private let nameLabel = NSTextField(labelWithString: "")
     private var trackingAreaRef: NSTrackingArea?
     private var isHovered = false
     var isSelected: Bool = false {
         didSet {
-            if oldValue != isSelected { updateVisual() }
+            if oldValue != isSelected {
+                updateVisual()
+                flowBorderView.setActive(isSelected, animated: window != nil)
+            }
         }
     }
     var onSelect: ((Int) -> Void)?
@@ -593,6 +597,10 @@ private final class SpotlightAppTileView: NSView {
         nameLabel.translatesAutoresizingMaskIntoConstraints = false
         addSubview(nameLabel)
 
+        flowBorderView.translatesAutoresizingMaskIntoConstraints = false
+        flowBorderView.setAccessibilityElement(false)
+        addSubview(flowBorderView)
+
         NSLayoutConstraint.activate([
             iconView.topAnchor.constraint(equalTo: topAnchor, constant: 8),
             iconView.centerXAnchor.constraint(equalTo: centerXAnchor),
@@ -602,7 +610,12 @@ private final class SpotlightAppTileView: NSView {
             nameLabel.topAnchor.constraint(equalTo: iconView.bottomAnchor, constant: 4),
             nameLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
             nameLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
-            nameLabel.bottomAnchor.constraint(lessThanOrEqualTo: bottomAnchor, constant: -4)
+            nameLabel.bottomAnchor.constraint(lessThanOrEqualTo: bottomAnchor, constant: -4),
+
+            flowBorderView.topAnchor.constraint(equalTo: topAnchor, constant: 2),
+            flowBorderView.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -2),
+            flowBorderView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 2),
+            flowBorderView.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -2)
         ])
 
         updateVisual()
@@ -675,8 +688,8 @@ private final class SpotlightAppTileView: NSView {
             CATransaction.setDisableActions(true)
             if isSelected {
                 bgLayer.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(isDark ? 0.34 : 0.22).cgColor
-                bgLayer.borderWidth = 1.0
-                bgLayer.borderColor = NSColor.controlAccentColor.withAlphaComponent(isDark ? 0.60 : 0.45).cgColor
+                bgLayer.borderWidth = 0
+                bgLayer.borderColor = nil
             } else if isHovered {
                 bgLayer.backgroundColor = (isDark
                     ? NSColor.white.withAlphaComponent(0.10)
@@ -1714,7 +1727,7 @@ final class SpotlightSearchPanel: NSPanel,
             fadeAnim.fromValue = 0.0
             fadeAnim.toValue = 1.0
             fadeAnim.duration = 0.16
-            fadeAnim.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            fadeAnim.timingFunction = FinderMotion.Timing.easeOut
             fadeAnim.beginTime = now + delay
             fadeAnim.fillMode = .backwards
 

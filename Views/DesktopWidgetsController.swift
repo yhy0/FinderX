@@ -384,14 +384,7 @@ class DesktopWidgetBasePanel: NSPanel {
             ])
             glassHostView = nativeGlass
         } else {
-            let visual = NSVisualEffectView()
-            visual.material = .hudWindow
-            visual.blendingMode = .behindWindow
-            visual.state = .active
-            visual.wantsLayer = true
-            visual.layer?.cornerRadius = Self.widgetCornerRadius
-            visual.layer?.cornerCurve = .continuous
-            visual.layer?.masksToBounds = true
+            let visual = GlassSurfaceView.makeFallbackVisualEffect(cornerRadius: Self.widgetCornerRadius)
             visual.translatesAutoresizingMaskIntoConstraints = false
             visual.addSubview(widgetContentView)
             root.addSubview(visual)

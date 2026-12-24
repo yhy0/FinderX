@@ -217,13 +217,12 @@ final class ArchiveOperationSheet: NSObject {
 
         // The glass samples inside its own sheet window. The visual effect
         // underneath it brings in the window behind the sheet.
-        let visual = NSVisualEffectView()
-        visual.material = glass == nil ? .sheet : .popover
-        visual.blendingMode = .behindWindow
-        visual.state = .active
-        visual.wantsLayer = true
-        visual.layer?.cornerRadius = radius
-        visual.layer?.masksToBounds = true
+        let visual = GlassSurfaceView.makeFallbackVisualEffect(
+            material: glass == nil ? .sheet : .popover,
+            blendingMode: .behindWindow,
+            cornerRadius: radius,
+            continuousCurve: false
+        )
         panel.contentView = visual
 
         let foreground = glass ?? content

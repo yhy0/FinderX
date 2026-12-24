@@ -13,7 +13,33 @@ final class PaneSpaceAnalysis {
     private var directory: URL?
     var onChange: (() -> Void)?
 
+    private nonisolated(unsafe) var memoryReclaimObserver: NSObjectProtocol?
+
     var isScanning: Bool { operation != nil }
+
+    init() {
+        memoryReclaimObserver = NotificationCenter.default.addObserver(
+            forName: .finderXReclaimTransientMemory,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.reclaimTransientCache()
+            }
+        }
+    }
+
+    deinit {
+        if let observer = memoryReclaimObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
+    private func reclaimTransientCache() {
+        guard !isScanning else { return }
+        cachedTree = nil
+        report?.treeIndex = nil
+    }
 
     func open(_ directory: URL, forceRescan: Bool = false) {
         let target = directory.standardizedFileURL
@@ -81,10 +107,10 @@ final class PaneSpaceAnalysis {
             if let viewed = self.directory, let tree = self.cachedTree {
                 // Only rebuild full viewed-folder report when a snapshot tick arrives or report isn't populated yet
                 if update.snapshot != nil || self.report == nil {
-                    if let subReport = tree.report(for: viewed, captureIdentity: false) {
-                        self.report = subReport
-                    } else if let snapshot = update.snapshot, viewed == self.scanRoot {
+                    if viewed == self.scanRoot, let snapshot = update.snapshot {
                         self.report = snapshot
+                    } else if let subReport = tree.report(for: viewed, captureIdentity: false) {
+                        self.report = subReport
                     }
                 }
             } else if let snapshot = update.snapshot {

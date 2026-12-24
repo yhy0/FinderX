@@ -9,9 +9,21 @@ import QuickLookUI
 private final class ClipboardHeaderColorCache {
     static let shared = ClipboardHeaderColorCache()
     private var cache: [String: NSColor] = [:]
+    private var appPathExistsCache: [String: Bool] = [:]
 
     func clear() {
         cache.removeAll(keepingCapacity: false)
+        appPathExistsCache.removeAll(keepingCapacity: false)
+    }
+
+    func appPathExists(_ path: String) -> Bool {
+        guard !path.isEmpty else { return false }
+        if let cached = appPathExistsCache[path] {
+            return cached
+        }
+        let exists = FileManager.default.fileExists(atPath: path)
+        appPathExistsCache[path] = exists
+        return exists
     }
 
     func headerColor(for item: ClipboardItem) -> NSColor {
@@ -22,8 +34,7 @@ private final class ClipboardHeaderColorCache {
         if let cached = cache[key] {
             return cached
         }
-        if !item.sourceAppPath.isEmpty,
-           FileManager.default.fileExists(atPath: item.sourceAppPath),
+        if appPathExists(item.sourceAppPath),
            let extracted = extractDominantColor(from: FileIconCache.shared.icon(forPath: item.sourceAppPath, pointSize: 16)) {
             cache[key] = extracted
             return extracted
@@ -99,18 +110,77 @@ private final class ClipboardHeaderColorCache {
 // MARK: - Horizontal Wheel ScrollView (converts vertical trackpad/mouse wheel to horizontal scroll)
 
 private final class ClipboardHorizontalScrollView: NSScrollView {
+    var onWheelScrollActivity: (() -> Void)?
+
+    private var wheelTargetX: CGFloat = 0
+    private var wheelAnimTimer: Timer?
+    private var lastAnimTimestamp: CFTimeInterval = 0
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        if newWindow == nil {
+            stopSmoothScroll()
+        }
+    }
+
+    func stopSmoothScroll() {
+        wheelAnimTimer?.invalidate()
+        wheelAnimTimer = nil
+    }
+
     override func scrollWheel(with event: NSEvent) {
         if abs(event.scrollingDeltaY) > abs(event.scrollingDeltaX) && abs(event.scrollingDeltaY) > 0.1 {
+            onWheelScrollActivity?()
             let clip = contentView
             let currentOrigin = clip.bounds.origin
             let maxX = max(0, (documentView?.bounds.width ?? 0) - clip.bounds.width)
-            let delta = event.hasPreciseScrollingDeltas ? -event.scrollingDeltaY : -event.scrollingDeltaY * 18
-            let nextX = max(0, min(maxX, currentOrigin.x + delta))
-            clip.setBoundsOrigin(NSPoint(x: nextX, y: currentOrigin.y))
-            reflectScrolledClipView(clip)
+            if event.hasPreciseScrollingDeltas {
+                stopSmoothScroll()
+                let nextX = max(0, min(maxX, currentOrigin.x - event.scrollingDeltaY))
+                clip.setBoundsOrigin(NSPoint(x: nextX, y: currentOrigin.y))
+                reflectScrolledClipView(clip)
+            } else {
+                let base = wheelAnimTimer != nil ? wheelTargetX : currentOrigin.x
+                wheelTargetX = max(0, min(maxX, base - event.scrollingDeltaY * 32))
+                startSmoothScrollIfNeeded()
+            }
             return
         }
+        stopSmoothScroll()
         super.scrollWheel(with: event)
+    }
+
+    private func startSmoothScrollIfNeeded() {
+        guard wheelAnimTimer == nil else { return }
+        lastAnimTimestamp = CACurrentMediaTime()
+        let timer = Timer(timeInterval: 1.0 / 120.0, target: self, selector: #selector(stepSmoothScroll), userInfo: nil, repeats: true)
+        RunLoop.main.add(timer, forMode: .common)
+        wheelAnimTimer = timer
+    }
+
+    @objc private func stepSmoothScroll() {
+        let clip = contentView
+        let currentOrigin = clip.bounds.origin
+        let maxX = max(0, (documentView?.bounds.width ?? 0) - clip.bounds.width)
+        wheelTargetX = max(0, min(maxX, wheelTargetX))
+
+        let diff = wheelTargetX - currentOrigin.x
+        if abs(diff) < 0.5 {
+            clip.setBoundsOrigin(NSPoint(x: wheelTargetX, y: currentOrigin.y))
+            reflectScrolledClipView(clip)
+            stopSmoothScroll()
+            return
+        }
+
+        let now = CACurrentMediaTime()
+        let dt = min(max(now - lastAnimTimestamp, 1.0 / 240.0), 0.05)
+        lastAnimTimestamp = now
+        // 帧率无关指数插值（120Hz/60Hz 均保持一致阻尼手感）
+        let factor = CGFloat(1.0 - pow(0.0004, dt))
+        let nextX = currentOrigin.x + diff * factor
+        clip.setBoundsOrigin(NSPoint(x: nextX, y: currentOrigin.y))
+        reflectScrolledClipView(clip)
+        onWheelScrollActivity?()
     }
 }
 
@@ -214,7 +284,7 @@ private final class CardHeaderBannerView: NSView {
 // MARK: - Clipboard Card CollectionView Item (Liquid Glass Aurora Wash + Hover Lift)
 
 @MainActor
-private final class ClipboardCardItem: NSCollectionViewItem {
+private final class ClipboardCardItem: NSCollectionViewItem, NSTextFieldDelegate {
     static let reuseID = NSUserInterfaceItemIdentifier("FinderX.ClipboardCardItem")
 
     var onDoubleClick: (() -> Void)?
@@ -223,8 +293,11 @@ private final class ClipboardCardItem: NSCollectionViewItem {
     var onCopyOCR: (() -> Void)?
     var onPreview: (() -> Void)?
     var onContextMenu: ((NSEvent) -> NSMenu?)?
+    var onTitleEditingChanged: ((Bool) -> Void)?
+    var onCommitCustomTitle: ((String) -> Void)?
 
     private let selectionFrameView = NSView()
+    private let flowBorderView = BorderFlowLightView(cornerRadius: 15, restingLineWidth: 1.5)
     private let cardSurfaceView = NSView()
     private let rimGlintView = GlassRimGlintView(
         cornerRadius: 13,
@@ -236,8 +309,10 @@ private final class ClipboardCardItem: NSCollectionViewItem {
     private let headerBanner = CardHeaderBannerView()
     private let appIconView = NSImageView()
     private let appNameLabel = NSTextField(labelWithString: "")
+    private let titleEditField = NSTextField()
     private let timeLabel = NSTextField(labelWithString: "")
     private let pinButton = NSButton()
+    private(set) var isEditingTitle = false
     private var isHovered = false
     private var isQuickBarVisible = false
     private var cardAccentColor: NSColor = .controlAccentColor
@@ -268,17 +343,25 @@ private final class ClipboardCardItem: NSCollectionViewItem {
     private let quickPinBtn = NSButton()
 
     private var currentItem: ClipboardItem?
+    private var isScrollSuppressed = false
 
     override func loadView() {
         let root = CardRootView()
-        root.onDoubleClick = { [weak self] in self?.onDoubleClick?() }
+        root.onDoubleClick = { [weak self] in
+            guard let self, !self.isEditingTitle else { return }
+            self.onDoubleClick?()
+        }
         root.onMenu = { [weak self] event in self?.onContextMenu?(event) }
         root.onAppearanceChanged = { [weak self] in
-            self?.updateAppearanceColors()
             self?.updateSelectionVisual()
         }
         root.onHoverChanged = { [weak self] hovering in
-            self?.setHovered(hovering, animated: true)
+            guard let self else { return }
+            if hovering && self.isScrollSuppressed { return }
+            self.setHovered(hovering, animated: true)
+        }
+        root.onLayout = { [weak self] in
+            self?.updateShadowPath()
         }
         self.view = root
         setupUI()
@@ -299,6 +382,10 @@ private final class ClipboardCardItem: NSCollectionViewItem {
         cardSurfaceView.translatesAutoresizingMaskIntoConstraints = false
         selectionFrameView.addSubview(cardSurfaceView)
 
+        flowBorderView.translatesAutoresizingMaskIntoConstraints = false
+        flowBorderView.setAccessibilityElement(false)
+        selectionFrameView.addSubview(flowBorderView)
+
         NSLayoutConstraint.activate([
             selectionFrameView.topAnchor.constraint(equalTo: view.topAnchor, constant: 4),
             selectionFrameView.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -6),
@@ -308,7 +395,12 @@ private final class ClipboardCardItem: NSCollectionViewItem {
             cardSurfaceView.topAnchor.constraint(equalTo: selectionFrameView.topAnchor, constant: 2),
             cardSurfaceView.bottomAnchor.constraint(equalTo: selectionFrameView.bottomAnchor, constant: -2),
             cardSurfaceView.leadingAnchor.constraint(equalTo: selectionFrameView.leadingAnchor, constant: 2),
-            cardSurfaceView.trailingAnchor.constraint(equalTo: selectionFrameView.trailingAnchor, constant: -2)
+            cardSurfaceView.trailingAnchor.constraint(equalTo: selectionFrameView.trailingAnchor, constant: -2),
+
+            flowBorderView.topAnchor.constraint(equalTo: selectionFrameView.topAnchor),
+            flowBorderView.bottomAnchor.constraint(equalTo: selectionFrameView.bottomAnchor),
+            flowBorderView.leadingAnchor.constraint(equalTo: selectionFrameView.leadingAnchor),
+            flowBorderView.trailingAnchor.constraint(equalTo: selectionFrameView.trailingAnchor)
         ])
 
         // Header Aurora Wash (fixed 48pt height -> prevents any vertical clipping of app name/time)
@@ -356,6 +448,27 @@ private final class ClipboardCardItem: NSCollectionViewItem {
         headerRow.spacing = 8
         headerRow.translatesAutoresizingMaskIntoConstraints = false
         headerBanner.addSubview(headerRow)
+
+        titleEditField.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.body, weight: .semibold)
+        titleEditField.textColor = .labelColor
+        titleEditField.placeholderString = L("输入标题或备注…", "Add title or note…")
+        titleEditField.isBezeled = false
+        titleEditField.isBordered = false
+        titleEditField.drawsBackground = true
+        titleEditField.backgroundColor = .textBackgroundColor
+        titleEditField.focusRingType = .exterior
+        titleEditField.usesSingleLineMode = true
+        titleEditField.lineBreakMode = .byClipping
+        titleEditField.cell?.isScrollable = true
+        titleEditField.wantsLayer = true
+        titleEditField.layer?.cornerRadius = 5
+        titleEditField.layer?.cornerCurve = .continuous
+        titleEditField.layer?.borderWidth = 1
+        titleEditField.layer?.borderColor = NSColor.controlAccentColor.withAlphaComponent(0.75).cgColor
+        titleEditField.delegate = self
+        titleEditField.isHidden = true
+        titleEditField.translatesAutoresizingMaskIntoConstraints = false
+        headerBanner.addSubview(titleEditField)
 
         // Body Container
         bodyContainer.translatesAutoresizingMaskIntoConstraints = false
@@ -525,6 +638,11 @@ private final class ClipboardCardItem: NSCollectionViewItem {
             headerRow.trailingAnchor.constraint(equalTo: headerBanner.trailingAnchor, constant: -9),
             headerRow.centerYAnchor.constraint(equalTo: headerBanner.centerYAnchor),
 
+            titleEditField.leadingAnchor.constraint(equalTo: titleCol.leadingAnchor, constant: -2),
+            titleEditField.trailingAnchor.constraint(equalTo: pinButton.leadingAnchor, constant: -6),
+            titleEditField.centerYAnchor.constraint(equalTo: appNameLabel.centerYAnchor),
+            titleEditField.heightAnchor.constraint(equalToConstant: 20),
+
             bodyContainer.topAnchor.constraint(equalTo: headerBanner.bottomAnchor, constant: 10),
             bodyContainer.leadingAnchor.constraint(equalTo: cardSurfaceView.leadingAnchor, constant: 12),
             bodyContainer.trailingAnchor.constraint(equalTo: cardSurfaceView.trailingAnchor, constant: -12),
@@ -574,13 +692,74 @@ private final class ClipboardCardItem: NSCollectionViewItem {
 
     override func prepareForReuse() {
         super.prepareForReuse()
+        currentItem = nil
+        imageBodyView.image = nil
+        if isEditingTitle {
+            isEditingTitle = false
+            titleEditField.isHidden = true
+            appNameLabel.isHidden = false
+            onTitleEditingChanged?(false)
+        }
         setHovered(false, animated: false)
+        flowBorderView.setActive(false, animated: false)
         updateQuickActionBarVisibility(animated: false)
+    }
+
+    /// 滑动期间暂停边缘高光与悬浮抬升动画，避免每帧重绘与触发隐式合成。
+    func setScrollInteractionSuppressed(_ suppressed: Bool) {
+        guard isScrollSuppressed != suppressed else { return }
+        isScrollSuppressed = suppressed
+        rimGlintView.isGlintEnabled = !suppressed
+        if suppressed, isHovered {
+            setHovered(false, animated: false)
+        }
+    }
+
+    func beginTitleEditing() {
+        guard !isEditingTitle, let item = currentItem else { return }
+        isEditingTitle = true
+        appNameLabel.isHidden = true
+        titleEditField.stringValue = item.customTitle
+        titleEditField.isHidden = false
+        onTitleEditingChanged?(true)
+        if let window = view.window {
+            window.makeFirstResponder(titleEditField)
+            titleEditField.currentEditor()?.selectAll(nil)
+        }
+    }
+
+    func finishTitleEditing(commit: Bool) {
+        guard isEditingTitle else { return }
+        let newTitle = titleEditField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        isEditingTitle = false
+        titleEditField.isHidden = true
+        appNameLabel.isHidden = false
+        if commit {
+            onCommitCustomTitle?(newTitle)
+        }
+        onTitleEditingChanged?(false)
+    }
+
+    func controlTextDidEndEditing(_ obj: Notification) {
+        finishTitleEditing(commit: true)
+    }
+
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        if commandSelector == #selector(NSResponder.insertNewline(_:)) {
+            finishTitleEditing(commit: true)
+            return true
+        }
+        if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
+            finishTitleEditing(commit: false)
+            return true
+        }
+        return false
     }
 
     override var isSelected: Bool {
         didSet {
             updateSelectionVisual()
+            flowBorderView.setActive(isSelected, animated: view.window != nil)
             updateQuickActionBarVisibility(animated: true)
         }
     }
@@ -630,7 +809,7 @@ private final class ClipboardCardItem: NSCollectionViewItem {
 
         NSAnimationContext.runAnimationGroup({ ctx in
             ctx.duration = shouldShow ? 0.16 : 0.13
-            ctx.timingFunction = CAMediaTimingFunction(name: shouldShow ? .easeOut : .easeIn)
+            ctx.timingFunction = shouldShow ? FinderMotion.Timing.easeOut : FinderMotion.Timing.easeIn
             quickActionPill.animator().alphaValue = shouldShow ? 1.0 : 0.0
             footerRow.animator().alphaValue = shouldShow ? 0.14 : 1.0
         }, completionHandler: { [weak self] in
@@ -662,15 +841,22 @@ private final class ClipboardCardItem: NSCollectionViewItem {
         quickPinBtn.contentTintColor = item.isPinned ? .systemYellow : .labelColor
         quickActionPill.setSoftAccentTint(true, color: bannerColor, animated: false)
 
-        if !item.sourceAppPath.isEmpty, FileManager.default.fileExists(atPath: item.sourceAppPath) {
+        if ClipboardHeaderColorCache.shared.appPathExists(item.sourceAppPath) {
             appIconView.image = FileIconCache.shared.icon(forPath: item.sourceAppPath, pointSize: 24)
             appIconView.contentTintColor = nil
         } else {
             appIconView.image = NSImage(systemSymbolName: item.kind.symbol, accessibilityDescription: nil)
             appIconView.contentTintColor = bannerColor
         }
-        appNameLabel.stringValue = item.displayAppName
-        timeLabel.stringValue = item.relativeTimeString()
+        if item.hasCustomTitle {
+            appNameLabel.stringValue = item.displayTitle
+            appNameLabel.toolTip = item.displayTitle
+            timeLabel.stringValue = "\(item.displayAppName) · \(item.relativeTimeString())"
+        } else {
+            appNameLabel.stringValue = item.displayAppName
+            appNameLabel.toolTip = nil
+            timeLabel.stringValue = item.relativeTimeString()
+        }
 
         pinButton.image = NSImage(
             systemSymbolName: item.isPinned ? "star.fill" : "star",
@@ -685,6 +871,7 @@ private final class ClipboardCardItem: NSCollectionViewItem {
         // Reset body views
         textBodyLabel.isHidden = true
         imageBodyView.isHidden = true
+        imageBodyView.image = nil
         colorSwatchView.isHidden = true
         colorCodeLabel.isHidden = true
         fileIconView.isHidden = true
@@ -694,16 +881,24 @@ private final class ClipboardCardItem: NSCollectionViewItem {
         switch item.kind {
         case .image:
             imageBodyView.isHidden = false
-            imageBodyView.image = item.resolvedThumbnailImage()
+            if let cached = item.cachedThumbnailImage() {
+                imageBodyView.image = cached
+            } else {
+                let expectedEventID = item.eventID
+                item.loadThumbnailImageAsync { [weak self] thumb in
+                    guard let self, self.currentItem?.eventID == expectedEventID else { return }
+                    self.imageBodyView.image = thumb
+                }
+            }
         case .color:
             colorSwatchView.isHidden = false
             colorCodeLabel.isHidden = false
             colorSwatchView.layer?.backgroundColor = (item.parsedColor() ?? .systemBlue).cgColor
             colorCodeLabel.stringValue = item.previewText.trimmingCharacters(in: .whitespacesAndNewlines)
         case .file:
-            if let thumb = item.resolvedThumbnailImage() {
+            if item.mayHaveImageThumbnail, let cached = item.cachedThumbnailImage() {
                 imageBodyView.isHidden = false
-                imageBodyView.image = thumb
+                imageBodyView.image = cached
             } else {
                 fileIconView.isHidden = false
                 fileTitleLabel.isHidden = false
@@ -721,6 +916,17 @@ private final class ClipboardCardItem: NSCollectionViewItem {
                     fileIconView.image = NSImage(systemSymbolName: "doc", accessibilityDescription: nil)
                     fileTitleLabel.stringValue = item.previewText
                     fileSubLabel.stringValue = ""
+                }
+                if item.mayHaveImageThumbnail {
+                    let expectedEventID = item.eventID
+                    item.loadThumbnailImageAsync { [weak self] thumb in
+                        guard let self, self.currentItem?.eventID == expectedEventID, let thumb else { return }
+                        self.fileIconView.isHidden = true
+                        self.fileTitleLabel.isHidden = true
+                        self.fileSubLabel.isHidden = true
+                        self.imageBodyView.isHidden = false
+                        self.imageBodyView.image = thumb
+                    }
                 }
             }
         case .link:
@@ -743,9 +949,16 @@ private final class ClipboardCardItem: NSCollectionViewItem {
             shortcutPill.stringValue = ""
             shortcutPill.isHidden = true
         }
-        updateAppearanceColors()
         updateSelectionVisual()
+        flowBorderView.setActive(isSelected, animated: false)
         updateQuickActionBarVisibility(animated: false)
+    }
+
+    private func updateShadowPath() {
+        guard let layer = selectionFrameView.layer else { return }
+        let rect = selectionFrameView.bounds
+        guard rect.width > 0, rect.height > 0 else { return }
+        layer.shadowPath = CGPath(roundedRect: rect, cornerWidth: 15, cornerHeight: 15, transform: nil)
     }
 
     private func updateAppearanceColors() {
@@ -774,27 +987,19 @@ private final class ClipboardCardItem: NSCollectionViewItem {
         view.effectiveAppearance.performAsCurrentDrawingAppearance {
             let isDark = view.isDarkAppearance
             if isSelected {
-                selectionFrameView.layer?.borderWidth = 2.0
-                selectionFrameView.layer?.borderColor = NSColor.controlAccentColor.withAlphaComponent(isDark ? 0.85 : 0.90).cgColor
-                selectionFrameView.layer?.shadowOpacity = 0.24
-                selectionFrameView.layer?.shadowColor = NSColor.controlAccentColor.cgColor
-                selectionFrameView.layer?.shadowRadius = 8
-                selectionFrameView.layer?.shadowOffset = CGSize(width: 0, height: -2)
+                selectionFrameView.layer?.borderWidth = 0
+                selectionFrameView.layer?.borderColor = nil
+                LiquidGlassTokens.Elevation.cardSelected.apply(to: selectionFrameView.layer, color: NSColor.controlAccentColor.cgColor)
             } else if isHovered {
                 selectionFrameView.layer?.borderWidth = 1.0
                 selectionFrameView.layer?.borderColor = cardAccentColor.withAlphaComponent(isDark ? 0.32 : 0.26).cgColor
-                selectionFrameView.layer?.shadowColor = cardAccentColor.cgColor
-                selectionFrameView.layer?.shadowOpacity = isDark ? 0.22 : 0.16
-                selectionFrameView.layer?.shadowRadius = 10
-                selectionFrameView.layer?.shadowOffset = CGSize(width: 0, height: -4)
+                LiquidGlassTokens.Elevation.cardHover(isDark: isDark).apply(to: selectionFrameView.layer, color: cardAccentColor.cgColor)
             } else {
                 selectionFrameView.layer?.borderWidth = 0
                 selectionFrameView.layer?.borderColor = nil
-                selectionFrameView.layer?.shadowColor = NSColor.black.cgColor
-                selectionFrameView.layer?.shadowOpacity = isDark ? 0.18 : 0.09
-                selectionFrameView.layer?.shadowRadius = 5
-                selectionFrameView.layer?.shadowOffset = CGSize(width: 0, height: -2)
+                LiquidGlassTokens.Elevation.cardIdle(isDark: isDark).apply(to: selectionFrameView.layer)
             }
+            updateShadowPath()
         }
     }
 
@@ -825,7 +1030,13 @@ private final class CardRootView: NSView {
     var onMenu: ((NSEvent) -> NSMenu?)?
     var onAppearanceChanged: (() -> Void)?
     var onHoverChanged: ((Bool) -> Void)?
+    var onLayout: (() -> Void)?
     private var hoverTrackingArea: NSTrackingArea?
+
+    override func layout() {
+        super.layout()
+        onLayout?()
+    }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -912,6 +1123,13 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
     private var lastOutsideDismissTime: CFTimeInterval = 0
     private var backingReleaseTask: Task<Void, Never>?
     private var isBuilt = false
+    private var editingTitleEventID: String?
+    private var pendingReloadAfterTitleEdit = false
+    private var isEditingTitle: Bool { editingTitleEventID != nil }
+    private var isScrollingCards = false
+    private var wheelScrollEndTask: Task<Void, Never>?
+    private var reloadGeneration: Int = 0
+    private var lastEdgeMaskState: (leading: Bool, trailing: Bool, size: CGSize) = (false, false, .zero)
 
     private override init() {
         super.init()
@@ -1101,11 +1319,7 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
                 )
                 layer.add(slide, forKey: "finderMotion.drawerSlide")
             }
-            NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0.18
-                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                panel.animator().alphaValue = 1.0
-            }
+            FinderMotion.fadeWindow(panel, to: 1.0, duration: FinderMotion.Duration.standard, timing: FinderMotion.Timing.easeOut)
             collectionView.layoutSubtreeIfNeeded()
             let visibleViews = collectionView.visibleItems()
                 .sorted { $0.view.frame.minX < $1.view.frame.minX }
@@ -1123,6 +1337,9 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
     }
 
     func dismiss(immediate: Bool = false, completion: (@MainActor () -> Void)? = nil) {
+        scrollView.stopSmoothScroll()
+        setCardsScrolling(false)
+        commitActiveTitleEditingIfNeeded()
         removeOutsideClickMonitor()
         guard targetVisible, let panel, let contentContainer else {
             targetVisible = false
@@ -1139,7 +1356,7 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
         }
         NSAnimationContext.runAnimationGroup({ ctx in
             ctx.duration = 0.15
-            ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
+            ctx.timingFunction = FinderMotion.Timing.easeIn
             contentContainer.animator().setFrameOrigin(NSPoint(x: 0, y: -Self.drawerHeight))
             panel.animator().alphaValue = 0.0
         }, completionHandler: { [weak self] in
@@ -1238,7 +1455,7 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
         countLabel.font = .monospacedDigitSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .medium)
         countLabel.textColor = .secondaryLabelColor
 
-        searchField.placeholderString = L("搜索历史 / OCR 文字… (⌘F)", "Search history / OCR… (⌘F)")
+        searchField.placeholderString = L("搜索标题 / 内容 / OCR… (⌘F)", "Search title / history / OCR… (⌘F)")
         searchField.delegate = self
         searchField.target = self
         searchField.action = #selector(searchChanged)
@@ -1325,10 +1542,20 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
         scrollView.autohidesScrollers = true
         scrollView.borderType = .noBorder
         scrollView.translatesAutoresizingMaskIntoConstraints = false
+        scrollView.wantsLayer = true
         scrollView.contentView.wantsLayer = true
         scrollView.contentView.postsBoundsChangedNotifications = true
+        scrollView.onWheelScrollActivity = { [weak self] in
+            self?.noteWheelScrollActivity()
+        }
         NotificationCenter.default.addObserver(
             self, selector: #selector(scrollBoundsDidChange), name: NSView.boundsDidChangeNotification, object: scrollView.contentView
+        )
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(scrollViewWillStartLiveScroll), name: NSScrollView.willStartLiveScrollNotification, object: scrollView
+        )
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(scrollViewDidEndLiveScroll), name: NSScrollView.didEndLiveScrollNotification, object: scrollView
         )
         glassContent.addSubview(scrollView)
 
@@ -1406,6 +1633,7 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
     }
 
     private func reloadItems(selectFirst: Bool = false) {
+        reloadGeneration &+= 1
         let previousSelectedIDs = Set(selectedItems().map(\.eventID))
         let (kind, pinnedOnly) = currentFilterParams()
         totalMatchingCount = ClipboardDatabase.shared.countItems(
@@ -1440,8 +1668,12 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
         }
 
         collectionView.reloadData()
-        guard !items.isEmpty else { return }
+        guard !items.isEmpty else {
+            updateHorizontalScrollEdgeFade()
+            return
+        }
         if selectFirst {
+            scrollView.stopSmoothScroll()
             collectionView.selectionIndexPaths = [IndexPath(item: 0, section: 0)]
             scrollView.contentView.setBoundsOrigin(.zero)
             scrollView.reflectScrolledClipView(scrollView.contentView)
@@ -1450,6 +1682,34 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
                 previousSelectedIDs.contains(item.eventID) ? IndexPath(item: idx, section: 0) : nil
             })
             collectionView.selectionIndexPaths = restored.isEmpty ? [IndexPath(item: 0, section: 0)] : restored
+        }
+        updateHorizontalScrollEdgeFade()
+    }
+
+    @objc private func scrollViewWillStartLiveScroll() {
+        wheelScrollEndTask?.cancel()
+        setCardsScrolling(true)
+    }
+
+    @objc private func scrollViewDidEndLiveScroll() {
+        wheelScrollEndTask?.cancel()
+        setCardsScrolling(false)
+    }
+
+    private func noteWheelScrollActivity() {
+        setCardsScrolling(true)
+        wheelScrollEndTask?.cancel()
+        wheelScrollEndTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .milliseconds(140)) } catch { return }
+            self?.setCardsScrolling(false)
+        }
+    }
+
+    private func setCardsScrolling(_ scrolling: Bool) {
+        guard isScrollingCards != scrolling else { return }
+        isScrollingCards = scrolling
+        for visible in collectionView.visibleItems() {
+            (visible as? ClipboardCardItem)?.setScrollInteractionSuppressed(scrolling)
         }
     }
 
@@ -1463,39 +1723,85 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
         }
     }
 
+    /// 将渐隐遮罩挂在固定坐标的 scrollView.layer 上并按状态差分更新，避免滑动每帧重建 mask 与触发 clipView 离屏重绘。
     private func updateHorizontalScrollEdgeFade() {
-        ScrollEdgeFadeHelper.update(
-            scrollView: scrollView,
-            maskLayer: scrollEdgeMask,
-            axis: .horizontal,
-            fadePixels: 28,
-            maxFadeFraction: 0.12
-        )
+        guard let hostLayer = scrollView.layer, let docView = scrollView.documentView else { return }
+        let clipBounds = scrollView.contentView.bounds
+        let visibleSpan = clipBounds.width
+        let contentSpan = docView.bounds.width
+        let leadingOverflow = visibleSpan > 60 && contentSpan > visibleSpan + 2 && clipBounds.minX > 2
+        let trailingOverflow = visibleSpan > 60 && contentSpan > visibleSpan + 2 && (contentSpan - clipBounds.maxX) > 2
+        let size = scrollView.bounds.size
+
+        if lastEdgeMaskState.leading == leadingOverflow
+            && lastEdgeMaskState.trailing == trailingOverflow
+            && lastEdgeMaskState.size == size {
+            return
+        }
+        lastEdgeMaskState = (leadingOverflow, trailingOverflow, size)
+
+        guard leadingOverflow || trailingOverflow else {
+            if hostLayer.mask != nil { hostLayer.mask = nil }
+            return
+        }
+
+        let fadeFraction = min(0.12, 28.0 / max(1, size.width))
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        scrollEdgeMask.frame = CGRect(origin: .zero, size: size)
+        scrollEdgeMask.startPoint = CGPoint(x: 0.0, y: 0.5)
+        scrollEdgeMask.endPoint = CGPoint(x: 1.0, y: 0.5)
+        let clear = NSColor.black.withAlphaComponent(0.0).cgColor
+        let opaque = NSColor.black.cgColor
+        scrollEdgeMask.colors = [
+            leadingOverflow ? clear : opaque,
+            opaque,
+            opaque,
+            trailingOverflow ? clear : opaque
+        ]
+        scrollEdgeMask.locations = [
+            0.0,
+            NSNumber(value: Float(fadeFraction)),
+            NSNumber(value: Float(1.0 - fadeFraction)),
+            1.0
+        ]
+        if hostLayer.mask !== scrollEdgeMask {
+            hostLayer.mask = scrollEdgeMask
+        }
+        CATransaction.commit()
     }
 
     private func loadNextPage() {
         guard hasMoreItems, !isLoadingPage else { return }
         isLoadingPage = true
+        let generation = reloadGeneration
+        let offset = items.count
         let (kind, pinnedOnly) = currentFilterParams()
-        let nextBatch = ClipboardDatabase.shared.fetchItems(
-            limit: Self.pageSize,
-            offset: items.count,
-            kind: kind,
-            pinnedOnly: pinnedOnly,
-            sourceAppName: selectedSourceApp,
-            search: searchQuery
-        )
-        if nextBatch.isEmpty {
-            hasMoreItems = false
-            isLoadingPage = false
-            return
+        let sourceApp = selectedSourceApp
+        let query = searchQuery
+
+        Task { @MainActor [weak self] in
+            let nextBatch = await ClipboardDatabase.shared.fetchItemsAsync(
+                limit: Self.pageSize,
+                offset: offset,
+                kind: kind,
+                pinnedOnly: pinnedOnly,
+                sourceAppName: sourceApp,
+                search: query
+            )
+            guard let self, self.reloadGeneration == generation else { return }
+            if nextBatch.isEmpty {
+                self.hasMoreItems = false
+                self.isLoadingPage = false
+                return
+            }
+            let startIdx = self.items.count
+            self.items.append(contentsOf: nextBatch)
+            self.hasMoreItems = self.items.count < self.totalMatchingCount
+            let newPaths = Set((startIdx..<self.items.count).map { IndexPath(item: $0, section: 0) })
+            self.collectionView.insertItems(at: newPaths)
+            self.isLoadingPage = false
         }
-        let startIdx = items.count
-        items.append(contentsOf: nextBatch)
-        hasMoreItems = items.count < totalMatchingCount
-        let newPaths = Set((startIdx..<items.count).map { IndexPath(item: $0, section: 0) })
-        collectionView.insertItems(at: newPaths)
-        isLoadingPage = false
     }
 
     private func refreshSourceAppPopup() {
@@ -1649,8 +1955,10 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
     private func writeTempPreviewData(for item: ClipboardItem, data: Data, ext: String) -> [URL] {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("FinderXClipboardPreview", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let safeApp = item.displayAppName.replacingOccurrences(of: "/", with: "-")
-        let fileURL = dir.appendingPathComponent("\(safeApp)-\(item.contentID.prefix(8)).\(ext)")
+        let safeTitle = item.displayTitle
+            .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: ":", with: "-")
+        let fileURL = dir.appendingPathComponent("\(safeTitle)-\(item.contentID.prefix(8)).\(ext)")
         do {
             try data.write(to: fileURL, options: .atomic)
             return [fileURL]
@@ -1662,6 +1970,11 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
     // MARK: - Keyboard Handling
 
     private func handleKeyEvent(_ event: NSEvent) -> Bool {
+        // 原地编辑标题时将按键完全交给输入框及输入法，避免误触发粘贴/删除/预览/关闭抽屉
+        if isEditingTitle {
+            return false
+        }
+
         let flags = event.modifierFlags.intersection([.command, .option, .control, .shift])
         let keyCode = event.keyCode
         let chars = event.charactersIgnoringModifiers?.lowercased() ?? ""
@@ -1742,6 +2055,12 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
             pasteSelection(asPlainText: false, copyOnly: true)
             return true
         }
+        if flags == .command && chars == "e" {
+            if let first = selectedItems().first {
+                beginEditingTitle(for: first)
+            }
+            return true
+        }
         if flags == .command && chars == "p" {
             if let first = selectedItems().first {
                 _ = ClipboardDatabase.shared.togglePin(eventID: first.eventID)
@@ -1795,8 +2114,8 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
         let targetOrigin = NSPoint(x: targetX, y: visibleRect.origin.y)
         if animated {
             NSAnimationContext.runAnimationGroup({ ctx in
-                ctx.duration = 0.14
-                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                ctx.duration = FinderMotion.Duration.fast
+                ctx.timingFunction = FinderMotion.Timing.easeOut
                 clipView.animator().setBoundsOrigin(targetOrigin)
             }, completionHandler: { [weak self] in
                 Task { @MainActor in
@@ -1859,6 +2178,14 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
 
         menu.addItem(.separator())
 
+        let renameTitle = item.hasCustomTitle
+            ? L("修改标题 (⌘E)", "Edit Title (⌘E)")
+            : L("添加标题 / 备注 (⌘E)", "Add Title / Note (⌘E)")
+        let renameItem = NSMenuItem(title: renameTitle, action: #selector(ctxEditTitle(_:)), keyEquivalent: "")
+        renameItem.target = self
+        renameItem.representedObject = item
+        menu.addItem(renameItem)
+
         let pinTitle = item.isPinned ? L("取消收藏 (⌘P)", "Remove Favorite (⌘P)") : L("收藏此条目 (⌘P)", "Add to Favorites (⌘P)")
         let pinItem = NSMenuItem(title: pinTitle, action: #selector(ctxTogglePin(_:)), keyEquivalent: "")
         pinItem.target = self
@@ -1904,6 +2231,55 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
         guard let url = sender.representedObject as? URL else { return }
         dismiss { [weak self] in
             self?.onRevealFileInFinderX?(url.deletingLastPathComponent(), [url])
+        }
+    }
+
+    @objc private func ctxEditTitle(_ sender: NSMenuItem) {
+        guard let item = sender.representedObject as? ClipboardItem else { return }
+        // 等右键菜单完全收起后再将焦点切入原地输入框
+        DispatchQueue.main.async { [weak self] in
+            self?.beginEditingTitle(for: item)
+        }
+    }
+
+    private func beginEditingTitle(for item: ClipboardItem) {
+        commitActiveTitleEditingIfNeeded()
+        guard let idx = items.firstIndex(where: { $0.eventID == item.eventID }) else { return }
+        let ip = IndexPath(item: idx, section: 0)
+        collectionView.selectionIndexPaths = [ip]
+        scrollItemIntoView(at: idx, animated: false)
+        collectionView.layoutSubtreeIfNeeded()
+        panel?.makeKey()
+        if let cell = collectionView.item(at: ip) as? ClipboardCardItem {
+            editingTitleEventID = item.eventID
+            cell.beginTitleEditing()
+        }
+    }
+
+    private func commitActiveTitleEditingIfNeeded() {
+        guard isEditingTitle else { return }
+        for visible in collectionView.visibleItems() {
+            if let card = visible as? ClipboardCardItem, card.isEditingTitle {
+                card.finishTitleEditing(commit: true)
+                return
+            }
+        }
+        editingTitleEventID = nil
+    }
+
+    private func commitCustomTitle(for eventID: String, title: String) {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        ClipboardDatabase.shared.updateCustomTitle(eventID: eventID, title: trimmed)
+        if !searchQuery.isEmpty {
+            pendingReloadAfterTitleEdit = true
+            return
+        }
+        if let idx = items.firstIndex(where: { $0.eventID == eventID }) {
+            items[idx].customTitle = trimmed
+            let ip = IndexPath(item: idx, section: 0)
+            if let cell = collectionView.item(at: ip) as? ClipboardCardItem {
+                cell.configure(with: items[idx], index: idx, quickModifier: AppSettings.shared.clipboardQuickPasteModifier)
+            }
         }
     }
 
@@ -1962,6 +2338,10 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
 
     @objc private func historyDidChange() {
         guard targetVisible, !suppressNextHistoryReload else { return }
+        if isEditingTitle {
+            pendingReloadAfterTitleEdit = true
+            return
+        }
         reloadItems(selectFirst: false)
     }
 
@@ -2045,6 +2425,7 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
     func collectionView(_ collectionView: NSCollectionView, itemForRepresentedObjectAt indexPath: IndexPath) -> NSCollectionViewItem {
         let cell = collectionView.makeItem(withIdentifier: ClipboardCardItem.reuseID, for: indexPath) as! ClipboardCardItem
         let item = items[indexPath.item]
+        cell.setScrollInteractionSuppressed(isScrollingCards)
         cell.configure(with: item, index: indexPath.item, quickModifier: AppSettings.shared.clipboardQuickPasteModifier)
         cell.onDoubleClick = { [weak self] in
             self?.paste([item], asPlainText: false, copyOnly: false)
@@ -2071,6 +2452,24 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
         }
         cell.onContextMenu = { [weak self] _ in
             self?.buildContextMenu(for: item)
+        }
+        cell.onCommitCustomTitle = { [weak self] newTitle in
+            self?.commitCustomTitle(for: item.eventID, title: newTitle)
+        }
+        cell.onTitleEditingChanged = { [weak self] editing in
+            guard let self else { return }
+            if editing {
+                self.editingTitleEventID = item.eventID
+            } else if self.editingTitleEventID == item.eventID {
+                self.editingTitleEventID = nil
+                if self.targetVisible {
+                    self.panel?.makeFirstResponder(self.collectionView)
+                }
+                if self.pendingReloadAfterTitleEdit {
+                    self.pendingReloadAfterTitleEdit = false
+                    self.reloadItems(selectFirst: false)
+                }
+            }
         }
         return cell
     }

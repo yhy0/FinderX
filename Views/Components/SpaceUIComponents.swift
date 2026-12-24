@@ -61,7 +61,7 @@ final class VolumeCapacityBar: NSView {
         move.fromValue = -sweepW * 0.5
         move.toValue = fillW + sweepW * 0.5
         move.duration = 0.56
-        move.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+        move.timingFunction = FinderMotion.Timing.easeOutExpo
 
         let fade = CAKeyframeAnimation(keyPath: "opacity")
         fade.values = [0.0, 0.85, 0.65, 0.0]
@@ -153,6 +153,7 @@ final class SpaceRoundedCardView: NSView {
     private var opticalHostLayer: CALayer?
     private var spotlightLayer: CAGradientLayer?
     private var rimGlintView: GlassRimGlintView?
+    private var flowBorderView: BorderFlowLightView?
     private static let spotlightRadius: CGFloat = 120
 
     init(cornerRadius: CGFloat = LiquidGlassTokens.Radius.card, showsBorder: Bool = true, isInteractive: Bool = false, castsShadow: Bool = false) {
@@ -245,6 +246,18 @@ final class SpaceRoundedCardView: NSView {
             glint.trailingAnchor.constraint(equalTo: trailingAnchor)
         ])
         rimGlintView = glint
+
+        let flow = BorderFlowLightView(cornerRadius: cornerRadius, restingLineWidth: 1.25)
+        flow.translatesAutoresizingMaskIntoConstraints = false
+        flow.setAccessibilityElement(false)
+        addSubview(flow)
+        NSLayoutConstraint.activate([
+            flow.topAnchor.constraint(equalTo: topAnchor),
+            flow.bottomAnchor.constraint(equalTo: bottomAnchor),
+            flow.leadingAnchor.constraint(equalTo: leadingAnchor),
+            flow.trailingAnchor.constraint(equalTo: trailingAnchor)
+        ])
+        flowBorderView = flow
     }
 
     private var canShowOpticalLens: Bool {
@@ -259,6 +272,13 @@ final class SpaceRoundedCardView: NSView {
         super.updateTrackingAreas()
         guard isInteractive else { return }
         refreshTrackingArea(&hoverTrackingArea, options: [.mouseEnteredAndExited, .mouseMoved, .activeInKeyWindow, .inVisibleRect])
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        if isInteractive {
+            triggerFlowPulse()
+        }
+        super.mouseDown(with: event)
     }
 
     override func mouseEntered(with event: NSEvent) {
@@ -277,7 +297,7 @@ final class SpaceRoundedCardView: NSView {
 
             CATransaction.begin()
             CATransaction.setAnimationDuration(0.16)
-            CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeOut))
+            CATransaction.setAnimationTimingFunction(FinderMotion.Timing.easeOut)
             spot.opacity = 1.0
             CATransaction.commit()
         }
@@ -306,7 +326,7 @@ final class SpaceRoundedCardView: NSView {
         if let spot = spotlightLayer {
             CATransaction.begin()
             CATransaction.setAnimationDuration(0.22)
-            CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0))
+            CATransaction.setAnimationTimingFunction(FinderMotion.Timing.easeOutExpo)
             CATransaction.setCompletionBlock { [weak self] in
                 guard let self, !self.isHovered else { return }
                 self.spotlightLayer?.isHidden = true
@@ -336,6 +356,9 @@ final class SpaceRoundedCardView: NSView {
         if let rim = rimGlintView, subviews.last !== rim {
             addSubview(rim, positioned: .above, relativeTo: nil)
         }
+        if let flow = flowBorderView, subviews.last !== flow {
+            addSubview(flow, positioned: .above, relativeTo: nil)
+        }
     }
 
     override func viewDidChangeEffectiveAppearance() {
@@ -344,10 +367,16 @@ final class SpaceRoundedCardView: NSView {
         updateColors()
     }
 
+    /// Plays a one-shot perimeter comet flow pulse on interactive cards.
+    func triggerFlowPulse() {
+        flowBorderView?.triggerPulse()
+    }
+
     /// Tints the hover-only lens spotlight and rim glint on interactive cards while keeping the resting surface flat and clean.
     func setAmbientTint(_ color: NSColor?, intensity: CGFloat = 1.0, animated: Bool = true) {
         ambientTintColor = color
         rimGlintView?.setTintColor(color ?? .controlAccentColor)
+        flowBorderView?.setTintColor(color)
         updateSpotlightColors()
     }
 
@@ -547,7 +576,7 @@ final class SpacePillButton: NSButton {
 
             CATransaction.begin()
             CATransaction.setAnimationDuration(0.14)
-            CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeOut))
+            CATransaction.setAnimationTimingFunction(FinderMotion.Timing.easeOut)
             layer?.backgroundColor = bg.cgColor
             layer?.borderColor = border.cgColor
             CATransaction.commit()
@@ -914,7 +943,7 @@ final class FinderSearchField: NSSearchField {
 
             CATransaction.begin()
             CATransaction.setAnimationDuration(animated ? 0.15 : 0.0)
-            CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeOut))
+            CATransaction.setAnimationTimingFunction(FinderMotion.Timing.easeOut)
             layer?.backgroundColor = bg.cgColor
             layer?.borderColor = border.cgColor
             layer?.borderWidth = borderW
@@ -1629,7 +1658,7 @@ final class RollingNumberLabel: NSView {
     ) {
         let travel = lineHeight * 0.88
         let midY = lineHeight * 0.5
-        let timing = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+        let timing = FinderMotion.Timing.easeOutExpo
         let duration: CFTimeInterval = 0.34
         let beginTime = CACurrentMediaTime() + delay
 
@@ -1684,7 +1713,7 @@ final class RollingNumberLabel: NSView {
     private func animateSlotEntry(incoming: CATextLayer, rollUp: Bool, delay: CFTimeInterval) {
         let travel = lineHeight * 0.72
         let midY = lineHeight * 0.5
-        let timing = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+        let timing = FinderMotion.Timing.easeOutExpo
         let duration: CFTimeInterval = 0.30
         let beginTime = CACurrentMediaTime() + delay
 

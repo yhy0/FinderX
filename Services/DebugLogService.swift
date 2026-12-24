@@ -403,7 +403,7 @@ private final class DebugSelfTelemetry: @unchecked Sendable {
         petFrames += 1
         petTotalMs += ms
         if ms > petMaxMs { petMaxMs = ms }
-        if ms > 16.0, now - lastPetSlowLogUptime >= 10.0 {
+        if ms > 40.0, now - lastPetSlowLogUptime >= 10.0 {
             lastPetSlowLogUptime = now
             shouldWarn = true
         }

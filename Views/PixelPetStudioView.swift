@@ -180,7 +180,7 @@ final class PixelPetStudioView: NSView {
         target.alphaValue = 0.0
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = 0.14
-            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            ctx.timingFunction = FinderMotion.Timing.easeOut
             target.animator().alphaValue = 1.0
         }
     }
@@ -781,14 +781,20 @@ private final class PetCharacterCardView: NSView {
     let theme: PixelPetTheme
     var onSelect: ((PixelPetTheme) -> Void)?
 
+    private static let goldTint = NSColor(calibratedRed: 0.78, green: 0.62, blue: 0.30, alpha: 1.0)
+
     var isSelected: Bool = false {
-        didSet { updateAppearance() }
+        didSet {
+            updateAppearance()
+            flowBorderView.setActive(isSelected, animated: window != nil)
+        }
     }
     private var isHovered: Bool = false {
         didSet { updateAppearance() }
     }
     private var trackingAreaRef: NSTrackingArea?
 
+    private let flowBorderView = BorderFlowLightView(cornerRadius: 12, restingLineWidth: 1.5, tintColor: PetCharacterCardView.goldTint)
     private let spriteImageView = NSImageView()
     private let sealBadge = NSTextField(labelWithString: "")
     private let nameLabel = NSTextField(labelWithString: "")
@@ -837,6 +843,10 @@ private final class PetCharacterCardView: NSView {
         stack.translatesAutoresizingMaskIntoConstraints = false
         addSubview(stack)
 
+        flowBorderView.translatesAutoresizingMaskIntoConstraints = false
+        flowBorderView.setAccessibilityElement(false)
+        addSubview(flowBorderView)
+
         NSLayoutConstraint.activate([
             heightAnchor.constraint(equalToConstant: 96),
             sealBadge.topAnchor.constraint(equalTo: topAnchor, constant: 6),
@@ -846,7 +856,11 @@ private final class PetCharacterCardView: NSView {
             stack.centerXAnchor.constraint(equalTo: centerXAnchor),
             stack.centerYAnchor.constraint(equalTo: centerYAnchor, constant: 2),
             stack.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: 6),
-            stack.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -6)
+            stack.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -6),
+            flowBorderView.topAnchor.constraint(equalTo: topAnchor),
+            flowBorderView.bottomAnchor.constraint(equalTo: bottomAnchor),
+            flowBorderView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            flowBorderView.trailingAnchor.constraint(equalTo: trailingAnchor)
         ])
 
         updateAppearance()
@@ -901,13 +915,13 @@ private final class PetCharacterCardView: NSView {
     private func updateAppearance() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
             let isDark = isDarkAppearance
-            let gold = NSColor(calibratedRed: 0.78, green: 0.62, blue: 0.30, alpha: 1.0)
+            let gold = Self.goldTint
             if isSelected {
                 layer?.backgroundColor = isDark
                     ? NSColor(calibratedRed: 0.14, green: 0.23, blue: 0.23, alpha: 0.92).cgColor
                     : NSColor(calibratedRed: 0.97, green: 0.94, blue: 0.85, alpha: 0.98).cgColor
-                layer?.borderColor = gold.cgColor
-                layer?.borderWidth = 1.6
+                layer?.borderColor = nil
+                layer?.borderWidth = 0
                 nameLabel.textColor = isDark
                     ? NSColor(calibratedRed: 0.96, green: 0.84, blue: 0.54, alpha: 1.0)
                     : NSColor(calibratedRed: 0.15, green: 0.28, blue: 0.28, alpha: 1.0)

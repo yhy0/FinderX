@@ -117,42 +117,114 @@ enum AgentHubService {
 
     // MARK: - 1. On-Demand User Prompt & Conversation Log Extraction
 
+    private struct CachedPromptFile: Sendable {
+        let modTime: TimeInterval
+        let fileSize: Int64
+        let entries: [AgentPromptEntry]
+    }
+
+    private static let promptCacheLock = NSLock()
+    private nonisolated(unsafe) static var promptFileCache: [String: CachedPromptFile] = [:]
+
+    static func clearPromptCache() {
+        promptCacheLock.lock()
+        promptFileCache.removeAll()
+        promptCacheLock.unlock()
+    }
+
+    private static func cachedPromptEntries(path: String, modTime: TimeInterval, fileSize: Int64) -> [AgentPromptEntry]? {
+        promptCacheLock.lock()
+        defer { promptCacheLock.unlock() }
+        guard let cached = promptFileCache[path],
+              cached.modTime == modTime,
+              cached.fileSize == fileSize else {
+            return nil
+        }
+        return cached.entries
+    }
+
+    private static func storeCachedPromptEntries(path: String, modTime: TimeInterval, fileSize: Int64, entries: [AgentPromptEntry]) {
+        promptCacheLock.lock()
+        promptFileCache[path] = CachedPromptFile(modTime: modTime, fileSize: fileSize, entries: entries)
+        promptCacheLock.unlock()
+    }
+
+    private static func prunePromptCache(keeping activePaths: Set<String>) {
+        promptCacheLock.lock()
+        promptFileCache = promptFileCache.filter { activePaths.contains($0.key) }
+        promptCacheLock.unlock()
+    }
+
     static func scanUserPrompts(maxPerProduct: Int = 250) async -> [AgentPromptEntry] {
-        await withTaskGroup(of: [AgentPromptEntry].self) { group in
+        await withTaskGroup(of: (entries: [AgentPromptEntry], activePaths: Set<String>).self) { group in
             group.addTask(priority: .userInitiated) { scanClaudeUserPrompts(limit: maxPerProduct) }
             group.addTask(priority: .userInitiated) { scanCodexUserPrompts(limit: maxPerProduct) }
             group.addTask(priority: .userInitiated) { scanGeminiUserPrompts(limit: maxPerProduct) }
             group.addTask(priority: .userInitiated) { scanAntigravityTaskSummaries(limit: maxPerProduct) }
             var all: [AgentPromptEntry] = []
+            var activePaths: Set<String> = []
             for await part in group {
-                all.append(contentsOf: part)
+                all.append(contentsOf: part.entries)
+                activePaths.formUnion(part.activePaths)
             }
+            prunePromptCache(keeping: activePaths)
             return all.sorted { $0.timestamp > $1.timestamp }
         }
     }
 
-    private static func scanClaudeUserPrompts(limit: Int) -> [AgentPromptEntry] {
+    private static func scanClaudeUserPrompts(limit: Int) -> (entries: [AgentPromptEntry], activePaths: Set<String>) {
         let projectsDir = homeURL.appendingPathComponent(".claude/projects", isDirectory: true)
         let files = recentFiles(in: projectsDir, extensions: ["jsonl"], maxCount: 60)
-        guard !files.isEmpty else { return [] }
+        guard !files.isEmpty else { return ([], []) }
 
+        let activePaths = Set(files.map { $0.url.path })
         let isoFrac = ISO8601DateFormatter()
         isoFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         let isoPlain = ISO8601DateFormatter()
         isoPlain.formatOptions = [.withInternetDateTime]
 
-        let userNeedle = Data("\"user\"".utf8)
+        let typeUserCompact = Data("\"type\":\"user\"".utf8)
+        let typeUserSpaced = Data("\"type\": \"user\"".utf8)
+        let roleUserCompact = Data("\"role\":\"user\"".utf8)
+        let roleUserSpaced = Data("\"role\": \"user\"".utf8)
+        let isMetaCompact = Data("\"isMeta\":true".utf8)
+        let isMetaSpaced = Data("\"isMeta\": true".utf8)
+        let toolResultNeedle = Data("\"tool_result\"".utf8)
+        let typeTextCompact = Data("\"type\":\"text\"".utf8)
+        let typeTextSpaced = Data("\"type\": \"text\"".utf8)
+
         var results: [AgentPromptEntry] = []
 
-        for fileURL in files {
+        for file in files {
             if results.count >= limit { break }
+            let fileURL = file.url
+            let path = fileURL.path
+            let modTime = file.modDate.timeIntervalSinceReferenceDate
+
+            if let cached = cachedPromptEntries(path: path, modTime: modTime, fileSize: file.fileSize) {
+                let remaining = limit - results.count
+                results.append(contentsOf: cached.prefix(remaining))
+                continue
+            }
+
             let project = prettifyClaudeProjectName(fileURL.deletingLastPathComponent().lastPathComponent)
-            let fallbackDate = fileModDate(fileURL)
+            var fileEntries: [AgentPromptEntry] = []
 
             streamLines(url: fileURL, maxBytesToScan: 1_536 * 1024) { lineData in
-                if results.count >= limit { return false }
-                guard lineData.range(of: userNeedle) != nil,
-                      let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any] else {
+                let hasUser = lineData.range(of: typeUserCompact) != nil
+                    || lineData.range(of: typeUserSpaced) != nil
+                    || lineData.range(of: roleUserCompact) != nil
+                    || lineData.range(of: roleUserSpaced) != nil
+                guard hasUser else { return true }
+                if lineData.range(of: isMetaCompact) != nil || lineData.range(of: isMetaSpaced) != nil {
+                    return true
+                }
+                if lineData.range(of: toolResultNeedle) != nil
+                    && lineData.range(of: typeTextCompact) == nil
+                    && lineData.range(of: typeTextSpaced) == nil {
+                    return true
+                }
+                guard let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any] else {
                     return true
                 }
                 let typeStr = obj["type"] as? String
@@ -166,9 +238,9 @@ enum AgentHubService {
                       !isSystemNoisePrompt(text) else {
                     return true
                 }
-                let ts = (obj["timestamp"] as? String).flatMap { isoFrac.date(from: $0) ?? isoPlain.date(from: $0) } ?? fallbackDate
-                let id = "claude_\(fileURL.lastPathComponent)_\(results.count)"
-                results.append(AgentPromptEntry(
+                let ts = (obj["timestamp"] as? String).flatMap { isoFrac.date(from: $0) ?? isoPlain.date(from: $0) } ?? file.modDate
+                let id = "claude_\(fileURL.lastPathComponent)_\(fileEntries.count)"
+                fileEntries.append(AgentPromptEntry(
                     id: id,
                     product: .claude,
                     timestamp: ts,
@@ -178,8 +250,11 @@ enum AgentHubService {
                 ))
                 return true
             }
+            storeCachedPromptEntries(path: path, modTime: modTime, fileSize: file.fileSize, entries: fileEntries)
+            let remaining = limit - results.count
+            results.append(contentsOf: fileEntries.prefix(remaining))
         }
-        return results
+        return (results, activePaths)
     }
 
     private static func extractClaudeUserText(from raw: Any?) -> String? {
@@ -203,28 +278,42 @@ enum AgentHubService {
         return nil
     }
 
-    private static func scanCodexUserPrompts(limit: Int) -> [AgentPromptEntry] {
+    private static func scanCodexUserPrompts(limit: Int) -> (entries: [AgentPromptEntry], activePaths: Set<String>) {
         let sessionsDir = homeURL.appendingPathComponent(".codex/sessions", isDirectory: true)
         let files = recentFiles(in: sessionsDir, extensions: ["jsonl"], maxCount: 60)
-        guard !files.isEmpty else { return [] }
+        guard !files.isEmpty else { return ([], []) }
 
+        let activePaths = Set(files.map { $0.url.path })
         let isoFrac = ISO8601DateFormatter()
         isoFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         let isoPlain = ISO8601DateFormatter()
         isoPlain.formatOptions = [.withInternetDateTime]
 
-        let needle1 = Data("user_message".utf8)
-        let needle2 = Data("\"user\"".utf8)
+        let userMsgNeedle = Data("user_message".utf8)
+        let roleUserCompact = Data("\"role\":\"user\"".utf8)
+        let roleUserSpaced = Data("\"role\": \"user\"".utf8)
         var results: [AgentPromptEntry] = []
 
-        for fileURL in files {
+        for file in files {
             if results.count >= limit { break }
-            let fallbackDate = fileModDate(fileURL)
+            let fileURL = file.url
+            let path = fileURL.path
+            let modTime = file.modDate.timeIntervalSinceReferenceDate
+
+            if let cached = cachedPromptEntries(path: path, modTime: modTime, fileSize: file.fileSize) {
+                let remaining = limit - results.count
+                results.append(contentsOf: cached.prefix(remaining))
+                continue
+            }
+
             let sessionTitle = fileURL.deletingPathExtension().lastPathComponent
+            var fileEntries: [AgentPromptEntry] = []
 
             streamLines(url: fileURL, maxBytesToScan: 1_536 * 1024) { lineData in
-                if results.count >= limit { return false }
-                guard lineData.range(of: needle1) != nil || lineData.range(of: needle2) != nil,
+                let hasUser = lineData.range(of: userMsgNeedle) != nil
+                    || lineData.range(of: roleUserCompact) != nil
+                    || lineData.range(of: roleUserSpaced) != nil
+                guard hasUser,
                       let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any] else {
                     return true
                 }
@@ -246,9 +335,9 @@ enum AgentHubService {
                       !isSystemNoisePrompt(text) else {
                     return true
                 }
-                let ts = (obj["timestamp"] as? String).flatMap { isoFrac.date(from: $0) ?? isoPlain.date(from: $0) } ?? fallbackDate
-                results.append(AgentPromptEntry(
-                    id: "codex_\(fileURL.lastPathComponent)_\(results.count)",
+                let ts = (obj["timestamp"] as? String).flatMap { isoFrac.date(from: $0) ?? isoPlain.date(from: $0) } ?? file.modDate
+                fileEntries.append(AgentPromptEntry(
+                    id: "codex_\(fileURL.lastPathComponent)_\(fileEntries.count)",
                     product: .codex,
                     timestamp: ts,
                     projectName: sessionTitle,
@@ -257,65 +346,99 @@ enum AgentHubService {
                 ))
                 return true
             }
+            storeCachedPromptEntries(path: path, modTime: modTime, fileSize: file.fileSize, entries: fileEntries)
+            let remaining = limit - results.count
+            results.append(contentsOf: fileEntries.prefix(remaining))
         }
-        return results
+        return (results, activePaths)
     }
 
-    private static func scanGeminiUserPrompts(limit: Int) -> [AgentPromptEntry] {
+    private static func scanGeminiUserPrompts(limit: Int) -> (entries: [AgentPromptEntry], activePaths: Set<String>) {
         let tmpDir = homeURL.appendingPathComponent(".gemini/tmp", isDirectory: true)
         let files = recentFiles(in: tmpDir, extensions: ["json", "jsonl"], maxCount: 40)
-        guard !files.isEmpty else { return [] }
+        guard !files.isEmpty else { return ([], []) }
 
+        let activePaths = Set(files.map { $0.url.path })
         var results: [AgentPromptEntry] = []
-        for fileURL in files {
+        for file in files {
             if results.count >= limit { break }
-            let mod = fileModDate(fileURL)
-            guard let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path),
-                  let size = attrs[.size] as? Int64, size <= 2 * 1024 * 1024,
-                  let data = try? Data(contentsOf: fileURL),
-                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            let fileURL = file.url
+            let path = fileURL.path
+            let modTime = file.modDate.timeIntervalSinceReferenceDate
+
+            if let cached = cachedPromptEntries(path: path, modTime: modTime, fileSize: file.fileSize) {
+                let remaining = limit - results.count
+                results.append(contentsOf: cached.prefix(remaining))
                 continue
             }
+
+            guard file.fileSize <= 2 * 1024 * 1024,
+                  let data = try? Data(contentsOf: fileURL),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                storeCachedPromptEntries(path: path, modTime: modTime, fileSize: file.fileSize, entries: [])
+                continue
+            }
+            var fileEntries: [AgentPromptEntry] = []
             if let messages = obj["messages"] as? [[String: Any]] {
                 for m in messages where (m["type"] as? String) == "user" || (m["role"] as? String) == "user" {
                     if let text = (m["content"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
                        !text.isEmpty, !isSystemNoisePrompt(text) {
-                        results.append(AgentPromptEntry(
-                            id: "gemini_\(fileURL.lastPathComponent)_\(results.count)",
+                        fileEntries.append(AgentPromptEntry(
+                            id: "gemini_\(fileURL.lastPathComponent)_\(fileEntries.count)",
                             product: .gemini,
-                            timestamp: mod,
+                            timestamp: file.modDate,
                             projectName: fileURL.deletingLastPathComponent().lastPathComponent,
                             promptText: text,
                             sourceFileURL: fileURL
                         ))
-                        if results.count >= limit { break }
                     }
                 }
             }
+            storeCachedPromptEntries(path: path, modTime: modTime, fileSize: file.fileSize, entries: fileEntries)
+            let remaining = limit - results.count
+            results.append(contentsOf: fileEntries.prefix(remaining))
         }
-        return results
+        return (results, activePaths)
     }
 
-    private static func scanAntigravityTaskSummaries(limit: Int) -> [AgentPromptEntry] {
+    private static func scanAntigravityTaskSummaries(limit: Int) -> (entries: [AgentPromptEntry], activePaths: Set<String>) {
         let brainDir = homeURL.appendingPathComponent(".gemini/antigravity/brain", isDirectory: true)
         let files = recentFiles(in: brainDir, extensions: ["md"], maxCount: 40)
-            .filter { $0.lastPathComponent.lowercased().contains("task") || $0.lastPathComponent.lowercased().contains("plan") }
+            .filter { $0.url.lastPathComponent.lowercased().contains("task") || $0.url.lastPathComponent.lowercased().contains("plan") }
+        let activePaths = Set(files.map { $0.url.path })
         var results: [AgentPromptEntry] = []
-        for fileURL in files.prefix(limit) {
-            guard let text = try? String(contentsOf: fileURL, encoding: .utf8) else { continue }
+        for file in files.prefix(limit) {
+            let fileURL = file.url
+            let path = fileURL.path
+            let modTime = file.modDate.timeIntervalSinceReferenceDate
+
+            if let cached = cachedPromptEntries(path: path, modTime: modTime, fileSize: file.fileSize) {
+                results.append(contentsOf: cached)
+                continue
+            }
+
+            guard let text = try? String(contentsOf: fileURL, encoding: .utf8) else {
+                storeCachedPromptEntries(path: path, modTime: modTime, fileSize: file.fileSize, entries: [])
+                continue
+            }
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { continue }
+            guard !trimmed.isEmpty else {
+                storeCachedPromptEntries(path: path, modTime: modTime, fileSize: file.fileSize, entries: [])
+                continue
+            }
             let preview = String(trimmed.prefix(1200))
-            results.append(AgentPromptEntry(
+            let entry = AgentPromptEntry(
                 id: "ag_\(fileURL.deletingLastPathComponent().lastPathComponent)_\(fileURL.lastPathComponent)",
                 product: .antigravity,
-                timestamp: fileModDate(fileURL),
+                timestamp: file.modDate,
                 projectName: fileURL.deletingLastPathComponent().lastPathComponent,
                 promptText: preview,
                 sourceFileURL: fileURL
-            ))
+            )
+            storeCachedPromptEntries(path: path, modTime: modTime, fileSize: file.fileSize, entries: [entry])
+            results.append(entry)
         }
-        return results
+        return (results, activePaths)
     }
 
     static func exportPromptsMarkdown(_ entries: [AgentPromptEntry], to url: URL) throws {
@@ -839,27 +962,24 @@ enum AgentHubService {
         }
     }
 
-    private static func recentFiles(in root: URL, extensions: Set<String>, maxCount: Int) -> [URL] {
+    private static func recentFiles(in root: URL, extensions: Set<String>, maxCount: Int) -> [(url: URL, modDate: Date, fileSize: Int64)] {
         let fm = FileManager.default
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .contentModificationDateKey, .fileSizeKey]
         guard fm.fileExists(atPath: root.path),
               let enumerator = fm.enumerator(
                 at: root,
-                includingPropertiesForKeys: [.isRegularFileKey, .contentModificationDateKey],
+                includingPropertiesForKeys: Array(keys),
                 options: [.skipsHiddenFiles]
               ) else { return [] }
 
-        var matched: [(URL, Date)] = []
+        var matched: [(url: URL, modDate: Date, fileSize: Int64)] = []
         for case let url as URL in enumerator {
             guard extensions.contains(url.pathExtension.lowercased()),
-                  let vals = try? url.resourceValues(forKeys: [.isRegularFileKey, .contentModificationDateKey]),
+                  let vals = try? url.resourceValues(forKeys: keys),
                   vals.isRegularFile == true else { continue }
-            matched.append((url, vals.contentModificationDate ?? .distantPast))
+            matched.append((url, vals.contentModificationDate ?? .distantPast, Int64(vals.fileSize ?? 0)))
         }
-        return matched.sorted { $0.1 > $1.1 }.prefix(maxCount).map(\.0)
-    }
-
-    private static func fileModDate(_ url: URL) -> Date {
-        (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+        return Array(matched.sorted { $0.modDate > $1.modDate }.prefix(maxCount))
     }
 
     private static func prettifyClaudeProjectName(_ raw: String) -> String {
