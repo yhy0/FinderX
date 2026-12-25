@@ -19,14 +19,36 @@ final class SettingsSectionLabel: NSTextField {}
 enum SettingsUI {
     static func makeSectionHeader(_ title: String) -> NSTextField {
         let label = SettingsSectionLabel(labelWithString: title)
-        label.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.body, weight: .bold)
+        label.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.body, weight: .semibold)
         label.textColor = .labelColor
         configureTruncatingLabel(label)
         label.toolTip = title
         return label
     }
 
-    static func makeCard(rows: [NSView], inset: CGFloat = 14, verticalPadding: CGFloat = 11) -> NSView {
+    /// Applies macOS Settings proximity rhythm: tighter gap between a section header and its card,
+    /// generous breathing room between consecutive sections.
+    static func applySectionSpacing(to stack: NSStackView) {
+        let views = stack.arrangedSubviews
+        for (index, item) in views.enumerated() {
+            let isHeader = isSectionHeaderContainer(item)
+            if isHeader {
+                stack.setCustomSpacing(8, after: item)
+            } else if index + 1 < views.count, isSectionHeaderContainer(views[index + 1]) {
+                stack.setCustomSpacing(22, after: item)
+            }
+        }
+    }
+
+    private static func isSectionHeaderContainer(_ view: NSView) -> Bool {
+        if view is SettingsSectionLabel { return true }
+        if let row = view as? NSStackView, row.orientation == .horizontal {
+            return row.arrangedSubviews.contains { $0 is SettingsSectionLabel }
+        }
+        return false
+    }
+
+    static func makeCard(rows: [NSView], inset: CGFloat = 16, verticalPadding: CGFloat = 13) -> NSView {
         let box = SpaceRoundedCardView(cornerRadius: LiquidGlassTokens.Radius.card, showsBorder: true)
         box.translatesAutoresizingMaskIntoConstraints = false
 
@@ -87,7 +109,7 @@ enum SettingsUI {
         let leftStack = NSStackView(views: [titleLabel])
         leftStack.orientation = .vertical
         leftStack.alignment = .leading
-        leftStack.spacing = 2
+        leftStack.spacing = 3
         leftStack.setHuggingPriority(.defaultLow, for: .horizontal)
         leftStack.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         titleLabel.widthAnchor.constraint(equalTo: leftStack.widthAnchor).isActive = true
@@ -116,7 +138,7 @@ enum SettingsUI {
         row.orientation = .horizontal
         row.alignment = .centerY
         row.distribution = .fill
-        row.spacing = 12
+        row.spacing = 16
         return row
     }
 

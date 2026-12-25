@@ -804,7 +804,7 @@ private final class SystemDetailPopoverPanel: DesktopWidgetBasePanel, NSTableVie
     private let modeSwitch = NSSegmentedControl()
     private let closeButton = NSButton()
     private let summaryLabel = NSTextField(wrappingLabelWithString: "")
-    private let scrollView = NSScrollView()
+    private let scrollView = GlassScrollView()
     private let tableView = NSTableView()
 
     // Disk health detail view (shown when mode == .disk)

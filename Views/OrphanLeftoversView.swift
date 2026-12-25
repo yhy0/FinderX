@@ -23,7 +23,7 @@ final class OrphanLeftoversView: NSView, NSTableViewDataSource, NSTableViewDeleg
     private let trashBtn = SpacePillButton(title: L("移到废纸篓", "Move to Trash"), symbol: "trash", tone: .destructive)
 
     private let tableCard = SpaceRoundedCardView(cornerRadius: LiquidGlassTokens.Radius.card, showsBorder: true)
-    private let scrollView = NSScrollView()
+    private let scrollView = GlassScrollView()
     private let tableView = ContextMenuTableView()
     private let pathFooterBar = SpacePathFooterBar()
     private let statusOverlay = NSTextField(labelWithString: "")

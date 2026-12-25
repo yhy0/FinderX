@@ -10,7 +10,8 @@ import QuickLookUI
 final class FileShelfBadgeButton: NSButton {
     var onToggle: (() -> Void)?
 
-    private var isDragTargeted = false { didSet { updateTint() } }
+    private var isDragTargeted = false { didSet { if oldValue != isDragTargeted { updateTint() } } }
+    private var dragValidation: (sequence: Int, changeCount: Int, valid: Bool)?
     private var previousCount: Int = -1
 
     override init(frame frameRect: NSRect) {
@@ -80,9 +81,14 @@ final class FileShelfBadgeButton: NSButton {
     // MARK: - NSDraggingDestination
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        guard extractDroppedURLs(from: sender.draggingPasteboard).isEmpty == false else { return [] }
+        guard canAcceptDrag(sender) else { return [] }
         isDragTargeted = true
         return .copy
+    }
+
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        isDragTargeted = canAcceptDrag(sender)
+        return isDragTargeted ? .copy : []
     }
 
     override func draggingExited(_ sender: NSDraggingInfo?) {
@@ -94,7 +100,16 @@ final class FileShelfBadgeButton: NSButton {
         let urls = extractDroppedURLs(from: sender.draggingPasteboard)
         guard !urls.isEmpty else { return false }
         let origin = window?.convertPoint(toScreen: sender.draggingLocation) ?? NSEvent.mouseLocation
-        return ShelfCaptureOverlayController.shared.flyToShelf(urls: urls, from: origin)
+        return ShelfCaptureOverlayController.shared.acceptDirectDrop(urls: urls, from: origin)
+    }
+
+    private func canAcceptDrag(_ sender: NSDraggingInfo) -> Bool {
+        let pb = sender.draggingPasteboard
+        let sequence = sender.draggingSequenceNumber
+        if let cached = dragValidation, cached.sequence == sequence, cached.changeCount == pb.changeCount { return cached.valid }
+        let valid = pb.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true])
+        dragValidation = (sequence, pb.changeCount, valid)
+        return valid
     }
 
     private func extractDroppedURLs(from pb: NSPasteboard) -> [URL] {
@@ -357,11 +372,10 @@ private final class FileShelfGlobalTriggerMonitor {
     private var dragBaselineChangeCount: Int = -1
     private var cachedPasteboardChangeCount: Int = -1
     private var cachedDragHasFileURLs: Bool = false
+    private var nativeFileDrag: ObjectIdentifier?
 
-    private var lastSamplePoint: NSPoint?
-    private var lastHorizontalDir: Int = 0
-    private var reversalTimestamps: [TimeInterval] = []
-    private var lastTriggerTime: TimeInterval = 0
+    private var shake = ShelfShakeRecognizer()
+    var onDragFinished: (() -> Void)?
     private var lastApproachUpdate: TimeInterval = 0
     private var approachVisible = false
 
@@ -400,26 +414,52 @@ private final class FileShelfGlobalTriggerMonitor {
         if let m = localDragMonitor { NSEvent.removeMonitor(m); localDragMonitor = nil }
         if let m = globalUpMonitor { NSEvent.removeMonitor(m); globalUpMonitor = nil }
         if let m = localUpMonitor { NSEvent.removeMonitor(m); localUpMonitor = nil }
+        nativeFileDrag = nil
+        shake.reset()
         resetTracking()
     }
 
+    /// AppKit's drag tracking loop can consume local mouseDragged events before
+    /// NSEvent monitors see them. Own file sources provide an authoritative drag
+    /// session, while monitors continue to support external applications.
+    func beginNativeFileDrag(_ session: NSDraggingSession) {
+        guard nativeFileDrag != ObjectIdentifier(session) else { return }
+        nativeFileDrag = ObjectIdentifier(session)
+        shake.reset()
+        resetTracking()
+    }
+
+    func nativeFileDragMoved(_ session: NSDraggingSession) {
+        guard nativeFileDrag == ObjectIdentifier(session) else { return }
+        handleMouseDragged()
+    }
+
+    func endNativeFileDrag(_ session: NSDraggingSession) {
+        guard nativeFileDrag == ObjectIdentifier(session) else { return }
+        handleMouseUp()
+    }
+
     private func handleMouseDown() {
+        nativeFileDrag = nil
+        onDragFinished?()
         dragBaselineChangeCount = NSPasteboard(name: .drag).changeCount
+        shake.reset()
         resetTracking()
     }
 
     private func handleMouseUp() {
+        nativeFileDrag = nil
         dragBaselineChangeCount = NSPasteboard(name: .drag).changeCount
+        shake.reset()
         resetTracking()
+        onDragFinished?()
     }
 
     private func resetTracking() {
         if approachVisible { onEdgeApproach?(nil, .zero, nil, 0) }
         approachVisible = false
         lastApproachUpdate = 0
-        lastSamplePoint = nil
-        lastHorizontalDir = 0
-        reversalTimestamps.removeAll()
+
     }
 
     /// Returns true only when the *current* mouse drag actually populated `NSPasteboard.drag` with file URLs,
@@ -438,18 +478,21 @@ private final class FileShelfGlobalTriggerMonitor {
 
     private func handleMouseDragged() {
         if isSuppressed?() == true {
+            if !shake.activated { shake.reset() }
             resetTracking()
             return
         }
-        let now = CFAbsoluteTimeGetCurrent()
-        guard now - lastTriggerTime >= 0.85 else { return }
-        guard currentDragHasFileURLs() else {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard !shake.activated else { return }
+        guard nativeFileDrag != nil || currentDragHasFileURLs() else {
+            shake.reset()
             resetTracking()
             return
         }
 
         let mouse = NSEvent.mouseLocation
-        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(mouse) }) ?? NSScreen.main else { return }
+        let screens = NSScreen.screens
+        guard let screen = screens.first(where: { $0.frame.contains(mouse) }) ?? NSScreen.main else { return }
 
         // 1. Screen left/right edge & top-center notch drag trigger
         let edgeMargin: CGFloat = 4
@@ -457,7 +500,8 @@ private final class FileShelfGlobalTriggerMonitor {
         let rightDistance = max(0, screen.frame.maxX - mouse.x)
         let approachingLeft = leftDistance <= rightDistance
         let distance = min(leftDistance, rightDistance)
-        let strength = FileObjectMotion.magneticStrength(distance: distance, radius: 54, inner: edgeMargin)
+        let isExposed = distance <= 54 && ShelfInteractionGeometry.exposedEdge(of: screen.frame, at: mouse, left: approachingLeft, otherScreens: screens.map(\.frame))
+        let strength = isExposed ? FileObjectMotion.magneticStrength(distance: distance, radius: 54, inner: edgeMargin) : 0
         if strength > 0 {
             // Leave native drop/shake detection event-driven, but rate-limit the cosmetic halo
             // to the display cadence. Intermediate drag events never queue UI work.
@@ -471,48 +515,30 @@ private final class FileShelfGlobalTriggerMonitor {
             approachVisible = false
             onEdgeApproach?(nil, .zero, nil, 0)
         }
-        if mouse.x <= screen.frame.minX + edgeMargin {
-            lastTriggerTime = now
+        if isExposed && approachingLeft && mouse.x <= screen.frame.minX + edgeMargin {
+            shake.activate()
             resetTracking()
             onEdgeTrigger?(.left, mouse.y, screen)
             return
         }
-        if mouse.x >= screen.frame.maxX - edgeMargin {
-            lastTriggerTime = now
+        if isExposed && !approachingLeft && mouse.x >= screen.frame.maxX - edgeMargin {
+            shake.activate()
             resetTracking()
             onEdgeTrigger?(.right, mouse.y, screen)
             return
         }
-        let topCenterHalfWidth: CGFloat = 160
-        if mouse.y >= screen.frame.maxY - 22,
-           abs(mouse.x - screen.frame.midX) <= topCenterHalfWidth {
-            lastTriggerTime = now
+        if #available(macOS 12.0, *), screen.safeAreaInsets.top > 0,
+           let left = screen.auxiliaryTopLeftArea, let right = screen.auxiliaryTopRightArea,
+           mouse.y >= screen.frame.maxY - screen.safeAreaInsets.top,
+           mouse.x >= left.maxX, mouse.x <= right.minX {
+            shake.activate()
             resetTracking()
             onTopNotchTrigger?(screen)
             return
         }
-
-        // 2. Rapid horizontal shake trigger while dragging files
-        if let prev = lastSamplePoint {
-            let dx = mouse.x - prev.x
-            let dy = abs(mouse.y - prev.y)
-            if abs(dx) >= 22 && dy < abs(dx) * 1.25 {
-                let dir = dx > 0 ? 1 : -1
-                if lastHorizontalDir != 0 && dir != lastHorizontalDir {
-                    reversalTimestamps.append(now)
-                    reversalTimestamps.removeAll { now - $0 > 0.60 }
-                    if reversalTimestamps.count >= 4 {
-                        lastTriggerTime = now
-                        resetTracking()
-                        onShakeTrigger?(mouse)
-                        return
-                    }
-                }
-                lastHorizontalDir = dir
-                lastSamplePoint = mouse
-            }
-        } else {
-            lastSamplePoint = mouse
+        if shake.sample(mouse, at: now) {
+            resetTracking()
+            onShakeTrigger?(mouse)
         }
     }
 }
@@ -636,14 +662,16 @@ private final class ShelfDropContainerView: NSView {
     }
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        guard !extractURLs(from: sender.draggingPasteboard).isEmpty else { return [] }
+        guard canAcceptDrag(sender) else { return [] }
         onDragStateChanged?(true)
         onDragLocationChanged?(convert(sender.draggingLocation, from: nil))
         return .copy
     }
 
+    private var dragValidation: (sequence: Int, changeCount: Int, valid: Bool)?
+
     override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
-        guard !extractURLs(from: sender.draggingPasteboard).isEmpty else { return [] }
+        guard canAcceptDrag(sender) else { return [] }
         onDragLocationChanged?(convert(sender.draggingLocation, from: nil))
         return .copy
     }
@@ -664,6 +692,15 @@ private final class ShelfDropContainerView: NSView {
         return onFilesDropped?(urls, origin) ?? false
     }
 
+    private func canAcceptDrag(_ sender: NSDraggingInfo) -> Bool {
+        let pb = sender.draggingPasteboard
+        let sequence = sender.draggingSequenceNumber
+        if let cached = dragValidation, cached.sequence == sequence, cached.changeCount == pb.changeCount { return cached.valid }
+        let valid = pb.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true])
+        dragValidation = (sequence, pb.changeCount, valid)
+        return valid
+    }
+
     private func extractURLs(from pb: NSPasteboard) -> [URL] {
         let opts: [NSPasteboard.ReadingOptionKey: Any] = [.urlReadingFileURLsOnly: true]
         return (pb.readObjects(forClasses: [NSURL.self], options: opts) as? [URL]) ?? []
@@ -678,7 +715,13 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
 
     var onRevealInFinderX: ((URL, [URL]) -> Void)?
     private var isInternalDragActive = false
+    private var isArmedDropTarget = false
+    private var armedGeneration = 0
+    private var renderedItemIDs: [UUID] = []
+    private var applyingAdaptiveFrame = false
+    private var manuallySized = false
     private var isDropTargeted = false
+    private var lastDropVisualUpdate: CFTimeInterval = 0
     private var isPointerInsidePanel = false
     private var isHidingAnimated = false
     private var isCollapsedToPill = false
@@ -718,7 +761,7 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
     private let countdownPillButton = ShelfCountdownPillButton()
     private let closeButton = NSButton()
 
-    private let scrollView = NSScrollView()
+    private let scrollView = GlassScrollView()
     private let tableView = ShelfListTableView()
     private let emptyZone = NSView()
     private let emptyIcon = NSImageView()
@@ -727,9 +770,10 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
 
     private let dragAllGrip = ShelfDragAllGripView()
     private let copyAllButton = SpacePillButton(title: L("复制全部", "Copy All"), symbol: "doc.on.doc", tone: .subtle)
-    private let clearButton = SpacePillButton(title: L("清空", "Clear"), symbol: "trash", tone: .subtle)
+    private let clearButton = SpacePillButton(title: L("清除临时", "Clear Temp"), symbol: "trash", tone: .subtle)
 
     // Collapsed countdown-only pill container
+    private let armedDropContainer = ShelfCompactDropTargetView()
     private let collapsedPillContainer = NSView()
     private let collapsedIconView = NSImageView()
     private let collapsedTimeLabel = NSTextField(labelWithString: "")
@@ -845,6 +889,10 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
                                 expandedReady: !expandedContainer.isHidden && expandedContainer.alphaValue > 0.85)
     }
 
+    func beginNativeFileDrag(_ session: NSDraggingSession) { globalTriggerMonitor.beginNativeFileDrag(session) }
+    func nativeFileDragMoved(_ session: NSDraggingSession) { globalTriggerMonitor.nativeFileDragMoved(session) }
+    func endNativeFileDrag(_ session: NSDraggingSession) { globalTriggerMonitor.endNativeFileDrag(session) }
+
     func startGlobalTriggers() {
         globalTriggerMonitor.isSuppressed = { [weak self] in
             guard let self else { return true }
@@ -860,16 +908,28 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
         }
         globalTriggerMonitor.onEdgeTrigger = { [weak self] edge, cursorY, screen in
             FinderHaptics.alignment()
-            self?.show(nearLeftEdge: edge == .left, cursorY: cursorY, on: screen)
+            if FileShelfService.shared.isEmpty {
+                self?.armDropTarget(near: NSPoint(x: edge == .left ? screen.frame.minX : screen.frame.maxX, y: cursorY), on: screen, fromLeftEdge: edge == .left)
+            } else { self?.show(nearLeftEdge: edge == .left, cursorY: cursorY, on: screen) }
         }
         globalTriggerMonitor.onTopNotchTrigger = { [weak self] screen in
             FinderHaptics.alignment()
             let anchor = NSPoint(x: screen.frame.midX, y: screen.visibleFrame.maxY - 170)
-            self?.show(nearPoint: anchor)
+            if FileShelfService.shared.isEmpty { self?.armDropTarget(near: anchor, on: screen) }
+            else { self?.show(nearPoint: anchor) }
         }
         globalTriggerMonitor.onShakeTrigger = { [weak self] point in
             FinderHaptics.alignment()
-            self?.show(nearPoint: point)
+            if FileShelfService.shared.isEmpty, let screen = NSScreen.screens.first(where: { $0.frame.contains(point) }) { self?.armDropTarget(near: point, on: screen) }
+            else { self?.show(nearPoint: point) }
+        }
+        globalTriggerMonitor.onDragFinished = { [weak self] in
+            guard let self, self.isArmedDropTarget else { return }
+            let generation = self.armedGeneration
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                guard let self, self.isArmedDropTarget, self.armedGeneration == generation else { return }
+                self.hide()
+            }
         }
         globalTriggerMonitor.start()
     }
@@ -877,6 +937,7 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
     func stopGlobalTriggers() {
         globalTriggerMonitor.stop()
         edgeMagnetPreview.hide()
+        if isArmedDropTarget { hide() }
     }
 
     func toggle() {
@@ -891,26 +952,68 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
         }
     }
 
+    private func armDropTarget(near point: NSPoint, on screen: NSScreen, fromLeftEdge: Bool? = nil) {
+        ensurePanel()
+        guard let p = panel else { return }
+        isHidingAnimated = false
+        cancelShelfMorph()
+        if isCollapsedToPill { restoreExpandedStateImmediately() }
+        expandedFrame = p.frame
+        armedGeneration &+= 1
+        isArmedDropTarget = true
+        isCollapsedToPill = true
+        rootDropView?.isCollapsedMode = true
+        freezeExpandedLayoutForCollapse(size: expandedFrame.size)
+        p.minSize = NSSize(width: 72, height: 32)
+        let target = ShelfInteractionGeometry.compactTarget(near: point, within: screen.visibleFrame)
+        expandedContainer.isHidden = true
+        expandedContainer.alphaValue = 0
+        collapsedPillContainer.isHidden = true
+        collapsedPillContainer.alphaValue = 0
+        armedDropContainer.setTargeted(false)
+        armedDropContainer.isHidden = false
+        armedDropContainer.alphaValue = 1
+        p.setFrame(target, display: true)
+        p.alphaValue = 1
+        p.orderFrontRegardless()
+        cancelInactivityTimer()
+        checkArmedCancellation(after: 1.2)
+        if let fromLeftEdge { animateEdgeDropletEmergence(fromLeftEdge: fromLeftEdge) }
+        else { FinderMotion.presentPanelSpring(glassBackdrop, scaleFrom: 0.94, yOffset: 6) }
+    }
+
+    private func checkArmedCancellation(after delay: TimeInterval) {
+        let generation = armedGeneration
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, self.isArmedDropTarget, self.armedGeneration == generation,
+                  NSEvent.pressedMouseButtons & 1 == 0 else { return }
+            self.hide()
+        }
+    }
+
     func show() {
+        let wasArmed = isArmedDropTarget
         let wasVisible = isVisible
         let interruptedHide = isHidingAnimated && isMorphingCollapse && shelfMorphToken == nil
         isHidingAnimated = false
         ensurePanel()
         if interruptedHide { restoreExpandedStateImmediately() }
-        FileShelfService.shared.pruneMissingFiles()
         applyLocalizedLabels()
         reloadData()
         glassBackdrop.applyCurrentSettings()
 
         if wasVisible && isCollapsedToPill {
+            // Keep the compact target's real frame through the transition; do
+            // not first snap to the countdown capsule's 34pt height.
             expandFromCountdownPill(animated: true)
+            if wasArmed { updateCountdownDisplay() }
             syncCountdownDisplayClock()
             return
         }
 
-        if isCollapsedToPill {
-            restoreExpandedStateImmediately()
-        }
+        isArmedDropTarget = false
+        if isCollapsedToPill { restoreExpandedStateImmediately() }
+        adaptExpandedHeight()
 
         panel?.alphaValue = 1
         panel?.orderFrontRegardless()
@@ -940,7 +1043,6 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
         p.setFrameOrigin(NSPoint(x: round(x), y: round(y)))
         expandedFrame = p.frame
 
-        FileShelfService.shared.pruneMissingFiles()
         applyLocalizedLabels()
         reloadData()
         glassBackdrop.applyCurrentSettings()
@@ -974,6 +1076,7 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
     }
 
     func hide() {
+        isArmedDropTarget = false
         cancelInactivityTimer()
         countdownDisplayTimer?.invalidate()
         countdownDisplayTimer = nil
@@ -1133,7 +1236,7 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
     }
 
     private var shouldDeferAutoCollapse: Bool {
-        if isPointerInsidePanel || isInternalDragActive || isDropTargeted || GlassMorphMenu.isActive {
+        if isArmedDropTarget || isPointerInsidePanel || isInternalDragActive || isDropTargeted || GlassMorphMenu.isActive {
             return true
         }
         if let p = panel {
@@ -1189,7 +1292,7 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
     private func collapsedPillTargetSize() -> NSSize {
         collapsedTimeLabel.sizeToFit()
         let textW = ceil(collapsedTimeLabel.fittingSize.width)
-        let width = max(84, min(124, textW + 38))
+        let width = max(108, min(160, textW + 38))
         return NSSize(width: width, height: 34)
     }
 
@@ -1261,6 +1364,7 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
         let startFrame = p.frame
         let fromExpanded = expandedContainer.alphaValue
         let fromPill = collapsedPillContainer.alphaValue
+        let fromArmed = armedDropContainer.alphaValue
         let targetExpanded: CGFloat = expanded ? 1 : 0
         let targetPill: CGFloat = expanded ? 0 : 1
         isMorphingCollapse = true
@@ -1275,6 +1379,8 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
             p.setFrame(destination, display: true)
             self.expandedContainer.alphaValue = targetExpanded
             self.collapsedPillContainer.alphaValue = targetPill
+            self.armedDropContainer.alphaValue = 0
+            self.armedDropContainer.isHidden = true
             self.expandedContainer.isHidden = !expanded
             self.collapsedPillContainer.isHidden = expanded
             if expanded {
@@ -1304,6 +1410,7 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
             if p.frame != frame { p.setFrame(frame, display: false) }
             self.expandedContainer.alphaValue = mix(fromExpanded, targetExpanded)
             self.collapsedPillContainer.alphaValue = mix(fromPill, targetPill)
+            self.armedDropContainer.alphaValue = mix(fromArmed, 0)
             if progress >= 1 { finish(); return false }
             return true
         }
@@ -1333,8 +1440,10 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
         guard let p = panel, isCollapsedToPill, !isHidingAnimated else { return }
         cancelInactivityTimer()
         cancelHoverExpandTimer()
-        let targetFrame = isMorphingCollapse ? expandedFrame : expandedFrameFromCurrentPill(p.frame)
+        var targetFrame = isMorphingCollapse ? expandedFrame : expandedFrameFromCurrentPill(p.frame)
+        if !manuallySized { targetFrame = adaptiveFrame(targetFrame) }
         expandedFrame = targetFrame
+        isArmedDropTarget = false
         isCollapsedToPill = false
         rootDropView?.isCollapsedMode = false
         freezeExpandedLayoutForCollapse(size: targetFrame.size)
@@ -1353,6 +1462,8 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
             : restoredOrDefaultFrame()
         collapsedPillContainer.alphaValue = 0
         collapsedPillContainer.isHidden = true
+        armedDropContainer.alphaValue = 0
+        armedDropContainer.isHidden = true
         expandedContainer.isHidden = false
         expandedContainer.alphaValue = 1
         p.minSize = NSSize(width: 286, height: 220)
@@ -1396,6 +1507,10 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
         guard panel == nil else { return }
 
         let initialRect = restoredOrDefaultFrame()
+        // Internal layout metadata, not a user preference/control. Existing explicitly
+        // resized panels retain their dimensions on upgrade.
+        manuallySized = UserDefaults.standard.object(forKey: frameStorageKey + ".manualSize") as? Bool
+            ?? (initialRect.size != NSSize(width: 324, height: 392))
         expandedFrame = initialRect
         let p = FileShelfKeyPanel(
             contentRect: initialRect,
@@ -1418,25 +1533,34 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
         let root = ShelfDropContainerView(frame: NSRect(origin: .zero, size: initialRect.size))
         root.wantsLayer = true
         root.onFilesDropped = { [weak self] urls, origin in
-            let accepted = ShelfCaptureOverlayController.shared.flyToShelf(urls: urls, from: origin)
+            let accepted = ShelfCaptureOverlayController.shared.acceptDirectDrop(urls: urls, from: origin)
             self?.refreshPointerStateAndScheduleInactivity()
             return accepted
         }
         root.onDragStateChanged = { [weak self] targeted in
             guard let self else { return }
             self.isDropTargeted = targeted
-            if targeted && self.isCollapsedToPill {
+            self.lastDropVisualUpdate = 0
+            if self.isArmedDropTarget { self.armedDropContainer.setTargeted(targeted) }
+            if targeted && self.isCollapsedToPill && !self.isArmedDropTarget {
                 self.expandFromCountdownPill(animated: true)
             }
             self.updateDropHighlight(targeted)
             if targeted {
                 self.cancelInactivityTimer()
             } else {
+                if self.isArmedDropTarget { self.checkArmedCancellation(after: 0.18) }
                 self.refreshPointerStateAndScheduleInactivity()
             }
         }
         root.onDragLocationChanged = { [weak self] pt in
             guard let self else { return }
+            let now = CACurrentMediaTime()
+            let cadence = 1.0 / Double(max(1, self.panel?.screen?.maximumFramesPerSecond ?? 60))
+            // Native drag acceptance remains event driven. Only the cosmetic
+            // magnet/glint is bounded by the physical display cadence.
+            guard now - self.lastDropVisualUpdate >= cadence else { return }
+            self.lastDropVisualUpdate = now
             let local = self.glassBackdrop.convert(pt, from: root)
             self.glassBackdrop.updateRimGlint(at: local, accent: true)
             self.updateDropMagnet(at: local)
@@ -1447,7 +1571,7 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
             if hovering {
                 self.cancelInactivityTimer()
                 // A hover can reverse the same live transition; keep the dwell to permit deliberate pill dragging.
-                if self.isCollapsedToPill {
+                if self.isCollapsedToPill && !self.isArmedDropTarget {
                     self.cancelHoverExpandTimer()
                     self.hoverExpandTimer = Timer.scheduledTimer(withTimeInterval: 0.22, repeats: false) { [weak self] _ in
                         Task { @MainActor [weak self] in
@@ -1479,6 +1603,9 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
         root.addSubview(glassBackdrop)
 
         expandedContainer.translatesAutoresizingMaskIntoConstraints = false
+        armedDropContainer.translatesAutoresizingMaskIntoConstraints = false
+        armedDropContainer.isHidden = true
+        armedDropContainer.alphaValue = 0
         collapsedPillContainer.translatesAutoresizingMaskIntoConstraints = false
         collapsedPillContainer.isHidden = true
         collapsedPillContainer.alphaValue = 0
@@ -1572,7 +1699,7 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
         emptyTitle.textColor = .secondaryLabelColor
         emptyTitle.alignment = .center
 
-        emptySubtitle.stringValue = L("跨应用常驻悬浮 · 拖文件碰屏边 / 拖拽晃动 / ⌥⇧S / 截图与复制文件自动收束", "Floating across apps · Edge-drag, shake, ⌥⇧S, or auto-capture screenshots & copied files")
+        emptySubtitle.stringValue = L("拖住文件轻晃或转圈，或拖到屏幕边缘即可呼出", "Shake or circle while dragging a file, or drag to a screen edge")
         emptySubtitle.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
         emptySubtitle.textColor = .tertiaryLabelColor
         emptySubtitle.alignment = .center
@@ -1594,6 +1721,7 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
         }
         dragAllGrip.onDragSessionStateChanged = { [weak self] active in
             self?.isInternalDragActive = active
+            FileShelfService.shared.setDragSessionActive(active)
             if active {
                 self?.cancelInactivityTimer()
             } else {
@@ -1602,6 +1730,7 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
         }
         copyAllButton.target = self
         copyAllButton.action = #selector(copyAllClicked)
+        clearButton.toolTip = L("只移除未固定条目，保留固定条目和原文件", "Remove unpinned entries only; keep pinned entries and original files")
         clearButton.target = self
         clearButton.action = #selector(clearClicked)
 
@@ -1618,6 +1747,7 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
         content.layer?.masksToBounds = true
         content.addSubview(expandedContainer)
         content.addSubview(collapsedPillContainer)
+        content.addSubview(armedDropContainer)
 
         expandedContainer.addSubview(headerRow)
         expandedContainer.addSubview(topSep)
@@ -1643,6 +1773,11 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
             expandedContainer.leadingAnchor.constraint(equalTo: content.leadingAnchor),
             expandedPinConstraints[0],
             expandedPinConstraints[1],
+
+            armedDropContainer.topAnchor.constraint(equalTo: content.topAnchor),
+            armedDropContainer.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+            armedDropContainer.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            armedDropContainer.trailingAnchor.constraint(equalTo: content.trailingAnchor),
 
             collapsedPillContainer.topAnchor.constraint(equalTo: content.topAnchor),
             collapsedPillContainer.bottomAnchor.constraint(equalTo: content.bottomAnchor),
@@ -1711,12 +1846,21 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
     }
 
     func windowDidMove(_ notification: Notification) {
+        guard !applyingAdaptiveFrame else { return }
         guard !isCollapsedToPill, !isMorphingCollapse, let frame = panel?.frame else { return }
         expandedFrame = frame
         savePanelFrame(frame)
     }
 
+    func windowWillStartLiveResize(_ notification: Notification) {
+        if !isCollapsedToPill {
+            manuallySized = true
+            UserDefaults.standard.set(true, forKey: frameStorageKey + ".manualSize")
+        }
+    }
+
     func windowDidResize(_ notification: Notification) {
+        guard !applyingAdaptiveFrame else { return }
         guard !isCollapsedToPill, !isMorphingCollapse, let frame = panel?.frame else { return }
         expandedFrame = frame
         savePanelFrame(frame)
@@ -1728,6 +1872,7 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
 
     private func savePanelFrame(_ frame: NSRect) {
         guard frame.width >= 260 && frame.height >= 200 else { return }
+        UserDefaults.standard.set(manuallySized, forKey: frameStorageKey + ".manualSize")
         UserDefaults.standard.set(NSStringFromRect(frame), forKey: frameStorageKey)
     }
 
@@ -1944,7 +2089,27 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
     private func applyLocalizedLabels() {
         titleLabel.stringValue = L("文件暂存架", "File Shelf")
         emptyTitle.stringValue = L("拖入任意文件或文件夹", "Drop Files or Folders Here")
-        emptySubtitle.stringValue = L("跨应用常驻悬浮 · 拖文件碰屏边 / 拖拽晃动 / ⌥⇧S / 截图与复制文件自动收束", "Floating across apps · Edge-drag, shake, ⌥⇧S, or auto-capture screenshots & copied files")
+        emptySubtitle.stringValue = L("拖住文件轻晃或转圈，或拖到屏幕边缘即可呼出", "Shake or circle while dragging a file, or drag to a screen edge")
+    }
+
+    private func adaptiveFrame(_ frame: NSRect) -> NSRect {
+        let count = FileShelfService.shared.count
+        guard count > 0 else { return frame }
+        let height = min(392, max(220, 100 + CGFloat(count) * 50))
+        let visible = (NSScreen.screens.first { $0.frame.intersects(frame) } ?? NSScreen.main)?.visibleFrame
+        let lowerBound = (visible?.minY ?? frame.minY) + 8
+        return NSRect(x: frame.minX, y: max(lowerBound, frame.maxY - height), width: frame.width, height: height)
+    }
+
+    private func adaptExpandedHeight() {
+        guard !manuallySized, !isCollapsedToPill, !isMorphingCollapse, !isInternalDragActive,
+              let p = panel else { return }
+        let destination = adaptiveFrame(p.frame)
+        guard destination != p.frame else { return }
+        applyingAdaptiveFrame = true
+        p.setFrame(destination, display: true)
+        expandedFrame = destination
+        applyingAdaptiveFrame = false
     }
 
     private func reloadData() {
@@ -1957,9 +2122,25 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
         scrollView.isHidden = items.isEmpty
         dragAllGrip.isHidden = items.isEmpty
         copyAllButton.isEnabled = !items.isEmpty
-        clearButton.isEnabled = !items.isEmpty
+        clearButton.isEnabled = items.contains { !$0.isPinned }
+        let oldIDs = renderedItemIDs
+        let newIDs = items.map(\.id)
+        let selection = ShelfSelectionIdentity.restoredRows(selected: tableView.selectedRowIndexes, previous: oldIDs, current: newIDs)
+        let topRow = tableView.row(at: scrollView.contentView.bounds.origin)
+        let anchorID = oldIDs.indices.contains(topRow) ? oldIDs[topRow] : nil
+        let anchorOffset = topRow >= 0 ? scrollView.contentView.bounds.minY - tableView.rect(ofRow: topRow).minY : 0
+        renderedItemIDs = newIDs
         tableView.reloadData()
+        tableView.selectRowIndexes(selection, byExtendingSelection: false)
+        if let anchorID, let row = newIDs.firstIndex(of: anchorID) {
+            let clip = scrollView.contentView
+            let bounds = NSRect(x: clip.bounds.minX, y: tableView.rect(ofRow: row).minY + anchorOffset,
+                                width: clip.bounds.width, height: clip.bounds.height)
+            clip.scroll(to: clip.constrainBoundsRect(bounds).origin)
+            scrollView.reflectScrolledClipView(clip)
+        }
         updateCountdownDisplay()
+        adaptExpandedHeight()
 
         // 当暂存架清空（手动清空、移除最后一项或到期自动清空）时自动隐藏，不长期空置占屏
         if items.isEmpty && isVisible && !isDropTargeted {
@@ -1972,6 +2153,7 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
     }
 
     private func updateCountdownDisplay() {
+        guard !isArmedDropTarget else { return }
         let service = FileShelfService.shared
         let ttl = service.configuredTTLSeconds
         let symCfg = NSImage.SymbolConfiguration(pointSize: 10, weight: .semibold)
@@ -1987,6 +2169,12 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
             tint = .secondaryLabelColor
             countdownPillButton.visualState = .never
             countdownPillButton.toolTip = L("当前为永不自动清理 · 点击配置暂存生命周期", "Auto-clear disabled · Click to configure shelf lifecycle")
+        } else if service.count > 0 && !service.hasUnpinnedItems {
+            symbolName = "pin.fill"
+            text = L("已固定", "Pinned")
+            tint = .secondaryLabelColor
+            countdownPillButton.visualState = .never
+            countdownPillButton.toolTip = L("全部条目已固定，不会自动清理", "All items are pinned and exempt from auto-clear")
         } else if service.isCountdownPaused {
             symbolName = "pause.fill"
             if let remaining = service.remainingSecondsForNextExpiration() {
@@ -2020,8 +2208,8 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
             lastCountdownText = text
             countdownPillButton.title = text
             countdownPillButton.invalidateIntrinsicContentSize()
-            collapsedTimeLabel.stringValue = text
         }
+        collapsedTimeLabel.stringValue = "\(service.count) · \(text)"
         collapsedIconView.contentTintColor = tint
         collapsedTimeLabel.textColor = tint
 
@@ -2188,13 +2376,7 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
     }
 
     @objc private func clearClicked() {
-        let hasPinned = FileShelfService.shared.items.contains(where: \.isPinned)
-        let hasUnpinned = FileShelfService.shared.items.contains { !$0.isPinned }
-        if hasPinned && hasUnpinned {
-            FileShelfService.shared.clearUnpinned()
-        } else {
-            FileShelfService.shared.clearAll()
-        }
+        FileShelfService.shared.clearUnpinned()
     }
 
     @objc private func tableDoubleClicked() {
@@ -2367,8 +2549,16 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
 
     func tableViewSelectionDidChange(_ notification: Notification) {
         let count = tableView.selectedRowIndexes.count
+        let visible = tableView.rows(in: tableView.visibleRect)
+        if visible.location != NSNotFound {
+            for row in visible.location..<(visible.location + visible.length) {
+                (tableView.view(atColumn: 0, row: row, makeIfNecessary: false) as? ShelfItemCellView)?
+                    .setSelected(tableView.selectedRowIndexes.contains(row))
+            }
+        }
+        copyAllButton.toolTip = count > 0 ? L("仅复制选中项", "Copy selected files only") : L("复制暂存架全部文件", "Copy all shelf files")
         copyAllButton.title = count > 0
-            ? L("复制 (\(count))", "Copy (\(count))")
+            ? L("复制 \(count) 项", "Copy \(count)")
             : L("复制全部", "Copy All")
         if count > 0 && panel?.isKeyWindow == true {
             cancelInactivityTimer()
@@ -2380,17 +2570,22 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
     func tableView(_ tableView: NSTableView, pasteboardWriterForRow row: Int) -> NSPasteboardWriting? {
         let items = FileShelfService.shared.items
         guard items.indices.contains(row) else { return nil }
+        // Unavailable volumes retain their shelf records, but don't advertise
+        // a missing file as an actionable drag payload.
+        guard FileManager.default.fileExists(atPath: items[row].path) else { return nil }
         return items[row].url as NSURL
     }
 
     func tableView(_ tableView: NSTableView, draggingSession session: NSDraggingSession, willBeginAt screenPoint: NSPoint, forRowIndexes rowIndexes: IndexSet) {
         FileObjectMotion.configureDrag(session, count: rowIndexes.count)
         isInternalDragActive = true
+        FileShelfService.shared.setDragSessionActive(true)
         cancelInactivityTimer()
     }
 
     func tableView(_ tableView: NSTableView, draggingSession session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
         isInternalDragActive = false
+        FileShelfService.shared.setDragSessionActive(false)
         refreshPointerStateAndScheduleInactivity()
     }
 
@@ -2423,19 +2618,24 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
         }
 
         cell.nameLabel.stringValue = item.fileName
-        cell.metaLabel.stringValue = "\(item.parentDisplayName) · \(item.fileSizeText)"
+        let managed = ShelfAutoCaptureService.isManagedCapture(item.url)
+        let origin = managed ? L("剪贴板副本", "Clipboard Copy") : item.parentDisplayName
+        cell.metaLabel.stringValue = "\(origin) · \(item.fileSizeText)"
         cell.pinButton.image = NSImage(
             systemSymbolName: item.isPinned ? "pin.fill" : "pin",
             accessibilityDescription: L("固定", "Pin")
         )
         cell.pinButton.contentTintColor = item.isPinned ? .controlAccentColor : .tertiaryLabelColor
-        cell.toolTip = item.path
+        cell.setPresentation(pinned: item.isPinned, selected: tableView.selectedRowIndexes.contains(row))
+        cell.toolTip = managed
+            ? L("Finder X 保存的剪贴板图像副本；不再被暂存架引用且超过 24 小时后，可在下次启动自动清理。原始文件不受影响。", "Finder X clipboard image copy. Once unreferenced and older than 24 hours, it may be cleaned at next launch. Original files are untouched.") + "\n" + item.path
+            : item.path
         return cell
     }
 }
 
 @MainActor
-private final class ShelfItemCellView: NSTableCellView {
+final class ShelfItemCellView: NSTableCellView {
     var representedPath: String = ""
     var previewRequestID = UUID()
 
@@ -2444,6 +2644,10 @@ private final class ShelfItemCellView: NSTableCellView {
     let metaLabel = NSTextField(labelWithString: "")
     let pinButton = NSButton()
     let removeButton = NSButton()
+    private var actionTracking: NSTrackingArea?
+    private var pointerInside = false
+    private var selectionActive = false
+    private var pinned = false
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -2456,11 +2660,11 @@ private final class ShelfItemCellView: NSTableCellView {
 
         nameLabel.font = .systemFont(ofSize: 12, weight: .medium)
         nameLabel.textColor = .labelColor
-        nameLabel.lineBreakMode = .byTruncatingMiddle
+        SettingsUI.configureTruncatingLabel(nameLabel, mode: .byTruncatingMiddle)
 
         metaLabel.font = .monospacedDigitSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .regular)
         metaLabel.textColor = .secondaryLabelColor
-        metaLabel.lineBreakMode = .byTruncatingTail
+        SettingsUI.configureTruncatingLabel(metaLabel)
 
         let textStack = NSStackView(views: [nameLabel, metaLabel])
         textStack.orientation = .vertical
@@ -2486,7 +2690,20 @@ private final class ShelfItemCellView: NSTableCellView {
         removeButton.widthAnchor.constraint(equalToConstant: 20).isActive = true
         removeButton.heightAnchor.constraint(equalToConstant: 20).isActive = true
 
-        let row = NSStackView(views: [iconView, textStack, pinButton, removeButton])
+        func actionSlot(_ button: NSButton) -> NSView {
+            let slot = NSView()
+            slot.translatesAutoresizingMaskIntoConstraints = false
+            slot.addSubview(button)
+            NSLayoutConstraint.activate([
+                slot.widthAnchor.constraint(equalToConstant: 20),
+                slot.heightAnchor.constraint(equalToConstant: 20),
+                button.centerXAnchor.constraint(equalTo: slot.centerXAnchor),
+                button.centerYAnchor.constraint(equalTo: slot.centerYAnchor)
+            ])
+            return slot
+        }
+        // Stable action slots prevent file names shifting as the cursor passes.
+        let row = NSStackView(views: [iconView, textStack, actionSlot(pinButton), actionSlot(removeButton)])
         row.orientation = .horizontal
         row.alignment = .centerY
         row.spacing = 8
@@ -2498,9 +2715,37 @@ private final class ShelfItemCellView: NSTableCellView {
             row.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
             row.centerYAnchor.constraint(equalTo: centerYAnchor)
         ])
+        updateActionVisibility()
     }
 
     required init?(coder: NSCoder) { nil }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        refreshTrackingArea(&actionTracking, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect])
+    }
+
+    override func mouseEntered(with event: NSEvent) { pointerInside = true; updateActionVisibility() }
+    override func mouseExited(with event: NSEvent) { pointerInside = false; updateActionVisibility() }
+
+    func setPresentation(pinned: Bool, selected: Bool) {
+        self.pinned = pinned
+        selectionActive = selected
+        if let window {
+            pointerInside = bounds.contains(convert(window.convertPoint(fromScreen: NSEvent.mouseLocation), from: nil))
+        } else { pointerInside = false }
+        updateActionVisibility()
+    }
+
+    func setSelected(_ selected: Bool) {
+        selectionActive = selected
+        updateActionVisibility()
+    }
+
+    private func updateActionVisibility() {
+        pinButton.isHidden = !pinned && !pointerInside && !selectionActive
+        removeButton.isHidden = !pointerInside && !selectionActive
+    }
 
     func setImageStyle(_ isThumbnail: Bool) {
         if isThumbnail {

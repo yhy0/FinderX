@@ -963,6 +963,65 @@ final class FlippedDocumentView: NSView {
     override var isFlipped: Bool { true }
 }
 
+/// 适配液态玻璃的原生浮动滚动视图：始终使用 macOS 原生 `.overlay` 浮动滚动条（外接鼠标也不退回
+/// 不透明旧式灰槽），并随深浅色外观自动切换 `.light` / `.dark` 原生滑块风格。
+class GlassScrollView: NSScrollView {
+    override var scrollerStyle: NSScroller.Style {
+        get { .overlay }
+        set { super.scrollerStyle = .overlay }
+    }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        configureGlassScrollView()
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        configureGlassScrollView()
+    }
+
+    private func configureGlassScrollView() {
+        super.scrollerStyle = .overlay
+        drawsBackground = false
+        borderType = .noBorder
+        autohidesScrollers = true
+        syncScrollerKnobStyle()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        syncScrollerKnobStyle()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        super.scrollerStyle = .overlay
+        syncScrollerKnobStyle()
+    }
+
+    func syncScrollerKnobStyle() {
+        scrollerKnobStyle = isDarkAppearance ? .light : .dark
+    }
+
+    /// 构造带原生浮动液态玻璃滚动条的 `NSTextView` 滚动容器（替代 `NSTextView.scrollableTextView()`）。
+    static func makeScrollableTextView() -> GlassScrollView {
+        let scroll = GlassScrollView()
+        scroll.hasVerticalScroller = true
+        scroll.hasHorizontalScroller = false
+        let textView = NSTextView()
+        textView.autoresizingMask = [.width]
+        textView.isVerticallyResizable = true
+        textView.isHorizontallyResizable = false
+        textView.minSize = NSSize(width: 0, height: 0)
+        textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        textView.textContainer?.widthTracksTextView = true
+        textView.textContainer?.containerSize = NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude)
+        scroll.documentView = textView
+        return scroll
+    }
+}
+
 /// 监听深浅色外观变化的轻量容器视图。
 final class AppearanceAwareView: NSView {
     var onAppearanceChanged: (() -> Void)?

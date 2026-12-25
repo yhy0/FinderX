@@ -118,14 +118,17 @@ final class PresenceTests: XCTestCase {
         }
         XCTAssertEqual(estimator.evaluate(trustedDevices: [device], now: 8.0, config: config).overall, .away)
 
-        // Rise back into deadband (-64 dBm): must stay .away until >= -58 dBm
+        // Fresh deadband readings invalidate old weak evidence, but cannot
+        // declare a measured-departure device near before the strict threshold.
         for step in 17...24 {
             estimator.ingest(deviceID: device.id, rawRSSI: -64, timestamp: Double(step) * 0.5, config: config)
-            XCTAssertEqual(estimator.evaluate(trustedDevices: [device], now: Double(step) * 0.5, config: config).overall, .away)
+            XCTAssertEqual(estimator.evaluate(trustedDevices: [device], now: Double(step) * 0.5, config: config).overall, .unknown)
         }
+        for step in 25...32 { estimator.ingest(deviceID: device.id, rawRSSI: -50, timestamp: Double(step) * 0.5, config: config) }
+        XCTAssertEqual(estimator.evaluate(trustedDevices: [device], now: 16, config: config).overall, .near)
     }
 
-    func testSignalLossTimeoutTransitionsToAway() {
+    func testSignalLossTimeoutIsUncertainBeforeLongLossConfirmation() {
         let estimator = ProximityEstimator(timeConstant: 0.5)
         let device = makeDevice()
         let config = PresenceConfig(
@@ -141,8 +144,12 @@ final class PresenceTests: XCTestCase {
         XCTAssertEqual(estimator.evaluate(trustedDevices: [device], now: 24.5, config: config).overall, .near)
 
         let timedOut = estimator.evaluate(trustedDevices: [device], now: 25.0, config: config)
-        XCTAssertEqual(timedOut.overall, .away)
+        XCTAssertEqual(timedOut.overall, .unknown)
         XCTAssertEqual(timedOut.telemetry.first?.isTimedOut, true)
+        XCTAssertEqual(timedOut.telemetry.first?.evidence, .signalGap)
+        let prolonged = estimator.evaluate(trustedDevices: [device], now: 70, config: config)
+        XCTAssertEqual(prolonged.overall, .away)
+        XCTAssertEqual(prolonged.telemetry.first?.evidence, .lossConfirmed)
     }
 
     func testMultiDeviceAggregationModes() {
@@ -169,8 +176,8 @@ final class PresenceTests: XCTestCase {
         XCTAssertEqual(estimator.evaluate(trustedDevices: [phone, watch], now: 1.0, config: allConfig).overall, .away)
 
         // Both near
-        estimator.ingest(deviceID: watch.id, rawRSSI: -48, timestamp: 5.0, config: allConfig)
-        XCTAssertEqual(estimator.evaluate(trustedDevices: [phone, watch], now: 5.0, config: allConfig).overall, .near)
+        for i in 0..<8 { estimator.ingest(deviceID: watch.id, rawRSSI: -48, timestamp: 5 + Double(i) * 0.5, config: allConfig) }
+        XCTAssertEqual(estimator.evaluate(trustedDevices: [phone, watch], now: 8.5, config: allConfig).overall, .near)
     }
 
     func testMatchTrustedDeviceSurvivesUUIDRotationViaMAC() {
@@ -213,7 +220,8 @@ final class PresenceTests: XCTestCase {
             isManualLockGuarded: false,
             lastWakeTimestamp: nil,
             now: 100,
-            config: baseConfig
+            config: baseConfig,
+            autoLockAuthorized: true
         ))
         XCTAssertEqual(leaveDecision.actions, [.lockScreen(pauseMedia: true)])
         XCTAssertFalse(leaveDecision.clearManualLockGuard)
@@ -242,7 +250,8 @@ final class PresenceTests: XCTestCase {
             isManualLockGuarded: true,
             lastWakeTimestamp: nil,
             now: 130,
-            config: baseConfig
+            config: baseConfig,
+            confirmedDepartureForWakeGuard: true
         ))
         XCTAssertTrue(leaveWhileLocked.actions.isEmpty)
         XCTAssertTrue(leaveWhileLocked.clearManualLockGuard)
@@ -288,6 +297,210 @@ final class PresenceTests: XCTestCase {
             config: baseConfig
         ))
         XCTAssertTrue(sleepBlocked.actions.isEmpty)
+    }
+
+    func testDefaultNearThresholdRecognizesTypicalDeskSignalAndLogsCurveEvidence() {
+        let estimator = ProximityEstimator(), device = makeDevice(), config = PresenceConfig()
+        XCTAssertEqual(config.nearThresholdDBm, -64)
+        XCTAssertEqual(config.effectiveAwayThresholdDBm, -75)
+        for t in 0...4 { estimator.ingest(deviceID: device.id, rawRSSI: -60, timestamp: Double(t), config: config) }
+        let result = estimator.evaluate(trustedDevices: [device], now: 4, config: config)
+        XCTAssertEqual(result.overall, .near)
+        XCTAssertEqual(result.telemetry[0].validPacketCount, 5)
+        XCTAssertEqual(result.telemetry[0].windowBucketCount, 5)
+        XCTAssertEqual(result.telemetry[0].windowMinRSSI, -60)
+        XCTAssertEqual(result.telemetry[0].windowMaxRSSI, -60)
+        XCTAssertEqual(result.telemetry[0].trendDBPerSecond, 0)
+    }
+
+    func testRealScreenshotScenarioStrictModePhonePresentWatchAdvertisementsDisappear() {
+        let estimator = ProximityEstimator()
+        let phone = makeDevice(name: "Phone"), watch = makeDevice(name: "Watch")
+        let config = PresenceConfig(nearThresholdDBm: -58, awayThresholdDBm: -75,
+            nearConfirmSeconds: 1.2, awayConfirmSeconds: 6, signalLossTimeoutSeconds: 15, matchMode: .allTrustedNear)
+        var gate = PresenceAutoLockGate()
+        var observedNear = false
+        // The screenshot showed phone -60 still present and watch intermittently
+        // missing. Both begin near, then the watch stops advertising for 85s.
+        for t in 0...100 {
+            estimator.ingest(deviceID: phone.id, rawRSSI: t < 4 ? -52 : -60, timestamp: Double(t), config: config)
+            if t < 5 || t >= 90 { estimator.ingest(deviceID: watch.id, rawRSSI: t < 4 ? -53 : -60, timestamp: Double(t), config: config) }
+            let result = estimator.evaluate(trustedDevices: [phone, watch], now: Double(t), config: config)
+            if result.overall == .near { observedNear = true }
+            XCTAssertNotEqual(result.overall, .away, "a missing watch cannot prove departure while phone is near at t=\(t)")
+            XCTAssertNotEqual(gate.evaluate(state: result.overall, telemetry: result.telemetry, now: Double(t),
+                hidIdle: 120, scanHealthy: true, screenLocked: false, enabled: true), .eligible)
+        }
+        XCTAssertTrue(observedNear)
+        XCTAssertEqual(estimator.evaluate(trustedDevices: [phone, watch], now: 100, config: config).overall, .near)
+    }
+
+    func testOneWeakReadAndAdvertisementBurstCannotConfirmDepartureByTimer() {
+        let estimator = ProximityEstimator(timeConstant: 0.2), device = makeDevice()
+        let config = PresenceConfig(nearThresholdDBm: -58, awayThresholdDBm: -75, nearConfirmSeconds: 0,
+                                    awayConfirmSeconds: 6, signalLossTimeoutSeconds: 15)
+        for t in 0...5 { estimator.ingest(deviceID: device.id, rawRSSI: -50, timestamp: Double(t), config: config) }
+        // One abrupt weak sample after a gap, followed by repeated/timestamp-
+        // near-identical callbacks; no real sustained weak observations.
+        for i in 0..<80 { estimator.ingest(deviceID: device.id, rawRSSI: -95, timestamp: 8 + Double(i) * 0.001, config: config) }
+        for t in 9...21 {
+            let value = estimator.evaluate(trustedDevices: [device], now: Double(t), config: config)
+            XCTAssertNotEqual(value.overall, .away)
+            XCTAssertLessThanOrEqual(value.telemetry.first?.weakSamples ?? 99, 1)
+        }
+        // Even if an old callback is delivered out of order, it cannot move age backwards.
+        estimator.ingest(deviceID: device.id, rawRSSI: -100, timestamp: 2, config: config)
+        XCTAssertLessThan(estimator.evaluate(trustedDevices: [device], now: 21, config: config).telemetry[0].ageSeconds ?? 100, 14)
+    }
+
+    func testMeasuredDepartureRequiresFreshEvidenceAndHIDIdleAndDoesNotRelockAfterUnlock() {
+        let estimator = ProximityEstimator(timeConstant: 0.5), device = makeDevice()
+        let config = PresenceConfig(nearThresholdDBm: -58, awayThresholdDBm: -75, nearConfirmSeconds: 0,
+                                    awayConfirmSeconds: 6, signalLossTimeoutSeconds: 15)
+        var gate = PresenceAutoLockGate()
+        var confirmedWeak = false
+        for t in 0...50 {
+            estimator.ingest(deviceID: device.id, rawRSSI: t < 5 ? -52 : -88, timestamp: Double(t), config: config)
+            let result = estimator.evaluate(trustedDevices: [device], now: Double(t), config: config)
+            if result.overall == .away { confirmedWeak = true }
+            let status = gate.evaluate(state: result.overall, telemetry: result.telemetry, now: Double(t),
+                hidIdle: 0.2, scanHealthy: true, screenLocked: false, enabled: true)
+            XCTAssertNotEqual(status, .eligible, "typing and scrolling must veto every lock")
+        }
+        XCTAssertTrue(confirmedWeak)
+        let result = estimator.evaluate(trustedDevices: [device], now: 50, config: config)
+        XCTAssertEqual(gate.evaluate(state: result.overall, telemetry: result.telemetry, now: 50,
+            hidIdle: 30, scanHealthy: true, screenLocked: false, enabled: true), .activityVeto)
+        XCTAssertEqual(gate.evaluate(state: result.overall, telemetry: result.telemetry, now: 51,
+            hidIdle: 100, scanHealthy: true, screenLocked: false, enabled: true), .activityVeto)
+        gate.reset() // explicit real screen-unlock callback
+        XCTAssertEqual(gate.evaluate(state: result.overall, telemetry: result.telemetry, now: 52,
+            hidIdle: 100, scanHealthy: true, screenLocked: false, enabled: true), .notArmed)
+        let stale = estimator.evaluate(trustedDevices: [device], now: 56, config: config)
+        XCTAssertEqual(stale.overall, .unknown, "old weak evidence must expire, not remain proven away")
+    }
+
+    func testActualDepartureAfterLastInputStillLocksOnlyOnce() {
+        let estimator = ProximityEstimator(timeConstant: 0.5), device = makeDevice()
+        let config = PresenceConfig(nearThresholdDBm: -58, awayThresholdDBm: -75, nearConfirmSeconds: 0,
+                                    awayConfirmSeconds: 6, signalLossTimeoutSeconds: 15)
+        var gate = PresenceAutoLockGate()
+        var eligibleTimes: [Int] = []
+        var firstAway: Int?
+        for t in 0...75 {
+            estimator.ingest(deviceID: device.id, rawRSSI: t < 5 ? -52 : -88, timestamp: Double(t), config: config)
+            let result = estimator.evaluate(trustedDevices: [device], now: Double(t), config: config)
+            if result.overall == .away && firstAway == nil { firstAway = t }
+            // Last meaningful Mac input was before physical departure.
+            let status = gate.evaluate(state: result.overall, telemetry: result.telemetry, now: Double(t),
+                hidIdle: Double(t), scanHealthy: true, screenLocked: false, enabled: true)
+            if status == .eligible { eligibleTimes.append(t); gate.markAttempted() }
+        }
+        XCTAssertEqual(eligibleTimes, [(firstAway ?? 999) + 10])
+    }
+
+    func testSecondsLevelPresetsActuallyControlMeasuredDeparture() {
+        for delay in [5, 10, 15] {
+            let estimator = ProximityEstimator(timeConstant: 0.5), device = makeDevice()
+            let config = PresenceConfig(nearConfirmSeconds: 0, departureProtectionSeconds: Double(delay))
+            var gate = PresenceAutoLockGate()
+            var candidates: [Int] = []
+            var firstAway: Int?
+            for t in 0...75 {
+                estimator.ingest(deviceID: device.id, rawRSSI: t < 5 ? -52 : -88, timestamp: Double(t), config: config)
+                let result = estimator.evaluate(trustedDevices: [device], now: Double(t), config: config)
+                if result.overall == .away && firstAway == nil { firstAway = t }
+                let status = gate.evaluate(state: result.overall, telemetry: result.telemetry, now: Double(t),
+                    hidIdle: Double(t), scanHealthy: true, screenLocked: false, enabled: true,
+                    protectionSeconds: config.effectiveProtectionSeconds)
+                if status == .eligible {
+                    XCTAssertEqual(gate.timing?.evidence, .measured)
+                    XCTAssertEqual(gate.timing?.requiredDelay, Double(delay))
+                    XCTAssertEqual(gate.timing?.requiredIdle, Double(delay))
+                    candidates.append(t); gate.markAttempted()
+                }
+            }
+            XCTAssertEqual(candidates, [(firstAway ?? 999) + delay], "preset \(delay)s")
+        }
+    }
+
+    func testShortPresetNeverSpeedsUpMixedOrMissingEvidence() {
+        let estimator = ProximityEstimator(), device = makeDevice()
+        let config = PresenceConfig(nearConfirmSeconds: 0, departureProtectionSeconds: 5)
+        estimator.ingest(deviceID: device.id, rawRSSI: -52, timestamp: 0, config: config)
+        let initial = estimator.evaluate(trustedDevices: [device], now: 0, config: config)
+        var gate = PresenceAutoLockGate()
+        XCTAssertEqual(gate.evaluate(state: initial.overall, telemetry: initial.telemetry, now: 0, hidIdle: 0,
+            scanHealthy: true, screenLocked: false, enabled: true, protectionSeconds: 5), .present)
+        XCTAssertEqual(estimator.evaluate(trustedDevices: [device], now: 59, config: config).overall, .unknown)
+        let lost = estimator.evaluate(trustedDevices: [device], now: 60, config: config)
+        XCTAssertEqual(lost.overall, .away)
+        XCTAssertEqual(lost.telemetry.first?.hardLossSeconds, 60)
+        for t in [60.0, 65, 75, 89] {
+            XCTAssertNotEqual(gate.evaluate(state: lost.overall, telemetry: lost.telemetry, now: t, hidIdle: t,
+                scanHealthy: true, screenLocked: false, enabled: true, protectionSeconds: 5), .eligible)
+        }
+        XCTAssertEqual(gate.timing?.evidence, .loss)
+        XCTAssertEqual(gate.timing?.requiredDelay, 30)
+        XCTAssertEqual(gate.timing?.requiredIdle, 90)
+        XCTAssertEqual(gate.evaluate(state: lost.overall, telemetry: lost.telemetry, now: 90, hidIdle: 90,
+            scanHealthy: true, screenLocked: false, enabled: true, protectionSeconds: 5), .eligible)
+
+        let phone = makeDevice(name: "Phone"), watch = makeDevice(name: "Watch")
+        let nearby = PresenceTrustedDeviceTelemetry(device: phone, rawRSSI: -55, smoothedRSSI: -55,
+            state: .near, lastSeen: nil, isTimedOut: false, evidence: .near)
+        let weak = PresenceTrustedDeviceTelemetry(device: watch, rawRSSI: -88, smoothedRSSI: -88,
+            state: .away, lastSeen: nil, isTimedOut: false, evidence: .weakConfirmed)
+        let phoneWeak = PresenceTrustedDeviceTelemetry(device: phone, rawRSSI: -88, smoothedRSSI: -88,
+            state: .away, lastSeen: nil, isTimedOut: false, evidence: .weakConfirmed)
+        gate.reset()
+        _ = gate.evaluate(state: .near, telemetry: [nearby], now: 0, hidIdle: 0,
+            scanHealthy: true, screenLocked: false, enabled: true, protectionSeconds: 5)
+        XCTAssertEqual(gate.evaluate(state: .away, telemetry: [nearby, weak], now: 10, hidIdle: 10,
+            scanHealthy: true, screenLocked: false, enabled: true, protectionSeconds: 5), .activeUser)
+        XCTAssertEqual(gate.timing?.evidence, .mixed)
+        XCTAssertEqual(gate.timing?.requiredDelay, 30)
+        XCTAssertEqual(gate.timing?.requiredIdle, 60)
+        // Transitioning from conflicting to measured signals must start the
+        // short countdown anew, not inherit the elapsed conflicting episode.
+        XCTAssertEqual(gate.evaluate(state: .away, telemetry: [phoneWeak, weak], now: 20, hidIdle: 20,
+            scanHealthy: true, screenLocked: false, enabled: true, protectionSeconds: 5), .confirming)
+        XCTAssertEqual(gate.timing?.confirmedAge, 0)
+        XCTAssertEqual(gate.timing?.episodeAge, 10)
+        XCTAssertEqual(gate.evaluate(state: .away, telemetry: [phoneWeak, weak], now: 25, hidIdle: 25,
+            scanHealthy: true, screenLocked: false, enabled: true, protectionSeconds: 5), .eligible)
+    }
+
+    func testLongLossNeedsExtraIdleAndHealthyScan() {
+        let estimator = ProximityEstimator(), device = makeDevice()
+        let config = PresenceConfig(nearConfirmSeconds: 0, signalLossTimeoutSeconds: 15)
+        estimator.ingest(deviceID: device.id, rawRSSI: -50, timestamp: 0, config: config)
+        var gate = PresenceAutoLockGate()
+        let initial = estimator.evaluate(trustedDevices: [device], now: 0, config: config)
+        XCTAssertEqual(gate.evaluate(state: initial.overall, telemetry: initial.telemetry, now: 0, hidIdle: 0,
+            scanHealthy: true, screenLocked: false, enabled: true), .present)
+        let gap = estimator.evaluate(trustedDevices: [device], now: 15, config: config)
+        XCTAssertEqual(gate.evaluate(state: gap.overall, telemetry: gap.telemetry, now: 15, hidIdle: 100,
+            scanHealthy: true, screenLocked: false, enabled: true), .uncertain)
+        let lost = estimator.evaluate(trustedDevices: [device], now: 61, config: config)
+        XCTAssertEqual(lost.overall, .away)
+        XCTAssertEqual(gate.evaluate(state: lost.overall, telemetry: lost.telemetry, now: 61, hidIdle: 30,
+            scanHealthy: true, screenLocked: false, enabled: true), .activeUser)
+        XCTAssertEqual(gate.evaluate(state: lost.overall, telemetry: lost.telemetry, now: 91, hidIdle: 91,
+            scanHealthy: true, screenLocked: false, enabled: true), .eligible)
+        XCTAssertEqual(gate.evaluate(state: lost.overall, telemetry: lost.telemetry, now: 92, hidIdle: 92,
+            scanHealthy: false, screenLocked: false, enabled: true), .unavailable)
+        XCTAssertEqual(gate.evaluate(state: lost.overall, telemetry: lost.telemetry, now: 93, hidIdle: 93,
+            scanHealthy: true, screenLocked: false, enabled: true), .notArmed)
+    }
+
+    func testPolicyCannotAutomaticallyLockOnRawTransitionWithoutIndependentAuthorization() {
+        let input = PresencePolicyInput(previousState: .near, currentState: .away,
+            isScreenLocked: false, isDisplayAsleep: false, isSystemAsleep: false, isManualLockGuarded: true,
+            lastWakeTimestamp: nil, now: 100, config: PresenceConfig())
+        let decision = PresencePolicyEngine.evaluate(input)
+        XCTAssertTrue(decision.actions.isEmpty)
+        XCTAssertFalse(decision.clearManualLockGuard)
     }
 
     func testManualLockHeuristic() {

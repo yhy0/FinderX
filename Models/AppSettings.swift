@@ -226,10 +226,7 @@ enum AppSettingsKey: String, CaseIterable {
     case presencePauseMediaOnAway
     case presenceManualLockGuardEnabled
     case presenceMatchMode
-    case presenceNearThresholdDBm
-    case presenceAwayThresholdDBm
-    case presenceAwayConfirmSeconds
-    case presenceSignalLossTimeoutSeconds
+    case presenceDepartureProtectionSeconds
 
     var storageKey: String { "FinderX." + rawValue }
     var domain: AppSettingsDomain {
@@ -252,7 +249,7 @@ enum AppSettingsKey: String, CaseIterable {
         case .appInputSourceAutoSwitchEnabled, .appInputSourceShowIndicator, .appInputSourceIndicatorPosition, .appInputSourceRules, .hasSeededDefaultInputSourceRules: return .inputSource
         case .batteryKeepAwakeEnabled, .batteryLowProtectionEnabled, .batteryLowProtectionThreshold, .batteryPowerAlertsEnabled, .batteryChargeLimitEnabled, .batteryChargeLimitPercent: return .battery
         case .fileShelfTTLSeconds, .fileShelfAutoCaptureScreenshots, .fileShelfAutoCaptureCopiedFiles: return .shelf
-        case .presenceEnabled, .presenceTrustedDevices, .presenceLockOnAwayEnabled, .presenceWakeOnApproachEnabled, .presencePauseMediaOnAway, .presenceManualLockGuardEnabled, .presenceMatchMode, .presenceNearThresholdDBm, .presenceAwayThresholdDBm, .presenceAwayConfirmSeconds, .presenceSignalLossTimeoutSeconds: return .presence
+        case .presenceEnabled, .presenceTrustedDevices, .presenceLockOnAwayEnabled, .presenceWakeOnApproachEnabled, .presencePauseMediaOnAway, .presenceManualLockGuardEnabled, .presenceMatchMode, .presenceDepartureProtectionSeconds: return .presence
         case .showMenuBarIcon, .hasCompletedOnboarding: return .general
         }
     }
@@ -286,6 +283,7 @@ final class AppSettings {
     static let availableOldFileDays: [Int] = [30, 60, 90, 180]
     static let availableActiveProjectDays: [Int] = [7, 14, 30]
     static let availableThumbnailSizes: [CGFloat] = [76, 96, 128, 156]
+    static let availablePresenceDepartureProtectionSeconds = PresenceDepartureProtection.options
 
     static let knownTerminalPaths: [String] = [
         "/Applications/Warp.app",
@@ -329,6 +327,22 @@ final class AppSettings {
             defaultMaterial = .liquidGlass
         } else {
             defaultMaterial = .frostedGlass
+        }
+
+        // Persist a conservative one-time migration only when legacy timing
+        // existed. The new preference always wins; old technical knobs no longer
+        // participate in configuration or need to be deleted for rollback.
+        let protectionKey = Keys.presenceDepartureProtectionSeconds.storageKey
+        if !defaults.bool(forKey: Self.presenceProtectionMigrationKey),
+           defaults.object(forKey: "FinderX.presenceAwayConfirmSeconds") != nil
+            || defaults.object(forKey: "FinderX.presenceSignalLossTimeoutSeconds") != nil {
+            // Registered defaults may be inherited by another suite in this
+            // process; a dedicated migration marker distinguishes an explicit
+            // choice from a registration fallback.
+            if defaults.double(forKey: protectionKey) <= Double(PresenceDepartureProtection.recommendedSeconds) {
+                defaults.set(Self.migratedPresenceProtection(defaults: defaults), forKey: protectionKey)
+            }
+            defaults.set(true, forKey: Self.presenceProtectionMigrationKey)
         }
 
         defaults.register(defaults: [
@@ -412,10 +426,7 @@ final class AppSettings {
             Keys.presencePauseMediaOnAway.storageKey: false,
             Keys.presenceManualLockGuardEnabled.storageKey: true,
             Keys.presenceMatchMode.storageKey: PresenceDeviceMatchMode.anyTrustedNear.rawValue,
-            Keys.presenceNearThresholdDBm.storageKey: -58,
-            Keys.presenceAwayThresholdDBm.storageKey: -75,
-            Keys.presenceAwayConfirmSeconds.storageKey: 6.0,
-            Keys.presenceSignalLossTimeoutSeconds.storageKey: 15.0
+            Keys.presenceDepartureProtectionSeconds.storageKey: PresenceDepartureProtection.recommendedSeconds
         ])
     }
 
@@ -1356,56 +1367,28 @@ final class AppSettings {
         }
     }
 
-    var presenceNearThresholdDBm: Int {
-        get {
-            let v = defaults.integer(forKey: Keys.presenceNearThresholdDBm.storageKey)
-            return v == 0 ? -58 : max(-85, min(-35, v))
-        }
+    /// Only expose one user-facing departure protection duration. The radio
+    /// thresholds, dwell and packet-loss windows are now algorithm-owned.
+    private static let presenceProtectionMigrationKey = "FinderX.presenceProtectionMigrated"
+    var presenceDepartureProtectionSeconds: TimeInterval {
+        get { TimeInterval(Self.normalizedPresenceProtection(defaults.double(forKey: Keys.presenceDepartureProtectionSeconds.storageKey))) }
         set {
-            setPresenceThresholds(near: newValue, away: presenceAwayThresholdDBm)
+            defaults.set(true, forKey: Self.presenceProtectionMigrationKey)
+            setAndNotify(Self.normalizedPresenceProtection(newValue), key: .presenceDepartureProtectionSeconds)
         }
     }
 
-    var presenceAwayThresholdDBm: Int {
-        get {
-            let v = defaults.integer(forKey: Keys.presenceAwayThresholdDBm.storageKey)
-            return v == 0 ? -75 : max(-95, min(-45, v))
-        }
-        set {
-            setPresenceThresholds(near: presenceNearThresholdDBm, away: newValue)
-        }
+    private static func normalizedPresenceProtection(_ value: TimeInterval) -> Int {
+        PresenceDepartureProtection.normalized(value)
     }
 
-    var presenceAwayConfirmSeconds: TimeInterval {
-        get {
-            let v = defaults.double(forKey: Keys.presenceAwayConfirmSeconds.storageKey)
-            return v > 0 ? max(2.0, min(60.0, v)) : 6.0
-        }
-        set {
-            setAndNotify(max(2.0, min(60.0, newValue)), key: .presenceAwayConfirmSeconds)
-        }
-    }
-
-    var presenceSignalLossTimeoutSeconds: TimeInterval {
-        get {
-            let v = defaults.double(forKey: Keys.presenceSignalLossTimeoutSeconds.storageKey)
-            return v > 0 ? max(5.0, min(120.0, v)) : 15.0
-        }
-        set {
-            setAndNotify(max(5.0, min(120.0, newValue)), key: .presenceSignalLossTimeoutSeconds)
-        }
-    }
-
-    /// Apply both thresholds before notifying Presence. Maintain the 6dB hysteresis even
-    /// between the two writes for any observer reading the settings concurrently.
-    func setPresenceThresholds(near: Int, away: Int) {
-        let n = max(-85, min(-35, near))
-        let a = min(max(-95, min(-45, away)), n - 6)
-        if n < presenceAwayThresholdDBm + 6 {
-            updateSettings([(.presenceAwayThresholdDBm, a), (.presenceNearThresholdDBm, n)])
-        } else {
-            updateSettings([(.presenceNearThresholdDBm, n), (.presenceAwayThresholdDBm, a)])
-        }
+    /// One-way conservative fallback for older settings. Do not retain hidden
+    /// signal thresholds or separate timeout knobs. Longer legacy values map to
+    /// the longest current preset; radio-loss safety windows remain independent.
+    private static func migratedPresenceProtection(defaults: UserDefaults) -> Int {
+        let legacy = max(Double(PresenceDepartureProtection.recommendedSeconds), defaults.double(forKey: "FinderX.presenceAwayConfirmSeconds"),
+                         defaults.double(forKey: "FinderX.presenceSignalLossTimeoutSeconds"))
+        return normalizedPresenceProtection(legacy)
     }
 
     private func setAndNotify(_ value: Any?, key: AppSettingsKey) {

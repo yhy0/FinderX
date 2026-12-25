@@ -166,7 +166,7 @@ final class DeveloperIndexGuardWindowController: NSWindowController, NSWindowDel
         table.setDraggingSourceOperationMask(.copy, forLocal: false)
         table.setDraggingSourceOperationMask([], forLocal: true)
         table.doubleAction = #selector(revealCandidate); table.target = self
-        let scroll = NSScrollView()
+        let scroll = GlassScrollView()
         scroll.documentView = table; scroll.hasVerticalScroller = true; scroll.borderType = .bezelBorder
 
         let openSettings = NSButton(title: L("打开系统搜索隐私", "Open Search Privacy Settings"), target: self, action: #selector(openPrivacySettings))

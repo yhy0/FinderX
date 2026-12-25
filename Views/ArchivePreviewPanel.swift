@@ -75,7 +75,7 @@ final class ArchivePreviewPanel: NSPanel,
     private let collapseAllButton = NSButton()
     private let unlockButton = NSButton()
     private let outlineView = NSOutlineView()
-    private let scrollView = NSScrollView()
+    private let scrollView = GlassScrollView()
     private let spinner = NSProgressIndicator()
     private let statusLabel = NSTextField(labelWithString: "")
     private let extractSelectedButton = NSButton()

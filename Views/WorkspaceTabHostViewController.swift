@@ -538,7 +538,7 @@ final class WorkspaceTabHostViewController: NSViewController {
 
     private let backdrop = GlassSurfaceView()
     private let tabBar = NSView()
-    private let tabStripScroll = NSScrollView()
+    private let tabStripScroll = GlassScrollView()
     private let tabStripContent = NSView()
     private let activeIndicator = TabIndicatorContainerView()
     private var activeIndicatorGlass: NSView?
@@ -893,7 +893,7 @@ final class WorkspaceTabHostViewController: NSViewController {
         )
         let id = entry.id
         pill.onSelect = { [weak self] in self?.switchTo(id) }
-        pill.onClose = { [weak self] in self?.closeTab(id) }
+        pill.onClose = { [weak self] in _ = self?.closeTab(id) }
         pill.onRename = { [weak self] in self?.promptRenameTab(id) }
         pill.onLayoutChange = { [weak self] in
             self?.view.layoutSubtreeIfNeeded()
@@ -1168,22 +1168,24 @@ final class WorkspaceTabHostViewController: NSViewController {
             NSSound.beep()
             return false
         }
-        closeTab(activeTabID)
-        return true
+        return closeTab(activeTabID)
     }
 
-    func closeTab(_ id: UUID) {
-        guard let idx = tabs.firstIndex(where: { $0.id == id }) else { return }
+    @discardableResult
+    func closeTab(_ id: UUID) -> Bool {
+        guard let idx = tabs.firstIndex(where: { $0.id == id }) else { return false }
         let entry = tabs[idx]
         guard canCloseTab(entry) else {
             NSSound.beep()
-            return
+            return false
         }
+        if case .space(let vc) = entry.kind, !vc.prepareForClose() { return false }
+        guard let currentIndex = tabs.firstIndex(where: { $0.id == id }) else { return false }
 
-        removeTabEntry(entry, at: idx)
+        removeTabEntry(entry, at: currentIndex)
 
         if activeTabID == id {
-            let nextIdx = min(idx, tabs.count - 1)
+            let nextIdx = min(currentIndex, tabs.count - 1)
             activeTabID = tabs[nextIdx].id
             if tabs[nextIdx].isWorkspace {
                 lastActiveWorkspaceID = tabs[nextIdx].id
@@ -1193,6 +1195,13 @@ final class WorkspaceTabHostViewController: NSViewController {
         updateTabPresentation(animated: true)
         onTabChanged?()
         persistSession()
+        return true
+    }
+
+    /// Check before closing any tab so a canceled draft decision cannot
+    /// partially complete the Close Other Tabs command.
+    func prepareForWindowClose() -> Bool {
+        spaceTabVC?.prepareForClose() ?? true
     }
 
     func closeOtherTabs(keeping keepID: UUID) {
@@ -1210,8 +1219,13 @@ final class WorkspaceTabHostViewController: NSViewController {
         }
         guard !toRemove.isEmpty else { return }
 
-        for (idx, entry) in toRemove.reversed() {
-            removeTabEntry(entry, at: idx)
+        for (_, entry) in toRemove {
+            if case .space(let vc) = entry.kind, !vc.prepareForClose() { return }
+        }
+        for (_, entry) in toRemove.reversed() {
+            if let idx = tabs.firstIndex(where: { $0.id == entry.id }) {
+                removeTabEntry(entry, at: idx)
+            }
         }
         if !tabs.contains(where: { $0.id == activeTabID }) {
             activeTabID = keepID

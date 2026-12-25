@@ -46,8 +46,80 @@ final class ReleaseAndHandlerTests: XCTestCase {
     }
 
     @MainActor
-    func testTakeoverRestoresThePreviousFolderAndRevealAppsAfterRetry() async throws {
-        let fixture = ViewerFixture(folder: "com.apple.finder", reveal: "com.example.OtherViewer")
+    func testNativeRevealRecoveryDoesNotRestoreAnotherThirdPartyViewerOrChangeFolders() async throws {
+        let fixture = ViewerFixture(folder: "com.example.FolderHandler", reveal: "com.example.OtherViewer")
+        defer { fixture.removePreferences() }
+        XCTAssertTrue(fixture.viewer.status.usesNonNativeReveal)
+
+        do {
+            try await fixture.viewer.setRevealEnabled(true)
+            XCTFail("Another viewer's global configuration must not be overwritten")
+        } catch { XCTAssertEqual(fixture.viewer.status.reveal, "com.example.OtherViewer") }
+        try await fixture.viewer.restoreNativeReveal()
+        try await fixture.viewer.setRevealEnabled(true)
+        XCTAssertTrue(fixture.viewer.status.isRevealEnabled)
+        try await fixture.viewer.restoreNativeReveal()
+
+        XCTAssertNil(fixture.viewer.status.reveal)
+        XCTAssertFalse(fixture.viewer.status.usesNonNativeReveal)
+        XCTAssertEqual(fixture.viewer.status.folder, "com.example.FolderHandler")
+        try await fixture.viewer.restoreNativeReveal() // idempotent
+        XCTAssertNil(fixture.viewer.status.reveal)
+    }
+
+    @MainActor
+    func testLegacyGlobalMigrationClearsOnlyOwnOverrideWithoutEnablingPerAppWrites() async {
+        let legacy = ViewerFixture(folder: "com.example.OtherFolder", reveal: "com.example.FinderX")
+        defer { legacy.removePreferences() }
+        await legacy.viewer.startCompatibilityRouting()
+        XCTAssertNil(legacy.viewer.status.reveal)
+        XCTAssertFalse(legacy.viewer.status.isRevealEnabled)
+        XCTAssertEqual(legacy.viewer.status.folder, "com.example.OtherFolder")
+        let external = ViewerFixture(folder: nil, reveal: "com.example.ExternalViewer")
+        defer { external.removePreferences() }
+        await external.viewer.startCompatibilityRouting()
+        XCTAssertEqual(external.viewer.status.reveal, "com.example.ExternalViewer")
+        XCTAssertFalse(external.viewer.status.isRevealEnabled)
+    }
+
+    @MainActor
+    func testLegacyRecoveryRechecksOwnershipAtWriteBoundary() async {
+        let fixture = ViewerFixture(folder: nil, reveal: "com.example.FinderX")
+        defer { fixture.removePreferences() }
+        var reads = 0
+        fixture.reveal.beforeRead = { [weak handler = fixture.reveal] in
+            reads += 1
+            if reads == 2 { handler?.value = "com.example.NewViewer" }
+        }
+        await fixture.viewer.startCompatibilityRouting()
+        XCTAssertEqual(fixture.viewer.status.reveal, "com.example.NewViewer")
+        XCTAssertFalse(fixture.viewer.status.isRevealEnabled)
+    }
+
+    @MainActor
+    func testNativeRevealRecoveryFromExternalOverrideAndFailure() async throws {
+        let fixture = ViewerFixture(folder: "com.apple.finder", reveal: "com.example.ExternalViewer")
+        defer { fixture.removePreferences() }
+        fixture.reveal.acceptsChanges = false
+        do {
+            try await fixture.viewer.restoreNativeReveal()
+            XCTFail("An unchanged non-native reveal preference must be reported")
+        } catch {
+            XCTAssertTrue(fixture.viewer.status.usesNonNativeReveal)
+            XCTAssertEqual(fixture.viewer.status.reveal, "com.example.ExternalViewer")
+        }
+        fixture.reveal.acceptsChanges = true
+        try await fixture.viewer.restoreNativeReveal()
+        XCTAssertNil(fixture.viewer.status.reveal)
+        fixture.reveal.value = "com.apple.finder"
+        XCTAssertFalse(fixture.viewer.status.usesNonNativeReveal)
+        try await fixture.viewer.restoreNativeReveal()
+        XCTAssertEqual(fixture.viewer.status.reveal, "com.apple.finder")
+    }
+
+    @MainActor
+    func testCompatibleRoutingKeepsNativeRevealAndRestoresFolderAfterRetry() async throws {
+        let fixture = ViewerFixture(folder: "com.apple.finder", reveal: nil)
         defer { fixture.removePreferences() }
         fixture.folder.acceptsChanges = false
 
@@ -58,7 +130,7 @@ final class ReleaseAndHandlerTests: XCTestCase {
         } catch {
             XCTAssertTrue(fixture.viewer.status.isRevealEnabled)
             XCTAssertEqual(fixture.viewer.status.folder, "com.apple.finder")
-            XCTAssertEqual(fixture.viewer.status.reveal, fixture.bundleID)
+            XCTAssertNil(fixture.viewer.status.reveal)
         }
 
         fixture.folder.acceptsChanges = true
@@ -69,24 +141,24 @@ final class ReleaseAndHandlerTests: XCTestCase {
 
         try await fixture.viewer.restoreDefaults()
         XCTAssertEqual(fixture.viewer.status.folder, "com.apple.finder")
-        XCTAssertEqual(fixture.viewer.status.reveal, "com.example.OtherViewer")
+        XCTAssertNil(fixture.viewer.status.reveal)
     }
 
     @MainActor
     func testRevealAndFolderControlsChangeOnlyTheirOwnAssociation() async throws {
-        let fixture = ViewerFixture(folder: "com.apple.finder", reveal: "com.example.OtherViewer")
+        let fixture = ViewerFixture(folder: "com.apple.finder", reveal: nil)
         defer { fixture.removePreferences() }
         try await fixture.viewer.setRevealEnabled(true)
         XCTAssertEqual(fixture.viewer.status.folder, "com.apple.finder")
         try await fixture.viewer.setFolderEnabled(true)
         try await fixture.viewer.setRevealEnabled(false)
         XCTAssertTrue(fixture.viewer.status.isFolderEnabled)
-        XCTAssertEqual(fixture.viewer.status.reveal, "com.example.OtherViewer")
+        XCTAssertNil(fixture.viewer.status.reveal)
     }
 
     @MainActor
     func testMacOSFolderRejectionLeavesFileRevealEnabledAndCanBeRestored() async throws {
-        let fixture = ViewerFixture(folder: "com.apple.finder", reveal: "com.example.OtherViewer")
+        let fixture = ViewerFixture(folder: "com.apple.finder", reveal: nil)
         defer { fixture.removePreferences() }
         fixture.folder.writeError = NSError(domain: NSCocoaErrorDomain, code: NSFileReadUnknownError, userInfo: [
             NSUnderlyingErrorKey: NSError(domain: NSOSStatusErrorDomain, code: -50)
@@ -100,7 +172,7 @@ final class ReleaseAndHandlerTests: XCTestCase {
 
         try await fixture.viewer.restoreDefaults()
         XCTAssertFalse(fixture.viewer.status.folderChangeRejected)
-        XCTAssertEqual(fixture.viewer.status.reveal, "com.example.OtherViewer")
+        XCTAssertNil(fixture.viewer.status.reveal)
     }
 
     @MainActor
@@ -161,11 +233,12 @@ private final class ViewerFixture {
         var value: String?
         var acceptsChanges = true
         var writeError: Error?
+        var beforeRead: (() -> Void)?
 
         init(_ value: String?) { self.value = value }
 
         func association(key: String) -> DefaultFileViewer.Association {
-            DefaultFileViewer.Association(previousKey: key, read: { self.value }, write: { value in
+            DefaultFileViewer.Association(previousKey: key, read: { self.beforeRead?(); return self.value }, write: { value in
                 if let writeError = self.writeError { throw writeError }
                 if self.acceptsChanges { self.value = value }
             })
@@ -174,16 +247,19 @@ private final class ViewerFixture {
 
     let bundleID = "com.example.FinderX"
     let folder: Handler
+    let reveal: Handler
     let viewer: DefaultFileViewer
     private let suiteName = "FinderXTests.Viewer.\(UUID())"
     private let defaults: UserDefaults
 
     init(folder: String?, reveal: String?) {
         self.folder = Handler(folder)
+        self.reveal = Handler(reveal)
         defaults = UserDefaults(suiteName: suiteName)!
         viewer = DefaultFileViewer(bundleID: bundleID, defaults: defaults,
                                    folder: self.folder.association(key: "PreviousFolder"),
-                                   reveal: Handler(reveal).association(key: "PreviousReveal"))
+                                   reveal: self.reveal.association(key: "PreviousReveal"),
+                                   routingStore: .init(read: { _ in .init(value: nil, hasOtherOverride: false, isForced: false) }, write: { _, _ in true }))
     }
 
     func removePreferences() { defaults.removePersistentDomain(forName: suiteName) }

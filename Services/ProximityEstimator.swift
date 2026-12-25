@@ -1,213 +1,284 @@
 import Foundation
 
-/// Pure, deterministic BLE proximity estimator using continuous-time EMA smoothing,
-/// Schmitt trigger hysteresis, asymmetric confirmation dwell, and signal-loss timeout.
-///
-/// Modeled after FinderX's thermal fan observer (`SystemMonitorService.swift`) so it
-/// remains sampling-interval invariant across irregular BLE advertisement intervals.
+/// A bounded, time-aware median + EMA and Schmitt hysteresis estimator. Only
+/// independent fresh samples can complete a weak/near dwell; periodic ticks
+/// never stretch one old RSSI value into sustained departure evidence.
 final class ProximityEstimator {
+    private struct Sample { let time: TimeInterval; let value: Double }
     private struct DeviceTrack {
-        var smoothedRSSI: Double?
-        var lastRawRSSI: Int?
-        var lastSampleTime: TimeInterval?
+        var samples: [Sample] = []
+        var intervals: [TimeInterval] = []
+        var raw: Int?
+        var validPacketCount = 0
+        var median: Double?
+        var ema: Double?
+        var lastSample: TimeInterval?
+        var lastFilter: TimeInterval?
         var state: PresenceState = .unknown
-        var pendingNearSince: TimeInterval?
-        var pendingAwaySince: TimeInterval?
+        var everNear = false
+        var recoveringNear = false
+        var nearSince: TimeInterval?
+        var nearCount = 0
+        var nearLast: TimeInterval?
+        var weakSince: TimeInterval?
+        var weakLast: TimeInterval?
+        var weakCount = 0
+
+        mutating func clearWeak() { weakSince = nil; weakLast = nil; weakCount = 0 }
+        mutating func clearNear() { nearSince = nil; nearLast = nil; nearCount = 0 }
     }
 
-    /// Continuous-time EMA time constant (seconds). Smooths transient pocket/body dips
-    /// while remaining responsive when walking away or returning.
     static let defaultTimeConstant: TimeInterval = 1.5
-
+    private static let bucketSeconds: TimeInterval = 0.40
     private let timeConstant: TimeInterval
     private var tracks: [UUID: DeviceTrack] = [:]
 
     init(timeConstant: TimeInterval = ProximityEstimator.defaultTimeConstant) {
         self.timeConstant = max(0.2, timeConstant)
     }
+    func reset() { tracks.removeAll() }
+    func pruneTracks(keeping validIDs: Set<UUID>) { tracks = tracks.filter { validIDs.contains($0.key) } }
+    static func isValidRSSI(_ rssi: Int) -> Bool { rssi >= -110 && rssi <= -1 }
 
-    func reset() {
-        tracks.removeAll()
+    private func percentile90(_ values: [TimeInterval]) -> TimeInterval? {
+        guard !values.isEmpty else { return nil }
+        let sorted = values.sorted()
+        return sorted[min(sorted.count - 1, max(0, Int(ceil(Double(sorted.count) * 0.9)) - 1))]
     }
 
-    func pruneTracks(keeping validIDs: Set<UUID>) {
-        tracks = tracks.filter { validIDs.contains($0.key) }
+    private func lossWindows(_ track: DeviceTrack, config: PresenceConfig) -> (soft: TimeInterval, hard: TimeInterval) {
+        // Passive BLE peers (especially background mobile/wearable devices) can
+        // legitimately stop advertising for several seconds. Adapt to gaps, not
+        // packet bursts. Silence first means uncertain, not proven distant.
+        let cadence = percentile90(track.intervals) ?? 0
+        let soft = max(3, config.signalLossTimeoutSeconds, min(60, 3 * cadence))
+        return (soft, max(60, soft * 2, 2 * config.effectiveProtectionSeconds))
     }
 
-    /// Filters out CoreBluetooth sentinel/impossible RSSI values (e.g. `127` = unavailable).
-    static func isValidRSSI(_ rssi: Int) -> Bool {
-        rssi >= -110 && rssi <= -1
-    }
-
-    /// Ingests a raw BLE RSSI reading for a trusted device.
     func ingest(deviceID: UUID, rawRSSI: Int, timestamp: TimeInterval, config: PresenceConfig) {
-        guard Self.isValidRSSI(rawRSSI) else { return }
+        guard Self.isValidRSSI(rawRSSI), timestamp.isFinite else { return }
         var track = tracks[deviceID] ?? DeviceTrack()
-        let rawDouble = Double(rawRSSI)
+        if let last = track.lastSample, timestamp < last { return }
+        let away = Double(config.effectiveAwayThresholdDBm)
+        let near = Double(config.nearThresholdDBm)
+        let raw = Double(rawRSSI)
+        let oldWindows = lossWindows(track, config: config)
+        if let last = track.lastSample, timestamp - last >= oldWindows.soft {
+            // Old smoothed RSSI/dwell is no longer evidence. A previously near
+            // device returning in the Schmitt deadband is eligible to re-confirm
+            // without needing to cross the stricter first-detection threshold.
+            track.recoveringNear = track.state == .near || (track.recoveringNear && track.everNear)
+            track.state = .unknown
+            track.samples.removeAll(); track.ema = nil; track.median = nil; track.lastFilter = nil
+            track.clearWeak(); track.clearNear()
+        }
+        if let last = track.lastSample {
+            let gap = timestamp - last
+            if gap >= Self.bucketSeconds, gap <= 120 {
+                track.intervals.append(gap)
+                if track.intervals.count > 16 { track.intervals.removeFirst() }
+            }
+        }
+        track.lastSample = timestamp
+        track.raw = rawRSSI
+        track.validPacketCount &+= 1
 
-        if let prev = track.smoothedRSSI, let lastTime = track.lastSampleTime {
-            let dt = max(0.05, min(10.0, timestamp - lastTime))
-            let alpha = 1.0 - exp(-dt / timeConstant)
-            track.smoothedRSSI = prev + (rawDouble - prev) * alpha
-        } else {
-            track.smoothedRSSI = rawDouble
+        // A fresh strong/deadband recovery is a veto against stale weak evidence
+        // even if it arrives inside a coalesced advertisement burst.
+        if raw > away {
+            track.clearWeak()
+            if track.state == .away {
+                track.state = .unknown
+                track.clearNear()
+                // Measured departure retains the strict near threshold; only
+                // recovery from a radio gap gets the relaxed deadband.
+                track.recoveringNear = false
+            }
+        }
+        if raw < near && !(track.recoveringNear && raw >= away + 6) { track.clearNear() }
+
+        if let previous = track.lastFilter, timestamp - previous < Self.bucketSeconds {
+            tracks[deviceID] = track
+            return
         }
 
-        track.lastRawRSSI = rawRSSI
-        track.lastSampleTime = timestamp
-        updateDeviceState(&track, now: timestamp, config: config)
+        track.samples.removeAll { timestamp - $0.time > 8 }
+        track.samples.append(Sample(time: timestamp, value: raw))
+        if track.samples.count > 5 { track.samples.removeFirst() }
+        let sorted = track.samples.map(\.value).sorted()
+        let median = sorted.count.isMultiple(of: 2)
+            ? (sorted[sorted.count / 2 - 1] + sorted[sorted.count / 2]) / 2
+            : sorted[sorted.count / 2]
+        track.median = median
+        if let previous = track.ema, let last = track.lastFilter {
+            let dt = max(0.05, min(2, timestamp - last))
+            track.ema = previous + (median - previous) * (1 - exp(-dt / timeConstant))
+        } else { track.ema = median }
+        track.lastFilter = timestamp
+        let filtered = track.ema ?? median
+        let nearThreshold = track.recoveringNear ? min(near, away + 6) : near
+        let cadence = percentile90(track.intervals) ?? 0
+        let continuity = max(2.5, min(8, cadence * 2.5))
+
+        if track.state != .near, raw >= nearThreshold, median >= nearThreshold, filtered >= nearThreshold {
+            if let last = track.nearLast, timestamp - last > continuity { track.clearNear() }
+            if track.nearSince == nil { track.nearSince = timestamp; track.nearCount = 0 }
+            track.nearLast = timestamp; track.nearCount += 1
+            if config.nearConfirmSeconds <= 0 || (track.nearCount >= 2 && timestamp - (track.nearSince ?? timestamp) >= config.nearConfirmSeconds) {
+                track.state = .near; track.everNear = true; track.recoveringNear = false; track.clearNear(); track.clearWeak()
+            }
+        } else if track.state != .near {
+            track.clearNear()
+        }
+
+        if raw <= away, median <= away, filtered <= away {
+            if let last = track.weakLast, timestamp - last > continuity { track.clearWeak() }
+            if track.weakSince == nil { track.weakSince = timestamp; track.weakCount = 0 }
+            track.weakLast = timestamp; track.weakCount += 1
+            if config.awayConfirmSeconds <= 0 || (track.weakCount >= 3 && timestamp - (track.weakSince ?? timestamp) >= config.awayConfirmSeconds) {
+                track.state = .away; track.recoveringNear = false; track.clearNear()
+            }
+        } else { track.clearWeak() }
         tracks[deviceID] = track
     }
 
-    /// Evaluates current state for all trusted devices (including signal-loss timeouts)
-    /// and returns per-device telemetry plus the aggregated overall state.
-    func evaluate(
-        trustedDevices: [PresenceTrustedDevice],
-        now: TimeInterval,
-        config: PresenceConfig
-    ) -> (overall: PresenceState, telemetry: [PresenceTrustedDeviceTelemetry]) {
-        guard !trustedDevices.isEmpty else {
-            return (.unknown, [])
-        }
-
-        let validIDs = Set(trustedDevices.map(\.id))
-        pruneTracks(keeping: validIDs)
-
+    func evaluate(trustedDevices: [PresenceTrustedDevice], now: TimeInterval, config: PresenceConfig)
+        -> (overall: PresenceState, telemetry: [PresenceTrustedDeviceTelemetry]) {
+        pruneTracks(keeping: Set(trustedDevices.map(\.id)))
         var results: [PresenceTrustedDeviceTelemetry] = []
-        results.reserveCapacity(trustedDevices.count)
-
         for device in trustedDevices {
-            var track = tracks[device.id] ?? DeviceTrack()
-            let timedOut = isTrackTimedOut(track, now: now, config: config)
-            if timedOut {
-                track.state = .away
-                track.pendingNearSince = nil
-                track.pendingAwaySince = nil
-                tracks[device.id] = track
+            let track = tracks[device.id] ?? DeviceTrack()
+            let windows = lossWindows(track, config: config)
+            let age = track.lastSample.map { max(0, now - $0) }
+            let timedOut = age.map { $0 >= windows.soft } ?? false
+            var state = track.state
+            let evidence: PresenceSignalEvidence
+            if let age, age >= windows.hard {
+                state = .away; evidence = .lossConfirmed
+            } else if timedOut {
+                state = .unknown; evidence = .signalGap
+            } else if track.lastSample == nil {
+                state = .unknown; evidence = .waiting
+            } else if track.state == .away, track.weakSince != nil {
+                // The last independent weak measurement must still be fresh.
+                // The overall scan timer cannot extend a weak sample's validity.
+                let weakFreshness = max(2.5, min(8, (percentile90(track.intervals) ?? 0) * 2.5))
+                if let last = track.weakLast, now - last <= weakFreshness { evidence = .weakConfirmed }
+                else { state = .unknown; evidence = .signalGap }
+            } else if track.weakSince != nil {
+                evidence = .weakPending
+            } else if track.state == .near {
+                evidence = .near
             } else {
-                updateDeviceState(&track, now: now, config: config)
-                tracks[device.id] = track
+                if state == .away { state = .unknown }
+                evidence = .deadband
             }
-
-            let lastSeenDate: Date? = track.lastSampleTime.map { sampleTime in
-                let age = max(0, now - sampleTime)
-                return Date().addingTimeInterval(-age)
-            }
-            results.append(PresenceTrustedDeviceTelemetry(
-                device: device,
-                rawRSSI: timedOut ? nil : track.lastRawRSSI,
-                smoothedRSSI: timedOut ? nil : track.smoothedRSSI,
-                state: track.state,
-                lastSeen: lastSeenDate,
-                isTimedOut: timedOut
-            ))
+            let lastSeen = age.map { Date().addingTimeInterval(-$0) }
+            let windowValues = track.samples.map(\.value)
+            let trend: Double? = {
+                guard let first = track.samples.first, let last = track.samples.last, last.time - first.time >= 0.4 else { return nil }
+                // Diagnostic secant across independent recent buckets, not a
+                // security decision or a distance measurement.
+                return (last.value - first.value) / (last.time - first.time)
+            }()
+            results.append(PresenceTrustedDeviceTelemetry(device: device, rawRSSI: track.raw,
+                smoothedRSSI: track.ema, state: state, lastSeen: lastSeen, isTimedOut: timedOut,
+                evidence: evidence, medianRSSI: track.median, ageSeconds: age, intervalP90: percentile90(track.intervals),
+                softLossSeconds: windows.soft, hardLossSeconds: windows.hard,
+                weakSamples: track.weakCount, weakDwellSeconds: track.weakSince.flatMap { start in track.weakLast.map { max(0, $0 - start) } } ?? 0,
+                validPacketCount: track.validPacketCount, windowBucketCount: windowValues.count,
+                windowMinRSSI: windowValues.min(), windowMaxRSSI: windowValues.max(), trendDBPerSecond: trend))
         }
-
-        let overall = aggregate(states: results.map(\.state), mode: config.matchMode)
-        return (overall, results)
-    }
-
-    private func isTrackTimedOut(_ track: DeviceTrack, now: TimeInterval, config: PresenceConfig) -> Bool {
-        guard let lastSample = track.lastSampleTime else { return false }
-        return (now - lastSample) >= max(3.0, config.signalLossTimeoutSeconds)
-    }
-
-    private func updateDeviceState(_ track: inout DeviceTrack, now: TimeInterval, config: PresenceConfig) {
-        guard let smoothed = track.smoothedRSSI else { return }
-        let nearThreshold = Double(config.nearThresholdDBm)
-        let awayThreshold = Double(config.effectiveAwayThresholdDBm)
-
-        switch track.state {
-        case .unknown:
-            if smoothed >= nearThreshold {
-                track.pendingAwaySince = nil
-                if let since = track.pendingNearSince {
-                    if (now - since) >= max(0.0, config.nearConfirmSeconds) {
-                        track.state = .near
-                        track.pendingNearSince = nil
-                    }
-                } else {
-                    track.pendingNearSince = now
-                    if config.nearConfirmSeconds <= 0 {
-                        track.state = .near
-                        track.pendingNearSince = nil
-                    }
-                }
-            } else if smoothed <= awayThreshold {
-                track.pendingNearSince = nil
-                if let since = track.pendingAwaySince {
-                    if (now - since) >= max(0.0, config.awayConfirmSeconds) {
-                        track.state = .away
-                        track.pendingAwaySince = nil
-                    }
-                } else {
-                    track.pendingAwaySince = now
-                    if config.awayConfirmSeconds <= 0 {
-                        track.state = .away
-                        track.pendingAwaySince = nil
-                    }
-                }
-            } else {
-                // Inside deadband on initial boot: treat as near once observed in midrange only if already above away threshold
-                // Stay unknown until a clear near or away reading arrives.
-                track.pendingNearSince = nil
-                track.pendingAwaySince = nil
-            }
-
-        case .near:
-            track.pendingNearSince = nil
-            if smoothed <= awayThreshold {
-                if let since = track.pendingAwaySince {
-                    if (now - since) >= max(0.0, config.awayConfirmSeconds) {
-                        track.state = .away
-                        track.pendingAwaySince = nil
-                    }
-                } else {
-                    track.pendingAwaySince = now
-                    if config.awayConfirmSeconds <= 0 {
-                        track.state = .away
-                        track.pendingAwaySince = nil
-                    }
-                }
-            } else {
-                // Hysteresis deadband: stay .near and reset away dwell timer
-                track.pendingAwaySince = nil
-            }
-
-        case .away:
-            track.pendingAwaySince = nil
-            if smoothed >= nearThreshold {
-                if let since = track.pendingNearSince {
-                    if (now - since) >= max(0.0, config.nearConfirmSeconds) {
-                        track.state = .near
-                        track.pendingNearSince = nil
-                    }
-                } else {
-                    track.pendingNearSince = now
-                    if config.nearConfirmSeconds <= 0 {
-                        track.state = .near
-                        track.pendingNearSince = nil
-                    }
-                }
-            } else {
-                // Hysteresis deadband: stay .away and reset near dwell timer
-                track.pendingNearSince = nil
-            }
-        }
-    }
-
-    private func aggregate(states: [PresenceState], mode: PresenceDeviceMatchMode) -> PresenceState {
-        guard !states.isEmpty else { return .unknown }
-        switch mode {
+        guard !results.isEmpty else { return (.unknown, results) }
+        let allAway = results.allSatisfy { $0.state == .away }
+        let anyNear = results.contains { $0.state == .near }
+        let aggregate: PresenceState
+        switch config.matchMode {
         case .anyTrustedNear:
-            if states.contains(.near) { return .near }
-            if states.allSatisfy({ $0 == .away }) { return .away }
-            return .unknown
+            aggregate = anyNear ? .near : allAway ? .away : .unknown
         case .allTrustedNear:
-            if states.allSatisfy({ $0 == .near }) { return .near }
-            if states.contains(.away) { return .away }
-            return .unknown
+            // A missing watch alone cannot prove departure while a phone is
+            // positively present. Strict mode still honors *measured* departure.
+            if results.allSatisfy({ $0.state == .near }) { aggregate = .near }
+            else if results.contains(where: { $0.evidence == .weakConfirmed }) || allAway { aggregate = .away }
+            else { aggregate = .unknown }
         }
+        return (aggregate, results)
+    }
+}
+
+/// An independent action gate. No BLE label alone is sufficient to lock the Mac.
+/// A canceled/attempted departure cannot re-lock after manual unlock until a
+/// new confirmed near episode. Gate decisions use aggregate HID idle seconds only.
+struct PresenceAutoLockGate {
+    enum EvidenceKind: String, Equatable { case measured, mixed, loss }
+    struct Timing: Equatable {
+        let evidence: EvidenceKind
+        let episodeAge: TimeInterval
+        let confirmedAge: TimeInterval
+        let requiredDelay: TimeInterval
+        let requiredIdle: TimeInterval
+    }
+    // Ambiguous radio evidence never inherits the short user-facing delay.
+    static let mixedDelaySeconds: TimeInterval = 30
+    static let mixedIdleSeconds: TimeInterval = 60
+    static let lostDelaySeconds: TimeInterval = 30
+    static let lostIdleSeconds: TimeInterval = 90
+    private var armed = false
+    private var attempted = false
+    private var activityVetoed = false
+    private var awaySince: TimeInterval?
+    private var evidenceSince: TimeInterval?
+    private var lastEvidence: EvidenceKind?
+    private(set) var timing: Timing?
+
+    mutating func reset() { self = Self() }
+    mutating func markAttempted() { attempted = true }
+    private mutating func clearEpisode() { awaySince = nil; evidenceSince = nil; lastEvidence = nil }
+
+    mutating func evaluate(state: PresenceState, telemetry: [PresenceTrustedDeviceTelemetry],
+                           now: TimeInterval, hidIdle: TimeInterval?, scanHealthy: Bool,
+                           screenLocked: Bool, enabled: Bool,
+                           protectionSeconds: TimeInterval = TimeInterval(PresenceDepartureProtection.recommendedSeconds)) -> PresenceLockStatus {
+        timing = nil
+        guard enabled else { reset(); return .disabled }
+        guard scanHealthy else { reset(); return .unavailable }
+        if state == .near { armed = true; attempted = false; activityVetoed = false; clearEpisode(); return .present }
+        if screenLocked { clearEpisode(); return .screenLocked }
+        guard armed else { return .notArmed }
+        guard !attempted else { return .alreadyAttempted }
+        guard !activityVetoed else { return .activityVeto }
+        guard state == .away else { clearEpisode(); return .uncertain }
+        let weak = telemetry.contains { $0.evidence == .weakConfirmed }
+        let allLost = !telemetry.isEmpty && telemetry.allSatisfy { $0.state == .away } && telemetry.contains { $0.evidence == .lossConfirmed }
+        guard weak || allLost else { clearEpisode(); return .uncertain }
+        if awaySince == nil { awaySince = now }
+        let evidence: EvidenceKind = !weak ? .loss : telemetry.allSatisfy { $0.evidence == .weakConfirmed } ? .measured : .mixed
+        // Do not carry ambiguous waiting time into the fast, newly measured
+        // departure. Keep the original episode anchor to catch intervening HID.
+        if lastEvidence != evidence || evidenceSince == nil {
+            lastEvidence = evidence; evidenceSince = now
+        }
+        let protection = TimeInterval(PresenceDepartureProtection.normalized(protectionSeconds))
+        let delay: TimeInterval
+        let requiredIdle: TimeInterval
+        switch evidence {
+        case .measured: delay = protection; requiredIdle = protection
+        case .mixed: delay = max(Self.mixedDelaySeconds, protection); requiredIdle = Self.mixedIdleSeconds
+        case .loss: delay = max(Self.lostDelaySeconds, protection); requiredIdle = Self.lostIdleSeconds
+        }
+        timing = Timing(evidence: evidence, episodeAge: max(0, now - (awaySince ?? now)),
+                        confirmedAge: max(0, now - (evidenceSince ?? now)), requiredDelay: delay, requiredIdle: requiredIdle)
+        guard let hidIdle, hidIdle.isFinite, hidIdle >= 0 else { return .activeUser }
+        // Input occurring AFTER the alleged departure is affirmative presence
+        // evidence. It cancels the whole episode, including a future mode change.
+        if now - hidIdle > (awaySince ?? now) + 0.5 {
+            activityVetoed = true
+            return .activityVeto
+        }
+        guard hidIdle >= requiredIdle else { return .activeUser }
+        guard now - (evidenceSince ?? now) >= delay else { return .confirming }
+        return .eligible
     }
 }
 
@@ -228,6 +299,8 @@ struct PresencePolicyInput: Equatable {
     let lastWakeTimestamp: TimeInterval?
     let now: TimeInterval
     let config: PresenceConfig
+    var autoLockAuthorized = false
+    var confirmedDepartureForWakeGuard = false
 }
 
 struct PresencePolicyDecision: Equatable {
@@ -253,14 +326,14 @@ enum PresencePolicyEngine {
         var actions: [PresencePolicyAction] = []
         var clearManualGuard = false
 
-        // Leaving desk (.near -> .away):
-        // 1. Clear manual lock guard once the user actually walks away.
-        // 2. Auto-lock if enabled and screen is not already locked.
-        if input.currentState == .away && input.previousState == .near {
-            if input.isManualLockGuarded {
+        // Clear the manual-wake guard only on a confirmed departure. The
+        // independent lock gate can authorize on a later tick after HID idle,
+        // never merely from a near/away transition.
+        if input.currentState == .away {
+            if input.isManualLockGuarded && input.confirmedDepartureForWakeGuard && input.previousState != .away {
                 clearManualGuard = true
             }
-            if input.config.lockOnAwayEnabled && !input.isScreenLocked {
+            if input.autoLockAuthorized && input.config.lockOnAwayEnabled && !input.isScreenLocked {
                 actions.append(.lockScreen(pauseMedia: input.config.pauseMediaOnAway))
             }
         }

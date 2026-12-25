@@ -19,7 +19,7 @@ final class FileLockInspectorWindowController: NSWindowController, NSWindowDeleg
     private let statusLabel = NSTextField(labelWithString: "")
     private let spinner = NSProgressIndicator()
     private let tableView = NSTableView()
-    private let scrollView = NSScrollView()
+    private let scrollView = GlassScrollView()
     private let emptyHintLabel = NSTextField(wrappingLabelWithString: "")
 
     private let rescanButton = NSButton()

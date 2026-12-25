@@ -36,9 +36,9 @@ enum PresenceDeviceMatchMode: String, Codable, CaseIterable {
     var title: String {
         switch self {
         case .anyTrustedNear:
-            return L("任一可信设备在附近即视为在场（推荐）", "Present if any trusted device is nearby (Recommended)")
+            return L("任一设备（推荐）", "Any Device (Recommended)")
         case .allTrustedNear:
-            return L("全部可信设备都在附近才视为在场", "Present only when all trusted devices are nearby")
+            return L("全部设备", "All Devices")
         }
     }
 }
@@ -195,6 +195,34 @@ struct PresenceDiscoveredDevice: Equatable, Identifiable {
     }
 }
 
+/// Why a device is considered near, uncertain or explicitly away. Missing
+/// advertisements are not equivalent to a measurement of distant RSSI.
+enum PresenceSignalEvidence: String, Equatable {
+    case waiting, near, deadband, weakPending, weakConfirmed, signalGap, lossConfirmed
+}
+
+/// Why automatic locking is blocked or allowed. A BLE presence label is not
+/// itself authorization to lock an unlocked Mac.
+enum PresenceLockStatus: String, Equatable {
+    case disabled, unavailable, notArmed, present, uncertain, confirming, activeUser, activityVeto, screenLocked, alreadyAttempted, eligible
+
+    var title: String {
+        switch self {
+        case .disabled: return L("自动锁屏已关闭", "Auto-lock off")
+        case .unavailable: return L("扫描不可用，暂停自动锁屏", "Scan unavailable · auto-lock paused")
+        case .notArmed: return L("等待重新确认在场", "Waiting for confirmed presence")
+        case .present: return L("在场保护中", "Presence confirmed")
+        case .uncertain: return L("信号不确定，暂不锁屏", "Uncertain signal · not locking")
+        case .confirming: return L("离开确认中，暂不锁屏", "Confirming departure · not locking")
+        case .activeUser: return L("Mac 最近有操作，暂不锁屏", "Recent Mac activity · not locking")
+        case .activityVeto: return L("离开期间检测到本机操作，本次不锁屏", "Mac activity during departure · lock canceled")
+        case .screenLocked: return L("屏幕已锁定", "Screen locked")
+        case .alreadyAttempted: return L("本次离开已处理", "Departure already handled")
+        case .eligible: return L("已确认离开与闲置", "Departure and inactivity confirmed")
+        }
+    }
+}
+
 /// Live telemetry for a single trusted device.
 struct PresenceTrustedDeviceTelemetry: Equatable {
     let device: PresenceTrustedDevice
@@ -203,12 +231,36 @@ struct PresenceTrustedDeviceTelemetry: Equatable {
     let state: PresenceState
     let lastSeen: Date?
     let isTimedOut: Bool
+    var evidence: PresenceSignalEvidence = .waiting
+    var medianRSSI: Double? = nil
+    var ageSeconds: TimeInterval? = nil
+    var intervalP90: TimeInterval? = nil
+    var softLossSeconds: TimeInterval = 15
+    var hardLossSeconds: TimeInterval = 60
+    var weakSamples: Int = 0
+    var weakDwellSeconds: TimeInterval = 0
+    var validPacketCount: Int = 0
+    var windowBucketCount: Int = 0
+    var windowMinRSSI: Double? = nil
+    var windowMaxRSSI: Double? = nil
+    var trendDBPerSecond: Double? = nil
+}
+
+/// One meaningful user choice for a confirmed departure. Ambiguous evidence
+/// uses independent protective floors; it does not become a 5-second timer.
+enum PresenceDepartureProtection {
+    static let options = [5, 10, 15]
+    static let recommendedSeconds = 10
+    static func normalized(_ value: TimeInterval) -> Int {
+        guard value.isFinite, value > 0 else { return recommendedSeconds }
+        return options.first(where: { TimeInterval($0) >= value }) ?? 15
+    }
 }
 
 /// Configuration for the proximity estimator and policy engine.
 struct PresenceConfig: Equatable {
-    var nearThresholdDBm: Int = -62
-    var awayThresholdDBm: Int = -78
+    var nearThresholdDBm: Int = -64
+    var awayThresholdDBm: Int = -75
     var nearConfirmSeconds: TimeInterval = 1.2
     var awayConfirmSeconds: TimeInterval = 6.0
     var signalLossTimeoutSeconds: TimeInterval = 15.0
@@ -218,6 +270,11 @@ struct PresenceConfig: Equatable {
     var pauseMediaOnAway: Bool = false
     var manualLockGuardEnabled: Bool = true
     var wakeCooldownSeconds: TimeInterval = 12.0
+    var departureProtectionSeconds: TimeInterval = TimeInterval(PresenceDepartureProtection.recommendedSeconds)
+
+    var effectiveProtectionSeconds: TimeInterval {
+        TimeInterval(PresenceDepartureProtection.normalized(departureProtectionSeconds))
+    }
 
     /// Enforces a minimum 6 dB Schmitt hysteresis gap so near/away thresholds never overlap.
     var effectiveAwayThresholdDBm: Int {
@@ -249,4 +306,5 @@ struct PresenceRuntimeSnapshot: Equatable {
     var anonymousObservationCount = 0
     var systemPairedDevices: [PresenceSystemBluetoothDevice] = []
     let lastEventSummary: String?
+    var lockStatus: PresenceLockStatus = .disabled
 }

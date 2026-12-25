@@ -6,7 +6,7 @@ final class AboutSettingsView: NSStackView {
     private let statusLabel = NSTextField(wrappingLabelWithString: "")
     private let dateLabel = NSTextField(labelWithString: "")
     private let notes = NSTextView()
-    private let notesScroll = NSScrollView()
+    private let notesScroll = GlassScrollView()
     private var notesHeight: NSLayoutConstraint?
     private let checkButton = NSButton()
     private let updateButton = NSButton()

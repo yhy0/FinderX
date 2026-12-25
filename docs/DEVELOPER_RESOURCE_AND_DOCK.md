@@ -26,7 +26,7 @@
 
 ## 系统状态：开发负载
 
-新增现有进程卡第三个页签，基于已经物化的 full/top CPU/top RSS 样本按 PID 去重；固定 10 组的进程名近似归类（Spotlight、Quick Look、WindowServer、同步、备份、FSEvents、编译/语言索引、具名 Agent、虚拟化、其他）。显示实际观察范围、CPU 单核单位、RSS 共享页、未观察/未知。未打开不计算，不新加采样、命令、杀进程、压力调度或姿态动画。此视图不声称对具体项目或 Agent 因果归因。
+新增现有进程卡第三个页签，基于已经物化的 full/top CPU/top RSS 样本按 PID 去重；固定 10 组的进程名近似归类（Spotlight、Quick Look、WindowServer、同步、备份、FSEvents、编译/语言索引、具名 Agent、虚拟化、其他）。默认按 CPU 降序；分类、进程数、CPU、RSS 均支持表头切换升降序和调整列宽，实时样本刷新保留排序，数值排序时未观察组置于末尾。采样范围、CPU 单核单位、RSS 共享页、未观察/未知等说明移入表头悬停提示，不占用列表高度。未打开不计算，不新加采样、命令、杀进程、压力调度或姿态动画。此视图不声称对具体项目或 Agent 因果归因。
 
 其他机制的官方资料、只读本机基线及下一阶段可测计划见 [MACOS_DEVELOPER_PRESSURE.md](MACOS_DEVELOPER_PRESSURE.md)。最优先做资源归因、项目自愿接入的编译并行预算、压力感知的可见任务优先；不要为了降低 CPU 全局关闭 Time Machine、XProtect、安全服务、WindowServer、iCloud 等。
 

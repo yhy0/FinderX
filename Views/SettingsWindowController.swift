@@ -3,7 +3,7 @@ import Foundation
 import UniformTypeIdentifiers
 
 @MainActor
-final class SettingsWindowController: NSWindowController, NSWindowDelegate {
+final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSToolbarDelegate {
     private static var activeInstance: SettingsWindowController?
     static var shared: SettingsWindowController {
         if let existing = activeInstance { return existing }
@@ -12,6 +12,11 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         return created
     }
     let navigation = SettingsNavigationController()
+
+    private enum ToolbarID {
+        static let pageTitle = NSToolbarItem.Identifier("settingsPageTitle")
+    }
+    private let toolbarTitleLabel = NSTextField(labelWithString: "")
 
     // Appearance (Material, Glass Translucency & Language)
     private let appearancePopup = NSPopUpButton()
@@ -59,6 +64,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private let launchAtLoginApprovalBtn = NSButton()
     private let menuBarIconSwitch = NSSwitch()
     private let defaultViewerSwitch = NSSwitch()
+    private let nativeRevealButton = NSButton()
     private let folderHandlerButton = NSButton()
     private let defaultViewerStatusLabel = NSTextField(wrappingLabelWithString: "")
     private let singlePaneExternalSwitch = NSSwitch()
@@ -98,16 +104,18 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             defer: false
         )
         window.title = L("设置 - Finder X", "Settings - Finder X")
-        window.titlebarAppearsTransparent = true
-        window.titlebarSeparatorStyle = .none
+        window.titleVisibility = .hidden
+        window.toolbarStyle = .unified
         window.isOpaque = false
         window.backgroundColor = .clear
+        window.keepActiveGlassAppearance()
         window.minSize = SettingsNavigationController.minimumSize
         window.isReleasedWhenClosed = false
         window.center()
 
         super.init(window: window)
         window.delegate = self
+        setupToolbar()
         setupUI()
         window.focusSettingsSearch = { [weak self] in self?.navigation.focusSearch() }
         syncFromSettings()
@@ -119,6 +127,9 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         )
         NotificationCenter.default.addObserver(
             self, selector: #selector(updateFileDialogCompanionStatus), name: FileDialogCompanionService.statusDidChange, object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(syncRevealRoutingStatus), name: SelectiveRevealRouting.statusDidChange, object: nil
         )
         NotificationCenter.default.addObserver(
             self, selector: #selector(updateFanHelperStatusUI), name: SystemMonitorService.fanHelperStatusDidChange, object: nil
@@ -206,9 +217,10 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         let advanced = navigation.addPage(.advanced)
         let about = navigation.addPage(.about)
 
+        let horizontalPadding = SettingsNavigationController.pageHorizontalInset * 2
         func mount(_ section: NSView, in stack: NSStackView) {
             stack.addArrangedSubview(section)
-            section.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -44).isActive = true
+            section.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -horizontalPadding).isActive = true
         }
         mount(clipboardSettingsView, in: clipboard)
         mount(inputSourceSettingsView, in: inputSource)
@@ -311,8 +323,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             makeRow(title: L("在终端打开", "Open in Terminal"), subtitle: L("快捷键 ⌘T，或点击顶部终端按钮", "Shortcut ⌘T or toolbar button"), control: terminalRight),
             makeRow(title: L("在编辑器打开", "Open in Editor"), subtitle: L("快捷键 ⌘E，或点击顶部编辑器按钮", "Shortcut ⌘E or toolbar button"), control: editorRight)
         ])
-        launcher.addArrangedSubview(launchCard)
-        launchCard.widthAnchor.constraint(equalTo: launcher.widthAnchor, constant: -44).isActive = true
+        mount(launchCard, in: launcher)
         mount(shortcutsSettingsView.shortcuts, in: launcher)
         launcher.addArrangedSubview(makeSectionHeader(L("更多全局快捷键", "More Global Shortcuts")))
         let searchLink = NSButton(title: L("搜索与命令…", "Search & Commands…"), target: self, action: #selector(showSearchShortcuts))
@@ -368,8 +379,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             makeRow(title: L("字重", "Font Weight"), subtitle: L("细体 / 常规 / 中等 / 半粗 / 粗体", "Light / Regular / Medium / Semibold / Bold"), control: fontWeightPopup),
             previewRow
         ])
-        appearance.addArrangedSubview(fontCard)
-        fontCard.widthAnchor.constraint(equalTo: appearance.widthAnchor, constant: -44).isActive = true
+        mount(fontCard, in: appearance)
 
         // 4. 使用习惯
         behavior.addArrangedSubview(makeSectionHeader(L("使用习惯", "Behavior")))
@@ -394,8 +404,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             makeRow(title: L("按下 Backspace", "Press Backspace"), subtitle: L("删除默认移到废纸篓，不会直接彻底抹除", "Moves to Trash safely"), control: backspacePopup),
             makeRow(title: L("删除前弹窗确认", "Confirm Before Trash"), subtitle: L("执行移到废纸篓前先弹出确认提示", "Show confirmation dialog before trashing"), control: confirmTrashSwitch)
         ])
-        behavior.addArrangedSubview(habitCard)
-        habitCard.widthAnchor.constraint(equalTo: behavior.widthAnchor, constant: -44).isActive = true
+        mount(habitCard, in: behavior)
 
         // 5. 显示与计算
         behavior.addArrangedSubview(makeSectionHeader(L("显示与计算", "Display & Calculation")))
@@ -404,8 +413,9 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         calcSizeSwitch.action = #selector(calcSizeChanged)
 
         let warningLabel = NSTextField(labelWithString: L("“可能会影响浏览速度，建议仅必要时开启”", "\"May affect browsing speed\""))
-        warningLabel.font = .systemFont(ofSize: 12, weight: .medium)
+        warningLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .medium)
         warningLabel.textColor = .systemOrange
+        SettingsUI.configureTruncatingLabel(warningLabel)
 
         let sizeRightStack = NSStackView(views: [warningLabel, calcSizeSwitch])
         sizeRightStack.orientation = .horizontal
@@ -521,10 +531,18 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
 
         defaultViewerStatusLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
         defaultViewerStatusLabel.textColor = .secondaryLabelColor
-        let defaultViewerRow = makeRow(title: L("让 Finder X 处理「在访达中显示」", "Use Finder X for Show in Finder"),
-                                       subtitle: L("部分已运行的 App 需重启", "Some running apps may need a restart"),
+        let defaultViewerRow = makeRow(title: L("自动兼容「在访达中显示」", "Compatible Show in Finder Routing"),
+                                       subtitle: L("识别非沙盒应用并单独配置；沙盒与未知应用保留原生。部分应用需重启。", "Configure compatible apps individually; sandboxed and unknown apps stay native. Some apps need a restart."),
                                        control: defaultViewerSwitch)
-        let defaultViewerControls = NSStackView(views: [defaultViewerRow, defaultViewerStatusLabel])
+        nativeRevealButton.title = L("恢复原生访达", "Restore Native Finder")
+        nativeRevealButton.bezelStyle = .rounded
+        nativeRevealButton.controlSize = .small
+        nativeRevealButton.target = self
+        nativeRevealButton.action = #selector(restoreNativeRevealClicked)
+        nativeRevealButton.isHidden = true
+        nativeRevealButton.toolTip = L("仅恢复「在访达中显示」的系统关联，不更改默认打开文件夹应用", "Restore Show in Finder only; leave the default folder app unchanged")
+        let defaultViewerControls = NSStackView(views: [defaultViewerRow, defaultViewerStatusLabel, nativeRevealButton])
+        defaultViewerControls.detachesHiddenViews = true
         defaultViewerControls.orientation = .vertical
         defaultViewerControls.alignment = .leading
         defaultViewerControls.spacing = 8
@@ -571,8 +589,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             makeRow(title: L("首次使用引导", "Setup Guide"), subtitle: L("检查权限、默认文件管理器与外部窗口设置", "Review permissions, default file manager, and external window settings"), control: onboardingButton),
             makeRow(title: L("恢复之前的默认应用", "Restore Previous Default Apps"), subtitle: nil, control: restoreButton)
         ])
-        system.addArrangedSubview(takeoverCard)
-        takeoverCard.widthAnchor.constraint(equalTo: system.widthAnchor, constant: -44).isActive = true
+        mount(takeoverCard, in: system)
 
         // 7. 权限与功能映射
         let permHeaderTitle = makeSectionHeader(L("权限与功能映射", "Permissions & Feature Mapping"))
@@ -726,12 +743,40 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         navigation.onRouteVisibility = { [weak self] route, active in
             if route == .presence { self?.presenceSettingsView.setPresentationActive(active && self?.window?.isVisible == true) }
         }
+        navigation.onTitleChanged = { [weak self] _, title in
+            guard let self else { return }
+            self.toolbarTitleLabel.stringValue = title
+            self.window?.title = "\(title) - Finder X"
+        }
         window.contentViewController = navigation
-        window.titleVisibility = .hidden
-        window.titlebarAppearsTransparent = true
-        window.titlebarSeparatorStyle = .none
         navigation.finishSetup()
         window.setContentSize(SettingsNavigationController.initialSize)
+        navigation.setInitialSidebarWidth()
+    }
+
+    private func setupToolbar() {
+        let toolbar = NSToolbar(identifier: "FinderXSettingsToolbarV1")
+        toolbar.delegate = self
+        toolbar.displayMode = .iconOnly
+        toolbar.allowsUserCustomization = false
+        window?.toolbar = toolbar
+    }
+
+    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        [.sidebarTrackingSeparator, ToolbarID.pageTitle, .flexibleSpace]
+    }
+
+    func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        [.sidebarTrackingSeparator, ToolbarID.pageTitle, .flexibleSpace]
+    }
+
+    func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier itemIdentifier: NSToolbarItem.Identifier, willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
+        guard itemIdentifier == ToolbarID.pageTitle else { return nil }
+        let item = WindowChromeHelper.makeTitleToolbarItem(id: itemIdentifier, label: toolbarTitleLabel, maxWidth: 280)
+        if #available(macOS 26, *) {
+            item.isBordered = false
+        }
+        return item
     }
 
     @objc private func showSearchShortcuts() { navigation.selectPage(.search) }
@@ -754,7 +799,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         let actions = NSStackView(views: [NSView(), restore])
         let card = makeCard(rows: [options, actions])
         page.addArrangedSubview(card)
-        card.widthAnchor.constraint(equalTo: page.widthAnchor, constant: -44).isActive = true
+        card.widthAnchor.constraint(equalTo: page.widthAnchor, constant: -(SettingsNavigationController.pageHorizontalInset * 2)).isActive = true
     }
 
     private func addPasswordBookCard(to page: NSStackView) {
@@ -785,7 +830,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             )
         ])
         page.addArrangedSubview(card)
-        card.widthAnchor.constraint(equalTo: page.widthAnchor, constant: -44).isActive = true
+        card.widthAnchor.constraint(equalTo: page.widthAnchor, constant: -(SettingsNavigationController.pageHorizontalInset * 2)).isActive = true
     }
 
     @objc private func resetArchiveOptions(_ sender: NSButton) {
@@ -909,12 +954,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         } else {
             thumbnailSizePopup.selectItem(at: 1)
         }
-        let viewerStatus = DefaultFileViewer.shared.status
-        defaultViewerSwitch.state = viewerStatus.isRevealEnabled ? .on : .off
-        defaultViewerStatusLabel.stringValue = viewerStatus.description
-        folderHandlerButton.title = viewerStatus.isFolderEnabled
-            ? L("恢复文件夹关联", "Restore Folder App")
-            : L("设为默认…", "Set as Default…")
+        syncRevealRoutingStatus()
         menuBarIconSwitch.state = s.showMenuBarIcon ? .on : .off
         syncLaunchAtLoginUI()
         singlePaneExternalSwitch.state = s.openExternalPathsInSinglePane ? .on : .off
@@ -929,6 +969,17 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         debugLoggingSwitch.state = s.debugLoggingEnabled ? .on : .off
         refreshAllPermissionsStatus()
         updateFanHelperStatusUI()
+    }
+
+    @objc private func syncRevealRoutingStatus() {
+        let viewerStatus = DefaultFileViewer.shared.status
+        defaultViewerSwitch.state = viewerStatus.isRevealEnabled ? .on : .off
+        defaultViewerStatusLabel.stringValue = viewerStatus.description
+        defaultViewerStatusLabel.textColor = viewerStatus.needsRevealRecovery ? .systemOrange : .secondaryLabelColor
+        nativeRevealButton.isHidden = !viewerStatus.needsRevealRecovery
+        folderHandlerButton.title = viewerStatus.isFolderEnabled
+            ? L("恢复文件夹关联", "Restore Folder App")
+            : L("设为默认…", "Set as Default…")
     }
 
     private func updateFontPreview() {
@@ -1146,7 +1197,22 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
 
     @objc private func defaultViewerChanged() {
         let enabled = defaultViewerSwitch.state == .on
+        if enabled {
+            let confirmation = NSAlert()
+            confirmation.messageText = L("开启自动兼容定位？", "Enable compatible reveal routing?")
+            confirmation.informativeText = L("Finder X 仅为已识别的非沙盒应用写入尚未设置的定位偏好，不改变原生全局关联。部分应用下次启动生效，关闭时撤销 Finder X 写入的偏好。", "Finder X sets an app-specific reveal preference only for identified non-sandboxed apps without an override. The global Finder stays native. Some apps need a restart. Turning off removes Finder X’s own preferences.")
+            confirmation.addButton(withTitle: L("保留原生访达", "Keep Native Finder"))
+            confirmation.addButton(withTitle: L("开启兼容定位", "Enable Routing"))
+            guard confirmation.runModal() == .alertSecondButtonReturn else {
+                syncFromSettings()
+                return
+            }
+        }
         changeSystemAssociation { try await $0.setRevealEnabled(enabled) }
+    }
+
+    @objc private func restoreNativeRevealClicked() {
+        changeSystemAssociation { try await $0.restoreNativeReveal() }
     }
 
     @objc private func folderHandlerChanged() {
@@ -1242,11 +1308,13 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         guard !changingFolderHandler else { return }
         changingFolderHandler = true
         defaultViewerSwitch.isEnabled = false
+        nativeRevealButton.isEnabled = false
         folderHandlerButton.isEnabled = false
         Task {
             defer {
                 changingFolderHandler = false
                 defaultViewerSwitch.isEnabled = true
+                nativeRevealButton.isEnabled = true
                 folderHandlerButton.isEnabled = true
                 syncFromSettings()
             }

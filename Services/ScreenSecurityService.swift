@@ -118,15 +118,15 @@ final class ScreenSecurityService {
 
     /// Locks the macOS screen immediately without requiring Accessibility permission.
     @discardableResult
-    func lockScreenNow() -> Bool {
+    func lockScreenNow(reason: String) -> Bool {
         lastFinderXLockTimestamp = ProcessInfo.processInfo.systemUptime
         if let lockFn = lockScreenFn {
-            DebugLog.info("Presence", "Locking screen via SACLockScreenImmediate")
+            DebugLog.info("Presence", "Locking screen via SACLockScreenImmediate (reason=\(reason))")
             lockFn()
             isScreenLocked = true
             return true
         }
-        DebugLog.warn("Presence", "SACLockScreenImmediate unavailable; falling back to pmset displaysleepnow")
+        DebugLog.warn("Presence", "SACLockScreenImmediate unavailable; falling back to pmset displaysleepnow (reason=\(reason))")
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/pmset")
         proc.arguments = ["displaysleepnow"]
@@ -196,10 +196,12 @@ final class ScreenSecurityService {
     }
 
     static func currentHIDIdleSeconds() -> TimeInterval {
-        let keyIdle = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown)
-        let mouseIdle = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .mouseMoved)
-        let clickIdle = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .leftMouseDown)
-        return min(keyIdle, min(mouseIdle, clickIdle))
+        // No event tap and no key content: use only time since last local input.
+        let eventTypes: [CGEventType] = [.keyDown, .keyUp, .flagsChanged, .mouseMoved, .leftMouseDown,
+            .rightMouseDown, .otherMouseDown, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged, .scrollWheel]
+        let idle = eventTypes.map { CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0) }
+            .filter { $0.isFinite && $0 >= 0 }.min()
+        return idle ?? -1
     }
 
     // MARK: - Private

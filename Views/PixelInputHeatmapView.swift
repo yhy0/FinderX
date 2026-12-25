@@ -27,7 +27,7 @@ final class PixelInputHeatmapView: NSView {
     private var pulseToken: UUID?
     private var isActive = false
 
-    private let scrollView = NSScrollView()
+    private let scrollView = GlassScrollView()
     private let documentView = FlippedDocumentView()
     private let rootStack = NSStackView()
 

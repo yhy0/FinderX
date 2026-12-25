@@ -57,7 +57,7 @@ final class DirectoryDiffTabViewController: NSViewController, NSTableViewDataSou
     private let scanMotion = ScanMotionController()
 
     private let tableCard = SpaceRoundedCardView(cornerRadius: LiquidGlassTokens.Radius.card, showsBorder: true)
-    private let scrollView = NSScrollView()
+    private let scrollView = GlassScrollView()
     private let tableView = ContextMenuTableView()
     private let emptyStateLabel = NSTextField(labelWithString: "")
     private let pathFooter = SpacePathFooterBar()

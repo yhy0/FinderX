@@ -326,7 +326,7 @@ private enum MediaMetadataLoader {
 private final class InspectorContentView: NSView {
     private let backdrop = GlassSurfaceView(role: .sidebar)
     private let divider = SoftSeparatorView(axis: .vertical)
-    private let scroll = NSScrollView()
+    private let scroll = GlassScrollView()
     private let document = FlippedDocumentView()
     private let stack = NSStackView()
     private var scrollTopConstraint: NSLayoutConstraint?

@@ -128,7 +128,7 @@ final class SystemEnhancementsSettingsView: NSObject {
             ),
             SettingsUI.makeRow(
                 title: L("新截图自动液滴飞入暂存架", "Auto-Capture Screenshots to File Shelf"),
-                subtitle: L("同时监听系统截图目录与剪贴板截图（⌃⌘⇧4、微信、Snipaste 等），自动以水滴弧线融入暂存架并去重", "Detects both saved screenshot files and clipboard/third-party screenshots (⌃⌘⇧4, WeChat, Snipaste) with automatic deduplication"),
+                subtitle: L("系统截图与剪贴板图片自动以水滴融入并去重；剪贴板图片可能保存为本机副本，未引用且超过 24 小时后在启动时清理", "Saved screenshots and clipboard images merge into the shelf with deduplication. Local clipboard copies may remain until next launch after 24 hours unreferenced."),
                 control: fileShelfAutoScreenshotsSwitch, searchAliases: "Shelf screenshot 水滴 液滴 截图 暂存架"
             ),
             SettingsUI.makeRow(

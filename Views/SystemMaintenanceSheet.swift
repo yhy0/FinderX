@@ -18,7 +18,7 @@ final class SystemMaintenanceSheetController: NSWindowController, NSTableViewDat
     private let headerTitle = NSTextField(labelWithString: L("系统维护与高级清理工具箱", "System Maintenance & Admin Cleanup"))
     private let headerSubtitle = NSTextField(labelWithString: L("用户态维护无需密码；系统级清理会弹出 macOS 原生管理员授权窗口。", "User tasks need no password; system tasks prompt for macOS administrator authorization."))
     private let tableView = NSTableView()
-    private let scrollView = NSScrollView()
+    private let scrollView = GlassScrollView()
     private let statusLabel = NSTextField(labelWithString: "")
     private let closeButton = NSButton(title: L("完成", "Done"), target: nil, action: nil)
 
@@ -373,7 +373,7 @@ final class SystemMaintenanceSheetController: NSWindowController, NSTableViewDat
         let contentHeight = max(38, CGFloat(checks.count) * 24)
         document.frame = NSRect(x: 0, y: 0, width: 425, height: contentHeight)
         document.autoresizingMask = [.width]
-        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 440, height: min(260, contentHeight)))
+        let scroll = GlassScrollView(frame: NSRect(x: 0, y: 0, width: 440, height: min(260, contentHeight)))
         scroll.hasVerticalScroller = true; scroll.autohidesScrollers = true
         scroll.documentView = document
         alert.accessoryView = scroll

@@ -343,7 +343,7 @@ private final class CodePreviewPanel: NSPanel {
                                           trackingMode: .selectOne, target: nil, action: nil)
     private let loadMoreButton = NSButton(title: L("加载更多", "Load More"), target: nil, action: nil)
     private let browserButton = NSButton(title: L("在浏览器打开", "Open in Browser"), target: nil, action: nil)
-    private let scroll = NSTextView.scrollableTextView()
+    private let scroll = GlassScrollView.makeScrollableTextView()
     private var textView: NSTextView { scroll.documentView as! NSTextView }
     private var webPage: HTMLPreviewView?
     private var htmlFile: URL?

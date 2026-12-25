@@ -50,7 +50,7 @@ final class FileDiffWindowController: NSWindowController, NSWindowDelegate, NSTa
     private let copyLeftToRightButton = SpacePillButton(title: L("左 → 右覆盖", "Copy L → R"), symbol: "arrow.right", tone: .subtle)
     private let copyRightToLeftButton = SpacePillButton(title: L("右 → 左覆盖", "Copy R → L"), symbol: "arrow.left", tone: .subtle)
 
-    private let scrollView = NSScrollView()
+    private let scrollView = GlassScrollView()
     private let tableView = NSTableView()
     private let binaryCard = SpaceRoundedCardView(cornerRadius: LiquidGlassTokens.Radius.card, showsBorder: true)
     private let binaryTitleLabel = NSTextField(labelWithString: "")

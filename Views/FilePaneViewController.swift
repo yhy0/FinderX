@@ -94,6 +94,15 @@ final class FileOutlineView: NSOutlineView {
         super.mouseDown(with: event)
     }
 
+    override func draggingSession(_ session: NSDraggingSession, movedTo screenPoint: NSPoint) {
+        // The AppKit conformance declares this optional callback, but not every
+        // macOS superclass implements it (NSOutlineView does not on macOS 27).
+        if NSOutlineView.instancesRespond(to: #selector(NSDraggingSource.draggingSession(_:movedTo:))) {
+            super.draggingSession(session, movedTo: screenPoint)
+        }
+        FileShelfController.shared.nativeFileDragMoved(session)
+    }
+
     override func frameOfOutlineCell(atRow row: Int) -> NSRect {
         var rect = super.frameOfOutlineCell(atRow: row)
         if rect.width > 0 {
@@ -420,7 +429,7 @@ final class FilePaneViewController: NSViewController,
     private let spaceButton = NSButton()
     private let filterField = FinderSearchField(style: .inline)
 
-    private let scrollView = NSScrollView()
+    private let scrollView = GlassScrollView()
     private let scrollEdgeMask = CAGradientLayer()
     private let outlineView = FileOutlineView()
     private let paneFluidMotion = PaneFluidMotion()
@@ -1865,11 +1874,11 @@ final class FilePaneViewController: NSViewController,
         return cached?.text ?? ""
     }
 
-    private func showStatusToast(_ message: String) {
+    private func showStatusToast(_ message: String, color: NSColor = .controlAccentColor) {
         statusToastTimer?.invalidate()
         statusLabel.stringValue = message
         statusLabel.toolTip = nil
-        statusLabel.textColor = .controlAccentColor
+        statusLabel.textColor = color
         statusToastTimer = Timer.scheduledTimer(withTimeInterval: 2.2, repeats: false) { [weak self] _ in
             self?.statusToastTimer = nil
             self?.updateStatusBar()
@@ -2425,11 +2434,20 @@ final class FilePaneViewController: NSViewController,
             }
             FileUndoHistory.shared.record(.move, changes: report.moves)
             self?.refreshAfterTransfer(report.destinations, in: destination)
-            if case .success = result, !report.destinations.isEmpty {
-                let count = report.destinations.count
+            let outcome = TransferOutcome(requested: row.total, result: result)
+            if outcome.kind == .complete {
+                let count = outcome.completed
                 self?.showStatusToast(request.copy
                     ? L("已复制 \(count) 项", "Copied \(count) item(s)")
                     : L("已移动 \(count) 项", "Moved \(count) item(s)"))
+            } else {
+                var parts = [L("已完成 \(outcome.completed)/\(outcome.requested) 项", "Completed \(outcome.completed)/\(outcome.requested) items")]
+                if outcome.skipped > 0 { parts.append(L("跳过 \(outcome.skipped)", "\(outcome.skipped) skipped")) }
+                if outcome.termination == .failed { parts.append(L("有失败", "Failed")) }
+                if outcome.termination == .cancelled { parts.append(L("已取消", "Cancelled")) }
+                if outcome.warningCount > 0 { parts.append(L("需检查", "Review needed")) }
+                self?.showStatusToast(parts.joined(separator: " · "),
+                                      color: outcome.kind == .failed ? .systemRed : .systemOrange)
             }
         })
         if started { center.add(row) }
@@ -3051,6 +3069,7 @@ final class FilePaneViewController: NSViewController,
         session.draggingPasteboard.addTypes([legacyFilenamesType, .string], owner: nil)
         session.draggingPasteboard.setPropertyList(paths, forType: legacyFilenamesType)
         session.draggingPasteboard.setString(paths.joined(separator: "\n"), forType: .string)
+        FileShelfController.shared.beginNativeFileDrag(session)
     }
 
     private func cancelSpringLoad() {
@@ -3094,6 +3113,7 @@ final class FilePaneViewController: NSViewController,
     }
 
     func outlineView(_ outlineView: NSOutlineView, draggingSession session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
+        FileShelfController.shared.endNativeFileDrag(session)
         cancelSpringLoad()
         hideDragIntent()
     }

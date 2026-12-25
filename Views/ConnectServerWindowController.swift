@@ -16,7 +16,7 @@ final class ConnectServerWindowController: NSWindowController,
     private let addFavoriteButton = NSButton()
     private let recentsButton = NSButton()
     private let favoritesTable = NSTableView()
-    private let favoritesScroll = NSScrollView()
+    private let favoritesScroll = GlassScrollView()
     private let removeFavoriteButton = NSButton()
     private let hintLabel = NSTextField(labelWithString: "")
     private let statusSpinner = NSProgressIndicator()

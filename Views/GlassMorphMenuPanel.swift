@@ -262,7 +262,7 @@ final class GlassMorphMenu: NSObject, NSWindowDelegate {
         stack.translatesAutoresizingMaskIntoConstraints = false
 
         if scrollable {
-            let sv = NSScrollView()
+            let sv = GlassScrollView()
             sv.drawsBackground = false
             sv.hasVerticalScroller = true
             sv.hasHorizontalScroller = false

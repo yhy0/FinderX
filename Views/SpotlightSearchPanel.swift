@@ -1170,7 +1170,7 @@ final class SpotlightSearchPanel: NSPanel,
     private let refreshSystemButton = NSButton()
     private let subHeaderInfoLabel = NSTextField(labelWithString: "")
     private let topDivider = SoftSeparatorView(axis: .horizontal)
-    private let scrollView = NSScrollView()
+    private let scrollView = GlassScrollView()
     private let resultsDocumentView = FlippedDocumentView()
     private var resultsHeightConstraint: NSLayoutConstraint!
     private let previewDivider = SoftSeparatorView(axis: .vertical)

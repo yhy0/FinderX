@@ -70,6 +70,15 @@ private final class FileThumbnailCollection: NSCollectionView {
         }
     }
 
+    override func draggingSession(_ session: NSDraggingSession, movedTo screenPoint: NSPoint) {
+        // The AppKit conformance declares this optional callback, but not every
+        // macOS superclass implements it (NSOutlineView does not on macOS 27).
+        if NSCollectionView.instancesRespond(to: #selector(NSDraggingSource.draggingSession(_:movedTo:))) {
+            super.draggingSession(session, movedTo: screenPoint)
+        }
+        FileShelfController.shared.nativeFileDragMoved(session)
+    }
+
     override func keyDown(with event: NSEvent) {
         if onKeyDown?(event) == true { return }
         let mods = event.modifierFlags.intersection([.command, .control, .option])
@@ -108,7 +117,7 @@ private final class FileThumbnailCollection: NSCollectionView {
 }
 
 @MainActor
-final class PaneThumbnailsView: NSScrollView, NSCollectionViewDataSource, NSCollectionViewDelegate {
+final class PaneThumbnailsView: GlassScrollView, NSCollectionViewDataSource, NSCollectionViewDelegate {
     private let collection = FileThumbnailCollection()
     private var items: [FileItem] = []
 
@@ -249,10 +258,14 @@ final class PaneThumbnailsView: NSScrollView, NSCollectionViewDataSource, NSColl
     func collectionView(_ collectionView: NSCollectionView, draggingSession session: NSDraggingSession,
                         willBeginAt screenPoint: NSPoint, forItemsAt indexPaths: Set<IndexPath>) {
         FileObjectMotion.configureDrag(session, count: indexPaths.count)
+        if !indexPaths.isEmpty, indexPaths.allSatisfy({ items.indices.contains($0.item) }) {
+            FileShelfController.shared.beginNativeFileDrag(session)
+        }
     }
 
     func collectionView(_ collectionView: NSCollectionView, draggingSession session: NSDraggingSession,
                         endedAt screenPoint: NSPoint, dragOperation operation: NSDragOperation) {
+        FileShelfController.shared.endNativeFileDrag(session)
         onDropFeedback?([], nil)
     }
 

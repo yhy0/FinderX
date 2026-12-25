@@ -27,7 +27,7 @@ final class ArchivePasswordBookWindowController: NSWindowController, NSWindowDel
 
     private let tabControl = NSSegmentedControl(labels: ["", ""], trackingMode: .selectOne, target: nil, action: nil)
     private let tableView = NSTableView()
-    private let scrollView = NSScrollView()
+    private let scrollView = GlassScrollView()
     private let addButton = NSButton()
     private let removeButton = NSButton()
     private let showPlaintextCheck = NSButton(checkboxWithTitle: "", target: nil, action: nil)
@@ -226,7 +226,7 @@ final class ArchivePasswordBookWindowController: NSWindowController, NSWindowDel
         alert.addButton(withTitle: L("保存", "Save"))
         alert.addButton(withTitle: L("取消", "Cancel"))
 
-        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 320, height: 84))
+        let scroll = GlassScrollView(frame: NSRect(x: 0, y: 0, width: 320, height: 84))
         scroll.hasVerticalScroller = true
         scroll.borderType = .bezelBorder
         let textView = NSTextView(frame: NSRect(x: 0, y: 0, width: 320, height: 84))

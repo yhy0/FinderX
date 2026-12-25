@@ -115,6 +115,14 @@ final class FileShelfService {
     private var pausedAt: Date?
     private var lifecycleTimer: Timer?
     private var scheduledExpiration: Date?
+    private var dragSessionActive = false
+
+    func setDragSessionActive(_ active: Bool) {
+        guard active != dragSessionActive else { return }
+        dragSessionActive = active
+        if !active { pruneExpiredItemsIfNeeded(notify: true) }
+        syncLifecycleTimer()
+    }
 
     /// 记录由暂存架主动写入系统剪贴板时的 changeCount，避免自动收束监听产生自我回环。
     private(set) var lastSelfPasteboardChangeCount: Int = -1
@@ -380,7 +388,7 @@ final class FileShelfService {
     /// only concern; the service does not wake once per second when no shelf is on screen.
     private func syncLifecycleTimer() {
         let deadline = ShelfLifecycleSchedule.deadline(oldest: oldestUnpinnedAddedAt,
-                                                       ttl: configuredTTLSeconds, paused: isCountdownPaused)
+                                                       ttl: configuredTTLSeconds, paused: isCountdownPaused || dragSessionActive)
         if deadline == scheduledExpiration, lifecycleTimer != nil { return }
         lifecycleTimer?.invalidate()
         lifecycleTimer = nil
@@ -405,7 +413,7 @@ final class FileShelfService {
 
     private func pruneExpiredItemsIfNeeded(notify: Bool) {
         let ttl = configuredTTLSeconds
-        guard ttl > 0, !isCountdownPaused else { return }
+        guard ttl > 0, !isCountdownPaused, !dragSessionActive else { return }
         let now = Date()
         let before = items.count
         // 仅从暂存架内存与持久化列表中移除超时未固定条目，绝不触碰磁盘原文件

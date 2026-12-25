@@ -79,6 +79,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             self?.openFinderMenuPane(directory: directory, selecting: selection)
         }
         FinderRightClickMenu.shared.refresh()
+        Task { await DefaultFileViewer.shared.startCompatibilityRouting() }
         FileDialogCompanionService.shared.syncRunningState()
         DockClickMinimizeService.shared.syncRunningState()
         AppInputSourceService.shared.syncRunningState()
@@ -472,6 +473,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         WindowManagementService.shared.stop()
         GlobalHotKeyService.shared.shutdown()
         FinderRightClickMenu.shared.stop()
+        DefaultFileViewer.shared.stopCompatibilityRouting()
         FileDialogCompanionService.shared.stop()
         DockClickMinimizeService.shared.stop()
         AppInputSourceService.shared.stop()
@@ -525,7 +527,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard FileOperations.hasActiveOperations else { return .terminateNow }
+        guard FileOperations.hasActiveOperations else {
+            if let host = mainWindowController?.tabHostVC, !host.prepareForWindowClose() {
+                return .terminateCancel
+            }
+            return .terminateNow
+        }
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
         alert.alertStyle = .warning

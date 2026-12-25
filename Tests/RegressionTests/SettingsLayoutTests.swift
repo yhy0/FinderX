@@ -52,7 +52,13 @@ final class SettingsLayoutTests: XCTestCase {
             let captureDir = ProcessInfo.processInfo.environment["FINDERX_SETTINGS_CAPTURE_DIR"]
             for style in [NSScroller.Style.overlay, .legacy] {
                 for route in SettingsRoute.allCases { nav.scroll(for: route)?.scrollerStyle = style }
-                for (widthIndex, width) in ([858, 758, 1058, 858] as [CGFloat]).enumerated() {
+                let widths: [CGFloat] = [
+                    SettingsNavigationController.initialSize.width,
+                    SettingsNavigationController.minimumSize.width,
+                    1080,
+                    SettingsNavigationController.initialSize.width
+                ]
+                for (widthIndex, width) in widths.enumerated() {
                     window.setContentSize(NSSize(width: width, height: SettingsNavigationController.initialSize.height))
                     for route in SettingsRoute.allCases + [.general] {
                         nav.selectPage(route, animated: false)
@@ -64,7 +70,8 @@ final class SettingsLayoutTests: XCTestCase {
                         let label = "\(language.rawValue) \(route.rawValue) @ \(width) style=\(style.rawValue)"
                         print("LAYOUT \(label): window=\(window.frame.width), viewport=\(s.contentView.bounds.width), doc=\(doc.bounds.width), height=\(doc.bounds.height)")
                         XCTAssertEqual(window.frame.width, width, accuracy: 1, label)
-                        XCTAssertEqual(s.frame.width, width - SettingsNavigationController.sidebarWidth, accuracy: 1, label)
+                        XCTAssertGreaterThanOrEqual(s.frame.width, width - SettingsNavigationController.maximumSidebarWidth - 2, label)
+                        XCTAssertLessThanOrEqual(s.frame.width, width + 1, label)
                         XCTAssertEqual(doc.bounds.width, s.contentView.bounds.width, accuracy: 1, label)
                         XCTAssertFalse(s.hasHorizontalScroller, label)
                         if widthIndex == 0, style == .overlay, let captureDir, let rep = page.bitmapImageRepForCachingDisplay(in: page.bounds) {
@@ -165,7 +172,7 @@ final class SettingsLayoutTests: XCTestCase {
     }
 
     @MainActor
-    func testSearchJumpsToRealPreferenceRowsAndRevealsAdvancedPresence() throws {
+    func testSearchJumpsToRealPreferenceRowsAndSimplifiedPresence() throws {
         _ = NSApplication.shared
         let defaults = UserDefaults.standard
         let domain = UserDefaults.argumentDomain
@@ -189,8 +196,11 @@ final class SettingsLayoutTests: XCTestCase {
 
         let presenceScroll = try XCTUnwrap(nav.scroll(for: .presence))
         let document = try XCTUnwrap(presenceScroll.documentView)
-        let advanced = try XCTUnwrap(descendants(SettingsDisclosureView.self, in: document).first)
-        XCTAssertFalse(advanced.isExpanded)
+        XCTAssertTrue(descendants(SettingsDisclosureView.self, in: document).isEmpty, "no technical advanced panel")
+        XCTAssertTrue(descendants(NSSlider.self, in: document).isEmpty, "radio thresholds are algorithm-owned")
+        let popups = descendants(NSPopUpButton.self, in: document)
+        XCTAssertEqual(popups.count, 2, "only device rule and unified departure duration")
+        XCTAssertEqual(popups.map(\.numberOfItems).sorted(), [2, 3])
 
         nav.search("node_modules")
         try capture(nav.view, name: "zh-Hans-search-node-modules")
@@ -205,14 +215,13 @@ final class SettingsLayoutTests: XCTestCase {
 
         nav.search("RSSI")
         XCTAssertEqual(nav.searchResultRoutes.first, .presence)
-        XCTAssertTrue(nav.searchResultTitles.first?.contains("阈值") == true)
+        XCTAssertEqual(nav.searchResultTitles.first, "离开保护时间")
         nav.selectSearchResult(at: 0)
         XCTAssertEqual(nav.selectedRoute, .presence)
-        XCTAssertTrue(advanced.isExpanded)
         window.contentView?.layoutSubtreeIfNeeded()
-        let threshold = try XCTUnwrap(descendants(SettingsPreferenceRow.self, in: document).first { $0.searchTitle.contains("靠近阈值") })
-        XCTAssertTrue(threshold.isDescendant(of: document))
-        let targetRect = threshold.convert(threshold.bounds, to: document)
+        let protection = try XCTUnwrap(descendants(SettingsPreferenceRow.self, in: document).first { $0.searchTitle == "离开保护时间" })
+        XCTAssertTrue(protection.isDescendant(of: document))
+        let targetRect = protection.convert(protection.bounds, to: document)
         XCTAssertTrue(presenceScroll.documentVisibleRect.intersects(targetRect), "search should actually scroll to the preference")
 
         nav.search("Dock hover")

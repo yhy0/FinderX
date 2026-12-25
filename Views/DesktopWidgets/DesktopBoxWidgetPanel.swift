@@ -65,7 +65,7 @@ final class DesktopBoxWidgetPanel: DesktopWidgetBasePanel, NSTableViewDataSource
 
     private let filterSegment = NSSegmentedControl()
     private let bodyContainer = DropTargetView()
-    private let scrollView = NSScrollView()
+    private let scrollView = GlassScrollView()
     private let tableView = NSTableView()
     private let footerLabel = NSTextField(labelWithString: "")
 

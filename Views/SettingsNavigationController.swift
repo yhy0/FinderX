@@ -127,26 +127,13 @@ private final class SettingsSearchHighlight: NSView {
 }
 
 @MainActor
-private final class SettingsSidebarRowView: NSTableRowView {
-    // Source-list automatic appearance varies when drawing offscreen or the
-    // window is inactive. Use a restrained accent fill that keeps label text
-    // legible in both states and both system appearances.
-    override var interiorBackgroundStyle: NSView.BackgroundStyle { .normal }
-    override func drawSelection(in dirtyRect: NSRect) {
-        guard isSelected else { return }
-        let rect = bounds.insetBy(dx: 3, dy: 1)
-        NSColor.controlAccentColor.withAlphaComponent(isEmphasized ? 0.18 : 0.12).setFill()
-        NSBezierPath(roundedRect: rect, xRadius: 7, yRadius: 7).fill()
-        NSColor.controlAccentColor.withAlphaComponent(0.9).setFill()
-        NSBezierPath(roundedRect: NSRect(x: rect.minX + 2, y: rect.minY + 4, width: 2.5, height: max(0, rect.height - 8)), xRadius: 1.25, yRadius: 1.25).fill()
-    }
-}
-
-@MainActor
-final class SettingsNavigationController: NSViewController, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate {
-    static let sidebarWidth: CGFloat = 198
-    static let initialSize = NSSize(width: 858, height: 660)
-    static let minimumSize = NSSize(width: 758, height: 500)
+final class SettingsNavigationController: NSSplitViewController, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate {
+    static let sidebarWidth: CGFloat = 224
+    static let minimumSidebarWidth: CGFloat = 204
+    static let maximumSidebarWidth: CGFloat = 264
+    static let pageHorizontalInset: CGFloat = 26
+    static let initialSize = NSSize(width: 900, height: 680)
+    static let minimumSize = NSSize(width: 780, height: 520)
 
     private struct Page {
         let scroll: NSScrollView
@@ -164,16 +151,15 @@ final class SettingsNavigationController: NSViewController, NSTableViewDataSourc
         var disclosure: SettingsDisclosureView? = nil
     }
 
-    private let backdrop = GlassSurfaceView()
-    private let sidebar = GlassSurfaceView(role: .sidebar)
+    private let sidebarVC = NSViewController()
+    private let detailVC = NSViewController()
+    private let backdrop = GlassSurfaceView(role: .workspaceBackdrop)
     private let sidebarTable = NSTableView()
     private let searchField = NSSearchField()
     private let resultsTable = NSTableView()
-    private let resultsScroll = NSScrollView()
+    private let resultsScroll = GlassScrollView()
     private let emptyLabel = NSTextField(wrappingLabelWithString: "")
     private let body = NSView()
-    private let titleLabel = NSTextField(labelWithString: "")
-    private let groupLabel = NSTextField(labelWithString: "")
     private var pages: [SettingsRoute: Page] = [:]
     private var rows: [SidebarItem] = []
     private var entries: [SearchEntry] = []
@@ -183,41 +169,47 @@ final class SettingsNavigationController: NSViewController, NSTableViewDataSourc
     private var presentedConstraints: [NSLayoutConstraint] = []
     private var highlight: NSView?
     private var changingSelection = false
+    private var didConfigureSplit = false
     private(set) var selectedRoute: SettingsRoute = .general
     private(set) var isSearching = false
     var onRouteVisibility: ((SettingsRoute, Bool) -> Void)?
+    var onTitleChanged: ((String, String) -> Void)?
     var searchResultTitles: [String] { results.map { $0.text.title } }
     var searchResultRoutes: [SettingsRoute] { results.map(\.route) }
 
-    override func loadView() {
-        view = backdrop
-        let content = backdrop.contentContainer
-        [sidebar, body, groupLabel, titleLabel].forEach {
-            $0.translatesAutoresizingMaskIntoConstraints = false
-            content.addSubview($0)
-        }
-        groupLabel.font = .systemFont(ofSize: 11, weight: .medium)
-        groupLabel.textColor = .secondaryLabelColor
-        titleLabel.font = .systemFont(ofSize: 24, weight: .semibold)
-        SettingsUI.configureTruncatingLabel(titleLabel)
-        NSLayoutConstraint.activate([
-            sidebar.topAnchor.constraint(equalTo: backdrop.safeAreaLayoutGuide.topAnchor),
-            sidebar.leadingAnchor.constraint(equalTo: content.leadingAnchor),
-            sidebar.bottomAnchor.constraint(equalTo: content.bottomAnchor),
-            sidebar.widthAnchor.constraint(equalToConstant: Self.sidebarWidth),
-            groupLabel.topAnchor.constraint(equalTo: backdrop.safeAreaLayoutGuide.topAnchor, constant: 18),
-            groupLabel.leadingAnchor.constraint(equalTo: sidebar.trailingAnchor, constant: 24),
-            groupLabel.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -24),
-            titleLabel.topAnchor.constraint(equalTo: groupLabel.bottomAnchor, constant: 4),
-            titleLabel.leadingAnchor.constraint(equalTo: groupLabel.leadingAnchor),
-            titleLabel.trailingAnchor.constraint(equalTo: groupLabel.trailingAnchor),
-            body.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 10),
-            body.leadingAnchor.constraint(equalTo: sidebar.trailingAnchor),
-            body.trailingAnchor.constraint(equalTo: content.trailingAnchor),
-            body.bottomAnchor.constraint(equalTo: content.bottomAnchor)
-        ])
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        configureSplitHierarchyIfNeeded()
+    }
+
+    private func configureSplitHierarchyIfNeeded() {
+        guard !didConfigureSplit else { return }
+        didConfigureSplit = true
+
+        sidebarVC.view = NSView()
+        detailVC.view = NSView()
+
+        let sidebarItem = NSSplitViewItem(sidebarWithViewController: sidebarVC)
+        sidebarItem.minimumThickness = Self.minimumSidebarWidth
+        sidebarItem.maximumThickness = Self.maximumSidebarWidth
+        sidebarItem.canCollapse = false
+        sidebarItem.holdingPriority = .defaultHigh
+
+        let detailItem = WindowChromeHelper.makeContentSplitItem(
+            viewController: detailVC,
+            minimumThickness: Self.minimumSize.width - Self.sidebarWidth
+        )
+
+        addSplitViewItem(sidebarItem)
+        addSplitViewItem(detailItem)
+
         setupSidebar()
+        setupDetail()
         setupResults()
+    }
+
+    func setInitialSidebarWidth() {
+        splitView.setPosition(Self.sidebarWidth, ofDividerAt: 0)
     }
 
     private func configureTable(_ table: NSTableView, name: String, style: NSTableView.Style) {
@@ -255,35 +247,62 @@ final class SettingsNavigationController: NSViewController, NSTableViewDataSourc
         searchField.placeholderString = L("搜索设置", "Search Settings")
         searchField.setAccessibilityLabel(L("搜索所有设置", "Search all settings"))
         searchField.sendsSearchStringImmediately = true
+        searchField.controlSize = .regular
+        searchField.bezelStyle = .roundedBezel
         searchField.delegate = self
         searchField.target = self
         searchField.action = #selector(searchFieldAction)
         searchField.translatesAutoresizingMaskIntoConstraints = false
-        let scroll = NSScrollView()
+
+        let scroll = GlassScrollView()
         configureScroll(scroll)
-        configureTable(sidebarTable, name: L("设置分类", "Settings categories"), style: .plain)
+        scroll.automaticallyAdjustsContentInsets = false
+        configureTable(sidebarTable, name: L("设置分类", "Settings categories"), style: .sourceList)
+        sidebarTable.floatsGroupRows = false
         scroll.documentView = sidebarTable
-        let container = sidebar.contentContainer
+
+        let container = sidebarVC.view
         container.addSubview(searchField)
         container.addSubview(scroll)
         NSLayoutConstraint.activate([
-            searchField.topAnchor.constraint(equalTo: container.topAnchor, constant: 14),
+            searchField.topAnchor.constraint(equalTo: container.safeAreaLayoutGuide.topAnchor, constant: 6),
             searchField.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 12),
             searchField.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -12),
-            scroll.topAnchor.constraint(equalTo: searchField.bottomAnchor, constant: 9),
-            scroll.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 6),
-            scroll.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -6),
-            scroll.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -8)
+            scroll.topAnchor.constraint(equalTo: searchField.bottomAnchor, constant: 8),
+            scroll.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 2),
+            scroll.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -4),
+            scroll.bottomAnchor.constraint(equalTo: container.bottomAnchor)
+        ])
+    }
+
+    private func setupDetail() {
+        // Match WorkspaceTabHostViewController: full-bleed GlassSurfaceView backdrop behind
+        // safeArea-inset content so native macOS 26 Liquid Glass renders cleanly.
+        let root = detailVC.view
+        backdrop.translatesAutoresizingMaskIntoConstraints = false
+        body.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(backdrop)
+        root.addSubview(body)
+        NSLayoutConstraint.activate([
+            backdrop.topAnchor.constraint(equalTo: root.topAnchor),
+            backdrop.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+            backdrop.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            backdrop.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            body.topAnchor.constraint(equalTo: root.topAnchor),
+            body.leadingAnchor.constraint(equalTo: root.safeAreaLayoutGuide.leadingAnchor),
+            body.trailingAnchor.constraint(equalTo: root.safeAreaLayoutGuide.trailingAnchor),
+            body.bottomAnchor.constraint(equalTo: root.bottomAnchor)
         ])
     }
 
     private func setupResults() {
         configureScroll(resultsScroll)
-        configureTable(resultsTable, name: L("设置搜索结果", "Settings search results"), style: .fullWidth)
+        resultsScroll.automaticallyAdjustsContentInsets = true
+        configureTable(resultsTable, name: L("设置搜索结果", "Settings search results"), style: .inset)
         resultsTable.target = self
         resultsTable.action = #selector(openClickedResult)
         resultsScroll.documentView = resultsTable
-        emptyLabel.font = .systemFont(ofSize: 13)
+        emptyLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.body)
         emptyLabel.textColor = .secondaryLabelColor
         emptyLabel.alignment = .center
         SettingsUI.configureWrappingLabel(emptyLabel)
@@ -292,22 +311,28 @@ final class SettingsNavigationController: NSViewController, NSTableViewDataSourc
     // All panels share one width-constrained document layout, rather than a
     // separate glass window and intrinsic size for each page.
     func addPage(_ route: SettingsRoute) -> NSStackView {
-        let scroll = NSScrollView()
+        let scroll = GlassScrollView()
         configureScroll(scroll)
-        // A persistent native gutter in legacy-scroller mode prevents the clip
-        // width from changing midway through document Auto Layout. Overlay
-        // scrollers still follow the platform's visibility behavior.
-        scroll.autohidesScrollers = false
+        // Automatically inset top content below the unified Liquid Glass titlebar
+        // while allowing scrolled content to glide smoothly underneath.
+        scroll.automaticallyAdjustsContentInsets = true
         let document = FlippedDocumentView()
         document.translatesAutoresizingMaskIntoConstraints = false
         scroll.documentView = document
+
         let stack = NSStackView()
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 12
-        stack.edgeInsets = NSEdgeInsets(top: 10, left: 22, bottom: 22, right: 22)
+        stack.edgeInsets = NSEdgeInsets(
+            top: 14,
+            left: Self.pageHorizontalInset,
+            bottom: 28,
+            right: Self.pageHorizontalInset
+        )
         stack.translatesAutoresizingMaskIntoConstraints = false
         document.addSubview(stack)
+
         NSLayoutConstraint.activate([
             document.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor),
             stack.topAnchor.constraint(equalTo: document.topAnchor),
@@ -327,6 +352,9 @@ final class SettingsNavigationController: NSViewController, NSTableViewDataSourc
 
     func finishSetup() {
         _ = view
+        for page in pages.values {
+            SettingsUI.applySectionSpacing(to: page.stack)
+        }
         buildSearchIndex()
         selectPage(.general, animated: false)
     }
@@ -349,7 +377,7 @@ final class SettingsNavigationController: NSViewController, NSTableViewDataSourc
         presented = next
         if animated, view.window?.isVisible == true,
            !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-            next.alphaValue = 0.82
+            next.alphaValue = 0.85
             NSAnimationContext.runAnimationGroup { context in
                 context.duration = 0.14
                 next.animator().alphaValue = 1
@@ -367,12 +395,13 @@ final class SettingsNavigationController: NSViewController, NSTableViewDataSourc
         searchField.stringValue = ""
         isSearching = false
         selectedRoute = route
-        groupLabel.stringValue = route.group
-        titleLabel.stringValue = route.title
+        onTitleChanged?(route.group, route.title)
         if let index = rows.firstIndex(where: { $0.route == route }) {
             changingSelection = true
             sidebarTable.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
-            sidebarTable.scrollRowToVisible(index)
+            if let clipHeight = sidebarTable.enclosingScrollView?.contentView.bounds.height, clipHeight > 0 {
+                sidebarTable.scrollRowToVisible(index <= 1 ? 0 : index)
+            }
             changingSelection = false
         }
         let needsActivation = presented !== page.scroll
@@ -400,11 +429,12 @@ final class SettingsNavigationController: NSViewController, NSTableViewDataSourc
         view.layoutSubtreeIfNeeded()
         guard let doc = page.scroll.documentView, target.isDescendant(of: doc) else { return }
         let rect = target.convert(target.bounds, to: doc)
-        doc.scrollToVisible(rect.insetBy(dx: -5, dy: -20))
+        doc.scrollToVisible(rect.insetBy(dx: -5, dy: -24))
         highlight?.removeFromSuperview()
         let outline = SettingsSearchHighlight(frame: rect.insetBy(dx: -5, dy: -4))
         outline.wantsLayer = true
-        outline.layer?.cornerRadius = 8
+        outline.layer?.cornerRadius = LiquidGlassTokens.Radius.small + 2
+        outline.layer?.cornerCurve = .continuous
         outline.layer?.borderWidth = 1.5
         outline.layer?.borderColor = NSColor.controlAccentColor.cgColor
         doc.addSubview(outline, positioned: .above, relativeTo: nil)
@@ -488,8 +518,10 @@ final class SettingsNavigationController: NSViewController, NSTableViewDataSourc
             // results over duplicate broad aliases (e.g. node_modules).
             entry.target != nil || score >= 75 || !specificRoutes.contains(entry.route)
         }.sorted { a, b in a.0 == b.0 ? a.1 < b.1 : a.0 > b.0 }.map { $0.2 }
-        groupLabel.stringValue = L("所有设置 · \(results.count) 项匹配", "All Settings · \(results.count) matches")
-        titleLabel.stringValue = L("搜索结果", "Search Results")
+        onTitleChanged?(
+            L("所有设置 · \(results.count) 项匹配", "All Settings · \(results.count) matches"),
+            L("搜索结果", "Search Results")
+        )
         resultsTable.reloadData()
         resultsTable.deselectAll(nil)
         emptyLabel.stringValue = L("没有找到匹配的设置。试试功能名称或更短的关键词。", "No matching settings. Try a feature name or a shorter keyword.")
@@ -500,9 +532,9 @@ final class SettingsNavigationController: NSViewController, NSTableViewDataSourc
             host.addSubview(emptyLabel)
             NSLayoutConstraint.activate([
                 emptyLabel.centerXAnchor.constraint(equalTo: host.centerXAnchor),
-                emptyLabel.centerYAnchor.constraint(equalTo: host.centerYAnchor),
-                emptyLabel.leadingAnchor.constraint(equalTo: host.leadingAnchor, constant: 24),
-                emptyLabel.trailingAnchor.constraint(equalTo: host.trailingAnchor, constant: -24)
+                emptyLabel.centerYAnchor.constraint(equalTo: host.safeAreaLayoutGuide.centerYAnchor),
+                emptyLabel.leadingAnchor.constraint(equalTo: host.leadingAnchor, constant: 28),
+                emptyLabel.trailingAnchor.constraint(equalTo: host.trailingAnchor, constant: -28)
             ])
             mount(host, animated: false)
         } else {
@@ -560,7 +592,10 @@ final class SettingsNavigationController: NSViewController, NSTableViewDataSourc
         tableView !== sidebarTable || (rows.indices.contains(row) && rows[row].route != nil)
     }
     func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
-        tableView === sidebarTable ? (rows[row].route == nil ? 17 : 23) : 50
+        if tableView === sidebarTable {
+            return rows[row].route == nil ? (row == 0 ? 22 : 28) : 28
+        }
+        return 52
     }
 
     func tableViewSelectionDidChange(_ notification: Notification) {
@@ -570,69 +605,114 @@ final class SettingsNavigationController: NSViewController, NSTableViewDataSourc
         selectPage(route)
     }
 
-    func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
-        SettingsSidebarRowView()
-    }
-
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
-        let cell = NSTableCellView()
-        let title = NSTextField(labelWithString: "")
-        title.translatesAutoresizingMaskIntoConstraints = false
-        SettingsUI.configureTruncatingLabel(title)
-        cell.addSubview(title)
-        cell.textField = title
         if tableView === sidebarTable {
             let item = rows[row]
-            title.stringValue = item.title
-            title.toolTip = item.title
-            title.font = .systemFont(ofSize: item.route == nil ? 11 : 13, weight: item.route == nil ? .semibold : .medium)
             if let route = item.route {
-                let icon = NSImageView(image: NSImage(systemSymbolName: route.symbol, accessibilityDescription: nil) ?? NSImage())
-                icon.translatesAutoresizingMaskIntoConstraints = false
-                icon.contentTintColor = .secondaryLabelColor
-                cell.addSubview(icon)
-                cell.imageView = icon
-                NSLayoutConstraint.activate([
-                    icon.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 6),
-                    icon.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
-                    icon.widthAnchor.constraint(equalToConstant: 16), icon.heightAnchor.constraint(equalToConstant: 16),
-                    title.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 8)
-                ])
+                // Match SidebarViewController's native macOS source-list cell: crisp SF Symbol + label.
+                let id = NSUserInterfaceItemIdentifier("SettingsSidebarItem")
+                let cell = (tableView.makeView(withIdentifier: id, owner: self) as? NSTableCellView) ?? {
+                    let v = NSTableCellView()
+                    v.identifier = id
+                    let iv = NSImageView()
+                    iv.imageScaling = .scaleProportionallyUpOrDown
+                    iv.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 15, weight: .regular)
+                    iv.translatesAutoresizingMaskIntoConstraints = false
+                    let title = NSTextField(labelWithString: "")
+                    title.font = .systemFont(ofSize: NSFont.systemFontSize)
+                    title.translatesAutoresizingMaskIntoConstraints = false
+                    SettingsUI.configureTruncatingLabel(title)
+                    v.addSubview(iv)
+                    v.addSubview(title)
+                    v.imageView = iv
+                    v.textField = title
+                    NSLayoutConstraint.activate([
+                        iv.leadingAnchor.constraint(equalTo: v.leadingAnchor, constant: 1),
+                        iv.centerYAnchor.constraint(equalTo: v.centerYAnchor),
+                        iv.widthAnchor.constraint(equalToConstant: 19),
+                        iv.heightAnchor.constraint(equalToConstant: 18),
+                        title.leadingAnchor.constraint(equalTo: iv.trailingAnchor, constant: 8),
+                        title.trailingAnchor.constraint(equalTo: v.trailingAnchor, constant: -6),
+                        title.centerYAnchor.constraint(equalTo: v.centerYAnchor)
+                    ])
+                    return v
+                }()
+                cell.textField?.stringValue = item.title
+                cell.textField?.toolTip = item.title
+                cell.imageView?.image = NSImage(systemSymbolName: route.symbol, accessibilityDescription: item.title)
+                cell.imageView?.contentTintColor = .controlAccentColor
+                return cell
             } else {
-                title.textColor = .secondaryLabelColor
-                title.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 6).isActive = true
+                let id = NSUserInterfaceItemIdentifier("SettingsSidebarGroup")
+                let cell = (tableView.makeView(withIdentifier: id, owner: self) as? NSTableCellView) ?? {
+                    let v = NSTableCellView()
+                    v.identifier = id
+                    let title = NSTextField(labelWithString: "")
+                    title.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .semibold)
+                    title.textColor = .secondaryLabelColor
+                    title.translatesAutoresizingMaskIntoConstraints = false
+                    SettingsUI.configureTruncatingLabel(title)
+                    v.addSubview(title)
+                    v.textField = title
+                    NSLayoutConstraint.activate([
+                        title.leadingAnchor.constraint(equalTo: v.leadingAnchor, constant: 6),
+                        title.trailingAnchor.constraint(equalTo: v.trailingAnchor, constant: -6),
+                        title.bottomAnchor.constraint(equalTo: v.bottomAnchor, constant: -4)
+                    ])
+                    return v
+                }()
+                cell.textField?.stringValue = item.title
+                cell.textField?.toolTip = item.title
+                return cell
             }
-            NSLayoutConstraint.activate([
-                title.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
-                title.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -6)
-            ])
         } else {
             let entry = results[row]
-            title.stringValue = entry.text.title
-            title.font = .systemFont(ofSize: 13, weight: .medium)
+            let cell = NSTableCellView()
+            let icon = NSImageView(image: NSImage(systemSymbolName: entry.route.symbol, accessibilityDescription: entry.route.title) ?? NSImage())
+            icon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 15, weight: .regular)
+            icon.contentTintColor = .controlAccentColor
+            icon.translatesAutoresizingMaskIntoConstraints = false
+
+            let title = NSTextField(labelWithString: entry.text.title)
+            title.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.body, weight: .medium)
             title.toolTip = entry.text.title
+            title.translatesAutoresizingMaskIntoConstraints = false
+            SettingsUI.configureTruncatingLabel(title)
+
             let subtitle = NSTextField(labelWithString: [entry.route.group, entry.route.title, entry.section].compactMap { $0 }.joined(separator: " › "))
-            subtitle.font = .systemFont(ofSize: 11)
+            subtitle.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
             subtitle.textColor = .secondaryLabelColor
-            SettingsUI.configureTruncatingLabel(subtitle)
             subtitle.translatesAutoresizingMaskIntoConstraints = false
-            cell.addSubview(subtitle)
+            SettingsUI.configureTruncatingLabel(subtitle)
+
             let chevron = NSImageView(image: NSImage(systemSymbolName: "chevron.right", accessibilityDescription: nil) ?? NSImage())
             chevron.translatesAutoresizingMaskIntoConstraints = false
             chevron.contentTintColor = .tertiaryLabelColor
+
+            cell.addSubview(icon)
+            cell.addSubview(title)
+            cell.addSubview(subtitle)
             cell.addSubview(chevron)
+            cell.imageView = icon
+            cell.textField = title
+
             NSLayoutConstraint.activate([
-                chevron.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -20),
+                icon.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 12),
+                icon.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
+                icon.widthAnchor.constraint(equalToConstant: 19),
+                icon.heightAnchor.constraint(equalToConstant: 18),
+                chevron.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -12),
                 chevron.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
-                chevron.widthAnchor.constraint(equalToConstant: 9), chevron.heightAnchor.constraint(equalToConstant: 12),
-                title.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 24),
+                chevron.widthAnchor.constraint(equalToConstant: 9),
+                chevron.heightAnchor.constraint(equalToConstant: 12),
+                title.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 10),
                 title.trailingAnchor.constraint(equalTo: chevron.leadingAnchor, constant: -12),
-                title.topAnchor.constraint(equalTo: cell.topAnchor, constant: 7),
+                title.topAnchor.constraint(equalTo: cell.topAnchor, constant: 9),
                 subtitle.leadingAnchor.constraint(equalTo: title.leadingAnchor),
                 subtitle.trailingAnchor.constraint(equalTo: title.trailingAnchor),
                 subtitle.topAnchor.constraint(equalTo: title.bottomAnchor, constant: 3)
             ])
+            return cell
         }
-        return cell
     }
 }

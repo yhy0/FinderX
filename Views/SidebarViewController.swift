@@ -80,7 +80,7 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
     private var hoverDropStartedAt: Date?
     private var hoverDropArmed = false
     private var hoverDropTimer: Timer?
-    private let scrollView = NSScrollView()
+    private let scrollView = GlassScrollView()
     private let tableView = SidebarTableView()
 
     override func loadView() {

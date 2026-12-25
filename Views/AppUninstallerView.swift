@@ -11,7 +11,7 @@ final class AppUninstallerView: NSView, NSTableViewDataSource, NSTableViewDelega
 
     private let splitView = NSSplitView()
     private let leftCard = SpaceRoundedCardView(cornerRadius: LiquidGlassTokens.Radius.card, showsBorder: true)
-    private let leftScroll = NSScrollView()
+    private let leftScroll = GlassScrollView()
     private let appsTable = NSTableView()
 
     private let rightCard = SpaceRoundedCardView(cornerRadius: LiquidGlassTokens.Radius.card, showsBorder: true)
@@ -23,7 +23,7 @@ final class AppUninstallerView: NSView, NSTableViewDataSource, NSTableViewDelega
     private let revealAppBtn = SpacePillButton(title: L("新标签页定位", "Reveal"), symbol: "plus.rectangle.on.folder", tone: .subtle)
     private let uninstallBtn = SpacePillButton(title: L("彻底卸载", "Uninstall"), symbol: "trash", tone: .destructive)
     private let rightSeparator = SoftSeparatorView(axis: .horizontal)
-    private let rightScroll = NSScrollView()
+    private let rightScroll = GlassScrollView()
     private let assocTable = NSTableView()
     private let pathFooterBar = SpacePathFooterBar()
     private let rightEmptyLabel = NSTextField(wrappingLabelWithString: "")

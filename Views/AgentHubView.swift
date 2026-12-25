@@ -5,7 +5,7 @@ import Foundation
 // MARK: - AI Agent Hub View (On-Demand Prompts, Skills, Rules, MCP & Artifacts Manager)
 
 @MainActor
-final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSSplitViewDelegate {
+final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSSplitViewDelegate, NSTextViewDelegate {
     private enum SubTab: Int, CaseIterable {
         case prompts = 0
         case skills = 1
@@ -42,7 +42,7 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
     // Master-detail split
     private let splitView = NSSplitView()
     private let tableCard = SpaceRoundedCardView(cornerRadius: LiquidGlassTokens.Radius.card, showsBorder: true)
-    private let tableScroll = NSScrollView()
+    private let tableScroll = GlassScrollView()
     private let tableView = NSTableView()
 
     private let detailCard = SpaceRoundedCardView(cornerRadius: LiquidGlassTokens.Radius.card, showsBorder: true)
@@ -56,8 +56,9 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
     )
     private let detailCopyButton = NSButton()
     private let detailSaveButton = NSButton()
+    private let detailDiscardButton = NSButton()
     private let detailRevealButton = NSButton()
-    private let detailTextScroll = NSScrollView()
+    private let detailTextScroll = GlassScrollView()
     private let detailTextView = NSTextView()
     private var detailWebPreview: HTMLPreviewView?
     private let detailImageView = NSImageView()
@@ -88,9 +89,14 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
     private var allArtifacts: [AgentArtifactItem] = []
     private var filteredArtifacts: [AgentArtifactItem] = []
 
+    private var selectionIntent = AgentHubSelectionIntent()
+    private var presentedIdentity: String?
+    private var rebuildingSelection = false
+    private var resolvingEditIntent = false
+    private var deferredListRebuild = false
+    private var currentEditBaseline: AgentHubEditBaseline?
+    private var detailBaseTitle = ""
     private var currentEditableFileURL: URL?
-    private var currentEditableStamp: AgentHubEntryStamp?
-    private var currentEditableRenderedText = ""
     private var currentEditableTargetValid = false
     private var currentRevealFileURL: URL?
     private var currentDetailLanguage: CodeLanguage?
@@ -271,6 +277,7 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         tableView.cornerView = NSView()
         tableView.dataSource = self
         tableView.delegate = self
+        tableView.allowsEmptySelection = true
 
         tableScroll.documentView = tableView
         tableScroll.drawsBackground = false
@@ -387,6 +394,8 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         configureDetailIconButton(detailCopyButton, symbol: "doc.on.doc", toolTip: L("复制内容", "Copy Content"), action: #selector(copyDetailClicked))
         configureDetailIconButton(detailSaveButton, symbol: "square.and.arrow.down", toolTip: L("保存修改", "Save Changes"), accent: true, action: #selector(saveDetailClicked))
         detailSaveButton.isHidden = true
+        configureDetailIconButton(detailDiscardButton, symbol: "arrow.uturn.backward", toolTip: L("检查未保存修改", "Review Unsaved Changes"), action: #selector(reviewUnsavedClicked))
+        detailDiscardButton.isHidden = true
         configureDetailIconButton(detailRevealButton, symbol: "plus.rectangle.on.folder", toolTip: L("在新标签页定位", "Reveal in New Tab"), action: #selector(revealDetailClicked))
 
         let headerContainer = NSView()
@@ -395,7 +404,7 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         detailTitleLabel.translatesAutoresizingMaskIntoConstraints = false
         detailMetaLabel.translatesAutoresizingMaskIntoConstraints = false
 
-        let buttonRow = NSStackView(views: [detailModeTabs, detailCopyButton, detailSaveButton, detailRevealButton])
+        let buttonRow = NSStackView(views: [detailModeTabs, detailCopyButton, detailSaveButton, detailDiscardButton, detailRevealButton])
         buttonRow.orientation = .horizontal
         buttonRow.alignment = .centerY
         buttonRow.spacing = 6
@@ -426,6 +435,7 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         let sep = SoftSeparatorView(axis: .horizontal)
         sep.translatesAutoresizingMaskIntoConstraints = false
 
+        detailTextView.delegate = self
         detailTextView.isRichText = false
         detailTextView.isAutomaticQuoteSubstitutionEnabled = false
         detailTextView.isAutomaticDashSubstitutionEnabled = false
@@ -561,7 +571,7 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
             scanMotion.finishScan()
         }
         if activeSubTab == tab {
-            rebuildFilteredLists()
+            rebuildFilteredLists(refreshDetail: true)
             ensureBalancedSplitIfNeeded()
         }
     }
@@ -584,7 +594,11 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         max(240, splitView.bounds.width - 300)
     }
 
-    private func rebuildFilteredLists() {
+    private func rebuildFilteredLists(refreshDetail: Bool = false) {
+        if resolvingEditIntent {
+            deferredListRebuild = true
+            return
+        }
         let q = searchFilter.lowercased()
         let prod = selectedProductFilter
 
@@ -668,13 +682,51 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         }
 
         updateContextualButtons()
+        let identities = filteredIdentities()
+        let index = selectionIntent.row(in: identities, section: activeSubTab.rawValue)
+        rebuildingSelection = true
         tableView.reloadData()
-        if numberOfRows(in: tableView) > 0 {
-            tableView.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
-            updateDetailForSelectedRow()
+        if let index {
+            tableView.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
         } else {
-            showDetailEmpty(L("当前筛选条件下暂无记录。", "No matching records."))
+            tableView.deselectAll(nil)
         }
+        rebuildingSelection = false
+        let nextID = index.map { identities[$0] }
+        // Live filtering/refresh may hide a row without discarding its draft.
+        if hasUnsavedChanges {
+            updateEditIndicator()
+        } else if nextID == nil || nextID != presentedIdentity || refreshDetail {
+            if nextID != nil {
+                updateDetailForSelectedRow()
+            } else {
+                presentedIdentity = nil
+                showDetailEmpty(identities.isEmpty
+                    ? L("当前筛选条件下暂无记录。", "No matching records.")
+                    : L("在左侧选择一条记录查看详情。", "Select an item on the left."))
+            }
+        }
+        updateSelectionActions()
+    }
+
+    private func filteredIdentities() -> [String] {
+        func key(_ id: String, _ product: AgentProduct, _ url: URL) -> String {
+            AgentHubSelectionIntent.identity(id, product: product, source: url)
+        }
+        switch activeSubTab {
+        case .prompts: return filteredPrompts.map { key($0.id, $0.product, $0.sourceFileURL) }
+        case .skills: return filteredSkills.map { key($0.id, $0.product, $0.directoryURL) }
+        case .rules: return filteredRules.map { key($0.id, $0.product, $0.fileURL) }
+        case .mcp: return filteredMCP.map { key($0.id, $0.product, $0.configFileURL) }
+        case .artifacts: return filteredArtifacts.map { key($0.id, $0.product, $0.fileURL) }
+        }
+    }
+
+    private func updateSelectionActions() {
+        let selected = tableView.selectedRow >= 0
+        let blocked = hasUnsavedChanges && !selected
+        primaryActionButton.isEnabled = !blocked && (activeSubTab == .mcp || (activeSubTab == .prompts ? !filteredPrompts.isEmpty : selected))
+        secondaryActionButton.isEnabled = !blocked && (activeSubTab == .mcp || selected)
     }
 
     private func updateContextualButtons() {
@@ -728,9 +780,16 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
 
     private func subTabSelected(_ index: Int) {
         let next = SubTab(rawValue: index) ?? .prompts
-        if next != activeSubTab { cancelLoads() }
+        guard next != activeSubTab else { return }
+        guard resolveUnsavedEdit() else {
+            subTabBar.select(index: activeSubTab.rawValue, animated: false)
+            return
+        }
+        cancelLoads()
         activeSubTab = next
-        updateContextualButtons()
+        presentedIdentity = nil
+        showDetailEmpty(L("在左侧选择一条记录查看详情。", "Select an item on the left."))
+        rebuildFilteredLists()
         loadActiveSubTab(force: false)
     }
 
@@ -755,6 +814,7 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
     }
 
     @objc private func primaryActionClicked() {
+        guard resolveUnsavedEdit() else { return }
         let row = tableView.selectedRow
         switch activeSubTab {
         case .prompts:
@@ -831,6 +891,7 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
     }
 
     @objc private func secondaryActionClicked() {
+        guard resolveUnsavedEdit() else { return }
         let row = tableView.selectedRow
         switch activeSubTab {
         case .skills:
@@ -870,18 +931,105 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         showFeedback(L("已复制到剪贴板", "Copied to clipboard"))
     }
 
+    var hasUnsavedChanges: Bool {
+        currentEditBaseline?.isDirty(detailTextView.string) == true
+    }
+
+    /// Idle reclamation must not destroy a draft or an in-flight decision.
+    private var editorLifecycle: AgentHubEditorLifecycle {
+        AgentHubEditorLifecycle(dirty: hasUnsavedChanges, scanning: isScanning, resolving: resolvingEditIntent)
+    }
+    var canReclaim: Bool { editorLifecycle.canReclaim }
+
+    /// Explicit close/quit, unlike ordinary tab deactivation, requires a decision.
+    func prepareForClose() -> Bool { resolveUnsavedEdit() }
+
+    func textDidChange(_ notification: Notification) {
+        updateEditIndicator()
+        updateSelectionActions()
+    }
+
+    private func updateEditIndicator() {
+        let dirty = hasUnsavedChanges
+        let hidden = dirty && tableView.selectedRow < 0
+        let suffix = hidden ? L(" · 未保存（当前筛选隐藏）", " · Unsaved (filtered out)")
+                            : (dirty ? L(" · 未保存", " · Unsaved") : "")
+        detailTitleLabel.stringValue = detailBaseTitle + suffix
+        detailTitleLabel.toolTip = detailTitleLabel.stringValue
+        detailSaveButton.isEnabled = currentEditableTargetValid
+        detailDiscardButton.isHidden = !dirty
+        detailCopyButton.isHidden = detailTextView.string.isEmpty
+        detailSaveButton.isHidden = !currentEditableTargetValid || (detailTextScroll.isHidden && !dirty)
+    }
+
+    @objc private func reviewUnsavedClicked() {
+        guard resolveUnsavedEdit() else { return }
+        rebuildFilteredLists(refreshDetail: true)
+    }
+
     @objc private func saveDetailClicked() {
-        guard let url = currentEditableFileURL, currentEditableTargetValid else { NSSound.beep(); return }
+        if saveCurrentEdit(), tableView.selectedRow < 0 {
+            rebuildFilteredLists(refreshDetail: true)
+        }
+    }
+
+    @discardableResult
+    private func saveCurrentEdit() -> Bool {
+        guard let baseline = currentEditBaseline, currentEditableTargetValid else { NSSound.beep(); return false }
+        guard hasUnsavedChanges else { return true }
         do {
-            let msg = try AgentHubService.saveEditableText(at: url, text: detailTextView.string,
-                renderedText: currentEditableRenderedText, expected: currentEditableStamp, validateMCP: activeSubTab == .mcp)
-            let (_, stamp) = try AgentHubService.editableTarget(url)
-            currentEditableStamp = stamp
-            currentEditableRenderedText = detailTextView.string
+            let text = detailTextView.string
+            let msg = try baseline.save(text, validateMCP: activeSubTab == .mcp, home: AgentHubService.homeURL)
+            // Do not rebase a second draft to a different alias target.
+            let updated = try? AgentHubService.editableTarget(baseline.resolvedURL)
+            currentEditBaseline = AgentHubEditBaseline(logicalURL: baseline.logicalURL,
+                resolvedURL: baseline.resolvedURL, stamp: updated?.1, text: text)
+
+            updateEditIndicator()
+            updateSelectionActions()
             showFeedback(msg)
+            return true
         } catch {
-            DebugLog.error("AgentHub", "Save file failed path=\(url.path) err=\(error.localizedDescription)")
+            DebugLog.error("AgentHub", "Save file failed path=\(baseline.logicalURL.path) err=\(error.localizedDescription)")
             AlertPresenter.showError(title: L("保存失败", "Save Failed"), error: error, in: window)
+            return false
+        }
+    }
+
+    // Live filtering/refresh never calls this; explicit moves require a decision.
+    private func resolveUnsavedEdit() -> Bool {
+        switch editorLifecycle.closeDisposition {
+        case .allow: return true
+        case .blocked: return false
+        case .resolveDraft: break
+        }
+        resolvingEditIntent = true
+        defer {
+            resolvingEditIntent = false
+            if deferredListRebuild {
+                deferredListRebuild = false
+                DispatchQueue.main.async { [weak self] in self?.rebuildFilteredLists(refreshDetail: true) }
+            }
+        }
+        let alert = NSAlert()
+        alert.messageText = L("保存未完成的修改？", "Save unsaved changes?")
+        alert.informativeText = detailBaseTitle + "\n" + L(
+            "保存后继续，或明确放弃当前草稿。取消会保留编辑内容。",
+            "Save and continue, or explicitly discard this draft. Cancel keeps your edits.")
+        alert.addButton(withTitle: L("保存", "Save"))
+        let cancelButton = alert.addButton(withTitle: L("取消", "Cancel"))
+        cancelButton.keyEquivalent = "\u{1b}"
+        alert.addButton(withTitle: L("放弃修改", "Discard Changes"))
+        switch alert.runModal() {
+        case .alertFirstButtonReturn:
+            return saveCurrentEdit()
+        case .alertThirdButtonReturn:
+            if let baseline = currentEditBaseline { detailTextView.string = baseline.text }
+            updateEditIndicator()
+            updateSelectionActions()
+            return true
+        default:
+            return false
         }
     }
 
@@ -953,6 +1101,7 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
                 baseDir: currentRenderedBaseDir
             )
         }
+        updateEditIndicator()
     }
 
     private func applySyntaxHighlightingAsync(text: String, language: CodeLanguage) {
@@ -960,6 +1109,7 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         detailRenderGeneration &+= 1
         let gen = detailRenderGeneration
         let normalized = text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+        guard currentEditBaseline == nil || normalized == text else { return }
         let document = CodeDocument(language: language, text: normalized)
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let tokens = CodeHighlighter.shared.tokens(for: document)
@@ -968,10 +1118,13 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
                 // Avoid clobbering user edits if they already started typing in source view
                 guard self.detailTextView.string == text else { return }
                 let savedSelection = self.detailTextView.selectedRange()
+                let savedOrigin = self.detailTextScroll.contentView.bounds.origin
                 CodePreviewText.render(document, tokens: tokens, in: self.detailTextView)
                 if savedSelection.location <= (document.text as NSString).length {
                     self.detailTextView.setSelectedRange(savedSelection)
                 }
+                self.detailTextScroll.contentView.scroll(to: savedOrigin)
+                self.detailTextScroll.reflectScrolledClipView(self.detailTextScroll.contentView)
             }
         }
     }
@@ -979,19 +1132,23 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
     private func showDetailEmpty(_ message: String) {
         detailRenderGeneration &+= 1
         discardDetailWebPreview()
+        currentEditBaseline = nil
         currentEditableFileURL = nil
-        currentEditableStamp = nil
+
         currentEditableTargetValid = false
-        currentEditableRenderedText = ""
+
         currentRevealFileURL = nil
         currentDetailLanguage = nil
         currentRenderedFormat = nil
         currentRenderedFileURL = nil
         currentRenderedBaseDir = nil
-        detailTitleLabel.stringValue = activeSubTab.title
+        detailBaseTitle = activeSubTab.title
+        detailTitleLabel.stringValue = detailBaseTitle
+        detailTitleLabel.toolTip = detailBaseTitle
         detailMetaLabel.stringValue = ""
         detailModeTabs.isHidden = true
         detailCopyButton.isHidden = true
+        detailDiscardButton.isHidden = true
         detailSaveButton.isHidden = true
         detailRevealButton.isHidden = true
         detailTextScroll.isHidden = true
@@ -1013,13 +1170,15 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
     ) {
         detailRenderGeneration &+= 1
         discardDetailWebPreview()
+        currentEditBaseline = nil
         currentEditableFileURL = editableURL
-        currentEditableRenderedText = content
-        currentEditableStamp = nil
+
+
         currentEditableTargetValid = false
         if let editableURL, let resolved = try? AgentHubService.editableTarget(editableURL) {
-            currentEditableStamp = resolved.1
+
             currentEditableTargetValid = true
+            currentEditBaseline = AgentHubEditBaseline(logicalURL: editableURL, resolvedURL: resolved.0, stamp: resolved.1, text: content)
         }
         currentRevealFileURL = revealURL
         currentDetailLanguage = language
@@ -1027,14 +1186,18 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         currentRenderedFileURL = renderedFileURL
         currentRenderedBaseDir = baseDirectory
 
+        detailBaseTitle = title
         detailTitleLabel.stringValue = title
         detailMetaLabel.stringValue = meta
         detailMetaLabel.toolTip = meta
+        detailTextView.undoManager?.removeAllActions(withTarget: detailTextView)
         detailTextView.textStorage?.setAttributedString(NSAttributedString(string: content, attributes: [
             .font: NSFont.monospacedSystemFont(ofSize: LiquidGlassTokens.FontSize.body, weight: .regular),
             .foregroundColor: NSColor.textColor
         ]))
         detailTextView.isEditable = (editableURL != nil && currentEditableTargetValid)
+        detailDiscardButton.isHidden = true
+        detailTitleLabel.toolTip = title
         detailCopyButton.isHidden = content.isEmpty
         detailRevealButton.isHidden = (revealURL == nil)
         detailEmptyLabel.isHidden = true
@@ -1061,19 +1224,22 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
     private func showDetailImage(title: String, meta: String, imageURL: URL) {
         detailRenderGeneration &+= 1
         discardDetailWebPreview()
+        currentEditBaseline = nil
         currentEditableFileURL = nil
-        currentEditableStamp = nil
+
         currentEditableTargetValid = false
-        currentEditableRenderedText = ""
+
         currentRevealFileURL = imageURL
         currentDetailLanguage = nil
         currentRenderedFormat = nil
         currentRenderedFileURL = nil
         currentRenderedBaseDir = nil
+        detailBaseTitle = title
         detailTitleLabel.stringValue = title
         detailMetaLabel.stringValue = meta
         detailModeTabs.isHidden = true
         detailCopyButton.isHidden = true
+        detailDiscardButton.isHidden = true
         detailSaveButton.isHidden = true
         detailRevealButton.isHidden = false
         detailEmptyLabel.isHidden = true
@@ -1098,10 +1264,30 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
 
     private func updateDetailForSelectedRow() {
         let row = tableView.selectedRow
-        guard row >= 0 else {
+        let identities = filteredIdentities()
+        guard identities.indices.contains(row) else {
+            presentedIdentity = nil
             showDetailEmpty(L("在左侧选择一条记录查看详情。", "Select an item on the left."))
             return
         }
+        let preservingSource = presentedIdentity == identities[row] && !detailTextScroll.isHidden
+        let savedRange = detailTextView.selectedRange()
+        let savedOrigin = detailTextScroll.contentView.bounds.origin
+        defer {
+            if preservingSource && detailImageView.isHidden && currentDetailLanguage != nil {
+                if currentRenderedFormat != nil {
+                    detailModeTabs.selectedSegment = 1
+                    detailModeChanged()
+                }
+                let count = (detailTextView.string as NSString).length
+                let start = min(savedRange.location, count)
+                detailTextView.setSelectedRange(NSRange(location: start, length: min(savedRange.length, count - start)))
+                detailTextScroll.contentView.scroll(to: savedOrigin)
+                detailTextScroll.reflectScrolledClipView(detailTextScroll.contentView)
+            }
+        }
+        presentedIdentity = identities[row]
+        selectionIntent.select(identities[row], in: activeSubTab.rawValue)
 
         switch activeSubTab {
         case .prompts:
@@ -1161,7 +1347,7 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
                 renderedFormat: .markdown,
                 renderedFileURL: item.exists ? resolvedURL : nil,
                 baseDirectory: resolvedURL.deletingLastPathComponent(),
-                editableURL: resolvedURL,
+                editableURL: item.fileURL,
                 revealURL: item.fileURL
             )
 
@@ -1232,7 +1418,25 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
     }
 
     func tableViewSelectionDidChange(_ notification: Notification) {
+        guard !rebuildingSelection, !resolvingEditIntent else { return }
+        let ids = filteredIdentities()
+        let selected = tableView.selectedRow
+        let next = ids.indices.contains(selected) ? ids[selected] : nil
+        guard next != presentedIdentity else { return }
+        guard resolveUnsavedEdit() else {
+            rebuildingSelection = true
+            if let presentedIdentity, let row = ids.firstIndex(of: presentedIdentity) {
+                tableView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            } else {
+                tableView.deselectAll(nil)
+            }
+            rebuildingSelection = false
+            updateEditIndicator()
+            updateSelectionActions()
+            return
+        }
         updateDetailForSelectedRow()
+        updateSelectionActions()
     }
 
     func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {

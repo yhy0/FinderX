@@ -85,7 +85,7 @@ final class BatchRenameSheet: NSWindowController, NSTextFieldDelegate, NSTableVi
         table.rowHeight = 22
         table.delegate = self
         table.dataSource = self
-        let scroll = NSScrollView()
+        let scroll = GlassScrollView()
         scroll.hasVerticalScroller = true
         scroll.borderType = .bezelBorder
         scroll.documentView = table

@@ -1,6 +1,47 @@
 import AppKit
 
 @MainActor
+private extension TransferOutcome.Kind {
+    var title: String {
+        switch self {
+        case .complete: return L("传输完成", "Transfer Complete")
+        case .skipped: return L("没有传输文件", "No Files Transferred")
+        case .partial: return L("传输部分完成", "Transfer Partially Complete")
+        case .cancelled: return L("已取消传输", "Transfer Cancelled")
+        case .needsReview: return L("传输需检查", "Transfer Needs Review")
+        case .failed: return L("传输有失败", "Transfer Failed")
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .complete: return "checkmark.circle.fill"
+        case .skipped: return "forward.end.circle.fill"
+        case .partial, .needsReview: return "exclamationmark.circle.fill"
+        case .cancelled: return "xmark.circle.fill"
+        case .failed: return "exclamationmark.triangle.fill"
+        }
+    }
+
+    var accent: NSColor {
+        switch self {
+        case .complete: return .systemGreen
+        case .failed: return .systemRed
+        default: return .systemOrange
+        }
+    }
+}
+
+@MainActor
+private func transferCounts(completed: Int, requested: Int, skipped: Int, unfinished: Int, warnings: Int) -> String {
+    var parts = [L("已完成 \(completed)/\(requested) 项", "Completed \(completed)/\(requested) items")]
+    if skipped > 0 { parts.append(L("跳过 \(skipped) 项", "\(skipped) skipped")) }
+    if unfinished > 0 { parts.append(L("未完成 \(unfinished) 项", "\(unfinished) unfinished")) }
+    if warnings > 0 { parts.append(L("\(warnings) 项警告", "\(warnings) warnings")) }
+    return parts.joined(separator: " · ")
+}
+
+@MainActor
 final class TransferWindowController: NSWindowController {
     static let shared = TransferWindowController()
     // Passive reminders can check this without instantiating the transfer panel.
@@ -18,6 +59,8 @@ final class TransferWindowController: NSWindowController {
         var conflictChoice: FileConflictChoice?
         let hudActivityID = UUID().uuidString
         private var lastHUDUpdateTime: CFAbsoluteTime = 0
+        private var hudDetail = L("等待开始…", "Queued…")
+        private var hudFraction: Double?
 
         init(request: FileTransferRequest) {
             total = request.urls.count
@@ -45,6 +88,7 @@ final class TransferWindowController: NSWindowController {
             detail.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
             detail.textColor = .secondaryLabelColor
             detail.isSelectable = true
+            SettingsUI.configureWrappingLabel(detail)
             meter.translatesAutoresizingMaskIntoConstraints = false
             meter.heightAnchor.constraint(equalToConstant: 6).isActive = true
             meter.isIndeterminate = true
@@ -65,7 +109,7 @@ final class TransferWindowController: NSWindowController {
         }
 
         func update(_ progress: FileTransferProgress) {
-            guard !control.isCancelled else { return }
+            guard !finished, !control.isCancelled else { return }
             let count = L("\(progress.processed)/\(total) 项", "\(progress.processed)/\(total) items")
             let bytes = FileItem.formattedSize(progress.bytes)
             let fraction: Double?
@@ -74,7 +118,7 @@ final class TransferWindowController: NSWindowController {
                 let size = FileItem.formattedSize(total)
                 detail.stringValue = "\(count) · \(progress.currentFile) · \(bytes) / \(size)"
                 meter.isIndeterminate = false
-                let f = Double(progress.bytes) / Double(total)
+                let f = min(1, max(0, Double(progress.bytes) / Double(total)))
                 meter.fraction = f
                 fraction = f
                 hudDetail = "\(Int(round(f * 100)))% · \(bytes)"
@@ -84,33 +128,34 @@ final class TransferWindowController: NSWindowController {
                 fraction = nil
                 hudDetail = count
             }
+            self.hudDetail = hudDetail
+            hudFraction = fraction
             let now = CFAbsoluteTimeGetCurrent()
             if now - lastHUDUpdateTime >= 0.10 {
                 lastHUDUpdateTime = now
-                DynamicIslandHUD.shared.showProgress(
-                    id: hudActivityID,
-                    symbol: "arrow.up.arrow.down.circle.fill",
-                    title: title,
-                    detail: hudDetail,
-                    fraction: fraction,
-                    accentColor: .controlAccentColor
-                )
+                restoreProgressHUD()
             }
         }
 
-        func finish(_ result: Result<FileTransferReport, Error>) {
+        func restoreProgressHUD() {
+            guard !finished else { return }
+            DynamicIslandHUD.shared.showProgress(
+                id: hudActivityID,
+                symbol: "arrow.up.arrow.down.circle.fill",
+                title: title,
+                detail: control.isCancelled ? L("正在取消…", "Cancelling…") : hudDetail,
+                fraction: control.isCancelled ? nil : hudFraction,
+                accentColor: .controlAccentColor
+            )
+        }
+
+        func finish(_ result: Result<FileTransferReport, Error>, outcome: TransferOutcome) {
+            guard !finished else { return }
             finished = true
             cancel.isHidden = true
             meter.isIndeterminate = false
 
-            let isSuccess: Bool
-            if case .success = result {
-                isSuccess = true
-            } else {
-                isSuccess = false
-            }
-
-            if isSuccess && !FinderMotion.shouldReduceMotion {
+            if outcome.kind == .complete && !FinderMotion.shouldReduceMotion {
                 meter.fraction = 1.0
                 meter.wake()
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.55) { [weak self] in
@@ -121,28 +166,26 @@ final class TransferWindowController: NSWindowController {
             }
 
             let report: FileTransferReport
-            var message: [String] = []
+            var message = [
+                outcome.kind.title,
+                transferCounts(completed: outcome.completed, requested: outcome.requested,
+                               skipped: outcome.skipped, unfinished: outcome.unfinished,
+                               warnings: outcome.warningCount)
+            ]
             switch result {
-            case .success(let outcome):
-                report = outcome
+            case .success(let actual): report = actual
             case .failure(let error):
-                let failure = error as? FileTransferFailure
-                report = failure?.report ?? FileTransferReport()
-                if failure?.isCancelled == true {
-                    message.append(L("已取消。完成 \(report.destinations.count)/\(total) 项。", "Cancelled. Completed \(report.destinations.count)/\(total) items."))
-                } else {
-                    message.append(error.localizedDescription)
-                    detail.textColor = .systemRed
+                report = (error as? FileTransferFailure)?.report ?? FileTransferReport()
+                if outcome.termination == .failed { message.append(error.localizedDescription) }
+                else if outcome.termination == .cancelled && outcome.kind != .cancelled {
+                    message.append(L("操作已取消。", "Operation cancelled."))
                 }
             }
-            if message.isEmpty {
-                message.append(L("已完成 \(report.destinations.count)/\(total) 项。", "Completed \(report.destinations.count)/\(total) items."))
-            }
             if !report.skipped.isEmpty {
-                message.append(L("已跳过 \(report.skipped.count) 项。", "Skipped \(report.skipped.count) items."))
-                message.append(report.skipped.map(\.lastPathComponent).joined(separator: " · "))
+                message.append(L("跳过：", "Skipped: ") + report.skipped.map(\.lastPathComponent).joined(separator: " · "))
             }
             message += report.cleanupWarnings
+            detail.textColor = outcome.kind == .complete ? .secondaryLabelColor : outcome.kind.accent
             detail.stringValue = message.joined(separator: "\n")
         }
     }
@@ -151,6 +194,7 @@ final class TransferWindowController: NSWindowController {
     private let empty = NSTextField(labelWithString: L("暂无传输任务", "No transfers"))
     private let auraView = SemanticAuraView()
     private var rows: [Row] = []
+    private var batchOutcome = TransferBatchOutcome()
 
     private init() {
         let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 460, height: 270),
@@ -164,7 +208,7 @@ final class TransferWindowController: NSWindowController {
         super.init(window: panel)
 
         let root = NSView()
-        let scroll = NSScrollView()
+        let scroll = GlassScrollView()
         scroll.translatesAutoresizingMaskIntoConstraints = false
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
@@ -207,6 +251,9 @@ final class TransferWindowController: NSWindowController {
 
     func add(_ row: Row) {
         empty.isHidden = true
+        // New burst; previously retained rows remain inspectable but do not
+        // contaminate the next batch's completion receipt.
+        if !Self.hasActiveTransfers { batchOutcome = TransferBatchOutcome() }
         rows.insert(row, at: 0)
         Self.hasActiveTransfers = rows.contains { !$0.finished }
         list.insertArrangedSubview(row, at: 0)
@@ -220,48 +267,57 @@ final class TransferWindowController: NSWindowController {
     }
 
     func complete(_ row: Row, result: Result<FileTransferReport, Error>) {
-        row.finish(result)
+        guard !row.finished, rows.contains(where: { $0 === row }) else { return }
+        let outcome = TransferOutcome(requested: row.total, result: result)
+        row.finish(result, outcome: outcome)
+        batchOutcome.record(outcome)
         prune()
-        let hasActive = rows.contains { !$0.finished }
+        let activeRows = rows.filter { !$0.finished }
+        let hasActive = !activeRows.isEmpty
         let becameIdle = Self.hasActiveTransfers && !hasActive
         Self.hasActiveTransfers = hasActive
-        if case .failure(let error) = result, (error as? FileTransferFailure)?.isCancelled != true {
-            auraView.setState(.error)
+
+        // A warning/failure remains visible in the transfer window; it never
+        // steals or ends another task's live progress capsule.
+        if outcome.kind == .failed || outcome.warningCount > 0 {
             window?.orderFront(nil)
-            DynamicIslandHUD.shared.finishProgress(
-                id: row.hudActivityID,
-                symbol: "exclamationmark.triangle.fill",
-                title: L("传输失败", "Transfer Failed"),
-                detail: error.localizedDescription,
-                accentColor: .systemRed,
-                duration: 2.6,
-                allTransfersFinished: !hasActive
-            )
-        } else if hasActive {
-            auraView.setState(.running)
-        } else if case .failure = result {
-            auraView.setState(.idle)
-            DynamicIslandHUD.shared.finishProgress(
-                id: row.hudActivityID,
-                symbol: "xmark.circle.fill",
-                title: L("已取消传输", "Transfer Cancelled"),
-                detail: row.title,
-                accentColor: .systemOrange,
-                duration: 1.8,
-                allTransfersFinished: true
-            )
-        } else {
-            auraView.setState(.completed)
-            DynamicIslandHUD.shared.finishProgress(
-                id: row.hudActivityID,
-                symbol: "checkmark.circle.fill",
-                title: L("传输完成", "Transfer Complete"),
-                detail: row.title,
-                accentColor: .systemGreen,
-                duration: 2.0,
-                allTransfersFinished: true
-            )
         }
+        if let next = activeRows.last {
+            auraView.setState(.running)
+            next.restoreProgressHUD()
+            return
+        }
+
+        let kind = batchOutcome.kind
+        if kind == .complete {
+            auraView.setState(.completed)
+        } else if kind == .failed {
+            auraView.setState(.error)
+        } else {
+            // Do not pulse a green completion when all files were skipped,
+            // cancelled, only partially delivered, or need recovery review.
+            auraView.setState(.idle)
+        }
+
+        let summary = transferCounts(completed: batchOutcome.completed, requested: batchOutcome.requested,
+                                     skipped: batchOutcome.skipped, unfinished: batchOutcome.unfinished,
+                                     warnings: batchOutcome.warningCount)
+        let detail: String
+        if batchOutcome.tasks > 1 {
+            var parts = [summary, L("\(batchOutcome.tasks) 个任务", "\(batchOutcome.tasks) transfers")]
+            if batchOutcome.failedTasks > 0 { parts.append(L("\(batchOutcome.failedTasks) 个失败", "\(batchOutcome.failedTasks) failed")) }
+            if batchOutcome.cancelledTasks > 0 { parts.append(L("\(batchOutcome.cancelledTasks) 个取消", "\(batchOutcome.cancelledTasks) cancelled")) }
+            detail = parts.joined(separator: " · ")
+        } else { detail = summary }
+        DynamicIslandHUD.shared.finishProgress(
+            id: row.hudActivityID,
+            symbol: kind.symbol,
+            title: kind.title,
+            detail: detail,
+            accentColor: kind.accent,
+            duration: kind == .complete ? 2.0 : 2.8,
+            allTransfersFinished: true
+        )
         if becameIdle { NotificationCenter.default.post(name: Self.didBecomeIdle, object: self) }
     }
 

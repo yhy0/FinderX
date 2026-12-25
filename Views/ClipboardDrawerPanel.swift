@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import Foundation
 import QuartzCore
 import QuickLookUI
@@ -109,7 +110,7 @@ private final class ClipboardHeaderColorCache {
 
 // MARK: - Horizontal Wheel ScrollView (converts vertical trackpad/mouse wheel to horizontal scroll)
 
-private final class ClipboardHorizontalScrollView: NSScrollView {
+private final class ClipboardHorizontalScrollView: GlassScrollView {
     var onWheelScrollActivity: (() -> Void)?
 
     private var wheelTargetX: CGFloat = 0
@@ -1246,6 +1247,13 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
     private var targetVisible = false
     private var previousApp: NSRunningApplication?
     private weak var previousKeyWindow: NSWindow?
+    private var previousExternalWindow: AXUIElement?
+    private var originalTargetValid = false
+    private var pasteGeneration = 0
+    private var pendingPastePID: pid_t?
+    private var pendingPasteSawTarget = false
+    private var pendingPasteGlobalMonitor: Any?
+    private var pendingPasteLocalMonitor: Any?
     private var hasPromptedAccessibilityForPaste = false
     private var suppressNextHistoryReload = false
     private var outsideClickMonitor: Any?
@@ -1280,6 +1288,9 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
         )
         NSWorkspace.shared.notificationCenter.addObserver(
             self, selector: #selector(activeSpaceDidChange), name: NSWorkspace.activeSpaceDidChangeNotification, object: nil
+        )
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(pasteTargetAppDidActivate(_:)), name: NSWorkspace.didActivateApplicationNotification, object: nil
         )
     }
 
@@ -1401,6 +1412,11 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
     }
 
     @objc private func activeSpaceDidChange() {
+        if targetVisible {
+            originalTargetValid = false
+            updatePasteDestinationLabel()
+        }
+        if pendingPastePID != nil { invalidatePendingPaste(report: true) }
         // 空间切换动画期间延迟一拍重算，使已固定的剪贴板抽屉在全屏与桌面间自动贴底或避让 Dock
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
             self?.relayoutVisibleDrawer()
@@ -1416,6 +1432,7 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
     }
 
     func show() {
+        invalidatePendingPaste()
         backingReleaseTask?.cancel()
         backingReleaseTask = nil
         ensurePanelBuilt()
@@ -1423,10 +1440,16 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
         let wasVisible = panel.isVisible
         if !wasVisible {
             previousApp = NSWorkspace.shared.frontmostApplication
-            if previousApp?.bundleIdentifier == Bundle.main.bundleIdentifier {
-                previousKeyWindow = NSApp.keyWindow === panel ? previousKeyWindow : NSApp.keyWindow
+            originalTargetValid = previousApp != nil
+            previousExternalWindow = nil
+            if previousApp?.processIdentifier == NSRunningApplication.current.processIdentifier {
+                previousKeyWindow = NSApp.keyWindow === panel ? nil : NSApp.keyWindow
             } else {
                 previousKeyWindow = nil
+                if let pid = previousApp?.processIdentifier, AppSettings.shared.clipboardDirectPaste,
+                   PermissionManager.isGranted(.accessibility) {
+                    previousExternalWindow = focusedAXWindow(pid: pid)
+                }
             }
         }
         let screen = preferredScreen()
@@ -1436,6 +1459,7 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
         glassBackdrop?.applyCurrentSettings()
         panel.sharingType = AppSettings.shared.clipboardShowDuringScreenShare ? .readOnly : .none
         targetVisible = true
+        updatePasteDestinationLabel()
         panel.setFrame(layout.frame, display: false)
         contentContainer.setFrameOrigin(.zero)
         panel.alphaValue = 1.0
@@ -1648,6 +1672,8 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
 
         countLabel.font = .monospacedDigitSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .medium)
         countLabel.textColor = .secondaryLabelColor
+        countLabel.lineBreakMode = .byTruncatingTail
+        countLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         searchField.placeholderString = L("搜索标题 / 内容 / OCR… (⌘F)", "Search title / history / OCR… (⌘F)")
         searchField.delegate = self
@@ -1885,8 +1911,7 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
         items = page.items
         hasMoreItems = items.count < totalMatchingCount
         refreshSourceAppPopup(page.sourceApps)
-        let formattedTotal = DisplayFormatters.decimal(totalMatchingCount)
-        countLabel.stringValue = L("共 \(formattedTotal) 条", "\(formattedTotal) items")
+        updatePasteDestinationLabel()
         emptyLabel.isHidden = !items.isEmpty
         if items.isEmpty {
             if !searchQuery.isEmpty {
@@ -2104,55 +2129,185 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
 
     private func paste(_ targets: [ClipboardItem], asPlainText: Bool = false, copyOnly: Bool = false) {
         guard targetVisible, !isReplacingQuery, !targets.isEmpty else { return }
+        invalidatePendingPaste()
         suppressNextHistoryReload = true
         let ok = ClipboardMonitorService.shared.writeToPasteboard(targets, asPlainText: asPlainText)
         suppressNextHistoryReload = false
         guard ok else { return }
-
         let shouldDirectPaste = !copyOnly && AppSettings.shared.clipboardDirectPaste
-        let appToActivate = previousApp
-        let windowToRestore = previousKeyWindow
+        let writtenCount = ClipboardMonitorService.shared.lastSelfWriteChangeCount
+        let targetApp = previousApp
+        let nativeWindow = previousKeyWindow
+        let externalWindow = previousExternalWindow
+        let targetValid = originalTargetValid
+        let generation = pasteGeneration
+        let foreground = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let ownPID = NSRunningApplication.current.processIdentifier
+        let canRestore = targetValid && targetApp != nil &&
+            (foreground == targetApp?.processIdentifier || (foreground == ownPID && NSApp.keyWindow === panel)) &&
+            (targetApp?.processIdentifier != ownPID || NSApp.keyWindow === panel || NSApp.keyWindow === nativeWindow)
 
-        dismiss(immediate: shouldDirectPaste) {
-            guard shouldDirectPaste else { return }
-            if !PermissionManager.isGranted(.accessibility) {
+        dismiss(immediate: shouldDirectPaste) { [weak self, weak nativeWindow] in
+            guard let self, shouldDirectPaste, generation == self.pasteGeneration else { return }
+            guard PermissionManager.isGranted(.accessibility) else {
+                self.reportPasteFallback(writtenCount: writtenCount)
                 if !self.hasPromptedAccessibilityForPaste {
                     self.hasPromptedAccessibilityForPaste = true
                     _ = PermissionManager.requestAccessibilityPrompt()
                 }
                 return
             }
-            self.activateTargetAndPostPaste(app: appToActivate, finderXWindow: windowToRestore)
+            guard canRestore, let targetApp, !targetApp.isTerminated else {
+                self.reportPasteFallback(writtenCount: writtenCount)
+                return
+            }
+            self.beginBoundPaste(app: targetApp, nativeWindow: nativeWindow, externalWindow: externalWindow,
+                                 writtenCount: writtenCount, generation: generation)
         }
     }
 
-    private func activateTargetAndPostPaste(app: NSRunningApplication?, finderXWindow: NSWindow?) {
-        let isSelf = (app == nil) || (app?.bundleIdentifier == Bundle.main.bundleIdentifier)
-        if isSelf {
-            if let win = finderXWindow ?? NSApp.mainWindow {
-                win.makeKeyAndOrderFront(nil)
-            }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) {
-                ClipboardMonitorService.postCommandV()
-            }
+    private func updatePasteDestinationLabel() {
+        let formattedTotal = DisplayFormatters.decimal(totalMatchingCount)
+        let count = L("共 \(formattedTotal) 条", "\(formattedTotal) items")
+        guard AppSettings.shared.clipboardDirectPaste else {
+            countLabel.stringValue = count
+            countLabel.toolTip = nil
             return
         }
-
-        guard let targetApp = app else { return }
-        let targetPID = targetApp.processIdentifier
-        targetApp.activate(options: [.activateIgnoringOtherApps])
-        waitForFrontmostAndPaste(targetPID: targetPID, remainingAttempts: 8)
+        let knownWindow = previousApp?.processIdentifier == NSRunningApplication.current.processIdentifier
+            ? previousKeyWindow != nil : previousExternalWindow != nil
+        guard originalTargetValid, knownWindow, let name = previousApp?.localizedName else {
+            countLabel.stringValue = count + " · " + L("仅复制", "Copy only")
+            countLabel.toolTip = L("未确认原粘贴目标，将仅复制", "Original paste destination not verified; copy only")
+            return
+        }
+        let shortName = String(name.prefix(16)) + (name.count > 16 ? "…" : "")
+        countLabel.stringValue = count + " · → " + shortName
+        countLabel.toolTip = L("自动粘贴目标：\(name)", "Direct paste destination: \(name)")
     }
 
-    private func waitForFrontmostAndPaste(targetPID: pid_t, remainingAttempts: Int) {
-        if NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPID || remainingAttempts <= 0 {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) {
-                ClipboardMonitorService.postCommandV()
-            }
-            return
+    private func focusedAXWindow(pid: pid_t) -> AXUIElement? {
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.08)
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &value) == .success,
+              let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+        return (value as! AXUIElement)
+    }
+
+    @objc private func pasteTargetAppDidActivate(_ notification: Notification) {
+        guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+        let pid = app.processIdentifier
+        let own = NSRunningApplication.current.processIdentifier
+        if targetVisible && pid != previousApp?.processIdentifier && pid != own {
+            originalTargetValid = false
+            updatePasteDestinationLabel()
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) { [weak self] in
-            self?.waitForFrontmostAndPaste(targetPID: targetPID, remainingAttempts: remainingAttempts - 1)
+        if let expected = pendingPastePID {
+            if pid == expected { pendingPasteSawTarget = true }
+            else if pendingPasteSawTarget || pid != own {
+                invalidatePendingPaste(report: true)
+            }
+        }
+    }
+
+    private var pendingWrittenCount: Int?
+    private func invalidatePendingPaste(report: Bool = false) {
+        let oldCount = pendingWrittenCount
+        pasteGeneration &+= 1
+        pendingPastePID = nil
+        pendingWrittenCount = nil
+        pendingPasteSawTarget = false
+        if let monitor = pendingPasteGlobalMonitor { NSEvent.removeMonitor(monitor); pendingPasteGlobalMonitor = nil }
+        if let monitor = pendingPasteLocalMonitor { NSEvent.removeMonitor(monitor); pendingPasteLocalMonitor = nil }
+        if report, let oldCount { reportPasteFallback(writtenCount: oldCount) }
+    }
+
+    private func reportPasteFallback(writtenCount: Int) {
+        let unchanged = NSPasteboard.general.changeCount == writtenCount
+        DynamicIslandHUD.shared.showStatus(symbol: unchanged ? "doc.on.clipboard" : "exclamationmark.circle",
+            title: unchanged ? L("已复制，未自动粘贴", "Copied · not auto-pasted") : L("剪贴板已变化，取消粘贴", "Clipboard changed · paste cancelled"),
+            detail: unchanged ? L("原目标不可确认，请手动粘贴", "Original destination not verified; paste manually") : nil,
+            accentColor: .systemOrange)
+    }
+
+    private func beginBoundPaste(app: NSRunningApplication, nativeWindow: NSWindow?, externalWindow: AXUIElement?,
+                                 writtenCount: Int, generation: Int) {
+        let pid = app.processIdentifier
+        let ownPID = NSRunningApplication.current.processIdentifier
+        let isNative = pid == ownPID
+        let foreground = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        guard generation == pasteGeneration, NSPasteboard.general.changeCount == writtenCount,
+              foreground == pid || foreground == ownPID,
+              isNative ? (nativeWindow?.isVisible == true) : externalWindow != nil else {
+            reportPasteFallback(writtenCount: writtenCount); return
+        }
+        pendingPastePID = pid
+        pendingWrittenCount = writtenCount
+        pendingPasteSawTarget = foreground == pid
+        let eventMask: NSEvent.EventTypeMask = [.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown]
+        pendingPasteGlobalMonitor = NSEvent.addGlobalMonitorForEvents(matching: eventMask) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.pasteGeneration == generation else { return }
+                self.invalidatePendingPaste(report: true)
+            }
+        }
+        pendingPasteLocalMonitor = NSEvent.addLocalMonitorForEvents(matching: eventMask) { [weak self] event in
+            if let self, self.pasteGeneration == generation { self.invalidatePendingPaste(report: true) }
+            return event
+        }
+        if isNative {
+            nativeWindow?.makeKeyAndOrderFront(nil)
+        } else if foreground != pid {
+            // At most once, as part of the original explicit paste. Never reactivate
+            // after waiting or after another user interaction.
+            app.activate(options: [.activateIgnoringOtherApps])
+        }
+        let deadline = CACurrentMediaTime() + 0.24
+        waitForBoundPaste(app: app, nativeWindow: nativeWindow, externalWindow: externalWindow,
+                          writtenCount: writtenCount, generation: generation, deadline: deadline)
+    }
+
+    private func waitForBoundPaste(app: NSRunningApplication, nativeWindow: NSWindow?, externalWindow: AXUIElement?,
+                                   writtenCount: Int, generation: Int, deadline: Double) {
+        guard generation == pasteGeneration else { return }
+        let pid = app.processIdentifier
+        let ownPID = NSRunningApplication.current.processIdentifier
+        let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let isFront = front == pid
+        if isFront { pendingPasteSawTarget = true }
+        let intentMatches = isFront || (!pendingPasteSawTarget && front == ownPID)
+        var windowMatches = false
+        if isFront {
+            if pid == ownPID {
+                windowMatches = nativeWindow != nil && NSApp.keyWindow === nativeWindow && nativeWindow?.isVisible == true
+            } else if let externalWindow, let focused = focusedAXWindow(pid: pid) {
+                windowMatches = CFEqual(externalWindow, focused)
+            }
+        }
+        // AX may block briefly; sample the clipboard, target and time *after* it returns.
+        let decision = ClipboardDirectPastePolicy.decide(generationMatches: generation == pasteGeneration,
+            clipboardMatches: NSPasteboard.general.changeCount == writtenCount,
+            targetExists: !app.isTerminated, intentMatches: intentMatches,
+            isFrontmost: isFront && NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+            windowMatches: windowMatches, timedOut: CACurrentMediaTime() >= deadline)
+        switch decision {
+        case .deliver:
+            invalidatePendingPaste()
+            // No delayed/global key events: send both to this exact process only.
+            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+                  NSPasteboard.general.changeCount == writtenCount, !app.isTerminated,
+                  pid != ownPID || (nativeWindow != nil && NSApp.keyWindow === nativeWindow) else {
+                reportPasteFallback(writtenCount: writtenCount); return
+            }
+            if !ClipboardMonitorService.postCommandV(to: pid) { reportPasteFallback(writtenCount: writtenCount) }
+        case .cancel:
+            invalidatePendingPaste(report: true)
+        case .wait:
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) { [weak self, weak nativeWindow] in
+                self?.waitForBoundPaste(app: app, nativeWindow: nativeWindow, externalWindow: externalWindow,
+                                        writtenCount: writtenCount, generation: generation, deadline: deadline)
+            }
         }
     }
 
@@ -2650,6 +2805,7 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
         glassBackdrop?.applyCurrentSettings()
         panel?.sharingType = AppSettings.shared.clipboardShowDuringScreenShare ? .readOnly : .none
         if targetVisible {
+            updatePasteDestinationLabel()
             collectionView.reloadData()
         }
     }

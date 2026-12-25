@@ -103,7 +103,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
     private let treemapView = SpaceTreemapView()
     private let splitRightContainer = NSView()
     private let tableCard = SpaceRoundedCardView(cornerRadius: LiquidGlassTokens.Radius.card, showsBorder: true)
-    private let tableScroll = NSScrollView()
+    private let tableScroll = GlassScrollView()
     private let tableView = ContextMenuTableView()
     private let tablePathFooterBar = SpacePathFooterBar()
     private var tableCardHostConstraints: [NSLayoutConstraint] = []
@@ -307,7 +307,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
                 v.removeFromSuperview()
                 self.pixelPetStudioView = nil
             }
-            if let v = self.agentHubView, !v.isScanning {
+            if let v = self.agentHubView, v.canReclaim {
                 v.removeFromSuperview()
                 self.agentHubView = nil
             }
@@ -320,6 +320,10 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
                 self.scheduleIdleMemoryReclaim()
             }
         }
+    }
+
+    func prepareForClose() -> Bool {
+        agentHubView?.prepareForClose() ?? true
     }
 
     func stopAllScans() {

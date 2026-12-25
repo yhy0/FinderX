@@ -20,7 +20,7 @@ final class PixelPetStudioView: NSView {
     ])
 
     // Tab 1: Pet
-    private let petScrollView = NSScrollView()
+    private let petScrollView = GlassScrollView()
     private let petDocumentView = FlippedDocumentView()
     private let petStack = NSStackView()
     private let showPetSwitch = NSSwitch()
@@ -35,7 +35,7 @@ final class PixelPetStudioView: NSView {
     private var themeCards: [PixelPetTheme: PetCharacterCardView] = [:]
 
     // Tab 2: Widgets
-    private let widgetsScrollView = NSScrollView()
+    private let widgetsScrollView = GlassScrollView()
     private let widgetsDocumentView = FlippedDocumentView()
     private let widgetsStack = NSStackView()
     private let desktopWidgetsSwitch = NSSwitch()

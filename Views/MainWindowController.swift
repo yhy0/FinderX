@@ -203,6 +203,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         tabHostVC.setWindowPresentationActive(!window.isMiniaturized && window.occlusionState.contains(.visible))
     }
 
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        tabHostVC.prepareForWindowClose()
+    }
+
     func windowWillClose(_ notification: Notification) {
         tabHostVC.persistSession()
         tabHostVC.stopBackgroundTasks()

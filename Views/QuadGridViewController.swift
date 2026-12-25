@@ -450,7 +450,11 @@ final class QuadGridViewController: NSViewController, NSSplitViewDelegate {
         activeMorphShieldView = nil
         isMorphing = false
         morphInitialGeometry.removeAll(keepingCapacity: true)
-        verticalSplit.alphaValue = 1
+        verticalSplit.alphaValue = shouldShowSplitDividers ? 1 : 0
+    }
+
+    private var shouldShowSplitDividers: Bool {
+        focusedPaneIndex == nil && layout.rawValue > 1
     }
 
     private func clearMorphOverlay() {
@@ -471,6 +475,7 @@ final class QuadGridViewController: NSViewController, NSSplitViewDelegate {
         guard !updatingGeometry, !isMorphing else { return }
         updatingGeometry = true
         defer { updatingGeometry = false }
+        verticalSplit.alphaValue = shouldShowSplitDividers ? 1 : 0
         if paneCanvas.frame != verticalSplit.frame { paneCanvas.frame = verticalSplit.frame }
         let target = targetPaneFrames()
         CATransaction.begin()
@@ -653,6 +658,12 @@ final class QuadGridViewController: NSViewController, NSSplitViewDelegate {
         topRowSplit.adjustSubviews()
         bottomRowSplit.adjustSubviews()
         verticalSplit.adjustSubviews()
+        if !isMorphing {
+            verticalSplit.alphaValue = shouldShowSplitDividers ? 1 : 0
+        }
+        topRowSplit.needsDisplay = true
+        bottomRowSplit.needsDisplay = true
+        verticalSplit.needsDisplay = true
         syncFocusZoomStates()
         syncPaneUpdates(deferPause: deferPause)
         updatingGeometry = wasUpdating
@@ -706,7 +717,19 @@ final class QuadGridViewController: NSViewController, NSSplitViewDelegate {
         }
     }
 
-    // MARK: - NSSplitViewDelegate (50% Magnetic Snap + Tactile Haptic)
+    // MARK: - NSSplitViewDelegate (Divider Visibility + 50% Magnetic Snap + Tactile Haptic)
+
+    func splitView(_ splitView: NSSplitView, shouldHideDividerAt dividerIndex: Int) -> Bool {
+        guard focusedPaneIndex == nil else { return true }
+        return splitView.arrangedSubviews.filter { !$0.isHidden }.count < 2
+    }
+
+    func splitView(_ splitView: NSSplitView, effectiveRect proposedEffectiveRect: NSRect, forDrawnRect drawnRect: NSRect, ofDividerAt dividerIndex: Int) -> NSRect {
+        if self.splitView(splitView, shouldHideDividerAt: dividerIndex) {
+            return .zero
+        }
+        return proposedEffectiveRect
+    }
 
     func splitView(_ splitView: NSSplitView, constrainMinCoordinate proposedMinimumPosition: CGFloat, ofSubviewAt dividerIndex: Int) -> CGFloat {
         let total = splitView.isVertical ? splitView.bounds.width : splitView.bounds.height

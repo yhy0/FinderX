@@ -1,5 +1,6 @@
 import AppKit
 import CryptoKit
+import Darwin
 import Foundation
 
 enum ShelfCaptureKind {
@@ -28,6 +29,7 @@ final class ShelfAutoCaptureService {
     static let shared = ShelfAutoCaptureService()
 
     private var isStarted = false
+    private var captureGeneration = 0
 
     // Screenshot directory watcher
     private var watchedDirectoryURL: URL?
@@ -78,12 +80,14 @@ final class ShelfAutoCaptureService {
 
     func stop() {
         isStarted = false
+        captureGeneration &+= 1
         stopScreenshotWatcher()
         stopPasteboardWatcher()
     }
 
     @objc private func settingsDidChange(_ note: Notification) {
         guard isStarted, note.affectsSettings(.fileShelfAutoCaptureScreenshots, .fileShelfAutoCaptureCopiedFiles) else { return }
+        captureGeneration &+= 1
         syncWatchers()
     }
 
@@ -107,11 +111,20 @@ final class ShelfAutoCaptureService {
 
     // MARK: - Durable Storage for Clipboard Screenshots
 
-    private static var capturesDirectoryURL: URL {
+    private static var capturesStorageLocation: URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
-        let dir = base.appendingPathComponent("FinderX/ShelfCaptures", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return base.appendingPathComponent("FinderX/ShelfCaptures", isDirectory: true).standardizedFileURL
+    }
+
+    static func isManagedCapture(_ url: URL) -> Bool {
+        url.standardizedFileURL.deletingLastPathComponent().path == capturesStorageLocation.path
+            && ShelfCaptureOwnership.isManagedName(url.lastPathComponent)
+    }
+
+    private static var capturesDirectoryURL: URL {
+        let dir = capturesStorageLocation
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         return dir
     }
 
@@ -122,17 +135,29 @@ final class ShelfAutoCaptureService {
     }()
 
     private func pruneStaleCapturedScreenshots() {
-        let activePaths = Set(FileShelfService.shared.items.map(\.path))
         let dir = Self.capturesDirectoryURL
-        watcherQueue.async {
-            guard let urls = try? FileManager.default.contentsOfDirectory(
-                at: dir, includingPropertiesForKeys: [.contentModificationDateKey], options: [.skipsHiddenFiles]
-            ) else { return }
+        watcherQueue.async { [weak self] in
+            let keys: Set<URLResourceKey> = [.contentModificationDateKey, .isRegularFileKey, .isSymbolicLinkKey]
+            guard let urls = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles]) else { return }
             let cutoff = Date().addingTimeInterval(-24 * 3600)
-            for url in urls {
-                if activePaths.contains(url.standardizedFileURL.path) { continue }
-                let mod = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-                if mod < cutoff {
+            let candidates = urls.compactMap { url -> (URL, FileIdentity)? in
+                guard ShelfCaptureOwnership.isManagedName(url.lastPathComponent),
+                      let info = try? url.resourceValues(forKeys: keys),
+                      info.isRegularFile == true, info.isSymbolicLink != true,
+                      let mod = info.contentModificationDate, mod < cutoff,
+                      let identity = try? FileIdentity(url) else { return nil }
+                return (url, identity)
+            }
+            Task { @MainActor [weak self] in
+                guard let self, self.isStarted else { return }
+                let activePaths = Set(FileShelfService.shared.items.map(\.path))
+                for (url, identity) in candidates where !activePaths.contains(url.standardizedFileURL.path) {
+                    // Never prune arbitrary user files or directories, or follow directory links.
+                    guard dir.resolvingSymlinksInPath() == dir.standardizedFileURL,
+                          let info = try? url.resourceValues(forKeys: keys),
+                          info.isRegularFile == true, info.isSymbolicLink != true,
+                          let mod = info.contentModificationDate, mod < cutoff,
+                          (try? FileIdentity(url)) == identity else { continue }
                     try? FileManager.default.removeItem(at: url)
                 }
             }
@@ -224,6 +249,7 @@ final class ShelfAutoCaptureService {
 
     private func scheduleScreenshotDelivery(for url: URL) {
         let path = url.path
+        let generation = captureGeneration
         pendingScreenshotWork[path]?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
@@ -235,7 +261,7 @@ final class ShelfAutoCaptureService {
                     ? (try? Data(contentsOf: url)).map { Self.sha256Hex($0) }
                     : nil
                 Task { @MainActor [weak self] in
-                    guard let self else { return }
+                    guard let self, self.isStarted, self.captureGeneration == generation, AppSettings.shared.fileShelfAutoCaptureScreenshots else { return }
                     self.pendingScreenshotWork.removeValue(forKey: path)
                     guard self.shouldCapture(paths: [path], contentHash: contentHash) else { return }
                     ShelfCaptureOverlayController.shared.present(urls: [url], kind: .screenshot)
@@ -323,6 +349,8 @@ final class ShelfAutoCaptureService {
 
     private func capturePasteboardScreenshotAsync(pngData: Data?, tiffData: Data?, fallbackFileURL: URL?) {
         let capturesDir = Self.capturesDirectoryURL
+        let generation = captureGeneration
+        guard capturesDir.resolvingSymlinksInPath() == capturesDir.standardizedFileURL else { return }
         let timestamp = Self.filenameDateFormatter.string(from: Date())
         watcherQueue.async { [weak self] in
             var finalPNG: Data?
@@ -347,18 +375,33 @@ final class ShelfAutoCaptureService {
             let hash = Self.sha256Hex(data)
 
             // 将剪贴板截图持久化为标准 PNG 文件，避免 /tmp 临时目录清理导致暂存架条目失效
-            let stem = "Screenshot_\(timestamp)"
+            let stem = "Screenshot_\(timestamp)_\(UUID().uuidString)"
             let destURL = capturesDir.appendingPathComponent("\(stem).png").standardizedFileURL
+            // Stage privately, then publish exclusively (never overwrite another file).
+            let staging = capturesDir.appendingPathComponent(".capture-\(UUID().uuidString)")
+            let fd = open(staging.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+            guard fd >= 0 else { return }
+            var status = stat()
+            guard fstat(fd, &status) == 0 else { close(fd); return }
+            let identity = FileIdentity(status)
+            defer {
+                if (try? FileIdentity(staging)) == identity { try? FileManager.default.removeItem(at: staging) }
+            }
+            let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
             do {
-                try data.write(to: destURL, options: .atomic)
+                try handle.write(contentsOf: data)
+                try handle.close()
+                guard (try? FileIdentity(staging)) == identity,
+                      capturesDir.resolvingSymlinksInPath() == capturesDir.standardizedFileURL else { return }
+                try renameExclusive(staging, to: destURL)
             } catch {
+                try? handle.close()
                 return
             }
 
             Task { @MainActor [weak self] in
-                guard let self else { return }
-                guard self.shouldCapture(paths: [destURL.path], contentHash: hash) else {
-                    try? FileManager.default.removeItem(at: destURL)
+                guard let self, self.isStarted, self.captureGeneration == generation, AppSettings.shared.fileShelfAutoCaptureScreenshots, self.shouldCapture(paths: [destURL.path], contentHash: hash) else {
+                    if (try? FileIdentity(destURL)) == identity { try? FileManager.default.removeItem(at: destURL) }
                     return
                 }
                 ShelfCaptureOverlayController.shared.present(urls: [destURL], kind: .screenshot)

@@ -596,19 +596,18 @@ final class ClipboardMonitorService {
         return ok
     }
 
-    static func postCommandV() {
+    static func postCommandV(to pid: pid_t) -> Bool {
         let source = CGEventSource(stateID: .privateState) ?? CGEventSource(stateID: .hidSystemState)
         source?.localEventsSuppressionInterval = 0.0
         guard let down = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: true),
               let up = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: false) else {
-            return
+            return false
         }
         down.flags = .maskCommand
         up.flags = .maskCommand
-        down.post(tap: .cghidEventTap)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.012) {
-            up.post(tap: .cghidEventTap)
-        }
+        down.postToPid(pid)
+        up.postToPid(pid)
+        return true
     }
 
     // MARK: - Subtle Tactile Clipboard Sound Effects

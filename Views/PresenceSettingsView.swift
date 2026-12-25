@@ -4,7 +4,7 @@ import Foundation
 /// FinderX Presence（设备临场感知 V1）面板，挂载于主界面「Finder X → 临场感知」标签页内。
 @MainActor
 final class PresenceSettingsView: NSView {
-    private let scrollView = NSScrollView()
+    private let scrollView = GlassScrollView()
     private let documentView = FlippedDocumentView()
     private let stack = NSStackView()
     private let embedded: Bool
@@ -66,17 +66,9 @@ final class PresenceSettingsView: NSView {
     private let wakeOnApproachSwitch = NSSwitch()
     private let pauseMediaSwitch = NSSwitch()
 
-    // Thresholds & Timings
+    // Only meaningful product choices; radio tuning is algorithm-owned.
     private let matchModePopup = NSPopUpButton()
-    private let nearSlider = NSSlider(value: -62, minValue: -80, maxValue: -40, target: nil, action: nil)
-    private let nearValueLabel = NSTextField(labelWithString: "-62 dBm")
-    private let awaySlider = NSSlider(value: -78, minValue: -95, maxValue: -55, target: nil, action: nil)
-    private let awayValueLabel = NSTextField(labelWithString: "-78 dBm")
-    private let awayDelayPopup = NSPopUpButton()
-    private let timeoutPopup = NSPopUpButton()
-
-    private static let awayDelayOptions: [Int] = [3, 6, 10, 15]
-    private static let timeoutOptions: [Int] = [10, 15, 30, 45]
+    private let protectionPopup = NSPopUpButton()
 
     override var isHidden: Bool {
         didSet {
@@ -276,60 +268,43 @@ final class PresenceSettingsView: NSView {
         pauseMediaSwitch.target = self
         pauseMediaSwitch.action = #selector(pauseMediaChanged)
 
-        // 4. Thresholds & timing
+        // 4. Device rule and one departure-protection duration
         for mode in PresenceDeviceMatchMode.allCases {
             matchModePopup.addItem(withTitle: mode.title)
         }
         matchModePopup.target = self
         matchModePopup.action = #selector(matchModeChanged)
 
-        nearSlider.isContinuous = true
-        nearSlider.target = self
-        nearSlider.action = #selector(nearSliderChanged)
-        nearSlider.widthAnchor.constraint(equalToConstant: 150).isActive = true
-        nearValueLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
-        nearValueLabel.textColor = .secondaryLabelColor
-        nearValueLabel.alignment = .right
-        nearValueLabel.widthAnchor.constraint(equalToConstant: 58).isActive = true
-        let nearControl = NSStackView(views: [nearSlider, nearValueLabel])
-        nearControl.orientation = .horizontal
-        nearControl.alignment = .centerY
-        nearControl.spacing = 8
-
-        awaySlider.isContinuous = true
-        awaySlider.target = self
-        awaySlider.action = #selector(awaySliderChanged)
-        awaySlider.widthAnchor.constraint(equalToConstant: 150).isActive = true
-        awayValueLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
-        awayValueLabel.textColor = .secondaryLabelColor
-        awayValueLabel.alignment = .right
-        awayValueLabel.widthAnchor.constraint(equalToConstant: 58).isActive = true
-        let awayControl = NSStackView(views: [awaySlider, awayValueLabel])
-        awayControl.orientation = .horizontal
-        awayControl.alignment = .centerY
-        awayControl.spacing = 8
-
-        for sec in Self.awayDelayOptions {
-            awayDelayPopup.addItem(withTitle: L("\(sec) 秒", "\(sec)s"))
-            awayDelayPopup.lastItem?.tag = sec
+        for seconds in AppSettings.availablePresenceDepartureProtectionSeconds {
+            let title: String
+            switch seconds {
+            case PresenceDepartureProtection.recommendedSeconds: title = L("\(seconds) 秒（推荐）", "\(seconds)s (Recommended)")
+            default: title = L("\(seconds) 秒", "\(seconds)s")
+            }
+            protectionPopup.addItem(withTitle: title)
+            protectionPopup.lastItem?.tag = seconds
         }
-        awayDelayPopup.target = self
-        awayDelayPopup.action = #selector(awayDelayChanged)
-
-        for sec in Self.timeoutOptions {
-            timeoutPopup.addItem(withTitle: L("\(sec) 秒", "\(sec)s"))
-            timeoutPopup.lastItem?.tag = sec
-        }
-        timeoutPopup.target = self
-        timeoutPopup.action = #selector(timeoutChanged)
+        protectionPopup.target = self
+        protectionPopup.action = #selector(protectionChanged)
 
         let card = SettingsUI.makeCard(rows: [
             masterGroup,
             devicesGroup,
             SettingsUI.makeRow(
+                title: L("多设备判定", "Multi-Device Rule"),
+                subtitle: L("推荐任一可信设备在附近即视为在场；全部设备模式更严格。", "Recommended: any trusted device nearby. All Devices is stricter."),
+                control: matchModePopup
+            ),
+            SettingsUI.makeRow(
                 title: L("离开自动锁屏", "Auto-Lock on Walk-Away"),
-                subtitle: L("可信设备持续超出离开阈值或信号丢失后立即锁屏（无需辅助功能权限）", "Immediately locks macOS after trusted devices stay beyond the away threshold or lose signal (no Accessibility needed)"),
+                subtitle: L("确认离开且 Mac 闲置后才锁屏；本机操作会取消本次锁屏。", "Locks only after confirmed departure and Mac inactivity. Input cancels that lock episode."),
                 control: lockOnAwaySwitch
+            ),
+            SettingsUI.makeRow(
+                title: L("离开保护时间", "Departure Protection"),
+                subtitle: L("明确离开且 Mac 保持闲置时，等待此时间再锁屏。信号冲突或失联时自动延长保护。", "Wait this long after confirmed departure with no recent Mac activity. Protection extends for conflicting or lost signals."),
+                control: protectionPopup,
+                searchAliases: L("离开延迟 无信号超时 自动锁屏等待 RSSI 阈值", "away delay signal loss timeout auto lock RSSI threshold")
             ),
             SettingsUI.makeRow(
                 title: L("手动锁屏保护", "Manual Lock Guard"),
@@ -347,41 +322,8 @@ final class PresenceSettingsView: NSView {
                 control: pauseMediaSwitch
             )
         ])
-        let advancedCard = SettingsUI.makeCard(rows: [
-            SettingsUI.makeRow(
-                title: L("多设备判定策略", "Multi-Device Rule"),
-                subtitle: L("绑定多台可信设备时的在场判定条件", "Determines presence when multiple trusted devices are bound"),
-                control: matchModePopup
-            ),
-            SettingsUI.makeRow(
-                title: L("靠近阈值（施密特上限）", "Near Threshold (Upper Hysteresis)"),
-                subtitle: L("滤波后 RSSI 高于此值并稳定约 1.2 秒判定为在场（数值越大表示需靠得越近）", "Filtered RSSI above this level for ~1.2s marks you as Present (higher = closer)"),
-                control: nearControl, searchAliases: "RSSI near threshold 靠近阈值"
-            ),
-            SettingsUI.makeRow(
-                title: L("离开阈值（施密特下限）", "Away Threshold (Lower Hysteresis)"),
-                subtitle: L("自动保持与靠近阈值至少 6 dB 回差，避免临界位置反复抖动", "Automatically maintains at least a 6 dB deadband below Near to prevent oscillation"),
-                control: awayControl, searchAliases: "RSSI away threshold 离开阈值"
-            ),
-            SettingsUI.makeRow(
-                title: L("离开确认延迟", "Away Confirmation Delay"),
-                subtitle: L("信号持续低于离开阈值多久后触发离开事件", "How long signal must remain below Away threshold before locking"),
-                control: awayDelayPopup
-            ),
-            SettingsUI.makeRow(
-                title: L("无信号超时", "Signal Loss Timeout"),
-                subtitle: L("完全收不到蓝牙广播多久后判定为已离开", "Marks device Away if no BLE advertisements arrive within this window"),
-                control: timeoutPopup
-            )
-        ])
         stack.addArrangedSubview(card)
         card.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-        let advanced = SettingsDisclosureView(
-            title: L("高级感知参数", "Advanced Presence Tuning"),
-            content: advancedCard, expanded: !embedded
-        )
-        stack.addArrangedSubview(advanced)
-        advanced.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
     }
 
     // MARK: - Sync
@@ -398,24 +340,8 @@ final class PresenceSettingsView: NSView {
             matchModePopup.selectItem(at: idx)
         }
 
-        nearSlider.integerValue = s.presenceNearThresholdDBm
-        nearValueLabel.stringValue = "\(s.presenceNearThresholdDBm) dBm"
-
-        let effectiveAway = min(s.presenceAwayThresholdDBm, s.presenceNearThresholdDBm - 6)
-        awaySlider.integerValue = effectiveAway
-        awayValueLabel.stringValue = "\(effectiveAway) dBm"
-
-        if let delayIdx = Self.awayDelayOptions.firstIndex(of: Int(round(s.presenceAwayConfirmSeconds))) {
-            awayDelayPopup.selectItem(at: delayIdx)
-        } else {
-            awayDelayPopup.selectItem(at: 1)
-        }
-
-        if let timeoutIdx = Self.timeoutOptions.firstIndex(of: Int(round(s.presenceSignalLossTimeoutSeconds))) {
-            timeoutPopup.selectItem(at: timeoutIdx)
-        } else {
-            timeoutPopup.selectItem(at: 1)
-        }
+        protectionPopup.selectItem(withTag: Int(s.presenceDepartureProtectionSeconds))
+        protectionPopup.isEnabled = s.presenceLockOnAwayEnabled
 
         refreshLiveState()
     }
@@ -441,7 +367,12 @@ final class PresenceSettingsView: NSView {
             statusLabel.textColor = .secondaryLabelColor
         } else {
             let guardTag = snap.isManualLockGuarded ? L(" · 手动锁屏保护中", " · Manual Lock Guard") : ""
-            let eventTag = snap.lastEventSummary.map { " · \($0)" } ?? ""
+            let eventTag: String
+            if snap.lockStatus != .present && snap.lockStatus != .disabled {
+                eventTag = " · \(snap.lockStatus.title)"
+            } else {
+                eventTag = snap.lastEventSummary.map { " · \($0)" } ?? ""
+            }
             statusLabel.stringValue = "\(snap.overallState.title)\(guardTag)\(eventTag)"
             switch snap.overallState {
             case .near: statusLabel.textColor = .systemGreen
@@ -521,10 +452,15 @@ final class PresenceSettingsView: NSView {
             case .unknown: item.icon.contentTintColor = .secondaryLabelColor
             }
             let rssiText: String
-            if let smoothed = t?.smoothedRSSI {
-                rssiText = "\(Int(round(smoothed))) dBm · \((t?.state ?? .unknown).title)"
-            } else if t?.isTimedOut == true { rssiText = L("无信号 · 已离开", "No Signal · Away") }
-            else { rssiText = snap.isEnabled ? L("等待信号…", "Waiting…") : L("已暂停", "Paused") }
+            if let t, t.evidence == .signalGap || t.evidence == .lossConfirmed {
+                let age = Int(t.ageSeconds ?? 0)
+                rssiText = t.evidence == .lossConfirmed
+                    ? L("长时间无信号 · \(age)s", "Long signal loss · \(age)s")
+                    : L("信号暂失 · \(age)s · 待确认", "Signal gap · \(age)s · Uncertain")
+            } else if let t, let smoothed = t.smoothedRSSI {
+                let phase = t.evidence == .weakPending ? L("弱信号确认中", "Confirming weak signal") : t.state.title
+                rssiText = "\(Int(round(smoothed))) dBm · \(phase)"
+            } else { rssiText = snap.isEnabled ? L("等待信号…", "Waiting…") : L("已暂停", "Paused") }
             let trustedName = PresenceDiscoveryIdentity.readableName(device.name) ?? L("原绑定 · 名称未核实", "Existing binding · name unverified")
             if item.name.stringValue != trustedName { item.name.stringValue = trustedName }
             item.name.toolTip = trustedName
@@ -670,32 +606,9 @@ final class PresenceSettingsView: NSView {
         AppSettings.shared.presenceMatchMode = PresenceDeviceMatchMode.allCases[idx]
     }
 
-    @objc private func nearSliderChanged() {
-        let val = nearSlider.integerValue
-        nearValueLabel.stringValue = "\(val) dBm"
-        let clampedAway = min(AppSettings.shared.presenceAwayThresholdDBm, val - 6)
-        awaySlider.integerValue = clampedAway
-        awayValueLabel.stringValue = "\(clampedAway) dBm"
-        AppSettings.shared.setPresenceThresholds(near: val, away: clampedAway)
-    }
-
-    @objc private func awaySliderChanged() {
-        let maxAllowed = AppSettings.shared.presenceNearThresholdDBm - 6
-        let val = min(awaySlider.integerValue, maxAllowed)
-        awaySlider.integerValue = val
-        awayValueLabel.stringValue = "\(val) dBm"
-        AppSettings.shared.setPresenceThresholds(near: AppSettings.shared.presenceNearThresholdDBm, away: val)
-    }
-
-    @objc private func awayDelayChanged() {
-        let idx = awayDelayPopup.indexOfSelectedItem
-        guard Self.awayDelayOptions.indices.contains(idx) else { return }
-        AppSettings.shared.presenceAwayConfirmSeconds = TimeInterval(Self.awayDelayOptions[idx])
-    }
-
-    @objc private func timeoutChanged() {
-        let idx = timeoutPopup.indexOfSelectedItem
-        guard Self.timeoutOptions.indices.contains(idx) else { return }
-        AppSettings.shared.presenceSignalLossTimeoutSeconds = TimeInterval(Self.timeoutOptions[idx])
+    @objc private func protectionChanged() {
+        guard let seconds = protectionPopup.selectedItem?.tag,
+              AppSettings.availablePresenceDepartureProtectionSeconds.contains(seconds) else { return }
+        AppSettings.shared.presenceDepartureProtectionSeconds = TimeInterval(seconds)
     }
 }

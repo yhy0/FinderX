@@ -101,6 +101,23 @@ final class ShelfCaptureOverlayController: NSObject {
         )
     }
 
+    /// Direct native drops use a short local contact merge. Remote captures and explicit
+    /// send-to-shelf actions continue using the signature airborne arc.
+    @discardableResult
+    func acceptDirectDrop(urls: [URL], from origin: NSPoint) -> Bool {
+        let urls = stage(urls: urls)
+        guard !urls.isEmpty else { return false }
+        FileShelfController.shared.show()
+        guard !FinderMotion.shouldReduceMotion,
+              let screen = NSScreen.screens.first(where: { $0.frame.contains(origin) }) else {
+            FileShelfController.shared.pulseForIncomingItem(from: origin)
+            return true
+        }
+        launchLiquidDroplet(primaryURL: urls[0], count: urls.count, from: origin,
+                            to: FileShelfController.shared.shelfTargetScreenPoint(), on: screen, directDrop: true)
+        return true
+    }
+
     /// 从指定屏幕坐标发射液态水滴飞入暂存架（供文件列表/悬浮批量操作岛统一空间连续性使用）。
     @discardableResult
     func flyToShelf(urls: [URL], from originScreenPoint: NSPoint) -> Bool {
@@ -206,7 +223,8 @@ final class ShelfCaptureOverlayController: NSObject {
         count: Int,
         from startScreen: NSPoint,
         to endScreen: NSPoint,
-        on screen: NSScreen
+        on screen: NSScreen,
+        directDrop: Bool = false
     ) {
         guard let plannedFrame = FileShelfController.shared.shelfMergeFrame(predicted: true),
               let plannedContact = ShelfLiquidMergeGeometry.contact(shelf: plannedFrame, display: screen.frame, origin: startScreen) else {
@@ -228,7 +246,7 @@ final class ShelfCaptureOverlayController: NSObject {
         }
         // A direct drop already inside the shelf begins at the nearest usable rim; it should
         // not perform a long loop out and back from the accepted row.
-        let visualOrigin = plannedFrame.contains(startScreen)
+        let visualOrigin = directDrop || plannedFrame.contains(startScreen)
             ? plannedContact.point(outward: plannedContact.radius * 1.72) : startScreen
         let start = local(visualOrigin)
 
@@ -346,7 +364,7 @@ final class ShelfCaptureOverlayController: NSObject {
         hostLayer.insertSublayer(bridge, below: droplet)
 
         let horizontalOrVerticalDistance = hypot(visualOrigin.x - plannedContact.anchor.x, visualOrigin.y - plannedContact.anchor.y)
-        let flightDuration: CFTimeInterval = horizontalOrVerticalDistance < 140 ? 0.18 : 0.34
+        let flightDuration: CFTimeInterval = directDrop ? 0.09 : (horizontalOrVerticalDistance < 140 ? 0.18 : 0.34)
         let contactDuration: CFTimeInterval = 0.27
         let started = CACurrentMediaTime()
         var preferredEdge = plannedContact.edge
@@ -420,7 +438,7 @@ final class ShelfCaptureOverlayController: NSObject {
                 // radius matches the opening shape's belly for a seamless handoff.
                 let t = 1 - pow(1 - raw, 2.4)
                 let distance = hypot(end.x - start.x, end.y - start.y)
-                let lift = min(110, max(4, distance * 0.22))
+                let lift = directDrop ? 0 : min(110, max(4, distance * 0.22))
                 let control = CGPoint(x: (start.x + end.x) * 0.5, y: max(start.y, end.y) + lift)
                 let u = 1 - t
                 droplet.position = CGPoint(x: u * u * start.x + 2 * u * t * control.x + t * t * end.x,

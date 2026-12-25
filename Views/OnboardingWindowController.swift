@@ -35,7 +35,11 @@ final class OnboardingWindowController: NSWindowController, NSWindowDelegate {
         window.delegate = self
         setupUI()
         syncState()
+        NotificationCenter.default.addObserver(self, selector: #selector(syncRevealRoutingStatus),
+                                               name: SelectiveRevealRouting.statusDidChange, object: nil)
     }
+
+    deinit { NotificationCenter.default.removeObserver(self) }
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
@@ -153,8 +157,8 @@ final class OnboardingWindowController: NSWindowController, NSWindowDelegate {
 
         let takeoverCard = makeCard(rows: [
             makeSwitchRow(
-                title: L("让 Finder X 处理「在访达中显示」", "Use Finder X for Show in Finder"),
-                subtitle: L("部分已运行的 App 需重启", "Some running apps may need a restart"),
+                title: L("自动兼容「在访达中显示」", "Compatible Show in Finder Routing"),
+                subtitle: L("非沙盒应用单独配置，沙盒与未知应用保留原生。部分应用需重启。", "Configure compatible apps individually; sandboxed and unknown apps stay native. Some apps need a restart."),
                 toggle: defaultViewerSwitch
             ),
             defaultViewerStatusLabel
@@ -211,10 +215,15 @@ final class OnboardingWindowController: NSWindowController, NSWindowDelegate {
             ? L("完全磁盘访问权限（已授权）", "Full Disk Access (Granted)")
             : L("完全磁盘访问权限（未授权）", "Full Disk Access (Not Granted)")
 
+        singlePaneSwitch.state = AppSettings.shared.openExternalPathsInSinglePane ? .on : .off
+        syncRevealRoutingStatus()
+    }
+
+    @objc private func syncRevealRoutingStatus() {
         let viewerStatus = DefaultFileViewer.shared.status
         defaultViewerSwitch.state = viewerStatus.isRevealEnabled ? .on : .off
         defaultViewerStatusLabel.stringValue = viewerStatus.description
-        singlePaneSwitch.state = AppSettings.shared.openExternalPathsInSinglePane ? .on : .off
+        defaultViewerStatusLabel.textColor = viewerStatus.needsRevealRecovery ? .systemOrange : .secondaryLabelColor
     }
 
     @objc private func openFDASettings() {
@@ -223,9 +232,17 @@ final class OnboardingWindowController: NSWindowController, NSWindowDelegate {
 
     @objc private func defaultViewerToggled() {
         guard !updatingDefaultViewer else { return }
+        let enabled = defaultViewerSwitch.state == .on
+        if enabled {
+            let confirmation = NSAlert()
+            confirmation.messageText = L("开启自动兼容定位？", "Enable compatible reveal routing?")
+            confirmation.informativeText = L("只配置已识别的非沙盒应用且不覆盖其已有偏好；部分应用下次启动生效，关闭时撤销。", "Only identified non-sandboxed apps without an existing preference are configured. Some apps need a restart; turning off restores our changes.")
+            confirmation.addButton(withTitle: L("保留原生访达", "Keep Native Finder"))
+            confirmation.addButton(withTitle: L("开启兼容定位", "Enable Routing"))
+            guard confirmation.runModal() == .alertSecondButtonReturn else { syncState(); return }
+        }
         updatingDefaultViewer = true
         defaultViewerSwitch.isEnabled = false
-        let enabled = defaultViewerSwitch.state == .on
         Task {
             defer {
                 updatingDefaultViewer = false

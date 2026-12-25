@@ -1,6 +1,58 @@
 import AppKit
 import Foundation
 
+/// Target-level cleanup outcome. Byte totals are estimates of processed allocation,
+/// never a claim of physical disk space reclaimed (especially for Trash moves).
+struct JunkCleanupPresentationResult {
+    let total: Int
+    let completed: Int
+    let partial: Int
+    let skipped: Int
+    let failed: Int
+    let interrupted: Int
+    let noChange: Int
+    let verificationLimited: Int
+    let attempted: Int
+    let cancelled: Bool
+    let trashedBytes: Int64
+    let removedBytes: Int64
+    let cliCompleted: Int
+    let beforeAvailable: Int64?
+    let afterAvailable: Int64?
+
+    var allSucceeded: Bool {
+        !cancelled && total > 0 && completed == total && partial == 0 && skipped == 0 && failed == 0 && interrupted == 0 && noChange == 0 && verificationLimited == 0
+    }
+    var observedDelta: Int64? {
+        guard let beforeAvailable, let afterAvailable else { return nil }
+        return afterAvailable - beforeAvailable
+    }
+    var unattempted: Int { max(0, total - attempted) }
+    var countsText: String {
+        L("完成 \(completed) · 部分 \(partial) · 跳过 \(skipped) · 失败 \(failed) · 中断 \(interrupted) · 无变化 \(noChange) · 未处理 \(unattempted)",
+          "Completed \(completed) · Partial \(partial) · Skipped \(skipped) · Failed \(failed) · Interrupted \(interrupted) · No change \(noChange) · Not attempted \(unattempted)")
+    }
+    var bytesText: String {
+        L("移入废纸篓约 \(FileItem.formattedSize(trashedBytes)) · 永久移除约 \(FileItem.formattedSize(removedBytes)) · CLI 完成 \(cliCompleted) 项（容量未知）",
+          "Trashed ~\(FileItem.formattedSize(trashedBytes)) · Permanently removed ~\(FileItem.formattedSize(removedBytes)) · CLI completed \(cliCompleted) (bytes unknown)")
+    }
+    var capacityText: String {
+        guard let beforeAvailable, let afterAvailable, let delta = observedDelta else { return L("实际可用容量：无法完整测量", "Observed available capacity: incomplete measurement") }
+        let sign = delta < 0 ? "−" : "+"
+        return L("主目录卷可用：\(FileItem.formattedSize(beforeAvailable)) → \(FileItem.formattedSize(afterAvailable))（\(sign)\(FileItem.formattedSize(abs(delta)))，变化不一定来自清理）",
+                 "Home volume available: \(FileItem.formattedSize(beforeAvailable)) → \(FileItem.formattedSize(afterAvailable)) (\(sign)\(FileItem.formattedSize(abs(delta))); change not necessarily caused by cleanup)")
+    }
+    var title: String {
+        if cancelled { return L("已取消清理", "Cleanup cancelled") }
+        if allSucceeded { return L("所选操作已完成", "Selected operations completed") }
+        return L("清理结束，结果需核对", "Cleanup ended; review results")
+    }
+    var summary: String {
+        title + "\n" + countsText + "\n" + bytesText + "\n" + capacityText
+            + (verificationLimited > 0 ? "\n" + L("共享模型清理 \(verificationLimited) 项，无法确认所有共享块均已移除。", "Shared-model operations \(verificationLimited): not all shared blob removals can be verified.") : "")
+    }
+}
+
 // MARK: - Cleanup History Line/Area Chart (Native AppKit)
 
 
@@ -86,7 +138,7 @@ private final class JunkCleanupTrendChartView: NSView {
             gridColor.setStroke()
             dashed.stroke()
 
-            let placeholder = L("完成首次清理后，将在这里自动绘制每次释放空间的趋势折线图", "Your cleanup trend chart will appear here after your first cleanup")
+            let placeholder = L("完成首次清理后，将在这里自动绘制每次处理量的趋势折线图", "Your cleanup trend chart will appear here after your first cleanup")
             let phAttrs: [NSAttributedString.Key: Any] = [
                 .font: NSFont.systemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .regular),
                 .foregroundColor: NSColor.tertiaryLabelColor
@@ -674,7 +726,7 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
     // Cleanup Action Bar (positioned directly under the KPI strip)
     private let actionBar = SpaceRoundedCardView(cornerRadius: LiquidGlassTokens.Radius.card, showsBorder: true, castsShadow: true)
     private let scanSpinner = NSProgressIndicator()
-    private let dockPrefixLabel = NSTextField(labelWithString: L("已选择释放", "Selected to free"))
+    private let dockPrefixLabel = NSTextField(labelWithString: L("已选处理量（估算）", "Selected (est.)"))
     private let heroSizeLabel = RollingNumberLabel(
         initialText: "0 B",
         font: RollingNumberLabel.makeRoundedTabularFont(size: 15, weight: .bold),
@@ -692,7 +744,7 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
 
     private let splitView = NSSplitView()
     private let leftCard = SpaceRoundedCardView(cornerRadius: LiquidGlassTokens.Radius.card, showsBorder: true)
-    private let leftScroll = NSScrollView()
+    private let leftScroll = GlassScrollView()
     private let categoryTable = NSTableView()
 
     private let rightCard = SpaceRoundedCardView(cornerRadius: LiquidGlassTokens.Radius.card, showsBorder: true)
@@ -701,7 +753,7 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
     private let rightSubtitleLabel = NSTextField(labelWithString: "")
     private let managePurgePathsBtn = SpacePillButton(title: L("扫描路径", "Scan Paths"), symbol: "folder.badge.plus", tone: .subtle)
     private let rightSeparator = SoftSeparatorView(axis: .horizontal)
-    private let rightScroll = NSScrollView()
+    private let rightScroll = GlassScrollView()
     private let itemsOutline = ContextMenuOutlineView()
     private let rightEmptyStack = NSStackView()
     private let rightScanSpinner = NSProgressIndicator()
@@ -725,7 +777,7 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
     private var scanFraction: Double = 0
     private var scanStartDate: Date?
     private var lastScanDurationSeconds: Double = 0
-    private var preCleanFreeBytes: Int64 = 0
+    private var preCleanFreeBytes: Int64?
     private var scanProgressFadeWorkItem: DispatchWorkItem?
     private var presentationActive = true
     private var scanRefreshWorkItem: DispatchWorkItem?
@@ -1246,7 +1298,7 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         lastCleanupValueLabel.lineBreakMode = .byTruncatingTail
 
         let kpi1 = SpaceRoundedCardView.makeKPICard(
-            title: L("累计释放空间", "Total Reclaimed"),
+            title: L("累计处理量（估算）", "Total Processed (est.)"),
             symbol: "arrow.down.circle.fill",
             valueView: totalFreedValueLabel
         )
@@ -1353,29 +1405,24 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
     }
 
 
-    private static func currentVolumeFreeBytes() -> Int64 {
-        let url = URL(fileURLWithPath: "/")
-        if let vals = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]),
-           let cap = vals.volumeAvailableCapacityForImportantUsage {
-            return cap
-        }
+    private static func currentVolumeFreeBytes() -> Int64? {
+        // Same physical-available metric on the volume containing Home before and after.
+        let url = FileManager.default.homeDirectoryForCurrentUser
         if let vals = try? url.resourceValues(forKeys: [.volumeAvailableCapacityKey]),
-           let cap = vals.volumeAvailableCapacity {
-            return Int64(cap)
-        }
-        return 0
+           let cap = vals.volumeAvailableCapacity, cap >= 0 { return Int64(cap) }
+        return nil
     }
 
     private func setupResultsContainer() {
         // Top 3-Card Bento KPI Grid
         let kpiCard1 = SpaceRoundedCardView.makeKPICard(
-            title: L("已选可清理", "Selected to Clean"),
+            title: L("已选项目占用（估算）", "Selected Size (est.)"),
             symbol: "sparkles",
             valueView: kpiSelectedValueLabel,
             footLabel: kpiSelectedFootLabel
         )
         let kpiCard2 = SpaceRoundedCardView.makeKPICard(
-            title: L("预计释放后可用", "Free After Clean"),
+            title: L("当前卷可用空间", "Current Volume Free"),
             symbol: "arrow.up.right",
             valueView: kpiAfterFreeValueLabel,
             footLabel: kpiAfterFreeFootLabel
@@ -2006,9 +2053,8 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         let checkedCatCount = categories.filter { !selectedEffectiveNodes(for: $0.category).isEmpty }.count
         let nonEmptyCatCount = max(1, categories.filter { !$0.items.isEmpty }.count)
         let freeNow = Self.currentVolumeFreeBytes()
-        let freeAfter = freeNow + checkedBytes
 
-        // Card 1: 已选可清理
+        // Card 1: 已选项目占用（估算）
         kpiSelectedValueLabel.textColor = checkedBytes > 0 ? .controlAccentColor : .secondaryLabelColor
         kpiSelectedValueLabel.setText(checkedBytes > 0 ? FileItem.formattedSize(checkedBytes) : "0 B", animated: true)
         kpiSelectedFootLabel.stringValue = L(
@@ -2016,11 +2062,9 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
             "\(checkedCatCount) / \(nonEmptyCatCount) categories · \(checkedNodes.count) items"
         )
 
-        // Card 2: 预计释放后可用
-        kpiAfterFreeValueLabel.setText(freeAfter > 0 ? FileItem.formattedSize(freeAfter) : "—", animated: true)
-        kpiAfterFreeFootLabel.stringValue = freeNow > 0
-            ? L("当前可用 \(FileItem.formattedSize(freeNow))", "Currently \(FileItem.formattedSize(freeNow)) free")
-            : L("正在读取磁盘容量", "Reading volume capacity")
+        // Card 2: 当前卷可用空间
+        kpiAfterFreeValueLabel.setText(freeNow.map { FileItem.formattedSize($0) } ?? "—", animated: true)
+        kpiAfterFreeFootLabel.stringValue = L("主目录卷实测；移入废纸篓不会保证释放空间", "Home volume; moving to Trash does not guarantee more free space")
 
         // Card 3: 扫描耗时 / 实时进度
         if isScanning {
@@ -2044,12 +2088,12 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
             heroSizeLabel.setText(FileItem.formattedSize(max(checkedBytes, totalScannedBytes)), animated: true)
             summaryLabel.stringValue = L("扫描 \(scanningCategoryTitle)…\(skippedSuffix)", "Scanning \(scanningCategoryTitle)…\(skippedSuffix)")
         } else if checkedNodes.isEmpty {
-            dockPrefixLabel.stringValue = L("已选择释放", "Selected to free")
+            dockPrefixLabel.stringValue = L("已选处理量（估算）", "Selected (est.)")
             heroSizeLabel.textColor = .secondaryLabelColor
             heroSizeLabel.setText("0 B", animated: true)
             summaryLabel.stringValue = L("请勾选左侧分类或右侧目录项\(skippedSuffix)", "Select categories or items to clean\(skippedSuffix)")
         } else {
-            dockPrefixLabel.stringValue = L("已选择释放", "Selected to free")
+            dockPrefixLabel.stringValue = L("已选处理量（估算）", "Selected (est.)")
             heroSizeLabel.textColor = .controlAccentColor
             heroSizeLabel.setText(FileItem.formattedSize(checkedBytes), animated: true)
             summaryLabel.stringValue = "\(skippedSuffix)\(snapshotSuffix)".trimmingCharacters(in: CharacterSet(charactersIn: " ·"))
@@ -2321,15 +2365,15 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         preCleanFreeBytes = Self.currentVolumeFreeBytes()
         cleaningOrb.configure(symbol: "sparkles", primaryTint: .controlAccentColor, secondaryTint: .secondaryLabelColor, isSpinning: true)
         cleaningTitleLabel.textColor = .labelColor
-        cleaningTitleLabel.stringValue = L("正在安全清理垃圾…", "Cleaning Selected Junk…")
+        cleaningTitleLabel.stringValue = L("正在处理所选项目（处理量估算）…", "Processing selected items (estimated size)…")
         cleaningFreedRollingLabel.textColor = .controlAccentColor
         cleaningFreedRollingLabel.setText("0 B", animated: false)
         cleaningProgressBar.isIndeterminate = false
         cleaningProgressBar.fraction = 0
         scanAuraView.setState(.running)
         cleaningStatsLabel.stringValue = L(
-            "0 / \(totalCount) 项 · 目标释放 \(FileItem.formattedSize(totalBytes))",
-            "0 / \(totalCount) items · Target \(FileItem.formattedSize(totalBytes))"
+            "0 / \(totalCount) 项 · 选定占用估算 \(FileItem.formattedSize(totalBytes))",
+            "0 / \(totalCount) items · Selected estimate \(FileItem.formattedSize(totalBytes))"
         )
         cleaningCurrentLabel.stringValue = L("正在准备清理任务…", "Preparing cleanup…")
         cleaningCancelBtn.isHidden = false
@@ -2346,11 +2390,11 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
     private func updateCleaningOverlay(doneCount: Int, totalCount: Int, freedBytes: Int64, totalBytes: Int64, currentName: String) {
         let frac = totalCount > 0 ? Double(doneCount) / Double(totalCount) : 0
         cleaningProgressBar.fraction = min(1.0, max(0.0, frac))
-        cleaningFreedRollingLabel.textColor = .systemGreen
+        cleaningFreedRollingLabel.textColor = .controlAccentColor
         cleaningFreedRollingLabel.setText(FileItem.formattedSize(freedBytes), animated: true)
         cleaningStatsLabel.stringValue = L(
-            "\(doneCount) / \(totalCount) 项 · 目标释放 \(FileItem.formattedSize(totalBytes))",
-            "\(doneCount) / \(totalCount) items · Target \(FileItem.formattedSize(totalBytes))"
+            "\(doneCount) / \(totalCount) 项 · 选定占用估算 \(FileItem.formattedSize(totalBytes))",
+            "\(doneCount) / \(totalCount) items · Selected estimate \(FileItem.formattedSize(totalBytes))"
         )
         cleaningCurrentLabel.stringValue = L("正在处理：\(currentName)", "Cleaning: \(currentName)")
         heroSizeLabel.setText(FileItem.formattedSize(freedBytes), animated: true)
@@ -2360,37 +2404,22 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         )
     }
 
-    private func finishCleaningOverlay(freedBytes: Int64, removedCount: Int, cancelled: Bool, completion: @escaping () -> Void) {
-        let doneTint: NSColor = cancelled ? .systemOrange : .systemGreen
-        cleaningOrb.configure(
-            symbol: cancelled ? "exclamationmark.circle.fill" : "checkmark.circle.fill",
-            primaryTint: doneTint,
-            secondaryTint: cancelled ? .systemYellow : .systemTeal,
-            isSpinning: false
-        )
+    private func finishCleaningOverlay(result: JunkCleanupPresentationResult, completion: @escaping () -> Void) {
+        let doneTint: NSColor = result.allSucceeded ? .systemGreen : .systemOrange
+        cleaningOrb.configure(symbol: result.allSucceeded ? "checkmark.circle.fill" : "exclamationmark.circle.fill",
+                              primaryTint: doneTint, secondaryTint: result.allSucceeded ? .systemTeal : .systemYellow,
+                              isSpinning: false)
         cleaningCancelBtn.isHidden = true
-        cleaningProgressBar.fraction = 1.0
+        cleaningProgressBar.fraction = result.total > 0 ? Double(result.attempted) / Double(result.total) : 0
         cleaningProgressBar.wake()
         cleaningTitleLabel.textColor = doneTint
-        cleaningTitleLabel.stringValue = cancelled
-            ? L("已取消清理", "Cleanup Cancelled")
-            : L("已成功释放空间", "Space Reclaimed Successfully")
+        cleaningTitleLabel.stringValue = result.title
         cleaningFreedRollingLabel.textColor = doneTint
-        cleaningFreedRollingLabel.setText(FileItem.formattedSize(freedBytes), animated: true)
-        scanAuraView.setState(cancelled ? .idle : .completed)
-        let postFree = max(preCleanFreeBytes + freedBytes, Self.currentVolumeFreeBytes())
-        if !cancelled && preCleanFreeBytes > 0 {
-            cleaningStatsLabel.stringValue = L(
-                "已处理 \(removedCount) 项 · 可用空间已从 \(FileItem.formattedSize(preCleanFreeBytes)) 提升至 \(FileItem.formattedSize(postFree))",
-                "Processed \(removedCount) item(s) · Free space grew from \(FileItem.formattedSize(preCleanFreeBytes)) to \(FileItem.formattedSize(postFree))"
-            )
-        } else {
-            cleaningStatsLabel.stringValue = L(
-                "已处理 \(removedCount) 项 · 共释放 \(FileItem.formattedSize(freedBytes))",
-                "Processed \(removedCount) item(s) · Freed \(FileItem.formattedSize(freedBytes))"
-            )
-        }
-        cleaningCurrentLabel.stringValue = ""
+        cleaningFreedRollingLabel.setText(FileItem.formattedSize(result.trashedBytes + result.removedBytes), animated: true)
+        scanAuraView.setState(result.allSucceeded ? .completed : .idle)
+        cleaningStatsLabel.stringValue = L("上述为处理量估算 · ", "Above: estimated processed size · ") + result.countsText
+        cleaningCurrentLabel.stringValue = result.capacityText
+        cleaningCurrentLabel.toolTip = result.summary
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.65) { [weak self] in
             guard let self else { return }
@@ -2441,25 +2470,25 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         let informativeText: String
         if hasDirectEmpty && (hasTrashTargets || hasSharedBlobReclaim) {
             informativeText = L(
-                "预计释放约 \(FileItem.formattedSize(totalBytes))。普通缓存、构建产物与模型（含未被引用的共享权重块）将移入废纸篓（可还原），系统废纸篓将被永久清空。\(cliNotice)",
-                "About \(FileItem.formattedSize(totalBytes)) will be freed. Caches, artifacts & models move to Trash; Trash contents will be permanently emptied. \(cliNotice)"
+                "选定占用估算约 \(FileItem.formattedSize(totalBytes))。普通缓存、构建产物与模型（含未被引用的共享权重块）将移入废纸篓（可还原），系统废纸篓将被永久清空。\(cliNotice)",
+                "Selected allocation estimate: \(FileItem.formattedSize(totalBytes)); actual capacity change is unknown. Caches, artifacts & models move to Trash; Trash contents will be permanently emptied. \(cliNotice)"
             )
         } else if hasDirectEmpty {
             informativeText = L(
-                "预计释放约 \(FileItem.formattedSize(totalBytes))。系统废纸篓中的文件将被永久清空，无法撤销。\(cliNotice)",
-                "About \(FileItem.formattedSize(totalBytes)) will be freed. Files in Trash will be permanently deleted. \(cliNotice)"
+                "选定占用估算约 \(FileItem.formattedSize(totalBytes))。系统废纸篓中的文件将被永久清空，无法撤销。\(cliNotice)",
+                "Selected allocation estimate: \(FileItem.formattedSize(totalBytes)); actual capacity change is unknown. Files in Trash will be permanently deleted. \(cliNotice)"
             )
         } else if hasCLICleanup && !hasTrashTargets && !hasSharedBlobReclaim {
             informativeText = cliNotice
         } else if hasSharedBlobReclaim {
             informativeText = L(
-                "预计释放约 \(FileItem.formattedSize(totalBytes))。所选模型及其不再被其他模型引用的共享权重块将安全移入废纸篓，不影响其他共用权重的模型。\(cliNotice)",
-                "About \(FileItem.formattedSize(totalBytes)) will be freed. Selected models and their unreferenced shared blobs move to Trash safely. \(cliNotice)"
+                "选定占用估算约 \(FileItem.formattedSize(totalBytes))。所选模型及其不再被其他模型引用的共享权重块将安全移入废纸篓，不影响其他共用权重的模型。\(cliNotice)",
+                "Selected allocation estimate: \(FileItem.formattedSize(totalBytes)); actual capacity change is unknown. Selected models and their unreferenced shared blobs move to Trash safely. \(cliNotice)"
             )
         } else {
             informativeText = L(
-                "预计释放约 \(FileItem.formattedSize(totalBytes))。所选项目将安全移入系统废纸篓，可随时在废纸篓中还原。\(cliNotice)",
-                "About \(FileItem.formattedSize(totalBytes)) will be moved to Trash and can be restored anytime. \(cliNotice)"
+                "选定占用估算约 \(FileItem.formattedSize(totalBytes))。所选项目将安全移入系统废纸篓，可随时在废纸篓中还原。\(cliNotice)",
+                "An estimated \(FileItem.formattedSize(totalBytes)) is selected to move to Trash; available capacity may not increase. Files can be restored. \(cliNotice)"
             )
         }
 
@@ -2491,6 +2520,8 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
             var partialUpdates: [String: (remainingBytes: Int64, remainingFiles: Int)] = [:]
             var categoryFreed: [JunkCategory: Int64] = [:]
             var freedBytes: Int64 = 0
+            var trashedBytes: Int64 = 0, removedBytes: Int64 = 0
+            var cliCompleted = 0, noChange = 0, verificationLimited = 0, attempted = 0, failedTargets = 0, interruptedTargets = 0
             var errors: [String] = []
             var skippedMessages: [String] = []
             var affectedDirs = Set<URL>()
@@ -2498,6 +2529,9 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
 
             for (idx, item) in targets.enumerated() {
                 if control.isCancelled { break }
+                attempted += 1
+                let bytesBeforeTarget = freedBytes
+                let errorsBeforeTarget = errors.count
                 let currentName = item.name
                 let doneBefore = idx
                 let freedBefore = freedBytes
@@ -2538,7 +2572,8 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
                     let res = Self.emptyDirectoryContents(at: item.url, fm: fm, control: control)
                     if res.failedCount == 0 && !control.isCancelled && (res.deletedCount > 0 || res.wasEmpty) {
                         removedIDs.insert(item.id)
-                        let freed = max(0, item.bytes)
+                        let freed = max(0, res.freedBytes)
+                        if res.deletedCount == 0 { noChange += 1 }
                         freedBytes += freed
                         categoryFreed[item.category, default: 0] += freed
                         affectedDirs.insert(item.url)
@@ -2570,7 +2605,8 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
                     )
                     if res.failedCount == 0 && !control.isCancelled {
                         removedIDs.insert(item.id)
-                        let freed = res.deletedCount > 0 ? (res.freedBytes > 0 ? res.freedBytes : max(0, item.bytes)) : 0
+                        let freed = max(0, res.freedBytes)
+                        if res.deletedCount == 0 { noChange += 1 }
                         freedBytes += freed
                         categoryFreed[item.category, default: 0] += freed
                         if res.deletedCount > 0 { affectedDirs.insert(item.url) }
@@ -2597,7 +2633,8 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
                     let res = JunkCleanupScanner.cleanFileList(urls, fm: fm, control: control)
                     if res.failedCount == 0 && !control.isCancelled {
                         removedIDs.insert(item.id)
-                        let freed = res.deletedCount > 0 ? (res.freedBytes > 0 ? res.freedBytes : max(0, item.bytes)) : 0
+                        let freed = max(0, res.freedBytes)
+                        if res.deletedCount == 0 { noChange += 1 }
                         freedBytes += freed
                         categoryFreed[item.category, default: 0] += freed
                         if res.deletedCount > 0 { affectedDirs.insert(item.url) }
@@ -2624,9 +2661,8 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
                     let res = JunkCleanupScanner.runCLICleanupTool(tool)
                     if res.success {
                         removedIDs.insert(item.id)
-                        let freed = max(0, item.bytes)
-                        freedBytes += freed
-                        categoryFreed[item.category, default: 0] += freed
+                        cliCompleted += 1
+                        let freed: Int64 = 0 // CLI reports success but does not measure bytes.
                         DebugLog.info("JunkClean", "Cleaned [\(item.category.rawValue)] strategy=cli(\(tool.rawValue)) bytes=\(freed)")
                     } else {
                         DebugLog.warn("JunkClean", "Failed [\(item.category.rawValue)] strategy=cli(\(tool.rawValue)) error=\(res.summary)")
@@ -2641,7 +2677,8 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
                             fm: fm
                         )
                         removedIDs.insert(item.id)
-                        let freed = reclaimed > 0 ? reclaimed : max(0, item.bytes)
+                        let freed = max(0, reclaimed)
+                        verificationLimited += 1
                         freedBytes += freed
                         categoryFreed[item.category, default: 0] += freed
                         affectedDirs.insert(modelsRootURL)
@@ -2659,7 +2696,8 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
                             fm: fm
                         )
                         removedIDs.insert(item.id)
-                        let freed = reclaimed > 0 ? reclaimed : max(0, item.bytes)
+                        let freed = max(0, reclaimed)
+                        verificationLimited += 1
                         freedBytes += freed
                         categoryFreed[item.category, default: 0] += freed
                         affectedDirs.insert(hubRootURL)
@@ -2676,7 +2714,8 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
                             fm: fm
                         )
                         removedIDs.insert(item.id)
-                        let freed = reclaimed > 0 ? reclaimed : max(0, item.bytes)
+                        let freed = max(0, reclaimed)
+                        verificationLimited += 1
                         freedBytes += freed
                         categoryFreed[item.category, default: 0] += freed
                         affectedDirs.insert(hubRootURL)
@@ -2701,6 +2740,13 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
                     }
                 }
 
+                if !removedIDs.contains(item.id), partialUpdates[item.id] == nil {
+                    if control.isCancelled && errors.count == errorsBeforeTarget { interruptedTargets += 1 }
+                    else { failedTargets += 1 }
+                }
+                let byteDelta = max(0, freedBytes - bytesBeforeTarget)
+                if case .emptyDirectoryContents = item.cleanupStrategy { removedBytes += byteDelta }
+                else { trashedBytes += byteDelta }
                 let doneAfter = idx + 1
                 let freedAfter = freedBytes
                 DispatchQueue.main.async { [weak self] in
@@ -2728,7 +2774,15 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
                     FileOperations.notifyChange(in: dir)
                 }
 
-                let processedCount = removedIDs.count + partialUpdates.count
+                let processedCount = max(0, removedIDs.count + partialUpdates.count - noChange)
+                let outcome = JunkCleanupPresentationResult(total: totalCount,
+                    completed: max(0, removedIDs.count - noChange - verificationLimited),
+                    partial: partialUpdates.count + verificationLimited, skipped: skippedMessages.count,
+                    failed: failedTargets,
+                    interrupted: interruptedTargets,
+                    noChange: noChange, verificationLimited: verificationLimited, attempted: attempted,
+                    cancelled: wasCancelled, trashedBytes: trashedBytes, removedBytes: removedBytes,
+                    cliCompleted: cliCompleted, beforeAvailable: self.preCleanFreeBytes, afterAvailable: Self.currentVolumeFreeBytes())
                 if processedCount > 0 {
                     JunkCleanupHistoryStore.shared.recordCleanup(
                         freedBytes: freedBytes,
@@ -2741,36 +2795,37 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
                     self.rebuildVisibleNodes()
                     self.categoryTable.reloadData()
                     self.updateSummaryBar()
-                    let msg = L(
-                        "垃圾清理完成：已处理 \(processedCount) 项（约 \(FileItem.formattedSize(freedBytes))）",
-                        "Cleanup complete: processed \(processedCount) item(s) (~\(FileItem.formattedSize(freedBytes)))"
-                    )
-                    NotificationCenter.default.post(
-                        name: .finderXPetSkillCleaningExecuted,
-                        object: nil,
-                        userInfo: ["freedBytes": freedBytes, "itemCount": processedCount]
-                    )
-                    self.onCleanupCompleted?(msg)
+                    // Pet celebration is not a physical capacity measurement; only celebrate
+                    // an entirely successful operation and do not pass guessed reclaimed bytes.
+                    if outcome.allSucceeded {
+                        NotificationCenter.default.post(name: .finderXPetSkillCleaningExecuted, object: nil,
+                                                        userInfo: ["freedBytes": Int64(0), "itemCount": processedCount])
+                    }
                 } else {
+                    if !removedIDs.isEmpty { self.applyCleanupResultsToTree(removedIDs: removedIDs, partialUpdates: partialUpdates); self.rebuildVisibleNodes(); self.categoryTable.reloadData() }
                     self.updateSummaryBar()
                 }
 
+                self.onCleanupCompleted?(outcome.summary)
                 let allNotices = skippedMessages + errors
-                self.finishCleaningOverlay(freedBytes: freedBytes, removedCount: processedCount, cancelled: wasCancelled) { [weak self] in
-                    guard let self, !allNotices.isEmpty else { return }
-                    let alertTitle: String
-                    if errors.isEmpty {
-                        alertTitle = L("部分项目出于安全已自动跳过", "Some Items Were Safely Skipped")
-                    } else if skippedMessages.isEmpty {
-                        alertTitle = L("部分项目无法完全清理", "Some Items Couldn’t Be Fully Cleaned")
-                    } else {
-                        alertTitle = L("部分项目已跳过或无法清理", "Some Items Were Skipped or Failed")
-                    }
-                    AlertPresenter.showWarning(
-                        title: alertTitle,
-                        message: allNotices.prefix(6).joined(separator: "\n"),
-                        in: self.window
-                    )
+                self.finishCleaningOverlay(result: outcome) { [weak self] in
+                    guard let self else { return }
+                    let detail = outcome.summary + (allNotices.isEmpty ? "" : "\n\n" + allNotices.joined(separator: "\n"))
+                    // Persist the real result in a report, not only a brief celebration overlay.
+                    let alert = NSAlert(); alert.alertStyle = outcome.allSucceeded ? .informational : .warning
+                    alert.messageText = outcome.title
+                    alert.informativeText = L("处理量与实际可用容量分开记录；详细结果如下。", "Processed size and observed capacity are reported separately; see full results below.")
+                    let reportScroll = GlassScrollView(frame: NSRect(x: 0, y: 0, width: 480, height: 230))
+                    reportScroll.hasVerticalScroller = true; reportScroll.borderType = .bezelBorder
+                    let reportText = NSTextView(frame: reportScroll.bounds)
+                    reportText.isEditable = false; reportText.isSelectable = true
+                    reportText.font = .systemFont(ofSize: 12); reportText.string = detail
+                    reportText.isVerticallyResizable = true; reportText.autoresizingMask = [.width]
+                    reportText.textContainer?.widthTracksTextView = true
+                    reportScroll.documentView = reportText
+                    alert.accessoryView = reportScroll
+                    alert.addButton(withTitle: L("好的", "OK"))
+                    if let window = self.window { alert.beginSheetModal(for: window) } else { alert.runModal() }
                 }
             }
         }

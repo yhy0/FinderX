@@ -63,20 +63,44 @@ final class DefaultFileViewer {
         let reveal: String?
         let bundleID: String
         let folderChangeRejected: Bool
+        let isRevealEnabled: Bool
+        let managedRevealCount: Int
+        let globalNative: Bool
 
-        var isRevealEnabled: Bool {
-            bundleIDsMatch(reveal, bundleID)
-        }
+        var needsRevealRecovery: Bool { usesNonNativeReveal || (!isRevealEnabled && managedRevealCount > 0) }
 
         var isFolderEnabled: Bool { bundleIDsMatch(folder, bundleID) }
+
+        // NSFileViewer is a global, undocumented redirection. A non-Finder
+        // target can be rejected by a sandboxed sender before any event arrives.
+        var usesNonNativeReveal: Bool {
+            !globalNative
+        }
+
+        static func hasNonNativeReveal(_ bundleID: String?) -> Bool {
+            guard let bundleID else { return false }
+            return !bundleIDsMatch(bundleID, "com.apple.finder")
+        }
 
         @MainActor var description: String {
             let revealName = DefaultFileViewer.displayName(reveal, ownBundleID: bundleID)
             let folderName = DefaultFileViewer.displayName(folder, ownBundleID: bundleID)
             let current = L("在访达中显示：\(revealName)\n打开文件夹：\(folderName)",
                             "Show in Finder: \(revealName)\nOpen Folders: \(folderName)")
-            guard folderChangeRejected else { return current }
-            return current + "\n" + L("macOS 拒绝了文件夹默认应用的更改。", "macOS rejected the change to the default folder app.")
+            var lines = [current]
+            if isRevealEnabled && globalNative {
+                lines.append(L("自动兼容：已记录 \(managedRevealCount) 个应用关联；沙盒、未知应用保留原生。启用或关闭后部分应用需重新启动。", "Compatible routing: \(managedRevealCount) app associations recorded; sandboxed and unknown apps stay native. Some apps need a restart after enabling or disabling."))
+            }
+            if usesNonNativeReveal {
+                lines.append(L("全局关联非原生，自动兼容分流已暂停。请恢复原生访达。", "Global redirection is not native; compatible routing is paused. Restore native Finder."))
+            }
+            if !isRevealEnabled && managedRevealCount > 0 {
+                lines.append(L("还有 \(managedRevealCount) 个应用关联未恢复，请重试。", "\(managedRevealCount) app associations still need recovery. Please retry."))
+            }
+            if folderChangeRejected {
+                lines.append(L("macOS 拒绝了文件夹默认应用的更改。", "macOS rejected the change to the default folder app."))
+            }
+            return lines.joined(separator: "\n")
         }
     }
 
@@ -141,6 +165,9 @@ final class DefaultFileViewer {
                 }
             }
         ),
+        routingStore: .system,
+        globalIsNative: { globalRevealIsNative() },
+        observesApplications: true,
         cleanLegacyFolderOverrides: { bundleID in
             try LegacyFolderHandlers.clean(bundleID: bundleID)
         }
@@ -151,28 +178,89 @@ final class DefaultFileViewer {
     private let folder: Association
     private let reveal: Association
     private let cleanLegacyFolderOverrides: (String) throws -> Void
+    private let routing: SelectiveRevealRouting
+    private let globalIsNative: () -> Bool
     private var changing = false
     private var folderChangeRejected = false
 
     init(bundleID: String, defaults: UserDefaults, folder: Association, reveal: Association,
+         routingStore: SelectiveRevealRouting.DomainStore, globalIsNative: (() -> Bool)? = nil,
+         observesApplications: Bool = false,
          cleanLegacyFolderOverrides: @escaping (String) throws -> Void = { _ in }) {
         self.bundleID = bundleID
         self.defaults = defaults
         self.folder = folder
         self.reveal = reveal
         self.cleanLegacyFolderOverrides = cleanLegacyFolderOverrides
+        let native = globalIsNative ?? { !Status.hasNonNativeReveal(reveal.read()) }
+        self.globalIsNative = native
+        self.routing = SelectiveRevealRouting(ownID: bundleID, defaults: defaults, store: routingStore,
+                                              globalIsNative: native, observesApplications: observesApplications)
     }
 
     var status: Status {
         Status(folder: folder.read(), reveal: reveal.read(), bundleID: bundleID,
-               folderChangeRejected: folderChangeRejected)
+               folderChangeRejected: folderChangeRejected, isRevealEnabled: routing.enabled,
+               managedRevealCount: routing.managed.count, globalNative: globalIsNative())
     }
 
     func setRevealEnabled(_ enabled: Bool) async throws {
         try beginChange()
         defer { changing = false }
-        try await change(reveal, enabled: enabled)
+        if enabled {
+            // Upgrade a legacy Finder X global override, never take another
+            // viewer's global association without explicit native recovery.
+            if bundleIDsMatch(reveal.read(), bundleID) { try await recoverGlobalNative() }
+            try routing.setEnabled(true)
+        } else {
+            try await disableCompatibilityRouting(restoreExternalGlobal: false)
+        }
     }
+
+    /// Explicit native recovery, separate from restoring a previous third-party
+    /// viewer. Never touches the folder association or other global preferences.
+    func restoreNativeReveal() async throws {
+        try beginChange()
+        defer { changing = false }
+        try await disableCompatibilityRouting(restoreExternalGlobal: true)
+    }
+
+    private func disableCompatibilityRouting(restoreExternalGlobal: Bool) async throws {
+        // Attempt both independent recovery paths even if an app domain fails.
+        var failure: Error?
+        do { try routing.setEnabled(false) } catch { failure = error }
+        if restoreExternalGlobal || bundleIDsMatch(reveal.read(), bundleID) {
+            do { try await recoverGlobalNative(allowExternal: restoreExternalGlobal) } catch { if failure == nil { failure = error } }
+        }
+        if let failure { throw failure }
+    }
+
+    private func recoverGlobalNative(allowExternal: Bool = false) async throws {
+        let current = reveal.read()
+        if Status.hasNonNativeReveal(current) {
+            // Recheck ownership at the actual write boundary. Only the explicit
+            // native recovery action may remove another viewer's global value.
+            guard allowExternal || bundleIDsMatch(current, bundleID) else { throw SelectiveRevealRouting.RoutingError.globalNotNative }
+            try await reveal.write(nil)
+        }
+        guard globalIsNative() else { throw verificationError() }
+        defaults.removeObject(forKey: reveal.previousKey)
+    }
+
+    /// Old releases used a global override. Remove only our old global value,
+    /// but do not opt existing users into writing third-party app preferences.
+    func startCompatibilityRouting() async {
+        guard !changing else { return }
+        changing = true
+        defer { changing = false }
+        if bundleIDsMatch(reveal.read(), bundleID) {
+            do { try await recoverGlobalNative() }
+            catch { DebugLog.info("RevealRouting", "Legacy global reveal recovery incomplete") }
+        }
+        routing.start()
+    }
+
+    func stopCompatibilityRouting() { routing.stopObserving() }
 
     func setFolderEnabled(_ enabled: Bool) async throws {
         try beginChange()
@@ -185,7 +273,7 @@ final class DefaultFileViewer {
         defer { changing = false }
         var failures: [String] = []
         do {
-            try await change(reveal, enabled: false)
+            try await disableCompatibilityRouting(restoreExternalGlobal: false)
         } catch {
             failures.append(L("在访达中显示：\(error.localizedDescription)", "Show in Finder: \(error.localizedDescription)"))
         }
@@ -255,6 +343,19 @@ final class DefaultFileViewer {
 
     private func verificationError() -> ChangeError {
         ChangeError(errorDescription: L("macOS 回读的默认应用与设置不一致。", "macOS reported a different default application."))
+    }
+
+    private static func globalRevealIsNative() -> Bool {
+        for (user, host) in [(kCFPreferencesCurrentUser, kCFPreferencesAnyHost),
+                             (kCFPreferencesCurrentUser, kCFPreferencesCurrentHost),
+                             (kCFPreferencesAnyUser, kCFPreferencesAnyHost),
+                             (kCFPreferencesAnyUser, kCFPreferencesCurrentHost)] {
+            guard CFPreferencesSynchronize(kCFPreferencesAnyApplication, user, host) else { return false }
+            if let value = CFPreferencesCopyValue(viewerKey, kCFPreferencesAnyApplication, user, host) {
+                guard let id = value as? String, !Status.hasNonNativeReveal(id) else { return false }
+            }
+        }
+        return true
     }
 
     private static func synchronizeViewerPreference() -> Bool {

@@ -4,56 +4,61 @@ import AppKit
 @MainActor
 final class DeveloperLoadSummaryView: NSView, NSTableViewDataSource, NSTableViewDelegate {
     private let table = NSTableView()
-    private let note = NSTextField(wrappingLabelWithString: "")
+    private enum SortColumn: String {
+        case group, count, cpu, rss
+
+        var title: String {
+            switch self {
+            case .group: return L("分类（采样）", "Sampled Category")
+            case .count: return L("进程数", "Processes")
+            case .cpu: return "% CPU"
+            case .rss: return "RSS"
+            }
+        }
+    }
+
+    private var sortColumn: SortColumn = .cpu
+    private var sortAscending = false
     private var summary: DeveloperLoadSummary?
     private var query = ""
     private var rows: [DeveloperLoadSummary.Row] = []
 
     override init(frame: NSRect) {
         super.init(frame: frame)
-        let scroll = NSScrollView()
+        let scroll = GlassScrollView()
         scroll.translatesAutoresizingMaskIntoConstraints = false
         scroll.documentView = table
         scroll.drawsBackground = false
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
+        scroll.borderType = .noBorder
         table.backgroundColor = .clear
         table.style = .plain
-        table.rowHeight = 28
+        table.rowHeight = max(26, AppSettings.shared.listRowHeight + 2)
+        table.allowsColumnResizing = true
+        table.cornerView = NSView()
         table.columnAutoresizingStyle = .firstColumnOnlyAutoresizingStyle
         table.dataSource = self
         table.delegate = self
-        for (key, title, width, minWidth) in [
-            ("group", L("观察分类（近似）", "Observed group (approx.)"), 240.0, 130.0),
-            ("count", L("进程数", "Processes"), 85.0, 65.0),
-            ("cpu", "% CPU", 100.0, 65.0),
-            ("rss", "RSS", 105.0, 70.0)
-        ] {
-            let col = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(key))
-            col.title = title
+        let columns: [(SortColumn, CGFloat, CGFloat)] = [
+            (.group, 240, 130), (.count, 85, 65), (.cpu, 104, 86), (.rss, 104, 86)
+        ]
+        for (key, width, minWidth) in columns {
+            let col = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(key.rawValue))
             col.width = width
             col.minWidth = minWidth
-            col.resizingMask = key == "group" ? .autoresizingMask : []
+            col.resizingMask = key == .group ? [.autoresizingMask, .userResizingMask] : .userResizingMask
             table.addTableColumn(col)
         }
 
-        note.translatesAutoresizingMaskIntoConstraints = false
-        note.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
-        note.textColor = .secondaryLabelColor
-        note.maximumNumberOfLines = 0
-        note.setContentHuggingPriority(.required, for: .vertical)
-        note.setContentCompressionResistancePriority(.required, for: .vertical)
-        addSubview(note)
         addSubview(scroll)
         NSLayoutConstraint.activate([
-            note.topAnchor.constraint(equalTo: topAnchor, constant: 10),
-            note.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
-            note.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
-            scroll.topAnchor.constraint(equalTo: note.bottomAnchor, constant: 8),
+            scroll.topAnchor.constraint(equalTo: topAnchor),
             scroll.leadingAnchor.constraint(equalTo: leadingAnchor),
             scroll.trailingAnchor.constraint(equalTo: trailingAnchor),
             scroll.bottomAnchor.constraint(equalTo: bottomAnchor)
         ])
+        updateHeaders()
         rebuild()
     }
 
@@ -72,28 +77,86 @@ final class DeveloperLoadSummaryView: NSView, NSTableViewDataSource, NSTableView
     }
 
     func syncAppearanceAndLanguage() {
-        table.tableColumns[0].title = L("观察分类（近似）", "Observed group (approx.)")
-        table.tableColumns[1].title = L("进程数", "Processes")
+        table.rowHeight = max(26, AppSettings.shared.listRowHeight + 2)
+        updateHeaders()
         rebuild()
         table.reloadData()
     }
 
-    private func rebuild() {
-        let explanation = L("按可见进程名近似分组，不代表项目归属或因果。100% CPU = 1 核；RSS 包含共享页，不等于独占内存。— 表示样本未观测到。",
-                            "Approximate grouping by observed executable; not project attribution or causality. 100% CPU = 1 core; RSS includes shared pages, not unique memory. — means not observed.")
+    private func updateHeaders() {
+        let arrow = sortAscending ? " ↑" : " ↓"
+        for column in table.tableColumns {
+            guard let key = SortColumn(rawValue: column.identifier.rawValue) else { continue }
+            column.title = key.title + (sortColumn == key ? arrow : "")
+            switch key {
+            case .group, .count:
+                column.headerToolTip = coverageToolTip()
+            case .cpu:
+                column.headerToolTip = L("100% CPU = 1 核。", "100% CPU = one logical core.")
+            case .rss:
+                column.headerToolTip = L("RSS 包含共享页，不等于独占内存。", "RSS includes shared pages; it is not unique memory.")
+            }
+        }
+    }
+
+    private func coverageToolTip() -> String {
         let coverage: String
         if let summary, summary.observedCount > 0 {
-            coverage = L("已观察 \(summary.observedCount)/\(summary.totalCount) 个进程（活跃或资源占用靠前的样本，非全量）。",
-                         "Observed \(summary.observedCount)/\(summary.totalCount) processes (active or top resource users, not exhaustive).")
+            coverage = L("已观察 \(summary.observedCount)/\(summary.totalCount) 个进程（采样，非全量）。",
+                         "Observed \(summary.observedCount)/\(summary.totalCount) processes (sample, not exhaustive).")
         } else {
             coverage = L("暂无可用进程样本。", "No process sample available yet.")
         }
-        let newNote = coverage + " " + explanation
-        if note.stringValue != newNote { note.stringValue = newNote }
-        let nextRows = (summary?.rows ?? []).filter { query.isEmpty || $0.group.title.localizedCaseInsensitiveContains(query) }
+        return coverage + " " + L("按可见进程名近似分组；— 表示样本中未观测到。",
+                                  "Approximate grouping by executable name; — means not observed.")
+    }
+
+    private func rebuild() {
+        // The displayed data remains a sample. Keep the scope available on demand,
+        // without occupying a permanent row of the dashboard.
+        let coverage = coverageToolTip()
+        for key in [SortColumn.group, .count] {
+            table.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier(key.rawValue))?.headerToolTip = coverage
+        }
+        let nextRows = (summary?.rows ?? [])
+            .filter { query.isEmpty || $0.group.title.localizedCaseInsensitiveContains(query) }
+            .sorted(by: precedes)
         guard nextRows != rows else { return }
         rows = nextRows
         table.reloadData() // at most 10 fixed classification rows; no animation or timers.
+    }
+
+    private func precedes(_ lhs: DeveloperLoadSummary.Row, _ rhs: DeveloperLoadSummary.Row) -> Bool {
+        // Missing measurements are not zero: keep them beneath observed rows in
+        // either numeric sort direction. Stable group IDs break ties across refreshes.
+        if sortColumn != .group, (lhs.count == 0) != (rhs.count == 0) {
+            return lhs.count > 0
+        }
+
+        func compare<T: Comparable>(_ a: T, _ b: T) -> ComparisonResult {
+            a == b ? .orderedSame : (a < b ? .orderedAscending : .orderedDescending)
+        }
+        let order: ComparisonResult
+        switch sortColumn {
+        case .group: order = lhs.group.title.localizedStandardCompare(rhs.group.title)
+        case .count: order = compare(lhs.count, rhs.count)
+        case .cpu: order = compare(lhs.cpuPercent, rhs.cpuPercent)
+        case .rss: order = compare(lhs.rssBytes, rhs.rssBytes)
+        }
+        if order == .orderedSame { return lhs.group.rawValue < rhs.group.rawValue }
+        return sortAscending ? order == .orderedAscending : order == .orderedDescending
+    }
+
+    func tableView(_ tableView: NSTableView, didClick tableColumn: NSTableColumn) {
+        guard tableView === table, let clicked = SortColumn(rawValue: tableColumn.identifier.rawValue) else { return }
+        if clicked == sortColumn {
+            sortAscending.toggle()
+        } else {
+            sortColumn = clicked
+            sortAscending = clicked == .group
+        }
+        updateHeaders()
+        rebuild()
     }
 
     func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
