@@ -22,6 +22,9 @@ final class SystemEnhancementsSettingsView: NSObject {
     // MARK: - Dock Click Minimize Controls
     private let dockClickSwitch = NSSwitch()
     private let dockHoverSwitch = NSSwitch()
+    private let spatialDockModePopup = NSPopUpButton()
+    private let spatialNativeDockSwitch = NSSwitch()
+    private let spatialNativeDockStatus = NSTextField(wrappingLabelWithString: "")
     private let dockClickStatusLabel = NSTextField(wrappingLabelWithString: "")
     private let dockClickPermissionBtn = NSButton()
     private let dockBehaviorPopup = NSPopUpButton()
@@ -37,6 +40,9 @@ final class SystemEnhancementsSettingsView: NSObject {
         )
         NotificationCenter.default.addObserver(
             self, selector: #selector(syncFromSettings), name: NSApplication.didBecomeActiveNotification, object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(updateNativeDockStatus), name: SpatialNativeDockVisibility.didChange, object: nil
         )
         NotificationCenter.default.addObserver(
             self, selector: #selector(relevantSettingsDidChange(_:)), name: .appSettingsDidChange, object: nil
@@ -144,12 +150,20 @@ final class SystemEnhancementsSettingsView: NSObject {
     // MARK: - Section 3: Dock Click Minimize
 
     private func setupDockClickSection(_ stack: NSStackView) {
-        stack.addArrangedSubview(SettingsUI.makeSectionHeader(L("Dock 窗口增强", "Dock Window Enhancements")))
+        stack.addArrangedSubview(SettingsUI.makeSectionHeader(L("Dock 与窗口", "Dock & Windows")))
 
         dockClickSwitch.target = self
         dockClickSwitch.action = #selector(dockClickEnabledChanged)
         dockHoverSwitch.target = self
         dockHoverSwitch.action = #selector(dockHoverEnabledChanged)
+        for mode in SpatialDockMode.allCases { spatialDockModePopup.addItem(withTitle: mode.title) }
+        spatialDockModePopup.target = self
+        spatialDockModePopup.action = #selector(spatialDockModeChanged)
+        spatialNativeDockSwitch.target = self
+        spatialNativeDockSwitch.action = #selector(spatialNativeDockChanged)
+        spatialNativeDockStatus.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
+        spatialNativeDockStatus.textColor = .secondaryLabelColor
+        SettingsUI.configureWrappingLabel(spatialNativeDockStatus)
 
         dockClickStatusLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
         dockClickStatusLabel.textColor = .secondaryLabelColor
@@ -161,7 +175,7 @@ final class SystemEnhancementsSettingsView: NSObject {
 
         let enabledRow = SettingsUI.makeRow(
             title: L("再次点击当前应用 Dock 图标自动收起", "Click Active App Dock Icon Again to Minimize/Hide"),
-            subtitle: L("原生最小化当前桌面的窗口，再次点击仅尝试恢复本功能收起的窗口；与 Dock 原生行为并行", "Natively minimize current-Space windows; another click restores only windows minimized by Finder X, alongside normal Dock behavior"),
+            subtitle: L("原生最小化当前桌面的窗口，再次点击仅尝试恢复本功能收起的窗口；原生与空间 Dock 共用", "Natively minimize current-Space windows; another click restores only windows minimized by Finder X, shared by the native and Spatial Dock"),
             control: dockClickSwitch
         )
         let enabledGroup = NSStackView(views: [enabledRow, dockClickStatusLabel, dockClickPermissionBtn])
@@ -201,13 +215,31 @@ final class SystemEnhancementsSettingsView: NSObject {
         excludedHeader.widthAnchor.constraint(equalTo: excludedContainer.widthAnchor).isActive = true
         dockExcludedStack.widthAnchor.constraint(equalTo: excludedContainer.widthAnchor).isActive = true
 
+        let nativeRow = SettingsUI.makeRow(
+            title: L("替代系统 Dock", "Replace Native Dock"),
+            subtitle: L("空间 Dock 生效时隐藏原生 Dock，关闭或退出自动恢复。切换时系统 Dock 会短暂重载。", "Hide the native Dock while Spatial Dock is active. Restore on disable or quit; the system Dock briefly reloads."),
+            control: spatialNativeDockSwitch, searchAliases: "hide native dock replacement autohide 隐藏 原生 Dock 替换 程序坞"
+        )
+        let nativeGroup = NSStackView(views: [nativeRow, spatialNativeDockStatus])
+        nativeGroup.orientation = .vertical
+        nativeGroup.alignment = .leading
+        nativeGroup.spacing = 4
+        nativeGroup.detachesHiddenViews = true
+        nativeRow.widthAnchor.constraint(equalTo: nativeGroup.widthAnchor).isActive = true
+        spatialNativeDockStatus.widthAnchor.constraint(lessThanOrEqualTo: nativeGroup.widthAnchor).isActive = true
         let card = SettingsUI.makeCard(rows: [
             enabledGroup,
             SettingsUI.makeRow(
                 title: L("悬停窗口速览", "Hover Window List"),
-                subtitle: L("将指针停在已运行应用的 Dock 图标上，查看并选择窗口标题；仅辅助功能权限，无截图、录屏或常驻扫描", "Pause over an app’s Dock icon to browse and select window titles. Accessibility only; no screenshots, screen recording, or idle polling"),
+                subtitle: L("原生与空间 Dock 均支持。悬停已运行应用即可查看并选择窗口，无需录屏权限。", "Browse and select windows on hover in both native and Spatial Dock. No screen recording."),
                 control: dockHoverSwitch, searchAliases: "Dock hover window preview 悬停 速览 缩略图"
             ),
+            SettingsUI.makeRow(
+                title: L("空间感知 Dock（实验）", "Spatial Dock (Experimental)"),
+                subtitle: L("按屏幕及当前普通桌面显示窗口；⌃←/→ 或触控板手势切换系统桌面时自动跟随。原生全屏不显示。窗口操作需辅助功能权限。", "Show windows by display and active desktop. Follows native Control-Left/Right and trackpad Space gestures. Hidden in native full screen. Window actions use Accessibility."),
+                control: spatialDockModePopup, searchAliases: "Spatial Dock Spaces virtual desktop multi monitor display 多屏 多桌面 显示器 独立 程序坞"
+            ),
+            nativeGroup,
             SettingsUI.makeRow(
                 title: L("收起方式", "Action"),
                 subtitle: L("最小化保留原生系统动画；隐藏应用适用于非 Finder 应用，不生成 Dock 缩略图", "Minimize keeps native animation; Hide applies to apps other than Finder, with no Dock thumbnails"),
@@ -249,6 +281,13 @@ final class SystemEnhancementsSettingsView: NSObject {
 
         dockClickSwitch.state = s.dockClickMinimizeEnabled ? .on : .off
         dockHoverSwitch.state = s.dockHoverWindowListEnabled ? .on : .off
+        for (idx, mode) in SpatialDockMode.allCases.enumerated() {
+            if spatialDockModePopup.item(at: idx)?.title != mode.title { spatialDockModePopup.item(at: idx)?.title = mode.title }
+        }
+        if let idx = SpatialDockMode.allCases.firstIndex(of: s.spatialDockMode) { spatialDockModePopup.selectItem(at: idx) }
+        spatialNativeDockSwitch.state = s.spatialDockHidesNativeDock ? .on : .off
+        spatialNativeDockSwitch.isEnabled = s.spatialDockMode.enabled && SpatialNativeDockLease.isSupported
+        updateNativeDockStatus()
         if let idx = DockClickBehavior.allCases.firstIndex(of: s.dockClickBehavior) {
             dockBehaviorPopup.selectItem(at: idx)
         }
@@ -386,6 +425,36 @@ final class SystemEnhancementsSettingsView: NSObject {
         if on && !PermissionManager.isGranted(.accessibility) { _ = PermissionManager.requestAccessibilityPrompt() }
         DockClickMinimizeService.shared.syncRunningState()
         updateDockClickStatus()
+    }
+
+    @objc private func spatialDockModeChanged() {
+        let idx = spatialDockModePopup.indexOfSelectedItem
+        guard SpatialDockMode.allCases.indices.contains(idx) else { return }
+        let mode = SpatialDockMode.allCases[idx]
+        AppSettings.shared.spatialDockMode = mode
+        if mode.enabled && !PermissionManager.isGranted(.accessibility) { _ = PermissionManager.requestAccessibilityPrompt() }
+        SpatialDockController.shared.syncRunningState()
+    }
+
+    @objc private func spatialNativeDockChanged() {
+        AppSettings.shared.spatialDockHidesNativeDock = (spatialNativeDockSwitch.state == .on)
+        SpatialDockController.shared.syncRunningState()
+        updateNativeDockStatus()
+    }
+
+    @objc private func updateNativeDockStatus() {
+        let s = AppSettings.shared
+        let visibility = SpatialNativeDockVisibility.shared
+        var text = ""
+        if visibility.hasFailure {
+            text = L("系统 Dock 切换或恢复失败，可按 ⌥⌘D 临时恢复；关闭本选项后重试。", "Native Dock switch or restore failed. Press ⌥⌘D to reveal it; turn this option off and retry.")
+        } else if s.spatialDockMode.enabled && s.spatialDockHidesNativeDock {
+            if !SpatialNativeDockLease.isSupported { text = L("当前沙盒环境不支持替代，保留原生 Dock。", "Unavailable in the sandbox; native Dock is retained.") }
+            else if !PermissionManager.isGranted(.accessibility) { text = L("授予辅助功能权限后生效。", "Requires Accessibility permission.") }
+            else if !visibility.active { text = L("等待空间 Dock 就绪。", "Waiting for Spatial Dock to be ready.") }
+        }
+        spatialNativeDockStatus.stringValue = text
+        spatialNativeDockStatus.isHidden = text.isEmpty
     }
 
     @objc private func openAccessibilityClicked() {

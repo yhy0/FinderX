@@ -190,6 +190,9 @@ enum AppSettingsKey: String, CaseIterable {
     case clipboardIgnoredApps
     case dockClickMinimizeEnabled
     case dockHoverWindowListEnabled
+    case spatialDockEnabled // legacy Boolean; used only to migrate old prototypes
+    case spatialDockMode
+    case spatialDockHidesNativeDock
     case dockClickBehavior
     case dockClickFallbackToHide
     case dockClickExcludedApps
@@ -245,7 +248,7 @@ enum AppSettingsKey: String, CaseIterable {
         case .dynamicIslandHUDEnabled, .systemMediaVolumeHUDEnabled: return .hud
         case .desktopWidgetsEnabled, .desktopWidgetsLocked, .desktopBoxWidgetOrigin, .desktopBoxDirectoryPath, .showSystemMonitorWidget, .showDesktopBoxWidget, .showProductivityWidget, .systemMonitorWidgetOrigin, .productivityWidgetOrigin, .hideNativeDesktopIcons, .showPixelPet, .pixelPetOrigin, .pixelPetTheme, .pixelPetScale, .pixelPetAutoRoam, .pixelPetAvoidCursor, .pixelPetAudioRhythm, .pixelPetZodiacShichenAutoSwitch, .pixelPetVisualStyle, .dragonExpressionMode: return .desktop
         case .clipboardEnabled, .clipboardDirectPaste, .clipboardPasteAsPlainText, .clipboardRemoveTrailingNewline, .clipboardRetentionDays, .clipboardIgnoreSensitive, .clipboardIgnoreEphemeral, .clipboardShowDuringScreenShare, .clipboardSoundEnabled, .clipboardQuickPasteModifier, .clipboardHotKey, .clipboardIgnoredApps: return .clipboard
-        case .dockClickMinimizeEnabled, .dockHoverWindowListEnabled, .dockClickBehavior, .dockClickFallbackToHide, .dockClickExcludedApps: return .dock
+        case .dockClickMinimizeEnabled, .dockHoverWindowListEnabled, .spatialDockEnabled, .spatialDockMode, .spatialDockHidesNativeDock, .dockClickBehavior, .dockClickFallbackToHide, .dockClickExcludedApps: return .dock
         case .appInputSourceAutoSwitchEnabled, .appInputSourceShowIndicator, .appInputSourceIndicatorPosition, .appInputSourceRules, .hasSeededDefaultInputSourceRules: return .inputSource
         case .batteryKeepAwakeEnabled, .batteryLowProtectionEnabled, .batteryLowProtectionThreshold, .batteryPowerAlertsEnabled, .batteryChargeLimitEnabled, .batteryChargeLimitPercent: return .battery
         case .fileShelfTTLSeconds, .fileShelfAutoCaptureScreenshots, .fileShelfAutoCaptureCopiedFiles: return .shelf
@@ -403,6 +406,7 @@ final class AppSettings {
             Keys.clipboardQuickPasteModifier.storageKey: 0,
             Keys.dockClickMinimizeEnabled.storageKey: true,
             Keys.dockHoverWindowListEnabled.storageKey: false,
+            Keys.spatialDockEnabled.storageKey: false,
             Keys.dockClickBehavior.storageKey: DockClickBehavior.minimizeWindows.rawValue,
             Keys.dockClickFallbackToHide.storageKey: false,
             Keys.appInputSourceAutoSwitchEnabled.storageKey: true,
@@ -981,6 +985,23 @@ final class AppSettings {
         set {
             setAndNotify(newValue, key: .dockClickMinimizeEnabled)
         }
+    }
+
+    /// Legacy true maps to multi-display only. Do not register a new raw-value
+    /// default that would mask an existing stored Boolean during migration.
+    var spatialDockMode: SpatialDockMode {
+        get {
+            if let raw = defaults.string(forKey: Keys.spatialDockMode.storageKey) {
+                return SpatialDockMode(rawValue: raw) ?? .off
+            }
+            return defaults.bool(forKey: Keys.spatialDockEnabled.storageKey) ? .multipleDisplays : .off
+        }
+        set { setAndNotify(newValue.rawValue, key: .spatialDockMode) }
+    }
+    var spatialDockEnabled: Bool { spatialDockMode.enabled }
+    var spatialDockHidesNativeDock: Bool {
+        get { defaults.bool(forKey: Keys.spatialDockHidesNativeDock.storageKey) }
+        set { setAndNotify(newValue, key: .spatialDockHidesNativeDock) }
     }
 
     var dockHoverWindowListEnabled: Bool {

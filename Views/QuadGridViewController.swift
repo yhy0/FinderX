@@ -127,6 +127,7 @@ final class QuadGridViewController: NSViewController, NSSplitViewDelegate {
     var onOpenSpaceTab: ((URL) -> Void)?
     var onUninstallApp: ((URL) -> Void)?
     var onStateChanged: (() -> Void)?
+    var onFocusZoomChanged: ((Bool) -> Void)?
 
     init(
         initialLayout: WorkspaceLayout? = nil,
@@ -327,6 +328,9 @@ final class QuadGridViewController: NSViewController, NSSplitViewDelegate {
             activePane.focusTable()
             FinderHaptics.levelChange()
         }
+        if previousFocus != nil {
+            onFocusZoomChanged?(false)
+        }
         onLayoutChanged?(layout)
         onStateChanged?()
     }
@@ -351,6 +355,7 @@ final class QuadGridViewController: NSViewController, NSSplitViewDelegate {
 
     func toggleFocusMaximize(paneIndex: Int) {
         guard layout.rawValue > 1, paneIndex >= 0, paneIndex < min(layout.rawValue, panes.count) else { return }
+        let wasFocused = focusedPaneIndex != nil
         let canAnimate = isTabActive && windowPresentationActive && view.window?.isVisible == true && !FinderMotion.shouldReduceMotion
             && verticalSplit.bounds.height > 100 && verticalSplit.bounds.width > 100
         let before = canAnimate ? currentPaneGeometry() : [:]
@@ -368,6 +373,10 @@ final class QuadGridViewController: NSViewController, NSSplitViewDelegate {
         finishGeometryChange(from: before, focusAnchor: paneIndex)
         activePane.focusTable()
         FinderHaptics.tap()
+        let isFocused = focusedPaneIndex != nil
+        if isFocused != wasFocused {
+            onFocusZoomChanged?(isFocused)
+        }
     }
 
     // MARK: - Persistent live pane geometry
@@ -434,12 +443,20 @@ final class QuadGridViewController: NSViewController, NSSplitViewDelegate {
         }
     }
 
-    private func removeMorphAnimations() {
+    private func removeMorphAnimations(clearSpringTracks: Bool = false) {
         morphTransitionGeneration &+= 1
         for clip in paneClips {
-            clip.layer?.removeAnimation(forKey: "fx.panePos")
-            clip.layer?.removeAnimation(forKey: "fx.paneBounds")
-            clip.layer?.removeAnimation(forKey: "fx.paneOpacity")
+            guard let layer = clip.layer else { continue }
+            layer.removeAnimation(forKey: "fx.panePos")
+            layer.removeAnimation(forKey: "fx.panePos.x")
+            layer.removeAnimation(forKey: "fx.panePos.y")
+            layer.removeAnimation(forKey: "fx.paneBounds")
+            layer.removeAnimation(forKey: "fx.paneBounds.w")
+            layer.removeAnimation(forKey: "fx.paneBounds.h")
+            layer.removeAnimation(forKey: "fx.paneOpacity")
+            if clearSpringTracks {
+                FinderMotion.clearSpringTracks(for: layer)
+            }
         }
         if let monitor = activeMorphKeyMonitor {
             NSEvent.removeMonitor(monitor)
@@ -458,7 +475,7 @@ final class QuadGridViewController: NSViewController, NSSplitViewDelegate {
     }
 
     private func clearMorphOverlay() {
-        removeMorphAnimations()
+        removeMorphAnimations(clearSpringTracks: true)
         syncPaneCanvas()
         syncPaneUpdates()
     }
@@ -589,22 +606,34 @@ final class QuadGridViewController: NSViewController, NSSplitViewDelegate {
             layer.opacity = endOpacity
             let startOpacity = previous?.opacity ?? 0
             morphInitialGeometry[idx] = PaneGeometry(rect: start, opacity: startOpacity)
-            let timing = FinderMotion.Timing.easeOutExpo
-            func animate(_ key: String, _ from: Any, _ to: Any, _ animationKey: String, _ curve: CAMediaTimingFunction = timing) {
-                let a = CABasicAnimation(keyPath: key)
-                a.fromValue = from; a.toValue = to; a.duration = duration; a.timingFunction = curve
-                layer.add(a, forKey: animationKey)
-            }
             let sameY = layer.superlayer?.isGeometryFlipped == paneCanvas.isFlipped
             func position(_ rect: CGRect) -> CGPoint {
                 CGPoint(x: layer.position.x + rect.midX - model.midX,
                         y: layer.position.y + (sameY ? 1 : -1) * (rect.midY - model.midY))
             }
-            animate("position", NSValue(point: position(start)), NSValue(point: position(finish)), "fx.panePos")
-            animate("bounds", NSValue(rect: CGRect(origin: layer.bounds.origin, size: start.size)),
-                    NSValue(rect: CGRect(origin: layer.bounds.origin, size: finish.size)), "fx.paneBounds")
+            FinderMotion.animateSpringPoint(
+                layer: layer,
+                fallbackFrom: position(start),
+                to: position(finish),
+                preset: .snappy,
+                animationKeyPrefix: "fx.panePos",
+                durationLimit: duration, preferFallbackFrom: true
+            )
+            FinderMotion.animateSpringSize(
+                layer: layer,
+                fallbackFrom: start.size,
+                to: finish.size,
+                preset: .snappy,
+                animationKeyPrefix: "fx.paneBounds",
+                durationLimit: duration, preferFallbackFrom: true
+            )
             if startOpacity != endOpacity {
-                animate("opacity", startOpacity, endOpacity, "fx.paneOpacity", FinderMotion.Timing.easeOut)
+                let fade = CABasicAnimation(keyPath: "opacity")
+                fade.fromValue = startOpacity
+                fade.toValue = endOpacity
+                fade.duration = duration
+                fade.timingFunction = FinderMotion.Timing.easeOut
+                layer.add(fade, forKey: "fx.paneOpacity")
             }
         }
         morphCommittedAt = CACurrentMediaTime()
@@ -665,6 +694,7 @@ final class QuadGridViewController: NSViewController, NSSplitViewDelegate {
         bottomRowSplit.needsDisplay = true
         verticalSplit.needsDisplay = true
         syncFocusZoomStates()
+        syncPaneFocusRecession()
         syncPaneUpdates(deferPause: deferPause)
         updatingGeometry = wasUpdating
         syncPaneCanvas()
@@ -677,6 +707,13 @@ final class QuadGridViewController: NSViewController, NSSplitViewDelegate {
         }
     }
 
+    private func syncPaneFocusRecession() {
+        let shouldRecedeInactive = layout.rawValue > 1 && focusedPaneIndex == nil
+        for (idx, pane) in panes.enumerated() {
+            pane.isInactiveReceded = shouldRecedeInactive && (idx != activePaneIndex)
+        }
+    }
+
     func setActivePane(index: Int, focus: Bool) {
         guard index >= 0 && index < min(layout.rawValue, panes.count) else { return }
         let changed = (activePaneIndex != index)
@@ -684,6 +721,7 @@ final class QuadGridViewController: NSViewController, NSSplitViewDelegate {
         for (i, pane) in panes.enumerated() {
             pane.isActivePane = (i == index)
         }
+        syncPaneFocusRecession()
         if focus {
             panes[index].focusTable()
         }

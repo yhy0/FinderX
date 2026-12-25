@@ -1,6 +1,8 @@
 # Finder X
 
-> 当前版本：**v0.6.9** · 纯原生 macOS 多分区文件管理器、系统状态与空间清理、AI Agent 管理、剪贴板历史及桌面小组件工具（Swift + AppKit + QuickLookUI + SQLite3 + libarchive + IOKit），支持液态玻璃 / 毛玻璃材质与深浅色主题切换。
+> 当前版本：**v0.6.9** · [GPL-3.0 开源](LICENSE) · macOS 13+ · [微信 / 支付宝赞赏](#支持-finder-x)  / [![`☕ Support on Ko-fi`](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/yhy00)
+>
+> 纯原生 macOS 多分区文件管理器、系统状态与空间清理、AI Agent 管理、剪贴板历史及桌面小组件工具（Swift + AppKit + QuickLookUI + SQLite3 + libarchive + IOKit），支持液态玻璃 / 毛玻璃材质与深浅色主题切换。
 
 ![Finder X 多分区工作区预览](Resources/Preview.png)
 
@@ -99,3 +101,33 @@ open "Finder X.app"
 > 提示：如需本地重编译后保留 macOS 系统权限（辅助功能、输入监控、完全磁盘访问、自动化），可在「钥匙串访问 → 证书助理 → 创建证书」中创建任意名称的自签「代码签名」证书（如 `FinderX Local Dev` 或个人名称）。`build_app.sh` 会自动检测并优先使用本机自签证书，也支持手动指定：`SIGNING_IDENTITY="你的证书名" ./build_app.sh`。
 
 参见 [开发指南](DEVELOPMENT.md) 了解 macOS 兼容性、原生组件和归档验证。
+
+## 支持 Finder X
+
+**Good software. Good coffee.**
+
+Finder X 免费、开源（GPL-3.0），本地运行、无广告、无订阅。如果它让你的每一台 Mac 都更好用了一点，欢迎请开发者喝杯咖啡或奶茶：
+
+- **International (Ko-fi / PayPal)**：[☕ Buy me a coffee on Ko-fi](https://ko-fi.com/yhy00)
+- **中国大陆（微信 / 支付宝扫码赞赏）**：
+
+<table>
+  <tr>
+    <td align="center">
+      <img src="Resources/Support/wechat_sponsor.jpg" width="200" alt="微信赞赏码" /><br />
+      <sub><b>微信赞赏</b></sub>
+    </td>
+    <td align="center">
+      <img src="Resources/Support/alipay_sponsor.jpg" width="200" alt="支付宝赞赏码" /><br />
+      <sub><b>支付宝赞赏</b></sub>
+    </td>
+  </tr>
+</table>
+
+> 赞助完全自愿，不影响任何功能使用。Independent software, supported by people like you.
+
+## 开源协议与版权说明
+
+- 本项目源码自变更日起采用 [GNU General Public License v3.0 (GPL-3.0)](LICENSE) 协议开源（v0.6.9 及此前已发布版本沿用发布时的 MIT 协议）。
+- **名称与图标保留权利**：「Finder X」名称、应用图标（`Resources/AppIcon.png`）及品牌标识保留所有权利，不包含在代码开源授权范围内；未经许可不得直接使用「Finder X」名称或原图标重新打包分发或上架应用商店。
+- 如需商业闭源授权或企业定制合作，请联系开发者获取独立授权。

@@ -82,9 +82,57 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
     private var hoverDropTimer: Timer?
     private let scrollView = GlassScrollView()
     private let tableView = SidebarTableView()
+    private var selectionCapsule: TableSelectionCapsuleController?
+    private var isFocusReceded = false
+    private var isPointerOverSidebar = false
+
+    private final class SidebarRootView: NSView {
+        var onHoverChanged: ((Bool) -> Void)?
+        private var trackingRef: NSTrackingArea?
+
+        override func updateTrackingAreas() {
+            super.updateTrackingAreas()
+            refreshTrackingArea(&trackingRef, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect])
+        }
+
+        override func mouseEntered(with event: NSEvent) {
+            onHoverChanged?(true)
+        }
+
+        override func mouseExited(with event: NSEvent) {
+            onHoverChanged?(false)
+        }
+    }
 
     override func loadView() {
-        self.view = NSView()
+        let root = SidebarRootView()
+        root.wantsLayer = true
+        root.onHoverChanged = { [weak self] hovering in
+            guard let self, self.isPointerOverSidebar != hovering else { return }
+            self.isPointerOverSidebar = hovering
+            self.applyFocusRecession(animated: true)
+        }
+        self.view = root
+    }
+
+    func setFocusReceded(_ receded: Bool, animated: Bool = true) {
+        guard isFocusReceded != receded else { return }
+        isFocusReceded = receded
+        applyFocusRecession(animated: animated)
+    }
+
+    private func applyFocusRecession(animated: Bool) {
+        let targetAlpha: CGFloat = (isFocusReceded && !isPointerOverSidebar) ? 0.62 : 1.0
+        guard abs(scrollView.alphaValue - targetAlpha) > 0.01 else { return }
+        if animated && !FinderMotion.shouldReduceMotion && view.window?.isVisible == true {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = FinderMotion.Duration.standard
+                ctx.timingFunction = FinderMotion.Timing.easeOut
+                scrollView.animator().alphaValue = targetAlpha
+            }
+        } else {
+            scrollView.alphaValue = targetAlpha
+        }
     }
 
     override func viewDidLoad() {
@@ -172,6 +220,12 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
             self.clearHoverDropState()
             self.publishLocations()
         }
+
+        selectionCapsule = TableSelectionCapsuleController(
+            tableView: tableView,
+            cornerRadius: 8,
+            insets: NSEdgeInsets(top: 1.5, left: 6, bottom: 1.5, right: 6)
+        )
 
         let menu = NSMenu()
         menu.delegate = self
@@ -268,6 +322,9 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
         tableView.reloadData()
         if let oldSelection, let index = items.firstIndex(where: { sameRowIdentity($0, oldSelection) }) {
             tableView.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
+            selectionCapsule?.sync(toRow: index, animated: false)
+        } else {
+            selectionCapsule?.sync(toRow: tableView.selectedRow, animated: false)
         }
     }
 
@@ -718,11 +775,13 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
         hoverDropRow = nil
         hoverDropStartedAt = nil
         hoverDropArmed = false
+        selectionCapsule?.setSuppressed(false)
     }
 
     private func armHoverDropHighlight(for row: Int) {
         guard hoverDropRow == row else { return }
         hoverDropArmed = true
+        selectionCapsule?.setSuppressed(row == tableView.selectedRow)
         if let rowView = tableView.rowView(atRow: row, makeIfNecessary: false) {
             rowView.wantsLayer = true
             rowView.layer?.cornerRadius = 6
@@ -959,9 +1018,17 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
         return false
     }
 
+    func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
+        GlassSelectionRowView()
+    }
+
     func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool {
         if case .header = rows[row] { return false }
         return true
+    }
+
+    func tableViewSelectionDidChange(_ notification: Notification) {
+        selectionCapsule?.sync(toRow: tableView.selectedRow, animated: true)
     }
 
     func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {

@@ -171,6 +171,8 @@ enum FinderMotion {
     }
 
     /// Subtle spring hover-lift translation along Y for interactive Liquid Glass cards.
+    /// Inherits in-flight position and velocity on rapid hover enter/exit reversals.
+    @MainActor
     static func animateHoverLift(
         _ view: NSView,
         hovering: Bool,
@@ -180,20 +182,171 @@ enum FinderMotion {
     ) {
         view.wantsLayer = true
         guard let layer = view.layer else { return }
+        let targetY: CGFloat = hovering ? offsetY : 0
         let targetTransform = hovering ? CATransform3DMakeTranslation(0, offsetY, 0) : CATransform3DIdentity
         if animated && !shouldReduceMotion {
-            let spring = makeSpring(
-                keyPath: "transform",
+            let fallbackFrom = layer.presentation()?.transform.m42 ?? layer.transform.m42
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer.transform = targetTransform
+            CATransaction.commit()
+            ContinuousSpringEngine.shared.animateScalar(
+                layer: layer,
+                keyPath: "transform.translation.y",
+                fallbackFrom: fallbackFrom,
+                to: targetY,
                 preset: .snappy,
-                from: layer.presentation()?.transform ?? layer.transform,
-                to: targetTransform
+                animationKey: animationKey
             )
-            layer.add(spring, forKey: animationKey)
+            return
         }
+        ContinuousSpringEngine.shared.clearTrack(for: layer, keyPath: "transform.translation.y")
+        layer.removeAnimation(forKey: animationKey)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         layer.transform = targetTransform
         CATransaction.commit()
+    }
+
+    /// Animates a 1D Core Animation scalar keyPath with continuous position & velocity inheritance.
+    @MainActor
+    static func animateSpringScalar(
+        layer: CALayer,
+        keyPath: String,
+        fallbackFrom: CGFloat,
+        to target: CGFloat,
+        preset: SpringPreset = .snappy,
+        animationKey: String,
+        extraInitialVelocity: CGFloat = 0
+    ) {
+        guard !shouldReduceMotion else {
+            ContinuousSpringEngine.shared.clearTrack(for: layer, keyPath: keyPath)
+            layer.removeAnimation(forKey: animationKey)
+            return
+        }
+        ContinuousSpringEngine.shared.animateScalar(
+            layer: layer,
+            keyPath: keyPath,
+            fallbackFrom: fallbackFrom,
+            to: target,
+            preset: preset,
+            animationKey: animationKey,
+            extraInitialVelocity: extraInitialVelocity
+        )
+    }
+
+    /// Animates a 1D Core Animation scalar keyPath with custom spring stiffness/damping/mass
+    /// and continuous position & velocity inheritance.
+    @MainActor
+    static func animateSpringScalar(
+        layer: CALayer,
+        keyPath: String,
+        fallbackFrom: CGFloat,
+        to target: CGFloat,
+        stiffness: CGFloat,
+        damping: CGFloat,
+        mass: CGFloat,
+        animationKey: String,
+        extraInitialVelocity: CGFloat = 0
+    ) {
+        guard !shouldReduceMotion else {
+            ContinuousSpringEngine.shared.clearTrack(for: layer, keyPath: keyPath)
+            layer.removeAnimation(forKey: animationKey)
+            return
+        }
+        ContinuousSpringEngine.shared.animateScalar(
+            layer: layer,
+            keyPath: keyPath,
+            fallbackFrom: fallbackFrom,
+            to: target,
+            stiffness: stiffness,
+            damping: damping,
+            mass: mass,
+            animationKey: animationKey,
+            extraInitialVelocity: extraInitialVelocity
+        )
+    }
+
+    /// Animates a layer's `position` (`position.x` & `position.y`) with per-axis velocity inheritance.
+    @MainActor
+    static func animateSpringPoint(
+        layer: CALayer,
+        fallbackFrom: CGPoint,
+        to target: CGPoint,
+        preset: SpringPreset = .snappy,
+        animationKeyPrefix: String,
+        durationLimit: CFTimeInterval? = nil,
+        preferFallbackFrom: Bool = false
+    ) {
+        guard !shouldReduceMotion else {
+            ContinuousSpringEngine.shared.clearTrack(for: layer, keyPath: "position.x")
+            ContinuousSpringEngine.shared.clearTrack(for: layer, keyPath: "position.y")
+            layer.removeAnimation(forKey: "\(animationKeyPrefix).x")
+            layer.removeAnimation(forKey: "\(animationKeyPrefix).y")
+            return
+        }
+        ContinuousSpringEngine.shared.animateScalar(
+            layer: layer,
+            keyPath: "position.x",
+            fallbackFrom: fallbackFrom.x,
+            to: target.x,
+            preset: preset,
+            animationKey: "\(animationKeyPrefix).x",
+            durationLimit: durationLimit, preferFallbackFrom: preferFallbackFrom
+        )
+        ContinuousSpringEngine.shared.animateScalar(
+            layer: layer,
+            keyPath: "position.y",
+            fallbackFrom: fallbackFrom.y,
+            to: target.y,
+            preset: preset,
+            animationKey: "\(animationKeyPrefix).y",
+            durationLimit: durationLimit, preferFallbackFrom: preferFallbackFrom
+        )
+    }
+
+    /// Animates a layer's `bounds.size` (`width` & `height`) with per-axis velocity inheritance.
+    @MainActor
+    static func animateSpringSize(
+        layer: CALayer,
+        fallbackFrom: CGSize,
+        to target: CGSize,
+        preset: SpringPreset = .snappy,
+        animationKeyPrefix: String,
+        durationLimit: CFTimeInterval? = nil,
+        preferFallbackFrom: Bool = false
+    ) {
+        guard !shouldReduceMotion else {
+            ContinuousSpringEngine.shared.clearTrack(for: layer, keyPath: "bounds.size.width")
+            ContinuousSpringEngine.shared.clearTrack(for: layer, keyPath: "bounds.size.height")
+            layer.removeAnimation(forKey: "\(animationKeyPrefix).w")
+            layer.removeAnimation(forKey: "\(animationKeyPrefix).h")
+            return
+        }
+        ContinuousSpringEngine.shared.animateScalar(
+            layer: layer,
+            keyPath: "bounds.size.width",
+            fallbackFrom: fallbackFrom.width,
+            to: target.width,
+            preset: preset,
+            animationKey: "\(animationKeyPrefix).w",
+            durationLimit: durationLimit, preferFallbackFrom: preferFallbackFrom
+        )
+        ContinuousSpringEngine.shared.animateScalar(
+            layer: layer,
+            keyPath: "bounds.size.height",
+            fallbackFrom: fallbackFrom.height,
+            to: target.height,
+            preset: preset,
+            animationKey: "\(animationKeyPrefix).h",
+            durationLimit: durationLimit, preferFallbackFrom: preferFallbackFrom
+        )
+    }
+
+    /// Clears tracked analytical spring states for a layer (e.g. on abrupt reset/orderOut).
+    @MainActor
+    static func clearSpringTracks(for layer: CALayer) {
+        ContinuousSpringEngine.shared.clearTracks(for: layer)
     }
 
     /// Subtle horizontal stretch / vertical squash morph for a gliding Liquid Glass pill indicator.
@@ -218,7 +371,10 @@ enum FinderMotion {
         layer.add(squashY, forKey: "finderMotion.pillSquashY")
     }
 
-    /// Smooth spring FLIP transition for an indicator view moving from `oldFrame` to `newFrame`.
+    /// Smooth continuous-physics spring FLIP transition for an indicator view moving from `oldFrame` to `newFrame`.
+    /// Inherits both in-flight position AND velocity per axis via `ContinuousSpringEngine` so rapid
+    /// reversals turn smoothly without pausing or snapping.
+    @MainActor
     static func animateIndicatorFrame(
         _ view: NSView,
         from oldFrame: NSRect,
@@ -228,16 +384,21 @@ enum FinderMotion {
     ) {
         view.wantsLayer = true
         guard let layer = view.layer, !shouldReduceMotion, oldFrame.width > 1, newFrame.width > 1 else {
+            cancelIndicatorFrameAnimation(on: view)
             view.frame = newFrame
             onLayout?()
             return
         }
 
         let anchor = layer.anchorPoint
-        let oldPos = CGPoint(x: oldFrame.origin.x + oldFrame.width * anchor.x, y: oldFrame.origin.y + oldFrame.height * anchor.y)
-        let newPos = CGPoint(x: newFrame.origin.x + newFrame.width * anchor.x, y: newFrame.origin.y + newFrame.height * anchor.y)
-        let oldBounds = CGRect(origin: .zero, size: oldFrame.size)
-        let newBounds = CGRect(origin: .zero, size: newFrame.size)
+        let fallbackStartPos = CGPoint(
+            x: oldFrame.origin.x + oldFrame.width * anchor.x,
+            y: oldFrame.origin.y + oldFrame.height * anchor.y
+        )
+        let newPos = CGPoint(
+            x: newFrame.origin.x + newFrame.width * anchor.x,
+            y: newFrame.origin.y + newFrame.height * anchor.y
+        )
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -245,20 +406,33 @@ enum FinderMotion {
         onLayout?()
         CATransaction.commit()
 
-        let posAnim = makeSpring(
-            keyPath: "position",
+        animateSpringPoint(
+            layer: layer,
+            fallbackFrom: fallbackStartPos,
+            to: newPos,
             preset: preset,
-            from: NSValue(point: oldPos),
-            to: NSValue(point: newPos)
+            animationKeyPrefix: "finderMotion.indicatorPos"
         )
-        let boundsAnim = makeSpring(
-            keyPath: "bounds",
+        animateSpringSize(
+            layer: layer,
+            fallbackFrom: oldFrame.size,
+            to: newFrame.size,
             preset: preset,
-            from: NSValue(rect: oldBounds),
-            to: NSValue(rect: newBounds)
+            animationKeyPrefix: "finderMotion.indicatorBounds"
         )
-        layer.add(posAnim, forKey: "finderMotion.indicatorPos")
-        layer.add(boundsAnim, forKey: "finderMotion.indicatorBounds")
+    }
+
+    /// Clear both geometry tracks and their actual per-axis animation keys before a nonanimated layout.
+    @MainActor
+    static func cancelIndicatorFrameAnimation(on view: NSView) {
+        guard let layer = view.layer else { return }
+        for key in ["finderMotion.indicatorPos", "finderMotion.indicatorPos.x", "finderMotion.indicatorPos.y",
+                    "finderMotion.indicatorBounds", "finderMotion.indicatorBounds.w", "finderMotion.indicatorBounds.h"] {
+            layer.removeAnimation(forKey: key)
+        }
+        for keyPath in ["position.x", "position.y", "bounds.size.width", "bounds.size.height"] {
+            ContinuousSpringEngine.shared.clearTrack(for: layer, keyPath: keyPath)
+        }
     }
 
     /// Capped staggered entrance (total stagger delay capped at `maxTotalDelay` <= 0.18s).
@@ -592,6 +766,239 @@ enum FinderMotion {
         t = CATransform3DScale(t, scale, scale, 1.0)
         t = CATransform3DTranslate(t, -cx, -cy, 0)
         return t
+    }
+}
+
+// MARK: - Continuous Spring Physics Engine (Analytical Position + Velocity Inheritance)
+
+/// Closed-form 1D damped harmonic oscillator matching `CASpringAnimation` physics.
+/// Evaluates exact instantaneous `(value, velocity)` at any interruption time `t`
+/// with zero timers and zero per-frame callbacks.
+struct SpringTrack: Sendable {
+    let from: Double
+    let to: Double
+    let initialVelocity: Double // units per second
+    let stiffness: Double
+    let damping: Double
+    let mass: Double
+    let startTime: CFTimeInterval
+    let settlingDuration: CFTimeInterval
+
+    struct State: Sendable {
+        let value: Double
+        let velocity: Double
+        let settled: Bool
+    }
+
+    func evaluate(at now: CFTimeInterval) -> State {
+        let t = now - startTime
+        if t <= 0 {
+            return State(value: from, velocity: initialVelocity, settled: false)
+        }
+        if t >= settlingDuration {
+            return State(value: to, velocity: 0, settled: true)
+        }
+
+        let m = max(0.01, mass)
+        let k = max(1.0, stiffness)
+        let c = max(0.0, damping)
+        let x0 = from - to
+        let v0 = initialVelocity
+
+        let omega0 = sqrt(k / m)
+        let zeta = c / (2.0 * sqrt(k * m))
+
+        let displacement: Double
+        let velocity: Double
+
+        if zeta < 1.0 - 1e-6 {
+            // Underdamped
+            let omegaD = omega0 * sqrt(max(0.0, 1.0 - zeta * zeta))
+            let decay = exp(-zeta * omega0 * t)
+            let a = x0
+            let b = (v0 + zeta * omega0 * x0) / omegaD
+            let cosT = cos(omegaD * t)
+            let sinT = sin(omegaD * t)
+            displacement = decay * (a * cosT + b * sinT)
+            velocity = decay * ((b * omegaD - a * zeta * omega0) * cosT - (a * omegaD + b * zeta * omega0) * sinT)
+        } else if abs(zeta - 1.0) <= 1e-6 {
+            // Critically damped
+            let decay = exp(-omega0 * t)
+            let a = x0
+            let b = v0 + omega0 * x0
+            displacement = decay * (a + b * t)
+            velocity = decay * (b - omega0 * (a + b * t))
+        } else {
+            // Overdamped
+            let s = omega0 * sqrt(max(0.0, zeta * zeta - 1.0))
+            let r1 = -zeta * omega0 + s
+            let r2 = -zeta * omega0 - s
+            let c1 = (v0 - r2 * x0) / (r1 - r2)
+            let c2 = x0 - c1
+            let e1 = exp(r1 * t)
+            let e2 = exp(r2 * t)
+            displacement = c1 * e1 + c2 * e2
+            velocity = c1 * r1 * e1 + c2 * r2 * e2
+        }
+
+        if abs(displacement) < 1e-3 && abs(velocity) < 1e-2 {
+            return State(value: to, velocity: 0, settled: true)
+        }
+        return State(value: to + displacement, velocity: velocity, settled: false)
+    }
+
+    /// Converts physical velocity (units/sec) into `CASpringAnimation.initialVelocity`
+    /// (which is normalized by target distance `to - from`), with safe zero-distance guard.
+    static func normalizedInitialVelocity(unitsPerSecond: Double, from: Double, to: Double) -> CGFloat {
+        let distance = to - from
+        guard abs(distance) >= 1e-4 else { return 0 }
+        let normalized = unitsPerSecond / distance
+        return CGFloat(min(max(normalized, -28.0), 28.0))
+    }
+}
+
+/// Tracks active analytical spring trajectories per `(CALayer, keyPath)` so interrupted
+/// Core Animation springs inherit both current position and momentum without polling.
+@MainActor
+final class ContinuousSpringEngine {
+    static let shared = ContinuousSpringEngine()
+
+    private struct TrackKey: Hashable {
+        let layerID: ObjectIdentifier
+        let keyPath: String
+    }
+
+    private struct Entry {
+        weak var layer: CALayer?
+        let track: SpringTrack
+    }
+
+    private var tracks: [TrackKey: Entry] = [:]
+    private init() {}
+
+    func animateScalar(
+        layer: CALayer,
+        keyPath: String,
+        fallbackFrom: CGFloat,
+        to target: CGFloat,
+        preset: FinderMotion.SpringPreset,
+        animationKey: String,
+        extraInitialVelocity: CGFloat = 0,
+        durationLimit: CFTimeInterval? = nil,
+        preferFallbackFrom: Bool = false
+    ) {
+        animateScalar(
+            layer: layer,
+            keyPath: keyPath,
+            fallbackFrom: fallbackFrom,
+            to: target,
+            stiffness: preset.stiffness,
+            damping: preset.damping,
+            mass: preset.mass,
+            animationKey: animationKey,
+            extraInitialVelocity: extraInitialVelocity,
+            durationLimit: durationLimit, preferFallbackFrom: preferFallbackFrom
+        )
+    }
+
+    func animateScalar(
+        layer: CALayer,
+        keyPath: String,
+        fallbackFrom: CGFloat,
+        to target: CGFloat,
+        stiffness: CGFloat,
+        damping: CGFloat,
+        mass: CGFloat,
+        animationKey: String,
+        extraInitialVelocity: CGFloat = 0,
+        durationLimit: CFTimeInterval? = nil,
+        preferFallbackFrom: Bool = false
+    ) {
+        let now = CACurrentMediaTime()
+        pruneIfNeeded(now: now)
+
+        let key = TrackKey(layerID: ObjectIdentifier(layer), keyPath: keyPath)
+        let startValue: Double
+        let inheritedVelocity: Double
+
+        if let existing = tracks[key], existing.layer === layer {
+            let state = existing.track.evaluate(at: now)
+            if !state.settled {
+                startValue = preferFallbackFrom ? Double(fallbackFrom) : state.value
+                inheritedVelocity = state.velocity + Double(extraInitialVelocity)
+            } else {
+                startValue = Double(fallbackFrom)
+                inheritedVelocity = Double(extraInitialVelocity)
+            }
+        } else {
+            startValue = Double(fallbackFrom)
+            inheritedVelocity = Double(extraInitialVelocity)
+        }
+
+        let targetValue = Double(target)
+        if abs(targetValue - startValue) < 1e-3 && abs(inheritedVelocity) < 0.5 {
+            tracks.removeValue(forKey: key)
+            layer.removeAnimation(forKey: animationKey)
+            return
+        }
+
+        let anim = CASpringAnimation(keyPath: keyPath)
+        anim.stiffness = stiffness
+        anim.damping = damping
+        anim.mass = mass
+        anim.fromValue = CGFloat(startValue)
+        anim.toValue = target
+        // Duration is bounded for transitions with an input shield. Speed up the spring
+        // rather than truncating it, and account for that time scale in the analytical track.
+        let baseSettling = max(0.05, anim.settlingDuration)
+        let speed = durationLimit.map { max(1, baseSettling / max(0.05, $0)) } ?? 1
+        anim.initialVelocity = SpringTrack.normalizedInitialVelocity(
+            unitsPerSecond: inheritedVelocity / speed,
+            from: startValue,
+            to: targetValue
+        )
+        let settling = max(0.05, anim.settlingDuration)
+        let animationSpeed = durationLimit.map { max(1, settling / max(0.05, $0)) } ?? 1
+        anim.duration = settling
+        anim.speed = Float(animationSpeed)
+        anim.isRemovedOnCompletion = true
+
+        let track = SpringTrack(
+            from: startValue,
+            to: targetValue,
+            // The analytical track must use the same bounded velocity as the rendered spring.
+            initialVelocity: Double(anim.initialVelocity) * (targetValue - startValue) * animationSpeed,
+            stiffness: Double(stiffness) * animationSpeed * animationSpeed,
+            damping: Double(damping) * animationSpeed,
+            mass: Double(mass),
+            startTime: now,
+            settlingDuration: settling / animationSpeed
+        )
+        tracks[key] = Entry(layer: layer, track: track)
+        layer.add(anim, forKey: animationKey)
+    }
+
+    func currentScalarState(for layer: CALayer, keyPath: String, at now: CFTimeInterval = CACurrentMediaTime()) -> SpringTrack.State? {
+        let key = TrackKey(layerID: ObjectIdentifier(layer), keyPath: keyPath)
+        guard let entry = tracks[key], entry.layer === layer else { return nil }
+        let state = entry.track.evaluate(at: now)
+        return state.settled ? nil : state
+    }
+
+    func clearTrack(for layer: CALayer, keyPath: String) {
+        tracks.removeValue(forKey: TrackKey(layerID: ObjectIdentifier(layer), keyPath: keyPath))
+    }
+
+    func clearTracks(for layer: CALayer) {
+        let id = ObjectIdentifier(layer)
+        tracks = tracks.filter { $0.key.layerID != id }
+    }
+
+    private func pruneIfNeeded(now: CFTimeInterval) {
+        guard tracks.count > 32 else { return }
+        tracks = tracks.filter { _, entry in
+            entry.layer != nil && (now - entry.track.startTime) <= (entry.track.settlingDuration + 0.08)
+        }
     }
 }
 

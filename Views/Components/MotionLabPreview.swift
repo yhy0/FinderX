@@ -10,17 +10,21 @@ struct MotionLabFrameReport {
     let targetFPS: Int
     let p95Milliseconds: Double
     let maxMilliseconds: Double
+    let droppedFrames: Int
     var resources: MotionLabResourceReport? = nil
     var fps: Double { elapsed > 0 ? Double(max(0, frames - 1)) / elapsed : 0 }
 
     static func calculate(_ timestamps: [Double], targetFPS: Int) -> Self {
         let intervals = zip(timestamps.dropFirst(), timestamps).map { max(0, $0 - $1) * 1000 }.sorted()
         let p95Index = max(0, Int(ceil(Double(intervals.count) * 0.95)) - 1)
+        let budgetMs = targetFPS > 0 ? (1000.0 / Double(targetFPS)) * 1.5 : 25.0
+        let dropped = intervals.reduce(0) { $0 + ($1 > budgetMs ? 1 : 0) }
         return Self(frames: timestamps.count,
                     elapsed: max(0, (timestamps.last ?? 0) - (timestamps.first ?? 0)),
                     targetFPS: targetFPS,
                     p95Milliseconds: intervals.isEmpty ? 0 : intervals[p95Index],
-                    maxMilliseconds: intervals.last ?? 0)
+                    maxMilliseconds: intervals.last ?? 0,
+                    droppedFrames: dropped)
     }
 }
 
@@ -198,12 +202,43 @@ final class MotionLabPreviewView: NSView {
             tile.sublayers?.forEach { $0.contentsScale = window?.backingScaleFactor ?? 2 }
         }
     }
+    private var overlapPulseParity = false
+
     func play() {
         expanded.toggle()
         updateGeometry(animated: !FinderMotion.shouldReduceMotion)
     }
+
+    /// Drives simultaneous overlapping geometry + scale spring pulses across all tiles
+    /// to stress continuous interruption & compositor layer updates.
+    func triggerOverlapPulse() {
+        expanded.toggle()
+        overlapPulseParity.toggle()
+        updateGeometry(animated: !FinderMotion.shouldReduceMotion)
+        guard !FinderMotion.shouldReduceMotion else { return }
+        let preset: FinderMotion.SpringPreset = variant == .expressive ? .bouncy : .snappy
+        for (i, tile) in tiles.enumerated() {
+            let currentScale = (tile.presentation()?.value(forKeyPath: "transform.scale") as? CGFloat) ?? 1.0
+            let targetScale: CGFloat = ((i + (overlapPulseParity ? 1 : 0)) % 2 == 0) ? 1.04 : 0.96
+            FinderMotion.animateSpringScalar(
+                layer: tile,
+                keyPath: "transform.scale",
+                fallbackFrom: currentScale,
+                to: targetScale,
+                preset: preset,
+                animationKey: "motionLab.overlapScale"
+            )
+        }
+    }
+
     func reset() {
         expanded = false
+        overlapPulseParity = false
+        for tile in tiles {
+            FinderMotion.clearSpringTracks(for: tile)
+            tile.removeAllAnimations()
+            tile.transform = CATransform3DIdentity
+        }
         updateGeometry(animated: false)
     }
     private func applyColors() {
@@ -273,36 +308,69 @@ final class MotionLabPreviewView: NSView {
         let targets = geometry()
         for (i, tile) in tiles.enumerated() {
             let (rect, opacity) = targets[i]
-            let pres = tile.presentation() ?? tile
-            let oldPosition = pres.position, oldBounds = pres.bounds, oldOpacity = pres.opacity
             let targetPosition = CGPoint(x: rect.midX, y: rect.midY)
-            let targetBounds = CGRect(origin: .zero, size: rect.size)
-            tile.removeAllAnimations()
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            tile.position = targetPosition
-            tile.bounds = targetBounds
-            tile.opacity = opacity
-            CATransaction.commit()
-            guard animated else { continue }
-            func animate(_ key: String, from: Any, to: Any) {
-                let animation: CABasicAnimation
-                if variant == .expressive {
-                    animation = FinderMotion.makeSpring(keyPath: key, preset: .bouncy, from: from, to: to)
-                } else {
-                    animation = CABasicAnimation(keyPath: key)
-                    animation.fromValue = from; animation.toValue = to
-                    animation.duration = variant == .restrained ? FinderMotion.Duration.standard : FinderMotion.Duration.smooth
-                    animation.timingFunction = variant == .restrained ? FinderMotion.Timing.easeOut : FinderMotion.Timing.easeOutExpo
-                }
-                tile.add(animation, forKey: "motionLab." + key)
+            let targetSize = rect.size
+            if !animated {
+                FinderMotion.clearSpringTracks(for: tile)
+                tile.removeAllAnimations()
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                tile.position = targetPosition
+                tile.bounds = CGRect(origin: .zero, size: targetSize)
+                tile.opacity = opacity
+                CATransaction.commit()
+                continue
             }
-            animate("position", from: NSValue(point: oldPosition), to: NSValue(point: targetPosition))
-            animate("bounds", from: NSValue(rect: oldBounds), to: NSValue(rect: targetBounds))
-            let fade = CABasicAnimation(keyPath: "opacity")
-            fade.fromValue = oldOpacity; fade.toValue = opacity
-            fade.duration = FinderMotion.Duration.standard
-            tile.add(fade, forKey: "motionLab.opacity")
+            if variant == .liquid || variant == .expressive {
+                // Exercise the continuous velocity-inheriting spring engine directly.
+                let pres = tile.presentation() ?? tile
+                let preset: FinderMotion.SpringPreset = variant == .expressive ? .bouncy : .indicator
+                FinderMotion.animateSpringPoint(
+                    layer: tile,
+                    fallbackFrom: pres.position,
+                    to: targetPosition,
+                    preset: preset,
+                    animationKeyPrefix: "motionLab.pos"
+                )
+                FinderMotion.animateSpringSize(
+                    layer: tile,
+                    fallbackFrom: pres.bounds.size,
+                    to: targetSize,
+                    preset: preset,
+                    animationKeyPrefix: "motionLab.size"
+                )
+                FinderMotion.animateSpringScalar(
+                    layer: tile,
+                    keyPath: "opacity",
+                    fallbackFrom: CGFloat(pres.opacity),
+                    to: CGFloat(opacity),
+                    preset: .snappy,
+                    animationKey: "motionLab.opacity"
+                )
+            } else {
+                let pres = tile.presentation() ?? tile
+                let oldPosition = pres.position, oldBounds = pres.bounds, oldOpacity = pres.opacity
+                tile.removeAllAnimations()
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                tile.position = targetPosition
+                tile.bounds = CGRect(origin: .zero, size: targetSize)
+                tile.opacity = opacity
+                CATransaction.commit()
+                func animate(_ key: String, from: Any, to: Any) {
+                    let animation = CABasicAnimation(keyPath: key)
+                    animation.fromValue = from; animation.toValue = to
+                    animation.duration = FinderMotion.Duration.standard
+                    animation.timingFunction = FinderMotion.Timing.easeOut
+                    tile.add(animation, forKey: "motionLab." + key)
+                }
+                animate("position", from: NSValue(point: oldPosition), to: NSValue(point: targetPosition))
+                animate("bounds", from: NSValue(rect: oldBounds), to: NSValue(rect: CGRect(origin: .zero, size: targetSize)))
+                let fade = CABasicAnimation(keyPath: "opacity")
+                fade.fromValue = oldOpacity; fade.toValue = opacity
+                fade.duration = FinderMotion.Duration.standard
+                tile.add(fade, forKey: "motionLab.opacity")
+            }
         }
     }
 }

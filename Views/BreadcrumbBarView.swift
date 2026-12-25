@@ -276,32 +276,30 @@ final class BreadcrumbBarView: NSView, NSTextFieldDelegate {
             return (vals?.isDirectory ?? false) && !(vals?.isPackage ?? false)
         }.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
 
-        let menu = NSMenu()
+        var items: [GlassMorphMenuItem] = []
         if subdirs.isEmpty {
-            let empty = NSMenuItem(title: L("无子文件夹", "No subfolders"), action: nil, keyEquivalent: "")
-            empty.isEnabled = false
-            menu.addItem(empty)
+            items.append(.action(
+                title: L("无子文件夹", "No subfolders"),
+                symbol: "folder",
+                isEnabled: false,
+                handler: {}
+            ))
         } else {
             for sub in subdirs.prefix(40) {
-                let item = NSMenuItem(title: localizedName(for: sub, fallback: sub.lastPathComponent), action: #selector(dropdownFolderClicked(_:)), keyEquivalent: "")
-                item.target = self
-                item.representedObject = sub
+                let title = localizedName(for: sub, fallback: sub.lastPathComponent)
                 let icon = FileIconCache.shared.icon(forPath: sub.path, pointSize: 15)
-                item.image = icon
-                if sub.standardizedFileURL == currentURL {
-                    item.state = .on
-                }
-                menu.addItem(item)
+                let isCurrent = sub.standardizedFileURL == currentURL
+                items.append(.action(
+                    title: title,
+                    image: icon,
+                    isSelected: isCurrent
+                ) { [weak self] in
+                    self?.onNavigate?(sub)
+                })
             }
         }
 
-        let origin = NSPoint(x: 0, y: sender.bounds.height + 2)
-        menu.popUp(positioning: nil, at: origin, in: sender)
-    }
-
-    @objc private func dropdownFolderClicked(_ sender: NSMenuItem) {
-        guard let url = sender.representedObject as? URL else { return }
-        onNavigate?(url)
+        GlassMorphMenu.present(items: items, from: sender, preferredWidth: 232, alignment: .leading)
     }
 
     private func displayComponents(for url: URL) -> [(title: String, url: URL)] {

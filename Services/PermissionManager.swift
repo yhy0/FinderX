@@ -97,6 +97,7 @@ enum PermissionManager {
                 PermissionFeatureUsage(name: L("自定义访达右键菜单", "Finder Context Menu"), isEnabled: s.replacesFinderContextMenu),
                 PermissionFeatureUsage(name: L("文件选择器增强条", "File Dialog Companion Bar"), isEnabled: s.fileDialogCompanionEnabled),
                 PermissionFeatureUsage(name: L("Dock 再次点击收起", "Dock Click to Minimize"), isEnabled: s.dockClickMinimizeEnabled),
+                PermissionFeatureUsage(name: L("空间感知 Dock", "Spatial Dock"), isEnabled: s.spatialDockEnabled),
                 PermissionFeatureUsage(name: L("剪贴板直接粘贴", "Clipboard Direct Paste"), isEnabled: s.clipboardEnabled && s.clipboardDirectPaste)
             ]
         case .inputMonitoring:

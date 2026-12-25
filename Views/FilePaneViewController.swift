@@ -412,6 +412,15 @@ final class FilePaneViewController: NSViewController,
         }
     }
 
+    /// Smart visual focus: subtly recedes inactive panes in multi-pane mode using
+    /// pure composited layer opacity (zero blur recalculation, zero timers).
+    var isInactiveReceded: Bool = false {
+        didSet {
+            guard oldValue != isInactiveReceded else { return }
+            updateActiveAppearance()
+        }
+    }
+
     // UI Components
     private static let floatingTopInset: CGFloat = 42
     private static let floatingBottomInset: CGFloat = 38
@@ -1147,18 +1156,34 @@ final class FilePaneViewController: NSViewController,
     private func updateActiveAppearance() {
         let isMultiPane = showsFocusBorder
         let activeMulti = isActivePane && isMultiPane
-        let animated = view.window != nil
+        let receded = isInactiveReceded && isMultiPane && !isActivePane
+        let animated = view.window?.isVisible == true && !FinderMotion.shouldReduceMotion
 
         navPill.setSoftAccentTint(activeMulti, animated: animated)
         statusPill.setSoftAccentTint(false, animated: false)
-
         focusBorder.setActive(activeMulti, animated: animated)
-        scrollView.alphaValue = 1.0
-        thumbnails?.alphaValue = 1.0
-        navPill.alphaValue = 1.0
-        statusPill.alphaValue = 1.0
 
-        breadcrumbBar.setActive(true)
+        let contentAlpha: CGFloat = receded ? 0.88 : 1.0
+        let navAlpha: CGFloat = receded ? 0.78 : 1.0
+        let statusAlpha: CGFloat = receded ? 0.74 : 1.0
+
+        if animated {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = FinderMotion.Duration.fast
+                ctx.timingFunction = FinderMotion.Timing.easeOut
+                scrollView.animator().alphaValue = contentAlpha
+                thumbnails?.animator().alphaValue = contentAlpha
+                navPill.animator().alphaValue = navAlpha
+                statusPill.animator().alphaValue = statusAlpha
+            }
+        } else {
+            scrollView.alphaValue = contentAlpha
+            thumbnails?.alphaValue = contentAlpha
+            navPill.alphaValue = navAlpha
+            statusPill.alphaValue = statusAlpha
+        }
+
+        breadcrumbBar.setActive(!receded)
     }
 
     @objc private func scrollClipBoundsDidChange() {

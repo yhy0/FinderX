@@ -292,17 +292,17 @@ final class PresenceSettingsView: NSView {
             devicesGroup,
             SettingsUI.makeRow(
                 title: L("多设备判定", "Multi-Device Rule"),
-                subtitle: L("推荐任一可信设备在附近即视为在场；全部设备模式更严格。", "Recommended: any trusted device nearby. All Devices is stricter."),
+                subtitle: L("任一设备：全部离开才锁屏；全部设备：任一确认离开即可锁屏。", "Any Device: lock when all leave. All Devices: lock when any confirmed departure occurs."),
                 control: matchModePopup
             ),
             SettingsUI.makeRow(
                 title: L("离开自动锁屏", "Auto-Lock on Walk-Away"),
-                subtitle: L("确认离开且 Mac 闲置后才锁屏；本机操作会取消本次锁屏。", "Locks only after confirmed departure and Mac inactivity. Input cancels that lock episode."),
+                subtitle: L("确认离开且 Mac 闲置才锁屏；期间操作取消本次锁屏。", "Lock after confirmed departure and Mac inactivity; activity during departure cancels that episode."),
                 control: lockOnAwaySwitch
             ),
             SettingsUI.makeRow(
                 title: L("离开保护时间", "Departure Protection"),
-                subtitle: L("明确离开且 Mac 保持闲置时，等待此时间再锁屏。信号冲突或失联时自动延长保护。", "Wait this long after confirmed departure with no recent Mac activity. Protection extends for conflicting or lost signals."),
+                subtitle: L("确认离开且 Mac 保持闲置时，等待此时间再锁屏；失联自动延长保护。", "Wait this long after confirmed departure with no recent Mac activity. Signal loss extends protection."),
                 control: protectionPopup,
                 searchAliases: L("离开延迟 无信号超时 自动锁屏等待 RSSI 阈值", "away delay signal loss timeout auto lock RSSI threshold")
             ),
@@ -373,7 +373,11 @@ final class PresenceSettingsView: NSView {
             } else {
                 eventTag = snap.lastEventSummary.map { " · \($0)" } ?? ""
             }
-            statusLabel.stringValue = "\(snap.overallState.title)\(guardTag)\(eventTag)"
+            if snap.lockStatus == .deviceConflict {
+                statusLabel.stringValue = L("设备信号不一致", "Device signals disagree") + guardTag + eventTag
+            } else {
+                statusLabel.stringValue = "\(snap.overallState.title)\(guardTag)\(eventTag)"
+            }
             switch snap.overallState {
             case .near: statusLabel.textColor = .systemGreen
             case .away: statusLabel.textColor = .systemOrange

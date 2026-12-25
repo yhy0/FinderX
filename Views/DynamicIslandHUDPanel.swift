@@ -12,6 +12,10 @@ private final class ClearLiquidGlassCapsuleView: NSView {
     private let hostedRoot = NSView()
     private let fallbackRimLayer = CAShapeLayer()
     private var cornerRadius: CGFloat = 22
+    private var lastAppliedAppearance: (reduceTransparency: Bool, isDark: Bool)?
+    private var lastRimSize: CGSize = .zero
+    private var lastRimRadius: CGFloat = -1
+    private var lastRimDark: Bool?
 
     init(cornerRadius: CGFloat = 22) {
         self.cornerRadius = cornerRadius
@@ -40,7 +44,9 @@ private final class ClearLiquidGlassCapsuleView: NSView {
     var isUsingNativeClearGlass: Bool { nativeGlassView != nil }
 
     func setCornerRadius(_ radius: CGFloat) {
-        cornerRadius = max(0, radius)
+        let clamped = max(0, radius)
+        guard abs(cornerRadius - clamped) > 0.25 else { return }
+        cornerRadius = clamped
         if let glass = nativeGlassView, glass.responds(to: NSSelectorFromString("setCornerRadius:")) {
             glass.setValue(NSNumber(value: Double(cornerRadius)), forKey: "cornerRadius")
         }
@@ -51,15 +57,22 @@ private final class ClearLiquidGlassCapsuleView: NSView {
         updateFallbackRim()
     }
 
-    func refreshAppearance() {
+    func refreshAppearance(force: Bool = false) {
         let reduceTransparency = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+        let isDark = isDarkAppearance
+        if !force, let last = lastAppliedAppearance,
+           last.reduceTransparency == reduceTransparency,
+           last.isDark == isDark {
+            return
+        }
+        lastAppliedAppearance = (reduceTransparency, isDark)
+
         if let glass = nativeGlassView {
             if glass.responds(to: NSSelectorFromString("setStyle:")) {
                 glass.setValue(NSNumber(value: reduceTransparency ? 0 : 1), forKey: "style")
             }
             if glass.responds(to: NSSelectorFromString("setTintColor:")) {
                 if reduceTransparency {
-                    let isDark = isDarkAppearance
                     glass.setValue((isDark ? NSColor.windowBackgroundColor : NSColor.white).withAlphaComponent(0.92), forKey: "tintColor")
                 } else {
                     // 纯净通透折射液态玻璃：不叠任何发灰/发蓝底色，呈现原生 macOS 26 透镜折射质感
@@ -79,7 +92,7 @@ private final class ClearLiquidGlassCapsuleView: NSView {
 
     override func layout() {
         super.layout()
-        if hostedRoot.superview === self {
+        if hostedRoot.superview === self, hostedRoot.frame != bounds {
             hostedRoot.frame = bounds
         }
         updateFallbackRim()
@@ -87,13 +100,13 @@ private final class ClearLiquidGlassCapsuleView: NSView {
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
-        refreshAppearance()
+        refreshAppearance(force: true)
     }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         window?.keepActiveGlassAppearance()
-        refreshAppearance()
+        refreshAppearance(force: true)
     }
 
     private func installBackdrop() {
@@ -111,7 +124,7 @@ private final class ClearLiquidGlassCapsuleView: NSView {
                 nativeGlass.trailingAnchor.constraint(equalTo: trailingAnchor)
             ])
             nativeGlassView = nativeGlass
-            refreshAppearance()
+            refreshAppearance(force: true)
             return
         }
 
@@ -133,7 +146,7 @@ private final class ClearLiquidGlassCapsuleView: NSView {
         fallbackRimLayer.fillColor = nil
         fallbackRimLayer.lineWidth = 1.0
         layer?.addSublayer(fallbackRimLayer)
-        refreshAppearance()
+        refreshAppearance(force: true)
     }
 
     private func updateFallbackRim() {
@@ -141,11 +154,19 @@ private final class ClearLiquidGlassCapsuleView: NSView {
         let rect = bounds.insetBy(dx: 0.5, dy: 0.5)
         guard rect.width > 2, rect.height > 2 else {
             fallbackRimLayer.path = nil
+            lastRimSize = .zero
             return
         }
+        let isDark = isDarkAppearance
+        if lastRimSize == bounds.size, abs(lastRimRadius - cornerRadius) <= 0.25, lastRimDark == isDark {
+            return
+        }
+        lastRimSize = bounds.size
+        lastRimRadius = cornerRadius
+        lastRimDark = isDark
+
         let r = min(cornerRadius, min(rect.width, rect.height) * 0.5)
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            let isDark = isDarkAppearance
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             fallbackRimLayer.frame = bounds
@@ -164,8 +185,9 @@ private final class ClearLiquidGlassCapsuleView: NSView {
 private final class SegmentedLiquidMeterView: NSView {
     private let segmentCount: Int
     private var segmentLayers: [CALayer] = []
-    private var currentLevel: Double = 0
+    private var currentLevel: Double = -1
     private var currentIsMuted: Bool = false
+    private var lastLayoutSize: CGSize = .zero
 
     init(segmentCount: Int = 16) {
         self.segmentCount = max(4, segmentCount)
@@ -194,7 +216,9 @@ private final class SegmentedLiquidMeterView: NSView {
     }
 
     func update(level: Double, isMuted: Bool, animated: Bool) {
-        currentLevel = max(0.0, min(1.0, level))
+        let clamped = max(0.0, min(1.0, level))
+        guard abs(clamped - currentLevel) > 0.001 || isMuted != currentIsMuted else { return }
+        currentLevel = clamped
         currentIsMuted = isMuted
         applyColors(animated: animated)
     }
@@ -202,7 +226,8 @@ private final class SegmentedLiquidMeterView: NSView {
     private func layoutSegments() {
         let totalW = bounds.width
         let h = bounds.height
-        guard totalW > 0, h > 0 else { return }
+        guard totalW > 0, h > 0, bounds.size != lastLayoutSize else { return }
+        lastLayoutSize = bounds.size
         let spacing: CGFloat = 3.0
         let segW = max(2, (totalW - spacing * CGFloat(segmentCount - 1)) / CGFloat(segmentCount))
         let radius = min(2.5, h * 0.5)
@@ -217,7 +242,7 @@ private final class SegmentedLiquidMeterView: NSView {
     }
 
     private func applyColors(animated: Bool) {
-        let effectiveLevel = currentIsMuted ? 0.0 : currentLevel
+        let effectiveLevel = currentIsMuted ? 0.0 : max(0.0, currentLevel)
         let exactFilled = effectiveLevel * Double(segmentCount)
 
         CATransaction.begin()
@@ -252,11 +277,350 @@ private final class SegmentedLiquidMeterView: NSView {
     }
 }
 
+// MARK: - Interactive Transfer Progress Capsule View
+
+@MainActor
+private final class DynamicIslandProgressView: NSView {
+    var onToggleExpand: (() -> Void)?
+    var onOpenTransfers: (() -> Void)?
+
+    private let headerTapArea = NSView()
+    private let iconView = NSImageView()
+    private let titleLabel = NSTextField(labelWithString: "")
+    private let detailLabel = NSTextField(labelWithString: "")
+    private let chevronView = NSImageView()
+    private let trackView = NSView()
+    private let fillView = NSView()
+    private var fillWidthConstraint: NSLayoutConstraint!
+
+    private let expandedSection = NSView()
+    private let separator = NSView()
+    private let expandedHintLabel = NSTextField(labelWithString: "")
+    private let openTransfersButton = NSButton()
+    private let collapseButton = NSButton()
+
+    private var lastSymbol: String = ""
+    private var lastAccent: NSColor?
+    private var lastFillWidth: CGFloat = -1
+    private var isExpanded = false
+    private var trackingAreaRef: NSTrackingArea?
+    private var isHovered = false
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        setupUI()
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    private func setupUI() {
+        headerTapArea.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(headerTapArea)
+
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        headerTapArea.addSubview(iconView)
+
+        titleLabel.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
+        titleLabel.textColor = .labelColor
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+        headerTapArea.addSubview(titleLabel)
+
+        detailLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+        detailLabel.textColor = .secondaryLabelColor
+        detailLabel.alignment = .right
+        detailLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        detailLabel.setContentHuggingPriority(.required, for: .horizontal)
+        detailLabel.translatesAutoresizingMaskIntoConstraints = false
+        headerTapArea.addSubview(detailLabel)
+
+        let chevCfg = NSImage.SymbolConfiguration(pointSize: 10, weight: .semibold)
+        chevronView.image = NSImage(systemSymbolName: "chevron.down", accessibilityDescription: nil)?
+            .withSymbolConfiguration(chevCfg)
+        chevronView.contentTintColor = .tertiaryLabelColor
+        chevronView.translatesAutoresizingMaskIntoConstraints = false
+        headerTapArea.addSubview(chevronView)
+
+        trackView.wantsLayer = true
+        trackView.layer?.cornerRadius = 2.25
+        trackView.translatesAutoresizingMaskIntoConstraints = false
+        headerTapArea.addSubview(trackView)
+
+        fillView.wantsLayer = true
+        fillView.layer?.cornerRadius = 2.25
+        fillView.translatesAutoresizingMaskIntoConstraints = false
+        trackView.addSubview(fillView)
+
+        fillWidthConstraint = fillView.widthAnchor.constraint(equalToConstant: 24)
+
+        expandedSection.translatesAutoresizingMaskIntoConstraints = false
+        expandedSection.isHidden = true
+        expandedSection.alphaValue = 0
+        addSubview(expandedSection)
+
+        separator.wantsLayer = true
+        separator.translatesAutoresizingMaskIntoConstraints = false
+        expandedSection.addSubview(separator)
+
+        expandedHintLabel.font = NSFont.systemFont(ofSize: 11, weight: .regular)
+        expandedHintLabel.textColor = .secondaryLabelColor
+        expandedHintLabel.lineBreakMode = .byTruncatingMiddle
+        expandedHintLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        expandedHintLabel.translatesAutoresizingMaskIntoConstraints = false
+        expandedSection.addSubview(expandedHintLabel)
+
+        configureActionButton(
+            openTransfersButton,
+            title: L("传输窗口", "Transfers"),
+            symbol: "arrow.up.right.square",
+            accent: true,
+            action: #selector(openTransfersClicked)
+        )
+        configureActionButton(
+            collapseButton,
+            title: L("收起", "Collapse"),
+            symbol: "chevron.up",
+            accent: false,
+            action: #selector(collapseClicked)
+        )
+
+        let buttonRow = NSStackView(views: [expandedHintLabel, openTransfersButton, collapseButton])
+        buttonRow.orientation = .horizontal
+        buttonRow.alignment = .centerY
+        buttonRow.spacing = 6
+        buttonRow.translatesAutoresizingMaskIntoConstraints = false
+        expandedSection.addSubview(buttonRow)
+
+        NSLayoutConstraint.activate([
+            headerTapArea.topAnchor.constraint(equalTo: topAnchor),
+            headerTapArea.leadingAnchor.constraint(equalTo: leadingAnchor),
+            headerTapArea.trailingAnchor.constraint(equalTo: trailingAnchor),
+            headerTapArea.heightAnchor.constraint(equalToConstant: 46),
+
+            iconView.leadingAnchor.constraint(equalTo: headerTapArea.leadingAnchor, constant: 15),
+            iconView.centerYAnchor.constraint(equalTo: headerTapArea.centerYAnchor),
+            iconView.widthAnchor.constraint(equalToConstant: 18),
+            iconView.heightAnchor.constraint(equalToConstant: 18),
+
+            titleLabel.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 10),
+            titleLabel.topAnchor.constraint(equalTo: headerTapArea.topAnchor, constant: 9),
+            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: detailLabel.leadingAnchor, constant: -8),
+
+            detailLabel.trailingAnchor.constraint(equalTo: chevronView.leadingAnchor, constant: -6),
+            detailLabel.centerYAnchor.constraint(equalTo: titleLabel.centerYAnchor),
+
+            chevronView.trailingAnchor.constraint(equalTo: headerTapArea.trailingAnchor, constant: -14),
+            chevronView.centerYAnchor.constraint(equalTo: titleLabel.centerYAnchor),
+            chevronView.widthAnchor.constraint(equalToConstant: 11),
+            chevronView.heightAnchor.constraint(equalToConstant: 11),
+
+            trackView.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 10),
+            trackView.trailingAnchor.constraint(equalTo: headerTapArea.trailingAnchor, constant: -15),
+            trackView.bottomAnchor.constraint(equalTo: headerTapArea.bottomAnchor, constant: -10),
+            trackView.heightAnchor.constraint(equalToConstant: 4.5),
+
+            fillView.leadingAnchor.constraint(equalTo: trackView.leadingAnchor),
+            fillView.topAnchor.constraint(equalTo: trackView.topAnchor),
+            fillView.bottomAnchor.constraint(equalTo: trackView.bottomAnchor),
+            fillWidthConstraint,
+
+            expandedSection.topAnchor.constraint(equalTo: headerTapArea.bottomAnchor),
+            expandedSection.leadingAnchor.constraint(equalTo: leadingAnchor),
+            expandedSection.trailingAnchor.constraint(equalTo: trailingAnchor),
+            expandedSection.bottomAnchor.constraint(equalTo: bottomAnchor),
+
+            separator.topAnchor.constraint(equalTo: expandedSection.topAnchor, constant: 2),
+            separator.leadingAnchor.constraint(equalTo: expandedSection.leadingAnchor, constant: 15),
+            separator.trailingAnchor.constraint(equalTo: expandedSection.trailingAnchor, constant: -15),
+            separator.heightAnchor.constraint(equalToConstant: 0.75),
+
+            buttonRow.topAnchor.constraint(equalTo: separator.bottomAnchor, constant: 10),
+            buttonRow.leadingAnchor.constraint(equalTo: expandedSection.leadingAnchor, constant: 15),
+            buttonRow.trailingAnchor.constraint(equalTo: expandedSection.trailingAnchor, constant: -15),
+            buttonRow.bottomAnchor.constraint(lessThanOrEqualTo: expandedSection.bottomAnchor, constant: -10)
+        ])
+
+        updateColors()
+    }
+
+    private func configureActionButton(_ button: NSButton, title: String, symbol: String, accent: Bool, action: Selector) {
+        button.isBordered = false
+        button.wantsLayer = true
+        button.layer?.cornerRadius = 11
+        button.layer?.cornerCurve = .continuous
+        button.title = " \(title) "
+        let symCfg = NSImage.SymbolConfiguration(pointSize: 10.5, weight: .semibold)
+        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)?
+            .withSymbolConfiguration(symCfg)
+        button.imagePosition = .imageLeading
+        button.imageHugsTitle = true
+        button.font = .systemFont(ofSize: 11, weight: .semibold)
+        button.contentTintColor = accent ? .controlAccentColor : .secondaryLabelColor
+        button.target = self
+        button.action = action
+        button.setContentHuggingPriority(.required, for: .horizontal)
+        button.setContentCompressionResistancePriority(.required, for: .horizontal)
+        button.translatesAutoresizingMaskIntoConstraints = false
+        button.heightAnchor.constraint(equalToConstant: 24).isActive = true
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateColors()
+    }
+
+    private func updateColors() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let isDark = isDarkAppearance
+            trackView.layer?.backgroundColor = NSColor.white.withAlphaComponent(isDark ? 0.24 : 0.34).cgColor
+            separator.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(isDark ? 0.12 : 0.10).cgColor
+            openTransfersButton.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(isDark ? 0.22 : 0.14).cgColor
+            collapseButton.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(isDark ? 0.10 : 0.07).cgColor
+            if let accent = lastAccent {
+                fillView.layer?.backgroundColor = accent.cgColor
+            }
+        }
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingAreaRef { removeTrackingArea(existing) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingAreaRef = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+        chevronView.contentTintColor = .labelColor
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+        chevronView.contentTintColor = .tertiaryLabelColor
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let local = convert(event.locationInWindow, from: nil)
+        // Clicking the header area (or anywhere in compact mode) toggles inline details.
+        if !isExpanded || headerTapArea.frame.contains(local) {
+            FinderHaptics.tap()
+            onToggleExpand?()
+        } else {
+            super.mouseUp(with: event)
+        }
+    }
+
+    func update(
+        symbol: String,
+        title: String,
+        detail: String,
+        fraction: Double?,
+        accent: NSColor,
+        expanded: Bool,
+        animated: Bool
+    ) {
+        if lastSymbol != symbol {
+            lastSymbol = symbol
+            let iconCfg = NSImage.SymbolConfiguration(pointSize: 14, weight: .semibold)
+            iconView.image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)?
+                .withSymbolConfiguration(iconCfg)
+        }
+        if lastAccent != accent {
+            lastAccent = accent
+            iconView.contentTintColor = accent
+            effectiveAppearance.performAsCurrentDrawingAppearance {
+                fillView.layer?.backgroundColor = accent.cgColor
+            }
+        }
+        if titleLabel.stringValue != title { titleLabel.stringValue = title }
+        if detailLabel.stringValue != detail { detailLabel.stringValue = detail }
+
+        let hintText = detail.isEmpty ? L("正在传输…", "Transferring…") : detail
+        if expandedHintLabel.stringValue != hintText { expandedHintLabel.stringValue = hintText }
+
+        let trackWidth: CGFloat = expanded ? 290 : 258
+        let clamped = fraction.map { max(0.0, min(1.0, $0)) }
+        let targetFillWidth: CGFloat = clamped.map { max(6, CGFloat($0) * trackWidth) } ?? (trackWidth * 0.32)
+
+        if abs(targetFillWidth - lastFillWidth) > 0.5 {
+            lastFillWidth = targetFillWidth
+            if animated && !FinderMotion.shouldReduceMotion {
+                NSAnimationContext.runAnimationGroup { ctx in
+                    ctx.duration = 0.16
+                    ctx.timingFunction = FinderMotion.Timing.easeOutExpo
+                    fillWidthConstraint.animator().constant = targetFillWidth
+                }
+            } else {
+                fillWidthConstraint.constant = targetFillWidth
+            }
+        }
+
+        if isExpanded != expanded {
+            isExpanded = expanded
+            let chevCfg = NSImage.SymbolConfiguration(pointSize: 10, weight: .semibold)
+            chevronView.image = NSImage(
+                systemSymbolName: expanded ? "chevron.up" : "chevron.down",
+                accessibilityDescription: nil
+            )?.withSymbolConfiguration(chevCfg)
+            if expanded {
+                expandedSection.isHidden = false
+                if animated && !FinderMotion.shouldReduceMotion {
+                    NSAnimationContext.runAnimationGroup { ctx in
+                        ctx.duration = FinderMotion.Duration.quick
+                        ctx.timingFunction = FinderMotion.Timing.easeOut
+                        expandedSection.animator().alphaValue = 1
+                    }
+                } else {
+                    expandedSection.alphaValue = 1
+                }
+            } else {
+                if animated && !FinderMotion.shouldReduceMotion {
+                    NSAnimationContext.runAnimationGroup({ ctx in
+                        ctx.duration = FinderMotion.Duration.fast
+                        ctx.timingFunction = FinderMotion.Timing.easeIn
+                        expandedSection.animator().alphaValue = 0
+                    }, completionHandler: { [weak self] in
+                        Task { @MainActor in
+                            guard let self, !self.isExpanded else { return }
+                            self.expandedSection.isHidden = true
+                        }
+                    })
+                } else {
+                    expandedSection.alphaValue = 0
+                    expandedSection.isHidden = true
+                }
+            }
+        }
+    }
+
+    @objc private func openTransfersClicked() {
+        FinderHaptics.tap()
+        onOpenTransfers?()
+    }
+
+    @objc private func collapseClicked() {
+        FinderHaptics.tap()
+        onToggleExpand?()
+    }
+}
+
 // MARK: - Dynamic Island & System HUD Controller
 
 /// macOS 26 Tahoe 原生通透折射液态玻璃胶囊灵动岛与系统 HUD。
-/// 紧贴屏幕顶部（刘海屏自然避让刘海，非刘海屏贴顶居中悬浮），
-/// 使用高响应弹簧物理曲线展开/形变/收起。
+/// 支持：
+/// - 两层优先级与状态恢复（如传输期间调节音量，短暂显示音量后自动恢复最新传输进度）
+/// - 连续弹簧物理（打断/反向/重入时继承位置与速度，不硬重置 transform）
+/// - 可交互传输胶囊（点击展开内联详情与「传输窗口」快捷入口，音量/亮度保持鼠标穿透）
 @MainActor
 final class DynamicIslandHUD {
     static let shared = DynamicIslandHUD()
@@ -269,30 +633,56 @@ final class DynamicIslandHUD {
         enabled && !isPresenting && !isPanelVisible && !hasProgress
     }
 
+    /// When a transient overlay (volume/brightness/status) expires while a persistent
+    /// Live Activity (e.g., active file transfer) is still running, restore it instead of dismissing.
+    static func shouldRestorePersistentProgress(hasPersistentProgress: Bool, isTransientMode: Bool) -> Bool {
+        hasPersistentProgress && isTransientMode
+    }
+
+    private struct PersistentProgressState {
+        let id: String
+        let symbol: String
+        let title: String
+        let detail: String
+        let fraction: Double?
+        let accent: NSColor
+        let onOpenDetails: (() -> Void)?
+    }
+
     private enum Mode {
         case status(symbol: String, title: String, detail: String?, accent: NSColor)
         case meter(symbol: String, label: String, level: Double, accent: NSColor, isMuted: Bool)
         case media(title: String, artist: String, isPlaying: Bool, appName: String)
-        case progress(id: String, symbol: String, title: String, detail: String, fraction: Double?, accent: NSColor)
+        case progress(PersistentProgressState, expanded: Bool)
+
+        var isInteractive: Bool {
+            if case .progress = self { return true }
+            return false
+        }
+
+        var isTransient: Bool {
+            if case .progress = self { return false }
+            return true
+        }
     }
 
     private var panel: NSPanel?
     private var glassView: ClearLiquidGlassCapsuleView?
     private var contentHost: NSView?
 
-    // Meter subviews (kept alive for smooth live scrubbing without rebuilding)
+    // Cached reusable mode containers (avoid rebuilding view trees on volume <-> progress switches)
+    private var meterContainer: NSView?
     private var meterIconView: NSImageView?
     private var meterSegmentedBar: SegmentedLiquidMeterView?
 
-    // Live Activity progress subviews (kept alive for 10Hz transfer updates)
-    private var activeProgressID: String?
-    private var progressIconView: NSImageView?
-    private var progressTitleLabel: NSTextField?
-    private var progressDetailLabel: NSTextField?
-    private var progressTrackView: NSView?
-    private var progressFillView: NSView?
-    private var progressFillWidthConstraint: NSLayoutConstraint?
+    private var progressView: DynamicIslandProgressView?
+    private var transientContainer: NSView?
 
+    // Two-slot priority state
+    private var persistentProgress: PersistentProgressState?
+    private var activeProgressID: String?
+    private var isProgressExpanded = false
+    private var isShowingTransient = false
     private var currentModeKind: String = ""
 
     private var dismissWorkItem: DispatchWorkItem?
@@ -313,6 +703,8 @@ final class DynamicIslandHUD {
         duration: TimeInterval = 2.0
     ) {
         guard AppSettings.shared.dynamicIslandHUDEnabled else { return }
+        isShowingTransient = true
+        isProgressExpanded = false
         present(
             mode: .status(symbol: symbol, title: title, detail: detail, accent: accentColor),
             duration: duration
@@ -327,13 +719,13 @@ final class DynamicIslandHUD {
                               accentColor: NSColor = .controlAccentColor, duration: TimeInterval = 2.0) -> Bool {
         guard Self.permitsPassivePresentation(
             enabled: AppSettings.shared.dynamicIslandHUDEnabled, isPresenting: isVisible,
-            isPanelVisible: panel?.isVisible == true, hasProgress: activeProgressID != nil
+            isPanelVisible: panel?.isVisible == true, hasProgress: activeProgressID != nil || persistentProgress != nil
         ) else { return false }
         showStatus(symbol: symbol, title: title, detail: detail, accentColor: accentColor, duration: duration)
         return isVisible
     }
 
-    /// 显示原生液态玻璃分段刻度音量 / 亮度悬浮胶囊
+    /// 显示原生液态玻璃分段刻度音量 / 亮度悬浮胶囊（若当前有进行中的传输任务，结束后自动恢复）
     func showMeter(
         symbol: String,
         label: String,
@@ -345,6 +737,8 @@ final class DynamicIslandHUD {
         guard AppSettings.shared.dynamicIslandHUDEnabled,
               AppSettings.shared.systemMediaVolumeHUDEnabled else { return }
         let clamped = max(0.0, min(1.0, level))
+        isShowingTransient = true
+        isProgressExpanded = false
         present(
             mode: .meter(symbol: symbol, label: label, level: clamped, accent: accentColor, isMuted: isMuted),
             duration: duration
@@ -361,6 +755,8 @@ final class DynamicIslandHUD {
     ) {
         guard AppSettings.shared.dynamicIslandHUDEnabled,
               AppSettings.shared.systemMediaVolumeHUDEnabled else { return }
+        isShowingTransient = true
+        isProgressExpanded = false
         present(
             mode: .media(title: title, artist: artist, isPlaying: isPlaying, appName: appName),
             duration: duration
@@ -368,20 +764,35 @@ final class DynamicIslandHUD {
     }
 
     /// 显示持续的实时进度 Live Activity（文件传输、批量压缩等）
+    /// 若当前正被音量/亮度等瞬态胶囊短暂覆盖，仅静默更新后台进度快照，待瞬态结束后无缝恢复。
     func showProgress(
         id: String,
         symbol: String,
         title: String,
         detail: String,
         fraction: Double?,
-        accentColor: NSColor = .controlAccentColor
+        accentColor: NSColor = .controlAccentColor,
+        onOpenDetails: (() -> Void)? = nil
     ) {
         guard AppSettings.shared.dynamicIslandHUDEnabled else { return }
-        activeProgressID = id
-        present(
-            mode: .progress(id: id, symbol: symbol, title: title, detail: detail, fraction: fraction, accent: accentColor),
-            duration: nil
+        let state = PersistentProgressState(
+            id: id,
+            symbol: symbol,
+            title: title,
+            detail: detail,
+            fraction: fraction,
+            accent: accentColor,
+            onOpenDetails: onOpenDetails
         )
+        persistentProgress = state
+        activeProgressID = id
+
+        // Respect active transient overlay (e.g., volume scrubbing) — restore seamlessly once it finishes.
+        if isShowingTransient && isVisible {
+            return
+        }
+
+        present(mode: .progress(state, expanded: isProgressExpanded), duration: nil)
     }
 
     static func canFinishProgress(activeID: String?, requestedID: String, allTransfersFinished: Bool) -> Bool {
@@ -403,6 +814,9 @@ final class DynamicIslandHUD {
         guard Self.canFinishProgress(activeID: activeProgressID, requestedID: id,
                                      allTransfersFinished: allTransfersFinished) else { return }
         activeProgressID = nil
+        persistentProgress = nil
+        isProgressExpanded = false
+        isShowingTransient = true
         guard AppSettings.shared.dynamicIslandHUDEnabled else {
             if currentModeKind == "progress" { dismissImmediately() }
             return
@@ -419,8 +833,20 @@ final class DynamicIslandHUD {
         dismissWorkItem?.cancel()
         dismissWorkItem = nil
         activeProgressID = nil
+        persistentProgress = nil
+        isProgressExpanded = false
+        isShowingTransient = false
         stopEqualizerAnimation()
         isVisible = false
+        if let layer = glassView?.layer {
+            FinderMotion.clearSpringTracks(for: layer)
+            layer.removeAllAnimations()
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer.transform = CATransform3DIdentity
+            CATransaction.commit()
+        }
+        panel?.ignoresMouseEvents = true
         panel?.orderOut(nil)
         // Explicit dismissal is not an idle invitation to present another HUD.
     }
@@ -429,7 +855,32 @@ final class DynamicIslandHUD {
         NotificationCenter.default.post(name: Self.didBecomeIdle, object: self)
     }
 
-    // MARK: - Core Presentation & Morph
+    // MARK: - Interactive Transfer Capsule Actions
+
+    private func toggleProgressExpanded() {
+        guard let active = persistentProgress, !isShowingTransient else { return }
+        isProgressExpanded.toggle()
+        present(mode: .progress(active, expanded: isProgressExpanded), duration: nil)
+    }
+
+    private func openTransferDetails() {
+        let handler = persistentProgress?.onOpenDetails
+        if isProgressExpanded {
+            isProgressExpanded = false
+            if let active = persistentProgress, !isShowingTransient {
+                present(mode: .progress(active, expanded: false), duration: nil)
+            }
+        }
+        if let handler {
+            handler()
+        } else {
+            NSApp.activate(ignoringOtherApps: true)
+            TransferWindowController.shared.showWindow(nil)
+            TransferWindowController.shared.window?.makeKeyAndOrderFront(nil)
+        }
+    }
+
+    // MARK: - Core Presentation & Continuous Spring Morph
 
     private func present(mode: Mode, duration: TimeInterval?) {
         ensurePanel()
@@ -442,52 +893,88 @@ final class DynamicIslandHUD {
         let targetSize = buildOrUpdateContent(for: mode, in: contentHost)
         let targetFrame = computeTopDockedFrame(for: targetSize)
 
+        let desiredIgnoresMouse = !mode.isInteractive
+        if panel.ignoresMouseEvents != desiredIgnoresMouse {
+            panel.ignoresMouseEvents = desiredIgnoresMouse
+        }
+
         glassView.refreshAppearance()
 
-        // 打断任何进行中的退场/入场动画，避免新旧 transform 动画叠加打架
-        if let layer = glassView.layer {
-            layer.removeAnimation(forKey: "finderx.hud.exit")
-            layer.removeAnimation(forKey: "finderx.hud.enter")
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            layer.transform = CATransform3DIdentity
-            CATransaction.commit()
-        }
+        let frameChanged = !rectsNearlyEqual(panel.frame, targetFrame)
 
         if !isVisible {
             isVisible = true
-            panel.setFrame(targetFrame, display: true)
+            if frameChanged {
+                panel.setFrame(targetFrame, display: true)
+            }
             panel.contentView?.layoutSubtreeIfNeeded()
             panel.orderFrontRegardless()
 
             if FinderMotion.shouldReduceMotion {
                 panel.alphaValue = 1
             } else {
-                animateSpringEntrance(panel: panel, glassView: glassView, targetFrame: targetFrame)
+                animateContinuousEntrance(panel: panel, glassView: glassView)
             }
         } else {
+            // Re-entering while mid-exit or updating live: smoothly pull scale/translation back to identity
+            // using continuous spring physics (inheriting any in-flight exit velocity, never snapping).
+            if !FinderMotion.shouldReduceMotion, let layer = glassView.layer {
+                animateCapsuleTransformSpring(
+                    layer: layer,
+                    fallbackScaleX: 1.0,
+                    fallbackScaleY: 1.0,
+                    fallbackTranslationY: 0.0,
+                    targetScaleX: 1.0,
+                    targetScaleY: 1.0,
+                    targetTranslationY: 0.0,
+                    stiffness: 440,
+                    damping: 30,
+                    mass: 0.85
+                )
+            }
+
             if FinderMotion.shouldReduceMotion {
-                panel.setFrame(targetFrame, display: true)
-                panel.alphaValue = 1
-            } else {
+                if frameChanged { panel.setFrame(targetFrame, display: true) }
+                if panel.alphaValue < 0.99 { panel.alphaValue = 1 }
+            } else if frameChanged || panel.alphaValue < 0.99 {
                 NSAnimationContext.runAnimationGroup { ctx in
-                    ctx.duration = 0.24
+                    ctx.duration = 0.22
                     ctx.timingFunction = FinderMotion.Timing.easeOutExpo
-                    panel.animator().setFrame(targetFrame, display: true)
-                    panel.animator().alphaValue = 1
+                    if frameChanged {
+                        panel.animator().setFrame(targetFrame, display: true)
+                    }
+                    if panel.alphaValue < 0.99 {
+                        panel.animator().alphaValue = 1
+                    }
                 }
             }
         }
 
         if let duration {
             let generation = presentationGeneration
+            let wasTransient = mode.isTransient
             let work = DispatchWorkItem { [weak self] in
                 guard let self, self.presentationGeneration == generation else { return }
-                self.dismissAnimated()
+                self.isShowingTransient = false
+                if Self.shouldRestorePersistentProgress(
+                    hasPersistentProgress: self.persistentProgress != nil,
+                    isTransientMode: wasTransient
+                ), let active = self.persistentProgress {
+                    self.present(mode: .progress(active, expanded: self.isProgressExpanded), duration: nil)
+                } else {
+                    self.dismissAnimated()
+                }
             }
             dismissWorkItem = work
             DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: work)
         }
+    }
+
+    private func rectsNearlyEqual(_ a: NSRect, _ b: NSRect) -> Bool {
+        abs(a.origin.x - b.origin.x) < 0.5
+            && abs(a.origin.y - b.origin.y) < 0.5
+            && abs(a.size.width - b.size.width) < 0.5
+            && abs(a.size.height - b.size.height) < 0.5
     }
 
     private func ensurePanel() {
@@ -588,23 +1075,97 @@ final class DynamicIslandHUD {
         view.layer?.shadowOffset = CGSize(width: 0, height: -0.5)
     }
 
-    // MARK: - Content Builders
+    // MARK: - Content Builders (Reusable Containers)
+
+    private func ensureMeterContainer(in host: NSView) -> NSView {
+        if let existing = meterContainer { return existing }
+        let container = NSView()
+        container.translatesAutoresizingMaskIntoConstraints = false
+        host.addSubview(container)
+        NSLayoutConstraint.activate([
+            container.leadingAnchor.constraint(equalTo: host.leadingAnchor),
+            container.trailingAnchor.constraint(equalTo: host.trailingAnchor),
+            container.topAnchor.constraint(equalTo: host.topAnchor),
+            container.bottomAnchor.constraint(equalTo: host.bottomAnchor)
+        ])
+
+        let iconView = NSImageView()
+        applySoftLegibilityShadow(to: iconView, opacity: 0.32, radius: 3.5)
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(iconView)
+
+        let segBar = SegmentedLiquidMeterView(segmentCount: 16)
+        segBar.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(segBar)
+
+        NSLayoutConstraint.activate([
+            iconView.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 16),
+            iconView.centerYAnchor.constraint(equalTo: container.centerYAnchor),
+            iconView.widthAnchor.constraint(equalToConstant: 26),
+            iconView.heightAnchor.constraint(equalToConstant: 24),
+
+            segBar.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 12),
+            segBar.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -16),
+            segBar.centerYAnchor.constraint(equalTo: container.centerYAnchor),
+            segBar.heightAnchor.constraint(equalToConstant: 5)
+        ])
+
+        meterContainer = container
+        meterIconView = iconView
+        meterSegmentedBar = segBar
+        return container
+    }
+
+    private func ensureProgressView(in host: NSView) -> DynamicIslandProgressView {
+        if let existing = progressView { return existing }
+        let view = DynamicIslandProgressView()
+        view.translatesAutoresizingMaskIntoConstraints = false
+        view.onToggleExpand = { [weak self] in self?.toggleProgressExpanded() }
+        view.onOpenTransfers = { [weak self] in self?.openTransferDetails() }
+        host.addSubview(view)
+        NSLayoutConstraint.activate([
+            view.leadingAnchor.constraint(equalTo: host.leadingAnchor),
+            view.trailingAnchor.constraint(equalTo: host.trailingAnchor),
+            view.topAnchor.constraint(equalTo: host.topAnchor),
+            view.bottomAnchor.constraint(equalTo: host.bottomAnchor)
+        ])
+        progressView = view
+        return view
+    }
+
+    private func ensureTransientContainer(in host: NSView) -> NSView {
+        if let existing = transientContainer { return existing }
+        let container = NSView()
+        container.translatesAutoresizingMaskIntoConstraints = false
+        host.addSubview(container)
+        NSLayoutConstraint.activate([
+            container.leadingAnchor.constraint(equalTo: host.leadingAnchor),
+            container.trailingAnchor.constraint(equalTo: host.trailingAnchor),
+            container.topAnchor.constraint(equalTo: host.topAnchor),
+            container.bottomAnchor.constraint(equalTo: host.bottomAnchor)
+        ])
+        transientContainer = container
+        return container
+    }
 
     private func buildOrUpdateContent(for mode: Mode, in host: NSView) -> NSSize {
         switch mode {
         case .status(let symbol, let title, let detail, let accent):
             stopEqualizerAnimation()
-            clearMeterRefs()
-            clearProgressRefs()
+            meterContainer?.isHidden = true
+            progressView?.isHidden = true
             currentModeKind = "status"
-            host.subviews.forEach { $0.removeFromSuperview() }
+
+            let container = ensureTransientContainer(in: host)
+            container.isHidden = false
+            container.subviews.forEach { $0.removeFromSuperview() }
 
             let row = NSStackView()
             row.orientation = .horizontal
             row.alignment = .centerY
             row.spacing = 8
             row.translatesAutoresizingMaskIntoConstraints = false
-            host.addSubview(row)
+            container.addSubview(row)
 
             let iconCfg = NSImage.SymbolConfiguration(pointSize: 15, weight: .semibold)
             let iconView = NSImageView()
@@ -642,9 +1203,9 @@ final class DynamicIslandHUD {
             }
 
             NSLayoutConstraint.activate([
-                row.leadingAnchor.constraint(equalTo: host.leadingAnchor, constant: 16),
-                row.trailingAnchor.constraint(lessThanOrEqualTo: host.trailingAnchor, constant: -16),
-                row.centerYAnchor.constraint(equalTo: host.centerYAnchor)
+                row.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 16),
+                row.trailingAnchor.constraint(lessThanOrEqualTo: container.trailingAnchor, constant: -16),
+                row.centerYAnchor.constraint(equalTo: container.centerYAnchor)
             ])
 
             let titleWidth = titleLabel.intrinsicContentSize.width
@@ -654,68 +1215,42 @@ final class DynamicIslandHUD {
 
         case .meter(let symbol, let label, let level, _, let isMuted):
             stopEqualizerAnimation()
-            clearProgressRefs()
+            transientContainer?.isHidden = true
+            progressView?.isHidden = true
+
             let pillWidth: CGFloat = 272
             let pillHeight: CGFloat = 44
             let iconTint: NSColor = isMuted ? .systemRed : .white
+            let wasMeter = (currentModeKind == "meter")
+            currentModeKind = "meter"
 
-            if currentModeKind == "meter",
-               let iconView = meterIconView,
-               let segBar = meterSegmentedBar {
+            let container = ensureMeterContainer(in: host)
+            container.isHidden = false
+
+            if let iconView = meterIconView, let segBar = meterSegmentedBar {
                 let iconCfg = NSImage.SymbolConfiguration(pointSize: 19, weight: .semibold)
                 iconView.image = NSImage(systemSymbolName: symbol, accessibilityDescription: label)?
                     .withSymbolConfiguration(iconCfg)
                 iconView.contentTintColor = iconTint
-                segBar.update(level: level, isMuted: isMuted, animated: true)
-                glassView?.setCornerRadius(pillHeight * 0.5)
-                return NSSize(width: pillWidth, height: pillHeight)
+                segBar.update(level: level, isMuted: isMuted, animated: wasMeter)
             }
-
-            currentModeKind = "meter"
-            host.subviews.forEach { $0.removeFromSuperview() }
-
-            let iconCfg = NSImage.SymbolConfiguration(pointSize: 19, weight: .semibold)
-            let iconView = NSImageView()
-            iconView.image = NSImage(systemSymbolName: symbol, accessibilityDescription: label)?
-                .withSymbolConfiguration(iconCfg)
-            iconView.contentTintColor = iconTint
-            applySoftLegibilityShadow(to: iconView, opacity: 0.32, radius: 3.5)
-            iconView.translatesAutoresizingMaskIntoConstraints = false
-            host.addSubview(iconView)
-
-            let segBar = SegmentedLiquidMeterView(segmentCount: 16)
-            segBar.translatesAutoresizingMaskIntoConstraints = false
-            host.addSubview(segBar)
-
-            NSLayoutConstraint.activate([
-                iconView.leadingAnchor.constraint(equalTo: host.leadingAnchor, constant: 16),
-                iconView.centerYAnchor.constraint(equalTo: host.centerYAnchor),
-                iconView.widthAnchor.constraint(equalToConstant: 26),
-                iconView.heightAnchor.constraint(equalToConstant: 24),
-
-                segBar.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 12),
-                segBar.trailingAnchor.constraint(equalTo: host.trailingAnchor, constant: -16),
-                segBar.centerYAnchor.constraint(equalTo: host.centerYAnchor),
-                segBar.heightAnchor.constraint(equalToConstant: 5)
-            ])
-
-            segBar.update(level: level, isMuted: isMuted, animated: false)
-            meterIconView = iconView
-            meterSegmentedBar = segBar
 
             glassView?.setCornerRadius(pillHeight * 0.5)
             return NSSize(width: pillWidth, height: pillHeight)
 
         case .media(let title, let artist, let isPlaying, let appName):
-            clearMeterRefs()
-            clearProgressRefs()
             stopEqualizerAnimation()
+            meterContainer?.isHidden = true
+            progressView?.isHidden = true
             currentModeKind = "media"
-            host.subviews.forEach { $0.removeFromSuperview() }
+
+            let container = ensureTransientContainer(in: host)
+            container.isHidden = false
+            container.subviews.forEach { $0.removeFromSuperview() }
 
             let eqContainer = NSView()
             eqContainer.translatesAutoresizingMaskIntoConstraints = false
-            host.addSubview(eqContainer)
+            container.addSubview(eqContainer)
 
             var bars: [NSView] = []
             let barHeights: [CGFloat] = isPlaying ? [8, 14, 10] : [5, 5, 5]
@@ -752,7 +1287,7 @@ final class DynamicIslandHUD {
             textStack.alignment = .leading
             textStack.spacing = 1
             textStack.translatesAutoresizingMaskIntoConstraints = false
-            host.addSubview(textStack)
+            container.addSubview(textStack)
 
             let stateIcon = NSImageView()
             let stateCfg = NSImage.SymbolConfiguration(pointSize: 12.5, weight: .semibold)
@@ -762,20 +1297,20 @@ final class DynamicIslandHUD {
             )?.withSymbolConfiguration(stateCfg)
             stateIcon.contentTintColor = isPlaying ? .controlAccentColor : .secondaryLabelColor
             stateIcon.translatesAutoresizingMaskIntoConstraints = false
-            host.addSubview(stateIcon)
+            container.addSubview(stateIcon)
 
             NSLayoutConstraint.activate([
-                eqContainer.leadingAnchor.constraint(equalTo: host.leadingAnchor, constant: 16),
-                eqContainer.centerYAnchor.constraint(equalTo: host.centerYAnchor),
+                eqContainer.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 16),
+                eqContainer.centerYAnchor.constraint(equalTo: container.centerYAnchor),
                 eqContainer.widthAnchor.constraint(equalToConstant: 16),
                 eqContainer.heightAnchor.constraint(equalToConstant: 16),
 
                 textStack.leadingAnchor.constraint(equalTo: eqContainer.trailingAnchor, constant: 10),
                 textStack.trailingAnchor.constraint(lessThanOrEqualTo: stateIcon.leadingAnchor, constant: -10),
-                textStack.centerYAnchor.constraint(equalTo: host.centerYAnchor),
+                textStack.centerYAnchor.constraint(equalTo: container.centerYAnchor),
 
-                stateIcon.trailingAnchor.constraint(equalTo: host.trailingAnchor, constant: -16),
-                stateIcon.centerYAnchor.constraint(equalTo: host.centerYAnchor),
+                stateIcon.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -16),
+                stateIcon.centerYAnchor.constraint(equalTo: container.centerYAnchor),
                 stateIcon.widthAnchor.constraint(equalToConstant: 16),
                 stateIcon.heightAnchor.constraint(equalToConstant: 16)
             ])
@@ -789,138 +1324,31 @@ final class DynamicIslandHUD {
             glassView?.setCornerRadius(23)
             return NSSize(width: pillWidth, height: 46)
 
-        case .progress(_, let symbol, let title, let detail, let fraction, let accent):
+        case .progress(let state, let expanded):
             stopEqualizerAnimation()
-            clearMeterRefs()
-            let pillWidth: CGFloat = 316
-            let pillHeight: CGFloat = 46
-            let trackWidth: CGFloat = 258
-            let clamped = fraction.map { max(0.0, min(1.0, $0)) }
-            let targetFillWidth: CGFloat = clamped.map { max(6, CGFloat($0) * trackWidth) } ?? (trackWidth * 0.32)
+            transientContainer?.isHidden = true
+            meterContainer?.isHidden = true
 
-            if currentModeKind == "progress",
-               let iconView = progressIconView,
-               let titleLabel = progressTitleLabel,
-               let detailLabel = progressDetailLabel,
-               let fillView = progressFillView,
-               let fillW = progressFillWidthConstraint {
-                let iconCfg = NSImage.SymbolConfiguration(pointSize: 14, weight: .semibold)
-                iconView.image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)?
-                    .withSymbolConfiguration(iconCfg)
-                iconView.contentTintColor = accent
-                titleLabel.stringValue = title
-                detailLabel.stringValue = detail
-                host.effectiveAppearance.performAsCurrentDrawingAppearance {
-                    fillView.layer?.backgroundColor = accent.cgColor
-                }
-                if FinderMotion.shouldReduceMotion {
-                    fillW.constant = targetFillWidth
-                } else {
-                    NSAnimationContext.runAnimationGroup { ctx in
-                        ctx.duration = 0.16
-                        ctx.timingFunction = FinderMotion.Timing.easeOutExpo
-                        fillW.animator().constant = targetFillWidth
-                    }
-                }
-                glassView?.setCornerRadius(23)
-                return NSSize(width: pillWidth, height: pillHeight)
-            }
-
+            let wasProgress = (currentModeKind == "progress")
             currentModeKind = "progress"
-            host.subviews.forEach { $0.removeFromSuperview() }
 
-            let iconCfg = NSImage.SymbolConfiguration(pointSize: 14, weight: .semibold)
-            let iconView = NSImageView()
-            iconView.image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)?
-                .withSymbolConfiguration(iconCfg)
-            iconView.contentTintColor = accent
-            iconView.translatesAutoresizingMaskIntoConstraints = false
-            host.addSubview(iconView)
+            let view = ensureProgressView(in: host)
+            view.isHidden = false
+            view.update(
+                symbol: state.symbol,
+                title: state.title,
+                detail: state.detail,
+                fraction: state.fraction,
+                accent: state.accent,
+                expanded: expanded,
+                animated: wasProgress
+            )
 
-            let titleLabel = NSTextField(labelWithString: title)
-            titleLabel.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
-            titleLabel.textColor = .labelColor
-            titleLabel.lineBreakMode = .byTruncatingTail
-            titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-            titleLabel.translatesAutoresizingMaskIntoConstraints = false
-            host.addSubview(titleLabel)
-
-            let detailLabel = NSTextField(labelWithString: detail)
-            detailLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)
-            detailLabel.textColor = .secondaryLabelColor
-            detailLabel.alignment = .right
-            detailLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
-            detailLabel.setContentHuggingPriority(.required, for: .horizontal)
-            detailLabel.translatesAutoresizingMaskIntoConstraints = false
-            host.addSubview(detailLabel)
-
-            let track = NSView()
-            track.wantsLayer = true
-            track.layer?.cornerRadius = 2.25
-            track.translatesAutoresizingMaskIntoConstraints = false
-            host.addSubview(track)
-
-            let fill = NSView()
-            fill.wantsLayer = true
-            fill.layer?.cornerRadius = 2.25
-            fill.translatesAutoresizingMaskIntoConstraints = false
-            track.addSubview(fill)
-
-            host.effectiveAppearance.performAsCurrentDrawingAppearance {
-                track.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.28).cgColor
-                fill.layer?.backgroundColor = accent.cgColor
-            }
-
-            let fillW = fill.widthAnchor.constraint(equalToConstant: targetFillWidth)
-
-            NSLayoutConstraint.activate([
-                iconView.leadingAnchor.constraint(equalTo: host.leadingAnchor, constant: 15),
-                iconView.centerYAnchor.constraint(equalTo: host.centerYAnchor),
-                iconView.widthAnchor.constraint(equalToConstant: 18),
-                iconView.heightAnchor.constraint(equalToConstant: 18),
-
-                titleLabel.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 10),
-                titleLabel.topAnchor.constraint(equalTo: host.topAnchor, constant: 9),
-                titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: detailLabel.leadingAnchor, constant: -8),
-
-                detailLabel.trailingAnchor.constraint(equalTo: host.trailingAnchor, constant: -15),
-                detailLabel.centerYAnchor.constraint(equalTo: titleLabel.centerYAnchor),
-
-                track.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 10),
-                track.trailingAnchor.constraint(equalTo: host.trailingAnchor, constant: -15),
-                track.bottomAnchor.constraint(equalTo: host.bottomAnchor, constant: -10),
-                track.heightAnchor.constraint(equalToConstant: 4.5),
-
-                fill.leadingAnchor.constraint(equalTo: track.leadingAnchor),
-                fill.topAnchor.constraint(equalTo: track.topAnchor),
-                fill.bottomAnchor.constraint(equalTo: track.bottomAnchor),
-                fillW
-            ])
-
-            progressIconView = iconView
-            progressTitleLabel = titleLabel
-            progressDetailLabel = detailLabel
-            progressTrackView = track
-            progressFillView = fill
-            progressFillWidthConstraint = fillW
-
-            glassView?.setCornerRadius(23)
+            let pillWidth: CGFloat = expanded ? 348 : 316
+            let pillHeight: CGFloat = expanded ? 100 : 46
+            glassView?.setCornerRadius(expanded ? 20 : 23)
             return NSSize(width: pillWidth, height: pillHeight)
         }
-    }
-
-    private func clearMeterRefs() {
-        meterIconView = nil
-        meterSegmentedBar = nil
-    }
-
-    private func clearProgressRefs() {
-        progressIconView = nil
-        progressTitleLabel = nil
-        progressDetailLabel = nil
-        progressTrackView = nil
-        progressFillView = nil
-        progressFillWidthConstraint = nil
     }
 
     private func startEqualizerAnimation() {
@@ -946,32 +1374,80 @@ final class DynamicIslandHUD {
         equalizerBars.removeAll()
     }
 
-    // MARK: - Spring Physics Entrance & Dismiss
+    // MARK: - Continuous Spring Entrance & Dismiss (Velocity-Inheriting, Zero Reset)
 
-    /// 绕顶部中心点 (midX, maxY) 缩放，避免默认 (0,0) 锚点左偏和顶部窗口裁切。
-    private func topAnchoredTransform(scaleX: CGFloat, scaleY: CGFloat, bounds: CGRect) -> CATransform3D {
-        var t = CATransform3DMakeTranslation(bounds.midX, bounds.maxY, 0)
-        t = CATransform3DScale(t, scaleX, scaleY, 1.0)
-        t = CATransform3DTranslate(t, -bounds.midX, -bounds.maxY, 0)
-        return t
+    private func animateCapsuleTransformSpring(
+        layer: CALayer,
+        fallbackScaleX: CGFloat,
+        fallbackScaleY: CGFloat,
+        fallbackTranslationY: CGFloat,
+        targetScaleX: CGFloat,
+        targetScaleY: CGFloat,
+        targetTranslationY: CGFloat,
+        stiffness: CGFloat,
+        damping: CGFloat,
+        mass: CGFloat,
+        extraVelocityY: CGFloat = 0
+    ) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        var targetTransform = CATransform3DMakeTranslation(0, targetTranslationY, 0)
+        targetTransform = CATransform3DScale(targetTransform, targetScaleX, targetScaleY, 1.0)
+        layer.transform = targetTransform
+        CATransaction.commit()
+
+        FinderMotion.animateSpringScalar(
+            layer: layer,
+            keyPath: "transform.scale.x",
+            fallbackFrom: fallbackScaleX,
+            to: targetScaleX,
+            stiffness: stiffness,
+            damping: damping,
+            mass: mass,
+            animationKey: "finderx.hud.scaleX"
+        )
+        FinderMotion.animateSpringScalar(
+            layer: layer,
+            keyPath: "transform.scale.y",
+            fallbackFrom: fallbackScaleY,
+            to: targetScaleY,
+            stiffness: stiffness,
+            damping: damping,
+            mass: mass,
+            animationKey: "finderx.hud.scaleY"
+        )
+        FinderMotion.animateSpringScalar(
+            layer: layer,
+            keyPath: "transform.translation.y",
+            fallbackFrom: fallbackTranslationY,
+            to: targetTranslationY,
+            stiffness: stiffness,
+            damping: damping,
+            mass: mass,
+            animationKey: "finderx.hud.ty",
+            extraInitialVelocity: extraVelocityY
+        )
     }
 
-    private func animateSpringEntrance(panel: NSPanel, glassView: ClearLiquidGlassCapsuleView, targetFrame: NSRect) {
+    private func animateContinuousEntrance(panel: NSPanel, glassView: ClearLiquidGlassCapsuleView) {
         panel.alphaValue = 0
         guard let layer = glassView.layer else {
             panel.alphaValue = 1
             return
         }
 
-        let startTransform = topAnchoredTransform(scaleX: 0.84, scaleY: 0.72, bounds: layer.bounds)
-        FinderMotion.presentTransformSpring(
+        animateCapsuleTransformSpring(
             layer: layer,
-            from: startTransform,
-            key: "finderx.hud.enter",
+            fallbackScaleX: 0.86,
+            fallbackScaleY: 0.78,
+            fallbackTranslationY: 8.0,
+            targetScaleX: 1.0,
+            targetScaleY: 1.0,
+            targetTranslationY: 0.0,
             stiffness: 440,
             damping: 29,
             mass: 0.85,
-            initialVelocity: 3.0
+            extraVelocityY: -28.0
         )
         FinderMotion.fadeWindow(panel, to: 1, duration: FinderMotion.Duration.quick, timing: FinderMotion.Timing.easeOut)
     }
@@ -979,6 +1455,9 @@ final class DynamicIslandHUD {
     private func dismissAnimated() {
         guard isVisible, let panel, let glassView else { return }
         isVisible = false
+        isShowingTransient = false
+        isProgressExpanded = false
+        panel.ignoresMouseEvents = true
         stopEqualizerAnimation()
         let generation = presentationGeneration
 
@@ -989,13 +1468,17 @@ final class DynamicIslandHUD {
         }
 
         if let layer = glassView.layer {
-            let endTransform = topAnchoredTransform(scaleX: 0.88, scaleY: 0.76, bounds: layer.bounds)
-            FinderMotion.dismissTransform(
+            animateCapsuleTransformSpring(
                 layer: layer,
-                to: endTransform,
-                key: "finderx.hud.exit",
-                removeKey: "finderx.hud.enter",
-                duration: FinderMotion.Duration.medium
+                fallbackScaleX: 1.0,
+                fallbackScaleY: 1.0,
+                fallbackTranslationY: 0.0,
+                targetScaleX: 0.88,
+                targetScaleY: 0.78,
+                targetTranslationY: 7.0,
+                stiffness: 380,
+                damping: 32,
+                mass: 0.90
             )
         }
 
@@ -1003,8 +1486,14 @@ final class DynamicIslandHUD {
             Task { @MainActor in
                 guard let self, !self.isVisible, self.presentationGeneration == generation else { return }
                 self.panel?.orderOut(nil)
-                self.glassView?.layer?.removeAllAnimations()
-                self.glassView?.layer?.transform = CATransform3DIdentity
+                if let layer = self.glassView?.layer {
+                    FinderMotion.clearSpringTracks(for: layer)
+                    layer.removeAllAnimations()
+                    CATransaction.begin()
+                    CATransaction.setDisableActions(true)
+                    layer.transform = CATransform3DIdentity
+                    CATransaction.commit()
+                }
                 self.notifyIdle()
             }
         }

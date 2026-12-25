@@ -49,7 +49,7 @@ enum SettingsRoute: String, CaseIterable {
         case .dock: return "rectangle.split.2x1"
         case .hud: return "capsule"
         case .inputSource: return "character.textbox"
-        case .presence: return "wave.3.right"
+        case .presence: return "dot.radiowaves.left.and.right"
         case .cleanup: return "internaldrive"
         case .developer: return "hammer"
         case .performance: return "gauge"
@@ -126,6 +126,91 @@ private final class SettingsSearchHighlight: NSView {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
 
+/// Keep the symbol outside NSTableCellView.imageView's native source-list
+/// sizing machinery: AppKit may otherwise enlarge some SF Symbols to their
+/// intrinsic optical box even when the table cell has fixed constraints.
+@MainActor
+private final class SettingsSidebarItemCell: NSTableCellView {
+    let routeIcon = NSImageView()
+}
+
+/// Settings is a content-heavy workspace, not a single floating control.
+/// The sidebar and sliding capsule supply the navigation glass; a single
+/// composited, behind-window material gives the detail plane depth without
+/// refracting text through a second large, opaque-white glass surface.
+@MainActor
+private final class SettingsDetailBackdrop: NSView {
+    private let effect = NSVisualEffectView()
+    private let veil = CALayer()
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        effect.blendingMode = .behindWindow
+        effect.state = .active
+        effect.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(effect)
+        NSLayoutConstraint.activate([
+            effect.leadingAnchor.constraint(equalTo: leadingAnchor),
+            effect.trailingAnchor.constraint(equalTo: trailingAnchor),
+            effect.topAnchor.constraint(equalTo: topAnchor),
+            effect.bottomAnchor.constraint(equalTo: bottomAnchor)
+        ])
+        effect.wantsLayer = true
+        effect.layer?.addSublayer(veil)
+        NotificationCenter.default.addObserver(self, selector: #selector(settingsChanged(_:)),
+                                               name: .appSettingsDidChange, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(displayChanged),
+                                               name: .appEffectiveAppearanceDidChange, object: nil)
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(displayChanged),
+            name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
+        syncMaterial()
+    }
+
+    required init?(coder: NSCoder) { nil }
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    override func layout() {
+        super.layout()
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        veil.frame = effect.bounds
+        CATransaction.commit()
+    }
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        syncMaterial()
+    }
+
+    @objc private func settingsChanged(_ note: Notification) {
+        if note.affectsSettingsDomain(.appearance) { syncMaterial() }
+    }
+    @objc private func displayChanged() { syncMaterial() }
+
+    private func syncMaterial() {
+        let material = AppSettings.shared.backgroundMaterial
+        let clarity = AppSettings.shared.glassTranslucency
+        let opaque = material == .solid || NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let dark = isDarkAppearance
+            // Match the native sidebar's backdrop palette for Liquid Glass,
+            // with a controlled, readable content tint that tracks the user's
+            // existing clarity setting. Solid and accessibility modes stay solid.
+            effect.material = material == .liquidGlass ? .sidebar : .underWindowBackground
+            effect.isHidden = opaque
+            CATransaction.begin(); CATransaction.setDisableActions(true)
+            layer?.backgroundColor = opaque ? NSColor.windowBackgroundColor.cgColor : nil
+            let tint = dark ? NSColor.windowBackgroundColor : NSColor.white
+            let alpha = dark ? 0.14 + (1 - clarity) * 0.24 : 0.20 + (1 - clarity) * 0.32
+            veil.backgroundColor = opaque ? NSColor.clear.cgColor : tint.withAlphaComponent(alpha).cgColor
+            CATransaction.commit()
+        }
+    }
+}
+
 @MainActor
 final class SettingsNavigationController: NSSplitViewController, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate {
     static let sidebarWidth: CGFloat = 224
@@ -153,8 +238,9 @@ final class SettingsNavigationController: NSSplitViewController, NSTableViewData
 
     private let sidebarVC = NSViewController()
     private let detailVC = NSViewController()
-    private let backdrop = GlassSurfaceView(role: .workspaceBackdrop)
+    private let backdrop = SettingsDetailBackdrop()
     private let sidebarTable = NSTableView()
+    private var sidebarSelectionCapsule: TableSelectionCapsuleController?
     private let searchField = NSSearchField()
     private let resultsTable = NSTableView()
     private let resultsScroll = GlassScrollView()
@@ -257,8 +343,19 @@ final class SettingsNavigationController: NSSplitViewController, NSTableViewData
         let scroll = GlassScrollView()
         configureScroll(scroll)
         scroll.automaticallyAdjustsContentInsets = false
-        configureTable(sidebarTable, name: L("设置分类", "Settings categories"), style: .sourceList)
+        // Source-list selection on modern AppKit is drawn independently
+        // of NSTableRowView.drawSelection; it covered the sliding glass
+        // capsule with a bright blue rectangle and hid the blue symbol.
+        // Use the same native table/navigation semantics, but own the fill.
+        configureTable(sidebarTable, name: L("设置分类", "Settings categories"), style: .plain)
+        sidebarTable.selectionHighlightStyle = .none
         sidebarTable.floatsGroupRows = false
+        sidebarSelectionCapsule = TableSelectionCapsuleController(
+            tableView: sidebarTable,
+            cornerRadius: 11,
+            insets: NSEdgeInsets(top: 2, left: 5, bottom: 2, right: 5)
+        )
+        sidebarSelectionCapsule?.capsule.setTintColor(.controlAccentColor)
         scroll.documentView = sidebarTable
 
         let container = sidebarVC.view
@@ -269,15 +366,15 @@ final class SettingsNavigationController: NSSplitViewController, NSTableViewData
             searchField.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 12),
             searchField.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -12),
             scroll.topAnchor.constraint(equalTo: searchField.bottomAnchor, constant: 8),
-            scroll.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 2),
-            scroll.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -4),
+            scroll.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 7),
+            scroll.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -7),
             scroll.bottomAnchor.constraint(equalTo: container.bottomAnchor)
         ])
     }
 
     private func setupDetail() {
-        // Match WorkspaceTabHostViewController: full-bleed GlassSurfaceView backdrop behind
-        // safeArea-inset content so native macOS 26 Liquid Glass renders cleanly.
+        // One continuous translucent reading plane under the unified toolbar;
+        // the controls and sliding navigation capsule provide foreground depth.
         let root = detailVC.view
         backdrop.translatesAutoresizingMaskIntoConstraints = false
         body.translatesAutoresizingMaskIntoConstraints = false
@@ -359,11 +456,14 @@ final class SettingsNavigationController: NSSplitViewController, NSTableViewData
         selectPage(.general, animated: false)
     }
 
-    private func mount(_ next: NSView, animated: Bool) {
+    private func mount(_ next: NSView, animated: Bool, direction: Int = 0) {
         guard presented !== next else { return }
         highlight?.removeFromSuperview(); highlight = nil
+        presented?.layer?.removeAnimation(forKey: "finderx.settings.pageSlide")
+        presented?.layer?.removeAnimation(forKey: "finderx.settings.pageFade")
         NSLayoutConstraint.deactivate(presentedConstraints)
         presented?.removeFromSuperview()
+        next.wantsLayer = true
         next.alphaValue = 1
         next.translatesAutoresizingMaskIntoConstraints = false
         body.addSubview(next)
@@ -376,17 +476,37 @@ final class SettingsNavigationController: NSSplitViewController, NSTableViewData
         NSLayoutConstraint.activate(presentedConstraints)
         presented = next
         if animated, view.window?.isVisible == true,
-           !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-            next.alphaValue = 0.85
-            NSAnimationContext.runAnimationGroup { context in
-                context.duration = 0.14
-                next.animator().alphaValue = 1
-            }
+           !FinderMotion.shouldReduceMotion,
+           let layer = next.layer {
+            layer.removeAnimation(forKey: "finderx.settings.pageSlide")
+            layer.removeAnimation(forKey: "finderx.settings.pageFade")
+            let travelY: CGFloat = direction == 0 ? -6.0 : (direction > 0 ? -10.0 : 10.0)
+            let slide = FinderMotion.makeSpring(
+                keyPath: "transform.translation.y",
+                preset: .snappy,
+                from: travelY,
+                to: 0.0
+            )
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.fromValue = 0.68
+            fade.toValue = 1.0
+            fade.duration = FinderMotion.Duration.quick
+            fade.timingFunction = FinderMotion.Timing.easeOut
+            layer.add(slide, forKey: "finderx.settings.pageSlide")
+            layer.add(fade, forKey: "finderx.settings.pageFade")
         }
     }
 
     func selectPage(_ route: SettingsRoute, animated: Bool = true, target: NSView? = nil) {
         guard let page = pages[route] else { return }
+        let previousIndex = rows.firstIndex(where: { $0.route == selectedRoute })
+        let targetIndex = rows.firstIndex(where: { $0.route == route })
+        let direction: Int
+        if let prev = previousIndex, let next = targetIndex, prev != next {
+            direction = next > prev ? 1 : -1
+        } else {
+            direction = 0
+        }
         if presented !== page.scroll && !isSearching {
             cancelShortcutRecording()
             onRouteVisibility?(selectedRoute, false)
@@ -396,16 +516,19 @@ final class SettingsNavigationController: NSSplitViewController, NSTableViewData
         isSearching = false
         selectedRoute = route
         onTitleChanged?(route.group, route.title)
-        if let index = rows.firstIndex(where: { $0.route == route }) {
+        if let index = targetIndex {
             changingSelection = true
             sidebarTable.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
             if let clipHeight = sidebarTable.enclosingScrollView?.contentView.bounds.height, clipHeight > 0 {
                 sidebarTable.scrollRowToVisible(index <= 1 ? 0 : index)
             }
             changingSelection = false
+            sidebarSelectionCapsule?.sync(toRow: index, animated: animated)
+            if let previousIndex { refreshSidebarForeground(row: previousIndex) }
+            refreshSidebarForeground(row: index)
         }
         let needsActivation = presented !== page.scroll
-        mount(page.scroll, animated: animated)
+        mount(page.scroll, animated: animated, direction: direction)
         if needsActivation { onRouteVisibility?(route, true) }
         if let target { reveal(target, in: page) }
     }
@@ -506,6 +629,8 @@ final class SettingsNavigationController: NSSplitViewController, NSTableViewData
             changingSelection = true
             sidebarTable.deselectAll(nil)
             changingSelection = false
+            sidebarSelectionCapsule?.sync(toRow: -1, animated: true)
+            if let index = rows.firstIndex(where: { $0.route == selectedRoute }) { refreshSidebarForeground(row: index) }
         }
         isSearching = true
         let matches = entries.enumerated().compactMap { index, entry -> (Int, Int, SearchEntry)? in
@@ -593,9 +718,14 @@ final class SettingsNavigationController: NSSplitViewController, NSTableViewData
     }
     func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
         if tableView === sidebarTable {
-            return rows[row].route == nil ? (row == 0 ? 22 : 28) : 28
+            return rows[row].route == nil ? (row == 0 ? 22 : 29) : 29
         }
         return 52
+    }
+
+    func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
+        guard tableView === sidebarTable else { return nil }
+        return GlassSelectionRowView()
     }
 
     func tableViewSelectionDidChange(_ notification: Notification) {
@@ -605,18 +735,34 @@ final class SettingsNavigationController: NSSplitViewController, NSTableViewData
         selectPage(route)
     }
 
+    private func refreshSidebarForeground(row: Int) {
+        guard let cell = sidebarTable.view(atColumn: 0, row: row, makeIfNecessary: false) as? SettingsSidebarItemCell else { return }
+        styleSidebarForeground(cell, selected: sidebarTable.selectedRow == row)
+    }
+
+    private func styleSidebarForeground(_ cell: SettingsSidebarItemCell, selected: Bool) {
+        cell.textField?.textColor = .labelColor
+        cell.textField?.font = .systemFont(ofSize: NSFont.systemFontSize, weight: selected ? .semibold : .regular)
+        cell.routeIcon.contentTintColor = selected ? .labelColor : .controlAccentColor
+    }
+
+    private func routeImage(_ route: SettingsRoute) -> NSImage? {
+        NSImage(systemSymbolName: route.symbol, accessibilityDescription: route.title)?
+            .withSymbolConfiguration(.init(pointSize: 14, weight: .medium))
+    }
+
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         if tableView === sidebarTable {
             let item = rows[row]
             if let route = item.route {
                 // Match SidebarViewController's native macOS source-list cell: crisp SF Symbol + label.
                 let id = NSUserInterfaceItemIdentifier("SettingsSidebarItem")
-                let cell = (tableView.makeView(withIdentifier: id, owner: self) as? NSTableCellView) ?? {
-                    let v = NSTableCellView()
+                let cell = (tableView.makeView(withIdentifier: id, owner: self) as? SettingsSidebarItemCell) ?? {
+                    let v = SettingsSidebarItemCell()
                     v.identifier = id
-                    let iv = NSImageView()
-                    iv.imageScaling = .scaleProportionallyUpOrDown
-                    iv.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 15, weight: .regular)
+                    let iv = v.routeIcon
+                    iv.imageScaling = .scaleProportionallyDown
+                    iv.setContentCompressionResistancePriority(.required, for: .horizontal)
                     iv.translatesAutoresizingMaskIntoConstraints = false
                     let title = NSTextField(labelWithString: "")
                     title.font = .systemFont(ofSize: NSFont.systemFontSize)
@@ -624,23 +770,23 @@ final class SettingsNavigationController: NSSplitViewController, NSTableViewData
                     SettingsUI.configureTruncatingLabel(title)
                     v.addSubview(iv)
                     v.addSubview(title)
-                    v.imageView = iv
                     v.textField = title
+                    iv.setAccessibilityElement(false)
                     NSLayoutConstraint.activate([
-                        iv.leadingAnchor.constraint(equalTo: v.leadingAnchor, constant: 1),
+                        iv.leadingAnchor.constraint(equalTo: v.leadingAnchor, constant: 13),
                         iv.centerYAnchor.constraint(equalTo: v.centerYAnchor),
-                        iv.widthAnchor.constraint(equalToConstant: 19),
-                        iv.heightAnchor.constraint(equalToConstant: 18),
-                        title.leadingAnchor.constraint(equalTo: iv.trailingAnchor, constant: 8),
-                        title.trailingAnchor.constraint(equalTo: v.trailingAnchor, constant: -6),
+                        iv.widthAnchor.constraint(equalToConstant: 17),
+                        iv.heightAnchor.constraint(equalToConstant: 17),
+                        title.leadingAnchor.constraint(equalTo: iv.trailingAnchor, constant: 9),
+                        title.trailingAnchor.constraint(equalTo: v.trailingAnchor, constant: -12),
                         title.centerYAnchor.constraint(equalTo: v.centerYAnchor)
                     ])
                     return v
                 }()
                 cell.textField?.stringValue = item.title
                 cell.textField?.toolTip = item.title
-                cell.imageView?.image = NSImage(systemSymbolName: route.symbol, accessibilityDescription: item.title)
-                cell.imageView?.contentTintColor = .controlAccentColor
+                cell.routeIcon.image = routeImage(route)
+                styleSidebarForeground(cell, selected: sidebarTable.selectedRow == row)
                 return cell
             } else {
                 let id = NSUserInterfaceItemIdentifier("SettingsSidebarGroup")
@@ -655,8 +801,8 @@ final class SettingsNavigationController: NSSplitViewController, NSTableViewData
                     v.addSubview(title)
                     v.textField = title
                     NSLayoutConstraint.activate([
-                        title.leadingAnchor.constraint(equalTo: v.leadingAnchor, constant: 6),
-                        title.trailingAnchor.constraint(equalTo: v.trailingAnchor, constant: -6),
+                        title.leadingAnchor.constraint(equalTo: v.leadingAnchor, constant: 12),
+                        title.trailingAnchor.constraint(equalTo: v.trailingAnchor, constant: -12),
                         title.bottomAnchor.constraint(equalTo: v.bottomAnchor, constant: -4)
                     ])
                     return v
@@ -668,8 +814,8 @@ final class SettingsNavigationController: NSSplitViewController, NSTableViewData
         } else {
             let entry = results[row]
             let cell = NSTableCellView()
-            let icon = NSImageView(image: NSImage(systemSymbolName: entry.route.symbol, accessibilityDescription: entry.route.title) ?? NSImage())
-            icon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 15, weight: .regular)
+            let icon = NSImageView(image: routeImage(entry.route) ?? NSImage())
+            icon.imageScaling = .scaleProportionallyDown
             icon.contentTintColor = .controlAccentColor
             icon.translatesAutoresizingMaskIntoConstraints = false
 

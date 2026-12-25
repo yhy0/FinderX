@@ -516,6 +516,7 @@ final class GlassSurfaceView: NSView {
     let contentContainer = NSView()
 
     private let role: GlassSurfaceRole
+    private let systemDockMaterial: Bool
     private var surfaceCornerRadius: CGFloat
     private var surfaceMaskedCorners: CACornerMask
 
@@ -529,6 +530,13 @@ final class GlassSurfaceView: NSView {
     private let topSpecularLayer = CAGradientLayer()
     private let bottomCausticLayer = CAGradientLayer()
     private var rimGlintView: GlassRimGlintView?
+
+    /// A narrow optical outline that remains a true device-pixel hairline on
+    /// externally floating rails. It is opt-in; existing glass surfaces keep
+    /// their original tokens, accent highlights and rim glint.
+    var usesPhysicalPixelOutline = false {
+        didSet { if oldValue != usesPhysicalPixelOutline { updateBorderAppearance() } }
+    }
 
     private var fullScreen = false
     private var appliedMaterial: AppBackgroundMaterial?
@@ -550,9 +558,11 @@ final class GlassSurfaceView: NSView {
             .layerMinXMaxYCorner, .layerMaxXMaxYCorner
         ],
         enablesRimGlint: Bool = false,
-        allowsNonKeyGlint: Bool = false
+        allowsNonKeyGlint: Bool = false,
+        systemDockMaterial: Bool = false
     ) {
         self.role = role
+        self.systemDockMaterial = systemDockMaterial
         self.surfaceCornerRadius = max(0, cornerRadius)
         self.surfaceMaskedCorners = maskedCorners
         super.init(frame: .zero)
@@ -677,9 +687,12 @@ final class GlassSurfaceView: NSView {
         }
     }
 
+    var resolvedMaterial:AppBackgroundMaterial? {appliedMaterial}
+    var resolvedClarity:CGFloat? {appliedClarity}
+
     func applyCurrentSettings() {
-        let material = AppSettings.shared.backgroundMaterial
-        let clarity = AppSettings.shared.glassTranslucency
+        let material:AppBackgroundMaterial = systemDockMaterial ? .liquidGlass : AppSettings.shared.backgroundMaterial
+        let clarity:CGFloat = systemDockMaterial ? 1 : AppSettings.shared.glassTranslucency
         guard material != appliedMaterial || clarity != appliedClarity else { return }
         if material != appliedMaterial {
             installEffect(for: material)
@@ -786,10 +799,16 @@ final class GlassSurfaceView: NSView {
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         window?.keepActiveGlassAppearance()
+        if usesPhysicalPixelOutline { updateBorderAppearance() }
         if let glass = effectView, !(glass is NSVisualEffectView),
            glass.responds(to: NSSelectorFromString("set_subduedState:")) {
             glass.setValue(NSNumber(value: 0), forKey: "_subduedState")
         }
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        if usesPhysicalPixelOutline { updateBorderAppearance() }
     }
 
     static func makeNativeEffect(
@@ -986,7 +1005,7 @@ final class GlassSurfaceView: NSView {
                 frosted.state = .active
             case .floatingPill:
                 frosted.material = isDark ? .hudWindow : .popover
-                frosted.blendingMode = .withinWindow
+                frosted.blendingMode = systemDockMaterial ? .behindWindow : .withinWindow
                 frosted.state = .active
             }
         } else if let glass = effectView {
@@ -996,7 +1015,9 @@ final class GlassSurfaceView: NSView {
             //   so macOS's native Light Mode brightening prevents dark wallpapers from reading as a muddy gray veil.
             if glass.responds(to: NSSelectorFromString("setStyle:")) {
                 let useClearStyle: Bool
-                if isDark {
+                if systemDockMaterial {
+                    useClearStyle = !reduceTransparency
+                } else if isDark {
                     let clearThreshold: CGFloat
                     switch role {
                     case .workspaceBackdrop: clearThreshold = 0.65
@@ -1022,6 +1043,9 @@ final class GlassSurfaceView: NSView {
                     if reduceTransparency || fullScreen {
                         let baseColor: NSColor = isDark ? resolvedDarkTint : .white
                         glass.setValue(baseColor.withAlphaComponent(fullScreen ? 0.88 : 0.94), forKey: "tintColor")
+                    } else if systemDockMaterial {
+                        // The OS Dock is independent from app-wide appearance: no extra veil or white tint.
+                        glass.setValue(nil, forKey: "tintColor")
                     } else if isDark {
                         if clarity < 0.92 {
                             let scale: CGFloat
@@ -1142,7 +1166,9 @@ final class GlassSurfaceView: NSView {
                 let alpha: CGFloat = isDark ? 0.46 : 0.36
                 layer?.borderColor = softAccentTintColor.withAlphaComponent(alpha).cgColor
             } else if (role == .floatingPanel || role == .popoverCard || role == .floatingPill) && surfaceCornerRadius > 0 {
-                layer?.borderWidth = 1.0
+                let pixelScale = max(1, window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2)
+                let fine = usesPhysicalPixelOutline && !NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+                layer?.borderWidth = fine ? 1.0 / pixelScale : 1.0
                 if isDark {
                     let alpha: CGFloat = isUsingNativeLiquidGlass ? 0.14 : 0.20
                     layer?.borderColor = NSColor.white.withAlphaComponent(alpha).cgColor
@@ -1165,12 +1191,13 @@ final class FloatingGlassPillView: NSView {
     var contentContainer: NSView { glassView.contentContainer }
     private let cornerRadius: CGFloat
 
-    init(cornerRadius: CGFloat, enablesRimGlint: Bool = false) {
+    init(cornerRadius: CGFloat, enablesRimGlint: Bool = false, systemDockMaterial:Bool = false) {
         self.cornerRadius = cornerRadius
         self.glassView = GlassSurfaceView(
             role: .floatingPill,
             cornerRadius: cornerRadius,
-            enablesRimGlint: enablesRimGlint
+            enablesRimGlint: enablesRimGlint,
+            systemDockMaterial:systemDockMaterial
         )
         super.init(frame: .zero)
         wantsLayer = true

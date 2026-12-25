@@ -453,7 +453,8 @@ final class BluetoothPresenceService: NSObject {
             let idle = ScreenSecurityService.currentHIDIdleSeconds()
             lockStatus = autoLockGate.evaluate(state: overallState, telemetry: trustedTelemetry, now: now,
                                                hidIdle: idle, scanHealthy: scanHealthy, screenLocked: screenSecurity.isScreenLocked,
-                                               enabled: config.lockOnAwayEnabled, protectionSeconds: config.effectiveProtectionSeconds)
+                                               enabled: config.lockOnAwayEnabled, protectionSeconds: config.effectiveProtectionSeconds,
+                                               matchMode: config.matchMode)
             tracePresence(now: now, idle: idle, scanHealthy: scanHealthy, config: config,
                           force: previousState != overallState)
             let policyInput = PresencePolicyInput(
@@ -488,7 +489,8 @@ final class BluetoothPresenceService: NSObject {
                         now: ProcessInfo.processInfo.systemUptime, hidIdle: latestIdle, scanHealthy: scanHealthy,
                         screenLocked: screenSecurity.isScreenLocked || ScreenSecurityService.querySessionScreenIsLocked(),
                         enabled: AppSettings.shared.presenceEnabled && AppSettings.shared.presenceLockOnAwayEnabled,
-                        protectionSeconds: AppSettings.shared.presenceDepartureProtectionSeconds)
+                        protectionSeconds: AppSettings.shared.presenceDepartureProtectionSeconds,
+                        matchMode: AppSettings.shared.presenceMatchMode)
                     guard lockStatus == .eligible else {
                         tracePresence(now: now, idle: latestIdle, scanHealthy: scanHealthy, config: config, force: true)
                         continue
@@ -537,7 +539,9 @@ final class BluetoothPresenceService: NSObject {
         }.joined(separator: " ")
         let timing = autoLockGate.timing
         let gateTiming = "lockEvidence=\(timing?.evidence.rawValue ?? "-") episodeAge=\(number(timing?.episodeAge))s confirmedAge=\(number(timing?.confirmedAge))s requiredDelay=\(number(timing?.requiredDelay))s requiredIdle=\(number(timing?.requiredIdle))s"
-        DebugLog.info("Presence", "Trace mode=\(config.matchMode.rawValue) near=\(config.nearThresholdDBm) away=\(config.effectiveAwayThresholdDBm) protection=\(number(config.effectiveProtectionSeconds))s scanHealthy=\(scanHealthy) overall=\(overallState.rawValue) idle=\(number(idle))s lockGate=\(lockStatus.rawValue) \(gateTiming) \(devices)")
+        let input = ScreenSecurityService.hidIdleDiagnostics()
+        let idleBreakdown = "keyIdle=\(number(input.keyboard))s pointerIdle=\(number(input.pointer))s wheelIdle=\(number(input.wheel))s hidSystemIdle=\(number(input.hidSystem))s"
+        DebugLog.info("Presence", "Trace mode=\(config.matchMode.rawValue) near=\(config.nearThresholdDBm) away=\(config.effectiveAwayThresholdDBm) protection=\(number(config.effectiveProtectionSeconds))s scanHealthy=\(scanHealthy) overall=\(overallState.rawValue) idle=\(number(idle >= 0 ? idle : nil))s lockGate=\(lockStatus.rawValue) \(gateTiming) \(idleBreakdown) \(devices)")
     }
 
     private func handleStateTransition(from previous: PresenceState, to next: PresenceState, now: TimeInterval) {

@@ -327,9 +327,10 @@ final class PresenceTests: XCTestCase {
             if t < 5 || t >= 90 { estimator.ingest(deviceID: watch.id, rawRSSI: t < 4 ? -53 : -60, timestamp: Double(t), config: config) }
             let result = estimator.evaluate(trustedDevices: [phone, watch], now: Double(t), config: config)
             if result.overall == .near { observedNear = true }
-            XCTAssertNotEqual(result.overall, .away, "a missing watch cannot prove departure while phone is near at t=\(t)")
+            if t < 64 { XCTAssertNotEqual(result.overall, .away, "short gaps aren't departure") }
             XCTAssertNotEqual(gate.evaluate(state: result.overall, telemetry: result.telemetry, now: Double(t),
-                hidIdle: 120, scanHealthy: true, screenLocked: false, enabled: true), .eligible)
+                hidIdle: 120, scanHealthy: true, screenLocked: false, enabled: true, matchMode: config.matchMode), .eligible,
+                "85s advertisement outage must recover before long-loss countdown expires")
         }
         XCTAssertTrue(observedNear)
         XCTAssertEqual(estimator.evaluate(trustedDevices: [phone, watch], now: 100, config: config).overall, .near)
@@ -457,17 +458,182 @@ final class PresenceTests: XCTestCase {
         _ = gate.evaluate(state: .near, telemetry: [nearby], now: 0, hidIdle: 0,
             scanHealthy: true, screenLocked: false, enabled: true, protectionSeconds: 5)
         XCTAssertEqual(gate.evaluate(state: .away, telemetry: [nearby, weak], now: 10, hidIdle: 10,
-            scanHealthy: true, screenLocked: false, enabled: true, protectionSeconds: 5), .activeUser)
-        XCTAssertEqual(gate.timing?.evidence, .mixed)
-        XCTAssertEqual(gate.timing?.requiredDelay, 30)
-        XCTAssertEqual(gate.timing?.requiredIdle, 60)
-        // Transitioning from conflicting to measured signals must start the
-        // short countdown anew, not inherit the elapsed conflicting episode.
+            scanHealthy: true, screenLocked: false, enabled: true, protectionSeconds: 5), .deviceConflict)
+        XCTAssertNil(gate.timing)
+        // Transitioning from contradictory to measured signals must start the
+        // short countdown anew, not inherit any conflicting episode.
         XCTAssertEqual(gate.evaluate(state: .away, telemetry: [phoneWeak, weak], now: 20, hidIdle: 20,
             scanHealthy: true, screenLocked: false, enabled: true, protectionSeconds: 5), .confirming)
         XCTAssertEqual(gate.timing?.confirmedAge, 0)
-        XCTAssertEqual(gate.timing?.episodeAge, 10)
+        XCTAssertEqual(gate.timing?.episodeAge, 0)
         XCTAssertEqual(gate.evaluate(state: .away, telemetry: [phoneWeak, weak], now: 25, hidIdle: 25,
+            scanHealthy: true, screenLocked: false, enabled: true, protectionSeconds: 5), .eligible)
+    }
+
+    func testAnyDeviceObservedPhoneWeakWatchNearNeverLocksAndActualDepartureRearms() {
+        let phone = makeDevice(name: "Phone"), watch = makeDevice(name: "Watch")
+        func value(_ device: PresenceTrustedDevice, _ raw: Int, _ state: PresenceState, _ evidence: PresenceSignalEvidence) -> PresenceTrustedDeviceTelemetry {
+            PresenceTrustedDeviceTelemetry(device: device, rawRSSI: raw, smoothedRSSI: Double(raw),
+                state: state, lastSeen: nil, isTimedOut: false, evidence: evidence)
+        }
+        var gate = PresenceAutoLockGate()
+        let nearPhone = value(phone, -55, .near, .near)
+        let nearWatch = value(watch, -47, .near, .near)
+        XCTAssertEqual(gate.evaluate(state: .near, telemetry: [nearPhone, nearWatch], now: 0, hidIdle: 0,
+            scanHealthy: true, screenLocked: false, enabled: true, protectionSeconds: 5), .present)
+
+        // Actual trace from 20:19:33–20:20:11: phone -85/-93, Watch -39…-50,
+        // HID idle 17…55s. Even if a caller accidentally passes .away,
+        // affirmative presence independently vetoes auto-lock.
+        for (t, idle, p, w) in [(17.0,17.0,-85,-39), (20,20,-85,-43), (23,23,-83,-57),
+                                (47,47,-93,-42), (50,50,-77,-47), (52,52,-93,-50), (55,55,-78,-50),
+                                (100,100,-93,-47), (180,180,-93,-47)] {
+            let status = gate.evaluate(state: .away, telemetry: [value(phone,p,.away,.weakConfirmed),value(watch,w,.near,.near)],
+                now: t, hidIdle: idle, scanHealthy: true, screenLocked: false, enabled: true, protectionSeconds: 5)
+            XCTAssertEqual(status, .deviceConflict)
+            XCTAssertNil(gate.timing)
+        }
+        let bothAway = [value(phone,-93,.away,.weakConfirmed),value(watch,-90,.away,.weakConfirmed)]
+        for t in [181.0, 185] {
+            XCTAssertEqual(gate.evaluate(state: .away, telemetry: bothAway, now: t, hidIdle: t,
+                scanHealthy: true, screenLocked: false, enabled: true, protectionSeconds: 5), .confirming)
+        }
+        XCTAssertEqual(gate.evaluate(state: .away, telemetry: bothAway, now: 186, hidIdle: 186,
+            scanHealthy: true, screenLocked: false, enabled: true, protectionSeconds: 5), .eligible)
+        gate.markAttempted()
+        XCTAssertEqual(gate.evaluate(state: .away, telemetry: bothAway, now: 190, hidIdle: 190,
+            scanHealthy: true, screenLocked: false, enabled: true, protectionSeconds: 5), .alreadyAttempted)
+    }
+
+    func testStrictModeWatchLeavesPhoneOnDeskLocksAtSelectedPresetButAnyModeDoesNot() {
+        for mode in PresenceDeviceMatchMode.allCases {
+            for delay in [5, 10, 15] {
+                let estimator = ProximityEstimator(timeConstant: 0.5)
+                let phone = makeDevice(name: "Phone"), watch = makeDevice(name: "Watch")
+                let config = PresenceConfig(nearConfirmSeconds: 0, matchMode: mode, departureProtectionSeconds: Double(delay))
+                var gate = PresenceAutoLockGate()
+                var firstAway: Int?
+                var authorized: [Int] = []
+                for t in 0...70 {
+                    estimator.ingest(deviceID: phone.id, rawRSSI: -50, timestamp: Double(t), config: config)
+                    estimator.ingest(deviceID: watch.id, rawRSSI: t < 5 ? -50 : -90, timestamp: Double(t), config: config)
+                    let result = estimator.evaluate(trustedDevices: [phone, watch], now: Double(t), config: config)
+                    if result.overall == .away && firstAway == nil { firstAway = t }
+                    let status = gate.evaluate(state: result.overall, telemetry: result.telemetry, now: Double(t),
+                        hidIdle: Double(t), scanHealthy: true, screenLocked: false, enabled: true,
+                        protectionSeconds: Double(delay), matchMode: mode)
+                    if status == .eligible {
+                        XCTAssertEqual(gate.timing?.evidence, .measured)
+                        XCTAssertEqual(gate.timing?.requiredIdle, Double(delay))
+                        authorized.append(t); gate.markAttempted()
+                    }
+                }
+                if mode == .allTrustedNear {
+                    XCTAssertNotNil(firstAway)
+                    XCTAssertEqual(authorized, [(firstAway ?? 999) + delay])
+                } else {
+                    XCTAssertNil(firstAway)
+                    XCTAssertTrue(authorized.isEmpty)
+                }
+            }
+        }
+    }
+
+    func testStrictModeHIDCancelsFalseDepartureButNewMeasuredDepartureCanRearm() {
+        let phone = makeDevice(name: "Phone"), watch = makeDevice(name: "Watch")
+        func value(_ device: PresenceTrustedDevice, _ state: PresenceState, _ evidence: PresenceSignalEvidence) -> PresenceTrustedDeviceTelemetry {
+            PresenceTrustedDeviceTelemetry(device: device, rawRSSI: state == .near ? -50 : -90, smoothedRSSI: state == .near ? -50 : -90,
+                state: state, lastSeen: nil, isTimedOut: false, evidence: evidence)
+        }
+        let pn = value(phone,.near,.near), pa = value(phone,.away,.weakConfirmed)
+        let wn = value(watch,.near,.near), wa = value(watch,.away,.weakConfirmed)
+        var gate = PresenceAutoLockGate()
+        func evaluate(_ state: PresenceState, _ devices: [PresenceTrustedDeviceTelemetry], _ t: Double, _ idle: Double) -> PresenceLockStatus {
+            gate.evaluate(state: state, telemetry: devices, now: t, hidIdle: idle, scanHealthy: true,
+                screenLocked: false, enabled: true, protectionSeconds: 5, matchMode: .allTrustedNear)
+        }
+        XCTAssertEqual(evaluate(.near,[pn,wn],0,0), .present)
+        XCTAssertEqual(evaluate(.away,[pa,wn],10,1), .activeUser)
+        XCTAssertEqual(evaluate(.away,[pa,wn],12,0.1), .activityVeto)
+        XCTAssertEqual(evaluate(.away,[pa,wn],80,68), .activityVeto)
+        // A mere change to loss evidence is not a measured new departure.
+        XCTAssertEqual(evaluate(.away,[pa,value(watch,.away,.lossConfirmed)],81,69), .activityVeto)
+        XCTAssertEqual(evaluate(.away,[pa,wa],90,78), .confirming)
+        XCTAssertEqual(evaluate(.away,[pa,wa],95,83), .eligible)
+        gate.markAttempted()
+        XCTAssertEqual(evaluate(.away,[pa,wn],96,84), .alreadyAttempted)
+        XCTAssertEqual(evaluate(.near,[pn,wn],100,88), .present)
+    }
+
+    func testStrictModeDisjointDepartureWitnessRestartsCountdownAndLossExtendsProtection() {
+        let phone = makeDevice(name: "Phone"), watch = makeDevice(name: "Watch")
+        func value(_ device: PresenceTrustedDevice, _ state: PresenceState, _ evidence: PresenceSignalEvidence) -> PresenceTrustedDeviceTelemetry {
+            PresenceTrustedDeviceTelemetry(device: device, rawRSSI: state == .near ? -50 : -90, smoothedRSSI: state == .near ? -50 : -90,
+                state: state, lastSeen: nil, isTimedOut: false, evidence: evidence)
+        }
+        let pn = value(phone,.near,.near), pa = value(phone,.away,.weakConfirmed)
+        let wn = value(watch,.near,.near), wa = value(watch,.away,.weakConfirmed)
+        var gate = PresenceAutoLockGate()
+        func evaluate(_ state: PresenceState, _ devices: [PresenceTrustedDeviceTelemetry], _ t: Double) -> PresenceLockStatus {
+            gate.evaluate(state: state, telemetry: devices, now: t, hidIdle: t, scanHealthy: true,
+                screenLocked: false, enabled: true, protectionSeconds: 5, matchMode: .allTrustedNear)
+        }
+        XCTAssertEqual(evaluate(.near,[pn,wn],0), .present)
+        XCTAssertEqual(evaluate(.away,[pa,wn],10), .confirming)
+        XCTAssertEqual(evaluate(.away,[pn,wa],14), .confirming)
+        XCTAssertEqual(evaluate(.away,[pn,wa],15), .confirming)
+        XCTAssertEqual(gate.timing?.confirmedAge, 1)
+        XCTAssertEqual(evaluate(.away,[pn,wa],19), .eligible)
+        let lost = value(watch,.away,.lossConfirmed)
+        XCTAssertEqual(evaluate(.away,[pn,lost],60), .extendedProtection)
+        XCTAssertEqual(gate.timing?.requiredIdle, 90)
+        XCTAssertEqual(evaluate(.away,[pn,lost],89), .extendedProtection)
+        XCTAssertEqual(evaluate(.away,[pn,lost],90), .eligible)
+    }
+
+    func testActivityCancellationIsNotAStickyRecentInputLabelDuringUncertainOrConflictingSignals() {
+        let phone = makeDevice(name: "Phone"), watch = makeDevice(name: "Watch")
+        func value(_ device: PresenceTrustedDevice, _ state: PresenceState, _ evidence: PresenceSignalEvidence) -> PresenceTrustedDeviceTelemetry {
+            PresenceTrustedDeviceTelemetry(device: device, rawRSSI: state == .near ? -50 : -88, smoothedRSSI: state == .near ? -50 : -88,
+                state: state, lastSeen: nil, isTimedOut: false, evidence: evidence)
+        }
+        let near = [value(phone,.near,.near),value(watch,.near,.near)]
+        let weak = [value(phone,.away,.weakConfirmed),value(watch,.away,.weakConfirmed)]
+        var gate = PresenceAutoLockGate()
+        _ = gate.evaluate(state: .near, telemetry: near, now: 0, hidIdle: 0, scanHealthy: true, screenLocked: false, enabled: true, protectionSeconds: 5)
+        _ = gate.evaluate(state: .away, telemetry: weak, now: 10, hidIdle: 10, scanHealthy: true, screenLocked: false, enabled: true, protectionSeconds: 5)
+        XCTAssertEqual(gate.evaluate(state: .away, telemetry: weak, now: 12, hidIdle: 0.1,
+            scanHealthy: true, screenLocked: false, enabled: true, protectionSeconds: 5), .activityVeto)
+        // A read/coding pause alone must not re-authorize the same departure.
+        XCTAssertEqual(gate.evaluate(state: .away, telemetry: weak, now: 80, hidIdle: 68,
+            scanHealthy: true, screenLocked: false, enabled: true, protectionSeconds: 5), .activityVeto)
+        XCTAssertEqual(gate.evaluate(state: .unknown, telemetry: [value(phone,.unknown,.deadband),value(watch,.unknown,.deadband)],
+            now: 81, hidIdle: 69, scanHealthy: true, screenLocked: false, enabled: true, protectionSeconds: 5), .uncertain)
+        // A positively present Watch clears stale cancellation even if strict
+        // aggregation cannot call all devices present yet.
+        XCTAssertEqual(gate.evaluate(state: .unknown, telemetry: [weak[0],near[1]], now: 82, hidIdle: 70,
+            scanHealthy: true, screenLocked: false, enabled: true, protectionSeconds: 5), .deviceConflict)
+        XCTAssertEqual(gate.evaluate(state: .away, telemetry: weak, now: 90, hidIdle: 78,
+            scanHealthy: true, screenLocked: false, enabled: true, protectionSeconds: 5), .confirming)
+        XCTAssertEqual(gate.evaluate(state: .away, telemetry: weak, now: 95, hidIdle: 83,
+            scanHealthy: true, screenLocked: false, enabled: true, protectionSeconds: 5), .eligible)
+    }
+
+    func testLossProtectionAndUnavailableIdleHaveDistinctStatusFromRecentActivity() {
+        let phone = makeDevice(name: "Phone"), watch = makeDevice(name: "Watch")
+        let near = PresenceTrustedDeviceTelemetry(device: phone, rawRSSI: -50, smoothedRSSI: -50, state: .near, lastSeen: nil, isTimedOut: false, evidence: .near)
+        let weak = PresenceTrustedDeviceTelemetry(device: phone, rawRSSI: -88, smoothedRSSI: -88, state: .away, lastSeen: nil, isTimedOut: false, evidence: .weakConfirmed)
+        let lost = PresenceTrustedDeviceTelemetry(device: watch, rawRSSI: nil, smoothedRSSI: nil, state: .away, lastSeen: nil, isTimedOut: true, evidence: .lossConfirmed)
+        var gate = PresenceAutoLockGate()
+        _ = gate.evaluate(state: .near, telemetry: [near], now: 0, hidIdle: 0, scanHealthy: true, screenLocked: false, enabled: true, protectionSeconds: 5)
+        XCTAssertEqual(gate.evaluate(state: .away, telemetry: [weak, lost], now: 60, hidIdle: nil,
+            scanHealthy: true, screenLocked: false, enabled: true, protectionSeconds: 5), .activityUnavailable)
+        XCTAssertEqual(gate.evaluate(state: .away, telemetry: [weak, lost], now: 61, hidIdle: 4.5,
+            scanHealthy: true, screenLocked: false, enabled: true, protectionSeconds: 5), .activeUser)
+        XCTAssertEqual(gate.evaluate(state: .away, telemetry: [weak, lost], now: 65, hidIdle: 8.5,
+            scanHealthy: true, screenLocked: false, enabled: true, protectionSeconds: 5), .extendedProtection)
+        XCTAssertEqual(gate.timing?.requiredIdle, 60)
+        XCTAssertEqual(gate.evaluate(state: .away, telemetry: [weak, lost], now: 120, hidIdle: 63.5,
             scanHealthy: true, screenLocked: false, enabled: true, protectionSeconds: 5), .eligible)
     }
 
@@ -485,7 +651,7 @@ final class PresenceTests: XCTestCase {
         let lost = estimator.evaluate(trustedDevices: [device], now: 61, config: config)
         XCTAssertEqual(lost.overall, .away)
         XCTAssertEqual(gate.evaluate(state: lost.overall, telemetry: lost.telemetry, now: 61, hidIdle: 30,
-            scanHealthy: true, screenLocked: false, enabled: true), .activeUser)
+            scanHealthy: true, screenLocked: false, enabled: true), .extendedProtection)
         XCTAssertEqual(gate.evaluate(state: lost.overall, telemetry: lost.telemetry, now: 91, hidIdle: 91,
             scanHealthy: true, screenLocked: false, enabled: true), .eligible)
         XCTAssertEqual(gate.evaluate(state: lost.overall, telemetry: lost.telemetry, now: 92, hidIdle: 92,

@@ -195,13 +195,28 @@ final class ScreenSecurityService {
         return false
     }
 
-    static func currentHIDIdleSeconds() -> TimeInterval {
-        // No event tap and no key content: use only time since last local input.
-        let eventTypes: [CGEventType] = [.keyDown, .keyUp, .flagsChanged, .mouseMoved, .leftMouseDown,
-            .rightMouseDown, .otherMouseDown, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged, .scrollWheel]
-        let idle = eventTypes.map { CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0) }
+    // Timestamp-only queries; no event tap, key code, cursor coordinates or
+    // captured input payload. Reuse groups for concise diagnostic breakdowns.
+    private static let keyboardIdleEvents: [CGEventType] = [.keyDown, .keyUp, .flagsChanged]
+    private static let pointerIdleEvents: [CGEventType] = [.mouseMoved, .leftMouseDown, .leftMouseUp,
+        .rightMouseDown, .rightMouseUp, .otherMouseDown, .otherMouseUp,
+        .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
+    private static let wheelIdleEvents: [CGEventType] = [.scrollWheel]
+
+    private static func idleSeconds(_ events: [CGEventType], state: CGEventSourceStateID = .combinedSessionState) -> TimeInterval? {
+        events.map { CGEventSource.secondsSinceLastEventType(state, eventType: $0) }
             .filter { $0.isFinite && $0 >= 0 }.min()
-        return idle ?? -1
+    }
+
+    static func currentHIDIdleSeconds() -> TimeInterval {
+        idleSeconds(keyboardIdleEvents + pointerIdleEvents + wheelIdleEvents) ?? -1
+    }
+
+    /// Extra diagnostics only on an already-due debug trace. The HID system
+    /// and combined session clocks can differ; neither proves physical presence.
+    static func hidIdleDiagnostics() -> (keyboard: TimeInterval?, pointer: TimeInterval?, wheel: TimeInterval?, hidSystem: TimeInterval?) {
+        (idleSeconds(keyboardIdleEvents), idleSeconds(pointerIdleEvents), idleSeconds(wheelIdleEvents),
+         idleSeconds(keyboardIdleEvents + pointerIdleEvents + wheelIdleEvents, state: .hidSystemState))
     }
 
     // MARK: - Private

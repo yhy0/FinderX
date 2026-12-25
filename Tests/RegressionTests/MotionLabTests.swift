@@ -147,14 +147,17 @@ final class MotionWorkspaceBenchmarkTests: XCTestCase {
         XCTAssertTrue(grid.view.hitTest(dividerPoint) === top, "Pane canvas must pass native divider input through")
         grid.toggleFocusMaximize(paneIndex: 3)
         XCTAssertTrue(grid.view.subviews.contains { $0 is MotionTransitionShieldView })
-        XCTAssertNotNil(hosts[3].layer?.animation(forKey: "fx.paneBounds"))
+        XCTAssertNotNil(hosts[3].layer?.animation(forKey: "fx.paneBounds.w"))
+        XCTAssertNotNil(hosts[3].layer?.animation(forKey: "fx.paneBounds.h"))
         RunLoop.main.run(until: Date().addingTimeInterval(0.06))
         let incoming = try XCTUnwrap(hosts[3].layer?.presentation())
         let midway = incoming.bounds.size
         XCTAssertGreaterThan(midway.width, 10)
         grid.toggleFocusMaximize(paneIndex: 3)
-        let reverse = try XCTUnwrap(hosts[3].layer?.animation(forKey: "fx.paneBounds") as? CABasicAnimation)
-        let reverseStart = try XCTUnwrap(reverse.fromValue as? NSValue).rectValue.size
+        let reverseWidth = try XCTUnwrap(hosts[3].layer?.animation(forKey: "fx.paneBounds.w") as? CABasicAnimation)
+        let reverseHeight = try XCTUnwrap(hosts[3].layer?.animation(forKey: "fx.paneBounds.h") as? CABasicAnimation)
+        let reverseStart = CGSize(width: try XCTUnwrap(reverseWidth.fromValue as? NSNumber).doubleValue,
+                              height: try XCTUnwrap(reverseHeight.fromValue as? NSNumber).doubleValue)
         XCTAssertEqual(reverseStart.width, midway.width, accuracy: 24)
         XCTAssertEqual(reverseStart.height, midway.height, accuracy: 24)
         RunLoop.main.run(until: Date().addingTimeInterval(0.4))
@@ -164,8 +167,10 @@ final class MotionWorkspaceBenchmarkTests: XCTestCase {
         let settledSize = hosts[3].frame.size
         grid.toggleFocusMaximize(paneIndex: 3)
         grid.toggleFocusMaximize(paneIndex: 3)
-        let immediate = try XCTUnwrap(hosts[3].layer?.animation(forKey: "fx.paneBounds") as? CABasicAnimation)
-        let immediateStart = try XCTUnwrap(immediate.fromValue as? NSValue).rectValue.size
+        let immediateWidth = try XCTUnwrap(hosts[3].layer?.animation(forKey: "fx.paneBounds.w") as? CABasicAnimation)
+        let immediateHeight = try XCTUnwrap(hosts[3].layer?.animation(forKey: "fx.paneBounds.h") as? CABasicAnimation)
+        let immediateStart = CGSize(width: try XCTUnwrap(immediateWidth.fromValue as? NSNumber).doubleValue,
+                              height: try XCTUnwrap(immediateHeight.fromValue as? NSNumber).doubleValue)
         XCTAssertEqual(immediateStart.width, settledSize.width, accuracy: 24)
         XCTAssertEqual(immediateStart.height, settledSize.height, accuracy: 24)
         RunLoop.main.run(until: Date().addingTimeInterval(0.4))

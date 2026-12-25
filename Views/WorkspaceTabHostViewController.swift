@@ -36,9 +36,23 @@ private extension WorkspaceTabColorTag {
     }
 }
 
-/// Non-interactive backdrop host for the active tab Liquid Glass indicator so native NSGlassEffectView never intercepts clicks.
-private final class TabIndicatorContainerView: NSView {
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+/// Hover-aware tab bar host so focus-receded chrome restores smoothly when the pointer enters.
+private final class WorkspaceTabBarView: NSView {
+    var onHoverChanged: ((Bool) -> Void)?
+    private var trackingRef: NSTrackingArea?
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        refreshTrackingArea(&trackingRef)
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        onHoverChanged?(true)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        onHoverChanged?(false)
+    }
 }
 
 /// Interactive pill tab item with color tag dot, pin badge, hover feedback, double-click inline rename, and context menu.
@@ -535,14 +549,16 @@ final class WorkspaceTabHostViewController: NSViewController {
     var onWorkspaceActivePaneChanged: ((FilePaneViewController) -> Void)?
     var onWorkspaceLayoutChanged: ((WorkspaceLayout) -> Void)?
     var onWorkspaceInspectionChanged: ((FilePaneViewController) -> Void)?
+    var onFocusModeChanged: ((Bool) -> Void)?
+
+    private var isChromeReceded = false
+    private var isPointerInsideTabBar = false
 
     private let backdrop = GlassSurfaceView()
-    private let tabBar = NSView()
+    private let tabBar = WorkspaceTabBarView()
     private let tabStripScroll = GlassScrollView()
     private let tabStripContent = NSView()
-    private let activeIndicator = TabIndicatorContainerView()
-    private var activeIndicatorGlass: NSView?
-    private let activeIndicatorSpecular = CAGradientLayer()
+    private let activeIndicator = GlassSelectionCapsuleView(cornerRadius: LiquidGlassTokens.Radius.small)
     private let tabStack = NSStackView()
     private let trailingControls = NSStackView()
     private let addWorkspaceButton = NSButton()
@@ -835,6 +851,10 @@ final class WorkspaceTabHostViewController: NSViewController {
         }
         grid.onStateChanged = { [weak self] in
             self?.scheduleSessionPersistence()
+        }
+        grid.onFocusZoomChanged = { [weak self, weak grid] focused in
+            guard let self, let grid, case .workspace(let activeGrid) = self.activeEntry.kind, grid === activeGrid else { return }
+            self.onFocusModeChanged?(focused)
         }
         return grid
     }
@@ -1434,54 +1454,59 @@ final class WorkspaceTabHostViewController: NSViewController {
 
     @objc private func showTabManagerMenu(_ sender: NSButton) {
         FinderMotion.triggerSymbolFeedback(on: sender, kind: .bounce)
-        let menu = NSMenu()
-
-        let newWS = NSMenuItem(title: L("新建工作区标签页", "New Workspace Tab"), action: #selector(menuNewWorkspaceAction), keyEquivalent: "")
-        newWS.target = self
-        newWS.image = NSImage(systemSymbolName: "plus.rectangle.on.rectangle", accessibilityDescription: nil)
-        menu.addItem(newWS)
-
-        let newDiff = NSMenuItem(title: L("新建目录对比与同步标签页", "New Folder Diff & Sync Tab"), action: #selector(menuOpenDiffTabAction), keyEquivalent: "")
-        newDiff.target = self
-        newDiff.image = NSImage(systemSymbolName: "arrow.left.arrow.right.square", accessibilityDescription: nil)
-        menu.addItem(newDiff)
+        var items: [GlassMorphMenuItem] = [
+            .action(
+                title: L("新建工作区标签页", "New Workspace Tab"),
+                symbol: "plus.rectangle.on.rectangle"
+            ) { [weak self] in
+                self?.createNewWorkspaceTab()
+            },
+            .action(
+                title: L("新建目录对比与同步标签页", "New Folder Diff & Sync Tab"),
+                symbol: "arrow.left.arrow.right.square"
+            ) { [weak self] in
+                self?.openDiffTabFromWorkspacePanes()
+            }
+        ]
 
         if spaceTabVC == nil {
-            let openSpace = NSMenuItem(title: L("打开「Finder X」标签页", "Open “Tools” Tab"), action: #selector(menuOpenSpaceTabAction), keyEquivalent: "")
-            openSpace.target = self
-            openSpace.image = NSImage(systemSymbolName: "sparkles", accessibilityDescription: nil)
-            menu.addItem(openSpace)
+            items.append(.action(
+                title: L("打开「Finder X」标签页", "Open “Tools” Tab"),
+                symbol: "sparkles"
+            ) { [weak self] in
+                self?.showSpaceTab(for: FileManager.default.homeDirectoryForCurrentUser, activate: true)
+            })
         }
 
-        menu.addItem(.separator())
-        let header = NSMenuItem(title: L("已打开的标签页 (\(tabs.count))", "Open Tabs (\(tabs.count))"), action: nil, keyEquivalent: "")
-        header.isEnabled = false
-        menu.addItem(header)
+        items.append(.separator())
+        items.append(.sectionHeader(L("已打开的标签页 (\(tabs.count))", "Open Tabs (\(tabs.count))")))
 
         for entry in tabs {
+            let id = entry.id
             let pinPrefix = entry.isPinned ? L("[固定] ", "[Pinned] ") : ""
-            let item = NSMenuItem(title: "\(pinPrefix)\(entry.displayTitle)", action: #selector(menuSelectTabAction(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = entry.id
-            item.state = (entry.id == activeTabID) ? .on : .off
-            if entry.colorTag != .none {
-                item.image = entry.colorTag.menuSwatchImage()
-            } else {
-                item.image = NSImage(systemSymbolName: entry.kind.symbol, accessibilityDescription: nil)
-            }
-            menu.addItem(item)
+            let swatch = entry.colorTag != .none ? entry.colorTag.menuSwatchImage() : nil
+            items.append(.action(
+                title: "\(pinPrefix)\(entry.displayTitle)",
+                symbol: swatch == nil ? entry.kind.symbol : nil,
+                image: swatch,
+                isSelected: entry.id == activeTabID
+            ) { [weak self] in
+                self?.switchTo(id)
+            })
         }
 
         if tabs.count > 1 {
-            menu.addItem(.separator())
-            let closeOthers = NSMenuItem(title: L("仅保留当前与固定标签页", "Close Other Unpinned Tabs"), action: #selector(menuCloseOtherTabsAction(_:)), keyEquivalent: "")
-            closeOthers.target = self
-            closeOthers.representedObject = activeTabID
-            menu.addItem(closeOthers)
+            let keepID = activeTabID!
+            items.append(.separator())
+            items.append(.action(
+                title: L("仅保留当前与固定标签页", "Close Other Unpinned Tabs"),
+                symbol: "xmark.rectangle"
+            ) { [weak self] in
+                self?.closeOtherTabs(keeping: keepID)
+            })
         }
 
-        let point = NSPoint(x: 0, y: sender.bounds.maxY + 4)
-        menu.popUp(positioning: nil, at: point, in: sender)
+        GlassMorphMenu.present(items: items, from: sender, preferredWidth: 256, alignment: .trailing)
     }
 
     @objc private func menuNewWorkspaceAction() { createNewWorkspaceTab() }
@@ -1537,6 +1562,11 @@ final class WorkspaceTabHostViewController: NSViewController {
         backdrop.translatesAutoresizingMaskIntoConstraints = false
         tabBar.translatesAutoresizingMaskIntoConstraints = false
         tabBar.wantsLayer = true
+        tabBar.onHoverChanged = { [weak self] inside in
+            guard let self else { return }
+            self.isPointerInsideTabBar = inside
+            self.applyChromeRecession(animated: true)
+        }
         tabBarSeparator.translatesAutoresizingMaskIntoConstraints = false
         contentContainer.translatesAutoresizingMaskIntoConstraints = false
         contentContainer.wantsLayer = true
@@ -1548,24 +1578,7 @@ final class WorkspaceTabHostViewController: NSViewController {
 
         attachTabViewIfNeeded(activeEntry)
 
-        activeIndicator.wantsLayer = true
-        activeIndicator.layer?.cornerRadius = LiquidGlassTokens.Radius.small
-        activeIndicator.layer?.cornerCurve = .continuous
-        activeIndicator.layer?.borderWidth = 1.0
-        activeIndicator.layer?.masksToBounds = true
         activeIndicator.frame = .zero
-        activeIndicatorSpecular.isHidden = true
-        if let glass = GlassSurfaceView.makeNativeEffect(cornerRadius: LiquidGlassTokens.Radius.small, usesClearStyle: false) {
-            glass.translatesAutoresizingMaskIntoConstraints = false
-            activeIndicator.addSubview(glass)
-            NSLayoutConstraint.activate([
-                glass.topAnchor.constraint(equalTo: activeIndicator.topAnchor),
-                glass.bottomAnchor.constraint(equalTo: activeIndicator.bottomAnchor),
-                glass.leadingAnchor.constraint(equalTo: activeIndicator.leadingAnchor),
-                glass.trailingAnchor.constraint(equalTo: activeIndicator.trailingAnchor)
-            ])
-            activeIndicatorGlass = glass
-        }
 
         tabStack.orientation = .horizontal
         tabStack.alignment = .centerY
@@ -1665,25 +1678,29 @@ final class WorkspaceTabHostViewController: NSViewController {
         updateTabPresentation(animated: false)
     }
 
-    private func updateIndicatorAppearance() {
-        let useNativeGlass = (AppSettings.shared.backgroundMaterial == .liquidGlass) && (activeIndicatorGlass != nil)
-        activeIndicatorGlass?.isHidden = !useNativeGlass
-        view.effectiveAppearance.performAsCurrentDrawingAppearance {
-            let isDark = view.isDarkAppearance
-            let tint = activeEntry.colorTag.nsColor ?? .controlAccentColor
-            if useNativeGlass, let glass = activeIndicatorGlass {
-                if glass.responds(to: NSSelectorFromString("setTintColor:")) {
-                    glass.setValue(tint.withAlphaComponent(isDark ? 0.28 : 0.18), forKey: "tintColor")
-                }
-                activeIndicator.layer?.backgroundColor = NSColor.clear.cgColor
-                activeIndicator.layer?.borderWidth = 0
-            } else {
-                activeIndicator.layer?.backgroundColor = tint.withAlphaComponent(isDark ? 0.24 : 0.14).cgColor
-                activeIndicator.layer?.borderWidth = 1.0
-                activeIndicator.layer?.borderColor = tint.withAlphaComponent(isDark ? 0.45 : 0.30).cgColor
+    func setChromeReceded(_ receded: Bool, animated: Bool = true) {
+        guard isChromeReceded != receded else { return }
+        isChromeReceded = receded
+        applyChromeRecession(animated: animated)
+    }
+
+    private func applyChromeRecession(animated: Bool) {
+        let targetAlpha: CGFloat = (isChromeReceded && !isPointerInsideTabBar) ? 0.66 : 1.0
+        guard isViewLoaded else { return }
+        if animated && !FinderMotion.shouldReduceMotion && view.window?.isVisible == true {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = FinderMotion.Duration.fast
+                ctx.timingFunction = FinderMotion.Timing.easeOut
+                tabBar.animator().alphaValue = targetAlpha
             }
-            activeIndicator.layer?.shadowOpacity = 0
+        } else {
+            tabBar.alphaValue = targetAlpha
         }
+    }
+
+    private func updateIndicatorAppearance() {
+        let tint = activeEntry.colorTag.nsColor ?? .controlAccentColor
+        activeIndicator.setTintColor(tint)
     }
 
     private func positionActiveIndicator(animated: Bool, forceStripLayout: Bool = true) {
@@ -1699,15 +1716,8 @@ final class WorkspaceTabHostViewController: NSViewController {
             && abs(activeIndicator.frame.size.width - targetFrame.size.width) < 0.5
             && abs(activeIndicator.frame.size.height - targetFrame.size.height) < 0.5
 
-        let updateSpecular = { [weak self] in
-            guard let self else { return }
-            let inset: CGFloat = 6
-            self.activeIndicatorSpecular.frame = CGRect(
-                x: inset,
-                y: max(0, targetFrame.height - 1),
-                width: max(0, targetFrame.width - inset * 2),
-                height: 1
-            )
+        let updateSpecular: () -> Void = { [weak self] in
+            self?.activeIndicator.layoutSpecular()
         }
 
         if !frameUnchanged {
@@ -1722,16 +1732,10 @@ final class WorkspaceTabHostViewController: NSViewController {
                 )
             } else {
                 activeIndicator.frame = targetFrame
-                CATransaction.begin()
-                CATransaction.setDisableActions(true)
                 updateSpecular()
-                CATransaction.commit()
             }
         } else {
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
             updateSpecular()
-            CATransaction.commit()
         }
 
         // Scroll active pill into visible area if needed (only on explicit selection/layout changes)
@@ -1822,6 +1826,13 @@ final class WorkspaceTabHostViewController: NSViewController {
             layer.add(fade, forKey: "finderx.tab.liveFade")
             CATransaction.commit()
         }
+        let isFocusedWorkspace: Bool = {
+            if case .workspace(let grid) = activeEntry.kind {
+                return grid.focusedPaneIndex != nil
+            }
+            return false
+        }()
+        onFocusModeChanged?(isFocusedWorkspace)
         DispatchQueue.main.async { [weak self] in self?.positionActiveIndicator(animated: animated && (self?.windowPresentationActive ?? false)) }
     }
 

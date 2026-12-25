@@ -131,6 +131,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
             self?.refreshInspectorForActiveTab()
         }
 
+        tabHostVC.onFocusModeChanged = { [weak self] focused in
+            guard let self else { return }
+            self.sidebarVC.setFocusReceded(focused)
+            self.tabHostVC.setChromeReceded(focused)
+        }
+
         window?.contentViewController = rootSplitVC
         refreshInspectorForActiveTab()
     }

@@ -2,6 +2,12 @@ import AppKit
 import Foundation
 
 let args = CommandLine.arguments
+if args.count == 2, args[1] == SpatialNativeDockLease.helperArgument {
+    exit(SpatialNativeDockLease.runHelper(recoveryOnly: false))
+}
+if args.count == 2, args[1] == SpatialNativeDockLease.recoveryArgument {
+    exit(SpatialNativeDockLease.runHelper(recoveryOnly: true))
+}
 if args.contains("--dry-run-junk") {
     let report = JunkCleanupScanner.dryRunSync()
     print("=== Finder X Junk Cleanup Dry-Run Preview ===")

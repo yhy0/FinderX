@@ -48,9 +48,11 @@ final class ProductivityWidgetPanel: DesktopWidgetBasePanel {
     private struct QuotaCard {
         let snapshot: LLMProviderQuotaSnapshot
         let compact: Bool
+        let expanded: Bool
         let view: NSView
     }
     private var quotaCards: [LLMProviderKind: QuotaCard] = [:]
+    private var expandedQuotaProviders: Set<LLMProviderKind> = []
     private var quotaEmptyLabel: NSTextField?
 
     init() {
@@ -398,14 +400,15 @@ final class ProductivityWidgetPanel: DesktopWidgetBasePanel {
                 structureChanged = true
             }
             for (index, snapshot) in visible.enumerated() {
+                let isExpanded = expandedQuotaProviders.contains(snapshot.provider)
                 let existing = quotaCards[snapshot.provider]
-                if force || existing?.snapshot != snapshot || existing?.compact != compact {
+                if force || existing?.snapshot != snapshot || existing?.compact != compact || existing?.expanded != isExpanded {
                     if let old = existing {
                         quotaCardsStack.removeArrangedSubview(old.view)
                         old.view.removeFromSuperview()
                     }
-                    let card = makeProviderRow(snapshot, compact: compact)
-                    quotaCards[snapshot.provider] = QuotaCard(snapshot: snapshot, compact: compact, view: card)
+                    let card = makeProviderRow(snapshot, compact: compact, expanded: isExpanded)
+                    quotaCards[snapshot.provider] = QuotaCard(snapshot: snapshot, compact: compact, expanded: isExpanded, view: card)
                     quotaCardsStack.insertArrangedSubview(card, at: min(index, quotaCardsStack.arrangedSubviews.count))
                     card.widthAnchor.constraint(equalTo: quotaCardsStack.widthAnchor).isActive = true
                     structureChanged = true
@@ -420,78 +423,141 @@ final class ProductivityWidgetPanel: DesktopWidgetBasePanel {
         updatePanelHeightToFit(anchorTop: true)
     }
 
-    private func makeProviderRow(_ snap: LLMProviderQuotaSnapshot, compact: Bool) -> NSView {
-        let container = NSStackView()
-        container.orientation = .vertical
-        container.alignment = .leading
-        container.spacing = 4
+    private func toggleQuotaCardExpansion(for provider: LLMProviderKind) {
+        if expandedQuotaProviders.contains(provider) {
+            expandedQuotaProviders.remove(provider)
+        } else {
+            expandedQuotaProviders.insert(provider)
+        }
+        // Re-render purely from the already-cached snapshot — never triggers extra log scanning.
+        if let bundle = lastQuotaBundle {
+            renderQuotas(bundle)
+        }
+    }
 
-        let cfg = NSImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
-        let icon = NSImageView(image: NSImage(systemSymbolName: snap.provider.symbolName, accessibilityDescription: nil)?.withSymbolConfiguration(cfg) ?? NSImage())
-        icon.contentTintColor = snap.provider.accentColor
-        icon.translatesAutoresizingMaskIntoConstraints = false
-        icon.widthAnchor.constraint(equalToConstant: 14).isActive = true
-        icon.heightAnchor.constraint(equalToConstant: 14).isActive = true
+    private func makeProviderRow(_ snap: LLMProviderQuotaSnapshot, compact: Bool, expanded: Bool) -> NSView {
+        let card = QuotaRingCardView()
+        card.onClick = { [weak self, weak card] in
+            if let card { FinderMotion.animateTapPop(card, scale: 0.97) }
+            self?.toggleQuotaCardExpansion(for: snap.provider)
+        }
+        card.toolTip = L("点击查看重置时间与周期明细（仅读取已有快照）", "Click to view reset time & window details (cached snapshot only)")
+
+        let primaryWindow = snap.windows.first
+        let remainingFraction: Double? = primaryWindow?.usedFraction.map { max(0, min(1, 1.0 - $0)) }
+        let ringColor: NSColor
+        if let rem = remainingFraction {
+            ringColor = rem <= 0.15 ? .systemRed : (rem <= 0.35 ? .systemOrange : snap.provider.accentColor)
+        } else {
+            ringColor = snap.provider.accentColor
+        }
+
+        let ringSize: CGFloat = compact ? 30 : 34
+        let ring = QuotaRemainingRingView(
+            remainingFraction: remainingFraction,
+            tintColor: ringColor,
+            symbolName: snap.provider.symbolName,
+            diameter: ringSize
+        )
 
         let name = NSTextField(labelWithString: snap.provider.displayName)
         name.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .semibold)
         name.textColor = .labelColor
 
         let badge = NSTextField(labelWithString: snap.planBadge)
-        badge.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .medium)
+        badge.font = .systemFont(ofSize: 10, weight: .medium)
         badge.textColor = .secondaryLabelColor
         badge.alignment = .right
 
-        let topRow = NSStackView(views: [icon, name, NSView(), badge])
+        let chevronName = expanded ? "chevron.up" : "chevron.down"
+        let chevronCfg = NSImage.SymbolConfiguration(pointSize: 9, weight: .semibold)
+        let chevron = NSImageView(image: NSImage(systemSymbolName: chevronName, accessibilityDescription: nil)?.withSymbolConfiguration(chevronCfg) ?? NSImage())
+        chevron.contentTintColor = .tertiaryLabelColor
+
+        let topRow = NSStackView(views: [name, NSView(), badge, chevron])
         topRow.orientation = .horizontal
         topRow.alignment = .centerY
-        topRow.spacing = 5
-        container.addArrangedSubview(topRow)
-        topRow.widthAnchor.constraint(equalTo: container.widthAnchor).isActive = true
+        topRow.spacing = 4
 
-        let windowsToShow = compact ? Array(snap.windows.prefix(1)) : snap.windows
-        for win in windowsToShow {
-            let wTitle = NSTextField(labelWithString: win.title)
-            wTitle.font = .systemFont(ofSize: 10, weight: .medium)
-            wTitle.textColor = .secondaryLabelColor
+        let summaryText: String
+        if let rem = remainingFraction {
+            let pct = Int(round(rem * 100))
+            let winTitle = primaryWindow?.title ?? ""
+            summaryText = winTitle.isEmpty
+                ? L("剩余 \(pct)%", "\(pct)% left")
+                : L("\(winTitle) · 剩余 \(pct)%", "\(winTitle) · \(pct)% left")
+        } else if let primaryWindow {
+            summaryText = "\(primaryWindow.title) · \(primaryWindow.valueText)"
+        } else {
+            summaryText = snap.detailLine
+        }
+        let summaryLabel = NSTextField(labelWithString: summaryText)
+        summaryLabel.font = .monospacedDigitSystemFont(ofSize: 10, weight: .medium)
+        summaryLabel.textColor = .secondaryLabelColor
+        summaryLabel.lineBreakMode = .byTruncatingTail
 
-            var rightText = win.valueText
-            if let reset = win.resetCountdownText {
-                rightText += " · \(reset)"
+        let rightCol = NSStackView(views: [topRow, summaryLabel])
+        rightCol.orientation = .vertical
+        rightCol.alignment = .leading
+        rightCol.spacing = 2
+        topRow.widthAnchor.constraint(equalTo: rightCol.widthAnchor).isActive = true
+
+        let headerRow = NSStackView(views: [ring, rightCol])
+        headerRow.orientation = .horizontal
+        headerRow.alignment = .centerY
+        headerRow.spacing = 9
+
+        let outerStack = NSStackView(views: [headerRow])
+        outerStack.orientation = .vertical
+        outerStack.alignment = .leading
+        outerStack.spacing = 5
+        outerStack.translatesAutoresizingMaskIntoConstraints = false
+        headerRow.widthAnchor.constraint(equalTo: outerStack.widthAnchor).isActive = true
+
+        if expanded {
+            let sep = SoftSeparatorView(axis: .horizontal)
+            outerStack.addArrangedSubview(sep)
+            sep.widthAnchor.constraint(equalTo: outerStack.widthAnchor).isActive = true
+
+            for win in snap.windows {
+                let wTitle = NSTextField(labelWithString: win.title)
+                wTitle.font = .systemFont(ofSize: 10, weight: .medium)
+                wTitle.textColor = .secondaryLabelColor
+
+                var rightText = win.valueText
+                if let reset = win.resetCountdownText {
+                    rightText += " · \(reset)"
+                }
+                let wVal = NSTextField(labelWithString: rightText)
+                wVal.font = .monospacedDigitSystemFont(ofSize: 10, weight: .semibold)
+                wVal.textColor = .labelColor
+                wVal.alignment = .right
+                wVal.lineBreakMode = .byTruncatingMiddle
+
+                let wRow = NSStackView(views: [wTitle, NSView(), wVal])
+                wRow.orientation = .horizontal
+                wRow.alignment = .centerY
+                outerStack.addArrangedSubview(wRow)
+                wRow.widthAnchor.constraint(equalTo: outerStack.widthAnchor).isActive = true
             }
-            let wVal = NSTextField(labelWithString: rightText)
-            wVal.font = .monospacedDigitSystemFont(ofSize: 10, weight: .semibold)
-            wVal.textColor = .labelColor
-            wVal.alignment = .right
-            wVal.lineBreakMode = .byTruncatingMiddle
-
-            let wRow = NSStackView(views: [wTitle, NSView(), wVal])
-            wRow.orientation = .horizontal
-            wRow.alignment = .centerY
-            container.addArrangedSubview(wRow)
-            wRow.widthAnchor.constraint(equalTo: container.widthAnchor).isActive = true
-
-            if let frac = win.usedFraction {
-                let bar = VolumeCapacityBar()
-                bar.fraction = frac
-                bar.tintColor = frac >= 0.85 ? .systemRed : (frac >= 0.65 ? .systemOrange : snap.provider.accentColor)
-                bar.translatesAutoresizingMaskIntoConstraints = false
-                bar.heightAnchor.constraint(equalToConstant: 5).isActive = true
-                container.addArrangedSubview(bar)
-                bar.widthAnchor.constraint(equalTo: container.widthAnchor).isActive = true
+            if !snap.detailLine.isEmpty {
+                let detail = NSTextField(labelWithString: snap.detailLine)
+                detail.font = .systemFont(ofSize: 10)
+                detail.textColor = .tertiaryLabelColor
+                detail.lineBreakMode = .byTruncatingTail
+                outerStack.addArrangedSubview(detail)
+                detail.widthAnchor.constraint(equalTo: outerStack.widthAnchor).isActive = true
             }
         }
 
-        if !compact {
-            let detail = NSTextField(labelWithString: snap.detailLine)
-            detail.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
-            detail.textColor = .tertiaryLabelColor
-            detail.lineBreakMode = .byTruncatingTail
-            container.addArrangedSubview(detail)
-            detail.widthAnchor.constraint(equalTo: container.widthAnchor).isActive = true
-        }
-
-        return container
+        card.addSubview(outerStack)
+        NSLayoutConstraint.activate([
+            outerStack.topAnchor.constraint(equalTo: card.topAnchor, constant: 6),
+            outerStack.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -6),
+            outerStack.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 8),
+            outerStack.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -8)
+        ])
+        return card
     }
 
     private func applyModeVisibility() {
@@ -601,6 +667,155 @@ private final class MiniActivityBarChartView: NSView {
                 NSColor.labelColor.withAlphaComponent(0.12).setFill()
             }
             path.fill()
+        }
+    }
+}
+
+// MARK: - Restrained Remaining Quota Ring & Clickable Card
+
+@MainActor
+private final class QuotaRingCardView: NSView {
+    var onClick: (() -> Void)?
+    private var isHovered = false
+    private var hoverArea: NSTrackingArea?
+
+    override var mouseDownCanMoveWindow: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.cornerRadius = 9
+        layer?.cornerCurve = .continuous
+        updateBackground()
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateBackground()
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let hoverArea { removeTrackingArea(hoverArea) }
+        let area = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self, userInfo: nil)
+        addTrackingArea(area)
+        hoverArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+        updateBackground()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+        updateBackground()
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        if bounds.contains(pt) {
+            onClick?()
+        }
+    }
+
+    private func updateBackground() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let alpha: CGFloat = self.isHovered ? 0.10 : 0.05
+            self.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(alpha).cgColor
+        }
+    }
+}
+
+@MainActor
+private final class QuotaRemainingRingView: NSView {
+    private let remainingFraction: Double?
+    private let tintColor: NSColor
+    private let trackLayer = CAShapeLayer()
+    private let progressLayer = CAShapeLayer()
+    private let centerLabel = NSTextField(labelWithString: "")
+    private let centerIcon = NSImageView()
+
+    init(remainingFraction: Double?, tintColor: NSColor, symbolName: String, diameter: CGFloat) {
+        self.remainingFraction = remainingFraction
+        self.tintColor = tintColor
+        super.init(frame: NSRect(x: 0, y: 0, width: diameter, height: diameter))
+        translatesAutoresizingMaskIntoConstraints = false
+        wantsLayer = true
+
+        NSLayoutConstraint.activate([
+            widthAnchor.constraint(equalToConstant: diameter),
+            heightAnchor.constraint(equalToConstant: diameter)
+        ])
+
+        trackLayer.fillColor = NSColor.clear.cgColor
+        trackLayer.lineWidth = 3.0
+        trackLayer.lineCap = .round
+        layer?.addSublayer(trackLayer)
+
+        progressLayer.fillColor = NSColor.clear.cgColor
+        progressLayer.lineWidth = 3.0
+        progressLayer.lineCap = .round
+        layer?.addSublayer(progressLayer)
+
+        if let rem = remainingFraction {
+            centerLabel.stringValue = "\(Int(round(rem * 100)))"
+            centerLabel.font = .monospacedDigitSystemFont(ofSize: diameter >= 34 ? 9.5 : 8.5, weight: .bold)
+            centerLabel.textColor = .labelColor
+            centerLabel.alignment = .center
+            centerLabel.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(centerLabel)
+            NSLayoutConstraint.activate([
+                centerLabel.centerXAnchor.constraint(equalTo: centerXAnchor),
+                centerLabel.centerYAnchor.constraint(equalTo: centerYAnchor)
+            ])
+        } else {
+            let cfg = NSImage.SymbolConfiguration(pointSize: diameter >= 34 ? 12 : 11, weight: .semibold)
+            centerIcon.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
+            centerIcon.contentTintColor = tintColor
+            centerIcon.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(centerIcon)
+            NSLayoutConstraint.activate([
+                centerIcon.centerXAnchor.constraint(equalTo: centerXAnchor),
+                centerIcon.centerYAnchor.constraint(equalTo: centerYAnchor)
+            ])
+        }
+
+        updatePathsAndColors()
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func layout() {
+        super.layout()
+        updatePathsAndColors()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updatePathsAndColors()
+    }
+
+    private func updatePathsAndColors() {
+        let center = CGPoint(x: bounds.midX, y: bounds.midY)
+        let radius = max(4, min(bounds.width, bounds.height) * 0.5 - 2.0)
+        // Start at 12 o'clock and sweep clockwise in AppKit's bottom-left coordinate space
+        let startAngle = CGFloat.pi * 0.5
+        let endAngle = startAngle - CGFloat.pi * 2.0
+        let circlePath = CGMutablePath()
+        circlePath.addArc(center: center, radius: radius, startAngle: startAngle, endAngle: endAngle, clockwise: true)
+
+        trackLayer.path = circlePath
+        progressLayer.path = circlePath
+        progressLayer.strokeStart = 0
+        progressLayer.strokeEnd = CGFloat(remainingFraction ?? 1.0)
+
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            self.trackLayer.strokeColor = NSColor.labelColor.withAlphaComponent(0.14).cgColor
+            self.progressLayer.strokeColor = self.tintColor.cgColor
         }
     }
 }

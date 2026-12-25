@@ -1,4 +1,5 @@
 import AppKit
+import CoreGraphics
 import XCTest
 @testable import FinderX
 
@@ -334,4 +335,125 @@ final class SettingsLayoutTests: XCTestCase {
         XCTAssertEqual(window.appearance?.name, .darkAqua)
     }
 
+
+    @MainActor
+    private func descendants<T: NSView>(_ root: NSView, of type: T.Type) -> [T] {
+        ((root as? T).map { [$0] } ?? []) + root.subviews.flatMap { descendants($0, of: type) }
+    }
+
+    @MainActor
+    func testSidebarSelectionUsesOneGlassCapsuleAndBoundedSymbols() throws {
+        _ = NSApplication.shared
+        let controller = SettingsWindowController()
+        let window = try XCTUnwrap(controller.window)
+        defer { window.orderOut(nil) }
+        let nav = controller.navigation
+        nav.selectPage(.general, animated: false)
+        window.contentView?.layoutSubtreeIfNeeded()
+        let table = try XCTUnwrap(descendants(nav.view, of: NSTableView.self)
+            .first { $0.accessibilityLabel() == L("设置分类", "Settings categories") })
+        XCTAssertEqual(table.selectionHighlightStyle, .none, "AppKit selection must not overlay our capsule")
+        XCTAssertEqual(table.style, .plain)
+        let capsules = descendants(table, of: GlassSelectionCapsuleView.self)
+        XCTAssertEqual(capsules.count, 1)
+        let capsule = try XCTUnwrap(capsules.first)
+        XCTAssertFalse(capsule.isHidden)
+        XCTAssertEqual(capsule.alphaValue, 1)
+        let general = try XCTUnwrap(table.view(atColumn: 0, row: table.selectedRow, makeIfNecessary: true) as? NSTableCellView)
+        let generalIcon = try XCTUnwrap(descendants(general, of: NSImageView.self).first)
+        XCTAssertNotNil(generalIcon.image)
+        XCTAssertEqual(generalIcon.imageScaling, .scaleProportionallyDown)
+        XCTAssertEqual(generalIcon.contentTintColor, .labelColor)
+        XCTAssertEqual(general.textField?.textColor, .labelColor)
+        XCTAssertGreaterThanOrEqual(capsule.frame.height, 20)
+
+        nav.selectPage(.presence, animated: false)
+        window.contentView?.layoutSubtreeIfNeeded()
+        let presence = try XCTUnwrap(table.view(atColumn: 0, row: table.selectedRow, makeIfNecessary: true) as? NSTableCellView)
+        presence.layoutSubtreeIfNeeded()
+        let icon = try XCTUnwrap(descendants(presence, of: NSImageView.self).first)
+        let natural = try XCTUnwrap(icon.image?.size)
+        let alignment = icon.alignmentRect(forFrame: icon.frame)
+        // SF Symbols include optical alignment margins outside their artwork;
+        // verify the actual alignment box and proportional-down raster size.
+        XCTAssertEqual(alignment.width, 17, accuracy: 0.6)
+        XCTAssertEqual(alignment.height, 17, accuracy: 0.6)
+        let scale = min(1, icon.bounds.width / natural.width, icon.bounds.height / natural.height)
+        XCTAssertLessThanOrEqual(max(natural.width, natural.height) * scale, 18)
+        XCTAssertEqual(icon.imageScaling, .scaleProportionallyDown)
+        XCTAssertEqual(descendants(table, of: GlassSelectionCapsuleView.self).count, 1)
+        XCTAssertEqual(capsule.frame.midY, table.rect(ofRow: table.selectedRow).midY, accuracy: 1)
+        nav.search("Dock")
+        XCTAssertTrue(capsule.isHidden, "Global search has no selected category")
+    }
+
+    /// Opt-in real WindowServer visual validation. Only this controlled
+    /// settings fixture plus its solid-color backdrop are captured.
+    @MainActor
+    func testLiveSettingsGlassOnControlledBackground() throws {
+        guard ProcessInfo.processInfo.environment["FINDERX_SETTINGS_GLASS_QA"] == "1",
+              CGPreflightScreenCaptureAccess(), let screen = NSScreen.main,
+              NSScreen.screens.count == 1 else { throw XCTSkip("Opt-in single-display settings visual fixture") }
+        _ = NSApplication.shared
+        let defaults = UserDefaults.standard, domain = UserDefaults.argumentDomain
+        let original = defaults.volatileDomain(forName: domain)
+        var fixture = original
+        fixture[AppSettingsKey.language.storageKey] = AppLanguage.zhHans.rawValue
+        fixture[AppSettingsKey.presenceEnabled.storageKey] = false
+        fixture[AppSettingsKey.backgroundMaterial.storageKey] = AppBackgroundMaterial.liquidGlass.rawValue
+        fixture[AppSettingsKey.glassTranslucency.storageKey] = 0.8
+        defaults.removeVolatileDomain(forName: domain)
+        defaults.setVolatileDomain(fixture, forName: domain)
+        defer {
+            defaults.removeVolatileDomain(forName: domain)
+            defaults.setVolatileDomain(original, forName: domain)
+        }
+        let controller = SettingsWindowController()
+        let window = try XCTUnwrap(controller.window)
+        let bounds = screen.frame
+        let size = SettingsNavigationController.initialSize
+        let frame = NSRect(x: round(bounds.midX - size.width / 2), y: round(bounds.midY - size.height / 2),
+                           width: size.width, height: size.height)
+        let under = NSPanel(contentRect: frame.insetBy(dx: -35, dy: -35),
+                            styleMask: [.borderless,.nonactivatingPanel], backing: .buffered, defer: false)
+        under.backgroundColor = NSColor(srgbRed: 0.16, green: 0.38, blue: 0.64, alpha: 1)
+        if let canvas = under.contentView {
+            canvas.wantsLayer = true
+            let gradient = CAGradientLayer()
+            gradient.frame = canvas.bounds
+            gradient.autoresizingMask = [.layerWidthSizable,.layerHeightSizable]
+            gradient.startPoint = CGPoint(x: 0, y: 0)
+            gradient.endPoint = CGPoint(x: 1, y: 1)
+            gradient.colors = [
+                NSColor(srgbRed:0.16,green:0.32,blue:0.58,alpha:1).cgColor,
+                NSColor(srgbRed:0.49,green:0.66,blue:0.71,alpha:1).cgColor,
+                NSColor(srgbRed:0.85,green:0.73,blue:0.60,alpha:1).cgColor
+            ]
+            canvas.layer?.addSublayer(gradient)
+        }
+        under.isOpaque = true
+        under.hasShadow = false
+        under.ignoresMouseEvents = true
+        under.collectionBehavior = [.canJoinAllSpaces,.fullScreenAuxiliary,.stationary]
+        under.level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 6)
+        window.level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 7)
+        window.collectionBehavior = [.canJoinAllSpaces,.fullScreenAuxiliary,.stationary]
+        window.setFrame(frame, display: true)
+        defer { window.orderOut(nil); under.orderOut(nil); under.close() }
+        under.orderFrontRegardless()
+        window.orderFrontRegardless()
+        controller.navigation.selectPage(.general, animated: false)
+        for (name, appAppearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
+            window.appearance = NSAppearance(named: appAppearance)
+            window.contentView?.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+            let region = "\(Int(frame.minX)),\(Int(bounds.maxY-frame.maxY)),\(Int(frame.width)),\(Int(frame.height))"
+            let capture = Process()
+            capture.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+            capture.arguments = ["-x", "-R", region, "/tmp/finderx-settings-glass-\(name).png"]
+            try capture.run(); capture.waitUntilExit()
+            XCTAssertEqual(capture.terminationStatus, 0)
+        }
+        print("SETTINGS_GLASS_QA actual WindowServer light/dark")
+    }
 }

@@ -8,6 +8,7 @@ struct GlassMorphMenuItem {
             title: String,
             subtitle: String?,
             symbol: String?,
+            image: NSImage?,
             tint: NSColor?,
             isSelected: Bool,
             isEnabled: Bool,
@@ -23,6 +24,7 @@ struct GlassMorphMenuItem {
         title: String,
         subtitle: String? = nil,
         symbol: String? = nil,
+        image: NSImage? = nil,
         tint: NSColor? = nil,
         isSelected: Bool = false,
         isEnabled: Bool = true,
@@ -33,6 +35,7 @@ struct GlassMorphMenuItem {
                 title: title,
                 subtitle: subtitle,
                 symbol: symbol,
+                image: image,
                 tint: tint,
                 isSelected: isSelected,
                 isEnabled: isEnabled,
@@ -213,7 +216,7 @@ final class GlassMorphMenu: NSObject, NSWindowDelegate {
         var total = paddingV * 2
         for (idx, item) in items.enumerated() {
             switch item.kind {
-            case .action(_, let subtitle, _, _, _, _, _):
+            case .action(_, let subtitle, _, _, _, _, _, _):
                 total += (subtitle?.isEmpty == false) ? 38 : 30
             case .sectionHeader:
                 total += 22
@@ -305,12 +308,13 @@ final class GlassMorphMenu: NSObject, NSWindowDelegate {
 
         for item in items {
             switch item.kind {
-            case .action(let title, let subtitle, let symbol, let tint, let isSelected, let isEnabled, let handler):
+            case .action(let title, let subtitle, let symbol, let image, let tint, let isSelected, let isEnabled, let handler):
                 let rowIndex = rowViews.count
                 let row = GlassMorphMenuRowView(
                     title: title,
                     subtitle: subtitle,
                     symbol: symbol,
+                    image: image,
                     tint: tint,
                     isSelected: isSelected,
                     isEnabled: isEnabled
@@ -658,6 +662,7 @@ private final class GlassMorphMenuRowView: NSView {
         title: String,
         subtitle: String?,
         symbol: String?,
+        image: NSImage?,
         tint: NSColor?,
         isSelected: Bool,
         isEnabled: Bool
@@ -677,7 +682,23 @@ private final class GlassMorphMenuRowView: NSView {
         var leadingAnchorTarget: NSLayoutXAxisAnchor = leadingAnchor
         var leadingPadding: CGFloat = 10
 
-        if let symbol, !symbol.isEmpty {
+        if let image {
+            let iv = NSImageView()
+            iv.image = image
+            iv.imageScaling = .scaleProportionallyDown
+            iv.alphaValue = isEnabled ? 1.0 : 0.45
+            iv.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(iv)
+            NSLayoutConstraint.activate([
+                iv.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+                iv.centerYAnchor.constraint(equalTo: centerYAnchor),
+                iv.widthAnchor.constraint(equalToConstant: 16),
+                iv.heightAnchor.constraint(equalToConstant: 16)
+            ])
+            iconView = iv
+            leadingAnchorTarget = iv.trailingAnchor
+            leadingPadding = 8
+        } else if let symbol, !symbol.isEmpty {
             let iv = NSImageView()
             let cfg = NSImage.SymbolConfiguration(pointSize: 12.5, weight: .medium)
             iv.image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)?

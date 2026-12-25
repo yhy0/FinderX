@@ -204,7 +204,7 @@ enum PresenceSignalEvidence: String, Equatable {
 /// Why automatic locking is blocked or allowed. A BLE presence label is not
 /// itself authorization to lock an unlocked Mac.
 enum PresenceLockStatus: String, Equatable {
-    case disabled, unavailable, notArmed, present, uncertain, confirming, activeUser, activityVeto, screenLocked, alreadyAttempted, eligible
+    case disabled, unavailable, notArmed, present, deviceConflict, uncertain, confirming, extendedProtection, activeUser, activityUnavailable, activityVeto, screenLocked, alreadyAttempted, eligible
 
     var title: String {
         switch self {
@@ -212,10 +212,13 @@ enum PresenceLockStatus: String, Equatable {
         case .unavailable: return L("扫描不可用，暂停自动锁屏", "Scan unavailable · auto-lock paused")
         case .notArmed: return L("等待重新确认在场", "Waiting for confirmed presence")
         case .present: return L("在场保护中", "Presence confirmed")
+        case .deviceConflict: return L("仍有可信设备在场，暂不锁屏", "A trusted device is still nearby · not locking")
         case .uncertain: return L("信号不确定，暂不锁屏", "Uncertain signal · not locking")
         case .confirming: return L("离开确认中，暂不锁屏", "Confirming departure · not locking")
+        case .extendedProtection: return L("设备失联，延长保护中", "Signal loss · extended protection")
         case .activeUser: return L("Mac 最近有操作，暂不锁屏", "Recent Mac activity · not locking")
-        case .activityVeto: return L("离开期间检测到本机操作，本次不锁屏", "Mac activity during departure · lock canceled")
+        case .activityUnavailable: return L("无法确认 Mac 闲置，暂不锁屏", "Mac inactivity unavailable · not locking")
+        case .activityVeto: return L("本次离开已被操作取消，等待重新确认在场", "Departure canceled by Mac activity · awaiting confirmed presence")
         case .screenLocked: return L("屏幕已锁定", "Screen locked")
         case .alreadyAttempted: return L("本次离开已处理", "Departure already handled")
         case .eligible: return L("已确认离开与闲置", "Departure and inactivity confirmed")

@@ -1,6 +1,5 @@
 import AppKit
 import Foundation
-import ImageIO
 import QuartzCore
 import QuickLookUI
 
@@ -295,6 +294,159 @@ private final class ShelfDragAllGripView: NSView, NSDraggingSource {
 
     func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
         onDragSessionStateChanged?(false)
+    }
+}
+
+/// Direct drag-out thumbnail badge embedded inside the collapsed countdown pill.
+/// Allows grabbing the most recent screenshot/file straight into WeChat, Mail, or Finder
+/// without expanding the shelf, while leaving the rest of the pill free for window dragging.
+@MainActor
+private final class ShelfCollapsedThumbnailDragView: NSView, NSDraggingSource {
+    var itemProvider: (() -> FileShelfItem?)?
+    var onMouseDown: (() -> Void)?
+    var onClick: (() -> Void)?
+    var onDragSessionStateChanged: ((Bool) -> Void)?
+
+    private let imageView = ShelfPreviewImageView(iconMaxSide: 24)
+    private var currentImage: NSImage?
+    private var currentIsThumbnail = false
+    private var mouseDownPoint: NSPoint?
+    private var didStartDrag = false
+    private var isHovered = false
+    private var hoverTrackingArea: NSTrackingArea?
+
+    override var mouseDownCanMoveWindow: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        translatesAutoresizingMaskIntoConstraints = false
+        wantsLayer = true
+        layer?.cornerRadius = 6
+        layer?.cornerCurve = .continuous
+        layer?.masksToBounds = true
+
+        imageView.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(imageView)
+
+        NSLayoutConstraint.activate([
+            widthAnchor.constraint(equalToConstant: 24),
+            heightAnchor.constraint(equalToConstant: 24),
+            imageView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            imageView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            imageView.topAnchor.constraint(equalTo: topAnchor),
+            imageView.bottomAnchor.constraint(equalTo: bottomAnchor),
+        ])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let hoverTrackingArea { removeTrackingArea(hoverTrackingArea) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        hoverTrackingArea = area
+    }
+
+    func setPreviewImage(_ image: NSImage?, isThumbnail: Bool, fileName: String) {
+        currentImage = image
+        currentIsThumbnail = isThumbnail
+        imageView.image = image
+        imageView.isThumbnail = isThumbnail
+        toolTip = L("拖拽「\(fileName)」直接发送，或点击展开暂存架", "Drag \"\(fileName)\" directly, or click to expand shelf")
+        updateVisualBorder()
+    }
+
+    func clearPreview() {
+        currentImage = nil
+        currentIsThumbnail = false
+        imageView.image = nil
+        imageView.isThumbnail = false
+        isHovered = false
+        toolTip = nil
+        updateVisualBorder()
+    }
+
+    private func updateVisualBorder() {
+        if isHovered {
+            layer?.borderWidth = 1.25
+            layer?.borderColor = NSColor.controlAccentColor.withAlphaComponent(0.8).cgColor
+        } else {
+            layer?.borderWidth = 0
+            layer?.borderColor = nil
+        }
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+        updateVisualBorder()
+        FinderMotion.animateHoverLift(self, hovering: true, offsetY: 1.5)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+        updateVisualBorder()
+        FinderMotion.animateHoverLift(self, hovering: false)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        mouseDownPoint = convert(event.locationInWindow, from: nil)
+        didStartDrag = false
+        onMouseDown?()
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard !didStartDrag, let start = mouseDownPoint else { return }
+        let current = convert(event.locationInWindow, from: nil)
+        if hypot(current.x - start.x, current.y - start.y) < 4 { return }
+        guard let item = itemProvider?(), FileManager.default.fileExists(atPath: item.path) else {
+            mouseDownPoint = nil
+            return
+        }
+
+        didStartDrag = true
+        mouseDownPoint = nil
+        let dragItem = NSDraggingItem(pasteboardWriter: item.url as NSURL)
+        let dragSize: CGFloat = currentIsThumbnail ? 44 : 36
+        let dragImage = (currentIsThumbnail ? currentImage : nil)
+            ?? FileIconCache.shared.icon(forPath: item.path, pointSize: 36)
+        let dragBounds = NSRect(x: current.x - dragSize * 0.5, y: current.y - dragSize * 0.5,
+                                width: dragSize, height: dragSize)
+        let dragFrame = ShelfThumbnailRaster.fittedRect(size: dragImage.size, in: dragBounds)
+        dragItem.setDraggingFrame(dragFrame, contents: dragImage)
+
+        onDragSessionStateChanged?(true)
+        FinderHaptics.tap()
+        let session = beginDraggingSession(with: [dragItem], event: event, source: self)
+        session.animatesToStartingPositionsOnCancelOrFail = true
+        FileObjectMotion.configureDrag(session, count: 1)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let shouldClick = !didStartDrag && mouseDownPoint != nil
+        mouseDownPoint = nil
+        didStartDrag = false
+        if shouldClick {
+            onClick?()
+        }
+    }
+
+    func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
+        context == .outsideApplication ? [.copy, .link] : [.copy]
+    }
+
+    func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
+        onDragSessionStateChanged?(false)
+        if operation == [] {
+            FinderMotion.animateTapPop(self, scale: 0.84)
+        }
     }
 }
 
@@ -736,6 +888,7 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
     private let dropMagnetLayer = CAShapeLayer()
     private var shelfMorphToken: UUID?
     private var shelfMorphGeneration = 0
+    private var shelfMorphTracks: (x: SpringTrack, y: SpringTrack, w: SpringTrack, h: SpringTrack)?
     private var countdownDisplayTimer: Timer?
     private var lastCountdownSymbol: String?
     private var lastCountdownText: String?
@@ -775,8 +928,11 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
     // Collapsed countdown-only pill container
     private let armedDropContainer = ShelfCompactDropTargetView()
     private let collapsedPillContainer = NSView()
+    private let collapsedThumbDragView = ShelfCollapsedThumbnailDragView()
     private let collapsedIconView = NSImageView()
     private let collapsedTimeLabel = NSTextField(labelWithString: "")
+    private var collapsedThumbRequestID = 0
+    private var collapsedThumbItemKey: String?
 
     // FileIconCache already has a shared rasterized 8MiB budget. Avoid a duplicate shelf
     // icon cache. Image thumbnails have an independent decoded-byte budget and bounded workers.
@@ -1091,6 +1247,11 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
             self.isHidingAnimated = false
             p.orderOut(nil)
             Self.cancelThumbnailRequests()
+            // Reopening must retry the collapsed preview if a pending decode
+            // was cancelled while the same top item was still in the shelf.
+            self.collapsedThumbItemKey = nil
+            self.collapsedThumbRequestID &+= 1
+            self.collapsedThumbDragView.clearPreview()
             p.alphaValue = 1
             self.glassBackdrop.layer?.removeAnimation(forKey: "finderx.shelf.shrink")
             if self.isCollapsedToPill || interruptedMorph {
@@ -1292,8 +1453,11 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
     private func collapsedPillTargetSize() -> NSSize {
         collapsedTimeLabel.sizeToFit()
         let textW = ceil(collapsedTimeLabel.fittingSize.width)
-        let width = max(108, min(160, textW + 38))
-        return NSSize(width: width, height: 34)
+        let hasThumb = !collapsedThumbDragView.isHidden
+        let width = hasThumb
+            ? max(136, min(194, textW + 68))
+            : max(108, min(160, textW + 38))
+        return NSSize(width: width, height: hasThumb ? 36 : 34)
     }
 
     private func collapsedPillFrame(anchoredTo baseFrame: NSRect) -> NSRect {
@@ -1350,18 +1514,37 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
 
     /// A single reversible frame/opacity morph. NSWindow's frame is updated with real progress
     /// rather than queuing overlapping animator groups. Reversal begins from what is visible now.
-    private func cancelShelfMorph() {
+    private func cancelShelfMorph(clearTracks: Bool = true) {
         shelfMorphGeneration &+= 1
         if let shelfMorphToken { FileObjectFrameClock.shared.stop(shelfMorphToken) }
         shelfMorphToken = nil
+        if clearTracks { shelfMorphTracks = nil }
         rootDropView?.isMorphingPresentation = false
     }
 
     private func animateShelfMorph(to destination: NSRect, expanded: Bool, animated: Bool) {
         guard let p = panel else { return }
-        cancelShelfMorph()
+        let started = CACurrentMediaTime()
+        // Sample in-flight analytical spring state before cancelling so mid-flight reversals
+        // inherit both position and velocity smoothly instead of stopping and restarting.
+        let currentX: SpringTrack.State
+        let currentY: SpringTrack.State
+        let currentW: SpringTrack.State
+        let currentH: SpringTrack.State
+        if let tracks = shelfMorphTracks {
+            currentX = tracks.x.evaluate(at: started)
+            currentY = tracks.y.evaluate(at: started)
+            currentW = tracks.w.evaluate(at: started)
+            currentH = tracks.h.evaluate(at: started)
+        } else {
+            let f = p.frame
+            currentX = SpringTrack.State(value: Double(f.minX), velocity: 0, settled: true)
+            currentY = SpringTrack.State(value: Double(f.minY), velocity: 0, settled: true)
+            currentW = SpringTrack.State(value: Double(f.width), velocity: 0, settled: true)
+            currentH = SpringTrack.State(value: Double(f.height), velocity: 0, settled: true)
+        }
+        cancelShelfMorph(clearTracks: false)
         let generation = shelfMorphGeneration
-        let startFrame = p.frame
         let fromExpanded = expandedContainer.alphaValue
         let fromPill = collapsedPillContainer.alphaValue
         let fromArmed = armedDropContainer.alphaValue
@@ -1376,6 +1559,7 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
             guard let self, let p, self.shelfMorphGeneration == generation else { return }
             if let token = self.shelfMorphToken { FileObjectFrameClock.shared.stop(token) }
             self.shelfMorphToken = nil
+            self.shelfMorphTracks = nil
             p.setFrame(destination, display: true)
             self.expandedContainer.alphaValue = targetExpanded
             self.collapsedPillContainer.alphaValue = targetPill
@@ -1391,27 +1575,60 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
             self.rootDropView?.isMorphingPresentation = false
             if expanded { self.refreshPointerStateAndScheduleInactivity() }
         }
-        guard animated, !FinderMotion.shouldReduceMotion else { finish(); return }
-        let started = CACurrentMediaTime()
-        // Shorten a partial reversal instead of spending a full 260ms on a small remainder.
-        let fullDistance = max(expandedFrame.width - collapsedPillTargetSize().width, 1)
-        let remaining = min(1, abs(destination.width - startFrame.width) / fullDistance)
-        let duration = max(0.10, 0.26 * Double(remaining))
-        shelfMorphToken = FileObjectFrameClock.shared.begin(screen: p.screen ?? NSScreen.main, duration: duration) { [weak self, weak p] now in
+        guard animated, !FinderMotion.shouldReduceMotion else {
+            shelfMorphTracks = nil
+            finish()
+            return
+        }
+        let stiffness: Double = 380
+        let damping: Double = 30
+        let mass: Double = 0.95
+        let settlingDuration: CFTimeInterval = 0.52
+        let xTrack = SpringTrack(
+            from: currentX.value, to: Double(destination.minX), initialVelocity: currentX.velocity,
+            stiffness: stiffness, damping: damping, mass: mass, startTime: started, settlingDuration: settlingDuration
+        )
+        let yTrack = SpringTrack(
+            from: currentY.value, to: Double(destination.minY), initialVelocity: currentY.velocity,
+            stiffness: stiffness, damping: damping, mass: mass, startTime: started, settlingDuration: settlingDuration
+        )
+        let wTrack = SpringTrack(
+            from: currentW.value, to: Double(destination.width), initialVelocity: currentW.velocity,
+            stiffness: stiffness, damping: damping, mass: mass, startTime: started, settlingDuration: settlingDuration
+        )
+        let hTrack = SpringTrack(
+            from: currentH.value, to: Double(destination.height), initialVelocity: currentH.velocity,
+            stiffness: stiffness, damping: damping, mass: mass, startTime: started, settlingDuration: settlingDuration
+        )
+        shelfMorphTracks = (xTrack, yTrack, wTrack, hTrack)
+
+        let alphaDuration: CFTimeInterval = 0.18
+        shelfMorphToken = FileObjectFrameClock.shared.begin(screen: p.screen ?? NSScreen.main, duration: settlingDuration + 0.04) { [weak self, weak p] now in
             guard let self, let p, self.shelfMorphGeneration == generation else { return false }
             if FinderMotion.shouldReduceMotion { finish(); return false }
-            let progress = min(1, (now - started) / duration)
-            let t = CGFloat(1 - pow(1 - progress, 3))
-            func mix(_ a: CGFloat, _ b: CGFloat) -> CGFloat { a + (b - a) * t }
-            // WindowServer receives pixel-aligned changed frames only. display:false avoids
-            // synchronous full repaint per tick; the final frame displays exactly once.
-            let frame = NSRect(x: round(mix(startFrame.minX, destination.minX)), y: round(mix(startFrame.minY, destination.minY)),
-                               width: round(mix(startFrame.width, destination.width)), height: round(mix(startFrame.height, destination.height)))
+            let xs = xTrack.evaluate(at: now)
+            let ys = yTrack.evaluate(at: now)
+            let ws = wTrack.evaluate(at: now)
+            let hs = hTrack.evaluate(at: now)
+            let frame = NSRect(
+                x: round(CGFloat(xs.value)),
+                y: round(CGFloat(ys.value)),
+                width: max(72, round(CGFloat(ws.value))),
+                height: max(32, round(CGFloat(hs.value)))
+            )
             if p.frame != frame { p.setFrame(frame, display: false) }
+            let elapsed = max(0, now - started)
+            let alphaProgress = min(1, elapsed / alphaDuration)
+            let alphaT = CGFloat(1 - pow(1 - alphaProgress, 3))
+            func mix(_ a: CGFloat, _ b: CGFloat) -> CGFloat { a + (b - a) * alphaT }
             self.expandedContainer.alphaValue = mix(fromExpanded, targetExpanded)
             self.collapsedPillContainer.alphaValue = mix(fromPill, targetPill)
             self.armedDropContainer.alphaValue = mix(fromArmed, 0)
-            if progress >= 1 { finish(); return false }
+            let settled = (xs.settled || (abs(xs.value - Double(destination.minX)) < 0.5 && abs(xs.velocity) < 6))
+                && (ys.settled || (abs(ys.value - Double(destination.minY)) < 0.5 && abs(ys.velocity) < 6))
+                && (ws.settled || (abs(ws.value - Double(destination.width)) < 0.5 && abs(ws.velocity) < 6))
+                && (hs.settled || (abs(hs.value - Double(destination.height)) < 0.5 && abs(hs.velocity) < 6))
+            if settled && alphaProgress >= 1 { finish(); return false }
             return true
         }
     }
@@ -1427,6 +1644,7 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
         }
         if p.isKeyWindow { p.resignKey() }
         tableView.deselectAll(nil)
+        updateCollapsedThumbnail()
         let pillFrame = collapsedPillFrame(anchoredTo: expandedFrame)
         isCollapsedToPill = true
         rootDropView?.isCollapsedMode = true
@@ -1617,10 +1835,29 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
         collapsedTimeLabel.alignment = .center
         collapsedTimeLabel.translatesAutoresizingMaskIntoConstraints = false
 
-        let collapsedStack = NSStackView(views: [collapsedIconView, collapsedTimeLabel])
+        collapsedThumbDragView.itemProvider = { FileShelfService.shared.items.first }
+        collapsedThumbDragView.onMouseDown = { [weak self] in
+            self?.cancelHoverExpandTimer()
+            self?.cancelInactivityTimer()
+        }
+        collapsedThumbDragView.onClick = { [weak self] in
+            self?.expandFromCountdownPill(animated: true)
+        }
+        collapsedThumbDragView.onDragSessionStateChanged = { [weak self] active in
+            self?.isInternalDragActive = active
+            FileShelfService.shared.setDragSessionActive(active)
+            if active {
+                self?.cancelHoverExpandTimer()
+                self?.cancelInactivityTimer()
+            } else {
+                self?.refreshPointerStateAndScheduleInactivity()
+            }
+        }
+        let collapsedStack = NSStackView(views: [collapsedThumbDragView, collapsedIconView, collapsedTimeLabel])
         collapsedStack.orientation = .horizontal
         collapsedStack.alignment = .centerY
-        collapsedStack.spacing = 5
+        collapsedStack.spacing = 4
+        collapsedStack.setCustomSpacing(7, after: collapsedThumbDragView)
         collapsedStack.translatesAutoresizingMaskIntoConstraints = false
         collapsedPillContainer.addSubview(collapsedStack)
 
@@ -2139,6 +2376,7 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
             clip.scroll(to: clip.constrainBoundsRect(bounds).origin)
             scrollView.reflectScrolledClipView(clip)
         }
+        updateCollapsedThumbnail()
         updateCountdownDisplay()
         adaptExpandedHeight()
 
@@ -2213,10 +2451,10 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
         collapsedIconView.contentTintColor = tint
         collapsedTimeLabel.textColor = tint
 
-        // 折叠胶囊文案变宽（如 1:00:00 / 已暂停）时同步更新胶囊宽度
+        // 折叠胶囊文案变宽（如 1:00:00 / 已暂停）或缩略图显隐时同步更新胶囊尺寸
         if isCollapsedToPill, !isMorphingCollapse, let p = panel, p.isVisible {
             let targetSize = collapsedPillTargetSize()
-            if abs(targetSize.width - p.frame.width) > 1.5 {
+            if abs(targetSize.width - p.frame.width) > 1.5 || abs(targetSize.height - p.frame.height) > 1.5 {
                 let screen = NSScreen.screens.first(where: { $0.frame.intersects(p.frame) })
                     ?? NSScreen.main
                     ?? NSScreen.screens.first
@@ -2225,6 +2463,33 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
                 let rawX = anchorRight ? (p.frame.maxX - targetSize.width) : p.frame.minX
                 let x = min(max(rawX, visible.minX + 8), visible.maxX - targetSize.width - 8)
                 p.setFrame(NSRect(x: round(x), y: p.frame.origin.y, width: targetSize.width, height: targetSize.height), display: true)
+            }
+        }
+    }
+
+    private func updateCollapsedThumbnail() {
+        guard let topItem = FileShelfService.shared.items.first else {
+            collapsedThumbDragView.isHidden = true
+            collapsedThumbDragView.clearPreview()
+            collapsedThumbItemKey = nil
+            collapsedThumbRequestID &+= 1
+            return
+        }
+        collapsedThumbDragView.isHidden = false
+        // Missing metadata must not compare equal to the empty shelf sentinel.
+        let itemKey = topItem.cachedPreviewIdentity?.cacheKey
+        if let itemKey, collapsedThumbItemKey == itemKey { return }
+        collapsedThumbItemKey = itemKey
+        collapsedThumbRequestID &+= 1
+        let reqID = collapsedThumbRequestID
+
+        let fallbackIcon = Self.cachedIcon(for: topItem)
+        collapsedThumbDragView.setPreviewImage(fallbackIcon, isThumbnail: false, fileName: topItem.fileName)
+
+        if !topItem.isDirectory && Self.isImagePath(topItem.path) {
+            Self.loadImageThumbnailAsync(for: topItem) { [weak self] thumb in
+                guard let self, self.collapsedThumbRequestID == reqID, let thumb else { return }
+                self.collapsedThumbDragView.setPreviewImage(thumb, isThumbnail: true, fileName: topItem.fileName)
             }
         }
     }
@@ -2340,23 +2605,14 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
                 // Verify identity before/after decode so a same-path replacement never enters
                 // the old key. This I/O runs on at most two background workers.
                 if let identity, ShelfPreviewIdentity.read(path) != identity { return nil }
-                let url = URL(fileURLWithPath: path)
-                let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
-                guard let src = CGImageSourceCreateWithURL(url as CFURL, sourceOptions) else { return nil }
-                let opts: [CFString: Any] = [
-                    kCGImageSourceCreateThumbnailFromImageAlways: true,
-                    kCGImageSourceCreateThumbnailWithTransform: true,
-                    kCGImageSourceThumbnailMaxPixelSize: 96,
-                    kCGImageSourceShouldCacheImmediately: true
-                ]
-                let decoded = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary)
+                let decoded = ShelfThumbnailRaster.decode(url: URL(fileURLWithPath: path))
                 if let identity, ShelfPreviewIdentity.read(path) != identity { return nil }
                 return decoded
             }
             DispatchQueue.main.async {
                 guard generation == thumbnailGeneration,
                       let completions = thumbnailWaiters.removeValue(forKey: requestKey) else { return }
-                let thumb = cg.map { NSImage(cgImage: $0, size: NSSize(width: 30, height: 30)) }
+                let thumb = cg.map(ShelfThumbnailRaster.pointImage)
                 if let thumb, let cg, let stableKey {
                     thumbnailCache.setObject(thumb, forKey: stableKey as NSString, cost: cg.bytesPerRow * cg.height)
                 }
@@ -2639,7 +2895,7 @@ final class ShelfItemCellView: NSTableCellView {
     var representedPath: String = ""
     var previewRequestID = UUID()
 
-    let iconView = NSImageView()
+    let iconView = ShelfPreviewImageView()
     let nameLabel = NSTextField(labelWithString: "")
     let metaLabel = NSTextField(labelWithString: "")
     let pinButton = NSButton()
@@ -2652,11 +2908,9 @@ final class ShelfItemCellView: NSTableCellView {
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
 
-        iconView.wantsLayer = true
-        iconView.imageScaling = .scaleProportionallyUpOrDown
         iconView.translatesAutoresizingMaskIntoConstraints = false
-        iconView.widthAnchor.constraint(equalToConstant: 30).isActive = true
-        iconView.heightAnchor.constraint(equalToConstant: 30).isActive = true
+        iconView.widthAnchor.constraint(equalToConstant: ShelfPreviewImageView.rowSize.width).isActive = true
+        iconView.heightAnchor.constraint(equalToConstant: ShelfPreviewImageView.rowSize.height).isActive = true
 
         nameLabel.font = .systemFont(ofSize: 12, weight: .medium)
         nameLabel.textColor = .labelColor
@@ -2748,17 +3002,6 @@ final class ShelfItemCellView: NSTableCellView {
     }
 
     func setImageStyle(_ isThumbnail: Bool) {
-        if isThumbnail {
-            iconView.layer?.cornerRadius = 6
-            iconView.layer?.cornerCurve = .continuous
-            iconView.layer?.masksToBounds = true
-            iconView.layer?.borderWidth = 0.6
-            iconView.layer?.borderColor = NSColor.labelColor.withAlphaComponent(0.14).cgColor
-        } else {
-            iconView.layer?.cornerRadius = 0
-            iconView.layer?.masksToBounds = false
-            iconView.layer?.borderWidth = 0
-            iconView.layer?.borderColor = nil
-        }
+        iconView.isThumbnail = isThumbnail
     }
 }

@@ -25,8 +25,7 @@ final class SystemHUDMonitorService {
     private var lastReportedMute: Bool?
 
     // Media DistributedNotificationCenter observers
-    private var musicObserver: NSObjectProtocol?
-    private var spotifyObserver: NSObjectProtocol?
+    private var mediaSubscription: UUID?
     private var lastMediaSignature: String = ""
 
     // Brightness key monitors (global + local when Finder X is frontmost)
@@ -352,44 +351,15 @@ final class SystemHUDMonitorService {
     // MARK: - Media Now Playing (Apple Music & Spotify)
 
     private func installMediaListeners() {
-        let dnc = DistributedNotificationCenter.default()
-        musicObserver = dnc.addObserver(
-            forName: Notification.Name("com.apple.Music.playerInfo"),
-            object: nil,
-            queue: .main
-        ) { [weak self] note in
-            let title = (note.userInfo?["Name"] as? String) ?? ""
-            let artist = (note.userInfo?["Artist"] as? String) ?? ""
-            let state = (note.userInfo?["Player State"] as? String) ?? ""
-            Task { @MainActor in
-                self?.handleMediaNotification(title: title, artist: artist, state: state, appName: "Music")
-            }
-        }
-
-        spotifyObserver = dnc.addObserver(
-            forName: Notification.Name("com.spotify.client.PlaybackStateChanged"),
-            object: nil,
-            queue: .main
-        ) { [weak self] note in
-            let title = (note.userInfo?["Name"] as? String) ?? ""
-            let artist = (note.userInfo?["Artist"] as? String) ?? ""
-            let state = (note.userInfo?["Player State"] as? String) ?? ""
-            Task { @MainActor in
-                self?.handleMediaNotification(title: title, artist: artist, state: state, appName: "Spotify")
-            }
+        guard mediaSubscription == nil else { return }
+        mediaSubscription = SpatialDockMediaService.shared.subscribeEvents { [weak self] track in
+            self?.handleMediaNotification(title: track.title, artist: track.artist,
+                state: track.playing ? "playing" : "paused", appName: track.source == .music ? "Music" : "Spotify")
         }
     }
 
     private func removeMediaListeners() {
-        let dnc = DistributedNotificationCenter.default()
-        if let obs = musicObserver {
-            dnc.removeObserver(obs)
-            musicObserver = nil
-        }
-        if let obs = spotifyObserver {
-            dnc.removeObserver(obs)
-            spotifyObserver = nil
-        }
+        if let mediaSubscription { SpatialDockMediaService.shared.unsubscribe(mediaSubscription); self.mediaSubscription = nil }
         lastMediaSignature = ""
     }
 

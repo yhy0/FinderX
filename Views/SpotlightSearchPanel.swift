@@ -1948,13 +1948,14 @@ final class SpotlightSearchPanel: NSPanel,
                 if wasHidden { expandedContainer.alphaValue = 0.0 }
                 expandedContainer.wantsLayer = true
                 if let layer = expandedContainer.layer {
-                    let glide = FinderMotion.makeSpring(
+                    FinderMotion.animateSpringScalar(
+                        layer: layer,
                         keyPath: "transform.translation.y",
+                        fallbackFrom: 14,
+                        to: 0,
                         preset: .gentle,
-                        from: 14,
-                        to: 0
+                        animationKey: "spotlight.dropletGrow"
                     )
-                    layer.add(glide, forKey: "spotlight.dropletGrow")
                 }
             }
 

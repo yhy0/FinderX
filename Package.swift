@@ -38,7 +38,7 @@ let package = Package(
                 "Extensions",
                 "Finder X.app"
             ],
-            resources: [.copy("Resources/CodeHighlight"), .copy("Resources/Markdown")],
+            resources: [.copy("Resources/CodeHighlight"), .copy("Resources/Markdown"), .copy("Resources/Support")],
             linkerSettings: [
                 .linkedFramework("AppKit"),
                 .linkedFramework("AudioToolbox"),

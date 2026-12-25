@@ -48,6 +48,9 @@ cd "$PROJECT_DIR"
 mkdir -p "$STAGE_BUNDLE/Contents/MacOS"
 mkdir -p "$STAGE_BUNDLE/Contents/Resources"
 cp -R "$PROJECT_DIR/Resources/CodeHighlight" "$PROJECT_DIR/Resources/Markdown" "$STAGE_BUNDLE/Contents/Resources/"
+if [[ -d "$PROJECT_DIR/Resources/Support" ]]; then
+    cp -R "$PROJECT_DIR/Resources/Support" "$STAGE_BUNDLE/Contents/Resources/"
+fi
 cp -R "$PROJECT_DIR/Resources/zh_CN.lproj" "$STAGE_BUNDLE/Contents/Resources/"
 
 ICON_PLIST_ENTRY=""

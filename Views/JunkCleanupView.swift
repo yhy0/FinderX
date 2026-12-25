@@ -2810,22 +2810,29 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
                 let allNotices = skippedMessages + errors
                 self.finishCleaningOverlay(result: outcome) { [weak self] in
                     guard let self else { return }
-                    let detail = outcome.summary + (allNotices.isEmpty ? "" : "\n\n" + allNotices.joined(separator: "\n"))
-                    // Persist the real result in a report, not only a brief celebration overlay.
-                    let alert = NSAlert(); alert.alertStyle = outcome.allSucceeded ? .informational : .warning
-                    alert.messageText = outcome.title
-                    alert.informativeText = L("处理量与实际可用容量分开记录；详细结果如下。", "Processed size and observed capacity are reported separately; see full results below.")
-                    let reportScroll = GlassScrollView(frame: NSRect(x: 0, y: 0, width: 480, height: 230))
-                    reportScroll.hasVerticalScroller = true; reportScroll.borderType = .bezelBorder
-                    let reportText = NSTextView(frame: reportScroll.bounds)
-                    reportText.isEditable = false; reportText.isSelectable = true
-                    reportText.font = .systemFont(ofSize: 12); reportText.string = detail
-                    reportText.isVerticallyResizable = true; reportText.autoresizingMask = [.width]
-                    reportText.textContainer?.widthTracksTextView = true
-                    reportScroll.documentView = reportText
-                    alert.accessoryView = reportScroll
-                    alert.addButton(withTitle: L("好的", "OK"))
-                    if let window = self.window { alert.beginSheetModal(for: window) } else { alert.runModal() }
+                    // Only interrupt with a compact warning when items actually failed or were skipped;
+                    // normal successful cleanups are already summarized by the overlay & dashboard.
+                    if !allNotices.isEmpty {
+                        let alert = NSAlert()
+                        alert.alertStyle = .warning
+                        alert.messageText = outcome.title
+                        alert.informativeText = allNotices.prefix(8).joined(separator: "\n")
+                        alert.addButton(withTitle: L("好的", "OK"))
+                        if let window = self.window {
+                            alert.beginSheetModal(for: window)
+                        } else {
+                            alert.runModal()
+                        }
+                        return
+                    }
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self else { return }
+                        CleanupSupportSheetController.presentIfEligible(
+                            in: self.window,
+                            latestFreedBytes: freedBytes,
+                            allSucceeded: outcome.allSucceeded
+                        )
+                    }
                 }
             }
         }

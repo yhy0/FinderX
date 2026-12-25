@@ -393,6 +393,7 @@ private final class InspectorContentView: NSView {
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 9
+        stack.wantsLayer = true
 
         let topConstraint = scroll.topAnchor.constraint(equalTo: safeAreaLayoutGuide.topAnchor)
         scrollTopConstraint = topConstraint
@@ -500,6 +501,13 @@ private final class InspectorContentView: NSView {
         let signature = RenderSignature(target: ObjectIdentifier(target), items: items, details: details,
                                         metadata: mediaMetadata, language: AppSettings.shared.language)
         guard renderSignature != signature else { return }
+        let previousSignature = renderSignature
+        let targetChanged: Bool = {
+            guard let prev = previousSignature else { return false }
+            if prev.target != signature.target || prev.items != signature.items { return true }
+            if items.isEmpty && prev.details.prefix(3) != signature.details.prefix(3) { return true }
+            return false
+        }()
         renderSignature = signature
         renderCursor = 0
         switch items.count {
@@ -517,6 +525,23 @@ private final class InspectorContentView: NSView {
             let view = stack.arrangedSubviews[renderCursor]
             stack.removeArrangedSubview(view)
             view.removeFromSuperview()
+        }
+        if targetChanged, !FinderMotion.shouldReduceMotion, window?.isVisible == true, let layer = stack.layer {
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.fromValue = layer.presentation()?.opacity ?? 0.72
+            fade.toValue = 1.0
+            fade.duration = FinderMotion.Duration.fast
+            fade.timingFunction = FinderMotion.Timing.easeOut
+            layer.add(fade, forKey: "finderx.inspector.fade")
+
+            FinderMotion.animateSpringScalar(
+                layer: layer,
+                keyPath: "transform.translation.y",
+                fallbackFrom: 4.0,
+                to: 0.0,
+                preset: .snappy,
+                animationKey: "finderx.inspector.shift"
+            )
         }
     }
 

@@ -82,6 +82,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         Task { await DefaultFileViewer.shared.startCompatibilityRouting() }
         FileDialogCompanionService.shared.syncRunningState()
         DockClickMinimizeService.shared.syncRunningState()
+        SpatialNativeDockVisibility.shared.recoverAtStartup()
+        SpatialDockController.shared.syncRunningState()
         AppInputSourceService.shared.syncRunningState()
         DesktopWidgetsController.shared.onOpenSpaceCleanup = { [weak self] url in
             guard let self else { return }
@@ -255,7 +257,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     private var hasActiveBackgroundCapability: Bool {
         let s = AppSettings.shared
-        return s.clipboardEnabled || s.desktopWidgetsEnabled || s.showPixelPet || s.showMenuBarIcon || s.replacesFinderContextMenu || s.fileDialogCompanionEnabled || s.dockClickMinimizeEnabled || s.dockHoverWindowListEnabled || s.appInputSourceAutoSwitchEnabled || s.presenceEnabled
+        return s.clipboardEnabled || s.desktopWidgetsEnabled || s.showPixelPet || s.showMenuBarIcon || s.replacesFinderContextMenu || s.fileDialogCompanionEnabled || s.dockClickMinimizeEnabled || s.dockHoverWindowListEnabled || s.spatialDockEnabled || s.appInputSourceAutoSwitchEnabled || s.presenceEnabled
     }
 
     private func isLaunchedAsLoginItemEvent() -> Bool {
@@ -293,7 +295,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         if note.affectsSettings(.inputStatsEnabled, .showPixelPet) { GlobalInputStatsService.shared.syncRunningState() }
         if note.affectsSettingsDomain(.quota) { LLMQuotaService.shared.syncRunningState() }
         if note.affectsSettingsDomain(.fileDialog) { FileDialogCompanionService.shared.syncRunningState() }
-        if note.affectsSettingsDomain(.dock) { DockClickMinimizeService.shared.syncRunningState() }
+        if note.affectsSettingsDomain(.dock) {
+            DockClickMinimizeService.shared.syncRunningState()
+            SpatialDockController.shared.syncRunningState()
+        }
         if note.affectsSettingsDomain(.inputSource) { AppInputSourceService.shared.syncRunningState() }
         if note.affectsSettingsDomain(.presence) { BluetoothPresenceService.shared.syncRunningState() }
         if note.affectsSettingsDomain(.debug) { DebugLog.syncRuntimeMonitoring() }
@@ -431,6 +436,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         FinderRightClickMenu.shared.refresh()
         FileDialogCompanionService.shared.syncRunningState()
         DockClickMinimizeService.shared.syncRunningState()
+        SpatialDockController.shared.syncRunningState()
         AppInputSourceService.shared.syncRunningState()
         BluetoothPresenceService.shared.syncRunningState()
         AppUpdater.shared.checkIfDue()
@@ -476,6 +482,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         DefaultFileViewer.shared.stopCompatibilityRouting()
         FileDialogCompanionService.shared.stop()
         DockClickMinimizeService.shared.stop()
+        SpatialDockController.shared.stop()
         AppInputSourceService.shared.stop()
         BluetoothPresenceService.shared.stop()
         DeveloperIndexGuardService.shared.stop()
@@ -497,6 +504,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             && !AppSettings.shared.fileDialogCompanionEnabled
             && !AppSettings.shared.dockClickMinimizeEnabled
             && !AppSettings.shared.dockHoverWindowListEnabled
+            && !AppSettings.shared.spatialDockEnabled
             && !AppSettings.shared.appInputSourceAutoSwitchEnabled
             && !AppSettings.shared.presenceEnabled
             && !AppSettings.shared.showMenuBarIcon
@@ -869,6 +877,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             openInMainWorkspace(directory: firstDir, selecting: selectionsByDir[firstDir] ?? [])
         }
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    /// The Spatial Dock's folder shortcuts belong to Finder X, rather than
+    /// reopening the duplicate system Finder. Respect the existing window mode.
+    func openSpatialDockDirectory(_ directory: URL) {
+        _ = openFinderMenuPane(directory: directory, selecting: [])
     }
 
     private func openFinderMenuPane(directory: URL, selecting selection: [URL]) -> FilePaneViewController {

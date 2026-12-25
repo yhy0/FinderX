@@ -189,21 +189,29 @@ final class ProximityEstimator {
                 validPacketCount: track.validPacketCount, windowBucketCount: windowValues.count,
                 windowMinRSSI: windowValues.min(), windowMaxRSSI: windowValues.max(), trendDBPerSecond: trend))
         }
-        guard !results.isEmpty else { return (.unknown, results) }
-        let allAway = results.allSatisfy { $0.state == .away }
-        let anyNear = results.contains { $0.state == .near }
-        let aggregate: PresenceState
-        switch config.matchMode {
+        return (config.matchMode.aggregate(results), results)
+    }
+}
+
+private extension PresenceTrustedDeviceTelemetry {
+    var confirmedAway: Bool {
+        state == .away && (evidence == .weakConfirmed || evidence == .lossConfirmed)
+    }
+}
+
+private extension PresenceDeviceMatchMode {
+    func aggregate(_ devices: [PresenceTrustedDeviceTelemetry]) -> PresenceState {
+        guard !devices.isEmpty else { return .unknown }
+        switch self {
         case .anyTrustedNear:
-            aggregate = anyNear ? .near : allAway ? .away : .unknown
+            if devices.contains(where: { $0.state == .near }) { return .near }
+            return devices.allSatisfy(\.confirmedAway) ? .away : .unknown
         case .allTrustedNear:
-            // A missing watch alone cannot prove departure while a phone is
-            // positively present. Strict mode still honors *measured* departure.
-            if results.allSatisfy({ $0.state == .near }) { aggregate = .near }
-            else if results.contains(where: { $0.evidence == .weakConfirmed }) || allAway { aggregate = .away }
-            else { aggregate = .unknown }
+            if devices.allSatisfy({ $0.state == .near }) { return .near }
+            // Strict mode is intentionally asymmetric with Any Device: leaving
+            // a phone on the desk must not defeat a departing Watch (or vice versa).
+            return devices.contains(where: \.confirmedAway) ? .away : .unknown
         }
-        return (aggregate, results)
     }
 }
 
@@ -230,34 +238,74 @@ struct PresenceAutoLockGate {
     private var awaySince: TimeInterval?
     private var evidenceSince: TimeInterval?
     private var lastEvidence: EvidenceKind?
+    private var evidenceDeviceIDs: Set<UUID> = []
+    private var nearSinceVeto: Set<UUID> = []
+    private var lastMode: PresenceDeviceMatchMode?
     private(set) var timing: Timing?
 
     mutating func reset() { self = Self() }
     mutating func markAttempted() { attempted = true }
-    private mutating func clearEpisode() { awaySince = nil; evidenceSince = nil; lastEvidence = nil }
+    private mutating func clearEpisode() { awaySince = nil; evidenceSince = nil; lastEvidence = nil; evidenceDeviceIDs.removeAll() }
 
     mutating func evaluate(state: PresenceState, telemetry: [PresenceTrustedDeviceTelemetry],
                            now: TimeInterval, hidIdle: TimeInterval?, scanHealthy: Bool,
                            screenLocked: Bool, enabled: Bool,
-                           protectionSeconds: TimeInterval = TimeInterval(PresenceDepartureProtection.recommendedSeconds)) -> PresenceLockStatus {
+                           protectionSeconds: TimeInterval = TimeInterval(PresenceDepartureProtection.recommendedSeconds),
+                           matchMode: PresenceDeviceMatchMode = .anyTrustedNear) -> PresenceLockStatus {
         timing = nil
         guard enabled else { reset(); return .disabled }
         guard scanHealthy else { reset(); return .unavailable }
-        if state == .near { armed = true; attempted = false; activityVetoed = false; clearEpisode(); return .present }
+        if let lastMode, lastMode != matchMode { reset() }
+        lastMode = matchMode
+        // Re-evaluate the actual device evidence using the same rule as the
+        // estimator. A mismatched aggregate cannot authorize a system lock.
+        let aggregate = matchMode.aggregate(telemetry)
+        let nearIDs = Set(telemetry.filter { $0.state == .near && $0.evidence == .near }.map { $0.device.id })
+        if state == .near && aggregate == .near {
+            armed = true; attempted = false; activityVetoed = false; nearSinceVeto.removeAll(); clearEpisode()
+            return .present
+        }
         if screenLocked { clearEpisode(); return .screenLocked }
+        if matchMode == .anyTrustedNear && aggregate == .near {
+            armed = true; attempted = false; activityVetoed = false; nearSinceVeto.removeAll(); clearEpisode()
+            return .deviceConflict
+        }
         guard armed else { return .notArmed }
         guard !attempted else { return .alreadyAttempted }
+        let confirmed = telemetry.filter(\.confirmedAway)
+        let measured = confirmed.filter { $0.evidence == .weakConfirmed }
+        if activityVetoed {
+            // In strict mode a previously nearby second device may genuinely
+            // depart later while the original canceled device stays distant.
+            // Only a new measured departure of a positively observed device
+            // re-arms; a radio gap or a longer reading pause alone cannot.
+            nearSinceVeto.formUnion(nearIDs)
+            if matchMode == .allTrustedNear &&
+                !nearSinceVeto.isDisjoint(with: measured.map { $0.device.id }) {
+                activityVetoed = false; nearSinceVeto.removeAll(); clearEpisode()
+            }
+        }
+        guard state == .away && aggregate == .away else { clearEpisode(); return .uncertain }
         guard !activityVetoed else { return .activityVeto }
-        guard state == .away else { clearEpisode(); return .uncertain }
-        let weak = telemetry.contains { $0.evidence == .weakConfirmed }
-        let allLost = !telemetry.isEmpty && telemetry.allSatisfy { $0.state == .away } && telemetry.contains { $0.evidence == .lossConfirmed }
-        guard weak || allLost else { clearEpisode(); return .uncertain }
+        let evidence: EvidenceKind
+        let witnesses: Set<UUID>
+        if matchMode == .allTrustedNear && !measured.isEmpty {
+            // Any independently confirmed weak measurement satisfies strict
+            // departure; nearby/unknown peers do not impose a hidden 60s floor.
+            evidence = .measured
+            witnesses = Set(measured.map { $0.device.id })
+        } else {
+            evidence = measured.isEmpty ? .loss : confirmed.count == measured.count ? .measured : .mixed
+            witnesses = Set(confirmed.map { $0.device.id })
+        }
         if awaySince == nil { awaySince = now }
-        let evidence: EvidenceKind = !weak ? .loss : telemetry.allSatisfy { $0.evidence == .weakConfirmed } ? .measured : .mixed
-        // Do not carry ambiguous waiting time into the fast, newly measured
-        // departure. Keep the original episode anchor to catch intervening HID.
-        if lastEvidence != evidence || evidenceSince == nil {
-            lastEvidence = evidence; evidenceSince = now
+        // Require a continuously qualifying witness. Disjoint devices or a
+        // different evidence class cannot borrow an earlier countdown.
+        let continuousWitnesses = evidenceDeviceIDs.intersection(witnesses)
+        if lastEvidence != evidence || evidenceSince == nil || continuousWitnesses.isEmpty {
+            lastEvidence = evidence; evidenceSince = now; evidenceDeviceIDs = witnesses
+        } else {
+            evidenceDeviceIDs = continuousWitnesses
         }
         let protection = TimeInterval(PresenceDepartureProtection.normalized(protectionSeconds))
         let delay: TimeInterval
@@ -269,15 +317,19 @@ struct PresenceAutoLockGate {
         }
         timing = Timing(evidence: evidence, episodeAge: max(0, now - (awaySince ?? now)),
                         confirmedAge: max(0, now - (evidenceSince ?? now)), requiredDelay: delay, requiredIdle: requiredIdle)
-        guard let hidIdle, hidIdle.isFinite, hidIdle >= 0 else { return .activeUser }
+        guard let hidIdle, hidIdle.isFinite, hidIdle >= 0 else { return .activityUnavailable }
         // Input occurring AFTER the alleged departure is affirmative presence
         // evidence. It cancels the whole episode, including a future mode change.
         if now - hidIdle > (awaySince ?? now) + 0.5 {
             activityVetoed = true
+            nearSinceVeto = nearIDs
             return .activityVeto
         }
-        guard hidIdle >= requiredIdle else { return .activeUser }
-        guard now - (evidenceSince ?? now) >= delay else { return .confirming }
+        // "Recent activity" specifically refers to the selected 5/10/15s
+        // interval, not to a hidden 60/90s radio-loss safety floor.
+        guard hidIdle >= protection else { return .activeUser }
+        guard hidIdle >= requiredIdle else { return .extendedProtection }
+        guard now - (evidenceSince ?? now) >= delay else { return evidence == .measured ? .confirming : .extendedProtection }
         return .eligible
     }
 }
