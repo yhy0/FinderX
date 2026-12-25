@@ -124,7 +124,7 @@ enum AppFontWeight: String, CaseIterable {
 // A setting change carries identities only, never preference values. Legacy notifications
 // without key information intentionally invalidate all consumers for compatibility.
 enum AppSettingsDomain: String, CaseIterable {
-    case appearance, language, typography, fileBrowser, cleanup, inputStats, quota, fileDialog, debug, spotlight, hud, desktop, clipboard, dock, inputSource, battery, shelf, presence, general
+    case appearance, language, typography, fileBrowser, cleanup, inputStats, quota, fileDialog, debug, spotlight, indexGuard, hud, desktop, clipboard, dock, inputSource, battery, shelf, presence, general
 }
 
 enum AppSettingsKey: String, CaseIterable {
@@ -189,6 +189,7 @@ enum AppSettingsKey: String, CaseIterable {
     case clipboardHotKey
     case clipboardIgnoredApps
     case dockClickMinimizeEnabled
+    case dockHoverWindowListEnabled
     case dockClickBehavior
     case dockClickFallbackToHide
     case dockClickExcludedApps
@@ -204,6 +205,11 @@ enum AppSettingsKey: String, CaseIterable {
     case batteryPowerAlertsEnabled
     case batteryChargeLimitEnabled
     case batteryChargeLimitPercent
+    case developerIndexGuardEnabled
+    case developerIndexGuardNotificationsEnabled
+    case developerIndexGuardReminderHistory
+    case developerIndexGuardRoots
+    case developerIndexGuardCustomDirectories
     case spotlightGlobalHotKeyEnabled
     case spotlightHotKey
     case windowManagementEnabled
@@ -237,11 +243,12 @@ enum AppSettingsKey: String, CaseIterable {
         case .llmQuotaEnabled, .openRouterAPIKey: return .quota
         case .fileDialogCompanionEnabled: return .fileDialog
         case .debugLoggingEnabled: return .debug
+        case .developerIndexGuardEnabled, .developerIndexGuardNotificationsEnabled, .developerIndexGuardReminderHistory, .developerIndexGuardRoots, .developerIndexGuardCustomDirectories: return .indexGuard
         case .spotlightGlobalHotKeyEnabled, .spotlightHotKey, .windowManagementEnabled, .windowManagementShortcuts: return .spotlight
         case .dynamicIslandHUDEnabled, .systemMediaVolumeHUDEnabled: return .hud
         case .desktopWidgetsEnabled, .desktopWidgetsLocked, .desktopBoxWidgetOrigin, .desktopBoxDirectoryPath, .showSystemMonitorWidget, .showDesktopBoxWidget, .showProductivityWidget, .systemMonitorWidgetOrigin, .productivityWidgetOrigin, .hideNativeDesktopIcons, .showPixelPet, .pixelPetOrigin, .pixelPetTheme, .pixelPetScale, .pixelPetAutoRoam, .pixelPetAvoidCursor, .pixelPetAudioRhythm, .pixelPetZodiacShichenAutoSwitch, .pixelPetVisualStyle, .dragonExpressionMode: return .desktop
         case .clipboardEnabled, .clipboardDirectPaste, .clipboardPasteAsPlainText, .clipboardRemoveTrailingNewline, .clipboardRetentionDays, .clipboardIgnoreSensitive, .clipboardIgnoreEphemeral, .clipboardShowDuringScreenShare, .clipboardSoundEnabled, .clipboardQuickPasteModifier, .clipboardHotKey, .clipboardIgnoredApps: return .clipboard
-        case .dockClickMinimizeEnabled, .dockClickBehavior, .dockClickFallbackToHide, .dockClickExcludedApps: return .dock
+        case .dockClickMinimizeEnabled, .dockHoverWindowListEnabled, .dockClickBehavior, .dockClickFallbackToHide, .dockClickExcludedApps: return .dock
         case .appInputSourceAutoSwitchEnabled, .appInputSourceShowIndicator, .appInputSourceIndicatorPosition, .appInputSourceRules, .hasSeededDefaultInputSourceRules: return .inputSource
         case .batteryKeepAwakeEnabled, .batteryLowProtectionEnabled, .batteryLowProtectionThreshold, .batteryPowerAlertsEnabled, .batteryChargeLimitEnabled, .batteryChargeLimitPercent: return .battery
         case .fileShelfTTLSeconds, .fileShelfAutoCaptureScreenshots, .fileShelfAutoCaptureCopiedFiles: return .shelf
@@ -381,13 +388,17 @@ final class AppSettings {
             Keys.clipboardSoundEnabled.storageKey: false,
             Keys.clipboardQuickPasteModifier.storageKey: 0,
             Keys.dockClickMinimizeEnabled.storageKey: true,
+            Keys.dockHoverWindowListEnabled.storageKey: false,
             Keys.dockClickBehavior.storageKey: DockClickBehavior.minimizeWindows.rawValue,
-            Keys.dockClickFallbackToHide.storageKey: true,
+            Keys.dockClickFallbackToHide.storageKey: false,
             Keys.appInputSourceAutoSwitchEnabled.storageKey: true,
             Keys.appInputSourceShowIndicator.storageKey: true,
             Keys.appInputSourceIndicatorPosition.storageKey: InputSourceIndicatorPosition.topCenter.rawValue,
             Keys.hasSeededDefaultInputSourceRules.storageKey: false,
             Keys.debugLoggingEnabled.storageKey: false,
+            Keys.developerIndexGuardEnabled.storageKey: true,
+            Keys.developerIndexGuardNotificationsEnabled.storageKey: true,
+            Keys.developerIndexGuardRoots.storageKey: [String](),
             Keys.spotlightGlobalHotKeyEnabled.storageKey: true,
             Keys.windowManagementEnabled.storageKey: true,
             Keys.fileShelfTTLSeconds.storageKey: 300,
@@ -961,6 +972,11 @@ final class AppSettings {
         }
     }
 
+    var dockHoverWindowListEnabled: Bool {
+        get { defaults.bool(forKey: Keys.dockHoverWindowListEnabled.storageKey) }
+        set { setAndNotify(newValue, key: .dockHoverWindowListEnabled) }
+    }
+
     var dockClickBehavior: DockClickBehavior {
         get { DockClickBehavior(rawValue: defaults.string(forKey: Keys.dockClickBehavior.storageKey) ?? "") ?? .minimizeWindows }
         set {
@@ -1120,6 +1136,51 @@ final class AppSettings {
             return v == 0 ? 80 : max(60, min(95, v))
         }
         set { setAndNotify(max(60, min(95, newValue)), key: .batteryChargeLimitPercent) }
+    }
+
+    // MARK: - Developer Index Guard (default discovery, user-approved roots)
+    var developerIndexGuardEnabled: Bool {
+        get { defaults.bool(forKey: Keys.developerIndexGuardEnabled.storageKey) }
+        set { setAndNotify(newValue, key: .developerIndexGuardEnabled) }
+    }
+
+    var developerIndexGuardNotificationsEnabled: Bool {
+        get { defaults.bool(forKey: Keys.developerIndexGuardNotificationsEnabled.storageKey) }
+        set { setAndNotify(newValue, key: .developerIndexGuardNotificationsEnabled) }
+    }
+
+    /// Internal presentation history, not a user preference change. Persist
+    /// only bounded opaque digests and avoid broadcasting unrelated settings events.
+    var developerIndexGuardReminderHistory: [String] {
+        get { DeveloperIndexReminderPolicy.normalizedHistory(defaults.stringArray(forKey: Keys.developerIndexGuardReminderHistory.storageKey) ?? []) }
+        set {
+            let values = DeveloperIndexReminderPolicy.normalizedHistory(newValue)
+            guard values != developerIndexGuardReminderHistory else { return }
+            defaults.set(values, forKey: Keys.developerIndexGuardReminderHistory.storageKey)
+        }
+    }
+
+    var developerIndexGuardRoots: [String] {
+        get { defaults.stringArray(forKey: Keys.developerIndexGuardRoots.storageKey) ?? [] }
+        set { setAndNotify(Array(newValue.prefix(DeveloperIndexGuardScanner.maximumRoots)), key: .developerIndexGuardRoots) }
+    }
+
+    /// Explicitly selected exclusion candidates, independent of root discovery.
+    var developerIndexGuardCustomDirectories: [DeveloperIndexCustomDirectory] {
+        get {
+            guard let data = defaults.data(forKey: Keys.developerIndexGuardCustomDirectories.storageKey),
+                  let values = try? JSONDecoder().decode([DeveloperIndexCustomDirectory].self, from: data) else { return [] }
+            var paths = Set<String>()
+            return Array(values.filter { paths.insert($0.path).inserted }.prefix(DeveloperIndexCustomDirectory.maximumCount))
+        }
+        set {
+            var paths = Set<String>()
+            let values = Array(newValue.filter { paths.insert($0.path).inserted }.prefix(DeveloperIndexCustomDirectory.maximumCount))
+            guard values != developerIndexGuardCustomDirectories else { return }
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            if let data = try? encoder.encode(values) { setAndNotify(data, key: .developerIndexGuardCustomDirectories) }
+        }
     }
 
     // MARK: - Global Spotlight Command Palette & Window Management

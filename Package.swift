@@ -33,6 +33,7 @@ let package = Package(
                 "Resources/FinderX.entitlements",
                 "Resources/zh_CN.lproj",
                 "docs",
+                "marketing",
                 "Tests",
                 "Extensions",
                 "Finder X.app"

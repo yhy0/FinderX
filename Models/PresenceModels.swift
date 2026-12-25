@@ -49,8 +49,8 @@ struct PresenceTrustedDevice: Codable, Equatable, Identifiable {
     var name: String
     /// Latest CoreBluetooth peripheral UUID observed on this Mac.
     var peripheralUUID: String
-    /// Optional resolved Bluetooth MAC address (from IOBluetooth) used to recover
-    /// tracking if CoreBluetooth rotates the peripheral UUID after reboot/disconnect.
+    /// Legacy/independently verified Bluetooth MAC, if one is available. A
+    /// matching display name is not an identity mapping from BLE UUID to MAC.
     var bluetoothAddress: String?
     var isAppleDevice: Bool
     var addedAt: Date
@@ -104,6 +104,62 @@ func presenceDiscoveredDevice(withID id: String, in devices: [PresenceDiscovered
     devices.first { $0.peripheralUUID.caseInsensitiveCompare(id) == .orderedSame }
 }
 
+/// A name's origin is not proof of ownership. In particular an Apple
+/// manufacturer identifier and RSSI do not establish the device's identity.
+enum PresenceDeviceNameSource: Int, Equatable {
+    case anonymous
+    case advertisement
+    case systemPeripheral
+    case trustedBinding
+
+    var title: String {
+        switch self {
+        case .anonymous: return L("未公开名称", "Name not exposed")
+        case .advertisement: return L("广播名称", "Advertised name")
+        case .systemPeripheral: return L("系统 BLE 名称", "System BLE name")
+        case .trustedBinding: return L("已绑定名称", "Bound name")
+        }
+    }
+}
+
+struct PresenceDiscoveryIdentity: Equatable {
+    let name: String
+    let source: PresenceDeviceNameSource
+
+    /// Prefer the actual Core Bluetooth peer's GAP name over a broadcast alias.
+    /// Never fabricate an identity for anonymous/rotating Apple advertisements.
+    static func resolve(peripheralName: String?, localName: String?) -> Self {
+        if let name = readableName(peripheralName) { return .init(name: name, source: .systemPeripheral) }
+        if let name = readableName(localName) { return .init(name: name, source: .advertisement) }
+        return .init(name: "", source: .anonymous)
+    }
+
+    static func readableName(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let name = raw.components(separatedBy: .controlCharacters).joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return nil }
+        let key = name.lowercased()
+        // Filter old synthetic labels and address-only / UUID-only values.
+        let syntheticSuffix = key.hasPrefix("ble-") ? String(key.dropFirst(4)) : ""
+        if key.hasPrefix("apple ble (") || (syntheticSuffix.count == 6 && syntheticSuffix.allSatisfy({ $0.isHexDigit })) || UUID(uuidString: name) != nil { return nil }
+        let address = name.replacingOccurrences(of: ":", with: "").replacingOccurrences(of: "-", with: "")
+        if address.count == 12 && address.allSatisfy({ $0.isHexDigit }) { return nil }
+        return String(name.prefix(120))
+    }
+
+    func preferring(_ newer: Self) -> Self {
+        newer.source.rawValue >= source.rawValue ? newer : self
+    }
+}
+
+/// A separate read-only list from the system pairing database. No relationship
+/// to a Core Bluetooth peer UUID is implied, even if both names are identical.
+struct PresenceSystemBluetoothDevice: Equatable {
+    let name: String
+    let isConnected: Bool
+}
+
 /// Nearby BLE device seen during active discovery in Settings.
 struct PresenceDiscoveredDevice: Equatable, Identifiable {
     var id: String { peripheralUUID }
@@ -114,6 +170,29 @@ struct PresenceDiscoveredDevice: Equatable, Identifiable {
     let isAppleDevice: Bool
     let lastSeen: Date
     let isTrusted: Bool
+    var nameSource: PresenceDeviceNameSource = .advertisement
+    var isNameAmbiguous = false
+
+    var isNamed: Bool { nameSource != .anonymous && PresenceDiscoveryIdentity.readableName(name) != nil }
+    var canBind: Bool { isNamed && !isTrusted && !isNameAmbiguous }
+
+    /// Detect duplicate names among *all* current observations before applying
+    /// UI limits. An anonymous high-RSSI beacon cannot hide named choices.
+    static func namedCandidates(from observations: [Self], limit: Int = 24) -> [Self] {
+        let named = observations.filter(\.isNamed)
+        let counts = Dictionary(grouping: named) { $0.name.lowercased() }.mapValues(\.count)
+        return Array(named.map { value in
+            var item = value
+            item.isNameAmbiguous = (counts[item.name.lowercased()] ?? 0) > 1
+            return item
+        }.sorted { left, right in
+            if left.isTrusted != right.isTrusted { return left.isTrusted }
+            if left.nameSource != right.nameSource { return left.nameSource.rawValue > right.nameSource.rawValue }
+            // Deterministic name order so changing RSSI never swaps the buttons.
+            let order = left.name.localizedStandardCompare(right.name)
+            return order == .orderedSame ? left.peripheralUUID < right.peripheralUUID : order == .orderedAscending
+        }.prefix(max(0, limit)))
+    }
 }
 
 /// Live telemetry for a single trusted device.
@@ -167,5 +246,7 @@ struct PresenceRuntimeSnapshot: Equatable {
     let isManualLockGuarded: Bool
     let trustedTelemetry: [PresenceTrustedDeviceTelemetry]
     let discoveredDevices: [PresenceDiscoveredDevice]
+    var anonymousObservationCount = 0
+    var systemPairedDevices: [PresenceSystemBluetoothDevice] = []
     let lastEventSummary: String?
 }

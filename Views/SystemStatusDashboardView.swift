@@ -114,11 +114,13 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
     private enum TableMode: Int, CaseIterable {
         case processes = 0
         case ports = 1
+        case developerLoad = 2
 
         var title: String {
             switch self {
             case .processes: return L("进程列表", "Processes")
             case .ports: return L("监听端口", "Listening Ports")
+            case .developerLoad: return L("开发负载", "Developer Load")
             }
         }
     }
@@ -217,6 +219,7 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
     private let portsScroll = NSScrollView()
     private let portsTable = ContextMenuTableView()
     private let procPathFooterBar = SpacePathFooterBar()
+    private lazy var developerLoadView = DeveloperLoadSummaryView(frame: .zero)
     private struct ProcessRowID: Hashable {
         let pid: Int32
         let identity: ProcessStartIdentity?
@@ -266,6 +269,7 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [weak self] in
             guard let self else { return }
             self.iconReloadScheduled = false
+            guard self.tableMode != .developerLoad else { return }
             let activeTable = (self.tableMode == .ports) ? self.portsTable : self.procTable
             let visibleRange = activeTable.rows(in: activeTable.visibleRect)
             guard visibleRange.length > 0 else { return }
@@ -294,6 +298,7 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
         selectedProcessID = nil
         selectedPortID = nil
         latestSnapshot = nil
+        developerLoadView.setSummary(nil)
         procTable.reloadData()
         portsTable.reloadData()
         procPathFooterBar.setPath(nil)
@@ -312,11 +317,16 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
         case .ports:
             rebuildVisiblePorts()
             processesNeedsRebuild = true
+        case .developerLoad:
+            developerLoadView.applySearchFilter(text)
+            processesNeedsRebuild = true
+            portsNeedsRebuild = true
         }
     }
 
     func syncRowHeight() {
         modeTabBar.updateTitles(TableMode.allCases.map(\.title))
+        if tableMode == .developerLoad { developerLoadView.syncAppearanceAndLanguage() }
         let h = max(26, AppSettings.shared.listRowHeight + 2)
         procTable.rowHeight = h
         portsTable.rowHeight = h
@@ -712,6 +722,8 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
         processCard.addSubview(procScroll)
         processCard.addSubview(portsScroll)
         processCard.addSubview(procPathFooterBar)
+        developerLoadView.translatesAutoresizingMaskIntoConstraints = false
+        processCard.addSubview(developerLoadView)
 
         NSLayoutConstraint.activate([
             headerRow.topAnchor.constraint(equalTo: processCard.topAnchor, constant: 10),
@@ -733,6 +745,11 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
             portsScroll.trailingAnchor.constraint(equalTo: processCard.trailingAnchor),
             portsScroll.bottomAnchor.constraint(equalTo: procPathFooterBar.topAnchor),
 
+            developerLoadView.topAnchor.constraint(equalTo: procSeparator.bottomAnchor),
+            developerLoadView.leadingAnchor.constraint(equalTo: processCard.leadingAnchor),
+            developerLoadView.trailingAnchor.constraint(equalTo: processCard.trailingAnchor),
+            developerLoadView.bottomAnchor.constraint(equalTo: processCard.bottomAnchor),
+
             procPathFooterBar.leadingAnchor.constraint(equalTo: processCard.leadingAnchor),
             procPathFooterBar.trailingAnchor.constraint(equalTo: processCard.trailingAnchor),
             procPathFooterBar.bottomAnchor.constraint(equalTo: processCard.bottomAnchor)
@@ -751,6 +768,11 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
     #endif
 
     private func render(_ s: SystemTelemetrySnapshot) {
+        if tableMode == .developerLoad,
+           latestSnapshot?.allProcesses != s.allProcesses || latestSnapshot?.topCPUProcesses != s.topCPUProcesses
+            || latestSnapshot?.topMemoryProcesses != s.topMemoryProcesses || latestSnapshot?.totalProcessCount != s.totalProcessCount {
+            developerLoadView.setSummary(DeveloperLoadSummary(snapshot: s))
+        }
         latestSnapshot = s
 
         // 1. Health
@@ -1158,6 +1180,8 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
         switch tableMode {
         case .processes:
             procHeaderLabel.stringValue = "(\(visibleProcesses.count)/\(allProcesses.count))"
+        case .developerLoad:
+            procHeaderLabel.stringValue = ""
         case .ports:
             if isFetchingPorts && allPorts.isEmpty {
                 procHeaderLabel.stringValue = L("正在扫描监听端口…", "Scanning ports…")
@@ -1179,6 +1203,8 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
             } else {
                 procPathFooterBar.setPath(nil)
             }
+        case .developerLoad:
+            procPathFooterBar.setPath(nil)
         case .ports:
             let row = portsTable.selectedRow
             if visiblePorts.indices.contains(row) {
@@ -1277,16 +1303,25 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
 
         let isProcesses = (mode == .processes)
         procScroll.isHidden = !isProcesses
-        portsScroll.isHidden = isProcesses
+        portsScroll.isHidden = mode != .ports
         activityBtn.isHidden = !isProcesses
-        portsRefreshBtn.isHidden = isProcesses
+        portsRefreshBtn.isHidden = mode != .ports
+        developerLoadView.isHidden = mode != .developerLoad
+        procPathFooterBar.isHidden = mode == .developerLoad
+        if mode == .developerLoad {
+            developerLoadView.setSummary(latestSnapshot.map { DeveloperLoadSummary(snapshot: $0) })
+            developerLoadView.applySearchFilter(filterText)
+            developerLoadView.syncAppearanceAndLanguage()
+        } else {
+            developerLoadView.setSummary(nil)
+        }
 
         if isProcesses {
             stopPortsPolling(cancelInFlight: true)
             if processesNeedsRebuild {
                 rebuildVisibleProcesses()
             }
-        } else {
+        } else if mode == .ports {
             if portsNeedsRebuild {
                 rebuildVisiblePorts()
             }
@@ -1297,6 +1332,8 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
                 }
                 startPortsAutoRefreshIfNeeded()
             }
+        } else {
+            stopPortsPolling(cancelInFlight: true)
         }
 
         updateTableHeaderCount()

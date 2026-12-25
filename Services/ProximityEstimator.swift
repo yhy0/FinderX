@@ -287,7 +287,8 @@ enum PresencePolicyEngine {
     }
 
     /// Resolves a discovered peripheral to a trusted device either by exact CoreBluetooth UUID
-    /// or by fallback normalized Bluetooth MAC address (surviving macOS 26/27 UUID rotations).
+    /// or by an independently verified Bluetooth MAC address. Never derive
+    /// that address from a display-name match or from proximity/RSSI.
     static func matchTrustedDevice(
         peripheralUUID: String,
         bluetoothAddress: String?,

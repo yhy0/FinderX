@@ -45,11 +45,14 @@ final class AboutSettingsView: NSStackView {
         spinner.style = .spinning
         spinner.controlSize = .small
         spinner.isDisplayedWhenStopped = false
+        SettingsUI.configureWrappingLabel(statusLabel)
         let statusRow = NSStackView(views: [statusLabel, spinner])
         statusRow.alignment = .centerY
         addArrangedSubview(statusRow)
+        statusRow.widthAnchor.constraint(equalTo: widthAnchor).isActive = true
         dateLabel.textColor = .secondaryLabelColor
         dateLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
+        SettingsUI.configureTruncatingLabel(dateLabel)
         addArrangedSubview(dateLabel)
 
         notes.isEditable = false
@@ -97,6 +100,7 @@ final class AboutSettingsView: NSStackView {
             let formatted = date.formatted(date: .abbreviated, time: .shortened)
             dateLabel.stringValue = L("最近一次检查 · \(formatted)", "Last checked · \(formatted)")
         }
+        dateLabel.toolTip = dateLabel.stringValue
         dateLabel.isHidden = updater.lastChecked == nil
         if updater.status.isBusy { spinner.startAnimation(nil) } else { spinner.stopAnimation(nil) }
         let latest = updater.latestRelease

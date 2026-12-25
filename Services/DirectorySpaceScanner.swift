@@ -1,7 +1,7 @@
 import Darwin
 import Foundation
 
-struct VolumeCapacityInfo: Equatable {
+struct VolumeCapacityInfo: Equatable, Sendable {
     let totalBytes: Int64
     let availableBytes: Int64
 
@@ -41,6 +41,63 @@ struct VolumeCapacityInfo: Equatable {
             return nil
         }
         return VolumeCapacityInfo(totalBytes: Int64(total), availableBytes: min(Int64(total), available))
+    }
+}
+
+/// One metadata query at a time, scoped to the displayed directory. Every primary
+/// section shares this header; expensive space-analysis report refreshes must
+/// not repeatedly probe the filesystem (particularly network-mounted volumes).
+struct VolumeCapacityRefreshState {
+    struct Request: Equatable, Sendable {
+        let directory: URL
+        fileprivate let generation: UInt64
+    }
+
+    private let minimumInterval: TimeInterval
+    private var generation: UInt64 = 0
+    private var lastCompletedAt: TimeInterval?
+    private var inFlight: Request?
+    private(set) var directory: URL?
+    private(set) var capacity: VolumeCapacityInfo?
+    var hasCompleted: Bool { lastCompletedAt != nil }
+
+    init(minimumInterval: TimeInterval = 15) {
+        self.minimumInterval = minimumInterval
+    }
+
+    mutating func begin(for url: URL, active: Bool, now: TimeInterval) -> Request? {
+        let target = url.standardizedFileURL
+        if directory != target {
+            directory = target
+            capacity = nil
+            invalidate()
+        }
+        guard active, inFlight == nil else { return nil }
+        if let lastCompletedAt, now - lastCompletedAt < minimumInterval { return nil }
+        generation &+= 1
+        let request = Request(directory: target, generation: generation)
+        inFlight = request
+        return request
+    }
+
+    /// Keep the last known value across routine refreshes; explicit remounts or
+    /// target changes can clear it before issuing a fresh request.
+    mutating func invalidate(clear: Bool = false) {
+        generation &+= 1
+        lastCompletedAt = nil
+        if clear { capacity = nil }
+    }
+
+    /// A late result must never paint the previously selected volume. An
+    /// invalidated in-flight request retains its slot until it returns.
+    @discardableResult
+    mutating func complete(_ request: Request, capacity: VolumeCapacityInfo?, now: TimeInterval) -> Bool {
+        guard inFlight == request else { return false }
+        inFlight = nil
+        guard request.generation == generation, request.directory == directory else { return false }
+        self.capacity = capacity
+        lastCompletedAt = now
+        return true
     }
 }
 

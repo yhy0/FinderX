@@ -3,6 +3,9 @@ import AppKit
 @MainActor
 final class TransferWindowController: NSWindowController {
     static let shared = TransferWindowController()
+    // Passive reminders can check this without instantiating the transfer panel.
+    private(set) static var hasActiveTransfers = false
+    static let didBecomeIdle = Notification.Name("FinderX.TransferWindow.didBecomeIdle")
 
     final class Row: NSStackView {
         let control = FileOperationCancellation()
@@ -205,6 +208,7 @@ final class TransferWindowController: NSWindowController {
     func add(_ row: Row) {
         empty.isHidden = true
         rows.insert(row, at: 0)
+        Self.hasActiveTransfers = rows.contains { !$0.finished }
         list.insertArrangedSubview(row, at: 0)
         row.widthAnchor.constraint(equalTo: list.widthAnchor).isActive = true
         auraView.setState(.running)
@@ -219,6 +223,8 @@ final class TransferWindowController: NSWindowController {
         row.finish(result)
         prune()
         let hasActive = rows.contains { !$0.finished }
+        let becameIdle = Self.hasActiveTransfers && !hasActive
+        Self.hasActiveTransfers = hasActive
         if case .failure(let error) = result, (error as? FileTransferFailure)?.isCancelled != true {
             auraView.setState(.error)
             window?.orderFront(nil)
@@ -228,7 +234,8 @@ final class TransferWindowController: NSWindowController {
                 title: L("传输失败", "Transfer Failed"),
                 detail: error.localizedDescription,
                 accentColor: .systemRed,
-                duration: 2.6
+                duration: 2.6,
+                allTransfersFinished: !hasActive
             )
         } else if hasActive {
             auraView.setState(.running)
@@ -240,7 +247,8 @@ final class TransferWindowController: NSWindowController {
                 title: L("已取消传输", "Transfer Cancelled"),
                 detail: row.title,
                 accentColor: .systemOrange,
-                duration: 1.8
+                duration: 1.8,
+                allTransfersFinished: true
             )
         } else {
             auraView.setState(.completed)
@@ -250,9 +258,11 @@ final class TransferWindowController: NSWindowController {
                 title: L("传输完成", "Transfer Complete"),
                 detail: row.title,
                 accentColor: .systemGreen,
-                duration: 2.0
+                duration: 2.0,
+                allTransfersFinished: true
             )
         }
+        if becameIdle { NotificationCenter.default.post(name: Self.didBecomeIdle, object: self) }
     }
 
     private func prune() {

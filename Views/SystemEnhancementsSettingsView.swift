@@ -2,14 +2,13 @@ import AppKit
 import Foundation
 import UniformTypeIdentifiers
 
-/// 系统增强设置模块（挂载于「设置 → 系统」页内）：
-/// 1. 灵动岛与系统 HUD
-/// 2. 文件暂存架生命周期与自动收束
-/// 3. Dock 再次点击收起（ClickAgain 风格）
-/// （快捷键与按应用自动切换输入法已拆分至各自独立设置页）
+/// Owns one set of HUD, Shelf and Dock controls mounted on separate settings routes.
 @MainActor
-final class SystemEnhancementsSettingsView: NSView {
-    private let stack = NSStackView()
+final class SystemEnhancementsSettingsView: NSObject {
+    // Each group is mounted once by the Settings navigation controller.
+    let hud = NSStackView()
+    let shelf = NSStackView()
+    let dock = NSStackView()
 
     // MARK: - Dynamic Island & System HUD Controls
     private let dynamicIslandHUDSwitch = NSSwitch()
@@ -22,14 +21,15 @@ final class SystemEnhancementsSettingsView: NSView {
 
     // MARK: - Dock Click Minimize Controls
     private let dockClickSwitch = NSSwitch()
+    private let dockHoverSwitch = NSSwitch()
     private let dockClickStatusLabel = NSTextField(wrappingLabelWithString: "")
     private let dockClickPermissionBtn = NSButton()
     private let dockBehaviorPopup = NSPopUpButton()
     private let dockFallbackSwitch = NSSwitch()
     private let dockExcludedStack = NSStackView()
 
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
+    override init() {
+        super.init()
         setupUI()
         syncFromSettings()
         NotificationCenter.default.addObserver(
@@ -43,33 +43,24 @@ final class SystemEnhancementsSettingsView: NSView {
         )
     }
 
-    required init?(coder: NSCoder) { nil }
-
     deinit {
         NotificationCenter.default.removeObserver(self)
     }
 
     private func setupUI() {
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 18
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(stack)
-        NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: topAnchor),
-            stack.bottomAnchor.constraint(equalTo: bottomAnchor),
-            stack.leadingAnchor.constraint(equalTo: leadingAnchor),
-            stack.trailingAnchor.constraint(equalTo: trailingAnchor)
-        ])
-
-        setupDynamicIslandHUDSection()
-        setupFileShelfSection()
-        setupDockClickSection()
+        for stack in [hud, shelf, dock] {
+            stack.orientation = .vertical
+            stack.alignment = .leading
+            stack.spacing = 12
+        }
+        setupDynamicIslandHUDSection(hud)
+        setupFileShelfSection(shelf)
+        setupDockClickSection(dock)
     }
 
     // MARK: - Section 1: Dynamic Island & System HUD
 
-    private func setupDynamicIslandHUDSection() {
+    private func setupDynamicIslandHUDSection(_ stack: NSStackView) {
         stack.addArrangedSubview(SettingsUI.makeSectionHeader(L("灵动岛与系统 HUD", "Dynamic Island & System HUD")))
 
         dynamicIslandHUDSwitch.target = self
@@ -104,7 +95,7 @@ final class SystemEnhancementsSettingsView: NSView {
 
     // MARK: - Section 2: File Shelf Lifecycle & Auto-Capture
 
-    private func setupFileShelfSection() {
+    private func setupFileShelfSection(_ stack: NSStackView) {
         stack.addArrangedSubview(SettingsUI.makeSectionHeader(L("文件暂存架与自动收束", "File Shelf Lifecycle & Auto-Capture")))
 
         fileShelfTTLPopup.removeAllItems()
@@ -138,7 +129,7 @@ final class SystemEnhancementsSettingsView: NSView {
             SettingsUI.makeRow(
                 title: L("新截图自动液滴飞入暂存架", "Auto-Capture Screenshots to File Shelf"),
                 subtitle: L("同时监听系统截图目录与剪贴板截图（⌃⌘⇧4、微信、Snipaste 等），自动以水滴弧线融入暂存架并去重", "Detects both saved screenshot files and clipboard/third-party screenshots (⌃⌘⇧4, WeChat, Snipaste) with automatic deduplication"),
-                control: fileShelfAutoScreenshotsSwitch
+                control: fileShelfAutoScreenshotsSwitch, searchAliases: "Shelf screenshot 水滴 液滴 截图 暂存架"
             ),
             SettingsUI.makeRow(
                 title: L("复制本地文件自动液滴飞入暂存架", "Auto-Capture Copied Files to File Shelf"),
@@ -152,14 +143,17 @@ final class SystemEnhancementsSettingsView: NSView {
 
     // MARK: - Section 3: Dock Click Minimize
 
-    private func setupDockClickSection() {
-        stack.addArrangedSubview(SettingsUI.makeSectionHeader(L("Dock 再次点击收起", "Dock Click to Minimize")))
+    private func setupDockClickSection(_ stack: NSStackView) {
+        stack.addArrangedSubview(SettingsUI.makeSectionHeader(L("Dock 窗口增强", "Dock Window Enhancements")))
 
         dockClickSwitch.target = self
         dockClickSwitch.action = #selector(dockClickEnabledChanged)
+        dockHoverSwitch.target = self
+        dockHoverSwitch.action = #selector(dockHoverEnabledChanged)
 
         dockClickStatusLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
         dockClickStatusLabel.textColor = .secondaryLabelColor
+        SettingsUI.configureWrappingLabel(dockClickStatusLabel)
         dockClickPermissionBtn.title = L("打开辅助功能设置…", "Open Accessibility…")
         dockClickPermissionBtn.bezelStyle = .rounded
         dockClickPermissionBtn.target = self
@@ -167,7 +161,7 @@ final class SystemEnhancementsSettingsView: NSView {
 
         let enabledRow = SettingsUI.makeRow(
             title: L("再次点击当前应用 Dock 图标自动收起", "Click Active App Dock Icon Again to Minimize/Hide"),
-            subtitle: L("类似 Windows 任务栏体验，点击当前前台应用的 Dock 图标自动收起窗口；关闭即零后台监听", "Click the frontmost app’s Dock icon again to minimize or hide it; zero overhead when off"),
+            subtitle: L("原生最小化当前桌面的窗口，再次点击仅尝试恢复本功能收起的窗口；与 Dock 原生行为并行", "Natively minimize current-Space windows; another click restores only windows minimized by Finder X, alongside normal Dock behavior"),
             control: dockClickSwitch
         )
         let enabledGroup = NSStackView(views: [enabledRow, dockClickStatusLabel, dockClickPermissionBtn])
@@ -176,6 +170,7 @@ final class SystemEnhancementsSettingsView: NSView {
         enabledGroup.spacing = 6
         enabledGroup.detachesHiddenViews = true
         enabledRow.widthAnchor.constraint(equalTo: enabledGroup.widthAnchor).isActive = true
+        dockClickStatusLabel.widthAnchor.constraint(lessThanOrEqualTo: enabledGroup.widthAnchor).isActive = true
 
         for behavior in DockClickBehavior.allCases {
             dockBehaviorPopup.addItem(withTitle: behavior.title)
@@ -209,13 +204,18 @@ final class SystemEnhancementsSettingsView: NSView {
         let card = SettingsUI.makeCard(rows: [
             enabledGroup,
             SettingsUI.makeRow(
+                title: L("悬停窗口速览", "Hover Window List"),
+                subtitle: L("将指针停在已运行应用的 Dock 图标上，查看并选择窗口标题；仅辅助功能权限，无截图、录屏或常驻扫描", "Pause over an app’s Dock icon to browse and select window titles. Accessibility only; no screenshots, screen recording, or idle polling"),
+                control: dockHoverSwitch, searchAliases: "Dock hover window preview 悬停 速览 缩略图"
+            ),
+            SettingsUI.makeRow(
                 title: L("收起方式", "Action"),
-                subtitle: L("最小化窗口会保留系统动画；隐藏应用等效 ⌘H，不在 Dock 右侧产生缩略图", "Minimize uses native animation; Hide equals ⌘H without Dock thumbnails"),
+                subtitle: L("最小化保留原生系统动画；隐藏应用适用于非 Finder 应用，不生成 Dock 缩略图", "Minimize keeps native animation; Hide applies to apps other than Finder, with no Dock thumbnails"),
                 control: dockBehaviorPopup
             ),
             SettingsUI.makeRow(
                 title: L("无法最小化时回退为隐藏", "Fallback to Hide if Unminimizable"),
-                subtitle: L("当应用窗口不支持标准最小化时自动隐藏应用（原生全屏窗口除外）", "Hides the app when its windows do not support standard minimize (skips full-screen)"),
+                subtitle: L("仅当确定窗口均不支持原生最小化时回退；Finder、全屏、跨桌面不确定状态和辅助功能超时不会触发隐藏", "Fallback only for confirmed unsupported windows; never on Finder, full-screen, uncertain Space state, or AX timeout"),
                 control: dockFallbackSwitch
             ),
             excludedContainer
@@ -248,6 +248,7 @@ final class SystemEnhancementsSettingsView: NSView {
         systemMediaVolumeHUDSwitch.isEnabled = s.dynamicIslandHUDEnabled
 
         dockClickSwitch.state = s.dockClickMinimizeEnabled ? .on : .off
+        dockHoverSwitch.state = s.dockHoverWindowListEnabled ? .on : .off
         if let idx = DockClickBehavior.allCases.firstIndex(of: s.dockClickBehavior) {
             dockBehaviorPopup.selectItem(at: idx)
         }
@@ -258,17 +259,20 @@ final class SystemEnhancementsSettingsView: NSView {
     }
 
     @objc private func updateDockClickStatus() {
-        let enabled = AppSettings.shared.dockClickMinimizeEnabled
-        dockClickSwitch.state = enabled ? .on : .off
+        let clickEnabled = AppSettings.shared.dockClickMinimizeEnabled
+        let hoverEnabled = AppSettings.shared.dockHoverWindowListEnabled
+        let enabled = clickEnabled || hoverEnabled
+        dockClickSwitch.state = clickEnabled ? .on : .off
+        dockHoverSwitch.state = hoverEnabled ? .on : .off
         dockClickStatusLabel.isHidden = !enabled
         dockClickPermissionBtn.isHidden = true
         guard enabled else { return }
 
         if !PermissionManager.isGranted(.accessibility) {
-            dockClickStatusLabel.stringValue = L("需要辅助功能权限才能识别 Dock 图标并收起窗口。", "Accessibility permission is required to inspect Dock icons and minimize windows.")
+            dockClickStatusLabel.stringValue = L("需要辅助功能权限才能识别 Dock 图标与窗口。", "Accessibility permission is required to inspect Dock icons and windows.")
             dockClickStatusLabel.textColor = .systemOrange
             dockClickPermissionBtn.isHidden = false
-        } else if DockClickMinimizeService.shared.isRunning {
+        } else if (!clickEnabled || DockClickMinimizeService.shared.isRunning) && (!hoverEnabled || DockHoverWindowListService.shared.isRunning) {
             dockClickStatusLabel.stringValue = L("已启用", "Enabled")
             dockClickStatusLabel.textColor = .systemGreen
         } else {
@@ -301,10 +305,14 @@ final class SystemEnhancementsSettingsView: NSView {
 
             let nameLbl = NSTextField(labelWithString: app.name)
             nameLbl.font = .systemFont(ofSize: 12, weight: .medium)
+            SettingsUI.configureTruncatingLabel(nameLbl)
+            nameLbl.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(251), for: .horizontal)
+            nameLbl.toolTip = app.name
             let idLbl = NSTextField(labelWithString: app.bundleIdentifier ?? app.path)
             idLbl.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
             idLbl.textColor = .secondaryLabelColor
-            idLbl.lineBreakMode = .byTruncatingMiddle
+            SettingsUI.configureTruncatingLabel(idLbl, mode: .byTruncatingMiddle)
+            idLbl.toolTip = idLbl.stringValue
 
             let removeBtn = NSButton(title: L("移除", "Remove"), target: self, action: #selector(removeDockExcludedApp(_:)))
             removeBtn.bezelStyle = .inline
@@ -316,6 +324,7 @@ final class SystemEnhancementsSettingsView: NSView {
             row.alignment = .centerY
             row.spacing = 6
             dockExcludedStack.addArrangedSubview(row)
+            nameLbl.widthAnchor.constraint(lessThanOrEqualTo: row.widthAnchor, multiplier: 0.55).isActive = true
             row.widthAnchor.constraint(equalTo: dockExcludedStack.widthAnchor).isActive = true
         }
     }
@@ -367,6 +376,14 @@ final class SystemEnhancementsSettingsView: NSView {
         if enabled && !PermissionManager.isGranted(.accessibility) {
             _ = PermissionManager.requestAccessibilityPrompt()
         }
+        DockClickMinimizeService.shared.syncRunningState()
+        updateDockClickStatus()
+    }
+
+    @objc private func dockHoverEnabledChanged() {
+        let on = (dockHoverSwitch.state == .on)
+        AppSettings.shared.dockHoverWindowListEnabled = on
+        if on && !PermissionManager.isGranted(.accessibility) { _ = PermissionManager.requestAccessibilityPrompt() }
         DockClickMinimizeService.shared.syncRunningState()
         updateDockClickStatus()
     }

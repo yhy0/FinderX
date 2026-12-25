@@ -43,7 +43,7 @@ private final class PresenceAdvertisementInbox: @unchecked Sendable {
 /// - Passive advertisement scanning (`AllowDuplicates = true`, no active GATT connection) to
 ///   avoid interfering with Bluetooth mice, keyboards, trackpads, and AWDL.
 /// - Continuous-time EMA + Schmitt hysteresis + asymmetric dwell + signal-loss timeout via `ProximityEstimator`.
-/// - `IOBluetooth` paired-device MAC/name correlation to survive CoreBluetooth UUID rotations on macOS 26/27.
+/// - System pairing names shown separately for reference; never correlate a BLE UUID to a MAC by name.
 /// - Sleep/Dark Wake guard (stops scanning on `willSleep`, resumes after grace delay on `didWake`).
 /// - Watchdog recovery if macOS CoreBluetooth silently stalls while system is awake.
 @MainActor
@@ -79,16 +79,16 @@ final class BluetoothPresenceService: NSObject {
 
     private struct RawDiscoveredEntry {
         let peripheralUUID: String
-        var name: String
-        var bluetoothAddress: String?
+        var identity: PresenceDiscoveryIdentity
         var rssi: Int
         var isAppleDevice: Bool
         var lastSeen: Date
     }
 
     private var discoveredByUUID: [String: RawDiscoveredEntry] = [:]
-    /// Cached paired/connected classic+BLE device names and addresses from IOBluetooth.
-    private var pairedIOBluetoothByName: [String: String] = [:]
+    /// Names from IOBluetooth's pairing database, for user reference only.
+    /// No public API maps a CBPeer.identifier to this list by device name.
+    private var systemPairedDevices: [PresenceSystemBluetoothDevice] = []
 
     private override init() {
         super.init()
@@ -133,6 +133,7 @@ final class BluetoothPresenceService: NSObject {
     func endDiscoverySession(owner: UUID) {
         guard discoveryOwners.end(owner) else { return }
         discoveredByUUID.removeAll()
+        systemPairedDevices.removeAll()
         syncRunningState()
     }
 
@@ -148,41 +149,33 @@ final class BluetoothPresenceService: NSObject {
         publishStatus()
     }
 
+    /// Only a currently displayed, named and unambiguous peer may be approved.
+    /// The user confirms the name, but tracking uses its exact Core Bluetooth UUID.
     @discardableResult
-    func addTrustedDevice(from discovered: PresenceDiscoveredDevice) -> PresenceTrustedDevice {
+    func addTrustedDevice(from discovered: PresenceDiscoveredDevice) -> PresenceTrustedDevice? {
+        guard isDiscoverySessionActive,
+              let current = presenceDiscoveredDevice(withID: discovered.peripheralUUID, in: liveSnapshot.discoveredDevices),
+              current.canBind, current.name == discovered.name,
+              current.nameSource == discovered.nameSource else { return nil }
         var list = AppSettings.shared.presenceTrustedDevices
-        if let idx = PresencePolicyEngine.matchTrustedDevice(
-            peripheralUUID: discovered.peripheralUUID,
-            bluetoothAddress: discovered.bluetoothAddress,
-            in: list
-        ) {
-            list[idx].peripheralUUID = discovered.peripheralUUID
-            if let addr = discovered.bluetoothAddress {
-                list[idx].bluetoothAddress = PresenceTrustedDevice.normalizedAddress(addr)
-            }
-            if !discovered.name.isEmpty && !discovered.name.hasPrefix("BLE-") {
-                list[idx].name = discovered.name
-            }
-            AppSettings.shared.presenceTrustedDevices = list
-            publishStatus()
-            return list[idx]
-        }
+        guard PresencePolicyEngine.matchTrustedDevice(
+            peripheralUUID: current.peripheralUUID, bluetoothAddress: nil, in: list
+        ) == nil else { return nil }
 
         let newDevice = PresenceTrustedDevice(
-            name: discovered.name,
-            peripheralUUID: discovered.peripheralUUID,
-            bluetoothAddress: discovered.bluetoothAddress,
-            isAppleDevice: discovered.isAppleDevice
+            name: current.name,
+            peripheralUUID: current.peripheralUUID,
+            isAppleDevice: current.isAppleDevice
         )
         list.append(newDevice)
         AppSettings.shared.presenceTrustedDevices = list
         estimator.ingest(
             deviceID: newDevice.id,
-            rawRSSI: discovered.rssi,
+            rawRSSI: current.rssi,
             timestamp: ProcessInfo.processInfo.systemUptime,
             config: currentConfig()
         )
-        DebugLog.info("Presence", "Added trusted device name=\(newDevice.name) uuid=\(newDevice.peripheralUUID) mac=\(newDevice.bluetoothAddress ?? "nil")")
+        DebugLog.info("Presence", "Added user-confirmed named BLE peer")
         evaluateNow()
         return newDevice
     }
@@ -208,27 +201,24 @@ final class BluetoothPresenceService: NSObject {
         let nowDate = Date()
         let activeDiscovered = discoveredByUUID.values
             .filter { nowDate.timeIntervalSince($0.lastSeen) <= 18.0 }
-            .sorted { lhs, rhs in
-                if lhs.isAppleDevice != rhs.isAppleDevice {
-                    return lhs.isAppleDevice && !rhs.isAppleDevice
-                }
-                return lhs.rssi > rhs.rssi
-            }
-            .prefix(24)
             .map { entry in
-                let trustedMatch = PresencePolicyEngine.matchTrustedDevice(
-                    peripheralUUID: entry.peripheralUUID,
-                    bluetoothAddress: entry.bluetoothAddress,
-                    in: trusted
-                ) != nil
+                let bound = PresencePolicyEngine.matchTrustedDevice(
+                    peripheralUUID: entry.peripheralUUID, bluetoothAddress: nil, in: trusted
+                ).map { trusted[$0] }
+                let identity = bound.flatMap { device in
+                    PresenceDiscoveryIdentity.readableName(device.name).map {
+                        PresenceDiscoveryIdentity(name: $0, source: .trustedBinding)
+                    }
+                } ?? entry.identity
                 return PresenceDiscoveredDevice(
                     peripheralUUID: entry.peripheralUUID,
-                    name: entry.name,
-                    bluetoothAddress: entry.bluetoothAddress,
+                    name: identity.name,
+                    bluetoothAddress: nil,
                     rssi: entry.rssi,
                     isAppleDevice: entry.isAppleDevice,
                     lastSeen: entry.lastSeen,
-                    isTrusted: trustedMatch
+                    isTrusted: bound != nil,
+                    nameSource: identity.source
                 )
             }
 
@@ -242,7 +232,9 @@ final class BluetoothPresenceService: NSObject {
             isScreenLocked: screenSecurity.isScreenLocked,
             isManualLockGuarded: isManualLockGuarded,
             trustedTelemetry: trustedTelemetry,
-            discoveredDevices: Array(activeDiscovered),
+            discoveredDevices: PresenceDiscoveredDevice.namedCandidates(from: activeDiscovered),
+            anonymousObservationCount: activeDiscovered.filter { !$0.isNamed }.count,
+            systemPairedDevices: isDiscoverySessionActive ? systemPairedDevices : [],
             lastEventSummary: lastEventSummary
         )
     }
@@ -351,6 +343,7 @@ final class BluetoothPresenceService: NSObject {
         overallState = .unknown
         trustedTelemetry = []
         discoveredByUUID.removeAll()
+        systemPairedDevices.removeAll()
         estimator.reset()
         screenSecurity.stopObserving()
     }
@@ -408,6 +401,7 @@ final class BluetoothPresenceService: NSObject {
 
         // Prune stale discovered devices when discovery panel is open
         if isDiscoverySessionActive {
+            refreshIOBluetoothCacheIfNeeded(force: false)
             let cutoff = Date().addingTimeInterval(-20.0)
             discoveredByUUID = discoveredByUUID.filter { $0.value.lastSeen >= cutoff }
         }
@@ -528,112 +522,62 @@ final class BluetoothPresenceService: NSObject {
         let samples = advertisementInbox.drain()
         guard let central = centralManager, isScanning, !isPausedForSystemSleep else { return }
         let manager = ObjectIdentifier(central)
-        var trusted = AppSettings.shared.presenceTrustedDevices
-        let originalTrusted = trusted
+        let trusted = AppSettings.shared.presenceTrustedDevices
         let config = currentConfig()
         for sample in samples where sample.manager == manager && sample.timestamp >= lastScanRestartTime {
-            handleDiscoveryOnMain(sample, trusted: &trusted, config: config)
+            handleDiscoveryOnMain(sample, trusted: trusted, config: config)
         }
-        if trusted != originalTrusted { AppSettings.shared.presenceTrustedDevices = trusted }
     }
 
-    private func handleDiscoveryOnMain(_ sample: PresenceAdvertisement, trusted: inout [PresenceTrustedDevice], config: PresenceConfig) {
+    private func handleDiscoveryOnMain(_ sample: PresenceAdvertisement, trusted: [PresenceTrustedDevice], config: PresenceConfig) {
         let peripheralUUID = sample.uuid
-        let peripheralName = sample.name
-        let localName = sample.localName
-        let rssi = sample.rssi
-        let isAppleDevice = sample.isApple
         let now = sample.timestamp
         lastAnyAdvertisementTime = max(lastAnyAdvertisementTime ?? now, now)
 
-        let candidateName = Self.pickBestDeviceName(
-            localName: localName,
-            peripheralName: peripheralName,
-            peripheralUUID: peripheralUUID,
-            isAppleDevice: isAppleDevice
-        )
-        let matchedMAC = pairedIOBluetoothByName[candidateName.lowercased()]
-
-        // Track in nearby list if discovery session is active
         if isDiscoverySessionActive {
+            let identity = PresenceDiscoveryIdentity.resolve(peripheralName: sample.name, localName: sample.localName)
             if var existing = discoveredByUUID[peripheralUUID] {
-                existing.rssi = rssi
+                existing.rssi = sample.rssi
                 existing.lastSeen = sample.seenAt
-                if !candidateName.hasPrefix("BLE-") && (existing.name.hasPrefix("BLE-") || existing.name.hasPrefix("Apple ")) {
-                    existing.name = candidateName
-                }
-                if existing.bluetoothAddress == nil, let mac = matchedMAC {
-                    existing.bluetoothAddress = mac
-                }
-                if isAppleDevice { existing.isAppleDevice = true }
+                existing.identity = existing.identity.preferring(identity)
+                existing.isAppleDevice = existing.isAppleDevice || sample.isApple
                 discoveredByUUID[peripheralUUID] = existing
             } else {
                 discoveredByUUID[peripheralUUID] = RawDiscoveredEntry(
                     peripheralUUID: peripheralUUID,
-                    name: candidateName,
-                    bluetoothAddress: matchedMAC,
-                    rssi: rssi,
-                    isAppleDevice: isAppleDevice,
+                    identity: identity,
+                    rssi: sample.rssi,
+                    isAppleDevice: sample.isApple,
                     lastSeen: sample.seenAt
                 )
             }
         }
 
-        // Match against trusted devices (exact UUID or normalized MAC fallback)
+        // No MAC is furnished by this callback. Matching a device name from
+        // IOBluetooth would incorrectly trust a second device with the same name.
         guard let idx = PresencePolicyEngine.matchTrustedDevice(
-            peripheralUUID: peripheralUUID,
-            bluetoothAddress: matchedMAC,
-            in: trusted
-        ) else {
-            return
-        }
-
-        // Self-heal rotated CoreBluetooth UUID if matched via IOBluetooth MAC
-        if trusted[idx].peripheralUUID.caseInsensitiveCompare(peripheralUUID) != .orderedSame {
-            DebugLog.info("Presence", "Remapped rotated BLE UUID for \(trusted[idx].name): \(trusted[idx].peripheralUUID) -> \(peripheralUUID)")
-            trusted[idx].peripheralUUID = peripheralUUID
-        }
-        if trusted[idx].bluetoothAddress == nil, let mac = matchedMAC {
-            trusted[idx].bluetoothAddress = mac
-        }
-        // Rotated identities are committed once, after the whole sample batch.
-        estimator.ingest(
-            deviceID: trusted[idx].id,
-            rawRSSI: rssi,
-            timestamp: now,
-            config: config
-        )
+            peripheralUUID: peripheralUUID, bluetoothAddress: nil, in: trusted
+        ) else { return }
+        estimator.ingest(deviceID: trusted[idx].id, rawRSSI: sample.rssi, timestamp: now, config: config)
     }
 
     private func refreshIOBluetoothCacheIfNeeded(force: Bool) {
+        // Read only the already-paired system list during an explicit discovery
+        // session, after Core Bluetooth authorization. No inquiry, connect, remote
+        // name request, or assignment of an address to a BLE advertisement.
+        guard isDiscoverySessionActive, bluetoothState == .poweredOn,
+              CBManager.authorization == .allowedAlways else { return }
         let now = ProcessInfo.processInfo.systemUptime
         guard force || (now - lastIOBluetoothRefreshTime) >= 30.0 else { return }
         lastIOBluetoothRefreshTime = now
-        guard let paired = IOBluetoothDevice.pairedDevices() as? [IOBluetoothDevice] else { return }
-        var map: [String: String] = [:]
-        for dev in paired {
-            guard let name = dev.name?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !name.isEmpty,
-                  let addr = PresenceTrustedDevice.normalizedAddress(dev.addressString) else { continue }
-            map[name.lowercased()] = addr
+        let paired = IOBluetoothDevice.pairedDevices() as? [IOBluetoothDevice] ?? []
+        systemPairedDevices = paired.compactMap { device in
+            guard let name = PresenceDiscoveryIdentity.readableName(device.name) else { return nil }
+            return PresenceSystemBluetoothDevice(name: name, isConnected: device.isConnected())
+        }.sorted {
+            if $0.isConnected != $1.isConnected { return $0.isConnected }
+            return $0.name.localizedStandardCompare($1.name) == .orderedAscending
         }
-        pairedIOBluetoothByName = map
-    }
-
-    private static func pickBestDeviceName(
-        localName: String?,
-        peripheralName: String?,
-        peripheralUUID: String,
-        isAppleDevice: Bool
-    ) -> String {
-        if let local = localName?.trimmingCharacters(in: .whitespacesAndNewlines), !local.isEmpty {
-            return local
-        }
-        if let name = peripheralName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
-            return name
-        }
-        let shortID = String(peripheralUUID.prefix(6)).uppercased()
-        return isAppleDevice ? "Apple BLE (\(shortID))" : "BLE-\(shortID)"
     }
 
     nonisolated private static func isAppleManufacturerData(_ data: Data?) -> Bool {
@@ -660,8 +604,13 @@ final class BluetoothPresenceService: NSObject {
 extension BluetoothPresenceService: CBCentralManagerDelegate {
     nonisolated func centralManagerDidUpdateState(_ central: CBCentralManager) {
         let state = central.state
+        let manager = ObjectIdentifier(central)
         Task { @MainActor in
+            // Ignore late events from an invalidated central manager.
+            guard let current = self.centralManager, ObjectIdentifier(current) == manager else { return }
             self.bluetoothState = state
+            if state == .poweredOn { self.refreshIOBluetoothCacheIfNeeded(force: true) }
+            else { self.systemPairedDevices.removeAll() }
             self.updateScanningState()
             self.publishStatus()
         }

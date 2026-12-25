@@ -1,0 +1,167 @@
+import AppKit
+import QuartzCore
+import XCTest
+@testable import FinderX
+
+/// Opt-in marketing capture: only synthetic data and view-local AppKit bitmaps.
+/// Does not screen-record, launch the installed app, run global search, or change settings.
+#if DEBUG
+final class MarketingFilmCaptureTests: XCTestCase {
+    @MainActor
+    private func wait(_ seconds: Double = 0.45) {
+        RunLoop.main.run(until: Date().addingTimeInterval(seconds))
+    }
+
+    @MainActor
+    private func panel(view: NSView, size: NSSize, title: String) -> NSPanel {
+        let p = NSPanel(contentRect: NSRect(x: 0, y: 0, width: size.width, height: size.height),
+                        styleMask: [.titled, .nonactivatingPanel], backing: .buffered, defer: false)
+        p.title = title
+        p.isReleasedWhenClosed = false
+        p.hidesOnDeactivate = false
+        p.appearance = NSAppearance(named: .aqua)
+        p.contentView = view
+        p.center()
+        p.orderFrontRegardless()
+        view.layoutSubtreeIfNeeded()
+        return p
+    }
+
+    @MainActor
+    private func capture(_ view: NSView, name: String, output: URL) throws {
+        func sanitize(_ node: NSView) {
+            if let label = node as? NSTextField, label.stringValue.contains("可用") || label.stringValue.lowercased().contains("available disk") || label.stringValue.contains(" GB available") {
+                label.stringValue = "Demo files · Local workspace"
+            }
+            node.subviews.forEach(sanitize)
+        }
+        // Remove the file pane's actual free-space status from captured fixtures,
+        // without modifying the installed app, its data or preferences.
+        sanitize(view)
+        view.layoutSubtreeIfNeeded()
+        view.displayIfNeeded()
+        let bounds = view.bounds
+        let bitmap = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil,
+            pixelsWide: Int(bounds.width * 2), pixelsHigh: Int(bounds.height * 2),
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
+        bitmap.size = bounds.size
+        view.cacheDisplay(in: bounds, to: bitmap)
+        let data = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+        try data.write(to: output.appendingPathComponent(name + ".png"))
+        print("FinderX marketing fixture captured \(name) \(bitmap.pixelsWide)x\(bitmap.pixelsHigh)")
+    }
+
+    private func snapshot(step: Int, processes: Int = 160) -> SystemTelemetrySnapshot {
+        let delta = step % 37
+        let list = (0..<processes).map { i in
+            SystemProcessUsage(pid: Int32(200_000 + i), name: ["Renderer","Workspace","File Index","Preview","Asset Sync","Window Service","Search","Transfer"][i % 8] + " \(i+1)", executablePath: "/__FinderX_MotionFixture__/NoSuchProcess", cpuPercent: Double((i * 7 + delta) % 100) / 3.0, memoryBytes: Int64(1048576 * (2 + (i * 13 + delta) % 700)))
+        }
+        let history = (0..<24).map { Double(($0 * 11 + step * 3) % 81) }
+        return SystemTelemetrySnapshot(
+            chipModel: "Apple silicon", osVersionString: "Demo macOS", cpuCoreCount: 12,
+            healthScore: 93 - delta, healthLabel: "Healthy", healthHint: "Synthetic sample",
+            cpuPercent: Double(20 + delta), cpuUserPercent: Double(10 + delta), cpuSystemPercent: 10,
+            perCoreCPUUsage: (0..<12).map { Double(($0 * 11 + step * 9) % 100) }, cpuHistory: history,
+            gpuPercent: Double(30 + delta), gpuTempCelsius: 50, gpuHistory: history,
+            memoryUsedBytes: 8_000_000_000 + Int64(delta * 10_000_000), memoryTotalBytes: 16_000_000_000,
+            memoryAppBytes: 4_000_000_000, memoryWiredBytes: 2_000_000_000, memoryCompressedBytes: 1_000_000_000,
+            memoryFraction: 0.5 + Double(delta) / 100, memoryPressure: .normal, memoryHistory: history,
+            swapUsedBytes: 0, swapTotalBytes: 1_000_000_000,
+            diskAvailableBytes: 430_000_000_000 + Int64(delta * 100_000_000), diskTotalBytes: 1_000_000_000_000,
+            diskUsedFraction: 0.56, diskReadBytesPerSec: 10_000_000, diskWriteBytesPerSec: 2_000_000,
+            diskHealth: nil, networkType: "Demo Wi-Fi", netDownBytesPerSec: Double(20_000 + delta * 300),
+            netUpBytesPerSec: Double(10_000 + delta * 70), netHistory: history,
+            cpuTempCelsius: 55 + Double(delta) / 3, fanRPM: 1800 + delta * 10, fanMinRPM: 1200, fanMaxRPM: 5000,
+            fanPercent: 30 + delta, fanCount: 1, fans: [], fanControlMode: .auto, fanTargetPercent: nil,
+            fanControlAuthRequired: false, fanHelperInstalled: false, fanControlStatusMessage: nil, thermalState: .nominal,
+            batteryPercent: 70 + delta / 3, isCharging: false, isExternalPowerConnected: false,
+            batteryCycleCount: 80, batteryHealthPercent: 92, batteryPowerWatts: 7.5 + Double(delta) / 5,
+            adapterWatts: nil, systemPowerWatts: nil, loadAverage1m: 2.2,
+            uptimeSeconds: 12345, totalProcessCount: list.count, topCPUProcesses: Array(list.prefix(8)),
+            topMemoryProcesses: Array(list.reversed().prefix(8)), allProcesses: list)
+    }
+
+    @MainActor
+    func testCaptureSyntheticMarketingViews() throws {
+        guard let path = ProcessInfo.processInfo.environment["FINDERX_FILM_CAPTURE_DIR"], !path.isEmpty else {
+            throw XCTSkip("Opt-in isolated marketing capture")
+        }
+        _ = NSApplication.shared
+        let output = URL(fileURLWithPath: path, isDirectory: true)
+        try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+        let root = output.deletingLastPathComponent().appendingPathComponent("FinderX Demo", isDirectory: true)
+        guard !FileManager.default.fileExists(atPath: root.path) else { throw XCTSkip("Demo folder already exists; refusing to reuse or remove it") }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let projectFolders = ["Studio", "Design", "Delivery", "Reference"]
+        let fileLists = [
+            ["Brand guidelines.pdf","Brief.md","Client notes.txt","Moodboard.png","Project roadmap.md","Assets","Meetings","Website"],
+            ["Hero.png","Icon draft.svg","Launch poster.png","Prototype.md","Type system.md","Components","Exports","Sketches"],
+            ["Delivery notes.md","Release checklist.md","Launch trailer.mov","Press kit.zip","Readme.md","Exports","Archive","Review"],
+            ["Campaign overview.md","Inspiration.png","Palette.svg","Reference notes.txt","Research.md","Motion","Screenshots","Typography"]
+        ]
+        var folders: [URL] = []
+        var files: [FileItem] = []
+        for (index, name) in projectFolders.enumerated() {
+            let folder = root.appendingPathComponent(name, isDirectory: true)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            folders.append(folder)
+            for filename in fileLists[index] {
+                let url = folder.appendingPathComponent(filename)
+                if url.pathExtension.isEmpty {
+                    try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+                } else {
+                    try Data("FinderX synthetic studio demo — \(filename)\n".utf8).write(to: url)
+                    if let item = FileItem(url: url) { files.append(item) }
+                }
+            }
+        }
+        let paths = folders.map(\.path)
+        do {
+            let grid = QuadGridViewController(initialLayout: .one, initialPanePaths: paths, syncToGlobalStorage: false)
+            let p = panel(view: grid.view, size: NSSize(width: 1050,height: 610), title: "Finder X · Studio")
+            p.contentViewController = grid
+            defer { grid.setTabActive(false); p.orderOut(nil); p.close() }
+            wait(0.6); try capture(grid.view, name: "workspace-one", output: output)
+            grid.setLayout(.two); wait(0.6); try capture(grid.view, name: "workspace-two", output: output)
+            grid.setLayout(.four); wait(0.6); try capture(grid.view, name: "workspace-four", output: output)
+        }
+        do {
+            let search = SpotlightSearchPanel()
+            search.appearance = NSAppearance(named: .aqua)
+            search.center()
+            defer { search.orderOut(nil); search.close() }
+            search.orderFrontRegardless()
+            search.installSyntheticSearchResultsForBenchmark(files)
+            wait(0.65)
+            search.selectSyntheticResultForBenchmark(at: 2)
+            wait(0.25)
+            try capture(try XCTUnwrap(search.contentView), name: "spotlight", output: output)
+        }
+        do {
+            let a = root.appendingPathComponent("Release A", isDirectory: true)
+            let b = root.appendingPathComponent("Release B", isDirectory: true)
+            for f in [a,b] { try FileManager.default.createDirectory(at: f, withIntermediateDirectories: true) }
+            for name in ["App.swift", "Readme.md", "Release notes.md", "Assets.json", "Settings.json", "Theme.swift"] {
+                try Data("Initial demo version\n".utf8).write(to: a.appendingPathComponent(name))
+                if name != "App.swift" { try Data("Updated studio release version \(name)\n".utf8).write(to: b.appendingPathComponent(name)) }
+            }
+            try Data("New launch manifest".utf8).write(to: b.appendingPathComponent("Launch manifest.md"))
+            let vc = DirectoryDiffTabViewController(leftURL: a, rightURL: b)
+            let p = panel(view: vc.view, size: NSSize(width: 1050,height: 600), title: "Finder X · Release comparison")
+            p.contentViewController = vc
+            defer { vc.stopComparison(silent: true); p.orderOut(nil); p.close() }
+            vc.runComparison(); wait(0.8)
+            try capture(vc.view, name: "diff", output: output)
+        }
+        do {
+            let dashboard = SystemStatusDashboardView(frame: NSRect(x: 0, y: 0, width: 1050,height: 650))
+            let p = panel(view: dashboard, size: dashboard.frame.size, title: "Finder X · System status")
+            defer { dashboard.stopMonitoring(); p.orderOut(nil); p.close() }
+            dashboard.renderMotionFixture(snapshot(step: 2, processes: 12))
+            wait(0.65); try capture(dashboard, name: "status", output: output)
+        }
+    }
+}
+#endif

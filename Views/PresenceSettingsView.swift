@@ -7,6 +7,7 @@ final class PresenceSettingsView: NSView {
     private let scrollView = NSScrollView()
     private let documentView = FlippedDocumentView()
     private let stack = NSStackView()
+    private let embedded: Bool
 
     // Master & Status
     private let enabledSwitch = NSSwitch()
@@ -19,6 +20,10 @@ final class PresenceSettingsView: NSView {
     private let scanToggleBtn = NSButton()
     private let scanHintLabel = NSTextField(wrappingLabelWithString: "")
     private let discoveredStack = NSStackView()
+    private let anonymousSummary = NSTextField(wrappingLabelWithString: "")
+    private let systemNamesLabel = NSTextField(wrappingLabelWithString: "")
+    private let systemNamesHeader = NSTextField(wrappingLabelWithString: "")
+    private let systemBluetoothBtn = NSButton()
     private var isDiscoveryOpen = false
     private let discoveryOwner = UUID()
     private var presentationActive = false
@@ -41,6 +46,7 @@ final class PresenceSettingsView: NSView {
             icon.heightAnchor.constraint(equalToConstant: 14).isActive = true
             name.font = .systemFont(ofSize: 12, weight: trusted ? .medium : .regular)
             name.lineBreakMode = .byTruncatingTail
+            name.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
             meta.font = .monospacedDigitSystemFont(ofSize: 11, weight: trusted ? .regular : .medium)
             button.deviceID = id
             button.target = target
@@ -79,8 +85,9 @@ final class PresenceSettingsView: NSView {
         }
     }
 
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
+    init(embedded: Bool = false) {
+        self.embedded = embedded
+        super.init(frame: .zero)
         setupUI()
         syncFromSettings()
         NotificationCenter.default.addObserver(
@@ -127,34 +134,42 @@ final class PresenceSettingsView: NSView {
     }
 
     private func setupUI() {
-        scrollView.hasVerticalScroller = true
-        scrollView.autohidesScrollers = true
-        scrollView.drawsBackground = false
-        scrollView.borderType = .noBorder
-        scrollView.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(scrollView)
-
-        documentView.translatesAutoresizingMaskIntoConstraints = false
-        scrollView.documentView = documentView
-
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 12
-        stack.edgeInsets = NSEdgeInsets(top: 4, left: 0, bottom: 20, right: 4)
+        stack.edgeInsets = embedded ? NSEdgeInsetsZero : NSEdgeInsets(top: 4, left: 0, bottom: 20, right: 4)
         stack.translatesAutoresizingMaskIntoConstraints = false
-        documentView.addSubview(stack)
-
-        NSLayoutConstraint.activate([
-            scrollView.topAnchor.constraint(equalTo: topAnchor),
-            scrollView.bottomAnchor.constraint(equalTo: bottomAnchor),
-            scrollView.leadingAnchor.constraint(equalTo: leadingAnchor),
-            scrollView.trailingAnchor.constraint(equalTo: trailingAnchor),
-            documentView.widthAnchor.constraint(equalTo: scrollView.contentView.widthAnchor),
-            stack.topAnchor.constraint(equalTo: documentView.topAnchor),
-            stack.bottomAnchor.constraint(equalTo: documentView.bottomAnchor),
-            stack.leadingAnchor.constraint(equalTo: documentView.leadingAnchor),
-            stack.trailingAnchor.constraint(equalTo: documentView.trailingAnchor)
-        ])
+        if embedded {
+            addSubview(stack)
+            NSLayoutConstraint.activate([
+                stack.topAnchor.constraint(equalTo: topAnchor),
+                stack.bottomAnchor.constraint(equalTo: bottomAnchor),
+                stack.leadingAnchor.constraint(equalTo: leadingAnchor),
+                stack.trailingAnchor.constraint(equalTo: trailingAnchor)
+            ])
+        } else {
+            scrollView.hasVerticalScroller = true
+            scrollView.hasHorizontalScroller = false
+            scrollView.autohidesScrollers = true
+            scrollView.drawsBackground = false
+            scrollView.borderType = .noBorder
+            scrollView.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(scrollView)
+            documentView.translatesAutoresizingMaskIntoConstraints = false
+            scrollView.documentView = documentView
+            documentView.addSubview(stack)
+            NSLayoutConstraint.activate([
+                scrollView.topAnchor.constraint(equalTo: topAnchor),
+                scrollView.bottomAnchor.constraint(equalTo: bottomAnchor),
+                scrollView.leadingAnchor.constraint(equalTo: leadingAnchor),
+                scrollView.trailingAnchor.constraint(equalTo: trailingAnchor),
+                documentView.widthAnchor.constraint(equalTo: scrollView.contentView.widthAnchor),
+                stack.topAnchor.constraint(equalTo: documentView.topAnchor),
+                stack.bottomAnchor.constraint(equalTo: documentView.bottomAnchor),
+                stack.leadingAnchor.constraint(equalTo: documentView.leadingAnchor),
+                stack.trailingAnchor.constraint(equalTo: documentView.trailingAnchor)
+            ])
+        }
 
         // 1. Master switch + live status
         enabledSwitch.target = self
@@ -173,6 +188,7 @@ final class PresenceSettingsView: NSView {
 
         statusLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
         statusLabel.textColor = .secondaryLabelColor
+        SettingsUI.configureWrappingLabel(statusLabel)
 
         permissionBtn.title = L("前往蓝牙设置…", "Open Bluetooth Settings…")
         permissionBtn.bezelStyle = .rounded
@@ -183,7 +199,7 @@ final class PresenceSettingsView: NSView {
         let masterRow = SettingsUI.makeRow(
             title: L("启用蓝牙设备临场感知", "Enable Bluetooth Presence Awareness"),
             subtitle: L("通过被动扫描可信设备（iPhone、Apple Watch 等）BLE 信号实现离开自动锁屏与临场联动；不保存系统密码，不依赖辅助功能。", "Passively tracks trusted BLE devices (iPhone, Apple Watch) for walk-away auto-lock and presence events. Never stores passwords or requires Accessibility."),
-            control: masterControls
+            control: masterControls, searchAliases: "Bluetooth BLE 蓝牙 iPhone Apple Watch 临场感知"
         )
         let masterGroup = NSStackView(views: [masterRow, statusLabel, permissionBtn])
         masterGroup.orientation = .vertical
@@ -191,6 +207,7 @@ final class PresenceSettingsView: NSView {
         masterGroup.spacing = 6
         masterGroup.detachesHiddenViews = true
         masterRow.widthAnchor.constraint(equalTo: masterGroup.widthAnchor).isActive = true
+        statusLabel.widthAnchor.constraint(lessThanOrEqualTo: masterGroup.widthAnchor).isActive = true
 
         // 2. Trusted devices + nearby scanner
         scanToggleBtn.title = L("扫描附近设备", "Scan Nearby Devices")
@@ -201,7 +218,7 @@ final class PresenceSettingsView: NSView {
 
         let devicesHeader = SettingsUI.makeRow(
             title: L("已绑定可信设备", "Trusted Devices"),
-            subtitle: L("建议绑定与 Mac 同一 Apple 账户的 iPhone 或 Apple Watch，可跨随机蓝牙地址稳定识别。", "Bind an iPhone or Apple Watch signed into the same Apple Account for stable tracking across BLE address rotations."),
+            subtitle: L("仅绑定能确认名称的 BLE 设备；名称不代表所有权。系统蓝牙标识变化后可能需要重新绑定。", "Bind only BLE devices whose names you recognize. Names do not prove ownership; rebinding may be needed after a system identifier changes."),
             control: scanToggleBtn
         )
 
@@ -218,7 +235,23 @@ final class PresenceSettingsView: NSView {
         discoveredStack.spacing = 6
         discoveredStack.isHidden = true
 
-        let devicesGroup = NSStackView(views: [devicesHeader, trustedStack, scanHintLabel, discoveredStack])
+        for label in [anonymousSummary, systemNamesHeader, systemNamesLabel] {
+            label.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
+            label.textColor = .secondaryLabelColor
+            label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            label.isHidden = true
+        }
+        systemNamesHeader.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .semibold)
+        systemNamesHeader.stringValue = L("系统已配对设备（仅供名称核对，不代表正在附近）", "System-paired devices (name reference only, not necessarily nearby)")
+        systemBluetoothBtn.title = L("打开系统蓝牙设置核对设备…", "Check Devices in Bluetooth Settings…")
+        systemBluetoothBtn.bezelStyle = .rounded
+        systemBluetoothBtn.controlSize = .small
+        systemBluetoothBtn.target = self
+        systemBluetoothBtn.action = #selector(openBluetoothSettingsClicked)
+        systemBluetoothBtn.isHidden = true
+
+        let devicesGroup = NSStackView(views: [devicesHeader, trustedStack, scanHintLabel, discoveredStack,
+                                             anonymousSummary, systemNamesHeader, systemNamesLabel, systemBluetoothBtn])
         devicesGroup.orientation = .vertical
         devicesGroup.alignment = .leading
         devicesGroup.spacing = 8
@@ -226,6 +259,9 @@ final class PresenceSettingsView: NSView {
         devicesHeader.widthAnchor.constraint(equalTo: devicesGroup.widthAnchor).isActive = true
         trustedStack.widthAnchor.constraint(equalTo: devicesGroup.widthAnchor).isActive = true
         discoveredStack.widthAnchor.constraint(equalTo: devicesGroup.widthAnchor).isActive = true
+        for label in [scanHintLabel, anonymousSummary, systemNamesHeader, systemNamesLabel] {
+            label.widthAnchor.constraint(lessThanOrEqualTo: devicesGroup.widthAnchor).isActive = true
+        }
 
         // 3. Behavior policies
         lockOnAwaySwitch.target = self
@@ -309,7 +345,9 @@ final class PresenceSettingsView: NSView {
                 title: L("离开自动锁屏时暂停音乐", "Pause Music on Auto-Lock"),
                 subtitle: L("仅在 Apple Music 或 Spotify 正在运行时暂停播放", "Pauses playback only when Apple Music or Spotify is already running"),
                 control: pauseMediaSwitch
-            ),
+            )
+        ])
+        let advancedCard = SettingsUI.makeCard(rows: [
             SettingsUI.makeRow(
                 title: L("多设备判定策略", "Multi-Device Rule"),
                 subtitle: L("绑定多台可信设备时的在场判定条件", "Determines presence when multiple trusted devices are bound"),
@@ -318,12 +356,12 @@ final class PresenceSettingsView: NSView {
             SettingsUI.makeRow(
                 title: L("靠近阈值（施密特上限）", "Near Threshold (Upper Hysteresis)"),
                 subtitle: L("滤波后 RSSI 高于此值并稳定约 1.2 秒判定为在场（数值越大表示需靠得越近）", "Filtered RSSI above this level for ~1.2s marks you as Present (higher = closer)"),
-                control: nearControl
+                control: nearControl, searchAliases: "RSSI near threshold 靠近阈值"
             ),
             SettingsUI.makeRow(
                 title: L("离开阈值（施密特下限）", "Away Threshold (Lower Hysteresis)"),
                 subtitle: L("自动保持与靠近阈值至少 6 dB 回差，避免临界位置反复抖动", "Automatically maintains at least a 6 dB deadband below Near to prevent oscillation"),
-                control: awayControl
+                control: awayControl, searchAliases: "RSSI away threshold 离开阈值"
             ),
             SettingsUI.makeRow(
                 title: L("离开确认延迟", "Away Confirmation Delay"),
@@ -338,6 +376,12 @@ final class PresenceSettingsView: NSView {
         ])
         stack.addArrangedSubview(card)
         card.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        let advanced = SettingsDisclosureView(
+            title: L("高级感知参数", "Advanced Presence Tuning"),
+            content: advancedCard, expanded: !embedded
+        )
+        stack.addArrangedSubview(advanced)
+        advanced.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
     }
 
     // MARK: - Sync
@@ -409,10 +453,27 @@ final class PresenceSettingsView: NSView {
         scanToggleBtn.title = isDiscoveryOpen ? L("停止扫描", "Stop Scanning") : L("扫描附近设备", "Scan Nearby Devices")
         scanHintLabel.isHidden = !isDiscoveryOpen
         discoveredStack.isHidden = !isDiscoveryOpen
+        anonymousSummary.isHidden = !isDiscoveryOpen || !snap.isBluetoothPoweredOn
+        systemNamesHeader.isHidden = !isDiscoveryOpen || !snap.isBluetoothPoweredOn
+        systemNamesLabel.isHidden = systemNamesHeader.isHidden
+        systemBluetoothBtn.isHidden = !isDiscoveryOpen
         if isDiscoveryOpen {
             scanHintLabel.stringValue = snap.isBluetoothPoweredOn
-                ? L("正在被动扫描附近 BLE 设备（Apple 设备优先排序，请将 iPhone/Watch 靠近 Mac）：", "Passively scanning nearby BLE devices (Apple devices prioritized; bring iPhone/Watch close to Mac):")
+                ? L("正在扫描可识别名称的 BLE 设备。优先使用系统返回的 BLE 名称，其次使用广播名称；请核对名称后绑定。", "Scanning BLE devices with recognizable names. System-provided BLE names take precedence over advertised names; confirm yours before binding.")
                 : snap.bluetoothStateDescription
+            anonymousSummary.stringValue = L(
+                "未公开名称的广播：\(snap.anonymousObservationCount) 条标识（不等于实际设备数）。无法判断属于谁，不允许绑定。Apple 设备可能出于隐私原因隐藏名称；若设备没有出现，请尝试让它进入可发现状态并重新扫描。",
+                "Unnamed broadcasts: \(snap.anonymousObservationCount) identifiers (not a physical device count). Ownership cannot be determined; binding is unavailable. Apple devices may hide their names for privacy. Try making your device discoverable and rescan."
+            )
+            let systemEntries = snap.systemPairedDevices
+            let names = systemEntries.prefix(16).map {
+                "• \($0.name) · " + ($0.isConnected ? L("已连接", "Connected") : L("未连接", "Not connected"))
+            }.joined(separator: "\n")
+            let truncation = systemEntries.count > 16
+                ? L("\n另有 \(systemEntries.count - 16) 台，请在系统蓝牙设置查看。", "\n\(systemEntries.count - 16) more; see Bluetooth Settings.")
+                : ""
+            let referenceHint = L("系统名称只供核对，不能凭同名或信号强弱自动关联到 BLE 标识。", "System names are a reference only. A matching name or signal strength cannot identify a BLE peer.")
+            systemNamesLabel.stringValue = (names.isEmpty ? L("系统暂无可读取的配对设备名称。", "No paired-device names available from the system.") : names + truncation) + "\n" + referenceHint
         }
 
         rebuildTrustedDevices(snap: snap)
@@ -464,7 +525,9 @@ final class PresenceSettingsView: NSView {
                 rssiText = "\(Int(round(smoothed))) dBm · \((t?.state ?? .unknown).title)"
             } else if t?.isTimedOut == true { rssiText = L("无信号 · 已离开", "No Signal · Away") }
             else { rssiText = snap.isEnabled ? L("等待信号…", "Waiting…") : L("已暂停", "Paused") }
-            if item.name.stringValue != device.name { item.name.stringValue = device.name }
+            let trustedName = PresenceDiscoveryIdentity.readableName(device.name) ?? L("原绑定 · 名称未核实", "Existing binding · name unverified")
+            if item.name.stringValue != trustedName { item.name.stringValue = trustedName }
+            item.name.toolTip = trustedName
             if item.meta.stringValue != rssiText { item.meta.stringValue = rssiText }
             item.meta.textColor = .secondaryLabelColor
             item.button.title = L("移除", "Remove")
@@ -473,7 +536,7 @@ final class PresenceSettingsView: NSView {
     }
 
     private func rebuildDiscoveredDevices(snap: PresenceRuntimeSnapshot) {
-        let items = Array(snap.discoveredDevices.prefix(10))
+        let items = snap.discoveredDevices
         let desired = Set(items.map(\.peripheralUUID))
         for key in Array(discoveredRows.keys) where !desired.contains(key) {
             if let row = discoveredRows.removeValue(forKey: key)?.row { discoveredStack.removeArrangedSubview(row); row.removeFromSuperview() }
@@ -486,7 +549,7 @@ final class PresenceSettingsView: NSView {
                 discoveredStack.addArrangedSubview(empty)
                 discoveredEmpty = empty
             }
-            discoveredEmpty?.stringValue = L("暂未发现附近 BLE 设备…", "No nearby BLE devices discovered yet…")
+            discoveredEmpty?.stringValue = L("暂未发现可识别名称的 BLE 设备…", "No nearby BLE devices with recognizable names yet…")
             return
         }
         if let empty = discoveredEmpty { discoveredStack.removeArrangedSubview(empty); empty.removeFromSuperview(); discoveredEmpty = nil }
@@ -500,14 +563,19 @@ final class PresenceSettingsView: NSView {
                 discoveredStack.addArrangedSubview(item.row)
                 item.row.widthAnchor.constraint(equalTo: discoveredStack.widthAnchor).isActive = true
             }
-            item.icon.image = NSImage(systemSymbolName: device.isAppleDevice ? "apple.logo" : "antenna.radiowaves.left.and.right", accessibilityDescription: nil)
-            item.icon.contentTintColor = device.isAppleDevice ? .controlAccentColor : .secondaryLabelColor
+            item.icon.image = NSImage(systemSymbolName: "antenna.radiowaves.left.and.right", accessibilityDescription: nil)
+            item.icon.contentTintColor = .secondaryLabelColor
             if item.name.stringValue != device.name { item.name.stringValue = device.name }
-            let text = "\(device.rssi) dBm"
+            item.name.toolTip = device.name
+            let text = "\(device.nameSource.title) · \(device.rssi) dBm"
             if item.meta.stringValue != text { item.meta.stringValue = text }
-            item.meta.textColor = device.rssi >= AppSettings.shared.presenceNearThresholdDBm ? .systemGreen : .secondaryLabelColor
-            item.button.title = device.isTrusted ? L("已绑定", "Trusted") : L("添加", "Trust")
-            item.button.isEnabled = !device.isTrusted
+            item.meta.textColor = .secondaryLabelColor
+            item.button.title = device.isTrusted ? L("已绑定", "Trusted") :
+                device.isNameAmbiguous ? L("重名", "Duplicate") : L("添加", "Trust")
+            item.button.isEnabled = device.canBind
+            item.button.toolTip = device.isNameAmbiguous
+                ? L("发现同名设备，无法可靠区分。请先修改设备名称后重新扫描。", "Multiple peers have the same name. Rename your device and rescan.")
+                : L("仅绑定已经核实属于您的设备。", "Only bind a device you have identified as your own.")
             moveRow(item.row, to: idx, in: discoveredStack)
         }
     }
@@ -546,12 +614,31 @@ final class PresenceSettingsView: NSView {
     }
 
     @objc private func addDiscoveredClicked(_ sender: NSButton) {
-        guard let button = sender as? DeviceButton,
+        guard let button = sender as? DeviceButton, let window,
               isDiscoveryOpen, presentationActive,
               let device = presenceDiscoveredDevice(withID: button.deviceID, in: BluetoothPresenceService.shared.liveSnapshot.discoveredDevices),
-              !device.isTrusted else { return }
-        _ = BluetoothPresenceService.shared.addTrustedDevice(from: device)
-        refreshLiveState()
+              device.canBind else { return }
+
+        let alert = NSAlert()
+        alert.messageText = L("确认绑定「\(device.name)」？", "Trust “\(device.name)”?")
+        alert.informativeText = L(
+            "名称来自\(device.nameSource.title)，不证明设备属于您。请核对实际设备；绑定后它将参与离开自动锁屏等临场策略。系统标识变化后可能需要重新绑定。",
+            "This name comes from the \(device.nameSource.title.lowercased()) and does not prove ownership. Confirm your actual device; it will contribute to presence policies such as auto-lock. Rebinding may be needed if its system identifier changes."
+        )
+        alert.addButton(withTitle: L("确认绑定", "Confirm Binding"))
+        alert.addButton(withTitle: L("取消", "Cancel"))
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard let self, response == .alertFirstButtonReturn, self.isDiscoveryOpen, self.presentationActive else { return }
+            let bound = BluetoothPresenceService.shared.addTrustedDevice(from: device)
+            self.refreshLiveState()
+            if bound == nil, let window = self.window {
+                let warning = NSAlert()
+                warning.messageText = L("设备已变化", "Device Changed")
+                warning.informativeText = L("设备已消失、名称变化或出现重名，请重新扫描确认后再绑定。", "The peer disappeared, its name changed, or a duplicate appeared. Rescan before binding.")
+                warning.addButton(withTitle: L("确定", "OK"))
+                warning.beginSheetModal(for: window, completionHandler: nil)
+            }
+        }
     }
 
     @objc private func removeTrustedClicked(_ sender: NSButton) {

@@ -53,6 +53,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
     // Overview strip
     private let volumeLabel = NSTextField(labelWithString: "")
     private let volumeBar = VolumeCapacityBar()
+    private var volumeCapacityRefresh = VolumeCapacityRefreshState()
     private let cardsStack = NSStackView()
     private let dirSizeCard = SpaceMetricStatCardView(title: L("当前目录占用", "Folder Size"))
     private let filesCard = SpaceMetricStatCardView(title: L("扫描状态与文件数", "Files & Status"))
@@ -181,6 +182,12 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
 
     var selectedFileItems: [FileItem] {
         selectedSpaceEntries.compactMap(\.availableItem)
+    }
+
+    func openSettingsMaintenance(_ destination: SettingsMaintenanceDestination) {
+        let section: PrimarySection = destination == .cleanup ? .junkCleanup : .systemStatus
+        primaryModeBar.select(index: section.rawValue, animated: true)
+        primarySectionChanged()
     }
 
     func openAppUninstaller(selecting appURL: URL? = nil) {
@@ -349,6 +356,12 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         NotificationCenter.default.addObserver(
             self, selector: #selector(directoryContentsChanged(_:)), name: .directoryContentsDidChange, object: nil
         )
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(refreshVolumeCapacity), name: NSApplication.didBecomeActiveNotification, object: nil
+        )
+        for name in [NSWorkspace.didMountNotification, NSWorkspace.didUnmountNotification] {
+            NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(volumeMountChanged), name: name, object: nil)
+        }
         openDirectory(currentDirectory, pushHistory: false)
         if isTabActive && isSystemStatusTab {
             ensureSystemStatusView().startMonitoring()
@@ -447,6 +460,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
 
     deinit {
         NotificationCenter.default.removeObserver(self)
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
     }
 
     func openDirectory(_ url: URL, pushHistory: Bool = true) {
@@ -766,6 +780,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         v.onOpenInNewTab = { [weak self] dir, sel in self?.onOpenInWorkspace?(dir, sel) }
         v.onCleanupCompleted = { [weak self] msg in
             self?.spaceAnalysis.recordTrashFeedback(msg)
+            self?.volumeCapacityRefresh.invalidate()
             self?.refreshUI()
         }
         v.onStateChanged = { [weak self] in
@@ -786,6 +801,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         v.onOpenInNewTab = { [weak self] dir, sel in self?.onOpenInWorkspace?(dir, sel) }
         v.onTrashCompleted = { [weak self] msg in
             self?.spaceAnalysis.recordTrashFeedback(msg)
+            self?.volumeCapacityRefresh.invalidate()
             self?.refreshUI()
         }
         pinSectionView(v)
@@ -802,6 +818,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         v.onOpenInNewTab = { [weak self] dir, sel in self?.onOpenInWorkspace?(dir, sel) }
         v.onTrashCompleted = { [weak self] msg in
             self?.spaceAnalysis.recordTrashFeedback(msg)
+            self?.volumeCapacityRefresh.invalidate()
             self?.refreshUI()
         }
         pinSectionView(v)
@@ -817,6 +834,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         v.onOpenInNewTab = { [weak self] dir, sel in self?.onOpenInWorkspace?(dir, sel) }
         v.onOperationCompleted = { [weak self] msg in
             self?.spaceAnalysis.recordTrashFeedback(msg)
+            self?.volumeCapacityRefresh.invalidate()
             self?.refreshUI()
         }
         pinSectionView(v)
@@ -1152,30 +1170,88 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         }
     }
 
+    /// Shared toolbar, independent of the selected primary section. Only the
+    /// active workspace requests a refresh; the selected directory's metadata
+    /// is queried off-main, never by a scan or a repeating timer.
+    @objc private func refreshVolumeCapacity() {
+        let request = volumeCapacityRefresh.begin(
+            for: currentDirectory, active: isTabActive, now: ProcessInfo.processInfo.systemUptime
+        )
+        renderVolumeCapacity()
+        guard let request else { return }
+        Task { [weak self] in
+            let capacity = await Task.detached(priority: .utility) {
+                VolumeCapacityInfo.read(for: URL(fileURLWithPath: request.directory.path))
+            }.value
+            guard let self else { return }
+            let accepted = self.volumeCapacityRefresh.complete(
+                request, capacity: capacity, now: ProcessInfo.processInfo.systemUptime
+            )
+            guard self.isTabActive else { return }
+            if accepted {
+                self.renderVolumeCapacity()
+                if self.isSpaceAnalysisTab, self.spaceAnalysis.progress == nil, let report = self.spaceAnalysis.report {
+                    self.renderDirectoryVolumeShare(report)
+                }
+            } else {
+                // The directory changed or a cleanup/remount invalidated the
+                // read while in flight. Request the now-current directory.
+                self.refreshVolumeCapacity()
+            }
+        }
+    }
+
+    private func renderVolumeCapacity() {
+        if let capacity = volumeCapacityRefresh.capacity {
+            volumeLabel.stringValue = capacity.shortFreeText
+            volumeLabel.toolTip = capacity.summaryText
+            volumeBar.toolTip = capacity.summaryText
+            volumeBar.fraction = capacity.usedFraction
+            if isSpaceAnalysisTab {
+                let pct = Int(round(capacity.usedFraction * 100))
+                freeSpaceCard.update(
+                    value: FileItem.formattedSize(capacity.availableBytes),
+                    subtitle: L("已用 \(pct)% · 共 \(FileItem.formattedSize(capacity.totalBytes))", "\(pct)% used of \(FileItem.formattedSize(capacity.totalBytes))"),
+                    accentColor: capacity.usedFraction >= 0.90 ? .systemRed : (capacity.usedFraction >= 0.80 ? .systemOrange : nil)
+                )
+            }
+        } else {
+            let unavailable = volumeCapacityRefresh.hasCompleted
+            let status = unavailable ? L("无法读取卷容量", "Volume info unavailable") : L("正在读取卷容量…", "Reading volume…")
+            volumeLabel.stringValue = unavailable ? L("不可用", "Unavailable") : L("读取中…", "Reading…")
+            volumeLabel.toolTip = status
+            volumeBar.toolTip = status
+            volumeBar.fraction = 0
+            if isSpaceAnalysisTab {
+                freeSpaceCard.update(value: "—", subtitle: status)
+            }
+        }
+    }
+
+    @objc private func volumeMountChanged() {
+        volumeCapacityRefresh.invalidate(clear: true)
+        guard isTabActive else { return }
+        refreshVolumeCapacity()
+    }
+
+    private func renderDirectoryVolumeShare(_ report: DirectorySpaceReport) {
+        let shareText: String
+        if let capacity = volumeCapacityRefresh.capacity, capacity.usedBytes > 0 {
+            let pct = min(100, Int(round(Double(report.bytes) / Double(capacity.usedBytes) * 100)))
+            shareText = L("约占卷已用空间的 \(pct)%", "~\(pct)% of used volume space")
+        } else {
+            shareText = currentDirectory.lastPathComponent
+        }
+        dirSizeCard.update(value: report.sizeText, subtitle: shareText)
+    }
+
     private func refreshUI() {
         lastRenderedSpaceRevision = spaceAnalysis.reportRevision
         lastRenderedSpaceScanning = spaceAnalysis.isScanning
         lastRenderedSpaceLoading = spaceAnalysis.isLoadingCachedReport
         lastRenderedSpaceStale = spaceAnalysis.stale
         lastRenderedSpaceFeedback = spaceAnalysis.lastTrashFeedback
-        // Volume capacity strip
-        let capacity = isSpaceAnalysisTab ? VolumeCapacityInfo.read(for: currentDirectory) : nil
-        if let capacity {
-            volumeLabel.stringValue = L("\(FileItem.formattedSize(capacity.availableBytes)) 可用", "\(FileItem.formattedSize(capacity.availableBytes)) free")
-            volumeLabel.toolTip = capacity.summaryText
-            volumeBar.toolTip = capacity.summaryText
-            volumeBar.fraction = capacity.usedFraction
-            let pct = Int(round(capacity.usedFraction * 100))
-            freeSpaceCard.update(
-                value: FileItem.formattedSize(capacity.availableBytes),
-                subtitle: L("已用 \(pct)% · 共 \(FileItem.formattedSize(capacity.totalBytes))", "\(pct)% used of \(FileItem.formattedSize(capacity.totalBytes))"),
-                accentColor: capacity.usedFraction >= 0.90 ? .systemRed : (capacity.usedFraction >= 0.80 ? .systemOrange : nil)
-            )
-        } else {
-            volumeLabel.stringValue = ""
-            volumeBar.fraction = 0
-            freeSpaceCard.update(value: "—", subtitle: L("无法读取卷容量", "Volume info unavailable"))
-        }
+        refreshVolumeCapacity()
 
         let liveCandidates: (bytes: Int64, count: Int) = {
             guard isSpaceAnalysisTab, let report = spaceAnalysis.report else { return (0, 0) }
@@ -1256,14 +1332,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
                 scanButton.title = L("重新分析", "Rescan")
                 scanButton.setSymbol("arrow.clockwise")
                 scanButton.tone = .subtle
-                let shareText: String
-                if let capacity, capacity.usedBytes > 0 {
-                    let pct = min(100, Int(round(Double(report.bytes) / Double(capacity.usedBytes) * 100)))
-                    shareText = L("约占卷已用空间的 \(pct)%", "~\(pct)% of used volume space")
-                } else {
-                    shareText = currentDirectory.lastPathComponent
-                }
-                dirSizeCard.update(value: report.sizeText, subtitle: shareText)
+                renderDirectoryVolumeShare(report)
 
                 let stateText: String
                 switch report.state {
@@ -1820,6 +1889,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
                 "Moved \(items.count) item(s) to Trash\(sizePart) · Volume \(freeText)"
             )
             spaceAnalysis.recordTrashFeedback(feedback, removedURLs: urls, preResolvedPaths: preResolvedPaths)
+            volumeCapacityRefresh.invalidate()
             refreshUI()
         } catch {
             AlertPresenter.showError(title: L("移到废纸篓失败", "Couldn’t Move to Trash"), error: error, in: view.window)
@@ -1963,6 +2033,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
     @objc private func directoryContentsChanged(_ note: Notification) {
         guard let changed = note.object as? URL else { return }
         spaceAnalysis.invalidate(containing: changed)
+        if isTabActive { refreshVolumeCapacity() }
     }
 
     // MARK: - NSTableViewDataSource & Delegate

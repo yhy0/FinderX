@@ -24,3 +24,8 @@ dist/
 .cursor/
 *.swp
 *~
+
+# The buildless marketing site lives directly in dist; track its authored
+# HTML/CSS/JS and reviewed web assets, not application release bundles.
+!/marketing/site/dist/
+!/marketing/site/dist/**

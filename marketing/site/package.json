@@ -1,0 +1,7 @@
+{
+  "name": "finderx-launch-site",
+  "private": true,
+  "version": "0.1.0",
+  "scripts": { "test": "node test.cjs" },
+  "devDependencies": { "linkedom": "0.18.15" }
+}

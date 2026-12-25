@@ -178,8 +178,8 @@ final class InputSourceSettingsView: NSView {
 
             let nameLbl = NSTextField(labelWithString: rule.appName)
             nameLbl.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.body, weight: .medium)
-            nameLbl.lineBreakMode = .byTruncatingTail
-            nameLbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            SettingsUI.configureTruncatingLabel(nameLbl)
+            nameLbl.toolTip = rule.appName
 
             let sourcePopup = NSPopUpButton()
             sourcePopup.controlSize = .small

@@ -1053,6 +1053,17 @@ final class WorkspaceTabHostViewController: NSViewController {
         persistSession()
     }
 
+    func showSettingsMaintenance(_ destination: SettingsMaintenanceDestination) {
+        if let existing = tabs.first(where: \.isSpace), case .space(let vc) = existing.kind {
+            switchTo(existing.id)
+            vc.openSettingsMaintenance(destination)
+            persistSession()
+        } else {
+            showSpaceTab(for: FileManager.default.homeDirectoryForCurrentUser)
+            spaceTabVC?.openSettingsMaintenance(destination)
+        }
+    }
+
     func showAppUninstaller(for appURL: URL) {
         let root = spaceTabVC?.currentDirectory ?? URL(fileURLWithPath: "/Applications")
         showSpaceTab(for: root)

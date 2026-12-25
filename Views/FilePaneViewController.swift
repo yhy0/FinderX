@@ -1534,6 +1534,7 @@ final class FilePaneViewController: NSViewController,
         // intent first. The real content animates only after the actual result arrives.
         pendingDirectoryMotion = previous.map { (target, $0, direction) }
         startWatching(url: target)
+        DeveloperIndexGuardService.shared.noteVisitedDirectory(target)
         onDirectoryChanged?(self, target)
     }
 

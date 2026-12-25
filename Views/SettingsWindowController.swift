@@ -11,7 +11,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         activeInstance = created
         return created
     }
-    private let tabs = NSTabViewController()
+    let navigation = SettingsNavigationController()
 
     // Appearance (Material, Glass Translucency & Language)
     private let appearancePopup = NSPopUpButton()
@@ -48,9 +48,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private lazy var shortcutsSettingsView = ShortcutsSettingsView()
     private lazy var inputSourceSettingsView = InputSourceSettingsView()
     private lazy var systemEnhancementsView = SystemEnhancementsSettingsView()
-    private var clipboardTabIndex: Int = 5
-    private var shortcutsTabIndex: Int = 6
-    private var inputSourceTabIndex: Int = 7
+    private lazy var presenceSettingsView = PresenceSettingsView(embedded: true)
 
     // Archive Password Book
     private let autoTryPasswordBookSwitch = NSSwitch()
@@ -90,10 +88,11 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private let fanHelperRefreshBtn = NSButton()
     private var isUpdatingFanHelper = false
     private let debugLoggingSwitch = NSSwitch()
+    private let interfaceLanguage = AppSettings.shared.language
 
-    private init() {
-        let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 640, height: 560),
+    init() {
+        let window = SettingsHostWindow(
+            contentRect: NSRect(origin: .zero, size: SettingsNavigationController.initialSize),
             styleMask: [.titled, .closable, .resizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
@@ -103,13 +102,14 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         window.titlebarSeparatorStyle = .none
         window.isOpaque = false
         window.backgroundColor = .clear
-        window.minSize = NSSize(width: 560, height: 500)
+        window.minSize = SettingsNavigationController.minimumSize
         window.isReleasedWhenClosed = false
         window.center()
 
         super.init(window: window)
         window.delegate = self
         setupUI()
+        window.focusSettingsSearch = { [weak self] in self?.navigation.focusSearch() }
         syncFromSettings()
         NotificationCenter.default.addObserver(
             self, selector: #selector(settingsAppearanceDidChange(_:)), name: .appSettingsDidChange, object: nil
@@ -137,6 +137,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
+        navigation.deactivateCurrentPage()
         DispatchQueue.main.async {
             if Self.activeInstance === self {
                 Self.activeInstance = nil
@@ -144,65 +145,81 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         }
     }
 
+    func windowDidResignKey(_ notification: Notification) {
+        navigation.cancelShortcutRecording()
+    }
+
     func showSettings() {
         syncFromSettings()
-        window?.center()
+        if window?.isVisible != true { window?.center() }
         showWindow(nil)
         window?.makeKeyAndOrderFront(nil)
+        navigation.activateCurrentPage()
         NSApp.activate(ignoringOtherApps: true)
     }
 
     func showClipboardSettings() {
-        tabs.selectedTabViewItemIndex = clipboardTabIndex
+        navigation.selectPage(.clipboard)
         showSettings()
     }
 
     func showShortcutsSettings() {
-        tabs.selectedTabViewItemIndex = shortcutsTabIndex
+        navigation.selectPage(.shortcuts, target: shortcutsSettingsView.clipboardSectionHeader)
         showSettings()
     }
 
     func showInputSourceSettings() {
-        tabs.selectedTabViewItemIndex = inputSourceTabIndex
+        navigation.selectPage(.inputSource)
         showSettings()
     }
 
     func showAbout(checkForUpdates: Bool = false) {
-        tabs.selectedTabViewItemIndex = tabs.tabViewItems.count - 1
+        navigation.selectPage(.about)
         showSettings()
         if checkForUpdates { AppUpdater.shared.check() }
     }
 
     private func setupUI() {
         guard let window else { return }
-        tabs.tabStyle = .toolbar
-        tabs.transitionOptions = []
+        for label in [defaultViewerStatusLabel, finderRightClickStatus, fileDialogCompanionStatus,
+                      finderSyncStatus, fanHelperDescLabel] {
+            SettingsUI.configureWrappingLabel(label)
+        }
 
-        let appearance = makeSettingsTab(in: tabs, title: L("外观", "Appearance"), symbol: "paintbrush")
-        let behavior = makeSettingsTab(in: tabs, title: L("操作", "Behavior"), symbol: "slider.horizontal.3")
-        let launcher = makeSettingsTab(in: tabs, title: L("快捷启动", "Quick Launch"), symbol: "terminal")
-        let compression = makeSettingsTab(in: tabs, title: L("压缩", "Compression"), symbol: "doc.zipper")
-        let extraction = makeSettingsTab(in: tabs, title: L("解压", "Extraction"), symbol: "shippingbox")
-        let clipboard = makeSettingsTab(in: tabs, title: L("粘贴板", "Clipboard"), symbol: "doc.on.clipboard")
-        clipboardTabIndex = tabs.tabViewItems.count - 1
-        clipboard.addArrangedSubview(clipboardSettingsView)
-        clipboardSettingsView.widthAnchor.constraint(equalTo: clipboard.widthAnchor, constant: -44).isActive = true
+        let general = navigation.addPage(.general)
+        let appearance = navigation.addPage(.appearance)
+        let behavior = navigation.addPage(.files)
+        let archive = navigation.addPage(.archive)
+        let system = navigation.addPage(.finderIntegration)
+        let search = navigation.addPage(.search)
+        let clipboard = navigation.addPage(.clipboard)
+        let shelf = navigation.addPage(.shelf)
+        let launcher = navigation.addPage(.shortcuts)
+        let dock = navigation.addPage(.dock)
+        let hud = navigation.addPage(.hud)
+        let inputSource = navigation.addPage(.inputSource)
+        let presence = navigation.addPage(.presence)
+        let cleanup = navigation.addPage(.cleanup)
+        let developer = navigation.addPage(.developer)
+        let performance = navigation.addPage(.performance)
+        let permissions = navigation.addPage(.permissions)
+        let advanced = navigation.addPage(.advanced)
+        let about = navigation.addPage(.about)
 
-        let shortcuts = makeSettingsTab(in: tabs, title: L("快捷键", "Shortcuts"), symbol: "keyboard")
-        shortcutsTabIndex = tabs.tabViewItems.count - 1
-        shortcuts.addArrangedSubview(shortcutsSettingsView)
-        shortcutsSettingsView.widthAnchor.constraint(equalTo: shortcuts.widthAnchor, constant: -44).isActive = true
-
-        let inputSource = makeSettingsTab(in: tabs, title: L("输入法", "Input Source"), symbol: "character.textbox")
-        inputSourceTabIndex = tabs.tabViewItems.count - 1
-        inputSource.addArrangedSubview(inputSourceSettingsView)
-        inputSourceSettingsView.widthAnchor.constraint(equalTo: inputSource.widthAnchor, constant: -44).isActive = true
-
-        let system = makeSettingsTab(in: tabs, title: L("系统", "System"), symbol: "gear")
-        let about = makeSettingsTab(in: tabs, title: L("关于", "About"), symbol: "info.circle")
-        let aboutCard = makeCard(rows: [AboutSettingsView()])
-        about.addArrangedSubview(aboutCard)
-        aboutCard.widthAnchor.constraint(equalTo: about.widthAnchor, constant: -44).isActive = true
+        func mount(_ section: NSView, in stack: NSStackView) {
+            stack.addArrangedSubview(section)
+            section.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -44).isActive = true
+        }
+        mount(clipboardSettingsView, in: clipboard)
+        mount(inputSourceSettingsView, in: inputSource)
+        mount(systemEnhancementsView.hud, in: hud)
+        mount(systemEnhancementsView.shelf, in: shelf)
+        mount(systemEnhancementsView.dock, in: dock)
+        mount(shortcutsSettingsView.search, in: search)
+        mount(shortcutsSettingsView.windows, in: dock)
+        mount(presenceSettingsView, in: presence)
+        mount(DeveloperIndexGuardSettingsSection(frame: .zero), in: developer)
+        mount(makeCard(rows: [AboutSettingsView()]), in: about)
 
         // 1. 外观、玻璃材质与语言
         appearance.addArrangedSubview(makeSectionHeader(L("外观与玻璃材质", "Appearance & Glass")))
@@ -251,15 +268,17 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
                 title: L("全局玻璃通透程度", "Global Glass Translucency"),
                 subtitle: L("实时调节主窗口、Finder X、卡片与悬浮面板的玻璃通透度", "Adjust glass translucency globally across windows, cards, and floating panels"),
                 control: sliderStack
-            ),
+            )
+        ])
+        mount(appearanceCard, in: appearance)
+        general.addArrangedSubview(makeSectionHeader(L("语言", "Language")))
+        mount(makeCard(rows: [
             makeRow(
                 title: L("界面语言 (Language)", "Interface Language"),
                 subtitle: L("也可用顶部工具栏的语言按钮切换中英文", "You can also switch languages from the toolbar"),
                 control: languagePopup
             )
-        ])
-        appearance.addArrangedSubview(appearanceCard)
-        appearanceCard.widthAnchor.constraint(equalTo: appearance.widthAnchor, constant: -44).isActive = true
+        ]), in: general)
 
         // 2. 快捷启动（终端 & 编辑器）
         launcher.addArrangedSubview(makeSectionHeader(L("快捷启动", "Quick Launch")))
@@ -294,6 +313,16 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         ])
         launcher.addArrangedSubview(launchCard)
         launchCard.widthAnchor.constraint(equalTo: launcher.widthAnchor, constant: -44).isActive = true
+        mount(shortcutsSettingsView.shortcuts, in: launcher)
+        launcher.addArrangedSubview(makeSectionHeader(L("更多全局快捷键", "More Global Shortcuts")))
+        let searchLink = NSButton(title: L("搜索与命令…", "Search & Commands…"), target: self, action: #selector(showSearchShortcuts))
+        searchLink.bezelStyle = .rounded
+        let windowsLink = NSButton(title: L("Dock 与窗口…", "Dock & Windows…"), target: self, action: #selector(showWindowShortcuts))
+        windowsLink.bezelStyle = .rounded
+        mount(makeCard(rows: [
+            makeRow(title: L("聚焦搜索与命令面板快捷键", "Command Palette Shortcut"), subtitle: nil, control: searchLink),
+            makeRow(title: L("窗口分屏快捷键", "Window Snapping Shortcuts"), subtitle: nil, control: windowsLink)
+        ]), in: launcher)
 
         // 3. 字体
         appearance.addArrangedSubview(makeSectionHeader(L("字体", "Typography")))
@@ -325,7 +354,8 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         resetFontBtn.bezelStyle = .rounded
 
         fontPreviewLabel.textColor = .labelColor
-        fontPreviewLabel.lineBreakMode = .byTruncatingTail
+        SettingsUI.configureTruncatingLabel(fontPreviewLabel)
+        fontPreviewLabel.toolTip = fontPreviewLabel.stringValue
 
         let previewRow = NSStackView(views: [fontPreviewLabel, NSView(), resetFontBtn])
         previewRow.orientation = .horizontal
@@ -403,12 +433,19 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
 
         let displayCard = makeCard(rows: [
             makeRow(title: L("计算所有大小", "Calculate All Sizes"), subtitle: L("后台异步计算并显示文件夹大小", "Compute folder sizes asynchronously"), control: sizeRightStack),
-            makeRow(title: L("缩略图尺寸", "Thumbnail Size"), subtitle: L("调整缩略图视图中每个文件卡片的显示大小", "Adjust card size in Thumbnails view"), control: thumbnailSizePopup),
+            makeRow(title: L("缩略图尺寸", "Thumbnail Size"), subtitle: L("调整缩略图视图中每个文件卡片的显示大小", "Adjust card size in Thumbnails view"), control: thumbnailSizePopup)
+        ])
+        mount(displayCard, in: behavior)
+        cleanup.addArrangedSubview(makeSectionHeader(L("空间分析规则", "Space Analysis Rules")))
+        mount(makeCard(rows: [
             makeRow(title: L("旧下载与安装包阈值", "Old Downloads & Installers Threshold"), subtitle: L("空间用量视图中判定为旧下载或旧安装包的未修改天数", "Days unmodified before flagging as older downloads/installers"), control: oldFileDaysPopup),
             makeRow(title: L("活跃项目判定窗口", "Active Project Window"), subtitle: L("构建产物候选中标记为「近期活跃」的项目修改天数", "Days modified to mark build candidates as Active"), control: activeProjectDaysPopup)
-        ])
-        behavior.addArrangedSubview(displayCard)
-        displayCard.widthAnchor.constraint(equalTo: behavior.widthAnchor, constant: -44).isActive = true
+        ]), in: cleanup)
+        let openCleanup = NSButton(title: L("打开空间清理…", "Open Storage Cleanup…"), target: self, action: #selector(openCleanupHub))
+        openCleanup.bezelStyle = .rounded
+        mount(makeCard(rows: [makeRow(title: L("清理工作区", "Cleanup Workspace"),
+            subtitle: L("查看垃圾文件候选和执行清理；此处仅配置分析规则。", "Review cleanup candidates in the workspace; settings only configure analysis rules."),
+            control: openCleanup)]), in: cleanup)
 
         // 6. 接管原生访达
         system.addArrangedSubview(makeSectionHeader(L("接管原生访达", "Default File Manager")))
@@ -512,12 +549,16 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         finderSyncRow.widthAnchor.constraint(equalTo: finderSyncControls.widthAnchor).isActive = true
         finderSyncStatus.widthAnchor.constraint(lessThanOrEqualTo: finderSyncControls.widthAnchor).isActive = true
 
-        let takeoverCard = makeCard(rows: [
+        general.addArrangedSubview(makeSectionHeader(L("启动与菜单栏", "Startup & Menu Bar")))
+        mount(makeCard(rows: [
             makeRow(
                 title: L("登录时自动启动 Finder X", "Launch Finder X at Login"),
                 subtitle: L("开机登录时在后台静默就绪（剪贴板历史、桌面小组件、风扇温控等立即生效，不弹窗打扰）", "Silently start in the background at login so clipboard, widgets, and fan control are ready"),
                 control: launchAtLoginRight
             ),
+            makeRow(title: L("显示菜单栏常驻图标", "Show Menu Bar Icon"), subtitle: L("在顶部菜单栏保留 Finder X 快捷入口，关闭主窗口后仍可快速唤起", "Keep a Finder X quick-access menu in the macOS menu bar"), control: menuBarIconSwitch)
+        ]), in: general)
+        let takeoverCard = makeCard(rows: [
             defaultViewerControls,
             makeRow(title: L("默认打开文件夹的应用", "Default App for Folders"),
                     subtitle: L("由 macOS 决定是否允许更改。也可在访达中使用「服务 → 在 Finder X 中打开」。",
@@ -526,16 +567,12 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             finderSyncControls,
             rightClickControls,
             fileDialogControls,
-            makeRow(title: L("显示菜单栏常驻图标", "Show Menu Bar Icon"), subtitle: L("在顶部菜单栏保留 Finder X 快捷入口，关闭主窗口后仍可快速唤起", "Keep a Finder X quick-access menu in the macOS menu bar"), control: menuBarIconSwitch),
             makeRow(title: L("外部路径使用独立单分区窗口", "Open External Paths in Single-Pane Window"), subtitle: L("从其他 App 定位文件/目录时弹出独立单分区窗口并高亮目标，不覆盖主窗口布局", "Reveals external paths in a single-pane window without changing main panes"), control: singlePaneExternalSwitch),
             makeRow(title: L("首次使用引导", "Setup Guide"), subtitle: L("检查权限、默认文件管理器与外部窗口设置", "Review permissions, default file manager, and external window settings"), control: onboardingButton),
             makeRow(title: L("恢复之前的默认应用", "Restore Previous Default Apps"), subtitle: nil, control: restoreButton)
         ])
         system.addArrangedSubview(takeoverCard)
         takeoverCard.widthAnchor.constraint(equalTo: system.widthAnchor, constant: -44).isActive = true
-
-        system.addArrangedSubview(systemEnhancementsView)
-        systemEnhancementsView.widthAnchor.constraint(equalTo: system.widthAnchor, constant: -44).isActive = true
 
         // 7. 权限与功能映射
         let permHeaderTitle = makeSectionHeader(L("权限与功能映射", "Permissions & Feature Mapping"))
@@ -545,8 +582,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         let permHeaderRow = NSStackView(views: [permHeaderTitle, NSView(), refreshAllPermBtn])
         permHeaderRow.orientation = .horizontal
         permHeaderRow.alignment = .centerY
-        system.addArrangedSubview(permHeaderRow)
-        permHeaderRow.widthAnchor.constraint(equalTo: system.widthAnchor, constant: -44).isActive = true
+        mount(permHeaderRow, in: permissions)
 
         permissionRows.removeAll()
         var permCardRows: [NSView] = []
@@ -558,6 +594,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
 
             let titleLbl = NSTextField(labelWithString: kind.displayName)
             titleLbl.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.body, weight: .semibold)
+            SettingsUI.configureTruncatingLabel(titleLbl)
 
             let badgeStack = NSStackView(views: [icon, titleLbl])
             badgeStack.orientation = .horizontal
@@ -580,10 +617,12 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             let featuresLbl = NSTextField(wrappingLabelWithString: "")
             featuresLbl.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
             featuresLbl.textColor = .secondaryLabelColor
+            SettingsUI.configureWrappingLabel(featuresLbl)
 
             let unusedLbl = NSTextField(wrappingLabelWithString: "")
             unusedLbl.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .medium)
             unusedLbl.textColor = .systemOrange
+            SettingsUI.configureWrappingLabel(unusedLbl)
             unusedLbl.isHidden = true
 
             let rowStack = NSStackView(views: [topRow, featuresLbl, unusedLbl])
@@ -604,12 +643,15 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
                 actionButton: actionBtn
             ))
             permCardRows.append(rowStack)
+            navigation.registerSearchAnchor(.permissions, title: kind.displayName, detail: kind.featureSummary,
+                aliases: kind.rawValue + (kind == .fullDiskAccess ? " 全磁盘访问 Full Disk Access" : ""), target: rowStack)
         }
 
         fanHelperStatusIcon.translatesAutoresizingMaskIntoConstraints = false
         fanHelperStatusIcon.widthAnchor.constraint(equalToConstant: 18).isActive = true
         fanHelperStatusIcon.heightAnchor.constraint(equalToConstant: 18).isActive = true
         fanHelperStatusLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.body, weight: .semibold)
+        SettingsUI.configureTruncatingLabel(fanHelperStatusLabel)
 
         let fanHelperBadge = NSStackView(views: [fanHelperStatusIcon, fanHelperStatusLabel])
         fanHelperBadge.orientation = .horizontal
@@ -643,13 +685,19 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         fanHelperTopRow.widthAnchor.constraint(equalTo: fanHelperContent.widthAnchor).isActive = true
         fanHelperDescLabel.widthAnchor.constraint(equalTo: fanHelperContent.widthAnchor).isActive = true
 
-        permCardRows.append(fanHelperContent)
-        let permCard = makeCard(rows: permCardRows)
-        system.addArrangedSubview(permCard)
-        permCard.widthAnchor.constraint(equalTo: system.widthAnchor, constant: -44).isActive = true
+        mount(makeCard(rows: permCardRows), in: permissions)
+        performance.addArrangedSubview(makeSectionHeader(L("风扇控制权限与服务", "Fan Control Permission & Helper")))
+        mount(makeCard(rows: [fanHelperContent]), in: performance)
+        navigation.registerSearchAnchor(.performance, title: L("风扇控制服务", "Fan Control Helper"),
+            aliases: "fan helper service 风扇 权限", target: fanHelperContent)
+        let openPerformance = NSButton(title: L("打开系统状态…", "Open System Status…"), target: self, action: #selector(openPerformanceHub))
+        openPerformance.bezelStyle = .rounded
+        mount(makeCard(rows: [makeRow(title: L("实时性能与风扇模式", "Live Performance & Fan Modes"),
+            subtitle: L("CPU、内存、温度及风扇模式统一在系统状态面板查看与调整。", "View CPU, memory, temperatures and fan modes in the System Status dashboard."),
+            control: openPerformance)]), in: performance)
 
         // 8. 开发与调试
-        system.addArrangedSubview(makeSectionHeader(L("开发与调试", "Developer & Debug")))
+        advanced.addArrangedSubview(makeSectionHeader(L("诊断日志", "Diagnostics & Logs")))
 
         debugLoggingSwitch.target = self
         debugLoggingSwitch.action = #selector(debugLoggingChanged)
@@ -669,61 +717,31 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
                 control: openLogBtn
             )
         ])
-        system.addArrangedSubview(debugCard)
-        debugCard.widthAnchor.constraint(equalTo: system.widthAnchor, constant: -44).isActive = true
+        mount(debugCard, in: advanced)
 
-        addArchiveOptions(compressionOptions, action: .compress, to: compression)
-        addArchiveOptions(extractionOptions, action: .extract, to: extraction)
-        addPasswordBookCard(to: extraction)
-        window.contentViewController = tabs
-        tabs.tabView.drawsBackground = false
-        window.toolbarStyle = .unified
+        addArchiveOptions(compressionOptions, action: .compress, to: archive)
+        addArchiveOptions(extractionOptions, action: .extract, to: archive)
+        addPasswordBookCard(to: archive)
+
+        navigation.onRouteVisibility = { [weak self] route, active in
+            if route == .presence { self?.presenceSettingsView.setPresentationActive(active && self?.window?.isVisible == true) }
+        }
+        window.contentViewController = navigation
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
         window.titlebarSeparatorStyle = .none
-        window.toolbar?.displayMode = .iconAndLabel
+        navigation.finishSetup()
+        window.setContentSize(SettingsNavigationController.initialSize)
     }
 
-    private func makeSettingsTab(in tabs: NSTabViewController, title: String, symbol: String) -> NSStackView {
-        let page = NSViewController()
-        let backdrop = GlassSurfaceView()
-        let scroll = NSScrollView()
-        scroll.hasVerticalScroller = true
-        scroll.autohidesScrollers = true
-        scroll.drawsBackground = false
-        scroll.borderType = .noBorder
-        scroll.translatesAutoresizingMaskIntoConstraints = false
-        let document = FlippedDocumentView()
-        document.translatesAutoresizingMaskIntoConstraints = false
-        scroll.documentView = document
-
-        let stack = NSStackView()
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 18
-        stack.edgeInsets = NSEdgeInsets(top: 20, left: 22, bottom: 22, right: 22)
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        document.addSubview(stack)
-        backdrop.contentContainer.addSubview(scroll)
-        NSLayoutConstraint.activate([
-            scroll.topAnchor.constraint(equalTo: backdrop.safeAreaLayoutGuide.topAnchor),
-            scroll.bottomAnchor.constraint(equalTo: backdrop.contentContainer.bottomAnchor),
-            scroll.leadingAnchor.constraint(equalTo: backdrop.contentContainer.leadingAnchor),
-            scroll.trailingAnchor.constraint(equalTo: backdrop.contentContainer.trailingAnchor),
-            document.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor),
-            stack.topAnchor.constraint(equalTo: document.topAnchor),
-            stack.bottomAnchor.constraint(equalTo: document.bottomAnchor),
-            stack.leadingAnchor.constraint(equalTo: document.leadingAnchor),
-            stack.trailingAnchor.constraint(equalTo: document.trailingAnchor)
-        ])
-
-        page.view = backdrop
-        let tab = NSTabViewItem(viewController: page)
-        tab.label = title
-        tab.image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)
-        tabs.addTabViewItem(tab)
-        return stack
+    @objc private func showSearchShortcuts() { navigation.selectPage(.search) }
+    @objc private func showWindowShortcuts() {
+        let section = shortcutsSettingsView.windowShortcutsDisclosure
+        section?.setExpanded(true)
+        navigation.selectPage(.dock, target: section)
     }
+    @objc private func openCleanupHub() { (NSApp.delegate as? AppDelegate)?.openSettingsMaintenance(.cleanup) }
+    @objc private func openPerformanceHub() { (NSApp.delegate as? AppDelegate)?.openSettingsMaintenance(.performance) }
 
     private func addArchiveOptions(_ options: ArchiveOptionsView, action: ArchiveAction, to page: NSStackView) {
         options.onChange = { $0.save(for: action) }
@@ -920,6 +938,25 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     // MARK: - Actions
 
     @objc private func settingsAppearanceDidChange(_ note: Notification) {
+        if note.affectsSettingsDomain(.language), interfaceLanguage != AppSettings.shared.language {
+            // Localized rows, sidebar and search metadata are generated together.
+            // Rebuild them atomically rather than mixing languages after a switch.
+            DispatchQueue.main.async { [weak self] in
+                guard let self, Self.activeInstance === self,
+                      let oldWindow = self.window, oldWindow.isVisible,
+                      self.interfaceLanguage != AppSettings.shared.language else { return }
+                let route = self.navigation.selectedRoute
+                let frame = oldWindow.frame
+                let next = SettingsWindowController()
+                Self.activeInstance = next
+                next.navigation.selectPage(route, animated: false)
+                next.window?.setFrame(frame, display: false)
+                oldWindow.close()
+                next.showWindow(nil)
+                next.window?.makeKeyAndOrderFront(nil)
+                next.navigation.activateCurrentPage()
+            }
+        }
         guard note.affectsSettings(.appearance) else { return }
         if let index = AppAppearance.allCases.firstIndex(of: AppSettings.shared.appearance) {
             appearancePopup.selectItem(at: index)
@@ -1298,6 +1335,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
                 ))
             }
             row.featuresLabel.attributedStringValue = attr
+            row.titleLabel.toolTip = row.titleLabel.stringValue
 
             if unused {
                 row.unusedHintLabel.stringValue = L(
@@ -1339,6 +1377,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
                 "Controlling Mac fan speed requires root SMC write access. Install the lightweight privileged helper once so Smart Cool can ramp fans automatically above 76°C."
             )
         }
+        fanHelperStatusLabel.toolTip = fanHelperStatusLabel.stringValue
     }
 
     @objc private func fanHelperActionClicked() {
@@ -1360,5 +1399,18 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
                 self.updateFanHelperStatusUI()
             }
         }
+    }
+}
+
+@MainActor
+private final class SettingsHostWindow: NSWindow {
+    var focusSettingsSearch: (() -> Void)?
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if event.modifierFlags.intersection([.command, .control, .shift, .option]) == .command,
+           event.charactersIgnoringModifiers?.lowercased() == "f" {
+            focusSettingsSearch?()
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
     }
 }

@@ -260,6 +260,14 @@ private final class SegmentedLiquidMeterView: NSView {
 @MainActor
 final class DynamicIslandHUD {
     static let shared = DynamicIslandHUD()
+    static let didBecomeIdle = Notification.Name("FinderX.DynamicIslandHUD.didBecomeIdle")
+
+    /// Passive discovery must never replace any current HUD content, including
+    /// a fading capsule or a transfer whose progress was temporarily covered.
+    static func permitsPassivePresentation(enabled: Bool, isPresenting: Bool,
+                                           isPanelVisible: Bool, hasProgress: Bool) -> Bool {
+        enabled && !isPresenting && !isPanelVisible && !hasProgress
+    }
 
     private enum Mode {
         case status(symbol: String, title: String, detail: String?, accent: NSColor)
@@ -288,6 +296,7 @@ final class DynamicIslandHUD {
     private var currentModeKind: String = ""
 
     private var dismissWorkItem: DispatchWorkItem?
+    private var presentationGeneration = 0
     private var isVisible = false
     private var equalizerBars: [NSView] = []
 
@@ -308,6 +317,20 @@ final class DynamicIslandHUD {
             mode: .status(symbol: symbol, title: title, detail: detail, accent: accentColor),
             duration: duration
         )
+    }
+
+    /// Only start an informational capsule when the HUD is completely idle.
+    /// Existing APIs/priority/animations remain unchanged; normal status, meter,
+    /// media and progress can still immediately preempt this passive status.
+    @discardableResult
+    func tryShowPassiveStatus(symbol: String, title: String, detail: String? = nil,
+                              accentColor: NSColor = .controlAccentColor, duration: TimeInterval = 2.0) -> Bool {
+        guard Self.permitsPassivePresentation(
+            enabled: AppSettings.shared.dynamicIslandHUDEnabled, isPresenting: isVisible,
+            isPanelVisible: panel?.isVisible == true, hasProgress: activeProgressID != nil
+        ) else { return false }
+        showStatus(symbol: symbol, title: title, detail: detail, accentColor: accentColor, duration: duration)
+        return isVisible
     }
 
     /// 显示原生液态玻璃分段刻度音量 / 亮度悬浮胶囊
@@ -361,6 +384,10 @@ final class DynamicIslandHUD {
         )
     }
 
+    static func canFinishProgress(activeID: String?, requestedID: String, allTransfersFinished: Bool) -> Bool {
+        allTransfersFinished || activeID == requestedID || activeID == nil
+    }
+
     /// 将进行中的 Live Activity 胶囊平滑形变为完成/错误状态并在短暂展示后收起
     func finishProgress(
         id: String,
@@ -368,26 +395,38 @@ final class DynamicIslandHUD {
         title: String,
         detail: String? = nil,
         accentColor: NSColor = .systemGreen,
-        duration: TimeInterval = 2.2
+        duration: TimeInterval = 2.2,
+        allTransfersFinished: Bool = false
     ) {
-        guard AppSettings.shared.dynamicIslandHUDEnabled else { return }
-        if activeProgressID == id || activeProgressID == nil {
-            activeProgressID = nil
-            FinderHaptics.alignment()
-            present(
-                mode: .status(symbol: symbol, title: title, detail: detail, accent: accentColor),
-                duration: duration
-            )
+        // Concurrent rows may finish in an order different from their last HUD
+        // update. The final transfer must release stale progress ownership.
+        guard Self.canFinishProgress(activeID: activeProgressID, requestedID: id,
+                                     allTransfersFinished: allTransfersFinished) else { return }
+        activeProgressID = nil
+        guard AppSettings.shared.dynamicIslandHUDEnabled else {
+            if currentModeKind == "progress" { dismissImmediately() }
+            return
         }
+        FinderHaptics.alignment()
+        present(
+            mode: .status(symbol: symbol, title: title, detail: detail, accent: accentColor),
+            duration: duration
+        )
     }
 
     func dismissImmediately() {
+        presentationGeneration += 1
         dismissWorkItem?.cancel()
         dismissWorkItem = nil
         activeProgressID = nil
         stopEqualizerAnimation()
         isVisible = false
         panel?.orderOut(nil)
+        // Explicit dismissal is not an idle invitation to present another HUD.
+    }
+
+    private func notifyIdle() {
+        NotificationCenter.default.post(name: Self.didBecomeIdle, object: self)
     }
 
     // MARK: - Core Presentation & Morph
@@ -395,6 +434,7 @@ final class DynamicIslandHUD {
     private func present(mode: Mode, duration: TimeInterval?) {
         ensurePanel()
         guard let panel, let glassView, let contentHost else { return }
+        presentationGeneration += 1
 
         dismissWorkItem?.cancel()
         dismissWorkItem = nil
@@ -440,8 +480,10 @@ final class DynamicIslandHUD {
         }
 
         if let duration {
+            let generation = presentationGeneration
             let work = DispatchWorkItem { [weak self] in
-                self?.dismissAnimated()
+                guard let self, self.presentationGeneration == generation else { return }
+                self.dismissAnimated()
             }
             dismissWorkItem = work
             DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: work)
@@ -938,9 +980,11 @@ final class DynamicIslandHUD {
         guard isVisible, let panel, let glassView else { return }
         isVisible = false
         stopEqualizerAnimation()
+        let generation = presentationGeneration
 
         if FinderMotion.shouldReduceMotion {
             panel.orderOut(nil)
+            notifyIdle()
             return
         }
 
@@ -957,10 +1001,11 @@ final class DynamicIslandHUD {
 
         FinderMotion.fadeWindow(panel, to: 0, duration: FinderMotion.Duration.medium, timing: FinderMotion.Timing.easeIn) { [weak self] in
             Task { @MainActor in
-                guard let self, !self.isVisible else { return }
+                guard let self, !self.isVisible, self.presentationGeneration == generation else { return }
                 self.panel?.orderOut(nil)
                 self.glassView?.layer?.removeAllAnimations()
                 self.glassView?.layer?.transform = CATransform3DIdentity
+                self.notifyIdle()
             }
         }
     }

@@ -1,0 +1,328 @@
+import AppKit
+import XCTest
+@testable import FinderX
+
+final class SettingsLayoutTests: XCTestCase {
+    @MainActor
+    private func visibleControls(in view: NSView) -> [NSControl] {
+        guard !view.isHidden else { return [] }
+        if view is NSScrollView { return [] } // nested release-notes viewport
+        if let c = view as? NSControl { return [c] }
+        return view.subviews.flatMap { visibleControls(in: $0) }
+    }
+
+    @MainActor
+    func testAllSettingsRoutesKeepViewportWidthInBothLanguagesAndLongDynamicRows() throws {
+        _ = NSApplication.shared
+        let defaults = UserDefaults.standard
+        let domain = UserDefaults.argumentDomain
+        let original = defaults.volatileDomain(forName: domain)
+        defer {
+            defaults.removeVolatileDomain(forName: domain)
+            defaults.setVolatileDomain(original, forName: domain)
+        }
+        // In-process volatile overrides only. Do not change user's persisted
+        // language, trusted apps, input rules, or existing settings.
+        let name = String(repeating: "Long synthetic application name ", count: 12)
+        let path = "/nonexistent/" + String(repeating: "synthetic-long-path/", count: 20) + "NeverInstalled.app"
+        let bundle = "invalid.finderx.layout." + String(repeating: "longsegment.", count: 12)
+        let encoder = JSONEncoder()
+        for language in AppLanguage.allCases {
+            var overridden = original
+            overridden[AppSettingsKey.language.storageKey] = language.rawValue
+            overridden[AppSettingsKey.presenceEnabled.storageKey] = false
+            overridden[AppSettingsKey.clipboardIgnoredApps.storageKey] = try encoder.encode([ClipboardIgnoredApp(name: name, bundleIdentifier: bundle, path: path)])
+            overridden[AppSettingsKey.dockClickExcludedApps.storageKey] = try encoder.encode([DockClickExcludedApp(name: name, bundleIdentifier: bundle, path: path)])
+            overridden[AppSettingsKey.appInputSourceRules.storageKey] = try encoder.encode([
+                AppInputSourceRule(bundleIdentifier: bundle, appName: name, appPath: path,
+                                   inputSourceID: "invalid.finderx", inputSourceName: name)
+            ])
+            overridden[AppSettingsKey.terminalAppPath.storageKey] = path
+            overridden[AppSettingsKey.fontSize.storageKey] = AppSettings.availableFontSizes.max() ?? 16
+            defaults.removeVolatileDomain(forName: domain)
+            defaults.setVolatileDomain(overridden, forName: domain)
+            XCTAssertEqual(AppSettings.shared.language, language)
+
+            let controller = SettingsWindowController()
+            let window = try XCTUnwrap(controller.window)
+            defer { window.orderOut(nil) }
+            let nav = try XCTUnwrap(window.contentViewController as? SettingsNavigationController)
+            XCTAssertEqual(SettingsRoute.groups.flatMap(\.1), SettingsRoute.allCases)
+            XCTAssertEqual(window.contentView?.bounds.width ?? 0, SettingsNavigationController.initialSize.width, accuracy: 1, "intended initial size")
+            let captureDir = ProcessInfo.processInfo.environment["FINDERX_SETTINGS_CAPTURE_DIR"]
+            for style in [NSScroller.Style.overlay, .legacy] {
+                for route in SettingsRoute.allCases { nav.scroll(for: route)?.scrollerStyle = style }
+                for (widthIndex, width) in ([858, 758, 1058, 858] as [CGFloat]).enumerated() {
+                    window.setContentSize(NSSize(width: width, height: SettingsNavigationController.initialSize.height))
+                    for route in SettingsRoute.allCases + [.general] {
+                        nav.selectPage(route, animated: false)
+                        window.contentView?.layoutSubtreeIfNeeded()
+                        let page = nav.view
+                        page.layoutSubtreeIfNeeded()
+                        let s = try XCTUnwrap(nav.scroll(for: route))
+                        let doc = try XCTUnwrap(s.documentView)
+                        let label = "\(language.rawValue) \(route.rawValue) @ \(width) style=\(style.rawValue)"
+                        print("LAYOUT \(label): window=\(window.frame.width), viewport=\(s.contentView.bounds.width), doc=\(doc.bounds.width), height=\(doc.bounds.height)")
+                        XCTAssertEqual(window.frame.width, width, accuracy: 1, label)
+                        XCTAssertEqual(s.frame.width, width - SettingsNavigationController.sidebarWidth, accuracy: 1, label)
+                        XCTAssertEqual(doc.bounds.width, s.contentView.bounds.width, accuracy: 1, label)
+                        XCTAssertFalse(s.hasHorizontalScroller, label)
+                        if widthIndex == 0, style == .overlay, let captureDir, let rep = page.bitmapImageRepForCachingDisplay(in: page.bounds) {
+                            page.cacheDisplay(in: page.bounds, to: rep)
+                            let dir = URL(fileURLWithPath: captureDir, isDirectory: true)
+                            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                            if let png = rep.representation(using: .png, properties: [:]) {
+                                try png.write(to: dir.appendingPathComponent("\(language.rawValue)-\(route.rawValue).png"))
+                            }
+                        }
+                        let controls = visibleControls(in: doc)
+                        XCTAssertFalse(controls.isEmpty, label)
+                        for control in controls {
+                            let bounds = control.convert(control.bounds, to: doc)
+                            XCTAssertGreaterThanOrEqual(bounds.minX, -1, label)
+                            XCTAssertLessThanOrEqual(bounds.maxX, doc.bounds.width + 1, label)
+                            if let button = control as? NSButton, !button.title.isEmpty {
+                                XCTAssertGreaterThan(bounds.width, 0, label)
+                            }
+                            if let recorder = control as? ClipboardShortcutRecorderButton {
+                                XCTAssertLessThanOrEqual(bounds.width, recorder.intrinsicContentSize.width + 12, "Shortcut button stretches: " + label)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @MainActor
+    func testSharedSettingsRowWrapsAtNarrowWidthAndPreservesActionControl() throws {
+        let title = "An intentionally long preference title with words that should be able to wrap"
+        let subtitle = String(repeating: "This long explanation describes the feature without resizing the window. ", count: 5)
+        let action = NSButton(title: "Manage…", target: nil, action: nil)
+        let row = SettingsUI.makeRow(title: title, subtitle: subtitle, control: action)
+        let host = NSView(frame: NSRect(x: 0, y: 0, width: 340, height: 400))
+        row.translatesAutoresizingMaskIntoConstraints = false
+        host.addSubview(row)
+        NSLayoutConstraint.activate([
+            row.topAnchor.constraint(equalTo: host.topAnchor),
+            row.leadingAnchor.constraint(equalTo: host.leadingAnchor),
+            row.trailingAnchor.constraint(equalTo: host.trailingAnchor)
+        ])
+        func measure(_ width: CGFloat) throws -> (CGFloat, CGFloat, CGFloat) {
+            host.setFrameSize(NSSize(width: width, height: 400))
+            host.layoutSubtreeIfNeeded()
+            let labels = visibleControls(in: row).compactMap { $0 as? NSTextField }
+            let detail = try XCTUnwrap(labels.first { $0.stringValue == subtitle })
+            let body = detail.convert(detail.bounds, to: row)
+            let control = action.convert(action.bounds, to: row)
+            XCTAssertLessThanOrEqual(body.maxX, control.minX, "Text must not overlap action")
+            XCTAssertEqual(control.maxX, width, accuracy: 1)
+            XCTAssertGreaterThanOrEqual(control.width, action.intrinsicContentSize.width - 1)
+            XCTAssertGreaterThan(detail.bounds.height, 0)
+            print("WRAP \(width) label=\(detail.frame.size), row=\(row.frame.size), control=\(control)")
+            return (detail.bounds.height, row.bounds.height, control.width)
+        }
+        let narrow = try measure(340), wide = try measure(760)
+        XCTAssertGreaterThan(narrow.0, wide.0)
+        XCTAssertGreaterThan(narrow.1, wide.1)
+        XCTAssertEqual(narrow.2, wide.2, accuracy: 1)
+        let again = try measure(340)
+        XCTAssertEqual(again.0, narrow.0, accuracy: 1)
+        let detail = try XCTUnwrap(visibleControls(in: row).compactMap { $0 as? NSTextField }.first { $0.stringValue == subtitle })
+        detail.stringValue = subtitle + subtitle
+        host.layoutSubtreeIfNeeded()
+        XCTAssertGreaterThan(detail.bounds.height, narrow.0, "Dynamic status text must increase height, not width")
+        XCTAssertEqual(row.bounds.width, 340, accuracy: 1)
+        XCTAssertEqual(action.bounds.width, narrow.2, accuracy: 1)
+    }
+    @MainActor
+    func testGroupedSettingsActionsRemainCompactDuringResize() {
+        let recorder = ClipboardShortcutRecorderButton()
+        let reset = NSButton(title: "Reset", target: nil, action: nil)
+        let controls = NSStackView(views: [recorder, reset])
+        controls.spacing = 8
+        controls.alignment = .centerY
+        let row = SettingsUI.makeRow(title: "Global shortcut", subtitle: "Click to record.", control: controls)
+        let host = NSView(frame: NSRect(x: 0, y: 0, width: 400, height: 200))
+        row.translatesAutoresizingMaskIntoConstraints = false
+        host.addSubview(row)
+        NSLayoutConstraint.activate([
+            row.topAnchor.constraint(equalTo: host.topAnchor),
+            row.leadingAnchor.constraint(equalTo: host.leadingAnchor),
+            row.trailingAnchor.constraint(equalTo: host.trailingAnchor)
+        ])
+        host.layoutSubtreeIfNeeded()
+        let compact = controls.bounds.width
+        host.setFrameSize(NSSize(width: 900, height: 200))
+        host.layoutSubtreeIfNeeded()
+        XCTAssertEqual(controls.bounds.width, compact, accuracy: 1)
+        XCTAssertLessThanOrEqual(compact, recorder.intrinsicContentSize.width + reset.intrinsicContentSize.width + 12)
+    }
+
+    @MainActor
+    private func descendants<T: NSView>(_ type: T.Type, in view: NSView) -> [T] {
+        (view as? T).map { [$0] } ?? view.subviews.flatMap { descendants(type, in: $0) }
+    }
+
+    @MainActor
+    func testSearchJumpsToRealPreferenceRowsAndRevealsAdvancedPresence() throws {
+        _ = NSApplication.shared
+        let defaults = UserDefaults.standard
+        let domain = UserDefaults.argumentDomain
+        let original = defaults.volatileDomain(forName: domain)
+        defer {
+            defaults.removeVolatileDomain(forName: domain)
+            defaults.setVolatileDomain(original, forName: domain)
+        }
+        var options = original
+        options[AppSettingsKey.language.storageKey] = AppLanguage.zhHans.rawValue
+        options[AppSettingsKey.presenceEnabled.storageKey] = false
+        options[AppSettingsKey.dockClickExcludedApps.storageKey] = try JSONEncoder().encode(
+            [DockClickExcludedApp(name: "PrivateSyntheticNameMustNotIndex", bundleIdentifier: "invalid.test", path: "/nonexistent")]
+        )
+        defaults.removeVolatileDomain(forName: domain)
+        defaults.setVolatileDomain(options, forName: domain)
+        let controller = SettingsWindowController()
+        let nav = controller.navigation
+        let window = try XCTUnwrap(controller.window)
+        defer { window.orderOut(nil) }
+
+        let presenceScroll = try XCTUnwrap(nav.scroll(for: .presence))
+        let document = try XCTUnwrap(presenceScroll.documentView)
+        let advanced = try XCTUnwrap(descendants(SettingsDisclosureView.self, in: document).first)
+        XCTAssertFalse(advanced.isExpanded)
+
+        nav.search("node_modules")
+        try capture(nav.view, name: "zh-Hans-search-node-modules")
+        XCTAssertTrue(nav.isSearching)
+        XCTAssertEqual(nav.searchResultRoutes.first, .developer)
+        XCTAssertTrue(nav.searchResultTitles.first?.contains("开发者索引优化") == true)
+        nav.selectSearchResult(at: 0)
+        XCTAssertEqual(nav.selectedRoute, .developer)
+        try capture(nav.view, name: "zh-Hans-search-reveal")
+
+        XCTAssertFalse(nav.isSearching)
+
+        nav.search("RSSI")
+        XCTAssertEqual(nav.searchResultRoutes.first, .presence)
+        XCTAssertTrue(nav.searchResultTitles.first?.contains("阈值") == true)
+        nav.selectSearchResult(at: 0)
+        XCTAssertEqual(nav.selectedRoute, .presence)
+        XCTAssertTrue(advanced.isExpanded)
+        window.contentView?.layoutSubtreeIfNeeded()
+        let threshold = try XCTUnwrap(descendants(SettingsPreferenceRow.self, in: document).first { $0.searchTitle.contains("靠近阈值") })
+        XCTAssertTrue(threshold.isDescendant(of: document))
+        let targetRect = threshold.convert(threshold.bounds, to: document)
+        XCTAssertTrue(presenceScroll.documentVisibleRect.intersects(targetRect), "search should actually scroll to the preference")
+
+        nav.search("Dock hover")
+        XCTAssertEqual(nav.searchResultRoutes.first, .dock)
+        XCTAssertEqual(nav.searchResultTitles.first, "悬停窗口速览")
+        nav.selectSearchResult(at: 0)
+        XCTAssertEqual(nav.selectedRoute, .dock)
+        nav.search("PrivateSyntheticNameMustNotIndex")
+        XCTAssertTrue(nav.searchResultTitles.isEmpty, "never index dynamic user app/device names")
+        nav.search("")
+        XCTAssertEqual(nav.selectedRoute, .dock)
+        XCTAssertFalse(nav.isSearching)
+        nav.search("蓝牙")
+        XCTAssertTrue(nav.searchResultRoutes.contains(.presence))
+        XCTAssertTrue(nav.control(NSSearchField(), textView: NSTextView(), doCommandBy: #selector(NSResponder.insertNewline(_:))))
+        XCTAssertFalse(nav.isSearching)
+        XCTAssertEqual(nav.selectedRoute, .permissions, "exact Bluetooth permission title should rank first")
+        nav.search("蓝牙")
+        let presenceIndex = try XCTUnwrap(nav.searchResultRoutes.firstIndex(of: .presence))
+        nav.selectSearchResult(at: presenceIndex)
+        XCTAssertEqual(nav.selectedRoute, .presence)
+
+        // Search also expands the single canonical window-shortcut group.
+        let dockDoc = try XCTUnwrap(nav.scroll(for: .dock)?.documentView)
+        let dockAdvanced = try XCTUnwrap(descendants(SettingsDisclosureView.self, in: dockDoc).first)
+        XCTAssertFalse(dockAdvanced.isExpanded)
+        let snapAction = try XCTUnwrap(WindowSnapAction.allCases.first)
+        nav.search(snapAction.title)
+        let exactWindow = try XCTUnwrap(nav.searchResultRoutes.firstIndex(of: .dock))
+        nav.selectSearchResult(at: exactWindow)
+        XCTAssertTrue(dockAdvanced.isExpanded)
+        XCTAssertEqual(nav.selectedRoute, .dock)
+        let dockScroll = try XCTUnwrap(nav.scroll(for: .dock))
+        window.contentView?.layoutSubtreeIfNeeded()
+        let snapRow = try XCTUnwrap(descendants(SettingsPreferenceRow.self, in: dockDoc).first { $0.searchTitle == snapAction.title })
+        XCTAssertTrue(dockScroll.documentVisibleRect.intersects(snapRow.convert(snapRow.bounds, to: dockDoc)))
+        for control in visibleControls(in: dockDoc) {
+            let rect = control.convert(control.bounds, to: dockDoc)
+            XCTAssertGreaterThanOrEqual(rect.minX, -1)
+            XCTAssertLessThanOrEqual(rect.maxX, dockDoc.bounds.width + 1)
+        }
+
+        // Repeated navigation must not change the configuration or activate
+        // presence discovery just because it was searched.
+        XCTAssertFalse(AppSettings.shared.presenceEnabled)
+        for route in [SettingsRoute.clipboard, .shortcuts, .inputSource, .about, .general] {
+            nav.selectPage(route, animated: false)
+            XCTAssertEqual(nav.selectedRoute, route)
+        }
+    }
+
+    func testSearchRankingMatchesAcrossTermsAndRejectsUnrelatedText() {
+        let row = SettingsSearchText(title: "Hover Window List", detail: "Choose Dock windows", aliases: "Dock hover 悬停 速览")
+        XCTAssertEqual(row.score(for: "hover window list"), 100)
+        XCTAssertEqual(row.score(for: "HOVER"), 85)
+        XCTAssertNotNil(row.score(for: "dock hover"))
+        XCTAssertNotNil(row.score(for: "悬停"))
+        XCTAssertNil(row.score(for: "dock unknown"))
+        XCTAssertNil(row.score(for: " "))
+    }
+
+    @MainActor
+    private func capture(_ view: NSView, name: String) throws {
+        guard let path = ProcessInfo.processInfo.environment["FINDERX_SETTINGS_CAPTURE_DIR"] else { return }
+        view.layoutSubtreeIfNeeded()
+        guard let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return }
+        view.cacheDisplay(in: view.bounds, to: rep)
+        let dir = URL(fileURLWithPath: path, isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        if let png = rep.representation(using: .png, properties: [:]) {
+            try png.write(to: dir.appendingPathComponent(name + ".png"))
+        }
+    }
+
+    @MainActor
+    func testEnglishSearchAndDarkAppearanceLayout() throws {
+        _ = NSApplication.shared
+        let defaults = UserDefaults.standard
+        let domain = UserDefaults.argumentDomain
+        let old = defaults.volatileDomain(forName: domain)
+        defer {
+            defaults.removeVolatileDomain(forName: domain)
+            defaults.setVolatileDomain(old, forName: domain)
+        }
+        var overrides = old
+        overrides[AppSettingsKey.language.storageKey] = AppLanguage.en.rawValue
+        overrides[AppSettingsKey.presenceEnabled.storageKey] = false
+        overrides[AppSettingsKey.dockClickExcludedApps.storageKey] = try JSONEncoder().encode([DockClickExcludedApp]())
+        defaults.removeVolatileDomain(forName: domain)
+        defaults.setVolatileDomain(overrides, forName: domain)
+        let controller = SettingsWindowController()
+        let window = try XCTUnwrap(controller.window)
+        defer { window.orderOut(nil) }
+        let nav = controller.navigation
+        window.appearance = NSAppearance(named: .darkAqua)
+        nav.selectPage(.appearance, animated: false)
+        try capture(nav.view, name: "en-dark-appearance")
+        nav.selectPage(.dock, animated: false)
+        try capture(nav.view, name: "en-dark-dock")
+        nav.search("compression level")
+        XCTAssertTrue(nav.searchResultRoutes.contains(.archive))
+        XCTAssertEqual(nav.searchResultTitles.first, "Compression Level")
+        nav.search("hover window list")
+        XCTAssertEqual(nav.searchResultTitles.first, "Hover Window List")
+        XCTAssertEqual(nav.searchResultRoutes.first, .dock)
+        try capture(nav.view, name: "en-dark-search")
+        nav.selectSearchResult(at: 0)
+        XCTAssertEqual(nav.selectedRoute, .dock)
+        XCTAssertEqual(window.frame.width, SettingsNavigationController.initialSize.width, accuracy: 1)
+        XCTAssertEqual(window.appearance?.name, .darkAqua)
+    }
+
+}

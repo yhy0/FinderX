@@ -1,0 +1,638 @@
+import AppKit
+
+// The route is independent of its position in the sidebar. Menu and panel
+// shortcuts therefore remain valid when categories are added or reordered.
+enum SettingsMaintenanceDestination { case cleanup, performance }
+
+enum SettingsRoute: String, CaseIterable {
+    case general, appearance, files, archive, finderIntegration
+    case search, clipboard, shelf, shortcuts
+    case dock, hud, inputSource, presence
+    case cleanup, developer, performance
+    case permissions, advanced, about
+
+    var title: String {
+        switch self {
+        case .general: return L("通用", "General")
+        case .appearance: return L("外观", "Appearance")
+        case .files: return L("文件浏览", "File Browsing")
+        case .archive: return L("压缩与解压", "Archives")
+        case .finderIntegration: return L("访达集成", "Finder Integration")
+        case .search: return L("搜索与命令", "Search & Commands")
+        case .clipboard: return L("剪贴板", "Clipboard")
+        case .shelf: return L("文件暂存架", "File Shelf")
+        case .shortcuts: return L("快捷键与启动", "Shortcuts & Launch")
+        case .dock: return L("Dock 与窗口", "Dock & Windows")
+        case .hud: return L("灵动岛", "Dynamic Island")
+        case .inputSource: return L("输入法", "Input Source")
+        case .presence: return L("设备感知", "Device Presence")
+        case .cleanup: return L("空间清理", "Storage Cleanup")
+        case .developer: return L("开发者索引优化", "Developer Index Guard")
+        case .performance: return L("性能与风扇", "Performance & Fans")
+        case .permissions: return L("权限与隐私", "Permissions & Privacy")
+        case .advanced: return L("高级调试", "Advanced & Debug")
+        case .about: return L("关于 Finder X", "About Finder X")
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .general: return "gearshape"
+        case .appearance: return "paintbrush"
+        case .files: return "folder"
+        case .archive: return "doc.zipper"
+        case .finderIntegration: return "macwindow"
+        case .search: return "magnifyingglass"
+        case .clipboard: return "doc.on.clipboard"
+        case .shelf: return "tray"
+        case .shortcuts: return "keyboard"
+        case .dock: return "rectangle.split.2x1"
+        case .hud: return "capsule"
+        case .inputSource: return "character.textbox"
+        case .presence: return "wave.3.right"
+        case .cleanup: return "internaldrive"
+        case .developer: return "hammer"
+        case .performance: return "gauge"
+        case .permissions: return "lock.shield"
+        case .advanced: return "terminal"
+        case .about: return "info.circle"
+        }
+    }
+
+    static var groups: [(String, [SettingsRoute])] {
+        [
+            (L("基础", "Basics"), [.general, .appearance]),
+            (L("文件管理", "Files"), [.files, .archive, .finderIntegration]),
+            (L("效率工具", "Productivity"), [.search, .clipboard, .shelf, .shortcuts]),
+            (L("系统增强", "System Enhancements"), [.dock, .hud, .inputSource, .presence]),
+            (L("系统维护", "Maintenance"), [.cleanup, .developer, .performance]),
+            (L("其他", "Other"), [.permissions, .advanced, .about])
+        ]
+    }
+
+    var group: String { Self.groups.first { $0.1.contains(self) }?.0 ?? "" }
+
+    var aliases: String {
+        switch self {
+        case .general: return "通用 自启动 login startup 菜单栏 language 语言"
+        case .appearance: return "外观 appearance theme dark light glass 液态玻璃 主题 字体 font"
+        case .files: return "file browsing 文件 列表 缩略图 文件夹"
+        case .archive: return "archive zip unzip tar 7z rar 压缩 解压 密码本"
+        case .finderIntegration: return "原生访达 Finder 文件选择器 右键 默认应用"
+        case .search: return "搜索 聚焦 Spotlight Search command palette 命令面板"
+        case .clipboard: return "clipboard 剪贴板 粘贴 历史"
+        case .shelf: return "shelf 暂存架 水滴 液滴 截图 拖拽"
+        case .shortcuts: return "keyboard hotkey shortcuts 快捷键 终端 编辑器"
+        case .dock: return "dock 窗口 分屏 悬停 速览 genie minimize"
+        case .hud: return "hud dynamic island 灵动岛 音量 亮度 媒体"
+        case .inputSource: return "输入法 input source keyboard IME"
+        case .presence: return "蓝牙 Bluetooth BLE iPhone Apple Watch RSSI 临场 锁屏 唤醒"
+        case .cleanup: return "cleanup storage 空间 清理 旧下载 构建"
+        case .developer: return "developer index Spotlight 索引 node_modules .git .claude .codex Go pip pnpm Docker cache 缓存"
+        case .performance: return "CPU memory RAM fan 风扇 性能 温度 内存"
+        case .permissions: return "privacy permissions 安全 权限 辅助功能 全磁盘访问 蓝牙"
+        case .advanced: return "advanced debug log 日志 调试"
+        case .about: return "about 更新 版本 update version"
+        }
+    }
+}
+
+struct SettingsSearchText {
+    let title: String
+    let detail: String
+    let aliases: String
+
+    private static func normalize(_ value: String) -> String {
+        value.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: .current)
+    }
+
+    func score(for query: String) -> Int? {
+        let q = Self.normalize(query).trimmingCharacters(in: .whitespacesAndNewlines)
+        let terms = q.split(whereSeparator: \.isWhitespace).map(String.init)
+        guard !terms.isEmpty else { return nil }
+        let t = Self.normalize(title), d = Self.normalize(detail), a = Self.normalize(aliases)
+        guard terms.allSatisfy({ t.contains($0) || a.contains($0) || d.contains($0) }) else { return nil }
+        if t == q { return 100 }
+        if t.hasPrefix(q) { return 85 }
+        if t.contains(q) { return 75 }
+        if terms.allSatisfy({ t.contains($0) }) { return 65 }
+        if terms.allSatisfy({ a.contains($0) }) { return 50 }
+        return 30
+    }
+}
+
+@MainActor
+private final class SettingsSearchHighlight: NSView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+@MainActor
+private final class SettingsSidebarRowView: NSTableRowView {
+    // Source-list automatic appearance varies when drawing offscreen or the
+    // window is inactive. Use a restrained accent fill that keeps label text
+    // legible in both states and both system appearances.
+    override var interiorBackgroundStyle: NSView.BackgroundStyle { .normal }
+    override func drawSelection(in dirtyRect: NSRect) {
+        guard isSelected else { return }
+        let rect = bounds.insetBy(dx: 3, dy: 1)
+        NSColor.controlAccentColor.withAlphaComponent(isEmphasized ? 0.18 : 0.12).setFill()
+        NSBezierPath(roundedRect: rect, xRadius: 7, yRadius: 7).fill()
+        NSColor.controlAccentColor.withAlphaComponent(0.9).setFill()
+        NSBezierPath(roundedRect: NSRect(x: rect.minX + 2, y: rect.minY + 4, width: 2.5, height: max(0, rect.height - 8)), xRadius: 1.25, yRadius: 1.25).fill()
+    }
+}
+
+@MainActor
+final class SettingsNavigationController: NSViewController, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate {
+    static let sidebarWidth: CGFloat = 198
+    static let initialSize = NSSize(width: 858, height: 660)
+    static let minimumSize = NSSize(width: 758, height: 500)
+
+    private struct Page {
+        let scroll: NSScrollView
+        let stack: NSStackView
+    }
+    private struct SidebarItem {
+        let title: String
+        let route: SettingsRoute?
+    }
+    private struct SearchEntry {
+        let route: SettingsRoute
+        let text: SettingsSearchText
+        let target: NSView?
+        let section: String?
+        var disclosure: SettingsDisclosureView? = nil
+    }
+
+    private let backdrop = GlassSurfaceView()
+    private let sidebar = GlassSurfaceView(role: .sidebar)
+    private let sidebarTable = NSTableView()
+    private let searchField = NSSearchField()
+    private let resultsTable = NSTableView()
+    private let resultsScroll = NSScrollView()
+    private let emptyLabel = NSTextField(wrappingLabelWithString: "")
+    private let body = NSView()
+    private let titleLabel = NSTextField(labelWithString: "")
+    private let groupLabel = NSTextField(labelWithString: "")
+    private var pages: [SettingsRoute: Page] = [:]
+    private var rows: [SidebarItem] = []
+    private var entries: [SearchEntry] = []
+    private var explicitEntries: [SearchEntry] = []
+    private var results: [SearchEntry] = []
+    private var presented: NSView?
+    private var presentedConstraints: [NSLayoutConstraint] = []
+    private var highlight: NSView?
+    private var changingSelection = false
+    private(set) var selectedRoute: SettingsRoute = .general
+    private(set) var isSearching = false
+    var onRouteVisibility: ((SettingsRoute, Bool) -> Void)?
+    var searchResultTitles: [String] { results.map { $0.text.title } }
+    var searchResultRoutes: [SettingsRoute] { results.map(\.route) }
+
+    override func loadView() {
+        view = backdrop
+        let content = backdrop.contentContainer
+        [sidebar, body, groupLabel, titleLabel].forEach {
+            $0.translatesAutoresizingMaskIntoConstraints = false
+            content.addSubview($0)
+        }
+        groupLabel.font = .systemFont(ofSize: 11, weight: .medium)
+        groupLabel.textColor = .secondaryLabelColor
+        titleLabel.font = .systemFont(ofSize: 24, weight: .semibold)
+        SettingsUI.configureTruncatingLabel(titleLabel)
+        NSLayoutConstraint.activate([
+            sidebar.topAnchor.constraint(equalTo: backdrop.safeAreaLayoutGuide.topAnchor),
+            sidebar.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            sidebar.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+            sidebar.widthAnchor.constraint(equalToConstant: Self.sidebarWidth),
+            groupLabel.topAnchor.constraint(equalTo: backdrop.safeAreaLayoutGuide.topAnchor, constant: 18),
+            groupLabel.leadingAnchor.constraint(equalTo: sidebar.trailingAnchor, constant: 24),
+            groupLabel.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -24),
+            titleLabel.topAnchor.constraint(equalTo: groupLabel.bottomAnchor, constant: 4),
+            titleLabel.leadingAnchor.constraint(equalTo: groupLabel.leadingAnchor),
+            titleLabel.trailingAnchor.constraint(equalTo: groupLabel.trailingAnchor),
+            body.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 10),
+            body.leadingAnchor.constraint(equalTo: sidebar.trailingAnchor),
+            body.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            body.bottomAnchor.constraint(equalTo: content.bottomAnchor)
+        ])
+        setupSidebar()
+        setupResults()
+    }
+
+    private func configureTable(_ table: NSTableView, name: String, style: NSTableView.Style) {
+        table.style = style
+        table.headerView = nil
+        table.backgroundColor = .clear
+        table.intercellSpacing = NSSize(width: 0, height: 1)
+        table.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
+        table.allowsMultipleSelection = false
+        table.allowsEmptySelection = true
+        table.usesAlternatingRowBackgroundColors = false
+        table.setAccessibilityLabel(name)
+        let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("content"))
+        column.minWidth = 0
+        column.resizingMask = .autoresizingMask
+        table.addTableColumn(column)
+        table.dataSource = self
+        table.delegate = self
+    }
+
+    private func configureScroll(_ scroll: NSScrollView) {
+        scroll.hasVerticalScroller = true
+        scroll.hasHorizontalScroller = false
+        scroll.horizontalScrollElasticity = .none
+        scroll.autohidesScrollers = true
+        scroll.drawsBackground = false
+        scroll.borderType = .noBorder
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+    }
+
+    private func setupSidebar() {
+        rows = SettingsRoute.groups.flatMap { group, routes in
+            [SidebarItem(title: group, route: nil)] + routes.map { SidebarItem(title: $0.title, route: $0) }
+        }
+        searchField.placeholderString = L("搜索设置", "Search Settings")
+        searchField.setAccessibilityLabel(L("搜索所有设置", "Search all settings"))
+        searchField.sendsSearchStringImmediately = true
+        searchField.delegate = self
+        searchField.target = self
+        searchField.action = #selector(searchFieldAction)
+        searchField.translatesAutoresizingMaskIntoConstraints = false
+        let scroll = NSScrollView()
+        configureScroll(scroll)
+        configureTable(sidebarTable, name: L("设置分类", "Settings categories"), style: .plain)
+        scroll.documentView = sidebarTable
+        let container = sidebar.contentContainer
+        container.addSubview(searchField)
+        container.addSubview(scroll)
+        NSLayoutConstraint.activate([
+            searchField.topAnchor.constraint(equalTo: container.topAnchor, constant: 14),
+            searchField.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 12),
+            searchField.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -12),
+            scroll.topAnchor.constraint(equalTo: searchField.bottomAnchor, constant: 9),
+            scroll.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 6),
+            scroll.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -6),
+            scroll.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -8)
+        ])
+    }
+
+    private func setupResults() {
+        configureScroll(resultsScroll)
+        configureTable(resultsTable, name: L("设置搜索结果", "Settings search results"), style: .fullWidth)
+        resultsTable.target = self
+        resultsTable.action = #selector(openClickedResult)
+        resultsScroll.documentView = resultsTable
+        emptyLabel.font = .systemFont(ofSize: 13)
+        emptyLabel.textColor = .secondaryLabelColor
+        emptyLabel.alignment = .center
+        SettingsUI.configureWrappingLabel(emptyLabel)
+    }
+
+    // All panels share one width-constrained document layout, rather than a
+    // separate glass window and intrinsic size for each page.
+    func addPage(_ route: SettingsRoute) -> NSStackView {
+        let scroll = NSScrollView()
+        configureScroll(scroll)
+        // A persistent native gutter in legacy-scroller mode prevents the clip
+        // width from changing midway through document Auto Layout. Overlay
+        // scrollers still follow the platform's visibility behavior.
+        scroll.autohidesScrollers = false
+        let document = FlippedDocumentView()
+        document.translatesAutoresizingMaskIntoConstraints = false
+        scroll.documentView = document
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 12
+        stack.edgeInsets = NSEdgeInsets(top: 10, left: 22, bottom: 22, right: 22)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        document.addSubview(stack)
+        NSLayoutConstraint.activate([
+            document.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor),
+            stack.topAnchor.constraint(equalTo: document.topAnchor),
+            stack.bottomAnchor.constraint(equalTo: document.bottomAnchor),
+            stack.leadingAnchor.constraint(equalTo: document.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: document.trailingAnchor)
+        ])
+        pages[route] = Page(scroll: scroll, stack: stack)
+        return stack
+    }
+
+    func scroll(for route: SettingsRoute) -> NSScrollView? { pages[route]?.scroll }
+
+    func registerSearchAnchor(_ route: SettingsRoute, title: String, detail: String = "", aliases: String = "", target: NSView) {
+        explicitEntries.append(SearchEntry(route: route, text: .init(title: title, detail: detail, aliases: aliases), target: target, section: nil))
+    }
+
+    func finishSetup() {
+        _ = view
+        buildSearchIndex()
+        selectPage(.general, animated: false)
+    }
+
+    private func mount(_ next: NSView, animated: Bool) {
+        guard presented !== next else { return }
+        highlight?.removeFromSuperview(); highlight = nil
+        NSLayoutConstraint.deactivate(presentedConstraints)
+        presented?.removeFromSuperview()
+        next.alphaValue = 1
+        next.translatesAutoresizingMaskIntoConstraints = false
+        body.addSubview(next)
+        presentedConstraints = [
+            next.topAnchor.constraint(equalTo: body.topAnchor),
+            next.bottomAnchor.constraint(equalTo: body.bottomAnchor),
+            next.leadingAnchor.constraint(equalTo: body.leadingAnchor),
+            next.trailingAnchor.constraint(equalTo: body.trailingAnchor)
+        ]
+        NSLayoutConstraint.activate(presentedConstraints)
+        presented = next
+        if animated, view.window?.isVisible == true,
+           !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            next.alphaValue = 0.82
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.14
+                next.animator().alphaValue = 1
+            }
+        }
+    }
+
+    func selectPage(_ route: SettingsRoute, animated: Bool = true, target: NSView? = nil) {
+        guard let page = pages[route] else { return }
+        if presented !== page.scroll && !isSearching {
+            cancelShortcutRecording()
+            onRouteVisibility?(selectedRoute, false)
+        }
+        if presented !== page.scroll || isSearching { view.window?.makeFirstResponder(nil) }
+        searchField.stringValue = ""
+        isSearching = false
+        selectedRoute = route
+        groupLabel.stringValue = route.group
+        titleLabel.stringValue = route.title
+        if let index = rows.firstIndex(where: { $0.route == route }) {
+            changingSelection = true
+            sidebarTable.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
+            sidebarTable.scrollRowToVisible(index)
+            changingSelection = false
+        }
+        let needsActivation = presented !== page.scroll
+        mount(page.scroll, animated: animated)
+        if needsActivation { onRouteVisibility?(route, true) }
+        if let target { reveal(target, in: page) }
+    }
+
+    func focusSearch() { view.window?.makeFirstResponder(searchField); searchField.selectText(nil) }
+
+    func cancelShortcutRecording() {
+        func cancel(_ node: NSView) {
+            if let recorder = node as? ClipboardShortcutRecorderButton { recorder.cancelRecording() }
+            else { node.subviews.forEach(cancel) }
+        }
+        if let presented { cancel(presented) }
+    }
+    func deactivateCurrentPage() {
+        cancelShortcutRecording()
+        if !isSearching { onRouteVisibility?(selectedRoute, false) }
+    }
+    func activateCurrentPage() { if !isSearching { onRouteVisibility?(selectedRoute, true) } }
+
+    private func reveal(_ target: NSView, in page: Page) {
+        view.layoutSubtreeIfNeeded()
+        guard let doc = page.scroll.documentView, target.isDescendant(of: doc) else { return }
+        let rect = target.convert(target.bounds, to: doc)
+        doc.scrollToVisible(rect.insetBy(dx: -5, dy: -20))
+        highlight?.removeFromSuperview()
+        let outline = SettingsSearchHighlight(frame: rect.insetBy(dx: -5, dy: -4))
+        outline.wantsLayer = true
+        outline.layer?.cornerRadius = 8
+        outline.layer?.borderWidth = 1.5
+        outline.layer?.borderColor = NSColor.controlAccentColor.cgColor
+        doc.addSubview(outline, positioned: .above, relativeTo: nil)
+        highlight = outline
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.3) { [weak self, weak outline] in
+            outline?.removeFromSuperview()
+            if self?.highlight === outline { self?.highlight = nil }
+        }
+    }
+
+    private func buildSearchIndex() {
+        entries = explicitEntries
+        for route in SettingsRoute.allCases {
+            guard let page = pages[route] else { continue }
+            var section: String?
+            func visit(_ node: NSView, disclosure: SettingsDisclosureView? = nil) {
+                if let detail = node as? SettingsDisclosureView {
+                    entries.append(SearchEntry(route: route, text: .init(title: detail.heading, detail: "", aliases: ""), target: detail, section: section, disclosure: detail))
+                    visit(detail.content, disclosure: detail)
+                    return
+                }
+                if let header = node as? SettingsSectionLabel {
+                    section = header.stringValue
+                    entries.append(SearchEntry(route: route, text: .init(title: header.stringValue, detail: "", aliases: ""), target: header, section: nil, disclosure: disclosure))
+                } else if let row = node as? SettingsPreferenceRow {
+                    entries.append(SearchEntry(route: route, text: .init(title: row.searchTitle, detail: row.searchDetail, aliases: row.searchAliases), target: row, section: section, disclosure: disclosure))
+                    return // no dynamic status, app names, device IDs, or paths
+                } else if let about = node as? AboutSettingsView {
+                    func visitAbout(_ view: NSView) {
+                        if let button = view as? NSButton, !button.title.isEmpty, !button.isHidden {
+                            entries.append(SearchEntry(route: route, text: .init(title: button.title, detail: "", aliases: ""), target: button, section: nil))
+                        } else if !(view is NSScrollView) {
+                            for child in view.subviews { visitAbout(child) }
+                        }
+                    }
+                    visitAbout(about)
+                    return
+                } else if node is ArchiveOptionsView {
+                    // Checkboxes/pickers in the original archive controls are
+                    // not made with SettingsUI; expose their static labels.
+                    for child in node.subviews {
+                        if let checkbox = child as? NSButton {
+                            entries.append(SearchEntry(route: route, text: .init(title: checkbox.title, detail: "", aliases: ""), target: checkbox, section: section))
+                        } else {
+                            for label in child.subviews.compactMap({ $0 as? NSTextField }) {
+                                entries.append(SearchEntry(route: route, text: .init(title: label.stringValue, detail: "", aliases: ""), target: child, section: section))
+                            }
+                        }
+                    }
+                    return
+                }
+                for child in node.subviews { visit(child, disclosure: disclosure) }
+            }
+            visit(page.stack)
+            entries.append(SearchEntry(route: route, text: .init(title: route.title, detail: route.group, aliases: route.aliases), target: nil, section: nil))
+        }
+    }
+
+    func search(_ query: String) {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        if searchField.stringValue != query { searchField.stringValue = query }
+        if trimmed.isEmpty {
+            if isSearching { selectPage(selectedRoute, animated: false) }
+            return
+        }
+        if !isSearching {
+            cancelShortcutRecording()
+            onRouteVisibility?(selectedRoute, false)
+            changingSelection = true
+            sidebarTable.deselectAll(nil)
+            changingSelection = false
+        }
+        isSearching = true
+        let matches = entries.enumerated().compactMap { index, entry -> (Int, Int, SearchEntry)? in
+            guard let score = entry.text.score(for: trimmed) else { return nil }
+            return (score, index, entry)
+        }
+        let specificRoutes = Set(matches.filter { $0.2.target != nil }.map { $0.2.route })
+        results = matches.filter { score, _, entry in
+            // Keep exact category matches, but prefer concrete preference
+            // results over duplicate broad aliases (e.g. node_modules).
+            entry.target != nil || score >= 75 || !specificRoutes.contains(entry.route)
+        }.sorted { a, b in a.0 == b.0 ? a.1 < b.1 : a.0 > b.0 }.map { $0.2 }
+        groupLabel.stringValue = L("所有设置 · \(results.count) 项匹配", "All Settings · \(results.count) matches")
+        titleLabel.stringValue = L("搜索结果", "Search Results")
+        resultsTable.reloadData()
+        resultsTable.deselectAll(nil)
+        emptyLabel.stringValue = L("没有找到匹配的设置。试试功能名称或更短的关键词。", "No matching settings. Try a feature name or a shorter keyword.")
+        if results.isEmpty {
+            let host = NSView()
+            emptyLabel.removeFromSuperview()
+            emptyLabel.translatesAutoresizingMaskIntoConstraints = false
+            host.addSubview(emptyLabel)
+            NSLayoutConstraint.activate([
+                emptyLabel.centerXAnchor.constraint(equalTo: host.centerXAnchor),
+                emptyLabel.centerYAnchor.constraint(equalTo: host.centerYAnchor),
+                emptyLabel.leadingAnchor.constraint(equalTo: host.leadingAnchor, constant: 24),
+                emptyLabel.trailingAnchor.constraint(equalTo: host.trailingAnchor, constant: -24)
+            ])
+            mount(host, animated: false)
+        } else {
+            mount(resultsScroll, animated: false)
+            resultsTable.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+            resultsTable.scrollRowToVisible(0)
+        }
+    }
+
+    func selectSearchResult(at index: Int) {
+        guard isSearching, results.indices.contains(index) else { return }
+        let entry = results[index]
+        entry.disclosure?.setExpanded(true)
+        selectPage(entry.route, target: entry.target)
+    }
+
+    @objc private func openClickedResult() {
+        let index = resultsTable.clickedRow
+        if index >= 0 { selectSearchResult(at: index) }
+    }
+
+    @objc private func searchFieldAction() {
+        if searchField.stringValue.isEmpty { search("") }
+    }
+
+    func controlTextDidChange(_ obj: Notification) {
+        guard obj.object as? NSSearchField === searchField else { return }
+        search(searchField.stringValue)
+    }
+
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        if commandSelector == #selector(NSResponder.insertNewline(_:)), isSearching, !results.isEmpty {
+            selectSearchResult(at: max(0, resultsTable.selectedRow))
+            return true
+        }
+        if commandSelector == #selector(NSResponder.cancelOperation(_:)), isSearching {
+            search(""); focusSearch(); return true
+        }
+        if isSearching, !results.isEmpty,
+           commandSelector == #selector(NSResponder.moveDown(_:)) || commandSelector == #selector(NSResponder.moveUp(_:)) {
+            let delta = commandSelector == #selector(NSResponder.moveDown(_:)) ? 1 : -1
+            let index = min(results.count - 1, max(0, resultsTable.selectedRow + delta))
+            resultsTable.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
+            resultsTable.scrollRowToVisible(index)
+            return true
+        }
+        return false
+    }
+
+    func numberOfRows(in tableView: NSTableView) -> Int { tableView === sidebarTable ? rows.count : results.count }
+    func tableView(_ tableView: NSTableView, isGroupRow row: Int) -> Bool {
+        tableView === sidebarTable && rows.indices.contains(row) && rows[row].route == nil
+    }
+    func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool {
+        tableView !== sidebarTable || (rows.indices.contains(row) && rows[row].route != nil)
+    }
+    func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
+        tableView === sidebarTable ? (rows[row].route == nil ? 17 : 23) : 50
+    }
+
+    func tableViewSelectionDidChange(_ notification: Notification) {
+        guard !changingSelection, notification.object as? NSTableView === sidebarTable,
+              rows.indices.contains(sidebarTable.selectedRow),
+              let route = rows[sidebarTable.selectedRow].route else { return }
+        selectPage(route)
+    }
+
+    func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
+        SettingsSidebarRowView()
+    }
+
+    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+        let cell = NSTableCellView()
+        let title = NSTextField(labelWithString: "")
+        title.translatesAutoresizingMaskIntoConstraints = false
+        SettingsUI.configureTruncatingLabel(title)
+        cell.addSubview(title)
+        cell.textField = title
+        if tableView === sidebarTable {
+            let item = rows[row]
+            title.stringValue = item.title
+            title.toolTip = item.title
+            title.font = .systemFont(ofSize: item.route == nil ? 11 : 13, weight: item.route == nil ? .semibold : .medium)
+            if let route = item.route {
+                let icon = NSImageView(image: NSImage(systemSymbolName: route.symbol, accessibilityDescription: nil) ?? NSImage())
+                icon.translatesAutoresizingMaskIntoConstraints = false
+                icon.contentTintColor = .secondaryLabelColor
+                cell.addSubview(icon)
+                cell.imageView = icon
+                NSLayoutConstraint.activate([
+                    icon.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 6),
+                    icon.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
+                    icon.widthAnchor.constraint(equalToConstant: 16), icon.heightAnchor.constraint(equalToConstant: 16),
+                    title.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 8)
+                ])
+            } else {
+                title.textColor = .secondaryLabelColor
+                title.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 6).isActive = true
+            }
+            NSLayoutConstraint.activate([
+                title.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
+                title.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -6)
+            ])
+        } else {
+            let entry = results[row]
+            title.stringValue = entry.text.title
+            title.font = .systemFont(ofSize: 13, weight: .medium)
+            title.toolTip = entry.text.title
+            let subtitle = NSTextField(labelWithString: [entry.route.group, entry.route.title, entry.section].compactMap { $0 }.joined(separator: " › "))
+            subtitle.font = .systemFont(ofSize: 11)
+            subtitle.textColor = .secondaryLabelColor
+            SettingsUI.configureTruncatingLabel(subtitle)
+            subtitle.translatesAutoresizingMaskIntoConstraints = false
+            cell.addSubview(subtitle)
+            let chevron = NSImageView(image: NSImage(systemSymbolName: "chevron.right", accessibilityDescription: nil) ?? NSImage())
+            chevron.translatesAutoresizingMaskIntoConstraints = false
+            chevron.contentTintColor = .tertiaryLabelColor
+            cell.addSubview(chevron)
+            NSLayoutConstraint.activate([
+                chevron.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -20),
+                chevron.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
+                chevron.widthAnchor.constraint(equalToConstant: 9), chevron.heightAnchor.constraint(equalToConstant: 12),
+                title.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 24),
+                title.trailingAnchor.constraint(equalTo: chevron.leadingAnchor, constant: -12),
+                title.topAnchor.constraint(equalTo: cell.topAnchor, constant: 7),
+                subtitle.leadingAnchor.constraint(equalTo: title.leadingAnchor),
+                subtitle.trailingAnchor.constraint(equalTo: title.trailingAnchor),
+                subtitle.topAnchor.constraint(equalTo: title.bottomAnchor, constant: 3)
+            ])
+        }
+        return cell
+    }
+}

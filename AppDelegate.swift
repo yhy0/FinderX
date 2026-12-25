@@ -59,6 +59,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         NotificationCenter.default.addObserver(
             self, selector: #selector(settingsDidChange(_:)), name: .appSettingsDidChange, object: nil
         )
+        for name in [DynamicIslandHUD.didBecomeIdle, TransferWindowController.didBecomeIdle] {
+            NotificationCenter.default.addObserver(self, selector: #selector(indexReminderOpportunity(_:)), name: name, object: nil)
+        }
         DistributedNotificationCenter.default().addObserver(
             self,
             selector: #selector(systemThemeDidChange),
@@ -107,6 +110,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         }
         syncClipboardRuntime()
         syncSpotlightAndWindowRuntime()
+        DeveloperIndexGuardService.shared.syncRunningState()
         GlobalInputStatsService.shared.syncRunningState()
         LLMQuotaService.shared.syncRunningState()
         SystemMonitorService.shared.activateSavedFanControlIfNeeded()
@@ -150,6 +154,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             let token = ws.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
                     self?.isSessionOrScreenInactive = true
+                    DeveloperIndexGuardService.shared.setReminderSessionActive(false)
                 }
             }
             workspaceSessionTokens.append(token)
@@ -158,6 +163,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             let token = ws.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
                     self?.isSessionOrScreenInactive = false
+                    DeveloperIndexGuardService.shared.setReminderSessionActive(true)
                 }
             }
             workspaceSessionTokens.append(token)
@@ -248,7 +254,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     private var hasActiveBackgroundCapability: Bool {
         let s = AppSettings.shared
-        return s.clipboardEnabled || s.desktopWidgetsEnabled || s.showPixelPet || s.showMenuBarIcon || s.replacesFinderContextMenu || s.fileDialogCompanionEnabled || s.dockClickMinimizeEnabled || s.appInputSourceAutoSwitchEnabled || s.presenceEnabled
+        return s.clipboardEnabled || s.desktopWidgetsEnabled || s.showPixelPet || s.showMenuBarIcon || s.replacesFinderContextMenu || s.fileDialogCompanionEnabled || s.dockClickMinimizeEnabled || s.dockHoverWindowListEnabled || s.appInputSourceAutoSwitchEnabled || s.presenceEnabled
     }
 
     private func isLaunchedAsLoginItemEvent() -> Bool {
@@ -279,6 +285,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         if note.affectsSettings(.showMenuBarIcon, .language) { updateStatusItemVisibility() }
         if note.affectsSettings(.clipboardEnabled, .clipboardHotKey) { syncClipboardRuntime() }
         if note.affectsSettingsDomain(.spotlight) { syncSpotlightAndWindowRuntime() }
+        if note.affectsSettings(.developerIndexGuardEnabled, .developerIndexGuardRoots) { DeveloperIndexGuardService.shared.syncRunningState() }
+        if note.affectsSettings(.developerIndexGuardNotificationsEnabled, .dynamicIslandHUDEnabled) {
+            DeveloperIndexGuardService.shared.refreshDiscoveryReminder()
+        }
         if note.affectsSettings(.inputStatsEnabled, .showPixelPet) { GlobalInputStatsService.shared.syncRunningState() }
         if note.affectsSettingsDomain(.quota) { LLMQuotaService.shared.syncRunningState() }
         if note.affectsSettingsDomain(.fileDialog) { FileDialogCompanionService.shared.syncRunningState() }
@@ -290,6 +300,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             appliedMenuLanguage = AppSettings.shared.language
             setupMainMenu()
         }
+    }
+
+    @objc private func indexReminderOpportunity(_ notification: Notification) {
+        DeveloperIndexGuardService.shared.flushDiscoveryReminder()
     }
 
     private func syncClipboardRuntime() {
@@ -409,6 +423,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
+        DeveloperIndexGuardService.shared.flushDiscoveryReminder()
         backgroundReclaimWork?.cancel()
         backgroundReclaimWork = nil
         PermissionManager.recordGrantedPermissionsSnapshot()
@@ -461,6 +476,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         DockClickMinimizeService.shared.stop()
         AppInputSourceService.shared.stop()
         BluetoothPresenceService.shared.stop()
+        DeveloperIndexGuardService.shared.stop()
         BatteryGuardService.shared.stop()
         AppUpdater.shared.shutdown()
         let ws = NSWorkspace.shared.notificationCenter
@@ -478,6 +494,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         !AppSettings.shared.replacesFinderContextMenu
             && !AppSettings.shared.fileDialogCompanionEnabled
             && !AppSettings.shared.dockClickMinimizeEnabled
+            && !AppSettings.shared.dockHoverWindowListEnabled
             && !AppSettings.shared.appInputSourceAutoSwitchEnabled
             && !AppSettings.shared.presenceEnabled
             && !AppSettings.shared.showMenuBarIcon
@@ -917,6 +934,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         mainWindowController = controller
         setupMainMenu()
         return controller
+    }
+
+    func openSettingsMaintenance(_ destination: SettingsMaintenanceDestination) {
+        showMainWorkspace()
+        mainWorkspace().tabHostVC.showSettingsMaintenance(destination)
     }
 
     private func showMainWorkspace() {

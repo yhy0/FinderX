@@ -1,10 +1,15 @@
 import AppKit
 import Foundation
 
-/// 独立「快捷键」设置页：按功能分类统一管理所有全局快捷键、窗口分屏快捷键及剪贴板快捷操作。
+/// Owns the search, window, and shortcut controls; navigation mounts each group once.
 @MainActor
-final class ShortcutsSettingsView: NSView {
-    private let stack = NSStackView()
+final class ShortcutsSettingsView: NSObject {
+    // Each group is mounted once by the Settings navigation controller.
+    let search = NSStackView()
+    let shortcuts = NSStackView()
+    let windows = NSStackView()
+    private(set) var windowShortcutsDisclosure: SettingsDisclosureView?
+    private(set) var clipboardSectionHeader: NSView?
 
     // MARK: - 1. 聚焦搜索与命令面板
     private let spotlightHotKeySwitch = NSSwitch()
@@ -21,8 +26,8 @@ final class ShortcutsSettingsView: NSView {
     private var windowShortcutRecorders: [WindowSnapAction: ClipboardShortcutRecorderButton] = [:]
     private let resetWindowShortcutsBtn = NSButton()
 
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
+    override init() {
+        super.init()
         setupUI()
         syncFromSettings()
         NotificationCenter.default.addObserver(
@@ -33,34 +38,25 @@ final class ShortcutsSettingsView: NSView {
         )
     }
 
-    required init?(coder: NSCoder) { nil }
-
     deinit {
         NotificationCenter.default.removeObserver(self)
     }
 
     private func setupUI() {
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 18
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(stack)
-        NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: topAnchor),
-            stack.bottomAnchor.constraint(equalTo: bottomAnchor),
-            stack.leadingAnchor.constraint(equalTo: leadingAnchor),
-            stack.trailingAnchor.constraint(equalTo: trailingAnchor)
-        ])
-
-        setupSpotlightSection()
-        setupClipboardSection()
-        setupWindowManagementSection()
-        setupBuiltinReferenceSection()
+        for stack in [search, shortcuts, windows] {
+            stack.orientation = .vertical
+            stack.alignment = .leading
+            stack.spacing = 12
+        }
+        setupSpotlightSection(search)
+        setupClipboardSection(shortcuts)
+        setupWindowManagementSection(windows)
+        setupBuiltinReferenceSection(shortcuts)
     }
 
     // MARK: - Category 1: 聚焦搜索与命令面板
 
-    private func setupSpotlightSection() {
+    private func setupSpotlightSection(_ stack: NSStackView) {
         stack.addArrangedSubview(SettingsUI.makeSectionHeader(L("聚焦搜索与命令面板", "Spotlight & Command Palette")))
 
         spotlightHotKeySwitch.target = self
@@ -103,8 +99,10 @@ final class ShortcutsSettingsView: NSView {
 
     // MARK: - Category 2: 剪贴板历史
 
-    private func setupClipboardSection() {
-        stack.addArrangedSubview(SettingsUI.makeSectionHeader(L("剪贴板历史", "Clipboard History")))
+    private func setupClipboardSection(_ stack: NSStackView) {
+        let header = SettingsUI.makeSectionHeader(L("剪贴板历史", "Clipboard History"))
+        clipboardSectionHeader = header
+        stack.addArrangedSubview(header)
 
         clipboardShortcutRecorder.onShortcutRecorded = { newShortcut in
             AppSettings.shared.clipboardHotKey = newShortcut
@@ -141,7 +139,7 @@ final class ShortcutsSettingsView: NSView {
 
     // MARK: - Category 3: 窗口管理（分屏与排布）
 
-    private func setupWindowManagementSection() {
+    private func setupWindowManagementSection(_ stack: NSStackView) {
         stack.addArrangedSubview(SettingsUI.makeSectionHeader(L("窗口管理（分屏与排布）", "Window Management")))
 
         windowMgmtSwitch.target = self
@@ -149,6 +147,7 @@ final class ShortcutsSettingsView: NSView {
 
         windowMgmtStatusLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
         windowMgmtStatusLabel.textColor = .secondaryLabelColor
+        SettingsUI.configureWrappingLabel(windowMgmtStatusLabel)
         windowMgmtPermissionBtn.title = L("打开辅助功能设置…", "Open Accessibility…")
         windowMgmtPermissionBtn.bezelStyle = .rounded
         windowMgmtPermissionBtn.target = self
@@ -176,8 +175,12 @@ final class ShortcutsSettingsView: NSView {
         enabledGroup.spacing = 6
         enabledGroup.detachesHiddenViews = true
         enabledRow.widthAnchor.constraint(equalTo: enabledGroup.widthAnchor).isActive = true
+        windowMgmtStatusLabel.widthAnchor.constraint(lessThanOrEqualTo: enabledGroup.widthAnchor).isActive = true
 
-        var rows: [NSView] = [enabledGroup]
+        let masterCard = SettingsUI.makeCard(rows: [enabledGroup])
+        stack.addArrangedSubview(masterCard)
+        masterCard.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        var rows: [NSView] = []
         windowShortcutRecorders.removeAll()
         for action in WindowSnapAction.allCases {
             let recorder = ClipboardShortcutRecorderButton()
@@ -193,14 +196,18 @@ final class ShortcutsSettingsView: NSView {
             ))
         }
 
-        let card = SettingsUI.makeCard(rows: rows)
-        stack.addArrangedSubview(card)
-        card.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        let disclosure = SettingsDisclosureView(
+            title: L("自定义窗口分屏快捷键", "Customize Window Snapping Shortcuts"),
+            content: SettingsUI.makeCard(rows: rows)
+        )
+        windowShortcutsDisclosure = disclosure
+        stack.addArrangedSubview(disclosure)
+        disclosure.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
     }
 
     // MARK: - Category 4: 文件浏览与暂存架内置快捷键一览
 
-    private func setupBuiltinReferenceSection() {
+    private func setupBuiltinReferenceSection(_ stack: NSStackView) {
         stack.addArrangedSubview(SettingsUI.makeSectionHeader(L("文件浏览与暂存架（内置快捷键）", "File Browsing & Shelf (Built-in)")))
 
         let entries: [(String, String, String)] = [

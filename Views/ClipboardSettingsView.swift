@@ -81,6 +81,13 @@ final class ClipboardShortcutRecorderButton: NSButton {
         }
     }
 
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil, isRecording { stopRecording() }
+    }
+
+    func cancelRecording() { if isRecording { stopRecording() } }
+
     private func stopRecording() {
         if let m = localMonitor {
             NSEvent.removeMonitor(m)
@@ -166,6 +173,7 @@ final class ClipboardSettingsView: NSView {
 
         accessibilityStatusLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
         accessibilityStatusLabel.textColor = .secondaryLabelColor
+        SettingsUI.configureWrappingLabel(accessibilityStatusLabel)
         accessibilityBtn.title = L("打开辅助功能设置…", "Open Accessibility…")
         accessibilityBtn.bezelStyle = .rounded
         accessibilityBtn.target = self
@@ -181,6 +189,7 @@ final class ClipboardSettingsView: NSView {
         directGroup.alignment = .leading
         directGroup.spacing = 6
         directRow.widthAnchor.constraint(equalTo: directGroup.widthAnchor).isActive = true
+        accessibilityStatusLabel.widthAnchor.constraint(lessThanOrEqualTo: directGroup.widthAnchor).isActive = true
 
         plainTextSwitch.target = self
         plainTextSwitch.action = #selector(plainTextChanged)
@@ -420,10 +429,14 @@ final class ClipboardSettingsView: NSView {
 
             let nameLbl = NSTextField(labelWithString: app.name)
             nameLbl.font = .systemFont(ofSize: 12, weight: .medium)
+            SettingsUI.configureTruncatingLabel(nameLbl)
+            nameLbl.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(251), for: .horizontal)
+            nameLbl.toolTip = app.name
             let idLbl = NSTextField(labelWithString: app.bundleIdentifier ?? app.path)
             idLbl.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
             idLbl.textColor = .secondaryLabelColor
-            idLbl.lineBreakMode = .byTruncatingMiddle
+            SettingsUI.configureTruncatingLabel(idLbl, mode: .byTruncatingMiddle)
+            idLbl.toolTip = idLbl.stringValue
 
             let removeBtn = NSButton(title: L("移除", "Remove"), target: self, action: #selector(removeIgnoredApp(_:)))
             removeBtn.bezelStyle = .inline
@@ -435,6 +448,7 @@ final class ClipboardSettingsView: NSView {
             row.alignment = .centerY
             row.spacing = 6
             ignoredAppsStack.addArrangedSubview(row)
+            nameLbl.widthAnchor.constraint(lessThanOrEqualTo: row.widthAnchor, multiplier: 0.55).isActive = true
             row.widthAnchor.constraint(equalTo: ignoredAppsStack.widthAnchor).isActive = true
         }
     }

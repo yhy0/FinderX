@@ -1,14 +1,28 @@
 import AppKit
 import Foundation
 
+// Static search metadata lives with the actual preference controls, not a second
+// list of settings that can drift or accidentally index user-specific data.
+@MainActor
+final class SettingsPreferenceRow: NSStackView {
+    var searchTitle = ""
+    var searchDetail = ""
+    var searchAliases = ""
+}
+
+@MainActor
+final class SettingsSectionLabel: NSTextField {}
+
 // MARK: - Shared Settings Layout Factory
 
 @MainActor
 enum SettingsUI {
     static func makeSectionHeader(_ title: String) -> NSTextField {
-        let label = NSTextField(labelWithString: title)
+        let label = SettingsSectionLabel(labelWithString: title)
         label.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.body, weight: .bold)
         label.textColor = .labelColor
+        configureTruncatingLabel(label)
+        label.toolTip = title
         return label
     }
 
@@ -59,16 +73,24 @@ enum SettingsUI {
         subtitle: String?,
         control: NSView,
         titleWeight: NSFont.Weight = .regular,
-        wrappingSubtitle: Bool = false
+        wrappingSubtitle: Bool = true,
+        searchAliases: String = ""
     ) -> NSView {
-        let titleLabel = NSTextField(labelWithString: title)
+        let titleLabel = NSTextField(wrappingLabelWithString: title)
         titleLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.body, weight: titleWeight)
         titleLabel.textColor = .labelColor
+        configureWrappingLabel(titleLabel)
 
+        // The viewport owns the width; textual content consumes the remainder
+        // after the native action controls. Never advertise an unbounded
+        // single-line subtitle as the window's minimum width.
         let leftStack = NSStackView(views: [titleLabel])
         leftStack.orientation = .vertical
         leftStack.alignment = .leading
         leftStack.spacing = 2
+        leftStack.setHuggingPriority(.defaultLow, for: .horizontal)
+        leftStack.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        titleLabel.widthAnchor.constraint(equalTo: leftStack.widthAnchor).isActive = true
 
         if let sub = subtitle {
             let subLabel = wrappingSubtitle
@@ -76,17 +98,53 @@ enum SettingsUI {
                 : NSTextField(labelWithString: sub)
             subLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
             subLabel.textColor = .secondaryLabelColor
+            if wrappingSubtitle { configureWrappingLabel(subLabel) }
+            else { configureTruncatingLabel(subLabel) }
             leftStack.addArrangedSubview(subLabel)
+            subLabel.widthAnchor.constraint(equalTo: leftStack.widthAnchor).isActive = true
         }
 
-        let spacer = NSView()
-        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-
-        let row = NSStackView(views: [leftStack, spacer, control])
+        control.setContentHuggingPriority(.required, for: .horizontal)
+        control.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
+        if let group = control as? NSStackView {
+            keepActionGroupCompact(group)
+        }
+        let row = SettingsPreferenceRow(views: [leftStack, control])
+        row.searchTitle = title
+        row.searchDetail = subtitle ?? ""
+        row.searchAliases = searchAliases
         row.orientation = .horizontal
         row.alignment = .centerY
+        row.distribution = .fill
         row.spacing = 12
         return row
+    }
+
+    // A group may otherwise distribute surplus to its individually flexible
+    // buttons (notably shortcut recorders). Keep explicit widths authoritative.
+    private static func keepActionGroupCompact(_ group: NSStackView) {
+        group.setHuggingPriority(.required, for: .horizontal)
+        for item in group.arrangedSubviews {
+            if let nested = item as? NSStackView { keepActionGroupCompact(nested) }
+            else if item is NSControl { item.setContentHuggingPriority(.defaultHigh, for: .horizontal) }
+        }
+    }
+
+    static func configureWrappingLabel(_ label: NSTextField) {
+        label.maximumNumberOfLines = 0
+        label.lineBreakMode = .byWordWrapping
+        label.cell?.wraps = true
+        label.cell?.isScrollable = false
+        label.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        // Layout the label at the width assigned by the parent, not vice versa.
+        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        label.setContentCompressionResistancePriority(.required, for: .vertical)
+    }
+
+    static func configureTruncatingLabel(_ label: NSTextField, mode: NSLineBreakMode = .byTruncatingTail) {
+        label.maximumNumberOfLines = 1
+        label.lineBreakMode = mode
+        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
     }
 
     static func makeToggleRow(
@@ -103,5 +161,56 @@ enum SettingsUI {
             return makeRow(title: title, subtitle: subtitle, control: rightStack, titleWeight: .medium, wrappingSubtitle: true)
         }
         return makeRow(title: title, subtitle: subtitle, control: toggle, titleWeight: .medium, wrappingSubtitle: true)
+    }
+}
+
+/// An opt-in detail section. Search can reveal its real controls without
+/// creating a duplicate editor or changing their persisted values.
+@MainActor
+final class SettingsDisclosureView: NSView {
+    let content: NSView
+    let heading: String
+    private let toggle = NSButton()
+    private let stack = NSStackView()
+    private(set) var isExpanded: Bool
+
+    init(title: String, content: NSView, expanded: Bool = false) {
+        self.content = content
+        self.heading = title
+        self.isExpanded = expanded
+        super.init(frame: .zero)
+        toggle.title = title
+        toggle.bezelStyle = .inline
+        toggle.target = self
+        toggle.action = #selector(toggleClicked)
+        toggle.imagePosition = .imageLeading
+        toggle.font = .systemFont(ofSize: 13, weight: .medium)
+        toggle.setAccessibilityLabel(title)
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 8
+        stack.detachesHiddenViews = true
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(stack)
+        stack.addArrangedSubview(toggle)
+        stack.addArrangedSubview(content)
+        content.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: topAnchor), stack.bottomAnchor.constraint(equalTo: bottomAnchor),
+            stack.leadingAnchor.constraint(equalTo: leadingAnchor), stack.trailingAnchor.constraint(equalTo: trailingAnchor)
+        ])
+        update()
+    }
+
+    required init?(coder: NSCoder) { nil }
+    @objc private func toggleClicked() { setExpanded(!isExpanded) }
+    func setExpanded(_ expanded: Bool) {
+        isExpanded = expanded
+        update()
+    }
+    private func update() {
+        toggle.image = NSImage(systemSymbolName: isExpanded ? "chevron.down" : "chevron.right", accessibilityDescription: nil)
+        toggle.setAccessibilityValue(isExpanded ? L("已展开", "Expanded") : L("已折叠", "Collapsed"))
+        content.isHidden = !isExpanded
     }
 }
