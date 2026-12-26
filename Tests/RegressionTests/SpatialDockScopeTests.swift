@@ -705,6 +705,89 @@ final class SpatialDockScopeTests:XCTestCase {
         XCTAssertFalse(SpatialDockSpaceTransition.acceptsAuthoritative(fallback,previous:[1:10]))
     }
 
+    func testTransitionFirstWaveDefersOnlyUnverifiedParkedWindows() throws {
+        let rect = CGRect(x: 0, y: 0, width: 200, height: 200)
+        let local = SpatialDockWindow(id: 1, pid: 42, bounds: rect, minimized: true, scopeDisplay: 1, scopeSpaceID: 10)
+        let remote = SpatialDockWindow(id: 2, pid: 43, bounds: rect, minimized: true, scopeDisplay: 1, scopeSpaceID: 11)
+        let unscoped = SpatialDockWindow(id: 3, pid: 44, bounds: rect, minimized: true)
+        let verifiedSameApp = SpatialDockWindow(id: 4, pid: 42, bounds: rect)
+        let verifiedOtherApp = SpatialDockWindow(id: 5, pid: 45, bounds: rect)
+        let active: [CGDirectDisplayID: UInt64] = [1: 10, 2: 20]
+        XCTAssertEqual(SpatialDockWindowIndex.deferredTransitionWindows(parked: [local, remote, unscoped], activeIDs: active), [local, unscoped])
+        XCTAssertEqual(SpatialDockWindowIndex.deferredTransitionWindows(parked: [remote], activeIDs: [2: 20]), [remote])
+        let desk = SpatialDockDesktopScope(display: 1, currentID: 10, currentType: 0, ordinaryCount: 2,
+                                            ordinaryIDs: [10, 11], allSpaceIDs: [10, 11])
+        let records = Dictionary(uniqueKeysWithValues: [local, remote, unscoped, verifiedSameApp, verifiedOtherApp].map { ($0.id, $0) })
+        // Parked records may still be onscreen as proxies; do not show
+        // them as actionable visible windows. Verified same-app windows survive.
+        let meta = SpatialDockSpaceScope.WindowMetadata(visible: records, records: records)
+        let scope = SpatialDockSpaceScope.project(desktops: [desk], displays: [one], pids: [42, 43, 44, 45],
+            records: records, workspaceOrders: [1: [1, 3, 4, 5]])
+        let first = try XCTUnwrap(SpatialDockWindowIndex.transitionProjection(scope: scope, metadata: meta,
+            displays: [one], parked: [local, remote, unscoped]))
+        XCTAssertTrue(first.authoritativeSpace)
+        XCTAssertEqual(first.windows.map(\.id), [4, 5])
+        XCTAssertEqual(first.supplementalApps[1], [42, 45])
+        XCTAssertEqual(first.deferredWindowVerificationCount, 2)
+        XCTAssertEqual(first.activeSpaceIDs, [1: 10])
+        XCTAssertEqual(SpatialDockSpaceTransition.retryDelay(elapsed: 0.02), 0.045)
+        XCTAssertEqual(SpatialDockSpaceTransition.retryDelay(elapsed: 0.5), 0.12)
+        XCTAssertEqual(SpatialDockSpaceTransition.minimumSettle, 0.28, "Fallback must remain conservative")
+    }
+
+    #if DEBUG
+    @MainActor
+    func testLiveTransitionReadBypassesOccupiedInteractionQueue() throws {
+        guard ProcessInfo.processInfo.environment["FINDERX_SPATIAL_DOCK_SCOPE_LIVE"] == "1" else {
+            throw XCTSkip("Opt-in read-only native scope timing")
+        }
+        _ = NSApplication.shared
+        let displays = NSScreen.screens.compactMap { screen -> SpatialDockDisplay? in
+            SpatialDockController.displayID(screen).map { SpatialDockDisplay(id: $0, bounds: CGDisplayBounds($0)) }
+        }
+        guard let topology = SpatialDockSpaceScope.topology(displays: displays), !topology.isEmpty else {
+            throw XCTSkip("No authoritative native topology")
+        }
+        let pids = Set(NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular && !$0.isTerminated }.map(\.processIdentifier))
+        let index = SpatialDockWindowIndex()
+        let started = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+        index.holdInteractionQueueForTesting(release, started: started)
+        defer { release.signal() }
+        XCTAssertEqual(started.wait(timeout: .now() + 1), .success)
+        let base = ProcessInfo.processInfo.systemUptime
+        var fast: SpatialDockSnapshot?, fastFinished = false, serial: SpatialDockSnapshot?, serialFinished = false
+        var fastMs = 0.0, serialMs = 0.0
+        index.snapshot(regularPIDs: pids, displays: displays) { value in
+            serial = value; serialFinished = true; serialMs = (ProcessInfo.processInfo.systemUptime - base) * 1000
+        }
+        index.transitionSnapshot(regularPIDs: pids, displays: displays) { value in
+            fast = value; fastFinished = true; fastMs = (ProcessInfo.processInfo.systemUptime - base) * 1000
+        }
+        let deadline = Date().addingTimeInterval(1)
+        while !fastFinished && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.005)) }
+        XCTAssertTrue(fastFinished)
+        XCTAssertFalse(serialFinished, "Fast read may not wait behind AX")
+        let value = try XCTUnwrap(fast)
+        XCTAssertTrue(value.authoritativeSpace)
+        // Simulate an expensive foreign AX operation while the exact snapshot
+        // is already available. No real AX actions or Space changes are made.
+        let until = Date().addingTimeInterval(0.30)
+        RunLoop.main.run(until: until)
+        XCTAssertFalse(serialFinished)
+        release.signal()
+        let end = Date().addingTimeInterval(1)
+        while !serialFinished && Date() < end { RunLoop.main.run(until: Date().addingTimeInterval(0.005)) }
+        let normal = try XCTUnwrap(serial)
+        XCTAssertTrue(normal.authoritativeSpace)
+        if normal.activeSpaceIDs == value.activeSpaceIDs {
+            XCTAssertEqual(normal.supplementalApps, value.supplementalApps)
+            XCTAssertEqual(normal.blockedDisplays, value.blockedDisplays)
+        }
+        XCTAssertLessThan(fastMs, serialMs)
+        print(String(format: "SPATIAL_TRANSITION_QUEUE fast %.1fms serial_occupied %.1fms saved %.1fms", fastMs, serialMs, serialMs-fastMs))
+    }
+    #endif
+
     @MainActor
     func testLiveScopeUsesWindowServerMembershipNotOnlyOnScreen() throws {
         guard ProcessInfo.processInfo.environment["FINDERX_SPATIAL_DOCK_SCOPE_LIVE"]=="1" else{throw XCTSkip("Opt-in read-only actual topology")}

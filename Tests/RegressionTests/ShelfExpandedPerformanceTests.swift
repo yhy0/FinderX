@@ -206,7 +206,8 @@ final class ShelfExpandedPerformanceTests: XCTestCase {
         })
         XCTAssertTrue(dockAccepted)
         XCTAssertEqual(service.count,60)
-        XCTAssertEqual(shelfActivity?.detail,L("60 项","60 items"))
+        XCTAssertTrue(shelfActivity?.detail.hasPrefix(L("60 项","60 items"))==true)
+        XCTAssertTrue(shelfActivity?.compactDetail?.contains(":")==true)
         XCTAssertTrue(shelf.isVisible)
         XCTAssertEqual(ShelfCaptureOverlayController.shared.performanceActiveFlights,0)
         for (url,bytes) in originals {XCTAssertEqual(try Data(contentsOf:url),bytes,"Staging/serialization must never move or modify original files")}

@@ -124,6 +124,20 @@ final class SpatialDockActivityTests:XCTestCase {
             shelf.stop()
             pill.apply(shelfState,expanded:false)
             XCTAssertEqual(visibleText(),[L("暂存架","File Shelf"),L("3 项","3 items")])
+            let countdown=SpatialDockTransferShelfProvider(center:NotificationCenter(),readTransfer:{nil},
+                readShelfCount:{3},readShelfCountdown:{.running(3661)})
+            var timed:SpatialDockActivitySnapshot?
+            countdown.onChange={ timed=$0.first(where:{$0.kind == .shelf}) }
+            countdown.start()
+            let timedState=try XCTUnwrap(timed)
+            countdown.stop()
+            pill.apply(timedState,expanded:false)
+            XCTAssertEqual(visibleText(),[L("暂存架 · 3","Shelf · 3"),"1:01:01"])
+            XCTAssertEqual(pill.frame.size,CGSize(width:108,height:44))
+            pill.place(baseCenter:98,center:98,width:196,immediate:true)
+            pill.apply(timedState,expanded:true)
+            XCTAssertEqual(visibleText(),[timedState.title,timedState.detail])
+            pill.place(baseCenter:54,center:54,width:108,immediate:true)
             let agent = SpatialDockActivitySnapshot(kind:.agent,title:L("2 个 AI 应用已打开","2 AI apps open"),
                 detail:L("任务状态未知","Task status unknown"),symbol:"sparkles",active:false,
                 shortLabel:L("2 个应用","2 AI apps"),compactDetail:L("任务未知","Tasks ?"))

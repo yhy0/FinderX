@@ -10,21 +10,27 @@ final class SpatialDockTransferShelfProvider {
     private let center: NotificationCenter
     private let readTransfer: @MainActor () -> TransferActivityState?
     private let readShelfCount: @MainActor () -> Int
+    private let readShelfCountdown: @MainActor () -> FileShelfCountdownState?
+    private let usesLiveShelfClock: Bool
     private let openTransfer: @MainActor () -> Void
     private let openShelf: @MainActor () -> Void
     private let addShelfReferences: @MainActor ([URL]) -> Void
     private let containsShelfPath: @MainActor (String) -> Bool
     private var observers: [NSObjectProtocol] = []
     private var last: State?
+    private var showsShelfCountdown = true
+    private var countdownSubscription:(service:FileShelfService,token:UUID)?
 
     private struct State: Equatable {
         let transfer: TransferActivityState?
         let shelfCount: Int
+        let shelfCountdown: FileShelfCountdownState?
     }
 
     init(center: NotificationCenter = .default,
          readTransfer: @escaping @MainActor () -> TransferActivityState? = { TransferWindowController.activitySnapshot },
-         readShelfCount: @escaping @MainActor () -> Int = { FileShelfService.shared.count },
+         readShelfCount: (@MainActor () -> Int)? = nil,
+         readShelfCountdown: (@MainActor () -> FileShelfCountdownState?)? = nil,
          openTransfer: @escaping @MainActor () -> Void = {
              NSApp.activate(ignoringOtherApps: true)
              TransferWindowController.shared.showWindow(nil)
@@ -35,7 +41,11 @@ final class SpatialDockTransferShelfProvider {
          containsShelfPath: @escaping @MainActor (String) -> Bool = { FileShelfService.shared.indexForPath($0) != nil }) {
         self.center = center
         self.readTransfer = readTransfer
-        self.readShelfCount = readShelfCount
+        self.readShelfCount = readShelfCount ?? { FileShelfService.shared.count }
+        // Synthetic callers providing counts never read the user's real shelf.
+        self.readShelfCountdown = readShelfCountdown ?? (readShelfCount == nil
+            ? { FileShelfService.shared.countdownDisplayState() } : { nil })
+        usesLiveShelfClock = readShelfCount == nil && readShelfCountdown == nil
         self.openTransfer = openTransfer
         self.openShelf = openShelf
         self.addShelfReferences = addShelfReferences
@@ -44,25 +54,46 @@ final class SpatialDockTransferShelfProvider {
 
     deinit {
         for observer in observers { center.removeObserver(observer) }
+        if let subscription=countdownSubscription {
+            Task { @MainActor in subscription.service.endCountdownDisplay(subscription.token) }
+        }
     }
 
-    func start() {
-        guard observers.isEmpty else { return }
-        for name in [TransferWindowController.activityDidChange, .fileShelfDidChange] {
-            observers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated {
-                    guard let self, !self.observers.isEmpty else { return }
-                    self.publishIfChanged()
-                }
-            })
+    func start(showsShelfCountdown:Bool = true) {
+        self.showsShelfCountdown=showsShelfCountdown
+        if observers.isEmpty {
+            for name in [TransferWindowController.activityDidChange, .fileShelfDidChange, .fileShelfCountdownDidTick] {
+                observers.append(center.addObserver(forName:name,object:nil,queue:.main) { [weak self] note in
+                    MainActor.assumeIsolated {
+                        guard let self,!self.observers.isEmpty else { return }
+                        self.publishIfChanged(countdownOnly:note.name == .fileShelfCountdownDidTick)
+                    }
+                })
+            }
         }
+        syncCountdownDemand()
         publishIfChanged()
+    }
+
+    private func syncCountdownDemand() {
+        guard showsShelfCountdown,usesLiveShelfClock else { releaseCountdownDemand();return }
+        let service=FileShelfService.shared
+        if let existing=countdownSubscription,existing.service===service { return }
+        releaseCountdownDemand()
+        countdownSubscription=(service,service.beginCountdownDisplay())
+    }
+
+    private func releaseCountdownDemand() {
+        guard let subscription=countdownSubscription else { return }
+        countdownSubscription=nil
+        subscription.service.endCountdownDisplay(subscription.token)
     }
 
     func stop() {
         guard !observers.isEmpty else { return }
         for observer in observers { center.removeObserver(observer) }
         observers.removeAll()
+        releaseCountdownDemand()
         last = nil
         onChange?([])
     }
@@ -90,8 +121,13 @@ final class SpatialDockTransferShelfProvider {
         return valid.contains { containsShelfPath($0.path) }
     }
 
-    private func publishIfChanged() {
-        let state = State(transfer: readTransfer(), shelfCount: max(0, readShelfCount()))
+    private func publishIfChanged(countdownOnly:Bool = false) {
+        if countdownOnly && (!showsShelfCountdown || last == nil || last?.shelfCount == 0) { return }
+        // The one-second display tick only reads the in-memory deadline.
+        // Existing count/transfer snapshots are reused until their own events.
+        let shelfCount=countdownOnly ? (last?.shelfCount ?? 0) : max(0,readShelfCount())
+        let state = State(transfer:countdownOnly ? last?.transfer : readTransfer(),shelfCount:shelfCount,
+                          shelfCountdown:showsShelfCountdown && shelfCount > 0 ? readShelfCountdown() : nil)
         guard state != last else { return }
         last = state
         var activities: [SpatialDockActivitySnapshot] = []
@@ -140,11 +176,36 @@ final class SpatialDockTransferShelfProvider {
                 shortLabel: shortLabel, compactDetail:compactDetail))
         }
         if state.shelfCount > 0 {
-            activities.append(SpatialDockActivitySnapshot(kind: .shelf,
-                title: L("文件暂存架", "File Shelf"),
-                detail: L("\(state.shelfCount) 项", "\(state.shelfCount) items"),
-                symbol: "tray.full.fill", active: true,shortLabel:L("暂存架","File Shelf"),
-                compactDetail:L("\(state.shelfCount) 项","\(state.shelfCount) items")))
+            let count=state.shelfCount
+            let countLabel=L("\(count) 项","\(count) items")
+            var headline=L("暂存架","File Shelf")
+            var compact=countLabel
+            var detail=countLabel
+            var monospaced=false
+            if let countdown=state.shelfCountdown {
+                // Count stays with the heading, leaving the entire second row
+                // for a legible real timer (including multi-hour lifetimes).
+                headline=L("暂存架 · \(count)","Shelf · \(count)")
+                switch countdown {
+                case .keeping:
+                    compact=L("长期","Keep")
+                    detail=countLabel+" · "+L("永不自动清理","No auto-clear")
+                case .pinned:
+                    compact=L("已固定","Pinned")
+                    detail=countLabel+" · "+L("全部已固定","All pinned")
+                case .running(let remaining):
+                    compact=FileShelfCountdownState.duration(remaining)
+                    monospaced=true
+                    detail=countLabel+" · "+L("\(compact) 后清理暂存","Clears in \(compact)")
+                case .paused(let remaining):
+                    headline=L("\(count) 项 · 暂停","\(count) · Paused")
+                    compact=remaining.map(FileShelfCountdownState.duration) ?? L("已暂停","Paused")
+                    monospaced=remaining != nil
+                    detail=countLabel+" · "+L("倒计时暂停 \(compact)","Paused \(compact)")
+                }
+            }
+            activities.append(.init(kind:.shelf,title:L("文件暂存架","File Shelf"),detail:detail,
+                symbol:"tray.full.fill",active:true,shortLabel:headline,compactDetail:compact,compactDetailMonospaced:monospaced))
         }
         onChange?(activities)
     }

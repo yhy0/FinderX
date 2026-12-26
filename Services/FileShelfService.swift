@@ -40,6 +40,17 @@ enum ShelfLifecycleSchedule {
     }
 }
 
+/// Existing lifecycle deadline represented for display only. This never
+/// expires a file or guesses a countdown for a pinned/keep-forever shelf.
+enum FileShelfCountdownState: Equatable, Sendable {
+    case keeping, pinned, running(Int), paused(Int?)
+
+    static func duration(_ seconds:Int)->String {
+        let clamped=max(0,seconds),h=clamped/3600,m=(clamped%3600)/60,s=clamped%60
+        return h > 0 ? String(format:"%d:%02d:%02d",h,m,s) : String(format:"%02d:%02d",m,s)
+    }
+}
+
 struct FileShelfItem: Identifiable, Codable, Hashable {
     let id: UUID
     let path: String
@@ -126,6 +137,8 @@ final class FileShelfService {
         guard performanceShared === fixture else { return }
         fixture.lifecycleTimer?.invalidate(); fixture.lifecycleTimer=nil
         fixture.scheduledExpiration=nil
+        fixture.countdownDisplayTimer?.invalidate();fixture.countdownDisplayTimer=nil
+        fixture.countdownDisplayConsumers.removeAll()
         performanceShared=nil
     }
     #else
@@ -144,6 +157,8 @@ final class FileShelfService {
     private var pausedAt: Date?
     private var lifecycleTimer: Timer?
     private var scheduledExpiration: Date?
+    private var countdownDisplayTimer: Timer?
+    private var countdownDisplayConsumers = Set<UUID>()
     private var dragSessionActive = false
 
     func setDragSessionActive(_ active: Bool) {
@@ -181,6 +196,7 @@ final class FileShelfService {
 
     deinit {
         lifecycleTimer?.invalidate()
+        countdownDisplayTimer?.invalidate()
         NotificationCenter.default.removeObserver(self)
         NSWorkspace.shared.notificationCenter.removeObserver(self)
     }
@@ -212,6 +228,49 @@ final class FileShelfService {
         let elapsed = max(0, referenceTime.timeIntervalSince(oldestUnpinned))
         let remaining = max(0, TimeInterval(ttl) - elapsed)
         return Int(ceil(remaining))
+    }
+
+    func countdownDisplayState(now:Date = Date())->FileShelfCountdownState? {
+        guard !items.isEmpty else { return nil }
+        if configuredTTLSeconds <= 0 { return .keeping }
+        if !hasUnpinnedItems { return .pinned }
+        let remaining=remainingSecondsForNextExpiration(now:now)
+        if isCountdownPaused { return .paused(remaining) }
+        return remaining.map(FileShelfCountdownState.running)
+    }
+
+    /// Both visible shelf surfaces lease the same one-second display clock.
+    /// The existing one-shot expiration timer is separate and authoritative.
+    @discardableResult
+    func beginCountdownDisplay()->UUID {
+        let token=UUID()
+        countdownDisplayConsumers.insert(token)
+        syncCountdownDisplayClock()
+        return token
+    }
+
+    func endCountdownDisplay(_ token:UUID) {
+        countdownDisplayConsumers.remove(token)
+        syncCountdownDisplayClock()
+    }
+
+    private func syncCountdownDisplayClock() {
+        let active = !countdownDisplayConsumers.isEmpty && configuredTTLSeconds > 0 &&
+            hasUnpinnedItems && !isCountdownPaused
+        guard active else {
+            countdownDisplayTimer?.invalidate();countdownDisplayTimer=nil
+            return
+        }
+        guard countdownDisplayTimer == nil else { return }
+        let timer=Timer(timeInterval:1,repeats:true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                NotificationCenter.default.post(name:.fileShelfCountdownDidTick,object:self)
+            }
+        }
+        timer.tolerance=0.15
+        countdownDisplayTimer=timer
+        RunLoop.main.add(timer,forMode:.common)
     }
 
     /// 返回单条未固定条目的剩余秒数（供界面提示使用）。
@@ -257,6 +316,7 @@ final class FileShelfService {
             pruneExpiredItemsIfNeeded(notify: true)
             syncLifecycleTimer()
         }
+        syncCountdownDisplayClock()
         NotificationCenter.default.post(name: .fileShelfCountdownDidTick, object: self)
     }
 
@@ -415,9 +475,10 @@ final class FileShelfService {
 
     // MARK: - Lifecycle Timer (Strictly clears shelf list entries ONLY; never touches files on disk)
 
-    /// Exactly one wakeup at the nearest expiration. UI countdowns are a separate, visible-
-    /// only concern; the service does not wake once per second when no shelf is on screen.
+    /// Exactly one wakeup at the nearest expiration. The display clock
+    /// ticks separately only while a visible surface requests live countdown.
     private func syncLifecycleTimer() {
+        defer { syncCountdownDisplayClock() }
         let deadline = ShelfLifecycleSchedule.deadline(oldest: oldestUnpinnedAddedAt,
                                                        ttl: configuredTTLSeconds, paused: isCountdownPaused || dragSessionActive)
         if deadline == scheduledExpiration, lifecycleTimer != nil { return }

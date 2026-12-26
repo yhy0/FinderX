@@ -886,7 +886,7 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
         ShelfCaptureOverlayController.shared.finishPerformanceFixture()
         fixture.isArmedDropTarget=false;fixture.armedGeneration &+= 1
         fixture.isHidingAnimated=false;fixture.cancelInactivityTimer();fixture.cancelHoverExpandTimer();fixture.cancelShelfMorph()
-        fixture.countdownDisplayTimer?.invalidate();fixture.countdownDisplayTimer=nil
+        fixture.stopCountdownDisplayClock()
         fixture.globalTriggerMonitor.stop()
         fixture.panel?.delegate=nil;fixture.panel?.orderOut(nil);fixture.panel?.close()
         fixture.panel=nil
@@ -980,7 +980,7 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
     private var shelfMorphToken: UUID?
     private var shelfMorphGeneration = 0
     private var shelfMorphTracks: (x: SpringTrack, y: SpringTrack, w: SpringTrack, h: SpringTrack)?
-    private var countdownDisplayTimer: Timer?
+    private var countdownDisplaySubscription:(service:FileShelfService,token:UUID)?
     private var lastCountdownSymbol: String?
     private var lastCountdownText: String?
     private var expandedPinConstraints: [NSLayoutConstraint] = []
@@ -1073,6 +1073,9 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
 
     deinit {
         NotificationCenter.default.removeObserver(self)
+        if let subscription=countdownDisplaySubscription {
+            Task { @MainActor in subscription.service.endCountdownDisplay(subscription.token) }
+        }
     }
 
     var isVisible: Bool {
@@ -1333,8 +1336,7 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
     func hide() {
         isArmedDropTarget = false
         cancelInactivityTimer()
-        countdownDisplayTimer?.invalidate()
-        countdownDisplayTimer = nil
+        stopCountdownDisplayClock()
         guard let p = panel, p.isVisible, !isHidingAnimated else { return }
         isPointerInsidePanel = false
         let interruptedMorph = isMorphingCollapse
@@ -2394,24 +2396,19 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
         syncCountdownDisplayClock()
     }
 
-    private func syncCountdownDisplayClock() {
-        let service = FileShelfService.shared
-        let active = isVisible && !isHidingAnimated && service.configuredTTLSeconds > 0
-            && service.hasUnpinnedItems && !service.isCountdownPaused
-        guard active else {
-            countdownDisplayTimer?.invalidate(); countdownDisplayTimer = nil
-            return
-        }
-        guard countdownDisplayTimer == nil else { return }
-        let timer = Timer(timeInterval: 1, target: self, selector: #selector(displayCountdownTick(_:)), userInfo: nil, repeats: true)
-        timer.tolerance = 0.15
-        countdownDisplayTimer = timer
-        RunLoop.main.add(timer, forMode: .common)
+    private func stopCountdownDisplayClock() {
+        guard let subscription=countdownDisplaySubscription else { return }
+        countdownDisplaySubscription=nil
+        subscription.service.endCountdownDisplay(subscription.token)
     }
 
-    @objc private func displayCountdownTick(_ timer: Timer) {
-        guard isVisible && !isHidingAnimated else { timer.invalidate(); countdownDisplayTimer = nil; return }
-        updateCountdownDisplay()
+    private func syncCountdownDisplayClock() {
+        let service=FileShelfService.shared
+        let active=isVisible && !isHidingAnimated
+        guard active else { stopCountdownDisplayClock();return }
+        if let subscription=countdownDisplaySubscription,subscription.service===service { return }
+        stopCountdownDisplayClock()
+        countdownDisplaySubscription=(service,service.beginCountdownDisplay())
     }
 
     @objc private func settingsDidChange(_ notification: Notification) {
@@ -2594,14 +2591,7 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
     }
 
     private func formatDuration(_ seconds: Int) -> String {
-        let clamped = max(0, seconds)
-        let h = clamped / 3600
-        let m = (clamped % 3600) / 60
-        let s = clamped % 60
-        if h > 0 {
-            return String(format: "%d:%02d:%02d", h, m, s)
-        }
-        return String(format: "%02d:%02d", m, s)
+        FileShelfCountdownState.duration(seconds)
     }
 
     private func shortTTLBadge(_ seconds: Int) -> String {

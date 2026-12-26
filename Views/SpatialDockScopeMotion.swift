@@ -5,8 +5,8 @@ import QuartzCore
 /// so the app artwork, labels and controls never stretch with the material.
 @MainActor
 enum SpatialDockScopeMotion {
-    static let duration: CFTimeInterval = 0.26
-    static let departure: CFTimeInterval = 0.15
+    static let duration: CFTimeInterval = 0.20
+    static let departure: CFTimeInterval = 0.12
     static var timing: CAMediaTimingFunction { SpatialDockPillMotion.timing }
     static let sheenKey = "dock.space.sheen"
 
@@ -67,10 +67,10 @@ enum SpatialDockScopeMotion {
         moveDot(dot, from: dot.transform.m41 + dx, to: dot.transform.m41)
         let fade = CAKeyframeAnimation(keyPath: "opacity")
         fade.values = [0, 0, 0.84, 1]
-        fade.keyTimes = [0, 0.34, 0.74, 1]
+        fade.keyTimes = [0, 0.12, 0.65, 1]
         fade.duration = duration * 0.9
         tile.add(fade, forKey: "spatialDock.scopeFade")
-        fade.keyTimes = [0, 0.51, 0.84, 1]
+        fade.keyTimes = [0, 0.30, 0.76, 1]
         dot.add(fade, forKey: "spatialDock.scopeFade")
     }
 
@@ -139,7 +139,7 @@ enum SpatialDockScopeMotion {
         let sweep = CABasicAnimation(keyPath: "position.x")
         sweep.fromValue = clip.bounds.midX + travel
         sweep.toValue = clip.bounds.midX - travel
-        sweep.duration = 0.40
+        sweep.duration = 0.32
         sweep.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
         let intensity = CAKeyframeAnimation(keyPath: "opacity")
         intensity.values = [0, 1, 0]

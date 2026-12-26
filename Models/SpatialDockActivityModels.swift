@@ -45,16 +45,19 @@ struct SpatialDockActivitySnapshot:Equatable,Sendable {
     let urgency:Bool
     let pressureTrend: [Double]
     let compactDetail: String?
+    let compactDetailMonospaced: Bool
     private let shortLabel: String?
 
     init(kind:SpatialDockActivityKind,title:String,detail:String,symbol:String,progress:Double?=nil,active:Bool=true,urgency:Bool=false,
-         shortLabel: String? = nil, pressureTrend: [Double] = [], compactDetail: String? = nil) {
+         shortLabel: String? = nil, pressureTrend: [Double] = [], compactDetail: String? = nil,
+         compactDetailMonospaced: Bool = false) {
         self.kind=kind
         self.title=String(title.prefix(120)); self.detail=String(detail.prefix(180));self.symbol=String(symbol.prefix(100))
         self.progress=progress.flatMap{$0.isFinite ? min(1,max(0,$0)):nil}
         self.active=active;self.urgency=urgency && active
         self.shortLabel = shortLabel.map { String($0.prefix(60)) }
         self.compactDetail = compactDetail.map { String($0.prefix(60)) }
+        self.compactDetailMonospaced=compactDetailMonospaced
         self.pressureTrend = kind == .pressure ? pressureTrend.suffix(8).compactMap {
             $0.isFinite ? min(1,max(0,$0)) : nil
         } : []

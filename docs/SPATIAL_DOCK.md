@@ -262,3 +262,83 @@ Synthetic regressions cover empty, metadata-only, hidden files, multiple
 roots, inaccessible/invalid roots, asynchronous empty-to-full-to-empty
 watcher transitions, native full/empty assets, and repeated rendering without
 replacing the tile. These tests do not modify the user's actual Trash.
+
+### Lower-latency Space transition handoff
+
+A Space notification used to add a fixed 40 ms delay before submitting
+a snapshot to the same serial utility queue as AX interactions. A slow
+third-party window could hold that queue while an otherwise inexpensive
+WindowServer read waited. Exact current-Space membership now has its own
+user-initiated read-only queue and starts on the next main-run-loop turn
+(no 40 ms wait). It still verifies topology before and after the complete
+workspace projection, including fullscreen groups. A possible local
+parked/minimized window no longer holds up the entire new rail: its
+unverified proxy and any app with only that evidence are omitted from the
+first wave. Other independently verified windows are presented immediately,
+and the serial AX reconciliation adds verified remaining windows in one
+quiet batch without replaying the desktop glass sweep. Unsupported topology
+or failed membership falls back to the existing serial path; there is no
+guessed membership, foreign AX handle access or cached-window reassignment
+in the fast path. Epoch
+checks discard superseded requests. Brief 45 ms retries look for the
+authoritative destination during the initial compositor slide, while the
+conservative 280 ms fallback confirmation is unchanged.
+
+The underlying glass and icon movement retain their geometry and motion
+curve but finish in 200 ms (previously 260 ms); incoming icons begin their
+fade sooner. Hit testing remains shielded through membership motion.
+Ordinary app-activation refreshes cannot interrupt this geometry morph;
+a new Space event immediately supersedes it. The regular serial model
+reconciles after the short animation.
+
+On the test Mac, ten read-only native snapshots took 14–33 ms on an idle
+serial queue. With a deliberate simulated occupied interaction queue,
+the actual read-only authoritative transition result returned in 39.8 ms
+while the serial snapshot completed at 387.0 ms (347.2 ms difference).
+The same synthetic native panel interaction benchmark on the same Mac
+reported input-ready P50 283.34 ms → 233.32 ms (P95 300.01 → 233.35 ms),
+with three cycles per version. These are queue-blocking and native panel
+benchmarks, not measured end-to-end macOS gesture latency. Installed
+debug logging records `spaceProbe` and `spaceCommit` timings for
+real user-initiated desktop transitions without collecting window titles.
+
+The file-shelf activity reuses File Shelf's actual next-expiration deadline.
+Compact display separates the item count (in the title) and the live, tabular
+remaining duration (on the second line), so even hour-long durations fit
+without changing the capsule width. Paused, pinned-only and keep-forever
+states do not invent a countdown. Both the standalone shelf and Dock share
+one demand-leased, one-second display clock (separate from the authoritative
+one-shot expiration timer); per-second ticks reuse cached transfer and count
+data and only refresh the in-memory deadline and changed capsule text.
+
+### Dock edge reveal and ordinary work-area avoidance
+
+Native fullscreen Spaces are still separate from the ordinary rail. With
+the native-Dock replacement lease active, a passive bottom-edge dwell
+shows a nonactivating fullscreen auxiliary rail with global pins,
+fullscreen targets and activities; leaving the rail retreats again. No
+edge window intercepts pointer input when the rail is hidden. Unsupported
+or unverified fullscreen state retains the native fallback.
+
+The custom Dock is an application window, not the system Dock: macOS does
+not offer a public API for reserving global work area for third-party
+applications. Finder X therefore uses a stable logical work area based on
+`NSScreen.visibleFrame` and only the coverage of the resting 64-point rail.
+Hover magnification never modifies this area. Explicit Finder X split/snap
+operations use this area rather than tiling under the rail. An already
+edge-aligned, full-height or bottom-half standard window in the exact
+current ordinary Space can be adjusted once: only its height changes, with
+its top edge, width, x-position and existing seam preserved. The exact
+Quartz/AX window, process identity, Space, resizability, pre-write frame
+and readback are validated. Fully covered background windows, freeform
+windows, minimized/fullscreen windows, or a window being dragged are not
+automatically resized. When the rail overlaps exposed content, it retreats
+until the content clears or the user deliberately dwells at the edge.
+If a window refuses the safe size, leave it alone and use retreat rather
+than repeatedly fight the app.
+
+Regression fixtures cover native/system work-area accounting, hover-height
+invariance, visible left/right split windows, overlapping background
+windows, freeform exceptions, and two disposable native bottom input fields
+that remain above the Dock after a safe adjustment. No real user documents
+are opened or test files moved.

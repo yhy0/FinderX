@@ -112,6 +112,16 @@ enum WindowSnapAction: String, CaseIterable, Sendable {
         }
     }
 
+    /// Only deliberate tiled layouts participate in linked divider resizing;
+    /// center, maximize and display moves invalidate any previous seam.
+    var participatesInLinkedResize: Bool {
+        switch self {
+        case .leftHalf,.rightHalf,.topHalf,.bottomHalf,.topLeftQuarter,.topRightQuarter,
+             .bottomLeftQuarter,.bottomRightQuarter,.sideBySideWithFinderX: return true
+        default: return false
+        }
+    }
+
     var hotKeyIdentifier: String {
         "wm_\(rawValue)"
     }
@@ -126,7 +136,12 @@ final class WindowManagementService {
     /// Callback provided by AppDelegate to bring Finder X's main window to front and return it for side-by-side snapping.
     var onBringFinderXWindow: (() -> NSWindow?)?
 
-    private struct ScreenGeometry: Sendable { let frame: CGRect; let visibleFrame: CGRect }
+    private struct ScreenGeometry: Sendable {
+        let frame: CGRect
+        let visibleFrame: CGRect
+        let displayID: CGDirectDisplayID?
+    }
+    private let linkedResize=LinkedWindowResizeController()
     private let axQueue = DispatchQueue(label: "com.local.FinderX.windowManagement.ax", qos: .userInitiated)
     private var isRegistered = false
     private var registeredShortcuts: [WindowSnapAction: ClipboardShortcut] = [:]
@@ -137,7 +152,7 @@ final class WindowManagementService {
         let enabled = AppSettings.shared.windowManagementEnabled
         if enabled {
             reloadHotKeys()
-        } else if isRegistered {
+        } else {
             stop()
         }
     }
@@ -165,6 +180,7 @@ final class WindowManagementService {
     }
 
     func stop() {
+        linkedResize.stop()
         guard isRegistered || !registeredShortcuts.isEmpty else { return }
         for action in WindowSnapAction.allCases {
             GlobalHotKeyService.shared.unregister(key: action.hotKeyIdentifier)
@@ -175,8 +191,14 @@ final class WindowManagementService {
 
     @discardableResult
     func perform(_ action: WindowSnapAction, targetApp: NSRunningApplication? = nil) async -> Bool {
+        linkedResize.cancelGesture()
         let app = targetApp ?? NSWorkspace.shared.frontmostApplication
-        let screens = NSScreen.screens.map { ScreenGeometry(frame: $0.frame, visibleFrame: $0.visibleFrame) }
+        let nativeScreens = NSScreen.screens
+        let screens = nativeScreens.map { screen in
+            ScreenGeometry(frame:screen.frame,visibleFrame:SpatialDockWorkArea.shared.visibleFrame(for:screen),
+                           displayID:SpatialDockController.displayID(screen))
+        }
+        let displays=nativeScreens.compactMap{screen in SpatialDockController.displayID(screen).map{SpatialDockDisplay(id:$0,bounds:CGDisplayBounds($0))}}
         guard !screens.isEmpty else { return false }
         let mouse = NSEvent.mouseLocation
         let mouseIndex = screens.firstIndex(where: { $0.frame.contains(mouse) }) ?? 0
@@ -193,22 +215,38 @@ final class WindowManagementService {
         var movedOther = false
         if let app, !isOwn, PermissionManager.isGranted(.accessibility) {
             let pid = app.processIdentifier
-            let result: (Bool, Int) = await withCheckedContinuation { continuation in
+            let result: (Bool, Int, CGWindowID?, LinkedTileRecord?) = await withCheckedContinuation { continuation in
                 axQueue.async {
                     guard !app.isTerminated, let window = Self.focusedAXWindow(for: pid),
                           let current = Self.getAXWindowCocoaFrame(window, primaryScreenTopY: primaryTop) else {
-                        continuation.resume(returning: (false, mouseIndex)); return
+                        continuation.resume(returning: (false, mouseIndex, nil, nil)); return
                     }
                     let index = Self.screenIndex(containing: current, in: screens) ?? mouseIndex
                     let target = Self.computeTargetCocoaFrame(action: action, currentFrame: current, currentScreenIndex: index, screens: screens)
-                    guard !app.isTerminated else { continuation.resume(returning: (false, index)); return }
+                    let id = SpatialDockAXWindowID.read(window)
+                    guard !app.isTerminated else { continuation.resume(returning: (false, index, id, nil)); return }
                     let ok = Self.setAXWindowFrame(window, cocoaFrame: target, primaryScreenTopY: primaryTop)
+                    var linked:LinkedTileRecord?
+                    if ok,action.participatesInLinkedResize,let id,let display=screens[index].displayID,
+                       DockWindowActionExecutor.isStandard(window),DockWindowActionExecutor.minimizedState(window) == .visible,
+                       let frame=Self.getAXWindowCocoaFrame(window,primaryScreenTopY:primaryTop) {
+                        var full:CFTypeRef?,owner:pid_t=0
+                        _=AXUIElementCopyAttributeValue(window,"AXFullScreen" as CFString,&full)
+                        if (full as? NSNumber)?.boolValue != true,
+                           AXUIElementGetPid(window,&owner) == .success,owner==pid {
+                            linked=LinkedTileRecord.make(id:id,app:app,display:display,displays:displays,
+                                                          workArea:screens[index].visibleFrame,frame:frame,
+                                                          minimum:LinkedWindowResizeController.axMinimum(window),handle:window)
+                        }
+                    }
                     if action == .sideBySideWithFinderX && ok { _ = app.activate(options: []) }
-                    continuation.resume(returning: (ok, index))
+                    continuation.resume(returning: (ok, index, id, linked))
                 }
             }
             movedOther = result.0
             screenIndex = result.1
+            if let record=result.3 {linkedResize.record(record)}
+            else if let id=result.2 {linkedResize.forget(id)}
         } else if action == .sideBySideWithFinderX && !isOwn && app != nil {
             _ = PermissionManager.requestAccessibilityPrompt()
         }
@@ -225,6 +263,7 @@ final class WindowManagementService {
         if let fxWindow = onBringFinderXWindow?() ?? activeFinderXWindow() {
             fxWindow.setFrame(movedOther ? right : left, display: true, animate: true)
             fxWindow.makeKeyAndOrderFront(nil)
+            registerNativeTile(fxWindow,screen:screens[screenIndex],displays:displays)
             return isOwn || movedOther || app == nil
         }
         return false
@@ -244,10 +283,28 @@ final class WindowManagementService {
         guard let currentScreen else { return false }
         let screens = NSScreen.screens
         guard let index = screens.firstIndex(of: currentScreen) else { return false }
-        let geometries = screens.map { ScreenGeometry(frame: $0.frame, visibleFrame: $0.visibleFrame) }
+        let geometries = screens.map { screen in
+            ScreenGeometry(frame:screen.frame,visibleFrame:SpatialDockWorkArea.shared.visibleFrame(for:screen),
+                           displayID:SpatialDockController.displayID(screen))
+        }
+        let displays=screens.compactMap{screen in SpatialDockController.displayID(screen).map{SpatialDockDisplay(id:$0,bounds:CGDisplayBounds($0))}}
         let targetFrame = Self.computeTargetCocoaFrame(action: action, currentFrame: window.frame, currentScreenIndex: index, screens: geometries)
         window.setFrame(targetFrame, display: true, animate: true)
+        if action.participatesInLinkedResize {registerNativeTile(window,screen:geometries[index],displays:displays)}
+        else if let id=SpatialDockPolicy.windowID(for:window.windowNumber){linkedResize.forget(id)}
         return true
+    }
+
+    private func registerNativeTile(_ window:NSWindow,screen:ScreenGeometry,displays:[SpatialDockDisplay]) {
+        guard let id=SpatialDockPolicy.windowID(for:window.windowNumber) else{return}
+        guard window.isVisible,!window.isMiniaturized,window.styleMask.contains(.resizable),
+              !window.styleMask.contains(.fullScreen),!(window is NSPanel),
+              let display=screen.displayID,
+              let record=LinkedTileRecord.make(id:id,app:NSRunningApplication.current,display:display,displays:displays,
+                                               workArea:screen.visibleFrame,frame:window.frame,
+                                               minimum:window.minSize,handle:nil,
+                                               nativeIdentity:LinkedNativeTileIdentity(window)) else{linkedResize.forget(id);return}
+        linkedResize.record(record)
     }
 
     // MARK: - Accessibility AXUIElement Snapping

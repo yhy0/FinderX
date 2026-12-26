@@ -48,12 +48,21 @@ final class SpatialDockController {
     private var rescanQueued = false
     private var lifecycle: UInt64 = 0
     private var spaceTransition: SpatialDockSpaceTransition?
+    private var ordinaryRefreshAfter: TimeInterval = 0
     private var asleep = false
     private var displayAsleep = false
     private var sessionInactive = false
     private var locked = false
     private var menuOpen = false
     private weak var activeMenu: NSMenu?
+    private var edgeGlobalMonitor: Any?
+    private var edgeLocalMonitor: Any?
+    private var edgeDisplays: [CGDirectDisplayID: CGRect] = [:]
+    private var edgeCandidate: CGDirectDisplayID?
+    private var edgeRevealedDisplay: CGDirectDisplayID?
+    private var edgeDwellWork: DispatchWorkItem?
+    private var edgeRetreatWork: DispatchWorkItem?
+    private var retiringFullscreenPanels: [CGDirectDisplayID: SpatialDockPanel] = [:]
 
     private init() {}
 
@@ -171,6 +180,10 @@ final class SpatialDockController {
 
     private func beginSpaceTransition() {
         guard shouldRun else { return }
+        // Fullscreen auxiliary rails never ride a native Space slide.
+        stopEdgeReveal(restoreOrdinary: false)
+        let notifiedAt = ProcessInfo.processInfo.systemUptime
+        ordinaryRefreshAfter = 0
         // Notifications identify a transition, but not the destination Space
         // or display. Keep the existing presentation on unaffected monitors
         // while invalidating all possible stale interactions immediately.
@@ -180,9 +193,9 @@ final class SpatialDockController {
         index.invalidate(preserveScopedParked:true) // confirmed records retain their original Space, never another one
         refreshWork?.cancel(); refreshWork = nil
         scanning = false; rescanQueued = false
-        spaceTransition = SpatialDockSpaceTransition(startedAt: ProcessInfo.processInfo.systemUptime)
+        spaceTransition = SpatialDockSpaceTransition(startedAt: notifiedAt)
         for panel in panels.values { panel.setScopeInteractionEnabled(false) }
-        requestRefresh(delay: 0.04)
+        requestRefresh(delay: 0)
     }
 
     private func screenChanged() {
@@ -199,6 +212,8 @@ final class SpatialDockController {
     }
 
     private func invalidateModel() {
+        stopEdgeReveal(restoreOrdinary: false)
+        SpatialDockWorkArea.shared.clear()
         closeFolderBrowser()
         activeMenu?.cancelTracking()
         activeMenu = nil
@@ -206,11 +221,12 @@ final class SpatialDockController {
         index.invalidate()
         owners.removeAll(); order.removeAll(); lastSnapshot=nil
         refreshWork?.cancel(); refreshWork = nil
-        scanning = false; rescanQueued = false; spaceTransition = nil
+        scanning = false; rescanQueued = false; spaceTransition = nil; ordinaryRefreshAfter = 0
     }
 
     private func nativeVisibilityChanged() {
         let active = SpatialNativeDockVisibility.shared.active
+        if !active { stopEdgeReveal(restoreOrdinary: true); SpatialDockWorkArea.shared.clear() }
         for panel in panels.values { panel.setNativeDockSuppressed(active) }
         requestRefresh()
     }
@@ -243,6 +259,7 @@ final class SpatialDockController {
         }
         trashMonitor.start()
         if !providersRunning {startActivities()}
+        SpatialDockWorkArea.shared.onGeometryChange = { [weak self] in self?.requestRefresh(delay: 0) }
         if refreshTimer == nil {
             let timer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
                 Task { @MainActor in
@@ -283,7 +300,9 @@ final class SpatialDockController {
     private func reconcileActivitySources() {
         guard providersRunning else{return}
         let enabled=Set(SpatialDockActivityKind.allCases).subtracting(activityPreferences.hidden)
-        if enabled.contains(.transfer) || enabled.contains(.shelf) {transferShelf.start()}else{transferShelf.stop()}
+        if enabled.contains(.transfer) || enabled.contains(.shelf) {
+            transferShelf.start(showsShelfCountdown: enabled.contains(.shelf))
+        } else { transferShelf.stop() }
         if enabled.contains(.agent){agentActivity.start()}else{agentActivity.stop()}
         systemActivity.start(enabled:enabled, livePressure:activityPreferences.pinned.contains(.pressure),
                              liveCalendar:activityPreferences.pinned.contains(.calendar))
@@ -324,7 +343,16 @@ final class SpatialDockController {
             guard let self else{return};self.activityRenderWork=nil
             guard self.shouldRun,self.spaceTransition==nil,!self.menuOpen,let snapshot=self.lastSnapshot else{return}
             autoreleasepool {
-                if !self.refreshActivityContent(snapshot) { self.render(snapshot, animatedMembership: false) }
+                if !self.refreshActivityContent(snapshot) {
+                    // A content-only tick may update in place during motion;
+                    // a changed activity selection waits until the glass
+                    // geometry settles instead of interrupting its animation.
+                    if ProcessInfo.processInfo.systemUptime < self.ordinaryRefreshAfter {
+                        self.scheduleActivityRender()
+                    } else {
+                        self.render(snapshot, animatedMembership: false)
+                    }
+                }
             }
         }
         activityRenderWork=work;DispatchQueue.main.asyncAfter(deadline:.now()+0.12,execute:work)
@@ -335,7 +363,8 @@ final class SpatialDockController {
     /// kinds stay the same; a changed selection falls back to the full render.
     private func refreshActivityContent(_ snapshot: SpatialDockSnapshot) -> Bool {
         let screens = NSScreen.screens
-        let ids = Set(screens.compactMap(Self.displayID)).subtracting(snapshot.blockedDisplays)
+        let ordinaryIDs = Set(screens.compactMap(Self.displayID)).subtracting(snapshot.blockedDisplays)
+        let ids = ordinaryIDs.union(edgeRevealedDisplay.map { [$0] } ?? [])
         guard !ids.isEmpty, ids == Set(panels.keys) else { return false }
         let mouse = NSEvent.mouseLocation
         let activeScreen = screens.first { $0.frame.contains(mouse) } ?? NSScreen.main
@@ -381,6 +410,8 @@ final class SpatialDockController {
     }
 
     private func suspendRuntime() {
+        stopEdgeReveal(restoreOrdinary: false)
+        SpatialDockWorkArea.shared.clear()
         guard refreshTimer != nil || globalMouseUp != nil || localMouseUp != nil ||
                 scanning || refreshWork != nil || !panels.isEmpty || !owners.isEmpty else { return }
         folderStacks.stop()
@@ -399,6 +430,139 @@ final class SpatialDockController {
             icons.removeAll(); lastDisplayGeometry=[]; appIdentities.removeAll(); applications.removeAll()
             pinIcons.removeAll(); pins=nil; lastSnapshot=nil
         }
+    }
+
+    /// Hidden rails own no window at the edge. These monitors observe
+    /// pointer motion passively and never consume or synthesize events.
+    private func reconcileEdgeReveal(snapshot: SpatialDockSnapshot, screens: [NSScreen]) {
+        let native = SpatialNativeDockVisibility.shared.active && nativeHideEligible
+        let fullscreen = SpatialDockEdgeRevealPolicy.fullscreenEligible(snapshot: snapshot, nativeSuppressed: native)
+        let ordinary: Set<CGDirectDisplayID> = native ? Set(screens.compactMap(Self.displayID).filter {
+            !snapshot.blockedDisplays.contains($0) && SpatialDockWorkArea.shared.shouldRetreat(displayID: $0)
+        }) : []
+        let eligible = fullscreen.union(ordinary)
+        guard !eligible.isEmpty, spaceTransition == nil else {
+            // Native Dock remains available when replacement is off. An
+            // overlapping companion rail stays hidden rather than fighting it.
+            stopEdgeReveal(restoreOrdinary: native)
+            return
+        }
+        edgeDisplays = Dictionary(uniqueKeysWithValues: screens.compactMap { screen -> (CGDirectDisplayID, CGRect)? in
+            guard let id = Self.displayID(screen), eligible.contains(id) else { return nil }
+            return (id, screen.frame)
+        })
+        if let shown = edgeRevealedDisplay, edgeDisplays[shown] == nil {
+            edgeRetreatWork?.cancel(); edgeRetreatWork = nil
+            edgeRevealedDisplay = nil
+            if let panel = panels[shown] {
+                if panel.isFullscreenReveal { panels.removeValue(forKey: shown)?.close() }
+                else { panel.showNormally() }
+            }
+        }
+        if let candidate = edgeCandidate, edgeDisplays[candidate] == nil {
+            edgeDwellWork?.cancel(); edgeDwellWork = nil; edgeCandidate = nil
+        }
+        if edgeGlobalMonitor == nil {
+            edgeGlobalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved]) { [weak self] _ in
+                let point = NSEvent.mouseLocation
+                // AppKit delivers both NSEvent monitor handlers on the
+                // main thread; no Task per mouse movement to build up.
+                MainActor.assumeIsolated { self?.edgePointerMoved(point) }
+            }
+        }
+        if edgeLocalMonitor == nil {
+            edgeLocalMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved]) { [weak self] event in
+                let point = NSEvent.mouseLocation
+                // AppKit delivers both NSEvent monitor handlers on the
+                // main thread; no Task per mouse movement to build up.
+                MainActor.assumeIsolated { self?.edgePointerMoved(point) }
+                return event
+            }
+        }
+        edgePointerMoved(NSEvent.mouseLocation)
+    }
+
+    private func stopEdgeReveal(restoreOrdinary: Bool) {
+        if let edgeGlobalMonitor { NSEvent.removeMonitor(edgeGlobalMonitor); self.edgeGlobalMonitor = nil }
+        if let edgeLocalMonitor { NSEvent.removeMonitor(edgeLocalMonitor); self.edgeLocalMonitor = nil }
+        edgeDwellWork?.cancel(); edgeDwellWork = nil
+        edgeRetreatWork?.cancel(); edgeRetreatWork = nil
+        edgeCandidate = nil; edgeRevealedDisplay = nil; edgeDisplays.removeAll()
+        for panel in retiringFullscreenPanels.values { panel.close() }
+        retiringFullscreenPanels.removeAll()
+        for (id, panel) in Array(panels) {
+            if panel.isFullscreenReveal { panels.removeValue(forKey: id)?.close() }
+            else if restoreOrdinary, panel.edgeHidden,
+                    !SpatialDockWorkArea.shared.shouldRetreat(displayID: id) { panel.showNormally() }
+        }
+    }
+
+    private func edgePointerMoved(_ point: CGPoint) {
+        guard shouldRun, spaceTransition == nil, !edgeDisplays.isEmpty,
+              SpatialNativeDockVisibility.shared.active else { return }
+        // Interior motion with no dwell/reveal in progress has no work.
+        if edgeCandidate == nil, edgeRevealedDisplay == nil,
+           !edgeDisplays.values.contains(where: { SpatialDockEdgeRevealPolicy.touchesBottom(point, of: $0) }) { return }
+        let interactingWithMenu = menuOpen || folderGrid != nil || folderMenu != nil
+        if let shown = edgeRevealedDisplay, let screen = edgeDisplays[shown], let item = panels[shown] {
+            let retain = interactingWithMenu || SpatialDockEdgeRevealPolicy.retains(point, screen: screen, dockFrame: item.panel.frame)
+            if retain { edgeRetreatWork?.cancel(); edgeRetreatWork = nil }
+            else if edgeRetreatWork == nil {
+                let work = DispatchWorkItem { [weak self, weak item] in
+                    guard let self, let item, self.edgeRevealedDisplay == shown else { return }
+                    self.edgeRetreatWork = nil
+                    guard !self.menuOpen, self.folderGrid == nil, self.folderMenu == nil,
+                          let frame = self.edgeDisplays[shown],
+                          !SpatialDockEdgeRevealPolicy.retains(NSEvent.mouseLocation, screen: frame, dockFrame: item.panel.frame) else { return }
+                    self.edgeRevealedDisplay = nil
+                    if item.isFullscreenReveal {
+                        self.panels.removeValue(forKey: shown)
+                        self.retiringFullscreenPanels[shown] = item
+                        item.hideForEdgeRetreat(animated: true) { [weak self, weak item] in
+                            guard let item else { return }
+                            if self?.retiringFullscreenPanels[shown] === item {
+                                self?.retiringFullscreenPanels.removeValue(forKey: shown)
+                            }
+                            item.close()
+                        }
+                    } else { item.hideForEdgeRetreat(animated: true) }
+                    DynamicIslandHUD.shared.setDockTransferVisible(self.isShowingActivity(.transfer) && self.activitySnapshots[.transfer]?.active == true)
+                }
+                edgeRetreatWork = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + SpatialDockEdgeRevealPolicy.retreat, execute: work)
+            }
+        }
+        let target = edgeDisplays.first { SpatialDockEdgeRevealPolicy.touchesBottom(point, of: $0.value) }?.key
+        guard !interactingWithMenu, let target, target != edgeRevealedDisplay else {
+            edgeDwellWork?.cancel(); edgeDwellWork = nil; edgeCandidate = nil; return
+        }
+        if edgeCandidate == target, edgeDwellWork != nil { return }
+        edgeDwellWork?.cancel()
+        edgeCandidate = target
+        let expectedSpace = lastSnapshot?.activeSpaceIDs[target]
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.edgeCandidate == target else { return }
+            self.edgeDwellWork = nil; self.edgeCandidate = nil
+            guard self.shouldRun, self.spaceTransition == nil, !self.menuOpen,
+                  SpatialNativeDockVisibility.shared.active, let snapshot = self.lastSnapshot,
+                  snapshot.activeSpaceIDs[target] == expectedSpace, let frame = self.edgeDisplays[target],
+                  SpatialDockEdgeRevealPolicy.touchesBottom(NSEvent.mouseLocation, of: frame) else { return }
+            if let old = self.edgeRevealedDisplay, old != target, let panel = self.panels[old] {
+                self.edgeRetreatWork?.cancel(); self.edgeRetreatWork = nil
+                if panel.isFullscreenReveal { self.panels.removeValue(forKey: old); panel.close() }
+                else { panel.hideForEdgeRetreat(animated: false) }
+            }
+            self.retiringFullscreenPanels.removeValue(forKey: target)?.close()
+            self.edgeRevealedDisplay = target
+            let isFullscreen = SpatialDockEdgeRevealPolicy.fullscreenEligible(snapshot: snapshot, nativeSuppressed: true).contains(target)
+            if isFullscreen, self.panels[target] == nil { self.render(snapshot, animatedMembership: false) }
+            guard let panel = self.panels[target] else { self.edgeRevealedDisplay = nil; return }
+            panel.setScopeInteractionEnabled(true)
+            panel.showForEdgeDwell()
+            DynamicIslandHUD.shared.setDockTransferVisible(self.isShowingActivity(.transfer) && self.activitySnapshots[.transfer]?.active == true)
+        }
+        edgeDwellWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + SpatialDockEdgeRevealPolicy.dwell, execute: work)
     }
 
     private func requestRefresh(delay: TimeInterval = 0.12) {
@@ -421,6 +585,14 @@ final class SpatialDockController {
 
     private func refresh() {
         guard shouldRun, !menuOpen else { return }
+        // App activation during the native slide can emit redundant refreshes.
+        // Don't replace a newly committed rail mid-morph; a new Space event
+        // clears this floor immediately and is never delayed.
+        let delay = ordinaryRefreshAfter - ProcessInfo.processInfo.systemUptime
+        if spaceTransition == nil, delay > 0 {
+            requestRefresh(delay: delay)
+            return
+        }
         SpatialNativeDockVisibility.shared.checkForExternalOverride()
         if scanning { rescanQueued = true; return }
         scanning = true
@@ -439,16 +611,40 @@ final class SpatialDockController {
         appIdentities = appIdentities.filter { pids.contains($0.key) }
         icons = icons.filter { pids.contains($0.key) }
         let displays=displaySnapshot();lastDisplayGeometry=displays
-        index.snapshot(regularPIDs: pids, displays: displays, previousOwners:owners) { [weak self] snapshot in
+        let started = ProcessInfo.processInfo.systemUptime
+        let transitioning = spaceTransition != nil
+        let previousOwners = owners
+        let finish: @MainActor @Sendable (SpatialDockSnapshot?, Bool) -> Void = { [weak self] snapshot, fast in
             guard let self, self.lifecycle == current else { return }
             self.scanning = false
             if self.shouldRun, !self.menuOpen {
+                if transitioning, DebugLog.isEnabled {
+                    let elapsed = Int((ProcessInfo.processInfo.systemUptime - started) * 1000)
+                    DebugLog.info("SpatialDock", "spaceProbe path=\(fast ? "fast" : "serial") ms=\(elapsed) authoritative=\(snapshot?.authoritativeSpace == true) deferred=\(snapshot?.deferredWindowVerificationCount ?? 0)")
+                }
                 self.commit(snapshot)
             }
-            if self.rescanQueued {
-                self.rescanQueued = false
-                if self.spaceTransition == nil { self.requestRefresh() }
+            let queued = self.rescanQueued
+            self.rescanQueued = false
+            if self.spaceTransition == nil {
+                // A fast commit uses exact Space proof. Reconcile the serial
+                // ledger after the short geometry animation, not during it.
+                if fast { self.requestRefresh(delay: SpatialDockScopeMotion.duration + 0.04) }
+                else if queued { self.requestRefresh() }
             }
+        }
+        if transitioning {
+            index.transitionSnapshot(regularPIDs: pids, displays: displays, previousOwners: previousOwners) { [weak self] sample in
+                guard let self, self.lifecycle == current else { return }
+                if let sample { finish(sample, true) }
+                else {
+                    self.index.snapshot(regularPIDs: pids, displays: displays, previousOwners: previousOwners) {
+                        finish($0, false)
+                    }
+                }
+            }
+        } else {
+            index.snapshot(regularPIDs: pids, displays: displays, previousOwners: previousOwners) { finish($0, false) }
         }
     }
 
@@ -457,13 +653,23 @@ final class SpatialDockController {
             let now = ProcessInfo.processInfo.systemUptime
             if let snapshot, (SpatialDockSpaceTransition.acceptsAuthoritative(snapshot,previous:lastSnapshot?.activeSpaceIDs) ||
                 transition.accepts(snapshot, displays: displaySnapshot(), now: now)) {
+                let confirmedMs = Int((now - transition.startedAt) * 1000)
+                let changedDesktop = lastSnapshot?.activeSpaceIDs != snapshot.activeSpaceIDs
                 spaceTransition = nil
+                let renderStart = ProcessInfo.processInfo.systemUptime
                 autoreleasepool { render(snapshot, animatedMembership: true) }
                 for panel in panels.values { panel.setScopeInteractionEnabled(true) }
+                if changedDesktop && !FinderMotion.shouldReduceMotion {
+                    ordinaryRefreshAfter = ProcessInfo.processInfo.systemUptime + SpatialDockScopeMotion.duration
+                }
+                if DebugLog.isEnabled {
+                    let renderMs = Int((ProcessInfo.processInfo.systemUptime - renderStart) * 1000)
+                    DebugLog.info("SpatialDock", "spaceCommit confirmedMs=\(confirmedMs) renderMs=\(renderMs) changedDesktop=\(changedDesktop) authoritative=\(snapshot.authoritativeSpace)")
+                }
             } else {
                 spaceTransition = transition
                 if now-transition.startedAt < 1.2 {
-                    requestRefresh(delay: SpatialDockSpaceTransition.retryInterval)
+                    requestRefresh(delay: SpatialDockSpaceTransition.retryDelay(elapsed: now-transition.startedAt))
                 } else {
                     // If the system never provides stable membership, hide
                     // stale controls and use the existing 2s fallback tick.
@@ -474,7 +680,14 @@ final class SpatialDockController {
             }
             return
         }
-        if let snapshot { autoreleasepool { render(snapshot, animatedMembership: false) } }
+        if let snapshot {
+            // A second wave only adds or corrects data once AX re-verifies it.
+            // No new desktop identity is inferred and the initial pinned rail
+            // is already usable. Render any genuinely new tile with motion.
+            let completesDeferredWave = (lastSnapshot?.deferredWindowVerificationCount ?? 0) > 0
+                && snapshot.authoritativeSpace && lastSnapshot?.activeSpaceIDs == snapshot.activeSpaceIDs
+            autoreleasepool { render(snapshot, animatedMembership: completesDeferredWave) }
+        }
     }
 
     private func render(_ snapshot: SpatialDockSnapshot, animatedMembership: Bool) {
@@ -493,11 +706,19 @@ final class SpatialDockController {
         let activeID=windows.first(where:{!$0.minimized && $0.pid==foregroundPID}).flatMap { result.owners[$0.id] }
             ?? activeScreen.flatMap(Self.displayID)
         let screenIDs = Set(screens.compactMap(Self.displayID))
+        let native = SpatialNativeDockVisibility.shared.active
+        let fullscreen = SpatialDockEdgeRevealPolicy.fullscreenEligible(snapshot: snapshot, nativeSuppressed: native && nativeHideEligible)
+        var ordinaryDockFrames: [CGDirectDisplayID: CGRect] = [:]
         for id in Array(panels.keys) where !screenIDs.contains(id) { panels.removeValue(forKey: id)?.close() }
         for screen in screens {
             guard let id = Self.displayID(screen) else { continue }
-            if snapshot.blockedDisplays.contains(id) { panels.removeValue(forKey:id)?.close(); continue }
-            let groups = result.groups[id] ?? []
+            let nativeFullscreen = fullscreen.contains(id)
+            if snapshot.blockedDisplays.contains(id), !nativeFullscreen || edgeRevealedDisplay != id {
+                panels.removeValue(forKey:id)?.close(); continue
+            }
+            // Fullscreen rails contain global fullscreen targets and pins,
+            // not ordinary windows from another native desktop.
+            let groups = nativeFullscreen ? [] : (result.groups[id] ?? [])
             let rail = SpatialDockRailPolicy.compose(pins:pins ?? [],groups:groups,applications:applications,
                                                         fullscreenGroups:snapshot.fullscreenGroups,hideNativeFinder:true)
             let item: SpatialDockPanel
@@ -544,21 +765,40 @@ final class SpatialDockController {
                 }
                 panels[id] = item
             }
-            item.setNativeDockSuppressed(SpatialNativeDockVisibility.shared.active)
-            let availableFrame = SpatialNativeDockVisibility.shared.active ? screen.frame : screen.visibleFrame
+            item.setFullscreenReveal(nativeFullscreen)
+            item.setNativeDockSuppressed(native)
+            let alreadyRevealed = edgeRevealedDisplay == id && item.panel.isVisible && !item.edgeHidden
+            let ordinarilyRetreated = !nativeFullscreen && SpatialDockWorkArea.shared.shouldRetreat(displayID: id)
+            let present = nativeFullscreen ? alreadyRevealed : (!ordinarilyRetreated || alreadyRevealed)
+            let availableFrame = (native || nativeFullscreen) ? screen.frame : screen.visibleFrame
             let width = availableFrame.width - SpatialDockPanel.shadowPadding * 2
             let active=selectedActivities(width:width, includeAutomatic: id == activeID)
             let media=active.contains(where:{$0.kind == .music}) ? mediaTrack:nil
             item.renderRail(rail, media:media, on:screen, availableFrame:availableFrame, activities:active,
                             musicPinned: activityPreferences.pinned.contains(.music), icon:{ [weak self] entry in
                 self?.icon(for:entry)
-            }, animatedMembership: animatedMembership, desktopMovement: snapshot.movement(on: id, from: previous))
+            }, animatedMembership: animatedMembership && !nativeFullscreen,
+                desktopMovement: nativeFullscreen ? nil : snapshot.movement(on: id, from: previous), present: present)
+            if !nativeFullscreen {
+                ordinaryDockFrames[id] = item.restingDockContentFrame
+            }
         }
+        SpatialDockWorkArea.shared.update(snapshot: snapshot, screens: screens, nativeSuppressed: native,
+                                          dockFrames: ordinaryDockFrames, foregroundPID: foregroundPID)
+        var retreatedIDs = Set<CGDirectDisplayID>()
+        for id in ordinaryDockFrames.keys {
+            guard let panel = panels[id] else { continue }
+            if SpatialDockWorkArea.shared.shouldRetreat(displayID: id) {
+                retreatedIDs.insert(id)
+                if edgeRevealedDisplay != id, !panel.edgeHidden { panel.hideForEdgeRetreat(animated: false) }
+            } else if panel.edgeHidden { panel.showNormally() }
+        }
+        reconcileEdgeReveal(snapshot: snapshot, screens: screens)
         DynamicIslandHUD.shared.setDockTransferVisible(isShowingActivity(.transfer) && activitySnapshots[.transfer]?.active==true)
         // Only take over once every ordinary screen has a visible working rail.
         // A system fullscreen Space intentionally has no rail: keep an existing
         // lease across this native transition, avoiding repeated Dock restarts.
-        let visibleIDs = Set(panels.compactMap { $0.value.panel.isVisible ? $0.key : nil })
+        let visibleIDs = Set(panels.compactMap { $0.value.panel.isVisible ? $0.key : nil }).union(retreatedIDs)
         if let desired = SpatialNativeDockVisibilityPolicy.desired(eligible: nativeHideEligible,
             displayCount: screens.count, displays: screenIDs, blocked: snapshot.blockedDisplays, visible: visibleIDs) {
             SpatialNativeDockVisibility.shared.setDesired(desired)
@@ -676,6 +916,7 @@ final class SpatialDockController {
     private func openPinnedHere(_ entry: SpatialDockRailItem, in panel: SpatialDockPanel) {
         guard shouldRun, spaceTransition == nil, panels[panel.displayID] === panel,
               let pin = entry.pin, pin.kind == .application else { return }
+        if panel.isFullscreenReveal { open(entry); return }
         let token = index.beginInteraction(), current = lifecycle
         let running = NSWorkspace.shared.runningApplications.filter { !$0.isTerminated }
         let exact = running.filter { $0.bundleURL?.standardizedFileURL.path == pin.path }
@@ -1185,9 +1426,11 @@ final class SpatialDockController {
                         : L("打开", "Open")
                     let openHandler: () -> Void = { [weak self] in self?.open(entry) }
                     if pid != nil || entry.runningElsewhere {
-                        rows.append(RailMenuEntry(title: L("在当前桌面打开", "Open on This Desktop")) { [weak self, weak panel] in
-                            if let panel { self?.openPinnedHere(entry, in: panel) }
-                        })
+                        if !panel.isFullscreenReveal {
+                            rows.append(RailMenuEntry(title: L("在当前桌面打开", "Open on This Desktop")) { [weak self, weak panel] in
+                                if let panel { self?.openPinnedHere(entry, in: panel) }
+                            })
+                        }
                         rows.append(RailMenuEntry(title: L("前往已有窗口（可能切换桌面）", "Go to Existing Window (May Switch Desktop)"), action: openHandler))
                         rows.append(.divider)
                     }

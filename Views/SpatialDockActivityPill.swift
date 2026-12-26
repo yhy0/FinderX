@@ -130,7 +130,8 @@ final class SpatialDockActivityPill:NSView {
         let wasDetailHidden = detail.isHidden
         let detailStyleChanged = snapshot == nil || self.expanded != expanded || snapshot?.kind != state.kind ||
             (snapshot?.progress == nil) != (state.progress == nil) ||
-            (state.kind == .pressure && snapshot?.active != state.active)
+            (state.kind == .pressure && snapshot?.active != state.active) ||
+            snapshot?.compactDetailMonospaced != state.compactDetailMonospaced
         snapshot=state;self.expanded=expanded
         let heading = expanded ? state.title : state.compactTitle
         if title.stringValue != heading { title.stringValue = heading }
@@ -144,8 +145,13 @@ final class SpatialDockActivityPill:NSView {
         if detail.stringValue != secondary { detail.stringValue = secondary }
         detail.isHidden = compactDetail == nil && compactProgress == nil && (!expanded || state.detail.isEmpty)
         if detailStyleChanged {
-            detail.font = compactProgress == nil ? .systemFont(ofSize: 11, weight: .medium)
-                                                 : .monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
+            if compactProgress != nil {
+                detail.font = .monospacedDigitSystemFont(ofSize:11,weight:.semibold)
+            } else if state.compactDetailMonospaced {
+                detail.font = .monospacedDigitSystemFont(ofSize:11,weight:.medium)
+            } else {
+                detail.font = .systemFont(ofSize:11,weight:.medium)
+            }
             detail.lineBreakMode = state.progress == nil ? .byTruncatingTail : .byTruncatingMiddle
         }
         meter.isHidden=state.progress==nil

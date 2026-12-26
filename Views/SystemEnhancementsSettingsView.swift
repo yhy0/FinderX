@@ -252,7 +252,7 @@ final class SystemEnhancementsSettingsView: NSObject {
             ),
             SettingsUI.makeRow(
                 title: L("空间感知 Dock（实验）", "Spatial Dock (Experimental)"),
-                subtitle: L("按屏幕及当前普通桌面显示窗口；⌃←/→ 或触控板手势切换系统桌面时自动跟随。原生全屏不显示。窗口操作需辅助功能权限。", "Show windows by display and active desktop. Follows native Control-Left/Right and trackpad Space gestures. Hidden in native full screen. Window actions use Accessibility."),
+                subtitle: L("按屏幕及当前普通桌面显示窗口；⌃←/→ 或触控板手势切换系统桌面时自动跟随。替换原生 Dock 时，全屏可在底边停留唤出。窗口操作需辅助功能权限。", "Show windows by display and active desktop. Follows native Control-Left/Right and trackpad Space gestures. When replacing the native Dock, dwell at the bottom edge to reveal it in full screen. Window actions use Accessibility."),
                 control: spatialDockModePopup, searchAliases: "Spatial Dock Spaces virtual desktop multi monitor display 多屏 多桌面 显示器 独立 程序坞"
             ),
             SettingsUI.makeRow(

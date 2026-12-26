@@ -36,6 +36,12 @@ struct SpatialDockSnapshot: Sendable {
     var authoritativeSpace = false
     var desktopOrder: [CGDirectDisplayID: [UInt64]] = [:]
     var fullscreenGroups: [SpatialDockAppGroup] = []
+    /// Current native type-4 Spaces only. Unknown/auxiliary system Spaces
+    /// remain blocked but must never be used as a hover-reveal target.
+    var fullscreenDisplays: Set<CGDirectDisplayID> = []
+    /// First-stage authoritative membership may omit parked windows whose
+    /// live AX state is still unverified. A normal snapshot clears this count.
+    var deferredWindowVerificationCount = 0
 
     /// Managed Space IDs are opaque. Use the order on this display, even if
     /// Mission Control has reordered desktops since the previous snapshot.
@@ -63,6 +69,7 @@ struct SpatialDockSpaceTransition {
         let members: Set<WindowKey>
         let fullscreen: [SpatialDockAppGroup]
         let blocked: Set<CGDirectDisplayID>
+        let fullscreenDisplays: Set<CGDirectDisplayID>
         let apps: [CGDirectDisplayID:[pid_t]]
         let activeSpaceIDs: [CGDirectDisplayID:UInt64]
     }
@@ -72,6 +79,13 @@ struct SpatialDockSpaceTransition {
     static let minimumSettle: TimeInterval = 0.28
     static let confirmationInterval: TimeInterval = 0.10
     static let retryInterval: TimeInterval = 0.12
+
+    /// Space notifications may arrive during the compositor slide. Probe
+    /// quickly for exact destination evidence during the first few frames;
+    /// retain the original conservative confirmation window for fallbacks.
+    static func retryDelay(elapsed: TimeInterval) -> TimeInterval {
+        elapsed < 0.32 ? 0.045 : retryInterval
+    }
 
     init(startedAt: TimeInterval) { self.startedAt = startedAt }
 
@@ -85,7 +99,7 @@ struct SpatialDockSpaceTransition {
             SpatialDockPolicy.owner(of: window, displays: displays).map {
                 WindowKey(id: window.id, pid: window.pid, display: $0)
             }
-        }), fullscreen: sample.fullscreenGroups, blocked: sample.blockedDisplays, apps: sample.supplementalApps, activeSpaceIDs: sample.activeSpaceIDs)
+        }), fullscreen: sample.fullscreenGroups, blocked: sample.blockedDisplays, fullscreenDisplays: sample.fullscreenDisplays, apps: sample.supplementalApps, activeSpaceIDs: sample.activeSpaceIDs)
         if previous != signature {
             previous = signature; firstStableAt = now
             return false

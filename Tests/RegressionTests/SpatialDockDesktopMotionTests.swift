@@ -20,6 +20,38 @@ final class SpatialDockDesktopMotionTests: XCTestCase {
     }
 
     @MainActor
+    func testProgressiveMembershipBatchDoesNotReplaySpaceReflection() throws {
+        guard ProcessInfo.processInfo.environment["FINDERX_SPATIAL_DOCK_RAIL_LIVE"] == "1", !FinderMotion.shouldReduceMotion else {
+            throw XCTSkip("Opt-in native Dock progressive membership fixture")
+        }
+        _ = NSApplication.shared
+        let screen = try XCTUnwrap(NSScreen.main)
+        let panel = SpatialDockPanel(displayID: try XCTUnwrap(SpatialDockController.displayID(screen)))
+        defer { panel.close() }
+        let icon = NSImage(systemSymbolName: "app.fill", accessibilityDescription: nil).flatMap(SpatialDockIconRaster.image)
+        func render(_ ids: [pid_t], movement: SpatialDockDesktopMovement? = nil, animated: Bool = true) {
+            let rail = ids.map { SpatialDockRailItem.dynamic(.init(pid: $0, windows: []), name: "Fixture") }
+                + [.init(id: .trash, section: .resources, title: "Trash")]
+            panel.renderRail(rail, media: nil, on: screen, icon: { _ in icon }, animatedMembership: animated, desktopMovement: movement)
+        }
+        render([80001], animated: false)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.25))
+        panel.setScopeInteractionEnabled(false)
+        render([80001, 80002], movement: .next)
+        panel.setScopeInteractionEnabled(true)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.40))
+        let firstIdentity = try XCTUnwrap(panel.bar.membershipObjectID(for: 80001))
+        XCTAssertFalse(panel.bar.hasScopeReflection)
+        XCTAssertFalse(panel.panel.ignoresMouseEvents)
+        render([80001, 80002, 80003])
+        XCTAssertEqual(panel.bar.membershipObjectID(for: 80001), firstIdentity)
+        XCTAssertNotNil(panel.bar.membershipObjectID(for: 80003))
+        XCTAssertFalse(panel.bar.hasScopeReflection, "Deferred membership is not another desktop movement")
+        RunLoop.main.run(until: Date().addingTimeInterval(0.35))
+        XCTAssertFalse(panel.panel.ignoresMouseEvents)
+    }
+
+    @MainActor
     func testLiveDesktopChangesRetargetAndReleaseTransientLayers() throws {
         guard ProcessInfo.processInfo.environment["FINDERX_SPATIAL_DOCK_RAIL_LIVE"] == "1",
               #available(macOS 14.0, *), !FinderMotion.shouldReduceMotion else {

@@ -802,7 +802,7 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
 
     var separatorPositions: [CGFloat] { separators.map { $0.presentation()?.position.x ?? $0.position.x } }
     func animateRail(from oldGlass: CGRect, separators oldSeparators: [CGFloat], offset: CGFloat,
-                     movement: SpatialDockDesktopMovement? = nil) {
+                     movement: SpatialDockDesktopMovement? = nil, reflectOnScope: Bool = true) {
         guard let layer = glass.layer, oldGlass.width > 1, glassHostWidth > 0, !FinderMotion.shouldReduceMotion else { return }
         let shift = oldGlass.minX + offset + layer.anchorPoint.x * (oldGlass.width - glassHostWidth)
         let start = CATransform3DScale(CATransform3DMakeTranslation(shift, 0, 0), oldGlass.width / glassHostWidth, 1, 1)
@@ -812,7 +812,7 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
         motion.duration = movement == nil ? SpatialDockPillMotion.duration : SpatialDockScopeMotion.duration
         motion.timingFunction = SpatialDockPillMotion.timing
         layer.add(motion, forKey: "dock.glassMorph")
-        if let movement { SpatialDockScopeMotion.reflect(on: layer, movement: movement) }
+        if let movement, reflectOnScope { SpatialDockScopeMotion.reflect(on: layer, movement: movement) }
         // Match from the trailing edge. A section of unpinned apps can enter
         // or leave without replacing the separator next to the Trash.
         for (line, oldX) in zip(separators.reversed(), oldSeparators.reversed()) {
@@ -1131,6 +1131,10 @@ final class SpatialDockPanel {
     private var scopeInteractionRequested = true
     private var membershipMotionActive = false
     private var membershipMotionWork: DispatchWorkItem?
+    private(set) var isFullscreenReveal = false
+    private(set) var edgeHidden = false
+    private var edgeMotionGeneration = 0
+    private var edgeMotionActive = false
 
     init(displayID: CGDirectDisplayID) {
         self.displayID = displayID
@@ -1156,11 +1160,19 @@ final class SpatialDockPanel {
 
     private var lastRenderAvailableFrame: CGRect?
 
+    /// Window avoidance reserves the resting rail, not a transient hover
+    /// enlargement. Keep this geometry while an ordinary rail is ordered out.
+    var restingDockContentFrame: CGRect {
+        let frame = lastFrame.width > 0 ? lastFrame : panel.frame
+        return CGRect(x: frame.minX + Self.shadowPadding, y: frame.minY + Self.shadowPadding,
+                      width: max(0, frame.width - Self.shadowPadding * 2), height: SpatialDockMagnification.baseHeight)
+    }
+
     /// The last authoritative rail render resolved the Space's usable frame.
     /// A content-only activity refresh must not synchronously ask WindowServer
     /// again. Geometry changes still use renderRail/updateFrame.
     var activityContentWidth: CGFloat? {
-        guard panel.isVisible, let frame = lastRenderAvailableFrame else { return nil }
+        guard panel.isVisible || edgeHidden, let frame = lastRenderAvailableFrame else { return nil }
         return frame.width - Self.shadowPadding * 2
     }
 
@@ -1173,7 +1185,7 @@ final class SpatialDockPanel {
     private func updateFrame(animateNativeShift: Bool = false, movingBetweenDesktops: Bool = false,
                              availableFrame: CGRect? = nil) {
         guard let screen else { return }
-        let visible = availableFrame ?? (nativeDockSuppressed ? screen.frame : screen.visibleFrame)
+        let visible = availableFrame ?? ((nativeDockSuppressed || isFullscreenReveal) ? screen.frame : screen.visibleFrame)
         let pad=Self.shadowPadding
         let mediaChanged = lastActivityWidth != bar.activityDesiredWidth ||
             lastActivityOrder != bar.visibleActivityOrder || lastExpandedActivity != bar.expandedActivityKind
@@ -1200,7 +1212,7 @@ final class SpatialDockPanel {
         }
         let width = min(visible.width - 2 * pad, max(desiredWidth, retiringSize.width))
         let height = max(bar.desiredHeight, retiringSize.height)
-        let bottom=nativeDockSuppressed ? screen.frame.minY+8 : max(visible.minY+8,screen.frame.minY+70)
+        let bottom=(nativeDockSuppressed || isFullscreenReveal) ? screen.frame.minY+8 : max(visible.minY+8,screen.frame.minY+70)
         // Align the window and its fixed backing store to physical pixels,
         // while retaining continuous subpixel CoreAnimation icon transforms.
         let scale=max(1,screen.backingScaleFactor)
@@ -1263,10 +1275,11 @@ final class SpatialDockPanel {
                     availableFrame: CGRect? = nil,
                     activities:[SpatialDockActivitySnapshot]?=nil, musicPinned: Bool = false,
                     icon:(SpatialDockRailItem)->CGImage?,animatedMembership:Bool=false,
-                    desktopMovement: SpatialDockDesktopMovement? = nil) {
+                    desktopMovement: SpatialDockDesktopMovement? = nil,
+                    present: Bool = true) {
         // visibleFrame synchronously consults WindowServer. Take one measurement
         // for this render, so activity selection and placement see the same Space.
-        let visible = availableFrame ?? (nativeDockSuppressed ? screen.frame : screen.visibleFrame)
+        let visible = availableFrame ?? ((nativeDockSuppressed || isFullscreenReveal) ? screen.frame : screen.visibleFrame)
         guard (!items.isEmpty || media != nil || activities?.isEmpty==false), visible.width > 160 else { panel.orderOut(nil); return }
         let sameAvailableFrame = lastRenderAvailableFrame == visible
         lastRenderAvailableFrame = visible
@@ -1274,6 +1287,8 @@ final class SpatialDockPanel {
            bar.updateActivityContentIfUnchanged(items, media: media, availableWidth: visible.width - Self.shadowPadding * 2,
                                                 requestedActivities: activities, musicPinned: musicPinned) {
             self.screen = screen
+            if present, edgeHidden { showNormally() }
+            else if !present, !edgeHidden { hideForEdgeRetreat(animated: false) }
             return
         }
         let canAnimate = (animatedMembership || desktopMovement != nil) && panel.isVisible && !FinderMotion.shouldReduceMotion
@@ -1303,7 +1318,10 @@ final class SpatialDockPanel {
                                   previousGlass: oldGlass, previousActivities: oldActivities)
             bar.animateActivityMorph(from: oldActivities.mapValues { $0.offsetBy(dx: delta.x, dy: delta.y) },
                                      duration: SpatialDockScopeMotion.duration)
-            bar.animateRail(from: oldGlass, separators: oldSeparators, offset: delta.x, movement: direction)
+            // A second verified membership batch is a local insertion,
+            // not another desktop slide: don't replay the glass reflection.
+            bar.animateRail(from: oldGlass, separators: oldSeparators, offset: delta.x, movement: direction,
+                            reflectOnScope: desktopMovement != nil)
         }
         if changed {
             membershipMotionWork?.cancel(); membershipMotionActive=true; syncInputPolicy()
@@ -1313,10 +1331,94 @@ final class SpatialDockPanel {
             membershipMotionWork=work
             DispatchQueue.main.asyncAfter(deadline: .now() + SpatialDockScopeMotion.duration, execute: work)
         }
+        if present {
+            if edgeHidden { showNormally() }
+            else if !panel.isVisible { panel.orderFrontRegardless() }
+        } else if !edgeHidden {
+            hideForEdgeRetreat(animated: false)
+        }
+    }
+
+    /// Nonactivating, above a native fullscreen window without taking key
+    /// focus. The controller orders out immediately on every Space change.
+    func setFullscreenReveal(_ enabled: Bool) {
+        guard isFullscreenReveal != enabled else { return }
+        if panel.isVisible { hideForEdgeRetreat(animated: false) }
+        isFullscreenReveal = enabled
+        panel.level = enabled ? .statusBar : .floating
+        panel.collectionBehavior = enabled
+            ? [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+            : [.canJoinAllSpaces, .stationary, .ignoresCycle]
+        lastRenderAvailableFrame = nil
+    }
+
+    func showNormally() {
+        edgeMotionGeneration &+= 1; edgeMotionActive = false; edgeHidden = false
+        panel.alphaValue = 1
+        if lastFrame.width > 0 { panel.setFrame(lastFrame, display: false) }
+        syncInputPolicy()
         if !panel.isVisible { panel.orderFrontRegardless() }
     }
 
-    private func syncInputPolicy() { panel.ignoresMouseEvents = !scopeInteractionRequested || membershipMotionActive || nativeDockMotionActive }
+    /// A small slide/fade on dwell, not a hidden transparent overlay.
+    func showForEdgeDwell() {
+        guard !panel.isVisible || edgeHidden else { return }
+        edgeMotionGeneration &+= 1
+        let generation = edgeMotionGeneration
+        edgeHidden = false
+        guard !FinderMotion.shouldReduceMotion, lastFrame.width > 0 else { showNormally(); return }
+        edgeMotionActive = true; syncInputPolicy()
+        let target = lastFrame
+        panel.alphaValue = 0
+        panel.setFrame(target.offsetBy(dx: 0, dy: -min(36, target.height * 0.5)), display: false)
+        panel.orderFrontRegardless()
+        NSAnimationContext.runAnimationGroup({ context in
+            context.duration = 0.18
+            context.timingFunction = FinderMotion.Timing.easeOutExpo
+            panel.animator().alphaValue = 1
+            panel.animator().setFrame(target, display: true)
+        }, completionHandler: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.edgeMotionGeneration == generation, !self.edgeHidden else { return }
+                self.edgeMotionActive = false
+                self.panel.setFrame(self.lastFrame, display: false)
+                self.syncInputPolicy()
+            }
+        })
+    }
+
+    func hideForEdgeRetreat(animated: Bool, completion: (() -> Void)? = nil) {
+        edgeMotionGeneration &+= 1
+        let generation = edgeMotionGeneration
+        edgeHidden = true; edgeMotionActive = false; syncInputPolicy()
+        DockHoverWindowListService.shared.endSpatialHover(owner: bar, immediately: true)
+        bar.hideHoverName()
+        bar.prepareForScopeChange(animated: false)
+        func finish() {
+            panel.orderOut(nil)
+            panel.alphaValue = 1
+            if lastFrame.width > 0 { panel.setFrame(lastFrame, display: false) }
+            completion?()
+        }
+        guard animated, panel.isVisible, !FinderMotion.shouldReduceMotion else { finish(); return }
+        NSAnimationContext.runAnimationGroup({ context in
+            context.duration = 0.15
+            context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            panel.animator().alphaValue = 0
+        }, completionHandler: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.edgeMotionGeneration == generation, self.edgeHidden else { return }
+                self.panel.orderOut(nil)
+                self.panel.alphaValue = 1
+                self.panel.setFrame(self.lastFrame, display: false)
+                completion?()
+            }
+        })
+    }
+
+    private func syncInputPolicy() {
+        panel.ignoresMouseEvents = edgeHidden || edgeMotionActive || !scopeInteractionRequested || membershipMotionActive || nativeDockMotionActive
+    }
 
     func setNativeDockSuppressed(_ suppressed: Bool) {
         guard nativeDockSuppressed != suppressed else { return }
@@ -1336,6 +1438,7 @@ final class SpatialDockPanel {
     }
     func hide() {DockHoverWindowListService.shared.endSpatialHover(owner:bar,immediately:true);bar.hideHoverName();panel.orderOut(nil)}
     func close() {
+        edgeMotionGeneration &+= 1; edgeMotionActive = false; edgeHidden = true; syncInputPolicy()
         shrinkWork?.cancel(); shrinkWork = nil
         nativeDockMotionGeneration &+= 1; nativeDockMotionActive = false
         membershipMotionWork?.cancel(); membershipMotionWork = nil; membershipMotionActive = false

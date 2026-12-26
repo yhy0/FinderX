@@ -77,6 +77,9 @@ struct SpatialDockWindowChoice: Sendable {
 /// content are never changed. Foreign AX handles stay on this serial utility queue.
 final class SpatialDockWindowIndex: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.local.FinderX.spatialDock.windows", qos: .utility)
+    // WindowServer-only transition reads must not wait behind a foreign AX
+    // menu, focus request, minimize verification or another slow interaction.
+    private let transitionQueue = DispatchQueue(label: "com.local.FinderX.spatialDock.transition", qos: .userInitiated)
     private let lock = NSLock()
     private var generation: UInt64 = 0
     private var interaction: UInt64 = 0
@@ -88,7 +91,17 @@ final class SpatialDockWindowIndex: @unchecked Sendable {
         var verifiedAt: TimeInterval
         var confirmed = false
     }
-    private var parked: [CGWindowID: Parked] = [:]
+    // AX handles stay on the serial interaction queue. Mirror only scope
+    // coordinates under the epoch lock for the independent read-only path.
+    private var parkedScopeMirror: [SpatialDockWindow] = []
+    private var parked: [CGWindowID: Parked] = [:] {
+        didSet {
+            let scopes = parked.values.map(\.window)
+            lock.lock()
+            parkedScopeMirror = scopes
+            lock.unlock()
+        }
+    }
     private struct FullscreenCacheEntry {
         let window: SpatialDockWindow
         let launch: SpatialDockProcessIdentity?
@@ -137,6 +150,90 @@ final class SpatialDockWindowIndex: @unchecked Sendable {
             return SpatialDockWindow(id: id, pid: pid, bounds: bounds)
         }
     }
+
+    /// A parked window proven to belong to an inactive Space cannot affect
+    /// the new rail. The rest must be rechecked by the serial AX worker, but
+    /// need not delay windows with independent WindowServer proof.
+    static func deferredTransitionWindows(parked: [SpatialDockWindow],
+                                          activeIDs: [CGDirectDisplayID: UInt64]) -> [SpatialDockWindow] {
+        parked.filter { window in
+            guard let display = window.scopeDisplay, let space = window.scopeSpaceID,
+                  let current = activeIDs[display] else { return true }
+            return current == space
+        }
+    }
+
+    private func transitionParkedMirror(token: UInt64) -> [SpatialDockWindow]? {
+        lock.lock(); defer { lock.unlock() }
+        return generation == token ? parkedScopeMirror : nil
+    }
+
+    /// First wave: verified current-Space windows. Do not let a still-parked
+    /// Stage Manager proxy appear as visible, and withhold a supplemental-only
+    /// app when its only evidence is a deferred AX window. Other windows of
+    /// that same app still appear immediately. The next normal snapshot
+    /// restores verified minimized windows in one additional batch.
+    static func transitionProjection(scope: SpatialDockSpaceMembership,
+                                     metadata: SpatialDockSpaceScope.WindowMetadata?,
+                                     displays: [SpatialDockDisplay],
+                                     parked: [SpatialDockWindow]) -> SpatialDockSnapshot? {
+        guard let orders = scope.windowOrderByDisplay, let owners = scope.windowOwners else { return nil }
+        let deferred = deferredTransitionWindows(parked: parked, activeIDs: scope.activeIDs)
+        let deferredIDs = Set(deferred.map(\.id))
+        let deferredPIDs = Set(deferred.map(\.pid))
+        var supplemental = scope.apps
+        let windows = displays.flatMap { display in
+            let order = (orders[display.id] ?? []).filter { !deferredIDs.contains($0) && owners[$0] == display.id }
+            let verifiedPIDs = Set(order.compactMap { metadata?.records[$0]?.pid })
+            if !deferredPIDs.isEmpty {
+                supplemental[display.id] = (supplemental[display.id] ?? []).filter {
+                    !deferredPIDs.contains($0) || verifiedPIDs.contains($0)
+                }
+            }
+            return order.compactMap { id -> SpatialDockWindow? in
+                guard var window = metadata?.visible[id] else { return nil }
+                window.scopeDisplay = display.id
+                window.scopeSpaceID = scope.activeIDs[display.id]
+                return window
+            }
+        }
+        return SpatialDockSnapshot(windows: windows, blockedDisplays: scope.blocked,
+            supplementalApps: supplemental, activeSpaceIDs: scope.activeIDs, authoritativeSpace: true,
+            desktopOrder: Dictionary(uniqueKeysWithValues: scope.desktops.map { ($0.display,$0.ordinaryIDs) }),
+            fullscreenGroups: scope.fullscreenGroups,
+            fullscreenDisplays: Set(scope.desktops.filter { $0.currentType == 4 }.map(\.display)),
+            deferredWindowVerificationCount: deferred.count)
+    }
+
+    /// Read-only current Space membership, with the same forward window order,
+    /// Quartz metadata and topology recheck as normal snapshots. No AX handles
+    /// or mutable ledger access. Nil requests the existing conservative path.
+    func transitionSnapshot(regularPIDs: Set<pid_t>, displays: [SpatialDockDisplay],
+                            previousOwners: [CGWindowID:CGDirectDisplayID] = [:],
+                            completion: @escaping @MainActor @Sendable (SpatialDockSnapshot?) -> Void) {
+        let token = epoch()
+        transitionQueue.async { [self] in
+            let result: SpatialDockSnapshot? = autoreleasepool {
+                guard isCurrent(token), let topology = SpatialDockSpaceScope.topology(displays: displays) else { return nil }
+                let needsMetadata = topology.contains { $0.isOrdinary || !$0.fullscreenIDs.isEmpty }
+                let metadata = needsMetadata ? SpatialDockSpaceScope.windowMetadata(regularPIDs: regularPIDs) : nil
+                guard !needsMetadata || metadata != nil,
+                      let scope = SpatialDockSpaceScope.membership(displays: displays, pids: regularPIDs,
+                          metadata: metadata, knownTopology: topology, previousOwners: previousOwners, includeFullscreen: true),
+                      let parked = transitionParkedMirror(token: token) else { return nil }
+                return Self.transitionProjection(scope: scope, metadata: metadata, displays: displays, parked: parked)
+            }
+            DispatchQueue.main.async { [self] in completion(isCurrent(token) ? result : nil) }
+        }
+    }
+
+    #if DEBUG
+    /// A deterministic occupied AX queue for transition latency regression.
+    /// This never runs during normal application execution.
+    func holdInteractionQueueForTesting(_ release: DispatchSemaphore, started: DispatchSemaphore) {
+        queue.async { started.signal(); _ = release.wait(timeout: .now() + 3) }
+    }
+    #endif
 
     func snapshot(regularPIDs: Set<pid_t>, displays: [SpatialDockDisplay], previousOwners:[CGWindowID:CGDirectDisplayID]=[:], completion: @escaping @MainActor @Sendable (SpatialDockSnapshot?) -> Void) {
         let token = epoch()
@@ -215,7 +312,8 @@ final class SpatialDockWindowIndex: @unchecked Sendable {
             let result = isCurrent(token) ? SpatialDockSnapshot(windows: windows, blockedDisplays: blocked,
                 supplementalApps:scope?.apps ?? [:],activeSpaceIDs:scope?.activeIDs ?? [:], authoritativeSpace:scope?.windowIDsByDisplay != nil,
                 desktopOrder: Dictionary(uniqueKeysWithValues: (scope?.desktops ?? []).map { ($0.display, $0.ordinaryIDs) }),
-                fullscreenGroups:scope?.fullscreenGroups ?? []) : nil
+                fullscreenGroups:scope?.fullscreenGroups ?? [],
+                fullscreenDisplays: Set((scope?.desktops ?? []).filter { $0.currentType == 4 }.map(\.display))) : nil
             DispatchQueue.main.async { completion(result) }
         }
     }
