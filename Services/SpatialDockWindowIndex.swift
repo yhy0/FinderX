@@ -41,6 +41,12 @@ enum SpatialDockAXWindowID {
 struct SpatialDockWindowChoice: Sendable {
     let window: SpatialDockWindow
     let title: String
+    let isFocused: Bool
+    init(window: SpatialDockWindow, title: String, isFocused: Bool = false) {
+        self.window = window
+        self.title = title
+        self.isFocused = isFocused
+    }
 }
 
 /// One shared Quartz enumeration for all screens, no screen capture. AX is
@@ -327,7 +333,11 @@ final class SpatialDockWindowIndex: @unchecked Sendable {
             validatedOwnWindows(group.windows,display:display,displays:displays,token:token){ verified in
                 completion(verified.compactMap { item in
                     guard let window=NSApp.windows.first(where:{$0.windowNumber==Int(item.id)}) else{return nil}
-                    return SpatialDockWindowChoice(window:item,title:window.title.isEmpty ? "Finder X" : window.title)
+                    return SpatialDockWindowChoice(
+                        window:item,
+                        title:window.title.isEmpty ? "Finder X" : window.title,
+                        isFocused:!item.minimized && (window.isKeyWindow || window.isMainWindow)
+                    )
                 })
             }
             return
@@ -335,6 +345,12 @@ final class SpatialDockWindowIndex: @unchecked Sendable {
         queue.async { [self] in
             let resolved = resolve(pid: group.pid, requested: group.windows, display: display, displays: displays, expectedLaunch: expectedLaunch, token: token)
             let deadline = ProcessInfo.processInfo.systemUptime + 0.45
+            var focusedRef: CFTypeRef?
+            if isInteractionCurrent(token), ProcessInfo.processInfo.systemUptime < deadline {
+                let axApp = DockWindowActionExecutor.makeAXApp(group.pid)
+                AXUIElementSetMessagingTimeout(axApp, 0.08)
+                _ = AXUIElementCopyAttributeValue(axApp, kAXFocusedWindowAttribute as CFString, &focusedRef)
+            }
             let rows = resolved.enumerated().map { index, pair in
                 let (item, handle) = pair
                 let raw: String
@@ -342,8 +358,12 @@ final class SpatialDockWindowIndex: @unchecked Sendable {
                     raw = DockWindowActionExecutor.copyString(kAXTitleAttribute, from: handle)?
                         .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 } else { raw = "" }
-                return SpatialDockWindowChoice(window: item, title: raw.isEmpty
-                    ? L("窗口", "Window") + " \(index + 1)" : String(raw.prefix(160)))
+                let focused = !item.minimized && focusedRef.map { CFEqual($0, handle) } == true
+                return SpatialDockWindowChoice(
+                    window: item,
+                    title: raw.isEmpty ? L("窗口", "Window") + " \(index + 1)" : String(raw.prefix(160)),
+                    isFocused: focused
+                )
             }
             DispatchQueue.main.async { completion(rows) }
         }

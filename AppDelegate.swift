@@ -1240,6 +1240,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         mainWorkspace().tabHostVC.createNewWorkspaceTab()
     }
 
+    func openNewWindowFromDock() {
+        menuNewWindow()
+    }
+
+    func openNewTabFromDock() {
+        menuNewTab()
+    }
+
     @objc private func menuCloseTabOrWindow() {
         guard let keyWindow = NSApp.keyWindow else { return }
         if let main = keyWindow.windowController as? MainWindowController {

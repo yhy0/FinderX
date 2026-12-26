@@ -630,7 +630,7 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
         hideHoverName()
         let point=convert(event.locationInWindow,from:nil)
         if let id=item(at:point) {
-            if let kind=id.activityKind,let rect=frame(for:kind) {activityMenu?(kind,NSPoint(x:rect.midX,y:rect.maxY))}
+            if let kind=id.activityKind,let rect=frame(for:kind) {activityMenu?(kind,NSPoint(x:rect.midX,y:max(SpatialDockMagnification.baseHeight,rect.maxY)))}
             else {invoke(id,menu:true)}
         } else if visibleGlassFrame.contains(point) {activityMenu?(nil,NSPoint(x:point.x,y:SpatialDockMagnification.baseHeight))}
 

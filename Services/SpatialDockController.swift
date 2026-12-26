@@ -564,6 +564,10 @@ final class SpatialDockController {
         var children:[RailMenuEntry] = []
         var checked = false
         var separator = false
+        var image: NSImage? = nil
+        var isAlternate = false
+        var keyEquivalentModifierMask: NSEvent.ModifierFlags = []
+        var enabled = true
         var action:(()->Void)? = nil
         init(title:String, action: (() -> Void)? = nil) {self.title=title;self.action=action}
         init(title:String, children:[RailMenuEntry]) {self.title=title;self.children=children}
@@ -683,20 +687,92 @@ final class SpatialDockController {
         return pid
     }
 
-    private func appMenu(_ item:SpatialDockRailItem, open: @escaping ()->Void)->[RailMenuEntry] {
-        var options=pinMenu(item)
-        if let pin=item.pin ?? item.pinCandidate {
+    private func appBundleID(for item: SpatialDockRailItem) -> String? {
+        (item.pin ?? item.pinCandidate)?.bundleID
+            ?? runningPID(for: item).flatMap { NSRunningApplication(processIdentifier: $0)?.bundleIdentifier }
+    }
+
+    private func appBundleURL(for item: SpatialDockRailItem) -> URL? {
+        if let pin = item.pin ?? item.pinCandidate, pin.kind == .application { return pin.url }
+        return runningPID(for: item).flatMap { NSRunningApplication(processIdentifier: $0)?.bundleURL }
+    }
+
+    private func recentDocumentEntries(urls: [URL], appURL: URL?) -> [RailMenuEntry] {
+        urls.map { url in
+            var row = RailMenuEntry(title: url.lastPathComponent) {
+                if let appURL {
+                    NSWorkspace.shared.open([url], withApplicationAt: appURL, configuration: NSWorkspace.OpenConfiguration()) { _, error in
+                        if error != nil { DispatchQueue.main.async { NSSound.beep() } }
+                    }
+                } else {
+                    if !NSWorkspace.shared.open(url) { NSSound.beep() }
+                }
+            }
+            row.image = SpatialDockContextMenuService.smallFileIcon(for: url)
+            return row
+        }
+    }
+
+    private func appMenu(
+        _ item:SpatialDockRailItem,
+        open: @escaping ()->Void,
+        quickActions: [SpatialDockAppAction] = [],
+        hasWindows: Bool = false
+    )->[RailMenuEntry] {
+        let bundle = appBundleID(for: item)
+        let isSelfApp = bundle == Bundle.main.bundleIdentifier || runningPID(for: item) == getpid()
+
+        var options = pinMenu(item)
+        if isSelfApp {
+            var loginRow = RailMenuEntry(title: L("登录时打开", "Open at Login")) {
+                do {
+                    try LaunchAtLoginManager.setEnabled(!LaunchAtLoginManager.isEnabled)
+                } catch {
+                    LaunchAtLoginManager.openLoginItemsSettings()
+                }
+            }
+            loginRow.checked = LaunchAtLoginManager.isEnabled
+            options.append(loginRow)
+        } else if item.pin?.kind == .application || item.pinCandidate?.kind == .application {
+            options.append(RailMenuEntry(title: L("登录项设置…", "Login Items Settings…")) {
+                LaunchAtLoginManager.openLoginItemsSettings()
+            })
+        }
+        if let pin = item.pin ?? item.pinCandidate {
             options.append(RailMenuEntry(title:L("在访达中显示","Show in Finder")) {
                 FileActions.revealInFinder([pin.url])
             })
         }
+
         var rows:[RailMenuEntry]=[]
-        if !options.isEmpty {rows.append(RailMenuEntry(title:L("选项","Options"),children:options))}
-        let bundle=(item.pin ?? item.pinCandidate)?.bundleID ?? runningPID(for:item).flatMap{NSRunningApplication(processIdentifier:$0)?.bundleIdentifier}
-        if bundle==SpatialMediaSource.qqMusic.bundleID,let qq=qqPlaybackMenu(){rows.append(qq)}
-        guard let pid=runningPID(for:item),let expected=appIdentities[pid],
-              let app=NSRunningApplication(processIdentifier:pid) else{
-            rows.append(RailMenuEntry(title:L("打开","Open"),action:open));return rows
+        let pid = runningPID(for: item)
+        let expected = pid.flatMap { appIdentities[$0] }
+
+        if !quickActions.isEmpty, let pid, let expected {
+            for action in quickActions {
+                rows.append(RailMenuEntry(title: action.title) {
+                    SpatialDockQuickActions.perform(action, pid: pid, expectedIdentity: expected)
+                })
+            }
+        }
+        if bundle == SpatialMediaSource.qqMusic.bundleID, let qq = qqPlaybackMenu() {
+            rows.append(qq)
+        }
+        if !rows.isEmpty { rows.append(.divider) }
+        if !options.isEmpty { rows.append(RailMenuEntry(title:L("选项","Options"),children:options)) }
+
+        guard let pid, let expected,
+              let app = NSRunningApplication(processIdentifier: pid) else {
+            if !rows.isEmpty { rows.append(.divider) }
+            rows.append(RailMenuEntry(title:L("打开","Open"),action:open))
+            return rows
+        }
+
+        rows.append(.divider)
+        if hasWindows {
+            rows.append(RailMenuEntry(title: L("显示所有窗口", "Show All Windows")) {
+                SpatialDockNativeActions.showAllWindows(pid: pid, expectedIdentity: expected)
+            })
         }
         if app.isHidden {
             rows.append(RailMenuEntry(title:L("显示","Show"),action:open))
@@ -708,13 +784,30 @@ final class SpatialDockController {
                 self.requestRefresh()
             })
         }
-        rows.append(.divider)
+        var hideOthers = RailMenuEntry(title: L("隐藏其他", "Hide Others")) { [weak self] in
+            guard let self, self.appIdentities[pid] == expected, self.processIsCurrent(pid) else { return }
+            SpatialDockNativeActions.hideOtherApplications(except: pid)
+            self.requestRefresh()
+        }
+        hideOthers.isAlternate = true
+        hideOthers.keyEquivalentModifierMask = .option
+        rows.append(hideOthers)
+
         rows.append(RailMenuEntry(title:L("退出","Quit")) { [weak self] in
             guard let self,self.appIdentities[pid]==expected,self.processIsCurrent(pid),
                   let running=NSRunningApplication(processIdentifier:pid) else{return}
             if pid==getpid(){NSApp.terminate(nil)}else{running.terminate()}
             self.requestRefresh()
         })
+        var forceQuit = RailMenuEntry(title: L("强制退出", "Force Quit")) { [weak self] in
+            guard let self, self.appIdentities[pid] == expected, self.processIsCurrent(pid),
+                  let running = NSRunningApplication(processIdentifier: pid) else { return }
+            if pid == getpid() { NSApp.terminate(nil) } else { running.forceTerminate() }
+            self.requestRefresh()
+        }
+        forceQuit.isAlternate = true
+        forceQuit.keyEquivalentModifierMask = .option
+        rows.append(forceQuit)
         return rows
     }
 
@@ -752,9 +845,13 @@ final class SpatialDockController {
                 if entry.separator {menu.addItem(.separator());continue}
                 let row=NSMenuItem(title:entry.title,action:nil,keyEquivalent:"")
                 row.state=entry.checked ? .on:.off
+                row.image=entry.image
+                row.isAlternate=entry.isAlternate
+                row.keyEquivalentModifierMask=entry.keyEquivalentModifierMask
+                row.isEnabled=entry.enabled
                 if !entry.children.isEmpty {
                     let submenu=NSMenu(title:entry.title);add(entry.children,to:submenu);row.submenu=submenu
-                } else if let action=entry.action {
+                } else if let action=entry.action, entry.enabled {
                     let target=SpatialDockMenuAction(action);targets.append(target);row.target=target;row.action=#selector(SpatialDockMenuAction.run)
                 }
                 menu.addItem(row)
@@ -769,8 +866,21 @@ final class SpatialDockController {
                 }
             }],to:menu)
         }
+        menu.update()
+        let menuSize = menu.size
+        let anchorInWindow = panel.bar.convert(anchor, to: nil)
+        let anchorInScreen = panel.panel.convertToScreen(NSRect(origin: anchorInWindow, size: .zero)).origin
+        let visibleFrame = panel.panel.screen?.visibleFrame ?? NSScreen.main?.visibleFrame ?? NSRect(origin: .zero, size: CGSize(width: 1440, height: 900))
+        let popUpScreen = SpatialDockContextMenuPosition.popUpTopLeftInScreen(
+            anchorInScreen: anchorInScreen,
+            menuSize: menuSize,
+            visibleFrame: visibleFrame
+        )
+        let popUpWindow = panel.panel.convertPoint(fromScreen: popUpScreen)
+        let popUpLocal = panel.bar.convert(popUpWindow, from: nil)
+
         menuOpen=true; activeMenu=menu
-        _=withExtendedLifetime(targets){menu.popUp(positioning:nil,at:anchor,in:panel.bar)}
+        _=withExtendedLifetime(targets){menu.popUp(positioning:nil,at:popUpLocal,in:panel.bar)}
         menuOpen=false; activeMenu=nil; requestRefresh()
     }
 
@@ -786,15 +896,58 @@ final class SpatialDockController {
             return
         }
         if forceMenu {
-            let title=entry.runningElsewhere ? L("前往已打开的应用（可能切换桌面）","Go to open app (may switch desktop)") : L("打开","Open")
-            let openAction=RailMenuEntry(title:title){[weak self] in self?.open(entry)}
-            var rows=[openAction]
-            if entry.pin?.kind == .application {
-                rows += [.divider]+appMenu(entry,open:{[weak self] in self?.open(entry)}).filter{$0.title != L("打开","Open")}
-            } else {
-                if let pin=entry.pin,pin.kind == .folder {rows += [.divider]+folderContextMenu(pin)}
-                rows += pinMenu(entry)
+            if entry.id == .trash {
+                var emptyRow = RailMenuEntry(title: L("清倒废纸篓…", "Empty Trash…")) {
+                    SpatialDockNativeActions.promptAndEmptyTrash()
+                }
+                emptyRow.enabled = SpatialDockNativeActions.trashHasItems()
+                let rows: [RailMenuEntry] = [
+                    RailMenuEntry(title: L("打开", "Open")) { [weak self] in self?.open(entry) },
+                    .divider,
+                    emptyRow
+                ]
+                showMenu(entry.title, entries: rows, in: panel, anchor: anchor)
+                return
             }
+            if entry.pin?.kind == .application {
+                let token = index.beginInteraction()
+                let current = lifecycle
+                let bundleID = appBundleID(for: entry)
+                let appURL = appBundleURL(for: entry)
+                let pid = runningPID(for: entry)
+                SpatialDockContextMenuService.loadPayload(bundleIdentifier: bundleID, runningPID: pid) { [weak self, weak panel] payload in
+                    guard let self, let panel, self.lifecycle == current, self.shouldRun,
+                          self.spaceTransition == nil, self.panels[panel.displayID] === panel,
+                          self.index.isInteractionCurrent(token) else { return }
+                    var rows: [RailMenuEntry] = []
+                    if !payload.recentDocuments.isEmpty {
+                        rows += self.recentDocumentEntries(urls: payload.recentDocuments, appURL: appURL)
+                        rows.append(.divider)
+                    }
+                    let openTitle = entry.runningElsewhere
+                        ? L("前往已打开的应用（可能切换桌面）", "Go to open app (may switch desktop)")
+                        : L("打开", "Open")
+                    let openHandler: () -> Void = { [weak self] in self?.open(entry) }
+                    if pid == nil {
+                        rows.append(RailMenuEntry(title: openTitle, action: openHandler))
+                        let extra = self.appMenu(entry, open: openHandler, quickActions: payload.quickActions, hasWindows: false)
+                            .filter { $0.title != L("打开", "Open") }
+                        if !extra.isEmpty {
+                            if extra.first?.separator != true { rows.append(.divider) }
+                            rows += extra
+                        }
+                    } else {
+                        rows += self.appMenu(entry, open: openHandler, quickActions: payload.quickActions, hasWindows: false)
+                    }
+                    self.showMenu(entry.title, entries: rows, in: panel, anchor: anchor)
+                }
+                return
+            }
+            let title = L("打开", "Open")
+            var rows = [RailMenuEntry(title: title) { [weak self] in self?.open(entry) }]
+            if let pin = entry.pin, pin.kind == .folder { rows += [.divider] + folderContextMenu(pin) }
+            let pins = pinMenu(entry)
+            if !pins.isEmpty { rows += [.divider] + pins }
             showMenu(entry.title,entries:rows,in:panel,anchor:anchor)
         } else { open(entry) }
     }
@@ -871,11 +1024,28 @@ final class SpatialDockController {
         DebugLog.info("SpatialDock", "appClick pid=\(group.pid) windows=\(group.windows.count) menu=\(forceMenu)")
         if group.windows.isEmpty {
             if forceMenu {
-                let action=RailMenuEntry(title:L("打开应用","Open Application")) { [weak self,weak panel] in
-                    if let panel {self?.activateSupplementalApp(group.pid,in:panel)}
+                let token = index.beginInteraction()
+                let current = lifecycle
+                let bundleID = appBundleID(for: entry)
+                let appURL = appBundleURL(for: entry)
+                SpatialDockContextMenuService.loadPayload(bundleIdentifier: bundleID, runningPID: group.pid) { [weak self, weak panel] payload in
+                    guard let self, let panel, self.lifecycle == current, self.shouldRun,
+                          self.spaceTransition == nil, self.panels[panel.displayID] === panel,
+                          self.index.isInteractionCurrent(token) else { return }
+                    var rows: [RailMenuEntry] = []
+                    if !payload.recentDocuments.isEmpty {
+                        rows += self.recentDocumentEntries(urls: payload.recentDocuments, appURL: appURL)
+                        rows.append(.divider)
+                    }
+                    let openHandler: () -> Void = { [weak self, weak panel] in
+                        if let panel { self?.activateSupplementalApp(group.pid, in: panel) }
+                    }
+                    rows.append(RailMenuEntry(title: L("打开应用", "Open Application"), action: openHandler))
+                    rows.append(.divider)
+                    rows += self.appMenu(entry, open: openHandler, quickActions: payload.quickActions, hasWindows: false)
+                    self.showMenu(entry.title, entries: rows, in: panel, anchor: anchor)
                 }
-                showMenu(entry.title,entries:[action,.divider]+appMenu(entry,open:action.action ?? {}),in:panel,anchor:anchor)
-            } else {activateSupplementalApp(group.pid,in:panel)}
+            } else { activateSupplementalApp(group.pid, in: panel) }
             return
         }
         guard group.pid == getpid() || AXIsProcessTrusted() else {
@@ -920,22 +1090,50 @@ final class SpatialDockController {
             }
             return
         }
-        index.choices(group: group, display: panel.displayID, displays: displays, expectedLaunch: expectedLaunch, token: token) { [weak self, weak panel] rows in
-            guard let self, let panel, self.lifecycle == current, self.shouldRun,
+        let bundleID = appBundleID(for: entry)
+        let appURL = appBundleURL(for: entry)
+        var resolvedChoices: [SpatialDockWindowChoice]?
+        var resolvedPayload: SpatialDockAppContextPayload?
+
+        func presentIfReady() {
+            guard let rows = resolvedChoices, let payload = resolvedPayload,
+                  self.lifecycle == current, self.shouldRun, self.spaceTransition == nil,
                   self.panels[panel.displayID] === panel, self.index.isInteractionCurrent(token) else { return }
-            var menuEntries:[RailMenuEntry]=[]
-            for row in rows {
-                let text = row.window.minimized ? L("已最小化 · ", "Minimized · ") + row.title : row.title
-                menuEntries.append(RailMenuEntry(title:text){ [weak self] in
-                    self?.perform(row.window,on:panel.displayID,displays:displays,token:token,toggle:false)
-                })
+            var menuEntries: [RailMenuEntry] = []
+            if !payload.recentDocuments.isEmpty {
+                menuEntries += self.recentDocumentEntries(urls: payload.recentDocuments, appURL: appURL)
+                menuEntries.append(.divider)
             }
-            if !menuEntries.isEmpty {menuEntries.append(.divider)}
-            menuEntries += self.appMenu(entry,open:{[weak self,weak panel] in
-                if let panel {self?.select(group:group,in:panel,anchor:anchor,forceMenu:false,entry:entry)}
-            })
+            for row in rows {
+                let text = row.window.minimized ? "◆ " + row.title : row.title
+                var item = RailMenuEntry(title: text) { [weak self] in
+                    self?.perform(row.window, on: panel.displayID, displays: displays, token: token, toggle: false)
+                }
+                item.checked = row.isFocused
+                menuEntries.append(item)
+            }
+            if !rows.isEmpty { menuEntries.append(.divider) }
+            menuEntries += self.appMenu(
+                entry,
+                open: { [weak self, weak panel] in
+                    if let panel { self?.select(group: group, in: panel, anchor: anchor, forceMenu: false, entry: entry) }
+                },
+                quickActions: payload.quickActions,
+                hasWindows: !rows.isEmpty
+            )
             guard !menuEntries.isEmpty else { NSSound.beep(); self.requestRefresh(); return }
-            self.showMenu(entry.title,entries:menuEntries,in:panel,anchor:anchor)
+            self.showMenu(entry.title, entries: menuEntries, in: panel, anchor: anchor)
+        }
+
+        index.choices(group: group, display: panel.displayID, displays: displays, expectedLaunch: expectedLaunch, token: token) { [weak self] rows in
+            guard self != nil else { return }
+            resolvedChoices = rows
+            presentIfReady()
+        }
+        SpatialDockContextMenuService.loadPayload(bundleIdentifier: bundleID, runningPID: group.pid) { [weak self] payload in
+            guard self != nil else { return }
+            resolvedPayload = payload
+            presentIfReady()
         }
     }
 
