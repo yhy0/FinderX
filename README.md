@@ -1,6 +1,6 @@
 # Finder X
 
-> 当前版本：**v0.6.9** · [GPL-3.0 开源](LICENSE) · macOS 13+ · [微信 / 支付宝赞赏](#支持-finder-x)  / [![`☕ Support on Ko-fi`](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/yhy00)
+> 当前版本：**v0.7.0** · [GPL-3.0 开源](LICENSE) · macOS 13+ · [微信 / 支付宝赞赏](#支持-finder-x)  / [![`☕ Support on Ko-fi`](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/yhy00)
 >
 > 纯原生 macOS 多分区文件管理器、系统状态与空间清理、AI Agent 管理、剪贴板历史及桌面小组件工具（Swift + AppKit + QuickLookUI + SQLite3 + libarchive + IOKit），支持液态玻璃 / 毛玻璃材质与深浅色主题切换。
 

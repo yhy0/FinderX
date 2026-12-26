@@ -12,7 +12,7 @@ SDK_PATH="$(xcrun --show-sdk-path)"
 ARCH="$(uname -m)"
 EXACT_TAG="$(git -C "$PROJECT_DIR" describe --tags --exact-match --match 'v[0-9]*' 2>/dev/null || true)"
 APP_VERSION="${APP_VERSION:-${EXACT_TAG#v}}"
-APP_VERSION="${APP_VERSION:-0.6.9}"
+APP_VERSION="${APP_VERSION:-0.7.0}"
 UNIVERSAL="${UNIVERSAL:-0}"
 FAST="${FAST:-0}"
 for arg in "$@"; do
