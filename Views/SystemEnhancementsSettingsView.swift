@@ -23,7 +23,9 @@ final class SystemEnhancementsSettingsView: NSObject {
     private let dockClickSwitch = NSSwitch()
     private let dockHoverSwitch = NSSwitch()
     private let spatialDockModePopup = NSPopUpButton()
+    private let spatialDockMovePopup = NSPopUpButton()
     private let activityPicker = NSPopUpButton(frame: .zero, pullsDown: true)
+    private let musicStylePopup = NSPopUpButton()
     private let activityStore: SpatialDockActivityStore
     private struct ActivityChoice {
         let kind: SpatialDockActivityKind
@@ -173,8 +175,15 @@ final class SystemEnhancementsSettingsView: NSObject {
         for mode in SpatialDockMode.allCases { spatialDockModePopup.addItem(withTitle: mode.title) }
         spatialDockModePopup.target = self
         spatialDockModePopup.action = #selector(spatialDockModeChanged)
+        spatialDockMovePopup.target = self
+        spatialDockMovePopup.action = #selector(spatialDockMoveChanged)
         activityPicker.setAccessibilityLabel(L("常驻组件", "Pinned Activities"))
         activityPicker.identifier = .init("spatialDock.activityPicker")
+        musicStylePopup.identifier = .init("spatialDock.musicStyle")
+        musicStylePopup.setAccessibilityLabel(L("音乐显示样式", "Music Display Style"))
+        for style in SpatialDockMusicStyle.allCases { musicStylePopup.addItem(withTitle:style.title) }
+        musicStylePopup.target = self
+        musicStylePopup.action = #selector(musicStyleChanged)
         spatialNativeDockSwitch.target = self
         spatialNativeDockSwitch.action = #selector(spatialNativeDockChanged)
         spatialNativeDockStatus.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
@@ -256,10 +265,20 @@ final class SystemEnhancementsSettingsView: NSObject {
                 control: spatialDockModePopup, searchAliases: "Spatial Dock Spaces virtual desktop multi monitor display 多屏 多桌面 显示器 独立 程序坞"
             ),
             SettingsUI.makeRow(
+                title: L("跨桌面打开应用", "Open Apps Across Desktops"),
+                subtitle: L("常驻应用在当前桌面无窗口时迁移过来。整个进程模式包含应用的所有普通窗口及后续新窗口。macOS 27.3 起自动使用整个进程模式。", "Bring pinned apps here when they have no local window. Entire-process mode includes the app’s ordinary windows and future windows. macOS 27.3 and later use process mode automatically."),
+                control: spatialDockMovePopup, searchAliases: "Space app process move window 迁移 搬移 单窗口 进程"
+            ),
+            SettingsUI.makeRow(
                 title: L("常驻组件", "Pinned Activities"),
                 subtitle: L("最多选两项，空闲时也保留在各屏幕的空间 Dock 中。取消勾选可恢复自动显示。",
                             "Keep up to two activities on each Spatial Dock, even when idle. Uncheck to show automatically."),
                 control: activityPicker, searchAliases: "正在播放 播放器 QQ 音乐 日历 暂存架 固定 传输 系统压力 music player calendar pin widgets transfers Agent"
+            ),
+            SettingsUI.makeRow(
+                title: L("音乐显示样式", "Music Display Style"),
+                subtitle: L("智能：自动活动紧凑、常驻活动详细；紧凑：唱片和播放键；详细：显示真实曲名和歌手。窄屏自动收起，悬停均可展开控制。", "Automatic: compact when automatic, detailed when pinned. Compact: record and playback button. Detailed: verified track and artist. Narrow rails shrink; hover expands controls."),
+                control: musicStylePopup, searchAliases: "播放器 音乐 样式 紧凑 详细 music display style compact detailed"
             ),
             nativeGroup,
             SettingsUI.makeRow(
@@ -307,6 +326,16 @@ final class SystemEnhancementsSettingsView: NSObject {
             if spatialDockModePopup.item(at: idx)?.title != mode.title { spatialDockModePopup.item(at: idx)?.title = mode.title }
         }
         if let idx = SpatialDockMode.allCases.firstIndex(of: s.spatialDockMode) { spatialDockModePopup.selectItem(at: idx) }
+        let choices = SpatialDockAppMoveMode.availableChoices
+        spatialDockMovePopup.removeAllItems()
+        for choice in choices {
+            let title = choice == .automatic
+                ? "\(choice.title) · \(choice.effectiveOnCurrentSystem?.title ?? L("不可用", "Unavailable"))"
+                : choice.title
+            spatialDockMovePopup.addItem(withTitle: title)
+        }
+        spatialDockMovePopup.selectItem(at: choices.firstIndex(of: s.spatialDockAppMoveMode) ?? 0)
+        spatialDockMovePopup.isEnabled = s.spatialDockMode.enabled && choices.count > 1
         updateActivityPicker()
         spatialNativeDockSwitch.state = s.spatialDockHidesNativeDock ? .on : .off
         spatialNativeDockSwitch.isEnabled = s.spatialDockMode.enabled && SpatialNativeDockLease.isSupported
@@ -450,6 +479,13 @@ final class SystemEnhancementsSettingsView: NSObject {
         updateDockClickStatus()
     }
 
+    @objc private func spatialDockMoveChanged() {
+        let choices = SpatialDockAppMoveMode.availableChoices
+        let index = spatialDockMovePopup.indexOfSelectedItem
+        guard choices.indices.contains(index) else { return }
+        AppSettings.shared.spatialDockAppMoveMode = choices[index]
+    }
+
     @objc private func spatialDockModeChanged() {
         let idx = spatialDockModePopup.indexOfSelectedItem
         guard SpatialDockMode.allCases.indices.contains(idx) else { return }
@@ -461,6 +497,7 @@ final class SystemEnhancementsSettingsView: NSObject {
 
     @objc private func updateActivityPicker() {
         let preferences = activityStore.load()
+        if let index=SpatialDockMusicStyle.allCases.firstIndex(of:preferences.musicStyle) { musicStylePopup.selectItem(at:index) }
         let pinned = preferences.order.filter { preferences.pinned.contains($0) }
         let menu = NSMenu()
         let summary = pinned.isEmpty ? L("选择组件…", "Choose Activities…") : pinned.map(\.title).joined(separator: " · ")
@@ -490,6 +527,14 @@ final class SystemEnhancementsSettingsView: NSObject {
         activityPicker.toolTip = pinned.contains(.music)
             ? L("QQ 音乐的曲目信息和播放控制需要辅助功能权限。", "QQ Music uses Accessibility for track details and playback controls.")
             : summary
+    }
+
+    @objc private func musicStyleChanged() {
+        let index=musicStylePopup.indexOfSelectedItem
+        guard SpatialDockMusicStyle.allCases.indices.contains(index) else {return}
+        var preferences=activityStore.load()
+        preferences.musicStyle=SpatialDockMusicStyle.allCases[index]
+        activityStore.save(preferences)
     }
 
     @objc private func selectActivity(_ sender: NSMenuItem) {

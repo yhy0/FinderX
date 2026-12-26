@@ -371,7 +371,7 @@ final class SpatialDockController {
         let foregroundPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
         let activeID = snapshot.windows.first { !$0.minimized && $0.pid == foregroundPID }.flatMap { owners[$0.id] }
             ?? activeScreen.flatMap(Self.displayID)
-        let pinned = activityPreferences.pinned.contains(.music)
+        let pinned = activityPreferences.prefersDetailedMusic
         for (id, panel) in panels {
             guard let width = panel.activityContentWidth else { return false }
             let activities = selectedActivities(width: width, includeAutomatic: id == activeID)
@@ -734,7 +734,7 @@ final class SpatialDockController {
                 item.bar.pinDrop = { [weak self] pin,before in self?.pin(pin,before:before) }
                 item.bar.activityOpen={[weak self,weak item] kind in
                     guard let self,let item,self.shouldRun,self.spaceTransition==nil,self.panels[item.displayID]===item else{return}
-                    self.openActivity(kind)
+                    self.openActivity(kind, in: item)
                 }
                 item.bar.activityMenu={[weak self,weak item] kind,anchor in
                     guard let self,let item else{return}
@@ -775,7 +775,7 @@ final class SpatialDockController {
             let active=selectedActivities(width:width, includeAutomatic: id == activeID)
             let media=active.contains(where:{$0.kind == .music}) ? mediaTrack:nil
             item.renderRail(rail, media:media, on:screen, availableFrame:availableFrame, activities:active,
-                            musicPinned: activityPreferences.pinned.contains(.music), icon:{ [weak self] entry in
+                            musicPinned: activityPreferences.prefersDetailedMusic, icon:{ [weak self] entry in
                 self?.icon(for:entry)
             }, animatedMembership: animatedMembership && !nativeFullscreen,
                 desktopMovement: nativeFullscreen ? nil : snapshot.movement(on: id, from: previous), present: present)
@@ -930,8 +930,13 @@ final class SpatialDockController {
             nativeOpenApplication(entry, reason: "ambiguousAppIdentity")
             return
         }
+        if lastSnapshot?.globalPIDs.contains(app.processIdentifier) == true {
+            activateSupplementalApp(app.processIdentifier,in:panel,entry:entry)
+            return
+        }
         index.openRunningPinnedAppHere(pid: app.processIdentifier, display: panel.displayID, displays: displaySnapshot(),
                                       expectedIdentity: identity, token: token, expectedSpace: lastSnapshot?.activeSpaceIDs[panel.displayID],
+                                      moveMode: AppSettings.shared.spatialDockAppMoveMode.effectiveOnCurrentSystem,
                                       openOwnWindow: { [weak self, weak panel] in
             guard let self, let panel, self.lifecycle == current, self.shouldRun, self.spaceTransition == nil,
                   self.panels[panel.displayID] === panel, self.index.isInteractionCurrent(token),
@@ -1065,26 +1070,38 @@ final class SpatialDockController {
         scheduleActivityRender()
     }
 
-    private func openActivity(_ kind:SpatialDockActivityKind) {
+    private func openActivity(_ kind:SpatialDockActivityKind, in panel:SpatialDockPanel) {
+        guard shouldRun,spaceTransition==nil,panels[panel.displayID]===panel else{return}
         switch kind {
         case .transfer,.shelf:transferShelf.open(kind)
         case .agent:agentActivity.open(kind)
         case .calendar,.pressure:systemActivity.open(kind)
         case .music:
+            // Open the player the user sees, including a detected idle player.
+            // An unrelated running player must not steal a stale track click.
+            let displayed=panel.bar.displayedMediaSource
             let recent=mediaTrack?.source ?? mediaIdleSource ?? lastMediaSource
-            let running=SpatialMediaSource.allCases.filter{!NSRunningApplication.runningApplications(withBundleIdentifier:$0.bundleID).isEmpty}
-            let source=recent.flatMap{running.contains($0) ? $0:nil} ?? running.first(where:{$0.bundleID==NSWorkspace.shared.frontmostApplication?.bundleIdentifier}) ?? running.first ?? recent ?? .music
-            openPlayer(source)
-
+            let running=SpatialMediaSource.allCases.filter{NSRunningApplication.runningApplications(withBundleIdentifier:$0.bundleID).contains{!$0.isTerminated}}
+            let source=displayed ?? recent.flatMap{running.contains($0) ? $0:nil} ?? running.first(where:{$0.bundleID==NSWorkspace.shared.frontmostApplication?.bundleIdentifier}) ?? running.first ?? recent ?? .music
+            openPlayer(source, in:panel)
         }
     }
 
-    private func openPlayer(_ source:SpatialMediaSource) {
-        lastMediaSource=source
-        if let app=NSRunningApplication.runningApplications(withBundleIdentifier:source.bundleID).first {_=app.activate(options:[])}
-        else if let url=NSWorkspace.shared.urlForApplication(withBundleIdentifier:source.bundleID) {
-            NSWorkspace.shared.openApplication(at:url,configuration:NSWorkspace.OpenConfiguration()){_,_ in}
+    private func openPlayer(_ source:SpatialMediaSource, in panel:SpatialDockPanel) {
+        guard shouldRun,spaceTransition==nil,panels[panel.displayID]===panel else{return}
+        let running=NSRunningApplication.runningApplications(withBundleIdentifier:source.bundleID).filter{!$0.isTerminated}
+        let url=running.count==1 ? running.first?.bundleURL ?? NSWorkspace.shared.urlForApplication(withBundleIdentifier:source.bundleID) : NSWorkspace.shared.urlForApplication(withBundleIdentifier:source.bundleID)
+        guard let url,let pin=SpatialDockPin.make(url:url,kind:.application,title:source.title,bundleID:source.bundleID) else {
+            DebugLog.info("SpatialDock", "mediaOpenUnavailable source=\(source.rawValue) reason=missingBundle")
+            return
         }
+        lastMediaSource=source
+        DebugLog.info("SpatialDock", "mediaOpen source=\(source.rawValue) display=\(panel.displayID) running=\(running.count)")
+        // A transport-independent app open is the same Space-aware operation
+        // as a pinned app click, including native reopen when no usable window
+        // is available. The transient entry never changes the saved pin list.
+        let entry=SpatialDockRailItem(id:pin.id,section:.pinnedApps,title:pin.title,pin:pin,runningElsewhere:!running.isEmpty)
+        openPinnedHere(entry,in:panel)
     }
 
     private func qqPlaybackMenu()->RailMenuEntry? {
@@ -1108,7 +1125,7 @@ final class SpatialDockController {
         ])
     }
 
-    private func activityChoices(_ kind:SpatialDockActivityKind)->[RailMenuEntry] {
+    private func activityChoices(_ kind:SpatialDockActivityKind,in panel:SpatialDockPanel)->[RailMenuEntry] {
         var rows:[RailMenuEntry]=[]
         if activityPreferences.pinned.contains(kind) {
             var row=RailMenuEntry(title:L("取消固定","Unpin Activity")){[weak self] in self?.changeActivities{$0.unpin(kind)}}
@@ -1127,21 +1144,27 @@ final class SpatialDockController {
             rows.append(RailMenuEntry(title:L("隐藏此活动","Hide Activity")){[weak self] in self?.changeActivities{$0.hide(kind)}})
         }
         if kind == .music {
+            let styles=SpatialDockMusicStyle.allCases.map { style -> RailMenuEntry in
+                var row=RailMenuEntry(title:style.title){[weak self] in self?.changeActivities{$0.musicStyle=style}}
+                row.checked = activityPreferences.musicStyle == style
+                return row
+            }
+            rows.append(RailMenuEntry(title:L("音乐显示样式","Music Display Style"),children:styles))
             if let qq=qqPlaybackMenu(){rows.append(qq)}
             let players=SpatialMediaSource.allCases.filter{NSWorkspace.shared.urlForApplication(withBundleIdentifier:$0.bundleID) != nil}.map{source in
-                RailMenuEntry(title:source.title){[weak self] in self?.openPlayer(source)}
+                RailMenuEntry(title:source.title){[weak self,weak panel] in if let panel {self?.openPlayer(source,in:panel)}}
             }
             if !players.isEmpty {rows.append(RailMenuEntry(title:L("打开播放器","Open Player"),children:players))}
         }
-        rows.append(RailMenuEntry(title:L("打开","Open")){[weak self] in self?.openActivity(kind)})
+        rows.append(RailMenuEntry(title:L("打开","Open")){[weak self,weak panel] in if let panel {self?.openActivity(kind,in:panel)}})
         return rows
     }
 
     private func showActivityMenu(_ kind:SpatialDockActivityKind?,in panel:SpatialDockPanel,anchor:NSPoint) {
-        var rows=kind.map(activityChoices) ?? []
+        var rows=kind.map{activityChoices($0,in:panel)} ?? []
         if !rows.isEmpty {rows.append(.divider)}
         let modules=SpatialDockActivityKind.allCases.map { item -> RailMenuEntry in
-            RailMenuEntry(title:item.title,children:activityChoices(item))
+            RailMenuEntry(title:item.title,children:activityChoices(item,in:panel))
         }
         rows.append(RailMenuEntry(title:L("活动组件","Activities"),children:modules))
         rows.append(RailMenuEntry(title:L("恢复自动活动","Reset Automatic Activities")){[weak self] in self?.changeActivities{$0=SpatialDockActivityPreferences()}})
@@ -1570,7 +1593,12 @@ final class SpatialDockController {
                                expectedIdentity:identity,token:token,expectedSpace:lastSnapshot?.activeSpaceIDs[panel.displayID]) { [weak self] success in
             guard let self,self.lifecycle==current else{return}
             if !success, self.index.isInteractionCurrent(token) {
-                self.nativeOpenApplication(entry, preferredPID: pid, reason: "supplementalActivation")
+                // A global icon may have a shared window on another physical
+                // display and a non-global sibling elsewhere. Never let an
+                // unverified application-wide fallback select that sibling.
+                if self.lastSnapshot?.globalPIDs.contains(pid) != true {
+                    self.nativeOpenApplication(entry, preferredPID: pid, reason: "supplementalActivation")
+                }
             }
             self.requestRefresh()
         }

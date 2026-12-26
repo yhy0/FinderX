@@ -6,8 +6,7 @@
 #import <string.h>
 #import <stdlib.h>
 
-bool FinderXRequestWindowSpaceMove(uint32_t windowID, uint64_t spaceID) {
-    if (!windowID || !spaceID) return false;
+static Class FXWindowMoveClass(void) {
     @autoreleasepool {
         // This class is unavailable on some macOS versions. Never fall back
         // to Dock injection, changing SIP, guessing unexported addresses, or
@@ -17,15 +16,15 @@ bool FinderXRequestWindowSpaceMove(uint32_t windowID, uint64_t spaceID) {
             static void *library;
             static dispatch_once_t once;
             dispatch_once(&once, ^{ library = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY); });
-            if (!library) return false;
+            if (!library) return Nil;
             operationClass = NSClassFromString(@"SLSBridgedMoveWindowsToManagedSpaceOperation");
         }
-        if (!operationClass) return false;
+        if (!operationClass) return Nil;
         SEL initializer = NSSelectorFromString(@"initWithWindows:spaceID:");
         SEL performSelector = NSSelectorFromString(@"performWithWMBridgeDelegate");
         Method constructor = class_getInstanceMethod(operationClass, initializer);
         Method action = class_getInstanceMethod(operationClass, performSelector);
-        if (!constructor || !action || method_getNumberOfArguments(constructor) != 4 || method_getNumberOfArguments(action) != 2) return false;
+        if (!constructor || !action || method_getNumberOfArguments(constructor) != 4 || method_getNumberOfArguments(action) != 2) return Nil;
         char *returnType = method_copyReturnType(constructor);
         char *windowsType = method_copyArgumentType(constructor, 2);
         char *spaceType = method_copyArgumentType(constructor, 3);
@@ -33,7 +32,19 @@ bool FinderXRequestWindowSpaceMove(uint32_t windowID, uint64_t spaceID) {
         bool typesMatch = returnType && returnType[0] == '@' && windowsType && windowsType[0] == '@' &&
                           spaceType && strcmp(spaceType, "Q") == 0 && actionType && strcmp(actionType, "v") == 0;
         free(returnType); free(windowsType); free(spaceType); free(actionType);
-        if (!typesMatch) return false;
+        return typesMatch ? operationClass : Nil;
+    }
+}
+
+bool FinderXSupportsWindowSpaceMove(void) { return FXWindowMoveClass() != Nil; }
+
+bool FinderXRequestWindowSpaceMove(uint32_t windowID, uint64_t spaceID) {
+    if (!windowID || !spaceID) return false;
+    @autoreleasepool {
+        Class operationClass = FXWindowMoveClass();
+        if (!operationClass) return false;
+        SEL initializer = NSSelectorFromString(@"initWithWindows:spaceID:");
+        SEL performSelector = NSSelectorFromString(@"performWithWMBridgeDelegate");
         @try {
             id operation = ((id (*)(id, SEL, id, uint64_t))objc_msgSend)([operationClass alloc], initializer, @[@(windowID)], spaceID);
             if (!operation) return false;
@@ -47,4 +58,27 @@ bool FinderXRequestWindowSpaceMove(uint32_t windowID, uint64_t spaceID) {
             return false;
         }
     }
+}
+
+typedef uint32_t (*FXConnection)(void);
+typedef int32_t (*FXAssign)(uint32_t, pid_t, uint64_t);
+static FXConnection FXGetConnection;
+static FXAssign FXAssignProcess;
+static void FXResolveProcessAssignment(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        void *library = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY);
+        if (!library) return;
+        FXGetConnection = (FXConnection)dlsym(library, "SLSMainConnectionID");
+        FXAssignProcess = (FXAssign)dlsym(library, "SLSProcessAssignToSpace");
+    });
+}
+bool FinderXSupportsProcessSpaceAssignment(void) {
+    FXResolveProcessAssignment();
+    return FXGetConnection && FXAssignProcess;
+}
+int32_t FinderXAssignProcessToSpace(pid_t pid, uint64_t spaceID) {
+    if (pid <= 0 || !spaceID || !FinderXSupportsProcessSpaceAssignment()) return -1;
+    uint32_t connection = FXGetConnection();
+    return connection ? FXAssignProcess(connection, pid, spaceID) : -1;
 }

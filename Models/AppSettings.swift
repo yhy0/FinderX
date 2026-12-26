@@ -192,6 +192,7 @@ enum AppSettingsKey: String, CaseIterable {
     case dockHoverWindowListEnabled
     case spatialDockEnabled // legacy Boolean; used only to migrate old prototypes
     case spatialDockMode
+    case spatialDockAppMoveMode
     case spatialDockHidesNativeDock
     case dockClickBehavior
     case dockClickFallbackToHide
@@ -248,7 +249,7 @@ enum AppSettingsKey: String, CaseIterable {
         case .dynamicIslandHUDEnabled, .systemMediaVolumeHUDEnabled: return .hud
         case .desktopWidgetsEnabled, .desktopWidgetsLocked, .desktopBoxWidgetOrigin, .desktopBoxDirectoryPath, .showSystemMonitorWidget, .showDesktopBoxWidget, .showProductivityWidget, .systemMonitorWidgetOrigin, .productivityWidgetOrigin, .hideNativeDesktopIcons, .showPixelPet, .pixelPetOrigin, .pixelPetTheme, .pixelPetScale, .pixelPetAutoRoam, .pixelPetAvoidCursor, .pixelPetAudioRhythm, .pixelPetZodiacShichenAutoSwitch, .pixelPetVisualStyle, .dragonExpressionMode: return .desktop
         case .clipboardEnabled, .clipboardDirectPaste, .clipboardPasteAsPlainText, .clipboardRemoveTrailingNewline, .clipboardRetentionDays, .clipboardIgnoreSensitive, .clipboardIgnoreEphemeral, .clipboardShowDuringScreenShare, .clipboardSoundEnabled, .clipboardQuickPasteModifier, .clipboardHotKey, .clipboardIgnoredApps: return .clipboard
-        case .dockClickMinimizeEnabled, .dockHoverWindowListEnabled, .spatialDockEnabled, .spatialDockMode, .spatialDockHidesNativeDock, .dockClickBehavior, .dockClickFallbackToHide, .dockClickExcludedApps: return .dock
+        case .dockClickMinimizeEnabled, .dockHoverWindowListEnabled, .spatialDockEnabled, .spatialDockMode, .spatialDockAppMoveMode, .spatialDockHidesNativeDock, .dockClickBehavior, .dockClickFallbackToHide, .dockClickExcludedApps: return .dock
         case .appInputSourceAutoSwitchEnabled, .appInputSourceShowIndicator, .appInputSourceIndicatorPosition, .appInputSourceRules, .hasSeededDefaultInputSourceRules: return .inputSource
         case .batteryKeepAwakeEnabled, .batteryLowProtectionEnabled, .batteryLowProtectionThreshold, .batteryPowerAlertsEnabled, .batteryChargeLimitEnabled, .batteryChargeLimitPercent: return .battery
         case .fileShelfTTLSeconds, .fileShelfAutoCaptureScreenshots, .fileShelfAutoCaptureCopiedFiles: return .shelf
@@ -997,6 +998,10 @@ final class AppSettings {
             return defaults.bool(forKey: Keys.spatialDockEnabled.storageKey) ? .multipleDisplays : .off
         }
         set { setAndNotify(newValue.rawValue, key: .spatialDockMode) }
+    }
+    var spatialDockAppMoveMode: SpatialDockAppMoveMode {
+        get { defaults.string(forKey: Keys.spatialDockAppMoveMode.storageKey).flatMap(SpatialDockAppMoveMode.init(rawValue:)) ?? .automatic }
+        set { setAndNotify(newValue.rawValue, key: .spatialDockAppMoveMode) }
     }
     var spatialDockEnabled: Bool { spatialDockMode.enabled }
     var spatialDockHidesNativeDock: Bool {

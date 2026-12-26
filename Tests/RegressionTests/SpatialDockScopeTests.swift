@@ -17,6 +17,40 @@ final class SpatialDockScopeTests:XCTestCase {
     private let one=SpatialDockDisplay(id:1,bounds:CGRect(x:0,y:0,width:1728,height:1117))
     private let two=SpatialDockDisplay(id:2,bounds:CGRect(x:1728,y:0,width:1280,height:900))
 
+    func testAppMoveModeAdaptsAcrossOSAndSymbolAvailability() {
+        let old = OperatingSystemVersion(majorVersion: 27, minorVersion: 2, patchVersion: 9)
+        let newer = OperatingSystemVersion(majorVersion: 27, minorVersion: 3, patchVersion: 0)
+        XCTAssertEqual(SpatialDockAppMoveMode.automatic.effective(version: old, processSupported: true), .singleWindow)
+        XCTAssertEqual(SpatialDockAppMoveMode.entireProcess.effective(version: old, processSupported: true), .entireProcess)
+        XCTAssertEqual(SpatialDockAppMoveMode.entireProcess.effective(version: old, processSupported: false), .singleWindow)
+        XCTAssertEqual(SpatialDockAppMoveMode.singleWindow.effective(version: newer, processSupported: true), .entireProcess)
+        XCTAssertNil(SpatialDockAppMoveMode.automatic.effective(version: newer, processSupported: false))
+        XCTAssertEqual(SpatialDockAppMoveMode.automatic.effective(version: old, processSupported: true, windowSupported: false), .entireProcess)
+        XCTAssertNil(SpatialDockAppMoveMode.singleWindow.effective(version: old, processSupported: false, windowSupported: false))
+    }
+
+    func testProcessMoveRequiresAllAttachedWindowsOnRemoteOrdinaryDesktopsOfSameDisplay() {
+        let a = SpatialDockDesktopScope(display: 1, currentID: 10, currentType: 0, ordinaryCount: 3,
+                                       ordinaryIDs: [10,11,12], allSpaceIDs: [10,11,12,90], fullscreenIDs: [90])
+        let b = SpatialDockDesktopScope(display: 2, currentID: 20, currentType: 0, ordinaryCount: 1,
+                                       ordinaryIDs: [20], allSpaceIDs: [20])
+        let records: [CGWindowID: SpatialDockWindow] = [
+            1:.init(id:1,pid:42,bounds:CGRect(x:0,y:0,width:500,height:400)),
+            2:.init(id:2,pid:42,bounds:CGRect(x:20,y:20,width:600,height:300))]
+        let inventory = SpatialDockOrdinaryInventory(desktops:[a,b], orders:[10:[],11:[1],12:[2],20:[]], records:records, displays:[one,two])
+        let owned:Set<CGWindowID> = [1,2,3]
+        var reverse:[CGWindowID:Set<UInt64>] = [1:[11],2:[12],3:[]]
+        func plan() -> Set<CGWindowID>? {
+            inventory.processMoveIDs(pid:42,currentSpace:10,display:1,allOwnedIDs:owned,reverseSpaces:{reverse[$0]})
+        }
+        XCTAssertEqual(plan(), [1,2])
+        reverse[3] = [90]; XCTAssertNil(plan(), "Never move a fullscreen sibling")
+        reverse[3] = [20]; XCTAssertNil(plan(), "Never drag a sibling off another physical display")
+        reverse[3] = [10]; XCTAssertNil(plan(), "Focus the existing local app instead")
+        reverse[3] = [11,12]; XCTAssertNil(plan(), "Never move sticky/ambiguous surfaces")
+        reverse.removeValue(forKey:3); XCTAssertNil(plan(), "Unknown is not absence")
+    }
+
     func testPinnedNewWindowNeverSelectsOldOrAmbiguousWindow() {
         XCTAssertEqual(SpatialDockPolicy.uniqueNewLocalWindow(prior: [10, 20], assigned: [20, 30]), 30)
         XCTAssertNil(SpatialDockPolicy.uniqueNewLocalWindow(prior: [10, 20], assigned: [20]))

@@ -24,6 +24,9 @@ struct SpatialDockSpaceMembership: Equatable, Sendable {
     var windowOwners:[CGWindowID:CGDirectDisplayID]? = nil
     var windowPIDs:[CGWindowID:pid_t] = [:]
     var fullscreenGroups: [SpatialDockAppGroup] = []
+    // Application availability can be global even when its window has one physical owner.
+    var globalPIDs: Set<pid_t> = []
+    var globalWindowIDs: Set<CGWindowID> = []
     func assignedIDs(pid:pid_t,display:CGDirectDisplayID)->Set<CGWindowID>? {
         windowIDsByDisplay.map { Set(($0[display] ?? []).filter{windowPIDs[$0]==pid}) }
     }
@@ -89,6 +92,34 @@ struct SpatialDockOrdinaryInventory {
               orders[source]?.contains(item.record.id) == true else { return nil }
         let record = item.record
         return target(id: record.id, pid: pid, bounds: nil, reverseSpaces: reverse)
+    }
+
+    /// Whole-process assignment is intentionally restricted to a complete
+    /// ordinary, remote, single-display inventory. Unlike per-window moves,
+    /// even an auxiliary surface on a different display/Space matters.
+    func processMoveIDs(pid: pid_t, currentSpace: UInt64, display: CGDirectDisplayID,
+                        allOwnedIDs: Set<CGWindowID>,
+                        reverseSpaces: (CGWindowID) -> Set<UInt64>?) -> Set<CGWindowID>? {
+        guard let destination = desktops.first(where: { $0.display == display && $0.currentID == currentSpace && $0.isOrdinary }),
+              desktops.filter({ $0.ordinaryIDs.contains(currentSpace) }).count == 1,
+              !allOwnedIDs.isEmpty, allOwnedIDs.count < 128 else { return nil }
+        let permitted = Set(destination.ordinaryIDs).subtracting(Set(desktops.flatMap(\.fullscreenIDs)))
+        guard permitted.contains(currentSpace), permitted.isSubset(of: Set(orders.keys)) else { return nil }
+        var attached = Set<CGWindowID>(), hasDocument = false
+        for id in allOwnedIDs {
+            guard let reverse = reverseSpaces(id) else { return nil }
+            let forward = Set(orders.compactMap { $0.value.contains(id) ? $0.key : nil })
+            if reverse.isEmpty, forward.isEmpty { continue } // known detached surface
+            guard reverse.count == 1, let source = reverse.first, source != currentSpace,
+                  permitted.contains(source),
+                  desktops.filter({ $0.ordinaryIDs.contains(source) }).count == 1,
+                  forward.isEmpty || forward == reverse else { return nil }
+            attached.insert(id)
+            if let record = records[id], record.pid == pid, plausibleQuartzFrame(record.bounds),
+               forward == reverse { hasDocument = true }
+        }
+        guard hasDocument else { return nil }
+        return attached
     }
 
     /// A positively identified real local surface must prevent selecting a
@@ -296,6 +327,17 @@ enum SpatialDockSpaceScope {
         return result
     }
 
+    /// Include even small layer-zero surfaces so a process assignment cannot
+    /// overlook a fullscreen or another-display window outside the rail filter.
+    static func processOwnedWindowIDs(pid: pid_t) -> Set<CGWindowID>? {
+        guard let rows = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return nil }
+        return Set(rows.compactMap { row in
+            guard row[kCGWindowOwnerPID as String] as? pid_t == pid,
+                  row[kCGWindowLayer as String] as? Int == 0 else { return nil }
+            return row[kCGWindowNumber as String] as? CGWindowID
+        })
+    }
+
     static func windowIDs(regularPIDs:Set<pid_t>)->[pid_t:[CGWindowID]]? {
         windowMetadata(regularPIDs:regularPIDs)?.ids
     }
@@ -428,6 +470,38 @@ enum SpatialDockSpaceScope {
         return order.map { SpatialDockAppGroup(pid:$0,windows:grouped[$0] ?? []) }
     }
 
+    /// The native Dock's explicit All Desktops binding is application-level
+    /// evidence, independent of whether its windows are visible or minimized.
+    static func globallyBoundPIDs(bindings: [String:String], bundleIDs: [pid_t:String]) -> Set<pid_t> {
+        let global = Set(bindings.filter { $0.value == "AllSpaces" }.keys.map { $0.lowercased() })
+        return Set(bundleIDs.compactMap { pid, bundle in global.contains(bundle.lowercased()) ? pid : nil })
+    }
+
+    static func explicitlyGlobal(_ app: NSRunningApplication) -> Bool {
+        guard let bundle = app.bundleIdentifier,
+              let bindings = CFPreferencesCopyAppValue("app-bindings" as CFString, "com.apple.spaces" as CFString) as? [String:String] else { return false }
+        return globallyBoundPIDs(bindings:bindings,bundleIDs:[app.processIdentifier:bundle]).contains(app.processIdentifier)
+    }
+
+    /// A real standard-layer window with positive forward membership and
+    /// reverse membership covering every distinct ordinary Space is global.
+    /// Reverse-only Electron surfaces and unrelated sibling windows cannot
+    /// create global availability. This is a tile-only projection, not a move.
+    static func globalWindowIDs(desktops: [SpatialDockDesktopScope],
+                                 records: [CGWindowID:SpatialDockWindow],
+                                 ordinaryOrders: [UInt64:[CGWindowID]],
+                                 reverseSpaces: (CGWindowID) -> Set<UInt64>?) -> Set<CGWindowID> {
+        let ordinary = Set(desktops.flatMap(\.ordinaryIDs))
+        guard ordinary.count > 1 else { return [] }
+        guard ordinary.isSubset(of: Set(ordinaryOrders.keys)) else { return [] }
+        var ids = Set(records.keys)
+        for sid in ordinary { ids.formIntersection(ordinaryOrders[sid] ?? []) }
+        return Set(ids.filter { id in
+            guard let spaces = reverseSpaces(id), ordinary.isSubset(of: spaces) else { return false }
+            return true
+        })
+    }
+
     /// Core projection: a WindowServer ID has exactly one current display
     /// owner. A single verified workspace wins over stale/proxy geometry. If
     /// the same window is present in multiple active workspace lists (shared
@@ -439,7 +513,7 @@ enum SpatialDockSpaceScope {
                         workspaceOrders:[CGDirectDisplayID:[CGWindowID]],
                         previousOwners:[CGWindowID:CGDirectDisplayID]=[:],
                         fullscreenOrders:[UInt64:[CGWindowID]]=[:],
-                        inactiveOrdinaryWindows:Set<CGWindowID>=[])->SpatialDockSpaceMembership {
+                        inactiveOrdinaryWindows:Set<CGWindowID>=[],globalPIDs:Set<pid_t>=[],globalWindowIDs:Set<CGWindowID>=[])->SpatialDockSpaceMembership {
         let ordinary=desktops.filter(\.isOrdinary)
         let ordinaryIDs=Set(ordinary.map(\.display))
         var candidates:[CGWindowID:Set<CGDirectDisplayID>]=[:]
@@ -462,7 +536,7 @@ enum SpatialDockSpaceScope {
             var seen=Set<CGWindowID>()
             let ids=(workspaceOrders[desktop.display] ?? []).filter{owners[$0]==desktop.display && seen.insert($0).inserted}
             ordered[desktop.display]=ids
-            apps[desktop.display]=Set(ids.compactMap{records[$0]?.pid}).sorted()
+            apps[desktop.display]=Set(ids.compactMap{records[$0]?.pid}).union(globalPIDs.intersection(pids)).sorted()
         }
         let ordinaryWindows = inactiveOrdinaryWindows.union(workspaceOrders.filter {
             ordinaryIDs.contains($0.key)
@@ -477,7 +551,7 @@ enum SpatialDockSpaceScope {
             apps[one.display]=pids.subtracting(fullscreenOnly).sorted()
         }
         return SpatialDockSpaceMembership(desktops:desktops,apps:apps,windowIDsByDisplay:ordered.mapValues(Set.init),
-            windowOrderByDisplay:ordered,windowOwners:owners,windowPIDs:records.mapValues(\.pid),fullscreenGroups:fullscreenGroups)
+            windowOrderByDisplay:ordered,windowOwners:owners,windowPIDs:records.mapValues(\.pid),fullscreenGroups:fullscreenGroups,globalPIDs:globalPIDs.intersection(pids),globalWindowIDs:globalWindowIDs)
     }
 
     static func membership(displays:[SpatialDockDisplay],pids:Set<pid_t>,metadata:WindowMetadata?=nil,
@@ -512,6 +586,7 @@ enum SpatialDockSpaceScope {
                 for id in inactive.sorted() {
                     guard let windows = workspaceWindowOrder(spaceID:id) else { complete = false; break }
                     inactiveOrdinaryWindows.formUnion(windows)
+                    bySpace[id] = windows
                 }
             }
             if complete && !fullscreenOrders.isEmpty {
@@ -520,10 +595,26 @@ enum SpatialDockSpaceScope {
                     eligiblePIDs:pids,fullscreenOrders:fullscreenOrders,ordinaryWindows:ordinaryWindows,
                     reverseSpaces:{ spaces(for:[$0]) })
             }
+            let bindings = CFPreferencesCopyAppValue("app-bindings" as CFString, "com.apple.spaces" as CFString) as? [String:String] ?? [:]
+            let bundleIDs = Dictionary(uniqueKeysWithValues: NSWorkspace.shared.runningApplications.compactMap { app -> (pid_t,String)? in
+                guard pids.contains(app.processIdentifier), !app.isTerminated, let bundle = app.bundleIdentifier else { return nil }
+                return (app.processIdentifier,bundle)
+            })
+            let boundPIDs = globallyBoundPIDs(bindings:bindings,bundleIDs:bundleIDs)
+            let allOrdinary = Set(desktops.flatMap(\.ordinaryIDs))
+            if allOrdinary.count <= 16 {
+                for sid in allOrdinary.subtracting(bySpace.keys) {
+                    guard let windows=workspaceWindowOrder(spaceID:sid) else { break }
+                    bySpace[sid] = windows
+                }
+            }
+            let globalIDs = globalWindowIDs(desktops:desktops,records:metadata.records,
+                ordinaryOrders:bySpace,reverseSpaces:{ spaces(for:[$0]) })
+            let globalPIDs = boundPIDs.union(globalIDs.compactMap { metadata.records[$0]?.pid })
             guard topology(displays:displays)==desktops else{return nil}
             return project(desktops:desktops,displays:displays,pids:pids,records:metadata.records,workspaceOrders:ordered,
                            previousOwners:previousOwners,fullscreenOrders:complete ? fullscreenOrders : [:],
-                           inactiveOrdinaryWindows:inactiveOrdinaryWindows)
+                           inactiveOrdinaryWindows:inactiveOrdinaryWindows,globalPIDs:globalPIDs,globalWindowIDs:globalIDs)
         }
         guard topology(displays:displays)==desktops else{return nil}
         // Compatibility: single ordinary desktop still shows all running

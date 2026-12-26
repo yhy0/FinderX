@@ -22,6 +22,7 @@ final class SpatialDockMediaPill: NSView {
     private let bars = (0..<5).map { _ in CALayer() }
     private var track: SpatialMediaTrack?
     private var idleSource: SpatialMediaSource?
+    var displayedSource: SpatialMediaSource? { track?.source ?? idleSource }
     private var expanded = false
     private var detailed = false
     private var configured = false

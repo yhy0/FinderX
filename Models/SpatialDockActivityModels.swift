@@ -89,12 +89,36 @@ struct SpatialDockActivitySnapshot:Equatable,Sendable {
     }
 }
 
+/// Presentation, independent of whether the activity is pinned. The
+/// existing renderer still shrinks to compact on a narrow rail and expands
+/// for transport controls on hover.
+enum SpatialDockMusicStyle: String, CaseIterable, Codable, Sendable {
+    case automatic, compact, detailed
+    var title: String {
+        switch self {
+        case .automatic: return L("智能", "Automatic")
+        case .compact: return L("紧凑", "Compact")
+        case .detailed: return L("详细", "Detailed")
+        }
+    }
+    func prefersDetails(pinned: Bool) -> Bool {
+        self == .detailed || (self == .automatic && pinned)
+    }
+}
+
 /// The rail and the Settings picker use one ordered set of pinned activities.
 struct SpatialDockActivityPreferences:Codable,Equatable,Sendable {
     static let limit=2
     var pinned:[SpatialDockActivityKind]=[]
     var hidden:Set<SpatialDockActivityKind>=[]
     var order:[SpatialDockActivityKind]=SpatialDockActivityKind.allCases
+    // Optional for backwards-compatible decoding of existing v1 records.
+    var savedMusicStyle: SpatialDockMusicStyle? = nil
+    var musicStyle: SpatialDockMusicStyle {
+        get { savedMusicStyle ?? .automatic }
+        set { savedMusicStyle = newValue == .automatic ? nil : newValue }
+    }
+    var prefersDetailedMusic: Bool { musicStyle.prefersDetails(pinned:pinned.contains(.music)) }
 
     func normalized()->Self {
         var result=self

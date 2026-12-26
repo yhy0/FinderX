@@ -286,6 +286,36 @@ final class SpatialDockActivityTests:XCTestCase {
     }
 
     @MainActor
+    func testMusicStyleSettingsAndLegacyPreferences() throws {
+        _ = NSApplication.shared
+        let defaults=try XCTUnwrap(UserDefaults(suiteName:"FinderX.MusicStyle."+UUID().uuidString))
+        defaults.set(Data("{\"pinned\":[\"music\"],\"hidden\":[],\"order\":[\"music\"]}".utf8),forKey:SpatialDockActivityStore.key)
+        let store=SpatialDockActivityStore(defaults:defaults)
+        defer { defaults.removeObject(forKey:SpatialDockActivityStore.key) }
+        XCTAssertEqual(store.load().musicStyle,.automatic)
+        XCTAssertTrue(store.load().prefersDetailedMusic)
+        let view=SystemEnhancementsSettingsView(activityStore:store)
+        func find(_ root:NSView)->NSPopUpButton? {
+            if root.identifier?.rawValue == "spatialDock.musicStyle" {return root as? NSPopUpButton}
+            return root.subviews.lazy.compactMap(find).first
+        }
+        let picker=try XCTUnwrap(find(view.dock))
+        XCTAssertEqual(picker.numberOfItems,3)
+        picker.selectItem(at:1)
+        _ = picker.sendAction(picker.action,to:picker.target)
+        XCTAssertEqual(store.load().musicStyle,.compact)
+        XCTAssertFalse(store.load().prefersDetailedMusic)
+        XCTAssertEqual(store.load().pinned,[.music])
+        var changed=store.load();changed.unpin(.music);changed.musicStyle = .detailed;store.save(changed)
+        XCTAssertEqual(picker.indexOfSelectedItem,2)
+        XCTAssertTrue(store.load().prefersDetailedMusic)
+        XCTAssertTrue(store.load().pinned.isEmpty)
+        changed.musicStyle = .automatic;store.save(changed)
+        XCTAssertEqual(picker.indexOfSelectedItem,0)
+        XCTAssertFalse(store.load().prefersDetailedMusic)
+    }
+
+    @MainActor
     func testPreferencesRoundTripAndMalformedData() throws {
         let suite="FinderX.SpatialDockActivityTests."+UUID().uuidString
         let defaults=try XCTUnwrap(UserDefaults(suiteName:suite))

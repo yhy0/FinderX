@@ -1,5 +1,6 @@
 import AppKit
 import CoreGraphics
+import SpaceBridge
 
 /// A single scope selector. Both enabled modes use the window membership of
 /// the CURRENT native desktop on each physical display; no parallel workspaces.
@@ -24,6 +25,36 @@ enum SpatialDockMode: String, Codable, CaseIterable {
     }
 }
 
+/// A user's preference is retained on upgrades, but the known-rejected
+/// single-window bridge is never attempted on macOS 27.3 and newer.
+enum SpatialDockAppMoveMode: String, Codable, CaseIterable, Sendable {
+    case automatic, singleWindow, entireProcess
+    var title: String {
+        switch self {
+        case .automatic: return L("自动适配", "Automatic")
+        case .singleWindow: return L("单个窗口", "Single Window")
+        case .entireProcess: return L("整个应用进程", "Entire App Process")
+        }
+    }
+
+    static func singleWindowSupported(_ version: OperatingSystemVersion) -> Bool {
+        version.majorVersion < 27 || (version.majorVersion == 27 && version.minorVersion < 3)
+    }
+    func effective(version: OperatingSystemVersion, processSupported: Bool, windowSupported: Bool = true) -> Self? {
+        if !Self.singleWindowSupported(version) || !windowSupported { return processSupported ? .entireProcess : nil }
+        if self == .entireProcess { return processSupported ? .entireProcess : .singleWindow }
+        return .singleWindow
+    }
+    static var availableChoices: [Self] {
+        let version = ProcessInfo.processInfo.operatingSystemVersion
+        if !singleWindowSupported(version) || !FinderXSupportsWindowSpaceMove() { return [.automatic] }
+        return FinderXSupportsProcessSpaceAssignment() ? allCases : [.automatic, .singleWindow]
+    }
+    var effectiveOnCurrentSystem: Self? {
+        effective(version: ProcessInfo.processInfo.operatingSystemVersion, processSupported: FinderXSupportsProcessSpaceAssignment(), windowSupported: FinderXSupportsWindowSpaceMove())
+    }
+}
+
 enum SpatialDockFullscreenEvidence: Equatable, Sendable {
     case regular, fullscreen, unavailable
 }
@@ -42,6 +73,7 @@ struct SpatialDockSnapshot: Sendable {
     /// First-stage authoritative membership may omit parked windows whose
     /// live AX state is still unverified. A normal snapshot clears this count.
     var deferredWindowVerificationCount = 0
+    var globalPIDs: Set<pid_t> = []
 
     /// Managed Space IDs are opaque. Use the order on this display, even if
     /// Mission Control has reordered desktops since the previous snapshot.

@@ -357,6 +357,7 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
         expandedActivity=kind;updateSlots();updateActivityViews();magnificationChanged?()
     }
     var hasMediaControls: Bool { media != nil && mediaPill != nil }
+    var displayedMediaSource: SpatialMediaSource? { mediaPill?.displayedSource }
 
     /// No membership, layout or window changes for a play/pause or track event.
     func updatePlayback(_ track: SpatialMediaTrack) {

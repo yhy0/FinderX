@@ -18,6 +18,32 @@ final class SpatialDockMediaPillTests: XCTestCase {
     }
 
     @MainActor
+    func testMusicStyleChangesRealRailWidthIndependentlyOfPinning() throws {
+        _ = NSApplication.shared
+        let bar=SpatialDockBarView(frame:CGRect(x:0,y:0,width:1000,height:64))
+        defer { bar.releaseResources() }
+        let track=song()
+        var preferences=SpatialDockActivityPreferences()
+        func render(width:CGFloat=1000) throws -> CGFloat {
+            let selected=SpatialDockActivityPolicy.select([.playing(track)],preferences:preferences)
+            bar.renderRail([],media:track,availableWidth:width,activities:selected,musicPinned:preferences.prefersDetailedMusic,icon:{_ in nil})
+            bar.settle(immediate:true)
+            XCTAssertEqual(bar.displayedMediaSource,.qqMusic)
+            return try XCTUnwrap(player(in:bar)).frame.width
+        }
+        XCTAssertEqual(try render(),SpatialDockRailLayout.mediaSmall)
+        preferences.musicStyle = .detailed
+        XCTAssertEqual(try render(),SpatialDockRailLayout.mediaPinned)
+        XCTAssertTrue(preferences.pinned.isEmpty)
+        XCTAssertEqual(try render(width:420),SpatialDockRailLayout.mediaSmall)
+        XCTAssertTrue(preferences.pin(.music))
+        preferences.musicStyle = .compact
+        XCTAssertEqual(try render(),SpatialDockRailLayout.mediaSmall)
+        preferences.musicStyle = .automatic
+        XCTAssertEqual(try render(),SpatialDockRailLayout.mediaPinned)
+    }
+
+    @MainActor
     func testPinnedPlayerKeepsOneViewAndCorrectlyCentersAllControls() throws {
         _ = NSApplication.shared
         let bar = SpatialDockBarView(frame: CGRect(x: 0, y: 0, width: 1000, height: 64))
@@ -82,10 +108,12 @@ final class SpatialDockMediaPillTests: XCTestCase {
         let labels = pill.subviews.flatMap(\.subviews).compactMap { $0 as? NSTextField }
         let buttons = pill.subviews.compactMap { $0 as? NSButton }
         XCTAssertEqual(labels.first?.stringValue, SpatialMediaSource.qqMusic.title)
+        XCTAssertEqual(bar.displayedMediaSource,.qqMusic)
         XCTAssertTrue(buttons.allSatisfy(\.isHidden))
         XCTAssertFalse(pill.layer?.sublayers?.contains { $0.animation(forKey: "spatialDock.playing") != nil } ?? true)
         let track = song()
         bar.updatePlayback(track)
+        XCTAssertEqual(bar.displayedMediaSource,track.source)
         XCTAssertTrue(player(in: bar) === pill)
         XCTAssertEqual(labels.first?.stringValue, track.title)
         XCTAssertFalse(buttons[1].isHidden)
@@ -179,6 +207,37 @@ final class SpatialDockMediaPillTests: XCTestCase {
         pill.apply(confirmed, expanded: false, pinned: true)
         XCTAssertEqual(fraction(), 0.75, accuracy: 0.005)
         XCTAssertEqual(sent.count, 1)
+    }
+
+    @MainActor
+    func testLivePlayerBodyOpensDisplayedQQSourceWithoutTransportCommand() throws {
+        guard ProcessInfo.processInfo.environment["FINDERX_SPATIAL_DOCK_RAIL_LIVE"] == "1" else {
+            throw XCTSkip("Opt-in native nonactivating rail fixture")
+        }
+        _ = NSApplication.shared
+        let screen = try XCTUnwrap(NSScreen.main)
+        let panel = SpatialDockPanel(displayID: try XCTUnwrap(SpatialDockController.displayID(screen)))
+        defer { panel.close() }
+        let bar = panel.bar
+        var opened: [SpatialMediaSource?] = [], commands: [SpatialMediaCommand] = []
+        bar.activityOpen = { kind in if kind == .music { opened.append(bar.displayedMediaSource) } }
+        bar.mediaCommand = { _,command in commands.append(command) }
+        func clickBody() throws {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.28))
+            let frame = try XCTUnwrap(bar.activityFrame)
+            let point = CGPoint(x:frame.minX+18,y:frame.midY)
+            for type in [NSEvent.EventType.leftMouseDown,.leftMouseUp] {
+                let event = try XCTUnwrap(NSEvent.mouseEvent(with:type,location:bar.convert(point,to:nil),modifierFlags:[],timestamp:CACurrentMediaTime(),windowNumber:panel.panel.windowNumber,context:nil,eventNumber:0,clickCount:1,pressure:0))
+                panel.panel.sendEvent(event)
+            }
+        }
+        panel.renderRail([],media:song(),on:screen,musicPinned:true,icon:{_ in nil})
+        try clickBody()
+        let hint=SpatialDockActivitySnapshot(kind:.music,title:SpatialMediaSource.qqMusic.title,detail:"Waiting",symbol:"music.note",active:false)
+        panel.renderRail([],media:nil,on:screen,activities:[hint],musicPinned:true,icon:{_ in nil})
+        try clickBody()
+        XCTAssertEqual(opened,[.qqMusic,.qqMusic])
+        XCTAssertTrue(commands.isEmpty)
     }
 
     @MainActor
