@@ -3003,6 +3003,14 @@ extension ClipboardDrawerController {
         return panel?.contentView
     }
 
+    var visibleSelectedEventForBenchmark: String? {
+        precondition(fixtureDatabase != nil)
+        guard let path = collectionView.selectionIndexPaths.first, items.indices.contains(path.item),
+              let card = collectionView.item(at: path),
+              collectionView.visibleRect.contains(CGPoint(x: card.view.frame.midX, y: card.view.frame.midY)) else { return nil }
+        return items[path.item].eventID
+    }
+
     func performanceSearch(_ query: String) {
         precondition(fixtureDatabase != nil)
         searchField.stringValue = query

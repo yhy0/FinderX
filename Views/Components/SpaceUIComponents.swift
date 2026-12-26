@@ -1074,6 +1074,20 @@ final class ContextMenuOutlineView: NSOutlineView {
     }
 }
 
+extension NSTableView {
+    /// AppKit keeps a reuse queue for detached row views, separate from the
+    /// cells. Always drain that queue before creating another custom row.
+    func reusableRowView<Row: NSTableRowView>(_ create: @autoclosure () -> Row) -> Row {
+        let identifier = NSUserInterfaceItemIdentifier("FinderX.Row.\(Row.self)")
+        if let row = makeView(withIdentifier: identifier, owner: nil) as? Row {
+            return row
+        }
+        let row = create()
+        row.identifier = identifier
+        return row
+    }
+}
+
 /// Rounded-capsule list row view that harmonizes selection pills with Finder X's rounded zebra/tag rows
 /// and adds a restrained optical top-edge highlight on emphasized selections.
 final class GlassListRowView: NSTableRowView {

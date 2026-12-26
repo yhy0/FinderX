@@ -12,9 +12,10 @@ let package = Package(
     targets: [
         .systemLibrary(name: "CArchive", path: "CArchive"),
         .systemLibrary(name: "CNVMeSMART", path: "CNVMeSMART"),
+        .target(name: "SpaceBridge", path: "SpaceBridge", publicHeadersPath: "include", linkerSettings: [.linkedFramework("Foundation")]),
         .executableTarget(
             name: "FinderX",
-            dependencies: ["CArchive", "CNVMeSMART"],
+            dependencies: ["CArchive", "CNVMeSMART", "SpaceBridge"],
             path: ".",
             exclude: [
                 "build_app.sh",
@@ -23,6 +24,7 @@ let package = Package(
                 "LICENSE",
                 "CArchive",
                 "CNVMeSMART",
+                "SpaceBridge",
                 "Resources/AppIcon.png",
                 "Resources/Preview.png",
                 "Resources/Preview-Clipboard.jpg",

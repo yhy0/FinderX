@@ -808,7 +808,8 @@ final class FileDiffWindowController: NSWindowController, NSWindowDelegate, NSTa
     }
 
     func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
-        let rv = DiffColorRowView()
+        let rv = tableView.reusableRowView(DiffColorRowView())
+        rv.fillColor = nil
         switch displayMode {
         case .unifiedGit:
             if visibleUnifiedLines.indices.contains(row) {
@@ -829,6 +830,7 @@ final class FileDiffWindowController: NSWindowController, NSWindowDelegate, NSTa
                 }
             }
         }
+        rv.needsDisplay = true
         return rv
     }
 

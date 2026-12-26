@@ -172,7 +172,7 @@ final class PaneSpaceAnalysis {
         })
     }
 
-    func recordTrashFeedback(_ message: String, removedURLs: [URL] = [], preResolvedPaths: Set<String> = []) {
+    func recordTrashFeedback(_ message: String?, removedURLs: [URL] = [], preResolvedPaths: Set<String> = []) {
         lastTrashFeedback = message
         if !removedURLs.isEmpty || !preResolvedPaths.isEmpty {
             let removedPaths = preResolvedPaths.union(DirectorySpaceReport.canonicalRemovalPaths(for: removedURLs))

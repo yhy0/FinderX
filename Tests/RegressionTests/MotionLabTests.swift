@@ -71,6 +71,94 @@ final class MotionLabTests: XCTestCase {
     }
 
     @MainActor
+    func testGridAndListShareSelectionIncludingAnExplicitDeselect() throws {
+        _ = NSApplication.shared
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try Data("example".utf8).write(to: directory.appendingPathComponent("sample.txt"))
+        let pane = FilePaneViewController(paneIndex: 0, initialURL: directory)
+        defer { pane.setUpdatesPaused(true) }
+        pane.view.frame = CGRect(x: 0, y: 0, width: 840, height: 480)
+        pane.setBrowsingMode(.list, persist: false)
+        pane.view.layoutSubtreeIfNeeded()
+        let list = try XCTUnwrap(pane.view.subviews.compactMap { ($0 as? NSScrollView)?.documentView as? NSOutlineView }.first)
+        let deadline = Date().addingTimeInterval(3)
+        while list.numberOfRows == 0 && Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+        XCTAssertEqual(list.numberOfRows, 1)
+        guard list.numberOfRows == 1 else { return }
+        list.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+        let url = try XCTUnwrap(pane.selectedFileItems().first?.url)
+        pane.setBrowsingMode(.thumbnails, persist: false)
+        let grid = try XCTUnwrap(pane.view.subviews.compactMap { $0 as? PaneThumbnailsView }.first)
+        XCTAssertEqual(pane.selectedFileItems().map(\.url), [url])
+        grid.select([], scrollToSelection: true)
+        XCTAssertTrue(pane.selectedFileItems().isEmpty)
+        pane.setBrowsingMode(.list, persist: false)
+        XCTAssertTrue(pane.selectedFileItems().isEmpty, "The previously selected row must stay deselected")
+        pane.setBrowsingMode(.thumbnails, persist: false)
+        grid.select([url], scrollToSelection: false)
+        pane.setBrowsingMode(.list, persist: false)
+        XCTAssertEqual(pane.selectedFileItems().map(\.url), [url])
+        list.deselectAll(nil)
+        pane.setBrowsingMode(.thumbnails, persist: false)
+        XCTAssertTrue(pane.selectedFileItems().isEmpty)
+    }
+
+    @MainActor
+    func testDirectoryRowsRecycleWithoutCarryingSelectionAcrossScrolls() throws {
+        _ = NSApplication.shared
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        for index in 0..<320 {
+            try Data().write(to: root.appendingPathComponent("row-\(index).txt"))
+        }
+        let panel = NSPanel(contentRect: CGRect(x: -10000, y: -10000, width: 780, height: 420),
+                            styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        let pane = FilePaneViewController(paneIndex: 0, initialURL: root)
+        panel.isReleasedWhenClosed = false
+        panel.ignoresMouseEvents = true
+        panel.contentViewController = pane
+        panel.setContentSize(NSSize(width: 780, height: 420))
+        defer {
+            pane.setUpdatesPaused(true)
+            panel.orderOut(nil)
+            panel.contentViewController = nil
+            panel.close()
+        }
+        pane.setBrowsingMode(.list, persist: false)
+        panel.orderFrontRegardless()
+        pane.view.layoutSubtreeIfNeeded()
+        let list = try XCTUnwrap(pane.view.subviews.compactMap { ($0 as? NSScrollView)?.documentView as? NSOutlineView }.first)
+        let deadline = Date().addingTimeInterval(4)
+        while list.numberOfRows < 320 && Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+        guard list.numberOfRows == 320 else { return XCTFail("Directory fixture did not load") }
+        var identities = Set<ObjectIdentifier>()
+        for index in 0..<36 {
+            let target = (index * 53) % 310
+            list.scrollRowToVisible(target)
+            list.selectRowIndexes(IndexSet(integer: target), byExtendingSelection: false)
+            list.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            let visible = list.rows(in: list.visibleRect)
+            XCTAssertTrue(NSLocationInRange(target, visible))
+            for row in visible.location..<NSMaxRange(visible) {
+                let view = try XCTUnwrap(list.rowView(atRow: row, makeIfNecessary: true) as? GlassListRowView)
+                XCTAssertNotNil(view.identifier)
+                XCTAssertEqual(view.isSelected, row == target)
+                identities.insert(ObjectIdentifier(view))
+            }
+        }
+        XCTAssertGreaterThan(identities.count, 1)
+        XCTAssertLessThan(identities.count, 100, "Detached rows should be reused instead of accumulating on every scroll")
+    }
+
+    @MainActor
     func testTransitionShieldBlocksTransparentLiveControlsAndReleasesOnRemoval() {
         let root = NSView(frame: NSRect(x: 0, y: 0, width: 400, height: 200))
         let live = NSView(frame: root.bounds)

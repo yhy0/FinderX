@@ -214,8 +214,12 @@ final class DiffSearchMotionBenchmarkTests: XCTestCase {
         XCTAssertLessThan(spotlight.mountedSearchResultCountForBenchmark, 40)
         spotlight.selectSyntheticResultForBenchmark(at: 220)
         let selectedID = try XCTUnwrap(spotlight.selectedSearchResultIDForBenchmark)
+        let shapeGeneration = spotlight.presentationGenerationForBenchmark
+        let expandedFrame = spotlight.frame
         spotlight.installSyntheticSearchResultsForBenchmark(Array(files.reversed()))
         XCTAssertEqual(spotlight.selectedSearchResultIDForBenchmark, selectedID)
+        XCTAssertEqual(spotlight.presentationGenerationForBenchmark, shapeGeneration, "Result updates must not restart the capsule morph")
+        XCTAssertEqual(spotlight.frame, expandedFrame)
         spotlight.installSyntheticSearchResultsForBenchmark(files.filter { $0.url != files[220].url })
         XCTAssertNil(spotlight.selectedSearchResultIDForBenchmark, "No activation fallback when a selected item disappears")
         spotlight.installSyntheticSearchResultsForBenchmark(files)

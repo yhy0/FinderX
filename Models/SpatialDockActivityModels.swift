@@ -43,29 +43,50 @@ struct SpatialDockActivitySnapshot:Equatable,Sendable {
     let progress:Double?
     let active:Bool
     let urgency:Bool
+    let pressureTrend: [Double]
+    let compactDetail: String?
+    private let shortLabel: String?
 
-    init(kind:SpatialDockActivityKind,title:String,detail:String,symbol:String,progress:Double?=nil,active:Bool=true,urgency:Bool=false) {
+    init(kind:SpatialDockActivityKind,title:String,detail:String,symbol:String,progress:Double?=nil,active:Bool=true,urgency:Bool=false,
+         shortLabel: String? = nil, pressureTrend: [Double] = [], compactDetail: String? = nil) {
         self.kind=kind
         self.title=String(title.prefix(120)); self.detail=String(detail.prefix(180));self.symbol=String(symbol.prefix(100))
         self.progress=progress.flatMap{$0.isFinite ? min(1,max(0,$0)):nil}
         self.active=active;self.urgency=urgency && active
+        self.shortLabel = shortLabel.map { String($0.prefix(60)) }
+        self.compactDetail = compactDetail.map { String($0.prefix(60)) }
+        self.pressureTrend = kind == .pressure ? pressureTrend.suffix(8).compactMap {
+            $0.isFinite ? min(1,max(0,$0)) : nil
+        } : []
     }
     /// The compact capsule exposes the actionable part at a glance rather
     /// than repeating the name of a service. Expanded mode shows both.
     var compactTitle:String {
+        if let shortLabel { return shortLabel }
         guard active,!detail.isEmpty else{return title}
         switch kind {
         case .transfer,.calendar,.pressure:return detail
-        case .shelf:return L("暂存","Shelf")+" "+detail
+        case .shelf:return L("暂存 "+detail, detail)
         case .music,.agent:return title
         }
     }
     static func idle(_ kind:SpatialDockActivityKind)->Self {
-        Self(kind:kind,title:kind.title,detail:L("点击打开","Click to open"),symbol:kind.symbol,active:false)
+        if kind == .calendar { return SpatialDockCalendarPresentation.snapshot(now:Date(),event:nil) }
+        let label: String
+        let subtitle: String
+        switch kind {
+        case .transfer: label=kind.title; subtitle=L("待命","Ready")
+        case .shelf: label=L("暂存架","File Shelf"); subtitle=L("打开","Open")
+        case .agent: label=L("AI 应用","AI apps"); subtitle=L("打开","Open")
+        case .pressure: label=L("系统压力","Pressure"); subtitle=L("检测中","Sampling")
+        case .music,.calendar: label=kind.title; subtitle=L("打开","Open")
+        }
+        return Self(kind:kind,title:kind.title,detail:L("点击打开","Click to open"),symbol:kind.symbol,active:false,
+                    shortLabel:label,compactDetail:subtitle)
     }
 }
 
-/// These are deliberate per-rail actions, not six switches in Settings.
+/// The rail and the Settings picker use one ordered set of pinned activities.
 struct SpatialDockActivityPreferences:Codable,Equatable,Sendable {
     static let limit=2
     var pinned:[SpatialDockActivityKind]=[]
@@ -101,11 +122,17 @@ struct SpatialDockActivityPreferences:Codable,Equatable,Sendable {
 }
 
 enum SpatialDockActivityPolicy {
-    static func select(_ snapshots:[SpatialDockActivitySnapshot],preferences:SpatialDockActivityPreferences,limit:Int=2)->[SpatialDockActivitySnapshot] {
-        let preferences=preferences.normalized(),limit=max(0,min(2,limit))
+    static func capacity(width: CGFloat) -> Int {
+        width >= 560 ? 2 : width >= 320 ? 1 : 0
+    }
+
+    static func select(_ snapshots:[SpatialDockActivitySnapshot],preferences:SpatialDockActivityPreferences,
+                       limit:Int=2, includeAutomatic: Bool = true)->[SpatialDockActivitySnapshot] {
+        let preferences=preferences.normalized(),limit=max(0,min(SpatialDockActivityPreferences.limit,limit))
         let latest=Dictionary(snapshots.map{($0.kind,$0)},uniquingKeysWith:{_,new in new})
-        var chosen=Array(preferences.pinned.prefix(limit)).map{latest[$0] ?? .idle($0)}
-        let pinned=Set(chosen.map(\.kind))
+        let pinned=Set(preferences.pinned)
+        var chosen=preferences.order.filter { pinned.contains($0) }.prefix(limit).map{latest[$0] ?? .idle($0)}
+        guard includeAutomatic, chosen.count < limit else { return chosen }
         let available=latest.values.filter{$0.active && !preferences.hidden.contains($0.kind) && !pinned.contains($0.kind)}
             .sorted { left,right in
                 if left.urgency != right.urgency{return left.urgency}
@@ -121,14 +148,18 @@ enum SpatialDockActivityPolicy {
 @MainActor
 final class SpatialDockActivityStore {
     static let key="FinderX.spatialDock.activities.v1"
-    private let defaults:UserDefaults
+    static let didChange = Notification.Name("FinderX.spatialDock.activitiesDidChange")
+    let defaults:UserDefaults
     init(defaults:UserDefaults = .standard){self.defaults=defaults}
     func load()->SpatialDockActivityPreferences {
         guard let bytes=defaults.data(forKey:Self.key),let decoded=try? JSONDecoder().decode(SpatialDockActivityPreferences.self,from:bytes) else{return SpatialDockActivityPreferences()}
         return decoded.normalized()
     }
     func save(_ preferences:SpatialDockActivityPreferences) {
-        if let data=try? JSONEncoder().encode(preferences.normalized()){defaults.set(data,forKey:Self.key)}
+        let normalized = preferences.normalized()
+        guard load() != normalized, let data = try? JSONEncoder().encode(normalized) else { return }
+        defaults.set(data,forKey:Self.key)
+        NotificationCenter.default.post(name: Self.didChange, object: defaults)
     }
 }
 

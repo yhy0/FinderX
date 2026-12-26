@@ -12,6 +12,7 @@ struct SpatialDockDesktopScope: Equatable, Sendable {
     let ordinaryCount: Int
     var ordinaryIDs:[UInt64] = []
     var allSpaceIDs:[UInt64] = []
+    var fullscreenIDs: [UInt64] = []
     var isOrdinary: Bool { currentType == 0 }
 }
 
@@ -22,6 +23,7 @@ struct SpatialDockSpaceMembership: Equatable, Sendable {
     var windowOrderByDisplay:[CGDirectDisplayID:[CGWindowID]]? = nil
     var windowOwners:[CGWindowID:CGDirectDisplayID]? = nil
     var windowPIDs:[CGWindowID:pid_t] = [:]
+    var fullscreenGroups: [SpatialDockAppGroup] = []
     func assignedIDs(pid:pid_t,display:CGDirectDisplayID)->Set<CGWindowID>? {
         windowIDsByDisplay.map { Set(($0[display] ?? []).filter{windowPIDs[$0]==pid}) }
     }
@@ -34,6 +36,180 @@ struct SpatialDockSpaceMembership: Equatable, Sendable {
     }
     var blocked: Set<CGDirectDisplayID> { Set(desktops.filter { !$0.isOrdinary }.map(\.display)) }
     var activeIDs: [CGDirectDisplayID:UInt64] { Dictionary(uniqueKeysWithValues: desktops.map { ($0.display,$0.currentID) }) }
+}
+
+/// One explicit-click inventory for an existing app, never a periodic scan.
+/// Unlike ordinary rail membership this includes inactive ordinary desktops.
+/// The source Space and physical display belong to the exact verified window,
+/// not to an app-wide PID or whichever window happens to be frontmost.
+struct SpatialDockOrdinaryInventory {
+    let desktops: [SpatialDockDesktopScope]
+    let orders: [UInt64:[CGWindowID]]
+    let records: [CGWindowID:SpatialDockWindow]
+    let displays: [SpatialDockDisplay]
+    var stageManagerEnabled: Bool = false
+
+    /// Stage Manager preserves a native window ID and its workspace order
+    /// but can report the tiny strip thumbnail's Quartz bounds rather than
+    /// the document's actual frame. This only relaxes geometry; the caller
+    /// must still verify forward AND singleton reverse membership. Keep the
+    /// usual minimum otherwise, and never admit a 64×64 proxy.
+    private func plausibleQuartzFrame(_ frame: CGRect) -> Bool {
+        guard !frame.isNull, !frame.isInfinite, frame.minX.isFinite, frame.minY.isFinite,
+              frame.width.isFinite, frame.height.isFinite else { return false }
+        if frame.width >= 120, frame.height >= 80 { return true }
+        return stageManagerEnabled && frame.width >= 64 && frame.height >= 48 &&
+            max(frame.width, frame.height) >= 88
+    }
+
+    /// The external app may omit its inactive-Space window from AXWindows.
+    /// Only one real PID-owned Quartz record, exact ordinary forward order,
+    /// and matching singleton reverse membership may authorize a move.
+    /// This is never used to prove absence or select a random sibling.
+    func uniqueQuartzMoveTarget(pid: pid_t, currentSpace: UInt64,
+                                axWindowIDs: Set<CGWindowID>, contradicted: Set<CGWindowID>,
+                                ambiguousAX: Bool, requireRemote: Bool = true,
+                                reverseSpaces: (CGWindowID) -> Set<UInt64>?) -> SpatialDockWindow? {
+        guard !ambiguousAX else { return nil }
+        let owned = records.values.filter { $0.pid == pid }
+        guard owned.count < 64 else { return nil }
+        let forwardIDs = Set(orders.values.flatMap { $0 })
+        // Real apps may have a layer-0 detached internal surface. Exclude
+        // only when both authoritative sources explicitly prove it belongs
+        // to no Space. Unknown reverse membership or any forward record
+        // remains ambiguous and prevents choosing a random sibling.
+        let attached = owned.map { (record: $0, reverse: reverseSpaces($0.id)) }.filter {
+            forwardIDs.contains($0.record.id) || $0.reverse != Set<UInt64>()
+        }
+        guard attached.count == 1, let item = attached.first, !contradicted.contains(item.record.id),
+              plausibleQuartzFrame(item.record.bounds),
+              axWindowIDs.isSubset(of: [item.record.id]),
+              let reverse = item.reverse, reverse.count == 1,
+              let source = reverse.first, (requireRemote ? source != currentSpace : source == currentSpace),
+              orders[source]?.contains(item.record.id) == true else { return nil }
+        let record = item.record
+        return target(id: record.id, pid: pid, bounds: nil, reverseSpaces: reverse)
+    }
+
+    /// A positively identified real local surface must prevent selecting a
+    /// different remote sibling when AX has omitted the local window. This
+    /// is a veto only, never a focus target. In shared-Spaces topology an
+    /// ambiguous physical display still vetoes the move: the current Space
+    /// is certain even when the exact physical owner cannot be established.
+    func hasVerifiedLocalQuartzWindow(pid: pid_t, currentSpace: UInt64, display: CGDirectDisplayID,
+                                      contradicted: Set<CGWindowID>,
+                                      reverseSpaces: (CGWindowID) -> Set<UInt64>?) -> Bool {
+        guard desktops.contains(where: { $0.display == display && $0.currentID == currentSpace && $0.isOrdinary }) else { return false }
+        let ordinary = Set(desktops.flatMap(\.ordinaryIDs)).subtracting(Set(desktops.flatMap(\.fullscreenIDs)))
+        guard ordinary.contains(currentSpace), ordinary.isSubset(of: Set(orders.keys)),
+              let localOrder = orders[currentSpace] else { return false }
+        return localOrder.contains { id in
+            guard id != 0, !contradicted.contains(id), let record = records[id],
+                  record.id == id, record.pid == pid,
+                  plausibleQuartzFrame(record.bounds),
+                  reverseSpaces(id) == Set([currentSpace]) else { return false }
+            let forwardSpaces = Set(orders.compactMap { sid, ids in
+                ordinary.contains(sid) && ids.contains(id) ? sid : nil
+            })
+            return forwardSpaces == Set([currentSpace])
+        }
+    }
+
+    struct OrderedQuartzTarget {
+        let window: SpatialDockWindow
+        let attachedCount: Int
+    }
+
+    /// When all real attached windows are on one inactive ordinary Space,
+    /// its WindowServer order identifies the frontmost window. No AX window
+    /// list is required to prefer that exact native ID over its siblings.
+    /// Different source Spaces have no comparable front-to-back order.
+    /// Do not mix unknown, sticky, fullscreen or contradictory surfaces.
+    func orderedQuartzMoveTarget(pid: pid_t, currentSpace: UInt64,
+                                 axWindowIDs: Set<CGWindowID>, contradicted: Set<CGWindowID>,
+                                 ambiguousAX: Bool,
+                                 reverseSpaces: (CGWindowID) -> Set<UInt64>?) -> OrderedQuartzTarget? {
+        guard !ambiguousAX else { return nil }
+        let owned = records.values.filter { $0.pid == pid }
+        guard owned.count < 64 else { return nil }
+        let forwardIDs = Set(orders.values.flatMap { $0 })
+        let attached = owned.map { (record: $0, reverse: reverseSpaces($0.id)) }.filter {
+            // Only a positive empty reverse AND no forward membership
+            // proves a detached internal surface; unknown is not absence.
+            forwardIDs.contains($0.record.id) || $0.reverse != Set<UInt64>()
+        }
+        guard !attached.isEmpty else { return nil }
+        let attachedIDs = Set(attached.map { $0.record.id })
+        guard contradicted.isDisjoint(with: attachedIDs) else { return nil }
+        let ordinary = Set(desktops.flatMap(\.ordinaryIDs)).subtracting(Set(desktops.flatMap(\.fullscreenIDs)))
+        var verified: [CGWindowID:SpatialDockWindow] = [:]
+        var sources = Set<UInt64>()
+        for item in attached {
+            let record = item.record
+            guard let reverse = item.reverse, reverse.count == 1,
+                  let source = reverse.first, source != currentSpace,
+                  ordinary.contains(source) else { return nil }
+            sources.insert(source)
+            // Chromium/Stage Manager can attach auxiliary layer-0 surfaces
+            // to the application's Space in reverse metadata but omit them
+            // from the native workspace order. They cannot be selected for
+            // a move. Only a positive singleton source shared by every
+            // attached surface makes ignoring them safe.
+            if !forwardIDs.contains(record.id) { continue }
+            guard plausibleQuartzFrame(record.bounds),
+                  orders[source]?.contains(record.id) == true,
+                  let candidate = target(id:record.id,pid:pid,bounds:nil,reverseSpaces:reverse) else { return nil }
+            verified[record.id] = candidate
+        }
+        guard !verified.isEmpty, axWindowIDs.isSubset(of: verified.keys),
+              sources.count == 1, let source = sources.first,
+              let order = orders[source],
+              let selected = order.lazy.compactMap({ verified[$0] }).first else { return nil }
+        return OrderedQuartzTarget(window:selected,attachedCount:attached.count)
+    }
+
+    /// `id` must come from the caller's verified, unique AX window identity.
+    /// Reverse membership alone is admissible for a minimized/hidden AX
+    /// window missing from forward orders, but never for a guessed CG ID.
+    func target(id: CGWindowID, pid: pid_t, bounds: CGRect?, reverseSpaces: Set<UInt64>?) -> SpatialDockWindow? {
+        guard id != 0, pid > 0 else { return nil }
+        let fullscreen = Set(desktops.flatMap(\.fullscreenIDs))
+        let ordinary = Set(desktops.flatMap(\.ordinaryIDs)).subtracting(fullscreen)
+        guard !ordinary.isEmpty, ordinary.isSubset(of: Set(orders.keys)) else { return nil }
+        if let record = records[id], record.id != id || record.pid != pid { return nil }
+        let forwardSpaces = Set(orders.compactMap { entry in
+            ordinary.contains(entry.key) && entry.value.contains(id) ? entry.key : nil
+        })
+        guard forwardSpaces.count <= 1 else { return nil }
+        let space: UInt64
+        if let forward = forwardSpaces.first {
+            if let reverseSpaces, reverseSpaces != Set([forward]) { return nil }
+            space = forward
+        } else {
+            guard let reverseSpaces, reverseSpaces.count == 1,
+                  let reverse = reverseSpaces.first, ordinary.contains(reverse) else { return nil }
+            space = reverse
+        }
+        guard let frame = bounds ?? records[id]?.bounds,
+              !frame.isNull, !frame.isInfinite, frame.width.isFinite, frame.height.isFinite,
+              frame.minX.isFinite, frame.minY.isFinite, frame.width > 0, frame.height > 0 else { return nil }
+        let eligibleDisplays = Set(desktops.filter { $0.ordinaryIDs.contains(space) }.map(\.display))
+        let candidates = displays.filter { eligibleDisplays.contains($0.id) }
+        let display: SpatialDockDisplay
+        if candidates.count == 1, let exact = candidates.first {
+            // Single authoritative owner wins even if offscreen AX/CG geometry
+            // is stale (for example a minimized window).
+            display = exact
+        } else {
+            // Shared Spaces may be present on several physical screens; do
+            // not break an overlap ambiguity with ID order or a guessed screen.
+            let overlaps = candidates.filter { SpatialDockPolicy.area(frame.intersection($0.bounds)) > 0 }
+            guard overlaps.count == 1, let exact = overlaps.first else { return nil }
+            display = exact
+        }
+        return SpatialDockWindow(id:id,pid:pid,bounds:frame,minimized:records[id]?.minimized ?? false,
+                                 scopeDisplay:display.id,scopeSpaceID:space)
+    }
 }
 
 enum SpatialDockSpaceScope {
@@ -81,7 +257,11 @@ enum SpatialDockSpaceScope {
                   let spaces=row["Spaces"] as? [[String:Any]],!spaces.isEmpty else{return nil}
             let ordinaryIDs=spaces.filter{($0["type"] as? NSNumber)?.intValue==0}.compactMap{($0["ManagedSpaceID"] as? NSNumber)?.uint64Value}
             guard !ordinaryIDs.isEmpty || type != 0 else{return nil}
-            result.append(SpatialDockDesktopScope(display:display.id,currentID:currentID,currentType:type,ordinaryCount:ordinaryIDs.count,ordinaryIDs:ordinaryIDs,allSpaceIDs:spaces.compactMap{($0["ManagedSpaceID"] as? NSNumber)?.uint64Value}))
+            // Only native fullscreen is type 4; other system workspaces
+            // are blocked from the ordinary rail but are not launch targets.
+            let fullscreenIDs=spaces.filter{($0["type"] as? NSNumber)?.intValue==4}
+                .compactMap{($0["ManagedSpaceID"] as? NSNumber)?.uint64Value}.filter{$0 != 0}
+            result.append(SpatialDockDesktopScope(display:display.id,currentID:currentID,currentType:type,ordinaryCount:ordinaryIDs.count,ordinaryIDs:ordinaryIDs,allSpaceIDs:spaces.compactMap{($0["ManagedSpaceID"] as? NSNumber)?.uint64Value},fullscreenIDs:fullscreenIDs))
         }
         return result
     }
@@ -144,6 +324,110 @@ enum SpatialDockSpaceScope {
         eligible.compactMap { pid,windows in windows.contains(where:ids.contains) ? pid:nil }.sorted()
     }
 
+    private static func fullscreenDisplayMatches(_ record: SpatialDockWindow, displays: [SpatialDockDisplay],
+                                                  allowedDisplays: Set<CGDirectDisplayID>) -> [SpatialDockDisplay] {
+        displays.filter { display in
+            guard allowedDisplays.contains(display.id) else { return false }
+            let frame = display.bounds, bounds = record.bounds
+            // Native Split View may use less than 40% of the width.
+            let tall = abs(bounds.minY-frame.minY) <= 2 && abs(bounds.height-frame.height) <= 2
+            let edge = abs(bounds.minX-frame.minX) <= 2 || abs(bounds.maxX-frame.maxX) <= 2
+            let overlap = SpatialDockPolicy.area(bounds.intersection(frame))
+            return SpatialDockPolicy.fullscreenCandidate(bounds, display:frame) ||
+                (tall && edge && overlap >= SpatialDockPolicy.area(frame)*0.20)
+        }
+    }
+
+    /// WindowServer can list a fullscreen app's wrapper instead of the
+    /// actual AX window. Recover a reverse-only alias only if one specific
+    /// native fullscreen Space lists the same PID in its forward order.
+    /// Reverse membership alone is never evidence; the normal projection
+    /// remains authoritative for ordinary and ambiguous window IDs.
+    static func mergingFullscreenAliases(desktops: [SpatialDockDesktopScope], displays: [SpatialDockDisplay],
+                                           records: [CGWindowID:SpatialDockWindow], eligiblePIDs: Set<pid_t>,
+                                           fullscreenOrders: [UInt64:[CGWindowID]], ordinaryWindows: Set<CGWindowID>,
+                                           reverseSpaces: (CGWindowID) -> Set<UInt64>?) -> [UInt64:[CGWindowID]] {
+        let ordinarySpaces = Set(desktops.flatMap(\.ordinaryIDs))
+        var displayBySpace: [UInt64:Set<CGDirectDisplayID>] = [:]
+        for desktop in desktops {
+            for id in desktop.fullscreenIDs where id != 0 && !ordinarySpaces.contains(id) {
+                displayBySpace[id,default:[]].insert(desktop.display)
+            }
+        }
+        var pidsBySpace: [UInt64:Set<pid_t>] = [:]
+        for (id, windows) in fullscreenOrders where displayBySpace[id] != nil {
+            pidsBySpace[id] = Set(windows.compactMap { windowID in
+                guard !ordinaryWindows.contains(windowID), let record = records[windowID], record.id == windowID,
+                      eligiblePIDs.contains(record.pid) else { return nil }
+                return record.pid
+            })
+        }
+        let possiblePIDs = Set(pidsBySpace.values.flatMap { $0 })
+        let listed = ordinaryWindows.union(fullscreenOrders.values.flatMap { $0 })
+        guard !possiblePIDs.isEmpty else { return fullscreenOrders }
+        var result = fullscreenOrders
+        var remaining = 32 // Bound private reverse queries per background snapshot.
+        for id in records.keys.sorted() {
+            guard remaining > 0 else { break }
+            guard !listed.contains(id), let record = records[id], record.id == id,
+                  possiblePIDs.contains(record.pid),
+                  pidsBySpace.contains(where: { entry in
+                      entry.value.contains(record.pid) &&
+                      fullscreenDisplayMatches(record,displays:displays,allowedDisplays:displayBySpace[entry.key] ?? []).count == 1
+                  }) else { continue }
+            remaining -= 1
+            guard let spaces = reverseSpaces(id), spaces.count == 1, let sid = spaces.first,
+                  pidsBySpace[sid]?.contains(record.pid) == true,
+                  fullscreenDisplayMatches(record,displays:displays,allowedDisplays:displayBySpace[sid] ?? []).count == 1 else { continue }
+            result[sid,default:[]].append(id)
+        }
+        return result
+    }
+
+    /// A separate inventory; never feed offscreen records into ordinary
+    /// window ownership or the local window action path. A window in more
+    /// than one fullscreen Space, or also in an ordinary Space, is ambiguous.
+    private static func projectFullscreen(desktops: [SpatialDockDesktopScope], displays: [SpatialDockDisplay],
+                                          pids: Set<pid_t>, records: [CGWindowID:SpatialDockWindow],
+                                          workspaceOrders: [UInt64:[CGWindowID]], ordinaryWindows: Set<CGWindowID>)
+        -> [SpatialDockAppGroup] {
+        let ordinarySpaces = Set(desktops.flatMap(\.ordinaryIDs))
+        var displayBySpace: [UInt64:Set<CGDirectDisplayID>] = [:]
+        var spacesInOrder: [UInt64] = []
+        for desktop in desktops {
+            for id in desktop.fullscreenIDs where id != 0 && !ordinarySpaces.contains(id) {
+                if displayBySpace[id] == nil { spacesInOrder.append(id) }
+                displayBySpace[id,default:[]].insert(desktop.display)
+            }
+        }
+        var spaceByWindow: [CGWindowID:Set<UInt64>] = [:]
+        for id in spacesInOrder {
+            for windowID in workspaceOrders[id] ?? [] {
+                spaceByWindow[windowID,default:[]].insert(id)
+            }
+        }
+        var order: [pid_t] = []
+        var grouped: [pid_t:[SpatialDockWindow]] = [:]
+        var seen = Set<CGWindowID>()
+        for id in spacesInOrder {
+            let allowedDisplays = displayBySpace[id] ?? []
+            for windowID in workspaceOrders[id] ?? [] {
+                guard !ordinaryWindows.contains(windowID), spaceByWindow[windowID] == Set([id]),
+                      seen.insert(windowID).inserted, var record = records[windowID], record.id == windowID,
+                      pids.contains(record.pid) else { continue }
+                let matches = fullscreenDisplayMatches(record,displays:displays,allowedDisplays:allowedDisplays)
+                // A shared topology row may describe more than one display.
+                // Never guess which physical display contains a fullscreen target.
+                guard matches.count == 1, let display = matches.first else { continue }
+                record.scopeDisplay = display.id
+                record.scopeSpaceID = id
+                if grouped[record.pid] == nil { order.append(record.pid) }
+                grouped[record.pid,default:[]].append(record)
+            }
+        }
+        return order.map { SpatialDockAppGroup(pid:$0,windows:grouped[$0] ?? []) }
+    }
+
     /// Core projection: a WindowServer ID has exactly one current display
     /// owner. A single verified workspace wins over stale/proxy geometry. If
     /// the same window is present in multiple active workspace lists (shared
@@ -153,7 +437,9 @@ enum SpatialDockSpaceScope {
     static func project(desktops:[SpatialDockDesktopScope],displays:[SpatialDockDisplay],
                         pids:Set<pid_t>,records:[CGWindowID:SpatialDockWindow],
                         workspaceOrders:[CGDirectDisplayID:[CGWindowID]],
-                        previousOwners:[CGWindowID:CGDirectDisplayID]=[:])->SpatialDockSpaceMembership {
+                        previousOwners:[CGWindowID:CGDirectDisplayID]=[:],
+                        fullscreenOrders:[UInt64:[CGWindowID]]=[:],
+                        inactiveOrdinaryWindows:Set<CGWindowID>=[])->SpatialDockSpaceMembership {
         let ordinary=desktops.filter(\.isOrdinary)
         let ordinaryIDs=Set(ordinary.map(\.display))
         var candidates:[CGWindowID:Set<CGDirectDisplayID>]=[:]
@@ -178,16 +464,29 @@ enum SpatialDockSpaceScope {
             ordered[desktop.display]=ids
             apps[desktop.display]=Set(ids.compactMap{records[$0]?.pid}).sorted()
         }
-        if desktops.count==1,let one=ordinary.first,one.ordinaryCount==1 {apps[one.display]=pids.sorted()}
+        let ordinaryWindows = inactiveOrdinaryWindows.union(workspaceOrders.filter {
+            ordinaryIDs.contains($0.key)
+        }.values.flatMap { $0 })
+        let fullscreenGroups = projectFullscreen(desktops:desktops,displays:displays,pids:pids,records:records,
+                                                 workspaceOrders:fullscreenOrders,ordinaryWindows:ordinaryWindows)
+        if desktops.count==1,let one=ordinary.first,one.ordinaryCount==1 {
+            // Suppress only synthetic duplicate app tiles. A PID with a real
+            // ordinary window must keep that local group alongside fullscreen.
+            let local = Set(ordinaryWindows.compactMap { records[$0]?.pid })
+            let fullscreenOnly = Set(fullscreenGroups.map(\.pid)).subtracting(local)
+            apps[one.display]=pids.subtracting(fullscreenOnly).sorted()
+        }
         return SpatialDockSpaceMembership(desktops:desktops,apps:apps,windowIDsByDisplay:ordered.mapValues(Set.init),
-            windowOrderByDisplay:ordered,windowOwners:owners,windowPIDs:records.mapValues(\.pid))
+            windowOrderByDisplay:ordered,windowOwners:owners,windowPIDs:records.mapValues(\.pid),fullscreenGroups:fullscreenGroups)
     }
 
     static func membership(displays:[SpatialDockDisplay],pids:Set<pid_t>,metadata:WindowMetadata?=nil,
-                           knownTopology:[SpatialDockDesktopScope]?=nil,previousOwners:[CGWindowID:CGDirectDisplayID]=[:]) -> SpatialDockSpaceMembership? {
+                           knownTopology:[SpatialDockDesktopScope]?=nil,previousOwners:[CGWindowID:CGDirectDisplayID]=[:],
+                           includeFullscreen: Bool = false) -> SpatialDockSpaceMembership? {
         guard let desktops=knownTopology ?? topology(displays:displays) else{return nil}
         let ordinary=desktops.filter(\.isOrdinary)
-        if ordinary.isEmpty {
+        let fullscreenSpaces = includeFullscreen ? Set(desktops.flatMap(\.fullscreenIDs)) : []
+        if ordinary.isEmpty && fullscreenSpaces.isEmpty {
             guard topology(displays:displays)==desktops else{return nil}
             return project(desktops:desktops,displays:displays,pids:pids,records:[:],workspaceOrders:[:])
         }
@@ -197,14 +496,62 @@ enum SpatialDockSpaceScope {
             bySpace[scope.currentID]=windows;ordered[scope.display]=windows
         }
         if ordered.count == ordinary.count,let metadata=metadata ?? windowMetadata(regularPIDs:pids) {
+            // Only background snapshots request the extra inventory. Queries
+            // are read-only and share the snapshot's already fetched metadata.
+            // If any supplemental query fails, keep the ordinary rail intact
+            // and omit fullscreen targets rather than publishing partial proof.
+            var fullscreenOrders: [UInt64:[CGWindowID]] = [:]
+            var inactiveOrdinaryWindows = Set<CGWindowID>()
+            var complete = true
+            for id in fullscreenSpaces.sorted() {
+                guard let windows = workspaceWindowOrder(spaceID:id) else { complete = false; break }
+                fullscreenOrders[id] = windows
+            }
+            if complete && !fullscreenOrders.isEmpty {
+                let inactive = Set(desktops.flatMap(\.ordinaryIDs)).subtracting(bySpace.keys)
+                for id in inactive.sorted() {
+                    guard let windows = workspaceWindowOrder(spaceID:id) else { complete = false; break }
+                    inactiveOrdinaryWindows.formUnion(windows)
+                }
+            }
+            if complete && !fullscreenOrders.isEmpty {
+                let ordinaryWindows = inactiveOrdinaryWindows.union(ordered.values.flatMap { $0 })
+                fullscreenOrders = mergingFullscreenAliases(desktops:desktops,displays:displays,records:metadata.records,
+                    eligiblePIDs:pids,fullscreenOrders:fullscreenOrders,ordinaryWindows:ordinaryWindows,
+                    reverseSpaces:{ spaces(for:[$0]) })
+            }
             guard topology(displays:displays)==desktops else{return nil}
-            return project(desktops:desktops,displays:displays,pids:pids,records:metadata.records,workspaceOrders:ordered,previousOwners:previousOwners)
+            return project(desktops:desktops,displays:displays,pids:pids,records:metadata.records,workspaceOrders:ordered,
+                           previousOwners:previousOwners,fullscreenOrders:complete ? fullscreenOrders : [:],
+                           inactiveOrdinaryWindows:inactiveOrdinaryWindows)
         }
         guard topology(displays:displays)==desktops else{return nil}
         // Compatibility: single ordinary desktop still shows all running
         // apps; elsewhere use only public on-screen evidence.
         let apps=desktops.count==1 && ordinary.first?.ordinaryCount==1 ? [ordinary[0].display:pids.sorted()]:[:]
         return SpatialDockSpaceMembership(desktops:desktops,apps:apps)
+    }
+
+    /// Explicit-click worker path. Read every known ordinary workspace order
+    /// before resolving a source, and stop rather than infer no window from
+    /// an incomplete inventory or changing Space topology.
+    static func ordinaryInventory(displays: [SpatialDockDisplay], pid: pid_t) -> SpatialDockOrdinaryInventory? {
+        guard pid > 0, let desktops = topology(displays:displays) else { return nil }
+        let fullscreen = Set(desktops.flatMap(\.fullscreenIDs))
+        let ordinary = Set(desktops.flatMap(\.ordinaryIDs)).subtracting(fullscreen)
+        guard !ordinary.isEmpty else { return nil }
+        var orders: [UInt64:[CGWindowID]] = [:]
+        for id in ordinary.sorted() {
+            guard let order = workspaceWindowOrder(spaceID:id) else { return nil }
+            orders[id] = order
+        }
+        guard let metadata = windowMetadata(regularPIDs:[pid]), topology(displays:displays) == desktops else { return nil }
+        // Read the system preference only for this explicit-click inventory;
+        // no preference writes, polling or Stage Manager toggling.
+        let stageManagerEnabled = (CFPreferencesCopyAppValue("GloballyEnabled" as CFString,
+                                     "com.apple.WindowManager" as CFString) as? NSNumber)?.boolValue == true
+        return SpatialDockOrdinaryInventory(desktops:desktops,orders:orders,records:metadata.records,displays:displays,
+                                            stageManagerEnabled:stageManagerEnabled)
     }
 
     /// An explicit dynamic app icon may reopen only if all real workspace

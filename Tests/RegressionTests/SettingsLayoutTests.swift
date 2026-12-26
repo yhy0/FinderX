@@ -32,6 +32,8 @@ final class SettingsLayoutTests: XCTestCase {
             var overridden = original
             overridden[AppSettingsKey.language.storageKey] = language.rawValue
             overridden[AppSettingsKey.presenceEnabled.storageKey] = false
+            overridden[SpatialDockActivityStore.key] = try encoder.encode(
+                SpatialDockActivityPreferences(pinned: [.music, .pressure]))
             overridden[AppSettingsKey.clipboardIgnoredApps.storageKey] = try encoder.encode([ClipboardIgnoredApp(name: name, bundleIdentifier: bundle, path: path)])
             overridden[AppSettingsKey.dockClickExcludedApps.storageKey] = try encoder.encode([DockClickExcludedApp(name: name, bundleIdentifier: bundle, path: path)])
             overridden[AppSettingsKey.appInputSourceRules.storageKey] = try encoder.encode([
@@ -385,6 +387,48 @@ final class SettingsLayoutTests: XCTestCase {
         XCTAssertEqual(capsule.frame.midY, table.rect(ofRow: table.selectedRow).midY, accuracy: 1)
         nav.search("Dock")
         XCTAssertTrue(capsule.isHidden, "Global search has no selected category")
+    }
+
+    @MainActor
+    func testFileSidebarUsesOnlyItsGlassSelectionCapsule() throws {
+        _ = NSApplication.shared
+        let sidebar = SidebarViewController()
+        sidebar.view.frame = NSRect(x: 0, y: 0, width: 220, height: 460)
+        sidebar.view.layoutSubtreeIfNeeded()
+        let table = try XCTUnwrap(descendants(sidebar.view, of: NSTableView.self).first)
+        XCTAssertEqual(table.style, .plain, "Source-list style can paint another selection surface")
+        XCTAssertEqual(table.selectionHighlightStyle, .none)
+        XCTAssertEqual(table.rowHeight, 28)
+        XCTAssertEqual(table.intercellSpacing.height, 1)
+        XCTAssertTrue(sidebar.tableView(table, isGroupRow: 1))
+        XCTAssertFalse(sidebar.tableView(table, shouldSelectRow: 1))
+        let capsule = try XCTUnwrap(descendants(table, of: GlassSelectionCapsuleView.self).first)
+        let selectable = (0..<table.numberOfRows).filter { sidebar.tableView(table, shouldSelectRow: $0) }
+        XCTAssertGreaterThanOrEqual(selectable.count, 3)
+        for row in selectable.prefix(6) {
+            table.scrollRowToVisible(row)
+            table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            sidebar.view.layoutSubtreeIfNeeded()
+            let cell = try XCTUnwrap(table.view(atColumn: 0, row: row, makeIfNecessary: true) as? NSTableCellView)
+            cell.layoutSubtreeIfNeeded()
+            let icon = try XCTUnwrap(cell.imageView)
+            let label = try XCTUnwrap(cell.textField)
+            let iconRect = icon.convert(icon.bounds, to: table)
+            let textRect = label.convert(label.bounds, to: table)
+            XCTAssertFalse(capsule.isHidden)
+            XCTAssertEqual(capsule.frame.midY, table.rect(ofRow: row).midY, accuracy: 1)
+            XCTAssertTrue(capsule.frame.insetBy(dx: -0.5, dy: -0.5).contains(iconRect), "Glass must contain the complete leading icon at row \(row)")
+            XCTAssertTrue(capsule.frame.insetBy(dx: -0.5, dy: -0.5).contains(textRect), "Glass must contain the label at row \(row)")
+            XCTAssertGreaterThanOrEqual(iconRect.minX - capsule.frame.minX, 4, "Keep a comfortable leading margin inside the glass")
+        }
+        XCTAssertEqual(descendants(table, of: GlassSelectionCapsuleView.self).count, 1)
+        if AppSettings.shared.backgroundMaterial == .liquidGlass,
+           !NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency,
+           capsule.subviews.contains(where: { !$0.isHidden && NSStringFromClass(type(of: $0)).contains("NSGlassEffectView") }) {
+            XCTAssertEqual(capsule.layer?.borderWidth, 0, "Native file-sidebar glass already supplies its edge")
+        }
+        table.deselectAll(nil)
+        XCTAssertTrue(capsule.isHidden)
     }
 
     /// Opt-in real WindowServer visual validation. Only this controlled

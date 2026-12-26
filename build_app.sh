@@ -125,6 +125,13 @@ else
         local output_bin="$2"
         shift 2
         mkdir -p "$(dirname "$output_bin")"
+        local bridge_args=()
+        if [[ "${BUILD_SPACE_BRIDGE:-0}" == "1" ]]; then
+            local bridge_object="$STAGE_ROOT/space-bridge-$target_arch.o"
+            clang -O2 -fobjc-arc -arch "$target_arch" -mmacosx-version-min=13.0 -isysroot "$SDK_PATH" \
+                -I "$PROJECT_DIR/SpaceBridge/include" -c "$PROJECT_DIR/SpaceBridge/SpaceBridge.m" -o "$bridge_object"
+            bridge_args=(-I "$PROJECT_DIR/SpaceBridge/include" "$bridge_object")
+        fi
         swiftc \
             -O \
             -swift-version 5 \
@@ -138,7 +145,7 @@ else
             -framework JavaScriptCore \
             -framework UniformTypeIdentifiers \
             -o "$output_bin" \
-            "$@"
+            ${bridge_args[@]+"${bridge_args[@]}"} "$@"
         strip -x "$output_bin"
     }
 
@@ -171,7 +178,7 @@ else
         echo "Building $DISPLAY_NAME v${APP_VERSION} (native $ARCH release)..."
     fi
 
-    compile_binary "$STAGE_BUNDLE/Contents/MacOS/$EXEC_NAME" -framework WebKit -framework Security -framework ServiceManagement -framework FinderSync -framework IOKit -framework CoreAudio -framework AudioToolbox -framework CoreBluetooth -framework IOBluetooth -I "$PROJECT_DIR/CArchive" -I "$PROJECT_DIR/CNVMeSMART" -larchive -lsqlite3 "${SWIFT_FILES[@]}"
+    BUILD_SPACE_BRIDGE=1 compile_binary "$STAGE_BUNDLE/Contents/MacOS/$EXEC_NAME" -framework WebKit -framework Security -framework ServiceManagement -framework FinderSync -framework IOKit -framework CoreAudio -framework AudioToolbox -framework CoreBluetooth -framework IOBluetooth -I "$PROJECT_DIR/CArchive" -I "$PROJECT_DIR/CNVMeSMART" -larchive -lsqlite3 "${SWIFT_FILES[@]}"
     mkdir -p "$STAGE_BUNDLE/Contents/Helpers"
     if [[ "$UNIVERSAL" == "1" ]]; then
         clang -O2 -Wl,-dead_strip -arch arm64 -mmacosx-version-min=13.0 -isysroot "$SDK_PATH" -framework CoreFoundation -framework IOKit -I "$PROJECT_DIR/CNVMeSMART" "$PROJECT_DIR/CNVMeSMART/fan_helper.c" -o "$TMP_DIR/FinderXFanHelper-arm64"

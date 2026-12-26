@@ -125,6 +125,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         installSessionStateObservers()
         installTextNavigationKeyMonitor()
         hasFinishedLaunching = true
+        SpatialDockController.shared.runOwnedExternalPinQAIfRequested()
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
             PermissionManager.checkAndPromptIfStaleAfterUpgrade()
         }
@@ -905,9 +906,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     }
 
     @discardableResult
-    private func openSinglePaneWindow(directory: URL, selecting selection: [URL]) -> FilePaneViewController {
+    private func openSinglePaneWindow(directory: URL, selecting selection: [URL],
+                                      newDockWindowScreen: NSScreen? = nil) -> FilePaneViewController {
         let stdDir = directory.standardizedFileURL
-        if let existing = singlePaneWindows.first(where: { $0.pane.currentDirectory.standardizedFileURL == stdDir }) {
+        if newDockWindowScreen == nil,
+           let existing = singlePaneWindows.first(where: { $0.pane.currentDirectory.standardizedFileURL == stdDir }) {
             existing.reveal(directory: stdDir, selecting: selection)
             return existing.pane
         }
@@ -915,7 +918,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         let controller = SinglePaneWindowController(
             directory: stdDir,
             selecting: selection,
-            cascadeIndex: singlePaneWindows.count
+            cascadeIndex: singlePaneWindows.count,
+            launchVisibleFrame: newDockWindowScreen?.visibleFrame
         )
         controller.onClose = { [weak self] closed in
             self?.singlePaneWindows.removeAll { $0 === closed }
@@ -934,8 +938,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             self.mainWorkspace().tabHostVC.showAppUninstaller(for: url)
         }
         singlePaneWindows.append(controller)
-        controller.showWindow(nil)
-        controller.window?.makeKeyAndOrderFront(nil)
+        if newDockWindowScreen != nil, let window = controller.window {
+            // A new dock window must be ordered into the current Space before
+            // the app becomes active; activating first can select a sibling
+            // window from another desktop. Keep the behavior temporary so
+            // future normal activation cannot pull this window across Spaces.
+            let previousBehavior = window.collectionBehavior
+            window.collectionBehavior.insert(.moveToActiveSpace)
+            window.orderFrontRegardless()
+            controller.showWindow(nil)
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            window.collectionBehavior = previousBehavior
+        } else {
+            controller.showWindow(nil)
+            controller.window?.makeKeyAndOrderFront(nil)
+        }
         controller.pane.focusTable()
         return controller.pane
     }
@@ -1242,6 +1260,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     func openNewWindowFromDock() {
         menuNewWindow()
+    }
+
+    /// Explicit ordinary-desktop Dock request; never reveal a matching
+    /// directory window from another Space or overwrite window preferences.
+    func openNewWindowOnCurrentDockDesktop(screen: NSScreen) {
+        let directory = activePane?.currentDirectory ?? FileManager.default.homeDirectoryForCurrentUser
+        _ = openSinglePaneWindow(directory: directory, selecting: [], newDockWindowScreen: screen)
     }
 
     func openNewTabFromDock() {

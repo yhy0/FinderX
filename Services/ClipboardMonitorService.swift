@@ -9,32 +9,14 @@ extension Notification.Name {
     static let clipboardMonitorStateDidChange = Notification.Name("FinderX.clipboardMonitorStateDidChange")
 }
 
-private struct ClipboardSkipPolicy: Sendable {
-    let ignoreSensitive: Bool
-    let ignoreEphemeral: Bool
-    let ignoredBundleIDs: Set<String>
-    let ignoredPaths: Set<String>
-}
-
 private struct ClipboardReadContext: Sendable {
     let sourceAppName: String
     let sourceBundleID: String
     let sourceAppPath: String
-    let policy: ClipboardSkipPolicy
-}
-
-private struct ClipboardRawSnapshot: Sendable {
-    let typeRawValues: [String]
-    let fileURLs: [URL]
-    let pngData: Data?
-    let tiffData: Data?
-    let plainString: String?
-    let rtfData: Data?
 }
 
 private enum ClipboardReadOutcome: Sendable {
     case captured(ClipboardDatabase.CapturePayload)
-    case skipped
     case empty
 }
 
@@ -42,10 +24,12 @@ private enum ClipboardReadOutcome: Sendable {
 /// Vision OCR indexing for images, and direct paste via Accessibility CGEvent.
 @MainActor
 final class ClipboardMonitorService {
-    static let shared = ClipboardMonitorService()
+    static let shared = ClipboardMonitorService(pasteboard: .general, database: .shared, watcher: .shared)
 
-    private let pasteboard = NSPasteboard.general
-    private let database = ClipboardDatabase.shared
+    private let pasteboard: NSPasteboard
+    private let database: ClipboardDatabase
+    private let watcher: PasteboardChangeWatcher
+    private var pendingRead: FileOperationCancellation?
 
     private var isListening = false
     private var pruneTimer: Timer?
@@ -53,14 +37,14 @@ final class ClipboardMonitorService {
     private var changeCount: Int = 0
     private(set) var lastSelfWriteChangeCount: Int = -1
 
-    // Dedicated serial queue for NSPasteboard reads so a stalled pboard XPC never blocks the main thread.
+    // Keep decoding and database writes off the shared payload queue.
     private var readQueue = DispatchQueue(label: "com.local.FinderX.clipboard.read", qos: .userInitiated)
     private let ocrQueue = DispatchQueue(label: "com.local.FinderX.clipboard.ocr", qos: .utility)
 
-    private let stallTimeout: TimeInterval = 5.0
+    private let stallTimeout: TimeInterval
     private var cooldownStep: Int = 0
     private var isReading = false
-    private var readStartedAt: Date?
+    private var readStartedAt: TimeInterval?
     private var readGeneration: Int = 0
     private var isLaneBlocked = false
 
@@ -89,7 +73,11 @@ final class ClipboardMonitorService {
         "com.apple.pasteboard.promised-file-content-type"
     ]
 
-    private init() {
+    init(pasteboard: NSPasteboard, database: ClipboardDatabase, watcher: PasteboardChangeWatcher, stallTimeout: TimeInterval = 5) {
+        self.pasteboard = pasteboard
+        self.database = database
+        self.watcher = watcher
+        self.stallTimeout = stallTimeout
         changeCount = pasteboard.changeCount
     }
 
@@ -112,7 +100,7 @@ final class ClipboardMonitorService {
 
     func startListening() {
         stopListening()
-        changeCount = PasteboardChangeWatcher.shared.subscribe(.history) { [weak self] count in
+        changeCount = watcher.subscribe(.history) { [weak self] count in
             self?.heartbeat(changeCount: count)
         }
         isListening = true
@@ -120,7 +108,7 @@ final class ClipboardMonitorService {
     }
 
     func stopListening() {
-        PasteboardChangeWatcher.shared.unsubscribe(.history)
+        watcher.unsubscribe(.history)
         isListening = false
         invalidateInFlightRead()
         NotificationCenter.default.post(name: .clipboardMonitorStateDidChange, object: nil)
@@ -174,6 +162,8 @@ final class ClipboardMonitorService {
     }
 
     private func invalidateInFlightRead() {
+        pendingRead?.cancel()
+        pendingRead = nil
         readGeneration &+= 1
         isReading = false
         readStartedAt = nil
@@ -183,7 +173,7 @@ final class ClipboardMonitorService {
 
     private func heartbeat(changeCount current: Int) {
         if isReading {
-            if let started = readStartedAt, Date().timeIntervalSince(started) > stallTimeout {
+            if let started = readStartedAt, ProcessInfo.processInfo.systemUptime - started > stallTimeout {
                 handleStalledRead(changeCount: current)
             }
             return
@@ -199,43 +189,45 @@ final class ClipboardMonitorService {
             isLaneBlocked = false
         }
 
+        let frontApp = NSWorkspace.shared.frontmostApplication
+        let context = ClipboardReadContext(sourceAppName: frontApp?.localizedName ?? "",
+            sourceBundleID: frontApp?.bundleIdentifier ?? "", sourceAppPath: frontApp?.bundleURL?.path ?? "")
+        let settings = AppSettings.shared
+        // Skip excluded apps before triggering any promised data provider.
+        guard !settings.clipboardIgnoredApps.contains(where: {
+            (!context.sourceBundleID.isEmpty && $0.bundleIdentifier == context.sourceBundleID) ||
+            (!context.sourceAppPath.isEmpty && $0.path == context.sourceAppPath)
+        }) else { return }
+        var excluded: Set<String> = []
+        if settings.clipboardIgnoreSensitive { excluded.formUnion(Self.sensitiveTypes) }
+        if settings.clipboardIgnoreEphemeral { excluded.formUnion(Self.ephemeralTypes) }
+
+        let cancellation = FileOperationCancellation()
+        pendingRead = cancellation
         isReading = true
-        readStartedAt = Date()
+        readStartedAt = ProcessInfo.processInfo.systemUptime
         readGeneration &+= 1
         let gen = readGeneration
-
-        let frontApp = NSWorkspace.shared.frontmostApplication
-        let ignored = AppSettings.shared.clipboardIgnoredApps
-        let policy = ClipboardSkipPolicy(
-            ignoreSensitive: AppSettings.shared.clipboardIgnoreSensitive,
-            ignoreEphemeral: AppSettings.shared.clipboardIgnoreEphemeral,
-            ignoredBundleIDs: Set(ignored.compactMap(\.bundleIdentifier)),
-            ignoredPaths: Set(ignored.map(\.path))
-        )
-        // Snapshot NSPasteboard.general on the main thread (AppKit pasteboards are NOT thread-safe).
-        let snapshot = captureRawSnapshot(policy: policy)
-        let context = ClipboardReadContext(
-            sourceAppName: frontApp?.localizedName ?? "",
-            sourceBundleID: frontApp?.bundleIdentifier ?? "",
-            sourceAppPath: frontApp?.bundleURL?.path ?? "",
-            policy: policy
-        )
-
         let queue = readQueue
-        let db = self.database
-        queue.async { [weak self] in
-            let outcome = Self.processSnapshot(snapshot, context: context)
-            let inserted: (eventID: String, contentID: String, savedFilePath: String?)?
-            let capturedKind: ClipboardContentKind?
-            if case .captured(let payload) = outcome {
-                inserted = db.insertCapture(payload)
-                capturedKind = payload.kind
-            } else {
-                inserted = nil
-                capturedKind = nil
-            }
-            Task { @MainActor [weak self] in
-                self?.finishRead(generation: gen, capturedKind: capturedKind, inserted: inserted)
+        let db = database
+        PasteboardSnapshot.request(name: pasteboard.name, changeCount: changeCount, excluding: excluded,
+            includeText: true, includeImages: true, cancellation: cancellation) { [weak self] snapshot in
+            queue.async { [weak self] in
+                guard !cancellation.isCancelled else { return }
+                let outcome = Self.processSnapshot(snapshot, context: context)
+                guard !cancellation.isCancelled else { return }
+                let inserted: (eventID: String, contentID: String, savedFilePath: String?)?
+                let capturedKind: ClipboardContentKind?
+                if case .captured(let payload) = outcome {
+                    inserted = db.insertCapture(payload)
+                    capturedKind = payload.kind
+                } else {
+                    inserted = nil
+                    capturedKind = nil
+                }
+                Task { @MainActor [weak self] in
+                    self?.finishRead(generation: gen, capturedKind: capturedKind, inserted: inserted)
+                }
             }
         }
     }
@@ -246,6 +238,7 @@ final class ClipboardMonitorService {
         inserted: (eventID: String, contentID: String, savedFilePath: String?)?
     ) {
         guard generation == readGeneration else { return }
+        pendingRead = nil
         isReading = false
         readStartedAt = nil
         isLaneBlocked = false
@@ -264,6 +257,7 @@ final class ClipboardMonitorService {
 
     private func handleStalledRead(changeCount current: Int) {
         invalidateInFlightRead()
+        PasteboardSnapshot.resetAfterStall()
         isLaneBlocked = true
         changeCount = current
 
@@ -276,69 +270,13 @@ final class ClipboardMonitorService {
         pause(for: cooldown)
     }
 
-    // MARK: - Pasteboard Capture (Main-Thread Snapshot + Off-Main-Thread Processing)
-
-    private func captureRawSnapshot(policy: ClipboardSkipPolicy) -> ClipboardRawSnapshot? {
-        let pb = pasteboard
-        guard let types = pb.types, !types.isEmpty else { return nil }
-        let rawTypes = types.map(\.rawValue)
-
-        // Short-circuit sensitive/ephemeral items on the main thread before copying any data blobs.
-        if policy.ignoreSensitive || policy.ignoreEphemeral {
-            for raw in rawTypes {
-                if policy.ignoreSensitive && Self.sensitiveTypes.contains(raw) { return nil }
-                if policy.ignoreEphemeral && Self.ephemeralTypes.contains(raw) { return nil }
-            }
-        }
-
-        let fileURLs: [URL]
-        if types.contains(.fileURL),
-           let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] {
-            fileURLs = urls.map(\.standardizedFileURL)
-        } else {
-            fileURLs = []
-        }
-
-        let hasImageData = types.contains(.png) || types.contains(.tiff)
-        let shouldReadImageData = hasImageData && (fileURLs.isEmpty || (fileURLs.count == 1))
-        let pngData = shouldReadImageData ? pb.data(forType: .png) : nil
-        let tiffData = (shouldReadImageData && (pngData == nil || pngData?.isEmpty == true))
-            ? pb.data(forType: .tiff)
-            : nil
-
-        let plainString = fileURLs.isEmpty ? pb.string(forType: .string) : nil
-        let rtfData = (plainString != nil && types.contains(.rtf)) ? pb.data(forType: .rtf) : nil
-
-        return ClipboardRawSnapshot(
-            typeRawValues: rawTypes,
-            fileURLs: fileURLs,
-            pngData: pngData,
-            tiffData: tiffData,
-            plainString: plainString,
-            rtfData: rtfData
-        )
-    }
+    // MARK: - Pasteboard content processing
 
     nonisolated private static func processSnapshot(
-        _ snapshot: ClipboardRawSnapshot?,
+        _ snapshot: PasteboardSnapshot?,
         context: ClipboardReadContext
     ) -> ClipboardReadOutcome {
         guard let snapshot, !snapshot.typeRawValues.isEmpty else { return .empty }
-
-        // 1. Privacy & ignored-app checks
-        let policy = context.policy
-        if policy.ignoreSensitive || policy.ignoreEphemeral {
-            for raw in snapshot.typeRawValues {
-                if policy.ignoreSensitive && sensitiveTypes.contains(raw) { return .skipped }
-                if policy.ignoreEphemeral && ephemeralTypes.contains(raw) { return .skipped }
-            }
-        }
-        if !context.sourceBundleID.isEmpty && policy.ignoredBundleIDs.contains(context.sourceBundleID) {
-            return .skipped
-        }
-        if !context.sourceAppPath.isEmpty && policy.ignoredPaths.contains(context.sourceAppPath) {
-            return .skipped
-        }
 
         let typeSet = Set(snapshot.typeRawValues)
         let hasPasteboardImageData = typeSet.contains(NSPasteboard.PasteboardType.png.rawValue)

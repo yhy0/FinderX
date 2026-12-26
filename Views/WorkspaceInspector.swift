@@ -167,7 +167,7 @@ final class WorkspaceInspector: NSObject, NSPopoverDelegate {
         content.translatesAutoresizingMaskIntoConstraints = false
         container.addSubview(content)
         NSLayoutConstraint.activate([
-            content.topAnchor.constraint(equalTo: useSafeAreaTop ? container.topAnchor : container.topAnchor),
+            content.topAnchor.constraint(equalTo: container.topAnchor),
             content.leadingAnchor.constraint(equalTo: container.leadingAnchor),
             content.trailingAnchor.constraint(equalTo: container.trailingAnchor),
             content.bottomAnchor.constraint(equalTo: container.bottomAnchor)
@@ -726,8 +726,7 @@ private final class InspectorContentView: NSView {
             label.lineBreakMode = .byTruncatingMiddle
             return label
         }
-        label.stringValue = text
-        label.toolTip = text
+        if label.stringValue != text { label.stringValue = text; label.toolTip = text }
     }
 
     private func section(_ text: String) {
@@ -737,7 +736,7 @@ private final class InspectorContentView: NSView {
             label.textColor = .secondaryLabelColor
             return label
         }
-        label.stringValue = text
+        if label.stringValue != text { label.stringValue = text }
     }
 
     private func note(_ text: String) {
@@ -749,8 +748,7 @@ private final class InspectorContentView: NSView {
             label.isSelectable = true
             return label
         }
-        label.stringValue = text
-        label.toolTip = text
+        if label.stringValue != text { label.stringValue = text; label.toolTip = text }
     }
 
     private func row(_ key: String, _ value: String) {
@@ -765,7 +763,7 @@ private final class InspectorContentView: NSView {
             value.lineBreakMode = .byTruncatingMiddle
             return NSStackView(views: [name, value])
         }
-        if let label = pair.arrangedSubviews.last as? NSTextField {
+        if let label = pair.arrangedSubviews.last as? NSTextField, label.stringValue != value {
             label.stringValue = value
             label.toolTip = value
         }
@@ -791,8 +789,8 @@ private final class InspectorContentView: NSView {
             button.controlSize = .small
             return button
         }
-        button.title = title
-        button.action = selector
+        if button.title != title { button.title = title }
+        if button.action != selector { button.action = selector }
     }
 
     @objc private func showSpace() { pane?.showSpaceUsage() }

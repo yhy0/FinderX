@@ -1,18 +1,592 @@
 import AppKit
 import CoreGraphics
 import ApplicationServices
+import SpaceBridge
 import XCTest
 @testable import FinderX
 
 final class SpatialDockScopeTests:XCTestCase {
+    func testAppKitWindowNumbersMustRepresentRealQuartzIDs() {
+        for number in [Int.min, -1, 0, 0x1_0000_0000, 0x1_0000_0001, Int.max] {
+            XCTAssertNil(SpatialDockPolicy.windowID(for: number))
+        }
+        XCTAssertEqual(SpatialDockPolicy.windowID(for: 1), 1)
+        XCTAssertEqual(SpatialDockPolicy.windowID(for: Int(UInt32.max)), UInt32.max)
+    }
+
     private let one=SpatialDockDisplay(id:1,bounds:CGRect(x:0,y:0,width:1728,height:1117))
     private let two=SpatialDockDisplay(id:2,bounds:CGRect(x:1728,y:0,width:1280,height:900))
+
+    func testPinnedNewWindowNeverSelectsOldOrAmbiguousWindow() {
+        XCTAssertEqual(SpatialDockPolicy.uniqueNewLocalWindow(prior: [10, 20], assigned: [20, 30]), 30)
+        XCTAssertNil(SpatialDockPolicy.uniqueNewLocalWindow(prior: [10, 20], assigned: [20]))
+        XCTAssertNil(SpatialDockPolicy.uniqueNewLocalWindow(prior: [10, 20], assigned: [30, 40]))
+        XCTAssertNil(SpatialDockPolicy.uniqueNewLocalWindow(prior: [10, 20], assigned: []))
+    }
+
+    func testOrdinaryInventoryValidatesLocalAndInactiveExactTargets(){
+        let a=SpatialDockDesktopScope(display:1,currentID:10,currentType:0,ordinaryCount:2,
+                                       ordinaryIDs:[10,11],allSpaceIDs:[10,11,90],fullscreenIDs:[90])
+        let b=SpatialDockDesktopScope(display:2,currentID:20,currentType:0,ordinaryCount:2,
+                                       ordinaryIDs:[20,21],allSpaceIDs:[20,21])
+        let local=CGRect(x:50,y:70,width:500,height:400)
+        let remote=CGRect(x:1800,y:90,width:500,height:400)
+        let records:[CGWindowID:SpatialDockWindow]=[
+            1:.init(id:1,pid:42,bounds:local),
+            2:.init(id:2,pid:42,bounds:remote),
+            3:.init(id:3,pid:9,bounds:remote)
+        ]
+        let inventory=SpatialDockOrdinaryInventory(desktops:[a,b],orders:[10:[1,1],11:[],20:[],21:[2,3]],
+                                                    records:records,displays:[one,two])
+        let first=inventory.target(id:1,pid:42,bounds:nil,reverseSpaces:[10])
+        XCTAssertEqual(first?.scopeDisplay,1);XCTAssertEqual(first?.scopeSpaceID,10)
+        let inactive=inventory.target(id:2,pid:42,bounds:nil,reverseSpaces:[21])
+        XCTAssertEqual(inactive?.scopeDisplay,2);XCTAssertEqual(inactive?.scopeSpaceID,21)
+        XCTAssertEqual(inactive?.bounds,remote)
+        XCTAssertNil(inventory.target(id:3,pid:42,bounds:nil,reverseSpaces:[21]))
+        XCTAssertEqual(inventory.target(id:2,pid:42,bounds:nil,reverseSpaces:nil)?.scopeSpaceID,21)
+    }
+
+    func testOrdinaryInventoryRejectsConflictsMissingOrdersAndFullscreen(){
+        let a=SpatialDockDesktopScope(display:1,currentID:10,currentType:0,ordinaryCount:2,
+                                       ordinaryIDs:[10,11],allSpaceIDs:[10,11,90],fullscreenIDs:[90])
+        let bounds=CGRect(x:50,y:70,width:500,height:400)
+        let records:[CGWindowID:SpatialDockWindow]=[
+            1:.init(id:1,pid:42,bounds:bounds), 2:.init(id:2,pid:42,bounds:bounds)
+        ]
+        let inventory=SpatialDockOrdinaryInventory(desktops:[a],orders:[10:[1,2],11:[2]],records:records,displays:[one])
+        XCTAssertNil(inventory.target(id:1,pid:42,bounds:nil,reverseSpaces:[11]))
+        XCTAssertNil(inventory.target(id:1,pid:42,bounds:nil,reverseSpaces:[10,90]))
+        XCTAssertNil(inventory.target(id:1,pid:42,bounds:nil,reverseSpaces:[]))
+        XCTAssertNil(inventory.target(id:2,pid:42,bounds:nil,reverseSpaces:[11]))
+        XCTAssertNil(inventory.target(id:3,pid:42,bounds:bounds,reverseSpaces:[90]))
+        XCTAssertNil(inventory.target(id:3,pid:42,bounds:bounds,reverseSpaces:[999]))
+        let incomplete=SpatialDockOrdinaryInventory(desktops:[a],orders:[10:[1]],records:records,displays:[one])
+        XCTAssertNil(incomplete.target(id:1,pid:42,bounds:nil,reverseSpaces:[10]))
+    }
+
+    func testOrdinaryInventoryAcceptsVerifiedHiddenWindowMissingForwardMetadata(){
+        let a=SpatialDockDesktopScope(display:1,currentID:10,currentType:0,ordinaryCount:2,ordinaryIDs:[10,11])
+        let bounds=CGRect(x:50,y:70,width:500,height:400)
+        let inventory=SpatialDockOrdinaryInventory(desktops:[a],orders:[10:[],11:[]],records:[:],displays:[one])
+        let resolved=inventory.target(id:77,pid:42,bounds:bounds,reverseSpaces:[11])
+        XCTAssertEqual(resolved?.id,77);XCTAssertEqual(resolved?.scopeDisplay,1)
+        XCTAssertEqual(resolved?.scopeSpaceID,11);XCTAssertEqual(resolved?.bounds,bounds)
+        XCTAssertNil(inventory.target(id:77,pid:42,bounds:nil,reverseSpaces:[11]))
+        XCTAssertNil(inventory.target(id:77,pid:42,bounds:bounds,reverseSpaces:nil))
+    }
+
+    func testPinnedMotionProbesQuicklyThenBackOffAndChooseOneFocusSequence() {
+        XCTAssertEqual(SpatialDockPinnedMotionPolicy.probeDelay(elapsed: 0), 0.025)
+        XCTAssertEqual(SpatialDockPinnedMotionPolicy.probeDelay(elapsed: 0.24), 0.025)
+        XCTAssertEqual(SpatialDockPinnedMotionPolicy.probeDelay(elapsed: 0.25), 0.10)
+        XCTAssertEqual(SpatialDockPinnedMotionPolicy.probeDelay(elapsed: 1.5), 0.10)
+        XCTAssertFalse(SpatialDockPinnedMotionPolicy.shouldTrySingleActivation(elapsed:0.05,attempted:false,hasExactHandle:false))
+        XCTAssertTrue(SpatialDockPinnedMotionPolicy.shouldTrySingleActivation(elapsed:0.10,attempted:false,hasExactHandle:false))
+        XCTAssertFalse(SpatialDockPinnedMotionPolicy.shouldTrySingleActivation(elapsed:0.25,attempted:true,hasExactHandle:false))
+        XCTAssertFalse(SpatialDockPinnedMotionPolicy.shouldTrySingleActivation(elapsed:0.25,attempted:false,hasExactHandle:true))
+        XCTAssertEqual(SpatialDockPinnedMotionPolicy.exactFocusPlan(active:true,focused:true), .alreadyFocused)
+        XCTAssertEqual(SpatialDockPinnedMotionPolicy.exactFocusPlan(active:true,focused:false), .raiseOnly)
+        XCTAssertEqual(SpatialDockPinnedMotionPolicy.exactFocusPlan(active:false,focused:false), .selectThenActivate)
+        XCTAssertEqual(SpatialDockPinnedMotionPolicy.exactFocusPlan(active:false,focused:true), .selectThenActivate)
+    }
+
+    func testPositiveLocalQuartzMembershipVetoesRemoteSiblingWithoutGuessingDisplay() {
+        let a=SpatialDockDesktopScope(display:1,currentID:10,currentType:0,ordinaryCount:2,
+                                       ordinaryIDs:[10,11],allSpaceIDs:[10,11,90],fullscreenIDs:[90])
+        let b=SpatialDockDesktopScope(display:2,currentID:10,currentType:0,ordinaryCount:2,
+                                       ordinaryIDs:[10,11],allSpaceIDs:[10,11,90],fullscreenIDs:[90])
+        // Spans physical screens, thus target() cannot pick one display;
+        // exact shared current-Space membership can still veto a sibling move.
+        let local=SpatialDockWindow(id:7,pid:42,bounds:CGRect(x:1628,y:0,width:400,height:300))
+        let remote=SpatialDockWindow(id:8,pid:42,bounds:CGRect(x:200,y:30,width:400,height:300))
+        let proxy=SpatialDockWindow(id:9,pid:42,bounds:CGRect(x:0,y:0,width:64,height:64))
+        let inventory=SpatialDockOrdinaryInventory(desktops:[a,b],orders:[10:[7,9],11:[8]],
+                                                   records:[7:local,8:remote,9:proxy],displays:[one,two])
+        XCTAssertNil(inventory.target(id:7,pid:42,bounds:nil,reverseSpaces:[10]))
+        func blocks(contradicted: Set<CGWindowID> = [], reverse: [CGWindowID:Set<UInt64>] = [7:[10],8:[11],9:[10]]) -> Bool {
+            inventory.hasVerifiedLocalQuartzWindow(pid:42,currentSpace:10,display:1,
+                                                   contradicted:contradicted,reverseSpaces:{ reverse[$0] })
+        }
+        XCTAssertTrue(blocks())
+        XCTAssertFalse(blocks(contradicted:[7]),"Known nonstandard local record plus tiny proxy is not a verified real local window")
+        XCTAssertFalse(blocks(reverse:[7:[11],8:[11],9:[10]]))
+        XCTAssertFalse(blocks(reverse:[7:[10,11],8:[11],9:[10]]))
+        XCTAssertFalse(inventory.hasVerifiedLocalQuartzWindow(pid:9,currentSpace:10,display:1,
+                                                               contradicted:[],reverseSpaces:{ _ in [10] }))
+        XCTAssertFalse(inventory.hasVerifiedLocalQuartzWindow(pid:42,currentSpace:10,display:999,
+                                                               contradicted:[],reverseSpaces:{ _ in [10] }))
+    }
+
+    func testStageManagerAcceptsExactWindowThumbnailButNotDetachedOrTinySquareProxy() {
+        let scope=SpatialDockDesktopScope(display:1,currentID:10,currentType:0,ordinaryCount:2,
+                                          ordinaryIDs:[10,11],allSpaceIDs:[10,11,90],fullscreenIDs:[90])
+        let thumbnail=SpatialDockWindow(id:7,pid:42,bounds:CGRect(x:10,y:40,width:65,height:107))
+        let sibling=SpatialDockWindow(id:8,pid:42,bounds:CGRect(x:300,y:40,width:500,height:400))
+        let proxy=SpatialDockWindow(id:9,pid:42,bounds:CGRect(x:10,y:40,width:64,height:64))
+        let records:[CGWindowID:SpatialDockWindow]=[7:thumbnail,8:sibling,9:proxy]
+        let reverse:[CGWindowID:Set<UInt64>]=[7:[11],8:[11],9:[]]
+        let normal=SpatialDockOrdinaryInventory(desktops:[scope],orders:[10:[],11:[7,8]],records:records,displays:[one])
+        let stage=SpatialDockOrdinaryInventory(desktops:[scope],orders:[10:[],11:[7,8]],records:records,displays:[one],
+                                               stageManagerEnabled:true)
+        XCTAssertNil(normal.orderedQuartzMoveTarget(pid:42,currentSpace:10,axWindowIDs:[],contradicted:[],
+                                                  ambiguousAX:false,reverseSpaces:{reverse[$0]}))
+        let ordered=stage.orderedQuartzMoveTarget(pid:42,currentSpace:10,axWindowIDs:[],contradicted:[],
+                                                 ambiguousAX:false,reverseSpaces:{reverse[$0]})
+        XCTAssertEqual(ordered?.window.id,7)
+        XCTAssertEqual(ordered?.attachedCount,2)
+        let singletonNormal=SpatialDockOrdinaryInventory(desktops:[scope],orders:[10:[],11:[7]],records:[7:thumbnail],displays:[one])
+        let singletonStage=SpatialDockOrdinaryInventory(desktops:[scope],orders:[10:[],11:[7]],records:[7:thumbnail],displays:[one],
+                                                        stageManagerEnabled:true)
+        XCTAssertNil(singletonNormal.uniqueQuartzMoveTarget(pid:42,currentSpace:10,axWindowIDs:[],contradicted:[],
+                                                           ambiguousAX:false,reverseSpaces:{_ in [11]}))
+        XCTAssertEqual(singletonStage.uniqueQuartzMoveTarget(pid:42,currentSpace:10,axWindowIDs:[],contradicted:[],
+                                                             ambiguousAX:false,reverseSpaces:{_ in [11]})?.id,7)
+        XCTAssertNil(singletonStage.uniqueQuartzMoveTarget(pid:42,currentSpace:10,axWindowIDs:[],contradicted:[],
+                                                          ambiguousAX:false,reverseSpaces:{_ in [11,90]}))
+        let localStage=SpatialDockOrdinaryInventory(desktops:[scope],orders:[10:[7],11:[8]],records:records,displays:[one],
+                                                    stageManagerEnabled:true)
+        let localNormal=SpatialDockOrdinaryInventory(desktops:[scope],orders:[10:[7],11:[8]],records:records,displays:[one])
+        let localReverse:[CGWindowID:Set<UInt64>]=[7:[10],8:[11],9:[]]
+        XCTAssertTrue(localStage.hasVerifiedLocalQuartzWindow(pid:42,currentSpace:10,display:1,contradicted:[],
+                                                               reverseSpaces:{localReverse[$0]}))
+        XCTAssertFalse(localNormal.hasVerifiedLocalQuartzWindow(pid:42,currentSpace:10,display:1,contradicted:[],
+                                                                 reverseSpaces:{localReverse[$0]}))
+        let onlyProxy=SpatialDockOrdinaryInventory(desktops:[scope],orders:[10:[],11:[9]],records:[9:proxy],displays:[one],
+                                                  stageManagerEnabled:true)
+        XCTAssertNil(onlyProxy.uniqueQuartzMoveTarget(pid:42,currentSpace:10,axWindowIDs:[],contradicted:[],
+                                                     ambiguousAX:false,reverseSpaces:{_ in [11]}))
+        XCTAssertNil(onlyProxy.orderedQuartzMoveTarget(pid:42,currentSpace:10,axWindowIDs:[],contradicted:[],
+                                                      ambiguousAX:false,reverseSpaces:{_ in [11]}))
+        let detached=SpatialDockOrdinaryInventory(desktops:[scope],orders:[10:[],11:[]],records:[7:thumbnail],displays:[one],
+                                                stageManagerEnabled:true)
+        XCTAssertNil(detached.orderedQuartzMoveTarget(pid:42,currentSpace:10,axWindowIDs:[],contradicted:[],
+                                                     ambiguousAX:false,reverseSpaces:{_ in []}))
+    }
+
+    func testChromiumSameSpaceReverseOnlyAuxiliariesDoNotPrecludeExactForwardTargets() {
+        // Stage Manager may publish a real document's thumbnail geometry in
+        // the native forward order. Chromium also publishes attached
+        // auxiliary surfaces that appear in reverse membership only.
+        let scope=SpatialDockDesktopScope(display:1,currentID:10,currentType:0,ordinaryCount:3,
+                                          ordinaryIDs:[10,11,12],allSpaceIDs:[10,11,12,90],fullscreenIDs:[90])
+        let sizes:[CGWindowID: CGSize] = [267:CGSize(width:146,height:138),3591:CGSize(width:148,height:127),
+                                        33196:CGSize(width:148,height:138),278:CGSize(width:559,height:218),
+                                        3847:CGSize(width:1050,height:89)]
+        let records=Dictionary(uniqueKeysWithValues:sizes.map { id, size in
+            (id,SpatialDockWindow(id:id,pid:42,bounds:CGRect(origin:CGPoint(x:20,y:30),size:size)))
+        })
+        let inventory=SpatialDockOrdinaryInventory(desktops:[scope],orders:[10:[],11:[3591,267,33196],12:[]],
+                                                   records:records,displays:[one])
+        let allSame:[CGWindowID:Set<UInt64>] = [267:[11],3591:[11],33196:[11],278:[11],3847:[11]]
+        func resolve(_ reverse: [CGWindowID:Set<UInt64>], ax: Set<CGWindowID> = []) -> SpatialDockOrdinaryInventory.OrderedQuartzTarget? {
+            inventory.orderedQuartzMoveTarget(pid:42,currentSpace:10,axWindowIDs:ax,contradicted:[],
+                                               ambiguousAX:false,reverseSpaces:{reverse[$0]})
+        }
+        let candidate=resolve(allSame)
+        XCTAssertEqual(candidate?.window.id,3591,"Only native forward order can select a target")
+        XCTAssertEqual(candidate?.attachedCount,5,"Auxiliaries are not proof of a unique visible document")
+        XCTAssertEqual(resolve(allSame,ax:[3591])?.window.id,3591)
+        XCTAssertNil(resolve(allSame,ax:[278]),"AX identifying a reverse-only sibling is conflicting evidence")
+        for bad: Set<UInt64> in [[10],[12],[90],[11,12]] {
+            var changed=allSame;changed[278]=bad
+            XCTAssertNil(resolve(changed),"Auxiliary on a different/current/fullscreen/multi Space cannot be ignored")
+        }
+        var unknown=allSame;unknown[278]=nil
+        XCTAssertNil(resolve(unknown))
+        let noForward=SpatialDockOrdinaryInventory(desktops:[scope],orders:[10:[],11:[],12:[]],records:records,displays:[one])
+        XCTAssertNil(noForward.orderedQuartzMoveTarget(pid:42,currentSpace:10,axWindowIDs:[],contradicted:[],
+                                                        ambiguousAX:false,reverseSpaces:{allSame[$0]}))
+    }
+
+    func testOrderedQuartzFallbackUsesNativeFrontWindowOnlyWithinOneVerifiedRemoteSpace() {
+        let scope=SpatialDockDesktopScope(display:1,currentID:10,currentType:0,ordinaryCount:3,
+                                          ordinaryIDs:[10,11,12],allSpaceIDs:[10,11,12,90],fullscreenIDs:[90])
+        let big=CGRect(x:50,y:70,width:1200,height:800)
+        let second=CGRect(x:80,y:90,width:1440,height:900)
+        let proxy=CGRect(x:0,y:0,width:64,height:64)
+        let records:[CGWindowID:SpatialDockWindow]=[
+            80:.init(id:80,pid:42,bounds:big),
+            40:.init(id:40,pid:42,bounds:second),
+            1:.init(id:1,pid:42,bounds:proxy)
+        ]
+        func resolve(orders: [UInt64:[CGWindowID]], reverse: [CGWindowID:Set<UInt64>],
+                     ax: Set<CGWindowID> = [], contradicted: Set<CGWindowID> = [],
+                     ambiguous: Bool = false, windows: [CGWindowID:SpatialDockWindow]? = nil)
+            -> SpatialDockOrdinaryInventory.OrderedQuartzTarget? {
+            SpatialDockOrdinaryInventory(desktops:[scope],orders:orders,records:windows ?? records,displays:[one])
+                .orderedQuartzMoveTarget(pid:42,currentSpace:10,axWindowIDs:ax,contradicted:contradicted,
+                                          ambiguousAX:ambiguous,reverseSpaces:{ reverse[$0] })
+        }
+        let sameOrder:[UInt64:[CGWindowID]]=[10:[],11:[999,80,40],12:[]]
+        let sameMembership:[CGWindowID:Set<UInt64>]=[80:[11],40:[11],1:[]]
+        let chosen=resolve(orders:sameOrder,reverse:sameMembership)
+        XCTAssertEqual(chosen?.window.id,80,"Native front order, not lowest window ID")
+        XCTAssertEqual(chosen?.attachedCount,2,"Detached tiny proxy is not a document window")
+        XCTAssertEqual(resolve(orders:[10:[],11:[40,80],12:[]],reverse:sameMembership)?.window.id,40)
+        XCTAssertNil(resolve(orders:[10:[],11:[80],12:[40]],reverse:[80:[11],40:[12],1:[]]),
+                     "No comparable order across distinct source Spaces")
+        XCTAssertNil(resolve(orders:[10:[80],11:[40],12:[]],reverse:[80:[10],40:[11],1:[]]),
+                     "Never relocate a sibling when an exact window is already local")
+        XCTAssertNil(resolve(orders:sameOrder,reverse:[80:[11],40:[11]]),"Unknown is not detached")
+        XCTAssertNil(resolve(orders:sameOrder,reverse:[80:[11],40:[11,90],1:[]]))
+        XCTAssertNil(resolve(orders:sameOrder,reverse:sameMembership,ax:[999]))
+        XCTAssertNil(resolve(orders:sameOrder,reverse:sameMembership,contradicted:[40]))
+        XCTAssertNil(resolve(orders:sameOrder,reverse:sameMembership,ambiguous:true))
+        XCTAssertNil(resolve(orders:[10:[],11:[],12:[]],reverse:[1:[]],windows:[1:records[1]!]),
+                     "Gemini-like detached 64x64 proxy must use the native fallback")
+    }
+
+    func testPinnedQuartzFallbackOnlyMovesOneExactRemoteOrdinaryWindow() {
+        let scope=SpatialDockDesktopScope(display:1,currentID:10,currentType:0,ordinaryCount:2,
+                                          ordinaryIDs:[10,11],allSpaceIDs:[10,11,90],fullscreenIDs:[90])
+        let bounds=CGRect(x:50,y:70,width:500,height:400)
+        let record=SpatialDockWindow(id:99,pid:42,bounds:bounds)
+        let inventory=SpatialDockOrdinaryInventory(desktops:[scope],orders:[10:[],11:[99]],
+                                                   records:[99:record],displays:[one])
+        func target(_ ax: Set<CGWindowID> = [], _ contradicted: Set<CGWindowID> = [],
+                    ambiguous: Bool = false, spaces: Set<UInt64>? = [11]) -> SpatialDockWindow? {
+            inventory.uniqueQuartzMoveTarget(pid:42,currentSpace:10,axWindowIDs:ax,contradicted:contradicted,
+                                             ambiguousAX:ambiguous,reverseSpaces:{ _ in spaces })
+        }
+        XCTAssertEqual(target()?.id, 99, "AXWindows may be empty before the inactive ordinary window moves")
+        XCTAssertEqual(target([99])?.scopeSpaceID, 11)
+        XCTAssertNil(target([100]), "A distinct AX identity prevents choosing a proxy or sibling")
+        XCTAssertNil(target([99],[99]), "Explicit AX nonstandard or fullscreen is contradictory")
+        XCTAssertNil(target(ambiguous:true))
+        XCTAssertNil(target(spaces:[10,11]))
+        XCTAssertNil(target(spaces:[90]))
+        XCTAssertNil(target(spaces:[10]))
+        XCTAssertNil(target(spaces:nil))
+        XCTAssertNil(inventory.uniqueQuartzMoveTarget(pid:42,currentSpace:11,axWindowIDs:[],contradicted:[],
+                                                       ambiguousAX:false,reverseSpaces:{ _ in [11] }))
+        XCTAssertEqual(inventory.uniqueQuartzMoveTarget(pid:42,currentSpace:11,axWindowIDs:[99],contradicted:[],
+                                                         ambiguousAX:false,requireRemote:false,reverseSpaces:{ _ in [11] })?.id,99)
+        XCTAssertNil(inventory.uniqueQuartzMoveTarget(pid:42,currentSpace:10,axWindowIDs:[99],contradicted:[],
+                                                       ambiguousAX:false,requireRemote:false,reverseSpaces:{ _ in [11] }))
+        let twoRecords=SpatialDockOrdinaryInventory(desktops:[scope],orders:[10:[],11:[99,100]],
+                                                    records:[99:record,100:.init(id:100,pid:42,bounds:bounds)],
+                                                    displays:[one])
+        XCTAssertNil(twoRecords.uniqueQuartzMoveTarget(pid:42,currentSpace:10,axWindowIDs:[],contradicted:[],
+                                                        ambiguousAX:false,reverseSpaces:{ _ in [11] }))
+        let reverseOnly=SpatialDockOrdinaryInventory(desktops:[scope],orders:[10:[],11:[]],records:[99:record],displays:[one])
+        XCTAssertNil(reverseOnly.uniqueQuartzMoveTarget(pid:42,currentSpace:10,axWindowIDs:[],contradicted:[],
+                                                        ambiguousAX:false,reverseSpaces:{ _ in [11] }))
+        // Native real-world fixture: one ordinary document ID and a second
+        // detached 500×500 AppKit internal surface with no Space either way.
+        let detached=SpatialDockOrdinaryInventory(desktops:[scope],orders:[10:[],11:[99]],
+                                                   records:[99:record,100:.init(id:100,pid:42,bounds:CGRect(x:0,y:0,width:500,height:500))],
+                                                   displays:[one])
+        XCTAssertEqual(detached.uniqueQuartzMoveTarget(pid:42,currentSpace:10,axWindowIDs:[],contradicted:[],
+                                                        ambiguousAX:false,reverseSpaces:{ $0 == 99 ? [11] : [] })?.id,99)
+        XCTAssertNil(detached.uniqueQuartzMoveTarget(pid:42,currentSpace:10,axWindowIDs:[],contradicted:[],
+                                                       ambiguousAX:false,reverseSpaces:{ $0 == 99 ? [11] : nil }))
+        XCTAssertNil(detached.uniqueQuartzMoveTarget(pid:42,currentSpace:10,axWindowIDs:[],contradicted:[],
+                                                       ambiguousAX:false,reverseSpaces:{ _ in [11] }))
+    }
+
+    func testOrdinaryInventorySharedTopologyRequiresUniqueGeometryOverlap(){
+        let a=SpatialDockDesktopScope(display:1,currentID:10,currentType:0,ordinaryCount:2,ordinaryIDs:[10,11])
+        let b=SpatialDockDesktopScope(display:2,currentID:10,currentType:0,ordinaryCount:2,ordinaryIDs:[10,11])
+        let inventory=SpatialDockOrdinaryInventory(desktops:[a,b],orders:[10:[],11:[1]],records:[:],displays:[one,two])
+        XCTAssertEqual(inventory.target(id:1,pid:42,bounds:CGRect(x:1800,y:50,width:300,height:400),reverseSpaces:[11])?.scopeDisplay,2)
+        XCTAssertNil(inventory.target(id:1,pid:42,bounds:CGRect(x:1628,y:50,width:200,height:400),reverseSpaces:[11]))
+        XCTAssertNil(inventory.target(id:1,pid:42,bounds:CGRect(x:-5000,y:50,width:200,height:400),reverseSpaces:[11]))
+    }
 
     func testSingleOrdinaryDesktopIncludesAllRegularAppsEvenWithoutWindows(){
         let scope=SpatialDockDesktopScope(display:1,currentID:10,currentType:0,ordinaryCount:1)
         XCTAssertEqual(SpatialDockSpaceScope.project(desktops:[scope],displays:[one],pids:[9,2,5],records:[:],workspaceOrders:[:]).apps[1],[2,5,9])
         let full=SpatialDockDesktopScope(display:1,currentID:99,currentType:4,ordinaryCount:1)
         XCTAssertTrue(SpatialDockSpaceScope.project(desktops:[full],displays:[one],pids:[9,2,5],records:[:],workspaceOrders:[:]).apps.isEmpty)
+    }
+
+    /// Opt-in real temporary Spaces. No user's documents are opened.
+    @MainActor
+    func testLiveNativeFullscreenInventoryAndExactReturn() throws {
+        guard ProcessInfo.processInfo.environment["FINDERX_SPATIAL_DOCK_FULLSCREEN_LIVE"] == "1" else {
+            throw XCTSkip("Opt-in test changes to a disposable native fullscreen Space")
+        }
+        let app = NSApplication.shared
+        let previous = NSWorkspace.shared.frontmostApplication
+        let originalPolicy = app.activationPolicy()
+        app.setActivationPolicy(.regular)
+        defer { app.setActivationPolicy(originalPolicy) }
+        func displays() -> [SpatialDockDisplay] {
+            NSScreen.screens.compactMap { screen in
+                SpatialDockController.displayID(screen).map { SpatialDockDisplay(id: $0, bounds: CGDisplayBounds($0)) }
+            }
+        }
+        let screen = try XCTUnwrap(NSScreen.main)
+        let display = try XCTUnwrap(SpatialDockController.displayID(screen))
+        guard SpatialDockSpaceScope.topology(displays: displays())?.first(where: { $0.display == display })?.isOrdinary == true else {
+            throw XCTSkip("Start the fixture from an ordinary Space")
+        }
+        func window(_ title: String, shift: CGFloat) -> NSWindow {
+            let v = screen.visibleFrame
+            let window = NSWindow(contentRect: CGRect(x: v.midX - 250 + shift, y: v.midY - 170, width: 500, height: 340),
+                                  styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered, defer: false, screen: screen)
+            window.title = title; window.isReleasedWhenClosed = false; window.collectionBehavior = [.fullScreenPrimary]
+            return window
+        }
+        func wait(_ seconds: TimeInterval, until: () -> Bool) -> Bool {
+            let deadline = Date().addingTimeInterval(seconds)
+            repeat { if until() { return true }; RunLoop.main.run(until: Date().addingTimeInterval(0.08)) } while Date() < deadline
+            return until()
+        }
+        let ordinary = window("Finder X fullscreen fixture · ordinary", shift: -35)
+        let full = window("Finder X fullscreen fixture · fullscreen", shift: 35)
+        defer {
+            if full.styleMask.contains(.fullScreen) { full.toggleFullScreen(nil); _ = wait(5) { !full.styleMask.contains(.fullScreen) } }
+            full.orderOut(nil); ordinary.orderOut(nil); full.close(); ordinary.close()
+            if let previous, previous.processIdentifier != getpid(), !previous.isTerminated { _ = previous.activate(options: []) }
+        }
+        ordinary.makeKeyAndOrderFront(nil); full.makeKeyAndOrderFront(nil); app.activate(ignoringOtherApps: true)
+        _ = wait(1) { full.isKeyWindow }
+        full.toggleFullScreen(nil)
+        XCTAssertTrue(wait(8) {
+            full.styleMask.contains(.fullScreen) && SpatialDockSpaceScope.topology(displays: displays())?.first(where: { $0.display == display })?.currentType == 4
+        })
+        RunLoop.main.run(until: Date().addingTimeInterval(0.8))
+        let id = try XCTUnwrap(SpatialDockPolicy.windowID(for: full.windowNumber))
+        let top = try XCTUnwrap(SpatialDockSpaceScope.topology(displays: displays())?.first(where: { $0.display == display }))
+        let scope = try XCTUnwrap(SpatialDockSpaceScope.membership(displays: displays(), pids: [getpid()], includeFullscreen: true))
+        XCTAssertTrue(scope.blocked.contains(display), "The custom Dock must not cover the fullscreen surface")
+        let group = try XCTUnwrap(scope.fullscreenGroups.first(where: { $0.pid == getpid() }))
+        let target = try XCTUnwrap(group.windows.first(where: { $0.id == id }), "Recover the actual fullscreen NSWindow even when the workspace lists its compositor wrapper")
+        XCTAssertEqual(target.scopeSpaceID, top.currentID)
+        ordinary.makeKeyAndOrderFront(nil); app.activate(ignoringOtherApps: true)
+        guard wait(5, until: { SpatialDockSpaceScope.topology(displays: displays())?.first(where: { $0.display == display })?.isOrdinary == true }) else {
+            throw XCTSkip("System settings did not switch to the ordinary fixture window")
+        }
+        let ordinaryScope = try XCTUnwrap(SpatialDockSpaceScope.membership(displays: displays(), pids: [getpid()], includeFullscreen: true))
+        XCTAssertTrue(ordinaryScope.fullscreenGroups.flatMap(\.windows).contains { SpatialDockPolicy.sameFullscreenTarget(target, $0) })
+        XCTAssertFalse(ordinaryScope.assignedIDs(pid: getpid(), display: display)?.contains(id) ?? true)
+        let index = SpatialDockWindowIndex(), token = index.beginInteraction()
+        let identity = try XCTUnwrap(SpatialDockProcessIdentity.read(NSRunningApplication.current))
+        var result: Bool?
+        index.activateFullscreenWindow(target, displays: displays(), expectedLaunch: identity, token: token) { result = $0 }
+        XCTAssertTrue(wait(6) { result != nil && SpatialDockSpaceScope.topology(displays: displays())?.first(where: { $0.display == display })?.currentID == top.currentID })
+        XCTAssertEqual(result, true)
+        print("SPATIAL_FULLSCREEN_NATIVE actualWindowRecovered=true ordinaryVisible=true targetSpaceActivated=true")
+        if ProcessInfo.processInfo.environment["FINDERX_SPATIAL_DOCK_PINNED_HERE_LIVE"] == "1" {
+            // The same running fixture owns a fullscreen window elsewhere.
+            // Return to its ordinary window, close only that temporary window,
+            // then use the same current-desktop route as a pinned app click.
+            ordinary.makeKeyAndOrderFront(nil); app.activate(ignoringOtherApps: true)
+            guard wait(5, until: { SpatialDockSpaceScope.topology(displays: displays())?.first(where: { $0.display == display })?.isOrdinary == true }) else {
+                throw XCTSkip("System did not return to the ordinary fixture window")
+            }
+            // Match the production controller: do not click during the
+            // WindowServer's asynchronous ordinary/fullscreen transition.
+            RunLoop.main.run(until: Date().addingTimeInterval(0.65))
+            let here = try XCTUnwrap(SpatialDockSpaceScope.topology(displays: displays())?.first(where: { $0.display == display })?.currentID)
+            ordinary.orderOut(nil); ordinary.close()
+            XCTAssertTrue(wait(4) {
+                guard let snapshot = SpatialDockSpaceScope.membership(displays: displays(), pids: [getpid()], includeFullscreen: true) else { return false }
+                return snapshot.activeIDs[display] == here &&
+                       snapshot.assignedIDs(pid: getpid(), display: display)?.isEmpty == true &&
+                       snapshot.fullscreenGroups.flatMap(\.windows).contains { SpatialDockPolicy.sameFullscreenTarget(target, $0) }
+            }, "Wait for the closed ordinary window and fullscreen compositor to settle")
+            let ownIDs = app.windows.compactMap { w -> String? in
+                guard let wid = SpatialDockPolicy.windowID(for: w.windowNumber), w.styleMask.contains(.titled) else { return nil }
+                return "\(wid):full=\(w.styleMask.contains(.fullScreen)):visible=\(w.isVisible):spaces=\(String(describing:SpatialDockSpaceScope.spaces(for:[wid])))"
+            }
+            print("SPATIAL_FULLSCREEN_ONLY_FIXTURE windows=\(ownIDs) inventory=\(String(describing:SpatialDockSpaceScope.ordinaryInventory(displays:displays(),pid:getpid())?.records.keys.sorted()))")
+            var creationCalls = 0
+            var opened: SpatialDockPinnedHereResult?
+            let localToken = index.beginInteraction()
+            index.openRunningPinnedAppHere(pid: getpid(), display: display, displays: displays(), expectedIdentity: identity,
+                                           token: localToken, expectedSpace: here, openOwnWindow: {
+                creationCalls += 1; return false
+            }, completion: { opened = $0 })
+            XCTAssertTrue(wait(5) { opened != nil })
+            XCTAssertEqual(opened, .fullscreenOnly)
+            XCTAssertEqual(creationCalls, 0, "An existing fullscreen window is not a windowless app")
+            let final = try XCTUnwrap(SpatialDockSpaceScope.membership(displays: displays(), pids: [getpid()], includeFullscreen: true))
+            XCTAssertEqual(final.activeIDs[display], here, "Pinned click must not switch to the prior fullscreen space")
+            XCTAssertTrue(final.assignedIDs(pid: getpid(), display: display)?.isEmpty == true)
+            XCTAssertTrue(final.fullscreenGroups.flatMap(\.windows).contains { SpatialDockPolicy.sameFullscreenTarget(target, $0) })
+            XCTAssertTrue(full.styleMask.contains(.fullScreen), "Do not move or exit the existing fullscreen window")
+            print("SPATIAL_PINNED_HERE_NATIVE noDuplicate=true existingFullscreenPreserved=true result=\(String(describing:opened))")
+        }
+    }
+
+    @MainActor
+    func testLivePinnedExistingWindowMovesWithoutCreatingOrSwitching() throws {
+        guard ProcessInfo.processInfo.environment["FINDERX_SPATIAL_DOCK_PINNED_MOVE_LIVE"] == "1" else {
+            throw XCTSkip("Opt-in native ordinary-space move with a disposable window")
+        }
+        let app = NSApplication.shared
+        let policy = app.activationPolicy()
+        app.setActivationPolicy(.regular)
+        defer { app.setActivationPolicy(policy) }
+        let screen = try XCTUnwrap(NSScreen.main)
+        let display = try XCTUnwrap(SpatialDockController.displayID(screen))
+        let displays = NSScreen.screens.compactMap { screen in
+            SpatialDockController.displayID(screen).map { SpatialDockDisplay(id: $0, bounds: CGDisplayBounds($0)) }
+        }
+        let desktop = try XCTUnwrap(SpatialDockSpaceScope.topology(displays: displays)?.first(where: { $0.display == display && $0.isOrdinary }))
+        guard let other = desktop.ordinaryIDs.first(where: { $0 != desktop.currentID }) else {
+            throw XCTSkip("Requires two ordinary desktops on the same display")
+        }
+        func wait(_ seconds: TimeInterval, _ check: () -> Bool) -> Bool {
+            let until = Date().addingTimeInterval(seconds)
+            repeat { if check() { return true }; RunLoop.main.run(until: Date().addingTimeInterval(0.05)) } while Date() < until
+            return check()
+        }
+        let frame = screen.visibleFrame
+        let native = NSWindow(contentRect: CGRect(x: frame.midX-220,y:frame.midY-130,width:440,height:260),
+                              styleMask: [.titled,.closable,.resizable,.miniaturizable], backing: .buffered, defer: false, screen: screen)
+        native.isReleasedWhenClosed = false
+        native.title = "FinderX disposable pinned-window QA"
+        let text = NSTextField(string: "Unsaved local fixture state 2837")
+        native.contentView = text
+        defer { native.orderOut(nil); native.close() }
+        native.orderFrontRegardless()
+        let id = try XCTUnwrap(SpatialDockPolicy.windowID(for: native.windowNumber))
+        let current = desktop.currentID
+        XCTAssertTrue(wait(2) { SpatialDockSpaceScope.spaces(for:[id]) == [current] })
+        guard FinderXRequestWindowSpaceMove(id, other) else { throw XCTSkip("Native move bridge unavailable") }
+        XCTAssertTrue(wait(3) { SpatialDockSpaceScope.spaces(for:[id]) == [other] })
+        XCTAssertEqual(SpatialDockSpaceScope.topology(displays: displays)?.first(where: { $0.display == display })?.currentID,current)
+        let index = SpatialDockWindowIndex()
+        let identity = try XCTUnwrap(SpatialDockProcessIdentity.read(NSRunningApplication.current))
+        var opens = 0
+        var result: SpatialDockPinnedHereResult?
+        for _ in 0..<2 {
+            let token = index.beginInteraction()
+            index.openRunningPinnedAppHere(pid: getpid(), display: display, displays: displays,
+                                           expectedIdentity: identity, token: token, expectedSpace: current,
+                                           openOwnWindow: { opens += 1; return false },
+                                           completion: { result = $0 })
+            RunLoop.main.run(until: Date().addingTimeInterval(0.025))
+        }
+        XCTAssertTrue(wait(4) { SpatialDockSpaceScope.spaces(for:[id]) == [current] && result != nil })
+        XCTAssertEqual(SpatialDockPolicy.windowID(for:native.windowNumber),id)
+        XCTAssertEqual(text.stringValue,"Unsaved local fixture state 2837")
+        XCTAssertEqual(opens,0)
+        XCTAssertEqual(SpatialDockSpaceScope.topology(displays:displays)?.first(where: { $0.display == display })?.currentID,current)
+        XCTAssertTrue(result == .movedHere || result == .focused, "Expected verified arrival or focus, got \(String(describing:result))")
+        print("SPATIAL_PINNED_MOVE_NATIVE sameWindowID=true savedState=true noCreation=true currentDesktopUnchanged=true")
+    }
+
+    func testFullscreenGroupsAreGlobalButOrdinaryWindowsRemainLocal(){
+        let a=SpatialDockDesktopScope(display:1,currentID:10,currentType:0,ordinaryCount:2,
+                                      ordinaryIDs:[10,11],allSpaceIDs:[10,11,90,91],fullscreenIDs:[90,91])
+        let b=SpatialDockDesktopScope(display:2,currentID:92,currentType:4,ordinaryCount:1,
+                                      ordinaryIDs:[20],allSpaceIDs:[20,92],fullscreenIDs:[92])
+        let leftSplit=CGRect(x:0,y:0,width:545,height:1117)
+        let rightSplit=CGRect(x:545,y:0,width:1183,height:1117)
+        let records:[CGWindowID:SpatialDockWindow]=[
+            1:.init(id:1,pid:10,bounds:one.bounds),
+            2:.init(id:2,pid:10,bounds:two.bounds),
+            3:.init(id:3,pid:11,bounds:leftSplit),
+            4:.init(id:4,pid:12,bounds:rightSplit),
+            5:.init(id:5,pid:10,bounds:CGRect(x:40,y:60,width:500,height:400))
+        ]
+        let scope=SpatialDockSpaceScope.project(desktops:[a,b],displays:[one,two],pids:[10,11,12],
+            records:records,workspaceOrders:[1:[5]],fullscreenOrders:[90:[1,1],91:[3,4],92:[2]])
+        XCTAssertEqual(scope.blocked,[2])
+        XCTAssertEqual(scope.apps,[1:[10]])
+        XCTAssertEqual(scope.windowOwners,[5:1])
+        XCTAssertEqual(scope.fullscreenGroups.map(\.pid),[10,11,12])
+        let group=scope.fullscreenGroups.first
+        XCTAssertEqual(group?.windows.map(\.id),[1,2])
+        XCTAssertEqual(group?.windows.map(\.scopeDisplay),[1,2])
+        XCTAssertEqual(group?.windows.map(\.scopeSpaceID),[90,92])
+        XCTAssertEqual(scope.fullscreenGroups.dropFirst().compactMap{$0.windows.first?.scopeSpaceID},[91,91])
+    }
+
+    func testFullscreenOnlySyntheticAppDoesNotDuplicateTheDedicatedGroup(){
+        let a=SpatialDockDesktopScope(display:1,currentID:10,currentType:0,ordinaryCount:1,
+                                      ordinaryIDs:[10],allSpaceIDs:[10,90,91],fullscreenIDs:[90,91])
+        let records:[CGWindowID:SpatialDockWindow]=[
+            1:.init(id:1,pid:10,bounds:one.bounds),
+            2:.init(id:2,pid:11,bounds:one.bounds),
+            3:.init(id:3,pid:11,bounds:CGRect(x:20,y:40,width:500,height:400))
+        ]
+        let scope=SpatialDockSpaceScope.project(desktops:[a],displays:[one],pids:[10,11,12],records:records,
+            workspaceOrders:[1:[3]],fullscreenOrders:[90:[1],91:[2]])
+        XCTAssertEqual(scope.fullscreenGroups.map(\.pid),[10,11])
+        XCTAssertEqual(scope.apps[1],[11,12])
+        XCTAssertEqual(scope.windowOwners,[3:1])
+        // Missing fullscreen query must leave existing single-desktop fallback untouched.
+        let unavailable=SpatialDockSpaceScope.project(desktops:[a],displays:[one],pids:[10,11,12],records:records,
+            workspaceOrders:[1:[3]])
+        XCTAssertTrue(unavailable.fullscreenGroups.isEmpty)
+        XCTAssertEqual(unavailable.apps[1],[10,11,12])
+    }
+
+    func testFullscreenProjectionRejectsStickyAmbiguousStaleAndAuxiliaryRecords(){
+        let a=SpatialDockDesktopScope(display:1,currentID:10,currentType:0,ordinaryCount:2,
+                                      ordinaryIDs:[10,11],allSpaceIDs:[10,11,90,91,93],fullscreenIDs:[90,91])
+        let records:[CGWindowID:SpatialDockWindow]=[
+            1:.init(id:1,pid:10,bounds:one.bounds),
+            2:.init(id:2,pid:11,bounds:one.bounds),
+            3:.init(id:3,pid:12,bounds:one.bounds),
+            4:.init(id:4,pid:13,bounds:one.bounds),
+            5:.init(id:5,pid:14,bounds:CGRect(x:20,y:20,width:200,height:100)),
+            6:.init(id:6,pid:15,bounds:one.bounds),
+            8:.init(id:8,pid:17,bounds:one.bounds),
+            9:.init(id:9,pid:18,bounds:one.bounds)
+        ]
+        let scope=SpatialDockSpaceScope.project(desktops:[a],displays:[one],pids:[10,11,12,13,14,17,18],
+            records:records,workspaceOrders:[1:[2]],fullscreenOrders:[
+                90:[1,1,2,3,4,5,6,7,8],91:[4],93:[9]
+            ],inactiveOrdinaryWindows:[3])
+        // 2: current ordinary duplicate, 3: inactive ordinary duplicate,
+        // 4: multiple fullscreen spaces, 5: auxiliary surface, 6: ineligible PID,
+        // 7: stale missing metadata, 9: unknown non-fullscreen space.
+        XCTAssertEqual(scope.fullscreenGroups.flatMap(\.windows).map(\.id),[1,8])
+        XCTAssertEqual(scope.windowOwners,[2:1])
+    }
+
+    func testFullscreenReverseAliasesRequireSpecificAuthoritativeSamePIDSpace(){
+        let desktop=SpatialDockDesktopScope(display:1,currentID:10,currentType:0,ordinaryCount:1,
+                                            ordinaryIDs:[10],allSpaceIDs:[10,90,91],fullscreenIDs:[90,91])
+        let records:[CGWindowID:SpatialDockWindow]=[
+            1:.init(id:1,pid:10,bounds:one.bounds),   // forward wrapper
+            2:.init(id:2,pid:10,bounds:one.bounds),   // exact fullscreen alias
+            3:.init(id:3,pid:10,bounds:one.bounds),   // ordinary membership
+            4:.init(id:4,pid:10,bounds:one.bounds),   // multiple reverse Spaces
+            5:.init(id:5,pid:11,bounds:one.bounds),   // PID mismatches reverse Space
+            6:.init(id:6,pid:11,bounds:one.bounds),   // another forward wrapper
+            7:.init(id:7,pid:10,bounds:one.bounds),   // wrong authoritative Space PID
+            8:.init(id:8,pid:10,bounds:CGRect(x:20,y:50,width:400,height:300)),
+            9:.init(id:9,pid:10,bounds:one.bounds),   // reverse points ordinary
+            10:.init(id:10,pid:99,bounds:one.bounds)  // no authoritative PID
+        ]
+        let reverse:[CGWindowID:Set<UInt64>]=[2:[90],3:[90],4:[90,91],5:[90],7:[91],8:[90],9:[10],10:[90]]
+        var queried:[CGWindowID]=[]
+        let merged=SpatialDockSpaceScope.mergingFullscreenAliases(desktops:[desktop],displays:[one],
+            records:records,eligiblePIDs:[10,11,99],fullscreenOrders:[90:[1,1],91:[6]],ordinaryWindows:[3],
+            reverseSpaces:{ id in queried.append(id);return reverse[id] })
+        XCTAssertEqual(merged,[90:[1,1,2],91:[6]])
+        XCTAssertEqual(queried,[2,4,5,7,9])
+        let scope=SpatialDockSpaceScope.project(desktops:[desktop],displays:[one],pids:[10,11,99],
+            records:records,workspaceOrders:[1:[3]],fullscreenOrders:merged)
+        XCTAssertEqual(scope.fullscreenGroups.first?.windows.map(\.id),[1,2])
+        XCTAssertEqual(scope.fullscreenGroups.first?.windows.map(\.scopeSpaceID),[90,90])
+        XCTAssertEqual(scope.windowOwners,[3:1])
+    }
+
+    func testSharedTopologyFullscreenGroupUsesAUniquePhysicalDisplay(){
+        let a=SpatialDockDesktopScope(display:1,currentID:10,currentType:0,ordinaryCount:1,
+                                      ordinaryIDs:[10],allSpaceIDs:[10,90],fullscreenIDs:[90])
+        let b=SpatialDockDesktopScope(display:2,currentID:10,currentType:0,ordinaryCount:1,
+                                      ordinaryIDs:[10],allSpaceIDs:[10,90],fullscreenIDs:[90])
+        let records:[CGWindowID:SpatialDockWindow]=[
+            1:.init(id:1,pid:10,bounds:one.bounds),
+            2:.init(id:2,pid:10,bounds:two.bounds),
+            3:.init(id:3,pid:12,bounds:CGRect(x:-5000,y:0,width:1728,height:1117))
+        ]
+        let scope=SpatialDockSpaceScope.project(desktops:[a,b],displays:[one,two],pids:[10,12],
+            records:records,workspaceOrders:[1:[],2:[]],fullscreenOrders:[90:[1,2,3]])
+        XCTAssertEqual(scope.fullscreenGroups.count,1)
+        XCTAssertEqual(scope.fullscreenGroups.first?.windows.map(\.scopeDisplay),[1,2])
+        XCTAssertEqual(scope.fullscreenGroups.first?.windows.map(\.scopeSpaceID),[90,90])
+        XCTAssertTrue(scope.windowOwners?.isEmpty == true)
     }
 
     func testMultipleDesktopMembershipAndCrossDisplayAreConservative(){
@@ -208,7 +782,7 @@ final class SpatialDockScopeTests:XCTestCase {
         native.isReleasedWhenClosed=false;native.title="Finder X self-window fixture"
         native.orderFrontRegardless()
         defer{native.orderOut(nil);native.close()}
-        let id=CGWindowID(native.windowNumber),pid=getpid()
+        let id = try XCTUnwrap(SpatialDockPolicy.windowID(for: native.windowNumber)), pid = getpid()
         let window=SpatialDockWindow(id:id,pid:pid,bounds:CGRect(x:260,y:360,width:360,height:240))
         let identity=try XCTUnwrap(SpatialDockProcessIdentity.read(NSRunningApplication.current))
         let index=SpatialDockWindowIndex(),token=index.beginInteraction()

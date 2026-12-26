@@ -781,10 +781,12 @@ final class DockHoverWindowListService {
             if spatialFallback { return false }
             cancelLeave(); return true
         }
+        // Our own list uses NSApp.windows on the main thread. Only another
+        // process needs the Accessibility window probe.
         guard let running = NSRunningApplication(processIdentifier: group.pid),
               !excluded.contains(running.bundleIdentifier?.lowercased() ?? ""),
               let identity = SpatialDockProcessIdentity.read(running),
-              PermissionManager.isGranted(.accessibility) else {
+              group.pid == getpid() || PermissionManager.isGranted(.accessibility) else {
             endSpatialHover(owner: owner, immediately: true)
             return false
         }
@@ -846,16 +848,17 @@ final class DockHoverWindowListService {
 
     private func localResult(_ result: DockHoverResult) -> DockHoverResult? {
         guard result.app.processIdentifier == getpid() else { return result }
-        let available = NSApp.windows.filter { window in
-            window.styleMask.contains(.titled) && !window.styleMask.contains(.fullScreen)
-                && window.canBecomeMain && (window.isVisible || window.isMiniaturized)
-                && window.windowNumber > 0
-                && (result.localAllowedIDs?.contains(CGWindowID(window.windowNumber)) ?? true)
+        let available = NSApp.windows.compactMap { window -> (NSWindow, CGWindowID)? in
+            guard window.styleMask.contains(.titled), !window.styleMask.contains(.fullScreen),
+                  window.canBecomeMain, window.isVisible || window.isMiniaturized,
+                  let id = SpatialDockPolicy.windowID(for: window.windowNumber),
+                  result.localAllowedIDs?.contains(id) ?? true else { return nil }
+            return (window, id)
         }
         guard !available.isEmpty else { return nil }
-        let rows = available.prefix(DockHoverLayout.maxRows).map { window in
+        let rows = available.prefix(DockHoverLayout.maxRows).map { window, id in
             DockHoverRow(id: UUID(), title: window.title.isEmpty ? "Finder X" : String(window.title.prefix(240)),
-                         minimized: window.isMiniaturized, size: window.frame.size, nativeWindowNumber: window.windowNumber)
+                         minimized: window.isMiniaturized, size: window.frame.size, nativeWindowNumber: Int(id))
         }
         localRows = Dictionary(uniqueKeysWithValues: rows.compactMap { row in row.nativeWindowNumber.map { (row.id, $0) } })
         return DockHoverResult(app: result.app, anchor: result.anchor, rows: rows, hasMore: available.count > rows.count)
@@ -1031,12 +1034,13 @@ final class DockHoverWindowListService {
             } else if self.enabled,!self.paused {NSSound.beep()}
             self.suppressUntilMotion=NSEvent.mouseLocation;self.dismiss()
         }
+        guard let id = SpatialDockPolicy.windowID(for: nativeID) else { complete(false); return }
         guard let intent else{complete(true);return}
         let display=intent.display.id,displays=intent.displays,group=intent.group
         // Own process never traverses AX. Only the lightweight WindowServer
         // scope read happens off main, then validate the original row ID.
         DispatchQueue.global(qos:.userInitiated).async {
-            let id=CGWindowID(nativeID),pid=getpid()
+            let pid=getpid()
             let scope=SpatialDockSpaceScope.membership(displays:displays,pids:[pid])
             let matchesSpace=group.scopeSpaceID==nil || scope?.activeIDs[display]==group.scopeSpaceID
             let current=scope?.assignedIDs(pid:pid,display:display)

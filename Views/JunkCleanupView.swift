@@ -28,28 +28,53 @@ struct JunkCleanupPresentationResult {
         return afterAvailable - beforeAvailable
     }
     var unattempted: Int { max(0, total - attempted) }
-    var countsText: String {
-        L("完成 \(completed) · 部分 \(partial) · 跳过 \(skipped) · 失败 \(failed) · 中断 \(interrupted) · 无变化 \(noChange) · 未处理 \(unattempted)",
-          "Completed \(completed) · Partial \(partial) · Skipped \(skipped) · Failed \(failed) · Interrupted \(interrupted) · No change \(noChange) · Not attempted \(unattempted)")
-    }
-    var bytesText: String {
-        L("移入废纸篓约 \(FileItem.formattedSize(trashedBytes)) · 永久移除约 \(FileItem.formattedSize(removedBytes)) · CLI 完成 \(cliCompleted) 项（容量未知）",
-          "Trashed ~\(FileItem.formattedSize(trashedBytes)) · Permanently removed ~\(FileItem.formattedSize(removedBytes)) · CLI completed \(cliCompleted) (bytes unknown)")
-    }
-    var capacityText: String {
-        guard let beforeAvailable, let afterAvailable, let delta = observedDelta else { return L("实际可用容量：无法完整测量", "Observed available capacity: incomplete measurement") }
-        let sign = delta < 0 ? "−" : "+"
-        return L("主目录卷可用：\(FileItem.formattedSize(beforeAvailable)) → \(FileItem.formattedSize(afterAvailable))（\(sign)\(FileItem.formattedSize(abs(delta)))，变化不一定来自清理）",
-                 "Home volume available: \(FileItem.formattedSize(beforeAvailable)) → \(FileItem.formattedSize(afterAvailable)) (\(sign)\(FileItem.formattedSize(abs(delta))); change not necessarily caused by cleanup)")
+    /// Only task-level feedback belongs on the canvas. Detailed counts and
+    /// observed volume measurements are diagnostics, not a user-facing report.
+    var nothingToClean: Bool {
+        !cancelled && total > 0 && noChange == total
     }
     var title: String {
         if cancelled { return L("已取消清理", "Cleanup cancelled") }
-        if allSucceeded { return L("所选操作已完成", "Selected operations completed") }
-        return L("清理结束，结果需核对", "Cleanup ended; review results")
+        if nothingToClean { return L("无需清理", "Nothing to clean") }
+        if allSucceeded { return L("清理完成", "Cleanup complete") }
+        return L("清理结束", "Cleanup finished")
     }
-    var summary: String {
-        title + "\n" + countsText + "\n" + bytesText + "\n" + capacityText
-            + (verificationLimited > 0 ? "\n" + L("共享模型清理 \(verificationLimited) 项，无法确认所有共享块均已移除。", "Shared-model operations \(verificationLimited): not all shared blob removals can be verified.") : "")
+    var feedbackDetail: String {
+        if nothingToClean { return "" }
+        if cancelled {
+            return completed > 0 ? L("已完成 \(completed) 项", "\(completed) completed") : ""
+        }
+        if allSucceeded { return L("已处理 \(completed) 项", "\(completed) processed") }
+        if verificationLimited > 0 && partial == verificationLimited && skipped == 0 && failed == 0 && interrupted == 0 && unattempted == 0 {
+            return L("部分共享文件无法确认", "Some shared files could not be verified")
+        }
+        let needsReview = partial + skipped + failed + interrupted + unattempted
+        if needsReview > 0 {
+            return L("\(needsReview) 项需检查", "\(needsReview) need review")
+        }
+        if noChange > 0 { return L("已处理 \(completed) 项", "\(completed) processed") }
+        return L("请检查清理结果", "Review cleanup results")
+    }
+    var feedbackText: String {
+        [title, feedbackDetail].filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+    var estimatedProcessedText: String {
+        let knownBytes = trashedBytes + removedBytes
+        return knownBytes == 0 && cliCompleted > 0 ? "—" : FileItem.formattedSize(knownBytes)
+    }
+    var estimatedProcessedCaption: String {
+        if trashedBytes + removedBytes == 0 && cliCompleted > 0 {
+            return L("处理量未测量", "Processed size unknown")
+        }
+        return L("处理量（估算）", "Processed size (est.)")
+    }
+    /// Raw target counters and bytes are intentionally stable across locales.
+    /// Available-capacity delta is observed, not attributed to cleanup.
+    var diagnosticSummary: String {
+        func value(_ n: Int64?) -> String { n.map { String($0) } ?? "unknown" }
+        return "total=\(total) completed=\(completed) partial=\(partial) skipped=\(skipped) failed=\(failed) interrupted=\(interrupted) noChange=\(noChange) verificationLimited=\(verificationLimited) attempted=\(attempted) unattempted=\(unattempted) cancelled=\(cancelled)"
+            + " trashedEstimatedBytes=\(trashedBytes) permanentlyRemovedEstimatedBytes=\(removedBytes) cliCompleted=\(cliCompleted)"
+            + " homeVolumeAvailableBefore=\(value(beforeAvailable)) homeVolumeAvailableAfter=\(value(afterAvailable)) observedDelta=\(value(observedDelta)) (not attributable to cleanup)"
     }
 }
 
@@ -676,7 +701,8 @@ private final class JunkGlassOrbView: NSView {
 @MainActor
 final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSOutlineViewDataSource, NSOutlineViewDelegate, NSSplitViewDelegate {
     var onOpenInNewTab: ((URL, [URL]) -> Void)?
-    var onCleanupCompleted: ((String) -> Void)?
+    var onCleanupCompleted: (() -> Void)?
+    private(set) var lastCompletionFeedback: String?
     var onStateChanged: (() -> Void)?
 
     // Idle / Overview landing card
@@ -861,6 +887,7 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
     required init?(coder: NSCoder) { nil }
 
     func startScan() {
+        lastCompletionFeedback = nil
         scanControl?.cancel()
         scanRefreshWorkItem?.cancel(); scanRefreshWorkItem = nil; pendingLiveReport = nil
         cancelAllChildLoads()
@@ -2376,6 +2403,7 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
             "0 / \(totalCount) items · Selected estimate \(FileItem.formattedSize(totalBytes))"
         )
         cleaningCurrentLabel.stringValue = L("正在准备清理任务…", "Preparing cleanup…")
+        cleaningCurrentLabel.toolTip = nil
         cleaningCancelBtn.isHidden = false
         cleaningCancelBtn.isEnabled = true
 
@@ -2405,9 +2433,10 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
     }
 
     private func finishCleaningOverlay(result: JunkCleanupPresentationResult, completion: @escaping () -> Void) {
-        let doneTint: NSColor = result.allSucceeded ? .systemGreen : .systemOrange
-        cleaningOrb.configure(symbol: result.allSucceeded ? "checkmark.circle.fill" : "exclamationmark.circle.fill",
-                              primaryTint: doneTint, secondaryTint: result.allSucceeded ? .systemTeal : .systemYellow,
+        let normalCompletion = result.allSucceeded || result.nothingToClean
+        let doneTint: NSColor = result.allSucceeded ? .systemGreen : (result.nothingToClean ? .secondaryLabelColor : .systemOrange)
+        cleaningOrb.configure(symbol: normalCompletion ? "checkmark.circle.fill" : "exclamationmark.circle.fill",
+                              primaryTint: doneTint, secondaryTint: normalCompletion ? .systemTeal : .systemYellow,
                               isSpinning: false)
         cleaningCancelBtn.isHidden = true
         cleaningProgressBar.fraction = result.total > 0 ? Double(result.attempted) / Double(result.total) : 0
@@ -2415,11 +2444,11 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         cleaningTitleLabel.textColor = doneTint
         cleaningTitleLabel.stringValue = result.title
         cleaningFreedRollingLabel.textColor = doneTint
-        cleaningFreedRollingLabel.setText(FileItem.formattedSize(result.trashedBytes + result.removedBytes), animated: true)
+        cleaningFreedRollingLabel.setText(result.estimatedProcessedText, animated: true)
         scanAuraView.setState(result.allSucceeded ? .completed : .idle)
-        cleaningStatsLabel.stringValue = L("上述为处理量估算 · ", "Above: estimated processed size · ") + result.countsText
-        cleaningCurrentLabel.stringValue = result.capacityText
-        cleaningCurrentLabel.toolTip = result.summary
+        cleaningStatsLabel.stringValue = result.feedbackDetail
+        cleaningCurrentLabel.stringValue = result.estimatedProcessedCaption
+        cleaningCurrentLabel.toolTip = nil
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.65) { [weak self] in
             guard let self else { return }
@@ -2506,7 +2535,9 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
     private func runAsyncCleanup(targets: [JunkItem], totalBytes: Int64) {
         let control = FileOperationCancellation()
         cleanControl = control
+        lastCompletionFeedback = nil
         updateSummaryBar()
+        onStateChanged?()
         showCleaningOverlay(totalCount: targets.count, totalBytes: totalBytes)
         let liveRunningApps = JunkCleanupScanner.RunningAppSnapshot.capture()
         let startedAt = Date()
@@ -2783,6 +2814,13 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
                     noChange: noChange, verificationLimited: verificationLimited, attempted: attempted,
                     cancelled: wasCancelled, trashedBytes: trashedBytes, removedBytes: removedBytes,
                     cliCompleted: cliCompleted, beforeAvailable: self.preCleanFreeBytes, afterAvailable: Self.currentVolumeFreeBytes())
+                if DebugLog.isEnabled {
+                    if outcome.allSucceeded || outcome.nothingToClean || outcome.cancelled {
+                        DebugLog.info("JunkClean", "Outcome: \(outcome.diagnosticSummary)")
+                    } else {
+                        DebugLog.warn("JunkClean", "Outcome: \(outcome.diagnosticSummary)")
+                    }
+                }
                 if processedCount > 0 {
                     JunkCleanupHistoryStore.shared.recordCleanup(
                         freedBytes: freedBytes,
@@ -2806,7 +2844,8 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
                     self.updateSummaryBar()
                 }
 
-                self.onCleanupCompleted?(outcome.summary)
+                self.lastCompletionFeedback = outcome.feedbackText
+                self.onCleanupCompleted?()
                 let allNotices = skippedMessages + errors
                 self.finishCleaningOverlay(result: outcome) { [weak self] in
                     guard let self else { return }
@@ -2996,7 +3035,7 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
     }
 
     func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
-        GlassListRowView()
+        tableView.reusableRowView(GlassListRowView())
     }
 
     func tableViewSelectionDidChange(_ notification: Notification) {
@@ -3177,7 +3216,7 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
     }
 
     func outlineView(_ outlineView: NSOutlineView, rowViewForItem item: Any) -> NSTableRowView? {
-        GlassListRowView()
+        outlineView.reusableRowView(GlassListRowView())
     }
 
     func outlineViewSelectionDidChange(_ notification: Notification) {

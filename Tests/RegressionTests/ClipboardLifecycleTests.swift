@@ -5,6 +5,109 @@ import XCTest
 
 final class ClipboardLifecycleTests: XCTestCase {
     @MainActor
+    private func capture(_ board: NSPasteboard, count: Int? = nil, excluding: Set<String> = [],
+                         text: Bool = true, images: Bool = true) async -> PasteboardSnapshot? {
+        precondition(board.name != .general)
+        return await withCheckedContinuation { result in
+            PasteboardSnapshot.request(name: board.name, changeCount: count ?? board.changeCount, excluding: excluding,
+                includeText: text, includeImages: images, cancellation: FileOperationCancellation()) { snapshot in
+                XCTAssertFalse(Thread.isMainThread)
+                result.resume(returning: snapshot)
+            }
+        }
+    }
+
+    @MainActor
+    func testNamedPasteboardRejectsPrivateAndSupersededItemsAndKeepsShelfTextFree() async throws {
+        _ = NSApplication.shared
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        board.clearContents()
+        let marker = "org.nspasteboard.ConcealedType"
+        let secret = NSPasteboardItem()
+        secret.setString("Synthetic hidden item", forType: .string)
+        secret.setData(Data(), forType: .init(marker))
+        XCTAssertTrue(board.writeObjects([secret]))
+        let old = board.changeCount
+        let ignored = await capture(board, excluding: [marker])
+        XCTAssertNil(ignored)
+        board.clearContents()
+        let sample = NSPasteboardItem()
+        sample.setString("Synthetic text", forType: .string)
+        let rtf = Data("{\\rtf1 Synthetic text}".utf8)
+        sample.setData(rtf, forType: .rtf)
+        XCTAssertTrue(board.writeObjects([sample]))
+        let stale = await capture(board, count: old)
+        XCTAssertNil(stale)
+        let history = await capture(board)
+        XCTAssertEqual(history?.plainString, "Synthetic text")
+        XCTAssertEqual(history?.rtfData, rtf)
+        let shelf = await capture(board, text: false)
+        XCTAssertNil(shelf?.plainString)
+        XCTAssertNil(shelf?.rtfData)
+        board.clearContents()
+        let files = ["A.txt", "B.txt"].map { FileManager.default.temporaryDirectory.appendingPathComponent($0) }
+        XCTAssertTrue(board.writeObjects(files as [NSURL]))
+        let copied = await capture(board, text: false, images: false)
+        XCTAssertEqual(copied?.fileURLs, files.map(\.standardizedFileURL))
+        board.clearContents()
+        let data = Data([0x89, 0x50, 0x4e, 0x47])
+        XCTAssertTrue(board.setData(data, forType: .png))
+        let image = await capture(board, text: false)
+        let filesOnly = await capture(board, text: false, images: false)
+        XCTAssertEqual(image?.pngData, data)
+        XCTAssertNil(filesOnly?.pngData)
+    }
+
+    @MainActor
+    func testStalledProviderCannotInsertAfterMonitorPauses() throws {
+        _ = NSApplication.shared
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let db = ClipboardDatabase(storageDirectory: root)
+        let clock = PasteboardChangeWatcher(readChangeCount: { board.changeCount }, schedulesTimer: false)
+        let service = ClipboardMonitorService(pasteboard: board, database: db, watcher: clock, stallTimeout: 0)
+        let defaults = UserDefaults.standard, domain = UserDefaults.argumentDomain
+        let original = defaults.volatileDomain(forName: domain)
+        var overrides = original
+        overrides[AppSettingsKey.clipboardIgnoredApps.storageKey] = try JSONEncoder().encode([ClipboardIgnoredApp]())
+        overrides[AppSettingsKey.clipboardSoundEnabled.storageKey] = false
+        defaults.removeVolatileDomain(forName: domain)
+        defaults.setVolatileDomain(overrides, forName: domain)
+        defer {
+            service.pause()
+            defaults.removeVolatileDomain(forName: domain)
+            defaults.setVolatileDomain(original, forName: domain)
+        }
+        // Hold the serial payload queue until the monitor's own watchdog fires.
+        let ready = expectation(description: "background read started")
+        let released = expectation(description: "old read released")
+        let gate = DispatchSemaphore(value: 0)
+        board.clearContents()
+        XCTAssertTrue(board.setString("Local fixture", forType: .string))
+        PasteboardSnapshot.request(name: board.name, changeCount: board.changeCount, excluding: [],
+            includeText: true, includeImages: false, cancellation: FileOperationCancellation()) { _ in
+            ready.fulfill()
+            _ = gate.wait(timeout: .now() + 3)
+            released.fulfill()
+        }
+        wait(for: [ready], timeout: 2)
+        service.startListening()
+        board.clearContents()
+        XCTAssertTrue(board.setString("Cancelled fixture", forType: .string))
+        clock.tick()
+        clock.tick()
+        XCTAssertTrue(service.isPaused)
+        XCTAssertNotNil(service.healthWarning)
+        gate.signal()
+        wait(for: [released], timeout: 2)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertEqual(db.countItems(), 0)
+    }
+
+    @MainActor
     func testSharedPasteboardClockReadsOnceAndSubscribersRemainIndependent() {
         var reads = 0
         var count = 5

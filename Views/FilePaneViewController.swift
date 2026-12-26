@@ -1326,7 +1326,11 @@ final class FilePaneViewController: NSViewController,
         browsingButton.toolTip = L("当前分区视图：\(browsingMode.title)", "Pane View: \(browsingMode.title)")
         switch browsingMode {
         case .list, .space:
-            selectURLs(selection, scroll: !selection.isEmpty)
+            if selection.isEmpty {
+                if outlineView.numberOfSelectedRows > 0 { outlineView.deselectAll(nil) }
+            } else {
+                selectURLs(selection, scroll: true)
+            }
         case .thumbnails:
             let grid = thumbnailBrowser()
             grid.isHidden = false
@@ -2265,31 +2269,10 @@ final class FilePaneViewController: NSViewController,
     }
 
     func quickLookItems(_ items: [FileItem]) {
-        let targetURLs = Set(items.map(\.url.standardizedFileURL))
-        let sourceFrameProvider: () -> NSRect? = { [weak self] in
-            guard let self, let window = self.view.window, window.isVisible else { return nil }
-            guard self.browsingMode == .list else { return nil }
-            let row: Int
-            if self.outlineView.selectedRow >= 0 {
-                row = self.outlineView.selectedRow
-            } else if let found = (0..<self.outlineView.numberOfRows).first(where: { r in
-                (self.outlineView.item(atRow: r) as? FileNode).map { targetURLs.contains($0.item.url.standardizedFileURL) } ?? false
-            }) {
-                row = found
-            } else {
-                return nil
-            }
-            let rowRect = self.outlineView.rect(ofRow: row)
-            let visible = self.outlineView.visibleRect
-            let clipped = rowRect.intersection(visible)
-            guard !clipped.isNull, !clipped.isEmpty else { return nil }
-            let rectInWindow = self.outlineView.convert(clipped, to: nil)
-            return window.convertToScreen(rectInWindow)
-        }
         FilePreviewController.shared.toggle(
             items.map(\.url),
             relativeTo: view.window,
-            sourceFrameProvider: sourceFrameProvider,
+            sourceFrameForItem: { [weak self] url in self?.quickLookIconFrame(for: url) },
             onExtractAll: { [weak self] url, password in
                 guard let self, let target = FileItem(url: url) else { return }
                 self.presentArchiveSheet(for: .extract, items: [target], initialPassword: password)
@@ -2303,6 +2286,31 @@ final class FilePaneViewController: NSViewController,
             },
             allowHorizontalStep: browsingMode == .thumbnails
         )
+    }
+
+    private func quickLookIconFrame(for url: URL) -> NSRect? {
+        guard browsingMode == .list, let window = view.window, window.isVisible,
+              !window.isMiniaturized,
+              let nameColumn = outlineView.outlineTableColumn else { return nil }
+        let visible = outlineView.visibleRect
+        let rows = outlineView.rows(in: visible)
+        guard rows.location != NSNotFound, rows.length > 0 else { return nil }
+        let requested = url.standardizedFileURL
+        // Only look at realized visible rows. A stale selection or offscreen
+        // item should fade rather than collapse into an unrelated list row.
+        let end = min(NSMaxRange(rows), outlineView.numberOfRows)
+        guard rows.location < end,
+              let row = (rows.location..<end).first(where: {
+                  (outlineView.item(atRow: $0) as? FileNode)?.item.url.standardizedFileURL == requested
+              }) else { return nil }
+        let column = outlineView.column(withIdentifier: nameColumn.identifier)
+        guard column >= 0,
+              let cell = outlineView.view(atColumn: column, row: row, makeIfNecessary: false) as? NSTableCellView,
+              let icon = cell.imageView, icon.window === window, !icon.isHiddenOrHasHiddenAncestor,
+              let rect = QuickLookSourceAnchor.visibleIconFrame(icon.convert(icon.bounds, to: outlineView), in: visible) else {
+            return nil
+        }
+        return window.convertToScreen(outlineView.convert(rect, to: nil))
     }
 
     private func stepPreviewSelection(delta: Int) -> [URL]? {
@@ -3235,7 +3243,7 @@ final class FilePaneViewController: NSViewController,
     }
 
     func outlineView(_ outlineView: NSOutlineView, rowViewForItem item: Any) -> NSTableRowView? {
-        GlassListRowView()
+        outlineView.reusableRowView(GlassListRowView())
     }
 
     func outlineViewSelectionDidChange(_ notification: Notification) {

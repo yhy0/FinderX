@@ -85,12 +85,13 @@ final class SinglePaneWindowController: NSWindowController, NSWindowDelegate, NS
         static let spotlightSearch = NSToolbarItem.Identifier("singleSpotlightSearch")
     }
 
-    init(directory: URL, selecting selection: [URL] = [], cascadeIndex: Int = 0) {
+    init(directory: URL, selecting selection: [URL] = [], cascadeIndex: Int = 0,
+         launchVisibleFrame: NSRect? = nil) {
         let stdDir = directory.standardizedFileURL
         self.contentVC = SinglePaneContentViewController(directory: stdDir, selecting: selection)
 
         let initialRect = FileWindowSizing.initialFrame(
-            in: FileWindowSizing.launchScreenFrame, layout: .singlePane,
+            in: launchVisibleFrame ?? FileWindowSizing.launchScreenFrame, layout: .singlePane,
             rowHeight: AppSettings.shared.listRowHeight, cascadeIndex: cascadeIndex
         )
         let window = NSWindow(

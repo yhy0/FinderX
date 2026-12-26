@@ -15,9 +15,10 @@ enum FileThumbnailLoader {
     }
 
     static func load(_ item: FileItem, edge: CGFloat, scale: CGFloat, into display: @escaping (NSImage) -> Void) -> (() -> Void)? {
-        let icon = FileIconCache.shared.icon(forPath: item.url.path, pointSize: 64)
-        display(icon)
-        guard !item.isNavigableFolder, !item.isSymlink else { return nil }
+        guard !item.isNavigableFolder, !item.isSymlink else {
+            display(FileIconCache.shared.icon(forPath: item.url.path, pointSize: 64))
+            return nil
+        }
         let pixels = Int(edge * scale)
         let key = "\(item.url.path)|\(item.modificationDate?.timeIntervalSinceReferenceDate ?? 0)|\(pixels)"
         if let cached = cache.object(forKey: key as NSString) {
@@ -25,6 +26,9 @@ enum FileThumbnailLoader {
             return nil
         }
 
+        // Only resolve and show the fallback icon on a thumbnail miss. On a
+        // mode switch a cache hit should not briefly redraw as a generic file.
+        display(FileIconCache.shared.icon(forPath: item.url.path, pointSize: 64))
         let control = FileOperationCancellation()
         let request = QLThumbnailGenerator.Request(fileAt: item.url, size: CGSize(width: edge, height: edge),
                                                   scale: scale, representationTypes: [.thumbnail])
@@ -226,6 +230,12 @@ final class PaneThumbnailsView: GlassScrollView, NSCollectionViewDataSource, NSC
     }
 
     func select(_ urls: [URL], scrollToSelection: Bool) {
+        // Navigation and list-to-grid transitions normally have no selection.
+        // Avoid standardizing every URL in a large directory in that case.
+        guard !urls.isEmpty else {
+            if !collection.selectionIndexPaths.isEmpty { collection.selectionIndexPaths = [] }
+            return
+        }
         let targets = Set(urls.map(\.standardizedFileURL))
         let selected = Set(items.indices.compactMap { index in
             targets.contains(items[index].url.standardizedFileURL) ? IndexPath(item: index, section: 0) : nil

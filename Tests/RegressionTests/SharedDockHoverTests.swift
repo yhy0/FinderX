@@ -27,8 +27,9 @@ final class SharedDockHoverTests: XCTestCase {
 
     @MainActor
     func testLiveOwnedSpatialHoverUsesSharedPanelAndReleases() throws {
-        guard ProcessInfo.processInfo.environment["FINDERX_SHARED_HOVER_LIVE"] == "1",
-              PermissionManager.isGranted(.accessibility) else { throw XCTSkip("Opt-in native owned-window hover fixture") }
+        guard ProcessInfo.processInfo.environment["FINDERX_SHARED_HOVER_LIVE"] == "1" else {
+            throw XCTSkip("Opt-in native owned-window hover fixture")
+        }
         _ = NSApplication.shared
         guard let screen = NSScreen.main ?? NSScreen.screens.first,
               let displayID = SpatialDockController.displayID(screen) else { throw XCTSkip("Need ordinary display") }
@@ -59,9 +60,9 @@ final class SharedDockHoverTests: XCTestCase {
         native.orderFrontRegardless()
         defer { native.close() }
         RunLoop.main.run(until: Date().addingTimeInterval(0.15))
-        guard native.windowNumber > 0 else { throw XCTSkip("Fixture window not assigned a CG ID") }
+        guard let windowID = SpatialDockPolicy.windowID(for: native.windowNumber) else { throw XCTSkip("Fixture window not assigned a CG ID") }
         let bounds = CGRect(x: native.frame.minX, y: CGDisplayBounds(displayID).minY+100, width: native.frame.width, height: native.frame.height)
-        let group = SpatialDockAppGroup(pid: getpid(), windows: [SpatialDockWindow(id: CGWindowID(native.windowNumber), pid: getpid(), bounds: bounds)])
+        let group = SpatialDockAppGroup(pid: getpid(), windows: [SpatialDockWindow(id: windowID, pid: getpid(), bounds: bounds)])
         let entry = SpatialDockRailItem.dynamic(group, name: "Owned hover fixture")
         let owner = NSObject()
         let anchor = CGRect(x: point.x-24, y: point.y-24, width: 48, height: 48)

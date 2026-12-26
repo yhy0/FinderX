@@ -898,7 +898,10 @@ enum JunkCleanupScanner {
         )
     }
 
-    private static func scanSync(
+    /// A scoped scan measures only immediate application caches under the
+    /// supplied root. It skips global discovery, process enumeration and APFS.
+    static func scanSync(
+        cacheDirectory: URL? = nil,
         oldFileDays: Int,
         ignoredPaths: Set<String>,
         runningApps: RunningAppSnapshot,
@@ -907,8 +910,9 @@ enum JunkCleanupScanner {
         progressFraction: ((Double, JunkCategory?) -> Void)?
     ) -> JunkScanReport {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
-        let localSnapshots = control.isCancelled ? [] : queryLocalAPFSSnapshots()
+        let localSnapshots = control.isCancelled || cacheDirectory != nil ? [] : queryLocalAPFSSnapshots()
         let buildResult = buildCandidateSpecs(
+            cacheDirectory: cacheDirectory,
             home: home,
             oldFileDays: oldFileDays,
             ignoredPaths: ignoredPaths,
@@ -1554,6 +1558,7 @@ enum JunkCleanupScanner {
     // MARK: - Declarative Candidate Builder
 
     private static func buildCandidateSpecs(
+        cacheDirectory: URL?,
         home: String,
         oldFileDays: Int,
         ignoredPaths: Set<String>,
@@ -1563,7 +1568,7 @@ enum JunkCleanupScanner {
         var specs: [CandidateSpec] = []
         var seenPaths = Set<String>()
         var skippedAppSet = Set<String>()
-        let activeProcessCommands = captureActiveProcessCommands()
+        let activeProcessCommands = cacheDirectory == nil ? captureActiveProcessCommands() : []
 
         func appendSpec(_ spec: CandidateSpec) {
             let std = URL(fileURLWithPath: spec.path).standardizedFileURL.path
@@ -1576,6 +1581,37 @@ enum JunkCleanupScanner {
             }
             guard seenPaths.insert(dedupKey).inserted else { return }
             specs.append(spec)
+        }
+
+        func appendGenericCaches(in cachesRoot: String) {
+            let lowerExcludedPrefixes = excludedGenericCachePrefixes.map { $0.lowercased() }
+            guard !control.isCancelled else { return }
+            for childName in listImmediateChildNames(at: cachesRoot) {
+                guard !control.isCancelled else { return }
+                let lowerChild = childName.lowercased()
+                if lowerExcludedPrefixes.contains(where: { lowerChild.hasPrefix($0) || lowerChild == $0 }) {
+                    continue
+                }
+                if lowerChild == "phtphenotype" || lowerChild == "cctclearcutlogger" {
+                    continue
+                }
+                appendSpec(CandidateSpec(
+                    category: .appCaches,
+                    name: childName,
+                    detail: L("用户应用缓存 (~/Library/Caches)", "User app cache (~/Library/Caches)"),
+                    path: "\(cachesRoot)/\(childName)",
+                    safety: .safe,
+                    defaultSelected: true,
+                    emptiesContentsDirectly: false,
+                    minimumBytes: 256 * 1024,
+                    runningGuardTokens: [childName]
+                ))
+            }
+        }
+
+        if let cacheDirectory {
+            appendGenericCaches(in: cacheDirectory.path)
+            return (specs, skippedAppSet.sorted())
         }
 
         // 1. Browser Caches (cache subdirectories ONLY — never profiles/bookmarks/passwords; skip running browsers)
@@ -2624,27 +2660,7 @@ enum JunkCleanupScanner {
             ))
         }
 
-        let lowerExcludedPrefixes = excludedGenericCachePrefixes.map { $0.lowercased() }
-        for childName in listImmediateChildNames(at: cachesRoot) {
-            let lowerChild = childName.lowercased()
-            if lowerExcludedPrefixes.contains(where: { lowerChild.hasPrefix($0) || lowerChild == $0 }) {
-                continue
-            }
-            if lowerChild == "phtphenotype" || lowerChild == "cctclearcutlogger" {
-                continue
-            }
-            appendSpec(CandidateSpec(
-                category: .appCaches,
-                name: childName,
-                detail: L("用户应用缓存 (~/Library/Caches)", "User app cache (~/Library/Caches)"),
-                path: "\(cachesRoot)/\(childName)",
-                safety: .safe,
-                defaultSelected: true,
-                emptiesContentsDirectly: false,
-                minimumBytes: 256 * 1024,
-                runningGuardTokens: [childName]
-            ))
-        }
+        appendGenericCaches(in: cachesRoot)
 
         // Sandboxed App Container Caches (~/Library/Containers/<bundle>/Data/Library/Caches — Mole user.sh)
         let containersRoot = "\(home)/Library/Containers"

@@ -391,9 +391,17 @@ private final class SpotlightResultRowView: NSView {
     func update(index: Int, item: CommandResultItem) {
         self.index = index
         guard representedItem != item else { return }
+        if isHovered, representedItem.stableID != item.stableID { isHovered = false }
         representedItem = item
         configure(with: item)
     }
+
+    // Calculator rows use a different set of sizes and constraints.
+    var rowHeight: CGFloat { representedItem.rowHeight }
+
+    #if DEBUG
+    var representedFileURL: URL? { representedItem.fileItem?.url }
+    #endif
 
     private func configure(with item: CommandResultItem) {
         accentTint = nil
@@ -1061,7 +1069,10 @@ final class SpotlightSearchPanel: NSPanel,
     private static let collapsedWindowHeight: CGFloat = 64
     private static let expandedWindowWidth: CGFloat = 760
     private static let expandedWindowHeight: CGFloat = 520
-    private static let appsGridColumns: Int = 6
+    private static func gridColumns(for width:CGFloat)->Int {
+        // Same minimum tile/spacing used to build the displayed geometry.
+        max(1,Int(floor(max(0,width-32+6)/(104+6))))
+    }
 
     // Saved position persistence keys (stores horizontal center + top edge so collapsed/expanded align)
     private static let savedMidXKey = "FinderX.SpotlightSearch.savedMidX"
@@ -1114,6 +1125,9 @@ final class SpotlightSearchPanel: NSPanel,
     private var hasMoreResults = false
     private var isAutoLoadingMore = false
     private var isNavigatingResults = false
+    private var appsGridColumns = 6
+    private var preferredAppsGridColumn: Int?
+    private var forwardingTextEditingKey = false
     private var unreadableFolders = 0
     private var previousFrontmostApp: NSRunningApplication?
     private var transientStatusMessage: String?
@@ -1257,6 +1271,46 @@ final class SpotlightSearchPanel: NSPanel,
     }
 
     #if DEBUG
+    private var syntheticKeyboardApps: [InstalledAppEntry]?
+    private var syntheticAppGridWidth: CGFloat?
+    private var syntheticAppActivation: ((InstalledAppEntry,Bool)->Void)?
+
+    func installSyntheticAppsForKeyboardTesting(_ apps:[InstalledAppEntry],width:CGFloat?=nil,
+                                               onActivate:@escaping (InstalledAppEntry,Bool)->Void) {
+        stopQuery()
+        syntheticKeyboardApps=apps;syntheticAppGridWidth=width;syntheticAppActivation=onActivate
+        currentMode = .apps
+        searchInput.stringValue=""
+        displayItems=[];selectedIndex = -1;selectionLost=false
+        preferredAppsGridColumn=nil;isNavigatingResults=false
+        setExpanded(true,animated:false)
+        rebuildDisplayItems()
+        makeFirstResponder(searchInput)
+    }
+
+    func setSyntheticAppGridWidthForKeyboardTesting(_ width:CGFloat) {
+        syntheticAppGridWidth=width
+        renderDisplayItems()
+        scrollSelectedResultIntoView()
+    }
+
+    func replaceSyntheticAppsForKeyboardTesting(_ apps:[InstalledAppEntry]) {
+        syntheticKeyboardApps=apps
+        rebuildDisplayItems()
+    }
+
+    var appGridInputForKeyboardTesting: NSTextField { searchInput }
+    var appGridIndexForKeyboardTesting: Int { selectedIndex }
+    var appGridColumnsForKeyboardTesting: Int { appsGridColumns }
+    var appGridExpandedForKeyboardTesting: Bool { isExpanded }
+    var visibleSelectedAppForKeyboardTesting: URL? {
+        guard displayItems.indices.contains(selectedIndex),case .app(let app)=displayItems[selectedIndex],
+              let rect=resultFrames[selectedIndex],
+              resultsDocumentView.visibleRect.contains(CGPoint(x:rect.midX,y:rect.midY)),
+              let tile=appTileViews[displayItems[selectedIndex].stableID],tile.isSelected,tile.frame==rect else { return nil }
+        return app.url
+    }
+
     // Synthetic test fixture seam: no NSMetadataQuery, app-index scan or action.
     func installSyntheticSearchResultsForBenchmark(_ files: [FileItem]) {
         stopQuery()
@@ -1271,8 +1325,17 @@ final class SpotlightSearchPanel: NSPanel,
     }
 
     var mountedSearchResultCountForBenchmark: Int { rowViews.count + appTileViews.count }
+    var presentationGenerationForBenchmark: Int { presentationGeneration }
+    var mountedSearchRowsForBenchmark: Set<ObjectIdentifier> { Set(rowViews.values.map(ObjectIdentifier.init)) }
     var selectedSearchResultIDForBenchmark: String? {
         displayItems.indices.contains(selectedIndex) ? displayItems[selectedIndex].stableID : nil
+    }
+    var visibleSelectedFileForBenchmark: URL? {
+        guard displayItems.indices.contains(selectedIndex), let rect = resultFrames[selectedIndex],
+              resultsDocumentView.visibleRect.contains(CGPoint(x: rect.midX, y: rect.midY)),
+              let row = rowViews[displayItems[selectedIndex].stableID],
+              row.index == selectedIndex, row.isSelected, row.frame == rect else { return nil }
+        return row.representedFileURL
     }
     #endif
 
@@ -1337,6 +1400,7 @@ final class SpotlightSearchPanel: NSPanel,
 
         // Always start in sleek collapsed Spotlight capsule state
         currentMode = .all
+        preferredAppsGridColumn=nil
         isNavigatingResults = false
         searchInput.stringValue = ""
         fileResults = []
@@ -1912,8 +1976,6 @@ final class SpotlightSearchPanel: NSPanel,
     private func setExpanded(_ expanded: Bool, animated: Bool) {
         let wasExpanded = isExpanded
         isExpanded = expanded
-        presentationGeneration &+= 1
-        let generation = presentationGeneration
 
         let targetWinW = expanded ? Self.expandedWindowWidth : Self.collapsedWindowWidth
         let targetWinH = expanded ? Self.expandedWindowHeight : Self.collapsedWindowHeight
@@ -1927,7 +1989,17 @@ final class SpotlightSearchPanel: NSPanel,
         updateLeadingAndPlaceholder()
         updateModeDependentControls()
 
-        guard wasExpanded != expanded || !animated else { return }
+        // Repeated result deliveries must not interrupt the current morph or
+        // query the Space's visible frame again when the capsule already fits.
+        if wasExpanded == expanded {
+            if animated { return }
+            if expanded, programmaticFrameUpdateDepth == 0,
+               frame.width == targetWinW, frame.height == targetWinH,
+               mainGlassWidthConstraint.constant == targetGlassW, mainGlassHeightConstraint.constant == targetGlassH,
+               !expandedContainer.isHidden, expandedContainer.alphaValue == 1 { return }
+        }
+        presentationGeneration &+= 1
+        let generation = presentationGeneration
 
         // Keep top edge and horizontal center anchored smoothly so the search capsule never jumps
         let currentFrame = frame
@@ -2016,6 +2088,7 @@ final class SpotlightSearchPanel: NSPanel,
 
     private func enterMode(_ mode: CommandPaletteMode) {
         currentMode = mode
+        preferredAppsGridColumn=nil
         stopQuery()
         fileResults = []
         cachedFileCandidates = [:]
@@ -2034,6 +2107,7 @@ final class SpotlightSearchPanel: NSPanel,
     private func returnToCollapsedBar() {
         stopQuery()
         currentMode = .all
+        preferredAppsGridColumn=nil
         isNavigatingResults = false
         FilePreviewController.shared.closeEntryPreviewIfOwned(by: self)
         searchInput.stringValue = ""
@@ -2230,9 +2304,12 @@ final class SpotlightSearchPanel: NSPanel,
         stopQuery()
         fileResults = []
         cachedFileCandidates = [:]
-        displayItems = []
-        selectedIndex = -1
+        if currentMode != .apps {
+            displayItems = []
+            selectedIndex = -1
+        }
         selectionLost = false
+        preferredAppsGridColumn=nil
         contextMenuIdentity = nil
         scrollView.contentView.scroll(to: .zero)
 
@@ -2244,6 +2321,7 @@ final class SpotlightSearchPanel: NSPanel,
         }
 
         rebuildDisplayItems()
+        if currentMode == .apps { scrollSelectedResultIntoView() }
         debounceTimer?.invalidate()
         debounceTimer = Timer.scheduledTimer(withTimeInterval: 0.16, repeats: false) { [weak self] _ in
             Task { @MainActor in
@@ -2252,7 +2330,87 @@ final class SpotlightSearchPanel: NSPanel,
         }
     }
 
+    private enum ResultDirection { case left,right,up,down }
+
+    private var hasMarkedSearchText: Bool {
+        (searchInput.currentEditor() as? NSTextView)?.hasMarkedText()==true ||
+            (firstResponder as? NSTextView)?.hasMarkedText()==true
+    }
+
+    private func moveResultSelection(_ direction:ResultDirection)->Bool {
+        guard isExpanded else { return false }
+        let horizontal = direction == .left || direction == .right
+        if horizontal {
+            // A non-empty query retains normal caret editing until the person
+            // explicitly enters results with Up/Down or clicks a tile.
+            guard currentMode == .apps, searchInput.stringValue.isEmpty || isNavigatingResults else { return false }
+        }
+        guard !displayItems.isEmpty else { return !horizontal }
+        isNavigatingResults=true
+        guard displayItems.indices.contains(selectedIndex) else {
+            selectItem(at:0,scrollIntoView:true)
+            return true
+        }
+        let current=selectedIndex
+        let last=displayItems.count-1
+        if currentMode != .apps || horizontal {
+            let delta=(direction == .left || direction == .up) ? -1 : 1
+            selectItem(at:max(0,min(last,current+delta)),scrollIntoView:true)
+            return true
+        }
+        let cols=max(1,appsGridColumns)
+        let row=current/cols
+        let nextRow=row+(direction == .up ? -1 : 1)
+        guard nextRow >= 0, nextRow <= last/cols else { return true }
+        // When the last row is ragged, remember the intended column so
+        // Up from its last cell returns to the familiar original column.
+        let preferred=preferredAppsGridColumn ?? current%cols
+        preferredAppsGridColumn=preferred
+        selectItem(at:min(last,nextRow*cols+preferred),scrollIntoView:true,preserveGridColumn:true)
+        return true
+    }
+
+    private func resultDirection(for event:NSEvent)->ResultDirection? {
+        switch event.keyCode {
+        case 123:return .left
+        case 124:return .right
+        case 125:return .down
+        case 126:return .up
+        default:return nil
+        }
+    }
+
+    private func keyboardModifiers(_ event:NSEvent)->NSEvent.ModifierFlags {
+        event.modifierFlags.intersection([.shift,.option,.command,.control])
+    }
+
+    /// NSWindow gets physical arrow events before the single-line field
+    /// editor consumes them. Do not rely only on text binding selectors.
+    private func handlePhysicalResultKey(_ event:NSEvent)->Bool {
+        guard isExpanded,!hasMarkedSearchText,!forwardingTextEditingKey else { return false }
+        let modifiers=keyboardModifiers(event)
+        if let direction=resultDirection(for:event),modifiers.isEmpty {
+            return moveResultSelection(direction)
+        }
+        if currentMode == .apps,(event.keyCode == 36 || event.keyCode == 76),
+           modifiers.isEmpty || modifiers == .command {
+            guard displayItems.indices.contains(selectedIndex) else { return false }
+            if !event.isARepeat {
+                activateItem(at:selectedIndex,revealApp:modifiers == .command)
+            }
+            return true
+        }
+        return false
+    }
+
+    override func performKeyEquivalent(with event:NSEvent)->Bool {
+        if currentMode == .apps,keyboardModifiers(event) == .command,
+           event.keyCode == 36 || event.keyCode == 76,handlePhysicalResultKey(event) { return true }
+        return super.performKeyEquivalent(with:event)
+    }
+
     func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        guard !textView.hasMarkedText(),!forwardingTextEditingKey else { return false }
         if commandSelector == #selector(NSResponder.insertNewline(_:)) {
             if isExpanded, !displayItems.isEmpty {
                 guard displayItems.indices.contains(selectedIndex) else { return true }
@@ -2285,38 +2443,10 @@ final class SpotlightSearchPanel: NSPanel,
             }
             return true
         }
-        if commandSelector == #selector(NSResponder.moveDown(_:)) {
-            guard isExpanded, !displayItems.isEmpty else { return true }
-            isNavigatingResults = true
-            let step = (currentMode == .apps) ? Self.appsGridColumns : 1
-            let next = selectedIndex < 0 ? 0 : min(displayItems.count - 1, selectedIndex + step)
-            selectItem(at: next, scrollIntoView: true)
-            return true
-        }
-        if commandSelector == #selector(NSResponder.moveUp(_:)) {
-            guard isExpanded, !displayItems.isEmpty else { return true }
-            isNavigatingResults = true
-            let step = (currentMode == .apps) ? Self.appsGridColumns : 1
-            let prev = selectedIndex < 0 ? 0 : max(0, selectedIndex - step)
-            selectItem(at: prev, scrollIntoView: true)
-            return true
-        }
-        if currentMode == .apps, isExpanded, searchInput.stringValue.isEmpty {
-            if commandSelector == #selector(NSResponder.moveRight(_:)) {
-                guard !displayItems.isEmpty else { return true }
-                isNavigatingResults = true
-                let next = selectedIndex < 0 ? 0 : min(displayItems.count - 1, selectedIndex + 1)
-                selectItem(at: next, scrollIntoView: true)
-                return true
-            }
-            if commandSelector == #selector(NSResponder.moveLeft(_:)) {
-                guard !displayItems.isEmpty else { return true }
-                isNavigatingResults = true
-                let prev = selectedIndex < 0 ? 0 : max(0, selectedIndex - 1)
-                selectItem(at: prev, scrollIntoView: true)
-                return true
-            }
-        }
+        if commandSelector == #selector(NSResponder.moveDown(_:)) { return moveResultSelection(.down) }
+        if commandSelector == #selector(NSResponder.moveUp(_:)) { return moveResultSelection(.up) }
+        if commandSelector == #selector(NSResponder.moveRight(_:)) { return moveResultSelection(.right) }
+        if commandSelector == #selector(NSResponder.moveLeft(_:)) { return moveResultSelection(.left) }
         return false
     }
 
@@ -2328,6 +2458,16 @@ final class SpotlightSearchPanel: NSPanel,
             }
         }
         if event.type == .keyDown, isExpanded {
+            if hasMarkedSearchText || (resultDirection(for:event) != nil && !keyboardModifiers(event).isEmpty) {
+                // A forwarded key can re-enter the NSTextField delegate with
+                // a text selector after editing state changed. Keep ownership
+                // with the editor for the whole event dispatch.
+                forwardingTextEditingKey=true
+                defer { forwardingTextEditingKey=false }
+                super.sendEvent(event)
+                return
+            }
+            if handlePhysicalResultKey(event) { return }
             let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
             let isPreviewShortcut = (mods.contains(.command) && event.charactersIgnoringModifiers?.lowercased() == "y")
                 || (event.keyCode == 49 && mods.contains(.shift))
@@ -2375,6 +2515,8 @@ final class SpotlightSearchPanel: NSPanel,
     }
 
     override func keyDown(with event: NSEvent) {
+        if hasMarkedSearchText || forwardingTextEditingKey { super.keyDown(with:event); return }
+        if handlePhysicalResultKey(event) { return }
         if event.keyCode == 53 { // Esc
             cancelOperation(nil)
             return
@@ -2419,10 +2561,12 @@ final class SpotlightSearchPanel: NSPanel,
             visibleLimit = pageSize
             fileResults = []
             cachedFileCandidates = [:]
-            displayItems = []
-            selectedIndex = -1
-            selectionLost = false
-            scrollView.contentView.scroll(to: .zero)
+            if currentMode != .apps {
+                displayItems = []
+                selectedIndex = -1
+                selectionLost = false
+                scrollView.contentView.scroll(to: .zero)
+            }
         }
         totalMatches = nil
         hasMoreResults = false
@@ -2436,6 +2580,9 @@ final class SpotlightSearchPanel: NSPanel,
         switch currentMode {
         case .apps:
             fileResults = []
+            #if DEBUG
+            if syntheticKeyboardApps != nil { rebuildDisplayItems();return }
+            #endif
             let generation = queryGeneration
             InstalledAppsIndex.shared.ensureLoaded { [weak self] in
                 guard let self, self.isVisible, self.queryGeneration == generation else { return }
@@ -2627,7 +2774,13 @@ final class SpotlightSearchPanel: NSPanel,
         switch currentMode {
         case .apps:
             // Show ALL installed applications when query is empty (limit: nil)
-            let apps = InstalledAppsIndex.shared.search(keyword, limit: nil)
+            #if DEBUG
+            let apps = syntheticKeyboardApps.map { list in
+                lower.isEmpty ? list : list.filter { $0.searchKey.lowercased().contains(lower) }
+            } ?? InstalledAppsIndex.shared.search(keyword,limit:nil)
+            #else
+            let apps = InstalledAppsIndex.shared.search(keyword,limit:nil)
+            #endif
             items = apps.map { .app($0) }
 
         case .windows:
@@ -2662,6 +2815,7 @@ final class SpotlightSearchPanel: NSPanel,
             }
         }
 
+        let previousIndex=selectedIndex
         let previousID = displayItems.indices.contains(selectedIndex) ? displayItems[selectedIndex].stableID : nil
         // Duplicate metadata results or app paths cannot create duplicate mounted IDs.
         var seen = Set<String>()
@@ -2675,6 +2829,12 @@ final class SpotlightSearchPanel: NSPanel,
             selectedIndex = selectionLost ? -1 : 0
         }
 
+        if currentMode == .apps {
+            // App-index filtering is synchronous, unlike paged file queries.
+            // If that app no longer matches, select the first actual result.
+            if selectedIndex < 0 && !displayItems.isEmpty { selectedIndex=0;selectionLost=false }
+            if selectedIndex != previousIndex { preferredAppsGridColumn=nil }
+        }
         if let emptyMessage {
             emptyLabel.stringValue = emptyMessage
         } else if items.isEmpty {
@@ -2687,6 +2847,9 @@ final class SpotlightSearchPanel: NSPanel,
         }
 
         renderDisplayItems()
+        if currentMode == .apps,previousID != nil,selectedIndex != previousIndex {
+            scrollSelectedResultIntoView()
+        }
         updateStatusText()
     }
 
@@ -2708,15 +2871,23 @@ final class SpotlightSearchPanel: NSPanel,
         renderVisibleResults()
     }
 
+    private var resultGeometryWidth: CGFloat {
+        #if DEBUG
+        if currentMode == .apps,let syntheticAppGridWidth { return max(1,syntheticAppGridWidth) }
+        #endif
+        return max(1,Self.expandedWindowWidth-8-previewWidthConstraint.constant-1)
+    }
+
     private func rebuildResultGeometry() {
         // The body is fixed at its expanded width even during the capsule animation.
         // Reserve preview width from the layout model instead of chasing animated frames.
-        let width = max(1, Self.expandedWindowWidth - 8 - previewWidthConstraint.constant - 1)
+        let width = resultGeometryWidth
         resultLayoutWidth = width
         resultLayout = []
         resultFrames = [:]
         if currentMode == .apps {
-            let cols = Self.appsGridColumns
+            let cols = Self.gridColumns(for:width)
+            if cols != appsGridColumns { preferredAppsGridColumn=nil;appsGridColumns=cols }
             let tileWidth = max(1, (width - 32 - CGFloat(cols - 1) * 6) / CGFloat(cols))
             for (idx, item) in displayItems.enumerated() {
                 let row = idx / cols, col = idx % cols
@@ -2761,12 +2932,18 @@ final class SpotlightSearchPanel: NSPanel,
             let mid = (lower + upper) / 2
             if resultLayout[mid].rect.maxY < visible.minY { lower = mid + 1 } else { upper = mid }
         }
-        var active = Set<String>()
-        var idx = lower
-        while idx < resultLayout.count && resultLayout[idx].rect.minY <= visible.maxY {
-            let element = resultLayout[idx]
-            idx += 1
-            active.insert(element.id)
+        var end = lower
+        while end < resultLayout.count && resultLayout[end].rect.minY <= visible.maxY { end += 1 }
+        let elements = resultLayout[lower..<end]
+        let active = Set(elements.map(\.id))
+        // A page jump can replace the entire viewport. Rebind outgoing rows in
+        // place, keeping their constraints, tracking areas and layer trees alive.
+        // Only this render's surplus is reused, so closing never retains a pool.
+        var reusable: [SpotlightResultRowView] = []
+        for id in Array(rowViews.keys) where !active.contains(id) || currentMode == .apps {
+            if let row = rowViews.removeValue(forKey: id) { reusable.append(row) }
+        }
+        for element in elements {
             if let header = element.header {
                 let v = headerViews[element.id] ?? {
                     let created = SpotlightSectionHeaderView(title: header)
@@ -2782,7 +2959,10 @@ final class SpotlightSearchPanel: NSPanel,
             if currentMode == .apps, case .app(let app) = item {
                 let tile = appTileViews[element.id] ?? {
                     let created = SpotlightAppTileView(index: index, app: app)
-                    created.onSelect = { [weak self] i in self?.selectItem(at: i, scrollIntoView: false) }
+                    created.onSelect = { [weak self] i in
+                        self?.isNavigatingResults=true
+                        self?.selectItem(at:i,scrollIntoView:false)
+                    }
                     created.onActivate = { [weak self] i in self?.activateItem(at: i, forceKill: false) }
                     created.onContextMenu = { [weak self] i, event, view in self?.showContextMenu(forIndex: i, event: event, in: view) }
                     resultsDocumentView.addSubview(created)
@@ -2794,6 +2974,11 @@ final class SpotlightSearchPanel: NSPanel,
                 tile.isSelected = index == selectedIndex
             } else {
                 let row = rowViews[element.id] ?? {
+                    if let slot = reusable.lastIndex(where: { $0.rowHeight == item.rowHeight }) {
+                        let recycled = reusable.remove(at: slot)
+                        rowViews[element.id] = recycled
+                        return recycled
+                    }
                     let created = SpotlightResultRowView(index: index, item: item)
                     created.onSelect = { [weak self] i in
                         self?.isNavigatingResults = true
@@ -2810,36 +2995,37 @@ final class SpotlightSearchPanel: NSPanel,
                 row.isSelected = index == selectedIndex
             }
         }
-        // Mutate keys from a copy so removal doesn't invalidate dictionary iteration.
-        for id in Array(rowViews.keys) where !active.contains(id) { rowViews.removeValue(forKey: id)?.removeFromSuperview() }
+        for row in reusable { row.removeFromSuperview() }
         for id in Array(appTileViews.keys) where !active.contains(id) { appTileViews.removeValue(forKey: id)?.removeFromSuperview() }
         for id in Array(headerViews.keys) where !active.contains(id) { headerViews.removeValue(forKey: id)?.removeFromSuperview() }
-        if currentMode == .apps {
-            for row in rowViews.values { row.removeFromSuperview() }
-            rowViews.removeAll()
-        } else {
+        if currentMode != .apps {
             for tile in appTileViews.values { tile.removeFromSuperview() }
             appTileViews.removeAll()
         }
     }
 
-    private func selectItem(at index: Int, scrollIntoView: Bool) {
+    private func scrollSelectedResultIntoView() {
+        guard let rect=resultFrames[selectedIndex] else { return }
+        resultsDocumentView.scrollToVisible(rect.insetBy(dx:0,dy:-16))
+        renderVisibleResults()
+    }
+
+    private func selectItem(at index: Int, scrollIntoView: Bool, preserveGridColumn: Bool = false) {
         guard displayItems.indices.contains(index) else { return }
         let previousID = displayItems.indices.contains(selectedIndex) ? displayItems[selectedIndex].stableID : nil
-        selectedIndex = index
-        selectionLost = false
-        let id = displayItems[index].stableID
-        if let previousID {
-            rowViews[previousID]?.isSelected = false
-            appTileViews[previousID]?.isSelected = false
+        selectedIndex=index;selectionLost=false
+        if currentMode == .apps && !preserveGridColumn { preferredAppsGridColumn=index%max(1,appsGridColumns) }
+        let id=displayItems[index].stableID
+        if previousID != id {
+            if let previousID {
+                rowViews[previousID]?.isSelected=false
+                appTileViews[previousID]?.isSelected=false
+            }
+            rowViews[id]?.isSelected=true
+            appTileViews[id]?.isSelected=true
         }
-        rowViews[id]?.isSelected = true
-        appTileViews[id]?.isSelected = true
-        if scrollIntoView, let rect = resultFrames[index] {
-            resultsDocumentView.scrollToVisible(rect.insetBy(dx: 0, dy: -16))
-            renderVisibleResults()
-        }
-        updatePreviewPane()
+        if scrollIntoView { scrollSelectedResultIntoView() }
+        if previousID != id { updatePreviewPane() }
     }
 
     private func updatePreviewPane() {
@@ -2855,7 +3041,7 @@ final class SpotlightSearchPanel: NSPanel,
             renderedPreviewItem = item
             previewPane.update(with: item)
         }
-        let width = max(1, Self.expandedWindowWidth - 8 - previewWidthConstraint.constant - 1)
+        let width = resultGeometryWidth
         if abs(width - resultLayoutWidth) > 0.5 {
             rebuildResultGeometry()
             renderVisibleResults()
@@ -2985,7 +3171,7 @@ final class SpotlightSearchPanel: NSPanel,
 
     // MARK: - Item Activation
 
-    private func activateItem(at index: Int, forceKill: Bool = false) {
+    private func activateItem(at index: Int, forceKill: Bool = false, revealApp: Bool? = nil) {
         guard index >= 0 && index < displayItems.count else { return }
         switch displayItems[index] {
         case .calculator(let calc):
@@ -2994,7 +3180,11 @@ final class SpotlightSearchPanel: NSPanel,
             flashStatus(L("已复制结果：\(calc.copyValue)", "Copied: \(calc.copyValue)"))
 
         case .app(let app):
-            if NSEvent.modifierFlags.contains(.command) {
+            let reveal = revealApp ?? NSEvent.modifierFlags.contains(.command)
+            #if DEBUG
+            if let syntheticAppActivation { syntheticAppActivation(app,reveal);return }
+            #endif
+            if reveal {
                 orderOut(nil)
                 onNavigateToURL?(app.url, false)
             } else {

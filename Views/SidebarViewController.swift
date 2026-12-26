@@ -79,6 +79,7 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
     private var hoverDropRow: Int?
     private var hoverDropStartedAt: Date?
     private var hoverDropArmed = false
+    private weak var hoverDropHighlightView: NSTableRowView?
     private var hoverDropTimer: Timer?
     private let scrollView = GlassScrollView()
     private let tableView = SidebarTableView()
@@ -203,7 +204,11 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
         column.resizingMask = .autoresizingMask
         tableView.addTableColumn(column)
         tableView.headerView = nil
-        tableView.style = .sourceList
+        // Modern AppKit can draw source-list selection independently of
+        // NSTableRowView.drawSelection. The sliding glass capsule owns the
+        // selection fill; keep the native sidebar split material unchanged.
+        tableView.style = .plain
+        tableView.selectionHighlightStyle = .none
         tableView.backgroundColor = .clear
         tableView.rowHeight = 28
         tableView.intercellSpacing = NSSize(width: 0, height: 1)
@@ -224,7 +229,12 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
         selectionCapsule = TableSelectionCapsuleController(
             tableView: tableView,
             cornerRadius: 8,
-            insets: NSEdgeInsets(top: 1.5, left: 6, bottom: 1.5, right: 6)
+            // Plain-style cells start flush with the table. SF Symbols'
+            // optical alignment margins can also extend beyond their 18pt
+            // nominal height. Wrap the 28pt cell, leaving its 1pt row gap
+            // and a narrow horizontal edge; cell contents have breathing room.
+            insets: NSEdgeInsets(top: 0, left: 1, bottom: 1, right: 1),
+            prefersUnadornedNativeGlass: true
         )
 
         let menu = NSMenu()
@@ -769,9 +779,10 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
     private func clearHoverDropState() {
         hoverDropTimer?.invalidate()
         hoverDropTimer = nil
-        if let oldRow = hoverDropRow, let rowView = tableView.rowView(atRow: oldRow, makeIfNecessary: false) {
-            rowView.layer?.backgroundColor = nil
-        }
+        // Clear the exact layer we painted, even if that row number now
+        // belongs to another view or has scrolled out of the reuse viewport.
+        hoverDropHighlightView?.layer?.backgroundColor = nil
+        hoverDropHighlightView = nil
         hoverDropRow = nil
         hoverDropStartedAt = nil
         hoverDropArmed = false
@@ -781,8 +792,9 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
     private func armHoverDropHighlight(for row: Int) {
         guard hoverDropRow == row else { return }
         hoverDropArmed = true
-        selectionCapsule?.setSuppressed(row == tableView.selectedRow)
         if let rowView = tableView.rowView(atRow: row, makeIfNecessary: false) {
+            hoverDropHighlightView = rowView
+            selectionCapsule?.setSuppressed(row == tableView.selectedRow)
             rowView.wantsLayer = true
             rowView.layer?.cornerRadius = 6
             rowView.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.28).cgColor
@@ -1019,7 +1031,11 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
     }
 
     func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
-        GlassSelectionRowView()
+        tableView.reusableRowView(GlassSelectionRowView())
+    }
+
+    func tableView(_ tableView: NSTableView, didRemove rowView: NSTableRowView, forRow row: Int) {
+        if hoverDropHighlightView === rowView { clearHoverDropState() }
     }
 
     func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool {
@@ -1028,6 +1044,9 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
     }
 
     func tableViewSelectionDidChange(_ notification: Notification) {
+        if hoverDropArmed {
+            selectionCapsule?.setSuppressed(hoverDropHighlightView != nil && hoverDropRow == tableView.selectedRow)
+        }
         selectionCapsule?.sync(toRow: tableView.selectedRow, animated: true)
     }
 
@@ -1204,7 +1223,7 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
             v.imageView = iv
             v.textField = tf
             NSLayoutConstraint.activate([
-                iv.leadingAnchor.constraint(equalTo: v.leadingAnchor, constant: 1),
+                iv.leadingAnchor.constraint(equalTo: v.leadingAnchor, constant: 6),
                 iv.centerYAnchor.constraint(equalTo: v.centerYAnchor),
                 iv.widthAnchor.constraint(equalToConstant: 19),
                 iv.heightAnchor.constraint(equalToConstant: 18),
@@ -1296,7 +1315,7 @@ private final class SidebarVolumeCellView: NSTableCellView {
         self.trailingGapConstraint = trailingGap
 
         NSLayoutConstraint.activate([
-            iv.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 1),
+            iv.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
             iv.centerYAnchor.constraint(equalTo: centerYAnchor),
             iv.widthAnchor.constraint(equalToConstant: 19),
             iv.heightAnchor.constraint(equalToConstant: 18),

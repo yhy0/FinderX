@@ -32,7 +32,7 @@ enum SpatialDockIconRaster {
 @MainActor
 private final class SpatialDockTile: NSButton {
     private let picture = CALayer()
-    private var currentPicture: CGImage?
+    private(set) var currentPicture: CGImage?
     let indicator = NSView()
     var invoked: (() -> Void)?
     private var lastBaseCenter: CGPoint?
@@ -100,11 +100,12 @@ private final class SpatialDockTile: NSButton {
         let baseChanged = lastBaseCenter != baseCenter
         if !baseChanged, let lastCenter, abs(lastCenter.x-center.x) < 0.3, abs(lastCenter.y-center.y) < 0.3,
            abs(lastScale-scale) < 0.008 { return }
-        let old = layer.presentation()?.transform ?? layer.transform
-        let oldDot = dotLayer.presentation()?.transform ?? dotLayer.transform
+        let animated = !immediate && !baseChanged && lastCenter != nil
+        let old = animated ? (layer.presentation()?.transform ?? layer.transform) : CATransform3DIdentity
+        let showDot = animated && indicatorState != .none
+        let oldDot = showDot ? (dotLayer.presentation()?.transform ?? dotLayer.transform) : CATransform3DIdentity
         layer.removeAnimation(forKey: "spatialDock.scope")
         dotLayer.removeAnimation(forKey: "spatialDock.scope")
-        let first = lastCenter == nil
         let shiftX = center.x - baseCenter.x
         lastCenter = center; lastBaseCenter = baseCenter; lastScale = scale
         // AppKit backing layers can be anchored at (0,0), unlike standalone
@@ -129,7 +130,7 @@ private final class SpatialDockTile: NSButton {
         }
         layer.transform = transform; dotLayer.transform = dotTransform
         CATransaction.commit()
-        if first || baseChanged || immediate || FinderMotion.shouldReduceMotion {
+        if !animated {
             layer.removeAnimation(forKey: "spatialDock.magnification")
             dotLayer.removeAnimation(forKey: "spatialDock.dot")
             return
@@ -143,24 +144,34 @@ private final class SpatialDockTile: NSButton {
             layer.add(animation, forKey: key)
         }
         retarget(layer, key: "spatialDock.magnification", from: old, to: transform)
-        if abs(oldDot.m41-dotTransform.m41) > 0.3 { retarget(dotLayer, key: "spatialDock.dot", from: oldDot, to: dotTransform) }
+        if showDot, abs(oldDot.m41-dotTransform.m41) > 0.3 { retarget(dotLayer, key: "spatialDock.dot", from: oldDot, to: dotTransform) }
     }
     var visibleFrame: CGRect { layer?.presentation()?.frame ?? layer?.frame ?? frame }
 
-    func animateScopeArrival(from oldFrame: CGRect?) {
+    func animateScopeArrival(from oldFrame: CGRect?, movement: SpatialDockDesktopMovement? = nil,
+                             gap: SpatialDockScopeMotion.Gap? = nil) {
         guard !FinderMotion.shouldReduceMotion, let layer, let dot = indicator.layer else { return }
         if let oldFrame {
             let next = layer.frame
             let dx = oldFrame.midX-next.midX, dy = oldFrame.midY-next.midY
-            guard abs(dx) > 0.5 || abs(dy) > 0.5 else { return }
+            guard abs(dx) > 0.5 || abs(dy) > 0.5 || abs(oldFrame.width - next.width) > 0.5 else { return }
             for (target, x, y) in [(layer, dx, dy), (dot, dx, CGFloat(0))] {
                 let end = target.transform
                 var start = end; start.m41 += x; start.m42 += y
+                if target === layer, next.width > 0, next.height > 0 {
+                    start.m11 *= oldFrame.width / next.width
+                    start.m22 *= oldFrame.height / next.height
+                    start.m41 += (target.anchorPoint.x - 0.5) * (oldFrame.width - next.width)
+                    start.m42 += (target.anchorPoint.y - 0.5) * (oldFrame.height - next.height)
+                }
                 let motion = CABasicAnimation(keyPath: "transform")
                 motion.fromValue = NSValue(caTransform3D: start); motion.toValue = NSValue(caTransform3D: end)
-                motion.duration = 0.18; motion.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                motion.duration = movement == nil ? SpatialDockPillMotion.duration : SpatialDockScopeMotion.duration
+                motion.timingFunction = SpatialDockPillMotion.timing
                 target.add(motion, forKey: "spatialDock.scope")
             }
+        } else if let movement, let gap {
+            SpatialDockScopeMotion.enter(layer, dot: dot, movement: movement, gap: gap)
         } else {
             for target in [layer, dot] {
                 let fade = CABasicAnimation(keyPath: "opacity")
@@ -171,17 +182,35 @@ private final class SpatialDockTile: NSButton {
         }
     }
 
-    func fadeScopeDeparture() {
+    func leaveScope() {
+        guard let layer, let dot = indicator.layer else { return }
+        invoked = nil
+        setAccessibilityElement(false)
+        SpatialDockScopeMotion.fadeOut(layer, dot: dot)
+    }
+
+    func returnToScope() {
+        setAccessibilityElement(true)
         CATransaction.begin(); CATransaction.setDisableActions(true)
         for target in [layer, indicator.layer].compactMap({ $0 }) {
             let from = target.presentation()?.opacity ?? target.opacity
-            target.opacity = 0
+            target.opacity = 1
+            target.removeAnimation(forKey: "spatialDock.scope")
             let fade = CABasicAnimation(keyPath: "opacity")
-            fade.fromValue = from; fade.toValue = 0
-            fade.duration = 0.13; fade.timingFunction = CAMediaTimingFunction(name: .easeIn)
+            fade.fromValue = from; fade.toValue = 1
+            fade.duration = SpatialDockScopeMotion.departure
+            fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
             target.add(fade, forKey: "spatialDock.scopeFade")
         }
         CATransaction.commit()
+    }
+
+    func shiftOrigin(by delta: CGPoint) {
+        guard delta != .zero else { return }
+        for view in [self as NSView, indicator] {
+            view.setFrameOrigin(view.frame.offsetBy(dx: delta.x, dy: delta.y).origin)
+        }
+        lastBaseCenter = nil
     }
 
     func releaseResources() {
@@ -205,16 +234,20 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
     private let glass = FloatingGlassPillView(cornerRadius: 20,systemDockMaterial:true)
     private let iconHost = NSView()
     private var tiles: [SpatialDockRailID: SpatialDockTile] = [:]
-    private var retiredTiles: [UUID: (SpatialDockTile, DispatchWorkItem)] = [:]
+    private var retiredTiles: [SpatialDockRailID: (SpatialDockTile, DispatchWorkItem)] = [:]
     private var items: [SpatialDockRailItem] = []
     private var shown: [SpatialDockRailItem] = []
     private var overflow: [SpatialDockRailItem] = []
     private var separators: [CALayer] = []
+    private var separatorIndices: [Int] = []
     private let insertionLine = CALayer()
     private var media: SpatialMediaTrack?
     private var mediaPill: SpatialDockMediaPill?
     private var activityPills:[SpatialDockActivityKind:SpatialDockActivityPill]=[:]
+    private var showsPinnedTrack = false
+    private var lastRailAvailableWidth: CGFloat?
     private var activities:[SpatialDockActivitySnapshot]=[]
+    private var slots: [SpatialDockRailSlot] = []
     private var expandedActivity:SpatialDockActivityKind?
     private var activityHoverKind:SpatialDockActivityKind?
     private var activityHoverWork:DispatchWorkItem?
@@ -222,6 +255,7 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
     private var glassHostWidth: CGFloat = 0
     private var glassTarget: CGRect = .zero
     private var pointerX: CGFloat?
+    private var compactPlayerOffset: CGFloat?
     private var down: (SpatialDockRailID, NSPoint)?
     private var draggedPin: SpatialDockPin?
     private var incomingURLs:[URL]=[]
@@ -231,6 +265,8 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
     private(set) var magnifying = false
     private var expandedForRetreat = false
     private var retreatWork: DispatchWorkItem?
+    private var collapseWork: DispatchWorkItem?
+    private var nextPointerMove: (() -> Void)?
     private var hoverName:SpatialDockHoverName?
     private var hoverNameWork:DispatchWorkItem?
     private var hoveredNameID:SpatialDockRailID?
@@ -273,35 +309,41 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     private func activityWidth(_ kind:SpatialDockActivityKind,expanded:Bool)->CGFloat {
-        kind == .music && media != nil
-            ? (expanded ? SpatialDockRailLayout.mediaLarge:SpatialDockRailLayout.mediaSmall)
+        kind == .music
+            ? (expanded ? SpatialDockRailLayout.mediaLarge :
+                (showsPinnedTrack ? SpatialDockRailLayout.mediaPinned : SpatialDockRailLayout.mediaSmall))
             : (expanded ? SpatialDockActivityPill.expandedWidth:SpatialDockActivityPill.compactWidth)
     }
-    private var slots:[SpatialDockRailSlot] {
+    private func updateSlots() {
         var result=shown.map{SpatialDockRailSlot(id:$0.id,section:$0.section)}
         let insert=result.firstIndex(where:{$0.section == .resources}) ?? result.count
         result.insert(contentsOf:activities.map{state in
             SpatialDockRailSlot(id:.slot(for:state.kind),section:.activity,width:activityWidth(state.kind,expanded:expandedActivity==state.kind))
         },at:insert)
-        return result
+        slots = result
+        separatorIndices = result.indices.dropFirst().filter { result[$0-1].section != result[$0].section }
     }
     private func frame(for kind:SpatialDockActivityKind)->CGRect? {
         kind == .music && mediaPill != nil ? mediaPill?.visibleFrame:activityPills[kind]?.visibleFrame
     }
     private func updateActivityViews() {
         let requested=Set(activities.map(\.kind))
-        if !requested.contains(.music) || media == nil {mediaPill?.releaseResources();mediaPill=nil}
-        for kind in Array(activityPills.keys) where !requested.contains(kind) || (kind == .music && media != nil) {
+        if !requested.contains(.music) {mediaPill?.releaseResources();mediaPill=nil}
+        for kind in Array(activityPills.keys) where !requested.contains(kind) {
             activityPills.removeValue(forKey:kind)?.releaseResources()
         }
         for state in activities {
-            if state.kind == .music,let media {
+            if state.kind == .music {
                 if mediaPill == nil {
                     let view=SpatialDockMediaPill(frame:.zero)
                     view.onCommand={[weak self] source,command in self?.mediaCommand?(source,command)}
                     iconHost.addSubview(view);mediaPill=view
                 }
-                mediaPill?.apply(media,expanded:expandedActivity == .music)
+                // Inactive music snapshots can describe a detected running
+                // source, not a known song. Keep controls disabled and open
+                // the detected source on click instead of inventing playback.
+                let idleSource = !state.active ? SpatialMediaSource.allCases.first { $0.title == state.title } : nil
+                mediaPill?.apply(media, expanded: expandedActivity == .music, pinned: showsPinnedTrack, idleSource: idleSource)
             } else {
                 let view:SpatialDockActivityPill
                 if let existing=activityPills[state.kind]{view=existing}
@@ -312,11 +354,30 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
     }
     private func setExpandedActivity(_ kind:SpatialDockActivityKind?) {
         guard expandedActivity != kind else{return}
-        expandedActivity=kind;updateActivityViews();magnificationChanged?()
+        expandedActivity=kind;updateSlots();updateActivityViews();magnificationChanged?()
+    }
+    var hasMediaControls: Bool { media != nil && mediaPill != nil }
+
+    /// No membership, layout or window changes for a play/pause or track event.
+    func updatePlayback(_ track: SpatialMediaTrack) {
+        guard let mediaPill, let index = activities.firstIndex(where: { $0.kind == .music }) else { return }
+        if down?.0 == .music, media?.source != track.source || media?.title != track.title || media?.artist != track.artist {
+            down = nil
+            mediaPill.cancelInteraction()
+        }
+        media = track
+        activities[index] = .playing(track)
+        mediaPill.apply(track, expanded: expandedActivity == .music, pinned: showsPinnedTrack)
     }
     var desiredHeight: CGFloat { magnifying || expandedForRetreat ? SpatialDockMagnification.expandedHeight : SpatialDockMagnification.baseHeight }
     func desiredWidth(availableWidth: CGFloat) -> CGFloat {
-        min(availableWidth, SpatialDockRailLayout.width(slots,expanded:magnifying || expandedForRetreat))
+        // The activity expansion fits inside the same slack as a magnified
+        // icon. Crossing between the two should not resize the window twice.
+        if let kind = expandedActivity {
+            let extra = activityWidth(kind, expanded: true) - activityWidth(kind, expanded: false)
+            return min(availableWidth, SpatialDockRailLayout.width(slots, expanded: true) - extra)
+        }
+        return min(availableWidth, SpatialDockRailLayout.width(slots,expanded:magnifying || expandedForRetreat))
     }
 
     /// Existing isolated icon fixture entry point intentionally retains its
@@ -328,17 +389,58 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
                    icon:{ $0.group.flatMap { icon($0.pid) } }, animatedMembership:animatedMembership)
     }
 
+    /// Activity metadata can change many times per second while the rail stays
+    /// put. Keep the existing hit targets, glass and membership animations.
+    /// Folder previews still go through the normal render, even for equal pins.
+    func updateActivityContentIfUnchanged(_ values: [SpatialDockRailItem], media: SpatialMediaTrack?,
+                                          availableWidth: CGFloat, requestedActivities: [SpatialDockActivitySnapshot]?,
+                                          musicPinned: Bool) -> Bool {
+        guard items == values, !values.contains(where: { $0.pin?.kind == .folder }) else { return false }
+        return updateExistingActivityContent(media: media, availableWidth: availableWidth,
+                                             requestedActivities: requestedActivities, musicPinned: musicPinned)
+    }
+
+    /// The producer sent only new activity metadata; the current rail model
+    /// and folder previews are owned by the independent window/folder refresh.
+    func updateExistingActivityContent(media: SpatialMediaTrack?, availableWidth: CGFloat,
+                                       requestedActivities: [SpatialDockActivitySnapshot]?, musicPinned: Bool) -> Bool {
+        guard lastRailAvailableWidth == availableWidth else { return false }
+        let limit = SpatialDockActivityPolicy.capacity(width: availableWidth)
+        guard showsPinnedTrack == (musicPinned && limit > 1) else { return false }
+        let source = requestedActivities ?? media.map { [.playing($0)] } ?? []
+        var seen = Set<SpatialDockActivityKind>()
+        let next = Array(source.filter { seen.insert($0.kind).inserted }.prefix(limit))
+        guard next.map(\.kind) == activities.map(\.kind) else { return false }
+        let nextMedia = next.contains(where: { $0.kind == .music }) ? media : nil
+        guard compactPlayerOffset == nil || nextMedia != nil else { return false }
+        if down?.0 == .music, self.media?.source != nextMedia?.source || self.media?.title != nextMedia?.title || self.media?.artist != nextMedia?.artist {
+            down = nil
+            mediaPill?.cancelInteraction()
+        }
+        activities = next
+        self.media = nextMedia
+        updateActivityViews()
+        return true
+    }
+
     @discardableResult
     func renderRail(_ values: [SpatialDockRailItem], media: SpatialMediaTrack?, availableWidth: CGFloat,
-                    activities requestedActivities:[SpatialDockActivitySnapshot]?=nil,icon: (SpatialDockRailItem)->CGImage?, animatedMembership: Bool = false) -> CGFloat {
+                    activities requestedActivities:[SpatialDockActivitySnapshot]?=nil, musicPinned: Bool = false,
+                    icon: (SpatialDockRailItem)->CGImage?, animatedMembership: Bool = false) -> CGFloat {
         items = values
+        lastRailAvailableWidth = availableWidth
         // Keep at most two activities and reserve one expansion; very narrow
         // panels retain app hit areas instead of clipping controls.
-        let widthLimit=availableWidth>=560 ? 2:availableWidth>=320 ? 1:0
+        let widthLimit = SpatialDockActivityPolicy.capacity(width: availableWidth)
+        showsPinnedTrack = musicPinned && widthLimit > 1
         let source=requestedActivities ?? media.map{[SpatialDockActivitySnapshot.playing($0)]} ?? []
         var seen=Set<SpatialDockActivityKind>()
         activities=Array(source.filter{seen.insert($0.kind).inserted}.prefix(widthLimit))
         self.media=activities.contains(where:{$0.kind == .music}) ? media:nil
+        if compactPlayerOffset != nil, self.media == nil {
+            compactPlayerOffset = nil
+            expandedForRetreat = false
+        }
         if let kind=expandedActivity,!activities.contains(where:{$0.kind==kind}) {expandedActivity=nil}
         if let kind=activityHoverKind,!activities.contains(where:{$0.kind==kind}) {
             activityHoverWork?.cancel();activityHoverWork=nil;activityHoverKind=nil
@@ -346,25 +448,40 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
         updateActivityViews()
         let compact=activities.reduce(CGFloat(0)){$0+activityWidth($1.kind,expanded:false)+SpatialDockMagnification.gap}
         let expansion=activities.map{activityWidth($0.kind,expanded:true)-activityWidth($0.kind,expanded:false)}.max() ?? 0
-        let reserved=compact+expansion+CGFloat(max(0,Set(values.map(\.section)).count-1)+(activities.isEmpty ? 0:1))*SpatialDockRailLayout.separator
-        let capacity = min(32,SpatialDockMagnification.tileCapacity(availableWidth:max(0,availableWidth-max(0,reserved))))
+        // Hovering an activity releases icon magnification. Both can share
+        // the same margin instead of evicting two extra apps to overflow.
+        let extra = max(0, expansion + SpatialDockMagnification.compactSlack - SpatialDockMagnification.expandedSlack)
+        let sections = Set(values.map(\.section)).count + (activities.isEmpty ? 0 : 1)
+        let reserved = compact + extra + CGFloat(max(0, sections - 1)) * SpatialDockRailLayout.separator
+        let capacity = min(32, SpatialDockMagnification.tileCapacity(availableWidth: max(0, availableWidth - reserved)))
         let bounded = SpatialDockRailPolicy.bounded(values,capacity:capacity)
         let ids = Set(bounded.shown.map(\.id))
-        if shown.map(\.id) != bounded.shown.map(\.id) { flushRetiredTiles() }
+        if !animatedMembership, shown.map(\.id) != bounded.shown.map(\.id) { flushRetiredTiles() }
         for id in Set(tiles.keys).subtracting(ids) {
             guard let tile = tiles.removeValue(forKey:id) else { continue }
             if animatedMembership && !FinderMotion.shouldReduceMotion {
-                tile.invoked = nil; tile.fadeScopeDeparture()
-                let token = UUID()
-                let work = DispatchWorkItem { [weak self] in self?.retiredTiles.removeValue(forKey:token)?.0.releaseResources() }
-                retiredTiles[token] = (tile,work)
-                DispatchQueue.main.asyncAfter(deadline:.now()+0.14,execute:work)
+                tile.leaveScope()
+                let work = DispatchWorkItem { [weak self, weak tile] in
+                    guard let self, let tile, self.retiredTiles[id]?.0 === tile else { return }
+                    self.retiredTiles.removeValue(forKey: id)
+                    tile.releaseResources()
+                }
+                retiredTiles[id] = (tile,work)
+                DispatchQueue.main.asyncAfter(deadline:.now()+SpatialDockScopeMotion.departure+0.02,execute:work)
             } else { tile.releaseResources() }
         }
         shown = bounded.shown; overflow = bounded.overflow
+        updateSlots()
         if let id=hoveredNameID,!shown.contains(where:{$0.id==id}) {hideHoverName()}
         for item in shown {
-            let label = item.group.map { "\(item.title) · \($0.windows.count) " + L("个窗口","windows") } ?? item.title
+            let label = item.group == nil ? item.displayTitle : "\(item.displayTitle) · \(item.entryCount) " +
+                (item.isFullscreen ? L("个空间", "Spaces") : L("个窗口", "windows"))
+            if let (tile, cleanup) = retiredTiles.removeValue(forKey: item.id) {
+                cleanup.cancel()
+                tile.returnToScope()
+                tile.invoked = { [weak self] in self?.invoke(item.id, menu: false) }
+                tiles[item.id] = tile
+            }
             if tiles[item.id] == nil {
                 let fallback = item.id == .overflow ? "ellipsis.circle.fill" : item.id == .trash ? "trash" : item.pin?.kind == .folder ? "folder.fill" : item.pin?.kind == .file ? "doc" : "app"
                 let tile = SpatialDockTile(image:icon(item) ?? NSImage(systemSymbolName:fallback,accessibilityDescription:nil).flatMap(SpatialDockIconRaster.image),title:label)
@@ -372,12 +489,23 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
                 tiles[item.id] = tile
                 iconHost.addSubview(tile.indicator); iconHost.addSubview(tile)
             }
-            if item.pin?.kind == .folder { tiles[item.id]?.updatePicture(icon(item)) }
+            if item.id == .trash || item.pin?.kind == .folder { tiles[item.id]?.updatePicture(icon(item)) }
             tiles[item.id]?.updateLabel(label)
             tiles[item.id]?.updateIndicator(item.indicator)
         }
         return max(1,desiredWidth(availableWidth:availableWidth))
     }
+
+    /// Artwork-only state change: preserve the actual button, its transform,
+    /// hit area, hover state, accessibility focus and neighboring glass.
+    func updateTrashPicture(_ picture: CGImage?) {
+        tiles[.trash]?.updatePicture(picture)
+    }
+
+    #if DEBUG
+    var trashTileIdentityForTesting: ObjectIdentifier? { tiles[.trash].map(ObjectIdentifier.init) }
+    var trashPictureForTesting: CGImage? { tiles[.trash]?.currentPicture }
+    #endif
 
     override func layout() {
         super.layout()
@@ -399,49 +527,97 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
     override func mouseEntered(with event:NSEvent) { move(event) }
     override func mouseMoved(with event:NSEvent) { move(event) }
     override func mouseExited(with event:NSEvent) {
+        if mediaPill?.isScrubbing == true { return }
         if let window {
             let point=convert(window.convertPoint(fromScreen:NSEvent.mouseLocation),from:nil)
             if bounds.contains(point), visibleGlassFrame.contains(point) || item(at:point) != nil { return }
         }
-        retract()
+        if collapseWork != nil {
+            nextPointerMove = { [weak self] in self?.retract() }
+        } else { retract() }
     }
 
     private func move(_ event:NSEvent) {
         guard let window else { return }
-        let screenPoint=window.convertPoint(toScreen:event.locationInWindow)
-        var point=convert(event.locationInWindow,from:nil)
+        let screenPoint = window.convertPoint(toScreen: event.locationInWindow)
+        if collapseWork != nil {
+            nextPointerMove = { [weak self] in self?.move(to: screenPoint) }
+        } else { move(to: screenPoint) }
+    }
+
+    private func move(to screenPoint: NSPoint) {
+        guard let window else { return }
+        var point = convert(window.convertPoint(fromScreen: screenPoint), from: nil)
         // Hit-test while the original presentation is still on screen. Widening
         // the panel for magnification changes its local coordinate origin.
         let hoveredBeforeLayout=item(at:point)
         defer { updateHoverName(for: hoveredBeforeLayout) }
         let candidate=activities.first{state in frame(for:state.kind)?.insetBy(dx:-5,dy:-5).contains(point)==true}?.kind
+        mediaPill?.hover(at: candidate == .music ? point : nil)
         if let candidate {
             // Intentional dwell; crossing an activity during an icon sweep
             // does not resize the window. At most one expanded at a time.
             if activityHoverKind != candidate {
                 activityHoverWork?.cancel();activityHoverWork=nil;activityHoverKind=candidate
             }
+            if candidate == .music, expandedActivity != .music, mediaPill?.overCompactControl(at: point) == true {
+                activityHoverWork?.cancel(); activityHoverWork = nil
+                if down == nil, magnifying || expandedActivity != nil || retreatWork != nil,
+                   let frame = mediaPill?.visibleFrame {
+                    // Keep the button under the pointer while the neighboring
+                    // icon or activity returns to its resting size.
+                    compactPlayerOffset = frame.midX - bounds.midX
+                    retreatWork?.cancel()
+                    retreatWork = nil
+                    magnifying = false
+                    pointerX = nil
+                    expandedForRetreat = true
+                    setExpandedActivity(nil)
+                    settle(immediate: false)
+                }
+                return
+            }
             if expandedActivity != candidate && activityHoverWork==nil {
                 let work=DispatchWorkItem{[weak self] in
-                    guard let self,self.activityHoverKind==candidate,self.activities.contains(where:{$0.kind==candidate}) else{return}
+                    guard let self,self.activityHoverKind==candidate else{return}
                     self.activityHoverWork=nil
-                    if self.magnifying || self.expandedForRetreat {self.retractIcons(immediate:true)}
+                    guard self.down == nil, self.activities.contains(where:{$0.kind==candidate}) else{return}
+                    self.retreatWork?.cancel()
+                    self.retreatWork = nil
+                    self.pointerX = nil
+                    self.compactPlayerOffset = nil
+                    self.magnifying = false
+                    self.expandedForRetreat = false
                     self.setExpandedActivity(candidate);self.settle(immediate:false)
                 }
                 activityHoverWork=work;DispatchQueue.main.asyncAfter(deadline:.now()+0.13,execute:work)
             }
             return
         }
+        compactPlayerOffset = nil
         activityHoverWork?.cancel();activityHoverWork=nil;activityHoverKind=nil
         if expandedActivity != nil {
+            // Give the collapse and the neighboring icon a single end
+            // geometry. Two consecutive settles would send the icons home
+            // in 85 ms while the wider activity is still shrinking.
+            if !FinderMotion.shouldReduceMotion, bounds.contains(point),
+               visibleGlassFrame.insetBy(dx: -3, dy: -2).contains(point) {
+                retreatWork?.cancel()
+                retreatWork = nil
+                expandedForRetreat = false
+                magnifying = true
+                pointerX = point.x
+            }
             setExpandedActivity(nil)
-            point=convert(window.convertPoint(fromScreen:screenPoint),from:nil)
+            if magnifying { finishCollapse() }
+            return
         }
         if FinderMotion.shouldReduceMotion {
             if magnifying { retractIcons(immediate:true) }
             return
         }
         if !magnifying && bounds.contains(point) && point.y<=SpatialDockMagnification.baseHeight {
+            guard visibleGlassFrame.insetBy(dx:-3,dy:-2).contains(point) || hoveredBeforeLayout != nil else { return }
             retreatWork?.cancel(); retreatWork=nil
             let alreadyExpanded=expandedForRetreat
             expandedForRetreat=false; magnifying=true; pointerX=nil
@@ -451,13 +627,33 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
         if !magnifying && expandedForRetreat && point.y>SpatialDockMagnification.baseHeight { retractIcons(immediate:true); return }
         guard magnifying else { return }
         if !bounds.contains(point) || (!visibleGlassFrame.insetBy(dx:-3,dy:-2).contains(point) && item(at:point)==nil) {
-            retractIcons(immediate:true); return
+            retractIcons(); return
         }
         if point.y>SpatialDockMagnification.baseHeight,let id=item(at:point),
            let placement=SpatialDockRailLayout.placements(slots,width:bounds.width,pointer:nil,reduced:true).first(where:{$0.id==id}) {
             pointerX=placement.baseCenter
         } else { pointerX=point.x }
         settle(immediate:false)
+    }
+
+    /// The first neighboring icon already animates towards the pointer.
+    /// Coalesce further motion until its neighbors clear the shrinking slot.
+    /// Clicks continue to use presentation frames throughout the animation.
+    private func finishCollapse() {
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            let move = self.nextPointerMove
+            self.cancelCollapse()
+            if self.down == nil { move?() }
+        }
+        collapseWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + SpatialDockPillMotion.duration, execute: work)
+    }
+
+    private func cancelCollapse() {
+        collapseWork?.cancel()
+        collapseWork = nil
+        nextPointerMove = nil
     }
 
     private func updateHoverName(for hovered:SpatialDockRailID?) {
@@ -467,15 +663,17 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
             DockHoverWindowListService.shared.endSpatialHover(owner:self)
             hideHoverName();return
         }
-        if entry.group == nil {DockHoverWindowListService.shared.endSpatialHover(owner:self)}
-        if let screen=window.screen,let displayID=SpatialDockController.displayID(screen),
+        if entry.group == nil || entry.isFullscreen {DockHoverWindowListService.shared.endSpatialHover(owner:self)}
+        // The ordinary hover chooser intentionally cannot see off-Space
+        // windows. A fullscreen tile gets its native name bubble instead.
+        if !entry.isFullscreen, let screen=window.screen,let displayID=SpatialDockController.displayID(screen),
            DockHoverWindowListService.shared.offerSpatialHover(owner:self,entry:entry,displayID:displayID,anchor:{[weak self] in
                guard let self,let tile=self.tiles[id],let window=self.window,window.isVisible,!window.ignoresMouseEvents else{return nil}
                return window.convertToScreen(self.convert(tile.visibleFrame,to:nil))
            },fallbackName:{[weak self] in self?.updateHoverName(for:id)}) {
             hideHoverName();return
         }
-        let title=entry.title
+        let title=entry.displayTitle
         if hoveredNameID != id {
             hoverNameWork?.cancel();hoverNameWork=nil
             hoverName?.hide()
@@ -506,13 +704,16 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
     var visibleHoverFrame:NSRect? {hoverName?.isVisible==true ? hoverName?.frame:nil}
 
     private func retract(immediate:Bool=false) {
+        cancelCollapse()
         DockHoverWindowListService.shared.endSpatialHover(owner:self)
+        mediaPill?.cancelInteraction()
         hideHoverName()
         activityHoverWork?.cancel();activityHoverWork=nil;activityHoverKind=nil
         if expandedActivity != nil {setExpandedActivity(nil)}
         retractIcons(immediate:immediate)
     }
     private func retractIcons(immediate:Bool=false) {
+        compactPlayerOffset = nil
         pointerX=nil; down=nil
         guard magnifying || expandedForRetreat else { settle(immediate:false); return }
         magnifying=false; retreatWork?.cancel()
@@ -531,8 +732,10 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
     }
 
     func settle(immediate:Bool) {
-        let model=slots
-        let placements=SpatialDockRailLayout.placements(model,width:bounds.width,pointer:magnifying ? pointerX : nil,reduced:FinderMotion.shouldReduceMotion)
+        let reduced = FinderMotion.shouldReduceMotion
+        let immediate = immediate || reduced
+        let placements = SpatialDockRailLayout.placements(slots, width: bounds.width, pointer: magnifying ? pointerX : nil,
+                                                          reduced: reduced, playerAnchor: compactPlayerOffset.map { bounds.midX + $0 })
         updateGlass(SpatialDockRailLayout.glassFrame(placements,width:bounds.width),immediate:immediate)
         for p in placements {
             if let kind=p.id.activityKind {
@@ -545,20 +748,30 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
                                   scale:scale,immediate:immediate)
             }
         }
-        let boundaries=zip(model,model.dropFirst()).enumerated().compactMap { i,pair -> CGFloat? in
-            guard pair.0.section != pair.1.section, placements.indices.contains(i+1) else { return nil }
-            return (placements[i].center+placements[i].width/2+placements[i+1].center-placements[i+1].width/2)/2
-        }
-        while separators.count>boundaries.count { separators.removeLast().removeFromSuperlayer() }
-        while separators.count<boundaries.count {
+        while separators.count>separatorIndices.count { separators.removeLast().removeFromSuperlayer() }
+        while separators.count<separatorIndices.count {
             let line=CALayer(); line.backgroundColor=NSColor.labelColor.withAlphaComponent(0.22).cgColor
             iconHost.layer?.insertSublayer(line,at:0); separators.append(line)
         }
         CATransaction.begin(); CATransaction.setDisableActions(true)
-        for (line,x) in zip(separators,boundaries) {
+        for (line,i) in zip(separators,separatorIndices) {
+            let left = placements[i-1], right = placements[i]
+            let x = (left.center + left.width/2 + right.center - right.width/2) / 2
             let inset:CGFloat=8
-            let next=CGRect(x:x,y:inset,width:0.75,height:SpatialDockMagnification.baseHeight-2*inset)
-            if line.frame != next { line.frame=next }
+            let next=CGRect(x:x-0.375,y:inset,width:0.75,height:SpatialDockMagnification.baseHeight-2*inset)
+            guard line.frame != next else { continue }
+            let old = !immediate && line.bounds.width > 0 ? line.presentation()?.position.x : nil
+            line.removeAnimation(forKey: "dock.morph.position.x")
+            line.removeAnimation(forKey: "dock.separatorMove")
+            line.frame = next
+            if let old, abs(old - x) > 0.3 {
+                let animation = CABasicAnimation(keyPath: "position.x")
+                animation.fromValue = old
+                animation.toValue = x
+                animation.duration = 0.085
+                animation.timingFunction = FinderMotion.Timing.easeOut
+                line.add(animation, forKey: "dock.separatorMove")
+            }
         }
         CATransaction.commit()
     }
@@ -568,6 +781,7 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
         let hostChanged=abs(glassHostWidth-bounds.width)>0.5
         if !hostChanged,abs(glassTarget.minX-target.minX)<0.65 && abs(glassTarget.width-target.width)<0.65 { return }
         let old=layer.presentation()?.transform ?? layer.transform
+        layer.removeAnimation(forKey: "dock.glassMorph")
         glassHostWidth=bounds.width; glassTarget=target
         let shift=target.minX+layer.anchorPoint.x*(target.width-glassHostWidth)
         let transform=CATransform3DScale(CATransform3DMakeTranslation(shift,0,0),target.width/glassHostWidth,1,1)
@@ -586,22 +800,56 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
         }
     }
 
+    var separatorPositions: [CGFloat] { separators.map { $0.presentation()?.position.x ?? $0.position.x } }
+    func animateRail(from oldGlass: CGRect, separators oldSeparators: [CGFloat], offset: CGFloat,
+                     movement: SpatialDockDesktopMovement? = nil) {
+        guard let layer = glass.layer, oldGlass.width > 1, glassHostWidth > 0, !FinderMotion.shouldReduceMotion else { return }
+        let shift = oldGlass.minX + offset + layer.anchorPoint.x * (oldGlass.width - glassHostWidth)
+        let start = CATransform3DScale(CATransform3DMakeTranslation(shift, 0, 0), oldGlass.width / glassHostWidth, 1, 1)
+        let motion = CABasicAnimation(keyPath: "transform")
+        motion.fromValue = NSValue(caTransform3D: start)
+        motion.toValue = NSValue(caTransform3D: layer.transform)
+        motion.duration = movement == nil ? SpatialDockPillMotion.duration : SpatialDockScopeMotion.duration
+        motion.timingFunction = SpatialDockPillMotion.timing
+        layer.add(motion, forKey: "dock.glassMorph")
+        if let movement { SpatialDockScopeMotion.reflect(on: layer, movement: movement) }
+        // Match from the trailing edge. A section of unpinned apps can enter
+        // or leave without replacing the separator next to the Trash.
+        for (line, oldX) in zip(separators.reversed(), oldSeparators.reversed()) {
+            SpatialDockPillMotion.animate(line, "position.x", from: oldX + offset, to: line.position.x, duration: motion.duration)
+        }
+    }
+
     private func item(at point:NSPoint)->SpatialDockRailID? {
         if let kind=activities.first(where:{frame(for:$0.kind)?.contains(point)==true})?.kind {return .slot(for:kind)}
-        return shown.map(\.id).filter { tiles[$0]?.visibleFrame.insetBy(dx:-3,dy:-3).contains(point)==true }
-            .min { a,b in abs((tiles[a]?.visibleFrame.midX ?? 0)-point.x)<abs((tiles[b]?.visibleFrame.midX ?? 0)-point.x) }
+        var best: SpatialDockRailID?
+        var distance = CGFloat.greatestFiniteMagnitude
+        for item in shown {
+            guard let rect = tiles[item.id]?.visibleFrame, rect.insetBy(dx: -3, dy: -3).contains(point) else { continue }
+            let delta = abs(rect.midX - point.x)
+            if delta < distance { distance = delta; best = item.id }
+        }
+        return best
     }
     override func mouseDown(with event:NSEvent) {
         DockHoverWindowListService.shared.endSpatialHover(owner:self,immediately:true)
         if event.modifierFlags.contains(.control) {rightMouseDown(with:event);return}
         hideHoverName()
         let point=convert(event.locationInWindow,from:nil)
-        if let id=item(at:point) { down=(id,point); settle(immediate:false) }
+        if let id=item(at:point) {
+            down=(id,point)
+            if id == .music {
+                activityHoverWork?.cancel(); activityHoverWork = nil
+                mediaPill?.beginPress(at: point)
+            } else { settle(immediate:false) }
+        }
     }
     override func mouseDragged(with event:NSEvent) {
         let point=convert(event.locationInWindow,from:nil)
+        if let mediaPill, mediaPill.isScrubbing { mediaPill.updateScrub(at: point); return }
         if let start=down,hypot(point.x-start.1.x,point.y-start.1.y)>7 {
             down=nil
+            if start.0 == .music { mediaPill?.cancelInteraction() }
             if let kind=start.0.activityKind,let rect=frame(for:kind),start.1.x-rect.minX<=34 {
                 beginActivityDrag(kind,event:event);return
             }
@@ -619,10 +867,13 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
         // before retargeting the presentation transforms.
         let released=item(at:point)
         down=nil; settle(immediate:false)
+        if selected?.0 == .music, let mediaPill, mediaPill.endPress(at: point) {
+            if !bounds.contains(point) { retract() }
+            return
+        }
         guard let selected,hypot(point.x-selected.1.x,point.y-selected.1.y)<=7,released==selected.0 else { return }
         if let kind=selected.0.activityKind {
-            if kind == .music,let mediaPill {if !mediaPill.click(at:point){activityOpen?(kind)}}
-            else {activityOpen?(kind)}
+            activityOpen?(kind)
         } else {invoke(selected.0,menu:false)}
     }
     override func rightMouseDown(with event:NSEvent) {
@@ -635,9 +886,22 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
         } else if visibleGlassFrame.contains(point) {activityMenu?(nil,NSPoint(x:point.x,y:SpatialDockMagnification.baseHeight))}
 
     }
+    /// Resolve the current presentation rect, not a click-time local point:
+    /// async menu payload discovery can outlive a rail resize or magnification.
+    func contextMenuAnchor(for id: SpatialDockRailID) -> NSPoint? {
+        let rect: CGRect?
+        if let kind = id.activityKind {
+            rect = frame(for: kind)
+        } else {
+            let tile = tiles[id] ?? (overflow.contains(where: { $0.id == id }) ? tiles[.overflow] : nil)
+            rect = tile?.visibleFrame
+        }
+        guard let rect else { return nil }
+        return NSPoint(x: rect.midX, y: max(SpatialDockMagnification.baseHeight, rect.maxY))
+    }
+
     private func invoke(_ id:SpatialDockRailID,menu:Bool) {
-        guard let tile=tiles[id] else { return }
-        let anchor=NSPoint(x:tile.visibleFrame.midX,y:max(SpatialDockMagnification.baseHeight,tile.visibleFrame.maxY))
+        guard tiles[id] != nil, let anchor = contextMenuAnchor(for: id) else { return }
         if id == .overflow { selectOverflow?(overflow,anchor) }
         else if let item=items.first(where:{$0.id==id}) { selectItem?(item,anchor,menu) }
     }
@@ -735,14 +999,51 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
 
     func membershipObjectID(for pid:pid_t)->ObjectIdentifier? { tiles[.process(pid)].map(ObjectIdentifier.init) }
     var membershipFrames: [SpatialDockRailID:CGRect] { Dictionary(uniqueKeysWithValues:shown.compactMap { i in tiles[i.id].map{(i.id,$0.visibleFrame)} }) }
-    func animateMembership(from oldFrames:[SpatialDockRailID:CGRect]) {
-        guard !FinderMotion.shouldReduceMotion else { return }
-        for item in shown { tiles[item.id]?.animateScopeArrival(from:oldFrames[item.id]) }
+    var transitionFrames: [SpatialDockRailID: CGRect] {
+        membershipFrames.merging(retiredTiles.mapValues { $0.0.visibleFrame }) { live, _ in live }
     }
-    func prepareForScopeChange() {
+    var retiringTileCount: Int { retiredTiles.count }
+    var hasScopeReflection: Bool {
+        glass.layer?.sublayers?.contains { $0.name == SpatialDockScopeMotion.sheenKey } == true
+    }
+    func animateMembership(from oldFrames:[SpatialDockRailID:CGRect], movement: SpatialDockDesktopMovement? = nil,
+                           originShift: CGPoint = .zero, previousGlass: CGRect = .zero,
+                           previousActivities: [SpatialDockActivityKind: CGRect] = [:]) {
+        guard !FinderMotion.shouldReduceMotion else { return }
+        guard let movement else {
+            for item in shown { tiles[item.id]?.animateScopeArrival(from: oldFrames[item.id]) }
+            return
+        }
+        for (tile, _) in retiredTiles.values { tile.shiftOrigin(by: originShift) }
+        let origin = previousGlass.offsetBy(dx: originShift.x, dy: originShift.y)
+        var anchors: [(CGRect, CGRect)] = []
+        for (id, tile) in tiles {
+            if let old = oldFrames[id], let next = tile.layer?.frame { anchors.append((old, next)) }
+        }
+        for (kind, old) in previousActivities {
+            let next = kind == .music ? mediaPill?.layer?.frame ?? activityPills[kind]?.layer?.frame : activityPills[kind]?.layer?.frame
+            if let next { anchors.append((old.offsetBy(dx: originShift.x, dy: originShift.y), next)) }
+        }
+        for (id, pair) in retiredTiles {
+            guard let old = oldFrames[id], let layer = pair.0.layer, let dot = pair.0.indicator.layer else { continue }
+            let projection = SpatialDockScopeMotion.Gap.project(old.midX, from: origin, to: glassTarget, anchors: anchors)
+            let gap = SpatialDockScopeMotion.Gap(offset: projection.offset + old.midX - layer.frame.midX, scale: projection.scale)
+            SpatialDockScopeMotion.collapse(layer, dot: dot, movement: movement, gap: gap)
+        }
+        let reversed = anchors.map { ($0.1, $0.0) }
+        for (id, tile) in tiles {
+            let gap = oldFrames[id] == nil ? tile.layer.map {
+                SpatialDockScopeMotion.Gap.project($0.frame.midX, from: glassTarget, to: origin, anchors: reversed)
+            } : nil
+            tile.animateScopeArrival(from: oldFrames[id], movement: movement, gap: gap)
+        }
+    }
+    func prepareForScopeChange(animated: Bool = false) {
         DockHoverWindowListService.shared.endSpatialHover(owner:self,immediately:true)
         down=nil; retreatWork?.cancel(); retreatWork=nil
-        retract(immediate:true); flushRetiredTiles(); resetDrop()
+        retract(immediate: !animated)
+        if !animated { flushRetiredTiles() }
+        resetDrop()
     }
     private func flushRetiredTiles() {
         for (tile,work) in retiredTiles.values { work.cancel(); tile.releaseResources() }
@@ -750,18 +1051,19 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
     }
     func releaseResources() {
         DockHoverWindowListService.shared.endSpatialHover(owner:self,immediately:true)
+        cancelCollapse()
         hideHoverName();hoverName?.close();hoverName=nil
         retreatWork?.cancel(); retreatWork=nil
         activityHoverWork?.cancel();activityHoverWork=nil;activityHoverKind=nil
-        pointerX=nil; down=nil; magnifying=false; expandedForRetreat=false
+        pointerX=nil; compactPlayerOffset=nil; down=nil; magnifying=false; expandedForRetreat=false
         magnificationChanged=nil; selectItem=nil; selectOverflow=nil; pinDrop=nil; mediaCommand=nil;activityOpen=nil;activityMenu=nil;activityMove=nil;shelfDrop=nil
         if let tracking { removeTrackingArea(tracking); self.tracking=nil }
         unregisterDraggedTypes(); flushRetiredTiles(); resetDrop()
         for tile in tiles.values { tile.releaseResources() }
-        tiles.removeAll(); items.removeAll(); shown.removeAll(); overflow.removeAll()
+        tiles.removeAll(); items.removeAll(); shown.removeAll(); overflow.removeAll(); slots.removeAll(); lastRailAvailableWidth = nil
         mediaPill?.releaseResources();mediaPill=nil;media=nil
         for pill in activityPills.values {pill.releaseResources()};activityPills.removeAll();activities=[];expandedActivity=nil
-        separators.forEach{$0.removeFromSuperlayer()}; separators.removeAll()
+        separators.forEach{$0.removeFromSuperlayer()}; separators.removeAll(); separatorIndices.removeAll()
         glass.layer?.removeAllAnimations(); glass.removeFromSuperview(); iconHost.removeFromSuperview()
     }
     var activityFrame:CGRect? {frame(for:.music) ?? activities.first.flatMap{frame(for:$0.kind)}}
@@ -769,11 +1071,12 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
     var visibleActivityKinds:Set<SpatialDockActivityKind>{Set(activities.map(\.kind))}
     var visibleActivityOrder:[SpatialDockActivityKind]{activities.map(\.kind)}
     var activityDesiredWidth:CGFloat {activities.reduce(0){$0+activityWidth($1.kind,expanded:expandedActivity==$1.kind)}}
-    func animateActivityMorph(from old:[SpatialDockActivityKind:CGRect]){
-        mediaPill?.animateMorph(from:old[.music])
-        for (kind,pill) in activityPills {pill.animateMorph(from:old[kind])}
+    func animateActivityMorph(from old:[SpatialDockActivityKind:CGRect], duration: CFTimeInterval = SpatialDockPillMotion.duration){
+        mediaPill?.animateMorph(from:old[.music], duration: duration)
+        for (kind,pill) in activityPills {pill.animateMorph(from:old[kind], duration: duration)}
     }
     var isActivityExpanded:Bool {expandedActivity != nil}
+    var expandedActivityKind: SpatialDockActivityKind? { expandedActivity }
     var railItemIDs: [SpatialDockRailID] { shown.map(\.id) }
     var visibleTileCount:Int { shown.count }
     var presentationIconFrames:[CGRect] { shown.compactMap { tiles[$0.id]?.visibleFrame } }
@@ -818,6 +1121,9 @@ final class SpatialDockPanel {
     private var lastFrame: CGRect = .zero
     private var lastActivityWidth: CGFloat = 0
     private var lastActivityOrder:[SpatialDockActivityKind]=[]
+    private var lastExpandedActivity: SpatialDockActivityKind?
+    private var shrinkWork: DispatchWorkItem?
+    private var retiringSize = CGSize.zero
     private var screen: NSScreen?
     private var nativeDockSuppressed = false
     private var nativeDockMotionActive = false
@@ -848,25 +1154,69 @@ final class SpatialDockPanel {
         bar.magnificationChanged = { [weak self] in self?.updateFrame() }
     }
 
-    private func updateFrame(animateNativeShift: Bool = false) {
+    private var lastRenderAvailableFrame: CGRect?
+
+    /// The last authoritative rail render resolved the Space's usable frame.
+    /// A content-only activity refresh must not synchronously ask WindowServer
+    /// again. Geometry changes still use renderRail/updateFrame.
+    var activityContentWidth: CGFloat? {
+        guard panel.isVisible, let frame = lastRenderAvailableFrame else { return nil }
+        return frame.width - Self.shadowPadding * 2
+    }
+
+    func refreshActivityContent(media: SpatialMediaTrack?, activities: [SpatialDockActivitySnapshot], musicPinned: Bool) -> Bool {
+        guard let width = activityContentWidth else { return false }
+        return bar.updateExistingActivityContent(media: media, availableWidth: width,
+                                                 requestedActivities: activities, musicPinned: musicPinned)
+    }
+
+    private func updateFrame(animateNativeShift: Bool = false, movingBetweenDesktops: Bool = false,
+                             availableFrame: CGRect? = nil) {
         guard let screen else { return }
-        let visible = nativeDockSuppressed ? screen.frame : screen.visibleFrame
+        let visible = availableFrame ?? (nativeDockSuppressed ? screen.frame : screen.visibleFrame)
         let pad=Self.shadowPadding
-        let width=bar.desiredWidth(availableWidth:visible.width-pad*2)
+        let mediaChanged = lastActivityWidth != bar.activityDesiredWidth ||
+            lastActivityOrder != bar.visibleActivityOrder || lastExpandedActivity != bar.expandedActivityKind
+        let desiredWidth = bar.desiredWidth(availableWidth: visible.width - pad * 2)
+        let animateRail = (mediaChanged || movingBetweenDesktops) && panel.isVisible && !FinderMotion.shouldReduceMotion
+        if mediaChanged || movingBetweenDesktops {
+            shrinkWork?.cancel()
+            shrinkWork = nil
+            retiringSize = .zero
+            if animateRail, bar.bounds.width > desiredWidth || bar.bounds.height > bar.desiredHeight {
+                // Keep the transparent backing store until the outer icons
+                // finish returning, or the smaller NSPanel cuts them off.
+                retiringSize = bar.bounds.size
+                let work = DispatchWorkItem { [weak self] in
+                    guard let self else { return }
+                    self.retiringSize = .zero
+                    self.shrinkWork = nil
+                    self.updateFrame()
+                }
+                shrinkWork = work
+                let duration = movingBetweenDesktops ? SpatialDockScopeMotion.duration : SpatialDockPillMotion.duration
+                DispatchQueue.main.asyncAfter(deadline: .now() + duration + 0.04, execute: work)
+            }
+        }
+        let width = min(visible.width - 2 * pad, max(desiredWidth, retiringSize.width))
+        let height = max(bar.desiredHeight, retiringSize.height)
         let bottom=nativeDockSuppressed ? screen.frame.minY+8 : max(visible.minY+8,screen.frame.minY+70)
         // Align the window and its fixed backing store to physical pixels,
         // while retaining continuous subpixel CoreAnimation icon transforms.
         let scale=max(1,screen.backingScaleFactor)
         func align(_ value:CGFloat)->CGFloat {(value*scale).rounded()/scale}
         let x=align(visible.midX-width/2-pad),y=align(bottom-pad)
-        let right=align(visible.midX+width/2+pad),top=align(bottom+bar.desiredHeight+pad)
+        let right=align(visible.midX+width/2+pad),top=align(bottom+height+pad)
         let frame=CGRect(x:x,y:y,width:right-x,height:top-y)
-        let mediaChanged = lastActivityWidth != bar.activityDesiredWidth || lastActivityOrder != bar.visibleActivityOrder
         let oldOrigin = panel.frame.origin
-        let oldFrames = mediaChanged ? bar.membershipFrames : [:]
-        let oldActivity = mediaChanged ? bar.activityFrames : [:]
+        let animateActivity = mediaChanged && !movingBetweenDesktops
+        let oldGlass = animateActivity ? bar.visibleGlassFrame : .zero
+        let oldSeparators = animateActivity ? bar.separatorPositions : []
+        let oldFrames = animateActivity ? bar.membershipFrames : [:]
+        let oldActivity = animateActivity ? bar.activityFrames : [:]
         lastActivityWidth = bar.activityDesiredWidth
         lastActivityOrder=bar.visibleActivityOrder
+        lastExpandedActivity = bar.expandedActivityKind
         if lastFrame != frame {
             lastFrame = frame
             if animateNativeShift, panel.isVisible, !FinderMotion.shouldReduceMotion {
@@ -888,17 +1238,18 @@ final class SpatialDockPanel {
             } else {
                 nativeDockMotionGeneration &+= 1
                 nativeDockMotionActive = false
-                panel.setFrame(frame, display: true)
+                panel.setFrame(frame, display: !movingBetweenDesktops)
                 syncInputPolicy()
             }
             bar.layoutSubtreeIfNeeded()
         }
-        if mediaChanged {
+        if animateActivity {
             // Only once per activity appearance/expansion, never per progress tick.
             bar.settle(immediate:true)
             let dx=oldOrigin.x-panel.frame.minX,dy=oldOrigin.y-panel.frame.minY
             bar.animateMembership(from:oldFrames.mapValues{$0.offsetBy(dx:dx,dy:dy)})
             bar.animateActivityMorph(from:oldActivity.mapValues{$0.offsetBy(dx:dx,dy:dy)})
+            if animateRail { bar.animateRail(from: oldGlass, separators: oldSeparators, offset: dx) }
         }
     }
 
@@ -909,21 +1260,58 @@ final class SpatialDockPanel {
     }
 
     func renderRail(_ items:[SpatialDockRailItem],media:SpatialMediaTrack?,on screen:NSScreen,
-                    activities:[SpatialDockActivitySnapshot]?=nil,icon:(SpatialDockRailItem)->CGImage?,animatedMembership:Bool=false) {
-        guard (!items.isEmpty || media != nil || activities?.isEmpty==false), screen.visibleFrame.width > 160 else { panel.orderOut(nil); return }
-        let oldOrigin=panel.frame.origin
-        let oldFrames=animatedMembership ? bar.membershipFrames : [:]
+                    availableFrame: CGRect? = nil,
+                    activities:[SpatialDockActivitySnapshot]?=nil, musicPinned: Bool = false,
+                    icon:(SpatialDockRailItem)->CGImage?,animatedMembership:Bool=false,
+                    desktopMovement: SpatialDockDesktopMovement? = nil) {
+        // visibleFrame synchronously consults WindowServer. Take one measurement
+        // for this render, so activity selection and placement see the same Space.
+        let visible = availableFrame ?? (nativeDockSuppressed ? screen.frame : screen.visibleFrame)
+        guard (!items.isEmpty || media != nil || activities?.isEmpty==false), visible.width > 160 else { panel.orderOut(nil); return }
+        let sameAvailableFrame = lastRenderAvailableFrame == visible
+        lastRenderAvailableFrame = visible
+        if sameAvailableFrame, panel.isVisible, !animatedMembership, desktopMovement == nil,
+           bar.updateActivityContentIfUnchanged(items, media: media, availableWidth: visible.width - Self.shadowPadding * 2,
+                                                requestedActivities: activities, musicPinned: musicPinned) {
+            self.screen = screen
+            return
+        }
+        let canAnimate = (animatedMembership || desktopMovement != nil) && panel.isVisible && !FinderMotion.shouldReduceMotion
+        let oldOrigin = panel.frame.origin
+        let oldIDs = canAnimate ? bar.railItemIDs : []
+        let oldFrames = canAnimate ? bar.transitionFrames : [:]
+        let oldGlass = canAnimate ? bar.visibleGlassFrame : .zero
+        let oldSeparators = canAnimate ? bar.separatorPositions : []
+        let oldActivities = canAnimate ? bar.activityFrames : [:]
+        let direction = desktopMovement ?? .neutral
+        if canAnimate { CATransaction.begin(); CATransaction.setDisableActions(true) }
+        defer { if canAnimate { CATransaction.commit() } }
         self.screen=screen
-        _=bar.renderRail(items,media:media,availableWidth:(nativeDockSuppressed ? screen.frame : screen.visibleFrame).width-Self.shadowPadding*2,activities:activities,icon:icon,animatedMembership:animatedMembership)
-        updateFrame(); bar.settle(immediate:false)
-        if animatedMembership,Set(oldFrames.keys) != Set(bar.membershipFrames.keys),!FinderMotion.shouldReduceMotion {
-            let dx=oldOrigin.x-panel.frame.minX,dy=oldOrigin.y-panel.frame.minY
-            bar.animateMembership(from:oldFrames.mapValues{$0.offsetBy(dx:dx,dy:dy)})
+        _=bar.renderRail(items, media:media, availableWidth:visible.width-Self.shadowPadding*2,
+                         activities:activities, musicPinned:musicPinned, icon:icon, animatedMembership:canAnimate)
+        let changed = canAnimate && oldIDs != bar.railItemIDs
+        let moving = changed || (canAnimate && desktopMovement != nil)
+        updateFrame(movingBetweenDesktops: moving, availableFrame: visible)
+        bar.settle(immediate: moving)
+        if moving {
+            // The panel grows once before motion, or shrinks once after it.
+            // Rebase the *presentation* frames to preserve screen coordinates,
+            // including when a second gesture interrupts the first.
+            let delta = CGPoint(x: oldOrigin.x - panel.frame.minX, y: oldOrigin.y - panel.frame.minY)
+            bar.animateMembership(from: oldFrames.mapValues { $0.offsetBy(dx: delta.x, dy: delta.y) },
+                                  movement: direction, originShift: delta,
+                                  previousGlass: oldGlass, previousActivities: oldActivities)
+            bar.animateActivityMorph(from: oldActivities.mapValues { $0.offsetBy(dx: delta.x, dy: delta.y) },
+                                     duration: SpatialDockScopeMotion.duration)
+            bar.animateRail(from: oldGlass, separators: oldSeparators, offset: delta.x, movement: direction)
+        }
+        if changed {
             membershipMotionWork?.cancel(); membershipMotionActive=true; syncInputPolicy()
             let work=DispatchWorkItem{[weak self] in
                 guard let self else {return}; self.membershipMotionActive=false; self.membershipMotionWork=nil; self.syncInputPolicy()
             }
-            membershipMotionWork=work; DispatchQueue.main.asyncAfter(deadline:.now()+0.18,execute:work)
+            membershipMotionWork=work
+            DispatchQueue.main.asyncAfter(deadline: .now() + SpatialDockScopeMotion.duration, execute: work)
         }
         if !panel.isVisible { panel.orderFrontRegardless() }
     }
@@ -933,6 +1321,7 @@ final class SpatialDockPanel {
     func setNativeDockSuppressed(_ suppressed: Bool) {
         guard nativeDockSuppressed != suppressed else { return }
         nativeDockSuppressed = suppressed
+        lastRenderAvailableFrame = nil
         bar.hideHoverName()
         if panel.isVisible { updateFrame(animateNativeShift: true) }
     }
@@ -941,12 +1330,13 @@ final class SpatialDockPanel {
         scopeInteractionRequested = enabled
         if !enabled {
             membershipMotionWork?.cancel(); membershipMotionWork = nil; membershipMotionActive = false
-            bar.prepareForScopeChange()
+            bar.prepareForScopeChange(animated: panel.isVisible && !FinderMotion.shouldReduceMotion)
         }
         syncInputPolicy()
     }
     func hide() {DockHoverWindowListService.shared.endSpatialHover(owner:bar,immediately:true);bar.hideHoverName();panel.orderOut(nil)}
     func close() {
+        shrinkWork?.cancel(); shrinkWork = nil
         nativeDockMotionGeneration &+= 1; nativeDockMotionActive = false
         membershipMotionWork?.cancel(); membershipMotionWork = nil; membershipMotionActive = false
         scopeInteractionRequested = false

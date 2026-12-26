@@ -143,9 +143,9 @@ final class SpatialDockPinsStore {
     }
 }
 
-enum SpatialDockRailSection: Int, Hashable, Sendable { case pinnedApps, windows, activity, resources }
+enum SpatialDockRailSection: Int, Hashable, Sendable { case pinnedApps, windows, fullscreenWindows, activity, resources }
 enum SpatialDockRailID: Hashable, Sendable {
-    case pin(String), process(pid_t), trash, overflow, music, activity(SpatialDockActivityKind)
+    case pin(String), process(pid_t), fullscreen(pid_t), trash, overflow, music, activity(SpatialDockActivityKind)
     var activityKind:SpatialDockActivityKind? {
         switch self {case .music:return .music;case .activity(let kind):return kind;default:return nil}
     }
@@ -164,12 +164,36 @@ struct SpatialDockRailItem: Equatable, Sendable {
     static func dynamic(_ group: SpatialDockAppGroup, name: String) -> Self {
         Self(id: .process(group.pid), section: .windows, title: name, group: group)
     }
+    var isFullscreen: Bool { section == .fullscreenWindows }
+    var displayTitle: String { isFullscreen ? title + L(" · 全屏", " · Full Screen") : title }
+    // WindowServer may publish both a fullscreen window and its composition
+    // container. The rail counts Spaces, not internal window candidates.
+    var entryCount: Int {
+        guard let group else { return 0 }
+        return isFullscreen ? Set(group.windows.compactMap(\.scopeSpaceID)).count : group.windows.count
+    }
     var indicator: SpatialDockIndicator {
+        if isFullscreen { return .elsewhere }
         if let group { return !group.windows.isEmpty && group.windows.allSatisfy(\.minimized) ? .minimized : .local }
         return runningElsewhere ? .elsewhere : .none
     }
 }
 enum SpatialDockIndicator: Equatable { case none, local, minimized, elsewhere }
+
+/// The enhancement must never hold up ordinary app use. Only a current,
+/// unsuccessful primary click may use the native app-opening path. A
+/// completed move or new window must not be reopened a second time, and
+/// superseded clicks must never switch the desktop unexpectedly.
+enum SpatialDockNativeFallbackPolicy {
+    static func shouldOpen(for result: SpatialDockPinnedHereResult, current: Bool) -> Bool {
+        guard current else { return false }
+        switch result {
+        case .unavailable, .moveUnavailable, .notCreatedHere, .fullscreenOnly: return true
+        case .focused, .movedHere, .createdHere, .contextChanged: return false
+        }
+    }
+}
+
 
 struct SpatialDockAppDescriptor: Equatable, Sendable {
     let pid: pid_t
@@ -183,10 +207,16 @@ enum SpatialDockRailPolicy {
     /// with local windows is one tile; different Space membership is still
     /// enforced by the window group attached to the tile.
     static func compose(pins: [SpatialDockPin], groups: [SpatialDockAppGroup],
-                        applications: [SpatialDockAppDescriptor], includeTrash: Bool = true, hideNativeFinder: Bool = false) -> [SpatialDockRailItem] {
+                        applications: [SpatialDockAppDescriptor], fullscreenGroups: [SpatialDockAppGroup] = [],
+                        includeTrash: Bool = true, hideNativeFinder: Bool = false) -> [SpatialDockRailItem] {
         let pins = hideNativeFinder ? pins.filter { !$0.isNativeFinder } : pins
         let nativePIDs = Set(applications.filter { $0.bundleID == "com.apple.finder" || $0.path == "/System/Library/CoreServices/Finder.app" }.map(\.pid))
-        let groups = hideNativeFinder ? groups.filter { !nativePIDs.contains($0.pid) } : groups
+        let fullscreenGroups = fullscreenGroups.filter { !$0.windows.isEmpty && (!hideNativeFinder || !nativePIDs.contains($0.pid)) }
+        let fullscreenPIDs = Set(fullscreenGroups.map(\.pid))
+        // The single ordinary desktop fallback can supply a windowless app.
+        // A verified fullscreen-only app instead belongs to its distinct rail.
+        let groups = groups.filter { (!hideNativeFinder || !nativePIDs.contains($0.pid)) &&
+                                     (!fullscreenPIDs.contains($0.pid) || !$0.windows.isEmpty) }
 
         let apps = Dictionary(uniqueKeysWithValues: applications.map { ($0.pid,$0) })
         var consumed: Set<pid_t> = []
@@ -210,6 +240,12 @@ enum SpatialDockRailPolicy {
             }
             result.append(item)
         }
+        // Global fullscreen windows remain independent of the fixed pin and
+        // of the same application's ordinary windows on this particular Space.
+        result += fullscreenGroups.map { group in
+            SpatialDockRailItem(id: .fullscreen(group.pid), section: .fullscreenWindows,
+                                title: apps[group.pid]?.title ?? L("应用", "Application"), group: group)
+        }
         result += pins.filter { $0.kind != .application }.map {
             SpatialDockRailItem(id: $0.id, section: .resources, title: $0.title, pin: $0)
         }
@@ -222,15 +258,17 @@ enum SpatialDockRailPolicy {
     static func bounded(_ items: [SpatialDockRailItem], capacity: Int) -> (shown: [SpatialDockRailItem], overflow: [SpatialDockRailItem]) {
         guard items.count > capacity else { return (items, []) }
         let limit = max(0, capacity-1)
+        let fullscreen = items.filter { $0.section == .fullscreenWindows }
         let prioritized = items.filter { $0.id == .trash } +
             items.filter { $0.section == .pinnedApps } +
             items.filter { $0.section == .resources && $0.id != .trash } +
-            items.filter { $0.section == .windows }
+            Array(fullscreen.prefix(1)) + items.filter { $0.section == .windows } + Array(fullscreen.dropFirst())
         let selected = Set(prioritized.prefix(limit).map(\.id))
         var shown = items.filter { selected.contains($0.id) }
         let overflow = items.filter { !selected.contains($0.id) }
         let insert = shown.firstIndex(where: { $0.section == .resources }) ?? shown.count
-        shown.insert(SpatialDockRailItem(id: .overflow, section: .windows, title: L("更多","More")), at: insert)
+        let moreSection: SpatialDockRailSection = shown.prefix(insert).last?.section == .fullscreenWindows ? .fullscreenWindows : .windows
+        shown.insert(SpatialDockRailItem(id: .overflow, section: moreSection, title: L("更多","More")), at: insert)
         return (shown, overflow)
     }
 }
@@ -244,7 +282,7 @@ struct SpatialDockRailSlot: Equatable {
 struct SpatialDockRailPlacement: Equatable {
     let id: SpatialDockRailID
     let baseCenter: CGFloat
-    let center: CGFloat
+    var center: CGFloat
     let width: CGFloat
     let scale: CGFloat
 }
@@ -252,10 +290,13 @@ struct SpatialDockRailPlacement: Equatable {
 enum SpatialDockRailLayout {
     static let separator: CGFloat = 10
     static let mediaSmall: CGFloat = 108
+    static let mediaPinned: CGFloat = 172
     static let mediaLarge: CGFloat = 230
 
     static func separators(_ slots: [SpatialDockRailSlot]) -> CGFloat {
-        CGFloat(zip(slots,slots.dropFirst()).filter { $0.section != $1.section }.count)*separator
+        var width: CGFloat = 0
+        for i in slots.indices.dropFirst() where slots[i-1].section != slots[i].section { width += separator }
+        return width
     }
     static func total(_ slots: [SpatialDockRailSlot]) -> CGFloat {
         slots.reduce(0) { $0 + $1.width + SpatialDockMagnification.gap } + separators(slots)
@@ -263,34 +304,50 @@ enum SpatialDockRailLayout {
     static func width(_ slots: [SpatialDockRailSlot], expanded: Bool) -> CGFloat {
         max(72, total(slots) + (expanded ? SpatialDockMagnification.expandedSlack : SpatialDockMagnification.compactSlack))
     }
-    static func placements(_ slots: [SpatialDockRailSlot], width: CGFloat, pointer: CGFloat?, reduced: Bool) -> [SpatialDockRailPlacement] {
+    static func placements(_ slots: [SpatialDockRailSlot], width: CGFloat, pointer: CGFloat?, reduced: Bool,
+                           playerAnchor: CGFloat? = nil) -> [SpatialDockRailPlacement] {
         guard !slots.isEmpty else { return [] }
         let baseTotal = total(slots)
-        var base = (width-baseTotal)/2
-        var centers: [CGFloat] = []
+        var base = (width - baseTotal) / 2
+        var extra: CGFloat = 0
+        var output: [SpatialDockRailPlacement] = []
+        output.reserveCapacity(slots.count)
         for (i, slot) in slots.enumerated() {
             if i>0 && slots[i-1].section != slot.section { base += separator }
             let stride = slot.width + SpatialDockMagnification.gap
-            centers.append(base + stride/2)
+            let center = base + stride / 2
+            var scale: CGFloat = 1
+            if slot.magnifies, let pointer, !reduced {
+                let distance = abs(center - pointer) / (SpatialDockMagnification.baseStride * 2.25)
+                if distance < 1 {
+                    scale += (SpatialDockMagnification.maxScale - 1) * (0.5 + 0.5 * cos(.pi * distance))
+                    extra += slot.width * (scale - 1)
+                }
+            }
+            output.append(.init(id: slot.id, baseCenter: center, center: center, width: slot.width, scale: scale))
             base += stride
         }
-        let scales = zip(slots,centers).map { slot,center -> CGFloat in
-            guard slot.magnifies, let pointer, !reduced else { return 1 }
-            let distance = min(1,abs(center-pointer)/(SpatialDockMagnification.baseStride*2.25))
-            return 1+(SpatialDockMagnification.maxScale-1)*(0.5+0.5*cos(.pi*distance))
+        // After sweeping from a magnified icon directly to a transport
+        // button, let the icons shrink around the player's presented center.
+        // Keep the normal outer padding even on a very narrow screen.
+        if let playerAnchor, pointer == nil, !reduced,
+           let player = output.first(where: { $0.id == .music }) {
+            let room = max(0, (width - baseTotal - SpatialDockMagnification.compactSlack) / 2)
+            let shift = max(-room, min(room, playerAnchor - player.baseCenter))
+            for i in output.indices { output[i].center += shift }
         }
-        let extra: CGFloat = zip(slots,scales).reduce(0) { $0 + $1.0.width*($1.1-1) }
-        let factor = extra>0 ? min(1,max(0,(width-baseTotal)/extra)) : 1
-        let limited = scales.map { 1+($0-1)*factor }
-        let expandedTotal = baseTotal + extra*factor
-        var left = (width-expandedTotal)/2
-        var output: [SpatialDockRailPlacement] = []
-        for (i, slot) in slots.enumerated() {
-            if i>0 && slots[i-1].section != slot.section { left += separator }
-            let actual = slot.width*limited[i]
-            let stride = actual + SpatialDockMagnification.gap
-            output.append(SpatialDockRailPlacement(id: slot.id, baseCenter: centers[i], center: left+stride/2, width: actual, scale: limited[i]))
-            left += stride
+        guard extra > 0 else { return output }
+        // Share the available width without allocating parallel center and
+        // scale arrays for every pointer event. Keep the whole rail centered.
+        let factor = min(1, max(0, (width - baseTotal) / extra))
+        var shift = -extra * factor / 2
+        for i in output.indices {
+            let item = output[i]
+            let scale = 1 + (item.scale - 1) * factor
+            let growth = item.width * (scale - 1)
+            output[i] = .init(id: item.id, baseCenter: item.baseCenter, center: item.baseCenter + shift + growth / 2,
+                              width: item.width + growth, scale: scale)
+            shift += growth
         }
         return output
     }

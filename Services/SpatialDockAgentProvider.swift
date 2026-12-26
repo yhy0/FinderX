@@ -98,7 +98,9 @@ final class SpatialDockAgentProvider {
             symbol: "sparkles",
             progress: nil,
             active: false,
-            urgency: false
+            urgency: false,
+            shortLabel: L("\(products.count) 个应用", "\(products.count) AI apps"),
+            compactDetail: L("任务未知","Tasks ?")
         )])
     }
 

@@ -9,6 +9,21 @@ import XCTest
 final class ProductCompositePerformanceTests: XCTestCase {
     @MainActor
     func testCompositeDockPetStatusDirectoryAndRecovery() throws {
+        try runComposite(includeWorkflows: false)
+    }
+
+    #if DEBUG
+    @MainActor
+    func testConcurrentScansSearchClipboardPresenceAndDesktopMotion() throws {
+        guard ProcessInfo.processInfo.environment["FINDERX_WORKFLOW_PERF"] == "1" else {
+            throw XCTSkip("Opt-in simultaneous app workflows")
+        }
+        try runComposite(includeWorkflows: true)
+    }
+    #endif
+
+    @MainActor
+    private func runComposite(includeWorkflows: Bool) throws {
         guard ProcessInfo.processInfo.environment["FINDERX_EXTENDED_PERF"] == "1",
               #available(macOS 14.0,*), !FinderMotion.shouldReduceMotion else { throw XCTSkip("Opt-in safe composite fixture") }
         _=NSApplication.shared
@@ -21,12 +36,16 @@ final class ProductCompositePerformanceTests: XCTestCase {
             try Data("composite fixture\n".utf8).write(to:directory.appendingPathComponent(String(format:"file-%04d.txt",i)))
         }
         let pane=FilePaneViewController(paneIndex:0,initialURL:directory)
-        let browser=NSPanel(contentRect:CGRect(x:frame.minX+16,y:frame.minY+105,width:min(950,frame.width-40),height:min(620,frame.height-125)),
+        let browserRect=CGRect(x:frame.minX+16,y:frame.minY+105,width:min(950,frame.width-40),height:min(620,frame.height-125))
+        let browser=NSPanel(contentRect:browserRect,
                             styleMask:[.titled,.nonactivatingPanel],backing:.buffered,defer:false,screen:screen)
         browser.title="Finder X · composite synthetic browser"
         browser.isReleasedWhenClosed=false
         browser.hidesOnDeactivate=false
         browser.contentViewController=pane
+        // Installing a controller adopts its view's initial fitting size, which
+        // may be zero before the first layout. Require actual on-screen rows.
+        browser.setContentSize(browserRect.size)
         browser.orderFrontRegardless()
         defer {pane.setUpdatesPaused(true);browser.orderOut(nil);browser.contentViewController=nil;browser.close()}
         pane.setBrowsingMode(.list,persist:false)
@@ -48,6 +67,10 @@ final class ProductCompositePerformanceTests: XCTestCase {
         print(String(format:"COMPOSITE_DIRECTORY rows=%d postSetupPopulateWait=%.2fms",outline.numberOfRows,(CACurrentMediaTime()-loadStart)*1000))
         let clip=try XCTUnwrap(outline.enclosingScrollView?.contentView)
         let scroll=try XCTUnwrap(outline.enclosingScrollView)
+        let visibleRows=outline.rows(in:outline.visibleRect).length
+        XCTAssertGreaterThan(visibleRows, 4)
+        XCTAssertGreaterThan(clip.bounds.height, 100)
+        print("COMPOSITE_VIEW width=\(Int(clip.bounds.width)) height=\(Int(clip.bounds.height)) visibleRows=\(visibleRows)")
 
         func auxiliary(_ view:NSView,_ title:String,_ origin:CGPoint)->NSPanel {
             let panel=NSPanel(contentRect:CGRect(origin:origin,size:view.frame.size),styleMask:[.titled,.nonactivatingPanel],
@@ -78,10 +101,37 @@ final class ProductCompositePerformanceTests: XCTestCase {
         let image=NSImage(systemSymbolName:"app.fill",accessibilityDescription:nil).flatMap(SpatialDockIconRaster.image)
         let track=try XCTUnwrap(SpatialMediaTrack.event(source:.music,title:"Fixture",artist:"Fixture",state:"playing",
                                                         durationMS:180000,positionMS:10000,now:ProcessInfo.processInfo.systemUptime))
+        #if DEBUG
+        let workflows = includeWorkflows ? try ConcurrentWorkflowLoad(directory: directory, screen: screen) : nil
+        defer { workflows?.stop() }
+        #endif
+        let contentOnlyTicks = ProcessInfo.processInfo.environment["FINDERX_COMPOSITE_ACTIVITY_ONLY"] == "1"
+        var shortRail = false, desktopChanges = 0, contentOnlyCount = 0
+        var desktopMS: [Double] = [], dockMS: [Double] = [], scrollMS: [Double] = []
+        var interactionMS: [Double] = [], petMS: [Double] = [], statusMS: [Double] = []
         func renderDock(_ step:Int) {
+            let start = CACurrentMediaTime()
             let progress=Double(step%100)/100
             let transfer=SpatialDockActivitySnapshot(kind:.transfer,title:"Transfer",detail:"\(step%100)%",symbol:"arrow.left.arrow.right",progress:progress)
-            dock.renderRail(items,media:track,on:screen,activities:[.playing(track),transfer],icon:{_ in image})
+            let nextShort = includeWorkflows && (step / 16) % 2 == 1
+            let moved = shortRail != nextShort
+            if moved {
+                desktopChanges += 1
+                dock.setScopeInteractionEnabled(false)
+            }
+            shortRail = nextShort
+            let playback = includeWorkflows ? track.settingPlayback(step % 32 < 24, at: ProcessInfo.processInfo.systemUptime) : track
+            let activities: [SpatialDockActivitySnapshot] = [.playing(playback), transfer]
+            if contentOnlyTicks, !moved, dock.refreshActivityContent(media: playback, activities: activities, musicPinned: includeWorkflows) {
+                contentOnlyCount += 1
+            } else {
+                dock.renderRail(shortRail ? Array(items.prefix(6)) : items, media:playback, on:screen,
+                                activities:activities, musicPinned:includeWorkflows, icon:{_ in image},
+                                animatedMembership:moved, desktopMovement:moved ? (shortRail ? .next : .previous) : nil)
+            }
+            if moved { dock.setScopeInteractionEnabled(true) }
+            if moved { desktopMS.append((CACurrentMediaTime() - start) * 1000) }
+            else if step > 0 { dockMS.append((CACurrentMediaTime() - start) * 1000) }
         }
         renderDock(0)
         pet.step(0)
@@ -109,25 +159,43 @@ final class ProductCompositePerformanceTests: XCTestCase {
         }
         _ = try sample("baseline-mounted-idle",seconds:3){_ in}
         var writeFailed=false
+        var nextFootprint = 5.0
         _ = try sample("combined-scroll-activities-status-file-events",seconds:duration){ elapsed in
+            if elapsed >= nextFootprint, let sample = MotionLabResourceSample.read() {
+                print(String(format: "COMPOSITE_MEMORY %.1fs footprint %.2f MiB RSS %.2f MiB", elapsed, sample.footprintMiB, sample.rssMiB))
+                nextFootprint = elapsed + 15
+            }
+            #if DEBUG
+            if let workflows {
+                let start = CACurrentMediaTime()
+                workflows.tick(elapsed: elapsed, outline: outline)
+                interactionMS.append((CACurrentMediaTime() - start) * 1000)
+            }
+            #endif
             let petIndex=Int(elapsed*8)
             if oldPet != petIndex {
                 oldPet=petIndex
+                let start = CACurrentMediaTime()
                 pet.step(petIndex,theme:PixelPetTheme.zodiacCases[(petIndex/32)%12],state:.walking)
+                petMS.append((CACurrentMediaTime() - start) * 1000)
                 petTicks+=1;renderDock(petIndex);dockTicks+=1
             }
             let scrollIndex=Int(elapsed*60)
             if oldScroll != scrollIndex {
+                let start = CACurrentMediaTime()
                 oldScroll=scrollIndex
                 let maxY=max(0,outline.bounds.height-clip.bounds.height)
                 let y=maxY*(0.5+0.48*sin(elapsed*0.6))
                 clip.scroll(to:CGPoint(x:clip.bounds.minX,y:y))
                 scroll.reflectScrolledClipView(clip);scrollTicks+=1
+                scrollMS.append((CACurrentMediaTime() - start) * 1000)
             }
             let statusIndex=Int(elapsed*2)
             if oldStatus != statusIndex {
+                let start = CACurrentMediaTime()
                 oldStatus=statusIndex
                 status.sortTableMotionFixture(step:statusIndex);statusTicks+=1
+                statusMS.append((CACurrentMediaTime() - start) * 1000)
             }
             let fileIndex=Int(elapsed)
             if oldFile != fileIndex {
@@ -142,6 +210,27 @@ final class ProductCompositePerformanceTests: XCTestCase {
         XCTAssertGreaterThan(scrollTicks,1);XCTAssertGreaterThan(petTicks,1);XCTAssertGreaterThan(dockTicks,1)
         XCTAssertGreaterThan(statusTicks,1);XCTAssertGreaterThan(fileEvents,1)
         print("COMPOSITE actions pet=\(petTicks) dock=\(dockTicks) status=\(statusTicks) scroll=\(scrollTicks) realFileUpdates=\(fileEvents)")
+        if contentOnlyTicks {
+            XCTAssertGreaterThan(contentOnlyCount, 1)
+            print("COMPOSITE_CONTENT_ONLY updates=\(contentOnlyCount)")
+        }
+        // Synchronous call time only. Layout, compositing and asynchronous
+        // completions can still delay the next display callback.
+        for (name, values) in [("dock", dockMS), ("desktop", desktopMS), ("scroll", scrollMS),
+                               ("interaction", interactionMS), ("pet", petMS), ("status", statusMS)] where !values.isEmpty {
+            let sorted = values.sorted()
+            let p95 = sorted[Int(ceil(0.95 * Double(sorted.count))) - 1]
+            print(String(format: "COMPOSITE_MAIN %@ n=%d P95 %.3fms max %.3fms over16ms=%d",
+                         name, sorted.count, p95, sorted.last ?? 0, sorted.filter { $0 > 16 }.count))
+        }
+        #if DEBUG
+        if let workflows {
+            XCTAssertGreaterThan(desktopChanges, 1)
+            XCTAssertTrue(dock.bar.hasMediaControls)
+            workflows.finish(desktopChanges: desktopChanges)
+            workflows.stop()
+        }
+        #endif
         pet.stop();pet.releaseContext();petWindow.orderOut(nil)
         dock.hide();status.stopMonitoring();statusWindow.orderOut(nil)
         _ = try sample("recovery-browser-only",seconds:4){_ in}

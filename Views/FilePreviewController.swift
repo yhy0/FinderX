@@ -29,6 +29,14 @@ struct PreviewSelection: Equatable {
     }
 }
 
+/// A partly hidden or missing icon is not a usable Quick Look zoom target.
+enum QuickLookSourceAnchor {
+    static func visibleIconFrame(_ icon: NSRect, in viewport: NSRect) -> NSRect? {
+        guard icon.width > 0, icon.height > 0, viewport.contains(icon) else { return nil }
+        return icon
+    }
+}
+
 @MainActor
 final class FilePreviewController: NSObject, @preconcurrency QLPreviewPanelDataSource, @preconcurrency QLPreviewPanelDelegate {
     static let shared = FilePreviewController()
@@ -43,7 +51,7 @@ final class FilePreviewController: NSObject, @preconcurrency QLPreviewPanelDataS
     private var sourceLoadControl: FileOperationCancellation?
     private var onStepPreview: ((Int) -> [URL]?)?
     private var allowHorizontalStep = false
-    private var sourceFrameProvider: (() -> NSRect?)?
+    private var sourceFrameProvider: ((URL) -> NSRect?)?
     private var activeOnExtractAll: ((URL, String?) -> Void)?
     private var activeOnExtractSelected: ((URL, Set<String>, String?) -> Void)?
 
@@ -107,6 +115,7 @@ final class FilePreviewController: NSObject, @preconcurrency QLPreviewPanelDataS
         _ urls: [URL],
         relativeTo window: NSWindow?,
         sourceFrameProvider: (() -> NSRect?)? = nil,
+        sourceFrameForItem: ((URL) -> NSRect?)? = nil,
         onExtractAll: ((URL, String?) -> Void)? = nil,
         onExtractSelected: ((URL, Set<String>, String?) -> Void)? = nil,
         onStepPreview: ((Int) -> [URL]?)? = nil,
@@ -134,7 +143,8 @@ final class FilePreviewController: NSObject, @preconcurrency QLPreviewPanelDataS
             if nativeVisible { native?.orderOut(nil) }
             if archiveVisible && !fromArchivePanel { ArchivePreviewPanel.shared.orderOut(nil) }
             self.onStepPreview = nil
-            self.sourceFrameProvider = nil
+            // Quick Look may ask for its destination during dismissal. Keep the
+            // weak pane provider until the next preview or source teardown.
             self.activeOnExtractAll = nil
             self.activeOnExtractSelected = nil
             return
@@ -142,7 +152,7 @@ final class FilePreviewController: NSObject, @preconcurrency QLPreviewPanelDataS
 
         self.onStepPreview = onStepPreview
         self.allowHorizontalStep = allowHorizontalStep
-        self.sourceFrameProvider = sourceFrameProvider
+        self.sourceFrameProvider = sourceFrameForItem ?? sourceFrameProvider.map { provider in { _ in provider() } }
         self.activeOnExtractAll = onExtractAll
         self.activeOnExtractSelected = onExtractSelected
         presentSelection(next, relativeTo: window)
@@ -319,7 +329,8 @@ final class FilePreviewController: NSObject, @preconcurrency QLPreviewPanelDataS
     }
 
     func previewPanel(_ panel: QLPreviewPanel!, sourceFrameOnScreenFor item: QLPreviewItem!) -> NSRect {
-        sourceFrameProvider?() ?? .zero
+        guard let url = item?.previewItemURL else { return .zero }
+        return sourceFrameProvider?(url.standardizedFileURL) ?? .zero
     }
 
     func previewPanel(_ panel: QLPreviewPanel!, handle event: NSEvent!) -> Bool {

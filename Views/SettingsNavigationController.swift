@@ -725,7 +725,7 @@ final class SettingsNavigationController: NSSplitViewController, NSTableViewData
 
     func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
         guard tableView === sidebarTable else { return nil }
-        return GlassSelectionRowView()
+        return tableView.reusableRowView(GlassSelectionRowView())
     }
 
     func tableViewSelectionDidChange(_ notification: Notification) {

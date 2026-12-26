@@ -440,9 +440,15 @@ final class ClipboardDatabase: @unchecked Sendable {
             bindings.append(sourceAppName)
         }
         if let search = search?.trimmingCharacters(in: .whitespacesAndNewlines), !search.isEmpty {
-            let pattern = "%\(search)%"
-            clauses.append("(c.preview_text LIKE ? COLLATE NOCASE OR c.inline_text LIKE ? COLLATE NOCASE OR c.ocr_text LIKE ? COLLATE NOCASE OR e.source_app_name LIKE ? COLLATE NOCASE OR e.custom_title LIKE ? COLLATE NOCASE)")
-            bindings.append(contentsOf: [pattern, pattern, pattern, pattern, pattern])
+            // Search is literal substring matching, including pasted code,
+            // filenames with underscores and numbers such as "80%".
+            let literal = search.replacingOccurrences(of: "!", with: "!!")
+                .replacingOccurrences(of: "%", with: "!%")
+                .replacingOccurrences(of: "_", with: "!_")
+            let fields = ["c.preview_text", "c.inline_text", "c.ocr_text", "e.source_app_name", "e.custom_title"]
+            let comparisons = fields.map { "\($0) LIKE ? ESCAPE '!' COLLATE NOCASE" }
+            clauses.append("(" + comparisons.joined(separator: " OR ") + ")")
+            bindings.append(contentsOf: repeatElement("%\(literal)%", count: fields.count))
         }
 
         let whereClause = clauses.isEmpty ? "" : "WHERE " + clauses.joined(separator: " AND ")

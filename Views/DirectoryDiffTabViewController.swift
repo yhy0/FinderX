@@ -1154,10 +1154,9 @@ final class DirectoryDiffTabViewController: NSViewController, NSTableViewDataSou
     }
 
     func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
-        let rv = SplitDiffRowView()
-        if filteredEntries.indices.contains(row) {
-            rv.status = filteredEntries[row].status
-        }
+        let rv = tableView.reusableRowView(SplitDiffRowView())
+        rv.status = filteredEntries.indices.contains(row) ? filteredEntries[row].status : .same
+        rv.needsDisplay = true
         return rv
     }
 

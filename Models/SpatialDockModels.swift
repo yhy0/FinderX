@@ -34,7 +34,21 @@ struct SpatialDockSnapshot: Sendable {
     var supplementalApps: [CGDirectDisplayID:[pid_t]] = [:]
     var activeSpaceIDs: [CGDirectDisplayID:UInt64] = [:]
     var authoritativeSpace = false
+    var desktopOrder: [CGDirectDisplayID: [UInt64]] = [:]
+    var fullscreenGroups: [SpatialDockAppGroup] = []
+
+    /// Managed Space IDs are opaque. Use the order on this display, even if
+    /// Mission Control has reordered desktops since the previous snapshot.
+    func movement(on display: CGDirectDisplayID, from previous: Self?) -> SpatialDockDesktopMovement? {
+        guard let old = previous?.activeSpaceIDs[display], let new = activeSpaceIDs[display], old != new,
+              previous?.blockedDisplays.contains(display) == false, !blockedDisplays.contains(display) else { return nil }
+        guard let order = desktopOrder[display],
+              let from = order.firstIndex(of: old), let to = order.firstIndex(of: new) else { return .neutral }
+        return to > from ? .next : .previous
+    }
 }
+
+enum SpatialDockDesktopMovement: Sendable { case previous, next, neutral }
 
 /// A public Space change notification lacks the destination ID and may arrive
 /// during the system slide. Require matching fresh visible membership, not
@@ -47,6 +61,7 @@ struct SpatialDockSpaceTransition {
     }
     private struct Signature: Equatable {
         let members: Set<WindowKey>
+        let fullscreen: [SpatialDockAppGroup]
         let blocked: Set<CGDirectDisplayID>
         let apps: [CGDirectDisplayID:[pid_t]]
         let activeSpaceIDs: [CGDirectDisplayID:UInt64]
@@ -70,7 +85,7 @@ struct SpatialDockSpaceTransition {
             SpatialDockPolicy.owner(of: window, displays: displays).map {
                 WindowKey(id: window.id, pid: window.pid, display: $0)
             }
-        }), blocked: sample.blockedDisplays, apps: sample.supplementalApps, activeSpaceIDs: sample.activeSpaceIDs)
+        }), fullscreen: sample.fullscreenGroups, blocked: sample.blockedDisplays, apps: sample.supplementalApps, activeSpaceIDs: sample.activeSpaceIDs)
         if previous != signature {
             previous = signature; firstStableAt = now
             return false
@@ -103,6 +118,13 @@ struct SpatialDockAppGroup: Equatable, Sendable {
 }
 
 enum SpatialDockPolicy {
+    /// AppKit may return a placeholder outside Quartz's 32-bit range while
+    /// creating or tearing down a window. Truncation could select another window.
+    static func windowID(for number: Int) -> CGWindowID? {
+        guard number > 0 else { return nil }
+        return CGWindowID(exactly: number)
+    }
+
     static func area(_ rect: CGRect) -> CGFloat {
         rect.isNull || rect.isEmpty ? 0 : rect.width * rect.height
     }
@@ -188,6 +210,21 @@ enum SpatialDockPolicy {
         // partial-sized tiled window alone is never proof of full-screen.
         case .unavailable: return coversFullDisplay(bounds, display: display)
         }
+    }
+
+    /// Reject a reused/foreign window and avoid picking a random newly
+    /// created sibling. The caller only passes verified ordinary-Space IDs.
+    static func uniqueNewLocalWindow(prior: Set<CGWindowID>, assigned: Set<CGWindowID>) -> CGWindowID? {
+        let new = assigned.subtracting(prior)
+        return new.count == 1 ? new.first : nil
+    }
+
+    /// A cross-Space action is valid only for the same verified fullscreen
+    /// window, physical display and Space. Geometry is not an identity.
+    static func sameFullscreenTarget(_ requested: SpatialDockWindow, _ live: SpatialDockWindow) -> Bool {
+        requested.id == live.id && requested.pid == live.pid &&
+        requested.scopeDisplay != nil && requested.scopeDisplay == live.scopeDisplay &&
+        requested.scopeSpaceID != nil && requested.scopeSpaceID == live.scopeSpaceID && !live.minimized
     }
 
     /// Never infer the identity of an AX window from a non-unique geometry match.

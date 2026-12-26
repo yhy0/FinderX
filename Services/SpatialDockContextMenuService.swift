@@ -10,6 +10,42 @@ enum SpatialDockContextMenuPosition {
     static let defaultGap: CGFloat = 10
     static let defaultMargin: CGFloat = 8
 
+    /// NSMenu.size includes modifier-only alternates even though AppKit's
+    /// tracking window replaces their preceding item instead of showing them
+    /// together. Measure a fresh menu using the exact currently visible rows.
+    /// Hiding alternates on a copy is not sufficient: AppKit caches the size.
+    @MainActor
+    static func visibleMenuSize(_ menu: NSMenu, modifiers: NSEvent.ModifierFlags = NSEvent.modifierFlags) -> CGSize {
+        let measuringMenu = NSMenu(title: menu.title)
+        measuringMenu.autoenablesItems = false
+        measuringMenu.font = menu.font
+        var visible: [NSMenuItem] = []
+        var primaryIndex: Int?
+        for item in menu.items where !item.isHidden {
+            if item.isSeparatorItem {
+                primaryIndex = nil
+                if visible.last?.isSeparatorItem == false { visible.append(item) }
+            } else if item.isAlternate {
+                let mask = item.keyEquivalentModifierMask.intersection([.command, .option, .control, .shift])
+                if let index = primaryIndex, !mask.isEmpty, modifiers.contains(mask) {
+                    visible[index] = item
+                }
+            } else {
+                primaryIndex = visible.count
+                visible.append(item)
+            }
+        }
+        if visible.last?.isSeparatorItem == true { visible.removeLast() }
+        for item in visible {
+            guard !item.isSeparatorItem else { measuringMenu.addItem(.separator()); continue }
+            let row = item.copy() as! NSMenuItem
+            row.isAlternate = false
+            measuringMenu.addItem(row)
+        }
+        measuringMenu.update()
+        return measuringMenu.size
+    }
+
     /// Returns the screen-space top-left origin to pass to
     /// `NSMenu.popUp(positioning: nil, at: ..., in: nonFlippedView)`.
     static func popUpTopLeftInScreen(
@@ -146,6 +182,77 @@ enum SpatialDockQuickActions {
             return rule.priority
         }
         return nil
+    }
+
+    /// Automatic current-Space opens must be stricter than an explicitly
+    /// selected context menu action. An ellipsis may open a chooser instead.
+    static func isEligibleNewWindowAction(title: String, role: String?, enabled: Bool?, actionNames: [String]) -> Bool {
+        let key = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return priorityRules.first(where: { $0.priority == 0 })?.titles.contains(key) == true &&
+            role == kAXMenuItemRole && enabled == true && actionNames.contains(kAXPressAction)
+    }
+
+    /// Invoked only by the caller's background queue after it establishes
+    /// that the target has no eligible local window. Never activate before
+    /// pressing; the app and WindowServer ultimately choose window placement.
+    /// False includes uncertain AX results; callers must not activate as a
+    /// fallback or blindly repeat an operation that may have been delivered.
+    static func requestNewWindowWithoutActivating(pid: pid_t, expectedIdentity: SpatialDockProcessIdentity,
+                                                   shouldProceed: () -> Bool) -> Bool {
+        guard pid > 0, pid != getpid(), AXIsProcessTrusted(), shouldProceed(),
+              let running = NSRunningApplication(processIdentifier: pid), !running.isTerminated,
+              SpatialDockProcessIdentity.read(running) == expectedIdentity else { return false }
+        let deadline = ProcessInfo.processInfo.systemUptime + 0.65
+        func prepare(_ element: AXUIElement) -> Bool {
+            let remaining = deadline - ProcessInfo.processInfo.systemUptime
+            guard remaining > 0 else { return false }
+            return AXUIElementSetMessagingTimeout(element, Float(min(remaining, 0.06))) == .success
+        }
+        func copy(_ element: AXUIElement, _ attribute: String) -> CFTypeRef? {
+            guard prepare(element) else { return nil }
+            var value: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success else { return nil }
+            return value
+        }
+        func eligible(_ item: AXUIElement, title: String) -> Bool {
+            guard let role = copy(item, kAXRoleAttribute) as? String,
+                  let enabled = copy(item, kAXEnabledAttribute) as? NSNumber,
+                  prepare(item) else { return false }
+            var names: CFArray?
+            guard AXUIElementCopyActionNames(item, &names) == .success, let actions = names as? [String] else { return false }
+            return isEligibleNewWindowAction(title: title, role: role, enabled: enabled.boolValue, actionNames: actions)
+        }
+        let app = AXUIElementCreateApplication(pid)
+        guard let bar = copy(app, kAXMenuBarAttribute), CFGetTypeID(bar) == AXUIElementGetTypeID(),
+              let menus = copy(unsafeDowncast(bar, to: AXUIElement.self), kAXChildrenAttribute) as? [AXUIElement],
+              menus.count > 2, menus.count <= 32 else { return false }
+        // Inspect only direct items of the first few top-level app menus.
+        // Never traverse document/window contents or recurse through submenus.
+        for menuBarItem in menus.dropFirst(2).prefix(4) {
+            guard ProcessInfo.processInfo.systemUptime < deadline else { return false }
+            guard let submenus = copy(menuBarItem, kAXChildrenAttribute) as? [AXUIElement],
+                  let menu = submenus.first,
+                  copy(menu, kAXRoleAttribute) as? String == kAXMenuRole,
+                  let items = copy(menu, kAXChildrenAttribute) as? [AXUIElement] else { continue }
+            for item in items.prefix(28) {
+                guard ProcessInfo.processInfo.systemUptime < deadline else { return false }
+                guard let title = copy(item, kAXTitleAttribute) as? String,
+                      priority(for: title) == 0,
+                      eligible(item, title: title) else { continue }
+                // A menu item or app may be replaced while scanning. Validate
+                // the AX owner, process identity, timing and caller's current
+                // Space/generation gate immediately before sending AXPress.
+                var itemPID: pid_t = 0
+                guard AXUIElementGetPid(item, &itemPID) == .success, itemPID == pid,
+                      let latestTitle = copy(item, kAXTitleAttribute) as? String,
+                      normalizedTitle(latestTitle) == normalizedTitle(title),
+                      eligible(item, title: latestTitle),
+                      !running.isTerminated, SpatialDockProcessIdentity.read(running) == expectedIdentity,
+                      shouldProceed(), prepare(item) else { return false }
+                return AXUIElementPerformAction(item, kAXPressAction as CFString) == .success
+            }
+        }
+        return false
     }
 
     /// Discovers up to 3 high-signal standard actions (e.g. New Window, New Tab)
@@ -302,15 +409,11 @@ enum SpatialDockNativeActions {
         }
     }
 
-    static func trashHasItems() -> Bool {
-        let trashURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".Trash", isDirectory: true)
-        guard let items = try? FileManager.default.contentsOfDirectory(atPath: trashURL.path) else { return false }
-        return items.contains { $0 != ".DS_Store" }
-    }
-
     @MainActor
-    static func promptAndEmptyTrash() {
-        guard trashHasItems() else { NSSound.beep(); return }
+    static func promptAndEmptyTrash(knownNonempty: Bool) {
+        // Status is sampled off-main. Never read every Trash filename on a
+        // context-menu click; the confirmed destructive action below is unchanged.
+        guard knownNonempty else { NSSound.beep(); return }
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
         alert.alertStyle = .warning

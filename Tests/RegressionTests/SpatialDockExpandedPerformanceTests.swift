@@ -18,8 +18,8 @@ final class SpatialDockExpandedPerformanceTests: XCTestCase {
     @MainActor
     func testNativeCombinedHoverStackActivityAndScopePerformance() throws {
         guard ProcessInfo.processInfo.environment["FINDERX_EXTENDED_PERF"]=="1" else {throw XCTSkip("Opt-in native expanded Dock performance")}
-        guard #available(macOS 14.0,*),!FinderMotion.shouldReduceMotion,AXIsProcessTrusted() else {
-            throw XCTSkip("Requires native display link, motion and already-granted Accessibility")
+        guard #available(macOS 14.0,*),!FinderMotion.shouldReduceMotion else {
+            throw XCTSkip("Requires native display link and motion")
         }
         _=NSApplication.shared
         let screen=try XCTUnwrap(NSScreen.main ?? NSScreen.screens.first)
@@ -49,9 +49,11 @@ final class SpatialDockExpandedPerformanceTests: XCTestCase {
         fixture.title="Owned hover performance fixture";fixture.isReleasedWhenClosed=false
         fixture.orderFrontRegardless();defer{fixture.close()}
         RunLoop.main.run(until:Date().addingTimeInterval(0.12))
-        guard fixture.windowNumber>0 else{throw XCTSkip("Fixture was not assigned a native window ID")}
+        guard let windowID = SpatialDockPolicy.windowID(for: fixture.windowNumber) else {
+            throw XCTSkip("Fixture was not assigned a native window ID")
+        }
         let pid=getpid()
-        let own=SpatialDockWindow(id:CGWindowID(fixture.windowNumber),pid:pid,
+        let own=SpatialDockWindow(id:windowID,pid:pid,
                                   bounds:CGRect(x:CGDisplayBounds(displayID).midX-180,y:CGDisplayBounds(displayID).midY-100,width:360,height:200),
                                   scopeDisplay:displayID,scopeSpaceID:scope?.currentID)
         let ownGroup=SpatialDockAppGroup(pid:pid,windows:[own],scopeDisplay:displayID,scopeSpaceID:scope?.currentID)

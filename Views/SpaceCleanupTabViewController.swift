@@ -787,8 +787,10 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         let v = JunkCleanupView()
         v.isHidden = !isJunkCleanupTab
         v.onOpenInNewTab = { [weak self] dir, sel in self?.onOpenInWorkspace?(dir, sel) }
-        v.onCleanupCompleted = { [weak self] msg in
-            self?.spaceAnalysis.recordTrashFeedback(msg)
+        v.onCleanupCompleted = { [weak self] in
+            // Mark the space analysis stale without leaking cleanup diagnostics
+            // or its completion message into a different workspace section.
+            self?.spaceAnalysis.recordTrashFeedback(nil)
             self?.volumeCapacityRefresh.invalidate()
             self?.refreshUI()
         }
@@ -1371,7 +1373,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         // Banner text
         reasonBanner.isHidden = isSystemStatusTab
         if isJunkCleanupTab {
-            if let feedback = spaceAnalysis.lastTrashFeedback {
+            if let feedback = junkCleanupView?.lastCompletionFeedback {
                 reasonBanner.stringValue = feedback
                 reasonBanner.textColor = .controlAccentColor
             } else {

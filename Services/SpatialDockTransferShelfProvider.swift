@@ -97,26 +97,38 @@ final class SpatialDockTransferShelfProvider {
         var activities: [SpatialDockActivitySnapshot] = []
         if let transfer = state.transfer, transfer.activeCount > 0 {
             let summary: String
+            let shortLabel: String
             let percent: Double?
+            let compactDetail: String?
             if transfer.cancelling {
                 summary = L("正在取消…", "Cancelling…")
+                shortLabel = L("取消中", "Cancelling")
                 percent = nil
+                compactDetail = L("等待完成","Please wait")
             } else if transfer.waitingForConflict {
                 summary = L("等待处理冲突", "Resolve conflict")
+                shortLabel = L("处理冲突", "Conflict")
                 percent = nil
+                compactDetail = L("需要处理","Resolve")
             } else if let value = transfer.currentFilePercent {
                 let clamped = min(100, max(0, value))
                 // FileTransferProgress.totalBytes is per current regular
                 // file, not an aggregate across a directory or request.
                 // Label it explicitly rather than claiming total progress.
                 summary = L("当前文件 \(clamped)%", "Current file \(clamped)%")
+                shortLabel = L("当前文件", "This file")
                 percent = Double(clamped) / 100
+                compactDetail = nil // The shared pill shows the real percentage.
             } else if transfer.total > 0 {
                 summary = L("\(transfer.processed)/\(transfer.total) 项", "\(transfer.processed)/\(transfer.total) items")
+                shortLabel = "\(transfer.processed)/\(transfer.total)"
                 percent = nil
+                compactDetail = L("文件传输","Items")
             } else {
                 summary = L("正在传输", "Transferring")
+                shortLabel = L("传输中", "Transfer")
                 percent = nil
+                compactDetail = L("进行中","Working")
             }
             let detail = transfer.activeCount > 1
                 ? L("\(transfer.activeCount) 个任务", "\(transfer.activeCount) transfers") + " · " + summary
@@ -124,13 +136,15 @@ final class SpatialDockTransferShelfProvider {
             activities.append(SpatialDockActivitySnapshot(kind: .transfer,
                 title: L("文件传输", "File Transfers"), detail: detail,
                 symbol: "arrow.up.arrow.down.circle.fill", progress: percent,
-                active: true, urgency: transfer.waitingForConflict && !transfer.cancelling))
+                active: true, urgency: transfer.waitingForConflict && !transfer.cancelling,
+                shortLabel: shortLabel, compactDetail:compactDetail))
         }
         if state.shelfCount > 0 {
             activities.append(SpatialDockActivitySnapshot(kind: .shelf,
                 title: L("文件暂存架", "File Shelf"),
                 detail: L("\(state.shelfCount) 项", "\(state.shelfCount) items"),
-                symbol: "tray.full.fill", active: true))
+                symbol: "tray.full.fill", active: true,shortLabel:L("暂存架","File Shelf"),
+                compactDetail:L("\(state.shelfCount) 项","\(state.shelfCount) items")))
         }
         onChange?(activities)
     }

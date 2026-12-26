@@ -4,6 +4,23 @@ import XCTest
 @testable import FinderX
 
 final class SpatialDockRailTests: XCTestCase {
+    func testNativeFallbackOnlyForCurrentUnsuccessfulPrimaryAppOpen() {
+        for result: SpatialDockPinnedHereResult in [.unavailable,.moveUnavailable,.notCreatedHere,.fullscreenOnly] {
+            XCTAssertTrue(SpatialDockNativeFallbackPolicy.shouldOpen(for:result,current:true))
+            XCTAssertFalse(SpatialDockNativeFallbackPolicy.shouldOpen(for:result,current:false), "Never switch for a superseded interaction")
+        }
+        for result: SpatialDockPinnedHereResult in [.focused,.movedHere,.createdHere,.contextChanged] {
+            XCTAssertFalse(SpatialDockNativeFallbackPolicy.shouldOpen(for:result,current:true), "No duplicate reopen after progress or cancellation")
+        }
+        let index = SpatialDockWindowIndex()
+        let old = index.beginInteraction()
+        XCTAssertTrue(SpatialDockNativeFallbackPolicy.shouldOpen(for:.unavailable,current:index.isInteractionCurrent(old)))
+        // The controller invalidates before issuing its native open.
+        _ = index.beginInteraction()
+        XCTAssertFalse(SpatialDockNativeFallbackPolicy.shouldOpen(for:.moveUnavailable,current:index.isInteractionCurrent(old)),
+                       "Late completion cannot trigger a second native desktop switch")
+    }
+
     private func app(_ path: String, _ label: String, bundle: String? = nil) -> SpatialDockPin {
         SpatialDockPin.make(url:URL(fileURLWithPath:path),kind:.application,title:label,bundleID:bundle)!
     }
@@ -63,6 +80,50 @@ final class SpatialDockRailTests: XCTestCase {
         XCTAssertEqual(screen3.last?.id,.trash)
         let relocated=[SpatialDockAppDescriptor(pid:10,path:"/Applications/Relocated.app",title:"A",bundleID:"app.a")]
         XCTAssertEqual(SpatialDockRailPolicy.compose(pins:[fixed],groups:[group(10,3)],applications:relocated).count,2)
+    }
+
+    func testFullscreenSectionIsGlobalDistinctFromNormalAndRetainedInOverflow() {
+        let pin = app("/Applications/A.app", "A", bundle: "app.a")
+        let apps = [SpatialDockAppDescriptor(pid: 10, path: pin.path, title: "A", bundleID: "app.a"),
+                    SpatialDockAppDescriptor(pid: 20, path: nil, title: "B")]
+        let fullscreen = [group(10, 100), group(20, 200)]
+        let one = SpatialDockRailPolicy.compose(pins: [pin], groups: [group(10, 1), .init(pid: 20, windows: [])], applications: apps, fullscreenGroups: fullscreen)
+        let two = SpatialDockRailPolicy.compose(pins: [pin], groups: [], applications: apps, fullscreenGroups: fullscreen)
+        XCTAssertEqual(one.map(\.id), [pin.id, .fullscreen(10), .fullscreen(20), .trash])
+        XCTAssertEqual(two.map(\.id), one.map(\.id))
+        XCTAssertEqual(one.first?.group?.windows.map(\.id), [1])
+        XCTAssertNil(two.first?.group)
+        XCTAssertEqual(one.filter(\.isFullscreen).map { $0.group?.windows.first?.id }, [100, 200])
+        XCTAssertTrue(one.filter(\.isFullscreen).allSatisfy { $0.indicator == .elsewhere })
+        XCTAssertTrue(one.filter(\.isFullscreen).allSatisfy { $0.displayTitle != $0.title })
+        let bounded = SpatialDockRailPolicy.bounded(one, capacity: 3)
+        XCTAssertEqual(Set(bounded.shown.filter { $0.id != .overflow }.map(\.id) + bounded.overflow.map(\.id)), Set(one.map(\.id)))
+        XCTAssertTrue(bounded.overflow.contains { $0.isFullscreen })
+        let local = SpatialDockRailPolicy.compose(pins: [], groups: [group(20, 2)], applications: apps, fullscreenGroups: fullscreen)
+        XCTAssertEqual(local.map(\.id), [.process(20), .fullscreen(10), .fullscreen(20), .trash])
+    }
+
+    func testFullscreenRailCountsSpaceNotCompositorAlias() {
+        let first = SpatialDockWindow(id: 100, pid: 10, bounds: .zero, scopeDisplay: 1, scopeSpaceID: 98)
+        let proxy = SpatialDockWindow(id: 101, pid: 10, bounds: .zero, scopeDisplay: 1, scopeSpaceID: 98)
+        let second = SpatialDockWindow(id: 102, pid: 10, bounds: .zero, scopeDisplay: 1, scopeSpaceID: 99)
+        let rail = SpatialDockRailPolicy.compose(pins: [], groups: [], applications: [.init(pid: 10, path: nil, title: "App")], fullscreenGroups: [.init(pid: 10, windows: [first, proxy, second])])
+        XCTAssertEqual(rail.first?.entryCount, 2)
+    }
+
+    func testFullscreenTargetRequiresSameWindowProcessSpaceAndDisplay() {
+        let target = SpatialDockWindow(id: 3, pid: 10, bounds: CGRect(x: 0, y: 0, width: 1000, height: 700), scopeDisplay: 1, scopeSpaceID: 98)
+        XCTAssertTrue(SpatialDockPolicy.sameFullscreenTarget(target, target))
+        var moved = target; moved.scopeSpaceID = 99
+        XCTAssertFalse(SpatialDockPolicy.sameFullscreenTarget(target, moved))
+        moved = target; moved.scopeDisplay = 2
+        XCTAssertFalse(SpatialDockPolicy.sameFullscreenTarget(target, moved))
+        moved = target; moved.minimized = true
+        XCTAssertFalse(SpatialDockPolicy.sameFullscreenTarget(target, moved))
+        moved = target; moved.scopeSpaceID = nil
+        XCTAssertFalse(SpatialDockPolicy.sameFullscreenTarget(target, moved))
+        XCTAssertFalse(SpatialDockPolicy.sameFullscreenTarget(target, .init(id: 3, pid: 11, bounds: target.bounds, scopeDisplay: 1, scopeSpaceID: 98)))
+        XCTAssertFalse(SpatialDockPolicy.sameFullscreenTarget(target, .init(id: 4, pid: 10, bounds: target.bounds, scopeDisplay: 1, scopeSpaceID: 98)))
     }
 
     func testMovePinsWithinZoneAndOverflowRetainsEverything() {
@@ -130,6 +191,97 @@ final class SpatialDockRailTests: XCTestCase {
         XCTAssertEqual(state.tracks[.music]?.artwork,fixture)
         let c=SpatialMediaTrack.event(source:.music,title:"New",artist:"B",state:"playing",durationMS:nil,positionMS:nil,now:3)!
         state.receive(c,source:.music); XCTAssertNil(state.tracks[.music]?.artwork)
+    }
+
+    func testPausedPinRetainsRealClockAndCanResumeAfterAutomaticExpiry() throws {
+        var state = SpatialMediaState()
+        let track = try XCTUnwrap(SpatialMediaTrack.event(source: .music, title: "A", artist: "B", state: "playing",
+                                                          durationMS: 120000, positionMS: 10000, now: 1))
+        state.receive(track, source: .music)
+        state.receive(SpatialMediaTrack.event(source: .music, title: "A", artist: "B", state: "paused",
+                                               durationMS: nil, positionMS: nil, now: 4), source: .music)
+        XCTAssertNil(state.active(now: 90))
+        let retained = try XCTUnwrap(state.active(now: 90, keepsPaused: true))
+        XCTAssertEqual(retained.estimatedPosition(at: 90), 13)
+        state.receive(SpatialMediaTrack.event(source: .music, title: "A", artist: "B", state: "paused",
+                                               durationMS: nil, positionMS: nil, now: 89), source: .music)
+        XCTAssertNil(state.active(now: 90), "A duplicate pause must not revive an expired automatic slot")
+        state.receive(retained.settingPlayback(true, at: 90), source: .music)
+        state.receive(track, source: .music) // A late asynchronous query
+        XCTAssertEqual(state.active(now: 92)?.estimatedPosition(at: 92), 15)
+        state.receive(SpatialMediaTrack.event(source: .music, title: "C", artist: "B", state: "playing",
+                                               durationMS: nil, positionMS: nil, now: 94), source: .music)
+        XCTAssertNil(state.active(now: 95)?.estimatedPosition(at: 95))
+        state.receive(nil, source: .music)
+        XCTAssertNil(state.active(now: 96, keepsPaused: true))
+    }
+
+    func testPinnedMediaPollingRepairsUnknownAndPausedWithoutBusyPolling() throws {
+        let paused = try XCTUnwrap(SpatialMediaTrack.event(source: .music, title: "A", artist: "B", state: "paused",
+                                                           durationMS: nil, positionMS: nil, now: 10))
+        XCTAssertTrue(SpatialMediaPollingPolicy.shouldProbe(.music, track: nil, keepsPaused: true, lastAttempt: 10, now: 20))
+        XCTAssertFalse(SpatialMediaPollingPolicy.shouldProbe(.music, track: nil, keepsPaused: true, lastAttempt: 10, now: 12))
+        XCTAssertFalse(SpatialMediaPollingPolicy.shouldProbe(.music, track: nil, keepsPaused: false, lastAttempt: 0, now: 100))
+        XCTAssertTrue(SpatialMediaPollingPolicy.shouldProbe(.music, track: paused, keepsPaused: true, lastAttempt: 10, now: 20))
+        XCTAssertFalse(SpatialMediaPollingPolicy.shouldProbe(.music, track: paused, keepsPaused: false, lastAttempt: 10, now: 20))
+        XCTAssertTrue(SpatialMediaPollingPolicy.shouldProbe(.music, track: paused.settingPlayback(true, at: 11), keepsPaused: false, lastAttempt: 10, now: 18))
+        XCTAssertFalse(SpatialMediaPollingPolicy.shouldProbe(.qqMusic, track: nil, keepsPaused: true, lastAttempt: 0, now: 100))
+    }
+
+    func testClockAndArtworkRefreshDoesNotStealActivePlayer() throws {
+        var state = SpatialMediaState()
+        let earlier = try XCTUnwrap(SpatialMediaTrack.event(source: .music, title: "Earlier", artist: "A", state: "playing",
+                                                            durationMS: 120_000, positionMS: 1000, now: 1))
+        let later = try XCTUnwrap(SpatialMediaTrack.event(source: .spotify, title: "Later", artist: "B", state: "playing",
+                                                          durationMS: 120_000, positionMS: 1000, now: 2))
+        state.receive(earlier, source: .music)
+        state.receive(later, source: .spotify)
+        let clock = try XCTUnwrap(SpatialMediaTrack.event(source: .music, title: "Earlier", artist: "A", state: "playing",
+                                                          durationMS: 120_000, positionMS: 9000, now: 10))
+        state.receive(clock, source: .music)
+        XCTAssertEqual(state.tracks[.music]?.position, 9)
+        XCTAssertEqual(state.active(now: 10)?.source, .spotify)
+        let artwork = try XCTUnwrap(SpatialMediaTrack.event(source: .music, title: "Earlier", artist: "A", state: "playing",
+                                                            durationMS: 120_000, positionMS: 10_000, now: 11, artwork: Data([1])))
+        state.receive(artwork, source: .music)
+        XCTAssertEqual(state.tracks[.music]?.artwork, Data([1]))
+        XCTAssertEqual(state.active(now: 11)?.source, .spotify)
+        let paused = artwork.settingPlayback(false, at: 12)
+        state.receive(paused, source: .music)
+        XCTAssertEqual(state.tracks[.music]?.playing, false)
+        // Applying playing=true to an already-playing old value is a no-op;
+        // a stale duplicate signal must not resurrect a paused provider.
+        state.receive(artwork.settingPlayback(true, at: 13), source: .music)
+        XCTAssertEqual(state.tracks[.music]?.playing, false)
+        XCTAssertEqual(state.active(now: 13)?.source, .spotify)
+        // A real resume is derived from the latest paused state.
+        state.receive(paused.settingPlayback(true, at: 14), source: .music)
+        XCTAssertEqual(state.tracks[.music]?.playing, true)
+        XCTAssertEqual(state.active(now: 14)?.source, .music)
+    }
+
+    func testLateArtistLookupEnrichesWithoutStealingActiveProvider() throws {
+        var state = SpatialMediaState()
+        let first = try XCTUnwrap(SpatialMediaTrack.event(source: .music, title: "Same song", artist: "", state: "playing",
+                                                           durationMS: nil, positionMS: nil, now: 1))
+        let second = try XCTUnwrap(SpatialMediaTrack.event(source: .spotify, title: "Second", artist: "B", state: "playing",
+                                                            durationMS: nil, positionMS: nil, now: 2))
+        state.receive(first, source: .music)
+        state.receive(second, source: .spotify)
+        let enriched = try XCTUnwrap(SpatialMediaTrack.event(source: .music, title: "Same song", artist: "A", state: "playing",
+                                                              durationMS: nil, positionMS: nil, now: 3))
+        state.receive(enriched, source: .music)
+        XCTAssertEqual(state.tracks[.music]?.artist, "A")
+        XCTAssertEqual(state.active(now: 3)?.source, .spotify)
+        let metadataGap = try XCTUnwrap(SpatialMediaTrack.event(source: .music, title: "Same song", artist: "", state: "playing",
+                                                                 durationMS: nil, positionMS: nil, now: 4))
+        state.receive(metadataGap, source: .music)
+        XCTAssertEqual(state.tracks[.music]?.artist, "A")
+        XCTAssertEqual(state.active(now: 4)?.source, .spotify)
+        let differentArtist = try XCTUnwrap(SpatialMediaTrack.event(source: .music, title: "Same song", artist: "Other", state: "playing",
+                                                                     durationMS: nil, positionMS: nil, now: 5))
+        state.receive(differentArtist, source: .music)
+        XCTAssertEqual(state.active(now: 5)?.source, .music)
     }
 
     func testMixedRailHasFixedGapAndMediaDoesNotMagnify() {

@@ -1,7 +1,86 @@
+import AppKit
+import QuickLookUI
 import XCTest
 @testable import FinderX
 
 final class PreviewTests: XCTestCase {
+    func testQuickLookAnchorUsesWholeVisibleIconAndRejectsClippedOrMissingOrigin() {
+        let viewport = CGRect(x: 100, y: 70, width: 640, height: 400)
+        let icon = CGRect(x: 112, y: 80, width: 17, height: 17)
+        XCTAssertEqual(QuickLookSourceAnchor.visibleIconFrame(icon, in: viewport), icon)
+        XCTAssertNil(QuickLookSourceAnchor.visibleIconFrame(icon.offsetBy(dx: 0, dy: -15), in: viewport))
+        XCTAssertNil(QuickLookSourceAnchor.visibleIconFrame(icon.offsetBy(dx: -20, dy: 0), in: viewport))
+        XCTAssertNil(QuickLookSourceAnchor.visibleIconFrame(.zero, in: viewport))
+    }
+
+    @MainActor
+    func testNativeQuickLookClosesToRequestedVisibleIcon() throws {
+        guard ProcessInfo.processInfo.environment["FINDERX_PREVIEW_LIVE"] == "1" else { throw XCTSkip("Opt-in native Quick Look fixture") }
+        _ = NSApplication.shared
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("FinderXPreviewAnchor-\(UUID())", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let png = try XCTUnwrap(Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aD90AAAAASUVORK5CYII="))
+        let files = (0..<80).map { root.appendingPathComponent(String(format: "fixture-%02d.png", $0)) }
+        for url in files { try png.write(to: url) }
+        let pane = FilePaneViewController(paneIndex: 0, initialURL: root)
+        let window = NSPanel(contentRect: CGRect(x: 100, y: 150, width: 700, height: 400),
+                             styleMask: [.titled, .nonactivatingPanel], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentViewController = pane
+        window.setContentSize(CGSize(width: 700, height: 400))
+        window.orderFrontRegardless()
+        let preview = FilePreviewController.shared
+        defer {
+            preview.closeEntryPreviewIfOwned(by: window)
+            pane.setUpdatesPaused(true)
+            window.orderOut(nil); window.contentViewController = nil; window.close()
+        }
+        pane.setBrowsingMode(.list, persist: false)
+        pane.setPresentationActive(true)
+        pane.navigate(to: root)
+        func outline(in view: NSView) -> NSOutlineView? {
+            if let outline = view as? NSOutlineView { return outline }
+            return view.subviews.lazy.compactMap { outline(in: $0) }.first
+        }
+        let list = try XCTUnwrap(outline(in: pane.view))
+        let deadline = Date().addingTimeInterval(5)
+        while list.numberOfRows < files.count, Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+        pane.view.layoutSubtreeIfNeeded()
+        XCTAssertEqual(list.numberOfRows, files.count)
+        list.scrollRowToVisible(0)
+        list.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        let target = try XCTUnwrap((list.item(atRow: 1) as? FileNode)?.item)
+        let selected = try XCTUnwrap((list.item(atRow: 0) as? FileNode)?.item)
+        pane.quickLookItems([target])
+        RunLoop.main.run(until: Date().addingTimeInterval(0.35))
+        let native = try XCTUnwrap(QLPreviewPanel.shared())
+        XCTAssertTrue(preview.hasVisibleEntryPreview(ownedBy: window))
+        let anchor = preview.previewPanel(native, sourceFrameOnScreenFor: target.url as NSURL)
+        let other = preview.previewPanel(native, sourceFrameOnScreenFor: selected.url as NSURL)
+        XCTAssertGreaterThan(anchor.width, 0)
+        XCTAssertLessThanOrEqual(anchor.width, 24)
+        XCTAssertLessThanOrEqual(anchor.height, 24)
+        XCTAssertNotEqual(anchor, other, "The native source must be the requested item, not the current selection")
+        // Actual sort direction is user-configurable; use a realized index
+        // outside the visible range rather than assuming the last name is offscreen.
+        let visibleRange = list.rows(in: list.visibleRect)
+        let offscreenRow = try XCTUnwrap((0..<list.numberOfRows).first { !NSLocationInRange($0, visibleRange) })
+        let offscreenItem = try XCTUnwrap((list.item(atRow: offscreenRow) as? FileNode)?.item)
+        XCTAssertEqual(preview.previewPanel(native, sourceFrameOnScreenFor: offscreenItem.url as NSURL), .zero)
+        pane.quickLookItems([target])
+        let closeDeadline = Date().addingTimeInterval(2)
+        while preview.hasVisibleEntryPreview(ownedBy: window), Date() < closeDeadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+        XCTAssertFalse(preview.hasVisibleEntryPreview(ownedBy: window), "Native dismissal should finish without reopening")
+        XCTAssertEqual(preview.previewPanel(native, sourceFrameOnScreenFor: target.url as NSURL), anchor)
+        print("QUICKLOOK_NATIVE iconAnchor=\(anchor.width)x\(anchor.height) retainedOnDismissal=true")
+    }
+
     func testSingleSourceUsesHighlightAndMixedSelectionUsesQuickLook() {
         let code = URL(fileURLWithPath: "/fixtures/Example.SWIFT")
         let image = URL(fileURLWithPath: "/fixtures/Image.svg")

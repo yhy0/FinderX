@@ -2,6 +2,7 @@ import AppKit
 import CoreGraphics
 import ApplicationServices
 import Darwin
+import SpaceBridge
 
 /// Some system applications (notably Finder) do not expose launchDate.
 /// The kernel start stamp remains a PID-reuse guard, rather than treating nil
@@ -38,6 +39,26 @@ enum SpatialDockAXWindowID {
     }
 }
 
+enum SpatialDockPinnedHereResult: Sendable, Equatable {
+    case focused, movedHere, createdHere, fullscreenOnly, moveUnavailable, unavailable, contextChanged, notCreatedHere
+}
+
+/// Fast initial probes are scoped to an explicit move; back off after the
+/// first quarter second. An exact focus attempt chooses just one sequence.
+enum SpatialDockPinnedMotionPolicy {
+    enum ExactFocusPlan: Equatable { case alreadyFocused, raiseOnly, selectThenActivate }
+    static func probeDelay(elapsed: TimeInterval) -> TimeInterval {
+        elapsed < 0.25 ? 0.025 : 0.10
+    }
+    static func shouldTrySingleActivation(elapsed: TimeInterval, attempted: Bool, hasExactHandle: Bool) -> Bool {
+        !attempted && !hasExactHandle && elapsed >= 0.10
+    }
+    static func exactFocusPlan(active: Bool, focused: Bool) -> ExactFocusPlan {
+        if active { return focused ? .alreadyFocused : .raiseOnly }
+        return .selectThenActivate
+    }
+}
+
 struct SpatialDockWindowChoice: Sendable {
     let window: SpatialDockWindow
     let title: String
@@ -51,8 +72,9 @@ struct SpatialDockWindowChoice: Sendable {
 
 /// One shared Quartz enumeration for all screens, no screen capture. AX is
 /// contacted only after intentional tile interaction or for our own minimized
-/// windows. Native Dock settings, private interfaces and other apps' data are
-/// never written. Foreign AX handles stay on this serial utility queue.
+/// windows. Explicit pin clicks may move one verified window through the
+/// optional OS compatibility bridge. Native Dock settings and other apps’
+/// content are never changed. Foreign AX handles stay on this serial utility queue.
 final class SpatialDockWindowIndex: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.local.FinderX.spatialDock.windows", qos: .utility)
     private let lock = NSLock()
@@ -122,10 +144,10 @@ final class SpatialDockWindowIndex: @unchecked Sendable {
             guard isCurrent(token) else{DispatchQueue.main.async{completion(nil)};return}
             let topology=SpatialDockSpaceScope.topology(displays:displays)
             let needsMetadata=topology.map { scopes in
-                scopes.contains(where:\.isOrdinary)
+                scopes.contains { $0.isOrdinary || !$0.fullscreenIDs.isEmpty }
             } ?? false
             let metadata=needsMetadata ? SpatialDockSpaceScope.windowMetadata(regularPIDs:regularPIDs):nil
-            let scope=topology.flatMap{SpatialDockSpaceScope.membership(displays:displays,pids:regularPIDs,metadata:metadata,knownTopology:$0,previousOwners:previousOwners)}
+            let scope=topology.flatMap{SpatialDockSpaceScope.membership(displays:displays,pids:regularPIDs,metadata:metadata,knownTopology:$0,previousOwners:previousOwners,includeFullscreen:true)}
             if scope == nil, topology != nil {
                 DispatchQueue.main.async {completion(nil)};return
             }
@@ -191,7 +213,9 @@ final class SpatialDockWindowIndex: @unchecked Sendable {
             }
             let blocked = scope?.blocked ?? fullscreenDisplays(windows: windows, displays: displays, token: token)
             let result = isCurrent(token) ? SpatialDockSnapshot(windows: windows, blockedDisplays: blocked,
-                supplementalApps:scope?.apps ?? [:],activeSpaceIDs:scope?.activeIDs ?? [:], authoritativeSpace:scope?.windowIDsByDisplay != nil) : nil
+                supplementalApps:scope?.apps ?? [:],activeSpaceIDs:scope?.activeIDs ?? [:], authoritativeSpace:scope?.windowIDsByDisplay != nil,
+                desktopOrder: Dictionary(uniqueKeysWithValues: (scope?.desktops ?? []).map { ($0.display, $0.ordinaryIDs) }),
+                fullscreenGroups:scope?.fullscreenGroups ?? []) : nil
             DispatchQueue.main.async { completion(result) }
         }
     }
@@ -306,6 +330,118 @@ final class SpatialDockWindowIndex: @unchecked Sendable {
             result.append((item, entry.handle))
         }
         return result
+    }
+
+    /// Verify native fullscreen membership at the moment of an explicit
+    /// action. These off-Space windows never enter the ordinary resolver.
+    private func liveFullscreen(_ requested: [SpatialDockWindow], pid: pid_t, displays: [SpatialDockDisplay],
+                                expected: SpatialDockProcessIdentity, token: UInt64) -> [SpatialDockWindow] {
+        guard isInteractionCurrent(token), let app = NSRunningApplication(processIdentifier: pid),
+              SpatialDockProcessIdentity.read(app) == expected,
+              let scope = SpatialDockSpaceScope.membership(displays: displays, pids: [pid], includeFullscreen: true),
+              let live = scope.fullscreenGroups.first(where: { $0.pid == pid }) else { return [] }
+        return requested.compactMap { target in
+            live.windows.first { SpatialDockPolicy.sameFullscreenTarget(target, $0) }
+        }
+    }
+
+    private func resolveFullscreen(_ requested: [SpatialDockWindow], pid: pid_t, displays: [SpatialDockDisplay],
+                                   expected: SpatialDockProcessIdentity, token: UInt64) -> [(SpatialDockWindow, AXUIElement)] {
+        guard pid != getpid(), AXIsProcessTrusted() else { return [] }
+        let live = liveFullscreen(requested, pid: pid, displays: displays, expected: expected, token: token)
+        guard !live.isEmpty, isInteractionCurrent(token),
+              let handles = DockWindowActionExecutor.windows(of: DockWindowActionExecutor.makeAXApp(pid)), handles.count < 64 else { return [] }
+        let deadline = ProcessInfo.processInfo.systemUptime + 0.85
+        var matches: [CGWindowID: [AXUIElement]] = [:]
+        let wanted = Set(live.map(\.id))
+        for handle in handles {
+            guard isInteractionCurrent(token), ProcessInfo.processInfo.systemUptime < deadline else { return [] }
+            AXUIElementSetMessagingTimeout(handle, 0.12)
+            var owner: pid_t = 0
+            guard AXUIElementGetPid(handle, &owner) == .success, owner == pid,
+                  let id = SpatialDockAXWindowID.read(handle), wanted.contains(id),
+                  DockWindowActionExecutor.isStandard(handle) else { continue }
+            var flag: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(handle, "AXFullScreen" as CFString, &flag) == .success,
+                  (flag as? NSNumber)?.boolValue == true else { continue }
+            matches[id, default: []].append(handle)
+        }
+        guard isInteractionCurrent(token),
+              let app = NSRunningApplication(processIdentifier: pid), SpatialDockProcessIdentity.read(app) == expected else { return [] }
+        return live.compactMap { window in
+            guard let list = matches[window.id], list.count == 1, let handle = list.first else { return nil }
+            return (window, handle)
+        }
+    }
+
+    func fullscreenChoices(group: SpatialDockAppGroup, displays: [SpatialDockDisplay],
+                           expectedLaunch: SpatialDockProcessIdentity, token: UInt64,
+                           completion: @escaping @MainActor @Sendable ([SpatialDockWindowChoice]) -> Void) {
+        queue.async { [self] in
+            if group.pid == getpid() {
+                let verified = liveFullscreen(group.windows, pid: group.pid, displays: displays, expected: expectedLaunch, token: token)
+                DispatchQueue.main.async {
+                    guard self.isInteractionCurrent(token) else { completion([]); return }
+                    completion(verified.compactMap { item in
+                        guard let window = NSApp.windows.first(where: { SpatialDockPolicy.windowID(for: $0.windowNumber) == item.id && $0.styleMask.contains(.fullScreen) }) else { return nil }
+                        return SpatialDockWindowChoice(window: item, title: window.title.isEmpty ? "Finder X" : window.title, isFocused: window.isKeyWindow)
+                    })
+                }
+                return
+            }
+            let resolved = resolveFullscreen(group.windows, pid: group.pid, displays: displays, expected: expectedLaunch, token: token)
+            let deadline = ProcessInfo.processInfo.systemUptime + 0.4
+            let rows = resolved.enumerated().map { i, item in
+                let raw = isInteractionCurrent(token) && ProcessInfo.processInfo.systemUptime < deadline
+                    ? DockWindowActionExecutor.copyString(kAXTitleAttribute, from: item.1)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "" : ""
+                return SpatialDockWindowChoice(window: item.0, title: raw.isEmpty ? L("全屏窗口", "Fullscreen window") + " \(i + 1)" : String(raw.prefix(160)))
+            }
+            DispatchQueue.main.async { completion(rows) }
+        }
+    }
+
+    func activateFullscreenWindow(_ window: SpatialDockWindow, displays: [SpatialDockDisplay],
+                                  expectedLaunch: SpatialDockProcessIdentity, token: UInt64,
+                                  completion: @escaping @MainActor @Sendable (Bool) -> Void) {
+        queue.async { [self] in
+            if window.pid == getpid() {
+                let verified = liveFullscreen([window], pid: window.pid, displays: displays, expected: expectedLaunch, token: token)
+                DispatchQueue.main.async {
+                    guard self.isInteractionCurrent(token), verified.count == 1,
+                          let native = NSApp.windows.first(where: { SpatialDockPolicy.windowID(for: $0.windowNumber) == window.id && $0.styleMask.contains(.fullScreen) }) else { completion(false); return }
+                    native.makeKeyAndOrderFront(nil)
+                    NSApp.activate(ignoringOtherApps: true)
+                    completion(true)
+                }
+                return
+            }
+            guard let (_, handle) = resolveFullscreen([window], pid: window.pid, displays: displays, expected: expectedLaunch, token: token).first,
+                  let app = NSRunningApplication(processIdentifier: window.pid), SpatialDockProcessIdentity.read(app) == expectedLaunch,
+                  isInteractionCurrent(token) else { DispatchQueue.main.async { completion(false) }; return }
+            // Select and raise the exact fullscreen window. Never issue a
+            // global reopen, minimize, hide, or private Space-switch command.
+            let main = AXUIElementSetAttributeValue(handle, kAXMainAttribute as CFString, kCFBooleanTrue) == .success
+            var raised = false
+            if isInteractionCurrent(token) { raised = AXUIElementPerformAction(handle, kAXRaiseAction as CFString) == .success }
+            if isInteractionCurrent(token), (main || raised), !app.isActive { _ = app.activate(options: []) }
+            let deadline = ProcessInfo.processInfo.systemUptime + 0.8
+            var confirmed = false
+            if main || raised {
+                repeat {
+                    if let display = window.scopeDisplay, let space = window.scopeSpaceID,
+                       SpatialDockSpaceScope.topology(displays: displays)?.contains(where: { $0.display == display && $0.currentID == space }) == true {
+                        let axApp = DockWindowActionExecutor.makeAXApp(window.pid)
+                        var focused: CFTypeRef?
+                        if AXUIElementCopyAttributeValue(axApp, kAXFocusedWindowAttribute as CFString, &focused) == .success,
+                           let focused, CFEqual(focused, handle) { confirmed = true; break }
+                    }
+                    if !isInteractionCurrent(token) { break }
+                    usleep(40_000)
+                } while ProcessInfo.processInfo.systemUptime < deadline
+            }
+            let success = confirmed
+            DispatchQueue.main.async { completion(success) }
+        }
     }
 
     /// Read WindowServer scope once on the worker, then operate on native
@@ -559,11 +695,643 @@ final class SpatialDockWindowIndex: @unchecked Sendable {
         return focusWindow(handle, app: app, token: token)
     }
 
+    private struct OwnPinnedWindow: Sendable {
+        let id: CGWindowID
+        let bounds: CGRect
+        let fullscreen: Bool
+        let preferred: Bool
+        let liveHint: Bool
+    }
+
+    /// Pinned apps follow the person: focus a local window, otherwise move
+    /// one exact existing ordinary window, and create only after confirmed
+    /// absence. Neither a failed move nor a fullscreen window means absence.
+    @MainActor
+    func openRunningPinnedAppHere(pid: pid_t, display: CGDirectDisplayID, displays: [SpatialDockDisplay],
+                                  expectedIdentity: SpatialDockProcessIdentity, token: UInt64, expectedSpace: UInt64?,
+                                  openOwnWindow: @escaping @MainActor @Sendable () -> Bool,
+                                  completion: @escaping @MainActor @Sendable (SpatialDockPinnedHereResult) -> Void) {
+        let top = NSScreen.screens.first?.frame.maxY ?? 0
+        let ownWasHidden = pid == getpid() && NSApp.isHidden
+        let own: [OwnPinnedWindow] = pid == getpid() ? NSApp.windows.compactMap { window in
+            guard !(window is NSPanel), window.styleMask.contains(.titled),
+                  let id = SpatialDockPolicy.windowID(for: window.windowNumber) else { return nil }
+            let f = window.frame
+            return OwnPinnedWindow(id: id, bounds: CGRect(x: f.minX, y: top-f.maxY, width: f.width, height: f.height),
+                                   fullscreen: window.styleMask.contains(.fullScreen),
+                                   preferred: window.isKeyWindow || window.isMainWindow,
+                                   liveHint: window.isVisible || window.isMiniaturized || window.styleMask.contains(.fullScreen))
+        } : []
+        queue.async { [self] in
+            func unavailable(_ reason: String) {
+                DebugLog.info("SpatialDock", "pinnedHereUnavailable reason=\(reason) pid=\(pid)")
+                DispatchQueue.main.async { completion(.unavailable) }
+            }
+            guard let space = expectedSpace else { unavailable("missingExpectedSpace"); return }
+            guard isInteractionCurrent(token) else {
+                DispatchQueue.main.async { completion(.contextChanged) }; return
+            }
+            guard let app = NSRunningApplication(processIdentifier: pid),
+                  SpatialDockProcessIdentity.read(app) == expectedIdentity else { unavailable("processIdentity"); return }
+            guard let inventory = SpatialDockSpaceScope.ordinaryInventory(displays: displays, pid: pid) else {
+                unavailable("inventory"); return
+            }
+            guard inventory.desktops.contains(where: { $0.display == display && $0.currentID == space && $0.isOrdinary }) else {
+                unavailable("desktopMismatch"); return
+            }
+            var candidates: [(window: SpatialDockWindow, preferred: Bool, handle: AXUIElement?)] = []
+            var existing = false, uncertain = false, hasFullscreen = false
+            var quartzFallback = false
+            var quartzSingleton = false
+            var knownAXIDs: Set<CGWindowID> = [], contradictedAXIDs: Set<CGWindowID> = []
+            var ambiguousAX = false
+            let fullscreenIDs = Set(inventory.desktops.flatMap(\.fullscreenIDs))
+            func record(id: CGWindowID, bounds: CGRect?, fullscreen: Bool, preferred: Bool, handle: AXUIElement?) {
+                existing = true
+                let reverse = SpatialDockSpaceScope.spaces(for: [id])
+                if fullscreen || reverse?.isDisjoint(with: fullscreenIDs) == false { hasFullscreen = true; return }
+                guard let reverse, reverse.count == 1,
+                      let window = inventory.target(id: id, pid: pid, bounds: bounds, reverseSpaces: reverse) else {
+                    uncertain = true; return
+                }
+                candidates.append((window, preferred, handle))
+            }
+            if pid == getpid() {
+                let forward = Set(inventory.orders.values.flatMap { $0 })
+                // NSWindow.close() can leave a retained object and reverse
+                // Space/CG metadata for an ordered-out surface. Its exact ID
+                // alone is not evidence that it remains a document window.
+                let retired = Set(own.filter { !$0.liveHint && !forward.contains($0.id) }.map(\.id))
+                for native in own where native.liveHint || forward.contains(native.id) {
+                    record(id: native.id, bounds: native.bounds, fullscreen: native.fullscreen, preferred: native.preferred, handle: nil)
+                }
+                if ownWasHidden && !retired.intersection(inventory.records.keys).isEmpty {
+                    uncertain = true
+                } else if !existing && !Set(inventory.records.keys).subtracting(retired).isEmpty {
+                    uncertain = true
+                }
+            } else {
+                guard AXIsProcessTrusted() else { unavailable("accessibility"); return }
+                let axApp = DockWindowActionExecutor.makeAXApp(pid)
+                let axInventory = DockWindowActionExecutor.windows(of: axApp)
+                // AX may reply cannotComplete when an app's only window is
+                // on another Space. Unknown is never absence, so it must
+                // not permit new/reopen. It does not negate positive exact
+                // WindowServer evidence of one ordinary, PID-owned window.
+                guard (axInventory?.count ?? 0) < 64 else {
+                    unavailable("axInventoryTruncated"); return
+                }
+                let handles = axInventory ?? []
+                if axInventory == nil {
+                    uncertain = true
+                    DebugLog.info("SpatialDock", "pinnedHereAXUnavailableTryingExactQuartz pid=\(pid)")
+                }
+                var focused: CFTypeRef?
+                if axInventory != nil { _ = AXUIElementCopyAttributeValue(axApp, kAXFocusedWindowAttribute as CFString, &focused) }
+                let deadline = ProcessInfo.processInfo.systemUptime + 1.0
+                for handle in handles {
+                    guard isInteractionCurrent(token), ProcessInfo.processInfo.systemUptime < deadline else {
+                        uncertain = true; ambiguousAX = true; break
+                    }
+                    AXUIElementSetMessagingTimeout(handle, 0.12)
+                    let subrole = DockWindowActionExecutor.copyString(kAXSubroleAttribute, from: handle)
+                    var owner: pid_t = 0
+                    guard AXUIElementGetPid(handle, &owner) == .success, owner == pid else {
+                        uncertain = true; ambiguousAX = true; continue
+                    }
+                    guard let id = SpatialDockAXWindowID.read(handle) else {
+                        // A known nonstandard row without an ID still cannot
+                        // be compared with a candidate Quartz surface.
+                        if subrole == nil || subrole == kAXStandardWindowSubrole { uncertain = true }
+                        ambiguousAX = true; continue
+                    }
+                    if !knownAXIDs.insert(id).inserted {
+                        uncertain = true; ambiguousAX = true
+                    }
+                    if let subrole, subrole != kAXStandardWindowSubrole {
+                        contradictedAXIDs.insert(id); continue
+                    }
+                    var full: CFTypeRef?
+                    _ = AXUIElementCopyAttributeValue(handle, "AXFullScreen" as CFString, &full)
+                    if (full as? NSNumber)?.boolValue == true { contradictedAXIDs.insert(id) }
+                    guard subrole == kAXStandardWindowSubrole else {
+                        uncertain = true
+                        // A withheld subrole is not proof that the item is a
+                        // document window. Only an exact AXWindow role and a
+                        // unique Quartz target are admitted by the fallback.
+                        if DockWindowActionExecutor.copyString(kAXRoleAttribute, from: handle) != kAXWindowRole {
+                            contradictedAXIDs.insert(id)
+                        }
+                        continue
+                    }
+                    record(id: id, bounds: inventory.records[id]?.bounds ?? DockWindowActionExecutor.frame(of: handle),
+                           fullscreen: (full as? NSNumber)?.boolValue == true,
+                           preferred: focused.map { CFEqual($0, handle) } ?? false, handle: handle)
+                }
+                if !inventory.records.isEmpty && !existing { uncertain = true }
+                // AX may hide an inactive-Space window until it arrives on
+                // this desktop. Do not infer a window from geometry alone.
+                if candidates.isEmpty, app.activationPolicy == .regular, let exact = inventory.orderedQuartzMoveTarget(
+                    pid: pid, currentSpace: space, axWindowIDs: knownAXIDs,
+                    contradicted: contradictedAXIDs, ambiguousAX: ambiguousAX,
+                    reverseSpaces: { SpatialDockSpaceScope.spaces(for: [$0]) }) {
+                    candidates.append((exact.window, false, nil))
+                    quartzFallback = true
+                    quartzSingleton = exact.attachedCount == 1
+                    DebugLog.info("SpatialDock", "pinnedHereQuartzFallback pid=\(pid) axCount=\(handles.count) attachedCount=\(exact.attachedCount)")
+                }
+                if candidates.isEmpty {
+                    DebugLog.info("SpatialDock", "pinnedHereInventory pid=\(pid) quartzCount=\(inventory.records.count) axCount=\(handles.count) knownAXCount=\(knownAXIDs.count) contradictedCount=\(contradictedAXIDs.count) ambiguousAX=\(ambiguousAX) existing=\(existing) uncertain=\(uncertain) fullscreen=\(hasFullscreen)")
+                }
+            }
+            let counts = Dictionary(grouping: candidates, by: { $0.window.id })
+            if counts.values.contains(where: { $0.count > 1 }) { uncertain = true }
+            candidates.removeAll { counts[$0.window.id]?.count != 1 }
+            // Local first, then last focused, same physical display, and
+            // native front-to-back order. Never reopen on an ambiguous ID.
+            func rank(_ target: (window: SpatialDockWindow, preferred: Bool, handle: AXUIElement?)) -> [UInt64] {
+                let w = target.window
+                return [w.scopeSpaceID == space && w.scopeDisplay == display ? 0 : 1,
+                        target.preferred ? 0 : 1, w.scopeDisplay == display ? 0 : 1,
+                        UInt64(inventory.orders[w.scopeSpaceID ?? 0]?.firstIndex(of: w.id) ?? Int.max), UInt64(w.id)]
+            }
+            if let target = candidates.sorted(by: { rank($0).lexicographicallyPrecedes(rank($1)) }).first,
+               let source = target.window.scopeSpaceID {
+                guard pinnedContextCurrent(pid: pid, expected: expectedIdentity, token: token, display: display, displays: displays, space: space),
+                      SpatialDockSpaceScope.spaces(for: [target.window.id]) == Set([source]) else {
+                    DispatchQueue.main.async { completion(.contextChanged) }; return
+                }
+                if source == space && target.window.scopeDisplay == display {
+                    finishPinnedExisting(target.window, handle: target.handle, app: app, display: display, displays: displays,
+                                         space: space, expected: expectedIdentity, token: token, moved: false, completion: completion)
+                    return
+                }
+                guard source != space else { DispatchQueue.main.async { completion(.moveUnavailable) }; return }
+                if inventory.hasVerifiedLocalQuartzWindow(pid: pid, currentSpace: space, display: display,
+                                                           contradicted: contradictedAXIDs,
+                                                           reverseSpaces: { SpatialDockSpaceScope.spaces(for: [$0]) }) {
+                    unavailable("localQuartzWindowUnresolved"); return
+                }
+                // An exact source ID has been checked; do not activate or
+                // restore the app before the WindowServer confirms arrival.
+                if let handle = target.handle {
+                    var full: CFTypeRef?
+                    _ = AXUIElementCopyAttributeValue(handle, "AXFullScreen" as CFString, &full)
+                    guard SpatialDockAXWindowID.read(handle) == target.window.id, (full as? NSNumber)?.boolValue != true else {
+                        DispatchQueue.main.async { completion(.moveUnavailable) }; return
+                    }
+                }
+                // A fresh complete native inventory prevents moving a sibling
+                // after a local window appeared during AX discovery.
+                guard let live = SpatialDockSpaceScope.ordinaryInventory(displays: displays, pid: pid) else {
+                    unavailable("inventoryBeforeMove"); return
+                }
+                if live.hasVerifiedLocalQuartzWindow(pid: pid, currentSpace: space, display: display,
+                                                      contradicted: contradictedAXIDs,
+                                                      reverseSpaces: { SpatialDockSpaceScope.spaces(for: [$0]) }) {
+                    unavailable("localQuartzWindowAppeared"); return
+                }
+                // Quartz-only targets additionally re-check native order.
+                if quartzFallback {
+                    guard let fresh = live.orderedQuartzMoveTarget(pid: pid, currentSpace: space, axWindowIDs: knownAXIDs,
+                                                                   contradicted: contradictedAXIDs, ambiguousAX: ambiguousAX,
+                                                                   reverseSpaces: { SpatialDockSpaceScope.spaces(for: [$0]) }),
+                          fresh.window.id == target.window.id else {
+                        DebugLog.info("SpatialDock", "pinnedHereMoveUnavailable reason=quartzChanged pid=\(pid)")
+                        DispatchQueue.main.async { completion(.moveUnavailable) }; return
+                    }
+                    quartzSingleton = quartzSingleton && fresh.attachedCount == 1
+                }
+                guard pinnedContextCurrent(pid: pid, expected: expectedIdentity, token: token, display: display, displays: displays, space: space),
+                      SpatialDockSpaceScope.spaces(for: [target.window.id]) == Set([source]),
+                      FinderXRequestWindowSpaceMove(target.window.id, space) else {
+                    DebugLog.info("SpatialDock", "pinnedHereMoveUnavailable reason=moveRequest pid=\(pid)")
+                    DispatchQueue.main.async { completion(.moveUnavailable) }; return
+                }
+                DebugLog.info("SpatialDock", "pinnedHereMoveRequested pid=\(pid) quartzOnly=\(quartzFallback)")
+                pollPinnedMove(target.window, handle: target.handle, app: app, display: display, displays: displays,
+                               space: space, expected: expectedIdentity, token: token,
+                               deadline: ProcessInfo.processInfo.systemUptime + 2.0,
+                               preferSingleActivation: quartzSingleton, completion: completion)
+                return
+            }
+            guard !existing, !uncertain else {
+                let result: SpatialDockPinnedHereResult = hasFullscreen && !uncertain && candidates.isEmpty ? .fullscreenOnly : .unavailable
+                DebugLog.info("SpatialDock", "pinnedHereNoTarget pid=\(pid) reason=\(result == .fullscreenOnly ? "fullscreenOnly" : "ambiguousOrUnresolvedInventory")")
+                DispatchQueue.main.async { completion(result) }; return
+            }
+            // Truly windowless, not merely absent from the current desktop.
+            let prior = Set(inventory.records.keys)
+            guard pinnedContextCurrent(pid: pid, expected: expectedIdentity, token: token, display: display, displays: displays, space: space) else {
+                DispatchQueue.main.async { completion(.contextChanged) }; return
+            }
+            if pid == getpid() {
+                DispatchQueue.main.async {
+                    guard self.isInteractionCurrent(token), openOwnWindow() else { completion(.contextChanged); return }
+                    self.queue.async {
+                        self.pollPinnedWindow(pid: pid, display: display, displays: displays, space: space, prior: prior,
+                                              expected: expectedIdentity, token: token,
+                                              deadline: ProcessInfo.processInfo.systemUptime + 2.3, completion: completion)
+                    }
+                }
+            } else if let url = app.bundleURL {
+                DispatchQueue.main.async {
+                    guard self.isInteractionCurrent(token), SpatialDockProcessIdentity.read(app) == expectedIdentity else { completion(.contextChanged); return }
+                    let configuration = NSWorkspace.OpenConfiguration()
+                    configuration.activates = false
+                    NSWorkspace.shared.openApplication(at: url, configuration: configuration) { running, error in
+                        self.queue.async {
+                            guard error == nil, let running, running.processIdentifier == pid,
+                                  SpatialDockProcessIdentity.read(running) == expectedIdentity else {
+                                DispatchQueue.main.async { completion(.unavailable) }; return
+                            }
+                            self.pollPinnedWindow(pid: pid, display: display, displays: displays, space: space, prior: prior,
+                                                  expected: expectedIdentity, token: token,
+                                                  deadline: ProcessInfo.processInfo.systemUptime + 2.3, completion: completion)
+                        }
+                    }
+                }
+            } else { DispatchQueue.main.async { completion(.unavailable) } }
+        }
+    }
+
+    private func pinnedContextCurrent(pid: pid_t, expected: SpatialDockProcessIdentity, token: UInt64,
+                                      display: CGDirectDisplayID, displays: [SpatialDockDisplay], space: UInt64) -> Bool {
+        isInteractionCurrent(token) &&
+        NSRunningApplication(processIdentifier: pid).flatMap(SpatialDockProcessIdentity.read) == expected &&
+        SpatialDockSpaceScope.topology(displays: displays)?.contains(where: {
+            $0.display == display && $0.currentID == space && $0.isOrdinary
+        }) == true
+    }
+
+    private func pollPinnedMove(_ window: SpatialDockWindow, handle: AXUIElement?, app: NSRunningApplication,
+                                display: CGDirectDisplayID, displays: [SpatialDockDisplay], space: UInt64,
+                                expected: SpatialDockProcessIdentity, token: UInt64, deadline: TimeInterval,
+                                preferSingleActivation: Bool = false, arrivalReported: Bool = false,
+                                probeCount: Int = 0, nativeActivationAttempted: Bool = false,
+                                completion: @escaping @MainActor @Sendable (SpatialDockPinnedHereResult) -> Void) {
+        let elapsed = max(0, ProcessInfo.processInfo.systemUptime - (deadline - 2.0))
+        let delay = SpatialDockPinnedMotionPolicy.probeDelay(elapsed: elapsed)
+        guard pinnedContextCurrent(pid: window.pid, expected: expected, token: token, display: display, displays: displays, space: space) else {
+            DispatchQueue.main.async { completion(.contextChanged) }; return
+        }
+        if SpatialDockSpaceScope.spaces(for: [window.id]) == Set([space]) {
+            if !arrivalReported {
+                DebugLog.info("SpatialDock", "pinnedHereMoveArrived pid=\(window.pid) elapsedMs=\(Int(elapsed * 1000)) probes=\(probeCount + 1)")
+            }
+            var attempted = nativeActivationAttempted
+            var resolvedHandle = handle
+            if window.pid != getpid(), handle.flatMap(SpatialDockAXWindowID.read) != window.id {
+                // WindowServer may publish reverse membership before the
+                // new CG record or AX window list is available. A transient
+                // absence is not a failed move and never justifies re-opening.
+                resolvedHandle = exactLocalPinnedHandle(window, token: token)
+                if resolvedHandle == nil {
+                    let ownerConfirmed = SpatialDockSpaceScope.windowMetadata(regularPIDs: [window.pid])?.records[window.id]?.pid == window.pid
+                    if ownerConfirmed, preferSingleActivation,
+                       SpatialDockPinnedMotionPolicy.shouldTrySingleActivation(elapsed: elapsed, attempted: attempted, hasExactHandle: false),
+                       let outcome = activateVerifiedSingleLocalWindow(window, app: app, display: display, displays: displays,
+                                                                      space: space, expected: expected, token: token) {
+                        attempted = true
+                        if outcome == .contextChanged || app.isActive || NSWorkspace.shared.frontmostApplication?.processIdentifier == window.pid {
+                            parked.removeValue(forKey: window.id)
+                            DispatchQueue.main.async { completion(outcome) }
+                            return
+                        }
+                        // Warp can decline app activation although its moved
+                        // exact AX window becomes available a moment later.
+                        // Recover that precise focus within the same click,
+                        // without issuing a second application-wide activate.
+                        DebugLog.info("SpatialDock", "pinnedHereExactRecovery pid=\(window.pid) reason=singleActivationUnconfirmed")
+                    }
+                    if ProcessInfo.processInfo.systemUptime < deadline {
+                        if !ownerConfirmed && !arrivalReported {
+                            DebugLog.info("SpatialDock", "pinnedHereArrivalIdentityPending pid=\(window.pid)")
+                        }
+                        queue.asyncAfter(deadline: .now() + delay) { [self, attempted] in
+                            pollPinnedMove(window, handle: nil, app: app, display: display, displays: displays,
+                                           space: space, expected: expected, token: token, deadline: deadline,
+                                           preferSingleActivation: preferSingleActivation, arrivalReported: true,
+                                           probeCount: probeCount + 1, nativeActivationAttempted: attempted, completion: completion)
+                        }
+                        return
+                    }
+                }
+            }
+            // Exact re-acquisition gets first priority even for a singleton:
+            // it can focus Warp on the initial click instead of relying on
+            // NSRunningApplication.activate's sometimes rejected request.
+            parked.removeValue(forKey: window.id)
+            finishPinnedExisting(window, handle: resolvedHandle, app: app, display: display, displays: displays,
+                                 space: space, expected: expected, token: token, moved: true,
+                                 allowSingleActivation: !attempted, completion: completion)
+            return
+        }
+        guard ProcessInfo.processInfo.systemUptime < deadline else {
+            let outcome: SpatialDockPinnedHereResult = arrivalReported ? .contextChanged : .moveUnavailable
+            DispatchQueue.main.async { completion(outcome) }; return
+        }
+        queue.asyncAfter(deadline: .now() + delay) { [self] in
+            pollPinnedMove(window, handle: handle, app: app, display: display, displays: displays,
+                           space: space, expected: expected, token: token, deadline: deadline,
+                           preferSingleActivation: preferSingleActivation, arrivalReported: arrivalReported,
+                           probeCount: probeCount + 1, nativeActivationAttempted: nativeActivationAttempted,
+                           completion: completion)
+        }
+    }
+
+    /// When AX still omits the moved window after the native relocation,
+    /// ordinary app activation is safe only for a positively unique, visible
+    /// window already on the originating desktop. No reopen, alternate
+    /// window selection or activation before moving is ever permitted.
+    private func activateVerifiedSingleLocalWindow(_ window: SpatialDockWindow, app: NSRunningApplication,
+                                                   display: CGDirectDisplayID, displays: [SpatialDockDisplay],
+                                                   space: UInt64, expected: SpatialDockProcessIdentity, token: UInt64) -> SpatialDockPinnedHereResult? {
+        guard app.activationPolicy == .regular, !app.isHidden,
+              pinnedContextCurrent(pid: window.pid, expected: expected, token: token, display: display, displays: displays, space: space),
+              let inventory = SpatialDockSpaceScope.ordinaryInventory(displays: displays, pid: window.pid),
+              let exact = inventory.uniqueQuartzMoveTarget(pid: window.pid, currentSpace: space, axWindowIDs: [window.id],
+                   contradicted: [], ambiguousAX: false, requireRemote: false,
+                   reverseSpaces: { SpatialDockSpaceScope.spaces(for: [$0]) }),
+              exact.id == window.id, exact.scopeSpaceID == space, exact.scopeDisplay == display,
+              SpatialDockSpaceScope.windowMetadata(regularPIDs: [window.pid])?.visible[window.id]?.pid == window.pid,
+              pinnedContextCurrent(pid: window.pid, expected: expected, token: token, display: display, displays: displays, space: space),
+              SpatialDockSpaceScope.spaces(for: [window.id]) == Set([space]) else { return nil }
+        let issued = !app.isActive
+        // A request may complete asynchronously or report an error after it
+        // has been delivered. Never issue another focus request after this.
+        let accepted = !issued || app.activate(options: [])
+        let started = ProcessInfo.processInfo.systemUptime
+        // A synchronous rejection must not hold the first click for half a
+        // second. If delivered but not confirmed, reserve time for exact AX
+        // recovery rather than sending another coarse app activation.
+        let deadline = started + (accepted ? 0.22 : 0.04)
+        repeat {
+            guard isInteractionCurrent(token) else { return .contextChanged }
+            if app.isActive || NSWorkspace.shared.frontmostApplication?.processIdentifier == window.pid {
+                let stayed = pinnedContextCurrent(pid: window.pid, expected: expected, token: token, display: display, displays: displays, space: space) &&
+                    SpatialDockSpaceScope.spaces(for: [window.id]) == Set([space]) &&
+                    SpatialDockSpaceScope.windowMetadata(regularPIDs: [window.pid])?.visible[window.id]?.pid == window.pid
+                DebugLog.info("SpatialDock", "pinnedHereSingleActivation pid=\(window.pid) issued=\(issued) confirmed=true currentDesktopUnchanged=\(stayed) elapsedMs=\(Int((ProcessInfo.processInfo.systemUptime - started)*1000))")
+                return stayed ? .movedHere : .contextChanged
+            }
+            usleep(15000)
+        } while ProcessInfo.processInfo.systemUptime < deadline
+        guard pinnedContextCurrent(pid: window.pid, expected: expected, token: token, display: display, displays: displays, space: space),
+              SpatialDockSpaceScope.spaces(for: [window.id]) == Set([space]) else { return .contextChanged }
+        DebugLog.info("SpatialDock", "pinnedHereSingleActivation pid=\(window.pid) issued=\(issued) accepted=\(accepted) confirmed=false")
+        return .movedHere
+    }
+
+    private func finishPinnedExisting(_ window: SpatialDockWindow, handle: AXUIElement?, app: NSRunningApplication,
+                                      display: CGDirectDisplayID, displays: [SpatialDockDisplay], space: UInt64,
+                                      expected: SpatialDockProcessIdentity, token: UInt64, moved: Bool,
+                                      allowSingleActivation: Bool = true,
+                                      completion: @escaping @MainActor @Sendable (SpatialDockPinnedHereResult) -> Void) {
+        guard pinnedContextCurrent(pid: window.pid, expected: expected, token: token, display: display, displays: displays, space: space),
+              SpatialDockSpaceScope.spaces(for: [window.id]) == Set([space]) else {
+            DispatchQueue.main.async { completion(.contextChanged) }; return
+        }
+        let unable: SpatialDockPinnedHereResult = moved ? .movedHere : .unavailable
+        if window.pid == getpid() {
+            DispatchQueue.main.async {
+                guard self.isInteractionCurrent(token),
+                      let native = NSApp.windows.first(where: { SpatialDockPolicy.windowID(for: $0.windowNumber) == window.id &&
+                          !$0.styleMask.contains(.fullScreen) }) else { completion(unable); return }
+                if native.isMiniaturized { native.deminiaturize(nil) }
+                native.makeKeyAndOrderFront(nil)
+                if !NSApp.isActive { NSApp.activate(ignoringOtherApps: true) }
+                completion(native.isKeyWindow ? .focused : unable)
+            }
+        } else if let handle, SpatialDockAXWindowID.read(handle) == window.id {
+            // Resolving AX handles can take time; do not focus after the
+            // user changes desktops or the exact window leaves this Space.
+            guard pinnedContextCurrent(pid: window.pid, expected: expected, token: token,
+                                       display: display, displays: displays, space: space),
+                  SpatialDockSpaceScope.spaces(for: [window.id]) == Set([space]) else {
+                DispatchQueue.main.async { completion(.contextChanged) }; return
+            }
+            var full: CFTypeRef?
+            _ = AXUIElementCopyAttributeValue(handle, "AXFullScreen" as CFString, &full)
+            guard (full as? NSNumber)?.boolValue != true else { DispatchQueue.main.async { completion(unable) }; return }
+            let state = DockWindowActionExecutor.minimizedState(handle)
+            if state == .minimized {
+                guard AXUIElementSetAttributeValue(handle, kAXMinimizedAttribute as CFString, kCFBooleanFalse) == .success else {
+                    DispatchQueue.main.async { completion(unable) }; return
+                }
+            } else if state != .visible &&
+                      SpatialDockSpaceScope.windowMetadata(regularPIDs: [window.pid])?.visible[window.id]?.pid != window.pid {
+                DispatchQueue.main.async { completion(unable) }; return
+            }
+            guard pinnedContextCurrent(pid: window.pid, expected: expected, token: token,
+                                       display: display, displays: displays, space: space),
+                  SpatialDockSpaceScope.spaces(for: [window.id]) == Set([space]) else {
+                DispatchQueue.main.async { completion(.contextChanged) }; return
+            }
+            let focused = focusPinnedExactWindow(handle, app: app, token: token, allowNativeRecovery: allowSingleActivation) {
+                self.pinnedContextCurrent(pid: window.pid, expected: expected, token: token,
+                                          display: display, displays: displays, space: space) &&
+                    SpatialDockSpaceScope.spaces(for: [window.id]) == Set([space])
+            }
+            guard pinnedContextCurrent(pid: window.pid, expected: expected, token: token,
+                                       display: display, displays: displays, space: space),
+                  SpatialDockSpaceScope.spaces(for: [window.id]) == Set([space]) else {
+                DispatchQueue.main.async { completion(.contextChanged) }; return
+            }
+            if !focused { DebugLog.info("SpatialDock", "pinnedHereFocusUnavailable reason=focusNotConfirmed pid=\(window.pid) moved=\(moved)") }
+            DispatchQueue.main.async { completion(focused ? .focused : unable) }
+        } else {
+            if moved && allowSingleActivation, let outcome = activateVerifiedSingleLocalWindow(window, app: app, display: display, displays: displays,
+                                                                      space: space, expected: expected, token: token) {
+                DispatchQueue.main.async { completion(outcome) }
+                return
+            }
+            DebugLog.info("SpatialDock", "pinnedHereFocusUnavailable reason=missingLocalAXHandle pid=\(window.pid) moved=\(moved)")
+            DispatchQueue.main.async { completion(unable) }
+        }
+    }
+
+    /// Choose one exact focus sequence. Only an unconfirmed operation can
+    /// receive a bounded recovery; never issue unconditional activation/raise.
+    private func focusPinnedExactWindow(_ handle: AXUIElement, app: NSRunningApplication, token: UInt64,
+                                        allowNativeRecovery: Bool,
+                                        shouldProceed: () -> Bool) -> Bool {
+        guard isInteractionCurrent(token), shouldProceed() else { return false }
+        let started = ProcessInfo.processInfo.systemUptime
+        let axApp = DockWindowActionExecutor.makeAXApp(app.processIdentifier)
+        func active() -> Bool {
+            app.isActive || NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier
+        }
+        func exactFocused() -> Bool {
+            var current: CFTypeRef?
+            guard active(), AXUIElementCopyAttributeValue(axApp, kAXFocusedWindowAttribute as CFString, &current) == .success,
+                  let current else { return false }
+            return CFEqual(current, handle)
+        }
+        let plan = SpatialDockPinnedMotionPolicy.exactFocusPlan(active: active(), focused: exactFocused())
+        func report(_ confirmed: Bool) -> Bool {
+            DebugLog.info("SpatialDock", "pinnedHereExactFocus pid=\(app.processIdentifier) plan=\(plan) confirmed=\(confirmed) elapsedMs=\(Int((ProcessInfo.processInfo.systemUptime-started)*1000))")
+            return confirmed
+        }
+        var raised = false
+        var nativeRecoveryIssued = false
+        switch plan {
+        case .alreadyFocused:
+            return report(shouldProceed())
+        case .raiseOnly:
+            guard shouldProceed() else { return report(false) }
+            _ = AXUIElementPerformAction(handle, kAXRaiseAction as CFString)
+            raised = true
+        case .selectThenActivate:
+            guard shouldProceed() else { return report(false) }
+            // Some Chromium/Electron clients expose AXMain read-only. An
+            // exact handle is still valid; don't abandon the same click.
+            _ = AXUIElementSetAttributeValue(handle, kAXMainAttribute as CFString, kCFBooleanTrue)
+            // Selecting AXMain may itself focus the app; do not follow it
+            // with another raise or activation once focus is confirmed.
+            if exactFocused() { return report(shouldProceed()) }
+            guard shouldProceed() else { return report(false) }
+            if app.isHidden { _ = app.unhide() }
+            if exactFocused() { return report(shouldProceed()) }
+            guard shouldProceed() else { return report(false) }
+            if !active() {
+                let frontmost = AXUIElementSetAttributeValue(axApp, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+                if frontmost != .success, !active(), allowNativeRecovery, shouldProceed() {
+                    nativeRecoveryIssued = true
+                    _ = app.activate(options: [])
+                    DebugLog.info("SpatialDock", "pinnedHereExactNativeRecovery pid=\(app.processIdentifier) reason=axFrontmostRejected")
+                }
+            }
+        }
+        let recoveryStarted = ProcessInfo.processInfo.systemUptime
+        let deadline = recoveryStarted + 0.55
+        repeat {
+            guard isInteractionCurrent(token) else { return report(false) }
+            if exactFocused() { return report(shouldProceed()) }
+            let elapsed = ProcessInfo.processInfo.systemUptime - recoveryStarted
+            // Raise the exact target only if activation has completed but
+            // selected another window. This is one conditional correction,
+            // not the old unconditional activation/raise burst.
+            if plan == .selectThenActivate, active(), !raised, elapsed >= 0.075 {
+                guard shouldProceed() else { return report(false) }
+                raised = true
+                _ = AXUIElementPerformAction(handle, kAXRaiseAction as CFString)
+                DebugLog.info("SpatialDock", "pinnedHereExactRaiseRecovery pid=\(app.processIdentifier)")
+            } else if plan == .selectThenActivate, !active(), allowNativeRecovery, !nativeRecoveryIssued, elapsed >= 0.18 {
+                guard shouldProceed() else { return report(false) }
+                nativeRecoveryIssued = true
+                _ = app.activate(options: [])
+                DebugLog.info("SpatialDock", "pinnedHereExactNativeRecovery pid=\(app.processIdentifier) reason=axActivationUnconfirmed")
+            }
+            usleep(15000)
+        } while ProcessInfo.processInfo.systemUptime < deadline
+        return report(false)
+    }
+
+    /// Only after successful relocation: AX may now expose the exact
+    /// window. The caller separately verifies any singleton activation.
+    private func exactLocalPinnedHandle(_ window: SpatialDockWindow, token: UInt64) -> AXUIElement? {
+        guard AXIsProcessTrusted(), let handles = DockWindowActionExecutor.windows(of: DockWindowActionExecutor.makeAXApp(window.pid)),
+              handles.count < 64 else { return nil }
+        let deadline = ProcessInfo.processInfo.systemUptime + 0.55
+        var matched: AXUIElement?
+        for handle in handles {
+            guard isInteractionCurrent(token), ProcessInfo.processInfo.systemUptime < deadline else { return nil }
+            AXUIElementSetMessagingTimeout(handle, 0.10)
+            var owner: pid_t = 0
+            guard AXUIElementGetPid(handle, &owner) == .success, owner == window.pid,
+                  SpatialDockAXWindowID.read(handle) == window.id else { continue }
+            let subrole = DockWindowActionExecutor.copyString(kAXSubroleAttribute, from: handle)
+            let role = DockWindowActionExecutor.copyString(kAXRoleAttribute, from: handle)
+            guard matched == nil,
+                  subrole == kAXStandardWindowSubrole || (subrole == nil && role == kAXWindowRole) else { return nil }
+            matched = handle
+        }
+        return matched
+    }
+
+    private func pollPinnedWindow(pid: pid_t, display: CGDirectDisplayID, displays: [SpatialDockDisplay], space: UInt64,
+                                  prior: Set<CGWindowID>, expected: SpatialDockProcessIdentity, token: UInt64, deadline: TimeInterval,
+                                  completion: @escaping @MainActor @Sendable (SpatialDockPinnedHereResult) -> Void) {
+        guard isInteractionCurrent(token),
+              let app = NSRunningApplication(processIdentifier: pid), SpatialDockProcessIdentity.read(app) == expected else {
+            DispatchQueue.main.async { completion(.contextChanged) }; return
+        }
+        if let metadata = SpatialDockSpaceScope.windowMetadata(regularPIDs: [pid]),
+           let scope = SpatialDockSpaceScope.membership(displays: displays, pids: [pid], metadata: metadata) {
+            guard scope.desktops.contains(where: { $0.display == display && $0.currentID == space && $0.isOrdinary }) else {
+                DispatchQueue.main.async { completion(.contextChanged) }; return
+            }
+            if let assigned = scope.assignedIDs(pid: pid, display: display), assigned.subtracting(prior).count > 1 {
+                // Multiple windows really appeared here; do not choose a
+                // random new sibling. Both are accessible on this desktop.
+                DispatchQueue.main.async { completion(.createdHere) }; return
+            }
+            if let assigned = scope.assignedIDs(pid: pid, display: display),
+               let id = SpatialDockPolicy.uniqueNewLocalWindow(prior: prior, assigned: assigned), var target = metadata.records[id] {
+                target.scopeDisplay = display; target.scopeSpaceID = space
+                if pid == getpid() {
+                    DispatchQueue.main.async {
+                        guard self.isInteractionCurrent(token) else { completion(.contextChanged); return }
+                        guard let native = NSApp.windows.first(where: { SpatialDockPolicy.windowID(for: $0.windowNumber) == id && !$0.styleMask.contains(.fullScreen) }) else {
+                            completion(.createdHere); return
+                        }
+                        if !native.isKeyWindow {
+                            native.makeKeyAndOrderFront(nil)
+                            if !NSApp.isActive { NSApp.activate(ignoringOtherApps: true) }
+                        }
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak native] in
+                            guard self.isInteractionCurrent(token) else { completion(.contextChanged); return }
+                            completion(native?.isKeyWindow == true ? .focused : .createdHere)
+                        }
+                    }
+                } else {
+                    let ok = performNow(window: target, display: display, displays: displays, toggleFocused: false,
+                                        allowAppFallback: false, expectedLaunch: expected, token: token)
+                    DispatchQueue.main.async { completion(ok ? .focused : .createdHere) }
+                }
+                return
+            }
+            if pid != getpid(), AXIsProcessTrusted() {
+                let fresh = Set(metadata.records.keys).subtracting(prior)
+                if fresh.count == 1, let id = fresh.first,
+                   let inventory = SpatialDockSpaceScope.ordinaryInventory(displays: displays, pid: pid),
+                   let reverse = SpatialDockSpaceScope.spaces(for: [id]), reverse.count == 1,
+                   let source = reverse.first, source != space,
+                   let window = inventory.target(id: id, pid: pid, bounds: nil, reverseSpaces: reverse),
+                   let handles = DockWindowActionExecutor.windows(of: DockWindowActionExecutor.makeAXApp(pid)) {
+                    let matches = handles.filter { DockWindowActionExecutor.isStandard($0) && SpatialDockAXWindowID.read($0) == id }
+                    if matches.count == 1, let handle = matches.first {
+                        var full: CFTypeRef?
+                        _ = AXUIElementCopyAttributeValue(handle, "AXFullScreen" as CFString, &full)
+                        if (full as? NSNumber)?.boolValue != true,
+                           pinnedContextCurrent(pid: pid, expected: expected, token: token, display: display, displays: displays, space: space),
+                           SpatialDockSpaceScope.spaces(for: [id]) == reverse,
+                           FinderXRequestWindowSpaceMove(id, space) {
+                            pollPinnedMove(window, handle: handle, app: app, display: display, displays: displays, space: space,
+                                           expected: expected, token: token, deadline: ProcessInfo.processInfo.systemUptime + 2.0,
+                                           completion: completion)
+                            return
+                        }
+                    }
+                }
+            }
+        }
+        guard ProcessInfo.processInfo.systemUptime < deadline else { DispatchQueue.main.async { completion(.notCreatedHere) }; return }
+        // Release the indexing queue between probes; regular Dock refreshes
+        // should not be blocked by an app taking time to create its window.
+        queue.asyncAfter(deadline: .now() + 0.20) { [self] in
+            pollPinnedWindow(pid: pid, display: display, displays: displays, space: space, prior: prior,
+                             expected: expected, token: token, deadline: deadline, completion: completion)
+        }
+    }
+
     /// User clicked a current-Space running app whose window is not in the
     /// on-screen list (e.g. Stage Manager, hidden, or externally minimized).
     /// Revalidate live Space membership, then prefer an exact AX target.
     func activateScopedApp(pid:pid_t,display:CGDirectDisplayID,displays:[SpatialDockDisplay],
                            expectedIdentity:SpatialDockProcessIdentity,token:UInt64,expectedSpace:UInt64?=nil,
+                           allowReopenFallback: Bool = true,
                            completion:@escaping @MainActor @Sendable (Bool)->Void) {
         if pid == getpid() {
             queue.async { [self] in
@@ -575,12 +1343,15 @@ final class SpatialDockWindowIndex: @unchecked Sendable {
                 let single=scope.desktops.count==1 && scope.desktops.first?.ordinaryCount==1
                 DispatchQueue.main.async {
                     guard self.isInteractionCurrent(token) else{completion(false);return}
-                    let candidates=NSApp.windows.filter{!($0 is NSPanel) && !$0.styleMask.contains(.fullScreen) &&
-                        (ids?.contains(CGWindowID($0.windowNumber)) == true || (single && $0.isMiniaturized))}
+                    let candidates = NSApp.windows.filter { window in
+                        guard !(window is NSPanel), !window.styleMask.contains(.fullScreen),
+                              let id = SpatialDockPolicy.windowID(for: window.windowNumber) else { return false }
+                        return ids?.contains(id) == true || (allowReopenFallback && single && window.isMiniaturized)
+                    }
                     if let native=candidates.first(where:{$0.isMiniaturized}) ?? candidates.first(where:{$0.isVisible}) {
                         if native.isMiniaturized {native.deminiaturize(nil)}
                         NSApp.activate(ignoringOtherApps:true);native.makeKeyAndOrderFront(nil);completion(true)
-                    } else if single,let delegate=AppDelegate.shared {
+                    } else if allowReopenFallback, single,let delegate=AppDelegate.shared {
                         _=delegate.applicationShouldHandleReopen(NSApp,hasVisibleWindows:NSApp.windows.contains{$0.isVisible && !$0.isMiniaturized && !($0 is NSPanel)})
                         NSApp.activate(ignoringOtherApps:true);completion(true)
                     } else {completion(false)}
@@ -589,13 +1360,13 @@ final class SpatialDockWindowIndex: @unchecked Sendable {
             return
         }
         queue.async { [self] in
-            let success=activateScopedAppNow(pid:pid,display:display,displays:displays,expectedIdentity:expectedIdentity,token:token,expectedSpace:expectedSpace)
+            let success=activateScopedAppNow(pid:pid,display:display,displays:displays,expectedIdentity:expectedIdentity,token:token,expectedSpace:expectedSpace,allowReopenFallback:allowReopenFallback)
             DispatchQueue.main.async {completion(success)}
         }
     }
 
     private func activateScopedAppNow(pid:pid_t,display:CGDirectDisplayID,displays:[SpatialDockDisplay],
-                                      expectedIdentity:SpatialDockProcessIdentity,token:UInt64,expectedSpace:UInt64?)->Bool {
+                                      expectedIdentity:SpatialDockProcessIdentity,token:UInt64,expectedSpace:UInt64?,allowReopenFallback: Bool = true)->Bool {
         guard pid != getpid(),isInteractionCurrent(token),
               let app=NSRunningApplication(processIdentifier:pid),SpatialDockProcessIdentity.read(app)==expectedIdentity,
               let scope=SpatialDockSpaceScope.membership(displays:displays,pids:[pid]),
@@ -614,7 +1385,7 @@ final class SpatialDockWindowIndex: @unchecked Sendable {
                 AXUIElementSetMessagingTimeout(handle,0.12)
                 guard DockWindowActionExecutor.isStandard(handle),
                       let id=SpatialDockAXWindowID.read(handle),idsSet.contains(id),
-                      (workspaceIDs?.contains(id) ?? singleOrdinary) else{continue}
+                      (workspaceIDs?.contains(id) ?? (allowReopenFallback && singleOrdinary)) else{continue}
                 if app.isHidden,isInteractionCurrent(token) {_=app.unhide()}
                 let state=DockWindowActionExecutor.minimizedState(handle)
                 if state == .minimized {
@@ -627,7 +1398,7 @@ final class SpatialDockWindowIndex: @unchecked Sendable {
         }
         // On a single screen, a click on the app icon is explicit app-level
         // intent. In multi-display mode avoid jumping to a different display.
-        guard isInteractionCurrent(token),SpatialDockProcessIdentity.read(app)==expectedIdentity,
+        guard allowReopenFallback,isInteractionCurrent(token),SpatialDockProcessIdentity.read(app)==expectedIdentity,
               SpatialDockSpaceScope.permitsAppReopen(pid:pid,display:display,scope:scope,displays:displays) else{return false}
         // Some regular apps have no windows. Native reopen, rather than mere
         // frontmost state, ensures clicking a windowless App does something.

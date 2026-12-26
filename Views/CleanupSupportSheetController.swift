@@ -62,7 +62,7 @@ final class CleanupSupportSheetController {
     private static var activeController: CleanupSupportSheetController?
 
     private weak var hostWindow: NSWindow?
-    private let sheetPanel: NSPanel
+    let sheetPanel: NSPanel
     private let totalCleanupCount: Int
     private let heroStack = NSStackView()
     private let qrRevealStack = NSStackView()
@@ -96,7 +96,7 @@ final class CleanupSupportSheetController {
         controller.present()
     }
 
-    private init(hostWindow: NSWindow, totalFreedBytes: Int64, totalCleanupCount: Int) {
+    init(hostWindow: NSWindow, totalFreedBytes: Int64, totalCleanupCount: Int) {
         self.hostWindow = hostWindow
         self.totalCleanupCount = totalCleanupCount
 
@@ -150,11 +150,13 @@ final class CleanupSupportSheetController {
         heroStack.orientation = .vertical
         heroStack.alignment = .centerX
         heroStack.spacing = 8
-        heroStack.setCustomSpacing(14, after: heroNumber)
         heroStack.addArrangedSubview(leadLabel)
         heroStack.addArrangedSubview(heroNumber)
         heroStack.addArrangedSubview(warmLine)
         heroStack.addArrangedSubview(noteLine)
+        // NSStackView asserts if custom spacing refers to a view that is not
+        // already arranged. This sheet is first constructed at a cleanup milestone.
+        heroStack.setCustomSpacing(14, after: heroNumber)
 
         // --- Inline Unified Support Reveal View (Ko-fi + WeChat + Alipay) ---
         let revealTitle = NSTextField(labelWithString: "Good software. Good coffee.")

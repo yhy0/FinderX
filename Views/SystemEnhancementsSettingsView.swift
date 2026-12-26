@@ -23,6 +23,12 @@ final class SystemEnhancementsSettingsView: NSObject {
     private let dockClickSwitch = NSSwitch()
     private let dockHoverSwitch = NSSwitch()
     private let spatialDockModePopup = NSPopUpButton()
+    private let activityPicker = NSPopUpButton(frame: .zero, pullsDown: true)
+    private let activityStore: SpatialDockActivityStore
+    private struct ActivityChoice {
+        let kind: SpatialDockActivityKind
+        var replacing: SpatialDockActivityKind?
+    }
     private let spatialNativeDockSwitch = NSSwitch()
     private let spatialNativeDockStatus = NSTextField(wrappingLabelWithString: "")
     private let dockClickStatusLabel = NSTextField(wrappingLabelWithString: "")
@@ -31,7 +37,12 @@ final class SystemEnhancementsSettingsView: NSObject {
     private let dockFallbackSwitch = NSSwitch()
     private let dockExcludedStack = NSStackView()
 
-    override init() {
+    override convenience init() {
+        self.init(activityStore: SpatialDockActivityStore())
+    }
+
+    init(activityStore: SpatialDockActivityStore) {
+        self.activityStore = activityStore
         super.init()
         setupUI()
         syncFromSettings()
@@ -46,6 +57,9 @@ final class SystemEnhancementsSettingsView: NSObject {
         )
         NotificationCenter.default.addObserver(
             self, selector: #selector(relevantSettingsDidChange(_:)), name: .appSettingsDidChange, object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(updateActivityPicker), name: SpatialDockActivityStore.didChange, object: activityStore.defaults
         )
     }
 
@@ -159,6 +173,8 @@ final class SystemEnhancementsSettingsView: NSObject {
         for mode in SpatialDockMode.allCases { spatialDockModePopup.addItem(withTitle: mode.title) }
         spatialDockModePopup.target = self
         spatialDockModePopup.action = #selector(spatialDockModeChanged)
+        activityPicker.setAccessibilityLabel(L("常驻组件", "Pinned Activities"))
+        activityPicker.identifier = .init("spatialDock.activityPicker")
         spatialNativeDockSwitch.target = self
         spatialNativeDockSwitch.action = #selector(spatialNativeDockChanged)
         spatialNativeDockStatus.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
@@ -239,6 +255,12 @@ final class SystemEnhancementsSettingsView: NSObject {
                 subtitle: L("按屏幕及当前普通桌面显示窗口；⌃←/→ 或触控板手势切换系统桌面时自动跟随。原生全屏不显示。窗口操作需辅助功能权限。", "Show windows by display and active desktop. Follows native Control-Left/Right and trackpad Space gestures. Hidden in native full screen. Window actions use Accessibility."),
                 control: spatialDockModePopup, searchAliases: "Spatial Dock Spaces virtual desktop multi monitor display 多屏 多桌面 显示器 独立 程序坞"
             ),
+            SettingsUI.makeRow(
+                title: L("常驻组件", "Pinned Activities"),
+                subtitle: L("最多选两项，空闲时也保留在各屏幕的空间 Dock 中。取消勾选可恢复自动显示。",
+                            "Keep up to two activities on each Spatial Dock, even when idle. Uncheck to show automatically."),
+                control: activityPicker, searchAliases: "正在播放 播放器 QQ 音乐 日历 暂存架 固定 传输 系统压力 music player calendar pin widgets transfers Agent"
+            ),
             nativeGroup,
             SettingsUI.makeRow(
                 title: L("收起方式", "Action"),
@@ -285,6 +307,7 @@ final class SystemEnhancementsSettingsView: NSObject {
             if spatialDockModePopup.item(at: idx)?.title != mode.title { spatialDockModePopup.item(at: idx)?.title = mode.title }
         }
         if let idx = SpatialDockMode.allCases.firstIndex(of: s.spatialDockMode) { spatialDockModePopup.selectItem(at: idx) }
+        updateActivityPicker()
         spatialNativeDockSwitch.state = s.spatialDockHidesNativeDock ? .on : .off
         spatialNativeDockSwitch.isEnabled = s.spatialDockMode.enabled && SpatialNativeDockLease.isSupported
         updateNativeDockStatus()
@@ -434,6 +457,50 @@ final class SystemEnhancementsSettingsView: NSObject {
         AppSettings.shared.spatialDockMode = mode
         if mode.enabled && !PermissionManager.isGranted(.accessibility) { _ = PermissionManager.requestAccessibilityPrompt() }
         SpatialDockController.shared.syncRunningState()
+    }
+
+    @objc private func updateActivityPicker() {
+        let preferences = activityStore.load()
+        let pinned = preferences.order.filter { preferences.pinned.contains($0) }
+        let menu = NSMenu()
+        let summary = pinned.isEmpty ? L("选择组件…", "Choose Activities…") : pinned.map(\.title).joined(separator: " · ")
+        menu.addItem(withTitle: summary, action: nil, keyEquivalent: "")
+        func choice(_ title: String, _ kind: SpatialDockActivityKind, replacing: SpatialDockActivityKind? = nil) -> NSMenuItem {
+            let item = NSMenuItem(title: title, action: #selector(selectActivity(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = ActivityChoice(kind: kind, replacing: replacing)
+            return item
+        }
+        for kind in preferences.order {
+            let item = choice(kind.title, kind)
+            item.image = NSImage(systemSymbolName: kind.symbol, accessibilityDescription: nil)
+            if pinned.contains(kind) {
+                item.state = .on
+            } else if pinned.count == SpatialDockActivityPreferences.limit {
+                let replacements = NSMenu()
+                for old in pinned {
+                    replacements.addItem(choice(L("替换 \(old.title)", "Replace \(old.title)"), kind, replacing: old))
+                }
+                item.action = nil
+                item.submenu = replacements
+            }
+            menu.addItem(item)
+        }
+        activityPicker.menu = menu
+        activityPicker.toolTip = pinned.contains(.music)
+            ? L("QQ 音乐的曲目信息和播放控制需要辅助功能权限。", "QQ Music uses Accessibility for track details and playback controls.")
+            : summary
+    }
+
+    @objc private func selectActivity(_ sender: NSMenuItem) {
+        guard let choice = sender.representedObject as? ActivityChoice else { return }
+        var preferences = activityStore.load()
+        if preferences.pinned.contains(choice.kind) {
+            preferences.unpin(choice.kind)
+        } else {
+            _ = preferences.pin(choice.kind, replacing: choice.replacing)
+        }
+        activityStore.save(preferences)
     }
 
     @objc private func spatialNativeDockChanged() {

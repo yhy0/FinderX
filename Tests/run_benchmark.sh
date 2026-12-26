@@ -6,13 +6,14 @@ cd "$PROJECT_DIR"
 JOBS="${FINDERX_BENCH_JOBS:-4}"
 MODE="${1:---core}"
 case "$MODE" in
-  --core|--full|--extended|--soak) ;;
+  --core|--full|--extended|--workflows|--soak) ;;
   -h|--help)
-    echo 'Usage: bash Tests/run_benchmark.sh [--core|--full|--extended|--soak]'
+    echo 'Usage: bash Tests/run_benchmark.sh [--core|--full|--extended|--workflows|--soak]'
     echo '  --core      Temporary-file core microbench (default).'
     echo '  --extended  Native opt-in Dock, HUD, status, shelf, clipboard, pets and combined workload.'
     echo '  --full      Core + existing native motion + expanded performance tests (serial, separate processes).'
-    echo '  --soak      Explicit 30-minute composite fixture; no real user files/settings/Space switching.'
+    echo '  --workflows Scans, search, selection, clipboard, BLE replay and concurrent desktop motion.'
+    echo '  --soak      Explicit 30-minute concurrent fixture; no real user files/settings/Space switching.'
     echo 'Optional FINDERX_BENCH_RESULTS_DIR, FINDERX_BENCH_JOBS, FINDERX_BENCH_STRICT, FINDERX_COMPOSITE_SECONDS.'
     exit 0 ;;
   *) echo "Unknown option: $MODE" >&2; exit 1 ;;
@@ -53,15 +54,21 @@ if [[ "$MODE" == --extended || "$MODE" == --full ]]; then
     suite zodiac-raster ZodiacRendererBenchmarkTests FINDERX_PET_RASTER_BENCHMARK=1
     suite pets PetExpandedPerformanceTests FINDERX_EXTENDED_PERF=1
     suite dock-expanded SpatialDockExpandedPerformanceTests FINDERX_EXTENDED_PERF=1
+    suite dock-playback SpatialDockMediaPillTests FINDERX_SPATIAL_DOCK_RAIL_LIVE=1 FINDERX_DOCK_ACTIVITY_PERF=1
+    suite dock-desktops SpatialDockDesktopMotionTests FINDERX_SPATIAL_DOCK_RAIL_LIVE=1
     suite status-hud-settings StatusExpandedPerformanceTests FINDERX_EXTENDED_PERF=1
     suite shelf-expanded ShelfExpandedPerformanceTests FINDERX_EXTENDED_PERF=1
     suite clipboard-expanded ClipboardExpandedPerformanceTests FINDERX_EXTENDED_PERF=1
     suite agent-hub-expanded AgentHubExpandedPerformanceTests FINDERX_EXTENDED_PERF=1
     suite large-preview "DiffSearchMotionBenchmarkTests/testLargeSourceAndStructuredPreviewBudget" FINDERX_MOTION_BENCHMARK=1 FINDERX_EXTENDED_PERF=1
-    suite composite ProductCompositePerformanceTests FINDERX_EXTENDED_PERF=1 FINDERX_COMPOSITE_SECONDS="${FINDERX_COMPOSITE_SECONDS:-12}"
+fi
+if [[ "$MODE" == --workflows || "$MODE" == --extended || "$MODE" == --full ]]; then
+    suite workflow-coverage WorkflowCoverageTests FINDERX_EXTENDED_PERF=1
+    suite composite 'ProductCompositePerformanceTests/testCompositeDockPetStatusDirectoryAndRecovery' FINDERX_EXTENDED_PERF=1 FINDERX_COMPOSITE_SECONDS="${FINDERX_COMPOSITE_SECONDS:-12}"
+    suite concurrent 'ProductCompositePerformanceTests/testConcurrentScansSearchClipboardPresenceAndDesktopMotion' FINDERX_EXTENDED_PERF=1 FINDERX_WORKFLOW_PERF=1 FINDERX_COMPOSITE_SECONDS="${FINDERX_COMPOSITE_SECONDS:-12}"
 fi
 if [[ "$MODE" == --soak ]]; then
-    suite composite-soak ProductCompositePerformanceTests FINDERX_EXTENDED_PERF=1 FINDERX_COMPOSITE_SECONDS="${FINDERX_COMPOSITE_SECONDS:-1800}"
+    suite composite-soak 'ProductCompositePerformanceTests/testConcurrentScansSearchClipboardPresenceAndDesktopMotion' FINDERX_EXTENDED_PERF=1 FINDERX_WORKFLOW_PERF=1 FINDERX_COMPOSITE_SECONDS="${FINDERX_COMPOSITE_SECONDS:-1800}"
 fi
 
 # Durable, machine-readable execution ledger and exact metric lines. Keep

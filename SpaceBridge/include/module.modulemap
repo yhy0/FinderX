@@ -1,0 +1,4 @@
+module SpaceBridge {
+    header "SpaceBridge.h"
+    export *
+}

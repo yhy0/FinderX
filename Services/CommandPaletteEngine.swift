@@ -415,10 +415,10 @@ enum InlineCalculator {
         }
 
         private mutating func parseTerm() -> Double? {
-            guard var lhs = parsePower() else { return nil }
+            guard var lhs = parseUnary() else { return nil }
             while let op = peek(), op == "*" || op == "/" || op == "%" {
                 index += 1
-                guard let rhs = parsePower() else { return nil }
+                guard let rhs = parseUnary() else { return nil }
                 switch op {
                 case "*": lhs *= rhs
                 case "/":
@@ -434,10 +434,12 @@ enum InlineCalculator {
         }
 
         private mutating func parsePower() -> Double? {
-            guard let base = parseUnary() else { return nil }
+            // Exponentiation binds more tightly than a leading sign. The
+            // exponent itself can be signed and powers associate to the right.
+            guard let base = parsePrimary() else { return nil }
             if peek() == "^" {
                 index += 1
-                guard let exp = parsePower() else { return nil }
+                guard let exp = parseUnary() else { return nil }
                 return pow(base, exp)
             }
             return base
@@ -453,7 +455,7 @@ enum InlineCalculator {
                 guard let v = parseUnary() else { return nil }
                 return -v
             }
-            return parsePrimary()
+            return parsePower()
         }
 
         private mutating func parsePrimary() -> Double? {

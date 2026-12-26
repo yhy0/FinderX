@@ -8,12 +8,14 @@ import QuartzCore
 @MainActor
 final class GlassSelectionCapsuleView: NSView {
     private let cornerRadius: CGFloat
+    private let prefersUnadornedNativeGlass: Bool
     private var nativeGlass: NSView?
     private let topSpecularLayer = CAGradientLayer()
     private var tintColorOverride: NSColor?
 
-    init(cornerRadius: CGFloat = 8) {
+    init(cornerRadius: CGFloat = 8, prefersUnadornedNativeGlass: Bool = false) {
         self.cornerRadius = cornerRadius
+        self.prefersUnadornedNativeGlass = prefersUnadornedNativeGlass
         super.init(frame: .zero)
         wantsLayer = true
         layer?.cornerRadius = cornerRadius
@@ -108,23 +110,36 @@ final class GlassSelectionCapsuleView: NSView {
             let tint = tintColorOverride
 
             if useNative, let glass = nativeGlass {
-                if glass.responds(to: NSSelectorFromString("setTintColor:")) {
-                    let glassTint: NSColor
-                    if let tint {
-                        glassTint = tint.withAlphaComponent(isDark ? 0.24 : 0.16)
-                    } else {
-                        glassTint = isDark
-                            ? NSColor.white.withAlphaComponent(0.16)
-                            : NSColor.white.withAlphaComponent(0.62)
+                // File sidebar selection already sits on the native sidebar
+                // material. Let its glass draw its own refraction and edge;
+                // an extra white tint and outline make it look like a card.
+                if prefersUnadornedNativeGlass, tint == nil {
+                    if glass.responds(to: NSSelectorFromString("setTintColor:")) {
+                        glass.setValue(nil, forKey: "tintColor")
                     }
-                    glass.setValue(glassTint, forKey: "tintColor")
+                    layer?.backgroundColor = NSColor.clear.cgColor
+                    layer?.borderWidth = 0
+                    layer?.borderColor = nil
+                    topSpecularLayer.isHidden = true
+                } else {
+                    if glass.responds(to: NSSelectorFromString("setTintColor:")) {
+                        let glassTint: NSColor
+                        if let tint {
+                            glassTint = tint.withAlphaComponent(isDark ? 0.24 : 0.16)
+                        } else {
+                            glassTint = isDark
+                                ? NSColor.white.withAlphaComponent(0.16)
+                                : NSColor.white.withAlphaComponent(0.62)
+                        }
+                        glass.setValue(glassTint, forKey: "tintColor")
+                    }
+                    layer?.backgroundColor = NSColor.clear.cgColor
+                    layer?.borderWidth = 0.75
+                    layer?.borderColor = (isDark
+                        ? NSColor.white.withAlphaComponent(0.18)
+                        : NSColor.black.withAlphaComponent(0.08)).cgColor
+                    topSpecularLayer.isHidden = true
                 }
-                layer?.backgroundColor = NSColor.clear.cgColor
-                layer?.borderWidth = 0.75
-                layer?.borderColor = (isDark
-                    ? NSColor.white.withAlphaComponent(0.18)
-                    : NSColor.black.withAlphaComponent(0.08)).cgColor
-                topSpecularLayer.isHidden = true
             } else {
                 let fill: NSColor
                 let border: NSColor
@@ -181,11 +196,13 @@ final class TableSelectionCapsuleController {
     init(
         tableView: NSTableView,
         cornerRadius: CGFloat = 8,
-        insets: NSEdgeInsets = NSEdgeInsets(top: 1.5, left: 6, bottom: 1.5, right: 6)
+        insets: NSEdgeInsets = NSEdgeInsets(top: 1.5, left: 6, bottom: 1.5, right: 6),
+        prefersUnadornedNativeGlass: Bool = false
     ) {
         self.tableView = tableView
         self.insets = insets
-        self.capsule = GlassSelectionCapsuleView(cornerRadius: cornerRadius)
+        self.capsule = GlassSelectionCapsuleView(cornerRadius: cornerRadius,
+                                                 prefersUnadornedNativeGlass: prefersUnadornedNativeGlass)
 
         tableView.wantsLayer = true
         capsule.layer?.zPosition = -0.5

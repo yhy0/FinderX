@@ -17,6 +17,15 @@ struct SpatialDockPressurePolicy {
             case .thermalCritical: return L("散热压力严重", "Critical thermal pressure")
             }
         }
+        var shortLabel: String {
+            switch self {
+            case .cpu: return L("CPU 繁忙", "High CPU")
+            case .memoryWarning: return L("内存紧张", "High RAM")
+            case .memoryCritical: return L("内存告急", "Low RAM")
+            case .thermalSerious: return L("温度偏高", "High temp")
+            case .thermalCritical: return L("温度过高", "Too hot")
+            }
+        }
         var symbol: String {
             switch self {
             case .cpu: return "cpu"
@@ -89,6 +98,53 @@ struct SpatialDockPressurePolicy {
     }
 }
 
+/// Bounded recent real CPU observations, on the existing shared sampler.
+struct SpatialDockPressureTrend {
+    static let capacity = 8
+    private(set) var samples: [Double] = []
+    private var lastSample: TimeInterval?
+
+    mutating func ingest(cpu: Double, at now: TimeInterval) {
+        if let lastSample, now <= lastSample || now-lastSample > 8 { samples.removeAll() }
+        lastSample = now
+        guard cpu.isFinite else { samples.removeAll(); return }
+        samples.append(min(100,max(0,cpu)).rounded()/100)
+        if samples.count > Self.capacity { samples.removeFirst(samples.count-Self.capacity) }
+    }
+}
+
+/// Live pressure is still an alert only after the dwell policy confirms it.
+/// A pinned slot also shows each real lightweight sample during normal load;
+/// never invent numeric RAM/temperature readings from categorical OS pressure.
+enum SpatialDockPressurePresentation {
+    static func snapshot(_ sample: SystemPressureSample, signal: SpatialDockPressurePolicy.Signal?,
+                         trend: [Double] = []) -> SpatialDockActivitySnapshot {
+        let cpu = sample.cpuPercent.isFinite ? Int(min(100, max(0, sample.cpuPercent)).rounded()) : nil
+        let cpuLabel = cpu.map { "CPU \($0)%" } ?? "CPU —"
+        let memory: String
+        switch sample.memoryPressure {
+        case .normal: memory = L("内存正常", "RAM OK")
+        case .warning: memory = L("内存偏高", "RAM High")
+        case .critical: memory = L("内存严重", "RAM Crit")
+        }
+        let thermal: String
+        switch sample.thermalState {
+        case .nominal: thermal = L("散热正常", "Heat OK")
+        case .fair: thermal = L("散热偏高", "Warm")
+        case .serious: thermal = L("散热较高", "Hot")
+        case .critical: thermal = L("严重过热", "Hot!")
+        @unknown default: thermal = L("散热未知", "Heat —")
+        }
+        return .init(kind: .pressure, title: SpatialDockActivityKind.pressure.title,
+                     detail: L("\(cpuLabel)·\(memory)·\(thermal)",
+                               "\(cpuLabel) · \(memory) · \(thermal)"),
+                     symbol: signal?.symbol ?? SpatialDockActivityKind.pressure.symbol,
+                     progress: cpu.map { Double($0)/100 }, active: signal != nil, urgency: signal?.urgent == true,
+                     shortLabel: signal?.shortLabel ?? cpuLabel, pressureTrend: trend,
+                     compactDetail: signal == nil ? memory : nil)
+    }
+}
+
 /// The calendar projection deliberately contains only event times. No event
 /// names, attendees, notes, calendars, locations, URLs or identifiers enter
 /// the Dock or logs; countdown text is safe on shared screens.
@@ -99,6 +155,11 @@ struct SpatialDockCalendarTiming: Equatable, Sendable {
 
 struct SpatialDockCalendarPolicy {
     static let horizon: TimeInterval = 15 * 60
+    enum Refresh: Sendable { case wait, validate, query }
+    static func refresh(at uptime: TimeInterval, last: TimeInterval?, dirty: Bool, hasTimings: Bool) -> Refresh {
+        guard let last, uptime - last < (dirty ? 2 : 60) else { return .query }
+        return hasTimings ? .validate : .wait
+    }
     enum Presentation: Equatable {
         case upcoming(minutes: Int)
         case underway
@@ -129,6 +190,48 @@ struct SpatialDockCalendarPolicy {
     }
 }
 
+/// Date-only information is local clock data, not EventKit data. Keep it
+/// visible on the pinned capsule while retaining privacy-safe event timing.
+enum SpatialDockCalendarPresentation {
+    static func snapshot(now: Date, event: SpatialDockCalendarPolicy.Presentation?,
+                         calendar: Calendar = .autoupdatingCurrent,
+                         language: AppLanguage = AppSettings.shared.language) -> SpatialDockActivitySnapshot {
+        let parts = calendar.dateComponents([.month,.day,.weekday],from:now)
+        let month = parts.month ?? 1, day = parts.day ?? 1
+        let weekdayIndex = max(0,min(6,(parts.weekday ?? 1)-1))
+        let chinese = language == .zhHans
+        let months = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"]
+        let weekdays = chinese ? ["周日","周一","周二","周三","周四","周五","周六"]
+                               : ["Sun","Mon","Tue","Wed","Thu","Fri","Sat"]
+        let dateLabel = chinese ? "\(month)月\(day)日"
+            : ((1...12).contains(month) ? "\(months[month-1]) \(day)" : "\(month)/\(day)")
+        let weekday = weekdays[weekdayIndex]
+        let compactStatus: String?
+        let expandedStatus: String
+        switch event {
+        case .upcoming(let minutes):
+            if minutes <= 1 {
+                compactStatus = chinese ? "即将" : "Soon"
+                expandedStatus = chinese ? "即将开始" : "Starting soon"
+            } else {
+                compactStatus = chinese ? "\(minutes)分钟" : "\(minutes)m"
+                expandedStatus = chinese ? "\(minutes) 分钟后" : "In \(minutes) min"
+            }
+        case .underway:
+            compactStatus = chinese ? "进行中" : "Now"
+            expandedStatus = chinese ? "日程进行中" : "In progress"
+        case nil:
+            compactStatus = nil
+            expandedStatus = chinese ? "点击打开日历" : "Open Calendar"
+        }
+        let separator = chinese ? "·" : " · "
+        return .init(kind:.calendar,title:dateLabel+separator+weekday,detail:expandedStatus,
+                     symbol:event == nil ? "calendar" : "calendar.badge.clock",
+                     active:event != nil,urgency:event?.urgent == true,shortLabel:dateLabel,
+                     compactDetail:compactStatus.map { weekday+separator+$0 } ?? weekday)
+    }
+}
+
 /// EventKit is confined to one utility queue; there is no calendar polling
 /// timer. The provider refreshes on EKEventStoreChanged and at most once per
 /// minute on the existing shared telemetry tick.
@@ -136,7 +239,7 @@ private final class SpatialDockCalendarWorker: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.local.FinderX.spatialDock.calendar", qos: .utility)
     private var storage: EKEventStore?
 
-    static var hasReadAccess: Bool {
+    private static var hasReadAccess: Bool {
         // SwiftPM fixtures and an unbundled development executable must not
         // query a user's calendars, even if their parent process has access.
         guard Bundle.main.bundleIdentifier == "com.local.FinderX",
@@ -147,9 +250,11 @@ private final class SpatialDockCalendarWorker: @unchecked Sendable {
         return status == .authorized
     }
 
-    func query(now: Date, completion: @escaping @Sendable ([SpatialDockCalendarTiming]) -> Void) {
+    func query(now: Date, reusing cached: [SpatialDockCalendarTiming]?,
+               completion: @escaping @Sendable ([SpatialDockCalendarTiming]) -> Void) {
         queue.async { [self] in
             guard Self.hasReadAccess else { storage = nil; completion([]); return }
+            if let cached { completion(cached); return }
             let store = storage ?? EKEventStore()
             storage = store
             let predicate = store.predicateForEvents(withStart: now, end: now.addingTimeInterval(SpatialDockCalendarPolicy.horizon), calendars: nil)
@@ -197,10 +302,17 @@ final class SpatialDockSystemActivityProvider {
 
     private var pressureToken: UUID?
     private var calendarObserver: NSObjectProtocol?
+    private var calendarClockObservers: [(NotificationCenter,NSObjectProtocol)] = []
     private let calendarWorker = SpatialDockCalendarWorker()
     private var pressurePolicy = SpatialDockPressurePolicy()
     private var pressure: SpatialDockPressurePolicy.Signal?
+    private var latestPressureSample: SystemPressureSample?
+    private var pressureTrend = SpatialDockPressureTrend()
+    private var pressureSnapshot: SpatialDockActivitySnapshot?
+    private var livePressure = false
     private var calendar: SpatialDockCalendarPolicy.Presentation?
+    private var calendarSnapshot: SpatialDockActivitySnapshot?
+    private var liveCalendar = false
     private var timings: [SpatialDockCalendarTiming] = []
     private var lastCalendarRefresh: TimeInterval?
     private var scanningCalendar = false
@@ -209,17 +321,46 @@ final class SpatialDockSystemActivityProvider {
     private var generation: UInt64 = 0
     private var enabledKinds:Set<SpatialDockActivityKind>=[.pressure,.calendar]
 
-    func start(enabled kinds:Set<SpatialDockActivityKind>=[.pressure,.calendar]) {
+    func start(enabled kinds:Set<SpatialDockActivityKind>=[.pressure,.calendar], livePressure: Bool = false,
+               liveCalendar: Bool = false) {
         let selected=kinds.intersection([.pressure,.calendar])
-        if pressureToken != nil,selected==enabledKinds{return}
+        let showLive = livePressure && selected.contains(.pressure)
+        let showCalendar = liveCalendar && selected.contains(.calendar)
+        if pressureToken != nil,selected==enabledKinds {
+            if self.livePressure != showLive {
+                self.livePressure = showLive
+                updatePressurePresentation()
+            }
+            if self.liveCalendar != showCalendar {
+                self.liveCalendar = showCalendar
+                updateCalendarSnapshot(now:Date())
+            }
+            return
+        }
         if pressureToken != nil {stop()}
         enabledKinds=selected
+        self.livePressure=showLive
+        self.liveCalendar=showCalendar
         guard !selected.isEmpty else{return}
         generation &+= 1
         pressurePolicy=SpatialDockPressurePolicy()
         if selected.contains(.calendar) {
             calendarObserver=NotificationCenter.default.addObserver(forName:.EKEventStoreChanged,object:nil,queue:.main){[weak self] _ in
                 Task{@MainActor [weak self] in self?.refreshCalendar(force:true)}
+            }
+            // Local midnight/timezone/clock notifications never require
+            // Calendar authorization. Wake also refreshes the existing tick.
+            let centers: [(NotificationCenter,Notification.Name)] = [
+                (.default,.NSCalendarDayChanged),
+                (.default,.NSSystemTimeZoneDidChange),
+                (.default,.NSSystemClockDidChange),
+                (NSWorkspace.shared.notificationCenter,NSWorkspace.didWakeNotification)
+            ]
+            calendarClockObservers = centers.map { center,name in
+                let token = center.addObserver(forName:name,object:nil,queue:.main) { [weak self] _ in
+                    Task { @MainActor [weak self] in self?.refreshCalendar(force:true) }
+                }
+                return (center,token)
             }
         }
         pressureToken = SystemMonitorService.shared.subscribePressure { [weak self] sample in
@@ -235,10 +376,18 @@ final class SpatialDockSystemActivityProvider {
         pressureToken = nil
         if let calendarObserver { NotificationCenter.default.removeObserver(calendarObserver) }
         calendarObserver = nil
+        for (center,token) in calendarClockObservers { center.removeObserver(token) }
+        calendarClockObservers.removeAll()
         calendarWorker.releaseStore()
         pressurePolicy = SpatialDockPressurePolicy()
         pressure = nil
+        latestPressureSample = nil
+        pressureTrend = SpatialDockPressureTrend()
+        pressureSnapshot = nil
+        livePressure = false
         calendar = nil
+        calendarSnapshot = nil
+        liveCalendar = false
         timings = []
         lastCalendarRefresh = nil
         scanningCalendar = false
@@ -252,11 +401,10 @@ final class SpatialDockSystemActivityProvider {
             if let delegate = NSApp.delegate as? AppDelegate { delegate.openSettingsMaintenance(.performance) }
             else { SystemMonitorService.openActivityMonitor() }
         case .calendar:
-            let status = EKEventStore.authorizationStatus(for: .event)
             // TCC is never prompted at startup or from a notification. The
             // permission explanation is presented by the OS only after this
-            // explicit click and only for the packaged app with usage strings.
-            if enabledKinds.contains(.calendar),pressureToken != nil,status == .notDetermined, Bundle.main.bundleIdentifier == "com.local.FinderX",
+            // explicit click. The worker checks for an existing decision first.
+            if enabledKinds.contains(.calendar),pressureToken != nil, Bundle.main.bundleIdentifier == "com.local.FinderX",
                Bundle.main.object(forInfoDictionaryKey: "NSCalendarsUsageDescription") != nil,
                Bundle.main.object(forInfoDictionaryKey: "NSCalendarsFullAccessUsageDescription") != nil {
                 guard !calendarAccessRequested else { return }
@@ -266,6 +414,11 @@ final class SpatialDockSystemActivityProvider {
                         guard let self else { return }
                         self.calendarAccessRequested = false
                         if allowed { self.refreshCalendar(force: true) }
+                        else {
+                            self.timings = []
+                            self.updateCalendarPresentation(now: Date())
+                            self.calendarWorker.releaseStore()
+                        }
                         // The click still opens Calendar even when access is
                         // denied; the Dock component remains empty.
                         Self.openNativeCalendar()
@@ -287,47 +440,53 @@ final class SpatialDockSystemActivityProvider {
 
     private func ingest(_ sample: SystemPressureSample) {
         let now = ProcessInfo.processInfo.systemUptime
-        let updatedPressure=enabledKinds.contains(.pressure) ? pressurePolicy.ingest(sample,at:now):nil
-        let changed = pressure != updatedPressure
-        pressure = updatedPressure
-        if changed { publish() }
+        if enabledKinds.contains(.pressure) {
+            pressure = pressurePolicy.ingest(sample,at:now)
+            latestPressureSample = sample
+            pressureTrend.ingest(cpu: sample.cpuPercent,at:now)
+            updatePressurePresentation()
+        }
         refreshCalendar(force: false)
+    }
+
+    private func updatePressurePresentation() {
+        let next: SpatialDockActivitySnapshot? = latestPressureSample.flatMap { sample in
+            livePressure || pressure != nil
+                ? SpatialDockPressurePresentation.snapshot(sample,signal:pressure,
+                      trend:livePressure ? pressureTrend.samples : []) : nil
+        }
+        // Quantized CPU and categorical pressure changes only, not every tick.
+        guard next != pressureSnapshot else { return }
+        pressureSnapshot = next
+        publish()
     }
 
     private func refreshCalendar(force: Bool) {
         guard pressureToken != nil,enabledKinds.contains(.calendar) else{return}
-        guard SpatialDockCalendarWorker.hasReadAccess else {
-            if calendar != nil || !timings.isEmpty {
-                timings = []; calendar = nil; publish()
-            }
-            if lastCalendarRefresh != nil { calendarWorker.releaseStore() }
-            lastCalendarRefresh = nil
-            calendarDirty = false
-            return
-        }
-        let now = Date()
-        updateCalendarPresentation(now: now)
+        // Publish the date immediately, even while permission is absent or
+        // an authorized EventKit request is in flight.
+        updateCalendarSnapshot(now:Date())
+        calendarDirty = calendarDirty || force
+        guard !scanningCalendar else { return }
         let uptime = ProcessInfo.processInfo.systemUptime
-        if scanningCalendar { calendarDirty = calendarDirty || force; return }
-        // EventKit sometimes fires a burst while syncing a calendar. Rate
-        // limit even event-driven invalidations; the next telemetry callback
-        // handles a pending dirty flag without another timer.
-        let interval: TimeInterval = (force || calendarDirty) ? 2 : 60
-        guard lastCalendarRefresh.map({ uptime - $0 >= interval }) != false else {
-            calendarDirty = calendarDirty || force
-            return
+        // Authorization can synchronously contact CalendarDaemon. Keep it
+        // off the main thread, and revalidate visible timings before reuse.
+        let refresh = SpatialDockCalendarPolicy.refresh(at: uptime, last: lastCalendarRefresh,
+                                                       dirty: calendarDirty, hasTimings: !timings.isEmpty)
+        guard refresh != .wait else { return }
+        if refresh == .query {
+            lastCalendarRefresh = uptime
+            calendarDirty = false
         }
-        lastCalendarRefresh = uptime
-        calendarDirty = false
         scanningCalendar = true
         let gen = generation
-        calendarWorker.query(now: now) { [weak self] result in
+        calendarWorker.query(now: Date(), reusing: refresh == .validate ? timings : nil) { [weak self] result in
             Task { @MainActor [weak self] in
                 guard let self, self.generation == gen, self.pressureToken != nil else { return }
                 self.scanningCalendar = false
-                self.timings = SpatialDockCalendarWorker.hasReadAccess ? result : []
+                self.timings = result
                 self.updateCalendarPresentation(now: Date())
-                if self.calendarDirty {
+                if self.calendarDirty && refresh == .query {
                     // A burst of database notifications during an in-flight
                     // query is collapsed into one follow-up.
                     self.refreshCalendar(force: true)
@@ -337,22 +496,21 @@ final class SpatialDockSystemActivityProvider {
     }
 
     private func updateCalendarPresentation(now: Date) {
-        let next = SpatialDockCalendarPolicy.select(timings, now: now)
-        guard next != calendar else { return }
-        calendar = next
+        calendar = SpatialDockCalendarPolicy.select(timings,now:now)
+        updateCalendarSnapshot(now:now)
+    }
+
+    private func updateCalendarSnapshot(now: Date) {
+        let next = liveCalendar || calendar != nil ? SpatialDockCalendarPresentation.snapshot(now:now,event:calendar) : nil
+        guard next != calendarSnapshot else { return }
+        calendarSnapshot = next
         publish()
     }
 
     private func publish() {
         var activities: [SpatialDockActivitySnapshot] = []
-        if let pressure {
-            activities.append(SpatialDockActivitySnapshot(kind: .pressure, title: L("系统压力", "System Pressure"),
-                                                          detail: pressure.detail, symbol: pressure.symbol, urgency: pressure.urgent))
-        }
-        if let calendar {
-            activities.append(SpatialDockActivitySnapshot(kind: .calendar, title: L("日程", "Calendar"), detail: calendar.detail,
-                                                          symbol: "calendar.badge.clock", urgency: calendar.urgent))
-        }
+        if let pressureSnapshot { activities.append(pressureSnapshot) }
+        if let calendarSnapshot { activities.append(calendarSnapshot) }
         onChange?(activities)
     }
 }
