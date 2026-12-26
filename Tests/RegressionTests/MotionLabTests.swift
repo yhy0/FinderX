@@ -25,6 +25,18 @@ final class MotionLabTests: XCTestCase {
         XCTAssertNil(MotionLabResourceReport.calculate(start: end, end: start, sampledPeak: 175))
     }
 
+    func testResourceWakeupsUseCumulativeDeltasAndNeverInventMissingData() throws {
+        let start = MotionLabResourceSample(time: 10,cpuSeconds: 1,footprintMiB:10,rssMiB:12,
+                                            platformIdleWakeups:20,interruptWakeups:100)
+        let end = MotionLabResourceSample(time: 12,cpuSeconds: 1.5,footprintMiB:11,rssMiB:13,
+                                          platformIdleWakeups:24,interruptWakeups:112)
+        let report = try XCTUnwrap(MotionLabResourceReport.calculate(start:start,end:end,sampledPeak:13))
+        XCTAssertEqual(report.idleWakeupsPerSecond,2)
+        XCTAssertEqual(report.interruptWakeupsPerSecond,6)
+        let unavailable = MotionLabResourceSample(time:12,cpuSeconds:1.5,footprintMiB:11,rssMiB:13)
+        XCTAssertNil(MotionLabResourceReport.calculate(start:start,end:unavailable,sampledPeak:13)?.idleWakeupsPerSecond)
+    }
+
     @MainActor
     func testTransientSnapshotScaleIsBoundedWithoutUpscaling() {
         XCTAssertEqual(MotionSnapshotCapture.scale(for: 1, size: CGSize(width: 1040, height: 600)), 1)
@@ -102,8 +114,6 @@ final class MotionWorkspaceBenchmarkTests: XCTestCase {
             }
             paths.append(folder.path)
         }
-        let storedBrowsingMode = AppStorage.filePaneBrowsingModeRaw
-        defer { AppStorage.filePaneBrowsingModeRaw = storedBrowsingMode }
         let grid = QuadGridViewController(initialLayout: .one, initialPanePaths: paths, syncToGlobalStorage: false)
         let vf = screen.visibleFrame
         let width = min(1040, vf.width - 24), height = min(600, vf.height - 48)
@@ -245,9 +255,9 @@ final class MotionWorkspaceBenchmarkTests: XCTestCase {
             try measure(rate: rate,name: "directory-and-view") { step in
                 switch step % 4 {
                 case 0: grid.activePane.navigate(to: URL(fileURLWithPath: paths[1]))
-                case 1: grid.activePane.setBrowsingMode(.thumbnails)
+                case 1: grid.activePane.setBrowsingMode(.thumbnails,persist:false)
                 case 2: grid.activePane.navigate(to: URL(fileURLWithPath: paths[0]))
-                default: grid.activePane.setBrowsingMode(.list)
+                default: grid.activePane.setBrowsingMode(.list,persist:false)
                 }
             }
         }

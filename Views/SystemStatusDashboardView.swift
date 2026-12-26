@@ -765,6 +765,42 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
     func renderMotionFixture(_ snapshot: SystemTelemetrySnapshot) {
         render(snapshot)
     }
+
+    /// Directly inject existing sample rows; never subscribe, scan ports, or persist sort settings.
+    func renderTableMotionFixture(processes: [SystemProcessUsage]) {
+        precondition(telemetryToken == nil)
+        switchTableMode(.processes, animated: false)
+        allProcesses = processes
+        rebuildVisibleProcesses()
+    }
+
+    func renderTableMotionFixture(ports: [ListeningPortEntry]) {
+        precondition(telemetryToken == nil)
+        switchTableMode(.ports, animated: false)
+        allPorts = ports
+        rebuildVisiblePorts()
+    }
+
+    func sortTableMotionFixture(step: Int) {
+        precondition(telemetryToken == nil)
+        if tableMode == .ports {
+            portSortColumn = [PortSortColumn.port, .process, .address, .pid][step % 4]
+            portSortAscending = (step % 2 == 0)
+            updatePortSortHeaderTitles()
+            rebuildVisiblePorts()
+            if !visiblePorts.isEmpty { portsTable.scrollRowToVisible((step * 13) % visiblePorts.count) }
+        } else {
+            sortColumn = [SortColumn.cpu, .memory, .name, .pid][step % 4]
+            sortAscending = (step % 2 == 0)
+            updateSortHeaderTitles()
+            rebuildVisibleProcesses()
+            if !visibleProcesses.isEmpty { procTable.scrollRowToVisible((step * 11) % visibleProcesses.count) }
+        }
+    }
+
+    var motionFixtureRowCount: Int {
+        tableMode == .ports ? visiblePorts.count : visibleProcesses.count
+    }
     #endif
 
     private func render(_ s: SystemTelemetrySnapshot) {

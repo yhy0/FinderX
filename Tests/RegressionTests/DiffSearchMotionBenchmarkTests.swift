@@ -284,6 +284,70 @@ final class DiffSearchMotionBenchmarkTests: XCTestCase {
         print(String(format: "FinderX text diff engine completion %.2fms, aligned rows %d changed %d", engineMs, rows.count, modified + added + removed))
     }
 
+    /// Larger documents with real incremental-read budgets. Deliberately do
+    /// not ask Spotlight to index the user's directory or open a user file.
+    @MainActor
+    func testLargeSourceAndStructuredPreviewBudget() throws {
+        guard ProcessInfo.processInfo.environment["FINDERX_EXTENDED_PERF"] == "1" else {
+            throw XCTSkip("Opt-in extended preview workload")
+        }
+        let screen = try screen()
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("FinderXLargePreview-\(UUID())",isDirectory:true)
+        try FileManager.default.createDirectory(at:root,withIntermediateDirectories:true)
+        defer {try? FileManager.default.removeItem(at:root)}
+        let codeURL=root.appendingPathComponent("large.swift")
+        let text=(0..<20_000).map{"let value\($0) = \($0) // bounded preview fixture\n"}.joined()
+        try Data(text.utf8).write(to:codeURL)
+        let start=CACurrentMediaTime()
+        var doc=try XCTUnwrap(try CodeDocument.read(codeURL,language:.swift))
+        let first=doc.loadedBytes
+        XCTAssertTrue(doc.isTruncated)
+        while doc.isTruncated,doc.loadedBytes<Int64(CodeDocument.maximumSourcePreviewBytes) {
+            let next=try XCTUnwrap(try CodeDocument.read(codeURL,language:.swift,offset:UInt64(doc.loadedBytes)))
+            XCTAssertGreaterThan(next.loadedBytes,doc.loadedBytes)
+            doc=doc.appending(next)
+        }
+        XCTAssertEqual(doc.text,text)
+        print(String(format:"EXTENDED_PREVIEW code file 20000 lines initialBytes=%lld total=%lld incrementalRead=%.2fms",first,doc.loadedBytes,(CACurrentMediaTime()-start)*1000))
+        let tokenStart=CACurrentMediaTime()
+        let tokens=CodeHighlighter.shared.tokens(for:doc)
+        print(String(format:"EXTENDED_PREVIEW code highlight preparation %.2fms tokens=%d",(CACurrentMediaTime()-tokenStart)*1000,tokens.count))
+        defer{CodeHighlighter.shared.releaseIdleContext()}
+        let scroll=NSTextView.scrollableTextView()
+        let textView=try XCTUnwrap(scroll.documentView as? NSTextView)
+        CodePreviewText.configure(textView)
+        let window=panel(on:screen,width:760,height:550)
+        window.contentView=scroll;window.orderFrontRegardless()
+        defer{textView.string="";window.orderOut(nil);window.close()}
+        try measure("extended-code-20000-line-render",view:scroll,rate:screen.maximumFramesPerSecond,seconds:3,begin:{
+            CodePreviewText.render(doc,tokens:tokens,in:textView)
+        })
+        try measure("extended-code-20000-line-scroll",view:scroll,rate:screen.maximumFramesPerSecond,seconds:4,interval:0.08,action:{ step in
+            let length=textView.string.utf16.count
+            textView.scrollRangeToVisible(NSRange(location:max(0,min(length-1,step*14_000)),length:0))
+        })
+        let jsonURL=root.appendingPathComponent("events.jsonl")
+        let json=(0..<12_000).map{"{\"id\":\($0),\"level\":\"info\",\"message\":\"fixture event\"}\n"}.joined()
+        try Data(json.utf8).write(to:jsonURL)
+        let jsonStart=CACurrentMediaTime()
+        var state=try XCTUnwrap(JSONLPreview.loadInitial(from:jsonURL))
+        while state.totalPhysicalLinesLoaded<JSONLPreview.maximumPreviewRecords {
+            let next=try XCTUnwrap(JSONLPreview.loadMore(from:jsonURL,state:state))
+            XCTAssertGreaterThan(next.totalPhysicalLinesLoaded,state.totalPhysicalLinesLoaded)
+            state=next
+        }
+        XCTAssertEqual(state.records.count,JSONLPreview.maximumPreviewRecords)
+        XCTAssertEqual(state.invalidCount,0)
+        XCTAssertTrue(state.document.isTruncated)
+        let capped=try XCTUnwrap(JSONLPreview.loadMore(from:jsonURL,state:state))
+        XCTAssertEqual(capped.records.count,state.records.count)
+        print(String(format:"EXTENDED_PREVIEW JSONL file=12000 records bounded=%d parse=%.2fms",state.records.count,(CACurrentMediaTime()-jsonStart)*1000))
+        let markdown=(0..<2500).map{"## Section \($0)\nA fixture paragraph **bold** and inline code.\n\n"}.joined()
+        let mdStart=CACurrentMediaTime()
+        let page=try XCTUnwrap(MarkdownPreview.page(forMarkdown:markdown,baseDirectory:root))
+        print(String(format:"EXTENDED_PREVIEW Markdown 2500 sections HTML bytes=%d render=%.2fms",page.utf8.count,(CACurrentMediaTime()-mdStart)*1000))
+    }
+
     func testRecursiveFilenameSearchService() throws {
         guard ProcessInfo.processInfo.environment["FINDERX_MOTION_BENCHMARK"] == "1" else {
             throw XCTSkip("Opt-in synthetic filename search benchmark")

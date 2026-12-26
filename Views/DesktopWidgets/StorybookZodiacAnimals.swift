@@ -377,7 +377,12 @@ extension StorybookPetRenderer {
                 ctx.translateBy(x: -100, y: -120)
             case .zodiacGoat:
                 // Buoyant Cloud-Float (乘云漫步)
-                let floatY = CGFloat(-14.0 - sin(p * .pi) * 8.0)
+                // The liquid-ink ram has taller horns than the older silhouette.
+                // Preserve the crossing float while keeping the crown within the
+                // real render viewport rather than silently clipping it.
+                let floatY = CGFloat(style == .inkStorybook
+                                     ? -5.0 - sin(p * .pi) * 5.0
+                                     : -14.0 - sin(p * .pi) * 8.0)
                 ctx.translateBy(x: 0, y: floatY)
             case .zodiacRooster:
                 // Dawn Soaring Wing-Glide (金鸡振翅)
@@ -437,7 +442,11 @@ extension StorybookPetRenderer {
         }
 
         if liftedSwing == nil && stageProgress == nil && crossingProgress == nil {
-            drawXuanCloud(ctx, cx: 100, cy: 168, scale: isCelestial ? 0.86 : 0.72, style: style, alpha: isCelestial ? 0.94 : 0.80)
+            if style == .inkStorybook {
+                drawInkSpiritGround(ctx, theme: theme, phase: phase, celestial: isCelestial)
+            } else {
+                drawXuanCloud(ctx, cx: 100, cy: 168, scale: isCelestial ? 0.86 : 0.72, style: style, alpha: isCelestial ? 0.94 : 0.80)
+            }
             if isStarLeap {
                 drawCelestialCloudTrail(ctx, phase: phase, style: style, pal: pal)
             }
@@ -476,17 +485,17 @@ extension StorybookPetRenderer {
 
         if !hideAnimalBody {
             switch theme {
-            case .zodiacRat:     drawZodiacRat(ctx, args)
-            case .zodiacOx:      drawZodiacOx(ctx, args)
-            case .zodiacTiger:   drawZodiacTiger(ctx, args)
-            case .zodiacRabbit:  drawZodiacRabbitUpgraded(ctx, args)
-            case .zodiacSnake:   drawZodiacSnake(ctx, args)
-            case .zodiacHorse:   drawZodiacHorse(ctx, args)
-            case .zodiacGoat:    drawZodiacGoat(ctx, args)
-            case .zodiacMonkey:  drawZodiacMonkey(ctx, args)
-            case .zodiacRooster: drawZodiacRooster(ctx, args)
-            case .zodiacDog:     drawZodiacDog(ctx, args)
-            case .zodiacPig:     drawZodiacPig(ctx, args)
+            case .zodiacRat:     if style == .inkStorybook { drawInkRat(ctx, args) } else { drawZodiacRat(ctx, args) }
+            case .zodiacOx:      if style == .inkStorybook { drawInkOx(ctx, args) } else { drawZodiacOx(ctx, args) }
+            case .zodiacTiger:   if style == .inkStorybook { drawInkTiger(ctx, args) } else { drawZodiacTiger(ctx, args) }
+            case .zodiacRabbit:  if style == .inkStorybook { drawInkRabbit(ctx, args) } else { drawZodiacRabbitUpgraded(ctx, args) }
+            case .zodiacSnake:   if style == .inkStorybook { drawInkSnake(ctx, args) } else { drawZodiacSnake(ctx, args) }
+            case .zodiacHorse:   if style == .inkStorybook { drawInkHorse(ctx, args) } else { drawZodiacHorse(ctx, args) }
+            case .zodiacGoat:    if style == .inkStorybook { drawInkGoat(ctx, args) } else { drawZodiacGoat(ctx, args) }
+            case .zodiacMonkey:  if style == .inkStorybook { drawInkMonkey(ctx, args) } else { drawZodiacMonkey(ctx, args) }
+            case .zodiacRooster: if style == .inkStorybook { drawInkRooster(ctx, args) } else { drawZodiacRooster(ctx, args) }
+            case .zodiacDog:     if style == .inkStorybook { drawInkDog(ctx, args) } else { drawZodiacDog(ctx, args) }
+            case .zodiacPig:     if style == .inkStorybook { drawInkPig(ctx, args) } else { drawZodiacPig(ctx, args) }
             case .zodiacDragon:  break
             }
         }

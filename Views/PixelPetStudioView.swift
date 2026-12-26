@@ -417,7 +417,7 @@ final class PixelPetStudioView: NSView {
         styleSegmented.target = self
         styleSegmented.action = #selector(visualStyleChanged)
 
-        let styleHint = NSTextField(labelWithString: L("十二生肖全员工笔绘本：层叠彩纸 · 水墨绘本 · 宣纸影戏实时切换", "All 12 Zodiacs: Layered Papercut · Ink Wash · Shadow Play"))
+        let styleHint = NSTextField(labelWithString: L("十二灵兽 · 彩墨、青瓷与矿物色；保留纸雕和影戏", "Twelve Spirits · Mineral ink and celadon, with papercut and shadow play retained"))
         styleHint.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
         styleHint.textColor = .secondaryLabelColor
 

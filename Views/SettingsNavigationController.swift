@@ -2,7 +2,7 @@ import AppKit
 
 // The route is independent of its position in the sidebar. Menu and panel
 // shortcuts therefore remain valid when categories are added or reordered.
-enum SettingsMaintenanceDestination { case cleanup, performance }
+enum SettingsMaintenanceDestination { case cleanup, performance, agents }
 
 enum SettingsRoute: String, CaseIterable {
     case general, appearance, files, archive, finderIntegration

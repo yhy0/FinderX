@@ -92,7 +92,7 @@ final class SpatialDockMediaPill: NSView {
         toggle.image = NSImage(systemSymbolName: track.playing ? "pause.fill" : "play.fill", accessibilityDescription: label)?
             .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 11, weight: .semibold))
         toggle.setAccessibilityLabel(label)
-        previous.isHidden = !expanded; next.isHidden = !expanded; artist.isHidden = !expanded
+        previous.isHidden = !expanded; next.isHidden = !expanded; artist.isHidden = !expanded || track.artist.isEmpty
         progress.isHidden = !expanded || track.position == nil || track.duration == nil
         if changed || layoutChanged { needsLayout = true; layoutSubtreeIfNeeded(); refreshProgress(); refreshWave() }
     }
@@ -105,7 +105,7 @@ final class SpatialDockMediaPill: NSView {
             previous.frame = CGRect(x: w-73,y:15,width:20,height:22)
             toggle.frame = CGRect(x: w-50,y:15,width:20,height:22)
             next.frame = CGRect(x:w-27,y:15,width:20,height:22)
-            title.frame = CGRect(x:40,y:24,width:max(1,w-119),height:14)
+            title.frame = CGRect(x:40,y:track?.artist.isEmpty==true ? 15:24,width:max(1,w-119),height:14)
             artist.frame = CGRect(x:40,y:11,width:max(1,w-119),height:12)
             progress.frame = CGRect(x:40,y:5,width:max(1,w-50),height:3)
         } else {
@@ -195,10 +195,11 @@ final class SpatialDockMediaPill: NSView {
             layer.add(fade,forKey:"spatialDock.mediaEnter")
         }
     }
-    func click(at point: NSPoint) {
-        guard let track else { return }
+    @discardableResult
+    func click(at point:NSPoint)->Bool {
+        guard let track else{return false}
         let rect=visibleFrame
-        guard rect.width>1,rect.height>1 else { return }
+        guard rect.width>1,rect.height>1 else{return false}
         // Resolve against the *visible* morph, then invert its scaling into
         // the model controls. A click on the actual play icon remains valid
         // even while the capsule is still interpolating its width.
@@ -209,7 +210,8 @@ final class SpatialDockMediaPill: NSView {
         else if toggle.frame.insetBy(dx:-3,dy:-3).contains(local) { command(.toggle) }
         else if !progress.isHidden && progress.frame.insetBy(dx:0,dy:-3).contains(local), let duration = track.duration {
             command(.seek(min(1,max(0,(local.x-progress.frame.minX)/max(1,progress.frame.width)))*duration))
-        }
+        } else {return false}
+        return true
     }
     func releaseResources() {
         for bar in bars { bar.removeAllAnimations() }

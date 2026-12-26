@@ -41,12 +41,37 @@ private func transferCounts(completed: Int, requested: Int, skipped: Int, unfini
     return parts.joined(separator: " · ")
 }
 
+/// Privacy-safe activity metadata from the actual transfer rows; no file
+/// names, destination paths or task titles are exposed to other surfaces.
+struct TransferActivityState: Equatable, Sendable {
+    let activeCount: Int
+    let processed: Int
+    let total: Int
+    let currentFilePercent: Int?
+    let cancelling: Bool
+    let waitingForConflict: Bool
+}
+
 @MainActor
 final class TransferWindowController: NSWindowController {
     static let shared = TransferWindowController()
     // Passive reminders can check this without instantiating the transfer panel.
     private(set) static var hasActiveTransfers = false
     static let didBecomeIdle = Notification.Name("FinderX.TransferWindow.didBecomeIdle")
+    static let activityDidChange = Notification.Name("FinderX.TransferWindow.activityDidChange")
+
+    /// Do not instantiate a transfer window when the Dock starts idle.
+    static var activitySnapshot: TransferActivityState? {
+        guard hasActiveTransfers else { return nil }
+        let activeRows = shared.rows.filter { !$0.finished }
+        // FileOperations executes transfers serially; the oldest unfinished
+        // row is the one running (later rows are queued).
+        guard let current = activeRows.last else { return nil }
+        return TransferActivityState(activeCount: activeRows.count, processed: current.activityProcessed,
+                                     total: current.total, currentFilePercent: current.activityPercent,
+                                     cancelling: current.control.isCancelled,
+                                     waitingForConflict: current.waitingForConflict)
+    }
 
     final class Row: NSStackView {
         let control = FileOperationCancellation()
@@ -61,6 +86,14 @@ final class TransferWindowController: NSWindowController {
         private var lastHUDUpdateTime: CFAbsoluteTime = 0
         private var hudDetail = L("等待开始…", "Queued…")
         private var hudFraction: Double?
+        private(set) var activityProcessed = 0
+        var activityPercent: Int? { hudFraction.map { Int(($0 * 100).rounded()) } }
+        var waitingForConflict = false {
+            didSet {
+                guard waitingForConflict != oldValue, !finished else { return }
+                NotificationCenter.default.post(name: TransferWindowController.activityDidChange, object: self)
+            }
+        }
 
         init(request: FileTransferRequest) {
             total = request.urls.count
@@ -106,6 +139,7 @@ final class TransferWindowController: NSWindowController {
             control.cancel()
             cancel.isEnabled = false
             detail.stringValue = L("正在取消…", "Cancelling…")
+            NotificationCenter.default.post(name: TransferWindowController.activityDidChange, object: self)
         }
 
         func update(_ progress: FileTransferProgress) {
@@ -129,7 +163,14 @@ final class TransferWindowController: NSWindowController {
                 hudDetail = count
             }
             self.hudDetail = hudDetail
+            let previousPercent = activityPercent
+            let previousProcessed = activityProcessed
             hudFraction = fraction
+            activityProcessed = min(total, max(0, progress.processed))
+            if previousPercent != activityPercent || previousProcessed != activityProcessed {
+                // Already coalesced by FileTransferProgressRelay (10 Hz max).
+                NotificationCenter.default.post(name: TransferWindowController.activityDidChange, object: self)
+            }
             let now = CFAbsoluteTimeGetCurrent()
             if now - lastHUDUpdateTime >= 0.10 {
                 lastHUDUpdateTime = now
@@ -260,6 +301,7 @@ final class TransferWindowController: NSWindowController {
         row.widthAnchor.constraint(equalTo: list.widthAnchor).isActive = true
         auraView.setState(.running)
         prune()
+        NotificationCenter.default.post(name: Self.activityDidChange, object: self)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self, weak row] in
             guard let self, let row, !row.finished, NSApp.isActive, self.window?.isVisible == false else { return }
             self.window?.orderFront(nil)
@@ -276,6 +318,7 @@ final class TransferWindowController: NSWindowController {
         let hasActive = !activeRows.isEmpty
         let becameIdle = Self.hasActiveTransfers && !hasActive
         Self.hasActiveTransfers = hasActive
+        NotificationCenter.default.post(name: Self.activityDidChange, object: self)
 
         // A warning/failure remains visible in the transfer window; it never
         // steals or ends another task's live progress capsule.
@@ -371,7 +414,9 @@ final class TransferWindowController: NSWindowController {
         alert.showsSuppressionButton = true
         alert.suppressionButton?.title = L("对此任务的其余冲突使用相同选择", "Apply to remaining conflicts in this transfer")
         window.makeKeyAndOrderFront(nil)
+        row.waitingForConflict = true
         alert.beginSheetModal(for: window) { response in
+            row.waitingForConflict = false
             let choice: FileConflictChoice
             switch response {
             case .alertFirstButtonReturn: choice = .keepBoth

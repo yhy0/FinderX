@@ -144,7 +144,13 @@ final class SpatialDockPinsStore {
 }
 
 enum SpatialDockRailSection: Int, Hashable, Sendable { case pinnedApps, windows, activity, resources }
-enum SpatialDockRailID: Hashable, Sendable { case pin(String), process(pid_t), trash, overflow, music }
+enum SpatialDockRailID: Hashable, Sendable {
+    case pin(String), process(pid_t), trash, overflow, music, activity(SpatialDockActivityKind)
+    var activityKind:SpatialDockActivityKind? {
+        switch self {case .music:return .music;case .activity(let kind):return kind;default:return nil}
+    }
+    static func slot(for kind:SpatialDockActivityKind)->Self {kind == .music ? .music:.activity(kind)}
+}
 
 struct SpatialDockRailItem: Equatable, Sendable {
     let id: SpatialDockRailID
@@ -233,7 +239,7 @@ struct SpatialDockRailSlot: Equatable {
     let id: SpatialDockRailID
     let section: SpatialDockRailSection
     var width: CGFloat = SpatialDockMagnification.iconSide
-    var magnifies: Bool { id != .music }
+    var magnifies: Bool { id.activityKind == nil }
 }
 struct SpatialDockRailPlacement: Equatable {
     let id: SpatialDockRailID

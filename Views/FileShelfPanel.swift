@@ -837,10 +837,14 @@ private final class ShelfDropContainerView: NSView {
     }
 
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        acceptDrop(from: sender.draggingPasteboard, windowPoint: sender.draggingLocation)
+    }
+
+    fileprivate func acceptDrop(from pasteboard: NSPasteboard, windowPoint: CGPoint) -> Bool {
         onDragStateChanged?(false)
-        let urls = extractURLs(from: sender.draggingPasteboard)
+        let urls = extractURLs(from: pasteboard)
         guard !urls.isEmpty else { return false }
-        let origin = window?.convertPoint(toScreen: sender.draggingLocation) ?? NSEvent.mouseLocation
+        let origin = window?.convertPoint(toScreen: windowPoint) ?? NSEvent.mouseLocation
         return onFilesDropped?(urls, origin) ?? false
     }
 
@@ -863,7 +867,94 @@ private final class ShelfDropContainerView: NSView {
 
 @MainActor
 final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate {
+    #if DEBUG
+    private static let liveShared = FileShelfController()
+    private static var performanceShared: FileShelfController?
+    static var shared: FileShelfController { performanceShared ?? liveShared }
+
+    static func beginPerformanceFixture() -> FileShelfController? {
+        guard FileShelfService.isPerformanceFixtureActive, performanceShared == nil,
+              ProcessInfo.processInfo.environment["FINDERX_EXTENDED_PERF"] == "1" else { return nil }
+        let fixture=FileShelfController()
+        fixture.performanceFixture=true
+        performanceShared=fixture
+        return fixture
+    }
+
+    static func endPerformanceFixture(_ fixture: FileShelfController) {
+        guard performanceShared === fixture else { return }
+        ShelfCaptureOverlayController.shared.finishPerformanceFixture()
+        fixture.isArmedDropTarget=false;fixture.armedGeneration &+= 1
+        fixture.isHidingAnimated=false;fixture.cancelInactivityTimer();fixture.cancelHoverExpandTimer();fixture.cancelShelfMorph()
+        fixture.countdownDisplayTimer?.invalidate();fixture.countdownDisplayTimer=nil
+        fixture.globalTriggerMonitor.stop()
+        fixture.panel?.delegate=nil;fixture.panel?.orderOut(nil);fixture.panel?.close()
+        fixture.panel=nil
+        Self.cancelThumbnailRequests();Self.thumbnailCache.removeAllObjects()
+        fixture.collapsedThumbDragView.clearPreview()
+        NotificationCenter.default.removeObserver(fixture)
+        performanceShared=nil
+    }
+
+    var performanceMeterView: NSView? { rootDropView }
+    var performancePanelFrame: NSRect? { panel?.frame }
+    var performanceIsArmed: Bool { isArmedDropTarget }
+    var performanceIsCollapsed: Bool { isCollapsedToPill && !isArmedDropTarget }
+    var performanceIsMorphing: Bool { isMorphingCollapse }
+    var performanceRowCount: Int { tableView.numberOfRows }
+    var performanceVisibleThumbnailCount: Int {
+        let rows = tableView.rows(in:tableView.visibleRect)
+        guard rows.location != NSNotFound else { return 0 }
+        return (rows.location..<(rows.location+rows.length)).filter {
+            (tableView.view(atColumn:0,row:$0,makeIfNecessary:false) as? ShelfItemCellView)?.iconView.isThumbnail == true
+        }.count
+    }
+
+    /// Feed the production recognizer locally. No CG event injection, system
+    /// pointer movement, global monitors, or reading another app's drag data.
+    func performanceRecognizeShake(_ samples: [(point:CGPoint,time:TimeInterval)]) -> (hits:Int,gestureLatency:TimeInterval?) {
+        guard performanceFixture else { return (0,nil) }
+        var recognizer=ShelfShakeRecognizer()
+        var hits=0;var latency:TimeInterval?
+        for sample in samples where recognizer.sample(sample.point,at:sample.time) {
+            hits+=1
+            if latency==nil {latency=sample.time-(samples.first?.time ?? sample.time)}
+            handleRecognizedShake(sample.point)
+        }
+        return (hits,latency)
+    }
+
+    func performanceAcceptDrop(_ pasteboard: NSPasteboard) -> Bool {
+        guard performanceFixture,pasteboard.name.rawValue.hasPrefix("FinderX.ShelfPerformance."),let root=rootDropView else {return false}
+        guard pasteboard.canReadObject(forClasses:[NSURL.self],options:[.urlReadingFileURLsOnly:true]) else {return false}
+        let point=CGPoint(x:root.bounds.midX,y:root.bounds.midY)
+        root.onDragStateChanged?(true);root.onDragLocationChanged?(point)
+        return root.acceptDrop(from:pasteboard,windowPoint:root.convert(point,to:nil))
+    }
+
+    func performanceScroll(to row:Int) {
+        guard performanceFixture,row>=0,row<tableView.numberOfRows else{return}
+        tableView.scrollRowToVisible(row);tableView.layoutSubtreeIfNeeded()
+    }
+
+    func performanceSelection(_ rows:IndexSet) {
+        guard performanceFixture else{return}
+        tableView.selectRowIndexes(rows,byExtendingSelection:false)
+    }
+
+    func performanceDragOutWriters(_ rows:IndexSet) -> [NSPasteboardWriting] {
+        guard performanceFixture else{return []}
+        return rows.compactMap{self.tableView(self.tableView,pasteboardWriterForRow:$0)}
+    }
+
+    func performanceCollapse() { if performanceFixture {collapseToCountdownPill(animated:true)} }
+    func performanceExpand() { if performanceFixture {expandFromCountdownPill(animated:true)} }
+    #else
     static let shared = FileShelfController()
+    #endif
+
+    private var performanceFixture = false
+    private var framePreferences: UserDefaults? { performanceFixture ? nil:.standard }
 
     var onRevealInFinderX: ((URL, [URL]) -> Void)?
     private var isInternalDragActive = false
@@ -1075,9 +1166,7 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
             else { self?.show(nearPoint: anchor) }
         }
         globalTriggerMonitor.onShakeTrigger = { [weak self] point in
-            FinderHaptics.alignment()
-            if FileShelfService.shared.isEmpty, let screen = NSScreen.screens.first(where: { $0.frame.contains(point) }) { self?.armDropTarget(near: point, on: screen) }
-            else { self?.show(nearPoint: point) }
+            self?.handleRecognizedShake(point)
         }
         globalTriggerMonitor.onDragFinished = { [weak self] in
             guard let self, self.isArmedDropTarget else { return }
@@ -1088,6 +1177,13 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
             }
         }
         globalTriggerMonitor.start()
+    }
+
+    private func handleRecognizedShake(_ point: NSPoint) {
+        FinderHaptics.alignment()
+        if FileShelfService.shared.isEmpty, let screen = NSScreen.screens.first(where: { $0.frame.contains(point) }) {
+            armDropTarget(near: point,on: screen)
+        } else { show(nearPoint: point) }
     }
 
     func stopGlobalTriggers() {
@@ -1139,6 +1235,9 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
     }
 
     private func checkArmedCancellation(after delay: TimeInterval) {
+        // A simulated drag stays armed until the local fixture drops; it
+        // has no physical mouse-button press for the cancellation rule.
+        guard !performanceFixture else{return}
         let generation = armedGeneration
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self, self.isArmedDropTarget, self.armedGeneration == generation,
@@ -1428,7 +1527,7 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
 
     private func scheduleInactivityTimerIfNeeded() {
         cancelInactivityTimer()
-        guard let p = panel, p.isVisible, !isCollapsedToPill, !isHidingAnimated else { return }
+        guard !performanceFixture, let p = panel, p.isVisible, !isCollapsedToPill, !isHidingAnimated else { return }
         guard !shouldDeferAutoCollapse else { return }
 
         let timer = Timer.scheduledTimer(withTimeInterval: autoCollapseDelay, repeats: false) { [weak self] _ in
@@ -1727,7 +1826,7 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
         let initialRect = restoredOrDefaultFrame()
         // Internal layout metadata, not a user preference/control. Existing explicitly
         // resized panels retain their dimensions on upgrade.
-        manuallySized = UserDefaults.standard.object(forKey: frameStorageKey + ".manualSize") as? Bool
+        manuallySized = framePreferences?.object(forKey: frameStorageKey + ".manualSize") as? Bool
             ?? (initialRect.size != NSSize(width: 324, height: 392))
         expandedFrame = initialRect
         let p = FileShelfKeyPanel(
@@ -2063,7 +2162,7 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
     }
 
     private func restoredOrDefaultFrame() -> NSRect {
-        if let str = UserDefaults.standard.string(forKey: frameStorageKey) {
+        if let str = framePreferences?.string(forKey: frameStorageKey) {
             let rect = NSRectFromString(str)
             let isVisibleOnAnyScreen = NSScreen.screens.contains { screen in
                 let overlap = screen.visibleFrame.intersection(rect)
@@ -2092,7 +2191,7 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
     func windowWillStartLiveResize(_ notification: Notification) {
         if !isCollapsedToPill {
             manuallySized = true
-            UserDefaults.standard.set(true, forKey: frameStorageKey + ".manualSize")
+            framePreferences?.set(true, forKey: frameStorageKey + ".manualSize")
         }
     }
 
@@ -2109,8 +2208,8 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
 
     private func savePanelFrame(_ frame: NSRect) {
         guard frame.width >= 260 && frame.height >= 200 else { return }
-        UserDefaults.standard.set(manuallySized, forKey: frameStorageKey + ".manualSize")
-        UserDefaults.standard.set(NSStringFromRect(frame), forKey: frameStorageKey)
+        framePreferences?.set(manuallySized, forKey: frameStorageKey + ".manualSize")
+        framePreferences?.set(NSStringFromRect(frame), forKey: frameStorageKey)
     }
 
     private func updateDropHighlight(_ targeted: Bool) {

@@ -143,6 +143,7 @@ final class PixelPetPanel: NSPanel {
     // Active displayed theme (lags AppSettings.pixelPetTheme during stage exit -> entrance transition)
     private var activeDisplayTheme: PixelPetTheme = AppSettings.shared.pixelPetTheme
     private var stageTransition: StageTransition = .none
+    private var inkStageGlass: InkStageGlassHost?
     private var lastShichenCheckTime: TimeInterval = 0
 
     // Dragging & pendulum swing physics
@@ -325,10 +326,49 @@ final class PixelPetPanel: NSPanel {
         petPostureUntil = 0
         petPostureIndex = 0
 
+        if FinderMotion.shouldReduceMotion {
+            stageTransition = .none
+            activeDisplayTheme = newTheme
+            canvasView.theme = newTheme
+            petState = .idle
+            resizePanelPreservingAnchor(for: AppSettings.shared.pixelPetScale, theme: newTheme, style: AppSettings.shared.pixelPetVisualStyle)
+            return
+        }
         let fromTheme = activeDisplayTheme
         canvasView.theme = fromTheme
         stageTransition = .exiting(from: fromTheme, to: newTheme, startedAt: now, duration: 0.95, forShichen: forShichen)
         showBubble(fromTheme.stageExitBubble, duration: 1.15)
+    }
+
+    /// A transient real glass vessel below the raster canvas. It exists only
+    /// during the ink stage and never intercepts the panel's mouse events.
+    private func updateInkStageGlass(for state: PixelPetState) {
+        guard let stage = InkSpiritStage(state: state), stage.reveal < 0.998,
+              canvasView.visualStyle.effectiveStorybookStyle == .inkStorybook,
+              !FinderMotion.shouldReduceMotion,
+              let root = contentView, canvasView.bounds.width > 2 else {
+            inkStageGlass?.removeFromSuperview()
+            inkStageGlass = nil
+            return
+        }
+        let theme = activeDisplayTheme
+        let logical = StorybookPetRenderer.logicalCanvasSize(for: theme)
+        let scale = min(canvasView.bounds.width / logical.width, canvasView.bounds.height / logical.height)
+        let center = CGPoint(x: canvasView.bounds.midX,
+                             y: canvasView.bounds.midY + (153 - (theme == .zodiacDragon ? 103 : 104)) * scale)
+        let local = CGRect(x: center.x - 60 * scale, y: center.y - 17 * scale,
+                           width: 120 * scale, height: 34 * scale)
+        let rect = canvasView.convert(local, to: root)
+        let host: InkStageGlassHost
+        if let existing = inkStageGlass {
+            host = existing
+        } else {
+            host = InkStageGlassHost(frame: rect)
+            root.addSubview(host, positioned: .below, relativeTo: canvasView)
+            inkStageGlass = host
+        }
+        if host.frame != rect { host.frame = rect }
+        host.alphaValue = max(0, min(1, 0.82 * (1 - stage.reveal)))
     }
 
     private func stepStageTransitionIfActive(now: TimeInterval) -> Bool {
@@ -341,7 +381,7 @@ final class PixelPetPanel: NSPanel {
             activeDisplayTheme = fromTheme
             canvasView.theme = fromTheme
             petState = .stageExit(progress: p)
-            flightPhase += 0.14
+            flightPhase += 0.14 * max(0.1, activeTimerInterval / Self.activeCadence)
             if p >= 1.0 {
                 activeDisplayTheme = toTheme
                 canvasView.theme = toTheme
@@ -357,7 +397,7 @@ final class PixelPetPanel: NSPanel {
             activeDisplayTheme = theme
             canvasView.theme = theme
             petState = .stageEntrance(progress: p)
-            flightPhase += 0.14
+            flightPhase += 0.14 * max(0.1, activeTimerInterval / Self.activeCadence)
             if p >= 1.0 {
                 stageTransition = .none
                 petState = .idle
@@ -376,6 +416,8 @@ final class PixelPetPanel: NSPanel {
         animationTimer?.invalidate()
         animationTimer = nil
         activeTimerInterval = 0
+        inkStageGlass?.removeFromSuperview()
+        inkStageGlass = nil
         canvasView.stopRendering()
         if let token = pulseToken {
             GlobalInputStatsService.shared.unsubscribeLivePulse(token)
@@ -657,6 +699,7 @@ final class PixelPetPanel: NSPanel {
 
     private func syncSleepPauseState() {
         if isDisplayAsleep {
+            updateInkStageGlass(for: .idle)
             animationTimer?.invalidate()
             animationTimer = nil
             activeTimerInterval = 0
@@ -851,6 +894,7 @@ final class PixelPetPanel: NSPanel {
     // MARK: - Low-Power Adaptive Animation Loop
 
     private nonisolated static let activeCadence: TimeInterval = 0.125    // 8 fps for active roaming / flying / dancing
+    private nonisolated static let inkStageCadence: TimeInterval = 1.0 / 24.0 // only for the short ink reveal
     private nonisolated static let calmCadence: TimeInterval = 0.20       // 5 fps for hovering / stationary / paused
     private nonisolated static let sleepingCadence: TimeInterval = 0.60   // ~1.67 fps while sleeping
     private nonisolated static let occludedCadence: TimeInterval = 0.75   // ~1.33 fps while hidden/covered
@@ -882,9 +926,13 @@ final class PixelPetPanel: NSPanel {
     }
 
     private func tick() {
-        guard !isDisplayAsleep else { return }
+        guard !isDisplayAsleep else {
+            updateInkStageGlass(for: .idle)
+            return
+        }
         // Pause rendering completely when hidden, transparent, or fully covered by another window (e.g. fullscreen app)
         if !isVisible || !occlusionState.contains(.visible) || alphaValue <= 0.01 {
+            updateInkStageGlass(for: .idle)
             updateAdaptiveCadence(for: Self.occludedCadence)
             return
         }
@@ -922,6 +970,7 @@ final class PixelPetPanel: NSPanel {
 
         // State machine priority: dragging -> stageTransition -> cleaningSkill -> scanningSkill -> happy -> typing -> sleeping -> walking/idle
         if dragStartMouse != nil {
+            updateInkStageGlass(for: .idle)
             updateAdaptiveCadence(for: Self.activeCadence)
             flightPhase += 0.11 * Double(motionScale)
             // Damped pendulum spring physics for lifted dangle
@@ -935,10 +984,13 @@ final class PixelPetPanel: NSPanel {
         }
 
         if stepStageTransitionIfActive(now: now) {
-            updateAdaptiveCadence(for: Self.activeCadence)
+            updateInkStageGlass(for: petState)
+            let isInk = canvasView.visualStyle.effectiveStorybookStyle == .inkStorybook
+            updateAdaptiveCadence(for: isInk && !FinderMotion.shouldReduceMotion ? Self.inkStageCadence : Self.activeCadence)
             canvasView.renderState(petState, frameIndex: frameIndex, facingLeft: facingLeft, phase: flightPhase, dragonMotion: dragonMotion, petMotion: petMotion)
             return
         }
+        updateInkStageGlass(for: .idle)
 
         if now < cleaningSkillUntil {
             updateAdaptiveCadence(for: Self.activeCadence)
@@ -2226,6 +2278,25 @@ final class PixelPetPanel: NSPanel {
 
 // MARK: - Offscreen Background-Rendered Desktop Pet Canvas (Zero Main-Thread Rasterization)
 
+private final class InkStageGlassHost: NSView {
+    private let glass = GlassSurfaceView(role: .floatingPill, cornerRadius: 17,
+                                         systemDockMaterial: true)
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        glass.frame = bounds
+        glass.autoresizingMask = [.width, .height]
+        addSubview(glass)
+        glass.setCornerRadius(bounds.height * 0.5)
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    override func layout() {
+        super.layout()
+        glass.setCornerRadius(bounds.height * 0.5)
+    }
+}
+
 private final class PixelPetCanvasView: NSView {
     private struct RenderSnapshot: Equatable, @unchecked Sendable {
         let size: CGSize
@@ -2694,6 +2765,19 @@ final class PixelPetMotionFixture {
     func step(_ index: Int, sleeping: Bool = false) {
         canvas.renderState(sleeping ? .sleeping : .walking, frameIndex: index,
                            facingLeft: false, phase: Double(index) * 0.08)
+    }
+
+    func step(_ index: Int, theme: PixelPetTheme, state: PixelPetState,
+              posture: PetActionPosture = .roaming) {
+        canvas.theme = theme
+        canvas.renderState(state, frameIndex: index, facingLeft: false, phase: Double(index) * 0.08,
+                           petMotion: .init(posture: posture, speed: 0.6))
+    }
+
+    func stop() { canvas.stopRendering() }
+
+    func makeInkGlassFixture(frame: NSRect) -> NSView {
+        InkStageGlassHost(frame: frame)
     }
 
     func releaseContext() {

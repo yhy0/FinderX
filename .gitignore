@@ -17,7 +17,7 @@ xcuserdata/
 dist/
 *.dmg
 *.zip
-
+docs/images
 # Editor & IDE configs
 .vscode/
 .idea/

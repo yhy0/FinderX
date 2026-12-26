@@ -680,6 +680,7 @@ final class DynamicIslandHUD {
 
     // Two-slot priority state
     private var persistentProgress: PersistentProgressState?
+    private var dockTransferVisible=false
     private var activeProgressID: String?
     private var isProgressExpanded = false
     private var isShowingTransient = false
@@ -691,6 +692,53 @@ final class DynamicIslandHUD {
     private var equalizerBars: [NSView] = []
 
     private init() {}
+
+    #if DEBUG
+    /// Own panel only, not shared HUD or system volume/brightness/media monitoring.
+    static func motionFixture() -> DynamicIslandHUD { DynamicIslandHUD() }
+
+    var motionFixtureView: NSView? { panel?.contentView }
+
+    func presentMotionFixture(step: Int) {
+        switch step % 5 {
+        case 0:
+            let state = PersistentProgressState(id: "fixture", symbol: "arrow.down", title: "Fixture transfer",
+                                                detail: "Synthetic progress", fraction: Double(step % 100)/100,
+                                                accent: .systemBlue, onOpenDetails: {})
+            persistentProgress = state
+            activeProgressID = state.id
+            isShowingTransient = false
+            present(mode: .progress(state, expanded: step % 2 == 0), duration: nil)
+        case 1, 2:
+            isShowingTransient = true
+            present(mode: .meter(symbol: step % 2 == 0 ? "sun.max" : "speaker.wave.2", label: "Synthetic meter",
+                                 level: Double((step * 17) % 100)/100, accent: .controlAccentColor, isMuted: false),
+                    duration: 0.22)
+        case 3:
+            isShowingTransient = true
+            present(mode: .media(title: "Fixture track", artist: "Synthetic artist", isPlaying: true, appName: "Fixture"), duration: 0.22)
+        default:
+            isShowingTransient = true
+            present(mode: .status(symbol: "checkmark", title: "Fixture completion", detail: "Synthetic status", accent: .systemGreen), duration: 0.22)
+        }
+        panel?.ignoresMouseEvents = true
+    }
+
+    func dismissMotionFixture() {
+        dismissImmediately()
+        panel?.contentView = nil
+        panel?.close()
+        panel = nil
+        glassView = nil
+        contentHost = nil
+        meterContainer = nil
+        meterIconView = nil
+        meterSegmentedBar = nil
+        progressView = nil
+        transientContainer = nil
+        equalizerBars.removeAll()
+    }
+    #endif
 
     // MARK: - Public API
 
@@ -719,7 +767,7 @@ final class DynamicIslandHUD {
                               accentColor: NSColor = .controlAccentColor, duration: TimeInterval = 2.0) -> Bool {
         guard Self.permitsPassivePresentation(
             enabled: AppSettings.shared.dynamicIslandHUDEnabled, isPresenting: isVisible,
-            isPanelVisible: panel?.isVisible == true, hasProgress: activeProgressID != nil || persistentProgress != nil
+            isPanelVisible: panel?.isVisible == true, hasProgress: !dockTransferVisible && (activeProgressID != nil || persistentProgress != nil)
         ) else { return false }
         showStatus(symbol: symbol, title: title, detail: detail, accentColor: accentColor, duration: duration)
         return isVisible
@@ -754,13 +802,27 @@ final class DynamicIslandHUD {
         duration: TimeInterval = 3.2
     ) {
         guard AppSettings.shared.dynamicIslandHUDEnabled,
-              AppSettings.shared.systemMediaVolumeHUDEnabled else { return }
+              AppSettings.shared.systemMediaVolumeHUDEnabled,
+              !SpatialDockController.shared.isShowingActivity(.music) else {return}
         isShowingTransient = true
         isProgressExpanded = false
         present(
             mode: .media(title: title, artist: artist, isPlaying: isPlaying, appName: appName),
             duration: duration
         )
+    }
+
+    /// Transfer progress has one sustained presentation. Keep its underlying
+    /// data so fullscreen, a hidden/disabled Dock, or a replaced slot can
+    /// restore the original HUD without waiting for another progress event.
+    func setDockTransferVisible(_ visible:Bool) {
+        guard dockTransferVisible != visible else{return}
+        dockTransferVisible=visible
+        if visible {
+            if isVisible,currentModeKind=="progress",!isShowingTransient {dismissAnimated()}
+        } else if AppSettings.shared.dynamicIslandHUDEnabled,!isShowingTransient,let state=persistentProgress {
+            present(mode:.progress(state,expanded:false),duration:nil)
+        }
     }
 
     /// 显示持续的实时进度 Live Activity（文件传输、批量压缩等）
@@ -786,6 +848,7 @@ final class DynamicIslandHUD {
         )
         persistentProgress = state
         activeProgressID = id
+        if dockTransferVisible {return}
 
         // Respect active transient overlay (e.g., volume scrubbing) — restore seamlessly once it finishes.
         if isShowingTransient && isVisible {
@@ -957,7 +1020,7 @@ final class DynamicIslandHUD {
                 guard let self, self.presentationGeneration == generation else { return }
                 self.isShowingTransient = false
                 if Self.shouldRestorePersistentProgress(
-                    hasPersistentProgress: self.persistentProgress != nil,
+                    hasPersistentProgress: !self.dockTransferVisible && self.persistentProgress != nil,
                     isTransientMode: wasTransient
                 ), let active = self.persistentProgress {
                     self.present(mode: .progress(active, expanded: self.isProgressExpanded), duration: nil)

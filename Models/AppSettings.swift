@@ -386,7 +386,7 @@ final class AppSettings {
             Keys.pixelPetAvoidCursor.storageKey: true,
             Keys.pixelPetAudioRhythm.storageKey: false,
             Keys.pixelPetZodiacShichenAutoSwitch.storageKey: false,
-            Keys.pixelPetVisualStyle.storageKey: PetVisualStyle.layeredPaper.rawValue,
+            Keys.pixelPetVisualStyle.storageKey: PetVisualStyle.inkStorybook.rawValue,
             Keys.dragonExpressionMode.storageKey: DragonExpressionMode.auto.rawValue,
             Keys.clipboardEnabled.storageKey: true,
             Keys.clipboardDirectPaste.storageKey: true,
@@ -855,7 +855,7 @@ final class AppSettings {
     }
 
     var pixelPetVisualStyle: PetVisualStyle {
-        get { PetVisualStyle(rawValue: defaults.string(forKey: Keys.pixelPetVisualStyle.storageKey) ?? "") ?? .layeredPaper }
+        get { PetVisualStyle(rawValue: defaults.string(forKey: Keys.pixelPetVisualStyle.storageKey) ?? "") ?? .inkStorybook }
         set {
             setAndNotify(newValue.rawValue, key: .pixelPetVisualStyle)
         }

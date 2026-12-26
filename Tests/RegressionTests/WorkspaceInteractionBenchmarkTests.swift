@@ -28,8 +28,6 @@ final class WorkspaceInteractionBenchmarkTests: XCTestCase {
             }
             for item in 0..<250 { try Data("Finder X fixture\n".utf8).write(to: url.appendingPathComponent(String(format:"Fixture-%03d.txt",item))) }
         }
-        let savedMode = AppStorage.filePaneBrowsingModeRaw
-        defer { AppStorage.filePaneBrowsingModeRaw = savedMode }
         let grid = QuadGridViewController(initialLayout: .one, initialPanePaths: Array(repeating: folders[0].path, count: 4))
         let split = NSSplitViewController()
         split.addSplitViewItem(NSSplitViewItem(viewController: grid))
@@ -49,7 +47,7 @@ final class WorkspaceInteractionBenchmarkTests: XCTestCase {
         defer { grid.setTabActive(false); panel.orderOut(nil); panel.close() }
         split.view.layoutSubtreeIfNeeded()
         let pane = grid.activePane
-        pane.setBrowsingMode(.list)
+        pane.setBrowsingMode(.list,persist:false)
         inspector.update(for: pane)
         RunLoop.main.run(until: Date().addingTimeInterval(0.7))
         func findOutline(_ root: NSView) -> NSOutlineView? {
@@ -88,12 +86,12 @@ final class WorkspaceInteractionBenchmarkTests: XCTestCase {
         try measure("large-directory-list-grid") { step in
             switch step % 4 {
             case 0: pane.navigate(to: folders[1])
-            case 1: pane.setBrowsingMode(.thumbnails)
+            case 1: pane.setBrowsingMode(.thumbnails,persist:false)
             case 2: pane.navigate(to: folders[0])
-            default: pane.setBrowsingMode(.list)
+            default: pane.setBrowsingMode(.list,persist:false)
             }
         }
-        pane.setBrowsingMode(.list)
+        pane.setBrowsingMode(.list,persist:false)
         pane.navigate(to: folders[0])
         RunLoop.main.run(until: Date().addingTimeInterval(0.45))
         let folderNode = try XCTUnwrap((0..<outline.numberOfRows).compactMap { outline.item(atRow: $0) as? FileNode }.first { $0.item.isNavigableFolder })

@@ -445,6 +445,14 @@ struct SystemTelemetrySnapshot {
     }
 }
 
+/// Minimal system-pressure projection. A resident Dock consumer does not
+/// need process enumeration, disk/GPU/SMC probes, history or network rates.
+struct SystemPressureSample: Equatable, Sendable {
+    let cpuPercent: Double
+    let memoryPressure: MemoryPressureLevel
+    let thermalState: ProcessInfo.ThermalState
+}
+
 /// Lightweight, native macOS system monitor (CPU per-core, GPU, memory pressure, swap, disk capacity & I/O, network, battery health/cycles/watts, SMC/HID temp & fan, top & full processes).
 @MainActor
 final class SystemMonitorService {
@@ -467,6 +475,8 @@ final class SystemMonitorService {
     private var tickCount = 0
     private var pausedThermalSkipCount = 0
     private var subscribers: [UUID: Subscriber] = [:]
+    private var pressureSubscribers: [UUID: (SystemPressureSample) -> Void] = [:]
+    private var hasSamplingDemand: Bool { !subscribers.isEmpty || !pressureSubscribers.isEmpty }
 
     private let sampleQueue = DispatchQueue(label: "com.local.FinderX.sysmon.sample", qos: .utility)
     private let sampler = SystemTelemetrySampler()
@@ -531,7 +541,7 @@ final class SystemMonitorService {
                 guard let self else { return }
                 self.isSystemAsleep = false
                 self.pausedThermalSkipCount = 0
-                if !self.isDisplayOrSessionPaused && !self.subscribers.isEmpty { self.sampleNow() }
+                if !self.isDisplayOrSessionPaused && self.hasSamplingDemand { self.sampleNow() }
             }
         }
         wnc.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
@@ -545,7 +555,7 @@ final class SystemMonitorService {
                 guard let self else { return }
                 self.isScreenAsleep = false
                 self.pausedThermalSkipCount = 0
-                if !self.isDisplayOrSessionPaused && !self.subscribers.isEmpty { self.sampleNow() }
+                if !self.isDisplayOrSessionPaused && self.hasSamplingDemand { self.sampleNow() }
             }
         }
         wnc.addObserver(forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
@@ -561,7 +571,7 @@ final class SystemMonitorService {
                 self.isScreenAsleep = false
                 self.isSessionLocked = false
                 self.pausedThermalSkipCount = 0
-                if !self.subscribers.isEmpty { self.sampleNow() }
+                if self.hasSamplingDemand { self.sampleNow() }
             }
         }
     }
@@ -569,14 +579,19 @@ final class SystemMonitorService {
     @discardableResult
     func subscribe(mode: SubscriptionMode = .compact, _ handler: @escaping (SystemTelemetrySnapshot) -> Void) -> UUID {
         let wasFull = hasFullSubscriber
+        let wasEmpty = subscribers.isEmpty
         let token = UUID()
         subscribers[token] = Subscriber(mode: mode, handler: handler)
         if let latest {
             handler(mode == .full ? latest : latest.compactProjection())
         }
+        if wasEmpty { stopBackgroundFanHeartbeat() }
         if timer == nil {
-            stopBackgroundFanHeartbeat()
             startIfNeeded()
+        } else if wasEmpty {
+            // A pressure-only consumer already owns the timer. Promote the
+            // existing sampler immediately, without a second timer.
+            sampleNow()
         } else if !wasFull && mode == .full {
             refreshTopProcessesAsync()
         }
@@ -586,13 +601,39 @@ final class SystemMonitorService {
     func unsubscribe(_ token: UUID) {
         subscribers.removeValue(forKey: token)
         if subscribers.isEmpty {
-            stop()
+            if pressureSubscribers.isEmpty { stop() }
+            else { clearTelemetryState() } // resident pressure-only mode
             syncBackgroundFanHeartbeat()
         } else if !hasFullSubscriber {
             // Both the backing array and published snapshot must release the full list.
             latestAllProcesses.removeAll(keepingCapacity: false)
             latest = latest?.compactProjection()
             Self.clearProcessPathCache()
+        }
+    }
+
+    /// Uses the same sampler queue and timer as normal telemetry. When no
+    /// dashboard/widget is subscribed, only the three cheap pressure signals
+    /// are collected; no process scans or expensive hardware probes.
+    @discardableResult
+    func subscribePressure(_ handler: @escaping (SystemPressureSample) -> Void) -> UUID {
+        let token = UUID()
+        pressureSubscribers[token] = handler
+        if timer == nil { startIfNeeded() }
+        return token
+    }
+
+    func unsubscribePressure(_ token: UUID) {
+        guard pressureSubscribers.removeValue(forKey: token) != nil else { return }
+        if !hasSamplingDemand {
+            stop()
+            syncBackgroundFanHeartbeat()
+        }
+    }
+
+    private func publishPressure(_ sample: SystemPressureSample) {
+        for (id, handler) in Array(pressureSubscribers) where pressureSubscribers[id] != nil {
+            handler(sample)
         }
     }
 
@@ -777,6 +818,10 @@ final class SystemMonitorService {
     private func stop() {
         timer?.invalidate()
         timer = nil
+        clearTelemetryState()
+    }
+
+    private func clearTelemetryState() {
         sampleGeneration &+= 1
         let sampler = self.sampler
         sampleQueue.async { sampler.reset() }
@@ -793,11 +838,13 @@ final class SystemMonitorService {
     }
 
     private func sampleNow() {
-        guard !isSystemAsleep else { return }
+        guard !isSystemAsleep, hasSamplingDemand else { return }
 
         // 锁屏/息屏时跳过 UI 全量采集与进程扫描；若开启智能控温则降频至每 10 秒做一次纯温控 SMC 检查
         if isDisplayOrSessionPaused {
-            guard fanController.mode == .smartCool, !isSamplingBackgroundFan else { return }
+            // With pressure-only demand the existing smart-fan heartbeat
+            // remains responsible for background fan control.
+            guard !subscribers.isEmpty, fanController.mode == .smartCool, !isSamplingBackgroundFan else { return }
             pausedThermalSkipCount += 1
             guard pausedThermalSkipCount % 5 == 0 else { return }
             isSamplingBackgroundFan = true
@@ -826,16 +873,39 @@ final class SystemMonitorService {
         isSamplingTelemetry = true
         let gen = sampleGeneration
         let sampler = self.sampler
-        sampleQueue.async { [weak self] in
-            let raw = sampler.sampleAll()
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.isSamplingTelemetry = false
-                guard gen == self.sampleGeneration, !self.subscribers.isEmpty else {
+        if subscribers.isEmpty {
+            sampleQueue.async { [weak self] in
+                let pressure = sampler.samplePressureOnly()
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.isSamplingTelemetry = false
+                    guard gen == self.sampleGeneration, self.hasSamplingDemand else {
+                        if self.hasSamplingDemand { self.sampleNow() }
+                        return
+                    }
+                    guard !self.isDisplayOrSessionPaused else { return }
+                    self.publishPressure(pressure)
                     if !self.subscribers.isEmpty { self.sampleNow() }
-                    return
                 }
-                self.applyRawSample(raw)
+            }
+        } else {
+            sampleQueue.async { [weak self] in
+                let raw = sampler.sampleAll()
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.isSamplingTelemetry = false
+                    guard gen == self.sampleGeneration, self.hasSamplingDemand else {
+                        if self.hasSamplingDemand { self.sampleNow() }
+                        return
+                    }
+                    guard !self.isDisplayOrSessionPaused else { return }
+                    if self.subscribers.isEmpty {
+                        self.publishPressure(SystemPressureSample(cpuPercent: raw.cpuTotal,
+                            memoryPressure: raw.memPressure, thermalState: ProcessInfo.processInfo.thermalState))
+                    } else {
+                        self.applyRawSample(raw)
+                    }
+                }
             }
         }
     }
@@ -954,6 +1024,8 @@ final class SystemMonitorService {
             allProcesses: latestAllProcesses
         )
         publishSnapshot(snapshot)
+        publishPressure(SystemPressureSample(cpuPercent: raw.cpuTotal, memoryPressure: raw.memPressure,
+                                             thermalState: thermalState))
     }
 
     private func publishSnapshot(_ snapshot: SystemTelemetrySnapshot) {
@@ -1512,8 +1584,10 @@ private final class SystemTelemetrySampler: @unchecked Sendable {
     private var previousPerCoreTicks: [(user: UInt64, system: UInt64, idle: UInt64, nice: UInt64)] = []
     private var previousNetSample: (inBytes: UInt64, outBytes: UInt64, timestamp: TimeInterval)?
     private var previousDiskIOSample: (readBytes: UInt64, writeBytes: UInt64, timestamp: TimeInterval)?
-    private let smcReader = AppleSMCReader()
-    private let hidThermalReader = AppleSiliconThermalReader()
+    // Only the full dashboard or smart-fan sampler needs these IOKit
+    // connections. A pressure-only subscriber must not open them.
+    private lazy var smcReader = AppleSMCReader()
+    private lazy var hidThermalReader = AppleSiliconThermalReader()
 
     func reset() {
         previousCPUTicks = nil
@@ -1532,6 +1606,12 @@ private final class SystemTelemetrySampler: @unchecked Sendable {
             fanCount: smc.fanCount,
             fans: smc.fans
         )
+    }
+
+    func samplePressureOnly() -> SystemPressureSample {
+        let cpu = readCPU()
+        return SystemPressureSample(cpuPercent: cpu.total, memoryPressure: readMemoryPressureLevel(),
+                                    thermalState: ProcessInfo.processInfo.thermalState)
     }
 
     func sampleAll() -> RawTelemetrySample {

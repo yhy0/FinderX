@@ -450,6 +450,21 @@ final class PixelPetWorldCanvasView: NSView {
     private var cachedHUDHint: (NSAttributedString, CGSize)?
     private var cachedHUDExit: (NSAttributedString, CGSize)?
 
+    #if DEBUG && !PET_WORLD_SCREENSAVER
+    // Test-only sampling: no instrumentation or overrides in release code.
+    var motionFixtureStyle: PetVisualStyle?
+    private(set) var motionFixtureDrawCosts: [Double] = []
+    private var motionFixtureCounting = false
+    var motionFixtureCacheBytes: Int { actorSpriteCache.bytes + sealedCardSpriteCache.bytes }
+    var motionFixtureIsRunning: Bool { timer != nil }
+    var motionFixtureActorCount: Int { actors.count }
+    func startMotionFixtureCounting() {
+        motionFixtureDrawCosts.removeAll(keepingCapacity: true)
+        motionFixtureCounting = true
+    }
+    func stopMotionFixtureCounting() { motionFixtureCounting = false }
+    #endif
+
     override var isFlipped: Bool { true }
     override var isOpaque: Bool { true }
 
@@ -1561,10 +1576,13 @@ final class PixelPetWorldCanvasView: NSView {
     // MARK: - Gongbi Xuan-Paper Blue-Green Landscape Scroll & 12-Shichen Celestial Astrolabe Renderer
 
     private var activeStorybookStyle: PetVisualStyle {
+        #if DEBUG && !PET_WORLD_SCREENSAVER
+        if let motionFixtureStyle { return motionFixtureStyle }
+        #endif
         #if !PET_WORLD_SCREENSAVER
         return AppSettings.shared.pixelPetVisualStyle.effectiveStorybookStyle
         #else
-        return .layeredPaper
+        return .inkStorybook
         #endif
     }
 
@@ -1598,6 +1616,14 @@ final class PixelPetWorldCanvasView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        #if DEBUG && !PET_WORLD_SCREENSAVER
+        let benchmarkStart = motionFixtureCounting ? CACurrentMediaTime() : 0
+        defer {
+            if benchmarkStart > 0, motionFixtureDrawCosts.count < 50_000 {
+                motionFixtureDrawCosts.append((CACurrentMediaTime() - benchmarkStart) * 1000)
+            }
+        }
+        #endif
         #if !PET_WORLD_SCREENSAVER
         let perfStart = DebugLog.isEnabled ? CFAbsoluteTimeGetCurrent() : 0
         defer {

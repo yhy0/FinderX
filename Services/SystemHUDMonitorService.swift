@@ -5,7 +5,7 @@ import Foundation
 
 /// 零轮询事件驱动的系统 HUD 监听服务：
 /// 1. CoreAudio 默认输出设备音量 & 静音变化（无需辅助功能权限）
-/// 2. Apple Music / Spotify 正在播放分布式通知（原生零权限）
+/// 2. Apple Music / Spotify 正在播放分布式通知；QQ 音乐复用已有辅助功能权限与 CoreAudio 输出状态通知
 /// 3. 系统亮度快捷键变化（仅在按键瞬间通过 DisplayServices 读取当前亮度）
 @MainActor
 final class SystemHUDMonitorService {
@@ -348,13 +348,13 @@ final class SystemHUDMonitorService {
         return (volOK ? max(0, min(1, volume)) : nil, muteOK && muteVal != 0)
     }
 
-    // MARK: - Media Now Playing (Apple Music & Spotify)
+    // MARK: - Media Now Playing (Apple Music / Spotify / QQ 音乐)
 
     private func installMediaListeners() {
         guard mediaSubscription == nil else { return }
         mediaSubscription = SpatialDockMediaService.shared.subscribeEvents { [weak self] track in
             self?.handleMediaNotification(title: track.title, artist: track.artist,
-                state: track.playing ? "playing" : "paused", appName: track.source == .music ? "Music" : "Spotify")
+                state: track.playing ? "playing" : "paused", appName: track.source == .music ? "Music" : track.source.title)
         }
     }
 

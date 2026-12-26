@@ -185,7 +185,12 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
     }
 
     func openSettingsMaintenance(_ destination: SettingsMaintenanceDestination) {
-        let section: PrimarySection = destination == .cleanup ? .junkCleanup : .systemStatus
+        let section:PrimarySection
+        switch destination {
+        case .cleanup:section = .junkCleanup
+        case .performance:section = .systemStatus
+        case .agents:section = .aiAgents
+        }
         primaryModeBar.select(index: section.rawValue, animated: true)
         primarySectionChanged()
     }

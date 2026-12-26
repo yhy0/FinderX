@@ -35,6 +35,8 @@ struct MotionLabResourceSample {
     let cpuSeconds: Double
     let footprintMiB: Double
     let rssMiB: Double
+    var platformIdleWakeups: UInt64? = nil
+    var interruptWakeups: UInt64? = nil
 
     static func read() -> Self? {
         var usage = rusage()
@@ -43,8 +45,21 @@ struct MotionLabResourceSample {
             + Double(usage.ru_utime.tv_usec + usage.ru_stime.tv_usec) / 1_000_000
         let memory = DebugLog.currentProcessMemory()
         guard memory.footprintMB > 0 else { return nil }
-        return Self(time: CACurrentMediaTime(), cpuSeconds: cpu,
-                    footprintMiB: memory.footprintMB, rssMiB: memory.rssMB)
+        var sample = Self(time: CACurrentMediaTime(), cpuSeconds: cpu,
+                          footprintMiB: memory.footprintMB, rssMiB: memory.rssMB)
+        var power = task_power_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_power_info_data_t>.size / MemoryLayout<natural_t>.size)
+        let capacity = Int(count)
+        let status = withUnsafeMutablePointer(to: &power) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: capacity) {
+                task_info(mach_task_self_, task_flavor_t(TASK_POWER_INFO), $0, &count)
+            }
+        }
+        if status == KERN_SUCCESS {
+            sample.platformIdleWakeups = power.task_platform_idle_wakeups
+            sample.interruptWakeups = power.task_interrupt_wakeups
+        }
+        return sample
     }
 }
 
@@ -54,14 +69,22 @@ struct MotionLabResourceReport {
     let peakFootprintMiB: Double
     let finalFootprintMiB: Double
     let finalRSSMiB: Double
+    var idleWakeupsPerSecond: Double? = nil
+    var interruptWakeupsPerSecond: Double? = nil
 
     static func calculate(start: MotionLabResourceSample, end: MotionLabResourceSample, sampledPeak: Double) -> Self? {
         let elapsed = end.time - start.time
         guard elapsed > 0, end.cpuSeconds >= start.cpuSeconds else { return nil }
+        func rate(_ a: UInt64?, _ b: UInt64?) -> Double? {
+            guard let a, let b, b >= a else { return nil }
+            return Double(b-a) / elapsed
+        }
         return Self(cpuPercent: (end.cpuSeconds - start.cpuSeconds) / elapsed * 100,
                     initialFootprintMiB: start.footprintMiB,
                     peakFootprintMiB: max(start.footprintMiB, end.footprintMiB, sampledPeak),
-                    finalFootprintMiB: end.footprintMiB, finalRSSMiB: end.rssMiB)
+                    finalFootprintMiB: end.footprintMiB, finalRSSMiB: end.rssMiB,
+                    idleWakeupsPerSecond: rate(start.platformIdleWakeups, end.platformIdleWakeups),
+                    interruptWakeupsPerSecond: rate(start.interruptWakeups, end.interruptWakeups))
     }
 }
 

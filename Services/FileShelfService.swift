@@ -102,8 +102,37 @@ struct FileShelfItem: Identifiable, Codable, Hashable {
 
 @MainActor
 final class FileShelfService {
-    static let shared = FileShelfService()
+    #if DEBUG
+    private static let liveShared = FileShelfService()
+    private static var performanceShared: FileShelfService?
+    static var shared: FileShelfService { performanceShared ?? liveShared }
+    static var isPerformanceFixtureActive: Bool { performanceShared != nil }
 
+    /// An opt-in benchmark receives an empty, in-memory service restricted
+    /// to its own disposable temporary directory, never the user's shelf.
+    static func beginPerformanceFixture(root: URL) -> FileShelfService? {
+        guard ProcessInfo.processInfo.environment["FINDERX_EXTENDED_PERF"] == "1",
+              performanceShared == nil, root.isFileURL else { return nil }
+        let safe = root.standardizedFileURL
+        let temp = FileManager.default.temporaryDirectory.standardizedFileURL.path
+        guard safe.path.hasPrefix(temp.hasSuffix("/") ? temp : temp + "/"),
+              FileManager.default.fileExists(atPath: safe.path) else { return nil }
+        let fixture = FileShelfService(fixtureRoot: safe)
+        performanceShared = fixture
+        return fixture
+    }
+
+    static func endPerformanceFixture(_ fixture: FileShelfService) {
+        guard performanceShared === fixture else { return }
+        fixture.lifecycleTimer?.invalidate(); fixture.lifecycleTimer=nil
+        fixture.scheduledExpiration=nil
+        performanceShared=nil
+    }
+    #else
+    static let shared = FileShelfService()
+    #endif
+
+    private let fixtureRoot: URL?
     private let storageKey = "FinderX.FileShelfItems.v1"
     private(set) var items: [FileShelfItem] = []
     private var oldestUnpinnedAddedAt: Date?
@@ -134,11 +163,12 @@ final class FileShelfService {
     func indexForPath(_ path: String) -> Int? { itemIndexByPath[path] }
 
     var configuredTTLSeconds: Int {
-        AppSettings.shared.fileShelfTTLSeconds
+        fixtureRoot == nil ? AppSettings.shared.fileShelfTTLSeconds : 300
     }
 
-    private init() {
-        load()
+    private init(fixtureRoot: URL? = nil) {
+        self.fixtureRoot = fixtureRoot
+        if fixtureRoot == nil { load() }
         rebuildDerivedState()
         NotificationCenter.default.addObserver(
             self, selector: #selector(settingsDidChange), name: .appSettingsDidChange, object: nil
@@ -259,6 +289,7 @@ final class FileShelfService {
         let now = Date()
         for rawURL in urls {
             let url = rawURL.standardizedFileURL
+            if let fixtureRoot, !url.path.hasPrefix(fixtureRoot.path.hasSuffix("/") ? fixtureRoot.path : fixtureRoot.path + "/") { continue }
             guard url.isFileURL, FileManager.default.fileExists(atPath: url.path) else { continue }
             if let idx = itemIndexByPath[url.path], items.indices.contains(idx) {
                 // A matching path can now point at a different file. Refresh the preview
@@ -450,6 +481,7 @@ final class FileShelfService {
 
     private func persistOnly() {
         rebuildDerivedState()
+        guard fixtureRoot == nil else { return }
         if let data = try? JSONEncoder().encode(items) {
             UserDefaults.standard.set(data, forKey: storageKey)
         }

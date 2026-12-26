@@ -1263,7 +1263,7 @@ final class FilePaneViewController: NSViewController,
         revealInList(entry.url)
     }
 
-    func setBrowsingMode(_ mode: BrowsingMode) {
+    func setBrowsingMode(_ mode: BrowsingMode, persist: Bool = true) {
         if mode == .space {
             showSpaceUsage()
             return
@@ -1277,7 +1277,7 @@ final class FilePaneViewController: NSViewController,
         let previous = captureBrowsingMotion(includeIcons: true)
         let selected = selectedFileItems().map(\.url)
         browsingMode = mode
-        AppStorage.filePaneBrowsingModeRaw = (mode == .thumbnails) ? 1 : 0
+        if persist { AppStorage.filePaneBrowsingModeRaw = (mode == .thumbnails) ? 1 : 0 }
         updateBrowsingPresentation(selection: selected)
         view.layoutSubtreeIfNeeded()
         if let previous, let browser = motionBrowser {

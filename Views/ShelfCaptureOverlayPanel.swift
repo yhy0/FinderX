@@ -53,6 +53,15 @@ final class ShelfCaptureOverlayController: NSObject {
         panel.close()
     }
 
+    #if DEBUG
+    var performanceActiveFlights: Int { activeFlightCounts.values.reduce(0,+) }
+    var performanceActivePanels: Int { flightPanels.count }
+    func finishPerformanceFixture() {
+        guard FileShelfService.isPerformanceFixtureActive else{return}
+        for screenID in Array(flightPanels.keys) {releasePanel(screenID)}
+    }
+    #endif
+
     @objc private func displayConfigurationChanged() {
         let screens = Dictionary(NSScreen.screens.map { (screenIdentifier(for: $0), $0.frame) }, uniquingKeysWith: { first, _ in first })
         for (id, panel) in Array(flightPanels) where screens[id] != panel.frame {

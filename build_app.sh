@@ -198,6 +198,11 @@ else
         "$PROJECT_DIR/Views/DesktopWidgets/StorybookPetRenderer.swift" \
         "$PROJECT_DIR/Views/DesktopWidgets/StorybookZodiacAnimals.swift" \
         "$PROJECT_DIR/Views/DesktopWidgets/StorybookZodiacVFX.swift" \
+        "$PROJECT_DIR/Views/DesktopWidgets/InkSpiritStage.swift" \
+        "$PROJECT_DIR/Views/DesktopWidgets/InkSpiritRatOxRabbit.swift" \
+        "$PROJECT_DIR/Views/DesktopWidgets/InkSpiritSnakeGoatMonkey.swift" \
+        "$PROJECT_DIR/Views/DesktopWidgets/InkSpiritRoosterDogPig.swift" \
+        "$PROJECT_DIR/Views/DesktopWidgets/InkSpiritTigerHorse.swift" \
         "$PROJECT_DIR/Views/DesktopWidgets/PixelPetWorldWindow.swift"
 
     # Generate multi-resolution macOS .icns from Resources/AppIcon.png if present
@@ -257,6 +262,10 @@ cat > "$STAGE_BUNDLE/Contents/Info.plist" << EOF
     <string>Finder X 需要访达自动化权限来显示原生简介、打开废纸篓，并在使用自定义右键菜单时识别当前文件夹。</string>
     <key>NSAudioCaptureUsageDescription</key>
     <string>Finder X 需要系统音频捕获权限，仅用于实时分析音乐节拍驱动桌面宠物律动，不会录制或保存任何音频。</string>
+    <key>NSCalendarsUsageDescription</key>
+    <string>Finder X 仅在你点击空间 Dock 的日程入口后申请日历访问，以本地显示即将开始的日程时间，不存储日程标题或内容。</string>
+    <key>NSCalendarsFullAccessUsageDescription</key>
+    <string>Finder X 仅在你点击空间 Dock 的日程入口后申请日历访问，以本地显示即将开始的日程时间，不存储日程标题或内容。</string>
     <key>NSBluetoothAlwaysUsageDescription</key>
     <string>Finder X 需要蓝牙权限以被动感知已绑定可信设备的信号强度，用于离开自动锁屏与可选靠近唤醒，不会收集位置或发送任何数据。</string>
 ${ICON_PLIST_ENTRY}

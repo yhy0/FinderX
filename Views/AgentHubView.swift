@@ -69,6 +69,9 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
     private var inFlightTabs: Set<SubTab> = []
     private var loadTasks: [SubTab: Task<Void, Never>] = [:]
     private var presentationActive = false
+    // Debug-only synthetic fixture never invokes AgentHubService scanners or
+    // mutations. The production view is unchanged when this flag is false.
+    private var isPerformanceFixture = false
     private var tabLoadGeneration: [SubTab: Int] = [:]
     private var activeSubTab: SubTab = .prompts
     private var selectedProductFilter: AgentProduct?
@@ -505,6 +508,10 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
     private func loadActiveSubTab(force: Bool) {
         let tab = activeSubTab
         guard presentationActive else { return }
+        if isPerformanceFixture {
+            rebuildFilteredLists()
+            return
+        }
         // Repeated refresh clicks never spawn competing scans for one section.
         if inFlightTabs.contains(tab) { return }
         if !force && loadedTabs.contains(tab) {
@@ -808,13 +815,14 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
     }
 
     @objc private func openHubFolderClicked() {
+        guard !isPerformanceFixture else { return }
         let hub = AgentHubService.hubRootURL
         try? FileManager.default.createDirectory(at: hub, withIntermediateDirectories: true)
         onOpenInNewTab?(hub, [])
     }
 
     @objc private func primaryActionClicked() {
-        guard resolveUnsavedEdit() else { return }
+        guard !isPerformanceFixture, resolveUnsavedEdit() else { return }
         let row = tableView.selectedRow
         switch activeSubTab {
         case .prompts:
@@ -891,7 +899,7 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
     }
 
     @objc private func secondaryActionClicked() {
-        guard resolveUnsavedEdit() else { return }
+        guard !isPerformanceFixture, resolveUnsavedEdit() else { return }
         let row = tableView.selectedRow
         switch activeSubTab {
         case .skills:
@@ -924,6 +932,7 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
     }
 
     @objc private func copyDetailClicked() {
+        guard !isPerformanceFixture else { return }
         let text = detailTextView.string
         guard !text.isEmpty else { return }
         NSPasteboard.general.clearContents()
@@ -975,7 +984,7 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
 
     @discardableResult
     private func saveCurrentEdit() -> Bool {
-        guard let baseline = currentEditBaseline, currentEditableTargetValid else { NSSound.beep(); return false }
+        guard !isPerformanceFixture, let baseline = currentEditBaseline, currentEditableTargetValid else { NSSound.beep(); return false }
         guard hasUnsavedChanges else { return true }
         do {
             let text = detailTextView.string
@@ -1034,7 +1043,7 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
     }
 
     @objc private func revealDetailClicked() {
-        guard let url = currentRevealFileURL else { return }
+        guard !isPerformanceFixture, let url = currentRevealFileURL else { return }
         let parent = url.deletingLastPathComponent()
         onOpenInNewTab?(parent, [url])
     }
@@ -1175,7 +1184,7 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
 
 
         currentEditableTargetValid = false
-        if let editableURL, let resolved = try? AgentHubService.editableTarget(editableURL) {
+        if !isPerformanceFixture, let editableURL, let resolved = try? AgentHubService.editableTarget(editableURL) {
 
             currentEditableTargetValid = true
             currentEditBaseline = AgentHubEditBaseline(logicalURL: editableURL, resolvedURL: resolved.0, stamp: resolved.1, text: content)
@@ -1589,3 +1598,108 @@ private final class AgentTableTextCell: NSTableCellView {
         label.textColor = (backgroundStyle == .emphasized) ? emphasizedColor : normalColor
     }
 }
+
+
+#if DEBUG
+extension AgentHubView {
+    struct PerformanceFixtureState {
+        let tab: Int
+        let rows: Int
+        let selected: Int
+        let visibleY: CGFloat
+        let detailVisible: Bool
+        let scanning: Bool
+    }
+
+    static func makePerformanceFixture(root: URL) throws -> AgentHubView {
+        let temp = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
+        precondition(root.resolvingSymlinksInPath().path.hasPrefix(
+            temp.appendingPathComponent("FinderXAgentHubExpandedFixture-").path),
+            "Only a disposable synthetic Agent Hub root is allowed")
+        let fm = FileManager.default
+        try fm.createDirectory(at: root, withIntermediateDirectories: false)
+        let note = root.appendingPathComponent("synthetic.md")
+        let json = root.appendingPathComponent("synthetic.json")
+        let markdown = "# Synthetic document\n\n" + String(repeating: "Generated test document. No user configuration or history.\n\n", count: 65)
+        try Data(markdown.utf8).write(to: note)
+        try Data(#"{"fixture": true}"#.utf8).write(to: json)
+
+        let view = AgentHubView(frame: .zero)
+        view.isPerformanceFixture = true
+        let products = AgentProduct.allCases
+        let t = Date(timeIntervalSince1970: 1_700_000_000)
+        view.allPrompts = (0..<4000).map { i in
+            AgentPromptEntry(id: "prompt-\(i)", product: products[i % products.count], timestamp: t,
+                projectName: "fixture-token-\(i % 10) synthetic project \(i)",
+                promptText: "# Synthetic prompt \(i)\n\nfixture-token-\(i % 10)\n" + String(repeating: "Generated benchmark text. ", count: 60),
+                sourceFileURL: root.appendingPathComponent("fixture-\(i).jsonl"))
+        }
+        view.allSkills = (0..<640).map { i in
+            AgentSkillItem(id: "skill-\(i)", name: "fixture-token-\(i % 10) Skill \(i)", product: products[i % products.count],
+                description: "Synthetic skill", directoryURL: root, skillFileURL: note,
+                isSymlink: false, symlinkDestination: nil, isLinkedToHub: false)
+        }
+        view.allRules = (0..<80).map { i in
+            AgentRuleFileItem(id: "rule-\(i)", product: products[i % products.count],
+                fileName: "fixture-token-\(i % 10) Rule \(i).md", fileURL: note, exists: true,
+                isSymlink: false, symlinkDestination: nil, isLinkedToHub: false,
+                byteCount: Int64(markdown.utf8.count), modifiedAt: t)
+        }
+        view.allMCP = (0..<240).map { i in
+            AgentMCPServerItem(id: "mcp-\(i)", name: "fixture-token-\(i % 10) Server \(i)",
+                product: products[i % products.count], commandOrURL: "synthetic-fixture", argsSummary: "test only",
+                configFileURL: json, isConfigSymlinkedToHub: false, rawJSONPreview: #"{"fixture": true}"#)
+        }
+        view.allArtifacts = (0..<600).map { i in
+            AgentArtifactItem(id: "artifact-\(i)", product: products[i % products.count],
+                title: "fixture-token-\(i % 10) Artifact \(i)", relativeContext: "synthetic only",
+                fileURL: note, fileExtension: "md", byteCount: Int64(markdown.utf8.count), modifiedAt: t, isImage: false)
+        }
+        view.loadedTabs = Set(SubTab.allCases)
+        view.setPresentationActive(true)
+        view.rebuildFilteredLists()
+        return view
+    }
+
+    var performanceState: PerformanceFixtureState {
+        precondition(isPerformanceFixture)
+        return PerformanceFixtureState(tab: activeSubTab.rawValue, rows: numberOfRows(in: tableView),
+            selected: tableView.selectedRow, visibleY: tableScroll.contentView.bounds.minY,
+            detailVisible: !detailEmptyLabel.isHidden ? false : (!detailTextScroll.isHidden || detailWebPreview != nil || !detailImageView.isHidden),
+            scanning: isScanning)
+    }
+
+    func performanceSwitchTab(_ index: Int) {
+        precondition(isPerformanceFixture && SubTab.allCases.indices.contains(index))
+        subTabBar.select(index: index, animated: true)
+        subTabSelected(index)
+    }
+
+    func performanceSelectRow(_ row: Int) {
+        precondition(isPerformanceFixture)
+        guard (0..<numberOfRows(in: tableView)).contains(row) else { return }
+        tableView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+        tableView.scrollRowToVisible(row)
+    }
+
+    func performanceScroll(fraction: Double) {
+        precondition(isPerformanceFixture)
+        let rows = numberOfRows(in: tableView)
+        guard rows > 0 else { return }
+        tableView.scrollRowToVisible(Int(Double(rows-1)*max(0,min(1,fraction))))
+    }
+
+    func performanceDispose() {
+        precondition(isPerformanceFixture)
+        setPresentationActive(false)
+        discardDetailWebPreview()
+        detailRenderGeneration &+= 1
+        allPrompts.removeAll(); filteredPrompts.removeAll()
+        allSkills.removeAll(); filteredSkills.removeAll()
+        allRules.removeAll(); filteredRules.removeAll()
+        allMCP.removeAll(); filteredMCP.removeAll()
+        allArtifacts.removeAll(); filteredArtifacts.removeAll()
+        tableView.reloadData()
+    }
+}
+#endif

@@ -21,7 +21,7 @@ enum PetVisualStyle: String, CaseIterable {
     var title: String {
         switch self {
         case .layeredPaper: return L("层叠彩纸（纸雕）", "Layered Papercut")
-        case .inkStorybook: return L("水墨绘本（矿物色）", "Ink Storybook")
+        case .inkStorybook: return L("彩墨灵兽", "Mineral Ink Spirits")
         case .shadowPlay:   return L("宣纸影戏（皮影）", "Xuan-Paper Shadow")
         case .classicPixel: return L("经典像素", "Classic Pixel")
         }
@@ -39,7 +39,7 @@ enum PetVisualStyle: String, CaseIterable {
     var bubbleAnnouncement: String {
         switch self {
         case .layeredPaper: return L("画风 · 层叠彩纸", "Style · Papercut")
-        case .inkStorybook: return L("画风 · 水墨绘本", "Style · Ink Wash")
+        case .inkStorybook: return L("画风 · 彩墨灵兽", "Style · Mineral Ink Spirits")
         case .shadowPlay:   return L("画风 · 宣纸影戏", "Style · Shadow Play")
         case .classicPixel: return L("画风 · 经典像素", "Style · Classic Pixel")
         }
@@ -320,6 +320,8 @@ enum StorybookPetRenderer {
     ) {
         guard supports(theme) else { return }
         let effStyle = style.effectiveStorybookStyle
+        let inkStage = effStyle == .inkStorybook ? InkSpiritStage(state: state) : nil
+        let rhythmActive = audioActive && inkStage == nil
 
         let logical = logicalCanvasSize(for: theme)
         let s = min(rect.width / logical.width, rect.height / logical.height)
@@ -328,8 +330,8 @@ enum StorybookPetRenderer {
         let ox = rect.midX - 100.0 * s
         let oy = rect.midY - (theme == .zodiacDragon ? 103.0 : 104.0) * s
 
-        let bassDrive = audioActive ? min(1.0, max(audioPulse, audioBass * 0.78)) : 0.0
-        let energy = audioActive ? min(1.0, max(bassDrive, audioLevel * 0.72)) : 0.0
+        let bassDrive = rhythmActive ? min(1.0, max(audioPulse, audioBass * 0.78)) : 0.0
+        let energy = rhythmActive ? min(1.0, max(bassDrive, audioLevel * 0.72)) : 0.0
         let moodHopAmp: CGFloat
         switch audioMood {
         case .intense:  moodHopAmp = 0.068
@@ -339,12 +341,12 @@ enum StorybookPetRenderer {
         case .calm:     moodHopAmp = 0.026
         }
         let floatLift = (audioMood == .ethereal) ? CGFloat(audioMelodyLift * 0.024) * side : 0.0
-        let hopPt = audioActive ? (CGFloat(bassDrive) * side * moodHopAmp + floatLift) : 0.0
+        let hopPt = rhythmActive ? (CGFloat(bassDrive) * side * moodHopAmp + floatLift) : 0.0
         let swayAmp = 0.015 + audioMelodyLift * 0.016
-        let swayPt = audioActive ? CGFloat(sin(phase * 1.75) * max(energy, audioMelodyLift * 0.65) * swayAmp) * side : 0.0
-        let beatTilt: CGFloat = audioActive ? CGFloat(sin(phase * 1.75) * (0.025 + audioMelodyLift * 0.045 + audioPulse * 0.032)) : 0.0
-        let scaleX: CGFloat = audioActive ? (1.0 + CGFloat(audioPulse * 0.058 + audioBass * 0.018)) : 1.0
-        let scaleY: CGFloat = audioActive ? (1.0 - CGFloat(audioPulse * 0.048) + CGFloat(audioMelodyLift * 0.032)) : 1.0
+        let swayPt = rhythmActive ? CGFloat(sin(phase * 1.75) * max(energy, audioMelodyLift * 0.65) * swayAmp) * side : 0.0
+        let beatTilt: CGFloat = rhythmActive ? CGFloat(sin(phase * 1.75) * (0.025 + audioMelodyLift * 0.045 + audioPulse * 0.032)) : 0.0
+        let scaleX: CGFloat = rhythmActive ? (1.0 + CGFloat(audioPulse * 0.058 + audioBass * 0.018)) : 1.0
+        let scaleY: CGFloat = rhythmActive ? (1.0 - CGFloat(audioPulse * 0.048) + CGFloat(audioMelodyLift * 0.032)) : 1.0
 
         ctx.saveGState()
         ctx.setShouldAntialias(true)
@@ -356,7 +358,7 @@ enum StorybookPetRenderer {
         ctx.translateBy(x: ox + swayPt, y: oy - hopPt)
         ctx.scaleBy(x: s, y: s)
 
-        if audioActive && (energy > 0.06 || audioMelodyLift > 0.10) {
+        if rhythmActive && (energy > 0.06 || audioMelodyLift > 0.10) {
             drawAudioMusicBackVFX(
                 ctx,
                 style: effStyle,
@@ -372,7 +374,7 @@ enum StorybookPetRenderer {
             )
         }
 
-        if audioActive {
+        if rhythmActive {
             let anchorY: CGFloat = (theme == .zodiacDragon) ? 105 : 168
             ctx.translateBy(x: 100, y: anchorY)
             ctx.rotate(by: beatTilt)
@@ -385,33 +387,46 @@ enum StorybookPetRenderer {
             ctx.scaleBy(x: -1, y: 1)
         }
 
-        switch theme {
-        case .zodiacDragon:
-            drawMineralDragon(
-                ctx: ctx,
-                style: effStyle,
-                state: state,
-                phase: phase,
-                motion: dragonMotion,
-                expressionMode: dragonExpressionMode,
-                audioActive: audioActive,
-                audioMood: audioMood
-            )
-        default:
-            drawStorybookZodiac(
-                ctx: ctx,
-                theme: theme,
-                style: effStyle,
-                state: state,
-                phase: phase,
-                motion: petMotion,
-                expressionMode: dragonExpressionMode,
-                audioActive: audioActive,
-                audioMood: audioMood
-            )
+        // Coloured ink stage is one continuous transformation for every zodiac.
+        // Existing posture state and all non-stage effects remain independent.
+        if let inkStage { inkStage.drawBack(ctx, theme: theme) }
+        let shouldDrawBody = inkStage.map { $0.reveal > 0.001 } ?? true
+        if shouldDrawBody {
+            if let inkStage { inkStage.beginBody(ctx) }
+            let bodyState: PixelPetState = inkStage == nil ? state : .idle
+            switch theme {
+            case .zodiacDragon:
+                drawMineralDragon(
+                    ctx: ctx,
+                    style: effStyle,
+                    state: bodyState,
+                    phase: phase,
+                    motion: dragonMotion,
+                    expressionMode: dragonExpressionMode,
+                    audioActive: rhythmActive,
+                    audioMood: audioMood
+                )
+            default:
+                drawStorybookZodiac(
+                    ctx: ctx,
+                    theme: theme,
+                    style: effStyle,
+                    state: bodyState,
+                    phase: phase,
+                    motion: petMotion,
+                    expressionMode: dragonExpressionMode,
+                    audioActive: rhythmActive,
+                    audioMood: audioMood
+                )
+            }
+
+            if inkStage != nil {
+                ctx.endTransparencyLayer()
+                ctx.restoreGState()
+            }
         }
 
-        if audioActive && (energy > 0.08 || audioMelodyLift > 0.14) {
+        if rhythmActive && (energy > 0.08 || audioMelodyLift > 0.14) {
             drawAudioMusicFrontVFX(
                 ctx,
                 style: effStyle,
@@ -730,15 +745,15 @@ enum StorybookPetRenderer {
         let isShadow = (style == .shadowPlay)
         let isFold = (style == .layeredPaper || style == .classicPixel)
         return DragonPalette(
-            dark:      isShadow ? hex(0x50232A) : (isFold ? hex(0x254C4E) : hex(0x376468)),
-            mid:       isShadow ? hex(0x8A3826) : (isFold ? hex(0x40716A) : hex(0x67968E)),
-            fringe:    isShadow ? hex(0x943421) : (isFold ? hex(0x33605B) : hex(0x57847D)),
-            bright:    isShadow ? hex(0xE8983E) : (isFold ? hex(0xDFAD4D) : hex(0xC79D4A)),
-            sun:       isShadow ? hex(0xFFE595) : (isFold ? hex(0xF8F3E0) : hex(0xFAF2D8)),
+            dark:      isShadow ? hex(0x50232A) : (isFold ? hex(0x254C4E) : hex(0x245350)),
+            mid:       isShadow ? hex(0x8A3826) : (isFold ? hex(0x40716A) : hex(0x78AB97)),
+            fringe:    isShadow ? hex(0x943421) : (isFold ? hex(0x33605B) : hex(0x3F8179)),
+            bright:    isShadow ? hex(0xE8983E) : (isFold ? hex(0xDFAD4D) : hex(0xC9A46A)),
+            sun:       isShadow ? hex(0xFFE595) : (isFold ? hex(0xF8F3E0) : hex(0xE9E4CB)),
             ink:       isShadow ? hex(0x2A141C) : hex(0x1C3135),
             vermilion: isShadow ? hex(0xE8582A) : hex(0xCC4B2E),
-            waveDark:  isShadow ? hex(0x4A1E24) : hex(0x2A5257),
-            waveMid:   isShadow ? hex(0x7A3224) : hex(0x4F7E7B),
+            waveDark:  isShadow ? hex(0x4A1E24) : hex(0x264C59),
+            waveMid:   isShadow ? hex(0x7A3224) : hex(0x709D9C),
             waveFoam:  isShadow ? hex(0xFFE294) : hex(0xF5EED8)
         )
     }
@@ -1692,7 +1707,7 @@ enum StorybookPetRenderer {
             ctx,
             path: bodyPath,
             style: style,
-            colors: veiledShadow ? [pal.dark.copy(alpha: 0.55) ?? pal.dark, pal.mid.copy(alpha: 0.45) ?? pal.mid] : [pal.dark, pal.mid, pal.dark, pal.mid],
+            colors: veiledShadow ? [pal.dark.copy(alpha: 0.55) ?? pal.dark, pal.mid.copy(alpha: 0.45) ?? pal.mid] : (style == .inkStorybook ? [pal.dark, pal.mid, hex(0x93B5A0), pal.dark] : [pal.dark, pal.mid, pal.dark, pal.mid]),
             start: startPt,
             end: endPt,
             strokeColor: pal.dark,
@@ -1719,9 +1734,37 @@ enum StorybookPetRenderer {
         ctx.setFillColor(pal.sun.copy(alpha: style == .shadowPlay ? 0.28 : 0.42) ?? pal.sun)
         ctx.fillPath()
 
+        let isInk = style == .inkStorybook
+        // Celadon wash: reserve a light strip of the curved spine and leave
+        // intervals between the scale clusters. The articulated geometry is
+        // unchanged, but the finish reads like a brush, not a gilded stencil.
+        if isInk {
+            let reflectedWash = CGMutablePath()
+            let dryBrush = CGMutablePath()
+            for (i, n) in nodes.enumerated() {
+                let u = CGFloat(i) / CGFloat(max(1, nodes.count - 1))
+                let pt = CGPoint(x: n.pt.x + sin(n.ang) * n.r * 0.58,
+                                 y: n.pt.y - cos(n.ang) * n.r * 0.58)
+                if i == 0 { reflectedWash.move(to: pt) } else { reflectedWash.addLine(to: pt) }
+                if i % 7 == 1 { dryBrush.move(to: pt) }
+                if i % 7 == 2 || i % 7 == 3 {
+                    let lift = sin(.pi * u) * n.r * 0.12
+                    dryBrush.addLine(to: CGPoint(x: pt.x + sin(n.ang) * lift, y: pt.y - cos(n.ang) * lift))
+                }
+            }
+            ctx.addPath(reflectedWash)
+            ctx.setStrokeColor(hex(0xC4D7B8, 0.25))
+            ctx.setLineWidth(2.3)
+            ctx.strokePath()
+            ctx.addPath(dryBrush)
+            ctx.setStrokeColor(hex(0xF3EBD0, 0.64))
+            ctx.setLineWidth(0.84)
+            ctx.strokePath()
+        }
+
         let ribsPath = CGMutablePath()
         let scalesPath = CGMutablePath()
-        for idx in stride(from: 2, to: nodes.count - 1, by: 3) {
+        for idx in stride(from: 2, to: nodes.count - 1, by: isInk ? 4 : 3) {
             let s = nodes[idx]
             let t = CGAffineTransform(translationX: s.pt.x, y: s.pt.y).rotated(by: s.ang)
 
@@ -1730,7 +1773,7 @@ enum StorybookPetRenderer {
             ribsPath.addQuadCurve(to: CGPoint(x: -3.2, y: s.r * 1.05), control: CGPoint(x: -1.0, y: s.r * 0.80), transform: t)
 
             // 2-3 staggered rows of delicate antique-gold fish scales
-            let rows = (s.r > 7.5) ? [-1, 0, 1] : [-1, 0]
+            let rows = isInk ? (idx % 8 == 2 ? [-1, 0] : [0, 1]) : ((s.r > 7.5) ? [-1, 0, 1] : [-1, 0])
             for row in rows {
                 let yOff = CGFloat(row) * (s.r * 0.34) - s.r * 0.14
                 let xOff: CGFloat = (row % 2 != 0) ? -2.2 : 0.0
@@ -1739,11 +1782,11 @@ enum StorybookPetRenderer {
             }
         }
         ctx.addPath(ribsPath)
-        ctx.setStrokeColor(pal.bright.copy(alpha: 0.85) ?? pal.bright)
+        ctx.setStrokeColor(pal.bright.copy(alpha: isInk ? 0.55 : 0.85) ?? pal.bright)
         ctx.setLineWidth(0.9)
         ctx.strokePath()
         ctx.addPath(scalesPath)
-        ctx.setStrokeColor(pal.bright.copy(alpha: 0.90) ?? pal.bright)
+        ctx.setStrokeColor(pal.bright.copy(alpha: isInk ? 0.54 : 0.90) ?? pal.bright)
         ctx.setLineWidth(0.95)
         ctx.strokePath()
         ctx.restoreGState()

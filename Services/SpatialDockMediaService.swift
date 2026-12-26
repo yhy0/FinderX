@@ -5,9 +5,21 @@ import ImageIO
 import UniformTypeIdentifiers
 
 enum SpatialMediaSource: String, CaseIterable, Codable, Sendable {
-    case music, spotify
-    var bundleID: String { self == .music ? "com.apple.Music" : "com.spotify.client" }
-    var title: String { self == .music ? "Apple Music" : "Spotify" }
+    case music, spotify, qqMusic
+    var bundleID: String {
+        switch self {
+        case .music: return "com.apple.Music"
+        case .spotify: return "com.spotify.client"
+        case .qqMusic: return "com.tencent.QQMusicMac"
+        }
+    }
+    var title: String {
+        switch self {
+        case .music: return "Apple Music"
+        case .spotify: return "Spotify"
+        case .qqMusic: return "QQ 音乐"
+        }
+    }
 }
 enum SpatialMediaCommand: Equatable, Sendable {
     case toggle, previous, next, seek(Double)
@@ -81,6 +93,8 @@ struct SpatialMediaState {
 
 /// Two consumers share one event listener set: the existing transient HUD and
 /// the optional Spatial Dock. No recurring media polling or private MediaRemote.
+/// QQ Music uses public CoreAudio output-change notifications + its own native
+/// accessibility playback menu; it does not invent unsupported track metadata.
 @MainActor
 final class SpatialDockMediaService {
     static let shared = SpatialDockMediaService()
@@ -89,10 +103,18 @@ final class SpatialDockMediaService {
     private var eventSubscribers: [UUID: (SpatialMediaTrack) -> Void] = [:]
     private var distributed: [NSObjectProtocol] = []
     private var terminated: NSObjectProtocol?
+    private var qqWorkspaceObservers: [NSObjectProtocol] = []
+    private var qqTarget: (pid:pid_t, identity:SpatialDockProcessIdentity)?
+    private var qqOutput: Bool?
+    private var qqReceivedSignal = false
+    private var qqProbeEpoch: UInt64 = 0
+    private var qqRefreshWork: DispatchWorkItem?
+    private var qqShouldPublishEvent = false
     private var pauseExpiry: DispatchWorkItem?
     private var generation: UInt64 = 0
     private var seedRequested = false
     private let scriptQueue = DispatchQueue(label: "com.local.FinderX.spatialDock.media", qos: .utility)
+    private lazy var qqAudio = SpatialQQMusicAudioMonitor(queue:scriptQueue)
     private init() {}
 
     @discardableResult
@@ -134,10 +156,103 @@ final class SpatialDockMediaService {
             let bundle = (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier
             Task { @MainActor in
                 if let source = SpatialMediaSource.allCases.first(where: { $0.bundleID == bundle }) {
-                    self?.state.receive(nil, source: source); self?.publish()
+                    if source == .qqMusic { self?.stopQQ(); self?.startQQIfRunning() }
+                    else { self?.state.receive(nil, source: source); self?.publish() }
                 }
             }
         }
+        let ws=NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.didLaunchApplicationNotification,NSWorkspace.didActivateApplicationNotification] {
+            qqWorkspaceObservers.append(ws.addObserver(forName:name,object:nil,queue:.main){[weak self] note in
+                let bundle=(note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier
+                guard bundle==SpatialMediaSource.qqMusic.bundleID else{return}
+                Task { @MainActor in
+                    guard let self,!self.distributed.isEmpty else{return}
+                    self.startQQIfRunning()
+                    // App activation can repair an unavailable/stale AX menu,
+                    // but never spins a metadata polling timer.
+                    if self.qqOutput==true || self.state.tracks[.qqMusic]?.playing==true {
+                        self.scheduleQQRefresh(event:true)
+                    }
+                }
+            })
+        }
+        startQQIfRunning()
+    }
+
+    private func startQQIfRunning() {
+        guard !distributed.isEmpty else{return}
+        let apps=NSRunningApplication.runningApplications(withBundleIdentifier:SpatialMediaSource.qqMusic.bundleID).filter{!$0.isTerminated}
+        guard apps.count==1,let app=apps.first,let identity=SpatialDockProcessIdentity.read(app) else {
+            if qqTarget != nil {stopQQ()};return
+        }
+        if let qqTarget,qqTarget.pid==app.processIdentifier,qqTarget.identity==identity {return}
+        if qqTarget != nil {stopQQ()}
+        let pid=app.processIdentifier
+        qqTarget=(pid,identity);qqOutput=nil;qqReceivedSignal=false
+        let current=generation
+        qqAudio.start(pid:pid){[weak self] output in
+            DispatchQueue.main.async { [weak self] in
+                guard let self,self.generation==current,!self.distributed.isEmpty,self.qqTarget?.pid==pid,
+                      self.qqTarget?.identity==identity else{return}
+                let isEvent=self.qqReceivedSignal
+                self.qqReceivedSignal=true;self.qqOutput=output
+                // Idle QQ Music at startup should not trigger AX reads, an
+                // invented paused track, or an activity card.
+                if output==true || self.state.tracks[.qqMusic] != nil {
+                    self.scheduleQQRefresh(event:isEvent)
+                }
+            }
+        }
+    }
+
+    private func stopQQ() {
+        qqProbeEpoch &+= 1
+        qqRefreshWork?.cancel();qqRefreshWork=nil;qqShouldPublishEvent=false
+        if qqTarget != nil {qqAudio.stop()}
+        qqTarget=nil;qqOutput=nil;qqReceivedSignal=false
+        if state.tracks[.qqMusic] != nil {state.receive(nil,source:.qqMusic);publish()}
+    }
+
+    private func scheduleQQRefresh(event:Bool, retry:Bool=false) {
+        guard let target=qqTarget,!distributed.isEmpty else{return}
+        qqShouldPublishEvent=qqShouldPublishEvent || event
+        qqProbeEpoch &+= 1
+        let epoch=qqProbeEpoch,current=generation,output=qqOutput
+        qqRefreshWork?.cancel()
+        let work=DispatchWorkItem{[weak self] in
+            guard let self,self.generation==current,self.qqProbeEpoch==epoch else{return}
+            self.qqRefreshWork=nil
+            self.scriptQueue.async {[weak self] in
+                // AX can be unavailable without granting permission; don't
+                // request it. If it becomes available a subsequent real audio
+                // change or activation will query again.
+                let action:SpatialQQMusicPolicy.Toggle?
+                if let app=NSRunningApplication(processIdentifier:target.pid),
+                   SpatialDockProcessIdentity.read(app)==target.identity {
+                    action=SpatialQQMusicMenu.readToggle(pid:target.pid)
+                }else{action=nil}
+                DispatchQueue.main.async{[weak self] in
+                    guard let self,self.generation==current,self.qqProbeEpoch==epoch,
+                          self.qqTarget?.pid==target.pid,self.qqTarget?.identity==target.identity else{return}
+                    let previous=self.state.tracks[.qqMusic]
+                    let track=SpatialQQMusicPolicy.track(output:output,action:action,previous:previous,now:ProcessInfo.processInfo.systemUptime)
+                    // Audio state is often delivered just before the menu title
+                    // updates. Retry at most once for a real event, never poll.
+                    if !retry && (action==nil || (output==true && action == .play) || (output != true && action == .pause)) {
+                        self.scheduleQQRefresh(event:false,retry:true);return
+                    }
+                    let emit=self.qqShouldPublishEvent
+                    self.qqShouldPublishEvent=false
+                    guard track != previous else{return}
+                    self.state.receive(track,source:.qqMusic)
+                    if emit,let track {for callback in Array(self.eventSubscribers.values){callback(track)}}
+                    self.publish()
+                }
+            }
+        }
+        qqRefreshWork=work
+        DispatchQueue.main.asyncAfter(deadline:.now()+(retry ? 0.30:0.14),execute:work)
     }
 
     private func seedIfNeeded() {
@@ -146,7 +261,7 @@ final class SpatialDockMediaService {
         // Only the persistent Dock needs initial player state. The existing
         // transient HUD remains notification-only. Never prompt on a seed.
         let current = generation
-        for source in SpatialMediaSource.allCases where !NSRunningApplication.runningApplications(withBundleIdentifier: source.bundleID).isEmpty {
+        for source in SpatialMediaSource.allCases where source != .qqMusic && !NSRunningApplication.runningApplications(withBundleIdentifier: source.bundleID).isEmpty {
             scriptQueue.async { [weak self] in
                 guard Self.canAutomateWithoutPrompt(source), let track = Self.query(source, includeArtwork:true) else { return }
                 DispatchQueue.main.async { [weak self] in
@@ -161,6 +276,9 @@ final class SpatialDockMediaService {
         for token in distributed { DistributedNotificationCenter.default().removeObserver(token) }
         distributed.removeAll()
         if let terminated { NSWorkspace.shared.notificationCenter.removeObserver(terminated); self.terminated = nil }
+        for token in qqWorkspaceObservers {NSWorkspace.shared.notificationCenter.removeObserver(token)}
+        qqWorkspaceObservers.removeAll()
+        stopQQ()
         pauseExpiry?.cancel(); pauseExpiry = nil
         state = SpatialMediaState()
     }
@@ -207,6 +325,21 @@ final class SpatialDockMediaService {
     /// prompt, if required, belongs to this user action. Unsupported commands
     /// do not send fake global media keys or launch an inactive player.
     func perform(_ command: SpatialMediaCommand, source: SpatialMediaSource, completion: @escaping @MainActor (Bool) -> Void) {
+        if source == .qqMusic {
+            guard let target=qqTarget,!distributed.isEmpty else {completion(false);return}
+            if case .seek=command {completion(false);return}
+            let current=generation
+            scriptQueue.async {[weak self] in
+                let success=SpatialQQMusicMenu.perform(command,pid:target.pid,expected:target.identity)
+                DispatchQueue.main.async {[weak self] in
+                    if success,let self,self.generation==current,self.qqTarget?.pid==target.pid,self.qqTarget?.identity==target.identity {
+                        self.scheduleQQRefresh(event:true)
+                    }
+                    completion(success)
+                }
+            }
+            return
+        }
         guard !NSRunningApplication.runningApplications(withBundleIdentifier: source.bundleID).isEmpty,
               let action = Self.scriptCommand(command) else { completion(false); return }
         let current = generation
@@ -240,6 +373,7 @@ final class SpatialDockMediaService {
     }
 
     nonisolated private static func canAutomateWithoutPrompt(_ source: SpatialMediaSource) -> Bool {
+        guard source != .qqMusic else{return false}
         var desc = AEDesc()
         let bytes = Array(source.bundleID.utf8)
         let status = bytes.withUnsafeBytes { AECreateDesc(typeApplicationBundleID, $0.baseAddress, $0.count, &desc) }
@@ -249,7 +383,7 @@ final class SpatialDockMediaService {
     }
 
     nonisolated private static func query(_ source: SpatialMediaSource, includeArtwork:Bool=false) -> SpatialMediaTrack? {
-        guard !NSRunningApplication.runningApplications(withBundleIdentifier: source.bundleID).isEmpty else { return nil }
+        guard source != .qqMusic,!NSRunningApplication.runningApplications(withBundleIdentifier: source.bundleID).isEmpty else { return nil }
         let script = "if application id \"\(source.bundleID)\" is running then\n tell application id \"\(source.bundleID)\" to return {player state as text, name of current track, artist of current track, duration of current track as text, player position as text}\nend if"
         var error: NSDictionary?
         guard let value = NSAppleScript(source:script)?.executeAndReturnError(&error), error == nil,

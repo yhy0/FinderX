@@ -1203,7 +1203,13 @@ private final class CardRootView: NSView {
 
 @MainActor
 final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionViewDataSource, NSCollectionViewDelegate, NSSearchFieldDelegate {
-    static let shared = ClipboardDrawerController()
+    static let shared = ClipboardDrawerController(fixtureDatabase: nil)
+
+    // A disposable database is only constructible by the debug benchmark
+    // factory. Production still lazily initializes its shared database off
+    // the AppKit callback for the first page.
+    private let fixtureDatabase: ClipboardDatabase?
+    private var database: ClipboardDatabase { fixtureDatabase ?? .shared }
 
     var onRevealFileInFinderX: ((URL, [URL]) -> Void)?
 
@@ -1240,7 +1246,7 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
     private var totalMatchingCount: Int = 0
     private var hasMoreItems: Bool = false
     private var isLoadingPage: Bool = false
-    private var isDrawerPinned: Bool = AppStorage.clipboardDrawerPinned
+    private var isDrawerPinned: Bool
     private var selectedFilterTag: Int = 0 // 0=all, 1=text, 2=image, 3=file, 4=link, 5=color, 6=pinned
     private var selectedSourceApp: String?
     private var searchQuery: String = ""
@@ -1275,8 +1281,13 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
     private var needsEntranceStagger = false
     private var lastEdgeMaskState: (leading: Bool, trailing: Bool, size: CGSize) = (false, false, .zero)
 
-    private override init() {
+    private init(fixtureDatabase: ClipboardDatabase?) {
+        self.fixtureDatabase = fixtureDatabase
+        self.isDrawerPinned = fixtureDatabase != nil || AppStorage.clipboardDrawerPinned
         super.init()
+        // Fixtures must never observe live clipboard-history changes or
+        // global focus events and cannot become an external paste target.
+        guard fixtureDatabase == nil else { return }
         NotificationCenter.default.addObserver(
             self, selector: #selector(historyDidChange), name: .clipboardHistoryDidChange, object: nil
         )
@@ -1438,7 +1449,7 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
         ensurePanelBuilt()
         guard let panel, let contentContainer else { return }
         let wasVisible = panel.isVisible
-        if !wasVisible {
+        if !wasVisible, fixtureDatabase == nil {
             previousApp = NSWorkspace.shared.frontmostApplication
             originalTargetValid = previousApp != nil
             previousExternalWindow = nil
@@ -1464,12 +1475,12 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
         contentContainer.setFrameOrigin(.zero)
         panel.alphaValue = 1.0
         panel.orderFrontRegardless()
-        panel.makeKey()
+        if fixtureDatabase == nil { panel.makeKey() }
         panel.makeFirstResponder(collectionView)
         needsEntranceStagger = !FinderMotion.shouldReduceMotion && !wasVisible
         reloadItems(selectFirst: true)
         transitionDrawer(open: true, fromHidden: !wasVisible)
-        installOutsideClickMonitor()
+        if fixtureDatabase == nil { installOutsideClickMonitor() }
     }
 
     private func cancelReload() {
@@ -1602,6 +1613,9 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
         win.hasShadow = true
         win.isMovable = false
         win.hidesOnDeactivate = false
+        // Benchmark events are directly dispatched inside this window, never
+        // posted to the user's desktop or received from the physical pointer.
+        win.ignoresMouseEvents = fixtureDatabase != nil
         win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
         win.delegate = self
         win.onKeyEvent = { [weak self] event in
@@ -1826,20 +1840,25 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
         backingReleaseTask?.cancel()
         backingReleaseTask = Task { [weak self] in
             do { try await Task.sleep(for: .seconds(12)) } catch { return }
-            guard let self, !self.targetVisible else { return }
-            self.items.removeAll(keepingCapacity: false)
-            self.collectionView.reloadData()
-            ClipboardImageThumbnailCache.clear()
-            ClipboardHeaderColorCache.shared.clear()
-            ClipboardDatabase.shared.releaseMemory()
-
-            // 卸载全屏宽 NSPanel 释放 ~15MB WindowServer IOSurface 缓冲，保留轻量 contentContainer 供下次毫秒级重挂
-            self.contentContainer?.removeFromSuperview()
-            self.panel?.delegate = nil
-            self.panel?.contentView = nil
-            self.panel?.close()
-            self.panel = nil
+            guard let self else { return }
+            self.releaseBackingIfHidden()
         }
+    }
+
+    private func releaseBackingIfHidden() {
+        guard !targetVisible else { return }
+        items.removeAll(keepingCapacity: false)
+        collectionView.reloadData()
+        ClipboardImageThumbnailCache.clear()
+        ClipboardHeaderColorCache.shared.clear()
+        database.releaseMemory()
+
+        // 卸载全屏宽 NSPanel 释放 ~15MB WindowServer IOSurface 缓冲，保留轻量 contentContainer 供下次毫秒级重挂
+        contentContainer?.removeFromSuperview()
+        panel?.delegate = nil
+        panel?.contentView = nil
+        panel?.close()
+        panel = nil
     }
 
     private func preferredScreen() -> NSScreen {
@@ -1876,13 +1895,20 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
         let limit = replace ? Self.pageSize : max(Self.pageSize, items.count)
         isReplacingQuery = replace
         isLoadingPage = true
+        let fixture = fixtureDatabase
         reloadTask = Task { [weak self] in
             if debounce {
                 do { try await Task.sleep(for: .milliseconds(130)) } catch { return }
             }
             guard !Task.isCancelled else { return }
-            let page = await ClipboardDatabase.sharedDrawerPageAsync(limit: limit, kind: kind,
-                pinnedOnly: pinnedOnly, sourceAppName: source, search: query)
+            let page: ClipboardDatabase.DrawerPage
+            if let fixture {
+                page = await fixture.drawerPageAsync(limit: limit, kind: kind,
+                    pinnedOnly: pinnedOnly, sourceAppName: source, search: query)
+            } else {
+                page = await ClipboardDatabase.sharedDrawerPageAsync(limit: limit, kind: kind,
+                    pinnedOnly: pinnedOnly, sourceAppName: source, search: query)
+            }
             guard let self, !Task.isCancelled, self.reloadGeneration == generation, self.targetVisible else { return }
             if self.isEditingTitle {
                 self.pendingReloadAfterTitleEdit = true
@@ -2075,8 +2101,9 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
         let sourceApp = selectedSourceApp
         let query = searchQuery
 
+        let database = self.database
         Task { @MainActor [weak self] in
-            let nextBatch = await ClipboardDatabase.shared.fetchItemsAsync(
+            let nextBatch = await database.fetchItemsAsync(
                 limit: Self.pageSize,
                 offset: offset,
                 kind: kind,
@@ -2128,7 +2155,7 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
     }
 
     private func paste(_ targets: [ClipboardItem], asPlainText: Bool = false, copyOnly: Bool = false) {
-        guard targetVisible, !isReplacingQuery, !targets.isEmpty else { return }
+        guard fixtureDatabase == nil, targetVisible, !isReplacingQuery, !targets.isEmpty else { return }
         invalidatePendingPaste()
         suppressNextHistoryReload = true
         let ok = ClipboardMonitorService.shared.writeToPasteboard(targets, asPlainText: asPlainText)
@@ -2169,7 +2196,7 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
     private func updatePasteDestinationLabel() {
         let formattedTotal = DisplayFormatters.decimal(totalMatchingCount)
         let count = L("共 \(formattedTotal) 条", "\(formattedTotal) items")
-        guard AppSettings.shared.clipboardDirectPaste else {
+        guard fixtureDatabase == nil, AppSettings.shared.clipboardDirectPaste else {
             countLabel.stringValue = count
             countLabel.toolTip = nil
             return
@@ -2314,7 +2341,7 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
     // MARK: - Reuse Finder X Built-in FilePreviewController (Spacebar Preview)
 
     private func toggleQuickPreview(for item: ClipboardItem? = nil) {
-        guard targetVisible, !isReplacingQuery else { return }
+        guard fixtureDatabase == nil, targetVisible, !isReplacingQuery else { return }
         guard let target = item ?? selectedItems().first else { return }
         let urls = previewURLs(for: target)
         guard !urls.isEmpty else { return }
@@ -2508,7 +2535,7 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
         }
         if flags == .command && chars == "p" {
             if let first = selectedItems().first {
-                _ = ClipboardDatabase.shared.togglePin(eventID: first.eventID)
+                _ = database.togglePin(eventID: first.eventID)
                 reloadItems(selectFirst: false)
             }
             return true
@@ -2563,7 +2590,7 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
         let targets = selectedItems()
         guard !targets.isEmpty else { return }
         for item in targets {
-            ClipboardDatabase.shared.deleteEvent(eventID: item.eventID)
+            database.deleteEvent(eventID: item.eventID)
         }
         reloadItems(selectFirst: true)
     }
@@ -2651,14 +2678,14 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
     }
 
     @objc private func ctxCopyOCR(_ sender: NSMenuItem) {
-        guard let text = sender.representedObject as? String else { return }
+        guard fixtureDatabase == nil, let text = sender.representedObject as? String else { return }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
         dismiss()
     }
 
     @objc private func ctxRevealInFinderX(_ sender: NSMenuItem) {
-        guard let url = sender.representedObject as? URL else { return }
+        guard fixtureDatabase == nil, let url = sender.representedObject as? URL else { return }
         dismiss { [weak self] in
             self?.onRevealFileInFinderX?(url.deletingLastPathComponent(), [url])
         }
@@ -2699,7 +2726,7 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
 
     private func commitCustomTitle(for eventID: String, title: String) {
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        ClipboardDatabase.shared.updateCustomTitle(eventID: eventID, title: trimmed)
+        database.updateCustomTitle(eventID: eventID, title: trimmed)
         if !searchQuery.isEmpty {
             pendingReloadAfterTitleEdit = true
             return
@@ -2715,13 +2742,13 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
 
     @objc private func ctxTogglePin(_ sender: NSMenuItem) {
         guard let item = sender.representedObject as? ClipboardItem else { return }
-        _ = ClipboardDatabase.shared.togglePin(eventID: item.eventID)
+        _ = database.togglePin(eventID: item.eventID)
         reloadItems(selectFirst: false)
     }
 
     @objc private func ctxDelete(_ sender: NSMenuItem) {
         guard let item = sender.representedObject as? ClipboardItem else { return }
-        ClipboardDatabase.shared.deleteEvent(eventID: item.eventID)
+        database.deleteEvent(eventID: item.eventID)
         reloadItems(selectFirst: true)
     }
 
@@ -2771,7 +2798,7 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
 
     @objc private func togglePinDrawerClicked() {
         isDrawerPinned.toggle()
-        AppStorage.clipboardDrawerPinned = isDrawerPinned
+        if fixtureDatabase == nil { AppStorage.clipboardDrawerPinned = isDrawerPinned }
         syncPinDrawerButton()
     }
 
@@ -2782,6 +2809,7 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
     }
 
     @objc private func settingsClicked() {
+        guard fixtureDatabase == nil else { return }
         dismiss {
             SettingsWindowController.shared.showClipboardSettings()
         }
@@ -2889,7 +2917,7 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
         }
         cell.onTogglePin = { [weak self] in
             guard let self, self.targetVisible, !self.isReplacingQuery else { return }
-            _ = ClipboardDatabase.shared.togglePin(eventID: item.eventID)
+            _ = self.database.togglePin(eventID: item.eventID)
             self.reloadItems(selectFirst: false)
         }
         cell.onPastePlain = { [weak self] in
@@ -2900,7 +2928,7 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
             }
         }
         cell.onCopyOCR = { [weak self] in
-            guard let self, self.targetVisible, !self.isReplacingQuery else { return }
+            guard let self, self.fixtureDatabase == nil, self.targetVisible, !self.isReplacingQuery else { return }
             guard let ocr = item.ocrText, !ocr.isEmpty else { return }
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(ocr, forType: .string)
@@ -2934,3 +2962,87 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
         return cell
     }
 }
+
+
+#if DEBUG
+extension ClipboardDrawerController {
+    struct PerformanceFixtureState {
+        let total: Int
+        let loaded: Int
+        let selectedIndex: Int?
+        let query: String
+        let loading: Bool
+        let windowVisible: Bool
+        let transitionActive: Bool
+        let scrollX: CGFloat
+        let maxScrollX: CGFloat
+        let liveCells: Int
+    }
+
+    static func makePerformanceFixture(database: ClipboardDatabase) -> ClipboardDrawerController {
+        let temp = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
+        let allowedPrefix = temp.appendingPathComponent("FinderXClipboardExpandedFixture-").path
+        let location = database.storageDirectory.resolvingSymlinksInPath().path
+        precondition(location.hasPrefix(allowedPrefix), "Only a temporary synthetic clipboard database is allowed")
+        return ClipboardDrawerController(fixtureDatabase: database)
+    }
+
+    var performanceState: PerformanceFixtureState {
+        precondition(fixtureDatabase != nil)
+        return PerformanceFixtureState(total: totalMatchingCount, loaded: items.count,
+            selectedIndex: collectionView.selectionIndexPaths.first?.item,
+            query: searchQuery, loading: isLoadingPage,
+            windowVisible: panel?.isVisible == true, transitionActive: transitionShield != nil,
+            scrollX: scrollView.contentView.bounds.minX,
+            maxScrollX: max(0,(scrollView.documentView?.bounds.width ?? 0)-scrollView.contentView.bounds.width),
+            liveCells: collectionView.visibleItems().count)
+    }
+
+    var performanceHostView: NSView? {
+        precondition(fixtureDatabase != nil)
+        return panel?.contentView
+    }
+
+    func performanceSearch(_ query: String) {
+        precondition(fixtureDatabase != nil)
+        searchField.stringValue = query
+        searchChanged()
+    }
+
+    // Direct local event dispatch exercises the production wheel path
+    // without posting anything to WindowServer or the user's applications.
+    @discardableResult
+    func performanceWheel(_ delta: Int32) -> Bool {
+        precondition(fixtureDatabase != nil)
+        guard let cg = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
+                              wheel1: delta, wheel2: 0, wheel3: 0), let event = NSEvent(cgEvent: cg) else { return false }
+        scrollView.scrollWheel(with: event)
+        return true
+    }
+
+    func performanceScrollToEnd() {
+        precondition(fixtureDatabase != nil)
+        collectionView.layoutSubtreeIfNeeded()
+        scrollView.smoothScrollTo(x: performanceState.maxScrollX, animated: true)
+    }
+
+    func performanceKey(_ key: UInt16, modifiers: NSEvent.ModifierFlags = [], chars: String = "", repeated: Bool = false) {
+        precondition(fixtureDatabase != nil)
+        // Only navigation, search focus, and Escape are permitted in this
+        // fixture; no copy/paste/edit/delete keys or physical input.
+        precondition([48,53,123,124,125].contains(key) || (key == 3 && modifiers == .command))
+        guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers,
+             timestamp: CACurrentMediaTime(), windowNumber: panel?.windowNumber ?? 0,
+             context: nil, characters: chars, charactersIgnoringModifiers: chars, isARepeat: repeated, keyCode: key) else { return }
+        collectionView.keyDown(with: event)
+    }
+
+    func performanceDispose() {
+        precondition(fixtureDatabase != nil)
+        dismiss(immediate: true)
+        backingReleaseTask?.cancel()
+        backingReleaseTask = nil
+        releaseBackingIfHidden()
+    }
+}
+#endif

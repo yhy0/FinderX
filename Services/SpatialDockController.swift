@@ -25,6 +25,15 @@ final class SpatialDockController {
     private var lastSnapshot: SpatialDockSnapshot?
     private var mediaToken: UUID?
     private var mediaTrack: SpatialMediaTrack?
+    private var lastMediaSource:SpatialMediaSource?
+    private let activityStore=SpatialDockActivityStore()
+    private var activityPreferences=SpatialDockActivityPreferences()
+    private var activitySnapshots:[SpatialDockActivityKind:SpatialDockActivitySnapshot]=[:]
+    private let transferShelf=SpatialDockTransferShelfProvider()
+    private let agentActivity=SpatialDockAgentProvider()
+    private let systemActivity=SpatialDockSystemActivityProvider()
+    private var providersRunning=false
+    private var activityRenderWork:DispatchWorkItem?
     private var observerTokens: [(NotificationCenter, NSObjectProtocol)] = []
     private var distributedTokens: [NSObjectProtocol] = []
     private var globalMouseUp: Any?
@@ -172,6 +181,7 @@ final class SpatialDockController {
         invalidateModel()
         for panel in panels.values { panel.close() }
         panels.removeAll()
+        DynamicIslandHUD.shared.setDockTransferVisible(false)
         reconcileRuntime()
     }
 
@@ -211,15 +221,7 @@ final class SpatialDockController {
             autoreleasepool { self.render(snapshot,animatedMembership:false) }
         }
         folderStacks.sync(pins:pins ?? [])
-        if mediaToken == nil {
-            mediaToken = SpatialDockMediaService.shared.subscribe { [weak self] track in
-                guard let self, self.mediaTrack != track else { return }
-                self.mediaTrack = track
-                if self.shouldRun, self.spaceTransition == nil, !self.menuOpen, let snapshot = self.lastSnapshot {
-                    autoreleasepool { self.render(snapshot,animatedMembership:false) }
-                }
-            }
-        }
+        if !providersRunning {startActivities()}
         if refreshTimer == nil {
             let timer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
                 Task { @MainActor in self?.refresh() }
@@ -244,6 +246,67 @@ final class SpatialDockController {
         } else { requestRefresh() }
     }
 
+    private func startActivities() {
+        guard !providersRunning else{return}
+        providersRunning=true;activityPreferences=activityStore.load()
+        transferShelf.onChange={[weak self] values in self?.receiveActivities(values,kinds:[.transfer,.shelf])}
+        agentActivity.onChange={[weak self] values in self?.receiveActivities(values,kinds:[.agent])}
+        systemActivity.onChange={[weak self] values in self?.receiveActivities(values,kinds:[.calendar,.pressure])}
+        reconcileActivitySources()
+    }
+    private func reconcileActivitySources() {
+        guard providersRunning else{return}
+        let enabled=Set(SpatialDockActivityKind.allCases).subtracting(activityPreferences.hidden)
+        if enabled.contains(.transfer) || enabled.contains(.shelf) {transferShelf.start()}else{transferShelf.stop()}
+        if enabled.contains(.agent){agentActivity.start()}else{agentActivity.stop()}
+        systemActivity.start(enabled:enabled)
+        if enabled.contains(.music) {
+            if mediaToken==nil {
+                mediaToken=SpatialDockMediaService.shared.subscribe{[weak self] track in
+                    guard let self,self.mediaTrack != track else{return}
+                    self.mediaTrack=track;if let track {self.lastMediaSource=track.source};self.scheduleActivityRender()
+                }
+            }
+        } else {
+            if let mediaToken {SpatialDockMediaService.shared.unsubscribe(mediaToken);self.mediaToken=nil}
+            mediaTrack=nil
+        }
+    }
+
+    private func receiveActivities(_ values:[SpatialDockActivitySnapshot],kinds:Set<SpatialDockActivityKind>) {
+        guard providersRunning else{return}
+        var next=activitySnapshots
+        for kind in kinds {next.removeValue(forKey:kind)}
+        for value in values where kinds.contains(value.kind) {next[value.kind]=value}
+        guard next != activitySnapshots else{return}
+        activitySnapshots=next;scheduleActivityRender()
+    }
+    private func scheduleActivityRender() {
+        guard providersRunning,activityRenderWork==nil,lastSnapshot != nil else{return}
+        let work=DispatchWorkItem{[weak self] in
+            guard let self else{return};self.activityRenderWork=nil
+            guard self.shouldRun,self.spaceTransition==nil,!self.menuOpen,let snapshot=self.lastSnapshot else{return}
+            autoreleasepool{self.render(snapshot,animatedMembership:false)}
+        }
+        activityRenderWork=work;DispatchQueue.main.asyncAfter(deadline:.now()+0.12,execute:work)
+    }
+    private func stopActivities() {
+        providersRunning=false;activityRenderWork?.cancel();activityRenderWork=nil
+        transferShelf.onChange=nil;agentActivity.onChange=nil;systemActivity.onChange=nil
+        transferShelf.stop();agentActivity.stop();systemActivity.stop();activitySnapshots.removeAll()
+        DynamicIslandHUD.shared.setDockTransferVisible(false)
+    }
+    func isShowingActivity(_ kind:SpatialDockActivityKind)->Bool {
+        guard shouldRun,spaceTransition==nil else{return false}
+        return panels.values.contains{$0.panel.isVisible && $0.bar.visibleActivityKinds.contains(kind)}
+    }
+    private func selectedActivities(width:CGFloat)->[SpatialDockActivitySnapshot] {
+        var snapshots=Array(activitySnapshots.values)
+        if let mediaTrack {snapshots.append(.playing(mediaTrack))}
+        let limit=width>=560 ? 2:width>=320 ? 1:0
+        return SpatialDockActivityPolicy.select(snapshots,preferences:activityPreferences,limit:limit)
+    }
+
     private func pointerEdge(down:Bool,point:NSPoint) {
         if down {dragStart=point;return}
         defer{dragStart=nil}
@@ -258,7 +321,7 @@ final class SpatialDockController {
         dragStart=nil
         refreshTimer?.invalidate(); refreshTimer = nil
         if let mediaToken { SpatialDockMediaService.shared.unsubscribe(mediaToken); self.mediaToken=nil }
-        mediaTrack=nil
+        mediaTrack=nil;stopActivities()
         if let globalMouseUp { NSEvent.removeMonitor(globalMouseUp); self.globalMouseUp = nil }
         if let localMouseUp { NSEvent.removeMonitor(localMouseUp); self.localMouseUp = nil }
         invalidateModel()
@@ -337,6 +400,7 @@ final class SpatialDockController {
                     // If the system never provides stable membership, hide
                     // stale controls and use the existing 2s fallback tick.
                     for panel in panels.values { panel.hide() }
+                    DynamicIslandHUD.shared.setDockTransferVisible(false)
                     SpatialNativeDockVisibility.shared.setDesired(false)
                 }
             }
@@ -377,6 +441,22 @@ final class SpatialDockController {
                     if let item { self?.overflow(items:entries,in:item,anchor:anchor) }
                 }
                 item.bar.pinDrop = { [weak self] pin,before in self?.pin(pin,before:before) }
+                item.bar.activityOpen={[weak self,weak item] kind in
+                    guard let self,let item,self.shouldRun,self.spaceTransition==nil,self.panels[item.displayID]===item else{return}
+                    self.openActivity(kind)
+                }
+                item.bar.activityMenu={[weak self,weak item] kind,anchor in
+                    guard let self,let item else{return}
+                    self.showActivityMenu(kind,in:item,anchor:anchor)
+                }
+                item.bar.activityMove={[weak self,weak item] kind,before in
+                    guard let self,let item,self.panels[item.displayID]===item,self.spaceTransition==nil else{return}
+                    self.changeActivities{$0.move(kind,before:before)}
+                }
+                item.bar.shelfDrop={[weak self,weak item] urls in
+                    guard let self,let item,self.shouldRun,self.spaceTransition==nil,self.panels[item.displayID]===item else{return false}
+                    return self.transferShelf.acceptFiles(urls)
+                }
                 item.bar.mediaCommand = { [weak self,weak item] source,command in
                     guard let self,let item,self.shouldRun,self.spaceTransition == nil,
                           self.panels[item.displayID] === item,self.mediaTrack?.source == source else { return }
@@ -392,10 +472,14 @@ final class SpatialDockController {
                 panels[id] = item
             }
             item.setNativeDockSuppressed(SpatialNativeDockVisibility.shared.active)
-            item.renderRail(rail,media:id == activeID ? mediaTrack:nil,on:screen,icon:{ [weak self] entry in
+            let width=(SpatialNativeDockVisibility.shared.active ? screen.frame:screen.visibleFrame).width-SpatialDockPanel.shadowPadding*2
+            let active=id==activeID ? selectedActivities(width:width):[]
+            let media=active.contains(where:{$0.kind == .music}) ? mediaTrack:nil
+            item.renderRail(rail,media:media,on:screen,activities:active,icon:{ [weak self] entry in
                 self?.icon(for:entry)
             },animatedMembership:animatedMembership)
         }
+        DynamicIslandHUD.shared.setDockTransferVisible(isShowingActivity(.transfer) && activitySnapshots[.transfer]?.active==true)
         // Only take over once every ordinary screen has a visible working rail.
         // A system fullscreen Space intentionally has no rail: keep an existing
         // lease across this native transition, avoiding repeated Dock restarts.
@@ -486,6 +570,98 @@ final class SpatialDockController {
         static var divider:Self {var row=Self(title:"");row.separator=true;return row}
     }
 
+    private func changeActivities(_ change:(inout SpatialDockActivityPreferences)->Void) {
+        guard shouldRun,spaceTransition==nil else{return}
+        let hidden=activityPreferences.hidden
+        change(&activityPreferences);activityPreferences=activityPreferences.normalized()
+        activityStore.save(activityPreferences)
+        if hidden != activityPreferences.hidden {reconcileActivitySources()}
+        scheduleActivityRender()
+    }
+
+    private func openActivity(_ kind:SpatialDockActivityKind) {
+        switch kind {
+        case .transfer,.shelf:transferShelf.open(kind)
+        case .agent:agentActivity.open(kind)
+        case .calendar,.pressure:systemActivity.open(kind)
+        case .music:
+            let recent=mediaTrack?.source ?? lastMediaSource
+            let running=SpatialMediaSource.allCases.filter{!NSRunningApplication.runningApplications(withBundleIdentifier:$0.bundleID).isEmpty}
+            let source=recent.flatMap{running.contains($0) ? $0:nil} ?? running.first(where:{$0.bundleID==NSWorkspace.shared.frontmostApplication?.bundleIdentifier}) ?? running.first ?? recent ?? .music
+            openPlayer(source)
+
+        }
+    }
+
+    private func openPlayer(_ source:SpatialMediaSource) {
+        lastMediaSource=source
+        if let app=NSRunningApplication.runningApplications(withBundleIdentifier:source.bundleID).first {_=app.activate(options:[])}
+        else if let url=NSWorkspace.shared.urlForApplication(withBundleIdentifier:source.bundleID) {
+            NSWorkspace.shared.openApplication(at:url,configuration:NSWorkspace.OpenConfiguration()){_,_ in}
+        }
+    }
+
+    private func qqPlaybackMenu()->RailMenuEntry? {
+        let apps=NSRunningApplication.runningApplications(withBundleIdentifier:SpatialMediaSource.qqMusic.bundleID).filter{!$0.isTerminated}
+        guard apps.count==1,let app=apps.first,let identity=SpatialDockProcessIdentity.read(app) else{return nil}
+        let pid=app.processIdentifier
+        func command(_ title:String,_ action:SpatialMediaCommand)->RailMenuEntry {
+            RailMenuEntry(title:title){[weak self] in
+                guard let self,self.shouldRun,self.spaceTransition==nil,
+                      let current=NSRunningApplication(processIdentifier:pid),!current.isTerminated,
+                      SpatialDockProcessIdentity.read(current)==identity else{return}
+                DispatchQueue.main.async {
+                    SpatialDockMediaService.shared.perform(action,source:.qqMusic){success in if !success {NSSound.beep()}}
+                }
+            }
+        }
+        return RailMenuEntry(title:L("QQ 音乐播放控制","QQ Music Controls"),children:[
+            command(L("播放 / 暂停","Play / Pause"),.toggle),
+            command(L("上一首","Previous"),.previous),
+            command(L("下一首","Next"),.next)
+        ])
+    }
+
+    private func activityChoices(_ kind:SpatialDockActivityKind)->[RailMenuEntry] {
+        var rows:[RailMenuEntry]=[]
+        if activityPreferences.pinned.contains(kind) {
+            var row=RailMenuEntry(title:L("取消固定","Unpin Activity")){[weak self] in self?.changeActivities{$0.unpin(kind)}}
+            row.checked=true;rows.append(row)
+        } else if activityPreferences.pinned.count < SpatialDockActivityPreferences.limit {
+            rows.append(RailMenuEntry(title:L("保留在 Dock","Keep in Dock")){[weak self] in self?.changeActivities{_=$0.pin(kind)}})
+        } else {
+            let options=activityPreferences.pinned.map { old in
+                RailMenuEntry(title:L("替换 \(old.title)","Replace \(old.title)")){[weak self] in self?.changeActivities{_=$0.pin(kind,replacing:old)}}
+            }
+            rows.append(RailMenuEntry(title:L("固定并替换…","Pin and Replace…"),children:options))
+        }
+        if activityPreferences.hidden.contains(kind) {
+            rows.append(RailMenuEntry(title:L("自动显示活动","Show Automatically")){[weak self] in self?.changeActivities{$0.show(kind)}})
+        } else {
+            rows.append(RailMenuEntry(title:L("隐藏此活动","Hide Activity")){[weak self] in self?.changeActivities{$0.hide(kind)}})
+        }
+        if kind == .music {
+            if let qq=qqPlaybackMenu(){rows.append(qq)}
+            let players=SpatialMediaSource.allCases.filter{NSWorkspace.shared.urlForApplication(withBundleIdentifier:$0.bundleID) != nil}.map{source in
+                RailMenuEntry(title:source.title){[weak self] in self?.openPlayer(source)}
+            }
+            if !players.isEmpty {rows.append(RailMenuEntry(title:L("打开播放器","Open Player"),children:players))}
+        }
+        rows.append(RailMenuEntry(title:L("打开","Open")){[weak self] in self?.openActivity(kind)})
+        return rows
+    }
+
+    private func showActivityMenu(_ kind:SpatialDockActivityKind?,in panel:SpatialDockPanel,anchor:NSPoint) {
+        var rows=kind.map(activityChoices) ?? []
+        if !rows.isEmpty {rows.append(.divider)}
+        let modules=SpatialDockActivityKind.allCases.map { item -> RailMenuEntry in
+            RailMenuEntry(title:item.title,children:activityChoices(item))
+        }
+        rows.append(RailMenuEntry(title:L("活动组件","Activities"),children:modules))
+        rows.append(RailMenuEntry(title:L("恢复自动活动","Reset Automatic Activities")){[weak self] in self?.changeActivities{$0=SpatialDockActivityPreferences()}})
+        showMenu(kind?.title ?? L("Dock 活动","Dock Activities"),entries:rows,in:panel,anchor:anchor)
+    }
+
     private func pinMenu(_ item:SpatialDockRailItem)->[RailMenuEntry] {
         if let existing=item.pin {
             return [RailMenuEntry(title:L("从 Dock 中移除","Remove from Dock")){ [weak self] in self?.unpin(existing) }]
@@ -516,6 +692,8 @@ final class SpatialDockController {
         }
         var rows:[RailMenuEntry]=[]
         if !options.isEmpty {rows.append(RailMenuEntry(title:L("选项","Options"),children:options))}
+        let bundle=(item.pin ?? item.pinCandidate)?.bundleID ?? runningPID(for:item).flatMap{NSRunningApplication(processIdentifier:$0)?.bundleIdentifier}
+        if bundle==SpatialMediaSource.qqMusic.bundleID,let qq=qqPlaybackMenu(){rows.append(qq)}
         guard let pid=runningPID(for:item),let expected=appIdentities[pid],
               let app=NSRunningApplication(processIdentifier:pid) else{
             rows.append(RailMenuEntry(title:L("打开","Open"),action:open));return rows
