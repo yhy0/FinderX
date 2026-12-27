@@ -47,6 +47,23 @@ final class ShelfAutoCaptureService {
     // Deduplication (by path and by image content hash so file + clipboard never double-trigger)
     private var recentCapturedPaths: [String: Date] = [:]
     private var recentCapturedHashes: [String: Date] = [:]
+    private var recentHashPaths: [String: String] = [:]
+    private let activeIdentityCache = ShelfActiveImageIdentityCache()
+    private var pendingImageIdentities: [UUID: (Int, ShelfImageIdentity)] = [:]
+    // Accepted managed URLs remain duplicate candidates only while their
+    // shelf row exists, including pinned entries. No TTL refresh or pulse.
+    private var acceptedImageIdentities: [String: (ShelfImageIdentity, ShelfActiveImageIdentityCache.Match)] = [:]
+    private var fixture: CaptureFixture?
+
+    struct CaptureFixture {
+        let directory: URL
+        let activeURLs: () -> [URL]
+        let deliver: (URL) -> Void
+        var now: () -> Date = Date.init
+        var boardName: NSPasteboard.Name?
+        var watcher: PasteboardChangeWatcher?
+        var onCaptureFinished: ((Bool) -> Void)?
+    }
 
     private static let screenshotImageExtensions: Set<String> = [
         "png", "jpg", "jpeg", "tiff", "tif", "heic", "heif", "webp", "gif"
@@ -66,7 +83,41 @@ final class ShelfAutoCaptureService {
         NotificationCenter.default.removeObserver(self)
     }
 
+    /// Isolated fixture uses the production capture/identity/publication path,
+    /// without registering live watchers or touching the user's pasteboard/UI.
+    #if DEBUG
+    init(fixture: CaptureFixture) {
+        self.fixture = fixture
+        self.isStarted = true
+    }
+    #endif
+
+    private var screenshotCaptureAllowed: Bool {
+        isStarted && (fixture != nil || AppSettings.shared.fileShelfAutoCaptureScreenshots)
+    }
+
+    private func activeManagedURLs(in directory: URL) -> [URL] {
+        let urls = fixture?.activeURLs() ?? FileShelfService.shared.items.map(\.url)
+        return urls.filter { $0.standardizedFileURL.deletingLastPathComponent() == directory
+            && ShelfCaptureOwnership.isManagedName($0.lastPathComponent) }
+    }
+
+    private func allActivePaths() -> Set<String> {
+        let urls = fixture?.activeURLs() ?? FileShelfService.shared.items.map(\.url)
+        return Set(urls.map { $0.standardizedFileURL.path })
+    }
+
+    private func deliverCapture(_ url: URL) {
+        if let fixture { fixture.deliver(url) }
+        else { ShelfCaptureOverlayController.shared.present(urls: [url], kind: .screenshot) }
+    }
+
     func start() {
+        if let fixture {
+            isStarted = true
+            if fixture.watcher != nil { startPasteboardWatcherIfNeeded() }
+            return
+        }
         guard !isStarted else {
             syncWatchers()
             return
@@ -79,6 +130,10 @@ final class ShelfAutoCaptureService {
     func stop() {
         isStarted = false
         captureGeneration &+= 1
+        if fixture != nil {
+            if isWatchingPasteboard { stopPasteboardWatcher() }
+            return
+        }
         stopScreenshotWatcher()
         stopPasteboardWatcher()
     }
@@ -276,7 +331,8 @@ final class ShelfAutoCaptureService {
 
     private func startPasteboardWatcherIfNeeded() {
         guard !isWatchingPasteboard else { return }
-        lastObservedPasteboardChangeCount = PasteboardChangeWatcher.shared.subscribe(.shelf) { [weak self] count in
+        let watcher = fixture?.watcher ?? PasteboardChangeWatcher.shared
+        lastObservedPasteboardChangeCount = watcher.subscribe(.shelf) { [weak self] count in
             self?.pollPasteboard(changeCount: count)
         }
         isWatchingPasteboard = true
@@ -285,7 +341,7 @@ final class ShelfAutoCaptureService {
     private func stopPasteboardWatcher() {
         pendingPasteboardRead?.cancel()
         pendingPasteboardRead = nil
-        PasteboardChangeWatcher.shared.unsubscribe(.shelf)
+        (fixture?.watcher ?? PasteboardChangeWatcher.shared).unsubscribe(.shelf)
         isWatchingPasteboard = false
     }
 
@@ -296,15 +352,23 @@ final class ShelfAutoCaptureService {
         pendingPasteboardRead = nil
 
         // Ignore self-writes and never request text on behalf of the shelf.
-        guard currentCount != FileShelfService.shared.lastSelfPasteboardChangeCount,
-              currentCount != ClipboardMonitorService.shared.lastSelfWriteChangeCount else { return }
-        let screenshots = AppSettings.shared.fileShelfAutoCaptureScreenshots
-        let copiedFiles = AppSettings.shared.fileShelfAutoCaptureCopiedFiles
+        if fixture == nil {
+            guard currentCount != FileShelfService.shared.lastSelfPasteboardChangeCount,
+                  currentCount != ClipboardMonitorService.shared.lastSelfWriteChangeCount else { return }
+        }
+        let screenshots = fixture != nil || AppSettings.shared.fileShelfAutoCaptureScreenshots
+        let copiedFiles = fixture == nil && AppSettings.shared.fileShelfAutoCaptureCopiedFiles
         guard screenshots || copiedFiles else { return }
         let cancellation = FileOperationCancellation()
         pendingPasteboardRead = cancellation
         let generation = captureGeneration
-        PasteboardSnapshot.request(name: .general, changeCount: currentCount, excluding: Self.ignoredPasteboardTypes,
+        // A promised provider may return after the user dismissed or expired
+        // the shelf row. Retain only the observed active managed URLs, not
+        // later rows: a new change-count after removal may capture anew.
+        let observedManagedURLs = screenshots
+            ? activeManagedURLs(in: (fixture?.directory ?? Self.capturesStorageLocation).standardizedFileURL)
+            : nil
+        PasteboardSnapshot.request(name: fixture?.boardName ?? .general, changeCount: currentCount, excluding: Self.ignoredPasteboardTypes,
             includeText: false, includeImages: screenshots, cancellation: cancellation) { [weak self] snapshot in
             guard let snapshot else { return }
             let files = snapshot.fileURLs
@@ -324,7 +388,8 @@ final class ShelfAutoCaptureService {
                 self.pendingPasteboardRead = nil
                 if screenshot && screenshots {
                     self.capturePasteboardScreenshotAsync(pngData: snapshot.pngData, tiffData: snapshot.tiffData,
-                                                          fallbackFileURL: single)
+                                                          fallbackFileURL: single, observedManagedURLs: observedManagedURLs,
+                                                          completion: self.fixture?.onCaptureFinished)
                 } else if !valid.isEmpty, self.shouldCapture(paths: valid.map(\.path), contentHash: nil) {
                     ShelfCaptureOverlayController.shared.present(urls: valid, kind: .copiedFiles)
                 }
@@ -332,11 +397,16 @@ final class ShelfAutoCaptureService {
         }
     }
 
-    private func capturePasteboardScreenshotAsync(pngData: Data?, tiffData: Data?, fallbackFileURL: URL?) {
-        let capturesDir = Self.capturesDirectoryURL
+    func capturePasteboardScreenshotAsync(pngData: Data?, tiffData: Data?, fallbackFileURL: URL?,
+                                         observedManagedURLs: [URL]? = nil,
+                                         completion: ((Bool) -> Void)? = nil) {
+        guard screenshotCaptureAllowed else { completion?(false); return }
+        let capturesDir = (fixture?.directory ?? Self.capturesDirectoryURL).standardizedFileURL
         let generation = captureGeneration
-        guard capturesDir.resolvingSymlinksInPath() == capturesDir.standardizedFileURL else { return }
-        let timestamp = Self.filenameDateFormatter.string(from: Date())
+        guard capturesDir.resolvingSymlinksInPath() == capturesDir else { completion?(false); return }
+        let timestamp = Self.filenameDateFormatter.string(from: fixture?.now() ?? Date())
+        let activeURLs = observedManagedURLs ?? activeManagedURLs(in: capturesDir)
+        let cache = activeIdentityCache
         watcherQueue.async { [weak self] in
             var finalPNG: Data?
             if let pngData, !pngData.isEmpty {
@@ -356,48 +426,114 @@ final class ShelfAutoCaptureService {
                 }
             }
 
-            guard let data = finalPNG, !data.isEmpty else { return }
-            let hash = Self.sha256Hex(data)
-
-            // 将剪贴板截图持久化为标准 PNG 文件，避免 /tmp 临时目录清理导致暂存架条目失效
-            let stem = "Screenshot_\(timestamp)_\(UUID().uuidString)"
-            let destURL = capturesDir.appendingPathComponent("\(stem).png").standardizedFileURL
-            // Stage privately, then publish exclusively (never overwrite another file).
-            let staging = capturesDir.appendingPathComponent(".capture-\(UUID().uuidString)")
-            let fd = open(staging.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
-            guard fd >= 0 else { return }
-            var status = stat()
-            guard fstat(fd, &status) == 0 else { close(fd); return }
-            let identity = FileIdentity(status)
-            defer {
-                if (try? FileIdentity(staging)) == identity { try? FileManager.default.removeItem(at: staging) }
-            }
-            let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-            do {
-                try handle.write(contentsOf: data)
-                try handle.close()
-                guard (try? FileIdentity(staging)) == identity,
-                      capturesDir.resolvingSymlinksInPath() == capturesDir.standardizedFileURL else { return }
-                try renameExclusive(staging, to: destURL)
-            } catch {
-                try? handle.close()
+            guard let data = finalPNG, !data.isEmpty else {
+                Task { @MainActor in completion?(false) }
                 return
             }
+            let identity = autoreleasepool { ShelfImageIdentity.make(data) }
+            let rawHash = identity.encoded.map { String(format: "%02x", $0) }.joined()
+            let matchingPaths = cache.matches(identity, encodedSize: data.count, activeURLs: activeURLs)
 
             Task { @MainActor [weak self] in
-                guard let self, self.isStarted, self.captureGeneration == generation, AppSettings.shared.fileShelfAutoCaptureScreenshots, self.shouldCapture(paths: [destURL.path], contentHash: hash) else {
-                    if (try? FileIdentity(destURL)) == identity { try? FileManager.default.removeItem(at: destURL) }
-                    return
+                guard let self, self.screenshotCaptureAllowed, self.captureGeneration == generation else {
+                    completion?(false); return
                 }
-                ShelfCaptureOverlayController.shared.present(urls: [destURL], kind: .screenshot)
+                let active = self.allActivePaths()
+                self.acceptedImageIdentities = self.acceptedImageIdentities.filter { active.contains($0.key) }
+                let recentCrossSourcePath = self.recentHashPaths[rawHash]
+                // Cross-source dedup is retained only while the matching row
+                // lives. Directory originals otherwise remain path entries.
+                let recentCrossSourceMatch = recentCrossSourcePath.map { path in
+                    active.contains(path) && FileManager.default.fileExists(atPath: path)
+                } == true &&
+                    self.recentCapturedHashes[rawHash].map { (self.fixture?.now() ?? Date()).timeIntervalSince($0) < 8 } == true &&
+                    recentCrossSourcePath.map { !ShelfCaptureOwnership.isManagedName(URL(fileURLWithPath: $0).lastPathComponent) } == true
+                // Observed rows remain valid duplicate evidence even if the
+                // user removed the row while this read was pending. Verify the
+                // managed file's receipt, not its current shelf membership.
+                guard !matchingPaths.contains(where: { $0.value.isCurrent(path: $0.key) }),
+                      !self.acceptedImageIdentities.contains(where: { $0.value.0.matches(identity) && $0.value.1.isCurrent(path: $0.key) }),
+                      !self.pendingImageIdentities.values.contains(where: { $0.0 == generation && $0.1.matches(identity) }),
+                      !recentCrossSourceMatch else {
+                    completion?(false); return
+                }
+
+                // Reserve before any disk write. A subsequent pasteboard
+                // event may be processed while publication is still pending.
+                let reservation = UUID()
+                self.pendingImageIdentities[reservation] = (generation, identity)
+                self.watcherQueue.async { [weak self] in
+                    let stem = "Screenshot_\(timestamp)_\(UUID().uuidString)"
+                    let destURL = capturesDir.appendingPathComponent("\(stem).png").standardizedFileURL
+                    let fileIdentity = Self.publishCapture(data, to: destURL, in: capturesDir)
+                    Task { @MainActor [weak self] in
+                        self?.pendingImageIdentities.removeValue(forKey: reservation)
+                        guard let fileIdentity else { completion?(false); return }
+                        guard let self, self.screenshotCaptureAllowed, self.captureGeneration == generation else {
+                            Self.removeOwnedCapture(destURL, identity: fileIdentity)
+                            completion?(false); return
+                        }
+                        // Directory watcher may have accepted the exact raw
+                        // image during the write. Respect that arrival too.
+                        let active = self.allActivePaths()
+                        if let recentPath = self.recentHashPaths[rawHash], active.contains(recentPath),
+                           !ShelfCaptureOwnership.isManagedName(URL(fileURLWithPath: recentPath).lastPathComponent),
+                           FileManager.default.fileExists(atPath: recentPath),
+                           self.recentCapturedHashes[rawHash].map({ (self.fixture?.now() ?? Date()).timeIntervalSince($0) < 8 }) == true {
+                            Self.removeOwnedCapture(destURL, identity: fileIdentity)
+                            completion?(false); return
+                        }
+                        self.deliverCapture(destURL)
+                        if self.allActivePaths().contains(destURL.path) {
+                            if let preview = ShelfPreviewIdentity.read(destURL.path) {
+                                self.acceptedImageIdentities[destURL.path] = (identity, .init(inode: fileIdentity, preview: preview))
+                            }
+                            self.rememberCapture(paths: [destURL.path], contentHash: rawHash, now: self.fixture?.now() ?? Date())
+                            completion?(true)
+                        } else {
+                            Self.removeOwnedCapture(destURL, identity: fileIdentity)
+                            completion?(false)
+                        }
+                    }
+                }
             }
         }
     }
 
+    /// Stage privately, then publish exclusively (never overwrite an existing
+    /// file). The inode receipt permits cleanup only of what this invocation owns.
+    nonisolated private static func publishCapture(_ data: Data, to destURL: URL, in capturesDir: URL) -> FileIdentity? {
+        guard capturesDir.resolvingSymlinksInPath() == capturesDir.standardizedFileURL else { return nil }
+        let staging = capturesDir.appendingPathComponent(".capture-\(UUID().uuidString)")
+        let fd = open(staging.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else { return nil }
+        var status = stat()
+        guard fstat(fd, &status) == 0 else { close(fd); return nil }
+        let identity = FileIdentity(status)
+        defer { removeOwnedCapture(staging, identity: identity) }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        do {
+            try handle.write(contentsOf: data)
+            try handle.close()
+            guard (try? FileIdentity(staging)) == identity,
+                  capturesDir.resolvingSymlinksInPath() == capturesDir.standardizedFileURL else { return nil }
+            try renameExclusive(staging, to: destURL)
+            return identity
+        } catch {
+            try? handle.close()
+            return nil
+        }
+    }
+
+    nonisolated private static func removeOwnedCapture(_ url: URL, identity: FileIdentity) {
+        if (try? FileIdentity(url)) == identity { try? FileManager.default.removeItem(at: url) }
+    }
+
     private func shouldCapture(paths: [String], contentHash: String?) -> Bool {
-        let now = Date()
+        let now = fixture?.now() ?? Date()
         recentCapturedPaths = recentCapturedPaths.filter { now.timeIntervalSince($0.value) < 4.0 }
         recentCapturedHashes = recentCapturedHashes.filter { now.timeIntervalSince($0.value) < 8.0 }
+        recentHashPaths = recentHashPaths.filter { recentCapturedHashes[$0.key] != nil }
 
         if let hash = contentHash, recentCapturedHashes[hash] != nil {
             return false
@@ -405,13 +541,19 @@ final class ShelfAutoCaptureService {
         let allRecentlyCaptured = paths.allSatisfy { recentCapturedPaths[$0] != nil }
         if allRecentlyCaptured { return false }
 
-        for path in paths {
-            recentCapturedPaths[path] = now
-        }
-        if let hash = contentHash {
-            recentCapturedHashes[hash] = now
-        }
+        rememberCapture(paths: paths, contentHash: contentHash, now: now)
         return true
+    }
+
+    private func rememberCapture(paths: [String], contentHash: String?, now: Date) {
+        recentCapturedPaths = recentCapturedPaths.filter { now.timeIntervalSince($0.value) < 4 }
+        recentCapturedHashes = recentCapturedHashes.filter { now.timeIntervalSince($0.value) < 8 }
+        recentHashPaths = recentHashPaths.filter { recentCapturedHashes[$0.key] != nil }
+        for path in paths { recentCapturedPaths[path] = now }
+        if let hash = contentHash, let path = paths.first {
+            recentCapturedHashes[hash] = now
+            recentHashPaths[hash] = path
+        }
     }
 
     nonisolated private static func sha256Hex(_ data: Data) -> String {

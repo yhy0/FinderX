@@ -449,6 +449,8 @@ final class WorkspaceTabHostViewController: NSViewController {
         }
     }
 
+    private let sessionDefaults: UserDefaults
+    private let sessionHomeDirectory: URL
     private var tabs: [TabEntry] = []
     private var activeTabID: UUID!
     private var lastActiveWorkspaceID: UUID?
@@ -567,7 +569,12 @@ final class WorkspaceTabHostViewController: NSViewController {
 
     private let contentContainer = NSView()
 
-    init() {
+    /// Session storage is instance-scoped so a native workspace can be restored
+    /// and exercised against disposable data without replacing the live session.
+    init(sessionDefaults: UserDefaults = .standard,
+         sessionHomeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser) {
+        self.sessionDefaults = sessionDefaults
+        self.sessionHomeDirectory = sessionHomeDirectory
         super.init(nibName: nil, bundle: nil)
         restoreOrInitializeSession()
     }
@@ -619,13 +626,15 @@ final class WorkspaceTabHostViewController: NSViewController {
         isRestoring = true
         defer { isRestoring = false }
 
-        if let session = AppStorage.workspaceTabSession, !session.tabs.isEmpty {
+        if let data = sessionDefaults.data(forKey: AppStorageKeys.workspaceTabSession),
+           let session = try? JSONDecoder().decode(PersistedTabSession.self, from: data),
+           !session.tabs.isEmpty {
             var wsCounter = 1
-            for item in session.tabs {
+            for item in session.tabs where !tabs.contains(where: { $0.id == item.id }) {
                 switch item.kind {
                 case .space:
                     if spaceTabVC != nil { continue }
-                    let dir = validatedDirectory(path: item.directoryPath, fallback: FileManager.default.homeDirectoryForCurrentUser)
+                    let dir = validatedDirectory(path: item.directoryPath, fallback: sessionHomeDirectory)
                     let vc = makeSpaceViewController(initialURL: dir)
                     let entry = TabEntry(
                         id: item.id,
@@ -657,7 +666,7 @@ final class WorkspaceTabHostViewController: NSViewController {
                     tabs.append(entry)
 
                 case .folder:
-                    let dir = validatedDirectory(path: item.directoryPath, fallback: FileManager.default.homeDirectoryForCurrentUser)
+                    let dir = validatedDirectory(path: item.directoryPath, fallback: sessionHomeDirectory)
                     let pane = makeFolderPane(initialURL: dir, initialSelection: [], tabID: item.id)
                     let entry = TabEntry(
                         id: item.id,
@@ -670,7 +679,7 @@ final class WorkspaceTabHostViewController: NSViewController {
                     tabs.append(entry)
 
                 case .diff:
-                    let home = FileManager.default.homeDirectoryForCurrentUser
+                    let home = sessionHomeDirectory
                     let left = validatedDirectory(path: item.diffLeftPath, fallback: home)
                     let right = validatedDirectory(path: item.diffRightPath, fallback: home.appendingPathComponent("Desktop"))
                     let vc = makeDiffViewController(leftURL: left, rightURL: right)
@@ -688,7 +697,7 @@ final class WorkspaceTabHostViewController: NSViewController {
             nextWorkspaceNumber = wsCounter
 
             if !tabs.contains(where: \.isWorkspace) {
-                let grid = makeWorkspaceGrid(initialLayout: nil, initialPanePaths: nil, initialActivePaneIndex: 0)
+                let grid = makeWorkspaceGrid(initialLayout: WorkspaceLayout(rawValue: sessionDefaults.integer(forKey: AppStorageKeys.workspaceLayout)) ?? .four, initialPanePaths: nil, initialActivePaneIndex: 0)
                 let entry = TabEntry(kind: .workspace(grid), defaultNumber: nextWorkspaceNumber)
                 nextWorkspaceNumber += 1
                 entry.pill = makePill(for: entry)
@@ -705,14 +714,14 @@ final class WorkspaceTabHostViewController: NSViewController {
             }
         } else {
             // Default first-launch configuration: [Space & Cleanup, Workspace], with Workspace active
-            let home = FileManager.default.homeDirectoryForCurrentUser
+            let home = sessionHomeDirectory
             let spaceVC = makeSpaceViewController(initialURL: home)
             let spaceEntry = TabEntry(kind: .space(spaceVC))
             spaceEntry.pill = makePill(for: spaceEntry)
 
             let grid = makeWorkspaceGrid(
-                initialLayout: WorkspaceLayout(rawValue: AppStorage.workspaceLayoutRaw) ?? .four,
-                initialPanePaths: AppStorage.savedPanePaths,
+                initialLayout: WorkspaceLayout(rawValue: sessionDefaults.integer(forKey: AppStorageKeys.workspaceLayout)) ?? .four,
+                initialPanePaths: sessionDefaults.stringArray(forKey: AppStorageKeys.savedPanePaths),
                 initialActivePaneIndex: 0
             )
             let wsEntry = TabEntry(kind: .workspace(grid), defaultNumber: 1)
@@ -722,6 +731,7 @@ final class WorkspaceTabHostViewController: NSViewController {
             tabs = [spaceEntry, wsEntry]
             activeTabID = wsEntry.id
             lastActiveWorkspaceID = wsEntry.id
+            isRestoring = false
             persistSession()
         }
     }
@@ -759,7 +769,7 @@ final class WorkspaceTabHostViewController: NSViewController {
                     directoryPath: vc.currentDirectory.path
                 )
             case .workspace(let grid):
-                let paths = grid.panes.isEmpty ? nil : grid.currentPanePaths
+                let paths = grid.currentPanePaths
                 return PersistedTabItem(
                     id: entry.id,
                     kind: .workspace,
@@ -768,7 +778,7 @@ final class WorkspaceTabHostViewController: NSViewController {
                     isPinned: entry.isPinned,
                     layoutRaw: grid.layout.rawValue,
                     panePaths: paths,
-                    activePaneIndex: grid.activePaneIndex
+                    activePaneIndex: grid.sessionActivePaneIndex
                 )
             case .folder(let pane):
                 return PersistedTabItem(
@@ -791,11 +801,13 @@ final class WorkspaceTabHostViewController: NSViewController {
                 )
             }
         }
-        AppStorage.workspaceTabSession = PersistedTabSession(tabs: items, activeTabID: activeTabID)
+        if let data = try? JSONEncoder().encode(PersistedTabSession(tabs: items, activeTabID: activeTabID)) {
+            sessionDefaults.set(data, forKey: AppStorageKeys.workspaceTabSession)
+        }
 
         if !activeWorkspaceGrid.panes.isEmpty {
-            AppStorage.workspaceLayoutRaw = activeWorkspaceGrid.layout.rawValue
-            AppStorage.savedPanePaths = activeWorkspaceGrid.currentPanePaths
+            sessionDefaults.set(activeWorkspaceGrid.layout.rawValue, forKey: AppStorageKeys.workspaceLayout)
+            sessionDefaults.set(activeWorkspaceGrid.currentPanePaths, forKey: AppStorageKeys.savedPanePaths)
         }
     }
 
@@ -827,7 +839,8 @@ final class WorkspaceTabHostViewController: NSViewController {
             initialLayout: initialLayout,
             initialPanePaths: initialPanePaths,
             initialActivePaneIndex: initialActivePaneIndex,
-            syncToGlobalStorage: false
+            syncToGlobalStorage: false,
+            fallbackHomeDirectory: sessionHomeDirectory
         )
         grid.setBackdropHidden(true)
         grid.setFullScreenBackdrop(isFullScreen)
@@ -916,8 +929,9 @@ final class WorkspaceTabHostViewController: NSViewController {
         pill.onClose = { [weak self] in _ = self?.closeTab(id) }
         pill.onRename = { [weak self] in self?.promptRenameTab(id) }
         pill.onLayoutChange = { [weak self] in
-            self?.view.layoutSubtreeIfNeeded()
-            self?.positionActiveIndicator(animated: false)
+            guard let self, self.hasUsableTabLayout else { return }
+            self.view.layoutSubtreeIfNeeded()
+            self.positionActiveIndicator(animated: false)
         }
         pill.menuProvider = { [weak self] in self?.buildContextMenu(for: id) }
         return pill
@@ -970,6 +984,14 @@ final class WorkspaceTabHostViewController: NSViewController {
         nextWorkspaceNumber = number
     }
 
+    // loadView starts at .zero before the split view/window assigns its size.
+    // Forcing the tab bar to lay out at that point conflicts with its required
+    // height and trailing controls. The first real viewDidLayout will position
+    // the indicator after the host receives a viewport.
+    private var hasUsableTabLayout: Bool {
+        isViewLoaded && view.bounds.width > 0 && view.bounds.height > 36
+    }
+
     private func refreshTabPills() {
         renumberWorkspaceTabs()
         for entry in tabs {
@@ -980,6 +1002,7 @@ final class WorkspaceTabHostViewController: NSViewController {
                 canClose: canCloseTab(entry)
             )
         }
+        guard hasUsableTabLayout else { return }
         view.layoutSubtreeIfNeeded()
         positionActiveIndicator(animated: true)
     }
@@ -988,7 +1011,7 @@ final class WorkspaceTabHostViewController: NSViewController {
 
     @objc func createNewWorkspaceTab() {
         FinderMotion.triggerSymbolFeedback(on: addWorkspaceButton, kind: .bounce)
-        let basePaths = activeWorkspaceGrid.panes.isEmpty ? nil : activeWorkspaceGrid.currentPanePaths
+        let basePaths = activeWorkspaceGrid.currentPanePaths
         let grid = makeWorkspaceGrid(
             initialLayout: activeWorkspaceGrid.layout,
             initialPanePaths: basePaths,
@@ -1010,11 +1033,11 @@ final class WorkspaceTabHostViewController: NSViewController {
     func duplicateWorkspaceTab(_ id: UUID) {
         guard let source = tabs.first(where: { $0.id == id }),
               case .workspace(let sourceGrid) = source.kind else { return }
-        let paths = sourceGrid.panes.isEmpty ? nil : sourceGrid.currentPanePaths
+        let paths = sourceGrid.currentPanePaths
         let grid = makeWorkspaceGrid(
             initialLayout: sourceGrid.layout,
             initialPanePaths: paths,
-            initialActivePaneIndex: sourceGrid.activePaneIndex
+            initialActivePaneIndex: sourceGrid.sessionActivePaneIndex
         )
         let customCopyTitle: String? = source.customTitle.map { "\($0) \(L("副本", "Copy"))" }
         let entry = TabEntry(
@@ -1704,6 +1727,7 @@ final class WorkspaceTabHostViewController: NSViewController {
     }
 
     private func positionActiveIndicator(animated: Bool, forceStripLayout: Bool = true) {
+        guard hasUsableTabLayout else { return }
         if forceStripLayout {
             tabStripContent.layoutSubtreeIfNeeded()
         }

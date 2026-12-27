@@ -398,10 +398,11 @@ final class SettingsLayoutTests: XCTestCase {
         let table = try XCTUnwrap(descendants(sidebar.view, of: NSTableView.self).first)
         XCTAssertEqual(table.style, .plain, "Source-list style can paint another selection surface")
         XCTAssertEqual(table.selectionHighlightStyle, .none)
-        XCTAssertEqual(table.rowHeight, 28)
+        XCTAssertEqual(table.rowHeight, 30)
         XCTAssertEqual(table.intercellSpacing.height, 1)
         XCTAssertTrue(sidebar.tableView(table, isGroupRow: 1))
         XCTAssertFalse(sidebar.tableView(table, shouldSelectRow: 1))
+        table.enclosingScrollView?.scrollerStyle = .overlay
         let capsule = try XCTUnwrap(descendants(table, of: GlassSelectionCapsuleView.self).first)
         let selectable = (0..<table.numberOfRows).filter { sidebar.tableView(table, shouldSelectRow: $0) }
         XCTAssertGreaterThanOrEqual(selectable.count, 3)
@@ -420,6 +421,19 @@ final class SettingsLayoutTests: XCTestCase {
             XCTAssertTrue(capsule.frame.insetBy(dx: -0.5, dy: -0.5).contains(iconRect), "Glass must contain the complete leading icon at row \(row)")
             XCTAssertTrue(capsule.frame.insetBy(dx: -0.5, dy: -0.5).contains(textRect), "Glass must contain the label at row \(row)")
             XCTAssertGreaterThanOrEqual(iconRect.minX - capsule.frame.minX, 4, "Keep a comfortable leading margin inside the glass")
+            let iconInSidebar=icon.convert(icon.bounds,to:sidebar.view)
+            let textInSidebar=label.convert(label.bounds,to:sidebar.view)
+            let glassInSidebar=capsule.convert(capsule.bounds,to:sidebar.view)
+            XCTAssertEqual(glassInSidebar.minX,12,accuracy:1)
+            XCTAssertEqual(sidebar.view.bounds.maxX-glassInSidebar.maxX,12,accuracy:1)
+            XCTAssertEqual(iconInSidebar.minX,17,accuracy:1)
+            // NSTextField's alignment rect is inset 2pt from its view frame.
+            // Native screenshots independently show the glyph beginning around 44pt.
+            XCTAssertEqual(textInSidebar.minX,42,accuracy:1)
+            XCTAssertEqual(textInSidebar.minX+2,44,accuracy:1)
+            if let eject=cell.subviews.first(where:{$0.identifier?.rawValue=="SidebarEjectButton"}) as? NSButton, eject.isHidden {
+                XCTAssertLessThanOrEqual(eject.frame.width,0.5,"A hidden eject action must not reserve row text space")
+            }
         }
         XCTAssertEqual(descendants(table, of: GlassSelectionCapsuleView.self).count, 1)
         if AppSettings.shared.backgroundMaterial == .liquidGlass,
@@ -427,8 +441,115 @@ final class SettingsLayoutTests: XCTestCase {
            capsule.subviews.contains(where: { !$0.isHidden && NSStringFromClass(type(of: $0)).contains("NSGlassEffectView") }) {
             XCTAssertEqual(capsule.layer?.borderWidth, 0, "Native file-sidebar glass already supplies its edge")
         }
+        for width:CGFloat in [188,220,260] {
+            sidebar.view.setFrameSize(NSSize(width:width,height:460))
+            sidebar.view.layoutSubtreeIfNeeded()
+            let row=try XCTUnwrap(selectable.first)
+            table.scrollRowToVisible(row)
+            table.selectRowIndexes(IndexSet(integer:row),byExtendingSelection:false)
+            sidebar.view.layoutSubtreeIfNeeded()
+            let cell=try XCTUnwrap(table.view(atColumn:0,row:row,makeIfNecessary:true) as? NSTableCellView)
+            cell.layoutSubtreeIfNeeded()
+            let label=try XCTUnwrap(cell.textField)
+            XCTAssertEqual(label.convert(label.bounds,to:sidebar.view).minX,42,accuracy:1)
+            let glass=capsule.convert(capsule.bounds,to:sidebar.view)
+            XCTAssertEqual(glass.minX,12,accuracy:1)
+            XCTAssertGreaterThanOrEqual(width-glass.maxX,10)
+            XCTAssertGreaterThan(label.bounds.width,96,"Do not trade the native left margin for text clipping")
+            let header=try XCTUnwrap(table.view(atColumn:0,row:1,makeIfNecessary:true) as? NSTableCellView)
+            header.layoutSubtreeIfNeeded()
+            let button=try XCTUnwrap(header.subviews.first(where:{$0 is NSButton}))
+            XCTAssertEqual(button.convert(button.bounds,to:sidebar.view).minX,15,accuracy:1)
+        }
         table.deselectAll(nil)
         XCTAssertTrue(capsule.isHidden)
+    }
+
+    /// Only this temporary native split-view sidebar and controlled backdrop
+    /// are captured; the user's file pane or existing windows are not touched.
+    @MainActor
+    func testLiveFileSidebarNativeMarginAppearance() throws {
+        guard let dir=ProcessInfo.processInfo.environment["FINDERX_FILE_SIDEBAR_CAPTURE_DIR"],
+              CGPreflightScreenCaptureAccess(), let screen=NSScreen.main else { throw XCTSkip("Opt-in native sidebar visual") }
+        let session=CGSessionCopyCurrentDictionary() as? [String:Any] ?? [:]
+        guard (session["CGSSessionScreenIsLocked"] as? NSNumber)?.boolValue != true else {throw XCTSkip("Display locked")}
+        _=NSApplication.shared
+        let size=CGSize(width:650,height:min(780,screen.frame.height-100))
+        let frame=CGRect(x:round(screen.frame.midX-size.width/2),y:round(screen.frame.midY-size.height/2),width:size.width,height:size.height)
+        let under=NSPanel(contentRect:frame.insetBy(dx:-20,dy:-30),styleMask:[.borderless,.nonactivatingPanel],backing:.buffered,defer:false)
+        under.backgroundColor=NSColor(srgbRed:0.78,green:0.66,blue:0.52,alpha:1)
+        under.level=NSWindow.Level(rawValue:NSWindow.Level.floating.rawValue+3)
+        under.ignoresMouseEvents=true;under.hasShadow=false;under.collectionBehavior=[.canJoinAllSpaces,.stationary]
+        let sidebar=SidebarViewController()
+        let split=NSSplitViewController()
+        split.addSplitViewItem(WindowChromeHelper.makeSidebarSplitItem(sidebarVC:sidebar))
+        let blank=NSViewController();blank.view=NSView()
+        split.addSplitViewItem(WindowChromeHelper.makeContentSplitItem(viewController:blank,minimumThickness:300))
+        let panel=NSPanel(contentRect:frame,styleMask:[.titled,.resizable,.fullSizeContentView,.nonactivatingPanel],backing:.buffered,defer:false)
+        panel.titleVisibility = .hidden;panel.isOpaque=false;panel.backgroundColor = .clear
+        panel.keepActiveGlassAppearance()
+        panel.isReleasedWhenClosed=false;panel.ignoresMouseEvents=true
+        panel.level=NSWindow.Level(rawValue:NSWindow.Level.floating.rawValue+4);panel.collectionBehavior=[.canJoinAllSpaces,.stationary]
+        panel.contentViewController=split
+        split.splitView.setPosition(188,ofDividerAt:0)
+        defer{panel.orderOut(nil);panel.close();under.orderOut(nil);under.close()}
+        under.orderFrontRegardless();panel.orderFrontRegardless()
+        let table=try XCTUnwrap(descendants(sidebar.view,of:NSTableView.self).first)
+        table.enclosingScrollView?.scrollerStyle = .overlay
+        // Allow the asynchronous, read-only location snapshot to finish.
+        RunLoop.main.run(until:Date().addingTimeInterval(0.35))
+        try FileManager.default.createDirectory(atPath:dir,withIntermediateDirectories:true)
+        for (name,appearance) in [("light",NSAppearance.Name.aqua),("dark",.darkAqua)] {
+            panel.appearance=NSAppearance(named:appearance)
+            split.view.layoutSubtreeIfNeeded()
+            let selectable=(0..<table.numberOfRows).filter{sidebar.tableView(table,shouldSelectRow:$0)}
+            let row=try XCTUnwrap(selectable.dropFirst(2).first)
+            table.deselectAll(nil)
+            table.selectRowIndexes(IndexSet(integer:row),byExtendingSelection:false)
+            RunLoop.main.run(until:Date().addingTimeInterval(0.4))
+            let glass=try XCTUnwrap(descendants(table,of:GlassSelectionCapsuleView.self).first)
+            XCTAssertFalse(glass.isHidden)
+            XCTAssertGreaterThan(glass.alphaValue,0.9)
+            XCTAssertEqual(glass.convert(glass.bounds,to:sidebar.view).minX,12,accuracy:1)
+            // Crop to the sidebar itself; no adjacent personal file content.
+            let sidebarRect=panel.convertToScreen(sidebar.view.convert(sidebar.view.bounds,to:nil))
+            let crop=CGRect(x:sidebarRect.minX,y:sidebarRect.minY,width:sidebarRect.width,height:sidebarRect.height)
+            XCTAssertTrue(under.frame.contains(crop))
+            guard under.frame.contains(crop) else {continue}
+            let region="\(Int(crop.minX)),\(Int(screen.frame.maxY-crop.maxY)),\(Int(crop.width)),\(Int(crop.height))"
+            let capture=Process();capture.executableURL=URL(fileURLWithPath:"/usr/sbin/screencapture")
+            capture.arguments=["-x","-R",region,dir+"/file-sidebar-\(name).png"]
+            try capture.run();capture.waitUntilExit();XCTAssertEqual(capture.terminationStatus,0)
+        }
+    }
+
+    /// Relative luminance of color-managed sRGB screenshot pixels or
+    /// semantic label tokens, not a claim of whole-window WCAG certification.
+    private func textContrast(_ first:NSColor,_ second:NSColor)->Double {
+        func luminance(_ color:NSColor)->Double {
+            guard let c=color.usingColorSpace(.sRGB) else {return 0}
+            func linear(_ v:CGFloat)->Double { let x=Double(v);return x <= 0.04045 ? x/12.92 : pow((x+0.055)/1.055,2.4) }
+            return 0.2126*linear(c.redComponent)+0.7152*linear(c.greenComponent)+0.0722*linear(c.blueComponent)
+        }
+        let bg=second.usingColorSpace(.sRGB) ?? second
+        let fg=first.usingColorSpace(.sRGB) ?? first
+        let alpha=fg.alphaComponent
+        let composited=NSColor(srgbRed:fg.redComponent*alpha+bg.redComponent*(1-alpha),green:fg.greenComponent*alpha+bg.greenComponent*(1-alpha),blue:fg.blueComponent*alpha+bg.blueComponent*(1-alpha),alpha:1)
+        let a=luminance(composited),b=luminance(bg)
+        return (max(a,b)+0.05)/(min(a,b)+0.05)
+    }
+
+    @MainActor
+    func testReadableSecondaryTextInLightAndDarkGlass() throws {
+        let cases:[(NSAppearance.Name,CGFloat)]=[(.aqua,0.91),(.darkAqua,0.25)]
+        for (name,backdrop) in cases {
+            let appearance=try XCTUnwrap(NSAppearance(named:name))
+            appearance.performAsCurrentDrawingAppearance {
+                let bg=NSColor(srgbRed:backdrop,green:backdrop,blue:backdrop,alpha:1)
+                XCTAssertGreaterThanOrEqual(textContrast(LiquidGlassTokens.readableSecondaryText,bg),4.5)
+
+            }
+        }
     }
 
     /// Opt-in real WindowServer visual validation. Only this controlled
@@ -497,6 +618,29 @@ final class SettingsLayoutTests: XCTestCase {
             capture.arguments = ["-x", "-R", region, "/tmp/finderx-settings-glass-\(name).png"]
             try capture.run(); capture.waitUntilExit()
             XCTAssertEqual(capture.terminationStatus, 0)
+            let pixels=try Data(contentsOf:URL(fileURLWithPath:"/tmp/finderx-settings-glass-\(name).png"))
+            let screenshot=try XCTUnwrap(NSBitmapImageRep(data:pixels))
+            let scale=CGFloat(screenshot.pixelsWide)/frame.width
+            func pixel(_ x:CGFloat,_ y:CGFloat)->NSColor? {screenshot.colorAt(x:Int(x*scale),y:Int(y*scale))}
+            // This fixture fixes Chinese language, 900×680 layout and an
+            // opaque known backdrop. Evaluate repeated high-coverage glyph
+            // pixels, not antialiased edge pixels or arbitrary desktop areas.
+            for (sample,rect,background) in [("section",CGRect(x:19,y:97,width:24,height:10),CGPoint(x:55,y:101)),("helper",CGRect(x:246,y:124,width:196,height:11),CGPoint(x:444,y:128))] {
+                let backdrop=try XCTUnwrap(pixel(background.x,background.y))
+                var histogram:[Int:Int]=[:]
+                for x in Int(rect.minX*scale)..<Int(rect.maxX*scale) {
+                    for y in Int(rect.minY*scale)..<Int(rect.maxY*scale) {
+                        guard let color=screenshot.colorAt(x:x,y:y)?.usingColorSpace(.sRGB) else {continue}
+                        let r=Int((color.redComponent*255).rounded()),g=Int((color.greenComponent*255).rounded()),b=Int((color.blueComponent*255).rounded())
+                        histogram[(r<<16)|(g<<8)|b,default:0]+=1
+                    }
+                }
+                let observed=histogram.filter{$0.value>=3}.keys.map { rgb in
+                    textContrast(NSColor(srgbRed:CGFloat((rgb>>16)&255)/255,green:CGFloat((rgb>>8)&255)/255,blue:CGFloat(rgb&255)/255,alpha:1),backdrop)
+                }.max() ?? 0
+                print("SETTINGS_GLASS_CONTRAST \(name) \(sample) \(observed)")
+                XCTAssertGreaterThanOrEqual(observed,4.5,"Native \(name) \(sample) text contrast")
+            }
         }
         print("SETTINGS_GLASS_QA actual WindowServer light/dark")
     }

@@ -80,6 +80,9 @@ final class SpatialDockWindowIndex: @unchecked Sendable {
     // WindowServer-only transition reads must not wait behind a foreign AX
     // menu, focus request, minimize verification or another slow interaction.
     private let transitionQueue = DispatchQueue(label: "com.local.FinderX.spatialDock.transition", qos: .userInitiated)
+    // A tiny managed-Space identity read is independent even of a full
+    // transition inventory. It never enumerates windows or contacts AX.
+    private let spaceIdentityQueue = DispatchQueue(label: "com.local.FinderX.spatialDock.identity", qos: .utility)
     private let lock = NSLock()
     private var generation: UInt64 = 0
     private var interaction: UInt64 = 0
@@ -227,6 +230,17 @@ final class SpatialDockWindowIndex: @unchecked Sendable {
         }
     }
 
+    func activeSpaceIdentity(displays: [SpatialDockDisplay],
+                             completion: @escaping @MainActor @Sendable ([CGDirectDisplayID: UInt64]?, TimeInterval) -> Void) {
+        spaceIdentityQueue.async {
+            let result = autoreleasepool { SpatialDockSpaceScope.topology(displays: displays).map { scopes in
+                Dictionary(uniqueKeysWithValues: scopes.map { ($0.display, $0.currentID) })
+            } }
+            let observedAt = ProcessInfo.processInfo.systemUptime
+            DispatchQueue.main.async { completion(result, observedAt) }
+        }
+    }
+
     #if DEBUG
     /// A deterministic occupied AX queue for transition latency regression.
     /// This never runs during normal application execution.
@@ -309,6 +323,12 @@ final class SpatialDockWindowIndex: @unchecked Sendable {
                 windows.append(value)
             }
             let blocked = scope?.blocked ?? fullscreenDisplays(windows: windows, displays: displays, token: token)
+            // AX verification may take hundreds of milliseconds after the
+            // membership query. Never publish B after a native switch to C,
+            // even if the public workspace notification has not arrived yet.
+            if let scope, SpatialDockSpaceScope.topology(displays: displays) != scope.desktops {
+                DispatchQueue.main.async { completion(nil) }; return
+            }
             let result = isCurrent(token) ? SpatialDockSnapshot(windows: windows, blockedDisplays: blocked,
                 supplementalApps:scope?.apps ?? [:],activeSpaceIDs:scope?.activeIDs ?? [:], authoritativeSpace:scope?.windowIDsByDisplay != nil,
                 desktopOrder: Dictionary(uniqueKeysWithValues: (scope?.desktops ?? []).map { ($0.display, $0.ordinaryIDs) }),

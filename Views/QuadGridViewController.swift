@@ -57,6 +57,7 @@ final class QuadGridViewController: NSViewController, NSSplitViewDelegate {
     private var savedPaneURLs: [URL] = []
     private let initialPanePaths: [String]?
     private let initialActivePaneIndex: Int
+    private let fallbackHomeDirectory: URL
     private let syncToGlobalStorage: Bool
     private var isTabActive = true
     private var windowPresentationActive = true
@@ -105,7 +106,14 @@ final class QuadGridViewController: NSViewController, NSSplitViewDelegate {
         return panes[safeIdx]
     }
 
+    /// Lazy grids have not created their panes yet. Retain restored paths and
+    /// selected pane rather than overwriting them with an empty, default state.
+    var sessionActivePaneIndex: Int {
+        panes.isEmpty ? min(max(0, initialActivePaneIndex), layout.rawValue - 1) : activePaneIndex
+    }
+
     var currentPanePaths: [String] {
+        if panes.isEmpty { return defaultInitialURLs().map(\.path) }
         var result: [String] = []
         for idx in 0..<4 {
             if idx < panes.count {
@@ -133,11 +141,13 @@ final class QuadGridViewController: NSViewController, NSSplitViewDelegate {
         initialLayout: WorkspaceLayout? = nil,
         initialPanePaths: [String]? = nil,
         initialActivePaneIndex: Int = 0,
-        syncToGlobalStorage: Bool = false
+        syncToGlobalStorage: Bool = false,
+        fallbackHomeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
     ) {
         self.layout = initialLayout ?? WorkspaceLayout(rawValue: AppStorage.workspaceLayoutRaw) ?? .four
         self.initialPanePaths = initialPanePaths
         self.initialActivePaneIndex = initialActivePaneIndex
+        self.fallbackHomeDirectory = fallbackHomeDirectory
         self.syncToGlobalStorage = syncToGlobalStorage
         super.init(nibName: nil, bundle: nil)
     }
@@ -181,7 +191,7 @@ final class QuadGridViewController: NSViewController, NSSplitViewDelegate {
     }
 
     private func defaultInitialURLs() -> [URL] {
-        let home = FileManager.default.homeDirectoryForCurrentUser
+        let home = fallbackHomeDirectory
         let defaults = [
             home.appendingPathComponent("Documents"),
             home.appendingPathComponent("Desktop"),
@@ -251,7 +261,7 @@ final class QuadGridViewController: NSViewController, NSSplitViewDelegate {
             let idx = panes.count
             let initialURL = idx < savedPaneURLs.count
                 ? savedPaneURLs[idx]
-                : FileManager.default.homeDirectoryForCurrentUser
+                : fallbackHomeDirectory
             let pane = FilePaneViewController(paneIndex: idx, initialURL: initialURL)
             pane.setUpdatesPaused(!isTabActive || idx >= layout.rawValue)
             pane.onActivate = { [weak self] activated in

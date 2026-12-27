@@ -119,7 +119,7 @@ enum SettingsUI {
                 ? NSTextField(wrappingLabelWithString: sub)
                 : NSTextField(labelWithString: sub)
             subLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
-            subLabel.textColor = .secondaryLabelColor
+            subLabel.textColor = LiquidGlassTokens.readableSecondaryText
             if wrappingSubtitle { configureWrappingLabel(subLabel) }
             else { configureTruncatingLabel(subLabel) }
             leftStack.addArrangedSubview(subLabel)

@@ -309,7 +309,7 @@ final class DiffSearchMotionBenchmarkTests: XCTestCase {
         while doc.isTruncated,doc.loadedBytes<Int64(CodeDocument.maximumSourcePreviewBytes) {
             let next=try XCTUnwrap(try CodeDocument.read(codeURL,language:.swift,offset:UInt64(doc.loadedBytes)))
             XCTAssertGreaterThan(next.loadedBytes,doc.loadedBytes)
-            doc=doc.appending(next)
+            doc=try doc.appending(next)
         }
         XCTAssertEqual(doc.text,text)
         print(String(format:"EXTENDED_PREVIEW code file 20000 lines initialBytes=%lld total=%lld incrementalRead=%.2fms",first,doc.loadedBytes,(CACurrentMediaTime()-start)*1000))

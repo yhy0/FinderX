@@ -1,0 +1,43 @@
+name: Finder X Quality Gate
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  regression:
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Validate feature registry and its regression tests
+        shell: bash
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          set -euo pipefail
+          python3 -B -m unittest discover -s docs/qa -p 'test_*.py'
+          if [[ -n "$BASE_REF" && ! "$BASE_REF" =~ ^0+$ ]]; then
+            python3 -B docs/qa/validate_registry.py --base-ref "$BASE_REF" | tee "$RUNNER_TEMP/feature-registry.txt"
+          else
+            python3 -B docs/qa/validate_registry.py | tee "$RUNNER_TEMP/feature-registry.txt"
+          fi
+          { echo '### Feature QA registry (mappings, not test passes)'; echo '```'; cat "$RUNNER_TEMP/feature-registry.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - name: Run default regression suite with coverage
+        run: |
+          sw_vers
+          xcodebuild -version
+          swift --version
+          swift test --enable-code-coverage
+      - name: Archive coverage data
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: swift-coverage
+          path: .build/**/codecov/FinderX.json
+          if-no-files-found: warn
+          include-hidden-files: true

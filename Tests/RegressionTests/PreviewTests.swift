@@ -217,13 +217,94 @@ final class PreviewTests: XCTestCase {
         XCTAssertTrue(first.text.hasSuffix("\n"))
 
         let second = try XCTUnwrap(try CodeDocument.read(url, language: .swift, offset: UInt64(first.loadedBytes)))
-        let merged = first.appending(second)
+        let merged = try first.appending(second)
         XCTAssertEqual(merged.loadedBytes, second.loadedBytes)
         XCTAssertTrue(merged.text.hasPrefix(first.text))
 
         // Binary files containing NUL bytes are still rejected.
         try Data([65, 0, 66]).write(to: url)
         XCTAssertNil(try CodeDocument.read(url, language: .swift))
+    }
+
+    func testCodeContinuationRejectsSameSizeReplacementAndRecoversWithFreshRead() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("FXCodeVersion-\(UUID()).swift")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try Data("old\nold\nold\n".utf8).write(to: url)
+        let original = try XCTUnwrap(CodeDocument.read(url, language: .swift, maxBytes: 4))
+        let version = try XCTUnwrap(original.sourceVersion)
+        try Data("new\nnew\nnew\n".utf8).write(to: url, options: .atomic)
+        XCTAssertThrowsError(try CodeDocument.read(url, language: .swift, maxBytes: 4,
+            offset: UInt64(original.loadedBytes), expectedVersion: version)) { error in
+            XCTAssertEqual(error as? CodeSourceReadError, .sourceChanged)
+        }
+        let newChunk = try XCTUnwrap(CodeDocument.read(url, language: .swift, maxBytes: 4,
+            offset: UInt64(original.loadedBytes)))
+        XCTAssertThrowsError(try original.appending(newChunk))
+        let fresh = try XCTUnwrap(CodeDocument.read(url, language: .swift, maxBytes: 4))
+        let next = try XCTUnwrap(CodeDocument.read(url, language: .swift, maxBytes: 8,
+            offset: UInt64(fresh.loadedBytes), expectedVersion: fresh.sourceVersion))
+        XCTAssertEqual(try fresh.appending(next).text, "new\nnew\nnew\n")
+        XCTAssertFalse(try fresh.appending(next).isTruncated)
+    }
+
+    func testCodeContinuationRejectsInPlaceEditDeletionAndWrongOffset() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("FXCodeVersion-\(UUID()).swift")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try Data("one\ntwo\nthree\n".utf8).write(to: url)
+        let original = try XCTUnwrap(CodeDocument.read(url, language: .swift, maxBytes: 4))
+        let wrong = try XCTUnwrap(CodeDocument.read(url, language: .swift, maxBytes: 4))
+        XCTAssertThrowsError(try original.appending(wrong))
+        let file = try FileHandle(forWritingTo: url)
+        try file.write(contentsOf: Data("xxx\n".utf8)); try file.close()
+        XCTAssertThrowsError(try CodeDocument.read(url, language: .swift,
+            offset: UInt64(original.loadedBytes), expectedVersion: original.sourceVersion))
+        try FileManager.default.removeItem(at: url)
+        XCTAssertThrowsError(try CodeDocument.read(url, language: .swift,
+            offset: UInt64(original.loadedBytes), expectedVersion: original.sourceVersion))
+    }
+
+    @MainActor
+    func testNativeSourcePreviewReloadsAfterReplacementWithoutMixingChunks() throws {
+        guard ProcessInfo.processInfo.environment["FINDERX_PREVIEW_LIVE"] == "1" else {
+            throw XCTSkip("Opt-in native source preview fixture")
+        }
+        _ = NSApplication.shared
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("FXPreviewReload-\(UUID()).swift")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let old = String(repeating: "// OLD fixture data\n", count: 16_000)
+        try Data(old.utf8).write(to: url)
+        let owner = NSPanel(contentRect: NSRect(x: 120, y: 150, width: 500, height: 260),
+                            styleMask: [.titled, .nonactivatingPanel], backing: .buffered, defer: false)
+        owner.isReleasedWhenClosed = false
+        let preview = FilePreviewController()
+        defer { preview.closeEntryPreviewIfOwned(by: owner); owner.close() }
+        func wait(_ seconds: TimeInterval = 8, _ condition: () -> Bool) -> Bool {
+            let deadline = Date().addingTimeInterval(seconds)
+            repeat {
+                if condition() { return true }
+                RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+            } while Date() < deadline
+            return condition()
+        }
+        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+        func views() -> [NSView] {
+            guard let panel = NSApp.windows.first(where: { preview.isPreviewWindow($0, openedFrom: owner) && $0.isVisible }),
+                  let content = panel.contentView else { return [] }
+            return descendants(content)
+        }
+        func button(_ title: String) -> NSButton? {
+            views().compactMap { $0 as? NSButton }.first { $0.title == title && !$0.isHidden && $0.isEnabled }
+        }
+        func text() -> String { views().compactMap { $0 as? NSTextView }.first?.string ?? "" }
+        preview.toggle([url], relativeTo: owner)
+        XCTAssertTrue(wait { text().contains("OLD fixture") && button(L("加载更多", "Load More")) != nil })
+        try Data("// NEW only\n".utf8).write(to: url, options: .atomic)
+        try XCTUnwrap(button(L("加载更多", "Load More"))).performClick(nil)
+        XCTAssertTrue(wait { button(L("重新读取", "Reload Source")) != nil })
+        XCTAssertFalse(text().contains("OLD fixture"))
+        try XCTUnwrap(button(L("重新读取", "Reload Source"))).performClick(nil)
+        XCTAssertTrue(wait { text() == "// NEW only\n" })
+        XCTAssertNil(button(L("加载更多", "Load More")))
     }
 
     func testJSONLUsesRenderedPreviewAndStreamsAcrossChunks() throws {

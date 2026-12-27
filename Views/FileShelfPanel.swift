@@ -120,7 +120,7 @@ final class FileShelfBadgeButton: NSButton {
 // MARK: - Top-Right Lifecycle Countdown Pill Button
 
 @MainActor
-private final class ShelfCountdownPillButton: NSButton {
+final class ShelfCountdownPillButton: NSButton {
     enum VisualState: Equatable {
         case counting(urgent: Bool)
         case paused
@@ -150,6 +150,8 @@ private final class ShelfCountdownPillButton: NSButton {
             heightAnchor.constraint(equalToConstant: 20)
         ])
         updateStyle()
+        NotificationCenter.default.addObserver(self,selector:#selector(systemColorsChanged),
+                                               name:NSColor.systemColorsDidChangeNotification,object:nil)
     }
 
     required init?(coder: NSCoder) { nil }
@@ -172,21 +174,24 @@ private final class ShelfCountdownPillButton: NSButton {
         updateStyle()
     }
 
+    @objc private func systemColorsChanged() { updateStyle() }
+
     private func updateStyle() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
             switch visualState {
             case .counting(let urgent):
-                let accent: NSColor = urgent ? .systemOrange : .controlAccentColor
-                contentTintColor = accent
+                let tone: FileShelfCountdownTone = urgent ? .warning : .accent
+                let accent = ShelfCountdownPalette.nativeTint(for: tone)
+                contentTintColor = ShelfCountdownPalette.headerInk(for: tone, in: effectiveAppearance)
                 layer?.backgroundColor = accent.withAlphaComponent(isHovered ? 0.22 : 0.13).cgColor
                 layer?.borderColor = accent.withAlphaComponent(isHovered ? 0.50 : 0.32).cgColor
             case .paused:
-                let tint = NSColor.systemOrange
-                contentTintColor = tint
+                let tint = ShelfCountdownPalette.nativeTint(for:.warning)
+                contentTintColor = ShelfCountdownPalette.headerInk(for: .warning, in: effectiveAppearance)
                 layer?.backgroundColor = tint.withAlphaComponent(isHovered ? 0.22 : 0.14).cgColor
                 layer?.borderColor = tint.withAlphaComponent(0.45).cgColor
             case .idle, .never:
-                contentTintColor = .secondaryLabelColor
+                contentTintColor = ShelfCountdownPalette.nativeTint(for:.neutral)
                 layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(isHovered ? 0.10 : 0.05).cgColor
                 layer?.borderColor = NSColor.labelColor.withAlphaComponent(isHovered ? 0.22 : 0.12).cgColor
             }
@@ -1068,6 +1073,9 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
         )
         NotificationCenter.default.addObserver(
             self, selector: #selector(settingsDidChange), name: .appSettingsDidChange, object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(countdownColorsDidChange), name: NSColor.systemColorsDidChangeNotification, object: nil
         )
     }
 
@@ -2419,6 +2427,11 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
         syncCountdownDisplayClock()
     }
 
+    @objc private func countdownColorsDidChange() {
+        guard isVisible else { return }
+        updateCountdownDisplay()
+    }
+
     private func applyLocalizedLabels() {
         titleLabel.stringValue = L("文件暂存架", "File Shelf")
         emptyTitle.stringValue = L("拖入任意文件或文件夹", "Drop Files or Folders Here")
@@ -2495,18 +2508,18 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
 
         let symbolName: String
         let text: String
-        let tint: NSColor
+        let tone: FileShelfCountdownTone
 
         if ttl == 0 {
             symbolName = "infinity"
             text = L("长期", "Keep")
-            tint = .secondaryLabelColor
+            tone = FileShelfCountdownState.keeping.tone
             countdownPillButton.visualState = .never
             countdownPillButton.toolTip = L("当前为永不自动清理 · 点击配置暂存生命周期", "Auto-clear disabled · Click to configure shelf lifecycle")
         } else if service.count > 0 && !service.hasUnpinnedItems {
             symbolName = "pin.fill"
             text = L("已固定", "Pinned")
-            tint = .secondaryLabelColor
+            tone = FileShelfCountdownState.pinned.tone
             countdownPillButton.visualState = .never
             countdownPillButton.toolTip = L("全部条目已固定，不会自动清理", "All items are pinned and exempt from auto-clear")
         } else if service.isCountdownPaused {
@@ -2516,19 +2529,19 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
             } else {
                 text = L("已暂停", "Paused")
             }
-            tint = .systemOrange
+            tone = FileShelfCountdownState.paused(nil).tone
             countdownPillButton.visualState = .paused
             countdownPillButton.toolTip = L("暂存生命周期倒计时已暂停 · 点击恢复或修改时长", "Shelf auto-clear countdown paused · Click to resume or configure")
         } else if let remaining = service.remainingSecondsForNextExpiration() {
             symbolName = "timer"
             text = formatDuration(remaining)
-            tint = remaining <= 60 ? .systemOrange : .controlAccentColor
-            countdownPillButton.visualState = .counting(urgent: remaining <= 60)
+            tone = FileShelfCountdownState.running(remaining).tone
+            countdownPillButton.visualState = .counting(urgent: tone == .warning)
             countdownPillButton.toolTip = L("距离最早未固定条目自动清空剩余 \(text)（仅清空暂存架，不删原文件）· 点击暂停或修改时长", "Next unpinned item clears from shelf in \(text) (original files untouched) · Click to pause or configure")
         } else {
             symbolName = "timer"
             text = shortTTLBadge(ttl)
-            tint = .secondaryLabelColor
+            tone = .neutral
             countdownPillButton.visualState = .idle
             countdownPillButton.toolTip = L("未固定条目将在 \(text) 后自动清空（不删原文件）· 点击配置时长或暂停", "Unpinned items auto-clear after \(text) (original files untouched) · Click to configure or pause")
         }
@@ -2544,6 +2557,7 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
             countdownPillButton.invalidateIntrinsicContentSize()
         }
         collapsedTimeLabel.stringValue = "\(service.count) · \(text)"
+        let tint = ShelfCountdownPalette.collapsedInk(for:tone)
         collapsedIconView.contentTintColor = tint
         collapsedTimeLabel.textColor = tint
 

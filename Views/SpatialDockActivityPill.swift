@@ -65,11 +65,13 @@ final class SpatialDockActivityPill:NSView {
     private let meter=CALayer()
     private let sparkline = CAShapeLayer()
     private let fill=CALayer()
+    private let resourceRings=SpatialDockResourceRingsView(frame:.zero)
     private var snapshot:SpatialDockActivitySnapshot?
     private var expanded=false
     private var dropTarget=false
     private var lastFrame=CGRect.zero
     private var lastShift:CGFloat=0
+    var onOpen: (() -> Bool)?
 
     override init(frame:CGRect) {
         super.init(frame:frame)
@@ -86,6 +88,7 @@ final class SpatialDockActivityPill:NSView {
         title.wantsLayer = true
         detail.wantsLayer = true
         addSubview(title);addSubview(detail)
+        resourceRings.isHidden = true; addSubview(resourceRings)
         meter.cornerRadius=1.25;fill.cornerRadius=1.25
         meter.anchorPoint = CGPoint(x: 0, y: 0.5)
         fill.anchorPoint = CGPoint(x: 0, y: 0.5)
@@ -98,21 +101,45 @@ final class SpatialDockActivityPill:NSView {
         sparkline.isHidden = true
         layer?.addSublayer(sparkline)
         setAccessibilityRole(.button)
+        setAccessibilityElement(true)
         refreshAppearance()
         NSWorkspace.shared.notificationCenter.addObserver(self,selector:#selector(accessibilityChanged),
             name:NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,object:nil)
+        NotificationCenter.default.addObserver(self,selector:#selector(systemColorsChanged),
+            name:NSColor.systemColorsDidChangeNotification,object:nil)
     }
     required init?(coder:NSCoder){nil}
+    override func accessibilityPerformPress() -> Bool { onOpen?() ?? false }
     override func viewDidChangeEffectiveAppearance(){super.viewDidChangeEffectiveAppearance();refreshAppearance()}
+    @objc private func systemColorsChanged() { refreshAppearance() }
     @objc private func accessibilityChanged() {
         refreshAppearance()
         if FinderMotion.shouldReduceMotion {
             layer?.removeAllAnimations();meter.removeAllAnimations();fill.removeAllAnimations()
             sparkline.removeAllAnimations();title.layer?.removeAllAnimations();detail.layer?.removeAllAnimations()
+            resourceRings.clearAnimations()
         }
     }
     func apply(_ state:SpatialDockActivitySnapshot,expanded:Bool) {
         guard state != snapshot || self.expanded != expanded else{return}
+        let hadRings = snapshot?.resourceUsage != nil
+        if let usage = state.resourceUsage {
+            let geometryChanged = !hadRings || self.expanded != expanded
+            let styleChanged = !hadRings || snapshot?.active != state.active || snapshot?.urgency != state.urgency
+            snapshot = state; self.expanded = expanded
+            title.isHidden = true; detail.isHidden = true; meter.isHidden = true; sparkline.isHidden = true
+            sparkline.path = nil; sparkline.removeAllAnimations(); fill.removeAllAnimations()
+            resourceRings.isHidden = false
+            resourceRings.apply(usage, expanded: expanded)
+            toolTip = state.detail
+            setAccessibilityLabel([state.title, state.detail].filter { !$0.isEmpty }.joined(separator: ", "))
+            if styleChanged { refreshAppearance() }
+            if geometryChanged { needsLayout = true; layoutSubtreeIfNeeded() }
+            return
+        }
+        if hadRings {
+            resourceRings.isHidden = true; resourceRings.reset(); title.isHidden = false; toolTip = nil
+        }
         let interpolate = snapshot?.kind == state.kind && snapshot?.progress != nil && state.progress != nil &&
             snapshot?.progress != state.progress && self.expanded == expanded
         let oldWidth = interpolate ? (fill.presentation()?.bounds.width ?? fill.bounds.width) : nil
@@ -125,6 +152,7 @@ final class SpatialDockActivityPill:NSView {
         }
         let colorChanged = snapshot?.kind != state.kind || snapshot?.active != state.active ||
             snapshot?.urgency != state.urgency || self.expanded != expanded ||
+            snapshot?.shelfCountdownTone != state.shelfCountdownTone ||
             (snapshot?.progress == nil) != (state.progress == nil)
         let compactProgress = !expanded && (state.kind == .transfer || (state.kind == .pressure && state.active)) ? state.progress : nil
         let wasDetailHidden = detail.isHidden
@@ -182,13 +210,23 @@ final class SpatialDockActivityPill:NSView {
             let active = snapshot?.active == true
             let numeric = !expanded && snapshot?.progress != nil &&
                 (snapshot?.kind == .transfer || (snapshot?.kind == .pressure && active))
-            // Color denotes an actual urgent condition, never module decoration.
+            // Keep all other existing activities and their semantics as-is;
+            // only the system-resource activity adopts the refined surface.
+            let resources = snapshot?.resourceUsage != nil
+            let surface = LiquidGlassTokens.DockActivitySurface(dark:dark,solid:solid)
+            if resources { resourceRings.refreshAppearance(dark:dark,solid:solid) }
             let alert = NSColor(srgbRed:1,green:0.74,blue:0.44,alpha:1)
+            let shell = resources ? surface.shell : NSColor(calibratedWhite:0.055,alpha:solid ? 1 : (dark ? 0.66 : 0.74))
+            let shelfTint = snapshot?.shelfCountdownTone.flatMap { ShelfCountdownPalette.dockTint(for:$0,over:shell) }
             CATransaction.begin();CATransaction.setDisableActions(true)
-            layer?.backgroundColor=NSColor(calibratedWhite:0.055,alpha:solid ? 1 : (dark ? 0.66 : 0.74)).cgColor
-            layer?.borderColor=NSColor.white.withAlphaComponent(dropTarget ? 0.64 : (solid ? 0.52 : 0.17)).cgColor
+            layer?.backgroundColor=shell.cgColor
+            let resourceAlert = resources && active
+            let border = resourceAlert ? surface.readable(.systemOrange).withAlphaComponent(urgent ? 1 : 0.8)
+                : resources ? surface.border : NSColor.white.withAlphaComponent(dropTarget ? 0.64 : (solid ? 0.52 : 0.17))
+            layer?.borderColor=border.cgColor
+            layer?.borderWidth=resourceAlert ? (urgent ? 1.5 : 1) : 0.5
             title.textColor = .white
-            detail.textColor=urgent ? alert : NSColor.white.withAlphaComponent(solid ? 0.95 : (numeric ? 0.92 : 0.82))
+            detail.textColor=shelfTint ?? (urgent ? alert : NSColor.white.withAlphaComponent(solid ? 0.95 : (numeric ? 0.92 : 0.82)))
             meter.backgroundColor=NSColor.white.withAlphaComponent(0.22).cgColor
             fill.backgroundColor=(urgent ? alert : NSColor.white.withAlphaComponent(0.9)).cgColor
             sparkline.strokeColor=NSColor.white.withAlphaComponent(solid ? 0.95 : 0.8).cgColor
@@ -197,7 +235,7 @@ final class SpatialDockActivityPill:NSView {
     }
 
     private static func showsTrend(_ state: SpatialDockActivitySnapshot?) -> Bool {
-        state?.kind == .pressure && state?.active == false && (state?.pressureTrend.count ?? 0) >= 2
+        state?.resourceUsage == nil && state?.kind == .pressure && state?.active == false && (state?.pressureTrend.count ?? 0) >= 2
     }
     /// A real trend appears only after two observations. Normal-to-normal
     /// ticks morph only this small path. An alarm prioritizes its actual text.
@@ -242,6 +280,12 @@ final class SpatialDockActivityPill:NSView {
         super.layout()
         let w=bounds.width
         let height=bounds.height
+        if snapshot?.resourceUsage != nil {
+            resourceRings.frame = bounds
+            resourceRings.needsLayout = true
+            resourceRings.layoutSubtreeIfNeeded()
+            return
+        }
         let hasDetail = !detail.isHidden
         let hasProgress=snapshot?.progress != nil
         let x:CGFloat=12
@@ -300,7 +344,8 @@ final class SpatialDockActivityPill:NSView {
     }
     func releaseResources(){
         NSWorkspace.shared.notificationCenter.removeObserver(self)
+        NotificationCenter.default.removeObserver(self)
         layer?.removeAllAnimations();meter.removeAllAnimations();fill.removeAllAnimations()
-        sparkline.removeAllAnimations();sparkline.path=nil;removeFromSuperview()
+        sparkline.removeAllAnimations();sparkline.path=nil;resourceRings.clearAnimations();onOpen=nil;removeFromSuperview()
     }
 }

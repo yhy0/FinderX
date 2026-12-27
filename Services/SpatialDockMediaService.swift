@@ -6,6 +6,18 @@ import UniformTypeIdentifiers
 
 enum SpatialMediaSource: String, CaseIterable, Codable, Sendable {
     case music, spotify, qqMusic
+
+    /// Keep the selection order explicit for older Swift type checkers and
+    /// ensure opening a displayed track cannot select an unrelated player.
+    static func openTarget(displayed: Self?, recent: Self?, running: [Self], frontmostBundleID: String?) -> Self {
+        if let displayed { return displayed }
+        if let recent, running.contains(recent) { return recent }
+        if let frontmostBundleID, let frontmost = running.first(where: { $0.bundleID == frontmostBundleID }) {
+            return frontmost
+        }
+        if let first = running.first { return first }
+        return recent ?? .music
+    }
     var bundleID: String {
         switch self {
         case .music: return "com.apple.Music"

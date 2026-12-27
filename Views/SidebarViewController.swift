@@ -5,6 +5,20 @@ extension Notification.Name {
     static let sidebarFavoritesDidChange = Notification.Name("FinderX.sidebarFavoritesDidChange")
 }
 
+/// The plain table deliberately bypasses AppKit's additional source-list
+/// selection, but must recreate the native sidebar's optical content margins.
+/// Keep the selection, standard cells, volume cells and headers on one grid.
+private enum FileSidebarMetrics {
+    static let sideInset: CGFloat = 11
+    static let selectionInset: CGFloat = 1
+    static let iconInset: CGFloat = 6
+    static let iconWidth: CGFloat = 19
+    static let iconTextGap: CGFloat = 8
+    static let headerInset: CGFloat = 4
+    static let trailingInset: CGFloat = 6
+    static let rowHeight: CGFloat = 30
+}
+
 private final class SidebarTableView: NSTableView {
     var onDraggingEnded: (() -> Void)?
 
@@ -210,7 +224,7 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
         tableView.style = .plain
         tableView.selectionHighlightStyle = .none
         tableView.backgroundColor = .clear
-        tableView.rowHeight = 28
+        tableView.rowHeight = FileSidebarMetrics.rowHeight
         tableView.intercellSpacing = NSSize(width: 0, height: 1)
         tableView.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
         tableView.dataSource = self
@@ -229,11 +243,10 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
         selectionCapsule = TableSelectionCapsuleController(
             tableView: tableView,
             cornerRadius: 8,
-            // Plain-style cells start flush with the table. SF Symbols'
-            // optical alignment margins can also extend beyond their 18pt
-            // nominal height. Wrap the 28pt cell, leaving its 1pt row gap
-            // and a narrow horizontal edge; cell contents have breathing room.
-            insets: NSEdgeInsets(top: 0, left: 1, bottom: 1, right: 1),
+            // The outer scroll inset supplies the breathing room. Keep one
+            // inner glass surface around the entire icon and label.
+            insets: NSEdgeInsets(top: 0, left: FileSidebarMetrics.selectionInset,
+                                 bottom: 1, right: FileSidebarMetrics.selectionInset),
             prefersUnadornedNativeGlass: true
         )
 
@@ -250,8 +263,8 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
         view.addSubview(scrollView)
         NSLayoutConstraint.activate([
             scrollView.topAnchor.constraint(equalTo: view.topAnchor, constant: 6),
-            scrollView.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 3),
-            scrollView.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -6),
+            scrollView.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: FileSidebarMetrics.sideInset),
+            scrollView.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -FileSidebarMetrics.sideInset),
             scrollView.bottomAnchor.constraint(equalTo: view.bottomAnchor)
         ])
     }
@@ -1071,13 +1084,13 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
                 btn.bezelStyle = .inline
                 btn.alignment = .left
                 btn.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .semibold)
-                btn.contentTintColor = .secondaryLabelColor
+                btn.contentTintColor = LiquidGlassTokens.readableSecondaryText
                 btn.imagePosition = .imageTrailing
                 btn.translatesAutoresizingMaskIntoConstraints = false
                 v.addSubview(btn)
                 NSLayoutConstraint.activate([
-                    btn.leadingAnchor.constraint(equalTo: v.leadingAnchor, constant: 10),
-                    btn.trailingAnchor.constraint(equalTo: v.trailingAnchor, constant: -8),
+                    btn.leadingAnchor.constraint(equalTo: v.leadingAnchor, constant: FileSidebarMetrics.headerInset),
+                    btn.trailingAnchor.constraint(equalTo: v.trailingAnchor, constant: -FileSidebarMetrics.headerInset),
                     btn.bottomAnchor.constraint(equalTo: v.bottomAnchor, constant: -3)
                 ])
                 return v
@@ -1222,16 +1235,18 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
             v.addSubview(ejectBtn)
             v.imageView = iv
             v.textField = tf
+            let ejectWidth = ejectBtn.widthAnchor.constraint(equalToConstant: 0)
+            ejectWidth.identifier = "SidebarStandardEjectWidth"
             NSLayoutConstraint.activate([
-                iv.leadingAnchor.constraint(equalTo: v.leadingAnchor, constant: 6),
+                iv.leadingAnchor.constraint(equalTo: v.leadingAnchor, constant: FileSidebarMetrics.iconInset),
                 iv.centerYAnchor.constraint(equalTo: v.centerYAnchor),
-                iv.widthAnchor.constraint(equalToConstant: 19),
+                iv.widthAnchor.constraint(equalToConstant: FileSidebarMetrics.iconWidth),
                 iv.heightAnchor.constraint(equalToConstant: 18),
-                ejectBtn.trailingAnchor.constraint(equalTo: v.trailingAnchor, constant: -6),
+                ejectBtn.trailingAnchor.constraint(equalTo: v.trailingAnchor, constant: -FileSidebarMetrics.trailingInset),
                 ejectBtn.centerYAnchor.constraint(equalTo: v.centerYAnchor),
-                ejectBtn.widthAnchor.constraint(equalToConstant: 20),
+                ejectWidth,
                 ejectBtn.heightAnchor.constraint(equalToConstant: 20),
-                tf.leadingAnchor.constraint(equalTo: iv.trailingAnchor, constant: 8),
+                tf.leadingAnchor.constraint(equalTo: iv.trailingAnchor, constant: FileSidebarMetrics.iconTextGap),
                 tf.trailingAnchor.constraint(equalTo: ejectBtn.leadingAnchor, constant: -4),
                 tf.centerYAnchor.constraint(equalTo: v.centerYAnchor)
             ])
@@ -1239,6 +1254,7 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
         }()
         if let ejectBtn = cell.subviews.first(where: { $0.identifier?.rawValue == "SidebarEjectButton" }) as? NSButton {
             ejectBtn.isHidden = !showEject
+            ejectBtn.constraints.first(where: { $0.identifier == "SidebarStandardEjectWidth" })?.constant = showEject ? 20 : 0
             ejectBtn.toolTip = L("推出", "Eject")
         }
         return cell
@@ -1315,17 +1331,17 @@ private final class SidebarVolumeCellView: NSTableCellView {
         self.trailingGapConstraint = trailingGap
 
         NSLayoutConstraint.activate([
-            iv.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
+            iv.leadingAnchor.constraint(equalTo: leadingAnchor, constant: FileSidebarMetrics.iconInset),
             iv.centerYAnchor.constraint(equalTo: centerYAnchor),
-            iv.widthAnchor.constraint(equalToConstant: 19),
+            iv.widthAnchor.constraint(equalToConstant: FileSidebarMetrics.iconWidth),
             iv.heightAnchor.constraint(equalToConstant: 18),
 
-            ejectButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
+            ejectButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -FileSidebarMetrics.trailingInset),
             ejectButton.centerYAnchor.constraint(equalTo: centerYAnchor),
             ejectWidth,
             ejectButton.heightAnchor.constraint(equalToConstant: 18),
 
-            tf.leadingAnchor.constraint(equalTo: iv.trailingAnchor, constant: 8),
+            tf.leadingAnchor.constraint(equalTo: iv.trailingAnchor, constant: FileSidebarMetrics.iconTextGap),
             tf.topAnchor.constraint(equalTo: topAnchor, constant: 5),
             tf.trailingAnchor.constraint(lessThanOrEqualTo: freeLabel.leadingAnchor, constant: -4),
 

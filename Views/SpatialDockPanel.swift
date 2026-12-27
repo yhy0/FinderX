@@ -6,6 +6,23 @@ enum SpatialDockIconRaster {
     /// Enough for a twofold 48pt icon on a Retina screen; never let AppKit
     /// regenerate 512/1024px NSImage representations while magnifying.
     static let pixelSide = 256
+    /// Small, neutral three-dot control; no full-size opaque SF Symbol circle.
+    static let overflowArtwork: CGImage? = {
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(data:nil,width:pixelSide,height:pixelSide,bitsPerComponent:8,
+                                      bytesPerRow:pixelSide*4,space:space,
+                                      bitmapInfo:CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        let pill = CGRect(x: 20, y: 67, width: 216, height: 122)
+        let outline = CGPath(roundedRect:pill,cornerWidth:61,cornerHeight:61,transform:nil)
+        context.setFillColor(NSColor.black.withAlphaComponent(0.46).cgColor)
+        context.addPath(outline);context.fillPath()
+        context.setStrokeColor(NSColor.white.withAlphaComponent(0.28).cgColor); context.setLineWidth(5)
+        context.addPath(outline);context.strokePath()
+        context.setFillColor(NSColor.white.withAlphaComponent(0.96).cgColor)
+        for x in [CGFloat(78),128,178] { context.fillEllipse(in:CGRect(x:x-12,y:116,width:24,height:24)) }
+        return context.makeImage()
+    }()
+
     static func image(_ source: NSImage) -> CGImage? {
         autoreleasepool {
             let side = Self.pixelSide
@@ -38,6 +55,7 @@ private final class SpatialDockTile: NSButton {
     private var lastBaseCenter: CGPoint?
     private var lastCenter: CGPoint?
     private var lastScale: CGFloat = 1
+    private var lastBaseSide: CGFloat = SpatialDockMagnification.iconSide
     private var lastTitle: String?
     private var indicatorState: SpatialDockIndicator = .none
 
@@ -79,25 +97,45 @@ private final class SpatialDockTile: NSButton {
 
     func updateLabel(_ title: String) {
         guard lastTitle != title else { return }
-        lastTitle = title; setAccessibilityLabel(title)
+        lastTitle = title; refreshAccessibleLabel()
     }
     func updateIndicator(_ state: SpatialDockIndicator) {
         guard indicatorState != state || indicator.layer?.backgroundColor == nil else { return }
-        indicatorState = state; refreshIndicator()
+        indicatorState = state; refreshIndicator(); refreshAccessibleLabel()
+    }
+    private func refreshAccessibleLabel() {
+        guard let lastTitle else {return}
+        let status: String
+        switch indicatorState {
+        case .none: status = ""
+        case .local: status = L("当前桌面运行中", "Running on this desktop")
+        case .minimized: status = L("窗口已最小化", "Window minimized")
+        case .elsewhere: status = L("其他桌面运行中", "Running on another desktop")
+        case .global: status = L("运行中（全局）", "Running (global)")
+        }
+        setAccessibilityLabel(status.isEmpty ? lastTitle : "\(lastTitle) · \(status)")
     }
     private func refreshIndicator() {
         indicator.isHidden = indicatorState == .none
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            indicator.layer?.backgroundColor = (indicatorState == .local ? NSColor.labelColor.withAlphaComponent(0.65) : NSColor.tertiaryLabelColor).cgColor
+            let ink=NSColor.labelColor.withAlphaComponent(0.96).cgColor
+            let keyline=(isDarkAppearance ? NSColor.black : NSColor.white).cgColor
+            guard let layer=indicator.layer else{return}
+            // Keep the exact 4pt geometry and animation, but distinguish
+            // minimized (square), elsewhere (hollow), and local (filled).
+            layer.cornerRadius=indicatorState == .minimized ? 0.6 : 2
+            layer.backgroundColor=indicatorState == .elsewhere ? NSColor.clear.cgColor : ink
+            layer.borderColor=indicatorState == .elsewhere ? ink : keyline
+            layer.borderWidth=indicatorState == .elsewhere ? 0.9 : 0.45
         }
     }
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance(); refreshIndicator()
     }
 
-    func place(baseCenter: CGPoint, center: CGPoint, scale: CGFloat, immediate: Bool) {
+    func place(baseCenter: CGPoint, center: CGPoint, baseSide: CGFloat, scale: CGFloat, immediate: Bool) {
         guard let layer, let dotLayer = indicator.layer else { return }
-        let baseChanged = lastBaseCenter != baseCenter
+        let baseChanged = lastBaseCenter != baseCenter || lastBaseSide != baseSide
         if !baseChanged, let lastCenter, abs(lastCenter.x-center.x) < 0.3, abs(lastCenter.y-center.y) < 0.3,
            abs(lastScale-scale) < 0.008 { return }
         let animated = !immediate && !baseChanged && lastCenter != nil
@@ -107,11 +145,11 @@ private final class SpatialDockTile: NSButton {
         layer.removeAnimation(forKey: "spatialDock.scope")
         dotLayer.removeAnimation(forKey: "spatialDock.scope")
         let shiftX = center.x - baseCenter.x
-        lastCenter = center; lastBaseCenter = baseCenter; lastScale = scale
+        lastCenter = center; lastBaseCenter = baseCenter; lastScale = scale; lastBaseSide = baseSide
         // AppKit backing layers can be anchored at (0,0), unlike standalone
         // CALayers. Convert desired center displacement to anchor displacement,
         // so both the actual icon center AND its lower edge match the layout.
-        let side = SpatialDockMagnification.iconSide
+        let side = baseSide
         let anchor = layer.anchorPoint
         let x = shiftX + (anchor.x-0.5)*side*(scale-1)
         let y = center.y-baseCenter.y + (anchor.y-0.5)*side*(scale-1)
@@ -124,9 +162,10 @@ private final class SpatialDockTile: NSButton {
             dotLayer.removeAnimation(forKey: "spatialDock.dot")
             layer.transform = CATransform3DIdentity
             dotLayer.transform = CATransform3DIdentity
-            let size = SpatialDockMagnification.iconSide
-            frame = NSRect(x: baseCenter.x-size/2, y: baseCenter.y-size/2, width: size, height: size)
-            indicator.frame = NSRect(x: baseCenter.x-2, y: SpatialDockMagnification.dotBottom, width: 4, height: 4)
+            frame = NSRect(x: baseCenter.x-side/2, y: baseCenter.y-side/2, width: side, height: side)
+            picture.frame = bounds
+            let dotY = max(SpatialDockMagnification.dotBottom, baseCenter.y-side/2-6)
+            indicator.frame = NSRect(x: baseCenter.x-2, y: dotY, width: 4, height: 4)
         }
         layer.transform = transform; dotLayer.transform = dotTransform
         CATransaction.commit()
@@ -246,6 +285,9 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
     private var activityPills:[SpatialDockActivityKind:SpatialDockActivityPill]=[:]
     private var showsPinnedTrack = false
     private var lastRailAvailableWidth: CGFloat?
+    private var fullscreenLayout = false
+    private var fullscreenActivityExpansionBudget: CGFloat = .greatestFiniteMagnitude
+    private var tileSide = SpatialDockMagnification.iconSide
     private var activities:[SpatialDockActivitySnapshot]=[]
     private var slots: [SpatialDockRailSlot] = []
     private var expandedActivity:SpatialDockActivityKind?
@@ -309,19 +351,28 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     private func activityWidth(_ kind:SpatialDockActivityKind,expanded:Bool)->CGFloat {
-        kind == .music
+        if kind == .pressure {
+            // One concentric ring cluster at rest, matching values on hover.
+            return expanded ? SpatialDockResourceRingsView.expandedWidth : SpatialDockResourceRingsView.compactWidth
+        }
+        return kind == .music
             ? (expanded ? SpatialDockRailLayout.mediaLarge :
                 (showsPinnedTrack ? SpatialDockRailLayout.mediaPinned : SpatialDockRailLayout.mediaSmall))
             : (expanded ? SpatialDockActivityPill.expandedWidth:SpatialDockActivityPill.compactWidth)
     }
+    func setFullscreenLayout(_ enabled: Bool) {
+        guard fullscreenLayout != enabled else { return }
+        fullscreenLayout = enabled
+        fullscreenActivityExpansionBudget = .greatestFiniteMagnitude
+        tileSide = SpatialDockMagnification.iconSide
+        lastRailAvailableWidth = nil // mode changes must rebuild membership even at the same width
+    }
     private func updateSlots() {
-        var result=shown.map{SpatialDockRailSlot(id:$0.id,section:$0.section)}
-        let insert=result.firstIndex(where:{$0.section == .resources}) ?? result.count
-        result.insert(contentsOf:activities.map{state in
+        let activitySlots = activities.map { state in
             SpatialDockRailSlot(id:.slot(for:state.kind),section:.activity,width:activityWidth(state.kind,expanded:expandedActivity==state.kind))
-        },at:insert)
-        slots = result
-        separatorIndices = result.indices.dropFirst().filter { result[$0-1].section != result[$0].section }
+        }
+        slots = SpatialDockRailLayout.slots(items:shown,iconSide:tileSide,activitySlots:activitySlots)
+        separatorIndices = slots.indices.dropFirst().filter { slots[$0-1].section != slots[$0].section }
     }
     private func frame(for kind:SpatialDockActivityKind)->CGRect? {
         kind == .music && mediaPill != nil ? mediaPill?.visibleFrame:activityPills[kind]?.visibleFrame
@@ -337,6 +388,7 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
                 if mediaPill == nil {
                     let view=SpatialDockMediaPill(frame:.zero)
                     view.onCommand={[weak self] source,command in self?.mediaCommand?(source,command)}
+                    view.onOpen={[weak self] in self?.performActivityOpen(.music) ?? false}
                     iconHost.addSubview(view);mediaPill=view
                 }
                 // Inactive music snapshots can describe a detected running
@@ -347,13 +399,21 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
             } else {
                 let view:SpatialDockActivityPill
                 if let existing=activityPills[state.kind]{view=existing}
-                else {view=SpatialDockActivityPill(frame:.zero);iconHost.addSubview(view);activityPills[state.kind]=view}
+                else {
+                    view=SpatialDockActivityPill(frame:.zero)
+                    let kind=state.kind
+                    view.onOpen={[weak self] in self?.performActivityOpen(kind) ?? false}
+                    iconHost.addSubview(view);activityPills[kind]=view
+                }
                 view.apply(state,expanded:expandedActivity==state.kind)
             }
         }
     }
+    private func mayExpandActivity(_ kind:SpatialDockActivityKind) -> Bool {
+        !fullscreenLayout || activityWidth(kind,expanded:true)-activityWidth(kind,expanded:false) <= fullscreenActivityExpansionBudget+0.01
+    }
     private func setExpandedActivity(_ kind:SpatialDockActivityKind?) {
-        guard expandedActivity != kind else{return}
+        guard expandedActivity != kind, kind.map(mayExpandActivity) ?? true else{return}
         expandedActivity=kind;updateSlots();updateActivityViews();magnificationChanged?()
     }
     var hasMediaControls: Bool { media != nil && mediaPill != nil }
@@ -452,10 +512,25 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
         // Hovering an activity releases icon magnification. Both can share
         // the same margin instead of evicting two extra apps to overflow.
         let extra = max(0, expansion + SpatialDockMagnification.compactSlack - SpatialDockMagnification.expandedSlack)
-        let sections = Set(values.map(\.section)).count + (activities.isEmpty ? 0 : 1)
-        let reserved = compact + extra + CGFloat(max(0, sections - 1)) * SpatialDockRailLayout.separator
-        let capacity = min(32, SpatialDockMagnification.tileCapacity(availableWidth: max(0, availableWidth - reserved)))
-        let bounded = SpatialDockRailPolicy.bounded(values,capacity:capacity)
+        let bounded: (shown:[SpatialDockRailItem],overflow:[SpatialDockRailItem])
+        if fullscreenLayout {
+            let act = activities.map { state in
+                SpatialDockRailSlot(id:.slot(for:state.kind),section:.activity,width:activityWidth(state.kind,expanded:false))
+            }
+            let fit = SpatialDockRailLayout.fitFullscreen(values,availableWidth:availableWidth,
+                                                           activitySlots:act,activityExpansion:expansion)
+            tileSide=fit.iconSide; bounded=(fit.shown,fit.overflow)
+            fullscreenActivityExpansionBudget=fit.activityExpansionBudget
+            if let expanded=expandedActivity, !mayExpandActivity(expanded) {
+                expandedActivity=nil; updateActivityViews()
+            }
+        } else {
+            tileSide=SpatialDockMagnification.iconSide
+            let sections = Set(values.map(\.section)).count + (activities.isEmpty ? 0 : 1)
+            let reserved = compact + extra + CGFloat(max(0, sections - 1)) * SpatialDockRailLayout.separator
+            let capacity = min(32, SpatialDockMagnification.tileCapacity(availableWidth: max(0, availableWidth - reserved)))
+            bounded = SpatialDockRailPolicy.bounded(values,capacity:capacity)
+        }
         let ids = Set(bounded.shown.map(\.id))
         if !animatedMembership, shown.map(\.id) != bounded.shown.map(\.id) { flushRetiredTiles() }
         for id in Set(tiles.keys).subtracting(ids) {
@@ -484,8 +559,10 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
                 tiles[item.id] = tile
             }
             if tiles[item.id] == nil {
-                let fallback = item.id == .overflow ? "ellipsis.circle.fill" : item.id == .trash ? "trash" : item.pin?.kind == .folder ? "folder.fill" : item.pin?.kind == .file ? "doc" : "app"
-                let tile = SpatialDockTile(image:icon(item) ?? NSImage(systemSymbolName:fallback,accessibilityDescription:nil).flatMap(SpatialDockIconRaster.image),title:label)
+                let fallback = item.id == .trash ? "trash" : item.pin?.kind == .folder ? "folder.fill" : item.pin?.kind == .file ? "doc" : "app"
+                let artwork = item.id == .overflow ? SpatialDockIconRaster.overflowArtwork
+                    : (icon(item) ?? NSImage(systemSymbolName:fallback,accessibilityDescription:nil).flatMap(SpatialDockIconRaster.image))
+                let tile = SpatialDockTile(image:artwork,title:label)
                 tile.invoked = { [weak self] in self?.invoke(item.id,menu:false) }
                 tiles[item.id] = tile
                 iconHost.addSubview(tile.indicator); iconHost.addSubview(tile)
@@ -506,6 +583,10 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
     #if DEBUG
     var trashTileIdentityForTesting: ObjectIdentifier? { tiles[.trash].map(ObjectIdentifier.init) }
     var trashPictureForTesting: CGImage? { tiles[.trash]?.currentPicture }
+    func indicatorStyleForTesting(_ id:SpatialDockRailID)->(radius:CGFloat,fillAlpha:CGFloat,borderWidth:CGFloat,label:String?)? {
+        guard let tile=tiles[id],let layer=tile.indicator.layer else{return nil}
+        return (layer.cornerRadius,layer.backgroundColor?.alpha ?? 0,layer.borderWidth,tile.accessibilityLabel())
+    }
     #endif
 
     override func layout() {
@@ -578,6 +659,12 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
                 }
                 return
             }
+            if !mayExpandActivity(candidate) {
+                activityHoverWork?.cancel(); activityHoverWork=nil
+                if expandedActivity != nil { setExpandedActivity(nil) }
+                if magnifying && down == nil { retractIcons(immediate:false) }
+                return
+            }
             if expandedActivity != candidate && activityHoverWork==nil {
                 let work=DispatchWorkItem{[weak self] in
                     guard let self,self.activityHoverKind==candidate else{return}
@@ -615,6 +702,13 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
         }
         if FinderMotion.shouldReduceMotion {
             if magnifying { retractIcons(immediate:true) }
+            return
+        }
+        // More is a button, not an app icon. Hovering it directly neither
+        // creates a giant circle nor starts a new panel expansion. During an
+        // existing sweep, keep the backing window until the pointer leaves.
+        if hoveredBeforeLayout == .overflow {
+            if magnifying { pointerX=nil;settle(immediate:false) }
             return
         }
         if !magnifying && bounds.contains(point) && point.y<=SpatialDockMagnification.baseHeight {
@@ -666,8 +760,8 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
         }
         if entry.group == nil || entry.isFullscreen {DockHoverWindowListService.shared.endSpatialHover(owner:self)}
         // The ordinary hover chooser intentionally cannot see off-Space
-        // windows. A fullscreen tile gets its native name bubble instead.
-        if !entry.isFullscreen, let screen=window.screen,let displayID=SpatialDockController.displayID(screen),
+        // windows. Fullscreen targets and global launchers get name bubbles.
+        if !entry.isFullscreen, !entry.isUnifiedApplication, let screen=window.screen,let displayID=SpatialDockController.displayID(screen),
            DockHoverWindowListService.shared.offerSpatialHover(owner:self,entry:entry,displayID:displayID,anchor:{[weak self] in
                guard let self,let tile=self.tiles[id],let window=self.window,window.isVisible,!window.ignoresMouseEvents else{return nil}
                return window.convertToScreen(self.convert(tile.visibleFrame,to:nil))
@@ -736,17 +830,20 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
         let reduced = FinderMotion.shouldReduceMotion
         let immediate = immediate || reduced
         let placements = SpatialDockRailLayout.placements(slots, width: bounds.width, pointer: magnifying ? pointerX : nil,
-                                                          reduced: reduced, playerAnchor: compactPlayerOffset.map { bounds.midX + $0 })
+                                                          reduced: reduced, playerAnchor: compactPlayerOffset.map { bounds.midX + $0 },
+                                                          preserveEdgePadding: fullscreenLayout)
         updateGlass(SpatialDockRailLayout.glassFrame(placements,width:bounds.width),immediate:immediate)
         for p in placements {
             if let kind=p.id.activityKind {
                 if kind == .music,let mediaPill {mediaPill.place(baseCenter:p.baseCenter,center:p.center,width:p.width,immediate:immediate)}
                 else {activityPills[kind]?.place(baseCenter:p.baseCenter,center:p.center,width:p.width,immediate:immediate)}
             } else {
-                let base=CGPoint(x:p.baseCenter,y:SpatialDockMagnification.iconCenterY(scale:1))
+                let size = (p.width / max(1,p.scale)).rounded()
+                let bottom = (SpatialDockMagnification.baseHeight-size)/2
+                let base=CGPoint(x:p.baseCenter,y:bottom+size/2)
                 let scale=p.scale*(down?.0==p.id ? 0.94:1)
-                tiles[p.id]?.place(baseCenter:base,center:CGPoint(x:p.center,y:SpatialDockMagnification.iconCenterY(scale:scale)),
-                                  scale:scale,immediate:immediate)
+                tiles[p.id]?.place(baseCenter:base,center:CGPoint(x:p.center,y:bottom+size*scale/2),
+                                  baseSide:size,scale:scale,immediate:immediate)
             }
         }
         while separators.count>separatorIndices.count { separators.removeLast().removeFromSuperlayer() }
@@ -874,8 +971,13 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
         }
         guard let selected,hypot(point.x-selected.1.x,point.y-selected.1.y)<=7,released==selected.0 else { return }
         if let kind=selected.0.activityKind {
-            activityOpen?(kind)
+            _ = performActivityOpen(kind)
         } else {invoke(selected.0,menu:false)}
+    }
+    private func performActivityOpen(_ kind:SpatialDockActivityKind)->Bool {
+        guard window?.ignoresMouseEvents != true, activities.contains(where:{$0.kind==kind}),let activityOpen else{return false}
+        activityOpen(kind)
+        return true
     }
     override func rightMouseDown(with event:NSEvent) {
         DockHoverWindowListService.shared.endSpatialHover(owner:self,immediately:true)
@@ -1346,6 +1448,7 @@ final class SpatialDockPanel {
         guard isFullscreenReveal != enabled else { return }
         if panel.isVisible { hideForEdgeRetreat(animated: false) }
         isFullscreenReveal = enabled
+        bar.setFullscreenLayout(enabled)
         panel.level = enabled ? .statusBar : .floating
         panel.collectionBehavior = enabled
             ? [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]

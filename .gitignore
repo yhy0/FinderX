@@ -29,3 +29,7 @@ docs/images
 # HTML/CSS/JS and reviewed web assets, not application release bundles.
 !/marketing/site/dist/
 !/marketing/site/dist/**
+
+# Python bytecode from QA and release tooling
+__pycache__/
+*.py[cod]

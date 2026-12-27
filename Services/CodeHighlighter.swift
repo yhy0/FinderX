@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import JavaScriptCore
 
@@ -44,6 +45,43 @@ enum CodeLanguage: String {
     }
 }
 
+/// Version of the opened file, including nanosecond modification/change times.
+/// Compare both the descriptor and its pathname before/after every bounded read.
+struct CodeSourceVersion: Equatable {
+    let device: dev_t
+    let inode: ino_t
+    let size: Int64
+    let modifiedSeconds: Int
+    let modifiedNanoseconds: Int
+    let changedSeconds: Int
+    let changedNanoseconds: Int
+    let birthSeconds: Int
+    let birthNanoseconds: Int
+
+    init(_ info: stat) {
+        device = info.st_dev; inode = info.st_ino; size = info.st_size
+        modifiedSeconds = info.st_mtimespec.tv_sec; modifiedNanoseconds = info.st_mtimespec.tv_nsec
+        changedSeconds = info.st_ctimespec.tv_sec; changedNanoseconds = info.st_ctimespec.tv_nsec
+        birthSeconds = info.st_birthtimespec.tv_sec; birthNanoseconds = info.st_birthtimespec.tv_nsec
+    }
+
+    static func read(_ url: URL) -> Self? {
+        var info = stat()
+        guard url.withUnsafeFileSystemRepresentation({ path in
+            path.map { fstatat(AT_FDCWD, $0, &info, 0) } ?? -1
+        }) == 0, info.st_mode & S_IFMT == S_IFREG else { return nil }
+        return Self(info)
+    }
+
+    static func read(_ file: FileHandle) -> Self? {
+        var info = stat()
+        guard fstat(file.fileDescriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return nil }
+        return Self(info)
+    }
+}
+
+enum CodeSourceReadError: Error, Equatable { case sourceChanged, invalidContinuation }
+
 struct CodeDocument {
     static let maximumBytes = 256 * 1024
     static let defaultChunkBytes = maximumBytes
@@ -56,13 +94,17 @@ struct CodeDocument {
     let totalBytes: Int64
     let loadedBytes: Int64
     let isTruncated: Bool
+    let sourceVersion: CodeSourceVersion?
+    let sourceOffset: UInt64
 
     init(
         language: CodeLanguage,
         text: String,
         totalBytes: Int64? = nil,
         loadedBytes: Int64? = nil,
-        isTruncated: Bool = false
+        isTruncated: Bool = false,
+        sourceVersion: CodeSourceVersion? = nil,
+        sourceOffset: UInt64 = 0
     ) {
         let utf8Count = Int64(text.utf8.count)
         self.language = language
@@ -70,6 +112,8 @@ struct CodeDocument {
         self.totalBytes = totalBytes ?? utf8Count
         self.loadedBytes = loadedBytes ?? utf8Count
         self.isTruncated = isTruncated
+        self.sourceVersion = sourceVersion
+        self.sourceOffset = sourceOffset
     }
 
     var formattedByteProgress: String {
@@ -78,13 +122,19 @@ struct CodeDocument {
         return isTruncated ? "\(loaded) / \(total)" : total
     }
 
-    func appending(_ next: CodeDocument) -> CodeDocument {
-        CodeDocument(
+    func appending(_ next: CodeDocument) throws -> CodeDocument {
+        guard let sourceVersion, sourceVersion == next.sourceVersion, isTruncated,
+              next.sourceOffset == UInt64(loadedBytes), next.loadedBytes > loadedBytes,
+              next.language == language, next.totalBytes == totalBytes else {
+            throw CodeSourceReadError.invalidContinuation
+        }
+        return CodeDocument(
             language: language,
             text: text + next.text,
             totalBytes: next.totalBytes,
             loadedBytes: next.loadedBytes,
-            isTruncated: next.isTruncated
+            isTruncated: next.isTruncated,
+            sourceVersion: sourceVersion, sourceOffset: sourceOffset
         )
     }
 
@@ -94,28 +144,35 @@ struct CodeDocument {
         maxBytes: Int = defaultChunkBytes,
         offset: UInt64 = 0,
         alignToNewline: Bool = true,
-        maxLines: Int? = nil
+        maxLines: Int? = nil,
+        expectedVersion: CodeSourceVersion? = nil
     ) throws -> Self? {
         guard maxBytes > 0 else { return nil }
-        let attributes = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
-        guard attributes.isRegularFile == true else { return nil }
-        let totalBytes = Int64(max(0, attributes.fileSize ?? 0))
-        if offset >= UInt64(totalBytes) {
-            return Self(
-                language: language,
-                text: "",
-                totalBytes: totalBytes,
-                loadedBytes: totalBytes,
-                isTruncated: false
-            )
+        guard let pathVersion = CodeSourceVersion.read(url) else {
+            if expectedVersion != nil { throw CodeSourceReadError.sourceChanged }
+            return nil
+        }
+        if let expectedVersion, expectedVersion != pathVersion { throw CodeSourceReadError.sourceChanged }
+        let fd = url.withUnsafeFileSystemRepresentation { path in
+            path.map { Darwin.open($0, O_RDONLY | O_NONBLOCK | O_CLOEXEC) } ?? -1
+        }
+        guard fd >= 0 else { throw CodeSourceReadError.sourceChanged }
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? file.close() }
+        guard let version = CodeSourceVersion.read(file), version == pathVersion else { throw CodeSourceReadError.sourceChanged }
+        let totalBytes = version.size
+        guard totalBytes >= 0, offset <= UInt64(totalBytes) else { throw CodeSourceReadError.invalidContinuation }
+        if offset == UInt64(totalBytes) {
+            guard CodeSourceVersion.read(url) == version, CodeSourceVersion.read(file) == version else { throw CodeSourceReadError.sourceChanged }
+            return Self(language: language, text: "", totalBytes: totalBytes, loadedBytes: totalBytes,
+                        isTruncated: false, sourceVersion: version, sourceOffset: offset)
         }
 
-        let file = try FileHandle(forReadingFrom: url)
-        defer { try? file.close() }
         if offset > 0 {
             try file.seek(toOffset: offset)
         }
         let raw = try file.read(upToCount: maxBytes) ?? Data()
+        guard CodeSourceVersion.read(file) == version, CodeSourceVersion.read(url) == version else { throw CodeSourceReadError.sourceChanged }
         guard !raw.contains(0) else { return nil }
 
         let reachedEOF = Int64(offset) + Int64(raw.count) >= totalBytes
@@ -150,7 +207,7 @@ struct CodeDocument {
             text: normalized,
             totalBytes: totalBytes,
             loadedBytes: nextLoadedBytes,
-            isTruncated: nextLoadedBytes < totalBytes
+            isTruncated: nextLoadedBytes < totalBytes, sourceVersion: version, sourceOffset: offset
         )
     }
 

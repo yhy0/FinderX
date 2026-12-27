@@ -345,7 +345,7 @@ private final class SpotlightResultRowView: NSView {
         badgeContainer.addSubview(badgeLabel)
 
         trailingLabel.font = .systemFont(ofSize: 11, weight: .medium)
-        trailingLabel.textColor = .tertiaryLabelColor
+        trailingLabel.textColor = LiquidGlassTokens.readableSecondaryText
         trailingLabel.alignment = .right
         trailingLabel.translatesAutoresizingMaskIntoConstraints = false
         addSubview(trailingLabel)
@@ -786,6 +786,7 @@ private final class SpotlightSectionHeaderView: NSView {
 
 @MainActor
 private final class SpotlightPreviewPaneView: NSView {
+    static let expandedWidth: CGFloat = 236
     var onOpenPrimary: (() -> Void)?
     var onReveal: (() -> Void)?
     var onCopyPath: (() -> Void)?
@@ -806,6 +807,7 @@ private final class SpotlightPreviewPaneView: NSView {
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
+        layer?.masksToBounds = true
         setupUI()
     }
 
@@ -844,7 +846,7 @@ private final class SpotlightPreviewPaneView: NSView {
         metaLabel.translatesAutoresizingMaskIntoConstraints = false
 
         pathLabel.font = .monospacedSystemFont(ofSize: 10, weight: .regular)
-        pathLabel.textColor = .tertiaryLabelColor
+        pathLabel.textColor = LiquidGlassTokens.readableSecondaryText
         pathLabel.alignment = .center
         pathLabel.maximumNumberOfLines = 3
         pathLabel.lineBreakMode = .byTruncatingMiddle
@@ -877,7 +879,9 @@ private final class SpotlightPreviewPaneView: NSView {
             stack.topAnchor.constraint(equalTo: topAnchor, constant: 14),
             stack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -14),
             stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
-            stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
+            // The hidden pane collapses to zero width, but its contents keep
+            // their final layout instead of demanding a negative stack width.
+            stack.widthAnchor.constraint(equalToConstant: Self.expandedWidth - 24),
 
             thumbCard.widthAnchor.constraint(equalTo: stack.widthAnchor),
             thumbCard.heightAnchor.constraint(equalToConstant: 144),
@@ -1111,6 +1115,8 @@ final class SpotlightSearchPanel: NSPanel,
     private var cachedPorts: [ListeningPortEntry] = []
     private var cachedProcesses: [QuickProcessEntry] = []
     private var systemFetchTask: Task<Void, Never>?
+    private var terminationVerificationTask: Task<Void, Never>?
+    private var isConfirmingTermination = false
     private var isFetchingSystem = false
     private var isGatheringResults = false
     private var debounceTimer: Timer?
@@ -1485,7 +1491,7 @@ final class SpotlightSearchPanel: NSPanel,
     // MARK: - Window Lifecycle & Outside Click Dismissal
 
     private func shouldDismissForOutsideClick(at screenPoint: NSPoint, eventWindow: NSWindow?) -> Bool {
-        guard isVisible else { return false }
+        guard isVisible, !isConfirmingTermination else { return false }
         if let win = eventWindow {
             if win === self { return false }
             if win.parent === self || win.sheetParent === self { return false }
@@ -1567,7 +1573,7 @@ final class SpotlightSearchPanel: NSPanel,
     override func resignKey() {
         super.resignKey()
         DispatchQueue.main.async { [weak self] in
-            guard let self, self.isVisible, !self.isKeyWindow,
+            guard let self, self.isVisible, !self.isKeyWindow, !self.isConfirmingTermination,
                   !FilePreviewController.shared.isPreviewWindow(NSApp.keyWindow, openedFrom: self) else { return }
             self.orderOut(nil)
         }
@@ -1844,7 +1850,7 @@ final class SpotlightSearchPanel: NSPanel,
         statusLabel.lineBreakMode = .byTruncatingMiddle
 
         hintLabel.font = .systemFont(ofSize: 11)
-        hintLabel.textColor = .tertiaryLabelColor
+        hintLabel.textColor = LiquidGlassTokens.readableSecondaryText
         hintLabel.alignment = .right
         hintLabel.lineBreakMode = .byTruncatingTail
 
@@ -2532,6 +2538,8 @@ final class SpotlightSearchPanel: NSPanel,
     // MARK: - Search Engine
 
     private func stopQuery() {
+        terminationVerificationTask?.cancel()
+        terminationVerificationTask = nil
         queryGeneration &+= 1
         contextMenuIdentity = nil
         materializationGeneration &+= 1
@@ -3035,7 +3043,7 @@ final class SpotlightSearchPanel: NSPanel,
             && selectedIndex < displayItems.count
         previewDivider.isHidden = !shouldShow
         previewPane.isHidden = !shouldShow
-        previewWidthConstraint.constant = shouldShow ? 236 : 0
+        previewWidthConstraint.constant = shouldShow ? SpotlightPreviewPaneView.expandedWidth : 0
         let item = shouldShow ? displayItems[selectedIndex] : nil
         if renderedPreviewItem != item {
             renderedPreviewItem = item
@@ -3188,10 +3196,19 @@ final class SpotlightSearchPanel: NSPanel,
                 orderOut(nil)
                 onNavigateToURL?(app.url, false)
             } else {
-                orderOut(nil)
+                let generation = queryGeneration
+                let presentation = presentationGeneration
                 let cfg = NSWorkspace.OpenConfiguration()
                 cfg.activates = true
-                NSWorkspace.shared.openApplication(at: app.url, configuration: cfg)
+                NSWorkspace.shared.openApplication(at: app.url, configuration: cfg) { [weak self] _, error in
+                    DispatchQueue.main.async {
+                        guard let self, self.isVisible, self.queryGeneration == generation,
+                              self.presentationGeneration == presentation else { return }
+                        if error != nil {
+                            self.flashStatus(L("无法打开应用，请确认应用仍存在。", "Could not open the app. Verify it still exists."))
+                        } else { self.orderOut(nil) }
+                    }
+                }
             }
 
         case .port(let port):
@@ -3199,7 +3216,7 @@ final class SpotlightSearchPanel: NSPanel,
                 flashStatus(L("无法安全确认该进程", "Cannot safely identify this process"))
                 return
             }
-            terminateTarget(pid: port.pid, name: "\(port.processName) (:\(port.port))", force: forceKill,
+            terminateTarget(pid: port.pid, identity: identity, name: "\(port.processName) (:\(port.port))", force: forceKill,
                             action: { PortManagerService.terminateProcess(port, force: forceKill) })
 
         case .process(let proc):
@@ -3210,7 +3227,7 @@ final class SpotlightSearchPanel: NSPanel,
                 flashStatus(L("无法安全确认该进程", "Cannot safely identify this process"))
                 return
             }
-            terminateTarget(pid: proc.pid, name: proc.name, force: forceKill,
+            terminateTarget(pid: proc.pid, identity: identity, name: proc.name, force: forceKill,
                             action: { PortManagerService.terminateProcess(pid: proc.pid, expectedIdentity: identity, force: forceKill) })
 
         case .windowAction(let action):
@@ -3231,21 +3248,53 @@ final class SpotlightSearchPanel: NSPanel,
         }
     }
 
-    private func terminateTarget(pid: Int32, name: String, force: Bool, action: () -> Bool) {
-        let ok = action()
-        if ok {
-            let verb = force ? L("已强制终止", "Force killed") : L("已结束进程", "Terminated")
-            flashStatus("\(verb)：\(name) (PID \(pid))")
-            cachedPorts.removeAll { $0.pid == pid }
-            cachedProcesses.removeAll { $0.pid == pid }
-            rebuildDisplayItems()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
-                guard let self, self.isVisible else { return }
-                self.refreshSystemDataIfNeeded(force: true)
-            }
-        } else {
+    private func terminateTarget(pid: Int32, identity: ProcessStartIdentity, name: String, force: Bool, action: () -> Bool) {
+        guard terminationVerificationTask == nil, !isConfirmingTermination else {
+            flashStatus(L("正在确认上一项操作，请稍候。", "Checking the previous request. Please wait."))
+            return
+        }
+        let generation = queryGeneration
+        let presentation = presentationGeneration
+        if force {
+            // Force kill may lose unsaved data even for a background command.
+            // Confirm the exact process and revalidate its identity after the modal returns.
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = L("强制终止 \(name) (PID \(pid))？", "Force kill \(name) (PID \(pid))?")
+            alert.informativeText = L("未保存的数据可能丢失。", "Unsaved work may be lost.")
+            alert.addButton(withTitle: L("取消", "Cancel"))
+            let kill = alert.addButton(withTitle: L("强制终止", "Force Kill"))
+            kill.hasDestructiveAction = true
+            isConfirmingTermination = true
+            let response = alert.runModal()
+            isConfirmingTermination = false
+            guard response == .alertSecondButtonReturn, isVisible,
+                  generation == queryGeneration, presentation == presentationGeneration else { return }
+        }
+        guard identity.matches(pid: pid), action() else {
             NSSound.beep()
-            flashStatus(L("无法结束 \(name) (PID \(pid))，可能需要更高权限", "Could not terminate \(name) (PID \(pid))"))
+            flashStatus(L("无法结束 \(name) (PID \(pid))，进程可能已变化或权限不足", "Could not terminate \(name) (PID \(pid)): process changed or permission denied."))
+            return
+        }
+        flashStatus(L("已发送结束请求，正在确认 \(name)…", "Termination requested; checking \(name)…"))
+        terminationVerificationTask = Task { @MainActor [weak self] in
+            let result = await PortManagerService.verifyExit(pid: pid, expected: identity)
+            guard !Task.isCancelled, let self, self.isVisible,
+                  self.queryGeneration == generation, self.presentationGeneration == presentation else { return }
+            self.terminationVerificationTask = nil
+            switch result {
+            case .exited:
+                self.cachedPorts.removeAll { $0.pid == pid && $0.startIdentity == identity }
+                self.cachedProcesses.removeAll { $0.pid == pid && $0.startIdentity == identity }
+                self.rebuildDisplayItems()
+                self.flashStatus(L("已确认进程退出：\(name)", "Process exit confirmed: \(name)"))
+            case .stillRunning:
+                self.flashStatus(L("\(name) 仍在运行，可能正在等待退出确认。", "\(name) is still running; it may be waiting for confirmation."))
+            case .unverified:
+                self.flashStatus(L("无法确认 \(name) 已退出，请刷新。", "Could not verify whether \(name) exited. Refresh to check."))
+            case .cancelled: return
+            }
+            self.refreshSystemDataIfNeeded(force: true)
         }
     }
 

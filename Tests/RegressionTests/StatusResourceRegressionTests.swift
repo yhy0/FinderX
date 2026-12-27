@@ -61,6 +61,46 @@ final class StatusResourceRegressionTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: document.path))
     }
 
+    func testTerminationVerificationDistinguishesRunningUnknownAndExited() async {
+        let expected = ProcessStartIdentity(seconds: 1, microseconds: 1, uid: getuid())
+        let running = await PortManagerService.verifyExit(pid: 42, expected: expected, attempts: 2, interval: 1,
+            observe: { _, _ in .running })
+        let unknown = await PortManagerService.verifyExit(pid: 42, expected: expected, attempts: 2, interval: 1,
+            observe: { _, _ in .unknown })
+        let exited = await PortManagerService.verifyExit(pid: 42, expected: expected,
+            observe: { _, _ in .exited })
+        XCTAssertEqual(running, .stillRunning)
+        XCTAssertEqual(unknown, .unverified)
+        XCTAssertEqual(exited, .exited)
+    }
+
+    func testTerminationVerificationCancellationDoesNotClaimSuccess() async {
+        let expected = ProcessStartIdentity(seconds: 1, microseconds: 1, uid: getuid())
+        let task = Task { await PortManagerService.verifyExit(pid: 42, expected: expected, attempts: 100,
+            observe: { _, _ in .running }) }
+        task.cancel()
+        let result = await task.value
+        XCTAssertEqual(result, .cancelled)
+    }
+
+    func testTerminationConfirmsRealDisposableChildExitAndRejectsStaleIdentity() async throws {
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        child.arguments = ["15"]
+        try child.run()
+        defer { if child.isRunning { child.terminate() }; child.waitUntilExit() }
+        let pid = child.processIdentifier
+        let identity = try XCTUnwrap(ProcessStartIdentity.read(pid: pid))
+        let stale = ProcessStartIdentity(seconds: identity.seconds + 1, microseconds: identity.microseconds, uid: identity.uid)
+        XCTAssertFalse(PortManagerService.terminateProcess(pid: pid, expectedIdentity: stale, force: true))
+        XCTAssertTrue(child.isRunning)
+        XCTAssertEqual(PortManagerService.observeExit(pid: pid, expected: identity), .running)
+        XCTAssertTrue(PortManagerService.terminateProcess(pid: pid, expectedIdentity: identity, force: false))
+        child.waitUntilExit()
+        let result = await PortManagerService.verifyExit(pid: pid, expected: identity)
+        XCTAssertEqual(result, .exited)
+    }
+
     func testPortScanBrokerCoalescesConcurrentConsumers() async {
         let counter = ScanCounter()
         let broker = PortScanBroker(scan: {

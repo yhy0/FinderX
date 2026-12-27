@@ -77,8 +77,12 @@ struct SpatialDockPressurePolicy {
             self = Self()
         }
         lastSample = now
-        cpu.update(enter: sample.cpuPercent >= 92, clear: sample.cpuPercent <= 78,
-                   at: now, entryDelay: 12)
+        if sample.cpuAvailable {
+            cpu.update(enter: sample.cpuPercent >= 92, clear: sample.cpuPercent <= 78, at: now, entryDelay: 12)
+        } else {
+            // No measurement is not idle or a continuing high-CPU dwell.
+            cpu = Dwell()
+        }
         memoryWarning.update(enter: sample.memoryPressure != .normal,
                              clear: sample.memoryPressure == .normal,
                              at: now, entryDelay: 8)
@@ -119,8 +123,8 @@ struct SpatialDockPressureTrend {
 enum SpatialDockPressurePresentation {
     static func snapshot(_ sample: SystemPressureSample, signal: SpatialDockPressurePolicy.Signal?,
                          trend: [Double] = []) -> SpatialDockActivitySnapshot {
-        let cpu = sample.cpuPercent.isFinite ? Int(min(100, max(0, sample.cpuPercent)).rounded()) : nil
-        let cpuLabel = cpu.map { "CPU \($0)%" } ?? "CPU —"
+        let usage = SpatialDockResourceUsage(cpu: sample.cpuAvailable ? sample.cpuPercent : nil,
+                                             memory: sample.memoryPercent, gpu: sample.gpuPercent)
         let memory: String
         switch sample.memoryPressure {
         case .normal: memory = L("内存正常", "RAM OK")
@@ -135,13 +139,11 @@ enum SpatialDockPressurePresentation {
         case .critical: thermal = L("严重过热", "Hot!")
         @unknown default: thermal = L("散热未知", "Heat —")
         }
+        let detail = ([usage.accessibilitySummary, memory, thermal] + (signal.map { [$0.detail] } ?? [])).joined(separator: " · ")
         return .init(kind: .pressure, title: SpatialDockActivityKind.pressure.title,
-                     detail: L("\(cpuLabel)·\(memory)·\(thermal)",
-                               "\(cpuLabel) · \(memory) · \(thermal)"),
-                     symbol: signal?.symbol ?? SpatialDockActivityKind.pressure.symbol,
-                     progress: cpu.map { Double($0)/100 }, active: signal != nil, urgency: signal?.urgent == true,
-                     shortLabel: signal?.shortLabel ?? cpuLabel, pressureTrend: trend,
-                     compactDetail: signal == nil ? memory : nil)
+                     detail: detail, symbol: signal?.symbol ?? SpatialDockActivityKind.pressure.symbol,
+                     active: signal != nil, urgency: signal?.urgent == true, pressureTrend: trend,
+                     resourceUsage: usage)
     }
 }
 
@@ -296,8 +298,60 @@ private final class SpatialDockCalendarWorker: @unchecked Sendable {
     }
 }
 
+/// Only changes in live provider demand should reconfigure activity sources.
+struct SpatialDockActivitySourceDemand: Equatable {
+    let enabled: Set<SpatialDockActivityKind>
+    let keepsMusicPaused: Bool
+    let livePressure: Bool
+    let liveCalendar: Bool
+
+    init(_ preferences: SpatialDockActivityPreferences) {
+        enabled = Set(SpatialDockActivityKind.allCases).subtracting(preferences.hidden)
+        let pinned = Set(preferences.pinned).intersection(enabled)
+        keepsMusicPaused = pinned.contains(.music)
+        livePressure = pinned.contains(.pressure)
+        liveCalendar = pinned.contains(.calendar)
+    }
+}
+
+extension SpatialDockActivityStore {
+    /// Apply the same persisted preference transition for both the running Dock
+    /// and controlled provider tests. Reordering / style changes are visual only.
+    func reloadSourceDemand(preferences: inout SpatialDockActivityPreferences) -> SpatialDockActivitySourceDemand? {
+        let previous = SpatialDockActivitySourceDemand(preferences)
+        preferences = load()
+        let next = SpatialDockActivitySourceDemand(preferences)
+        return previous == next ? nil : next
+    }
+}
+
 @MainActor
 final class SpatialDockSystemActivityProvider {
+    struct PressureSource {
+        let subscribe: (Bool, @escaping (SystemPressureSample) -> Void) -> UUID
+        let setResourceUsage: (UUID, Bool) -> Void
+        let unsubscribe: (UUID) -> Void
+
+        @MainActor static var shared: Self {
+            .init(subscribe: { includeResourceUsage, handler in
+                SystemMonitorService.shared.subscribePressure(includeResourceUsage: includeResourceUsage, handler)
+            }, setResourceUsage: { token, enabled in
+                SystemMonitorService.shared.setPressureResourceUsage(token, enabled: enabled)
+            }, unsubscribe: { token in
+                SystemMonitorService.shared.unsubscribePressure(token)
+            })
+        }
+    }
+
+    private let pressureSource: PressureSource
+    init(pressureSource: PressureSource? = nil) {
+        self.pressureSource = pressureSource ?? .shared
+    }
+
+    func start(demand: SpatialDockActivitySourceDemand) {
+        start(enabled: demand.enabled, livePressure: demand.livePressure, liveCalendar: demand.liveCalendar)
+    }
+
     var onChange: (([SpatialDockActivitySnapshot]) -> Void)?
 
     private var pressureToken: UUID?
@@ -307,7 +361,6 @@ final class SpatialDockSystemActivityProvider {
     private var pressurePolicy = SpatialDockPressurePolicy()
     private var pressure: SpatialDockPressurePolicy.Signal?
     private var latestPressureSample: SystemPressureSample?
-    private var pressureTrend = SpatialDockPressureTrend()
     private var pressureSnapshot: SpatialDockActivitySnapshot?
     private var livePressure = false
     private var calendar: SpatialDockCalendarPolicy.Presentation?
@@ -329,6 +382,7 @@ final class SpatialDockSystemActivityProvider {
         if pressureToken != nil,selected==enabledKinds {
             if self.livePressure != showLive {
                 self.livePressure = showLive
+                refreshResourceDemand()
                 updatePressurePresentation()
             }
             if self.liveCalendar != showCalendar {
@@ -363,7 +417,7 @@ final class SpatialDockSystemActivityProvider {
                 return (center,token)
             }
         }
-        pressureToken = SystemMonitorService.shared.subscribePressure { [weak self] sample in
+        pressureToken = pressureSource.subscribe(showLive) { [weak self] sample in
             self?.ingest(sample)
         }
         refreshCalendar(force: true)
@@ -372,7 +426,7 @@ final class SpatialDockSystemActivityProvider {
     func stop() {
         guard pressureToken != nil else { return }
         generation &+= 1
-        if let pressureToken { SystemMonitorService.shared.unsubscribePressure(pressureToken) }
+        if let pressureToken { pressureSource.unsubscribe(pressureToken) }
         pressureToken = nil
         if let calendarObserver { NotificationCenter.default.removeObserver(calendarObserver) }
         calendarObserver = nil
@@ -382,7 +436,6 @@ final class SpatialDockSystemActivityProvider {
         pressurePolicy = SpatialDockPressurePolicy()
         pressure = nil
         latestPressureSample = nil
-        pressureTrend = SpatialDockPressureTrend()
         pressureSnapshot = nil
         livePressure = false
         calendar = nil
@@ -443,19 +496,24 @@ final class SpatialDockSystemActivityProvider {
         if enabledKinds.contains(.pressure) {
             pressure = pressurePolicy.ingest(sample,at:now)
             latestPressureSample = sample
-            pressureTrend.ingest(cpu: sample.cpuPercent,at:now)
+            refreshResourceDemand()
             updatePressurePresentation()
         }
         refreshCalendar(force: false)
     }
 
+    private func refreshResourceDemand() {
+        guard let pressureToken else { return }
+        pressureSource.setResourceUsage(pressureToken,
+            enabledKinds.contains(.pressure) && (livePressure || pressure != nil))
+    }
+
     private func updatePressurePresentation() {
         let next: SpatialDockActivitySnapshot? = latestPressureSample.flatMap { sample in
             livePressure || pressure != nil
-                ? SpatialDockPressurePresentation.snapshot(sample,signal:pressure,
-                      trend:livePressure ? pressureTrend.samples : []) : nil
+                ? SpatialDockPressurePresentation.snapshot(sample,signal:pressure) : nil
         }
-        // Quantized CPU and categorical pressure changes only, not every tick.
+        // Quantized CPU/RAM/GPU and categorical pressure changes only, not every tick.
         guard next != pressureSnapshot else { return }
         pressureSnapshot = next
         publish()

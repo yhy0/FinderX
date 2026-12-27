@@ -205,7 +205,8 @@ final class SpatialDockTransferShelfProvider {
                 }
             }
             activities.append(.init(kind:.shelf,title:L("文件暂存架","File Shelf"),detail:detail,
-                symbol:"tray.full.fill",active:true,shortLabel:headline,compactDetail:compact,compactDetailMonospaced:monospaced))
+                symbol:"tray.full.fill",active:true,shortLabel:headline,compactDetail:compact,compactDetailMonospaced:monospaced,
+                shelfCountdownTone:state.shelfCountdown?.tone))
         }
         onChange?(activities)
     }

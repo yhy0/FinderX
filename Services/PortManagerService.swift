@@ -59,10 +59,42 @@ enum PortManagerService {
     static func terminateProcess(pid: Int32, expectedIdentity: ProcessStartIdentity?, force: Bool) -> Bool {
         guard pid > 1, pid != getpid(), let expectedIdentity, expectedIdentity.uid == getuid(), expectedIdentity.matches(pid: pid) else { return false }
         if !force, let app = NSRunningApplication(processIdentifier: pid) {
-            if app.terminate() { return true }
+            // Do not silently turn a refused graceful GUI quit into a POSIX signal.
+            return app.terminate()
         }
         guard expectedIdentity.matches(pid: pid) else { return false }
         return Darwin.kill(pid, force ? SIGKILL : SIGTERM) == 0
+    }
+
+    enum ExitObservation: Equatable, Sendable { case running, exited, unknown }
+    enum ExitResult: Equatable, Sendable { case exited, stillRunning, unverified, cancelled }
+
+    /// A missing identity can also mean a failed read; only ESRCH or a different
+    /// start identity positively establish that the original process is gone.
+    static func observeExit(pid: Int32, expected: ProcessStartIdentity) -> ExitObservation {
+        if let actual = ProcessStartIdentity.read(pid: pid) {
+            return actual == expected ? .running : .exited
+        }
+        if Darwin.kill(pid, 0) == -1 && errno == ESRCH { return .exited }
+        return .unknown
+    }
+
+    /// Signal delivery is not termination. Poll the original identity with a
+    /// bounded cancellable observation; never signal a replacement PID again.
+    static func verifyExit(pid: Int32, expected: ProcessStartIdentity,
+                           attempts: Int = 30, interval: UInt64 = 100_000_000,
+                           observe: @Sendable (Int32, ProcessStartIdentity) -> ExitObservation = { pid, expected in PortManagerService.observeExit(pid: pid, expected: expected) }) async -> ExitResult {
+        var last: ExitObservation = .unknown
+        for index in 0..<max(1, attempts) {
+            guard !Task.isCancelled else { return .cancelled }
+            last = observe(pid, expected)
+            if last == .exited { return .exited }
+            if index + 1 < max(1, attempts) {
+                do { try await Task.sleep(nanoseconds: interval) }
+                catch { return .cancelled }
+            }
+        }
+        return Task.isCancelled ? .cancelled : (last == .running ? .stillRunning : .unverified)
     }
 
     // MARK: - Parsing & Process Enrichment

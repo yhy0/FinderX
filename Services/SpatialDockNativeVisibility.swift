@@ -4,27 +4,35 @@ import Foundation
 import Security
 import Darwin
 
-/// A temporary lease of exactly the two native preferences needed for edge suppression.
+/// A temporary lease of exactly the native preferences needed for edge suppression.
 /// nil means the user had no explicit value; it must be removed, not replaced by a default.
 struct SpatialNativeDockPreferences: Codable, Equatable {
     var autohide: Bool?
     var delay: Double?
-    static let suppressed = Self(autohide: true, delay: 999)
+    // Native fullscreen uses continued edge pressure ("dig"), not autohide-delay.
+    var fullscreenDelay: Double? = nil
+    static let suppressed = Self(autohide: true, delay: 999, fullscreenDelay: 999)
 
     /// Restore only values still owned by this lease. A change in System Settings/⌥⌘D
     /// is not a request for Finder X to fight the user or reset unrelated preferences.
-    func restoring(original: Self) -> Self {
+    func restoring(original: Self, ownsFullscreenDelay: Bool = true) -> Self {
         var result = self
         if delay == Self.suppressed.delay { result.delay = original.delay }
-        // A newly chosen wake delay is also an explicit change to the auto-hide behavior.
+        if ownsFullscreenDelay, fullscreenDelay == Self.suppressed.fullscreenDelay {
+            result.fullscreenDelay = original.fullscreenDelay
+        }
+        // A newly chosen wake delay is also an explicit change to auto-hide.
+        // An original (yet unwritten) value may be present after a partial write.
+        let fullscreenUnchanged = !ownsFullscreenDelay || fullscreenDelay == Self.suppressed.fullscreenDelay || fullscreenDelay == original.fullscreenDelay
         if autohide == Self.suppressed.autohide,
-           delay == Self.suppressed.delay || delay == original.delay {
+           delay == Self.suppressed.delay || delay == original.delay,
+           fullscreenUnchanged {
             result.autohide = original.autohide
         }
         return result
     }
 
-    static func decode(autohide: Any?, delay: Any?) -> Self? {
+    static func decode(autohide: Any?, delay: Any?, fullscreenDelay: Any? = nil) -> Self? {
         var result = Self(autohide: nil, delay: nil)
         if let autohide {
             guard let n = autohide as? NSNumber, CFGetTypeID(n) == CFBooleanGetTypeID() else { return nil }
@@ -34,6 +42,11 @@ struct SpatialNativeDockPreferences: Codable, Equatable {
             guard let n = delay as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(),
                   n.doubleValue.isFinite, n.doubleValue >= 0 else { return nil }
             result.delay = n.doubleValue
+        }
+        if let fullscreenDelay {
+            guard let n = fullscreenDelay as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(),
+                  n.doubleValue.isFinite, n.doubleValue >= 0 else { return nil }
+            result.fullscreenDelay = n.doubleValue
         }
         return result
     }
@@ -64,8 +77,10 @@ enum SpatialNativeDockLeaseError: Error {
 /// AppKit event loop, no timers. An exclusive lock spans the entire lease.
 struct SpatialNativeDockLease {
     let directory: URL
-    var read: () throws -> SpatialNativeDockPreferences
-    var write: (SpatialNativeDockPreferences) throws -> Void
+    // Legacy v1 journals owned only the desktop keys. Read and write exactly
+    // those keys when recovering them, even if a fullscreen preference exists.
+    var read: (Bool) throws -> SpatialNativeDockPreferences
+    var write: (SpatialNativeDockPreferences, Bool) throws -> Void
     var reload: () throws -> Void
     var journal: URL { directory.appendingPathComponent("restore-v1.plist") }
 
@@ -88,13 +103,13 @@ struct SpatialNativeDockLease {
     /// Caller holds lock. Journal is durable before any preferences are touched.
     func acquire() throws {
         try recover()
-        let original = try read()
+        let original = try read(true)
         // A preexisting identical system configuration belongs to the user, not us.
         guard original != .suppressed else { return }
-        let data = try PropertyListEncoder().encode(Record(version: 1, original: original))
+        let data = try PropertyListEncoder().encode(Record(version: 2, original: original))
         try data.write(to: journal, options: .atomic)
         do {
-            try write(.suppressed)
+            try write(.suppressed, true)
             try reload()
         } catch {
             // Includes a partially applied write and failed Dock restart.
@@ -108,17 +123,24 @@ struct SpatialNativeDockLease {
         guard FileManager.default.fileExists(atPath: journal.path) else { return }
         let data = try Data(contentsOf: journal)
         guard data.count <= 4096, let record = try? PropertyListDecoder().decode(Record.self, from: data),
-              record.version == 1, record.original.delay.map({ $0.isFinite && $0 >= 0 }) ?? true else {
+              (record.version == 1 || record.version == 2),
+              record.original.delay.map({ $0.isFinite && $0 >= 0 }) ?? true,
+              record.original.fullscreenDelay.map({ $0.isFinite && $0 >= 0 }) ?? true else {
             throw SpatialNativeDockLeaseError.invalidJournal
         }
-        let current = try read()
-        // If the parent died partway through writing the two keys, the same compare-and-restore
-        // rules handle partial application. Never replace the entire Dock preference domain.
-        let restored = current.restoring(original: record.original)
-        if current != restored { try write(restored) }
+        let ownsFullscreenDelay = record.version == 2
+        let current = try read(ownsFullscreenDelay)
+        // A v1 journal never owned the fullscreen key. Never restore it from a
+        // missing v1 value, even if the user independently chose our delay.
+        var original = record.original
+        if !ownsFullscreenDelay { original.fullscreenDelay = nil }
+        // The same compare-and-restore rules handle partial application. Never
+        // replace the entire Dock preference domain.
+        let restored = current.restoring(original: original, ownsFullscreenDelay: ownsFullscreenDelay)
+        if current != restored { try write(restored, ownsFullscreenDelay) }
         // If the previous process died after restoring the keys but before reloading
         // Dock, restarting once here is safe and completes the interrupted transaction.
-        if current != restored || current == record.original { try reload() }
+        if current != restored || current == original { try reload() }
         try FileManager.default.removeItem(at: journal)
     }
 
@@ -135,29 +157,34 @@ struct SpatialNativeDockLease {
 
     private static let domain = "com.apple.dock" as CFString
 
-    static func systemRead() throws -> SpatialNativeDockPreferences {
+    static func systemRead(includeFullscreenDelay: Bool = true) throws -> SpatialNativeDockPreferences {
         guard CFPreferencesSynchronize(domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost),
               let snapshot = SpatialNativeDockPreferences.decode(
                 autohide: CFPreferencesCopyValue("autohide" as CFString, domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost),
-                delay: CFPreferencesCopyValue("autohide-delay" as CFString, domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
+                delay: CFPreferencesCopyValue("autohide-delay" as CFString, domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost),
+                fullscreenDelay: includeFullscreenDelay ? CFPreferencesCopyValue("digduration-duration" as CFString, domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost) : nil
               ) else { throw SpatialNativeDockLeaseError.invalidPreferences }
         return snapshot
     }
 
-    static func systemWrite(_ value: SpatialNativeDockPreferences) throws {
+    static func systemWrite(_ value: SpatialNativeDockPreferences, includeFullscreenDelay: Bool) throws {
         var changes: [String: Any] = [:]
         var removals: [String] = []
         if let autohide = value.autohide { changes["autohide"] = autohide } else { removals.append("autohide") }
         if let delay = value.delay { changes["autohide-delay"] = delay } else { removals.append("autohide-delay") }
+        if includeFullscreenDelay {
+            if let fullscreenDelay = value.fullscreenDelay { changes["digduration-duration"] = fullscreenDelay }
+            else { removals.append("digduration-duration") }
+        }
         CFPreferencesSetMultiple(changes as CFDictionary, removals as CFArray,
                                  domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
         guard CFPreferencesSynchronize(domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost),
-              try systemRead() == value else { throw SpatialNativeDockLeaseError.writeFailed }
+              try systemRead(includeFullscreenDelay: includeFullscreenDelay) == value else { throw SpatialNativeDockLeaseError.writeFailed }
     }
 
     static func reloadDock() throws {
         // macOS has no supported API to change the wake delay live. Reload once
-        // after both keys, only at acquire/release. No shell interpolation, no sudo.
+        // after the leased keys, only at acquire/release. No shell interpolation, no sudo.
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/usr/bin/killall")
         task.arguments = ["Dock"]

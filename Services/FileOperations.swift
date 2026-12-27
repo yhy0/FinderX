@@ -140,6 +140,73 @@ struct FileTransferRequest {
     }
 }
 
+/// Freeze the selected directory entry before a destructive confirmation.
+/// lstat-based FileIdentity distinguishes a symlink from its target and catches
+/// same-path replacement before mutation.
+struct FileRemovalTarget {
+    let url: URL
+    let identity: FileIdentity
+
+    init(url: URL, identity: FileIdentity) {
+        self.url = url.standardizedFileURL
+        self.identity = identity
+    }
+
+    init(url: URL) throws {
+        try self.init(url: url, identity: FileIdentity(url.standardizedFileURL))
+    }
+
+    func originalStillAtPath() throws -> Bool {
+        do { return try FileIdentity(url) == identity }
+        catch let error as NSError where error.domain == NSPOSIXErrorDomain && error.code == Int(ENOENT) { return false }
+    }
+
+    func validate() throws {
+        guard try FileIdentity(url) == identity else {
+            throw CocoaError(.fileWriteUnknown, userInfo: [
+                NSURLErrorKey: url,
+                NSLocalizedDescriptionKey: L("“\(url.lastPathComponent)”已被替换，未删除。", "“\(url.lastPathComponent)” was replaced and was not deleted.")
+            ])
+        }
+    }
+}
+
+enum FileRemovalMode: Equatable { case trash, permanent }
+
+struct FileRemovalReport {
+    let requested: Int
+    var completed: [URL] = []
+    var trashChanges: [FileChange] = []
+    var removedPaths: Set<String> = []
+    var failed: URL?
+    var failure: Error?
+    var unattempted: [URL] = []
+    var warnings: [String] = []
+    var cancelled = false
+
+    var isComplete: Bool { completed.count == requested && failed == nil && unattempted.isEmpty && !cancelled && warnings.isEmpty }
+    var needsReview: Bool { !isComplete }
+
+    var countsText: String {
+        let failedCount = failed == nil ? 0 : 1
+        return L("已完成 \(completed.count) 项 · 失败 \(failedCount) 项 · 未执行 \(unattempted.count) 项",
+                 "\(completed.count) completed · \(failedCount) failed · \(unattempted.count) not attempted")
+    }
+
+    var reviewText: String {
+        var parts = [countsText]
+        if cancelled { parts.append(L("操作已取消。", "Operation cancelled.")) }
+        if let failed, let failure { parts.append("\(failed.lastPathComponent): \(failure.localizedDescription)") }
+        parts.append(contentsOf: warnings)
+        return parts.joined(separator: "\n")
+    }
+}
+
+struct FileRemovalFailure: LocalizedError {
+    let report: FileRemovalReport
+    var errorDescription: String? { report.reviewText }
+}
+
 enum FileOperations {
     static let fm = FileManager.default
     private static let transferQueue = DispatchQueue(label: "com.FinderX.file-transfer", qos: .userInitiated)
@@ -384,35 +451,101 @@ enum FileOperations {
         }.destinations
     }
 
+    /// Stop on first failure, but preserve the successful prefix and publish
+    /// mutations even for a failing recursive removal that may have changed
+    /// some descendants. Providers are injectable for a disposable Trash.
+    static func remove(
+        _ targets: [FileRemovalTarget],
+        mode: FileRemovalMode,
+        control: FileOperationCancellation = FileOperationCancellation(),
+        trash: (URL) throws -> URL? = { original in
+            var resulting: NSURL?
+            try fm.trashItem(at: original, resultingItemURL: &resulting)
+            return resulting as URL?
+        },
+        permanent: (URL) throws -> Void = { try fm.removeItem(at: $0) },
+        notify: (URL) -> Void = { notifyChange(in: $0) }
+    ) -> FileRemovalReport {
+        var report = FileRemovalReport(requested: targets.count)
+        var affected = Set<URL>()
+        defer { affected.forEach(notify) }
+        for (index, target) in targets.enumerated() {
+            if control.isCancelled {
+                report.cancelled = true
+                report.unattempted = targets[index...].map(\.url)
+                break
+            }
+            let original = target.url
+            // Resolve the parent only: deleting a symbolic link must never
+            // purge the real target from a cached space report.
+            let parent = original.deletingLastPathComponent()
+            let canonical = parent.resolvingSymlinksInPath().appendingPathComponent(original.lastPathComponent).standardizedFileURL
+            var startedMutation = false
+            do {
+                try target.validate()
+                if control.isCancelled {
+                    report.cancelled = true
+                    report.unattempted = targets[index...].map(\.url)
+                    break
+                }
+                affected.insert(parent.standardizedFileURL)
+                startedMutation = true
+                switch mode {
+                case .trash:
+                    let resulting = try trash(original)
+                    if try target.originalStillAtPath() {
+                        throw CocoaError(.fileWriteUnknown, userInfo: [NSLocalizedDescriptionKey: L("未确认原项目已移除。", "The original item was not confirmed removed.")])
+                    }
+                    report.completed.append(original)
+                    report.removedPaths.formUnion([original.path,canonical.path])
+                    if let resulting = resulting?.standardizedFileURL,
+                       resulting != original, let actual = try? FileIdentity(resulting), actual == target.identity {
+                        report.trashChanges.append(FileChange(original:original,current:resulting,identity:actual))
+                    } else {
+                        report.warnings.append(L("“\(original.lastPathComponent)”已移入废纸篓，但无法验证撤销所需的目标身份。", "“\(original.lastPathComponent)” was moved to Trash, but its undo destination could not be verified."))
+                    }
+                case .permanent:
+                    try permanent(original)
+                    if try target.originalStillAtPath() {
+                        throw CocoaError(.fileWriteUnknown, userInfo: [NSLocalizedDescriptionKey: L("未确认原项目已移除。", "The original item was not confirmed removed.")])
+                    }
+                    report.completed.append(original)
+                    report.removedPaths.formUnion([original.path,canonical.path])
+                }
+            } catch {
+                // Even an error can follow a partial recursive deletion or an
+                // unverified publication. Reconcile the parent and do not
+                // suggest that a failed item is necessarily unchanged.
+                affected.insert(parent.standardizedFileURL)
+                if startedMutation {
+                    report.warnings.append(L("“\(original.lastPathComponent)”可能已部分变化，请检查后重试。", "“\(original.lastPathComponent)” may have changed partially. Review before retrying."))
+                }
+                report.failed = original
+                report.failure = error
+                report.unattempted = targets.dropFirst(index+1).map(\.url)
+                break
+            }
+        }
+        return report
+    }
+
     static func moveToTrash(urls: [URL]) throws {
-        _ = try moveToTrashWithChanges(urls: urls)
+        let report = remove(try urls.map { try FileRemovalTarget(url:$0) },mode:.trash)
+        // These callers do not manage Finder X undo; successful movement is
+        // enough even when the native provider didn't return a receipt.
+        if report.failed != nil || !report.unattempted.isEmpty || report.cancelled { throw FileRemovalFailure(report:report) }
     }
 
     @discardableResult
     static func moveToTrashWithChanges(urls: [URL]) throws -> [FileChange] {
-        var affectedDirs: Set<URL> = []
-        var changes: [FileChange] = []
-        for url in urls {
-            let original = url.standardizedFileURL
-            affectedDirs.insert(original.deletingLastPathComponent())
-            var resulting: NSURL?
-            try fm.trashItem(at: original, resultingItemURL: &resulting)
-            if let trashed = (resulting as URL?)?.standardizedFileURL,
-               let identity = try? FileIdentity(trashed) {
-                changes.append(FileChange(original: original, current: trashed, identity: identity))
-            }
-        }
-        affectedDirs.forEach { notifyChange(in: $0) }
-        return changes
+        let report = remove(try urls.map { try FileRemovalTarget(url:$0) },mode:.trash)
+        if report.needsReview { throw FileRemovalFailure(report:report) }
+        return report.trashChanges
     }
 
     static func deletePermanently(urls: [URL]) throws {
-        var affectedDirs: Set<URL> = []
-        for url in urls {
-            affectedDirs.insert(url.deletingLastPathComponent())
-            try fm.removeItem(at: url)
-        }
-        affectedDirs.forEach { notifyChange(in: $0) }
+        let report = remove(try urls.map { try FileRemovalTarget(url:$0) },mode:.permanent)
+        if report.needsReview { throw FileRemovalFailure(report:report) }
     }
 
     static func copyPathsToPasteboard(_ urls: [URL], namesOnly: Bool = false) {

@@ -374,6 +374,9 @@ final class FilePaneViewController: NSViewController,
     private var pendingArrivalHighlightURLs: Set<URL> = []
     private var pendingArrivalDeadline: CFTimeInterval = 0
     private var virtualQuery: NSMetadataQuery?
+    private var virtualQueryFailed = false
+    private var virtualResultCount: Int?
+    private var virtualGathering = false
     private var statusToastTimer: Timer?
     private var capacityQueryID: UUID?
     private var capacityOperation: Operation?
@@ -472,13 +475,16 @@ final class FilePaneViewController: NSViewController,
     private var lastDropZoneTint: NSColor?
 
     private let initialSelection: [URL]
+    private let virtualQueryStarter: (NSMetadataQuery) -> Bool
 
-    init(paneIndex: Int, initialURL: URL, initialSelection: [URL] = []) {
+    init(paneIndex: Int, initialURL: URL, initialSelection: [URL] = [],
+         virtualQueryStarter: @escaping (NSMetadataQuery) -> Bool = { $0.start() }) {
         self.paneIndex = paneIndex
         let std = initialURL.standardizedFileURL
         self.currentDirectory = std
         self.paneMode = .directory(std)
         self.initialSelection = initialSelection.map(\.standardizedFileURL)
+        self.virtualQueryStarter = virtualQueryStarter
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -495,7 +501,11 @@ final class FilePaneViewController: NSViewController,
     }
 
     override func loadView() {
-        let root = AppearanceObservingRootView()
+        // The host assigns the actual pane frame when its split geometry is
+        // ready. Native glass may lay out during viewDidLoad, before that
+        // assignment; a zero-width root makes the two 8-point insets
+        // mathematically impossible and breaks AppKit glass constraints.
+        let root = AppearanceObservingRootView(frame: NSRect(x: 0, y: 0, width: 480, height: 320))
         root.wantsLayer = true
         root.onAppearanceChanged = { [weak self] in
             self?.updateActiveAppearance()
@@ -1433,13 +1443,13 @@ final class FilePaneViewController: NSViewController,
         paneFluidMotion.cancel()
         pendingDirectoryMotion = nil
         if browsingMode == .space { setBrowsingMode(.list) }
-        hideFilterField()
+        clearFilterField()
         stopVirtualQuery()
         stopWatching()
         paneMode = .recents
         spaceButton.isHidden = true
         breadcrumbBar.updateVirtual(title: L("最近使用", "Recents"))
-        statusLabel.stringValue = L("正在加载最近使用的文件…", "Loading recent files…")
+        clearVirtualResults()
 
         let query = NSMetadataQuery()
         let thirtyDaysAgo = Date(timeIntervalSinceNow: -30 * 24 * 3600)
@@ -1457,13 +1467,13 @@ final class FilePaneViewController: NSViewController,
         paneFluidMotion.cancel()
         pendingDirectoryMotion = nil
         if browsingMode == .space { setBrowsingMode(.list) }
-        hideFilterField()
+        clearFilterField()
         stopVirtualQuery()
         stopWatching()
         paneMode = .tag(tag.name)
         spaceButton.isHidden = true
         breadcrumbBar.updateVirtual(title: L("标签：\(tag.name)", "Tag: \(tag.name)"))
-        statusLabel.stringValue = L("正在加载标签「\(tag.name)」的文件…", "Loading files tagged “\(tag.name)”…")
+        clearVirtualResults()
 
         let query = NSMetadataQuery()
         query.predicate = NSPredicate(format: "kMDItemUserTags == %@", tag.name)
@@ -1471,6 +1481,17 @@ final class FilePaneViewController: NSViewController,
         query.sortDescriptors = [NSSortDescriptor(key: NSMetadataItemFSContentChangeDateKey, ascending: false)]
         startVirtualQuery(query)
         onDirectoryChanged?(self, currentDirectory)
+    }
+
+    private func clearVirtualResults() {
+        virtualResultCount = nil
+        virtualQueryFailed = false
+        virtualGathering = true
+        // Do not display, select or allow actions on the previous directory
+        // or previous tag while the new metadata query has no results yet.
+        pendingArrivalHighlightURLs.removeAll()
+        allItems = []
+        applyFilterAndSort(preserveSelection: false)
     }
 
     private func startVirtualQuery(_ query: NSMetadataQuery) {
@@ -1488,10 +1509,18 @@ final class FilePaneViewController: NSViewController,
             object: query
         )
         self.virtualQuery = query
-        query.start()
+        if !virtualQueryStarter(query) {
+            stopVirtualQuery()
+            virtualQueryFailed = true
+            virtualGathering = false
+            updateStatusBar()
+        }
     }
 
     private func stopVirtualQuery() {
+        virtualResultCount = nil
+        virtualQueryFailed = false
+        virtualGathering = false
         if let q = virtualQuery {
             NotificationCenter.default.removeObserver(self, name: .NSMetadataQueryDidFinishGathering, object: q)
             NotificationCenter.default.removeObserver(self, name: .NSMetadataQueryDidUpdate, object: q)
@@ -1505,6 +1534,8 @@ final class FilePaneViewController: NSViewController,
         query.disableUpdates()
         defer { query.enableUpdates() }
 
+        virtualResultCount = query.resultCount
+        virtualGathering = query.isGathering
         let limit = min(query.resultCount, 200)
         var items: [FileItem] = []
         items.reserveCapacity(limit)
@@ -1846,6 +1877,21 @@ final class FilePaneViewController: NSViewController,
         }
 
         guard statusToastTimer == nil else { return }
+        if case .directory = paneMode {
+            // Ordinary directory status follows the shared directory snapshot.
+        } else {
+            updateSelectionActionPill(selected: selectedFileItems(), selectedSize: 0)
+            if virtualQueryFailed {
+                statusLabel.stringValue = L("无法启动索引查询 · 请刷新重试", "Couldn’t start index query · Refresh to retry")
+                statusLabel.textColor = .systemRed
+                return
+            }
+            if virtualResultCount == nil {
+                statusLabel.stringValue = L("正在读取索引…", "Reading index…")
+                statusLabel.textColor = .secondaryLabelColor
+                return
+            }
+        }
         let total = rootNodes.count
         if browsingMode == .space {
             let rows = selectedSpaceEntries
@@ -1856,7 +1902,9 @@ final class FilePaneViewController: NSViewController,
             return
         }
         let selected = selectedFileItems()
-        let freeSpace = currentFreeSpaceText()
+        let freeSpace: String
+        if case .directory = paneMode { freeSpace = currentFreeSpaceText() }
+        else { freeSpace = "" }
 
         var totalSelectedSize: Int64 = 0
         if selected.isEmpty {
@@ -1870,6 +1918,13 @@ final class FilePaneViewController: NSViewController,
                 "选择了 \(selected.count) 项\(sizePart) (共 \(total) 项)",
                 "\(selected.count) selected\(sizePart) (of \(total))"
             ) + (freeSpace.isEmpty ? "" : " · " + freeSpace)
+        }
+        if case .directory = paneMode {
+        } else if let indexed = virtualResultCount {
+            if indexed > total {
+                statusLabel.stringValue += L(" · 显示 \(total) / \(indexed) 个索引结果", " · Showing \(total) of \(indexed) indexed results")
+            }
+            if virtualGathering { statusLabel.stringValue += L(" · 仍在查询…", " · Searching…") }
         }
         statusLabel.textColor = .secondaryLabelColor
         updateSelectionActionPill(selected: selected, selectedSize: totalSelectedSize)
@@ -2765,6 +2820,7 @@ final class FilePaneViewController: NSViewController,
 
     func moveToTrashItems(_ items: [FileItem]) {
         guard !items.isEmpty else { return }
+        guard let targets = removalTargets(for: items) else { return }
         if items.count == 1,
            let single = items.first,
            single.url.pathExtension.lowercased() == "app",
@@ -2783,9 +2839,14 @@ final class FilePaneViewController: NSViewController,
             let handleResponse: (NSApplication.ModalResponse) -> Void = { [weak self] response in
                 switch response {
                 case .alertFirstButtonReturn:
-                    onUninstallApp(single.url)
+                    do {
+                        try targets[0].validate()
+                        onUninstallApp(single.url)
+                    } catch {
+                        self?.showErrorAlert(title: L("项目已变化", "Item Changed"), error: error)
+                    }
                 case .alertSecondButtonReturn:
-                    self?.performMoveToTrash(items)
+                    self?.performRemoval(targets, mode: .trash)
                 default:
                     break
                 }
@@ -2801,48 +2862,65 @@ final class FilePaneViewController: NSViewController,
             informativeText: L("文件将移入系统废纸篓，可在废纸篓中还原。", "Items will be moved to Trash and can be restored from Trash."),
             in: view.window
         ) { [weak self] in
-            self?.performMoveToTrash(items)
+            self?.performRemoval(targets, mode: .trash)
         }
     }
 
-    private func performMoveToTrash(_ items: [FileItem]) {
-        let estimatedBytes: Int64
-        if browsingMode == .space {
-            let selectedURLs = Set(items.map { $0.url.standardizedFileURL })
-            estimatedBytes = selectedSpaceEntries
-                .filter { selectedURLs.contains($0.url.standardizedFileURL) }
-                .compactMap(\.bytes)
-                .reduce(0, +)
-        } else {
-            estimatedBytes = items.compactMap { item in
-                item.fileSize ?? FolderSizeCalculator.shared.cachedSize(for: item.url, modifiedAt: item.modificationDate)
-            }.reduce(0, +)
-        }
+    private func removalTargets(for items: [FileItem]) -> [FileRemovalTarget]? {
         do {
-            let urls = items.map { $0.url }
-            let preResolvedPaths = DirectorySpaceReport.canonicalRemovalPaths(for: urls)
-            let trashChanges = try FileOperations.moveToTrashWithChanges(urls: urls)
-            FileUndoHistory.shared.record(.trash, changes: trashChanges)
-            reloadFilesFromDisk()
-            let freeText = VolumeCapacityInfo.read(for: currentDirectory)?.shortFreeText
-                ?? FileOperations.availableDiskSpaceString(for: currentDirectory)
-            let sizePart = estimatedBytes > 0
-                ? L("（约 \(FileItem.formattedSize(estimatedBytes))）", " (~\(FileItem.formattedSize(estimatedBytes)))")
-                : ""
-            let feedback = L(
-                "已移到废纸篓：\(items.count) 项\(sizePart) · 当前卷 \(freeText)",
-                "Moved \(items.count) item(s) to Trash\(sizePart) · Volume \(freeText)"
-            )
-            showStatusToast(feedback)
-            if browsingMode == .space || spaceAnalysis.report != nil {
-                spaceAnalysis.recordTrashFeedback(feedback, removedURLs: urls, preResolvedPaths: preResolvedPaths)
-            }
+            return try items.map { try FileRemovalTarget(url: $0.url) }
         } catch {
-            showErrorAlert(title: L("移到废纸篓失败", "Couldn’t Move to Trash"), error: error)
+            showErrorAlert(title: L("无法确认删除对象", "Couldn’t Verify Removal Targets"), error: error)
+            return nil
         }
+    }
+
+    /// The selected objects are frozen before confirmation. File mutation uses
+    /// the existing worker queue; undo records survive navigation or window
+    /// closure and only successful targets update the space report.
+    private func performRemoval(_ targets: [FileRemovalTarget], mode: FileRemovalMode) {
+        let origin = paneMode
+        let owner = view.window
+        showStatusToast(mode == .trash ? L("正在移到废纸篓…", "Moving to Trash…") : L("正在删除…", "Deleting…"))
+        FileOperations.performMutation({
+            FileOperations.remove(targets, mode: mode)
+        }, completion: { [weak self, weak owner] result in
+            switch result {
+            case .success(let report):
+                if mode == .trash {
+                    FileUndoHistory.shared.record(.trash, changes: report.trashChanges)
+                }
+                let feedback = report.isComplete
+                    ? (mode == .trash ? L("已移到废纸篓：\(report.completed.count) 项", "Moved \(report.completed.count) items to Trash")
+                                      : L("已删除：\(report.completed.count) 项", "Deleted \(report.completed.count) items"))
+                    : report.countsText
+                if let self, self.paneMode == origin {
+                    if case .directory = origin {
+                        self.reloadFilesFromDisk()
+                    } else {
+                        // The search index can lag actual deletion; never
+                        // leave confirmed removed entry rows actionable.
+                        self.allItems.removeAll { report.completed.contains($0.url.standardizedFileURL) }
+                        self.applyFilterAndSort()
+                    }
+                    self.showStatusToast(feedback, color: report.needsReview ? .systemOrange : .controlAccentColor)
+                    if (self.browsingMode == .space || self.spaceAnalysis.report != nil), !report.completed.isEmpty {
+                        self.spaceAnalysis.recordTrashFeedback(feedback, preResolvedPaths: report.removedPaths)
+                    }
+                }
+                if report.needsReview {
+                    AlertPresenter.showWarning(title: L("检查删除结果", "Review Removal Results"), message: report.reviewText,
+                                               in: owner?.isVisible == true ? owner : nil)
+                }
+            case .failure(let error):
+                AlertPresenter.showError(title: L("删除失败", "Removal Failed"), error: error,
+                                         in: owner?.isVisible == true ? owner : nil)
+            }
+        })
     }
 
     func deletePermanentlyItems(_ items: [FileItem]) {
+        guard !items.isEmpty, let targets = removalTargets(for: items) else { return }
         let alert = NSAlert()
         alert.alertStyle = .critical
         alert.messageText = items.count == 1
@@ -2852,17 +2930,8 @@ final class FilePaneViewController: NSViewController,
         alert.addButton(withTitle: L("彻底删除", "Delete Immediately"))
         alert.addButton(withTitle: L("取消", "Cancel"))
 
-        let executeDelete: () -> Void = { [weak self] in
-            do {
-                try FileOperations.deletePermanently(urls: items.map { $0.url })
-                self?.reloadFilesFromDisk()
-            } catch {
-                self?.showErrorAlert(title: L("删除失败", "Couldn’t Delete"), error: error)
-            }
-        }
-
-        AlertPresenter.present(alert, in: view.window) { response in
-            if response == .alertFirstButtonReturn { executeDelete() }
+        AlertPresenter.present(alert, in: view.window) { [weak self] response in
+            if response == .alertFirstButtonReturn { self?.performRemoval(targets, mode: .permanent) }
         }
     }
 
@@ -3387,7 +3456,7 @@ final class FilePaneViewController: NSViewController,
                 return v
             }()
 
-            cell.textField?.textColor = (colType == .kind) ? .tertiaryLabelColor : .secondaryLabelColor
+            cell.textField?.textColor = .secondaryLabelColor
             cell.textField?.font = AppSettings.shared.listFont(sizeDelta: -1, monospacedDigits: true)
             switch colType {
             case .dateModified:

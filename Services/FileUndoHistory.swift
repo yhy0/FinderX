@@ -100,9 +100,11 @@ final class FileUndoHistory {
             case .move:
                 return Self.undoMoves(entry.changes)
             case .trash:
-                let urls = entry.changes.map(\.original)
-                let trashed = try FileOperations.moveToTrashWithChanges(urls: urls)
-                return ([FileChange](), trashed, [String]())
+                let targets = entry.changes.map { FileRemovalTarget(url:$0.original,identity:$0.identity) }
+                let report = FileOperations.remove(targets,mode:.trash)
+                let completed = Set(report.completed)
+                let remaining = entry.changes.filter { !completed.contains($0.original.standardizedFileURL) }
+                return (remaining, report.trashChanges, report.needsReview ? [report.reviewText] : [])
             }
         }, completion: { result in
             self.undoing = false

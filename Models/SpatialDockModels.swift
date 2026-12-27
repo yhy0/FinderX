@@ -92,6 +92,7 @@ enum SpatialDockDesktopMovement: Sendable { case previous, next, neutral }
 /// during the system slide. Require matching fresh visible membership, not
 /// simply the first CG snapshot. Rapid gestures reset this transaction.
 struct SpatialDockSpaceTransition {
+    enum Trigger: String, Sendable { case workspace, topology }
     private struct WindowKey: Hashable {
         let id: CGWindowID
         let pid: pid_t
@@ -108,22 +109,63 @@ struct SpatialDockSpaceTransition {
     private var previous: Signature?
     private var firstStableAt: TimeInterval?
     let startedAt: TimeInterval
+    let trigger: Trigger
+    let allowsMatchingAuthoritative: Bool
+    private var retiredStalePresentation = false
     static let minimumSettle: TimeInterval = 0.28
     static let confirmationInterval: TimeInterval = 0.10
     static let retryInterval: TimeInterval = 0.12
+    static let identityWatchInterval: TimeInterval = 0.16
+    static let stalePresentationTimeout: TimeInterval = 1.2
 
     /// Space notifications may arrive during the compositor slide. Probe
     /// quickly for exact destination evidence during the first few frames;
     /// retain the original conservative confirmation window for fallbacks.
     static func retryDelay(elapsed: TimeInterval) -> TimeInterval {
-        elapsed < 0.32 ? 0.045 : retryInterval
+        if elapsed < 0.32 { return 0.045 }
+        if elapsed < stalePresentationTimeout { return retryInterval }
+        // Recover independently of the ordinary 2-second sampling timer;
+        // persistent system failures back off without a busy retry loop.
+        return elapsed < 4 ? 0.20 : (elapsed < 10 ? 0.40 : 0.60)
     }
 
-    init(startedAt: TimeInterval) { self.startedAt = startedAt }
+    init(startedAt: TimeInterval, trigger: Trigger = .workspace, allowsMatchingAuthoritative: Bool = false) {
+        self.startedAt = startedAt
+        self.trigger = trigger
+        self.allowsMatchingAuthoritative = allowsMatchingAuthoritative
+    }
 
-    static func acceptsAuthoritative(_ sample:SpatialDockSnapshot,previous:[CGDirectDisplayID:UInt64]?) -> Bool {
+    static func acceptsAuthoritative(_ sample:SpatialDockSnapshot,previous:[CGDirectDisplayID:UInt64]?,
+                                     allowMatching: Bool = false) -> Bool {
         guard sample.authoritativeSpace,let previous,!previous.isEmpty,!sample.activeSpaceIDs.isEmpty else{return false}
-        return sample.activeSpaceIDs != previous
+        return sample.activeSpaceIDs != previous || allowMatching
+    }
+
+    /// WindowServer identity may change before the public workspace event.
+    /// A partial or differently shaped topology is a display reconfiguration,
+    /// not sufficient evidence of a desktop transition.
+    static func identityChanged(_ observed: [CGDirectDisplayID: UInt64]?,
+                                previous: [CGDirectDisplayID: UInt64]) -> Bool {
+        guard let observed, isCompleteIdentity(observed, relativeTo: previous) else { return false }
+        return observed != previous
+    }
+
+    static func isCompleteIdentity(_ observed: [CGDirectDisplayID: UInt64],
+                                   relativeTo previous: [CGDirectDisplayID: UInt64]) -> Bool {
+        !previous.isEmpty && Set(observed.keys) == Set(previous.keys) && observed.values.allSatisfy { $0 != 0 }
+    }
+
+    /// A confirmed newer native destination invalidates even an otherwise
+    /// authoritative result from the preceding transition.
+    static func matchesObservedDestination(_ sample: SpatialDockSnapshot,
+                                           destination: [CGDirectDisplayID: UInt64]?) -> Bool {
+        destination.map { sample.activeSpaceIDs == $0 } ?? true
+    }
+
+    mutating func retireStalePresentationIfNeeded(now: TimeInterval) -> Bool {
+        guard !retiredStalePresentation, now-startedAt >= Self.stalePresentationTimeout else { return false }
+        retiredStalePresentation = true
+        return true
     }
 
     mutating func accepts(_ sample: SpatialDockSnapshot, displays: [SpatialDockDisplay], now: TimeInterval) -> Bool {
@@ -145,6 +187,23 @@ struct SpatialDockSpaceTransition {
 struct SpatialDockDisplay: Equatable, Sendable {
     let id: CGDirectDisplayID
     let bounds: CGRect
+    /// Measured top reservation (menu bar / display safe area), in points.
+    /// Used only for native fullscreen Space projection, not ordinary tiling.
+    let fullscreenTopInset: CGFloat
+
+    init(id: CGDirectDisplayID, bounds: CGRect, fullscreenTopInset: CGFloat = 0) {
+        self.id = id
+        self.bounds = bounds
+        self.fullscreenTopInset = fullscreenTopInset
+    }
+
+    /// AppKit may emit a screen-parameters notification when the menu bar or
+    /// native fullscreen safe area changes. That must not destroy the whole
+    /// Dock panel/model; only physical display identity or bounds require it.
+    static func samePhysicalGeometry(_ lhs: [Self], _ rhs: [Self]) -> Bool {
+        guard lhs.count == rhs.count else { return false }
+        return lhs.allSatisfy { display in rhs.contains { $0.id == display.id && $0.bounds == display.bounds } }
+    }
 }
 
 struct SpatialDockWindow: Equatable, Sendable {

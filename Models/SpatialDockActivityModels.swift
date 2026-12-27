@@ -35,6 +35,31 @@ enum SpatialDockActivityKind:String,CaseIterable,Codable,Hashable,Sendable {
     }
 }
 
+/// Actual resource utilization, not OS memory-pressure categories or guessed
+/// GPU values. An unavailable reading remains nil in the renderer and AX.
+struct SpatialDockResourceUsage: Equatable, Sendable {
+    let cpu: Int?
+    let memory: Int?
+    let gpu: Int?
+
+    init(cpu: Double? = nil, memory: Double? = nil, gpu: Double? = nil) {
+        func percent(_ value: Double?) -> Int? {
+            SystemPressureSample.validPercent(value).map { Int($0.rounded()) }
+        }
+        self.cpu = percent(cpu)
+        self.memory = percent(memory)
+        self.gpu = percent(gpu)
+    }
+
+    var values: [Int?] { [cpu, memory, gpu] }
+    var accessibilitySummary: String {
+        let labels = ["CPU", L("内存", "Memory"), "GPU"]
+        return zip(labels, values).map { label, value in
+            "\(label) \(value.map { "\($0)%" } ?? L("暂无数据", "Unavailable"))"
+        }.joined(separator: ", ")
+    }
+}
+
 struct SpatialDockActivitySnapshot:Equatable,Sendable {
     let kind:SpatialDockActivityKind
     let title:String
@@ -46,11 +71,14 @@ struct SpatialDockActivitySnapshot:Equatable,Sendable {
     let pressureTrend: [Double]
     let compactDetail: String?
     let compactDetailMonospaced: Bool
+    let shelfCountdownTone: FileShelfCountdownTone?
+    let resourceUsage: SpatialDockResourceUsage?
     private let shortLabel: String?
 
     init(kind:SpatialDockActivityKind,title:String,detail:String,symbol:String,progress:Double?=nil,active:Bool=true,urgency:Bool=false,
          shortLabel: String? = nil, pressureTrend: [Double] = [], compactDetail: String? = nil,
-         compactDetailMonospaced: Bool = false) {
+         compactDetailMonospaced: Bool = false, shelfCountdownTone: FileShelfCountdownTone? = nil,
+         resourceUsage: SpatialDockResourceUsage? = nil) {
         self.kind=kind
         self.title=String(title.prefix(120)); self.detail=String(detail.prefix(180));self.symbol=String(symbol.prefix(100))
         self.progress=progress.flatMap{$0.isFinite ? min(1,max(0,$0)):nil}
@@ -58,6 +86,8 @@ struct SpatialDockActivitySnapshot:Equatable,Sendable {
         self.shortLabel = shortLabel.map { String($0.prefix(60)) }
         self.compactDetail = compactDetail.map { String($0.prefix(60)) }
         self.compactDetailMonospaced=compactDetailMonospaced
+        self.shelfCountdownTone = kind == .shelf ? shelfCountdownTone : nil
+        self.resourceUsage = kind == .pressure ? resourceUsage : nil
         self.pressureTrend = kind == .pressure ? pressureTrend.suffix(8).compactMap {
             $0.isFinite ? min(1,max(0,$0)) : nil
         } : []
@@ -75,6 +105,8 @@ struct SpatialDockActivitySnapshot:Equatable,Sendable {
     }
     static func idle(_ kind:SpatialDockActivityKind)->Self {
         if kind == .calendar { return SpatialDockCalendarPresentation.snapshot(now:Date(),event:nil) }
+        if kind == .pressure { return Self(kind: kind, title: kind.title, detail: L("检测中", "Sampling"),
+                                           symbol: kind.symbol, active: false, resourceUsage: .init()) }
         let label: String
         let subtitle: String
         switch kind {

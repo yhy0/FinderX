@@ -48,6 +48,7 @@ final class FilePreviewController: NSObject, @preconcurrency QLPreviewPanelDataS
     private var activeSourceFile: (url: URL, language: CodeLanguage)?
     private var loadedSourceDocument: CodeDocument?
     private var isLoadingMoreSource = false
+    private var sourceNeedsReload = false
     private var sourceLoadControl: FileOperationCancellation?
     private var onStepPreview: ((Int) -> [URL]?)?
     private var allowHorizontalStep = false
@@ -108,6 +109,7 @@ final class FilePreviewController: NSObject, @preconcurrency QLPreviewPanelDataS
         sourceLoadControl = nil
         activeSourceFile = nil
         loadedSourceDocument = nil
+        sourceNeedsReload = false
         isLoadingMoreSource = false
     }
 
@@ -245,24 +247,34 @@ final class FilePreviewController: NSObject, @preconcurrency QLPreviewPanelDataS
         let control = FileOperationCancellation()
         sourceLoadControl = control
         activeSourceFile = (file, language)
+        codePanel?.showSourceReading(language: language)
         loadedSourceDocument = nil
+        sourceNeedsReload = false
         isLoadingMoreSource = false
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard !control.isCancelled else { return }
-            let document = try? CodeDocument.read(file, language: language)
+            let document: CodeDocument?
+            let sourceChanged: Bool
+            do { document = try CodeDocument.read(file, language: language); sourceChanged = false }
+            catch { document = nil; sourceChanged = (error as? CodeSourceReadError) == .sourceChanged }
             guard !control.isCancelled else { return }
             let tokens = document.map { CodeHighlighter.shared.tokens(for: $0, isCancelled: { control.isCancelled }) } ?? []
+            let versionChanged = document?.sourceVersion.map { CodeSourceVersion.read(file) != $0 } ?? false
             guard !control.isCancelled else { return }
             DispatchQueue.main.async { [weak self] in
                 guard let self, !control.isCancelled, self.sourceLoadControl === control,
                       self.generation == request, let panel = self.codePanel, panel.isVisible else { return }
                 self.sourceLoadControl = nil
-                if let document {
+                if sourceChanged || versionChanged {
+                    self.sourceNeedsReload = true
+                    panel.showSourceReloadRequired()
+                } else if let document {
                     self.loadedSourceDocument = document
                     panel.render(document, tokens: tokens)
                 } else if usesSystemFallback {
                     self.showSystemPreview()
                 } else {
+                    self.sourceNeedsReload = true
                     panel.showUnavailableSource()
                 }
             }
@@ -270,9 +282,12 @@ final class FilePreviewController: NSObject, @preconcurrency QLPreviewPanelDataS
     }
 
     private func loadMoreSource() {
-        guard !isLoadingMoreSource,
-              let target = activeSourceFile,
-              let current = loadedSourceDocument,
+        guard !isLoadingMoreSource, let target = activeSourceFile else { return }
+        if sourceNeedsReload {
+            loadSource(from: target.url, language: target.language, usesSystemFallback: false)
+            return
+        }
+        guard let current = loadedSourceDocument,
               current.isTruncated else { return }
         let remaining = CodeDocument.maximumSourcePreviewBytes - Int(current.loadedBytes)
         guard remaining > 0 else { codePanel?.showSourcePreviewLimit(); return }
@@ -286,9 +301,18 @@ final class FilePreviewController: NSObject, @preconcurrency QLPreviewPanelDataS
         codePanel?.setLoadMoreBusy(true)
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard !control.isCancelled else { return }
-            let chunk = try? CodeDocument.read(target.url, language: target.language, maxBytes: maxBytes, offset: offset)
+            let continuation: (chunk: CodeDocument, merged: CodeDocument)?
+            do {
+                if let version = current.sourceVersion,
+                   let chunk = try CodeDocument.read(target.url, language: target.language, maxBytes: maxBytes,
+                                                     offset: offset, expectedVersion: version) {
+                    continuation = (chunk, try current.appending(chunk))
+                } else { continuation = nil }
+            } catch { continuation = nil }
+            let chunk = continuation?.chunk
             guard !control.isCancelled else { return }
             let tokens = chunk.map { CodeHighlighter.shared.tokens(for: $0, isCancelled: { control.isCancelled }) } ?? []
+            let versionCurrent = chunk?.sourceVersion.map { CodeSourceVersion.read(target.url) == $0 } ?? false
             guard !control.isCancelled else { return }
             DispatchQueue.main.async { [weak self] in
                 guard let self, !control.isCancelled, self.sourceLoadControl === control,
@@ -296,11 +320,15 @@ final class FilePreviewController: NSObject, @preconcurrency QLPreviewPanelDataS
                 self.sourceLoadControl = nil
                 self.isLoadingMoreSource = false
                 panel.setLoadMoreBusy(false)
-                guard let chunk else { return }
-                guard chunk.loadedBytes > Int64(offset) else { panel.showSourcePreviewLimit(); return }
-                let merged = current.appending(chunk)
+                guard let continuation, versionCurrent else {
+                    self.loadedSourceDocument = nil
+                    self.sourceNeedsReload = true
+                    panel.showSourceReloadRequired()
+                    return
+                }
+                let merged = continuation.merged
                 self.loadedSourceDocument = merged
-                panel.append(chunk, mergedDocument: merged, tokens: tokens)
+                panel.append(continuation.chunk, mergedDocument: merged, tokens: tokens)
                 if merged.isTruncated && merged.loadedBytes >= Int64(CodeDocument.maximumSourcePreviewBytes) {
                     panel.showSourcePreviewLimit()
                 }
@@ -364,6 +392,7 @@ private final class CodePreviewPanel: NSPanel {
     private var renderedIsTruncated: Bool = false
     private var sourceSummaryText: String = ""
     private var sourceIsTruncated: Bool = false
+    private var sourceReloadRequired = false
 
     var onLoadMoreSource: (() -> Void)?
     var onDismiss: (() -> Void)?
@@ -440,8 +469,14 @@ private final class CodePreviewPanel: NSPanel {
 
     func showLoading(language: CodeLanguage) {
         discardRenderedPreview()
+        showSourceReading(language: language)
+    }
+
+    func showSourceReading(language: CodeLanguage) {
+        sourceReloadRequired = false
         sourceSummaryText = L("正在读取 \(language.title)…", "Reading \(language.title)…")
         sourceIsTruncated = false
+        setLoadMoreBusy(false)
         syncHeaderState()
         textView.string = ""
     }
@@ -503,6 +538,7 @@ private final class CodePreviewPanel: NSPanel {
     }
 
     func render(_ document: CodeDocument, tokens: [CodeToken]) {
+        sourceReloadRequired = false
         sourceSummaryText = sourceSummary(for: document)
         sourceIsTruncated = document.isTruncated
         syncHeaderState()
@@ -518,7 +554,8 @@ private final class CodePreviewPanel: NSPanel {
 
     func setLoadMoreBusy(_ busy: Bool) {
         loadMoreButton.isEnabled = !busy
-        loadMoreButton.title = busy ? L("加载中…", "Loading…") : L("加载更多", "Load More")
+        if busy { loadMoreButton.title = L("加载中…", "Loading…") }
+        else { syncLoadMoreTitle() }
     }
 
     func showSourcePreviewLimit() {
@@ -527,7 +564,17 @@ private final class CodePreviewPanel: NSPanel {
         syncHeaderState()
     }
 
+    func showSourceReloadRequired() {
+        sourceReloadRequired = true
+        sourceSummaryText = L("源码已变化或读取失败", "Source changed or could not be read")
+        sourceIsTruncated = false
+        textView.string = L("已停止读取以避免拼接不同版本。请重新读取源码。", "Reading stopped to avoid mixing file versions. Reload the source to continue.")
+        setLoadMoreBusy(false)
+        syncHeaderState()
+    }
+
     func showUnavailableSource() {
+        sourceReloadRequired = true
         sourceSummaryText = L("无法读取源码", "Source Unavailable")
         sourceIsTruncated = false
         syncHeaderState()
@@ -542,14 +589,21 @@ private final class CodePreviewPanel: NSPanel {
     }
 
     private func syncHeaderState() {
+        syncLoadMoreTitle()
         let showingRendered = webPage != nil && tabs.selectedSegment == 0
         if showingRendered {
             summary.stringValue = renderedSummaryText
             loadMoreButton.isHidden = !renderedIsTruncated
         } else {
             summary.stringValue = sourceSummaryText
-            loadMoreButton.isHidden = !sourceIsTruncated
+            loadMoreButton.isHidden = !sourceIsTruncated && !sourceReloadRequired
         }
+    }
+
+    private func syncLoadMoreTitle() {
+        guard loadMoreButton.isEnabled else { return }
+        let showingRendered = webPage != nil && tabs.selectedSegment == 0
+        loadMoreButton.title = !showingRendered && sourceReloadRequired ? L("重新读取", "Reload Source") : L("加载更多", "Load More")
     }
 
     @objc private func changeRenderedView() {
@@ -597,6 +651,7 @@ private final class CodePreviewPanel: NSPanel {
         renderedIsTruncated = false
         sourceSummaryText = ""
         sourceIsTruncated = false
+        sourceReloadRequired = false
         tabs.isHidden = true
         browserButton.isHidden = true
         loadMoreButton.isHidden = true

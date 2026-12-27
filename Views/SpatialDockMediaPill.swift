@@ -36,6 +36,7 @@ final class SpatialDockMediaPill: NSView {
     private var lastToggleX: CGFloat?
     private var lastWaveCenter: CGPoint?
     var onCommand: ((SpatialMediaSource, SpatialMediaCommand) -> Void)?
+    var onOpen: (() -> Bool)?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -93,7 +94,7 @@ final class SpatialDockMediaPill: NSView {
         openGlyph.setAccessibilityElement(false)
         addSubview(openGlyph)
         title.font = .systemFont(ofSize: 11.5, weight: .semibold)
-        artist.font = .systemFont(ofSize: 10, weight: .medium)
+        artist.font = .systemFont(ofSize: 11, weight: .medium)
         for field in [title, artist] {
             field.wantsLayer = true
             field.lineBreakMode = .byTruncatingTail
@@ -130,6 +131,12 @@ final class SpatialDockMediaPill: NSView {
             layer?.addSublayer(bar)
         }
         setAccessibilityRole(.group)
+        setAccessibilityElement(true)
+        // Preserve individually accessible transport controls; offer the
+        // equivalent of clicking the capsule's body as a named VO action.
+        setAccessibilityCustomActions([NSAccessibilityCustomAction(name:L("打开播放器","Open Player"),handler:{[weak self] in
+            self?.onOpen?() ?? false
+        })])
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(accessibilityChanged),
             name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
     }
@@ -173,7 +180,7 @@ final class SpatialDockMediaPill: NSView {
         wash.colors = [accent.withAlphaComponent(track == nil ? 0.06 : 0.16).cgColor, accent.withAlphaComponent(0).cgColor]
         label.backgroundColor = accent.cgColor
         title.textColor = .white
-        artist.textColor = NSColor.white.withAlphaComponent(solid ? 0.95 : 0.78)
+        artist.textColor = NSColor.white.withAlphaComponent(solid ? 0.98 : 0.86)
         progress.backgroundColor = NSColor.white.withAlphaComponent(0.22).cgColor
         fill.backgroundColor = accent.cgColor
         for bar in bars { bar.backgroundColor = (track?.playing == true ? accent : NSColor.white.withAlphaComponent(0.55)).cgColor }
@@ -259,6 +266,9 @@ final class SpatialDockMediaPill: NSView {
             toggle.isHidden = track == nil
             progress.isHidden = !timeline
             setAccessibilityLabel([title.stringValue, artist.stringValue].joined(separator: ", "))
+            // Native tooltip provides the full verified text, including when
+            // paused or Reduce Motion disables the one-off marquee.
+            toolTip=[title.stringValue, artist.stringValue].filter{!$0.isEmpty}.joined(separator:"\n")
             updateColors()
         }
         configured = true
@@ -600,6 +610,9 @@ final class SpatialDockMediaPill: NSView {
         fill.removeAllAnimations()
         layer?.removeAllAnimations()
         onCommand = nil
+        onOpen = nil
+        setAccessibilityCustomActions(nil)
+        toolTip = nil
         track = nil
         cover.image = nil
         removeFromSuperview()

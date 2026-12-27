@@ -33,9 +33,20 @@ final class AgentHubExpandedPerformanceTests: XCTestCase {
         panel.ignoresMouseEvents = true
         panel.collectionBehavior = [.canJoinAllSpaces,.fullScreenAuxiliary,.stationary]
         panel.contentView = view
+        panel.setContentSize(NSSize(width: w, height: h))
         panel.orderFrontRegardless()
         defer { panel.orderOut(nil); panel.contentView = nil; panel.close() }
+        func waitForProjection(_ query: String = "", rows: Int) -> Bool {
+            let deadline = Date().addingTimeInterval(3)
+            repeat {
+                let state = view.performanceState
+                if !state.filtering, state.appliedPromptQuery == query, state.rows == rows { return true }
+                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            } while Date() < deadline
+            return false
+        }
         RunLoop.main.run(until:Date().addingTimeInterval(0.35))
+        XCTAssertTrue(waitForProjection(rows: 4000))
         XCTAssertEqual(view.performanceState.rows,4000)
         XCTAssertFalse(view.performanceState.scanning)
         let rate=min(120,screen.maximumFramesPerSecond)
@@ -78,12 +89,31 @@ final class AgentHubExpandedPerformanceTests: XCTestCase {
             view.performanceScroll(fraction:Double(step % 49)/48)
         }
         XCTAssertGreaterThan(view.performanceState.visibleY,0)
+        var previousQuery: String?
+        var latencies: [Double] = []
+        var commits: [Double] = []
         try measure("4000 prompt substring filters",interval:0.24) { step in
-            view.applySearchFilter("fixture-token-\(step%10)")
-            XCTAssertEqual(view.performanceState.rows,400)
+            let state = view.performanceState
+            if let previousQuery, state.appliedPromptQuery == previousQuery, !state.filtering {
+                XCTAssertEqual(state.rows, 400)
+                latencies.append(state.lastFilterLatencyMs)
+                commits.append(state.lastCommitMs)
+            }
+            let query = "fixture-token-\(step%10)"
+            previousQuery = query
+            view.applySearchFilter(query)
         }
+        if let previousQuery {
+            XCTAssertTrue(waitForProjection(previousQuery, rows: 400))
+            let state = view.performanceState
+            latencies.append(state.lastFilterLatencyMs)
+            commits.append(state.lastCommitMs)
+        }
+        XCTAssertGreaterThan(latencies.count, 5, "Most queries must settle within the 240ms stress interval")
+        print(String(format: "AGENT_HUB_FILTER_SETTLED n=%d end-to-end P95 %.2fms max %.2fms main commit P95 %.2fms max %.2fms",
+                     latencies.count, p95(latencies), latencies.max() ?? 0, p95(commits), commits.max() ?? 0))
         view.applySearchFilter("")
-        XCTAssertEqual(view.performanceState.rows,4000)
+        XCTAssertTrue(waitForProjection(rows: 4000))
         let counts=[4000,640,80,240,600]
         try measure("five actual subtabs with loaded data",seconds:3.4,interval:0.22) { step in
             let tab=(step+1)%5
@@ -92,6 +122,7 @@ final class AgentHubExpandedPerformanceTests: XCTestCase {
             XCTAssertEqual(view.performanceState.rows,counts[tab])
         }
         view.performanceSwitchTab(0)
+        XCTAssertTrue(waitForProjection(rows: 4000))
         try measure("synthetic markdown detail selection",seconds:3.6,interval:0.58) { step in
             view.performanceSelectRow((step*211)%4000)
             XCTAssertTrue(view.performanceState.detailVisible)

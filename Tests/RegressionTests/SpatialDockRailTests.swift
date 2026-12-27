@@ -126,6 +126,121 @@ final class SpatialDockRailTests: XCTestCase {
         XCTAssertFalse(SpatialDockPolicy.sameFullscreenTarget(target, .init(id: 4, pid: 10, bounds: target.bounds, scopeDisplay: 1, scopeSpaceID: 98)))
     }
 
+    func testFullscreenRevealUnifiesRunningAppsAcrossDesktopsWithoutChangingOrdinaryRails() {
+        let fixed = app("/Applications/Pinned.app", "Pinned", bundle: "fixture.pinned")
+        let notRunning = app("/Applications/NotRunning.app", "Not Running")
+        let resource = folder("/tmp/fixture-resources")
+        let finder = app("/System/Library/CoreServices/Finder.app", "Finder", bundle: "com.apple.finder")
+        let pins = [fixed, notRunning, finder, resource]
+        let apps: [SpatialDockAppDescriptor] = [
+            .init(pid: 1, path: fixed.path, title: "Pinned"),
+            .init(pid: 2, path: "/Applications/FirstDisplay.app", title: "A First display"),
+            .init(pid: 3, path: "/Applications/OtherDesktop.app", title: "B Inactive desktop"),
+            .init(pid: 4, path: "/Applications/SecondDisplay.app", title: "C Second display"),
+            .init(pid: 5, path: "/Applications/FullScreen.app", title: "D Full screen"),
+            .init(pid: 6, path: nil, title: "E Windowless regular app"),
+            .init(pid: 99, path: finder.path, title: finder.title, bundleID: finder.bundleID)
+        ]
+        let ordinary1 = SpatialDockRailPolicy.compose(pins: pins, groups: [group(1, 11), group(2, 22)], applications: apps,
+                                                     fullscreenGroups: [group(5, 55)], hideNativeFinder: true)
+        let ordinary2 = SpatialDockRailPolicy.compose(pins: pins, groups: [group(4, 44)], applications: apps,
+                                                     fullscreenGroups: [group(5, 55)], hideNativeFinder: true)
+        XCTAssertEqual(ordinary1.map(\.id), [fixed.id, notRunning.id, .process(2), .fullscreen(5), resource.id, .trash])
+        XCTAssertEqual(ordinary2.map(\.id), [fixed.id, notRunning.id, .process(4), .fullscreen(5), resource.id, .trash])
+        let reveal = SpatialDockRailPolicy.composeFullscreenReveal(pins: pins, applications: apps, hideNativeFinder: true)
+        XCTAssertEqual(reveal.map(\.id), [fixed.id, notRunning.id, .process(2), .process(3), .process(4), .process(5), .process(6), resource.id, .trash])
+        XCTAssertEqual(reveal, SpatialDockRailPolicy.composeFullscreenReveal(pins: pins, applications: Array(apps.reversed()), hideNativeFinder: true),
+                       "Each display and Space sees one stable unified order regardless of running-app enumeration")
+        for entry in reveal where entry.isUnifiedApplication {
+            XCTAssertNil(entry.group, "A global app icon must not fabricate a current-desktop window group")
+            XCTAssertEqual(SpatialDockRailPolicy.unifiedSelection(entry, fullscreenReveal: true, forceMenu: false), .nativeOpen)
+            XCTAssertEqual(SpatialDockRailPolicy.unifiedSelection(entry, fullscreenReveal: true, forceMenu: true), .contextMenu)
+            XCTAssertEqual(SpatialDockRailPolicy.unifiedSelection(entry, fullscreenReveal: false, forceMenu: false), .ignore)
+        }
+        XCTAssertEqual(reveal.first?.indicator, .global)
+        XCTAssertEqual(reveal[1].indicator, .none)
+        XCTAssertTrue(reveal.dropFirst().dropLast(2).dropFirst().allSatisfy { $0.indicator == .global })
+        XCTAssertNil(SpatialDockRailPolicy.unifiedSelection(ordinary1[2], fullscreenReveal: false, forceMenu: false))
+        XCTAssertNil(SpatialDockRailPolicy.unifiedSelection(reveal[reveal.count - 2], fullscreenReveal: true, forceMenu: false))
+        let bounded = SpatialDockRailPolicy.bounded(reveal, capacity: 5)
+        XCTAssertEqual(Set(bounded.shown.filter { $0.id != .overflow }.map(\.id) + bounded.overflow.map(\.id)), Set(reveal.map(\.id)))
+        XCTAssertTrue(bounded.shown.contains { $0.id == .overflow })
+        XCTAssertTrue(bounded.overflow.filter(\.isUnifiedApplication).allSatisfy {
+            SpatialDockRailPolicy.unifiedSelection($0, fullscreenReveal: true, forceMenu: false) == .nativeOpen
+        })
+    }
+
+    func testFullscreenRevealDeduplicatesInstalledCopiesAndRecoversFromAmbiguousOrTerminatedApps() {
+        let original = app("/Applications/Original.app", "Original", bundle: "fixture.same")
+        let exact = app("/Applications/Moved.app", "Moved", bundle: "fixture.same")
+        let apps: [SpatialDockAppDescriptor] = [
+            .init(pid: 20, path: exact.path, title: "Moved", bundleID: "fixture.same"),
+            .init(pid: 21, path: exact.path, title: "Moved", bundleID: "fixture.same"),
+            .init(pid: 22, path: "/tmp/Other Copy.app", title: "Moved", bundleID: "fixture.same"),
+            .init(pid: -1, path: nil, title: "Malformed process")
+        ]
+        let pinned = SpatialDockRailPolicy.composeFullscreenReveal(pins: [original, exact], applications: apps, includeTrash: false)
+        XCTAssertEqual(pinned.map(\.id), [original.id, exact.id, .process(22)])
+        XCTAssertEqual(pinned[0].unifiedPIDs, [])
+        XCTAssertEqual(pinned[1].unifiedPIDs, [20,21]); XCTAssertNil(pinned[1].appPID)
+        XCTAssertEqual(pinned[2].appPID, 22)
+        let unpinned = SpatialDockRailPolicy.composeFullscreenReveal(pins: [], applications: apps, includeTrash: false)
+        XCTAssertEqual(Set(unpinned.map(\.id)), [.process(20), .process(22)])
+        XCTAssertNil(unpinned.first(where: { $0.id == .process(20) })?.appPID, "Never pick an arbitrary PID for context actions")
+        let identity = SpatialDockProcessIdentity.launch(Date(timeIntervalSince1970: 1))
+        let reused = SpatialDockProcessIdentity.launch(Date(timeIntervalSince1970: 2))
+        let relocated = SpatialDockRailPolicy.composeFullscreenReveal(pins: [original], applications: [apps[0]],
+                                                                       identities: [20: identity], includeTrash: false)
+        XCTAssertEqual(relocated.map(\.id), [original.id]); XCTAssertEqual(relocated.first?.appPID, 20)
+        XCTAssertTrue(relocated[0].permitsUnifiedPID(20, identity: identity))
+        XCTAssertFalse(relocated[0].permitsUnifiedPID(20, identity: reused))
+        XCTAssertFalse(relocated[0].permitsUnifiedPID(20, identity: nil))
+        XCTAssertFalse(relocated[0].permitsUnifiedPID(22, identity: identity))
+        let urlLess = SpatialDockRailPolicy.composeFullscreenReveal(pins: [], applications: [.init(pid: 30, path: nil, title: "URL-less app")],
+                                                                     identities: [30: identity], includeTrash: false)
+        XCTAssertNil(urlLess[0].pinCandidate)
+        XCTAssertTrue(urlLess[0].permitsUnifiedPID(30, identity: identity))
+        XCTAssertFalse(urlLess[0].permitsUnifiedPID(30, identity: reused), "No stale or recycled PID activation when no bundle URL is available")
+        let exited = SpatialDockRailPolicy.composeFullscreenReveal(pins: [original], applications: [], includeTrash: false)
+        XCTAssertEqual(exited.map(\.id), [original.id]); XCTAssertEqual(exited.first?.indicator, SpatialDockIndicator.none)
+        XCTAssertEqual(SpatialDockRailPolicy.unifiedSelection(exited[0], fullscreenReveal: true, forceMenu: false), .nativeOpen,
+                       "The stopped pin remains an ordinary native launch target")
+    }
+
+    @MainActor
+    func testFullscreenUnifiedRailNativeControlDispatchAndOverflow() throws {
+        _ = NSApplication.shared
+        let bar = SpatialDockBarView(frame: CGRect(x: 0, y: 0, width: 900, height: 64))
+        defer { bar.releaseResources() }
+        let fixed = app("/Applications/Pinned.app", "Pinned")
+        let apps: [SpatialDockAppDescriptor] = (1...12).map { number in
+            .init(pid: pid_t(number), path: "/Applications/Fixture\(number).app", title: "Fixture \(number)")
+        }
+        let rail = SpatialDockRailPolicy.composeFullscreenReveal(pins: [fixed], applications: apps)
+        bar.setFullscreenLayout(true)
+        bar.renderRail(rail, media: nil, availableWidth: 430, icon: { _ in nil }); bar.settle(immediate: true)
+        var selected: [SpatialDockRailItem] = [], overflow: [SpatialDockRailItem] = []
+        bar.selectItem = { entry, _, _ in selected.append(entry) }
+        bar.selectOverflow = { entries, _ in overflow = entries }
+        let buttons = bar.subviews.flatMap(\.subviews).compactMap { $0 as? NSButton }
+        let pinControl = try XCTUnwrap(buttons.first { $0.accessibilityLabel() == fixed.title })
+        pinControl.performClick(nil)
+        XCTAssertEqual(selected.map(\.id), [fixed.id])
+        XCTAssertEqual(SpatialDockRailPolicy.unifiedSelection(selected[0], fullscreenReveal: true, forceMenu: false), .nativeOpen)
+        let more = try XCTUnwrap(buttons.first { $0.accessibilityLabel()?.hasPrefix(L("更多", "More")) == true })
+        more.performClick(nil)
+        XCTAssertFalse(overflow.isEmpty)
+        XCTAssertTrue(overflow.allSatisfy(\.isUnifiedApplication))
+        XCTAssertEqual(Set(bar.railItemIDs.filter { $0 != .overflow } + overflow.map(\.id)), Set(rail.map(\.id)))
+        XCTAssertTrue(overflow.allSatisfy { SpatialDockRailPolicy.unifiedSelection($0, fullscreenReveal: false, forceMenu: false) == .ignore })
+        #if DEBUG
+        if let firstVisibleRunning = bar.railItemIDs.first(where: { id in rail.contains { $0.id == id && $0.indicator == .global } }) {
+            let style = try XCTUnwrap(bar.indicatorStyleForTesting(firstVisibleRunning))
+            XCTAssertTrue(style.label?.contains(L("运行中（全局）", "Running (global)")) == true)
+        }
+        #endif
+    }
+
     func testMovePinsWithinZoneAndOverflowRetainsEverything() {
         let a=app("/Applications/A.app","A"),b=app("/Applications/B.app","B"),c=app("/Applications/C.app","C")
         let r=folder("/Users/sample/Downloads"),s=folder("/Users/sample/Documents")
@@ -300,6 +415,30 @@ final class SpatialDockRailTests: XCTestCase {
             XCTAssertEqual(b.center-a.center-(a.width+b.width)/2,expected,accuracy:0.001)
         }
     }
+
+    #if DEBUG
+    @MainActor
+    func testRunningIndicatorsHaveDistinctShapesAndAccessibleState() throws {
+        _=NSApplication.shared
+        let bar=SpatialDockBarView(frame:CGRect(x:0,y:0,width:900,height:64))
+        defer{bar.releaseResources()}
+        let local=SpatialDockRailItem.dynamic(group(91,101),name:"Local fixture")
+        var minimizedWindow=SpatialDockWindow(id:102,pid:92,bounds:CGRect(x:0,y:0,width:300,height:250))
+        minimizedWindow.minimized=true
+        let minimized=SpatialDockRailItem.dynamic(.init(pid:92,windows:[minimizedWindow]),name:"Minimized fixture")
+        let remotePin=app("/Applications/RemoteFixture.app","Remote fixture")
+        let remote=SpatialDockRailItem(id:remotePin.id,section:.pinnedApps,title:remotePin.title,pin:remotePin,runningElsewhere:true)
+        bar.renderRail([local,minimized,remote],media:nil,availableWidth:900,icon:{_ in nil});bar.settle(immediate:true)
+        let a=try XCTUnwrap(bar.indicatorStyleForTesting(local.id)),b=try XCTUnwrap(bar.indicatorStyleForTesting(minimized.id)),c=try XCTUnwrap(bar.indicatorStyleForTesting(remote.id))
+        XCTAssertEqual(a.radius,2);XCTAssertGreaterThan(a.fillAlpha,0.5)
+        XCTAssertLessThan(b.radius,a.radius);XCTAssertGreaterThan(b.fillAlpha,0.5)
+        XCTAssertEqual(c.radius,2);XCTAssertEqual(c.fillAlpha,0);XCTAssertGreaterThan(c.borderWidth,a.borderWidth)
+        XCTAssertTrue(a.label?.contains(L("当前桌面运行中","Running on this desktop")) == true)
+        XCTAssertTrue(b.label?.contains(L("窗口已最小化","Window minimized")) == true)
+        XCTAssertTrue(c.label?.contains(L("其他桌面运行中","Running on another desktop")) == true)
+        XCTAssertEqual(bar.runningIndicatorFrames.count,3)
+    }
+    #endif
 
     @MainActor
     func testNativePinnedAndMediaRailFixture() throws {

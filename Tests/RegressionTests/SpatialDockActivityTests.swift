@@ -71,50 +71,64 @@ final class SpatialDockActivityTests:XCTestCase {
             pill.place(baseCenter: 98, center: 98, width: SpatialDockActivityPill.expandedWidth, immediate: true)
             pill.apply(transfer, expanded: true)
             XCTAssertEqual(visibleText(), [transfer.title, transfer.detail])
-            pill.place(baseCenter: 54, center: 54, width: SpatialDockActivityPill.compactWidth, immediate: true)
-            let idle = SpatialDockPressurePresentation.snapshot(.init(cpuPercent:21,memoryPressure:.normal,thermalState:.nominal),signal:nil,trend:[0.21])
-            let updated = SpatialDockPressurePresentation.snapshot(.init(cpuPercent:67,memoryPressure:.warning,thermalState:.fair),signal:nil,trend:[0.21,0.67])
+            pill.place(baseCenter:26,center:26,width:SpatialDockResourceRingsView.compactWidth,immediate:true)
+            let rings = try XCTUnwrap(pill.subviews.compactMap { $0 as? SpatialDockResourceRingsView }.first)
+            let idle = SpatialDockPressurePresentation.snapshot(.init(cpuPercent:21,memoryPressure:.normal,thermalState:.nominal,
+                memoryPercent: 52, gpuPercent: 8),signal:nil)
+            let updated = SpatialDockPressurePresentation.snapshot(.init(cpuPercent:67,memoryPressure:.warning,thermalState:.fair,
+                memoryPercent: 75, gpuPercent: 33),signal:nil)
+            func ringNumbers() -> [String] { rings.subviews.compactMap { $0 as? NSTextField }.map(\.stringValue) }
             pill.apply(idle,expanded:false)
-            XCTAssertEqual(visibleText(),["CPU 21%",L("内存正常","RAM OK")])
+            XCTAssertTrue(visibleText().isEmpty, "No repetitive CPU status text")
+            XCTAssertTrue(rings.subviews.compactMap{$0 as? NSTextField}.allSatisfy(\.isHidden))
+            XCTAssertEqual(ringNumbers(),["21%","CPU","52%","RAM","8%","GPU"])
             let sparkline = try XCTUnwrap(pill.layer?.sublayers?.first(where:{$0.name=="dock.pressureSparkline"}) as? CAShapeLayer)
             XCTAssertTrue(sparkline.isHidden)
             let frame = pill.frame
             pill.apply(updated,expanded:false)
-            XCTAssertEqual(visibleText(),["CPU 67%",L("内存偏高","RAM High")])
+            XCTAssertEqual(ringNumbers(),["67%","CPU","75%","RAM","33%","GPU"])
             XCTAssertEqual(pill.frame,frame)
-            XCTAssertFalse(sparkline.isHidden)
-            let rising = try XCTUnwrap(sparkline.path).boundingBoxOfPath
-            XCTAssertGreaterThan(rising.height,0)
-            let lower = SpatialDockPressurePresentation.snapshot(.init(cpuPercent:15,memoryPressure:.normal,thermalState:.nominal),
-                signal:nil,trend:[0.21,0.67,0.15])
+            XCTAssertFalse(rings.isHidden)
+            let arcs = rings.layer?.sublayers?.compactMap { $0 as? CAShapeLayer }.filter { $0.name?.hasPrefix("dock.resource.arc.") == true } ?? []
+            XCTAssertEqual(arcs.count,3)
+            XCTAssertEqual(arcs[0].strokeEnd,0.67,accuracy:0.001)
+            let lower = SpatialDockPressurePresentation.snapshot(.init(cpuPercent:15,memoryPressure:.normal,thermalState:.nominal,
+                memoryPercent: 51, gpuPercent: nil),signal:nil)
             pill.apply(lower,expanded:false)
-            XCTAssertEqual(visibleText(),["CPU 15%",L("内存正常","RAM OK")])
+            XCTAssertEqual(ringNumbers(),["15%","CPU","51%","RAM","—","GPU"])
             XCTAssertEqual(pill.frame,frame)
-            XCTAssertNotEqual(try XCTUnwrap(sparkline.path).boundingBoxOfPath,rising)
-            if !FinderMotion.shouldReduceMotion { XCTAssertNotNil(sparkline.animation(forKey:"dock.pressureTrend")) }
-            let hot = SpatialDockPressurePresentation.snapshot(.init(cpuPercent:100,memoryPressure:.critical,thermalState:.critical),signal:.thermalCritical)
+            XCTAssertTrue(arcs[2].isHidden)
+            if !FinderMotion.shouldReduceMotion { XCTAssertNotNil(arcs[0].animation(forKey:"dock.resource.end")) }
+            let hot = SpatialDockPressurePresentation.snapshot(.init(cpuPercent:100,memoryPressure:.critical,thermalState:.critical,
+                memoryPercent:99,gpuPercent:91),signal:.thermalCritical)
             pill.apply(hot,expanded:false)
-            XCTAssertEqual(visibleText(),[SpatialDockPressurePolicy.Signal.thermalCritical.shortLabel,"CPU 100%"])
-            XCTAssertTrue(sparkline.isHidden)
-            XCTAssertNil(sparkline.animation(forKey:"dock.pressureTrend"))
-            pill.place(baseCenter:98,center:98,width:SpatialDockActivityPill.expandedWidth,immediate:true)
+            XCTAssertTrue(visibleText().isEmpty)
+            XCTAssertEqual(ringNumbers(),["100%","CPU","99%","RAM","91%","GPU"])
+            XCTAssertTrue(pill.toolTip?.contains(SpatialDockPressurePolicy.Signal.thermalCritical.detail) == true)
+            XCTAssertEqual(pill.layer?.borderWidth,1.5)
+            pill.place(baseCenter:66,center:66,width:SpatialDockResourceRingsView.expandedWidth,immediate:true)
             pill.apply(hot,expanded:true)
-            XCTAssertEqual(visibleText(),[hot.title,hot.detail])
-            pill.place(baseCenter:54,center:54,width:SpatialDockActivityPill.compactWidth,immediate:true)
-            for signal in [SpatialDockPressurePolicy.Signal.cpu, .memoryWarning, .memoryCritical, .thermalSerious, .thermalCritical] {
-                pill.apply(.init(kind: .pressure, title: "Pressure", detail: signal.detail, symbol: signal.symbol,
-                                 shortLabel: signal.shortLabel), expanded: false)
-                XCTAssertEqual(visibleText(), [signal.shortLabel])
-            }
+            XCTAssertTrue(rings.subviews.compactMap{$0 as? NSTextField}.allSatisfy{!$0.isHidden})
+            XCTAssertTrue(visibleText().isEmpty)
+            XCTAssertEqual(ringNumbers(),["100%","CPU","99%","RAM","91%","GPU"])
+            pill.place(baseCenter:26,center:26,width:SpatialDockResourceRingsView.compactWidth,immediate:true)
+            pill.apply(lower,expanded:false)
+            XCTAssertEqual(pill.layer?.borderWidth,0.5)
             var calendar = Calendar(identifier:.gregorian)
             calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT:0))
             let now = try XCTUnwrap(calendar.date(from:DateComponents(year:2026,month:12,day:26)))
             for kind in SpatialDockActivityKind.allCases where kind != .music {
                 let idle=SpatialDockActivitySnapshot.idle(kind)
-                pill.place(baseCenter:54,center:54,width:SpatialDockActivityPill.compactWidth,immediate:true)
+                let width=kind == .pressure ? SpatialDockResourceRingsView.compactWidth : SpatialDockActivityPill.compactWidth
+                pill.place(baseCenter:width/2,center:width/2,width:width,immediate:true)
                 pill.apply(idle,expanded:false)
-                XCTAssertEqual(visibleText(),[idle.compactTitle,try XCTUnwrap(idle.compactDetail)])
-                XCTAssertEqual(pill.frame.size,CGSize(width:108,height:44))
+                if kind == .pressure {
+                    XCTAssertTrue(visibleText().isEmpty)
+                    XCTAssertEqual(ringNumbers(),["—","CPU","—","RAM","—","GPU"])
+                } else {
+                    XCTAssertEqual(visibleText(),[idle.compactTitle,try XCTUnwrap(idle.compactDetail)])
+                }
+                XCTAssertEqual(pill.frame.size,CGSize(width:width,height:44))
             }
             let shelf = SpatialDockTransferShelfProvider(center:NotificationCenter(),readTransfer:{nil},readShelfCount:{3})
             var shelfSnapshot: SpatialDockActivitySnapshot?
@@ -122,6 +136,8 @@ final class SpatialDockActivityTests:XCTestCase {
             shelf.start()
             let shelfState=try XCTUnwrap(shelfSnapshot)
             shelf.stop()
+            // The real bar uses distinct fixed widths for pressure and shelf.
+            pill.place(baseCenter:54,center:54,width:SpatialDockActivityPill.compactWidth,immediate:true)
             pill.apply(shelfState,expanded:false)
             XCTAssertEqual(visibleText(),[L("暂存架","File Shelf"),L("3 项","3 items")])
             let countdown=SpatialDockTransferShelfProvider(center:NotificationCenter(),readTransfer:{nil},
@@ -172,7 +188,8 @@ final class SpatialDockActivityTests:XCTestCase {
             // Idle pills contain no decorative image, gradient or graph.
             for kind in SpatialDockActivityKind.allCases where kind != .music {
                 let state=SpatialDockActivitySnapshot.idle(kind)
-                pill.place(baseCenter:100,center:100,width:108,immediate:true)
+                let width=kind == .pressure ? SpatialDockResourceRingsView.compactWidth : SpatialDockActivityPill.compactWidth
+                pill.place(baseCenter:100,center:100,width:width,immediate:true)
                 pill.apply(state,expanded:false)
                 let mainInk=try sRGB(primary.textColor),secondaryInk=try sRGB(secondary.textColor)
                 XCTAssertGreaterThan(mainInk.redComponent,0.95)
@@ -180,20 +197,34 @@ final class SpatialDockActivityTests:XCTestCase {
                 XCTAssertGreaterThan(secondaryInk.redComponent,0.95)
                 XCTAssertGreaterThanOrEqual(secondaryInk.alphaComponent,0.81)
                 let shell=try sRGB(pill.layer?.backgroundColor.flatMap(NSColor.init(cgColor:)))
-                XCTAssertLessThan(shell.redComponent,0.10)
-                XCTAssertGreaterThan(shell.alphaComponent,0.60)
+                if kind == .pressure {
+                    let surface=LiquidGlassTokens.DockActivitySurface(dark:appearanceName == .darkAqua,solid:shell.alphaComponent == 1)
+                    XCTAssertEqual(shell.redComponent,surface.shell.redComponent,accuracy:0.01)
+                    XCTAssertEqual(shell.alphaComponent,surface.shell.alphaComponent,accuracy:0.01)
+                } else {
+                    XCTAssertLessThan(shell.redComponent,0.10)
+                    XCTAssertGreaterThan(shell.alphaComponent,0.60)
+                }
                 XCTAssertFalse(pill.subviews.contains { $0 is NSImageView })
                 XCTAssertFalse(pill.layer?.sublayers?.contains { $0 is CAGradientLayer } ?? false)
                 let sparkline=try XCTUnwrap(pill.layer?.sublayers?.first { $0.name=="dock.pressureSparkline" } as? CAShapeLayer)
                 XCTAssertTrue(sparkline.isHidden)
                 XCTAssertNil(sparkline.path)
-                XCTAssertEqual(primary.frame.minX,12)
-                XCTAssertEqual(primary.frame.width,84)
+                if kind == .pressure {
+                    XCTAssertTrue(primary.isHidden)
+                    XCTAssertTrue(secondary.isHidden)
+                    let rings=try XCTUnwrap(pill.subviews.compactMap { $0 as? SpatialDockResourceRingsView }.first)
+                    XCTAssertEqual(rings.frame,pill.bounds)
+                } else {
+                    XCTAssertEqual(primary.frame.minX,12)
+                    XCTAssertEqual(primary.frame.width,84)
+                }
                 let oldFrame=pill.visibleFrame
                 pill.apply(state,expanded:true)
-                pill.place(baseCenter:100,center:100,width:196,immediate:true)
+                let expandedWidth=kind == .pressure ? SpatialDockResourceRingsView.expandedWidth : SpatialDockActivityPill.expandedWidth
+                pill.place(baseCenter:100,center:100,width:expandedWidth,immediate:true)
                 pill.animateMorph(from:oldFrame)
-                XCTAssertEqual(pill.frame.size,CGSize(width:196,height:44))
+                XCTAssertEqual(pill.frame.size,CGSize(width:expandedWidth,height:44))
                 XCTAssertEqual(primary.font?.pointSize,13)
                 XCTAssertEqual(secondary.font?.pointSize,11)
                 if !FinderMotion.shouldReduceMotion {
@@ -351,7 +382,12 @@ final class SpatialDockActivityTests:XCTestCase {
         var opened:SpatialDockActivityKind?,menuKind:SpatialDockActivityKind?
         panel.bar.activityOpen={opened=$0};panel.bar.activityMenu={kind,_ in menuKind=kind}
         panel.bar.mouseMoved(with:try event(.mouseMoved,point:point))
-        RunLoop.main.run(until:Date().addingTimeInterval(0.35))
+        // Wait for the actual presentation geometry rather than assume a
+        // 130ms dwell + motion + a loaded compositor finishes in 350ms.
+        let deadline=Date().addingTimeInterval(1.2)
+        while Date()<deadline && abs((panel.bar.activityFrames[.transfer]?.width ?? 0)-196)>3 {
+            RunLoop.main.run(until:Date().addingTimeInterval(0.02))
+        }
         let expanded=try XCTUnwrap(panel.bar.activityFrames[.transfer]),other=try XCTUnwrap(panel.bar.activityFrames[.music])
         XCTAssertEqual(expanded.width,196,accuracy:3)
         XCTAssertEqual(other.width,108,accuracy:3)
@@ -482,8 +518,8 @@ final class SpatialDockActivityTests:XCTestCase {
         let now=Date()
         let active: [SpatialDockActivitySnapshot] = [
             SpatialDockCalendarPresentation.snapshot(now:now,event:.upcoming(minutes:5)),
-            SpatialDockPressurePresentation.snapshot(.init(cpuPercent:37,memoryPressure:.normal,thermalState:.nominal),
-                signal:nil,trend:[0.19,0.28,0.22,0.56,0.31,0.29,0.43,0.37]),
+            SpatialDockPressurePresentation.snapshot(.init(cpuPercent:37,memoryPressure:.normal,thermalState:.nominal,
+                memoryPercent: 64, gpuPercent: 18), signal:nil),
             .init(kind:.transfer,title:L("文件传输","File Transfers"),detail:L("当前文件 62%","Current file 62%"),
                   symbol:"arrow.left.arrow.right",progress:0.62,shortLabel:L("当前文件","This file")),
             .init(kind:.shelf,title:L("文件暂存架","File Shelf"),detail:L("3 项","3 items"),symbol:"tray.full.fill",

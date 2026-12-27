@@ -81,11 +81,12 @@ enum JSONLPreview {
             maxBytes: maxBytes,
             offset: UInt64(state.document.loadedBytes),
             alignToNewline: true,
-            maxLines: min(remaining, recordsPerChunk)
-        ) else { return nil }
+            maxLines: min(remaining, recordsPerChunk),
+            expectedVersion: state.document.sourceVersion
+        ), let merged = try? state.document.appending(nextChunk) else { return nil }
         let parsed = parseLines(nextChunk.text, startingLine: state.totalPhysicalLinesLoaded + 1)
         return JSONLPreviewState(
-            document: state.document.appending(nextChunk),
+            document: merged,
             records: state.records + parsed.records,
             totalPhysicalLinesLoaded: state.totalPhysicalLinesLoaded + parsed.consumedLines
         )

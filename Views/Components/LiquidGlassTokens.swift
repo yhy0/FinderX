@@ -47,6 +47,20 @@ enum LiquidGlassTokens {
         static let title: CGFloat = 22
     }
 
+    /// Opaque secondary ink for essential small text on translucent cards.
+    /// AppKit secondary/tertiaryLabelColor blends into the already-translucent
+    /// backdrop; a composed low-contrast label is not a disabled control.
+    /// Resolve lazily per view appearance so Light/Dark changes stay live.
+    static let readableSecondaryText = NSColor(name: nil) { appearance in
+        if let match = appearance.bestMatch(from:[.accessibilityHighContrastDarkAqua,.accessibilityHighContrastAqua,.darkAqua,.aqua]),
+           match == .accessibilityHighContrastAqua || match == .accessibilityHighContrastDarkAqua {
+            return .labelColor
+        }
+        let dark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        return NSColor(srgbRed: dark ? 0.80 : 0.31, green: dark ? 0.80 : 0.31,
+                       blue: dark ? 0.80 : 0.31, alpha: 1)
+    }
+
     /// Unified single accent color across progress bars, trend lines, and primary highlights.
     static var cyanAccent: NSColor { .controlAccentColor }
 
@@ -90,6 +104,65 @@ enum LiquidGlassTokens {
         isDark
             ? NSColor.white.withAlphaComponent(0.12)
             : NSColor.black.withAlphaComponent(0.10)
+    }
+
+    /// Subordinate resource-status inset over the Dock's native glass. No second
+    /// backdrop filter: a translucent pearl/slate tint lets the primary
+    /// rail's optical material show through, with legible foreground ink.
+    struct DockActivitySurface {
+        let dark: Bool
+        let solid: Bool
+        var shell: NSColor {
+            dark ? NSColor(srgbRed: 0.12, green: 0.14, blue: 0.17, alpha: solid ? 1 : 0.81)
+                 : NSColor(srgbRed: 0.97, green: 0.98, blue: 0.99, alpha: solid ? 1 : 0.65)
+        }
+        var border: NSColor {
+            dark ? NSColor.white.withAlphaComponent(solid ? 0.56 : 0.18)
+                 : NSColor.white.withAlphaComponent(solid ? 0.75 : 0.52)
+        }
+        var primary: NSColor {
+            dark ? NSColor(srgbRed: 0.96, green: 0.97, blue: 0.99, alpha: 1)
+                 : NSColor(srgbRed: 0.10, green: 0.14, blue: 0.20, alpha: 1)
+        }
+        var secondary: NSColor {
+            readable(primary.blended(withFraction: 0.16,of: dark ? .black : .white) ?? primary)
+        }
+        /// Worst-case black/white rail, including arbitrary wallpaper.
+        var worstBackdrop: NSColor {
+            let c = shell
+            let a = c.alphaComponent
+            let backdrop: CGFloat = dark ? 1 : 0
+            return NSColor(srgbRed: c.redComponent*a+backdrop*(1-a),
+                           green: c.greenComponent*a+backdrop*(1-a),
+                           blue: c.blueComponent*a+backdrop*(1-a), alpha: 1)
+        }
+        func readable(_ color: NSColor, minimum: CGFloat = 5) -> NSColor {
+            let bg = Self.luminance(worstBackdrop)
+            let goal = primary
+            let source = color.usingColorSpace(.sRGB) ?? goal
+            func at(_ amount: CGFloat) -> NSColor {
+                NSColor(srgbRed:source.redComponent+(goal.redComponent-source.redComponent)*amount,
+                        green:source.greenComponent+(goal.greenComponent-source.greenComponent)*amount,
+                        blue:source.blueComponent+(goal.blueComponent-source.blueComponent)*amount,alpha:1)
+            }
+            func passes(_ candidate: NSColor) -> Bool {
+                let ink = Self.luminance(candidate)
+                return dark ? (ink+0.05)/(bg+0.05) >= minimum : (bg+0.05)/(ink+0.05) >= minimum
+            }
+            if passes(at(0)) { return at(0) }
+            // Keep as much of the source hue as this material permits.
+            var low: CGFloat=0, high: CGFloat=1
+            for _ in 0..<12 {
+                let middle=(low+high)/2
+                if passes(at(middle)) { high=middle } else { low=middle }
+            }
+            return at(high)
+        }
+        static func luminance(_ color: NSColor) -> CGFloat {
+            guard let c = color.usingColorSpace(.sRGB) else { return 0 }
+            func linear(_ x: CGFloat) -> CGFloat { x <= 0.04045 ? x/12.92 : pow((x+0.055)/1.055,2.4) }
+            return 0.2126*linear(c.redComponent)+0.7152*linear(c.greenComponent)+0.0722*linear(c.blueComponent)
+        }
     }
 
     /// Unified shadow / elevation tokens for floating Liquid Glass surfaces and cards.

@@ -77,8 +77,39 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
     private var selectedProductFilter: AgentProduct?
     private var searchFilter: String = ""
 
-    private var allPrompts: [AgentPromptEntry] = []
+    private struct PromptFilterKey: Equatable, Sendable {
+        let query: String
+        let product: AgentProduct?
+        let productNames: [AgentProduct: String]
+        var isUnfiltered: Bool { query.isEmpty && product == nil }
+    }
+
+    private struct PromptProjection: Sendable {
+        let key: PromptFilterKey
+        let items: [AgentPromptEntry]
+        let identities: [String]
+    }
+
+    private var allPrompts: [AgentPromptEntry] = [] {
+        didSet {
+            cancelPromptFilter()
+            cachedAllPrompts = nil
+            cachedRecentPrompts = nil
+            projectedPromptKey = nil
+        }
+    }
     private var filteredPrompts: [AgentPromptEntry] = []
+    private var cachedAllPrompts: PromptProjection?
+    private var cachedRecentPrompts: PromptProjection?
+    private var projectedPromptKey: PromptFilterKey?
+    private var promptFilterTask: Task<Void, Never>?
+    private var promptFilterGeneration: UInt64 = 0
+    private var promptFiltering = false
+    private var lastPromptFilterLatencyMs: Double = 0
+    private var lastPromptCommitMs: Double = 0
+    private var promptFilterStartedAt: CFAbsoluteTime = 0
+    private var displayedTab: SubTab?
+    private var displayedIdentities: [String] = []
 
     private var allSkills: [AgentSkillItem] = []
     private var filteredSkills: [AgentSkillItem] = []
@@ -152,6 +183,8 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         presentationActive = active
         if active {
             ensureLoaded()
+            if loadedTabs.contains(activeSubTab), activeSubTab == .prompts,
+               projectedPromptKey != promptFilterKey() { rebuildFilteredLists() }
             // Retain selection, scroll position and unsaved source text during a
             // short hide. If a pending image was cancelled, only re-open that image.
             if loadedTabs.contains(activeSubTab), !detailImageView.isHidden, detailImageView.image == nil {
@@ -164,6 +197,7 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
     }
 
     private func cancelLoads() {
+        cancelPromptFilter()
         for (tab, task) in loadTasks {
             task.cancel()
             tabLoadGeneration[tab] = (tabLoadGeneration[tab] ?? 0) + 1
@@ -193,6 +227,9 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
     func syncRowHeight() {
         subTabBar.updateTitles(SubTab.allCases.map(\.title))
         tableView.rowHeight = max(32, AppSettings.shared.listRowHeight + 6)
+        updateContextualButtons()
+        if presentationActive, activeSubTab == .prompts, loadedTabs.contains(activeSubTab),
+           projectedPromptKey != promptFilterKey() { rebuildFilteredLists() }
     }
 
     // MARK: - UI Setup
@@ -299,7 +336,16 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         scanMotion.attachProgressBar(to: tableCard, edge: .top, height: 3)
         scanMotion.attachAura(to: tableCard, height: 38)
 
-        // 3. Right Detail Card
+        // 3. Right Detail Card. NSSplitView owns its arranged views' frames,
+        // so seed a valid geometry before their Auto Layout constraints are
+        // installed. Otherwise its initial autoresizing-mask width/height=0
+        // conflicts with every detail inset before the host's first layout.
+        let seedWidth = max(bounds.width, 760)
+        let seedHeight = max(bounds.height - 80, 360)
+        let seedLeft = round(seedWidth * 0.45)
+        splitView.frame = NSRect(x: 0, y: 0, width: seedWidth, height: seedHeight)
+        tableCard.frame = NSRect(x: 0, y: 0, width: seedLeft, height: seedHeight)
+        detailCard.frame = NSRect(x: seedLeft + 1, y: 0, width: seedWidth - seedLeft - 1, height: seedHeight)
         setupDetailCard()
 
         splitView.isVertical = true
@@ -307,6 +353,8 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         splitView.delegate = self
         splitView.addArrangedSubview(tableCard)
         splitView.addArrangedSubview(detailCard)
+        splitView.adjustSubviews()
+        splitView.setPosition(seedLeft, ofDividerAt: 0)
         splitView.setHoldingPriority(.defaultLow, forSubviewAt: 0)
         splitView.setHoldingPriority(.defaultLow, forSubviewAt: 1)
         splitView.setContentHuggingPriority(.init(1), for: .vertical)
@@ -419,6 +467,13 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         headerContainer.addSubview(detailTitleLabel)
         headerContainer.addSubview(detailMetaLabel)
         headerContainer.addSubview(buttonRow)
+        // A temporarily collapsed native split pane can be narrower than
+        // the header's controls. Prefer the normal margins at all real sizes
+        // without forcing an unsatisfiable negative label width.
+        let titleTrailing = detailTitleLabel.trailingAnchor.constraint(lessThanOrEqualTo: buttonRow.leadingAnchor, constant: -8)
+        let metaTrailing = detailMetaLabel.trailingAnchor.constraint(lessThanOrEqualTo: buttonRow.leadingAnchor, constant: -8)
+        titleTrailing.priority = .init(999)
+        metaTrailing.priority = .init(999)
         NSLayoutConstraint.activate([
             headerContainer.heightAnchor.constraint(greaterThanOrEqualToConstant: 48),
 
@@ -427,11 +482,11 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
 
             detailTitleLabel.topAnchor.constraint(equalTo: headerContainer.topAnchor, constant: 10),
             detailTitleLabel.leadingAnchor.constraint(equalTo: headerContainer.leadingAnchor, constant: 12),
-            detailTitleLabel.trailingAnchor.constraint(lessThanOrEqualTo: buttonRow.leadingAnchor, constant: -8),
+            titleTrailing,
 
             detailMetaLabel.topAnchor.constraint(equalTo: detailTitleLabel.bottomAnchor, constant: 3),
             detailMetaLabel.leadingAnchor.constraint(equalTo: detailTitleLabel.leadingAnchor),
-            detailMetaLabel.trailingAnchor.constraint(lessThanOrEqualTo: buttonRow.leadingAnchor, constant: -8),
+            metaTrailing,
             detailMetaLabel.bottomAnchor.constraint(equalTo: headerContainer.bottomAnchor, constant: -8)
         ])
 
@@ -476,6 +531,16 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         for v in [headerContainer, sep, detailTextScroll, detailImageView, detailEmptyLabel] {
             detailCard.addSubview(v)
         }
+        let imageTrailing = detailImageView.trailingAnchor.constraint(equalTo: detailCard.trailingAnchor, constant: -12)
+        let imageBottom = detailImageView.bottomAnchor.constraint(equalTo: detailCard.bottomAnchor, constant: -12)
+        let textBottom = detailTextScroll.bottomAnchor.constraint(equalTo: detailCard.bottomAnchor)
+        let emptyLeading = detailEmptyLabel.leadingAnchor.constraint(greaterThanOrEqualTo: detailCard.leadingAnchor, constant: 24)
+        let emptyTrailing = detailEmptyLabel.trailingAnchor.constraint(lessThanOrEqualTo: detailCard.trailingAnchor, constant: -24)
+        // Preserve regular inset geometry; allow only transient collapsed
+        // dimensions to shrink without AppKit breaking required constraints.
+        for preference in [imageTrailing, imageBottom, textBottom, emptyLeading, emptyTrailing] {
+            preference.priority = .init(999)
+        }
         NSLayoutConstraint.activate([
             headerContainer.topAnchor.constraint(equalTo: detailCard.topAnchor),
             headerContainer.leadingAnchor.constraint(equalTo: detailCard.leadingAnchor),
@@ -489,17 +554,17 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
             detailTextScroll.topAnchor.constraint(equalTo: sep.bottomAnchor),
             detailTextScroll.leadingAnchor.constraint(equalTo: detailCard.leadingAnchor),
             detailTextScroll.trailingAnchor.constraint(equalTo: detailCard.trailingAnchor),
-            detailTextScroll.bottomAnchor.constraint(equalTo: detailCard.bottomAnchor),
+            textBottom,
 
             detailImageView.topAnchor.constraint(equalTo: sep.bottomAnchor, constant: 12),
             detailImageView.leadingAnchor.constraint(equalTo: detailCard.leadingAnchor, constant: 12),
-            detailImageView.trailingAnchor.constraint(equalTo: detailCard.trailingAnchor, constant: -12),
-            detailImageView.bottomAnchor.constraint(equalTo: detailCard.bottomAnchor, constant: -12),
+            imageTrailing,
+            imageBottom,
 
             detailEmptyLabel.centerXAnchor.constraint(equalTo: detailCard.centerXAnchor),
             detailEmptyLabel.centerYAnchor.constraint(equalTo: detailCard.centerYAnchor),
-            detailEmptyLabel.leadingAnchor.constraint(greaterThanOrEqualTo: detailCard.leadingAnchor, constant: 24),
-            detailEmptyLabel.trailingAnchor.constraint(lessThanOrEqualTo: detailCard.trailingAnchor, constant: -24)
+            emptyLeading,
+            emptyTrailing
         ])
     }
 
@@ -509,15 +574,12 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         let tab = activeSubTab
         guard presentationActive else { return }
         if isPerformanceFixture {
-            rebuildFilteredLists()
+            if displayedTab != tab { rebuildFilteredLists() }
             return
         }
         // Repeated refresh clicks never spawn competing scans for one section.
         if inFlightTabs.contains(tab) { return }
-        if !force && loadedTabs.contains(tab) {
-            rebuildFilteredLists()
-            return
-        }
+        if !force && loadedTabs.contains(tab) { return }
         inFlightTabs.insert(tab)
         let gen = (tabLoadGeneration[tab] ?? 0) + 1
         tabLoadGeneration[tab] = gen
@@ -601,29 +663,121 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         max(240, splitView.bounds.width - 300)
     }
 
+    private func promptFilterKey() -> PromptFilterKey {
+        PromptFilterKey(query: searchFilter.lowercased(), product: selectedProductFilter,
+                        productNames: Dictionary(uniqueKeysWithValues: AgentProduct.allCases.map { ($0, $0.displayName.lowercased()) }))
+    }
+
+    private func cancelPromptFilter() {
+        promptFilterGeneration &+= 1
+        promptFilterTask?.cancel()
+        promptFilterTask = nil
+        promptFiltering = false
+        if !tableView.isEnabled { tableView.isEnabled = true }
+    }
+
+    private nonisolated static func projectPrompts(_ prompts: [AgentPromptEntry],
+                                                   key: PromptFilterKey) -> PromptProjection? {
+        var items: [AgentPromptEntry] = []
+        var identities: [String] = []
+        items.reserveCapacity(prompts.count)
+        identities.reserveCapacity(prompts.count)
+        for (offset, item) in prompts.enumerated() {
+            if offset.isMultiple(of: 32), Task.isCancelled { return nil }
+            if let product = key.product, product != item.product { continue }
+            if !key.query.isEmpty,
+               !item.promptText.lowercased().contains(key.query),
+               !item.projectName.lowercased().contains(key.query),
+               !(key.productNames[item.product]?.contains(key.query) ?? false) { continue }
+            items.append(item)
+            identities.append(AgentHubSelectionIntent.identity(item.id, product: item.product, source: item.sourceFileURL))
+        }
+        guard !Task.isCancelled else { return nil }
+        return PromptProjection(key: key, items: items, identities: identities)
+    }
+
+    private func rebuildPromptList(refreshDetail: Bool) {
+        let key = promptFilterKey()
+        if isPerformanceFixture { promptFilterStartedAt = CFAbsoluteTimeGetCurrent() }
+        cancelPromptFilter()
+        guard presentationActive else { return }
+        if let cached = [cachedAllPrompts, cachedRecentPrompts].compactMap({ $0 }).first(where: { $0.key == key }) {
+            commitPromptProjection(cached, refreshDetail: refreshDetail)
+            return
+        }
+        if allPrompts.isEmpty {
+            commitPromptProjection(PromptProjection(key: key, items: [], identities: []), refreshDetail: refreshDetail)
+            return
+        }
+        let generation = promptFilterGeneration
+        if displayedTab != .prompts {
+            // Never expose rows from another tab or an obsolete query as the
+            // new selection. Same-tab filtering leaves the old list visible,
+            // but disables list actions until the current projection arrives.
+            filteredPrompts.removeAll(keepingCapacity: false)
+            displayedTab = .prompts
+            displayedIdentities = []
+            projectedPromptKey = nil
+            rebuildingSelection = true
+            tableView.reloadData()
+            tableView.deselectAll(nil)
+            rebuildingSelection = false
+        }
+        promptFiltering = true
+        tableView.isEnabled = false
+        statusLabel.stringValue = L("正在筛选用户输入…", "Filtering user prompts…")
+        updateSelectionActions()
+        let source = allPrompts
+        promptFilterTask = Task.detached(priority: .userInitiated) { [weak self] in
+            guard let projection = Self.projectPrompts(source, key: key), !Task.isCancelled else { return }
+            await MainActor.run { [weak self] in
+                guard let self, self.promptFilterGeneration == generation,
+                      self.presentationActive, self.activeSubTab == .prompts else { return }
+                self.promptFilterTask = nil
+                self.promptFiltering = false
+                self.tableView.isEnabled = true
+                if projection.key.isUnfiltered { self.cachedAllPrompts = projection }
+                else { self.cachedRecentPrompts = projection }
+                if self.resolvingEditIntent {
+                    self.deferredListRebuild = true
+                    return
+                }
+                self.commitPromptProjection(projection, refreshDetail: refreshDetail)
+            }
+        }
+    }
+
+    private func commitPromptProjection(_ projection: PromptProjection, refreshDetail: Bool) {
+        let commitStart = isPerformanceFixture ? CFAbsoluteTimeGetCurrent() : 0
+        let changed = displayedTab != .prompts || displayedIdentities != projection.identities
+        filteredPrompts = projection.items
+        projectedPromptKey = projection.key
+        statusLabel.stringValue = L(
+            "已提取 \(filteredPrompts.count) 条用户输入（仅流式读取，不驻留全量日志）",
+            "\(filteredPrompts.count) user prompts extracted (streamed on demand)"
+        )
+        commitFilteredList(identities: projection.identities, reload: changed || refreshDetail, refreshDetail: refreshDetail)
+        if isPerformanceFixture {
+            let finished = CFAbsoluteTimeGetCurrent()
+            lastPromptFilterLatencyMs = (finished - promptFilterStartedAt) * 1000
+            lastPromptCommitMs = (finished - commitStart) * 1000
+        }
+    }
+
     private func rebuildFilteredLists(refreshDetail: Bool = false) {
         if resolvingEditIntent {
             deferredListRebuild = true
+            return
+        }
+        if activeSubTab == .prompts {
+            rebuildPromptList(refreshDetail: refreshDetail)
             return
         }
         let q = searchFilter.lowercased()
         let prod = selectedProductFilter
 
         switch activeSubTab {
-        case .prompts:
-            filteredPrompts = allPrompts.filter { item in
-                if let prod, item.product != prod { return false }
-                if !q.isEmpty {
-                    return item.promptText.lowercased().contains(q)
-                        || item.projectName.lowercased().contains(q)
-                        || item.product.displayName.lowercased().contains(q)
-                }
-                return true
-            }
-            statusLabel.stringValue = L(
-                "已提取 \(filteredPrompts.count) 条用户输入（仅流式读取，不驻留全量日志）",
-                "\(filteredPrompts.count) user prompts extracted (streamed on demand)"
-            )
+        case .prompts: return
 
         case .skills:
             filteredSkills = allSkills.filter { item in
@@ -688,22 +842,37 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
             )
         }
 
-        updateContextualButtons()
-        let identities = filteredIdentities()
+        let identities = buildFilteredIdentities()
+        commitFilteredList(identities: identities, reload: true, refreshDetail: refreshDetail)
+    }
+
+    private func commitFilteredList(identities: [String], reload: Bool, refreshDetail: Bool) {
+        let wasSameTab = displayedTab == activeSubTab
+        // Preserve the visible top-row identity if it survives a same-tab
+        // filter. No O(n) identity reconstruction during scrolling/selection.
+        let oldTop: String? = {
+            guard wasSameTab, reload else { return nil }
+            let top = tableView.rows(in: tableScroll.contentView.bounds).location
+            guard displayedIdentities.indices.contains(top) else { return nil }
+            return displayedIdentities[top]
+        }()
+        displayedTab = activeSubTab
+        displayedIdentities = identities
         let index = selectionIntent.row(in: identities, section: activeSubTab.rawValue)
         rebuildingSelection = true
-        tableView.reloadData()
+        if reload { tableView.reloadData() }
         if let index {
-            tableView.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
-        } else {
+            if tableView.selectedRow != index { tableView.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false) }
+        } else if tableView.selectedRow >= 0 {
             tableView.deselectAll(nil)
         }
+        if let oldTop, let row = identities.firstIndex(of: oldTop) { tableView.scrollRowToVisible(row) }
         rebuildingSelection = false
         let nextID = index.map { identities[$0] }
         // Live filtering/refresh may hide a row without discarding its draft.
         if hasUnsavedChanges {
             updateEditIndicator()
-        } else if nextID == nil || nextID != presentedIdentity || refreshDetail {
+        } else if nextID != presentedIdentity || refreshDetail || !wasSameTab {
             if nextID != nil {
                 updateDetailForSelectedRow()
             } else {
@@ -712,16 +881,25 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
                     ? L("当前筛选条件下暂无记录。", "No matching records.")
                     : L("在左侧选择一条记录查看详情。", "Select an item on the left."))
             }
+        } else if nextID == nil, identities.isEmpty {
+            // Already showing an empty detail: just update the reason.
+            let message = L("当前筛选条件下暂无记录。", "No matching records.")
+            if detailEmptyLabel.stringValue != message { detailEmptyLabel.stringValue = message }
+        } else if nextID == nil, !identities.isEmpty, !detailEmptyLabel.isHidden {
+            let message = L("在左侧选择一条记录查看详情。", "Select an item on the left.")
+            if detailEmptyLabel.stringValue != message { detailEmptyLabel.stringValue = message }
         }
         updateSelectionActions()
     }
 
-    private func filteredIdentities() -> [String] {
+    private func filteredIdentities() -> [String] { displayedIdentities }
+
+    private func buildFilteredIdentities() -> [String] {
         func key(_ id: String, _ product: AgentProduct, _ url: URL) -> String {
             AgentHubSelectionIntent.identity(id, product: product, source: url)
         }
         switch activeSubTab {
-        case .prompts: return filteredPrompts.map { key($0.id, $0.product, $0.sourceFileURL) }
+        case .prompts: return displayedIdentities
         case .skills: return filteredSkills.map { key($0.id, $0.product, $0.directoryURL) }
         case .rules: return filteredRules.map { key($0.id, $0.product, $0.fileURL) }
         case .mcp: return filteredMCP.map { key($0.id, $0.product, $0.configFileURL) }
@@ -731,7 +909,7 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
 
     private func updateSelectionActions() {
         let selected = tableView.selectedRow >= 0
-        let blocked = hasUnsavedChanges && !selected
+        let blocked = promptFiltering || (hasUnsavedChanges && !selected)
         primaryActionButton.isEnabled = !blocked && (activeSubTab == .mcp || (activeSubTab == .prompts ? !filteredPrompts.isEmpty : selected))
         secondaryActionButton.isEnabled = !blocked && (activeSubTab == .mcp || selected)
     }
@@ -795,6 +973,7 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         cancelLoads()
         activeSubTab = next
         presentedIdentity = nil
+        updateContextualButtons()
         showDetailEmpty(L("在左侧选择一条记录查看详情。", "Select an item on the left."))
         rebuildFilteredLists()
         loadActiveSubTab(force: false)
@@ -822,19 +1001,22 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
     }
 
     @objc private func primaryActionClicked() {
-        guard !isPerformanceFixture, resolveUnsavedEdit() else { return }
+        guard !isPerformanceFixture, !promptFiltering, resolveUnsavedEdit(), !promptFiltering else { return }
         let row = tableView.selectedRow
         switch activeSubTab {
         case .prompts:
             guard !filteredPrompts.isEmpty else { NSSound.beep(); return }
+            // Freeze the explicitly requested export while the save sheet is
+            // open; background filter completions must not change its scope.
+            let prompts = filteredPrompts
             let panel = NSSavePanel()
             panel.nameFieldStringValue = "agent-user-prompts.md"
             panel.allowedContentTypes = [.plainText]
             panel.beginSheetModal(for: window ?? NSApp.mainWindow ?? NSWindow()) { [weak self] resp in
                 guard resp == .OK, let url = panel.url, let self else { return }
                 do {
-                    try AgentHubService.exportPromptsMarkdown(self.filteredPrompts, to: url)
-                    self.showFeedback(L("已导出 \(self.filteredPrompts.count) 条用户输入到 \(url.lastPathComponent)", "Exported \(self.filteredPrompts.count) prompts."))
+                    try AgentHubService.exportPromptsMarkdown(prompts, to: url)
+                    self.showFeedback(L("已导出 \(prompts.count) 条用户输入到 \(url.lastPathComponent)", "Exported \(prompts.count) prompts."))
                 } catch {
                     AlertPresenter.showError(title: L("导出失败", "Export Failed"), error: error, in: self.window)
                 }
@@ -899,7 +1081,7 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
     }
 
     @objc private func secondaryActionClicked() {
-        guard !isPerformanceFixture, resolveUnsavedEdit() else { return }
+        guard !isPerformanceFixture, !promptFiltering, resolveUnsavedEdit(), !promptFiltering else { return }
         let row = tableView.selectedRow
         switch activeSubTab {
         case .skills:
@@ -1427,7 +1609,7 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
     }
 
     func tableViewSelectionDidChange(_ notification: Notification) {
-        guard !rebuildingSelection, !resolvingEditIntent else { return }
+        guard !rebuildingSelection, !resolvingEditIntent, !promptFiltering else { return }
         let ids = filteredIdentities()
         let selected = tableView.selectedRow
         let next = ids.indices.contains(selected) ? ids[selected] : nil
@@ -1457,14 +1639,22 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         let product: AgentProduct
         let titleText: String
         let metaText: String
+        var fullTitleTooltip: String?
+        let needsTitle = id.rawValue == "title"
+        let needsMeta = id.rawValue == "meta"
 
         switch activeSubTab {
         case .prompts:
             guard filteredPrompts.indices.contains(row) else { return nil }
             let item = filteredPrompts[row]
             product = item.product
-            titleText = item.promptText.replacingOccurrences(of: "\n", with: " ")
-            metaText = "\(item.projectName) · \(FileItem.formattedDate(item.timestamp))"
+            if needsTitle {
+                // The cell is one line and visibly truncates. Limit text
+                // measurement, retain the complete prompt in tooltip/detail.
+                titleText = item.promptText.prefix(512).replacingOccurrences(of: "\n", with: " ")
+                fullTitleTooltip = item.promptText
+            } else { titleText = "" }
+            metaText = needsMeta ? "\(item.projectName) · \(FileItem.formattedDate(item.timestamp))" : ""
         case .skills:
             guard filteredSkills.indices.contains(row) else { return nil }
             let item = filteredSkills[row]
@@ -1521,7 +1711,7 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
                 v.identifier = id
                 return v
             }()
-            cell.setText(titleText, toolTip: titleText)
+            cell.setText(titleText, toolTip: fullTitleTooltip ?? titleText)
             return cell
 
         case "meta":
@@ -1589,8 +1779,8 @@ private final class AgentTableTextCell: NSTableCellView {
     required init?(coder: NSCoder) { nil }
 
     func setText(_ text: String, toolTip: String?) {
-        label.stringValue = text
-        self.toolTip = toolTip
+        if label.stringValue != text { label.stringValue = text }
+        if self.toolTip != toolTip { self.toolTip = toolTip }
         updateTextColor()
     }
 
@@ -1609,6 +1799,13 @@ extension AgentHubView {
         let visibleY: CGFloat
         let detailVisible: Bool
         let scanning: Bool
+        let filtering: Bool
+        let selectionIdentity: String?
+        let appliedPromptQuery: String?
+        let lastFilterLatencyMs: Double
+        let lastCommitMs: Double
+        let dirty: Bool
+        let draft: String
     }
 
     static func makePerformanceFixture(root: URL) throws -> AgentHubView {
@@ -1657,7 +1854,6 @@ extension AgentHubView {
         }
         view.loadedTabs = Set(SubTab.allCases)
         view.setPresentationActive(true)
-        view.rebuildFilteredLists()
         return view
     }
 
@@ -1666,7 +1862,33 @@ extension AgentHubView {
         return PerformanceFixtureState(tab: activeSubTab.rawValue, rows: numberOfRows(in: tableView),
             selected: tableView.selectedRow, visibleY: tableScroll.contentView.bounds.minY,
             detailVisible: !detailEmptyLabel.isHidden ? false : (!detailTextScroll.isHidden || detailWebPreview != nil || !detailImageView.isHidden),
-            scanning: isScanning)
+            scanning: isScanning, filtering: promptFiltering,
+            selectionIdentity: presentedIdentity, appliedPromptQuery: projectedPromptKey?.query,
+            lastFilterLatencyMs: lastPromptFilterLatencyMs, lastCommitMs: lastPromptCommitMs,
+            dirty: hasUnsavedChanges, draft: hasUnsavedChanges ? detailTextView.string : "")
+    }
+
+    var performancePromptIDs: [String] {
+        precondition(isPerformanceFixture)
+        return filteredPrompts.map(\.id)
+    }
+
+    /// A disposable draft injected only for testing the filter's preservation
+    /// of an unsaved editor; no write, mutation or modal is performed.
+    func performanceMarkDraft(_ text: String) {
+        precondition(isPerformanceFixture)
+        let url = URL(fileURLWithPath: "/__FinderX_AgentHubFixture__/draft.md")
+        currentEditBaseline = AgentHubEditBaseline(logicalURL: url, resolvedURL: url, stamp: nil, text: detailTextView.string)
+        detailTextView.string = text
+        updateEditIndicator()
+        updateSelectionActions()
+    }
+
+    func performanceClearDraft() {
+        precondition(isPerformanceFixture)
+        currentEditBaseline = nil
+        updateEditIndicator()
+        updateSelectionActions()
     }
 
     func performanceSwitchTab(_ index: Int) {
@@ -1699,6 +1921,7 @@ extension AgentHubView {
         allRules.removeAll(); filteredRules.removeAll()
         allMCP.removeAll(); filteredMCP.removeAll()
         allArtifacts.removeAll(); filteredArtifacts.removeAll()
+        displayedIdentities.removeAll()
         tableView.reloadData()
     }
 }

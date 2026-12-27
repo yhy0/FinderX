@@ -160,11 +160,23 @@ struct SpatialDockRailItem: Equatable, Sendable {
     var pin: SpatialDockPin? = nil
     var pinCandidate: SpatialDockPin? = nil
     var runningElsewhere = false
+    /// A fullscreen reveal is an app launcher across all Spaces. An app
+    /// descriptor proves it is running, not where any of its windows live.
+    var isUnifiedApplication = false
+    var unifiedPIDs: [pid_t] = []
+    var unifiedIdentity: SpatialDockProcessIdentity? = nil
+    /// Only a single unambiguous running process may be targeted by PID.
+    /// An installed app with several processes still has one launcher tile.
+    var appPID: pid_t? { group?.pid ?? (unifiedPIDs.count == 1 ? unifiedPIDs.first : nil) }
+    func permitsUnifiedPID(_ pid: pid_t, identity: SpatialDockProcessIdentity?) -> Bool {
+        guard isUnifiedApplication, appPID == pid, let expected = unifiedIdentity, let identity else { return false }
+        return expected == identity
+    }
 
     static func dynamic(_ group: SpatialDockAppGroup, name: String) -> Self {
         Self(id: .process(group.pid), section: .windows, title: name, group: group)
     }
-    var isFullscreen: Bool { section == .fullscreenWindows }
+    var isFullscreen: Bool { section == .fullscreenWindows && id != .overflow }
     var displayTitle: String { isFullscreen ? title + L(" · 全屏", " · Full Screen") : title }
     // WindowServer may publish both a fullscreen window and its composition
     // container. The rail counts Spaces, not internal window candidates.
@@ -173,12 +185,13 @@ struct SpatialDockRailItem: Equatable, Sendable {
         return isFullscreen ? Set(group.windows.compactMap(\.scopeSpaceID)).count : group.windows.count
     }
     var indicator: SpatialDockIndicator {
+        if isUnifiedApplication { return unifiedPIDs.isEmpty ? .none : .global }
         if isFullscreen { return .elsewhere }
         if let group { return !group.windows.isEmpty && group.windows.allSatisfy(\.minimized) ? .minimized : .local }
         return runningElsewhere ? .elsewhere : .none
     }
 }
-enum SpatialDockIndicator: Equatable { case none, local, minimized, elsewhere }
+enum SpatialDockIndicator: Equatable { case none, local, minimized, elsewhere, global }
 
 /// The enhancement must never hold up ordinary app use. Only a current,
 /// unsuccessful primary click may use the native app-opening path. A
@@ -253,10 +266,79 @@ enum SpatialDockRailPolicy {
         return result
     }
 
+    /// Fullscreen has no ordinary destination Space. Use the same already
+    /// captured regular running-app inventory for every display, instead of
+    /// inventing off-Space window ownership or querying each application's AX
+    /// state. Treat this as a native app launcher, not a scoped window rail.
+    /// Distinct copies of an installed bundle at different URLs stay distinct.
+    static func composeFullscreenReveal(pins: [SpatialDockPin], applications: [SpatialDockAppDescriptor],
+                                        identities: [pid_t: SpatialDockProcessIdentity] = [:],
+                                        includeTrash: Bool = true, hideNativeFinder: Bool = false) -> [SpatialDockRailItem] {
+        let pins = hideNativeFinder ? pins.filter { !$0.isNativeFinder } : pins
+        let apps = applications.filter { app in
+            app.pid > 0 && (!hideNativeFinder || (app.bundleID?.lowercased() != "com.apple.finder" &&
+                app.path != "/System/Library/CoreServices/Finder.app"))
+        }.sorted { a, b in
+            let title = a.title.localizedStandardCompare(b.title)
+            if title != .orderedSame { return title == .orderedAscending }
+            if a.path != b.path { return (a.path ?? "") < (b.path ?? "") }
+            return a.pid < b.pid
+        }
+        // Exact paths (rather than bundle IDs or titles) identify installed
+        // apps. Keep the smallest PID as a stable tile identity, but don't
+        // use it for context actions when several copies of that path run.
+        var byPath: [String: [SpatialDockAppDescriptor]] = [:]
+        for app in apps {
+            if let path = app.path, !path.isEmpty { byPath[path, default: []].append(app) }
+        }
+        let pinnedPaths = Set(pins.filter { $0.kind == .application }.map(\.path))
+        var consumedPIDs = Set<pid_t>()
+        var result: [SpatialDockRailItem] = []
+        for pin in pins where pin.kind == .application {
+            let exact = byPath[pin.path] ?? []
+            let bundleMatches = pin.bundleID.map { bundle in apps.filter { $0.bundleID?.lowercased() == bundle.lowercased() } } ?? []
+            // An unambiguous relocated app may resolve by bundle ID, but
+            // never steal a running copy from a different explicitly pinned URL.
+            let relocated = bundleMatches.count == 1 ? bundleMatches.first : nil
+            let canUseRelocated = relocated.map { app in app.path.map { !pinnedPaths.contains($0) } ?? true } ?? false
+            let matches = exact.isEmpty && canUseRelocated ? bundleMatches : exact
+            let pids = Set(matches.map(\.pid)).subtracting(consumedPIDs).sorted()
+            consumedPIDs.formUnion(pids)
+            let identity = pids.count == 1 ? pids.first.flatMap { identities[$0] } : nil
+            result.append(SpatialDockRailItem(id: pin.id, section: .pinnedApps, title: pin.title, pin: pin,
+                                              runningElsewhere: !pids.isEmpty, isUnifiedApplication: true,
+                                              unifiedPIDs: pids, unifiedIdentity: identity))
+        }
+        for app in apps where !consumedPIDs.contains(app.pid) {
+            let copies = app.path.flatMap { byPath[$0] } ?? [app]
+            let pids = Set(copies.map(\.pid)).subtracting(consumedPIDs).sorted()
+            guard let id = pids.first else { continue }
+            consumedPIDs.formUnion(pids)
+            let candidate = app.path.flatMap { path in
+                SpatialDockPin.make(url: URL(fileURLWithPath: path), kind: .application, title: app.title, bundleID: app.bundleID)
+            }
+            let identity = pids.count == 1 ? identities[id] : nil
+            result.append(SpatialDockRailItem(id: .process(id), section: .windows, title: app.title,
+                pinCandidate: candidate, runningElsewhere: true, isUnifiedApplication: true, unifiedPIDs: pids, unifiedIdentity: identity))
+        }
+        result += pins.filter { $0.kind != .application }.map {
+            SpatialDockRailItem(id: $0.id, section: .resources, title: $0.title, pin: $0)
+        }
+        if includeTrash { result.append(SpatialDockRailItem(id: .trash, section: .resources, title: L("废纸篓", "Trash"))) }
+        return result
+    }
+
+    enum UnifiedSelection: Equatable { case nativeOpen, contextMenu, ignore }
+    static func unifiedSelection(_ entry: SpatialDockRailItem, fullscreenReveal: Bool, forceMenu: Bool) -> UnifiedSelection? {
+        guard entry.isUnifiedApplication else { return nil }
+        guard fullscreenReveal else { return .ignore } // stale overflow/menu click after a Space change
+        return forceMenu ? .contextMenu : .nativeOpen
+    }
+
     /// Keep fixed anchors ahead of dynamic items when width is constrained.
     /// Overflow remains accessible; never silently drop a pinned item.
-    static func bounded(_ items: [SpatialDockRailItem], capacity: Int) -> (shown: [SpatialDockRailItem], overflow: [SpatialDockRailItem]) {
-        guard items.count > capacity else { return (items, []) }
+    static func bounded(_ items: [SpatialDockRailItem], capacity: Int, forceOverflow: Bool = false) -> (shown: [SpatialDockRailItem], overflow: [SpatialDockRailItem]) {
+        guard items.count > capacity || (forceOverflow && !items.isEmpty && items.count == capacity) else { return (items, []) }
         let limit = max(0, capacity-1)
         let fullscreen = items.filter { $0.section == .fullscreenWindows }
         let prioritized = items.filter { $0.id == .trash } +
@@ -267,8 +349,11 @@ enum SpatialDockRailPolicy {
         var shown = items.filter { selected.contains($0.id) }
         let overflow = items.filter { !selected.contains($0.id) }
         let insert = shown.firstIndex(where: { $0.section == .resources }) ?? shown.count
-        let moreSection: SpatialDockRailSection = shown.prefix(insert).last?.section == .fullscreenWindows ? .fullscreenWindows : .windows
-        shown.insert(SpatialDockRailItem(id: .overflow, section: moreSection, title: L("更多","More")), at: insert)
+        // Don't invent a third divider just because all visible app tiles
+        // are pins. Overflow belongs beside the last visible app group, or
+        // alongside the only remaining resource group.
+        let moreSection = shown.prefix(insert).last?.section ?? shown.first?.section ?? .windows
+        shown.insert(SpatialDockRailItem(id: .overflow, section: moreSection, title: L("更多 · \(overflow.count) 项", "More · \(overflow.count) items")), at: insert)
         return (shown, overflow)
     }
 }
@@ -277,7 +362,7 @@ struct SpatialDockRailSlot: Equatable {
     let id: SpatialDockRailID
     let section: SpatialDockRailSection
     var width: CGFloat = SpatialDockMagnification.iconSide
-    var magnifies: Bool { id.activityKind == nil }
+    var magnifies: Bool { id.activityKind == nil && id != .overflow }
 }
 struct SpatialDockRailPlacement: Equatable {
     let id: SpatialDockRailID
@@ -292,6 +377,72 @@ enum SpatialDockRailLayout {
     static let mediaSmall: CGFloat = 108
     static let mediaPinned: CGFloat = 172
     static let mediaLarge: CGFloat = 230
+    static let minimumFullscreenIconSide: CGFloat = 32
+    static let overflowSide: CGFloat = 30
+
+    struct FullscreenFit {
+        let shown: [SpatialDockRailItem]
+        let overflow: [SpatialDockRailItem]
+        let iconSide: CGFloat
+        let activityExpansionBudget: CGFloat
+    }
+
+    /// Shared by fitting and the real renderer, so separators and fixed
+    /// activity widths are accounted for exactly once.
+    static func slots(items: [SpatialDockRailItem], iconSide: CGFloat,
+                      activitySlots: [SpatialDockRailSlot]) -> [SpatialDockRailSlot] {
+        var result = items.map { item in
+            SpatialDockRailSlot(id:item.id, section:item.section,
+                                width:item.id == .overflow ? overflowSide : iconSide)
+        }
+        let insert=result.firstIndex(where:{$0.section == .resources}) ?? result.count
+        result.insert(contentsOf:activitySlots,at:insert)
+        return result
+    }
+
+    /// Fullscreen is a unified launcher: fit all unique applications before
+    /// reserving cosmetic magnification. The fixed activity controls keep
+    /// their usable expanded width. Never shrink an app below 32pt, and
+    /// never impose an arbitrary count cap when there is real room.
+    static func fitFullscreen(_ items: [SpatialDockRailItem], availableWidth: CGFloat,
+                              activitySlots: [SpatialDockRailSlot], activityExpansion: CGFloat) -> FullscreenFit {
+        let usableWidth = availableWidth.isFinite ? max(0,availableWidth) : 0
+        let padding = SpatialDockMagnification.compactSlack
+        let expansion = activityExpansion.isFinite ? max(0,activityExpansion) : 0
+        func used(_ shown:[SpatialDockRailItem], side:CGFloat) -> CGFloat {
+            total(slots(items:shown,iconSide:side,activitySlots:activitySlots)) + padding
+        }
+        func result(_ shown:[SpatialDockRailItem], _ overflow:[SpatialDockRailItem], side:CGFloat) -> FullscreenFit {
+            .init(shown:shown,overflow:overflow,iconSide:side,
+                  activityExpansionBudget:max(0,usableWidth-used(shown,side:side)))
+        }
+        guard !items.isEmpty else { return result([],[],side:SpatialDockMagnification.iconSide) }
+        // Prefer the largest size that also accommodates expanded activity
+        // controls. If that alone would force an overflow, fit all at rest
+        // first and permit only expansions with real remaining room.
+        let fixed = used(items,side:0)
+        for allowance in [expansion,0] {
+            let largest = floor((usableWidth-fixed-allowance)/CGFloat(items.count))
+            let side = min(SpatialDockMagnification.iconSide,largest)
+            if side >= minimumFullscreenIconSide, used(items,side:side)+allowance <= usableWidth+0.01 {
+                return result(items,[],side:side)
+            }
+        }
+        // The 30pt overflow icon occupies one short slot; keep the maximum
+        // number of directly visible apps at the safe minimum size without
+        // evicting more icons just to reserve hover effects.
+        let tileStride = minimumFullscreenIconSide + SpatialDockMagnification.gap
+        let room = usableWidth-total(activitySlots)-padding-overflowSide-SpatialDockMagnification.gap
+        let upper = max(1,Int(min(CGFloat(items.count),max(0,floor(room/tileStride)+1))))
+        for capacity in stride(from:upper,through:1,by:-1) {
+            let bounded=SpatialDockRailPolicy.bounded(items,capacity:capacity,forceOverflow:true)
+            if used(bounded.shown,side:minimumFullscreenIconSide)<=usableWidth+0.01 {
+                return result(bounded.shown,bounded.overflow,side:minimumFullscreenIconSide)
+            }
+        }
+        let bounded=SpatialDockRailPolicy.bounded(items,capacity:1,forceOverflow:items.count>1)
+        return result(bounded.shown,bounded.overflow,side:minimumFullscreenIconSide)
+    }
 
     static func separators(_ slots: [SpatialDockRailSlot]) -> CGFloat {
         var width: CGFloat = 0
@@ -305,7 +456,7 @@ enum SpatialDockRailLayout {
         max(72, total(slots) + (expanded ? SpatialDockMagnification.expandedSlack : SpatialDockMagnification.compactSlack))
     }
     static func placements(_ slots: [SpatialDockRailSlot], width: CGFloat, pointer: CGFloat?, reduced: Bool,
-                           playerAnchor: CGFloat? = nil) -> [SpatialDockRailPlacement] {
+                           playerAnchor: CGFloat? = nil, preserveEdgePadding: Bool = false) -> [SpatialDockRailPlacement] {
         guard !slots.isEmpty else { return [] }
         let baseTotal = total(slots)
         var base = (width - baseTotal) / 2
@@ -318,7 +469,7 @@ enum SpatialDockRailLayout {
             let center = base + stride / 2
             var scale: CGFloat = 1
             if slot.magnifies, let pointer, !reduced {
-                let distance = abs(center - pointer) / (SpatialDockMagnification.baseStride * 2.25)
+                let distance = abs(center - pointer) / ((slot.width + SpatialDockMagnification.gap) * 2.25)
                 if distance < 1 {
                     scale += (SpatialDockMagnification.maxScale - 1) * (0.5 + 0.5 * cos(.pi * distance))
                     extra += slot.width * (scale - 1)
@@ -339,7 +490,8 @@ enum SpatialDockRailLayout {
         guard extra > 0 else { return output }
         // Share the available width without allocating parallel center and
         // scale arrays for every pointer event. Keep the whole rail centered.
-        let factor = min(1, max(0, (width - baseTotal) / extra))
+        let padding = preserveEdgePadding ? SpatialDockMagnification.compactSlack : 0
+        let factor = min(1, max(0, (width - baseTotal - padding) / extra))
         var shift = -extra * factor / 2
         for i in output.indices {
             let item = output[i]

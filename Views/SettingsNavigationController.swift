@@ -795,7 +795,7 @@ final class SettingsNavigationController: NSSplitViewController, NSTableViewData
                     v.identifier = id
                     let title = NSTextField(labelWithString: "")
                     title.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .semibold)
-                    title.textColor = .secondaryLabelColor
+                    title.textColor = LiquidGlassTokens.readableSecondaryText
                     title.translatesAutoresizingMaskIntoConstraints = false
                     SettingsUI.configureTruncatingLabel(title)
                     v.addSubview(title)
@@ -827,7 +827,7 @@ final class SettingsNavigationController: NSSplitViewController, NSTableViewData
 
             let subtitle = NSTextField(labelWithString: [entry.route.group, entry.route.title, entry.section].compactMap { $0 }.joined(separator: " › "))
             subtitle.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
-            subtitle.textColor = .secondaryLabelColor
+            subtitle.textColor = LiquidGlassTokens.readableSecondaryText
             subtitle.translatesAutoresizingMaskIntoConstraints = false
             SettingsUI.configureTruncatingLabel(subtitle)
 

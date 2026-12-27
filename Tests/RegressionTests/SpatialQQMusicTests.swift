@@ -70,6 +70,68 @@ final class SpatialQQMusicTests: XCTestCase {
         XCTAssertNil(SpatialQQMusicPolicy.song(from: "歌曲名：" + String(repeating: "a", count: 4096) + " - 歌手名：b"))
     }
 
+    func testQQ1112WebCardRequiresCorroboratedTitleAndArtist() {
+        let title = "North - South: Live"
+        let artist = "Example - Artist"
+        let song = SpatialQQMusicPolicy.webSong(title: title, artist: artist, help: "\(title) - \(artist)")
+        XCTAssertEqual(song, .init(title: title, artist: artist))
+        XCTAssertNil(SpatialQQMusicPolicy.webSong(title: title, artist: "", help: title))
+        XCTAssertNil(SpatialQQMusicPolicy.webSong(title: title, artist: artist, help: "Different - Artist"))
+        XCTAssertNil(SpatialQQMusicPolicy.webSong(title: "", artist: artist, help: " - \(artist)"))
+        XCTAssertNil(SpatialQQMusicPolicy.webSong(title: "A\nB", artist: artist, help: "A\nB - \(artist)"))
+        XCTAssertNil(SpatialQQMusicPolicy.webSong(title: String(repeating: "x", count: 1025), artist: artist, help: "oversized"))
+        XCTAssertTrue(SpatialQQMusicPolicy.webCardName("当前播放"))
+        XCTAssertFalse(SpatialQQMusicPolicy.webCardName("当前播放列表"))
+        XCTAssertFalse(SpatialQQMusicPolicy.webCardName("推荐歌曲"))
+        XCTAssertTrue(SpatialQQMusicPolicy.webProgressName("播放进度"))
+        XCTAssertFalse(SpatialQQMusicPolicy.webProgressName("进度"))
+    }
+
+    func testQQ1112WebCardRejectsAmbiguousOrIncompleteControlProof() {
+        let song = SpatialQQMusicPolicy.Song(title: "A", artist: "B")
+        let result = SpatialQQMusicPolicy.webPlayback(songs: [song], actions: [.pause], hasNext: true, hasProgress: true)
+        XCTAssertEqual(result, .init(action: .pause, song: song))
+        XCTAssertNil(SpatialQQMusicPolicy.webPlayback(songs: [], actions: [.pause], hasNext: true, hasProgress: true))
+        XCTAssertNil(SpatialQQMusicPolicy.webPlayback(songs: [song, song], actions: [.pause], hasNext: true, hasProgress: true))
+        XCTAssertNil(SpatialQQMusicPolicy.webPlayback(songs: [song], actions: [.play, .pause], hasNext: true, hasProgress: true))
+        XCTAssertNil(SpatialQQMusicPolicy.webPlayback(songs: [song], actions: [.pause], hasNext: false, hasProgress: true))
+        XCTAssertNil(SpatialQQMusicPolicy.webPlayback(songs: [song], actions: [.pause], hasNext: true, hasProgress: false))
+    }
+
+    func testQQ1112WebCardSearchIsBoundedToBottomStructuralContainers() {
+        let window = CGRect(x: 284, y: 108, width: 1301, height: 798)
+        XCTAssertTrue(SpatialQQMusicPolicy.webCardBounds(CGRect(x: 536, y: 743, width: 404, height: 131), window: window))
+        XCTAssertFalse(SpatialQQMusicPolicy.webCardBounds(CGRect(x: 536, y: 200, width: 404, height: 131), window: window))
+        XCTAssertFalse(SpatialQQMusicPolicy.webCardBounds(window, window: window))
+        XCTAssertFalse(SpatialQQMusicPolicy.webCardBounds(CGRect(x: 20, y: 743, width: 404, height: 131), window: window))
+        XCTAssertFalse(SpatialQQMusicPolicy.webCardBounds(CGRect(x: 536, y: 743, width: 52, height: 52), window: window))
+        for role in ["AXGroup", "AXWebArea", "AXScrollArea"] { XCTAssertTrue(SpatialQQMusicPolicy.webTraversalRole(role)) }
+        for role in ["AXList", "AXOutline", "AXTable", "AXRow", "AXStaticText", "AXTextArea", "AXButton", "AXUnknown"] {
+            XCTAssertFalse(SpatialQQMusicPolicy.webTraversalRole(role))
+        }
+    }
+
+    func testQQ1112LateVerifiedMetadataReplacesPlaceholderAndStaleNativeSong() throws {
+        var continuity = SpatialQQMusicPolicy.Continuity()
+        let placeholder = try XCTUnwrap(continuity.resolve(.init(action: .pause), output: true, previous: nil, now: 1, keepsPaused: true))
+        XCTAssertEqual(placeholder.title, SpatialMediaSource.qqMusic.title)
+        XCTAssertTrue(placeholder.artist.isEmpty)
+        let first = try XCTUnwrap(SpatialQQMusicPolicy.webSong(title: "First", artist: "Example", help: "First - Example"))
+        let verified = try XCTUnwrap(continuity.resolve(.init(action: .pause, song: first), output: true, previous: placeholder, now: 2, keepsPaused: true))
+        XCTAssertEqual(verified.title, first.title)
+        XCTAssertEqual(verified.artist, first.artist)
+        // A torn/recreated card must not publish mixed metadata. Once the
+        // matching help string arrives, it must replace the old native song.
+        let torn = SpatialQQMusicPolicy.webSong(title: "Second", artist: "Example", help: "First - Example")
+        XCTAssertNil(torn)
+        XCTAssertEqual(continuity.resolve(.init(action: .pause, song: torn), output: true, previous: verified, now: 3, keepsPaused: true), verified)
+        let next = try XCTUnwrap(SpatialQQMusicPolicy.webSong(title: "Second", artist: "New artist", help: "Second - New artist"))
+        let recovered = try XCTUnwrap(continuity.resolve(.init(action: .pause, song: next), output: true, previous: verified, now: 4, keepsPaused: true))
+        XCTAssertEqual(recovered.title, next.title)
+        XCTAssertEqual(recovered.artist, next.artist)
+        XCTAssertTrue(recovered.playing)
+    }
+
     func testNativeSingleAttributeTextAcceptsAttributedLabels() {
         let attributed = NSAttributedString(string: "歌曲名：测试 - 歌手名：示例")
         XCTAssertEqual(SpatialQQMusicControls.attributeText(attributed), attributed.string)
@@ -213,6 +275,29 @@ final class SpatialQQMusicTests: XCTestCase {
         let next = SpatialQQMusicMenu.isCommandAvailable(.next, pid: app.processIdentifier)
         print("SPATIAL_QQ_READONLY labelled_song=\(observation.song != nil) ax_toggle=\(String(describing:state)) previous_enabled=\(previous) next_enabled=\(next)")
         controls.reset()
+    }
+
+    func testLiveQQReadOnlyMetadataRecovery() throws {
+        guard ProcessInfo.processInfo.environment["FINDERX_QQ_MUSIC_METADATA_READONLY"] == "1" else {
+            throw XCTSkip("Opt-in read-only QQ Music metadata fixture")
+        }
+        guard AXIsProcessTrusted() else { throw XCTSkip("Accessibility trust missing; no action attempted") }
+        guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: SpatialMediaSource.qqMusic.bundleID).first else {
+            throw XCTSkip("QQ Music not running")
+        }
+        let controls = SpatialQQMusicControls()
+        defer { controls.reset() }
+        // Actual production reader; never activate QQ, send a transport
+        // command, record audio or print the user's track metadata.
+        for attempt in 0..<2 {
+            let start = ProcessInfo.processInfo.systemUptime
+            let observation = controls.read(pid: app.processIdentifier)
+            let elapsed = (ProcessInfo.processInfo.systemUptime - start) * 1000
+            let hasTitle = observation.song.map { !$0.title.isEmpty } ?? false
+            let hasArtist = observation.song.map { !$0.artist.isEmpty } ?? false
+            print("SPATIAL_QQ_METADATA_READONLY attempt=\(attempt) title=\(hasTitle) artist=\(hasArtist) toggle=\(observation.action != nil) elapsedMs=\(elapsed)")
+            XCTAssertTrue(hasTitle && hasArtist && observation.action != nil, "A live, exposed playback card must provide both verified metadata fields and state")
+        }
     }
 
     func testLiveQQReadOnlyCoreAudioListener() throws {

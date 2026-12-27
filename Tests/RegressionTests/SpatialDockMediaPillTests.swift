@@ -6,6 +6,20 @@ import XCTest
 /// Only synthetic records and local input. These tests never send a player
 /// command, publish a media event, change the pointer or read a music library.
 final class SpatialDockMediaPillTests: XCTestCase {
+    func testMusicOpenTargetPriorityAndRecovery() {
+        let running: [SpatialMediaSource] = [.music, .spotify]
+        XCTAssertEqual(SpatialMediaSource.openTarget(displayed: .qqMusic, recent: .music, running: running,
+                                                       frontmostBundleID: SpatialMediaSource.spotify.bundleID), .qqMusic)
+        XCTAssertEqual(SpatialMediaSource.openTarget(displayed: nil, recent: .music, running: running,
+                                                       frontmostBundleID: SpatialMediaSource.spotify.bundleID), .music)
+        XCTAssertEqual(SpatialMediaSource.openTarget(displayed: nil, recent: .qqMusic, running: running,
+                                                       frontmostBundleID: SpatialMediaSource.spotify.bundleID), .spotify)
+        XCTAssertEqual(SpatialMediaSource.openTarget(displayed: nil, recent: .qqMusic, running: running,
+                                                       frontmostBundleID: "unrelated.app"), .music)
+        XCTAssertEqual(SpatialMediaSource.openTarget(displayed: nil, recent: .qqMusic, running: [], frontmostBundleID: nil), .qqMusic)
+        XCTAssertEqual(SpatialMediaSource.openTarget(displayed: nil, recent: nil, running: [], frontmostBundleID: nil), .music)
+    }
+
     private func song(_ title: String = "示例乐曲", source: SpatialMediaSource = .qqMusic) -> SpatialMediaTrack {
         SpatialMediaTrack(source: source, title: title, artist: "示例歌手", playing: true,
                           duration: source == .qqMusic ? nil : 180, position: source == .qqMusic ? nil : 45,
@@ -15,6 +29,66 @@ final class SpatialDockMediaPillTests: XCTestCase {
     @MainActor
     private func player(in bar: SpatialDockBarView) -> SpatialDockMediaPill? {
         bar.subviews.flatMap(\.subviews).compactMap { $0 as? SpatialDockMediaPill }.first
+    }
+
+    @MainActor
+    func testAccessibleMusicOpenAndActivityPressNeverTogglePlayback() throws {
+        _=NSApplication.shared
+        let bar=SpatialDockBarView(frame:CGRect(x:0,y:0,width:1000,height:64))
+        var released=false
+        defer { if !released {bar.releaseResources()} }
+        let longTitle="一首很长的音乐标题 — A long live performance recording"
+        let longArtist="示例艺术家与合作者 — A long recording artist"
+        let track=SpatialMediaTrack(source:.qqMusic,title:longTitle,artist:longArtist,playing:false,duration:nil,position:nil,updatedAt:ProcessInfo.processInfo.systemUptime)
+        bar.renderRail([],media:track,availableWidth:1000,activities:[.playing(track),.idle(.calendar)],musicPinned:true,icon:{_ in nil})
+        bar.settle(immediate:true)
+        var opens:[SpatialDockActivityKind]=[],commands:[SpatialMediaCommand]=[]
+        bar.activityOpen={opens.append($0)};bar.mediaCommand={_,command in commands.append(command)}
+        let pill=try XCTUnwrap(player(in:bar))
+        let calendar=try XCTUnwrap(bar.subviews.flatMap(\.subviews).compactMap{$0 as? SpatialDockActivityPill}.first)
+        XCTAssertEqual(pill.toolTip,"\(longTitle)\n\(longArtist)")
+        XCTAssertEqual(pill.accessibilityLabel(),"\(longTitle), \(longArtist)")
+        let open=try XCTUnwrap(pill.accessibilityCustomActions()?.first)
+        XCTAssertTrue(pill.isAccessibilityElement())
+        XCTAssertTrue(open.handler?() ?? false)
+        XCTAssertTrue(calendar.isAccessibilityElement())
+        XCTAssertTrue(calendar.accessibilityPerformPress())
+        XCTAssertEqual(opens,[.music,.calendar]);XCTAssertTrue(commands.isEmpty)
+        // A discarded view must no longer launch stale activities.
+        bar.releaseResources();released=true
+        XCTAssertFalse(open.handler?() ?? false);XCTAssertFalse(calendar.accessibilityPerformPress())
+    }
+
+    /// Native, controlled, nonactivating fixture. No track or artist is read
+    /// from a real player; only production pill geometry and typography render.
+    @MainActor
+    func testLiveLongMusicMetadataInBothAppearances() throws {
+        guard ProcessInfo.processInfo.environment["FINDERX_DOCK_ACTIVITY_LIVE"]=="1",CGPreflightScreenCaptureAccess(),let screen=NSScreen.main else{throw XCTSkip("Opt-in controlled music fixture")}
+        _=NSApplication.shared
+        let size=CGSize(width:560,height:110),rect=CGRect(x:round(screen.frame.midX-280),y:round(screen.frame.midY-55),width:size.width,height:size.height)
+        let panel=NSPanel(contentRect:rect,styleMask:[.borderless,.nonactivatingPanel],backing:.buffered,defer:false)
+        panel.level=NSWindow.Level(rawValue:NSWindow.Level.floating.rawValue+4);panel.hasShadow=false;panel.isOpaque=true;panel.ignoresMouseEvents=true
+        panel.collectionBehavior=[.canJoinAllSpaces,.stationary]
+        let root=NSView(frame:CGRect(origin:.zero,size:size));panel.contentView=root
+        var pills:[SpatialDockMediaPill]=[]
+        let title="一首很长的歌名 · A long live performance recording",artist="示例艺术家及合作者 · Record artist and guests"
+        let track=SpatialMediaTrack(source:.qqMusic,title:title,artist:artist,playing:false,duration:nil,position:nil,updatedAt:ProcessInfo.processInfo.systemUptime)
+        for (width,center,expanded,pinned) in [(CGFloat(108),CGFloat(70),false,false),(172,224,false,true),(230,437,true,false)] {
+            let pill=SpatialDockMediaPill(frame:.zero);root.addSubview(pill);pills.append(pill)
+            pill.apply(track,expanded:expanded,pinned:pinned)
+            pill.place(baseCenter:center,center:center,width:width,immediate:true)
+            XCTAssertEqual(pill.toolTip,"\(title)\n\(artist)")
+        }
+        defer {for pill in pills {pill.releaseResources()};panel.orderOut(nil);panel.close()}
+        panel.orderFrontRegardless()
+        for (name,appearance,bg) in [("light",NSAppearance.Name.aqua,CGFloat(0.95)),("dark",.darkAqua,CGFloat(0.15))] {
+            panel.appearance=NSAppearance(named:appearance);panel.backgroundColor=NSColor(calibratedWhite:bg,alpha:1)
+            RunLoop.main.run(until:Date().addingTimeInterval(0.25))
+            let region="\(Int(rect.minX)),\(Int(screen.frame.maxY-rect.maxY)),\(Int(rect.width)),\(Int(rect.height))"
+            let task=Process();task.executableURL=URL(fileURLWithPath:"/usr/sbin/screencapture");task.arguments=["-x","-R",region,"/tmp/finderx-music-long-metadata-\(name).png"]
+            try task.run();task.waitUntilExit();XCTAssertEqual(task.terminationStatus,0)
+        }
+        print("SPATIAL_DOCK_LONG_METADATA_QA compact/detail/expanded full tooltip, light/dark")
     }
 
     @MainActor

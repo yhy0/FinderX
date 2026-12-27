@@ -42,8 +42,23 @@ enum ShelfLifecycleSchedule {
 
 /// Existing lifecycle deadline represented for display only. This never
 /// expires a file or guesses a countdown for a pinned/keep-forever shelf.
+enum FileShelfCountdownTone: Equatable, Sendable {
+    case neutral, accent, warning
+}
+
 enum FileShelfCountdownState: Equatable, Sendable {
     case keeping, pinned, running(Int), paused(Int?)
+
+    /// The shelf header, collapsed shelf and Dock countdown all describe the
+    /// same deadline. A paused shelf uses the same amber reminder as the
+    /// final minute, but neither is a reason to reorder Dock activities.
+    var tone: FileShelfCountdownTone {
+        switch self {
+        case .keeping, .pinned: return .neutral
+        case .paused: return .warning
+        case .running(let remaining): return remaining <= 60 ? .warning : .accent
+        }
+    }
 
     static func duration(_ seconds:Int)->String {
         let clamped=max(0,seconds),h=clamped/3600,m=(clamped%3600)/60,s=clamped%60

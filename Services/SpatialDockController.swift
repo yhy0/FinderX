@@ -43,6 +43,10 @@ final class SpatialDockController {
     private var localMouseUp: Any?
     private var dragStart: NSPoint?
     private var refreshTimer: Timer?
+    private var spaceIdentityTimer: Timer?
+    private var spaceIdentityProbeInFlight = false
+    private var spaceSerialFallbackInFlight = false
+    private var observedTransitionDestination: [CGDirectDisplayID: UInt64]?
     private var refreshWork: DispatchWorkItem?
     private var scanning = false
     private var rescanQueued = false
@@ -131,7 +135,15 @@ final class SpatialDockController {
         ]
         for name in events {
             let token = ws.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
-                Task { @MainActor in self?.workspaceEvent(note.name) }
+                // This event is already delivered on the main operation
+                // queue. Invalidate the old Space's interactions immediately,
+                // rather than waiting behind a second main-actor enqueue.
+                if note.name == NSWorkspace.activeSpaceDidChangeNotification {
+                    let notifiedAt = ProcessInfo.processInfo.systemUptime
+                    MainActor.assumeIsolated { self?.beginSpaceTransition(at: notifiedAt) }
+                } else {
+                    Task { @MainActor in self?.workspaceEvent(note.name) }
+                }
             }
             observerTokens.append((ws, token))
         }
@@ -178,11 +190,18 @@ final class SpatialDockController {
         requestRefresh()
     }
 
-    private func beginSpaceTransition() {
+    private func beginSpaceTransition(at notifiedAt: TimeInterval = ProcessInfo.processInfo.systemUptime,
+                                      trigger: SpatialDockSpaceTransition.Trigger = .workspace,
+                                      destination: [CGDirectDisplayID: UInt64]? = nil) {
         guard shouldRun else { return }
+        // Only an independently observed native destination may permit a
+        // return to the prior ID without waiting for conservative settle.
+        // Public events do not say whether they are delayed duplicates or
+        // new gestures, so matching public samples still need confirmation.
+        let allowsMatching = trigger == .topology && destination != nil
+        observedTransitionDestination = destination
         // Fullscreen auxiliary rails never ride a native Space slide.
         stopEdgeReveal(restoreOrdinary: false)
-        let notifiedAt = ProcessInfo.processInfo.systemUptime
         ordinaryRefreshAfter = 0
         // Notifications identify a transition, but not the destination Space
         // or display. Keep the existing presentation on unaffected monitors
@@ -192,16 +211,58 @@ final class SpatialDockController {
         lifecycle &+= 1
         index.invalidate(preserveScopedParked:true) // confirmed records retain their original Space, never another one
         refreshWork?.cancel(); refreshWork = nil
-        scanning = false; rescanQueued = false
-        spaceTransition = SpatialDockSpaceTransition(startedAt: notifiedAt)
+        scanning = false; rescanQueued = false; spaceSerialFallbackInFlight = false
+        spaceTransition = SpatialDockSpaceTransition(startedAt: notifiedAt, trigger: trigger, allowsMatchingAuthoritative: allowsMatching)
         for panel in panels.values { panel.setScopeInteractionEnabled(false) }
         requestRefresh(delay: 0)
     }
 
+    private func probeSpaceIdentity() {
+        // The safety deadline does not depend on a potentially blocked
+        // WindowServer/AX probe completing and returning to the main queue.
+        if var transition = spaceTransition, transition.retireStalePresentationIfNeeded(now: ProcessInfo.processInfo.systemUptime) {
+            spaceTransition = transition
+            retireStaleSpacePresentation()
+        }
+        // This watchdog supplements late/missing public notifications. The
+        // cheap read waits for neither the AX queue nor a full window scan.
+        // While disabled/suspended it does no work. During a transition it
+        // can invalidate a previously observed destination (rapid A→B→C)
+        // before the public notification for C has arrived.
+        guard refreshTimer != nil, !spaceIdentityProbeInFlight,
+              let snapshot = lastSnapshot, snapshot.authoritativeSpace, !snapshot.activeSpaceIDs.isEmpty,
+              !lastDisplayGeometry.isEmpty else { return }
+        let baseline = snapshot.activeSpaceIDs
+        let current = lifecycle
+        spaceIdentityProbeInFlight = true
+        index.activeSpaceIdentity(displays: lastDisplayGeometry) { [weak self] observed, observedAt in
+            guard let self else { return }
+            self.spaceIdentityProbeInFlight = false
+            guard self.lifecycle == current, self.lastSnapshot?.activeSpaceIDs == baseline,
+                  let observed, SpatialDockSpaceTransition.isCompleteIdentity(observed, relativeTo: baseline) else { return }
+            if self.spaceTransition != nil {
+                if let destination = self.observedTransitionDestination {
+                    guard observed != destination else { return }
+                    self.beginSpaceTransition(at: observedAt, trigger: .topology, destination: observed)
+                } else if observed != baseline {
+                    self.observedTransitionDestination = observed
+                    if !self.scanning {
+                        self.refreshWork?.cancel(); self.refreshWork = nil
+                        self.requestRefresh(delay: 0)
+                    }
+                }
+            } else if observed != baseline {
+                self.beginSpaceTransition(at: observedAt, trigger: .topology, destination: observed)
+            }
+        }
+    }
+
     private func screenChanged() {
         let geometry=displaySnapshot()
-        if geometry==lastDisplayGeometry && !panels.isEmpty {
-            requestRefresh();return
+        if SpatialDockDisplay.samePhysicalGeometry(geometry, lastDisplayGeometry) {
+            let insetChanged = geometry != lastDisplayGeometry
+            lastDisplayGeometry = geometry
+            requestRefresh(delay: insetChanged ? 0 : 0.12);return
         }
         lastDisplayGeometry=geometry
         invalidateModel()
@@ -222,6 +283,7 @@ final class SpatialDockController {
         owners.removeAll(); order.removeAll(); lastSnapshot=nil
         refreshWork?.cancel(); refreshWork = nil
         scanning = false; rescanQueued = false; spaceTransition = nil; ordinaryRefreshAfter = 0
+        spaceSerialFallbackInFlight = false; observedTransitionDestination = nil
     }
 
     private func nativeVisibilityChanged() {
@@ -271,6 +333,12 @@ final class SpatialDockController {
             }
             timer.tolerance = 0.35
             refreshTimer = timer
+            let identityTimer = Timer(timeInterval: SpatialDockSpaceTransition.identityWatchInterval, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated { self?.probeSpaceIdentity() }
+            }
+            identityTimer.tolerance = 0.03
+            RunLoop.main.add(identityTimer, forMode: .common)
+            spaceIdentityTimer = identityTimer
             // Only completed pointer drags justify a window-membership
             // refresh. Ordinary clicks already emit app activation/hide events;
             // querying WindowServer on every mouse-up wastes work.
@@ -297,17 +365,17 @@ final class SpatialDockController {
         systemActivity.onChange={[weak self] values in self?.receiveActivities(values,kinds:[.calendar,.pressure])}
         reconcileActivitySources()
     }
-    private func reconcileActivitySources() {
+    private func reconcileActivitySources(_ demand: SpatialDockActivitySourceDemand? = nil) {
         guard providersRunning else{return}
-        let enabled=Set(SpatialDockActivityKind.allCases).subtracting(activityPreferences.hidden)
+        let demand = demand ?? SpatialDockActivitySourceDemand(activityPreferences)
+        let enabled = demand.enabled
         if enabled.contains(.transfer) || enabled.contains(.shelf) {
             transferShelf.start(showsShelfCountdown: enabled.contains(.shelf))
         } else { transferShelf.stop() }
         if enabled.contains(.agent){agentActivity.start()}else{agentActivity.stop()}
-        systemActivity.start(enabled:enabled, livePressure:activityPreferences.pinned.contains(.pressure),
-                             liveCalendar:activityPreferences.pinned.contains(.calendar))
+        systemActivity.start(demand: demand)
         if enabled.contains(.music) {
-            let pinned = activityPreferences.pinned.contains(.music)
+            let pinned = demand.keepsMusicPaused
             if let mediaToken {
                 SpatialDockMediaService.shared.setKeepsPaused(pinned, for: mediaToken)
             } else {
@@ -412,13 +480,14 @@ final class SpatialDockController {
     private func suspendRuntime() {
         stopEdgeReveal(restoreOrdinary: false)
         SpatialDockWorkArea.shared.clear()
-        guard refreshTimer != nil || globalMouseUp != nil || localMouseUp != nil ||
+        guard refreshTimer != nil || spaceIdentityTimer != nil || globalMouseUp != nil || localMouseUp != nil ||
                 scanning || refreshWork != nil || !panels.isEmpty || !owners.isEmpty else { return }
         folderStacks.stop()
         trashMonitor.stop()
         trashIcons.removeAll()
         dragStart=nil
         refreshTimer?.invalidate(); refreshTimer = nil
+        spaceIdentityTimer?.invalidate(); spaceIdentityTimer = nil
         if let mediaToken { SpatialDockMediaService.shared.unsubscribe(mediaToken); self.mediaToken=nil }
         mediaTrack=nil;mediaIdleSource=nil;stopActivities()
         if let globalMouseUp { NSEvent.removeMonitor(globalMouseUp); self.globalMouseUp = nil }
@@ -576,15 +645,20 @@ final class SpatialDockController {
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
+    static func displayGeometry(_ screen: NSScreen) -> SpatialDockDisplay? {
+        guard let id = displayID(screen) else { return nil }
+        // AppKit is bottom-up; the Quartz reservation begins at minY.
+        let topInset = max(0, screen.safeAreaInsets.top, screen.frame.maxY - screen.visibleFrame.maxY)
+        return SpatialDockDisplay(id: id, bounds: CGDisplayBounds(id), fullscreenTopInset: topInset)
+    }
+
     private func displaySnapshot() -> [SpatialDockDisplay] {
-        NSScreen.screens.compactMap { screen in
-            guard let id = Self.displayID(screen) else { return nil }
-            return SpatialDockDisplay(id: id, bounds: CGDisplayBounds(id))
-        }
+        NSScreen.screens.compactMap { Self.displayGeometry($0) }
     }
 
     private func refresh() {
         guard shouldRun, !menuOpen else { return }
+        let prepStart = ProcessInfo.processInfo.systemUptime
         // App activation during the native slide can emit redundant refreshes.
         // Don't replace a newly committed rail mid-morph; a new Space event
         // clears this floor immediately and is never delayed.
@@ -617,10 +691,19 @@ final class SpatialDockController {
         let finish: @MainActor @Sendable (SpatialDockSnapshot?, Bool) -> Void = { [weak self] snapshot, fast in
             guard let self, self.lifecycle == current else { return }
             self.scanning = false
+            if transitioning && self.spaceTransition == nil {
+                // The concurrent compatibility sample already committed.
+                // Never publish this superseded first wave as an ordinary
+                // refresh; request a new sample after the accepted motion.
+                self.rescanQueued = false
+                self.requestRefresh(delay: SpatialDockScopeMotion.duration + 0.04)
+                return
+            }
             if self.shouldRun, !self.menuOpen {
                 if transitioning, DebugLog.isEnabled {
                     let elapsed = Int((ProcessInfo.processInfo.systemUptime - started) * 1000)
-                    DebugLog.info("SpatialDock", "spaceProbe path=\(fast ? "fast" : "serial") ms=\(elapsed) authoritative=\(snapshot?.authoritativeSpace == true) deferred=\(snapshot?.deferredWindowVerificationCount ?? 0)")
+                    let prepMs = Int((started - prepStart) * 1000)
+                    DebugLog.info("SpatialDock", "spaceProbe path=\(fast ? "fast" : "serial") ms=\(elapsed) prepMs=\(prepMs) authoritative=\(snapshot?.authoritativeSpace == true) deferred=\(snapshot?.deferredWindowVerificationCount ?? 0)")
                 }
                 self.commit(snapshot)
             }
@@ -636,47 +719,63 @@ final class SpatialDockController {
         if transitioning {
             index.transitionSnapshot(regularPIDs: pids, displays: displays, previousOwners: previousOwners) { [weak self] sample in
                 guard let self, self.lifecycle == current else { return }
-                if let sample { finish(sample, true) }
-                else {
-                    self.index.snapshot(regularPIDs: pids, displays: displays, previousOwners: previousOwners) {
-                        finish($0, false)
-                    }
-                }
+                if sample == nil { self.requestSerialTransitionFallback(pids: pids, displays: displays, owners: previousOwners) }
+                // A failed native sample must not serialize all further
+                // reads behind the foreign AX queue. The fallback and the
+                // next exact first-wave probe proceed independently.
+                finish(sample, true)
             }
         } else {
             index.snapshot(regularPIDs: pids, displays: displays, previousOwners: previousOwners) { finish($0, false) }
         }
     }
 
+    private func requestSerialTransitionFallback(pids: Set<pid_t>, displays: [SpatialDockDisplay],
+                                                 owners: [CGWindowID: CGDirectDisplayID]) {
+        guard spaceTransition != nil, !spaceSerialFallbackInFlight else { return }
+        let current = lifecycle
+        let started = ProcessInfo.processInfo.systemUptime
+        spaceSerialFallbackInFlight = true
+        index.snapshot(regularPIDs: pids, displays: displays, previousOwners: owners) { [weak self] snapshot in
+            guard let self, self.lifecycle == current else { return }
+            self.spaceSerialFallbackInFlight = false
+            guard self.spaceTransition != nil, self.shouldRun, !self.menuOpen else { return }
+            if DebugLog.isEnabled {
+                let elapsed = Int((ProcessInfo.processInfo.systemUptime - started) * 1000)
+                DebugLog.info("SpatialDock", "spaceProbe path=serial ms=\(elapsed) authoritative=\(snapshot?.authoritativeSpace == true)")
+            }
+            self.commit(snapshot)
+            if self.spaceTransition == nil { self.requestRefresh(delay: SpatialDockScopeMotion.duration + 0.04) }
+        }
+    }
+
     private func commit(_ snapshot: SpatialDockSnapshot?) {
         if var transition = spaceTransition {
             let now = ProcessInfo.processInfo.systemUptime
-            if let snapshot, (SpatialDockSpaceTransition.acceptsAuthoritative(snapshot,previous:lastSnapshot?.activeSpaceIDs) ||
-                transition.accepts(snapshot, displays: displaySnapshot(), now: now)) {
+            if let snapshot, SpatialDockSpaceTransition.matchesObservedDestination(snapshot, destination: observedTransitionDestination),
+               (SpatialDockSpaceTransition.acceptsAuthoritative(snapshot,previous:lastSnapshot?.activeSpaceIDs,
+                                                                allowMatching: transition.allowsMatchingAuthoritative) ||
+                transition.accepts(snapshot, displays: lastDisplayGeometry, now: now)) {
                 let confirmedMs = Int((now - transition.startedAt) * 1000)
                 let changedDesktop = lastSnapshot?.activeSpaceIDs != snapshot.activeSpaceIDs
                 spaceTransition = nil
+                observedTransitionDestination = nil
+                refreshWork?.cancel(); refreshWork = nil
                 let renderStart = ProcessInfo.processInfo.systemUptime
-                autoreleasepool { render(snapshot, animatedMembership: true) }
+                autoreleasepool { render(snapshot, animatedMembership: changedDesktop || !snapshot.authoritativeSpace) }
                 for panel in panels.values { panel.setScopeInteractionEnabled(true) }
                 if changedDesktop && !FinderMotion.shouldReduceMotion {
                     ordinaryRefreshAfter = ProcessInfo.processInfo.systemUptime + SpatialDockScopeMotion.duration
                 }
                 if DebugLog.isEnabled {
                     let renderMs = Int((ProcessInfo.processInfo.systemUptime - renderStart) * 1000)
-                    DebugLog.info("SpatialDock", "spaceCommit confirmedMs=\(confirmedMs) renderMs=\(renderMs) changedDesktop=\(changedDesktop) authoritative=\(snapshot.authoritativeSpace)")
+                    DebugLog.info("SpatialDock", "spaceCommit confirmedMs=\(confirmedMs) renderMs=\(renderMs) changedDesktop=\(changedDesktop) authoritative=\(snapshot.authoritativeSpace) trigger=\(transition.trigger.rawValue)")
                 }
             } else {
+                let retire = transition.retireStalePresentationIfNeeded(now: now)
                 spaceTransition = transition
-                if now-transition.startedAt < 1.2 {
-                    requestRefresh(delay: SpatialDockSpaceTransition.retryDelay(elapsed: now-transition.startedAt))
-                } else {
-                    // If the system never provides stable membership, hide
-                    // stale controls and use the existing 2s fallback tick.
-                    for panel in panels.values { panel.hide() }
-                    DynamicIslandHUD.shared.setDockTransferVisible(false)
-                    SpatialNativeDockVisibility.shared.setDesired(false)
-                }
+                if retire { retireStaleSpacePresentation() }
+                requestRefresh(delay: SpatialDockSpaceTransition.retryDelay(elapsed: now-transition.startedAt))
             }
             return
         }
@@ -688,6 +787,15 @@ final class SpatialDockController {
                 && snapshot.authoritativeSpace && lastSnapshot?.activeSpaceIDs == snapshot.activeSpaceIDs
             autoreleasepool { render(snapshot, animatedMembership: completesDeferredWave) }
         }
+    }
+
+    private func retireStaleSpacePresentation() {
+        // If exact membership stays unknown, keep controls safe and allow
+        // the native launcher back. Each transaction retires its stale
+        // presentation once, so repeated retries cannot restart the Dock.
+        for panel in panels.values { panel.hide() }
+        DynamicIslandHUD.shared.setDockTransferVisible(false)
+        SpatialNativeDockVisibility.shared.setDesired(false)
     }
 
     private func render(_ snapshot: SpatialDockSnapshot, animatedMembership: Bool) {
@@ -716,11 +824,13 @@ final class SpatialDockController {
             if snapshot.blockedDisplays.contains(id), !nativeFullscreen || edgeRevealedDisplay != id {
                 panels.removeValue(forKey:id)?.close(); continue
             }
-            // Fullscreen rails contain global fullscreen targets and pins,
-            // not ordinary windows from another native desktop.
-            let groups = nativeFullscreen ? [] : (result.groups[id] ?? [])
-            let rail = SpatialDockRailPolicy.compose(pins:pins ?? [],groups:groups,applications:applications,
-                                                        fullscreenGroups:snapshot.fullscreenGroups,hideNativeFinder:true)
+            // Native fullscreen has no ordinary destination Space. Its reveal
+            // is one unified app launcher; ordinary rails remain precisely
+            // scoped, with independent verified fullscreen targets.
+            let rail = nativeFullscreen
+                ? SpatialDockRailPolicy.composeFullscreenReveal(pins: pins ?? [], applications: applications, identities: appIdentities, hideNativeFinder: true)
+                : SpatialDockRailPolicy.compose(pins: pins ?? [], groups: result.groups[id] ?? [], applications: applications,
+                                                fullscreenGroups: snapshot.fullscreenGroups, hideNativeFinder: true)
             let item: SpatialDockPanel
             if let existing = panels[id] { item = existing }
             else {
@@ -831,7 +941,7 @@ final class SpatialDockController {
             return value
         }
         if entry.id == .trash { return trashArtwork() }
-        guard let pid = entry.group?.pid else { return nil }
+        guard let pid = entry.group?.pid ?? entry.unifiedPIDs.first else { return nil }
         if let cached = icons[pid] { return cached }
         let value: CGImage? = autoreleasepool { NSRunningApplication(processIdentifier:pid)?.icon.flatMap(SpatialDockIconRaster.image) }
         icons[pid] = value; return value
@@ -867,13 +977,23 @@ final class SpatialDockController {
     private func nativeOpenApplication(_ entry: SpatialDockRailItem? = nil, preferredPID: pid_t? = nil, reason: String? = nil) {
         guard shouldRun, spaceTransition == nil else { return }
         let pinned = entry?.pin ?? entry?.pinCandidate
-        let running = preferredPID.flatMap { pid in
-            processIsCurrent(pid) ? NSRunningApplication(processIdentifier: pid) : nil
+        let running = preferredPID.flatMap { pid -> NSRunningApplication? in
+            guard processIsCurrent(pid) else { return nil }
+            if let entry, entry.isUnifiedApplication, !entry.permitsUnifiedPID(pid, identity: appIdentities[pid]) { return nil }
+            return NSRunningApplication(processIdentifier: pid)
         }
         let url = running?.bundleURL ?? (pinned?.kind == .application ? pinned?.url : nil)
         guard let url, url.isFileURL, url.pathExtension.lowercased() == "app",
               FileManager.default.fileExists(atPath: url.path) else {
-            DebugLog.info("SpatialDock", "nativeAppOpenUnavailable reason=\(reason ?? "missingBundle") pid=\(preferredPID ?? 0)")
+            // A regular running app can have no bundle URL. Only a verified,
+            // explicitly selected unified launcher may use app activation.
+            if entry?.isUnifiedApplication == true, let running {
+                _ = index.beginInteraction()
+                _ = running.activate(options: [])
+                requestRefresh()
+            } else {
+                DebugLog.info("SpatialDock", "nativeAppOpenUnavailable reason=\(reason ?? "missingBundle") pid=\(preferredPID ?? 0)")
+            }
             return
         }
         if let reason {
@@ -896,6 +1016,11 @@ final class SpatialDockController {
 
     private func open(_ entry:SpatialDockRailItem) {
         guard shouldRun,spaceTransition == nil else { return }
+        if entry.isUnifiedApplication {
+            _ = index.beginInteraction()
+            nativeOpenApplication(entry, preferredPID: entry.appPID)
+            return
+        }
         if entry.id == .trash {
             let url=FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".Trash",isDirectory:true)
             if !NSWorkspace.shared.open(url) { NSSound.beep() }
@@ -1061,11 +1186,8 @@ final class SpatialDockController {
 
     private func reloadActivities() {
         guard providersRunning else { return }
-        let previous = activityPreferences
-        activityPreferences = activityStore.load()
-        if previous.hidden != activityPreferences.hidden ||
-            previous.pinned.contains(.music) != activityPreferences.pinned.contains(.music) {
-            reconcileActivitySources()
+        if let demand = activityStore.reloadSourceDemand(preferences: &activityPreferences) {
+            reconcileActivitySources(demand)
         }
         scheduleActivityRender()
     }
@@ -1082,7 +1204,8 @@ final class SpatialDockController {
             let displayed=panel.bar.displayedMediaSource
             let recent=mediaTrack?.source ?? mediaIdleSource ?? lastMediaSource
             let running=SpatialMediaSource.allCases.filter{NSRunningApplication.runningApplications(withBundleIdentifier:$0.bundleID).contains{!$0.isTerminated}}
-            let source=displayed ?? recent.flatMap{running.contains($0) ? $0:nil} ?? running.first(where:{$0.bundleID==NSWorkspace.shared.frontmostApplication?.bundleIdentifier}) ?? running.first ?? recent ?? .music
+            let source = SpatialMediaSource.openTarget(displayed: displayed, recent: recent, running: running,
+                                                       frontmostBundleID: NSWorkspace.shared.frontmostApplication?.bundleIdentifier)
             openPlayer(source, in:panel)
         }
     }
@@ -1184,6 +1307,10 @@ final class SpatialDockController {
     /// Explicit context-menu actions are application-wide, like the native
     /// Dock. Never attach these to a recycled PID or invoke private Dock menus.
     private func runningPID(for item:SpatialDockRailItem)->pid_t? {
+        if item.isUnifiedApplication {
+            guard let pid = item.appPID, item.permitsUnifiedPID(pid, identity: appIdentities[pid]), processIsCurrent(pid) else { return nil }
+            return pid
+        }
         if let pid=item.group?.pid {return processIsCurrent(pid) ? pid:nil}
         guard let pin=item.pin, pin.kind == .application else{return nil}
         let exact=applications.filter{$0.path==pin.path}
@@ -1198,6 +1325,8 @@ final class SpatialDockController {
     }
 
     private func appBundleURL(for item: SpatialDockRailItem) -> URL? {
+        if item.isUnifiedApplication, let pid = runningPID(for: item),
+           let url = NSRunningApplication(processIdentifier: pid)?.bundleURL { return url }
         if let pin = item.pin ?? item.pinCandidate, pin.kind == .application { return pin.url }
         return runningPID(for: item).flatMap { NSRunningApplication(processIdentifier: $0)?.bundleURL }
     }
@@ -1401,6 +1530,11 @@ final class SpatialDockController {
 
     private func selectRail(_ entry:SpatialDockRailItem,in panel:SpatialDockPanel,anchor:NSPoint,forceMenu:Bool) {
         guard shouldRun,spaceTransition == nil,panels[panel.displayID] === panel else { return }
+        switch SpatialDockRailPolicy.unifiedSelection(entry, fullscreenReveal: panel.isFullscreenReveal, forceMenu: forceMenu) {
+        case .some(.nativeOpen): open(entry); return
+        case .some(.ignore): return
+        case .some(.contextMenu), nil: break
+        }
         if entry.isFullscreen, let group = entry.group {
             selectFullscreen(group: group, in: panel, anchor: anchor, forceMenu: forceMenu, title: entry.displayTitle)
             return
@@ -1429,7 +1563,7 @@ final class SpatialDockController {
                 showMenu(entry.title, entries: rows, in: panel, anchor: anchor, anchorID: entry.id)
                 return
             }
-            if entry.pin?.kind == .application {
+            if entry.pin?.kind == .application || entry.isUnifiedApplication {
                 let token = index.beginInteraction()
                 let current = lifecycle
                 let bundleID = appBundleID(for: entry)
@@ -1447,7 +1581,14 @@ final class SpatialDockController {
                     let openTitle = entry.runningElsewhere
                         ? L("前往已打开的应用（可能切换桌面）", "Go to open app (may switch desktop)")
                         : L("打开", "Open")
-                    let openHandler: () -> Void = { [weak self] in self?.open(entry) }
+                    let openHandler: () -> Void = { [weak self, weak panel] in
+                        guard let self, let panel, self.panels[panel.displayID] === panel else { return }
+                        if entry.isUnifiedApplication {
+                            guard panel.isFullscreenReveal, self.lifecycle == current,
+                                  self.index.isInteractionCurrent(token) else { return }
+                        }
+                        self.open(entry)
+                    }
                     if pid != nil || entry.runningElsewhere {
                         if !panel.isFullscreenReveal {
                             rows.append(RailMenuEntry(title: L("在当前桌面打开", "Open on This Desktop")) { [weak self, weak panel] in
@@ -1745,9 +1886,15 @@ final class SpatialDockController {
 
     private func overflow(items: [SpatialDockRailItem], in panel: SpatialDockPanel, anchor: NSPoint) {
         guard shouldRun,spaceTransition == nil,panels[panel.displayID] === panel else { return }
+        let current = lifecycle
         let rows=items.map { entry in
             RailMenuEntry(title:entry.group == nil ? entry.displayTitle : "\(entry.displayTitle) · \(entry.entryCount)") { [weak self,weak panel] in
-                DispatchQueue.main.async { if let panel { self?.selectRail(entry,in:panel,anchor:anchor,forceMenu:true) } }
+                DispatchQueue.main.async {
+                    guard let self, let panel, self.lifecycle == current else { return }
+                    // In the global fullscreen launcher, a More item is
+                    // an app icon substitute, not a second scoped menu.
+                    self.selectRail(entry,in:panel,anchor:anchor,forceMenu:!entry.isUnifiedApplication)
+                }
             }
         }
         showMenu(L("其他项目","More items"),entries:rows,in:panel,anchor:anchor,anchorID:.overflow)

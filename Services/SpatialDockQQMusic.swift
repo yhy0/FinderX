@@ -89,6 +89,50 @@ enum SpatialQQMusicPolicy {
         return ["AXUnknown", "AXPanel", "AXPane", "AXGroup", "AXToolbar", "AXStaticText", "AXTextField", "AXButton", "AXText"].contains(role)
     }
 
+    // QQ 11.12 exposes its current-play card inside the main window's web
+    // shell. Its title and artist are two static text slots (the title may
+    // have one wrapper), also published as one matching help string by their
+    // immediate container.
+    // Unlike a generic web result or playlist row, require all three fields.
+    static func webSong(title: String, artist: String, help: String) -> Song? {
+        guard title.utf8.count <= 1024, artist.utf8.count <= 1024, help.utf8.count <= 4096 else { return nil }
+        let title = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let artist = artist.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty, !artist.isEmpty,
+              !title.contains("\n"), !artist.contains("\n"),
+              help.trimmingCharacters(in: .whitespacesAndNewlines) == "\(title) - \(artist)" else { return nil }
+        return Song(title: String(title.prefix(180)), artist: String(artist.prefix(120)))
+    }
+
+    static func webPlayback(songs: [Song], actions: [Toggle], hasNext: Bool, hasProgress: Bool) -> Playback? {
+        guard songs.count == 1, actions.count == 1, hasNext, hasProgress else { return nil }
+        return Playback(action: actions[0], song: songs[0])
+    }
+
+    static func webCardName(_ name: String) -> Bool {
+        ["当前播放", "當前播放", "Now Playing"].contains(name.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    static func webProgressName(_ name: String) -> Bool {
+        ["播放进度", "播放進度", "Playback Progress"].contains(name.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    static func webCardBounds(_ frame: CGRect, window: CGRect) -> Bool {
+        guard frame.minX.isFinite, frame.minY.isFinite, frame.width.isFinite, frame.height.isFinite,
+              window.width >= 300, window.height >= 240, frame.width >= 150,
+              frame.height >= 60, frame.height <= min(200, window.height * 0.55) else { return false }
+        // The compact current-play group lives in the bottom of the verified
+        // QQ main window, not a song row at the top or in another window.
+        return frame.minY >= window.maxY - 220 && frame.maxY <= window.maxY + 2 &&
+               frame.maxY >= window.maxY - 120 && frame.minX >= window.minX - 2 && frame.maxX <= window.maxX + 2
+    }
+
+    static func webTraversalRole(_ role: String?) -> Bool {
+        // Only geometry-bearing structural containers. Never descend into
+        // lists, tables, outlines, lyrics, text, or interactive elements.
+        ["AXGroup", "AXToolbar", "AXPane", "AXLayoutArea", "AXScrollArea", "AXWebArea"].contains(role ?? "")
+    }
+
     static func allowsPlaybackWrapper(role: String?) -> Bool {
         role == kAXGroupRole || role == kAXToolbarRole
     }
@@ -225,14 +269,20 @@ enum SpatialQQMusicPolicy {
 }
 
 /// All AX reads and listener changes are confined to the QQ serial queue.
-/// Inspect explicitly named native playback strips only. Never traverse a
-/// web view, the user's playlists or other applications' window contents.
+/// Inspect explicitly named native playback strips, or the exact verified
+/// main window's bottom current-play web card. Never read playlist/library
+/// text or other applications' window contents.
 final class SpatialQQMusicControls: @unchecked Sendable {
     private var toggle: AXUIElement?
     private var label: AXUIElement?
     private var observer: AXObserver?
     private var pid: pid_t?
     private var strip: AXUIElement?
+    private var nativeWindow: AXUIElement?
+    private var webCard: AXUIElement?
+    private var webWindow: AXUIElement?
+    private var observedControls: [AXUIElement] = []
+    private var lastStripProbe: TimeInterval = -.infinity
     private var lastDiscovery: TimeInterval = -.infinity
     private var lastDiagnostic: String?
     private static let qaEnabled = CommandLine.arguments.contains("--finderx-qq-metadata-qa")
@@ -282,7 +332,9 @@ final class SpatialQQMusicControls: @unchecked Sendable {
 
     private func current(pid: pid_t) -> SpatialQQMusicPolicy.Playback? {
         let deadline = ProcessInfo.processInfo.systemUptime + 0.32
-        guard let label, let song = Self.first(label, deadline: deadline, parse: SpatialQQMusicPolicy.song) else { return nil }
+        guard let label, let strip, let nativeWindow,
+              Self.elements(nativeWindow, deadline: deadline).prefix(40).contains(where: { CFEqual(strip, $0) }),
+              let song = Self.first(label, deadline: deadline, parse: SpatialQQMusicPolicy.song) else { return nil }
         let action = toggle.flatMap { Self.first($0, deadline: deadline, parse: SpatialQQMusicPolicy.toggle) } ?? SpatialQQMusicMenu.readToggle(pid: pid)
         return .init(action: action, song: song)
     }
@@ -323,11 +375,137 @@ final class SpatialQQMusicControls: @unchecked Sendable {
         }
         label = labelElement
         if let toggleElement { toggle = toggleElement }
-        if let observer { CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes) }
-        observer = nil
+        webCard = nil; webWindow = nil
         // Cache the label independently from the menu or native pause button.
-        observe(pid: pid, controls: [labelElement] + (toggle.map { [$0] } ?? []))
+        observeIfChanged(pid: pid, controls: [labelElement] + (toggle.map { [$0] } ?? []))
         return (.init(action: action ?? SpatialQQMusicMenu.readToggle(pid: pid), song: song), controls.count)
+    }
+
+    private static func frame(_ element: AXUIElement, deadline: TimeInterval) -> CGRect? {
+        guard let position = attribute(element, kAXPositionAttribute, deadline: deadline),
+              CFGetTypeID(position) == AXValueGetTypeID(),
+              let size = attribute(element, kAXSizeAttribute, deadline: deadline),
+              CFGetTypeID(size) == AXValueGetTypeID() else { return nil }
+        var point = CGPoint.zero, dimensions = CGSize.zero
+        guard AXValueGetValue(position as! AXValue, .cgPoint, &point),
+              AXValueGetValue(size as! AXValue, .cgSize, &dimensions) else { return nil }
+        let result = CGRect(origin: point, size: dimensions)
+        return result.isNull || result.isInfinite ? nil : result
+    }
+
+    private static func elements(_ element: AXUIElement, deadline: TimeInterval) -> [AXUIElement] {
+        attribute(element, kAXChildrenAttribute, deadline: deadline) as? [AXUIElement] ?? []
+    }
+
+    private struct WebObservation {
+        let playback: SpatialQQMusicPolicy.Playback
+        let controls: [AXUIElement]
+    }
+
+    private static func webTextLeaf(_ element: AXUIElement, deadline: TimeInterval) -> AXUIElement? {
+        let role = text(element, kAXRoleAttribute, deadline: deadline)
+        if role == kAXStaticTextRole { return element }
+        // QQ wraps its scrolling title in a single group. Permit exactly
+        // one static-text child; never flatten arbitrary groups or text.
+        guard role == kAXGroupRole else { return nil }
+        let children = elements(element, deadline: deadline)
+        guard children.count == 1, text(children[0], kAXRoleAttribute, deadline: deadline) == kAXStaticTextRole else { return nil }
+        return children[0]
+    }
+
+    private static func inspectWebCard(_ card: AXUIElement, window: CGRect,
+                                       deadline: TimeInterval) -> WebObservation? {
+        guard text(card, kAXRoleAttribute, deadline: deadline) == kAXGroupRole,
+              let bounds = frame(card, deadline: deadline),
+              SpatialQQMusicPolicy.webCardBounds(bounds, window: window),
+              first(card, deadline: deadline, parse: { SpatialQQMusicPolicy.webCardName($0) ? true : nil }) == true else { return nil }
+        let children = elements(card, deadline: deadline)
+        guard (4...16).contains(children.count) else { return nil }
+        var metadata: [(SpatialQQMusicPolicy.Song, [AXUIElement])] = []
+        var actions: [(SpatialQQMusicPolicy.Toggle, AXUIElement)] = []
+        var foundNext = false, foundProgress = false
+        for child in children {
+            guard ProcessInfo.processInfo.systemUptime < deadline else { return nil }
+            let role = text(child, kAXRoleAttribute, deadline: deadline)
+            if role == kAXButtonRole {
+                if let action = first(child, deadline: deadline, parse: SpatialQQMusicPolicy.toggle) { actions.append((action, child)) }
+                if first(child, deadline: deadline, parse: { SpatialQQMusicPolicy.commandMatches(.next, title: $0) ? true : nil }) == true { foundNext = true }
+            } else if role == kAXGroupRole {
+                let nested = elements(child, deadline: deadline)
+                if first(child, deadline: deadline, parse: { SpatialQQMusicPolicy.webProgressName($0) ? true : nil }) == true {
+                    foundProgress = nested.prefix(5).contains { text($0, kAXRoleAttribute, deadline: deadline) == kAXSliderRole }
+                    continue
+                }
+                // Only inspect a two-slot container in this already named
+                // card. A nearby recommended song never supplies metadata.
+                guard let help = text(child, kAXHelpAttribute, deadline: deadline), !help.isEmpty,
+                      nested.count == 2,
+                      let titleElement = webTextLeaf(nested[0], deadline: deadline),
+                      let artistElement = webTextLeaf(nested[1], deadline: deadline),
+                      let title = text(titleElement, kAXValueAttribute, deadline: deadline),
+                      let artist = text(artistElement, kAXValueAttribute, deadline: deadline),
+                      let song = SpatialQQMusicPolicy.webSong(title: title, artist: artist, help: help) else { continue }
+                metadata.append((song, [titleElement, artistElement]))
+            }
+        }
+        guard let playback = SpatialQQMusicPolicy.webPlayback(songs: metadata.map { $0.0 }, actions: actions.map { $0.0 },
+                                                              hasNext: foundNext, hasProgress: foundProgress) else { return nil }
+        return WebObservation(playback: playback, controls: metadata[0].1 + [actions[0].1])
+    }
+
+    private func rememberWebCard(_ card: AXUIElement, window: AXUIElement, observation: WebObservation, pid: pid_t) -> SpatialQQMusicPolicy.Playback {
+        webCard = card; webWindow = window
+        strip = nil; nativeWindow = nil; label = nil; toggle = nil
+        observeIfChanged(pid: pid, controls: observation.controls)
+        diagnostic("trust=true exactWebCard=true song=true toggle=true")
+        // Web controls supply only metadata/state. Explicit user transport
+        // remains on the existing verified native menu action path.
+        return observation.playback
+    }
+
+    private static func isCurrentWebWindow(_ window: AXUIElement, pid: pid_t, deadline: TimeInterval) -> Bool {
+        let app = AXUIElementCreateApplication(pid)
+        if let raw = attribute(app, kAXMainWindowAttribute, deadline: deadline),
+           CFGetTypeID(raw) == AXUIElementGetTypeID() { return CFEqual(window, raw) }
+        // A hidden or background player may not have a main-window result.
+        // Still require the same verified window to be enumerated, never a
+        // detached handle retained from an earlier page or window generation.
+        let windows = attribute(app, kAXWindowsAttribute, deadline: deadline) as? [AXUIElement] ?? []
+        return windows.prefix(12).contains { CFEqual(window, $0) }
+    }
+
+    private func readWebCard(window: AXUIElement, pid: pid_t) -> SpatialQQMusicPolicy.Playback? {
+        let deadline = ProcessInfo.processInfo.systemUptime + 0.65
+        guard Self.text(window, kAXIdentifierAttribute, deadline: deadline) == "QQMianWindow",
+              let bounds = Self.frame(window, deadline: deadline) else { return nil }
+        // Only explore bounded structural containers touching the bottom of
+        // the main window. We deliberately skip playlist/list/outline/table
+        // subtrees and never inspect arbitrary text labels. A web-area path
+        // must actually be observed before accepting the current-play card.
+        var queue = Self.elements(window, deadline: deadline).prefix(24).map { ($0, 1, false) }
+        var cursor = 0
+        var matches: [(AXUIElement, WebObservation)] = []
+        while cursor < queue.count, cursor < 90, ProcessInfo.processInfo.systemUptime < deadline {
+            let (node, depth, inWeb) = queue[cursor]; cursor += 1
+            let role = Self.text(node, kAXRoleAttribute, deadline: deadline)
+            guard SpatialQQMusicPolicy.webTraversalRole(role),
+                  !(role == "AXScrollArea" && (depth == 1 || inWeb)),
+                  let frame = Self.frame(node, deadline: deadline),
+                  frame.maxY >= bounds.maxY - 220, frame.minY <= bounds.maxY else { continue }
+            let webPath = inWeb || role == "AXWebArea"
+            if webPath, role == kAXGroupRole, SpatialQQMusicPolicy.webCardBounds(frame, window: bounds),
+               let observation = Self.inspectWebCard(node, window: bounds, deadline: deadline) {
+                matches.append((node, observation))
+                if matches.count > 1 { return nil }
+                continue
+            }
+            if depth < 10, queue.count < 90 {
+                let children = Self.elements(node, deadline: deadline)
+                queue.append(contentsOf: children.prefix(min(24, 90 - queue.count)).map { ($0, depth + 1, webPath) })
+            }
+        }
+        guard matches.count == 1, cursor == queue.count else { return nil }
+        return rememberWebCard(matches[0].0, window: window, observation: matches[0].1, pid: pid)
     }
 
     func read(pid: pid_t) -> SpatialQQMusicPolicy.Playback {
@@ -337,19 +515,37 @@ final class SpatialQQMusicControls: @unchecked Sendable {
         }
         if self.pid != pid { reset(); self.pid = pid }
         if let value = current(pid: pid) { return value }
+        if let webCard, let webWindow {
+            let deadline = ProcessInfo.processInfo.systemUptime + 0.35
+            if Self.isCurrentWebWindow(webWindow, pid: pid, deadline: deadline),
+               Self.text(webWindow, kAXIdentifierAttribute, deadline: deadline) == "QQMianWindow",
+               let bounds = Self.frame(webWindow, deadline: deadline),
+               let observation = Self.inspectWebCard(webCard, window: bounds, deadline: deadline) {
+                return rememberWebCard(webCard, window: webWindow, observation: observation, pid: pid)
+            }
+            self.webCard = nil; self.webWindow = nil
+        }
         label = nil
         let now = ProcessInfo.processInfo.systemUptime
-        // If the native strip itself was found before its metadata loaded,
-        // retry it directly rather than starting another app-wide scan.
-        if let strip, now - lastDiscovery >= 1.2 {
-            lastDiscovery = now
-            let (value, count) = probeStrip(strip, pid: pid, deadline: now + 0.80)
-            diagnostic("trust=true cachedStrip=true children=\(count) song=\(value?.song != nil) toggle=\(value?.action != nil)")
-            if let value, value.song != nil { return value }
-            if count > 0 { return .init(action: value?.action ?? SpatialQQMusicMenu.readToggle(pid: pid)) }
-            self.strip = nil
+        var cachedAction: SpatialQQMusicPolicy.Toggle?
+        // Retry a still-existing native strip without resetting the deadline
+        // for a full rediscovery. Otherwise an empty strip could indefinitely
+        // starve detection of a replacement native/web card.
+        if let strip, now - lastStripProbe >= 1.2 {
+            lastStripProbe = now
+            if let nativeWindow, Self.elements(nativeWindow, deadline: now + 0.14).prefix(40).contains(where: { CFEqual(strip, $0) }) {
+                let (value, count) = probeStrip(strip, pid: pid, deadline: now + 0.50)
+                diagnostic("trust=true cachedStrip=true children=\(count) song=\(value?.song != nil) toggle=\(value?.action != nil)")
+                if let value, value.song != nil { return value }
+                cachedAction = value?.action
+                if count == 0 { self.strip = nil; self.nativeWindow = nil; self.toggle = nil }
+            } else {
+                // The previous strip can briefly remain readable after a
+                // layout rebuild. It is no longer a verified direct child.
+                self.strip = nil; self.nativeWindow = nil; self.toggle = nil
+            }
         }
-        guard now - lastDiscovery >= 3 else { return .init(action: SpatialQQMusicMenu.readToggle(pid: pid)) }
+        guard now - lastDiscovery >= 3 else { return .init(action: cachedAction ?? SpatialQQMusicMenu.readToggle(pid: pid)) }
         lastDiscovery = now
         let app = AXUIElementCreateApplication(pid)
         let deadline = now + 1.10
@@ -380,7 +576,7 @@ final class SpatialQQMusicControls: @unchecked Sendable {
         var lastRole = "none"
         var stripChildren = 0
         defer {
-            diagnostic("trust=true windows=\(windows.count) identifiedMain=\(identifiedMain) directChildren=\(largestChildren) namedStrip=\(named) role=\(lastRole) stripChildren=\(stripChildren) song=\(label != nil) toggle=\(toggle != nil)")
+            diagnostic("trust=true windows=\(windows.count) identifiedMain=\(identifiedMain) directChildren=\(largestChildren) namedStrip=\(named) role=\(lastRole) stripChildren=\(stripChildren) exactWebCard=\(webCard != nil) song=\(label != nil || webCard != nil) toggle=\(toggle != nil || webCard != nil)")
         }
         // Resolve the known panel name before asking for its role. This is
         // cheaper and avoids dropping a real name due to a batched role read.
@@ -402,14 +598,24 @@ final class SpatialQQMusicControls: @unchecked Sendable {
                     lastRole = role
                 } else { lastRole = role == nil ? "unavailable" : "other" }
                 guard SpatialQQMusicPolicy.isCompatiblePlaybackStrip(role: role, names: [name], verifiedMain: exactQQMain) else { continue }
-                strip = group
+                strip = group; nativeWindow = window
                 let (value, count) = probeStrip(group, pid: pid, deadline: deadline)
                 stripChildren = count
                 if let value { fallbackAction = value.action ?? fallbackAction }
                 if let value, value.song != nil { return value }
             }
         }
-        return .init(action: fallbackAction ?? SpatialQQMusicMenu.readToggle(pid: pid))
+        if identifiedMain, let verified = scanWindows.first, let web = readWebCard(window: verified, pid: pid) { return web }
+        return .init(action: fallbackAction ?? cachedAction ?? SpatialQQMusicMenu.readToggle(pid: pid))
+    }
+
+    private func observeIfChanged(pid: pid_t, controls: [AXUIElement]) {
+        if observer != nil, observedControls.count == controls.count,
+           zip(observedControls, controls).allSatisfy({ CFEqual($0.0, $0.1) }) { return }
+        if let observer { CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes) }
+        observer = nil
+        observedControls = []
+        observe(pid: pid, controls: controls)
     }
 
     private func observe(pid: pid_t, controls: [AXUIElement]) {
@@ -427,6 +633,7 @@ final class SpatialQQMusicControls: @unchecked Sendable {
         }
         guard listening else { return }
         self.observer = observer
+        observedControls = controls
         CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
     }
 
@@ -437,7 +644,10 @@ final class SpatialQQMusicControls: @unchecked Sendable {
         observer = nil
         toggle = nil
         label = nil
-        strip = nil
+        strip = nil; nativeWindow = nil
+        webCard = nil; webWindow = nil
+        observedControls = []
+        lastStripProbe = -.infinity
         lastDiscovery = -.infinity
         pid = nil
     }

@@ -223,9 +223,9 @@ final class HTMLPreviewView: NSView, WKNavigationDelegate {
                         documentURL,
                         language: .markdown,
                         maxBytes: min(remaining, CodeDocument.defaultChunkBytes),
-                        offset: UInt64(current.loadedBytes)
-                    ) else { return nil }
-                    let merged = current.appending(next)
+                        offset: UInt64(current.loadedBytes),
+                        expectedVersion: current.sourceVersion
+                    ), let merged = try? current.appending(next) else { return nil }
                     guard !Task.isCancelled, let html = MarkdownPreview.page(for: merged, baseDirectory: baseDir) else { return nil }
                     return (html, merged)
                 }

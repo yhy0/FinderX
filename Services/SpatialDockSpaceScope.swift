@@ -380,6 +380,25 @@ enum SpatialDockSpaceScope {
         }
     }
 
+    /// Some native fullscreen apps (e.g. WeTERM) reserve the measured
+    /// menu/notch strip, while their actual content extends to the bottom.
+    /// Geometry alone is not proof: use this only with exact bidirectional
+    /// membership in one native fullscreen Space, never for reverse aliases.
+    private static func insetFullscreenDisplay(_ record: SpatialDockWindow, displays: [SpatialDockDisplay],
+                                               allowedDisplays: Set<CGDirectDisplayID>) -> SpatialDockDisplay? {
+        let matches = displays.filter { display in
+            let frame = display.bounds, bounds = record.bounds, inset = display.fullscreenTopInset
+            guard inset.isFinite, inset > 2, inset < frame.height,
+                  abs(bounds.minY - (frame.minY + inset)) <= 2,
+                  abs(bounds.maxY - frame.maxY) <= 2,
+                  bounds.minX >= frame.minX - 2, bounds.maxX <= frame.maxX + 2,
+                  abs(bounds.minX - frame.minX) <= 2 || abs(bounds.maxX - frame.maxX) <= 2 else { return false }
+            return SpatialDockPolicy.area(bounds.intersection(frame)) >= SpatialDockPolicy.area(frame)*0.20
+        }
+        guard matches.count == 1, let match = matches.first, allowedDisplays.contains(match.id) else { return nil }
+        return match
+    }
+
     /// WindowServer can list a fullscreen app's wrapper instead of the
     /// actual AX window. Recover a reverse-only alias only if one specific
     /// native fullscreen Space lists the same PID in its forward order.
@@ -431,7 +450,9 @@ enum SpatialDockSpaceScope {
     /// than one fullscreen Space, or also in an ordinary Space, is ambiguous.
     private static func projectFullscreen(desktops: [SpatialDockDesktopScope], displays: [SpatialDockDisplay],
                                           pids: Set<pid_t>, records: [CGWindowID:SpatialDockWindow],
-                                          workspaceOrders: [UInt64:[CGWindowID]], ordinaryWindows: Set<CGWindowID>)
+                                          workspaceOrders: [UInt64:[CGWindowID]], ordinaryWindows: Set<CGWindowID>,
+                                          directOrders: [UInt64:[CGWindowID]],
+                                          reverseSpaces: (CGWindowID) -> Set<UInt64>?)
         -> [SpatialDockAppGroup] {
         let ordinarySpaces = Set(desktops.flatMap(\.ordinaryIDs))
         var displayBySpace: [UInt64:Set<CGDirectDisplayID>] = [:]
@@ -460,7 +481,17 @@ enum SpatialDockSpaceScope {
                 let matches = fullscreenDisplayMatches(record,displays:displays,allowedDisplays:allowedDisplays)
                 // A shared topology row may describe more than one display.
                 // Never guess which physical display contains a fullscreen target.
-                guard matches.count == 1, let display = matches.first else { continue }
+                let display: SpatialDockDisplay?
+                if matches.count == 1 {
+                    display = matches.first
+                } else if matches.isEmpty, directOrders[id]?.contains(windowID) == true,
+                          let insetDisplay = insetFullscreenDisplay(record, displays:displays, allowedDisplays:allowedDisplays),
+                          reverseSpaces(windowID) == Set([id]) {
+                    display = insetDisplay
+                } else {
+                    display = nil
+                }
+                guard let display else { continue }
                 record.scopeDisplay = display.id
                 record.scopeSpaceID = id
                 if grouped[record.pid] == nil { order.append(record.pid) }
@@ -513,7 +544,9 @@ enum SpatialDockSpaceScope {
                         workspaceOrders:[CGDirectDisplayID:[CGWindowID]],
                         previousOwners:[CGWindowID:CGDirectDisplayID]=[:],
                         fullscreenOrders:[UInt64:[CGWindowID]]=[:],
-                        inactiveOrdinaryWindows:Set<CGWindowID>=[],globalPIDs:Set<pid_t>=[],globalWindowIDs:Set<CGWindowID>=[])->SpatialDockSpaceMembership {
+                        inactiveOrdinaryWindows:Set<CGWindowID>=[],globalPIDs:Set<pid_t>=[],globalWindowIDs:Set<CGWindowID>=[],
+                        directFullscreenOrders:[UInt64:[CGWindowID]]?=nil,
+                        fullscreenReverseSpaces:(CGWindowID)->Set<UInt64>?={_ in nil})->SpatialDockSpaceMembership {
         let ordinary=desktops.filter(\.isOrdinary)
         let ordinaryIDs=Set(ordinary.map(\.display))
         var candidates:[CGWindowID:Set<CGDirectDisplayID>]=[:]
@@ -542,7 +575,8 @@ enum SpatialDockSpaceScope {
             ordinaryIDs.contains($0.key)
         }.values.flatMap { $0 })
         let fullscreenGroups = projectFullscreen(desktops:desktops,displays:displays,pids:pids,records:records,
-                                                 workspaceOrders:fullscreenOrders,ordinaryWindows:ordinaryWindows)
+                                                 workspaceOrders:fullscreenOrders,ordinaryWindows:ordinaryWindows,
+                                                 directOrders:directFullscreenOrders ?? fullscreenOrders,reverseSpaces:fullscreenReverseSpaces)
         if desktops.count==1,let one=ordinary.first,one.ordinaryCount==1 {
             // Suppress only synthetic duplicate app tiles. A PID with a real
             // ordinary window must keep that local group alongside fullscreen.
@@ -589,6 +623,7 @@ enum SpatialDockSpaceScope {
                     bySpace[id] = windows
                 }
             }
+            let directFullscreenOrders = fullscreenOrders
             if complete && !fullscreenOrders.isEmpty {
                 let ordinaryWindows = inactiveOrdinaryWindows.union(ordered.values.flatMap { $0 })
                 fullscreenOrders = mergingFullscreenAliases(desktops:desktops,displays:displays,records:metadata.records,
@@ -611,10 +646,12 @@ enum SpatialDockSpaceScope {
             let globalIDs = globalWindowIDs(desktops:desktops,records:metadata.records,
                 ordinaryOrders:bySpace,reverseSpaces:{ spaces(for:[$0]) })
             let globalPIDs = boundPIDs.union(globalIDs.compactMap { metadata.records[$0]?.pid })
-            guard topology(displays:displays)==desktops else{return nil}
-            return project(desktops:desktops,displays:displays,pids:pids,records:metadata.records,workspaceOrders:ordered,
+            let projection = project(desktops:desktops,displays:displays,pids:pids,records:metadata.records,workspaceOrders:ordered,
                            previousOwners:previousOwners,fullscreenOrders:complete ? fullscreenOrders : [:],
-                           inactiveOrdinaryWindows:inactiveOrdinaryWindows,globalPIDs:globalPIDs,globalWindowIDs:globalIDs)
+                           inactiveOrdinaryWindows:inactiveOrdinaryWindows,globalPIDs:globalPIDs,globalWindowIDs:globalIDs,
+                           directFullscreenOrders:directFullscreenOrders,fullscreenReverseSpaces:{spaces(for:[$0])})
+            guard topology(displays:displays)==desktops else{return nil}
+            return projection
         }
         guard topology(displays:displays)==desktops else{return nil}
         // Compatibility: single ordinary desktop still shows all running

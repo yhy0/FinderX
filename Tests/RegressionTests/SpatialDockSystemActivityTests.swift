@@ -34,10 +34,11 @@ final class SpatialDockSystemActivityTests: XCTestCase {
         let next = SpatialDockPressurePresentation.snapshot(sample(cpu: 63.8,memory:.warning,thermal:.fair),signal:nil)
         XCTAssertFalse(first.active);XCTAssertFalse(next.active)
         XCTAssertFalse(first.urgency);XCTAssertFalse(next.urgency)
-        XCTAssertEqual(first.compactTitle,"CPU 23%")
-        XCTAssertEqual(next.compactTitle,"CPU 64%")
-        XCTAssertEqual(try XCTUnwrap(first.progress),0.23,accuracy:0.001)
-        XCTAssertEqual(try XCTUnwrap(next.progress),0.64,accuracy:0.001)
+        XCTAssertEqual(first.resourceUsage?.cpu,23)
+        XCTAssertEqual(next.resourceUsage?.cpu,64)
+        XCTAssertNil(first.progress)
+        XCTAssertNil(first.resourceUsage?.memory)
+        XCTAssertNil(first.resourceUsage?.gpu)
         XCTAssertTrue(next.detail.contains(L("内存偏高","RAM High")))
         XCTAssertTrue(next.detail.contains(L("散热偏高","Warm")))
         XCTAssertEqual(first,SpatialDockPressurePresentation.snapshot(sample(cpu:23.42),signal:nil))
@@ -47,11 +48,18 @@ final class SpatialDockSystemActivityTests: XCTestCase {
         XCTAssertEqual(SpatialDockActivityPolicy.select([next],preferences:pinned),[next])
         let alarm=SpatialDockPressurePresentation.snapshot(sample(cpu:98.9,memory:.critical),signal:.memoryCritical)
         XCTAssertTrue(alarm.active);XCTAssertTrue(alarm.urgency)
-        XCTAssertEqual(alarm.compactTitle,SpatialDockPressurePolicy.Signal.memoryCritical.shortLabel)
-        XCTAssertEqual(try XCTUnwrap(alarm.progress),0.99,accuracy:0.001)
+        XCTAssertTrue(alarm.detail.contains(SpatialDockPressurePolicy.Signal.memoryCritical.detail))
+        XCTAssertEqual(alarm.resourceUsage?.cpu,99)
+        XCTAssertNil(alarm.progress)
         XCTAssertEqual(SpatialDockActivityPolicy.select([alarm],preferences:.init()),[alarm])
         let missing=SpatialDockPressurePresentation.snapshot(sample(cpu:.nan),signal:nil)
-        XCTAssertNil(missing.progress);XCTAssertEqual(missing.compactTitle,"CPU —")
+        XCTAssertNil(missing.progress);XCTAssertNil(missing.resourceUsage?.cpu)
+        let unknown = SpatialDockPressurePresentation.snapshot(.init(cpuPercent:0,memoryPressure:.normal,
+            thermalState:.nominal,cpuAvailable:false,memoryPercent: 54.3,gpuPercent: 0),signal:nil)
+        XCTAssertEqual(unknown.resourceUsage?.values,[nil,54,0], "Measured zero is distinct from unavailable")
+        let invalid = SpatialDockPressurePresentation.snapshot(.init(cpuPercent:55,memoryPressure:.critical,
+            thermalState:.nominal,memoryPercent: .nan,gpuPercent: -1),signal:.memoryCritical)
+        XCTAssertEqual(invalid.resourceUsage?.values,[55,nil,nil], "Pressure is not numeric memory usage")
     }
 
     func testBriefLoadIsNotPressureAndHysteresisPreventsFlicker() {
@@ -150,6 +158,45 @@ final class SpatialDockSystemActivityTests: XCTestCase {
         XCTAssertTrue(SpatialDockCalendarPolicy.Presentation.upcoming(minutes: 1).urgent)
         XCTAssertFalse(SpatialDockCalendarPolicy.Presentation.underway.urgent)
         XCTAssertNil(SpatialDockCalendarPolicy.select([timing(10, 5)], now: now), "Corrupt ranges excluded")
+    }
+
+    /// Exercise the shared pressure consumer's demand transition, without
+    /// a dashboard, a second timer, a fan-mode change or process scanning.
+    @MainActor
+    func testLivePressureResourceSubscriptionOnlyCollectsUsageOnDemand() throws {
+        guard ProcessInfo.processInfo.environment["FINDERX_DOCK_RESOURCE_SUBSCRIPTION_LIVE"] == "1",
+              AppStorage.fanControlModeRaw == FanControlMode.auto.rawValue else {
+            throw XCTSkip("Opt-in shared sampler with saved fan mode Auto")
+        }
+        let service = SystemMonitorService.shared
+        guard service.latest == nil else { throw XCTSkip("Requires no dashboard subscriber") }
+        let base = expectation(description:"Pressure-only sample")
+        let enriched = expectation(description:"Real requested usage")
+        let released = expectation(description:"Pressure-only again")
+        for e in [base,enriched,released] { e.assertForOverFulfill=false }
+        var phase=0, token:UUID? = nil
+        token=service.subscribePressure { sample in
+            switch phase {
+            case 0:
+                guard sample.memoryPercent == nil, sample.gpuPercent == nil else { return }
+                phase=1;base.fulfill()
+            case 1:
+                if sample.memoryPercent != nil { phase=2;enriched.fulfill() }
+            case 2:
+                if sample.memoryPercent == nil && sample.gpuPercent == nil { phase=3;released.fulfill() }
+            default: break
+            }
+        }
+        let id=try XCTUnwrap(token)
+        defer { service.unsubscribePressure(id) }
+        wait(for:[base],timeout:5)
+        service.setPressureResourceUsage(id,enabled:true)
+        wait(for:[enriched],timeout:5)
+        XCTAssertNil(service.latest)
+        service.setPressureResourceUsage(id,enabled:false)
+        wait(for:[released],timeout:5)
+        XCTAssertNil(service.latest)
+        XCTAssertEqual(phase,3)
     }
 
     /// No EventKit query or permission prompt is part of this live sampler fixture.

@@ -445,12 +445,31 @@ struct SystemTelemetrySnapshot {
     }
 }
 
-/// Minimal system-pressure projection. A resident Dock consumer does not
-/// need process enumeration, disk/GPU/SMC probes, history or network rates.
+/// Minimal system-pressure projection. Real RAM/GPU measurements are opt-in
+/// for a visible Dock component; they share the existing sampling queue/timer.
+/// Missing or initial CPU deltas are not represented as zero utilization.
 struct SystemPressureSample: Equatable, Sendable {
     let cpuPercent: Double
     let memoryPressure: MemoryPressureLevel
     let thermalState: ProcessInfo.ThermalState
+    let cpuAvailable: Bool
+    let memoryPercent: Double?
+    let gpuPercent: Double?
+
+    init(cpuPercent: Double, memoryPressure: MemoryPressureLevel, thermalState: ProcessInfo.ThermalState,
+         cpuAvailable: Bool = true, memoryPercent: Double? = nil, gpuPercent: Double? = nil) {
+        self.cpuPercent = cpuPercent
+        self.memoryPressure = memoryPressure
+        self.thermalState = thermalState
+        self.cpuAvailable = cpuAvailable && cpuPercent.isFinite
+        self.memoryPercent = Self.validPercent(memoryPercent)
+        self.gpuPercent = Self.validPercent(gpuPercent)
+    }
+
+    static func validPercent(_ value: Double?) -> Double? {
+        guard let value, value.isFinite, value >= 0 else { return nil }
+        return min(100, value)
+    }
 }
 
 /// Lightweight, native macOS system monitor (CPU per-core, GPU, memory pressure, swap, disk capacity & I/O, network, battery health/cycles/watts, SMC/HID temp & fan, top & full processes).
@@ -475,7 +494,12 @@ final class SystemMonitorService {
     private var tickCount = 0
     private var pausedThermalSkipCount = 0
     private var subscribers: [UUID: Subscriber] = [:]
-    private var pressureSubscribers: [UUID: (SystemPressureSample) -> Void] = [:]
+    private struct PressureSubscriber {
+        var includesResourceUsage: Bool
+        let handler: (SystemPressureSample) -> Void
+    }
+    private var pressureSubscribers: [UUID: PressureSubscriber] = [:]
+    private var hasResourceUsageDemand: Bool { pressureSubscribers.values.contains { $0.includesResourceUsage } }
     private var hasSamplingDemand: Bool { !subscribers.isEmpty || !pressureSubscribers.isEmpty }
 
     private let sampleQueue = DispatchQueue(label: "com.local.FinderX.sysmon.sample", qos: .utility)
@@ -612,15 +636,21 @@ final class SystemMonitorService {
         }
     }
 
-    /// Uses the same sampler queue and timer as normal telemetry. When no
-    /// dashboard/widget is subscribed, only the three cheap pressure signals
-    /// are collected; no process scans or expensive hardware probes.
+    /// A hidden resident pressure consumer only collects cheap signals;
+    /// visible resource rings additionally request real memory/GPU usage.
+    /// Both share the existing timer and no process/disk/SMC scans are started.
     @discardableResult
-    func subscribePressure(_ handler: @escaping (SystemPressureSample) -> Void) -> UUID {
+    func subscribePressure(includeResourceUsage: Bool = false, _ handler: @escaping (SystemPressureSample) -> Void) -> UUID {
         let token = UUID()
-        pressureSubscribers[token] = handler
+        pressureSubscribers[token] = PressureSubscriber(includesResourceUsage: includeResourceUsage, handler: handler)
         if timer == nil { startIfNeeded() }
         return token
+    }
+
+    func setPressureResourceUsage(_ token: UUID, enabled: Bool) {
+        guard let subscriber = pressureSubscribers[token], subscriber.includesResourceUsage != enabled else { return }
+        pressureSubscribers[token]?.includesResourceUsage = enabled
+        if enabled { sampleNow() }
     }
 
     func unsubscribePressure(_ token: UUID) {
@@ -631,9 +661,24 @@ final class SystemMonitorService {
         }
     }
 
+    #if DEBUG
+    /// Controlled native read-only fixture: no singleton subscription, fan
+    /// controller, process/disk/SMC sampler, timer or persisted settings.
+    nonisolated static func probePressureSamplingForTesting(iterations: Int, includeResourceUsage: Bool)
+      -> [(sample: SystemPressureSample, milliseconds: Double)] {
+        let sampler = SystemTelemetrySampler()
+        return (0..<max(1,min(30,iterations))).map { index in
+            if index > 0 { Thread.sleep(forTimeInterval: 0.04) }
+            let start = ProcessInfo.processInfo.systemUptime
+            let sample = sampler.samplePressureOnly(includeResourceUsage: includeResourceUsage)
+            return (sample, (ProcessInfo.processInfo.systemUptime - start) * 1000)
+        }
+    }
+    #endif
+
     private func publishPressure(_ sample: SystemPressureSample) {
-        for (id, handler) in Array(pressureSubscribers) where pressureSubscribers[id] != nil {
-            handler(sample)
+        for (id, subscriber) in Array(pressureSubscribers) where pressureSubscribers[id] != nil {
+            subscriber.handler(sample)
         }
     }
 
@@ -874,8 +919,9 @@ final class SystemMonitorService {
         let gen = sampleGeneration
         let sampler = self.sampler
         if subscribers.isEmpty {
+            let includeUsage = hasResourceUsageDemand
             sampleQueue.async { [weak self] in
-                let pressure = sampler.samplePressureOnly()
+                let pressure = sampler.samplePressureOnly(includeResourceUsage: includeUsage)
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     self.isSamplingTelemetry = false
@@ -900,8 +946,7 @@ final class SystemMonitorService {
                     }
                     guard !self.isDisplayOrSessionPaused else { return }
                     if self.subscribers.isEmpty {
-                        self.publishPressure(SystemPressureSample(cpuPercent: raw.cpuTotal,
-                            memoryPressure: raw.memPressure, thermalState: ProcessInfo.processInfo.thermalState))
+                        self.publishPressure(raw.pressureSample(thermalState: ProcessInfo.processInfo.thermalState))
                     } else {
                         self.applyRawSample(raw)
                     }
@@ -1024,8 +1069,7 @@ final class SystemMonitorService {
             allProcesses: latestAllProcesses
         )
         publishSnapshot(snapshot)
-        publishPressure(SystemPressureSample(cpuPercent: raw.cpuTotal, memoryPressure: raw.memPressure,
-                                             thermalState: thermalState))
+        publishPressure(raw.pressureSample(thermalState: thermalState))
     }
 
     private func publishSnapshot(_ snapshot: SystemTelemetrySnapshot) {
@@ -1538,6 +1582,8 @@ private struct RawThermalSample: Sendable {
 }
 
 private struct RawTelemetrySample: Sendable {
+    let cpuAvailable: Bool
+    let memoryAvailable: Bool
     let cpuTotal: Double
     let cpuUser: Double
     let cpuSystem: Double
@@ -1577,6 +1623,13 @@ private struct RawTelemetrySample: Sendable {
     let adapterWatts: Int?
     let systemPowerWatts: Double?
     let load1m: Double
+
+    func pressureSample(thermalState: ProcessInfo.ThermalState) -> SystemPressureSample {
+        SystemPressureSample(cpuPercent: cpuTotal, memoryPressure: memPressure, thermalState: thermalState,
+                             cpuAvailable: cpuAvailable,
+                             memoryPercent: memoryAvailable && memTotal > 0 ? Double(memUsed) / Double(memTotal) * 100 : nil,
+                             gpuPercent: gpuPercent)
+    }
 }
 
 private final class SystemTelemetrySampler: @unchecked Sendable {
@@ -1608,10 +1661,16 @@ private final class SystemTelemetrySampler: @unchecked Sendable {
         )
     }
 
-    func samplePressureOnly() -> SystemPressureSample {
+    func samplePressureOnly(includeResourceUsage: Bool = false) -> SystemPressureSample {
         let cpu = readCPU()
+        let memory = includeResourceUsage ? readMemory() : nil
+        let memoryPercent: Double? = memory.flatMap { value in
+            value.valid && value.total > 0 ? Double(value.used) / Double(value.total) * 100 : nil
+        }
+        let gpu = includeResourceUsage ? readGPUUtilization() : nil
         return SystemPressureSample(cpuPercent: cpu.total, memoryPressure: readMemoryPressureLevel(),
-                                    thermalState: ProcessInfo.processInfo.thermalState)
+                                    thermalState: ProcessInfo.processInfo.thermalState, cpuAvailable: cpu.valid,
+                                    memoryPercent: memoryPercent, gpuPercent: gpu)
     }
 
     func sampleAll() -> RawTelemetrySample {
@@ -1628,6 +1687,8 @@ private final class SystemTelemetrySampler: @unchecked Sendable {
         let resolvedCPUTemp = smc.cpuTempCelsius ?? hidThermalReader.readAverageTemperature()
         let load1m = readLoadAverage1m()
         return RawTelemetrySample(
+            cpuAvailable: cpu.valid,
+            memoryAvailable: mem.valid,
             cpuTotal: cpu.total,
             cpuUser: cpu.user,
             cpuSystem: cpu.system,
@@ -1680,7 +1741,7 @@ private final class SystemTelemetrySampler: @unchecked Sendable {
         return 0
     }
 
-    private func readCPU() -> (total: Double, user: Double, system: Double, perCore: [Double]) {
+    private func readCPU() -> (total: Double, user: Double, system: Double, perCore: [Double], valid: Bool) {
         var cpuInfo: processor_info_array_t?
         var numCPUInfo: mach_msg_type_number_t = 0
         var numCPUs: natural_t = 0
@@ -1692,7 +1753,7 @@ private final class SystemTelemetrySampler: @unchecked Sendable {
             &cpuInfo,
             &numCPUInfo
         )
-        guard kr == KERN_SUCCESS, let cpuInfo else { return (0, 0, 0, []) }
+        guard kr == KERN_SUCCESS, let cpuInfo else { return (0, 0, 0, [], false) }
         defer {
             let size = vm_size_t(numCPUInfo) * vm_size_t(MemoryLayout<integer_t>.stride)
             vm_deallocate(mach_task_self_, vm_address_t(bitPattern: cpuInfo), size)
@@ -1744,16 +1805,16 @@ private final class SystemTelemetrySampler: @unchecked Sendable {
         let current = (user, system, idle, nice)
         defer { previousCPUTicks = current }
 
-        guard let prev = previousCPUTicks else { return (0, 0, 0, perCorePct) }
+        guard let prev = previousCPUTicks else { return (0, 0, 0, perCorePct, false) }
         let dUser = user >= prev.user ? user - prev.user : 0
         let dSys = system >= prev.system ? system - prev.system : 0
         let dIdle = idle >= prev.idle ? idle - prev.idle : 0
         let dNice = nice >= prev.nice ? nice - prev.nice : 0
         let total = dUser + dSys + dIdle + dNice
-        guard total > 0 else { return (0, 0, 0, perCorePct) }
+        guard total > 0 else { return (0, 0, 0, perCorePct, false) }
         let userPct = min(100, max(0, Double(dUser + dNice) / Double(total) * 100.0))
         let sysPct = min(100, max(0, Double(dSys) / Double(total) * 100.0))
-        return (min(100, userPct + sysPct), userPct, sysPct, perCorePct)
+        return (min(100, userPct + sysPct), userPct, sysPct, perCorePct, true)
     }
 
     // MARK: - GPU Utilization (IOAccelerator)
@@ -1768,14 +1829,12 @@ private final class SystemTelemetrySampler: @unchecked Sendable {
         var maxUtil: Double?
         while case let service = IOIteratorNext(iterator), service != 0 {
             defer { IOObjectRelease(service) }
-            var props: Unmanaged<CFMutableDictionary>?
-            if IORegistryEntryCreateCFProperties(service, &props, kCFAllocatorDefault, 0) == kIOReturnSuccess,
-               let dict = props?.takeRetainedValue() as? [String: Any],
-               let stats = dict["PerformanceStatistics"] as? [String: Any] {
-                if let util = stats["Device Utilization %"] as? NSNumber {
-                    maxUtil = max(maxUtil ?? 0, min(100, max(0, util.doubleValue)))
-                } else if let util = stats["Renderer Utilization %"] as? NSNumber {
-                    maxUtil = max(maxUtil ?? 0, min(100, max(0, util.doubleValue)))
+            // Read just the utilization dictionary, not the device's entire registry.
+            if let stats = IORegistryEntryCreateCFProperty(service, "PerformanceStatistics" as CFString,
+                                                            kCFAllocatorDefault, 0)?.takeRetainedValue() as? [String: Any] {
+                if let util = SystemPressureSample.validPercent((stats["Device Utilization %"] as? NSNumber)?.doubleValue)
+                    ?? SystemPressureSample.validPercent((stats["Renderer Utilization %"] as? NSNumber)?.doubleValue) {
+                    maxUtil = max(maxUtil ?? 0, util)
                 }
             }
         }
@@ -1784,7 +1843,7 @@ private final class SystemTelemetrySampler: @unchecked Sendable {
 
     // MARK: - Memory, Pressure & Swap
 
-    private func readMemory() -> (used: Int64, total: Int64, app: Int64, wired: Int64, compressed: Int64) {
+    private func readMemory() -> (used: Int64, total: Int64, app: Int64, wired: Int64, compressed: Int64, valid: Bool) {
         let total = Int64(ProcessInfo.processInfo.physicalMemory)
         var stats = vm_statistics64()
         var count = mach_msg_type_number_t(MemoryLayout<vm_statistics64_data_t>.stride / MemoryLayout<integer_t>.stride)
@@ -1793,15 +1852,17 @@ private final class SystemTelemetrySampler: @unchecked Sendable {
                 host_statistics64(mach_host_self(), HOST_VM_INFO64, intPtr, &count)
             }
         }
-        guard kr == KERN_SUCCESS else { return (0, total, 0, 0, 0) }
+        guard kr == KERN_SUCCESS else { return (0, total, 0, 0, 0, false) }
         var pageSize: vm_size_t = 0
-        host_page_size(mach_host_self(), &pageSize)
+        guard host_page_size(mach_host_self(), &pageSize) == KERN_SUCCESS, pageSize > 0 else {
+            return (0, total, 0, 0, 0, false)
+        }
         let p = Int64(pageSize)
         let app = max(0, Int64(stats.internal_page_count) - Int64(stats.purgeable_count)) * p
         let wired = max(0, Int64(stats.wire_count)) * p
         let compressed = max(0, Int64(stats.compressor_page_count)) * p
         let used = min(total, app + wired + compressed)
-        return (used, total, app, wired, compressed)
+        return (used, total, app, wired, compressed, true)
     }
 
     private func readMemoryPressureLevel() -> MemoryPressureLevel {
