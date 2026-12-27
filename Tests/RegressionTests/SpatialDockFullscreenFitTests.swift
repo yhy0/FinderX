@@ -5,11 +5,17 @@ import XCTest
 
 final class SpatialDockFullscreenFitTests: XCTestCase {
     private func rail(_ count:Int) -> [SpatialDockRailItem] {
-        let apps=(0..<count).map { index in
-            SpatialDockRailItem(id:.process(pid_t(index+100)),section:index<4 ? .pinnedApps : .windows,
-                                title:"Fixture \(index+1)",isUnifiedApplication:true,unifiedPIDs:[pid_t(index+100)])
+        var apps: [SpatialDockRailItem] = []
+        for index in 0..<count {
+            let pid = pid_t(index + 100)
+            let section: SpatialDockRailSection = index < 4 ? .pinnedApps : .windows
+            let title = "Fixture \(index + 1)"
+            let item = SpatialDockRailItem(id: .process(pid), section: section, title: title,
+                                           isUnifiedApplication: true, unifiedPIDs: [pid])
+            apps.append(item)
         }
-        return apps + [SpatialDockRailItem(id:.trash,section:.resources,title:"Trash")]
+        apps.append(SpatialDockRailItem(id: .trash, section: .resources, title: "Trash"))
+        return apps
     }
     private let activities = [SpatialDockRailSlot(id:.music,section:.activity,width:172),
                               SpatialDockRailSlot(id:.activity(.pressure),section:.activity,width:52)]

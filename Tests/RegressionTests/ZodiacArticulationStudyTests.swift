@@ -153,8 +153,17 @@ final class ZodiacArticulationStudyTests: XCTestCase {
             triangle(a,b,d);triangle(b,e,d)
         }}
         // Fixed viewport guard for the actual alpha-bearing pixels.
-        let edges = (0..<n).flatMap { i in [i,n*(n-1)+i,i*n,i*n+n-1] }
-        XCTAssertFalse(edges.contains { pixels[$0*4+3] > 30 }, "Frame clipped at the viewport boundary")
+        var edges: [Int] = []
+        let bottomStart = n * (n - 1)
+        for i in 0..<n {
+            let left = i * n
+            let right = left + n - 1
+            edges.append(i)
+            edges.append(bottomStart + i)
+            edges.append(left)
+            edges.append(right)
+        }
+        XCTAssertFalse(edges.contains { pixels[$0 * 4 + 3] > 30 }, "Frame clipped at the viewport boundary")
         return (try XCTUnwrap(c.makeImage()),folds)
     }
     @MainActor
