@@ -17,6 +17,8 @@ brew tap yhy0/finderx https://github.com/yhy0/FinderX
 brew install --cask yhy0/finderx/finder-x
 ```
 
+如果 Homebrew 提示 Tap 不受信任（Homebrew 7+），先执行 `brew trust --cask yhy0/finderx/finder-x`，再安装。
+
 更新（先正常退出 Finder X）：
 
 ```bash
