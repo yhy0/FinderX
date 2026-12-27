@@ -3,6 +3,18 @@ import AppKit
 @testable import FinderX
 
 final class SpatialDockGlobalWindowTests: XCTestCase {
+    func testNativeGlobalBindingsOnlyResolveAppsWhenNeeded() {
+        var reads=0
+        let load:()->[pid_t:String] = { reads += 1;return [41:"COM.TEST.GLOBAL",42:"com.test.local"] }
+        XCTAssertEqual(SpatialDockSpaceScope.resolveGlobalBindings(bindings:[:],bundleIDs:load),[])
+        XCTAssertEqual(SpatialDockSpaceScope.resolveGlobalBindings(bindings:["com.test.local":"space-uuid"],bundleIDs:load),[])
+        XCTAssertEqual(reads,0)
+        XCTAssertEqual(SpatialDockSpaceScope.resolveGlobalBindings(bindings:["com.test.global":"AllSpaces","com.test.local":"space-uuid"],bundleIDs:load),[41])
+        XCTAssertEqual(reads,1)
+        XCTAssertEqual(SpatialDockSpaceScope.resolveGlobalBindings(bindings:["com.test.unknown":"AllSpaces"],bundleIDs:load),[])
+        XCTAssertEqual(reads,2)
+    }
+
     func testGlobalTileIsIndependentOfUniqueWindowOwnership() {
         let one = SpatialDockDisplay(id:1,bounds:CGRect(x:0,y:0,width:1000,height:800))
         let two = SpatialDockDisplay(id:2,bounds:CGRect(x:1000,y:0,width:1000,height:800))

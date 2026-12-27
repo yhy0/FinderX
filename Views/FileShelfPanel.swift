@@ -2,6 +2,7 @@ import AppKit
 import Foundation
 import QuartzCore
 import QuickLookUI
+import UniformTypeIdentifiers
 
 // MARK: - Top-Right Workspace Badge Button (Click to Toggle + Direct Drop Target)
 
@@ -895,7 +896,7 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
         fixture.globalTriggerMonitor.stop()
         fixture.panel?.delegate=nil;fixture.panel?.orderOut(nil);fixture.panel?.close()
         fixture.panel=nil
-        Self.cancelThumbnailRequests();Self.thumbnailCache.removeAllObjects()
+        fixture.cancelThumbnailRequests();Self.thumbnailCache.removeAllObjects()
         fixture.collapsedThumbDragView.clearPreview()
         NotificationCenter.default.removeObserver(fixture)
         performanceShared=nil
@@ -907,12 +908,41 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
     var performanceIsCollapsed: Bool { isCollapsedToPill && !isArmedDropTarget }
     var performanceIsMorphing: Bool { isMorphingCollapse }
     var performanceRowCount: Int { tableView.numberOfRows }
+    var performanceVisibleImageRows: Int {
+        let rows = tableView.rows(in: tableView.visibleRect)
+        let items = FileShelfService.shared.items
+        guard rows.location != NSNotFound, rows.location < items.count else { return 0 }
+        return (rows.location..<min(items.count, rows.location + rows.length)).filter {
+            Self.isPreviewImage(items[$0])
+        }.count
+    }
+
     var performanceVisibleThumbnailCount: Int {
         let rows = tableView.rows(in:tableView.visibleRect)
-        guard rows.location != NSNotFound else { return 0 }
-        return (rows.location..<(rows.location+rows.length)).filter {
-            (tableView.view(atColumn:0,row:$0,makeIfNecessary:false) as? ShelfItemCellView)?.iconView.isThumbnail == true
+        let items = FileShelfService.shared.items
+        guard rows.location != NSNotFound, rows.location < items.count else { return 0 }
+        return (rows.location..<min(items.count, rows.location + rows.length)).filter { row in
+            guard let cell = tableView.view(atColumn:0,row:row,makeIfNecessary:false) as? ShelfItemCellView else { return false }
+            return cell.representedPath == items[row].path && cell.previewIdentity == items[row].cachedPreviewIdentity
+                && cell.iconView.isThumbnail
         }.count
+    }
+
+    var performancePendingThumbnailJobs: Int { thumbnailJobs.count }
+    var performanceDemandedThumbnails: Int { thumbnailDemand.count }
+
+    func performanceThumbnailAspect(at row: Int) -> CGFloat? {
+        let items = FileShelfService.shared.items
+        guard performanceFixture, items.indices.contains(row),
+              let cell = tableView.view(atColumn: 0, row: row, makeIfNecessary: false) as? ShelfItemCellView,
+              cell.representedPath == items[row].path, cell.previewIdentity == items[row].cachedPreviewIdentity,
+              cell.iconView.isThumbnail, let size = cell.iconView.image?.size, size.height > 0 else { return nil }
+        return size.width / size.height
+    }
+
+    var performanceSelectedIDs: Set<UUID> {
+        let items = FileShelfService.shared.items
+        return Set(tableView.selectedRowIndexes.compactMap { items.indices.contains($0) ? items[$0].id : nil })
     }
 
     /// Feed the production recognizer locally. No CG event injection, system
@@ -966,6 +996,8 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
     private var isArmedDropTarget = false
     private var armedGeneration = 0
     private var renderedItemIDs: [UUID] = []
+    private var renderedItems: [FileShelfItem]?
+    private var reloadPresentationNeeded = true
     private var applyingAdaptiveFrame = false
     private var manuallySized = false
     private var isDropTargeted = false
@@ -1029,6 +1061,7 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
     private let collapsedTimeLabel = NSTextField(labelWithString: "")
     private var collapsedThumbRequestID = 0
     private var collapsedThumbItemKey: String?
+    private var collapsedThumbnailAttempted = false
 
     // FileIconCache already has a shared rasterized 8MiB budget. Avoid a duplicate shelf
     // icon cache. Image thumbnails have an independent decoded-byte budget and bounded workers.
@@ -1038,29 +1071,42 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
         c.totalCostLimit = 3 * 1024 * 1024
         return c
     }()
-    private static let thumbnailQueue: OperationQueue = {
+    private let thumbnailQueue: OperationQueue = {
         let queue = OperationQueue()
         queue.name = "FinderX.ShelfThumbnailDecode"
         queue.maxConcurrentOperationCount = 2
-        queue.qualityOfService = .utility
+        // Only current visible rows and the compact preview demand decoding.
+        queue.qualityOfService = .userInitiated
         return queue
     }()
-    private static var thumbnailWaiters: [String: [@MainActor (NSImage?) -> Void]] = [:]
-    private static var thumbnailGeneration: UInt64 = 0
+    private struct ThumbnailJob {
+        let token: UUID
+        let operation: BlockOperation
+    }
+    private struct ThumbnailDemand {
+        let item: FileShelfItem
+        let apply: @MainActor (NSImage?) -> Void
+    }
+    private var thumbnailJobs: [String: ThumbnailJob] = [:]
+    private var thumbnailDemand: [String: ThumbnailDemand] = [:]
+    private var thumbnailRefreshScheduled = false
+    private var thumbnailGeneration: UInt64 = 0
 
     private static let imageExtensions: Set<String> = [
         "png", "jpg", "jpeg", "webp", "heic", "heif", "gif", "tiff", "tif", "bmp"
     ]
 
     static func clearIconCache() {
-        if !shared.isVisible { cancelThumbnailRequests() }
+        if !shared.isVisible { shared.cancelThumbnailRequests() }
         thumbnailCache.removeAllObjects()
     }
 
-    private static func cancelThumbnailRequests() {
+    private func cancelThumbnailRequests() {
         thumbnailGeneration &+= 1
         thumbnailQueue.cancelAllOperations()
-        thumbnailWaiters.removeAll()
+        thumbnailJobs.removeAll()
+        thumbnailDemand.removeAll()
+        thumbnailRefreshScheduled = false
     }
 
     private override init() {
@@ -1225,6 +1271,7 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
         armedGeneration &+= 1
         isArmedDropTarget = true
         isCollapsedToPill = true
+        scheduleThumbnailRefresh()
         rootDropView?.isCollapsedMode = true
         freezeExpandedLayoutForCollapse(size: expandedFrame.size)
         p.minSize = NSSize(width: 72, height: 32)
@@ -1355,10 +1402,18 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
             guard let self else { return }
             self.isHidingAnimated = false
             p.orderOut(nil)
-            Self.cancelThumbnailRequests()
+            self.cancelThumbnailRequests()
             // Reopening must retry the collapsed preview if a pending decode
             // was cancelled while the same top item was still in the shelf.
             self.collapsedThumbItemKey = nil
+            self.collapsedThumbnailAttempted = false
+            self.reloadPresentationNeeded = true
+            let rows = self.tableView.rows(in: self.tableView.visibleRect)
+            if rows.location != NSNotFound, rows.location < self.tableView.numberOfRows {
+                for row in rows.location..<min(self.tableView.numberOfRows, rows.location + rows.length) {
+                    (self.tableView.view(atColumn: 0, row: row, makeIfNecessary: false) as? ShelfItemCellView)?.previewAttempted = false
+                }
+            }
             self.collapsedThumbRequestID &+= 1
             self.collapsedThumbDragView.clearPreview()
             p.alphaValue = 1
@@ -1682,6 +1737,7 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
             }
             self.isMorphingCollapse = false
             self.rootDropView?.isMorphingPresentation = false
+            self.scheduleThumbnailRefresh()
             if expanded { self.refreshPointerStateAndScheduleInactivity() }
         }
         guard animated, !FinderMotion.shouldReduceMotion else {
@@ -1756,6 +1812,7 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
         updateCollapsedThumbnail()
         let pillFrame = collapsedPillFrame(anchoredTo: expandedFrame)
         isCollapsedToPill = true
+        scheduleThumbnailRefresh()
         rootDropView?.isCollapsedMode = true
         freezeExpandedLayoutForCollapse(size: expandedFrame.size)
         p.minSize = NSSize(width: 72, height: 32)
@@ -1772,6 +1829,7 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
         expandedFrame = targetFrame
         isArmedDropTarget = false
         isCollapsedToPill = false
+        scheduleThumbnailRefresh()
         rootDropView?.isCollapsedMode = false
         freezeExpandedLayoutForCollapse(size: targetFrame.size)
         animateShelfMorph(to: targetFrame, expanded: true, animated: animated)
@@ -1782,6 +1840,7 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
         cancelHoverExpandTimer()
         cancelShelfMorph()
         isCollapsedToPill = false
+        scheduleThumbnailRefresh()
         isMorphingCollapse = false
         rootDropView?.isCollapsedMode = false
         let target = (expandedFrame.width >= 260 && expandedFrame.height >= 200)
@@ -2028,6 +2087,19 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
         }
 
         scrollView.documentView = tableView
+        // A bounds notification follows natural scrolling, keyboard scrolling,
+        // and programmatic scrolling. A single coalesced pass decides which
+        // actual visible cells are still asking for artwork.
+        scrollView.contentView.postsBoundsChangedNotifications = true
+        scrollView.contentView.postsFrameChangedNotifications = true
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(thumbnailViewportChanged(_:)),
+            name: NSView.boundsDidChangeNotification, object: scrollView.contentView
+        )
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(thumbnailViewportChanged(_:)),
+            name: NSView.frameDidChangeNotification, object: scrollView.contentView
+        )
         scrollView.drawsBackground = false
         scrollView.hasVerticalScroller = true
         scrollView.autohidesScrollers = true
@@ -2420,7 +2492,9 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
     }
 
     @objc private func settingsDidChange(_ notification: Notification) {
-        guard isVisible, notification.affectsSettingsDomain(.shelf, .appearance, .language, .typography) else { return }
+        guard notification.affectsSettingsDomain(.shelf, .appearance, .language, .typography) else { return }
+        reloadPresentationNeeded = true
+        guard isVisible else { return }
         glassBackdrop.applyCurrentSettings()
         applyLocalizedLabels()
         reloadData()
@@ -2469,25 +2543,34 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
         dragAllGrip.isHidden = items.isEmpty
         copyAllButton.isEnabled = !items.isEmpty
         clearButton.isEnabled = items.contains { !$0.isPinned }
-        let oldIDs = renderedItemIDs
-        let newIDs = items.map(\.id)
-        let selection = ShelfSelectionIdentity.restoredRows(selected: tableView.selectedRowIndexes, previous: oldIDs, current: newIDs)
-        let topRow = tableView.row(at: scrollView.contentView.bounds.origin)
-        let anchorID = oldIDs.indices.contains(topRow) ? oldIDs[topRow] : nil
-        let anchorOffset = topRow >= 0 ? scrollView.contentView.bounds.minY - tableView.rect(ofRow: topRow).minY : 0
-        renderedItemIDs = newIDs
-        tableView.reloadData()
-        tableView.selectRowIndexes(selection, byExtendingSelection: false)
-        if let anchorID, let row = newIDs.firstIndex(of: anchorID) {
-            let clip = scrollView.contentView
-            let bounds = NSRect(x: clip.bounds.minX, y: tableView.rect(ofRow: row).minY + anchorOffset,
-                                width: clip.bounds.width, height: clip.bounds.height)
-            clip.scroll(to: clip.constrainBoundsRect(bounds).origin)
-            scrollView.reflectScrolledClipView(clip)
+        // show() and a shelf notification can arrive in the same turn.
+        // Don't invalidate cell views, selection or scroll anchor twice for
+        // the identical snapshot. Changed metadata/pin state and settings
+        // still cause an actual reload.
+        if reloadPresentationNeeded || renderedItems != items {
+            reloadPresentationNeeded = false
+            renderedItems = items
+            let oldIDs = renderedItemIDs
+            let newIDs = items.map(\.id)
+            let selection = ShelfSelectionIdentity.restoredRows(selected: tableView.selectedRowIndexes, previous: oldIDs, current: newIDs)
+            let topRow = tableView.row(at: scrollView.contentView.bounds.origin)
+            let anchorID = oldIDs.indices.contains(topRow) ? oldIDs[topRow] : nil
+            let anchorOffset = topRow >= 0 ? scrollView.contentView.bounds.minY - tableView.rect(ofRow: topRow).minY : 0
+            renderedItemIDs = newIDs
+            tableView.reloadData()
+            tableView.selectRowIndexes(selection, byExtendingSelection: false)
+            if let anchorID, let row = newIDs.firstIndex(of: anchorID) {
+                let clip = scrollView.contentView
+                let bounds = NSRect(x: clip.bounds.minX, y: tableView.rect(ofRow: row).minY + anchorOffset,
+                                    width: clip.bounds.width, height: clip.bounds.height)
+                clip.scroll(to: clip.constrainBoundsRect(bounds).origin)
+                scrollView.reflectScrolledClipView(clip)
+            }
         }
         updateCollapsedThumbnail()
         updateCountdownDisplay()
         adaptExpandedHeight()
+        scheduleThumbnailRefresh()
 
         // 当暂存架清空（手动清空、移除最后一项或到期自动清空）时自动隐藏，不长期空置占屏
         if items.isEmpty && isVisible && !isDropTargeted {
@@ -2582,26 +2665,38 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
             collapsedThumbDragView.isHidden = true
             collapsedThumbDragView.clearPreview()
             collapsedThumbItemKey = nil
+            collapsedThumbnailAttempted = false
             collapsedThumbRequestID &+= 1
             return
         }
         collapsedThumbDragView.isHidden = false
         // Missing metadata must not compare equal to the empty shelf sentinel.
         let itemKey = topItem.cachedPreviewIdentity?.cacheKey
-        if let itemKey, collapsedThumbItemKey == itemKey { return }
+        if let itemKey, collapsedThumbItemKey == itemKey {
+            // The expanded top row may have filled the shared cache while
+            // the compact badge was hidden. Pick it up before morphing.
+            if !collapsedThumbnailAttempted, Self.isPreviewImage(topItem),
+               let thumb = Self.cachedThumbnail(for: topItem) {
+                collapsedThumbnailAttempted = true
+                collapsedThumbDragView.setPreviewImage(thumb, isThumbnail: true, fileName: topItem.fileName)
+            }
+            return
+        }
         collapsedThumbItemKey = itemKey
         collapsedThumbRequestID &+= 1
-        let reqID = collapsedThumbRequestID
+        collapsedThumbnailAttempted = false
 
-        let fallbackIcon = Self.cachedIcon(for: topItem)
-        collapsedThumbDragView.setPreviewImage(fallbackIcon, isThumbnail: false, fileName: topItem.fileName)
-
-        if !topItem.isDirectory && Self.isImagePath(topItem.path) {
-            Self.loadImageThumbnailAsync(for: topItem) { [weak self] thumb in
-                guard let self, self.collapsedThumbRequestID == reqID, let thumb else { return }
-                self.collapsedThumbDragView.setPreviewImage(thumb, isThumbnail: true, fileName: topItem.fileName)
-            }
+        let imageItem = Self.isPreviewImage(topItem)
+        if imageItem, let thumb = Self.cachedThumbnail(for: topItem) {
+            collapsedThumbnailAttempted = true
+            collapsedThumbDragView.setPreviewImage(thumb, isThumbnail: true, fileName: topItem.fileName)
+        } else {
+            // An image placeholder is the same cheap shared type icon for all
+            // files, not a synchronous per-path IconServices thumbnail lookup.
+            let fallbackIcon = imageItem ? Self.imagePlaceholder() : Self.cachedIcon(for: topItem)
+            collapsedThumbDragView.setPreviewImage(fallbackIcon, isThumbnail: false, fileName: topItem.fileName)
         }
+        scheduleThumbnailRefresh()
     }
 
     private func formatDuration(_ seconds: Int) -> String {
@@ -2688,40 +2783,135 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
         return imageExtensions.contains(ext)
     }
 
-    private static func loadImageThumbnailAsync(for item: FileShelfItem, completion: @escaping @MainActor (NSImage?) -> Void) {
+    private static func isPreviewImage(_ item: FileShelfItem) -> Bool {
+        !item.isDirectory && isImagePath(item.path)
+    }
+
+    private static func imagePlaceholder() -> NSImage {
+        FileIconCache.shared.icon(for: .image, pointSize: 30)
+    }
+
+    private static func cachedThumbnail(for item: FileShelfItem) -> NSImage? {
+        guard let key = item.cachedPreviewIdentity?.cacheKey else { return nil }
+        return thumbnailCache.object(forKey: key as NSString)
+    }
+
+    @objc private func thumbnailViewportChanged(_ notification: Notification) {
+        scheduleThumbnailRefresh()
+    }
+
+    /// Defer until the table has finished reusing/mounting cells. Never force
+    /// an offscreen row into existence to obtain its thumbnail.
+    private func scheduleThumbnailRefresh() {
+        guard !thumbnailRefreshScheduled else { return }
+        thumbnailRefreshScheduled = true
+        let generation = thumbnailGeneration
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.thumbnailGeneration == generation else { return }
+            self.thumbnailRefreshScheduled = false
+            self.reconcileThumbnailDemand()
+        }
+    }
+
+    private func reconcileThumbnailDemand() {
+        var demand: [String: ThumbnailDemand] = [:]
+        let items = FileShelfService.shared.items
+
+        if isVisible && !isHidingAnimated && !isArmedDropTarget {
+            if isCollapsedToPill {
+                if let item = items.first, Self.isPreviewImage(item), !collapsedThumbnailAttempted {
+                    let reqID = collapsedThumbRequestID
+                    let key = item.cachedPreviewIdentity?.cacheKey ?? "compact:\(reqID)"
+                    demand[key] = ThumbnailDemand(item: item) { [weak self] image in
+                        guard let self, self.collapsedThumbRequestID == reqID,
+                              self.isVisible, !self.isHidingAnimated, !self.isArmedDropTarget,
+                              self.isCollapsedToPill,
+                              FileShelfService.shared.items.first?.id == item.id,
+                              FileShelfService.shared.items.first?.cachedPreviewIdentity == item.cachedPreviewIdentity else { return }
+                        self.collapsedThumbnailAttempted = true
+                        if let image {
+                            self.collapsedThumbDragView.setPreviewImage(image, isThumbnail: true, fileName: item.fileName)
+                        }
+                    }
+                }
+            } else {
+                let visible = tableView.rows(in: tableView.visibleRect)
+                if visible.location != NSNotFound, visible.location < items.count, visible.length > 0 {
+                    let end = min(items.count, visible.location + visible.length)
+                    for row in visible.location..<end {
+                        let item = items[row]
+                        guard let cell = tableView.view(atColumn: 0, row: row, makeIfNecessary: false) as? ShelfItemCellView,
+                              cell.representedPath == item.path, cell.previewIdentity == item.cachedPreviewIdentity,
+                              Self.isPreviewImage(item), !cell.previewAttempted else { continue }
+                        let requestID = cell.previewRequestID
+                        let key = item.cachedPreviewIdentity?.cacheKey ?? "uncached:\(requestID)"
+                        demand[key] = ThumbnailDemand(item: item) { [weak self, weak cell] image in
+                            guard let self, self.isVisible, !self.isCollapsedToPill, !self.isHidingAnimated,
+                                  let cell, cell.previewRequestID == requestID,
+                                  !cell.visibleRect.isEmpty else { return }
+                            let current = FileShelfService.shared.items
+                            let index = self.tableView.row(for: cell)
+                            guard current.indices.contains(index), current[index].id == item.id,
+                                  current[index].cachedPreviewIdentity == item.cachedPreviewIdentity else { return }
+                            cell.previewAttempted = true
+                            if let image {
+                                cell.iconView.image = image
+                                cell.setImageStyle(true)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        thumbnailDemand = demand
+        // Drop obsolete queued requests, allowing the two running ImageIO
+        // calls to finish/cache their validated results. A rapid return to
+        // those same rows can reuse their in-flight request.
+        for key in Array(thumbnailJobs.keys) where demand[key] == nil {
+            guard let job = thumbnailJobs[key], !job.operation.isExecuting else { continue }
+            job.operation.cancel()
+            thumbnailJobs.removeValue(forKey: key)
+        }
+        for (key, entry) in demand {
+            if let cached = Self.cachedThumbnail(for: entry.item) {
+                entry.apply(cached)
+            } else if thumbnailJobs[key] == nil {
+                startThumbnailJob(for: entry.item, key: key)
+            }
+        }
+    }
+
+    private func startThumbnailJob(for item: FileShelfItem, key: String) {
         let identity = item.cachedPreviewIdentity
         let path = item.path
-        let stableKey = identity?.cacheKey
-        if let stableKey, let cached = thumbnailCache.object(forKey: stableKey as NSString) {
-            completion(cached)
-            return
-        }
-        let requestKey = stableKey ?? UUID().uuidString
-        if thumbnailWaiters[requestKey] != nil {
-            thumbnailWaiters[requestKey]?.append(completion)
-            return
-        }
-        let generation = thumbnailGeneration
-        thumbnailWaiters[requestKey] = [completion]
-        thumbnailQueue.addOperation {
+        let token = UUID()
+        let operation = BlockOperation()
+        operation.addExecutionBlock { [weak self, weak operation] in
+            guard let operation, !operation.isCancelled else { return }
             let cg: CGImage? = autoreleasepool {
-                // Verify identity before/after decode so a same-path replacement never enters
-                // the old key. This I/O runs on at most two background workers.
+                // Verify identity before/after decode so a same-path replacement
+                // never enters the old key. Never use path only as a stable key.
                 if let identity, ShelfPreviewIdentity.read(path) != identity { return nil }
                 let decoded = ShelfThumbnailRaster.decode(url: URL(fileURLWithPath: path))
                 if let identity, ShelfPreviewIdentity.read(path) != identity { return nil }
                 return decoded
             }
-            DispatchQueue.main.async {
-                guard generation == thumbnailGeneration,
-                      let completions = thumbnailWaiters.removeValue(forKey: requestKey) else { return }
+            guard !operation.isCancelled else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.thumbnailJobs[key]?.token == token else { return }
+                self.thumbnailJobs.removeValue(forKey: key)
                 let thumb = cg.map(ShelfThumbnailRaster.pointImage)
-                if let thumb, let cg, let stableKey {
-                    thumbnailCache.setObject(thumb, forKey: stableKey as NSString, cost: cg.bytesPerRow * cg.height)
+                if let thumb, let cg, let identity {
+                    Self.thumbnailCache.setObject(thumb, forKey: identity.cacheKey as NSString, cost: cg.bytesPerRow * cg.height)
                 }
-                completions.forEach { $0(thumb) }
+                // Only the latest viewport's consumers can receive work;
+                // disappearing/reused cells and stale job tokens are ignored.
+                self.thumbnailDemand[key]?.apply(thumb)
+                self.scheduleThumbnailRefresh()
             }
         }
+        thumbnailJobs[key] = ThumbnailJob(token: token, operation: operation)
+        thumbnailQueue.addOperation(operation)
     }
 
     // MARK: - Actions
@@ -2963,16 +3153,31 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
             return v
         }()
 
-        cell.representedPath = item.path
-        let requestID = UUID()
-        cell.previewRequestID = requestID
-        cell.setImageStyle(false)
-        cell.iconView.image = Self.cachedIcon(for: item)
-        if !item.isDirectory && Self.isImagePath(item.path) {
-            Self.loadImageThumbnailAsync(for: item) { [weak cell] thumb in
-                guard let cell, cell.previewRequestID == requestID, let thumb else { return }
+        let samePreviewIdentity = item.cachedPreviewIdentity != nil
+            && cell.representedPath == item.path && cell.previewIdentity == item.cachedPreviewIdentity
+        if !samePreviewIdentity {
+            cell.representedPath = item.path
+            cell.previewIdentity = item.cachedPreviewIdentity
+            cell.previewRequestID = UUID()
+            cell.previewAttempted = false
+        }
+        if Self.isPreviewImage(item) {
+            if samePreviewIdentity && cell.iconView.isThumbnail {
+                // Keep stable artwork across pin changes/reloads; avoid
+                // fallback flicker and a redundant layout cycle.
+            } else if let thumb = Self.cachedThumbnail(for: item) {
                 cell.iconView.image = thumb
                 cell.setImageStyle(true)
+                cell.previewAttempted = true
+            } else {
+                cell.setImageStyle(false)
+                cell.iconView.image = Self.imagePlaceholder()
+            }
+            scheduleThumbnailRefresh()
+        } else {
+            cell.setImageStyle(false)
+            if !samePreviewIdentity || cell.iconView.image == nil {
+                cell.iconView.image = Self.cachedIcon(for: item)
             }
         }
 
@@ -2997,6 +3202,8 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
 final class ShelfItemCellView: NSTableCellView {
     var representedPath: String = ""
     var previewRequestID = UUID()
+    var previewIdentity: ShelfPreviewIdentity?
+    var previewAttempted = false
 
     let iconView = ShelfPreviewImageView()
     let nameLabel = NSTextField(labelWithString: "")
@@ -3100,8 +3307,10 @@ final class ShelfItemCellView: NSTableCellView {
     }
 
     private func updateActionVisibility() {
-        pinButton.isHidden = !pinned && !pointerInside && !selectionActive
-        removeButton.isHidden = !pointerInside && !selectionActive
+        let hidePin = !pinned && !pointerInside && !selectionActive
+        let hideRemove = !pointerInside && !selectionActive
+        if pinButton.isHidden != hidePin { pinButton.isHidden = hidePin }
+        if removeButton.isHidden != hideRemove { removeButton.isHidden = hideRemove }
     }
 
     func setImageStyle(_ isThumbnail: Bool) {

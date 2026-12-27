@@ -538,8 +538,9 @@ final class ClipboardDatabase: @unchecked Sendable {
                     let source = sourceAppName.flatMap { apps.contains($0) ? $0 : nil }
                     let total = self.countItemsLocked(kind: kind, pinnedOnly: pinnedOnly, sourceAppName: source, search: search)
                     guard !cancellation.isCancelled else { continuation.resume(returning: empty); return }
-                    let items = self.fetchItemsLocked(limit: limit, offset: 0, kind: kind, pinnedOnly: pinnedOnly, sourceAppName: source, search: search)
-                    continuation.resume(returning: DrawerPage(items: items, total: total, sourceApps: apps))
+                    let items = self.fetchItemsLocked(limit: limit, offset: 0, kind: kind, pinnedOnly: pinnedOnly, sourceAppName: source, search: search,
+                                                       cancellation: cancellation)
+                    continuation.resume(returning: cancellation.isCancelled ? empty : DrawerPage(items: items, total: total, sourceApps: apps))
                 }
             }
         }, onCancel: { cancellation.cancel() })
@@ -565,6 +566,15 @@ final class ClipboardDatabase: @unchecked Sendable {
         }
     }
 
+    /// Keep lazy shared database construction out of the main-actor page request.
+    static func sharedFetchItemsAsync(
+        limit: Int, offset: Int, kind: ClipboardContentKind?, pinnedOnly: Bool,
+        sourceAppName: String?, search: String?
+    ) async -> [ClipboardItem] {
+        await shared.fetchItemsAsync(limit: limit, offset: offset, kind: kind,
+                                     pinnedOnly: pinnedOnly, sourceAppName: sourceAppName, search: search)
+    }
+
     func fetchItemsAsync(
         limit: Int = 80,
         offset: Int = 0,
@@ -573,19 +583,21 @@ final class ClipboardDatabase: @unchecked Sendable {
         sourceAppName: String? = nil,
         search: String? = nil
     ) async -> [ClipboardItem] {
-        await withCheckedContinuation { continuation in
-            queue.async { [weak self] in
-                let result = self?.fetchItemsLocked(
-                    limit: limit,
-                    offset: offset,
-                    kind: kind,
-                    pinnedOnly: pinnedOnly,
-                    sourceAppName: sourceAppName,
-                    search: search
-                ) ?? []
-                continuation.resume(returning: result)
+        let cancellation = DrawerQueryCancellation()
+        return await withTaskCancellationHandler(operation: {
+            await withCheckedContinuation { continuation in
+                queue.async { [weak self] in
+                    guard let self, !cancellation.isCancelled else {
+                        continuation.resume(returning: [])
+                        return
+                    }
+                    let result = self.fetchItemsLocked(limit: limit, offset: offset,
+                        kind: kind, pinnedOnly: pinnedOnly, sourceAppName: sourceAppName,
+                        search: search, cancellation: cancellation)
+                    continuation.resume(returning: cancellation.isCancelled ? [] : result)
+                }
             }
-        }
+        }, onCancel: { cancellation.cancel() })
     }
 
     private func fetchItemsLocked(
@@ -594,7 +606,8 @@ final class ClipboardDatabase: @unchecked Sendable {
         kind: ClipboardContentKind?,
         pinnedOnly: Bool,
         sourceAppName: String?,
-        search: String?
+        search: String?,
+        cancellation: DrawerQueryCancellation? = nil
     ) -> [ClipboardItem] {
         guard let db else { return [] }
         let (whereClause, bindings) = buildFilterClause(kind: kind, pinnedOnly: pinnedOnly, sourceAppName: sourceAppName, search: search)
@@ -608,7 +621,7 @@ final class ClipboardDatabase: @unchecked Sendable {
         FROM content_events e
         INNER JOIN contents c ON e.content_id = c.id
         \(whereClause)
-        ORDER BY e.created_at DESC
+        ORDER BY e.created_at DESC, e.rowid ASC
         LIMIT ? OFFSET ?;
         """
 
@@ -621,7 +634,7 @@ final class ClipboardDatabase: @unchecked Sendable {
             sqlite3_bind_int(stmt, Int32(bindings.count + 1), Int32(limit))
             sqlite3_bind_int(stmt, Int32(bindings.count + 2), Int32(max(0, offset)))
 
-            while sqlite3_step(stmt) == SQLITE_ROW {
+            while cancellation?.isCancelled != true, sqlite3_step(stmt) == SQLITE_ROW {
                 let eventID = readString(stmt, col: 0)
                 let contentID = readString(stmt, col: 1)
                 let uniqueHash = readString(stmt, col: 2)

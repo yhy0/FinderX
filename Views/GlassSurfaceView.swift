@@ -689,6 +689,15 @@ final class GlassSurfaceView: NSView {
 
     var resolvedMaterial:AppBackgroundMaterial? {appliedMaterial}
     var resolvedClarity:CGFloat? {appliedClarity}
+    #if DEBUG
+    var nativeGlassStyleForTesting: Int? {
+        guard let glass = effectView, !(glass is NSVisualEffectView),
+              glass.responds(to: NSSelectorFromString("style")) else { return nil }
+        return (glass.value(forKey: "style") as? NSNumber)?.intValue
+    }
+    var usesSystemDockMaterialForTesting: Bool { systemDockMaterial }
+    #endif
+
 
     func applyCurrentSettings() {
         let material:AppBackgroundMaterial = systemDockMaterial ? .liquidGlass : AppSettings.shared.backgroundMaterial
@@ -1189,7 +1198,7 @@ final class GlassSurfaceView: NSView {
 final class FloatingGlassPillView: NSView {
     let glassView: GlassSurfaceView
     var contentContainer: NSView { glassView.contentContainer }
-    private let cornerRadius: CGFloat
+    private var cornerRadius: CGFloat
 
     init(cornerRadius: CGFloat, enablesRimGlint: Bool = false, systemDockMaterial:Bool = false) {
         self.cornerRadius = cornerRadius
@@ -1216,6 +1225,14 @@ final class FloatingGlassPillView: NSView {
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    func setCornerRadius(_ radius: CGFloat) {
+        let clamped = max(0, radius)
+        guard abs(cornerRadius - clamped) > 0.25 else { return }
+        cornerRadius = clamped
+        glassView.setCornerRadius(clamped)
+        updateShadowPath()
     }
 
     func setSoftAccentTint(_ active: Bool, color: NSColor = .controlAccentColor, animated: Bool = true) {

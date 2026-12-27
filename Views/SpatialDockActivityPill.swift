@@ -221,7 +221,7 @@ final class SpatialDockActivityPill:NSView {
             CATransaction.begin();CATransaction.setDisableActions(true)
             layer?.backgroundColor=shell.cgColor
             let resourceAlert = resources && active
-            let border = resourceAlert ? surface.readable(.systemOrange).withAlphaComponent(urgent ? 1 : 0.8)
+            let border = resourceAlert ? surface.readable(urgent ? .systemRed : .systemOrange).withAlphaComponent(urgent ? 1 : 0.8)
                 : resources ? surface.border : NSColor.white.withAlphaComponent(dropTarget ? 0.64 : (solid ? 0.52 : 0.17))
             layer?.borderColor=border.cgColor
             layer?.borderWidth=resourceAlert ? (urgent ? 1.5 : 1) : 0.5

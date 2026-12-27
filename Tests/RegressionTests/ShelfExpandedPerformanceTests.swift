@@ -131,13 +131,19 @@ final class ShelfExpandedPerformanceTests: XCTestCase {
         XCTAssertEqual(service.count,firstBatch.count)
         XCTAssertEqual(shelf.performanceRowCount,firstBatch.count)
         XCTAssertEqual(ShelfCaptureOverlayController.shared.performanceActiveFlights,0)
-        let thumbnailDeadline=Date().addingTimeInterval(1.2)
+        let thumbnailStart=CACurrentMediaTime()
         shelf.performanceScroll(to:8)
-        while shelf.performanceVisibleThumbnailCount==0 && Date()<thumbnailDeadline {
+        let thumbnailDeadline=Date().addingTimeInterval(1.2)
+        while (shelf.performanceVisibleImageRows==0 ||
+                shelf.performanceVisibleThumbnailCount < shelf.performanceVisibleImageRows) && Date()<thumbnailDeadline {
             RunLoop.main.run(until:Date().addingTimeInterval(0.02))
         }
-        XCTAssertGreaterThan(shelf.performanceVisibleThumbnailCount,0)
-        print("SHELF_EXTENDED first batch rows \(service.count), visible decoded previews \(shelf.performanceVisibleThumbnailCount), direct flight observed \(directFlightObserved)")
+        XCTAssertGreaterThan(shelf.performanceVisibleImageRows,0)
+        XCTAssertEqual(shelf.performanceVisibleThumbnailCount,shelf.performanceVisibleImageRows,
+                       "Every visible eligible image should be decoded, not just the first completion")
+        print(String(format:"SHELF_EXTENDED first batch rows %d, visible previews %d/%d, all-ready %.2fms, direct flight observed %@",
+                     service.count,shelf.performanceVisibleThumbnailCount,shelf.performanceVisibleImageRows,
+                     (CACurrentMediaTime()-thumbnailStart)*1000,directFlightObserved ? "true" : "false"))
 
         // Scroll through many real rows, warming then evicting the bounded
         // thumbnail cache. This uses actual table view reuse and ImageIO.
@@ -222,5 +228,88 @@ final class ShelfExpandedPerformanceTests: XCTestCase {
         print(String(format:"SHELF_EXTENDED release %.2fms incl 350ms settle, physical footprint %.2f -> %.2f MiB final RSS %.2f MiB; original bytes verified %d",
                      (CACurrentMediaTime()-releaseStart)*1000,baseline.footprintMiB,end.footprintMiB,end.rssMiB,originals.count))
     }
+
+    @MainActor
+    func testVisibleShelfThumbnailsRecoverAfterSweepReplacementAndHide() throws {
+        guard ProcessInfo.processInfo.environment["FINDERX_EXTENDED_PERF"]=="1" else {throw XCTSkip("Opt-in isolated native shelf thumbnail recovery")}
+        _ = NSApplication.shared
+        let fm=FileManager.default
+        let root=fm.temporaryDirectory.appendingPathComponent("FinderXShelfPreviewRecovery-\(UUID())",isDirectory:true)
+        try fm.createDirectory(at:root,withIntermediateDirectories:true)
+        defer {try? fm.removeItem(at:root)}
+        let original=try fixtureImage(width:1440,height:900)
+        let replacement=try fixtureImage(width:2048,height:123)
+        var urls:[URL]=[]
+        for idx in 0..<36 {
+            let url=root.appendingPathComponent("fixture-\(idx).png")
+            try original.write(to:url)
+            urls.append(url)
+        }
+        let service=try XCTUnwrap(FileShelfService.beginPerformanceFixture(root:root))
+        defer {FileShelfService.endPerformanceFixture(service)}
+        let shelf=try XCTUnwrap(FileShelfController.beginPerformanceFixture())
+        defer {FileShelfController.endPerformanceFixture(shelf)}
+        XCTAssertEqual(service.add(urls:urls),urls.count)
+        shelf.show()
+
+        func waitFor(_ predicate: () -> Bool, timeout: Double = 1.5) -> Bool {
+            let deadline=Date().addingTimeInterval(timeout)
+            while !predicate() && Date()<deadline {
+                RunLoop.main.run(until:Date().addingTimeInterval(0.01))
+            }
+            return predicate()
+        }
+        // A cold burst of widely separated viewports, with the main actor
+        // yielding between changes so obsolete work can actually enqueue.
+        let sweepStart=CACurrentMediaTime()
+        var maxJobs=0
+        for row in [0,30,6,29,9,35,1,21,12,31,3,24] {
+            shelf.performanceScroll(to:row)
+            RunLoop.main.run(until:Date().addingTimeInterval(0.006))
+            maxJobs=max(maxJobs,shelf.performancePendingThumbnailJobs)
+            // Exactly current visible demand plus at most two ImageIO calls
+            // already running; never accumulate an entire swept list.
+            XCTAssertLessThanOrEqual(shelf.performancePendingThumbnailJobs,
+                                     shelf.performanceDemandedThumbnails + 2)
+        }
+        let chosen=24
+        XCTAssertTrue(waitFor({ shelf.performanceVisibleImageRows>0 &&
+                                shelf.performanceVisibleThumbnailCount==shelf.performanceVisibleImageRows &&
+                                shelf.performanceThumbnailAspect(at:chosen) != nil }))
+        let initialAspect=try XCTUnwrap(shelf.performanceThumbnailAspect(at:chosen))
+        XCTAssertEqual(initialAspect,1.6,accuracy:0.1)
+        let initialID=service.items[chosen].id
+        let target=service.items[chosen].url
+        shelf.performanceSelection(IndexSet(integer:chosen))
+        XCTAssertEqual(shelf.performanceSelectedIDs,[initialID])
+        print(String(format:"SHELF_VIEWPORT_RECOVERY sweep+latest viewport ready %.2fms peak tracked jobs %d",
+                     (CACurrentMediaTime()-sweepStart)*1000,maxJobs))
+
+        // Replace only a disposable synthetic file at the same path. The
+        // production add endpoint refreshes metadata without duplicating it.
+        let oldIdentity=try XCTUnwrap(service.items[chosen].cachedPreviewIdentity)
+        try replacement.write(to:target,options:.atomic)
+        XCTAssertEqual(service.add(urls:[target]),0)
+        let changedRow=try XCTUnwrap(service.items.firstIndex(where:{$0.id==initialID}))
+        XCTAssertNotEqual(service.items[changedRow].cachedPreviewIdentity,oldIdentity)
+        XCTAssertTrue(waitFor({ (shelf.performanceThumbnailAspect(at:changedRow) ?? 0)>2.8 }))
+        XCTAssertEqual(shelf.performanceSelectedIDs,[initialID])
+        XCTAssertEqual(service.count,urls.count)
+
+        // Dismiss with pending work and reopen: a cancelled request must not
+        // poison the cache or reappear in a recycled cell.
+        shelf.performanceScroll(to:0)
+        shelf.hide()
+        XCTAssertTrue(waitFor({ !shelf.isVisible && shelf.performancePendingThumbnailJobs==0 }))
+        shelf.show()
+        shelf.performanceScroll(to:changedRow)
+        XCTAssertTrue(waitFor({ (shelf.performanceThumbnailAspect(at:changedRow) ?? 0)>2.8 &&
+                                shelf.performanceVisibleThumbnailCount==shelf.performanceVisibleImageRows }))
+        XCTAssertEqual(service.count,urls.count)
+        for url in urls {
+            XCTAssertEqual(try Data(contentsOf:url),url==target ? replacement:original)
+        }
+    }
+
 }
 #endif

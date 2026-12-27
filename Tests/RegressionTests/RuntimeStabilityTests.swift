@@ -1,4 +1,5 @@
 import XCTest
+import Darwin
 @testable import FinderX
 
 final class RuntimeStabilityTests: XCTestCase {
@@ -27,6 +28,43 @@ final class RuntimeStabilityTests: XCTestCase {
         state.markWakeOrSessionActive(at: 200.0, graceSeconds: 6.0)
         XCTAssertTrue(state.shouldSuppress(at: 205.9))
         XCTAssertFalse(state.shouldSuppress(at: 206.0))
+    }
+
+    func testHotThreadTraceStartsOnlyOnHighCPUAndRateLimitsEpisodes() {
+        var gate = DebugHotThreadTraceGate()
+        XCTAssertEqual(gate.observe(cpuPercent: 17, at: 100), .none)
+        XCTAssertEqual(gate.observe(cpuPercent: 110, at: 103), .begin)
+        XCTAssertEqual(gate.observe(cpuPercent: 125, at: 106), .finish)
+        XCTAssertEqual(gate.observe(cpuPercent: 180, at: 109), .none)
+        XCTAssertEqual(gate.observe(cpuPercent: 100, at: 166), .begin)
+        XCTAssertEqual(gate.observe(cpuPercent: nil, at: 169), .none, "Discard discontinuous/sleeping interval")
+        XCTAssertEqual(gate.observe(cpuPercent: 110, at: 172), .none)
+    }
+
+    func testHotThreadCPUAttributionUsesDeltaAndStableID() {
+        let before = [
+            DebugHotThreadCounter(id: 1, name: "main", cpuNanoseconds: 2_000_000_000),
+            DebugHotThreadCounter(id: 2, name: "worker", cpuNanoseconds: 10_000),
+            DebugHotThreadCounter(id: 3, name: "reset", cpuNanoseconds: 100),
+            DebugHotThreadCounter(id: 5, name: "idle", cpuNanoseconds: 25_000)
+        ]
+        let after = [
+            DebugHotThreadCounter(id: 1, name: "main", cpuNanoseconds: 2_200_000_000),
+            DebugHotThreadCounter(id: 2, name: "worker", cpuNanoseconds: 1_500_010_000),
+            DebugHotThreadCounter(id: 3, name: "reset", cpuNanoseconds: 50),
+            DebugHotThreadCounter(id: 4, name: "new", cpuNanoseconds: 3_000_000_000),
+            DebugHotThreadCounter(id: 5, name: "idle", cpuNanoseconds: 25_001)
+        ]
+        let hottest = DebugHotThreadCounter.hottest(before: before, after: after, seconds: 2)
+        XCTAssertEqual(hottest.map(\.id), [2, 1])
+        XCTAssertEqual(hottest.map(\.oneCorePercent), [75, 10])
+        XCTAssertEqual(DebugHotThreadCounter.hottest(before: before, after: after, seconds: 2, limit: 1).map(\.id), [2])
+        XCTAssertTrue(DebugHotThreadCounter.hottest(before: before, after: after, seconds: 0).isEmpty)
+        // Actual own-process query: no suspension, external process, or OS
+        // hook; use the genuine current thread identifier rather than a PID.
+        var own: UInt64 = 0
+        pthread_threadid_np(nil, &own)
+        XCTAssertTrue(DebugHotThreadCounter.readOwnThreads().contains { $0.id == own })
     }
 
     func testHeavyScanCoordinatorSerializesConcurrentScansAndTracksActiveNames() {

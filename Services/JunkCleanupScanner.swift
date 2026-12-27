@@ -22,7 +22,7 @@ enum JunkCategory: String, CaseIterable, Hashable, Sendable {
         case .developerCaches: return L("开发者工具缓存", "Developer Caches")
         case .projectArtifacts: return L("项目构建产物", "Project Build Artifacts")
         case .aiToolCaches: return L("AI 工具缓存", "AI Tool Caches")
-        case .largeCaches: return L("大模型与模拟器缓存", "Large Models & Simulators")
+        case .largeCaches: return L("大体积数据与缓存", "Large Data & Caches")
         case .trashAndInstallers: return L("废纸篓与旧安装包", "Trash & Old Installers")
         }
     }
@@ -42,7 +42,7 @@ enum JunkCategory: String, CaseIterable, Hashable, Sendable {
         case .aiToolCaches:
             return L("Claude Code / Codex / Cursor / Gemini 等客户端缓存、旧 CLI 版本、日志与 Gemini 任务备份快照（严格保护记忆、技能与配置）", "Claude Code, Codex, Cursor & Gemini client caches, old CLI versions, logs, and Gemini task backup snapshots (memories, skills, and configs protected)")
         case .largeCaches:
-            return L("Hugging Face / Ollama / LM Studio / ModelScope / PyTorch 模型缓存与 iOS 模拟器（可展开按模型单独勾选）", "Hugging Face, Ollama, LM Studio, ModelScope, PyTorch models & iOS Simulators (expandable per model)")
+            return L("模型按项勾选；模拟器、虚拟机、SDK 与设备备份只展示占用或由所属工具管理", "Select individual models; simulators, VMs, SDKs and device backups are allocation-only or owner-managed")
         case .trashAndInstallers:
             return L("废纸篓内容与下载/桌面目录中超过设定天数的 DMG/PKG 安装包", "Trash contents and old DMG/PKG installers in Downloads & Desktop")
         }
@@ -106,20 +106,36 @@ enum JunkItemTagStyle: Equatable, Hashable, Sendable {
 
 enum JunkCLICleanupTool: String, Hashable, Sendable {
     case homebrewCleanup
+    case homebrewAutoremove
     case dockerBuilderPrune
     case dockerImagePrune
+    case podmanImagePrune
     case pnpmStorePrune
     case condaClean
     case micromambaClean
+    case uvCachePrune
+    case bunCacheRemove
+    case goBuildCacheClean
+    case corepackCacheClean
+    case simulatorDeleteUnavailable
+    case simulatorRuntimeInventory
 
     var displayName: String {
         switch self {
-        case .homebrewCleanup: return "Homebrew (cleanup & autoremove)"
+        case .homebrewCleanup: return "Homebrew (cleanup)"
+        case .homebrewAutoremove: return "Homebrew (autoremove)"
         case .dockerBuilderPrune: return "Docker Build Cache (prune >7d)"
         case .dockerImagePrune: return "Docker Unused Images (prune)"
+        case .podmanImagePrune: return "Podman Dangling Images (prune)"
         case .pnpmStorePrune: return "pnpm Store (prune)"
         case .condaClean: return "Conda (index/tarball/log clean)"
         case .micromambaClean: return "Micromamba (index/tarball clean)"
+        case .uvCachePrune: return "uv (cache prune)"
+        case .bunCacheRemove: return "Bun (pm cache rm)"
+        case .goBuildCacheClean: return "Go (clean -cache)"
+        case .corepackCacheClean: return "Corepack (cache clean)"
+        case .simulatorDeleteUnavailable: return L("Xcode 不可用模拟器设备", "Xcode unavailable simulator devices")
+        case .simulatorRuntimeInventory: return L("Xcode 模拟器与 Runtime 清单", "Xcode simulator & runtime inventory")
         }
     }
 }
@@ -176,6 +192,16 @@ struct JunkItem: Identifiable, Hashable, Sendable {
     let cleanupStrategy: JunkCleanupStrategy
     let fileIdentity: JunkFileIdentity?
     let runningGuardTokens: [String]
+    let cliPreview: JunkCLIPreview?
+    let isPreviewOnly: Bool
+    let previewSpecificBytes: Int64?
+    let isScopedCacheLeaf: Bool
+
+    var isCleanupSelectable: Bool {
+        if isPreviewOnly { return false }
+        if case .runCLICleanup = cleanupStrategy { return cliPreview?.canExecute == true }
+        return true
+    }
 
     init(
         id: String,
@@ -196,7 +222,11 @@ struct JunkItem: Identifiable, Hashable, Sendable {
         children: [JunkItem] = [],
         cleanupStrategy: JunkCleanupStrategy? = nil,
         fileIdentity: JunkFileIdentity? = nil,
-        runningGuardTokens: [String] = []
+        runningGuardTokens: [String] = [],
+        cliPreview: JunkCLIPreview? = nil,
+        isPreviewOnly: Bool = false,
+        previewSpecificBytes: Int64? = nil,
+        isScopedCacheLeaf: Bool = false
     ) {
         self.id = id
         self.category = category
@@ -217,6 +247,10 @@ struct JunkItem: Identifiable, Hashable, Sendable {
         self.cleanupStrategy = cleanupStrategy ?? (emptiesContentsDirectly ? .emptyDirectoryContents : .trashURL)
         self.fileIdentity = fileIdentity
         self.runningGuardTokens = runningGuardTokens
+        self.cliPreview = cliPreview
+        self.isPreviewOnly = isPreviewOnly
+        self.previewSpecificBytes = previewSpecificBytes
+        self.isScopedCacheLeaf = isScopedCacheLeaf
     }
 
     func hash(into hasher: inout Hasher) {
@@ -475,6 +509,9 @@ enum JunkCleanupScanner {
         "Homebrew",
         "pip",
         "pnpm",
+        "node",
+        "uv",
+        "bun",
         "Yarn",
         "go-build",
         "gopls",
@@ -538,6 +575,14 @@ enum JunkCleanupScanner {
         "/.codex/memories",
         "/.codex/auth",
         "/.codex/config",
+        "/.codex/packages/app-server-daemon",
+        "/Library/Caches/com.openai.codex/org.sparkle-project.Sparkle/Installation",
+        "/Library/Application Support/Codex/staging",
+        "/Library/Application Support/Codex/daemon-releases",
+        "/Library/Application Support/Codex/marketplace-staging",
+        "/Library/Application Support/Codex/Crashpad/pending",
+        "/Library/Caches/chrome-devtools-mcp",
+        "/Library/Caches/ms-playwright-mcp",
         "/.cursor/rules",
         "/.cursor/mcp",
         "/.cargo/bin",
@@ -571,6 +616,10 @@ enum JunkCleanupScanner {
         "/.gemini/memories",
         "/.gemini/antigravity",
         "/MobileSync/Backup",
+        "/Library/Developer/CoreSimulator/Devices",
+        "/Library/Developer/CoreSimulator/Volumes",
+        "/Library/Developer/CoreSimulator/Images",
+        "/Library/Developer/CoreSimulator/Profiles/Runtimes",
         "/Logs/FinderX"
     ]
 
@@ -697,6 +746,10 @@ enum JunkCleanupScanner {
         let cleanupStrategyOverride: JunkCleanupStrategy?
         /// Optional stable identifier override (used when multiple CLI tasks share a binary path).
         let idOverride: String?
+        var cliUnavailableReason: String? = nil
+        let occupancyOnly: Bool
+        let scopedCacheLeaf: Bool
+        let occupancyOldFileRule: JunkScopedCleanupRules.OldFileRule?
 
         init(
             category: JunkCategory,
@@ -713,7 +766,10 @@ enum JunkCleanupScanner {
             tagStyle: JunkItemTagStyle? = nil,
             olderThanDays: Int? = nil,
             cleanupStrategyOverride: JunkCleanupStrategy? = nil,
-            idOverride: String? = nil
+            idOverride: String? = nil,
+            occupancyOnly: Bool = false,
+            scopedCacheLeaf: Bool = false,
+            occupancyOldFileRule: JunkScopedCleanupRules.OldFileRule? = nil
         ) {
             self.category = category
             self.name = name
@@ -730,6 +786,9 @@ enum JunkCleanupScanner {
             self.olderThanDays = olderThanDays
             self.cleanupStrategyOverride = cleanupStrategyOverride
             self.idOverride = idOverride
+            self.occupancyOnly = occupancyOnly
+            self.scopedCacheLeaf = scopedCacheLeaf
+            self.occupancyOldFileRule = occupancyOldFileRule
         }
     }
 
@@ -790,7 +849,8 @@ enum JunkCleanupScanner {
                     }
                 }
                 // Also match active CLI build/download processes (e.g. xcodebuild, swift-frontend, huggingface-cli, cargo)
-                if !activeProcessCommands.isEmpty && !tok.contains(" ") && !tok.contains(".") && tok.count >= 4 {
+                if !activeProcessCommands.isEmpty && !tok.contains(" ") && !tok.contains(".")
+                    && (tok.count >= 4 || ["uv", "uvx", "go", "bun", "gh"].contains(tok)) {
                     for cmd in activeProcessCommands {
                         let firstArg = cmd.split(whereSeparator: { $0 == " " || $0 == "\t" }).first.map(String.init) ?? cmd
                         let exeName = (firstArg as NSString).lastPathComponent
@@ -957,7 +1017,7 @@ enum JunkCleanupScanner {
                         }
                     }
 
-                    guard !isProtectedPath(spec.path) else { return }
+                    guard spec.occupancyOnly || !isProtectedPath(spec.path) else { return }
                     let stdPath = URL(fileURLWithPath: spec.path).standardizedFileURL.path
                     guard !ignoredPaths.contains(stdPath) else { return }
 
@@ -982,15 +1042,46 @@ enum JunkCleanupScanner {
                     var parsedChildren: [JunkItem] = []
                     var resolvedDetail = spec.detail
                     var resolvedStrategy: JunkCleanupStrategy? = spec.cleanupStrategyOverride
+                    var cliPreview: JunkCLIPreview?
 
-                    if case .runCLICleanup = spec.cleanupStrategyOverride {
-                        if isDir {
-                            let measured = measureDirectory(path: stdPath, control: control)
-                            bytes = measured.bytes
-                            files = max(1, measured.files)
+                    var previewSpecificBytes: Int64?
+                    if spec.occupancyOnly {
+                        // Information only: measure allocated bytes with bounded local du.
+                        // Do not add occupancy to the cleanup/reclaim total.
+                        guard JunkScopedCleanupRules.physical(stdPath,
+                            inside: stdPath.hasPrefix(home + "/") ? home : nil, directory: isDir) else { return }
+                        if let rule = spec.occupancyOldFileRule {
+                            previewSpecificBytes = JunkScopedCleanupRules.allocatedOldFiles(stdPath, rule: rule, control: control)
                         } else {
-                            bytes = 0
-                            files = 1
+                            previewSpecificBytes = JunkScopedCleanupRules.allocatedBytes(stdPath, control: control)
+                        }
+                        if let occupied = previewSpecificBytes, occupied < spec.minimumBytes { return }
+                        files = 1
+                        bytes = 0
+                    } else if case .runCLICleanup(let tool) = spec.cleanupStrategyOverride {
+                        let preview = spec.cliUnavailableReason.map(JunkCLIPreview.unavailable)
+                            ?? JunkCLIPreviewService.inspect(tool, binary: stdPath, control: control)
+                        cliPreview = preview
+                        bytes = preview.estimatedBytes
+                        files = 1
+                        let note = preview.explanation.components(separatedBy: .newlines).first ?? preview.explanation
+                        resolvedDetail = preview.statusText + " · " + (preview.canExecute ? spec.detail : note)
+                        let rootID = spec.idOverride ?? stdPath
+                        // Keep native tree expansion bounded on very large
+                        // caches; the read-only preview sheet has the full list.
+                        parsedChildren = preview.entries.prefix(250).enumerated().map { i, entry in
+                            JunkItem(id: rootID + "::preview::" + String(i), category: spec.category,
+                                     name: entry.label, detail: L("只读预览 · 勾选上级操作执行", "Read-only preview · select the parent operation"),
+                                     url: URL(fileURLWithPath: stdPath), bytes: entry.bytes ?? 0, fileCount: 0,
+                                     safety: .review, defaultSelected: false, emptiesContentsDirectly: false,
+                                     modified: nil, tagText: L("预览", "Preview"), tagStyle: .info, isPreviewOnly: true, previewSpecificBytes: entry.bytes)
+                        }
+                        if preview.entries.count > 250 {
+                            parsedChildren.append(JunkItem(id: rootID + "::preview::more", category: spec.category,
+                                name: L("还有 \(preview.entries.count - 250) 项", "\(preview.entries.count - 250) more records"),
+                                detail: L("右键查看完整清理预览", "Right-click to view complete cleanup preview"),
+                                url: URL(fileURLWithPath: stdPath), bytes: 0, fileCount: 0, safety: .review,
+                                defaultSelected: false, emptiesContentsDirectly: false, modified: nil, isPreviewOnly: true))
                         }
                     } else if case .trashFileList(let urls) = spec.cleanupStrategyOverride {
                         let measured = measureFileList(urls: urls, control: control)
@@ -1021,12 +1112,13 @@ enum JunkCleanupScanner {
                         return
                     }
 
-                    guard !control.isCancelled, bytes >= spec.minimumBytes, files > 0 else { return }
+                    guard !control.isCancelled, (spec.occupancyOnly || bytes >= spec.minimumBytes), files > 0 else { return }
                     let modified = Date(timeIntervalSince1970: TimeInterval(st.st_mtimespec.tv_sec))
                     let isExpandableItem: Bool = {
+                        if spec.occupancyOnly || spec.scopedCacheLeaf { return false }
                         if case .trashFileList = resolvedStrategy { return false }
                         if case .trashOldFiles = resolvedStrategy { return false }
-                        if case .runCLICleanup = resolvedStrategy { return false }
+                        if case .runCLICleanup = resolvedStrategy { return !parsedChildren.isEmpty }
                         return isDir && (files > 0 || !parsedChildren.isEmpty)
                     }()
                     let item = JunkItem(
@@ -1048,7 +1140,11 @@ enum JunkCleanupScanner {
                         children: parsedChildren,
                         cleanupStrategy: resolvedStrategy,
                         fileIdentity: identity,
-                        runningGuardTokens: spec.runningGuardTokens
+                        runningGuardTokens: spec.runningGuardTokens,
+                        cliPreview: cliPreview,
+                        isPreviewOnly: spec.occupancyOnly,
+                        previewSpecificBytes: previewSpecificBytes,
+                        isScopedCacheLeaf: spec.scopedCacheLeaf
                     )
                     var snapshotToEmit: JunkScanReport?
                     lock.lock()
@@ -1087,8 +1183,10 @@ enum JunkCleanupScanner {
     nonisolated static func validateBeforeCleanup(
         item: JunkItem,
         runningApps: RunningAppSnapshot,
-        activeProcessCommands: [String]
+        activeProcessCommands: [String],
+        control: FileOperationCancellation = FileOperationCancellation()
     ) -> JunkPreCleanValidationResult {
+        guard item.isCleanupSelectable else { return .skipped(reason: L("此项目仅供预览或当前不可执行", "Preview-only or unavailable item")) }
         let stdPath = item.url.standardizedFileURL.path
 
         // 1. Hard-protected path boundary
@@ -1113,6 +1211,23 @@ enum JunkCleanupScanner {
         // CLI cleanup commands operate via the tool itself rather than trashing a single file path
         if case .runCLICleanup = item.cleanupStrategy {
             return .ok
+        }
+
+        if item.isScopedCacheLeaf {
+            let home = FileManager.default.homeDirectoryForCurrentUser.path
+            guard !activeProcessCommands.isEmpty,
+                  JunkScopedCleanupRules.cleanableCacheLeaf(stdPath, home: home), JunkScopedCleanupRules.ownerIsIdle(stdPath, control: control) else {
+                return .skipped(reason: L("缓存归属、物理路径或空闲状态无法确认，已跳过", "Cache ownership, physical path or idle state could not be confirmed"))
+            }
+            // Re-capture after the bounded descriptor query; an owner may
+            // have launched while lsof was scanning descendants.
+            let freshCommands = captureActiveProcessCommands()
+            guard !control.isCancelled, !freshCommands.isEmpty,
+                  RunningAppSnapshot.capture().matchingRunningAppDisplayName(forTokens: item.runningGuardTokens,
+                      activeProcessCommands: freshCommands) == nil,
+                  JunkScopedCleanupRules.cleanableCacheLeaf(stdPath, home: home) else {
+                return .skipped(reason: L("应用状态或缓存路径已变更，已跳过", "Owner state or cache path changed"))
+            }
         }
 
         // 4. POSIX lstat re-validation: must still exist, not have been swapped to a symlink, and match dev/ino/type
@@ -1259,6 +1374,7 @@ enum JunkCleanupScanner {
             "/usr/local/bin/\(name)",
             "/usr/bin/\(name)",
             "\(home)/.local/bin/\(name)",
+            "\(home)/.bun/bin/\(name)",
             "\(home)/miniconda3/bin/\(name)",
             "\(home)/anaconda3/bin/\(name)",
             "\(home)/miniforge3/bin/\(name)",
@@ -1269,131 +1385,29 @@ enum JunkCleanupScanner {
             "\(home)/.local/share/mise/shims/\(name)",
             "\(home)/Library/pnpm/\(name)"
         ]
-        for path in candidates where FileManager.default.isExecutableFile(atPath: path) {
-            return path
+        let available = candidates.filter { FileManager.default.isExecutableFile(atPath: $0) }
+        if name == "docker" {
+            return available.first(where: { !URL(fileURLWithPath: $0).resolvingSymlinksInPath().lastPathComponent.lowercased().contains("podman") }) ?? available.first
         }
-        return nil
+        return available.first
     }
 
     struct CLICleanupResult: Sendable {
         let success: Bool
         let summary: String
+        let reportedBytes: Int64?
+        let cancelled: Bool
     }
 
-    /// Executes a safe, non-interactive developer CLI cleanup command (Homebrew, Docker, pnpm, Conda, Micromamba) with timeout.
-    nonisolated static func runCLICleanupTool(_ tool: JunkCLICleanupTool) -> CLICleanupResult {
-        final class LockedData: @unchecked Sendable {
-            private let lock = NSLock()
-            private var data = Data()
-            func set(_ d: Data) { lock.lock(); data = d; lock.unlock() }
-            func get() -> Data { lock.lock(); defer { lock.unlock() }; return data }
+    /// Uses exactly the owner operation shown in the read-only preview, with
+    /// fresh identity, local scope and inventory verification before execution.
+    nonisolated static func runCLICleanupTool(_ tool: JunkCLICleanupTool, expected: JunkCLIPreview?,
+                                             binary: String, control: FileOperationCancellation) -> CLICleanupResult {
+        guard let expected, expected.canExecute else {
+            return .init(success: false, summary: L("没有有效清理预览，请重新扫描", "No valid cleanup preview; rescan"), reportedBytes: nil, cancelled: control.isCancelled)
         }
-
-        func runProc(executable: String, arguments: [String], extraEnv: [String: String] = [:], timeoutSec: Int = 60) -> (exitCode: Int32, output: String) {
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: executable)
-            proc.arguments = arguments
-            var env = ProcessInfo.processInfo.environment
-            let extraPath = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
-            env["PATH"] = extraPath + ":" + (env["PATH"] ?? "")
-            env["HOMEBREW_NO_AUTO_UPDATE"] = "1"
-            env["HOMEBREW_NO_ENV_HINTS"] = "1"
-            for (k, v) in extraEnv { env[k] = v }
-            proc.environment = env
-            let pipe = Pipe()
-            proc.standardOutput = pipe
-            proc.standardError = pipe
-            do {
-                try proc.run()
-                let group = DispatchGroup()
-                group.enter()
-                let box = LockedData()
-                DispatchQueue.global(qos: .utility).async {
-                    box.set(pipe.fileHandleForReading.readDataToEndOfFile())
-                    proc.waitUntilExit()
-                    group.leave()
-                }
-                if group.wait(timeout: .now() + .seconds(timeoutSec)) == .timedOut {
-                    proc.terminate()
-                    return (-1, L("命令执行超时", "Command timed out"))
-                }
-                let text = String(data: box.get(), encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                return (proc.terminationStatus, text)
-            } catch {
-                return (-1, error.localizedDescription)
-            }
-        }
-
-        func verifyLocalDockerContext(docker: String) -> (ok: Bool, contextName: String?, error: String?) {
-            let ep = runProc(executable: docker, arguments: ["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"], timeoutSec: 10)
-            guard ep.exitCode == 0 else {
-                return (false, nil, L("无法检查当前 Docker context（请确认 Docker 已启动）", "Failed to inspect Docker context"))
-            }
-            let host = ep.output.trimmingCharacters(in: .whitespacesAndNewlines)
-            let isLocal = host.isEmpty || host.hasPrefix("unix://") || host.hasPrefix("npipe://")
-            guard isLocal else {
-                return (false, nil, L("当前 Docker context 指向远端主机（\(host)），已出于安全跳过清理", "Skipped: current Docker context points to remote host (\(host))"))
-            }
-            let ctx = runProc(executable: docker, arguments: ["context", "show"], timeoutSec: 10)
-            let ctxName = (ctx.exitCode == 0 && !ctx.output.isEmpty) ? ctx.output.trimmingCharacters(in: .whitespacesAndNewlines) : nil
-            return (true, ctxName, nil)
-        }
-
-        switch tool {
-        case .homebrewCleanup:
-            guard let brew = resolveCLIBinary("brew") else {
-                return CLICleanupResult(success: false, summary: L("未找到 brew 可执行文件", "brew binary not found"))
-            }
-            let r1 = runProc(executable: brew, arguments: ["cleanup", "--prune=30"], timeoutSec: 120)
-            let r2 = runProc(executable: brew, arguments: ["autoremove"], timeoutSec: 60)
-            let ok = (r1.exitCode == 0 && r2.exitCode == 0)
-            let combined = [r1.output, r2.output].filter { !$0.isEmpty }.joined(separator: "\n")
-            return CLICleanupResult(success: ok, summary: combined.isEmpty ? (ok ? "OK" : L("Homebrew 清理失败", "Homebrew cleanup failed")) : combined)
-
-        case .dockerBuilderPrune:
-            guard let docker = resolveCLIBinary("docker") else {
-                return CLICleanupResult(success: false, summary: L("未找到 docker 可执行文件", "docker binary not found"))
-            }
-            let check = verifyLocalDockerContext(docker: docker)
-            guard check.ok else {
-                return CLICleanupResult(success: false, summary: check.error ?? L("Docker context 校验失败", "Docker context check failed"))
-            }
-            let builderEnv = check.contextName.map { ["BUILDX_BUILDER": $0] } ?? [:]
-            let r = runProc(executable: docker, arguments: ["builder", "prune", "--filter", "until=168h", "-f"], extraEnv: builderEnv, timeoutSec: 60)
-            return CLICleanupResult(success: r.exitCode == 0, summary: r.output.isEmpty ? (r.exitCode == 0 ? "OK" : L("Docker 构建缓存清理失败（请确认 Docker 已启动）", "Docker builder prune failed")) : r.output)
-
-        case .dockerImagePrune:
-            guard let docker = resolveCLIBinary("docker") else {
-                return CLICleanupResult(success: false, summary: L("未找到 docker 可执行文件", "docker binary not found"))
-            }
-            let check = verifyLocalDockerContext(docker: docker)
-            guard check.ok else {
-                return CLICleanupResult(success: false, summary: check.error ?? L("Docker context 校验失败", "Docker context check failed"))
-            }
-            let r = runProc(executable: docker, arguments: ["image", "prune", "-f"], timeoutSec: 60)
-            return CLICleanupResult(success: r.exitCode == 0, summary: r.output.isEmpty ? (r.exitCode == 0 ? "OK" : L("Docker 悬空镜像清理失败（请确认 Docker 已启动）", "Docker image prune failed")) : r.output)
-
-        case .pnpmStorePrune:
-            guard let pnpm = resolveCLIBinary("pnpm") else {
-                return CLICleanupResult(success: false, summary: L("未找到 pnpm 可执行文件", "pnpm binary not found"))
-            }
-            let r = runProc(executable: pnpm, arguments: ["store", "prune"], timeoutSec: 60)
-            return CLICleanupResult(success: r.exitCode == 0, summary: r.output.isEmpty ? (r.exitCode == 0 ? "OK" : L("pnpm store prune 执行失败", "pnpm store prune failed")) : r.output)
-
-        case .condaClean:
-            guard let conda = resolveCLIBinary("conda") else {
-                return CLICleanupResult(success: false, summary: L("未找到 conda 可执行文件", "conda binary not found"))
-            }
-            let r = runProc(executable: conda, arguments: ["clean", "--yes", "--index-cache", "--tarballs", "--logfiles"], timeoutSec: 60)
-            return CLICleanupResult(success: r.exitCode == 0, summary: r.output.isEmpty ? (r.exitCode == 0 ? "OK" : L("conda clean 执行失败", "conda clean failed")) : r.output)
-
-        case .micromambaClean:
-            guard let mm = resolveCLIBinary("micromamba") else {
-                return CLICleanupResult(success: false, summary: L("未找到 micromamba 可执行文件", "micromamba binary not found"))
-            }
-            let r = runProc(executable: mm, arguments: ["clean", "--yes", "--index-cache", "--tarballs"], timeoutSec: 60)
-            return CLICleanupResult(success: r.exitCode == 0, summary: r.output.isEmpty ? (r.exitCode == 0 ? "OK" : L("micromamba clean 执行失败", "micromamba clean failed")) : r.output)
-        }
+        let result = JunkCLIPreviewService.execute(tool, binary: binary, expected: expected, control: control)
+        return .init(success: result.success, summary: result.summary, reportedBytes: result.reportedBytes, cancelled: result.cancelled)
     }
 
     /// Returns true if any mounted filesystem is a network volume (`MNT_LOCAL` unset), used to guard `tmutil` from hanging on SMB/NFS.
@@ -1570,14 +1584,17 @@ enum JunkCleanupScanner {
         var skippedAppSet = Set<String>()
         let activeProcessCommands = cacheDirectory == nil ? captureActiveProcessCommands() : []
 
-        func appendSpec(_ spec: CandidateSpec) {
+        func appendSpec(_ candidate: CandidateSpec) {
+            var spec = candidate
             let std = URL(fileURLWithPath: spec.path).standardizedFileURL.path
             let dedupKey = (spec.idOverride ?? std).lowercased()
-            guard !ignoredPaths.contains(std), !isProtectedPath(std) else { return }
+            guard !ignoredPaths.contains(std), (spec.occupancyOnly || !isProtectedPath(std)) else { return }
             if !spec.runningGuardTokens.isEmpty,
                let runningName = runningApps.matchingRunningAppDisplayName(forTokens: spec.runningGuardTokens, activeProcessCommands: activeProcessCommands) {
                 skippedAppSet.insert(runningName)
-                return
+                if case .runCLICleanup = spec.cleanupStrategyOverride {
+                    spec.cliUnavailableReason = L("工具「\(runningName)」正在运行，暂不可清理；结束后重新扫描。", "\(runningName) is active; cleanup disabled. Rescan when it finishes.")
+                } else if !spec.occupancyOnly { return }
             }
             guard seenPaths.insert(dedupKey).inserted else { return }
             specs.append(spec)
@@ -1612,6 +1629,31 @@ enum JunkCleanupScanner {
         if let cacheDirectory {
             appendGenericCaches(in: cacheDirectory.path)
             return (specs, skippedAppSet.sorted())
+        }
+
+        // Exact messaging / web cache leaves. An active owner can be counted
+        // safely as occupancy, but never as a selectable cleanup item.
+        let leafCandidates = JunkScopedCleanupRules.cacheLeaves(home: home, control: control)
+        for leaf in leafCandidates {
+            let ownerActive = runningApps.matchingRunningAppDisplayName(forTokens: leaf.owners,
+                activeProcessCommands: activeProcessCommands)
+            let occupancyOnly = leaf.occupancyOnly || ownerActive != nil || activeProcessCommands.isEmpty
+            if let ownerActive { skippedAppSet.insert(ownerActive) }
+            appendSpec(CandidateSpec(category: leaf.category, name: leaf.name,
+                detail: occupancyOnly && !leaf.occupancyOnly
+                    ? L("应用运行中或空闲状态未知；关闭后重新扫描，当前只展示占用", "Owner running or idle state unknown; rescan after quitting. Allocation only")
+                    : leaf.detail,
+                path: leaf.path, safety: .review, defaultSelected: false, emptiesContentsDirectly: false,
+                minimumBytes: leaf.minimumBytes, runningGuardTokens: leaf.owners,
+                tagText: occupancyOnly ? L("仅占用", "Allocation") : L("缓存叶目录", "Cache leaf"),
+                tagStyle: .info, occupancyOnly: occupancyOnly, scopedCacheLeaf: !occupancyOnly))
+        }
+        for item in JunkScopedCleanupRules.reviewRoots(home: home, control: control) {
+            appendSpec(CandidateSpec(category: item.category, name: item.name, detail: item.detail,
+                path: item.path, safety: .review, defaultSelected: false, emptiesContentsDirectly: false,
+                minimumBytes: item.minimumBytes, runningGuardTokens: [],
+                tagText: L("仅占用", "Allocation"), tagStyle: .info, occupancyOnly: true,
+                occupancyOldFileRule: item.oldFiles))
         }
 
         // 1. Browser Caches (cache subdirectories ONLY — never profiles/bookmarks/passwords; skip running browsers)
@@ -1844,7 +1886,7 @@ enum JunkCleanupScanner {
             ("SwiftPM CLI Cache", L("SwiftPM ~/.cache 缓存", "SwiftPM ~/.cache directory"), ".cache/swift-package-manager", .safe, true, ["swift-build", "swift-package"]),
 
             // Homebrew
-            ("Homebrew Cache", L("Homebrew 下载安装包缓存（清理后重装需重新下载）", "Homebrew downloaded bottle cache"), "Library/Caches/Homebrew", .safe, false, ["brew"]),
+            ("Homebrew Downloads", L("Homebrew 已下载的安装包（清理后重装需重新下载；旧版本由 brew cleanup 管理）", "Downloaded Homebrew bottles; old versions are handled by brew cleanup"), "Library/Caches/Homebrew/downloads", .safe, false, ["brew"]),
 
             // Node / Frontend (pnpm/dlx is protected and handled separately below)
             ("npm Cache", L("npm 包下载缓存（清理后离线安装需重新拉取）", "npm package download cache"), ".npm/_cacache", .safe, false, []),
@@ -1852,10 +1894,7 @@ enum JunkCleanupScanner {
             ("npm Logs", L("npm 调试日志", "npm debug logs"), ".npm/_logs", .safe, true, []),
             ("tnpm Cache", L("tnpm 包下载缓存", "tnpm package cache"), ".tnpm/_cacache", .safe, true, []),
             ("tnpm Logs", L("tnpm 调试日志", "tnpm debug logs"), ".tnpm/_logs", .safe, true, []),
-            ("Corepack Cache", L("Node Corepack 缓存", "Node Corepack cache"), "Library/Caches/node/corepack", .safe, true, []),
-            ("Corepack ~/.cache", L("Node Corepack ~/.cache 缓存", "Node Corepack ~/.cache"), ".cache/node/corepack", .safe, true, []),
             ("Yarn Cache", L("Yarn 包缓存", "Yarn package cache"), "Library/Caches/Yarn", .safe, true, []),
-            ("Bun Cache", L("Bun 安装包缓存", "Bun package install cache"), ".bun/install/cache", .safe, true, []),
             ("TypeScript Cache", L("TypeScript 编译器缓存", "TypeScript compiler cache"), "Library/Caches/typescript", .safe, true, []),
             ("TypeScript ~/.cache", L("TypeScript ~/.cache 缓存", "TypeScript ~/.cache"), ".cache/typescript", .safe, true, []),
             ("Electron Cache", L("Electron 二进制下载缓存", "Electron download cache"), ".cache/electron", .safe, true, []),
@@ -1871,7 +1910,6 @@ enum JunkCleanupScanner {
 
             // Python (never touch pypoetry/virtualenvs!)
             ("pip Cache", L("Python pip 下载缓存（清理后安装需重新下载）", "Python pip wheel cache"), "Library/Caches/pip", .safe, false, []),
-            ("uv Cache", L("Python uv 包缓存（清理后建环境需重新拉取）", "Python uv package cache"), ".cache/uv", .safe, false, []),
             ("pyenv Cache", L("pyenv Python 安装包缓存", "pyenv download cache"), ".pyenv/cache", .safe, true, []),
             ("Poetry Cache", L("Poetry 包下载缓存（不触碰虚拟环境）", "Poetry cache (virtualenvs protected)"), ".cache/poetry", .safe, true, []),
             ("Poetry Artifacts", L("Poetry 制品缓存（不触碰虚拟环境）", "Poetry artifacts cache"), "Library/Caches/pypoetry/artifacts", .safe, true, []),
@@ -1889,7 +1927,6 @@ enum JunkCleanupScanner {
             ("Rustup Downloads", L("Rustup 工具链安装包下载缓存", "Rustup download cache"), ".rustup/downloads", .safe, true, ["rustup", "cargo"]),
 
             // Go
-            ("Go Build Cache", L("Go 编译构建缓存（清理后首次编译变慢）", "Go build cache"), "Library/Caches/go-build", .safe, false, []),
             ("gopls Cache", L("Go 语言服务器索引缓存", "gopls language server cache"), "Library/Caches/gopls", .safe, true, []),
 
             // Ruby / PHP / .NET / Dart / C++ / Zig / Bazel / Mise
@@ -2039,13 +2076,14 @@ enum JunkCleanupScanner {
                     appendSpec(CandidateSpec(
                         category: .developerCaches,
                         name: "JetBrains \(ideName) \(L("旧版本", "Old Version")) \(verName)",
-                        detail: L("JetBrains Toolbox 保留的旧版 IDE（已保留最新版）", "Old JetBrains Toolbox IDE version (latest kept)"),
+                        detail: L("JetBrains Toolbox 保留的其他版本；需用 Toolbox 管理，不能直接清理", "Other JetBrains Toolbox version; manage with Toolbox, not direct cleanup"),
                         path: oldVerPath,
                         safety: .review,
                         defaultSelected: false,
                         emptiesContentsDirectly: false,
                         minimumBytes: 50 * 1024 * 1024,
-                        runningGuardTokens: ["com.jetbrains.toolbox", ideName.lowercased()]
+                        runningGuardTokens: ["com.jetbrains.toolbox", ideName.lowercased()],
+                        tagText: L("仅占用", "Allocation"), tagStyle: .info, occupancyOnly: true
                     ))
                 }
             }
@@ -2073,8 +2111,8 @@ enum JunkCleanupScanner {
         if let brewBin = resolveCLIBinary("brew") {
             appendSpec(CandidateSpec(
                 category: .developerCaches,
-                name: L("Homebrew 深度清理 (brew cleanup & autoremove)", "Homebrew Deep Clean (brew cleanup & autoremove)"),
-                detail: L("通过 brew CLI 清理 30 天以上旧版本公式与孤立依赖", "Runs brew cleanup --prune=30 & brew autoremove"),
+                name: L("Homebrew 旧版本与缓存 (cleanup)", "Homebrew Old Versions & Cache (cleanup)"),
+                detail: L("预览并清理 30 天以上旧版本及缓存", "Preview and clean old versions and cache older than 30 days"),
                 path: brewBin,
                 safety: .review,
                 defaultSelected: false,
@@ -2086,12 +2124,22 @@ enum JunkCleanupScanner {
                 cleanupStrategyOverride: .runCLICleanup(tool: .homebrewCleanup),
                 idOverride: "cli::homebrew-cleanup"
             ))
+            appendSpec(CandidateSpec(
+                category: .developerCaches,
+                name: L("Homebrew 孤立依赖 (autoremove)", "Homebrew Unneeded Dependencies (autoremove)"),
+                detail: L("仅卸载 Homebrew 官方预览确认的无依赖引用公式", "Only uninstall unneeded formulae reported by Homebrew dry-run"),
+                path: brewBin, safety: .review, defaultSelected: false, emptiesContentsDirectly: false,
+                minimumBytes: 0, runningGuardTokens: ["brew"], tagText: "CLI", tagStyle: .info,
+                cleanupStrategyOverride: .runCLICleanup(tool: .homebrewAutoremove),
+                idOverride: "cli::homebrew-autoremove"
+            ))
         }
         if let dockerBin = resolveCLIBinary("docker") {
+            let podmanAlias = URL(fileURLWithPath: dockerBin).resolvingSymlinksInPath().lastPathComponent.lowercased().contains("podman")
             appendSpec(CandidateSpec(
                 category: .developerCaches,
                 name: L("Docker 构建缓存清理 (>7 天)", "Docker Build Cache Prune (>7d)"),
-                detail: L("运行 docker builder prune --filter until=168h（仅限本地 Docker context）", "Runs docker builder prune --filter until=168h (local context only)"),
+                detail: L("本地 context 专属 builder，预览超过 7 天的可回收记录", "Context-owned local builder; preview reclaimable records older than 7 days"),
                 path: dockerBin,
                 safety: .review,
                 defaultSelected: false,
@@ -2105,8 +2153,8 @@ enum JunkCleanupScanner {
             ))
             appendSpec(CandidateSpec(
                 category: .developerCaches,
-                name: L("Docker 悬空镜像清理 (image prune)", "Docker Dangling Images Prune"),
-                detail: L("运行 docker image prune -f 清理无标签悬空镜像（仅限本地 Docker context）", "Runs docker image prune -f for dangling images (local context only)"),
+                name: podmanAlias ? L("Podman 悬空镜像清理 (image prune)", "Podman Dangling Images Prune") : L("Docker 悬空镜像清理 (image prune)", "Docker Dangling Images Prune"),
+                detail: podmanAlias ? L("仅清理已验证本机 Podman 虚拟机内无引用的悬空镜像", "Only unused dangling images in the verified local Podman machine") : L("运行 Docker 原生命令清理无标签悬空镜像（仅限本地 context）", "Owner prune for untagged dangling images (local context only)"),
                 path: dockerBin,
                 safety: .review,
                 defaultSelected: false,
@@ -2115,8 +2163,8 @@ enum JunkCleanupScanner {
                 runningGuardTokens: [],
                 tagText: "CLI",
                 tagStyle: .info,
-                cleanupStrategyOverride: .runCLICleanup(tool: .dockerImagePrune),
-                idOverride: "cli::docker-image-prune"
+                cleanupStrategyOverride: .runCLICleanup(tool: podmanAlias ? .podmanImagePrune : .dockerImagePrune),
+                idOverride: podmanAlias ? "cli::podman-image-prune" : "cli::docker-image-prune"
             ))
         }
         if let condaBin = resolveCLIBinary("conda") {
@@ -2132,7 +2180,8 @@ enum JunkCleanupScanner {
                 runningGuardTokens: ["conda"],
                 tagText: "CLI",
                 tagStyle: .info,
-                cleanupStrategyOverride: .runCLICleanup(tool: .condaClean)
+                cleanupStrategyOverride: .runCLICleanup(tool: .condaClean),
+                idOverride: "cli::conda-clean"
             ))
         }
         if let mmBin = resolveCLIBinary("micromamba") {
@@ -2148,7 +2197,8 @@ enum JunkCleanupScanner {
                 runningGuardTokens: ["micromamba", "mamba"],
                 tagText: "CLI",
                 tagStyle: .info,
-                cleanupStrategyOverride: .runCLICleanup(tool: .micromambaClean)
+                cleanupStrategyOverride: .runCLICleanup(tool: .micromambaClean),
+                idOverride: "cli::micromamba-clean"
             ))
         }
         if let pnpmBin = resolveCLIBinary("pnpm") {
@@ -2164,8 +2214,56 @@ enum JunkCleanupScanner {
                 runningGuardTokens: ["pnpm"],
                 tagText: "CLI",
                 tagStyle: .info,
-                cleanupStrategyOverride: .runCLICleanup(tool: .pnpmStorePrune)
+                cleanupStrategyOverride: .runCLICleanup(tool: .pnpmStorePrune),
+                idOverride: "cli::pnpm-store-prune"
             ))
+        }
+
+        let ownerCacheTools: [(String, JunkCLICleanupTool)] = [
+            ("uv", .uvCachePrune), ("bun", .bunCacheRemove), ("go", .goBuildCacheClean),
+            ("corepack", .corepackCacheClean)
+        ]
+        for (name, tool) in ownerCacheTools {
+            guard let binary = resolveCLIBinary(name) else {
+                let paths: [String]
+                switch tool {
+                case .uvCachePrune: paths = [".cache/uv", "Library/Caches/uv"]
+                case .bunCacheRemove: paths = [".bun/install/cache", ".cache/bun", "Library/Caches/bun"]
+                case .goBuildCacheClean: paths = ["Library/Caches/go-build", ".cache/go-build"]
+                case .corepackCacheClean: paths = [".cache/node/corepack", "Library/Caches/node/corepack"]
+                default: paths = []
+                }
+                for rel in paths {
+                    let path = home + "/" + rel
+                    guard JunkScopedCleanupRules.physical(path, inside: home) else { continue }
+                    appendSpec(CandidateSpec(category: .developerCaches, name: name + " · " + L("遗留缓存", "Retained cache"),
+                        detail: L("未找到所属工具，只展示现有标准缓存路径占用，不能直接删除", "Owner executable not found; standard-cache allocation only, never delete directly"),
+                        path: path, safety: .review, defaultSelected: false, emptiesContentsDirectly: false,
+                        minimumBytes: 128 * 1024, runningGuardTokens: [], tagText: L("仅占用", "Allocation"),
+                        tagStyle: .info, occupancyOnly: true))
+                }
+                continue
+            }
+            appendSpec(CandidateSpec(category: .developerCaches, name: tool.displayName,
+                detail: L("由工具本身识别本地缓存根并执行；仅展示占用上限", "Owner tool resolves its own local cache root; allocation upper bound only"),
+                path: binary, safety: .review, defaultSelected: false, emptiesContentsDirectly: false,
+                minimumBytes: 0, runningGuardTokens: [name] + (tool == .uvCachePrune ? ["uvx"] : []),
+                tagText: "CLI", tagStyle: .info, cleanupStrategyOverride: .runCLICleanup(tool: tool),
+                idOverride: "cli::" + tool.rawValue))
+        }
+
+        // Owner tool only for explicitly unavailable devices. Keep installed
+        // simulator data and runtime image folders as read-only inventory.
+        if FileManager.default.isExecutableFile(atPath: "/usr/bin/xcrun"),
+           FileManager.default.fileExists(atPath: home + "/Library/Developer/CoreSimulator/Devices") {
+            for tool in [JunkCLICleanupTool.simulatorDeleteUnavailable, .simulatorRuntimeInventory] {
+                appendSpec(CandidateSpec(category: .largeCaches, name: tool.displayName,
+                    detail: L("Xcode 原生清单与可用状态；只允许不可用设备清理", "Xcode owner inventory and availability; only unavailable devices may be removed"),
+                    path: "/usr/bin/xcrun", safety: .review, defaultSelected: false, emptiesContentsDirectly: false,
+                    minimumBytes: 0, runningGuardTokens: ["xcode", "xcodebuild", "simulator", "swift-frontend"],
+                    tagText: "CLI", tagStyle: .info, cleanupStrategyOverride: .runCLICleanup(tool: tool),
+                    idOverride: "cli::" + tool.rawValue))
+            }
         }
 
         // 3. Project Build Artifacts (Mole Purge — integrated as a unified review-only category)
@@ -2193,18 +2291,12 @@ enum JunkCleanupScanner {
             ("Windsurf Code Cache", L("Windsurf 代码缓存", "Windsurf code cache"), "Library/Application Support/Windsurf/Code Cache", ["windsurf"]),
             ("ChatGPT Cache", L("ChatGPT 客户端缓存", "ChatGPT desktop cache"), "Library/Caches/com.openai.chat", ["com.openai.chat", "chatgpt"]),
             ("Claude Desktop Cache", L("Claude 客户端缓存", "Claude desktop cache"), "Library/Caches/com.anthropic.claudefordesktop", ["com.anthropic.claudefordesktop", "claude"]),
-            ("Codex Desktop Staging", L("Codex 桌面端更新暂存", "Codex Desktop staging"), "Library/Application Support/Codex/staging", ["codex"]),
-            ("Codex Daemon Releases", L("Codex 后台服务旧版本缓存", "Codex daemon releases"), "Library/Application Support/Codex/daemon-releases", ["codex"]),
-            ("Codex Crashpad Pending", L("Codex 崩溃转储缓存", "Codex crashpad pending"), "Library/Application Support/Codex/Crashpad/pending", ["codex"]),
-            ("Codex Marketplace Staging", L("Codex 插件市场暂存", "Codex marketplace staging"), "Library/Application Support/Codex/marketplace-staging", ["codex"]),
             ("Antigravity Cache", L("Antigravity 桌面缓存", "Antigravity cache"), "Library/Application Support/Antigravity/Cache", ["antigravity"]),
             ("Antigravity Code Cache", L("Antigravity 代码缓存", "Antigravity code cache"), "Library/Application Support/Antigravity/Code Cache", ["antigravity"]),
             ("Antigravity CachedData", L("Antigravity 字节码缓存", "Antigravity cached data"), "Library/Application Support/Antigravity/CachedData", ["antigravity"]),
             ("Antigravity GPUCache", L("Antigravity GPU 缓存", "Antigravity GPU cache"), "Library/Application Support/Antigravity/GPUCache", ["antigravity"]),
             ("t3code Cache", L("t3code 桌面端缓存", "t3code cache"), "Library/Application Support/t3code/Cache", ["t3code"]),
             ("t3code Code Cache", L("t3code 代码缓存", "t3code code cache"), "Library/Application Support/t3code/Code Cache", ["t3code"]),
-            ("Chrome DevTools MCP Cache", L("Chrome DevTools MCP 缓存", "Chrome DevTools MCP cache"), "Library/Caches/chrome-devtools-mcp", ["chrome-devtools-mcp"]),
-            ("Playwright MCP Cache", L("Playwright MCP 缓存", "Playwright MCP cache"), "Library/Caches/ms-playwright-mcp", ["playwright-mcp"])
         ]
         for ai in aiTargets {
             appendSpec(CandidateSpec(
@@ -2243,18 +2335,19 @@ enum JunkCleanupScanner {
             ("GitHub Copilot CLI", "\(home)/.copilot/pkg/universal", "\(home)/.local/bin/copilot", ["copilot"])
         ]
         for cli in versionedAICLIs {
-            for oldVerPath in findStaleVersionedReleases(versionsDir: cli.versionsDir, activeSymlink: cli.activeSymlink) {
+            for oldVerPath in JunkScopedCleanupRules.verifiedRetiredVersions(root: cli.versionsDir, activeLink: cli.activeSymlink, home: home) {
                 let verName = (oldVerPath as NSString).lastPathComponent
                 appendSpec(CandidateSpec(
                     category: .aiToolCaches,
                     name: "\(cli.label) \(L("旧版本", "Old Version")) \(verName)",
-                    detail: L("AI CLI 升级后保留的旧版本二进制（已保留当前生效与最新版）", "Old AI CLI release (active & latest kept)"),
+                    detail: L("已识别非当前与非最新版本，仍需由原安装器管理；仅展示占用", "Verified non-current, non-latest release; manage with its installer; allocation only"),
                     path: oldVerPath,
-                    safety: .safe,
-                    defaultSelected: true,
+                    safety: .review,
+                    defaultSelected: false,
                     emptiesContentsDirectly: false,
                     minimumBytes: 1 * 1024 * 1024,
-                    runningGuardTokens: cli.guards
+                    runningGuardTokens: cli.guards,
+                    tagText: L("仅占用", "Allocation"), tagStyle: .info, occupancyOnly: true
                 ))
             }
         }
@@ -2305,13 +2398,14 @@ enum JunkCleanupScanner {
             appendSpec(CandidateSpec(
                 category: .aiToolCaches,
                 name: childName,
-                detail: L("自动化浏览器残留临时配置目录（超过 2 小时）", "Stale automation browser temp profile (>2h)"),
+                detail: L("临时浏览器配置可能仍保存会话，仅展示占用", "Temporary browser profile may retain sessions; allocation only"),
                 path: fullPath,
-                safety: .safe,
-                defaultSelected: true,
+                safety: .review,
+                defaultSelected: false,
                 emptiesContentsDirectly: false,
                 minimumBytes: 128 * 1024,
-                runningGuardTokens: []
+                runningGuardTokens: [],
+                tagText: L("仅占用", "Allocation"), tagStyle: .info, occupancyOnly: true
             ))
         }
 
@@ -2326,7 +2420,7 @@ enum JunkCleanupScanner {
             ("PyTorch Cache", L("本地 PyTorch / TorchHub 权重缓存", "Local PyTorch / TorchHub checkpoints"), ".cache/torch", [], .pytorch, 10 * 1024 * 1024),
             ("Whisper Models", L("本地 Whisper 语音模型缓存", "Local Whisper speech model cache"), ".cache/whisper", [], .none, 10 * 1024 * 1024),
             ("MLX Cache", L("本地 Apple MLX 模型缓存", "Local Apple MLX model cache"), ".cache/mlx", [], .none, 10 * 1024 * 1024),
-            ("iOS Simulator Devices", L("Xcode iOS 模拟器设备数据（展开可按机型与系统版本勾选）", "Xcode iOS Simulator devices (expand per device)"), "Library/Developer/CoreSimulator/Devices", ["com.apple.iphonesimulator", "simulator"], .iosSimulator, 50 * 1024 * 1024),
+
             ("iPhone Software Updates", L("历史下载的 iOS 固件包（.ipsw，升级完成后可清理）", "Cached iOS IPSW firmware updates"), "Library/iTunes/iPhone Software Updates", [], .none, 50 * 1024 * 1024),
             ("iPad Software Updates", L("历史下载的 iPadOS 固件包（.ipsw，升级完成后可清理）", "Cached iPadOS IPSW firmware updates"), "Library/iTunes/iPad Software Updates", [], .none, 50 * 1024 * 1024),
             ("iPod Software Updates", L("历史下载的 iPod 固件包（.ipsw）", "Cached iPod IPSW firmware updates"), "Library/iTunes/iPod Software Updates", [], .none, 20 * 1024 * 1024),
@@ -4594,7 +4688,8 @@ enum JunkCleanupScanner {
 
     /// Returns stale versioned CLI release paths in `versionsDir`, always keeping the active symlink target and the newest 1 version.
     private static func findStaleVersionedReleases(versionsDir: String, activeSymlink: String?) -> [String] {
-        let entries = listImmediateChildEntries(at: versionsDir)
+        let entries = listImmediateChildEntries(at: versionsDir).filter { $0.isDirectory && !$0.isSymlink
+            && $0.name.range(of: #"^[0-9]+(?:\.[0-9]+)+$"#, options: .regularExpression) != nil }
         guard entries.count >= 2 else { return [] }
 
         var activeResolved: String?
@@ -4603,7 +4698,7 @@ enum JunkCleanupScanner {
             activeResolved = url.lowercased()
         }
 
-        let sortedByNewest = entries.sorted { $0.mtimeSec > $1.mtimeSec }
+        let sortedByNewest = entries.sorted { $0.name.compare($1.name, options: .numeric) == .orderedDescending }
         let newestName = sortedByNewest.first?.name
 
         var stale: [String] = []

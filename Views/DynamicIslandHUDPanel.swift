@@ -1,193 +1,174 @@
 import AppKit
 import QuartzCore
 
-// MARK: - Crystal-Clear Native Liquid Glass Capsule Surface (macOS 26 Tahoe Clear Style)
+// MARK: - Readable Native Liquid Glass HUD Surface
+
+/// The HUD can be over any application, not just Finder X content. Keep a
+/// neutral foreground on the exact shared Dock glass; foreground contrast
+/// is resolved on the glyphs, never by painting over the optical surface.
+struct DynamicIslandHUDPalette {
+    let dark: Bool
+    let solid: Bool
+
+    private var surface: LiquidGlassTokens.DockActivitySurface {
+        .init(dark: dark, solid: solid)
+    }
+    // Foreground ink shares the same neutral color language as Dock.
+    // The panel background itself is the common native glass, not a
+    // separately painted pearl/slate scrim.
+    var ink: NSColor { surface.primary }
+
+    var contrastEdge: NSColor { dark ? .black : .white }
+    var meterTrack: NSColor { ink.withAlphaComponent(solid ? 0.34 : 0.27) }
+    // Hardware HUDs are light-on-glass in both appearances, unlike
+    // text on the subordinate Dock activity inset. Keep the semantic ink
+    // only when the user explicitly requests the accessibility solid style.
+    var systemMeterInk: NSColor { solid ? ink : .white }
+    var systemMeterEdge: NSColor { solid ? contrastEdge : .black }
+    var meterEdgeOpacity: Float { solid ? 0.85 : 0.70 }
+
+    func meterSegment(fraction: Double, muted: Bool) -> NSColor {
+        let value = muted ? 0 : max(0, min(1, fraction))
+        let base: CGFloat = solid ? 0.34 : 0.27
+        return systemMeterInk.withAlphaComponent(base + (1 - base) * CGFloat(value))
+    }
+
+    func accent(_ color: NSColor) -> NSColor {
+        surface.readable(color, minimum: 3.5)
+    }
+
+    @MainActor
+    static func systemMeter(for view: NSView) -> Self {
+        Self(dark: view.isDarkAppearance,
+             solid: NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+                || NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast)
+    }
+
+    static func dynamicAccent(_ color: NSColor) -> NSColor {
+        NSColor(name: nil) { appearance in
+            let dark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            var value = color
+            // Resolve semantic system colors against the appearance of this
+            // capsule, rather than whichever app happens to be frontmost.
+            appearance.performAsCurrentDrawingAppearance {
+                value = Self(dark: dark, solid: false).accent(color)
+            }
+            return value
+        }
+    }
+}
 
 @MainActor
-private final class ClearLiquidGlassCapsuleView: NSView {
-    let contentContainer = NSView()
-
-    private var nativeGlassView: NSView?
-    private var fallbackVisualView: NSVisualEffectView?
-    private let hostedRoot = NSView()
-    private let fallbackRimLayer = CAShapeLayer()
-    private var cornerRadius: CGFloat = 22
-    private var lastAppliedAppearance: (reduceTransparency: Bool, isDark: Bool)?
-    private var lastRimSize: CGSize = .zero
-    private var lastRimRadius: CGFloat = -1
-    private var lastRimDark: Bool?
-
-    init(cornerRadius: CGFloat = 22) {
-        self.cornerRadius = cornerRadius
-        super.init(frame: .zero)
-        wantsLayer = true
-        layer?.masksToBounds = false
-
-        hostedRoot.wantsLayer = true
-        hostedRoot.autoresizingMask = [.width, .height]
-        hostedRoot.translatesAutoresizingMaskIntoConstraints = true
-
-        contentContainer.translatesAutoresizingMaskIntoConstraints = false
-        hostedRoot.addSubview(contentContainer)
-        NSLayoutConstraint.activate([
-            contentContainer.topAnchor.constraint(equalTo: hostedRoot.topAnchor),
-            contentContainer.bottomAnchor.constraint(equalTo: hostedRoot.bottomAnchor),
-            contentContainer.leadingAnchor.constraint(equalTo: hostedRoot.leadingAnchor),
-            contentContainer.trailingAnchor.constraint(equalTo: hostedRoot.trailingAnchor)
-        ])
-
-        installBackdrop()
-    }
-
-    required init?(coder: NSCoder) { nil }
-
-    var isUsingNativeClearGlass: Bool { nativeGlassView != nil }
-
-    func setCornerRadius(_ radius: CGFloat) {
-        let clamped = max(0, radius)
-        guard abs(cornerRadius - clamped) > 0.25 else { return }
-        cornerRadius = clamped
-        if let glass = nativeGlassView, glass.responds(to: NSSelectorFromString("setCornerRadius:")) {
-            glass.setValue(NSNumber(value: Double(cornerRadius)), forKey: "cornerRadius")
+private final class SystemMeterGlyphView: NSImageView {
+    func refreshMeterAppearance() {
+        let palette = DynamicIslandHUDPalette.systemMeter(for: self)
+        let tint = palette.systemMeterInk
+        if contentTintColor != tint { contentTintColor = tint }
+        if !wantsLayer { wantsLayer = true }
+        if let layer, layer.shadowColor != palette.systemMeterEdge.cgColor
+            || layer.shadowOpacity != palette.meterEdgeOpacity {
+            // A small neutral shadow supports the white glyph on bright
+            // wallpaper without adding a dark background or white outline.
+            layer.shadowColor = palette.systemMeterEdge.cgColor
+            layer.shadowOffset = .zero
+            layer.shadowRadius = 0.8
+            layer.shadowOpacity = palette.meterEdgeOpacity
+            layer.masksToBounds = false
         }
-        if let visual = fallbackVisualView {
-            visual.layer?.cornerRadius = cornerRadius
-            visual.layer?.cornerCurve = .continuous
-        }
-        updateFallbackRim()
-    }
-
-    func refreshAppearance(force: Bool = false) {
-        let reduceTransparency = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
-        let isDark = isDarkAppearance
-        if !force, let last = lastAppliedAppearance,
-           last.reduceTransparency == reduceTransparency,
-           last.isDark == isDark {
-            return
-        }
-        lastAppliedAppearance = (reduceTransparency, isDark)
-
-        if let glass = nativeGlassView {
-            if glass.responds(to: NSSelectorFromString("setStyle:")) {
-                glass.setValue(NSNumber(value: reduceTransparency ? 0 : 1), forKey: "style")
-            }
-            if glass.responds(to: NSSelectorFromString("setTintColor:")) {
-                if reduceTransparency {
-                    glass.setValue((isDark ? NSColor.windowBackgroundColor : NSColor.white).withAlphaComponent(0.92), forKey: "tintColor")
-                } else {
-                    // 纯净通透折射液态玻璃：不叠任何发灰/发蓝底色，呈现原生 macOS 26 透镜折射质感
-                    glass.setValue(nil, forKey: "tintColor")
-                }
-            }
-            if glass.responds(to: NSSelectorFromString("set_subduedState:")) {
-                glass.setValue(NSNumber(value: 0), forKey: "_subduedState")
-            }
-        } else if let visual = fallbackVisualView {
-            visual.material = .hudWindow
-            visual.blendingMode = .behindWindow
-            visual.state = .active
-            updateFallbackRim()
-        }
-    }
-
-    override func layout() {
-        super.layout()
-        if hostedRoot.superview === self, hostedRoot.frame != bounds {
-            hostedRoot.frame = bounds
-        }
-        updateFallbackRim()
     }
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
-        refreshAppearance(force: true)
+        refreshMeterAppearance()
     }
+}
 
-    override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        window?.keepActiveGlassAppearance()
-        refreshAppearance(force: true)
-    }
+@MainActor
+private final class ReadableLiquidGlassCapsuleView: NSView {
+    let contentContainer = NSView()
+    private let dockSurface: FloatingGlassPillView
 
-    private func installBackdrop() {
-        if let nativeGlass = GlassSurfaceView.makeNativeEffect(
-            cornerRadius: cornerRadius,
-            content: hostedRoot,
-            usesClearStyle: true
-        ) {
-            nativeGlass.translatesAutoresizingMaskIntoConstraints = false
-            addSubview(nativeGlass)
-            NSLayoutConstraint.activate([
-                nativeGlass.topAnchor.constraint(equalTo: topAnchor),
-                nativeGlass.bottomAnchor.constraint(equalTo: bottomAnchor),
-                nativeGlass.leadingAnchor.constraint(equalTo: leadingAnchor),
-                nativeGlass.trailingAnchor.constraint(equalTo: trailingAnchor)
-            ])
-            nativeGlassView = nativeGlass
-            refreshAppearance(force: true)
-            return
-        }
-
-        // macOS 13–15 优雅回退：高通透 HUD 毛玻璃 + 精致光学高光描边
-        let visual = GlassSurfaceView.makeFallbackVisualEffect(cornerRadius: cornerRadius)
-        visual.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(visual)
+    init(cornerRadius: CGFloat = 22) {
+        // Exactly the same wrapper and glass configuration as SpatialDockBarView.
+        // Do not tint, diffuse, or insert another backdrop over this surface.
+        dockSurface = FloatingGlassPillView(cornerRadius: cornerRadius, systemDockMaterial: true)
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.masksToBounds = false
+        dockSurface.glassView.usesPhysicalPixelOutline = true
+        dockSurface.layer?.allowsEdgeAntialiasing = true
+        dockSurface.glassView.layer?.allowsEdgeAntialiasing = true
+        dockSurface.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(dockSurface)
+        contentContainer.wantsLayer = true
+        contentContainer.layer?.masksToBounds = false
+        contentContainer.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(contentContainer, positioned: .above, relativeTo: dockSurface)
         NSLayoutConstraint.activate([
-            visual.topAnchor.constraint(equalTo: topAnchor),
-            visual.bottomAnchor.constraint(equalTo: bottomAnchor),
-            visual.leadingAnchor.constraint(equalTo: leadingAnchor),
-            visual.trailingAnchor.constraint(equalTo: trailingAnchor)
+            dockSurface.topAnchor.constraint(equalTo: topAnchor),
+            dockSurface.bottomAnchor.constraint(equalTo: bottomAnchor),
+            dockSurface.leadingAnchor.constraint(equalTo: leadingAnchor),
+            dockSurface.trailingAnchor.constraint(equalTo: trailingAnchor),
+            contentContainer.topAnchor.constraint(equalTo: topAnchor),
+            contentContainer.bottomAnchor.constraint(equalTo: bottomAnchor),
+            contentContainer.leadingAnchor.constraint(equalTo: leadingAnchor),
+            contentContainer.trailingAnchor.constraint(equalTo: trailingAnchor)
         ])
-        fallbackVisualView = visual
-
-        hostedRoot.frame = bounds
-        addSubview(hostedRoot)
-
-        fallbackRimLayer.fillColor = nil
-        fallbackRimLayer.lineWidth = 1.0
-        layer?.addSublayer(fallbackRimLayer)
-        refreshAppearance(force: true)
     }
 
-    private func updateFallbackRim() {
-        guard fallbackVisualView != nil else { return }
-        let rect = bounds.insetBy(dx: 0.5, dy: 0.5)
-        guard rect.width > 2, rect.height > 2 else {
-            fallbackRimLayer.path = nil
-            lastRimSize = .zero
-            return
-        }
-        let isDark = isDarkAppearance
-        if lastRimSize == bounds.size, abs(lastRimRadius - cornerRadius) <= 0.25, lastRimDark == isDark {
-            return
-        }
-        lastRimSize = bounds.size
-        lastRimRadius = cornerRadius
-        lastRimDark = isDark
+    required init?(coder: NSCoder) { nil }
 
-        let r = min(cornerRadius, min(rect.width, rect.height) * 0.5)
-        effectiveAppearance.performAsCurrentDrawingAppearance {
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            fallbackRimLayer.frame = bounds
-            fallbackRimLayer.path = CGPath(roundedRect: rect, cornerWidth: r, cornerHeight: r, transform: nil)
-            fallbackRimLayer.strokeColor = (isDark
-                ? NSColor.white.withAlphaComponent(0.24)
-                : NSColor.white.withAlphaComponent(0.68)).cgColor
-            CATransaction.commit()
+    #if DEBUG
+    var testNativeStyle: Int? { dockSurface.glassView.nativeGlassStyleForTesting }
+    var testUsesDockGlass: Bool { dockSurface.glassView.usesSystemDockMaterialForTesting
+        && dockSurface.glassView.resolvedMaterial == .liquidGlass && dockSurface.glassView.resolvedClarity == 1 }
+    var testForegroundSeparateFromNativeGlass: Bool { subviews.count == 2 && contentContainer.superview === self }
+    #endif
+
+    func setCornerRadius(_ radius: CGFloat) { dockSurface.setCornerRadius(radius) }
+    func refreshAppearance() {
+        dockSurface.glassView.applyCurrentSettings()
+        updateInkEdges(in: contentContainer)
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateInkEdges(in: contentContainer)
+    }
+
+    private func updateInkEdges(in view: NSView) {
+        guard !view.isHidden else { return }
+        if let meterGlyph = view as? SystemMeterGlyphView {
+            meterGlyph.refreshMeterAppearance()
+        } else if let meter = view as? SegmentedLiquidMeterView {
+            meter.refreshMeterAppearance()
+        } else if view is NSTextField || view is NSImageView {
+            if !view.wantsLayer { view.wantsLayer = true }
+            let edge = DynamicIslandHUDPalette(dark: isDarkAppearance, solid: false).contrastEdge.cgColor
+            if let layer = view.layer, layer.shadowColor != edge || layer.shadowOpacity != 0.85 {
+                // Do not invalidate existing foreground layers for every
+                // repeat hardware key event; only new glyphs or appearance changes.
+                layer.shadowColor = edge
+                layer.shadowOffset = .zero
+                layer.shadowRadius = 0.8
+                layer.shadowOpacity = 0.85
+                layer.masksToBounds = false
+            }
         }
+        for child in view.subviews { updateInkEdges(in: child) }
     }
 }
 
 // MARK: - 16-Segment Native macOS Liquid Glass Meter Bar
 
 @MainActor
-private final class SegmentedLiquidMeterView: NSView {
+final class SegmentedLiquidMeterView: NSView {
     private let segmentCount: Int
     private var segmentLayers: [CALayer] = []
     private var currentLevel: Double = -1
     private var currentIsMuted: Bool = false
     private var lastLayoutSize: CGSize = .zero
+    private var lastPalette: (dark: Bool, solid: Bool)?
 
     init(segmentCount: Int = 16) {
         self.segmentCount = max(4, segmentCount)
@@ -212,6 +193,12 @@ private final class SegmentedLiquidMeterView: NSView {
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
+        applyColors(animated: false)
+    }
+
+    func refreshMeterAppearance() {
+        let palette = DynamicIslandHUDPalette.systemMeter(for: self)
+        guard lastPalette?.dark != palette.dark || lastPalette?.solid != palette.solid else { return }
         applyColors(animated: false)
     }
 
@@ -253,28 +240,27 @@ private final class SegmentedLiquidMeterView: NSView {
             CATransaction.setDisableActions(true)
         }
 
+        let palette = DynamicIslandHUDPalette.systemMeter(for: self)
+        lastPalette = (palette.dark, palette.solid)
         for (i, seg) in segmentLayers.enumerated() {
-            let segIndex = Double(i)
-            let fillFraction = max(0.0, min(1.0, exactFilled - segIndex))
-            if fillFraction >= 0.85 {
-                seg.backgroundColor = NSColor.white.withAlphaComponent(0.96).cgColor
-                seg.shadowColor = NSColor.black.cgColor
-                seg.shadowOpacity = 0.22
-                seg.shadowRadius = 2.0
-                seg.shadowOffset = CGSize(width: 0, height: -0.5)
-            } else if fillFraction > 0.15 {
-                let alpha = CGFloat(0.38 + fillFraction * 0.56)
-                seg.backgroundColor = NSColor.white.withAlphaComponent(alpha).cgColor
-                seg.shadowOpacity = 0.14
-                seg.shadowRadius = 1.5
-                seg.shadowOffset = CGSize(width: 0, height: -0.5)
-            } else {
-                seg.backgroundColor = NSColor.white.withAlphaComponent(currentIsMuted ? 0.20 : 0.30).cgColor
-                seg.shadowOpacity = 0.0
-            }
+            let fillFraction = max(0.0, min(1.0, exactFilled - Double(i)))
+            seg.backgroundColor = palette.meterSegment(fraction: fillFraction, muted: currentIsMuted).cgColor
+            // Delicate opposite-tone edge only on the ink, not an extra
+            // glass fill. Filled/empty levels retain their contrast on both
+            // dark and bright scenes, without flattening the shared glass.
+            seg.borderWidth = 1 / max(1, window?.backingScaleFactor ?? 2)
+            seg.borderColor = palette.systemMeterEdge.withAlphaComponent((palette.solid ? 0.24 : 0.10) + (palette.solid ? 0.64 : 0.58) * CGFloat(fillFraction)).cgColor
+            seg.shadowOpacity = 0
         }
         CATransaction.commit()
     }
+    #if DEBUG
+    var testSegmentColors: [NSColor] {
+        segmentLayers.compactMap { $0.backgroundColor.flatMap(NSColor.init(cgColor:)) }
+    }
+    var testSegmentFrames: [CGRect] { segmentLayers.map(\.frame) }
+    #endif
+
 }
 
 // MARK: - Interactive Transfer Progress Capsule View
@@ -331,7 +317,7 @@ private final class DynamicIslandProgressView: NSView {
         headerTapArea.addSubview(titleLabel)
 
         detailLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)
-        detailLabel.textColor = .secondaryLabelColor
+        detailLabel.textColor = LiquidGlassTokens.readableSecondaryText
         detailLabel.alignment = .right
         detailLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
         detailLabel.setContentHuggingPriority(.required, for: .horizontal)
@@ -367,7 +353,7 @@ private final class DynamicIslandProgressView: NSView {
         expandedSection.addSubview(separator)
 
         expandedHintLabel.font = NSFont.systemFont(ofSize: 11, weight: .regular)
-        expandedHintLabel.textColor = .secondaryLabelColor
+        expandedHintLabel.textColor = LiquidGlassTokens.readableSecondaryText
         expandedHintLabel.lineBreakMode = .byTruncatingMiddle
         expandedHintLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         expandedHintLabel.translatesAutoresizingMaskIntoConstraints = false
@@ -476,12 +462,15 @@ private final class DynamicIslandProgressView: NSView {
     private func updateColors() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
             let isDark = isDarkAppearance
-            trackView.layer?.backgroundColor = NSColor.white.withAlphaComponent(isDark ? 0.24 : 0.34).cgColor
+            let palette = DynamicIslandHUDPalette(dark: isDark, solid: NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency)
+            trackView.layer?.backgroundColor = palette.meterTrack.cgColor
             separator.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(isDark ? 0.12 : 0.10).cgColor
             openTransfersButton.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(isDark ? 0.22 : 0.14).cgColor
             collapseButton.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(isDark ? 0.10 : 0.07).cgColor
             if let accent = lastAccent {
-                fillView.layer?.backgroundColor = accent.cgColor
+                let readable = DynamicIslandHUDPalette.dynamicAccent(accent)
+                iconView.contentTintColor = readable
+                fillView.layer?.backgroundColor = readable.cgColor
             }
         }
     }
@@ -537,9 +526,10 @@ private final class DynamicIslandProgressView: NSView {
         }
         if lastAccent != accent {
             lastAccent = accent
-            iconView.contentTintColor = accent
+            let readable = DynamicIslandHUDPalette.dynamicAccent(accent)
+            iconView.contentTintColor = readable
             effectiveAppearance.performAsCurrentDrawingAppearance {
-                fillView.layer?.backgroundColor = accent.cgColor
+                fillView.layer?.backgroundColor = readable.cgColor
             }
         }
         if titleLabel.stringValue != title { titleLabel.stringValue = title }
@@ -616,7 +606,7 @@ private final class DynamicIslandProgressView: NSView {
 
 // MARK: - Dynamic Island & System HUD Controller
 
-/// macOS 26 Tahoe 原生通透折射液态玻璃胶囊灵动岛与系统 HUD。
+/// Native adaptive Liquid Glass Dynamic Island and system HUD.
 /// 支持：
 /// - 两层优先级与状态恢复（如传输期间调节音量，短暂显示音量后自动恢复最新传输进度）
 /// - 连续弹簧物理（打断/反向/重入时继承位置与速度，不硬重置 transform）
@@ -667,13 +657,15 @@ final class DynamicIslandHUD {
     }
 
     private var panel: NSPanel?
-    private var glassView: ClearLiquidGlassCapsuleView?
+    private var glassView: ReadableLiquidGlassCapsuleView?
     private var contentHost: NSView?
 
     // Cached reusable mode containers (avoid rebuilding view trees on volume <-> progress switches)
     private var meterContainer: NSView?
     private var meterIconView: NSImageView?
     private var meterSegmentedBar: SegmentedLiquidMeterView?
+    private var meterSymbol: String?
+    private var meterLabel: String?
 
     private var progressView: DynamicIslandProgressView?
     private var transientContainer: NSView?
@@ -724,6 +716,23 @@ final class DynamicIslandHUD {
         panel?.ignoresMouseEvents = true
     }
 
+    /// These controls drive the exact production presentation path without
+    /// hardware/system events, saved preferences or the shared singleton.
+    func presentMeterMotionFixture(level: Double, muted: Bool = false,
+                                   symbol: String = "sun.max", duration: TimeInterval? = nil) {
+        isShowingTransient = true
+        present(mode: .meter(symbol: symbol, label: "Fixture meter", level: level,
+                             accent: .controlAccentColor, isMuted: muted), duration: duration)
+    }
+
+    var motionFixturePanel: NSPanel? { panel }
+    var motionFixtureMode: String { currentModeKind }
+    var motionFixtureGlassStyle: Int? { glassView?.testNativeStyle }
+    var motionFixtureUsesDockGlass: Bool { glassView?.testUsesDockGlass == true }
+    var motionFixtureForegroundSeparate: Bool { glassView?.testForegroundSeparateFromNativeGlass == true }
+    var motionFixtureMeter: SegmentedLiquidMeterView? { meterSegmentedBar }
+    var motionFixtureMeterIcon: NSImageView? { meterIconView }
+
     func dismissMotionFixture() {
         dismissImmediately()
         panel?.contentView = nil
@@ -734,6 +743,8 @@ final class DynamicIslandHUD {
         meterContainer = nil
         meterIconView = nil
         meterSegmentedBar = nil
+        meterSymbol = nil
+        meterLabel = nil
         progressView = nil
         transientContainer = nil
         equalizerBars.removeAll()
@@ -966,22 +977,25 @@ final class DynamicIslandHUD {
         let frameChanged = !rectsNearlyEqual(panel.frame, targetFrame)
 
         if !isVisible {
+            let wasOnScreen = panel.isVisible
             isVisible = true
             if frameChanged {
                 panel.setFrame(targetFrame, display: true)
             }
             panel.contentView?.layoutSubtreeIfNeeded()
-            panel.orderFrontRegardless()
+            if !wasOnScreen { panel.orderFrontRegardless() }
 
             if FinderMotion.shouldReduceMotion {
                 panel.alphaValue = 1
             } else {
-                animateContinuousEntrance(panel: panel, glassView: glassView)
+                animateContinuousEntrance(panel: panel, glassView: glassView, resuming: wasOnScreen)
             }
         } else {
-            // Re-entering while mid-exit or updating live: smoothly pull scale/translation back to identity
-            // using continuous spring physics (inheriting any in-flight exit velocity, never snapping).
-            if !FinderMotion.shouldReduceMotion, let layer = glassView.layer {
+            // The entrance already targets identity. Retarget only if the
+            // model actually differs; a burst of meter values must not start
+            // three new spring animations per update.
+            if !FinderMotion.shouldReduceMotion, let layer = glassView.layer,
+               !CATransform3DIsIdentity(layer.transform) {
                 animateCapsuleTransformSpring(
                     layer: layer,
                     fallbackScaleX: 1.0,
@@ -1063,7 +1077,7 @@ final class DynamicIslandHUD {
         root.wantsLayer = true
         p.contentView = root
 
-        let glass = ClearLiquidGlassCapsuleView(cornerRadius: 22)
+        let glass = ReadableLiquidGlassCapsuleView(cornerRadius: 22)
         glass.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(glass)
 
@@ -1128,16 +1142,6 @@ final class DynamicIslandHUD {
         return NSRect(x: x, y: y, width: width, height: height)
     }
 
-    // MARK: - Legibility Shadow Helper (for Clear Refractive Glass)
-
-    private func applySoftLegibilityShadow(to view: NSView, opacity: Float = 0.28, radius: CGFloat = 3.0) {
-        view.wantsLayer = true
-        view.layer?.shadowColor = NSColor.black.cgColor
-        view.layer?.shadowOpacity = opacity
-        view.layer?.shadowRadius = radius
-        view.layer?.shadowOffset = CGSize(width: 0, height: -0.5)
-    }
-
     // MARK: - Content Builders (Reusable Containers)
 
     private func ensureMeterContainer(in host: NSView) -> NSView {
@@ -1152,8 +1156,7 @@ final class DynamicIslandHUD {
             container.bottomAnchor.constraint(equalTo: host.bottomAnchor)
         ])
 
-        let iconView = NSImageView()
-        applySoftLegibilityShadow(to: iconView, opacity: 0.32, radius: 3.5)
+        let iconView = SystemMeterGlyphView()
         iconView.translatesAutoresizingMaskIntoConstraints = false
         container.addSubview(iconView)
 
@@ -1234,8 +1237,7 @@ final class DynamicIslandHUD {
             let iconView = NSImageView()
             iconView.image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)?
                 .withSymbolConfiguration(iconCfg)
-            iconView.contentTintColor = accent
-            applySoftLegibilityShadow(to: iconView, opacity: 0.22, radius: 2.5)
+            iconView.contentTintColor = DynamicIslandHUDPalette.dynamicAccent(accent)
             iconView.translatesAutoresizingMaskIntoConstraints = false
             NSLayoutConstraint.activate([
                 iconView.widthAnchor.constraint(equalToConstant: 20),
@@ -1258,7 +1260,7 @@ final class DynamicIslandHUD {
 
                 let detailLabel = NSTextField(labelWithString: detail)
                 detailLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
-                detailLabel.textColor = .secondaryLabelColor
+                detailLabel.textColor = LiquidGlassTokens.readableSecondaryText
                 detailLabel.lineBreakMode = .byTruncatingTail
                 row.addArrangedSubview(detailLabel)
 
@@ -1283,7 +1285,6 @@ final class DynamicIslandHUD {
 
             let pillWidth: CGFloat = 272
             let pillHeight: CGFloat = 44
-            let iconTint: NSColor = isMuted ? .systemRed : .white
             let wasMeter = (currentModeKind == "meter")
             currentModeKind = "meter"
 
@@ -1291,10 +1292,13 @@ final class DynamicIslandHUD {
             container.isHidden = false
 
             if let iconView = meterIconView, let segBar = meterSegmentedBar {
-                let iconCfg = NSImage.SymbolConfiguration(pointSize: 19, weight: .semibold)
-                iconView.image = NSImage(systemSymbolName: symbol, accessibilityDescription: label)?
-                    .withSymbolConfiguration(iconCfg)
-                iconView.contentTintColor = iconTint
+                if meterSymbol != symbol || meterLabel != label {
+                    meterSymbol = symbol
+                    meterLabel = label
+                    let iconCfg = NSImage.SymbolConfiguration(pointSize: 19, weight: .semibold)
+                    iconView.image = NSImage(systemSymbolName: symbol, accessibilityDescription: label)?
+                        .withSymbolConfiguration(iconCfg)
+                }
                 segBar.update(level: level, isMuted: isMuted, animated: wasMeter)
             }
 
@@ -1342,7 +1346,7 @@ final class DynamicIslandHUD {
             let subText = artist.isEmpty ? appName : "\(artist) · \(appName)"
             let artistLabel = NSTextField(labelWithString: subText)
             artistLabel.font = NSFont.systemFont(ofSize: 11, weight: .regular)
-            artistLabel.textColor = .secondaryLabelColor
+            artistLabel.textColor = LiquidGlassTokens.readableSecondaryText
             artistLabel.lineBreakMode = .byTruncatingTail
 
             let textStack = NSStackView(views: [titleLabel, artistLabel])
@@ -1492,8 +1496,8 @@ final class DynamicIslandHUD {
         )
     }
 
-    private func animateContinuousEntrance(panel: NSPanel, glassView: ClearLiquidGlassCapsuleView) {
-        panel.alphaValue = 0
+    private func animateContinuousEntrance(panel: NSPanel, glassView: ReadableLiquidGlassCapsuleView, resuming: Bool) {
+        if !resuming { panel.alphaValue = 0 }
         guard let layer = glassView.layer else {
             panel.alphaValue = 1
             return

@@ -159,9 +159,19 @@
         },
         "recovery": {
           "target": "断开网络卷后重新读取且保持选择",
-          "status": "missing",
-          "evidence": [],
-          "gap": "尚无此场景的直接验证断言；补足隔离fixture及真实入口。"
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "WorkspaceInteractionBenchmarkTests.testNativeInspectorWarmReuseSelectionReversalAndCompactFallback",
+              "file": "Tests/RegressionTests/WorkspaceInteractionBenchmarkTests.swift",
+              "layer": "N",
+              "execution": "opt-in",
+              "env": {
+                "FINDERX_PRODUCT_BENCHMARK": "1"
+              }
+            }
+          ],
+          "gap": "隔离原生入口验证关闭后选中更新、快速反向与宽窄回退；真实签名安装版待验收。"
         },
         "performance": {
           "target": "代表性负载下的实际生产路径：延迟、长尾、取消和恢复",
@@ -175,9 +185,18 @@
               "env": {
                 "FINDERX_PRODUCT_BENCHMARK": "1"
               }
+            },
+            {
+              "test": "WorkspaceInteractionBenchmarkTests.testNativeInspectorWarmReuseSelectionReversalAndCompactFallback",
+              "file": "Tests/RegressionTests/WorkspaceInteractionBenchmarkTests.swift",
+              "layer": "N",
+              "execution": "opt-in",
+              "env": {
+                "FINDERX_PRODUCT_BENCHMARK": "1"
+              }
             }
           ],
-          "gap": "现有基准为受控组件，尚未覆盖完整签名应用、实际 GPU 呈现及全部主链路。"
+          "gap": "原生检查器冷/热开合、动画中间几何、选中更新、快速反向及宽窄模式；安装版手势、实际 GPU 呈现待验收。"
         },
         "visual": {
           "target": "列表与网格长名、选择、检查器深浅色",
@@ -507,6 +526,18 @@
               "env": {
                 "FINDERX_EXTENDED_PERF": "1"
               }
+            },
+            {
+              "test": "RuntimeStabilityTests.testHotThreadTraceStartsOnlyOnHighCPUAndRateLimitsEpisodes",
+              "file": "Tests/RegressionTests/RuntimeStabilityTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "RuntimeStabilityTests.testHotThreadCPUAttributionUsesDeltaAndStableID",
+              "file": "Tests/RegressionTests/RuntimeStabilityTests.swift",
+              "layer": "U",
+              "execution": "default"
             }
           ],
           "gap": "现有基准为受控组件，尚未覆盖完整签名应用、实际 GPU 呈现及全部主链路。"
@@ -650,6 +681,79 @@
           "status": "missing",
           "evidence": [],
           "gap": "尚无此场景的直接验证断言；补足隔离fixture及真实入口。"
+        },
+        "duplicate_content_review": {
+          "target": "空间分析主动重复文件扫描：内容逐字节确认，范围及IO预算，保护系统/云/硬链接/Git；独立分组展示，不默认选，至少保留一份，扫描/移动前复核，取消与不覆盖恢复；窄窗口仍可进入，逻辑重复量不冒充实际可回收空间",
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "DuplicateSpaceScannerTests.testDifferentNamesSameBytesButEqualSizeAndSampleCollisionNotDuplicates",
+              "file": "Tests/RegressionTests/DuplicateSpaceScannerTests.swift",
+              "layer": "I",
+              "execution": "default"
+            },
+            {
+              "test": "DuplicateSpaceScannerTests.testProtectHardLinksCloudHiddenGitPackageLibraryAndResourceFork",
+              "file": "Tests/RegressionTests/DuplicateSpaceScannerTests.swift",
+              "layer": "I",
+              "execution": "default"
+            },
+            {
+              "test": "DuplicateSpaceScannerTests.testCancellationPartialBudgetAndRescanDoNotExposeUnverifiedGroups",
+              "file": "Tests/RegressionTests/DuplicateSpaceScannerTests.swift",
+              "layer": "I",
+              "execution": "default"
+            },
+            {
+              "test": "DuplicateSpaceScannerTests.testChangedDuringDiscoveryAndChangedBeforeCleanupAreSkipped",
+              "file": "Tests/RegressionTests/DuplicateSpaceScannerTests.swift",
+              "layer": "I",
+              "execution": "default"
+            },
+            {
+              "test": "DuplicateSpaceScannerTests.testSelectionTrashReceiptAndRestoreNeverOverwrite",
+              "file": "Tests/RegressionTests/DuplicateSpaceScannerTests.swift",
+              "layer": "I",
+              "execution": "default"
+            },
+            {
+              "test": "DuplicateSpaceScannerTests.testNoOpTrashProviderCannotTurnStagingCleanupIntoPermanentDeletion",
+              "file": "Tests/RegressionTests/DuplicateSpaceScannerTests.swift",
+              "layer": "I",
+              "execution": "default"
+            },
+            {
+              "test": "DuplicateSpaceScannerTests.testFailedRestoreLeavesStagedOriginalIntactAndReportsLocation",
+              "file": "Tests/RegressionTests/DuplicateSpaceScannerTests.swift",
+              "layer": "I",
+              "execution": "default"
+            },
+            {
+              "test": "DuplicateSpaceScannerTests.testCancelBeforeTrashNeverMovesFile",
+              "file": "Tests/RegressionTests/DuplicateSpaceScannerTests.swift",
+              "layer": "I",
+              "execution": "default"
+            },
+            {
+              "test": "DuplicateSpaceScannerTests.testIdleSpaceAnalysisHeaderOpensNativeReviewWithoutAutomaticRead",
+              "file": "Tests/RegressionTests/DuplicateSpaceScannerTests.swift",
+              "layer": "N",
+              "execution": "default"
+            },
+            {
+              "test": "DuplicateSpaceScannerTests.testNativeSheetScansRealFixtureAndDisallowsLastCopySelection",
+              "file": "Tests/RegressionTests/DuplicateSpaceScannerTests.swift",
+              "layer": "N",
+              "execution": "default"
+            },
+            {
+              "test": "DuplicateSpaceScannerTests.testDenseDuplicateWorkloadOnlyReadsMatchingSizeBuckets",
+              "file": "Tests/RegressionTests/DuplicateSpaceScannerTests.swift",
+              "layer": "P",
+              "execution": "default"
+            }
+          ],
+          "gap": "合成文件的实际内容/安全清理回归与原生按钮/窗口宽度/浅深色验证；不将用户文件测试或签名 App 全入口验收冒充已完成。"
         }
       }
     },
@@ -664,6 +768,76 @@
         "gap": "尚未记录完整签名App用户入口在隔离环境的可复验验收；不将组件调用或手工日志冒充。"
       },
       "scenarios": {
+        "cli_cleanup_preview_selection": {
+          "target": "CLI 清理前只读预览，区分可回收估算和占用上限/未知，独立勾选、展开明细、无效禁用；仅本机工具，重新验证预览与作用域，取消及异常不误删；Podman 不冒充 Docker builder",
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "JunkCLICleanupPreviewTests.testBrewDryRunParsesActualRowsAndTotalsIncludingZeroSize",
+              "file": "Tests/RegressionTests/JunkCLICleanupPreviewTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "JunkCLICleanupPreviewTests.testBrewOperationsAreIndependentAndRevalidateExactPreviewBeforeMutation",
+              "file": "Tests/RegressionTests/JunkCLICleanupPreviewTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "JunkCLICleanupPreviewTests.testDockerRejectsPodmanAliasAndRemoteEndpointWithoutEngineQuery",
+              "file": "Tests/RegressionTests/JunkCLICleanupPreviewTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "JunkCLICleanupPreviewTests.testDockerLocalPreviewPinsContextAndNeverCountsSharedSizeAsReclaim",
+              "file": "Tests/RegressionTests/JunkCLICleanupPreviewTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "JunkCLICleanupPreviewTests.testPodmanUniqueLayerSizesExcludeReferencedImagesAndVerifyMachine",
+              "file": "Tests/RegressionTests/JunkCLICleanupPreviewTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "JunkCLICleanupPreviewTests.testPodmanChangedConnectionOrStoppedContainerInvalidatesPreviewWithoutPruning",
+              "file": "Tests/RegressionTests/JunkCLICleanupPreviewTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "JunkCLICleanupPreviewTests.testLocalStorePathAndCancellationDoNotPermitArbitraryTarget",
+              "file": "Tests/RegressionTests/JunkCLICleanupPreviewTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "JunkCLICleanupPreviewTests.testRunnerCancelsOnlyOwnedChildPromptly",
+              "file": "Tests/RegressionTests/JunkCLICleanupPreviewTests.swift",
+              "layer": "I",
+              "execution": "default"
+            },
+            {
+              "test": "JunkCLICleanupPreviewTests.testNativeOutlineSeparatesSelectableOperationsFromPreviewRowsAndUnavailableTools",
+              "file": "Tests/RegressionTests/JunkCLICleanupPreviewTests.swift",
+              "layer": "N",
+              "execution": "default"
+            },
+            {
+              "test": "JunkCLICleanupPreviewTests.testLiveReadOnlyCLIInventory",
+              "file": "Tests/RegressionTests/JunkCLICleanupPreviewTests.swift",
+              "layer": "E",
+              "execution": "opt-in",
+              "env": {
+                "FINDERX_CLI_PREVIEW_LIVE": "1"
+              }
+            }
+          ],
+          "gap": "真实机器只进行官方只读探测，不执行用户真实清理。原生表格隔离验收、注入命令测试安全执行及变化拒绝；签名版真实确认后的回收需用户选择。"
+        },
         "normal": {
           "target": "扫描不修改项目",
           "status": "partial",
@@ -713,6 +887,88 @@
           "status": "missing",
           "evidence": [],
           "gap": "尚无此场景的直接验证断言；补足隔离fixture及真实入口。"
+        },
+        "mole_scoped_cache_and_read_only_inventory": {
+          "target": "微信、企微、Obsidian 精确缓存叶与共享容器保护；工具真实路径并重新验证；模拟器可用性、版本、系统只读占用不误删；可选择与只读项目分离、未知及取消失败关闭",
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "JunkScopedCleanupRulesTests.testMessagingCacheLeavesExcludeUserContentAndSymlinkEscape",
+              "file": "Tests/RegressionTests/JunkScopedCleanupRulesTests.swift",
+              "layer": "I",
+              "execution": "default"
+            },
+            {
+              "test": "JunkScopedCleanupRulesTests.testSharedContainerOwnerVerificationAndSensitivePathBoundary",
+              "file": "Tests/RegressionTests/JunkScopedCleanupRulesTests.swift",
+              "layer": "I",
+              "execution": "default"
+            },
+            {
+              "test": "JunkScopedCleanupRulesTests.testLsofAndUnknownOccupancyFailClosed",
+              "file": "Tests/RegressionTests/JunkScopedCleanupRulesTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "JunkScopedCleanupRulesTests.testOwnerCachePathRejectsArbitraryHomeDirectoryAndSymlinkRedirect",
+              "file": "Tests/RegressionTests/JunkScopedCleanupRulesTests.swift",
+              "layer": "I",
+              "execution": "default"
+            },
+            {
+              "test": "JunkScopedCleanupRulesTests.testUVPreviewRevalidatesPhysicalScopeAndOwnerAndNeverCountsOccupancyAsReclaim",
+              "file": "Tests/RegressionTests/JunkScopedCleanupRulesTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "JunkScopedCleanupRulesTests.testSimulatorAvailabilityIsExplicitAndBootedUnknownAreNeverEligible",
+              "file": "Tests/RegressionTests/JunkScopedCleanupRulesTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "JunkScopedCleanupRulesTests.testCodexDaemonKeepSetExcludesCurrentAndPendingAndRefusesInvalidMarker",
+              "file": "Tests/RegressionTests/JunkScopedCleanupRulesTests.swift",
+              "layer": "I",
+              "execution": "default"
+            },
+            {
+              "test": "JunkScopedCleanupRulesTests.testVersionInventoryNeverAssumesMissingOrNewlyChangedActiveVersionIsStale",
+              "file": "Tests/RegressionTests/JunkScopedCleanupRulesTests.swift",
+              "layer": "I",
+              "execution": "default"
+            },
+            {
+              "test": "JunkScopedCleanupRulesTests.testReadOnlyOldFilesSizeIgnoresNewWrongExtensionAndSymlinks",
+              "file": "Tests/RegressionTests/JunkScopedCleanupRulesTests.swift",
+              "layer": "I",
+              "execution": "default"
+            },
+            {
+              "test": "JunkScopedCleanupRulesTests.testNativeReadOnlyRowsCannotBeSelectedButRemainVisibleWithSize",
+              "file": "Tests/RegressionTests/JunkScopedCleanupRulesTests.swift",
+              "layer": "N",
+              "execution": "default"
+            },
+            {
+              "test": "JunkScopedCleanupRulesTests.testLiveReadOnlyScopedCacheInventory",
+              "file": "Tests/RegressionTests/JunkScopedCleanupRulesTests.swift",
+              "layer": "E",
+              "execution": "opt-in",
+              "env": {
+                "FINDERX_SCOPED_CLEANUP_LIVE": "1"
+              }
+            },
+            {
+              "test": "JunkScopedCleanupRulesTests.testEmptySharedCacheAllocationDoesNotSpawnDU",
+              "file": "Tests/RegressionTests/JunkScopedCleanupRulesTests.swift",
+              "layer": "I",
+              "execution": "default"
+            }
+          ],
+          "gap": "已覆盖合成安全/视图及本机只读库存；未执行真实用户数据删除、不可用模拟器删除、完整签名入口或许可不足的系统级清理。"
         }
       }
     },
@@ -925,21 +1181,47 @@
               "file": "Tests/RegressionTests/ClipboardLifecycleTests.swift",
               "layer": "I",
               "execution": "default"
+            },
+            {
+              "test": "ClipboardLifecycleTests.testDrawerPageUsesCoherentFilterAndSourceListInIsolatedDatabase",
+              "file": "Tests/RegressionTests/ClipboardLifecycleTests.swift",
+              "layer": "U",
+              "execution": "default"
             }
           ],
-          "gap": "现有证据仅覆盖列出的断言，仍需通过该工作流的真实入口核实结果、异常及恢复。"
+          "gap": "隔离DB分页顺序、取消返回空结果及后续恢复；真实用户操作入口待验收。"
         },
         "recovery": {
           "target": "重启保留星标与 TTL、恢复来源过滤",
-          "status": "missing",
-          "evidence": [],
-          "gap": "尚无此场景的直接验证断言；补足隔离fixture及真实入口。"
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "ClipboardExpandedPerformanceTests.testExpandedNativeClipboardHistorySearchScrollKeyboardAndLifecycle",
+              "file": "Tests/RegressionTests/ClipboardExpandedPerformanceTests.swift",
+              "layer": "N",
+              "execution": "opt-in",
+              "env": {
+                "FINDERX_EXTENDED_PERF": "1"
+              }
+            }
+          ],
+          "gap": "原生 drawer latest-wins 查询与分页身份、隐藏取消及重开 recovery；真实用户数据不被测试触及。"
         },
         "performance": {
           "target": "代表性压力下测量响应、取消、回收及空闲消耗",
-          "status": "missing",
-          "evidence": [],
-          "gap": "尚无此场景的直接验证断言；补足隔离fixture及真实入口。"
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "ClipboardExpandedPerformanceTests.testExpandedNativeClipboardHistorySearchScrollKeyboardAndLifecycle",
+              "file": "Tests/RegressionTests/ClipboardExpandedPerformanceTests.swift",
+              "layer": "P",
+              "execution": "opt-in",
+              "env": {
+                "FINDERX_EXTENDED_PERF": "1"
+              }
+            }
+          ],
+          "gap": "640条隔离真实历史，打开准备/查询/提交/动画分阶段、提前分页、键盘滚动、离开回收；真实用户签名版与GPU帧呈现待验收。"
         },
         "visual": {
           "target": "多媒体、长文本和来源可读性",
@@ -1318,9 +1600,19 @@
         },
         "cancel": {
           "target": "暂停/取消拖放，保留源文件",
-          "status": "missing",
-          "evidence": [],
-          "gap": "尚无此场景的直接验证断言；补足隔离fixture及真实入口。"
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "ShelfExpandedPerformanceTests.testVisibleShelfThumbnailsRecoverAfterSweepReplacementAndHide",
+              "file": "Tests/RegressionTests/ShelfExpandedPerformanceTests.swift",
+              "layer": "N",
+              "execution": "opt-in",
+              "env": {
+                "FINDERX_EXTENDED_PERF": "1"
+              }
+            }
+          ],
+          "gap": "视口换代取消排队任务、隐藏取消和异步身份检查；真实签名安装版待验收。"
         },
         "recovery": {
           "target": "最近到期跳过固定项",
@@ -1331,21 +1623,50 @@
               "file": "Tests/RegressionTests/ShelfLifecyclePerformanceTests.swift",
               "layer": "U",
               "execution": "default"
+            },
+            {
+              "test": "ShelfExpandedPerformanceTests.testVisibleShelfThumbnailsRecoverAfterSweepReplacementAndHide",
+              "file": "Tests/RegressionTests/ShelfExpandedPerformanceTests.swift",
+              "layer": "N",
+              "execution": "opt-in",
+              "env": {
+                "FINDERX_EXTENDED_PERF": "1"
+              }
             }
           ],
-          "gap": "现有证据仅覆盖列出的断言，仍需通过该工作流的真实入口核实结果、异常及恢复。"
+          "gap": "快速滚动、同路径原子替换、选择身份、隐藏重开恢复；隔离原生控制器。"
         },
         "performance": {
           "target": "代表性压力下测量响应、取消、回收及空闲消耗",
-          "status": "missing",
-          "evidence": [],
-          "gap": "尚无此场景的直接验证断言；补足隔离fixture及真实入口。"
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "ShelfExpandedPerformanceTests.testActualShelfPanelShakeDropPreviewDragAndMorph",
+              "file": "Tests/RegressionTests/ShelfExpandedPerformanceTests.swift",
+              "layer": "P",
+              "execution": "opt-in",
+              "env": {
+                "FINDERX_EXTENDED_PERF": "1"
+              }
+            }
+          ],
+          "gap": "60 文件隔离原生暂存架，手势、视口缩略图、滚动、拖出与收起回收；真实安装版和GPU呈现待验收。"
         },
         "visual": {
           "target": "拖放展开、固定、TTL、缩略图",
-          "status": "missing",
-          "evidence": [],
-          "gap": "尚无此场景的直接验证断言；补足隔离fixture及真实入口。"
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "ShelfExpandedPerformanceTests.testVisibleShelfThumbnailsRecoverAfterSweepReplacementAndHide",
+              "file": "Tests/RegressionTests/ShelfExpandedPerformanceTests.swift",
+              "layer": "N",
+              "execution": "opt-in",
+              "env": {
+                "FINDERX_EXTENDED_PERF": "1"
+              }
+            }
+          ],
+          "gap": "原生可见范围缩略图完成、同路径替换的新图像宽高比，暂存架原始字节安全；多壁纸和GPU呈现尚待验收。"
         },
         "autocapture_exact_image_identity": {
           "target": "实际剪贴板重复变更、同图不同编码、8秒后/重启仍按活跃暂存条目识别；无重复文件/倒计时刷新、删除后可重新入库；不同图像/色彩/透明度不得合并；并发、取消、失败、恢复及所有权安全",
@@ -1824,6 +2145,34 @@
             }
           ],
           "gap": "本次新增针对性回归，仍须完整真实入口验收及未覆盖子场景；测试执行结果另行记录。"
+        },
+        "hud_transient_legibility": {
+          "target": "亮度/音量及进度 HUD 深浅色、相反/复杂背景下文字和图形可读，精确复用 Dock 原生 clear 液态玻璃组件，无额外背景层；实际像素对照透光、前景描边保持辨识度；连续更新、取消、退出和进度恢复",
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "DynamicIslandHUDLegibilityTests.testHUDPaletteReadabilityAgainstOppositeAndMixedBackdrops",
+              "file": "Tests/RegressionTests/DynamicIslandHUDLegibilityTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "DynamicIslandHUDLegibilityTests.testActualMeterSegmentGeometryLevelAndAppearanceRecovery",
+              "file": "Tests/RegressionTests/DynamicIslandHUDLegibilityTests.swift",
+              "layer": "N",
+              "execution": "default"
+            },
+            {
+              "test": "DynamicIslandHUDLegibilityTests.testNativeHUDGlassOpposingBackdropsAndMeterRecovery",
+              "file": "Tests/RegressionTests/DynamicIslandHUDLegibilityTests.swift",
+              "layer": "N",
+              "execution": "opt-in",
+              "env": {
+                "FINDERX_HUD_GLASS_QA": "1"
+              }
+            }
+          ],
+          "gap": "原生隔离真实 HUD 层级、亮暗背景、实际像素对比/透光差及 Dock 同材质原生参考截图、状态/动画恢复；签名版真实系统按键和复杂动态壁纸仍待验收；不在测试中调整系统音量亮度。"
         }
       }
     },
@@ -2060,9 +2409,19 @@
         },
         "visual": {
           "target": "边缘光学、Space过渡、远端/最小化状态",
-          "status": "missing",
-          "evidence": [],
-          "gap": "尚无此场景的直接验证断言；补足隔离fixture及真实入口。"
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "SpatialDockPreviewTests.testLiveNativeControllerPreviewCancellationRecoveryAndInputShield",
+              "file": "Tests/RegressionTests/SpatialDockPreviewTests.swift",
+              "layer": "N",
+              "execution": "opt-in",
+              "env": {
+                "FINDERX_SPACE_PREVIEW_NATIVE": "1"
+              }
+            }
+          ],
+          "gap": "真实非激活面板两阶段同一图标复用、输入锁定与取消恢复；签名版实际手势和光学帧间隔仍待验收。"
         },
         "native_fullscreen_top_reservation": {
           "target": "WeTERM等原生全屏窗口：有实测安全区顶部保留时每个普通桌面的Dock均展示远端入口；不识别普通最大化、工具条、reverse-only、混合或未知Space；不搬移全屏窗口。",
@@ -2140,18 +2499,68 @@
               "execution": "default"
             },
             {
-              "test": "SpatialDockRailTests.testFullscreenUnifiedRailNativeControlDispatchAndOverflow",
+              "test": "SpatialDockRailTests.testFullscreenUnifiedRailNativeControlDispatchAndScroll",
               "file": "Tests/RegressionTests/SpatialDockRailTests.swift",
               "layer": "N",
               "execution": "default"
             }
           ],
-          "gap": "隔离模型及真实 AppKit rail 控件，不代表实机两桌面/两屏的全屏手势及跨Space点击最终焦点，签名版实测待执行。"
+          "gap": "隔离模型及真实 AppKit rail 控件，不代表实机两桌面/两屏的全屏手势及跨Space点击最终焦点，签名版实测待执行。",
+          "regression_reason": "用户明确移除 More/Overflow 按钮，旧 testFullscreenUnifiedRailNativeControlDispatchAndOverflow 不再对应产品入口；testFullscreenUnifiedRailNativeControlDispatchAndScroll 验收替代的边缘滚动与派发，保留全屏统一入口约束。"
+        },
+        "unlisted_app_availability": {
+          "target": "完整 Space 清单下，无正向窗口证据的运行应用补齐入口；唯一反向归属仅显示本桌面、脱离 Space 的无窗口应用在普通桌面显示；拒绝不完整、异桌面和歧义；点击前重新验证",
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "SpatialDockScopeTests.testUnlistedRunningAppsUseCompleteInventoryWithoutLeakingRealRemoteWindows",
+              "file": "Tests/RegressionTests/SpatialDockScopeTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "SpatialDockScopeTests.testUnlistedAvailabilityAbstainsOnIncompleteTopologyAndSharedReverseOwner",
+              "file": "Tests/RegressionTests/SpatialDockScopeTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "SpatialDockScopeTests.testLiveReportedUnlistedAppsReadOnly",
+              "file": "Tests/RegressionTests/SpatialDockScopeTests.swift",
+              "layer": "E",
+              "execution": "opt-in",
+              "env": {
+                "FINDERX_UNLISTED_APPS_READ_ONLY": "1"
+              }
+            }
+          ],
+          "gap": "实机三个报告应用只读真实 membership 验证通过；实际点击由用户验收，不移动其真实窗口。"
         },
         "space_transition_latency": {
           "target": "窗口服务器身份变更尽早更新、快速 A→B→C 不发布旧 B、物理显示器与顶部菜单保留区独立、失效时安全恢复且不依赖2秒普通轮询",
           "status": "partial",
           "evidence": [
+            {
+              "test": "SpatialDockMetadataProjectionTests.testLazyQuartzProjectionPreservesHiddenAuxiliaryDuplicateAndInvalidWindowEvidence",
+              "file": "Tests/RegressionTests/SpatialDockMetadataProjectionTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "SpatialDockMetadataProjectionTests.testMetadataDiagnosticContainsOnlySubstageDurationsAndCounts",
+              "file": "Tests/RegressionTests/SpatialDockMetadataProjectionTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "SpatialDockMetadataProjectionTests.testLiveReadOnlyMetadataReferenceParityAndStages",
+              "file": "Tests/RegressionTests/SpatialDockMetadataProjectionTests.swift",
+              "layer": "P",
+              "execution": "opt-in",
+              "env": {
+                "FINDERX_METADATA_STAGE_PERF": "1"
+              }
+            },
             {
               "test": "SpatialDockScopeTests.testSpaceIdentityWatchRequiresCompleteTopologyAndLatestDestination",
               "file": "Tests/RegressionTests/SpatialDockScopeTests.swift",
@@ -2171,6 +2580,15 @@
               "execution": "default"
             },
             {
+              "test": "SpatialDockScopeTests.testReadOnlyTransitionStageLatency",
+              "file": "Tests/RegressionTests/SpatialDockScopeTests.swift",
+              "layer": "P",
+              "execution": "opt-in",
+              "env": {
+                "FINDERX_SPACE_STAGE_PERF": "1"
+              }
+            },
+            {
               "test": "SpatialDockScopeTests.testLiveTransitionReadBypassesOccupiedInteractionQueue",
               "file": "Tests/RegressionTests/SpatialDockScopeTests.swift",
               "layer": "E",
@@ -2178,12 +2596,111 @@
               "env": {
                 "FINDERX_SPATIAL_DOCK_SCOPE_LIVE": "1"
               }
+            },
+            {
+              "test": "SpatialDockScopeTests.testAuthoritativeTransitionOnlyReconcilesImmediatelyIfWorkRemains",
+              "file": "Tests/RegressionTests/SpatialDockScopeTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "SpatialDockScopeTests.testProbeTimingSeparatesQueueExecutionAndMainActorDelivery",
+              "file": "Tests/RegressionTests/SpatialDockScopeTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "SpatialDockPreviewTests.testPositivePreviewPreservesGlobalFullscreenAndScopedHintsWithoutAuthority",
+              "file": "Tests/RegressionTests/SpatialDockPreviewTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "SpatialDockPreviewTests.testPreviewAbstainsWhenTopologyIncompleteOrKnownGlobalFullscreenTileWouldDisappear",
+              "file": "Tests/RegressionTests/SpatialDockPreviewTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "SpatialDockPreviewTests.testPreviewCannotInventParkedProxyOrUnlistedAbsenceProof",
+              "file": "Tests/RegressionTests/SpatialDockPreviewTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "SpatialDockPreviewTests.testSharedSpacePreviewDoesNotDuplicateWindowOrGuessRetainedDisplay",
+              "file": "Tests/RegressionTests/SpatialDockPreviewTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "SpatialDockPreviewTests.testPreviewAttemptIsOncePerEpochAndSlowCallsBackOff",
+              "file": "Tests/RegressionTests/SpatialDockPreviewTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "SpatialDockPreviewTests.testTargetedMetadataRejectsInvalidOrOversizedIDsBeforeNativeCall",
+              "file": "Tests/RegressionTests/SpatialDockPreviewTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "SpatialDockPreviewTests.testCompleteInventoryHintsRememberInactiveRetainedSpaceWithoutSharingActionAuthority",
+              "file": "Tests/RegressionTests/SpatialDockPreviewTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "SpatialDockPreviewTests.testLiveNativeControllerPreviewCancellationRecoveryAndInputShield",
+              "file": "Tests/RegressionTests/SpatialDockPreviewTests.swift",
+              "layer": "N",
+              "execution": "opt-in",
+              "env": {
+                "FINDERX_SPACE_PREVIEW_NATIVE": "1"
+              }
+            },
+            {
+              "test": "SpatialDockPreviewTests.testLiveReadOnlyPreviewScopeParityAndBudget",
+              "file": "Tests/RegressionTests/SpatialDockPreviewTests.swift",
+              "layer": "P",
+              "execution": "opt-in",
+              "env": {
+                "FINDERX_SPACE_PREVIEW_LIVE": "1"
+              }
+            },
+            {
+              "test": "SpatialDockGlobalWindowTests.testNativeGlobalBindingsOnlyResolveAppsWhenNeeded",
+              "file": "Tests/RegressionTests/SpatialDockGlobalWindowTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "SpatialDockMetadataProjectionTests.testMembershipDiagnosticRecordsOnlyCountsWallAndCPU",
+              "file": "Tests/RegressionTests/SpatialDockMetadataProjectionTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "SpatialDockPreviewTests.testLiveReadOnlyTransitionWorkerPreviewAndGenerationCancellation",
+              "file": "Tests/RegressionTests/SpatialDockPreviewTests.swift",
+              "layer": "P",
+              "execution": "opt-in",
+              "env": {
+                "FINDERX_SPACE_PREVIEW_LIVE": "1"
+              }
+            },
+            {
+              "test": "SpatialDockPreviewTests.testDelayedIdentityWatchCannotInvalidateNewlyObservedPreview",
+              "file": "Tests/RegressionTests/SpatialDockPreviewTests.swift",
+              "layer": "U",
+              "execution": "default"
             }
           ],
-          "gap": "模型及调度回归；需安装版对用户原生手势从输入到正确可点击 rail 的全程计时，单独记录系统动画与应用消费；不能用通知后的数据代替全程。"
+          "gap": "完整签名真实桌面手势长尾仍需观察；正向预览不授权交互；隔离 native 控制器及真实只读原生对账已纳入证据。"
         },
         "fullscreen_fit_overflow": {
-          "target": "全屏按实际宽度优先显示全部应用，48–32pt自适应，必要时30pt真正溢出；无悬停放大、点击及恢复宽屏、取消过期按钮、普通布局保持",
+          "target": "普通与全屏按实际宽度优先显示全部真实应用，48–32pt自适应；极窄时边缘悬停自动横向浏览、直接点击、离开取消、恢复宽屏；无更多入口",
           "status": "partial",
           "evidence": [
             {
@@ -2193,7 +2710,7 @@
               "execution": "default"
             },
             {
-              "test": "SpatialDockFullscreenFitTests.testOnlyRealOverflowUsesCompactStableButtonAndPreservesEveryEntry",
+              "test": "SpatialDockFullscreenFitTests.testDenseRailKeepsRealIconsAndEdgeHoverTraversesEveryEntry",
               "file": "Tests/RegressionTests/SpatialDockFullscreenFitTests.swift",
               "layer": "U",
               "execution": "default"
@@ -2205,7 +2722,28 @@
               "execution": "default"
             },
             {
-              "test": "SpatialDockFullscreenFitTests.testActualBarFullscreenWidthRecoveryOverflowClickAndOrdinaryRestoration",
+              "test": "SpatialDockFullscreenFitTests.testActualBarHoverScrollClickCancellationAndWidthRecovery",
+              "file": "Tests/RegressionTests/SpatialDockFullscreenFitTests.swift",
+              "layer": "N",
+              "execution": "default"
+            },
+            {
+              "test": "SpatialDockFullscreenFitTests.testDenseNativeRailScrollRenderBudget",
+              "file": "Tests/RegressionTests/SpatialDockFullscreenFitTests.swift",
+              "layer": "P",
+              "execution": "default"
+            },
+            {
+              "test": "SpatialDockFullscreenFitTests.testNativeDenseEdgeHoverCadence",
+              "file": "Tests/RegressionTests/SpatialDockFullscreenFitTests.swift",
+              "layer": "P",
+              "execution": "opt-in",
+              "env": {
+                "FINDERX_EXTENDED_PERF": "1"
+              }
+            },
+            {
+              "test": "SpatialDockFullscreenFitTests.testDenseActivityStillExpandsOnHoverWithoutClick",
               "file": "Tests/RegressionTests/SpatialDockFullscreenFitTests.swift",
               "layer": "N",
               "execution": "default"
@@ -2227,9 +2765,19 @@
               "env": {
                 "FINDERX_FULLSCREEN_FIT_CAPTURE_DIR": "/tmp/finderx-fullscreen-fit-qa"
               }
+            },
+            {
+              "test": "SpatialDockFullscreenFitTests.testDenseEdgeDisplayLinkLifecycleAndReverse",
+              "file": "Tests/RegressionTests/SpatialDockFullscreenFitTests.swift",
+              "layer": "N",
+              "execution": "opt-in",
+              "env": {
+                "FINDERX_EXTENDED_PERF": "1"
+              }
             }
           ],
-          "gap": "真实本机只读运行应用清单与原生组件/鼠标事件fixture、缩放模型；签名应用用户真实全屏交互仍须验收。"
+          "gap": "真实本机只读运行应用清单与原生组件/鼠标事件fixture、缩放模型；签名应用用户真实全屏交互仍须验收。",
+          "regression_reason": "用户明确选择无 More 按钮，旧 testOnlyRealOverflowUsesCompactStableButtonAndPreservesEveryEntry 与 testActualBarFullscreenWidthRecoveryOverflowClickAndOrdinaryRestoration 被边缘自动悬浮滚动、全量图标、实际点击取消及宽度恢复测试替代，而非隐去未测功能。"
         }
       }
     },
@@ -2427,7 +2975,7 @@
           "gap": "解析策略与真实生产 reader 的只读实机入口；尚需最终签名应用实测播放、暂停、切歌、最小化/远端Space和权限恢复后Dock可见元数据。"
         },
         "pressure_resource_rings": {
-          "target": "52pt三层同心CPU/RAM/GPU真实负载环；悬停174pt两行三列数值与同系细环；深浅玻璃内嵌材质、强调色变化与可读性，持续警告、未知/零、固定实时订阅/取消/重试、点击与无额外全量采样",
+          "target": "52pt三层同心CPU/RAM/GPU真实负载环；悬停174pt两行三列中性数值与蓝/薄荷/青柠细环；独立负载橙/红语义、RAM实际内存压力、深浅玻璃材质与可读性，持续警告、未知/零、固定实时订阅/取消/重试、点击与无额外全量采样",
           "status": "partial",
           "evidence": [
             {
@@ -2470,7 +3018,13 @@
               }
             },
             {
-              "test": "SpatialDockResourceRingsTests.testSharedGlassPaletteContrastAcrossAccentAndAccessibilityModes",
+              "test": "SpatialDockResourceRingsTests.testSharedGlassPaletteContrastAcrossAppearanceAndAccessibilityModes",
+              "file": "Tests/RegressionTests/SpatialDockResourceRingsTests.swift",
+              "layer": "N",
+              "execution": "default"
+            },
+            {
+              "test": "SpatialDockResourceRingsTests.testPerMetricSeverityChangesIndependentlyAndRecoversWithoutRelayout",
               "file": "Tests/RegressionTests/SpatialDockResourceRingsTests.swift",
               "layer": "N",
               "execution": "default"
@@ -2486,7 +3040,8 @@
               }
             }
           ],
-          "gap": "原生同心组件与轻量只读采样、固定偏好切换回归；最终签名版真实Space布局、壁纸和硬件不支持GPU边界仍须验收。"
+          "gap": "原生同心组件与轻量只读采样、固定偏好切换回归；最终签名版真实Space布局、壁纸和硬件不支持GPU边界仍须验收。",
+          "regression_reason": "用户选择独立蓝/薄荷/青柠资源环及按严重度着色，旧 Accent 色测试不再对应设计；改为 testSharedGlassPaletteContrastAcrossAppearanceAndAccessibilityModes、testPerMetricSeverityChangesIndependentlyAndRecoversWithoutRelayout 覆盖深浅色、辅助功能及独立级别恢复。"
         },
         "activity_pin_provider_demand": {
           "target": "运行中固定压力或日历、取消和重新固定必须重新协调实时采样/日期；重排/样式不重新订阅，不触碰真实用户权限/数据",

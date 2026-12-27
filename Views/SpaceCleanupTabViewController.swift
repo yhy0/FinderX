@@ -45,6 +45,8 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
     private let volumePopup = NSPopUpButton()
     private let openInWorkspaceButton = SpacePillButton(tone: .subtle)
     private let scanButton = SpacePillButton(tone: .accent)
+    private let duplicateButton = SpacePillButton(title: L("重复文件", "Duplicates"), symbol: "doc.on.doc", tone: .subtle)
+    private var breadcrumbMinimumWidth: NSLayoutConstraint?
     private let spinner = NSProgressIndicator()
     private let spaceScanMotion = ScanMotionController()
     private var wasSpaceScanning = false
@@ -384,6 +386,20 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         }
     }
 
+    override func viewDidLayout() {
+        super.viewDidLayout()
+        // Space Analysis may be narrower than the enclosing workspace due
+        // to sidebars. Keep the new text entry and primary scan reachable;
+        // only compact the secondary open-in-tab control.
+        let width = view.bounds.width
+        guard width > 0 else { return }
+        let compact = width < 800
+        let title = compact ? "" : L("新标签页打开", "Open in New Tab")
+        if openInWorkspaceButton.title != title { openInWorkspaceButton.title = title }
+        let minimum: CGFloat = compact ? 74 : 140
+        if breadcrumbMinimumWidth?.constant != minimum { breadcrumbMinimumWidth?.constant = minimum }
+    }
+
     private func applySpaceContentLayout(showTreemap: Bool, forceSplitBalance: Bool) {
         let targetHost: NSView = showTreemap ? splitRightContainer : spaceContentContainer
         let hostChanged = (currentTableHost !== targetHost)
@@ -602,6 +618,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         openInWorkspaceButton.title = L("新标签页打开", "Open in New Tab")
         openInWorkspaceButton.setSymbol("plus.rectangle.on.folder")
         openInWorkspaceButton.toolTip = L("在新的单工作区标签页中打开当前目录", "Open current folder in a new single-pane tab")
+        openInWorkspaceButton.setAccessibilityLabel(L("新标签页打开", "Open in New Tab"))
         openInWorkspaceButton.tone = .subtle
         openInWorkspaceButton.target = self
         openInWorkspaceButton.action = #selector(openCurrentInWorkspace)
@@ -616,7 +633,10 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         scanButton.target = self
         scanButton.action = #selector(scanAction)
 
-        for v in [backButton, forwardButton, upButton, breadcrumbBar, volumePopup, openInWorkspaceButton, spinner, scanButton] {
+        duplicateButton.target = self
+        duplicateButton.action = #selector(openDuplicateReview)
+        duplicateButton.toolTip = L("按内容检测当前目录的重复文件，单独核对后清理", "Find identical files in this folder, then review them before cleanup")
+        for v in [backButton, forwardButton, upButton, breadcrumbBar, volumePopup, openInWorkspaceButton, duplicateButton, spinner, scanButton] {
             headerBar.addArrangedSubview(v)
         }
         headerBar.orientation = .horizontal
@@ -625,8 +645,17 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         breadcrumbBar.setContentHuggingPriority(.defaultLow, for: .horizontal)
         breadcrumbBar.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         breadcrumbBar.heightAnchor.constraint(equalToConstant: 26).isActive = true
-        breadcrumbBar.widthAnchor.constraint(greaterThanOrEqualToConstant: 140).isActive = true
-        for fixedBtn in [backButton, forwardButton, upButton, volumePopup, openInWorkspaceButton, scanButton] as [NSView] {
+        let crumbMinimum = breadcrumbBar.widthAnchor.constraint(greaterThanOrEqualToConstant: 140)
+        crumbMinimum.isActive = true
+        breadcrumbMinimumWidth = crumbMinimum
+        // A long external volume name must not evict the actions. The
+        // popup menu still exposes its full text and every mounted volume.
+        volumePopup.widthAnchor.constraint(lessThanOrEqualToConstant: 150).isActive = true
+        volumePopup.widthAnchor.constraint(greaterThanOrEqualToConstant: 62).isActive = true
+        volumePopup.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
+        volumePopup.setContentHuggingPriority(.required, for: .horizontal)
+        volumePopup.cell?.lineBreakMode = .byTruncatingTail
+        for fixedBtn in [backButton, forwardButton, upButton, openInWorkspaceButton, duplicateButton, scanButton] as [NSView] {
             fixedBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
             fixedBtn.setContentHuggingPriority(.required, for: .horizontal)
         }
@@ -1155,6 +1184,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         let cur = currentDirectory.path
         if let idx = mountedVolumes.lastIndex(where: { cur == $0.url.path || cur.hasPrefix($0.url.path == "/" ? "/" : $0.url.path + "/") }) {
             volumePopup.selectItem(at: idx)
+            volumePopup.toolTip = mountedVolumes[idx].name
         }
     }
 
@@ -1829,6 +1859,29 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         } else {
             refreshUI()
         }
+    }
+
+    @objc private func openDuplicateReview() {
+        guard isSpaceAnalysisTab, let owner = view.window else { return }
+        DuplicateSpaceReviewController.present(from: owner, directory: currentDirectory, onRemoved: { [weak self] urls, paths, uncertain in
+            guard let self else { return }
+            let feedback = L("重复文件：已移到废纸篓 \(urls.count) 项", "Duplicates: moved \(urls.count) items to Trash")
+            for path in Set(urls.map({ $0.deletingLastPathComponent() })) {
+                FileOperations.notifyChange(in: path)
+            }
+            self.spaceAnalysis.recordTrashFeedback(feedback, removedURLs: urls, preResolvedPaths: paths)
+            if uncertain { self.spaceAnalysis.invalidate(containing: self.currentDirectory) }
+            self.volumeCapacityRefresh.invalidate()
+            self.refreshUI()
+        }, onRestored: { [weak self] urls in
+            guard let self, !urls.isEmpty else { return }
+            for path in Set(urls.map({ $0.deletingLastPathComponent() })) {
+                FileOperations.notifyChange(in: path)
+                self.spaceAnalysis.invalidate(containing: path)
+            }
+            self.volumeCapacityRefresh.invalidate()
+            self.refreshUI()
+        })
     }
 
     @objc private func selectRecommendedCleanup() {

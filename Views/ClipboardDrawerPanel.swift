@@ -1217,6 +1217,8 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
     private static let cardWidth: CGFloat = 248
     private static let cardHeight: CGFloat = 236
     private static let pageSize: Int = 80
+    private static let pageLookaheadCards = 16
+    private static let drawerOpenDuration: CFTimeInterval = 0.24
 
     private var panel: ClipboardDrawerWindow?
     private var glassBackdrop: GlassSurfaceView?
@@ -1278,7 +1280,16 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
     private var isReplacingQuery = false
     private var transitionGeneration = 0
     private var transitionShield: MotionTransitionShieldView?
-    private var needsEntranceStagger = false
+    private var openStartedAt: CFTimeInterval = 0
+    private var lastOpenSetupMS: Double = 0
+    private var lastOpenBuildMS: Double = 0
+    private var lastOpenPresentationMS: Double = 0
+    private var lastPageQueryMS: Double = 0
+    private var lastPageApplyMS: Double = 0
+    private var firstPageReadyMS: Double = 0
+    private var transitionReadyMS: Double = 0
+    private var lastPagingQueryMS: Double = 0
+    private var lastPagingApplyMS: Double = 0
     private var lastEdgeMaskState: (leading: Bool, trailing: Bool, size: CGSize) = (false, false, .zero)
 
     private init(fixtureDatabase: ClipboardDatabase?) {
@@ -1414,6 +1425,10 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
         let corners: CACornerMask = floatingAboveDock
             ? [.layerMinXMinYCorner, .layerMaxXMinYCorner, .layerMinXMaxYCorner, .layerMaxXMaxYCorner]
             : [.layerMinXMaxYCorner, .layerMaxXMaxYCorner]
+        // A reused drawer normally stays on the same side of the native
+        // Dock. Avoid triggering liquid-glass mask/optical relayout unless
+        // the placement actually changed.
+        guard contentContainer.layer?.maskedCorners != corners else { return }
         contentContainer.layer?.maskedCorners = corners
         glassBackdrop?.setCornerRadius(18, maskedCorners: corners)
     }
@@ -1443,10 +1458,17 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
     }
 
     func show() {
+        openStartedAt = CACurrentMediaTime()
+        firstPageReadyMS = 0
+        transitionReadyMS = 0
         invalidatePendingPaste()
         backingReleaseTask?.cancel()
         backingReleaseTask = nil
-        ensurePanelBuilt()
+        let screen = preferredScreen()
+        let layout = computeDrawerLayout(on: screen)
+        let buildStarted = CACurrentMediaTime()
+        ensurePanelBuilt(frame: layout.frame, floatingAboveDock: layout.floatingAboveDock)
+        lastOpenBuildMS = (CACurrentMediaTime() - buildStarted) * 1000
         guard let panel, let contentContainer else { return }
         let wasVisible = panel.isVisible
         if !wasVisible, fixtureDatabase == nil {
@@ -1463,24 +1485,24 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
                 }
             }
         }
-        let screen = preferredScreen()
-        let layout = computeDrawerLayout(on: screen)
         applyContainerCorners(floatingAboveDock: layout.floatingAboveDock)
 
+        let presentationStarted = CACurrentMediaTime()
         glassBackdrop?.applyCurrentSettings()
         panel.sharingType = AppSettings.shared.clipboardShowDuringScreenShare ? .readOnly : .none
         targetVisible = true
         updatePasteDestinationLabel()
-        panel.setFrame(layout.frame, display: false)
+        if panel.frame != layout.frame { panel.setFrame(layout.frame, display: false) }
         contentContainer.setFrameOrigin(.zero)
         panel.alphaValue = 1.0
         panel.orderFrontRegardless()
         if fixtureDatabase == nil { panel.makeKey() }
         panel.makeFirstResponder(collectionView)
-        needsEntranceStagger = !FinderMotion.shouldReduceMotion && !wasVisible
+        lastOpenPresentationMS = (CACurrentMediaTime() - presentationStarted) * 1000
         reloadItems(selectFirst: true)
         transitionDrawer(open: true, fromHidden: !wasVisible)
         if fixtureDatabase == nil { installOutsideClickMonitor() }
+        lastOpenSetupMS = (CACurrentMediaTime() - openStartedAt) * 1000
     }
 
     private func cancelReload() {
@@ -1503,7 +1525,6 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
             return
         }
         targetVisible = false
-        needsEntranceStagger = false
         cancelReload()
         // Cancel offscreen thumbnail subscribers; their in-flight shared decode can finish
         // without updating released/recycled cards.
@@ -1543,6 +1564,7 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
         layer.opacity = toOpacity
         CATransaction.commit()
         if immediate || FinderMotion.shouldReduceMotion {
+            if open { transitionReadyMS = (CACurrentMediaTime() - openStartedAt) * 1000 }
             completion?()
             return
         }
@@ -1557,22 +1579,18 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
                 shield.onInterrupt = { [weak self] in self?.settleOpeningTransition() }
             }
         }
-        let position: CABasicAnimation
-        if open {
-            position = FinderMotion.makeSpring(keyPath: "transform.translation.y", preset: .gentle,
-                                               from: fromY, to: toY)
-        } else {
-            let fadeOut = CABasicAnimation(keyPath: "transform.translation.y")
-            fadeOut.fromValue = fromY
-            fadeOut.toValue = toY
-            fadeOut.duration = 0.15
-            fadeOut.timingFunction = FinderMotion.Timing.easeIn
-            position = fadeOut
-        }
+        // A full-width drawer needs a short, bounded geometry transition. The
+        // old spring's settling tail kept the hit-test shield installed long
+        // after the cards were visible; a second card entrance compounded it.
+        let position = CABasicAnimation(keyPath: "transform.translation.y")
+        position.fromValue = fromY
+        position.toValue = toY
+        position.duration = open ? Self.drawerOpenDuration : 0.15
+        position.timingFunction = open ? FinderMotion.Timing.easeOut : FinderMotion.Timing.easeIn
         let opacity = CABasicAnimation(keyPath: "opacity")
         opacity.fromValue = fromOpacity
         opacity.toValue = toOpacity
-        opacity.duration = open ? FinderMotion.Duration.standard : 0.15
+        opacity.duration = position.duration
         opacity.timingFunction = open ? FinderMotion.Timing.easeOut : FinderMotion.Timing.easeIn
         CATransaction.begin()
         CATransaction.setCompletionBlock { [weak self] in
@@ -1580,6 +1598,7 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
                 guard let self, self.transitionGeneration == generation else { return }
                 self.transitionShield?.removeFromSuperview()
                 self.transitionShield = nil
+                if open { self.transitionReadyMS = (CACurrentMediaTime() - self.openStartedAt) * 1000 }
                 completion?()
             }
         }
@@ -1595,14 +1614,17 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
         transitionShield = nil
         contentContainer?.layer?.removeAnimation(forKey: "finderMotion.drawerPosition")
         contentContainer?.layer?.removeAnimation(forKey: "finderMotion.drawerOpacity")
-        needsEntranceStagger = false
+        transitionReadyMS = (CACurrentMediaTime() - openStartedAt) * 1000
     }
 
     // MARK: - Build UI
 
-    private func buildDrawerWindow() -> ClipboardDrawerWindow {
+    private func buildDrawerWindow(frame: NSRect) -> ClipboardDrawerWindow {
+        // Construct directly at the usable screen geometry; building the
+        // glass view at a dummy 1200pt frame then resizing before show
+        // forces a redundant AppKit/WindowServer layout of the whole panel.
         let win = ClipboardDrawerWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 1200, height: Self.drawerHeight),
+            contentRect: frame,
             styleMask: [.borderless, .nonactivatingPanel, .fullSizeContentView],
             backing: .buffered,
             defer: false
@@ -1621,16 +1643,16 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
         win.onKeyEvent = { [weak self] event in
             self?.handleKeyEvent(event) ?? false
         }
-        let host = NSView(frame: NSRect(x: 0, y: 0, width: 1200, height: Self.drawerHeight))
+        let host = NSView(frame: NSRect(origin: .zero, size: frame.size))
         host.wantsLayer = true
         win.contentView = host
         return win
     }
 
-    private func ensurePanelBuilt() {
+    private func ensurePanelBuilt(frame: NSRect, floatingAboveDock: Bool) {
         if isBuilt {
             if panel == nil, let container = contentContainer {
-                let win = buildDrawerWindow()
+                let win = buildDrawerWindow(frame: frame)
                 if let host = win.contentView {
                     container.frame = host.bounds
                     container.autoresizingMask = [.width, .height]
@@ -1641,22 +1663,25 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
             return
         }
 
-        let win = buildDrawerWindow()
+        let win = buildDrawerWindow(frame: frame)
         guard let host = win.contentView else { return }
 
+        let corners: CACornerMask = floatingAboveDock
+            ? [.layerMinXMinYCorner, .layerMaxXMinYCorner, .layerMinXMaxYCorner, .layerMaxXMaxYCorner]
+            : [.layerMinXMaxYCorner, .layerMaxXMaxYCorner]
         let container = NSView(frame: host.bounds)
         container.autoresizingMask = [.width, .height]
         container.wantsLayer = true
         container.layer?.cornerRadius = 18
         container.layer?.cornerCurve = .continuous
-        container.layer?.maskedCorners = [.layerMinXMaxYCorner, .layerMaxXMaxYCorner]
+        container.layer?.maskedCorners = corners
         container.layer?.masksToBounds = true
         host.addSubview(container)
 
         let glass = GlassSurfaceView(
             role: .floatingPanel,
             cornerRadius: 18,
-            maskedCorners: [.layerMinXMaxYCorner, .layerMaxXMaxYCorner]
+            maskedCorners: corners
         )
         glass.translatesAutoresizingMaskIntoConstraints = false
         container.addSubview(glass)
@@ -1901,6 +1926,7 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
                 do { try await Task.sleep(for: .milliseconds(130)) } catch { return }
             }
             guard !Task.isCancelled else { return }
+            let queryStarted = CACurrentMediaTime()
             let page: ClipboardDatabase.DrawerPage
             if let fixture {
                 page = await fixture.drawerPageAsync(limit: limit, kind: kind,
@@ -1916,7 +1942,13 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
                 self.isReplacingQuery = false
                 return
             }
+            self.lastPageQueryMS = (CACurrentMediaTime() - queryStarted) * 1000
+            let applyStarted = CACurrentMediaTime()
             self.applyDrawerPage(page, selectFirst: replace)
+            self.lastPageApplyMS = (CACurrentMediaTime() - applyStarted) * 1000
+            if self.firstPageReadyMS == 0 {
+                self.firstPageReadyMS = (CACurrentMediaTime() - self.openStartedAt) * 1000
+            }
             self.isReplacingQuery = false
             self.isLoadingPage = false
             self.reloadTask = nil
@@ -1958,7 +1990,6 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
             collectionView.reloadData()
         }
         guard !items.isEmpty else {
-            needsEntranceStagger = false
             updateHorizontalScrollEdgeFade()
             return
         }
@@ -1984,12 +2015,8 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
                 }
             }
         }
-        if needsEntranceStagger {
-            needsEntranceStagger = false
-            collectionView.layoutSubtreeIfNeeded()
-            FinderMotion.staggerEntrance(collectionView.visibleItems().sorted { $0.view.frame.minX < $1.view.frame.minX }.map(\.view),
-                                         stepDelay: 0.022, maxTotalDelay: 0.16, yOffset: 8, preset: .snappy)
-        }
+        // The drawer itself animates in. Do not animate individual cards
+        // again after a delayed query; their final frames must be interactive.
         updateHorizontalScrollEdgeFade()
     }
 
@@ -2039,7 +2066,11 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
         guard targetVisible, hasMoreItems, !isLoadingPage else { return }
         let visibleMaxX = scrollView.contentView.bounds.maxX
         let contentWidth = collectionView.bounds.width
-        if contentWidth > 0 && (contentWidth - visibleMaxX) < 520 {
+        // Start a single bounded page well before the viewport hits the end.
+        // Fast keyboard/wheel scrolling can cross two cards in one callback.
+        let viewportWidth = scrollView.contentView.bounds.width
+        let lookahead = max(viewportWidth * 2, CGFloat(Self.pageLookaheadCards) * (Self.cardWidth + 12))
+        if contentWidth > 0 && (contentWidth - visibleMaxX) < lookahead {
             loadNextPage()
         }
     }
@@ -2101,20 +2132,37 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
         let sourceApp = selectedSourceApp
         let query = searchQuery
 
-        let database = self.database
-        Task { @MainActor [weak self] in
-            let nextBatch = await database.fetchItemsAsync(
-                limit: Self.pageSize,
-                offset: offset,
-                kind: kind,
-                pinnedOnly: pinnedOnly,
-                sourceAppName: sourceApp,
-                search: query
-            )
-            guard let self, self.reloadGeneration == generation else { return }
+        let fixture = fixtureDatabase
+        // Share the cancellable generation/handle with replacement queries.
+        // A stale page must neither append nor hold up the current search.
+        reloadTask = Task { @MainActor [weak self] in
+            let queryStarted = CACurrentMediaTime()
+            let nextBatch: [ClipboardItem]
+            if let fixture {
+                nextBatch = await fixture.fetchItemsAsync(limit: Self.pageSize, offset: offset,
+                    kind: kind, pinnedOnly: pinnedOnly, sourceAppName: sourceApp, search: query)
+            } else {
+                nextBatch = await ClipboardDatabase.sharedFetchItemsAsync(limit: Self.pageSize, offset: offset,
+                    kind: kind, pinnedOnly: pinnedOnly, sourceAppName: sourceApp, search: query)
+            }
+            guard let self, !Task.isCancelled, self.targetVisible, self.reloadGeneration == generation else { return }
+            self.lastPagingQueryMS = (CACurrentMediaTime() - queryStarted) * 1000
+            self.reloadTask = nil
+            defer { self.isLoadingPage = false }
             if nextBatch.isEmpty {
                 self.hasMoreItems = false
-                self.isLoadingPage = false
+                return
+            }
+            let applyStarted = CACurrentMediaTime()
+            let existingIDs = Set(self.items.map(\.eventID))
+            guard nextBatch.allSatisfy({ !existingIDs.contains($0.eventID) }) else {
+                // A new event can arrive between the old page and this OFFSET.
+                // Re-read the current extent by identity rather than append
+                // duplicates (historyDidChange will also reconcile).
+                Task { @MainActor [weak self] in
+                    guard let self, self.targetVisible, self.reloadGeneration == generation else { return }
+                    self.reloadItems(selectFirst: false)
+                }
                 return
             }
             let startIdx = self.items.count
@@ -2122,7 +2170,7 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
             self.hasMoreItems = self.items.count < self.totalMatchingCount
             let newPaths = Set((startIdx..<self.items.count).map { IndexPath(item: $0, section: 0) })
             self.collectionView.insertItems(at: newPaths)
-            self.isLoadingPage = false
+            self.lastPagingApplyMS = (CACurrentMediaTime() - applyStarted) * 1000
         }
     }
 
@@ -2547,17 +2595,19 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
         guard !items.isEmpty else { return }
         let sortedSelected = collectionView.selectionIndexPaths.map(\.item).sorted()
         let current = (delta > 0 ? sortedSelected.last : sortedSelected.first) ?? 0
-        if delta > 0 && hasMoreItems && current >= items.count - 10 {
+        if delta > 0 && hasMoreItems && current >= items.count - Self.pageLookaheadCards {
             loadNextPage()
         }
         let next = max(0, min(items.count - 1, current + delta))
         let ip = IndexPath(item: next, section: 0)
+        guard next != current || collectionView.selectionIndexPaths.isEmpty else { return }
         collectionView.selectionIndexPaths = [ip]
         scrollItemIntoView(at: next, animated: animated)
     }
 
     private func scrollItemIntoView(at index: Int, animated: Bool) {
-        collectionView.layoutSubtreeIfNeeded()
+        // Flow layout is a fixed, single horizontal row. A keyboard repeat
+        // must not force a full layout merely to locate the next card.
         let ip = IndexPath(item: index, section: 0)
         let margin: CGFloat = 16
         let itemFrame: NSRect
@@ -2977,6 +3027,15 @@ extension ClipboardDrawerController {
         let scrollX: CGFloat
         let maxScrollX: CGFloat
         let liveCells: Int
+        let openSetupMS: Double
+        let openBuildMS: Double
+        let openPresentationMS: Double
+        let queryMS: Double
+        let applyMS: Double
+        let firstPageReadyMS: Double
+        let transitionReadyMS: Double
+        let pagingQueryMS: Double
+        let pagingApplyMS: Double
     }
 
     static func makePerformanceFixture(database: ClipboardDatabase) -> ClipboardDrawerController {
@@ -2995,7 +3054,11 @@ extension ClipboardDrawerController {
             windowVisible: panel?.isVisible == true, transitionActive: transitionShield != nil,
             scrollX: scrollView.contentView.bounds.minX,
             maxScrollX: max(0,(scrollView.documentView?.bounds.width ?? 0)-scrollView.contentView.bounds.width),
-            liveCells: collectionView.visibleItems().count)
+            liveCells: collectionView.visibleItems().count, openSetupMS: lastOpenSetupMS,
+            openBuildMS: lastOpenBuildMS, openPresentationMS: lastOpenPresentationMS,
+            queryMS: lastPageQueryMS, applyMS: lastPageApplyMS, firstPageReadyMS: firstPageReadyMS,
+            transitionReadyMS: transitionReadyMS, pagingQueryMS: lastPagingQueryMS,
+            pagingApplyMS: lastPagingApplyMS)
     }
 
     var performanceHostView: NSView? {
@@ -3032,6 +3095,18 @@ extension ClipboardDrawerController {
         precondition(fixtureDatabase != nil)
         collectionView.layoutSubtreeIfNeeded()
         scrollView.smoothScrollTo(x: performanceState.maxScrollX, animated: true)
+    }
+
+    /// Enter the real lookahead zone without actually exhausting the old page.
+    func performanceApproachPageBoundary() {
+        precondition(fixtureDatabase != nil)
+        collectionView.layoutSubtreeIfNeeded()
+        scrollView.smoothScrollTo(x: max(0, performanceState.maxScrollX - 1200), animated: false)
+    }
+
+    var performanceLoadedEventIDs: [String] {
+        precondition(fixtureDatabase != nil)
+        return items.map(\.eventID)
     }
 
     func performanceKey(_ key: UInt16, modifiers: NSEvent.ModifierFlags = [], chars: String = "", repeated: Bool = false) {

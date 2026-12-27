@@ -1037,12 +1037,19 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
             }
             var updatedNodes: [JunkTreeNode] = []
             for item in summary.items {
-                if item.defaultSelected && !userTouchedIDs.contains(item.id) {
+                if item.isCleanupSelectable && item.defaultSelected && !userTouchedIDs.contains(item.id) {
                     checkedItemIDs.insert(item.id)
                 }
+                if !item.isCleanupSelectable { checkedItemIDs.remove(item.id) }
                 if let existing = existingByID[item.id] {
                     existing.item = item
-                    if !item.children.isEmpty && existing.children.isEmpty {
+                    if item.isPreviewOnly || item.isScopedCacheLeaf {
+                        existing.children = []
+                        existing.isLoaded = true
+                    } else if item.cliPreview != nil {
+                        existing.children = item.children.map { JunkTreeNode(item: $0, parent: existing) }
+                        existing.isLoaded = true
+                    } else if !item.children.isEmpty && existing.children.isEmpty {
                         existing.children = item.children.map { JunkTreeNode(item: $0, parent: existing) }
                         existing.isLoaded = true
                     }
@@ -1101,7 +1108,7 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
     // MARK: - Tri-State Tree Selection Helpers
 
     private func isNodeEffectivelyChecked(_ node: JunkTreeNode) -> Bool {
-        if node.isPlaceholder { return false }
+        if node.isPlaceholder || !node.item.isCleanupSelectable { return false }
         var cur: JunkTreeNode? = node
         while let n = cur {
             if checkedItemIDs.contains(n.item.id) { return true }
@@ -1120,7 +1127,7 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
     }
 
     private func checkState(for node: JunkTreeNode) -> NSControl.StateValue {
-        if node.isPlaceholder { return .off }
+        if node.isPlaceholder || !node.item.isCleanupSelectable { return .off }
         if isNodeEffectivelyChecked(node) { return .on }
         if hasAnyCheckedDescendant(node) { return .mixed }
         return .off
@@ -1136,7 +1143,7 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
     private func promoteAncestorsIfComplete(from node: JunkTreeNode?) {
         var cur = node
         while let parent = cur {
-            let realChildren = parent.children.filter { !$0.isPlaceholder }
+            let realChildren = parent.children.filter { !$0.isPlaceholder && $0.item.isCleanupSelectable }
             if parent.isLoaded && !realChildren.isEmpty && realChildren.allSatisfy({ checkedItemIDs.contains($0.item.id) }) {
                 for child in realChildren {
                     checkedItemIDs.remove(child.item.id)
@@ -1150,7 +1157,7 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
     }
 
     private func setNode(_ node: JunkTreeNode, checked: Bool) {
-        guard !node.isPlaceholder else { return }
+        guard !node.isPlaceholder, node.item.isCleanupSelectable else { return }
         userTouchedIDs.insert(node.item.id)
         if checked {
             removeDescendantChecks(under: node)
@@ -1175,7 +1182,7 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
                     for i in stride(from: chain.count - 1, through: 1, by: -1) {
                         let parentNode = chain[i]
                         let excludedChild = chain[i - 1]
-                        for sibling in parentNode.children where !sibling.isPlaceholder && sibling !== excludedChild {
+                        for sibling in parentNode.children where !sibling.isPlaceholder && sibling.item.isCleanupSelectable && sibling !== excludedChild {
                             checkedItemIDs.insert(sibling.item.id)
                         }
                     }
@@ -1190,7 +1197,7 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
     private func collectCheckedNodes(in nodes: [JunkTreeNode]) -> [JunkTreeNode] {
         var result: [JunkTreeNode] = []
         func walk(_ list: [JunkTreeNode]) {
-            for node in list where !node.isPlaceholder {
+            for node in list where !node.isPlaceholder && node.item.isCleanupSelectable {
                 if checkedItemIDs.contains(node.item.id) {
                     result.append(node)
                 } else if !node.children.isEmpty {
@@ -1212,6 +1219,20 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         }
         return all
     }
+
+    #if DEBUG
+    func installCLIPreviewFixture(_ items: [JunkItem]) {
+        selectedCategory = .developerCaches
+        let report = JunkScanReport(categories: [.init(category: .developerCaches, items: items)],
+                                    skippedRunningApps: [], scannedAt: Date())
+        applyLiveReport(report, isFinal: true)
+        refreshStateVisibility()
+    }
+    var testCLIOutline: NSOutlineView { itemsOutline }
+    var testCLISelectedIDs: Set<String> { Set(selectedEffectiveNodes().map(\.item.id)) }
+    var testCLICleanEnabled: Bool { cleanSelectedBtn.isEnabled }
+    func testCLIRowID(_ row: Int) -> String? { (itemsOutline.item(atRow: row) as? JunkTreeNode)?.item.id }
+    #endif
 
     // MARK: - UI Construction
 
@@ -1962,10 +1983,12 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
 
         let checkedInCat = selectedEffectiveNodes(for: selectedCategory)
         let checkedBytes = checkedInCat.reduce(Int64(0)) { $0 + $1.item.bytes }
+        let hasUnmeasured = checkedInCat.contains { $0.item.cliPreview?.hasUnknownReclaim == true }
+        let guestBytes = checkedInCat.reduce(Int64(0)) { $0 + ($1.item.cliPreview?.guestEstimatedBytes ?? 0) }
         if checkedInCat.isEmpty {
             rightTitleLabel.stringValue = "\(selectedCategory.title)  ·  \(L("未勾选", "None Selected"))"
         } else {
-            rightTitleLabel.stringValue = "\(selectedCategory.title)  ·  \(L("已选", "Selected")) \(FileItem.formattedSize(checkedBytes))"
+            rightTitleLabel.stringValue = "\(selectedCategory.title)  ·  \(L("已选", "Selected")) " + (checkedBytes == 0 && (hasUnmeasured || guestBytes > 0) ? L("\(checkedInCat.count) 项", "\(checkedInCat.count) items") : FileItem.formattedSize(checkedBytes)) + (guestBytes > 0 ? " · VM ≈" + FileItem.formattedSize(guestBytes) : "") + (hasUnmeasured ? L(" · 含未知", " · unknown included") : "")
         }
         rightSubtitleLabel.stringValue = selectedCategory.subtitle
         managePurgePathsBtn.isHidden = (selectedCategory != .projectArtifacts)
@@ -1973,7 +1996,7 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
 
     private func updatePathFooter() {
         let row = itemsOutline.selectedRow
-        if let node = itemsOutline.item(atRow: row) as? JunkTreeNode, !node.isPlaceholder {
+        if let node = itemsOutline.item(atRow: row) as? JunkTreeNode, !node.isPlaceholder, node.item.cliPreview == nil, (!node.item.isPreviewOnly || node.parent == nil) {
             pathFooterBar.setURL(node.item.url)
         } else {
             pathFooterBar.setPath(nil)
@@ -2056,6 +2079,11 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         let allRootCount = categories.reduce(0) { $0 + $1.items.count }
         let checkedNodes = selectedEffectiveNodes()
         let checkedBytes = checkedNodes.reduce(Int64(0)) { $0 + $1.item.bytes }
+        let unmeasured = checkedNodes.filter { $0.item.cliPreview?.hasUnknownReclaim == true }.count
+        let guestBytes = checkedNodes.reduce(Int64(0)) { $0 + ($1.item.cliPreview?.guestEstimatedBytes ?? 0) }
+        let hasNonHostEstimate = unmeasured > 0 || guestBytes > 0
+        let guestSuffix = guestBytes > 0 ? L(" · 虚拟机≈", " · VM ≈") + FileItem.formattedSize(guestBytes) : ""
+        let unknownSuffix = (unmeasured > 0 ? L(" · \(unmeasured) 项回收量未知", " · \(unmeasured) reclaim unknown") : "") + guestSuffix
 
         let skippedApps = report?.skippedRunningApps ?? []
         let skippedSuffix: String = skippedApps.isEmpty
@@ -2083,11 +2111,11 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
 
         // Card 1: 已选项目占用（估算）
         kpiSelectedValueLabel.textColor = checkedBytes > 0 ? .controlAccentColor : .secondaryLabelColor
-        kpiSelectedValueLabel.setText(checkedBytes > 0 ? FileItem.formattedSize(checkedBytes) : "0 B", animated: true)
+        kpiSelectedValueLabel.setText(checkedBytes > 0 ? FileItem.formattedSize(checkedBytes) + (unmeasured > 0 ? "+" : "") : (hasNonHostEstimate ? "—" : "0 B"), animated: true)
         kpiSelectedFootLabel.stringValue = L(
             "已勾选 \(checkedCatCount) / \(nonEmptyCatCount) 个分类 · \(checkedNodes.count) 项",
             "\(checkedCatCount) / \(nonEmptyCatCount) categories · \(checkedNodes.count) items"
-        )
+        ) + unknownSuffix
 
         // Card 2: 当前卷可用空间
         kpiAfterFreeValueLabel.setText(freeNow.map { FileItem.formattedSize($0) } ?? "—", animated: true)
@@ -2122,8 +2150,8 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         } else {
             dockPrefixLabel.stringValue = L("已选处理量（估算）", "Selected (est.)")
             heroSizeLabel.textColor = .controlAccentColor
-            heroSizeLabel.setText(FileItem.formattedSize(checkedBytes), animated: true)
-            summaryLabel.stringValue = "\(skippedSuffix)\(snapshotSuffix)".trimmingCharacters(in: CharacterSet(charactersIn: " ·"))
+            heroSizeLabel.setText(checkedBytes == 0 && hasNonHostEstimate ? "—" : FileItem.formattedSize(checkedBytes) + (unmeasured > 0 ? "+" : ""), animated: true)
+            summaryLabel.stringValue = "\(unknownSuffix)\(skippedSuffix)\(snapshotSuffix)".trimmingCharacters(in: CharacterSet(charactersIn: " ·"))
         }
         let busy = isScanning || isCleaning
         clearChecksBtn.isHidden = checkedNodes.isEmpty || busy
@@ -2135,7 +2163,9 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
             ? L("清理中…", "Cleaning…")
             : (checkedNodes.isEmpty
                 ? L("立即安全清理", "Clean Safely")
-                : L("立即安全清理 (\(FileItem.formattedSize(checkedBytes)))", "Clean Safely (\(FileItem.formattedSize(checkedBytes)))"))
+                : (hasNonHostEstimate && checkedBytes == 0
+                   ? L("清理所选 \(checkedNodes.count) 项", "Clean \(checkedNodes.count) selected")
+                   : L("立即安全清理 (\(FileItem.formattedSize(checkedBytes))\(unmeasured > 0 ? "+" : ""))", "Clean Safely (\(FileItem.formattedSize(checkedBytes))\(unmeasured > 0 ? "+" : ""))")))
     }
 
     // MARK: - Actions
@@ -2161,7 +2191,7 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
     @objc private func selectSafeItems() {
         checkedItemIDs.removeAll()
         for cat in JunkCategory.allCases {
-            for node in categoryNodes[cat] ?? [] where node.item.safety == .safe && node.item.defaultSelected {
+            for node in categoryNodes[cat] ?? [] where node.item.isCleanupSelectable && node.item.safety == .safe && node.item.defaultSelected {
                 checkedItemIDs.insert(node.item.id)
             }
         }
@@ -2209,7 +2239,11 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
     @objc private func itemDoubleClicked() {
         let row = itemsOutline.clickedRow
         guard let node = itemsOutline.item(atRow: row) as? JunkTreeNode, !node.isPlaceholder else { return }
-        let openInTabRequested = NSEvent.modifierFlags.contains(.command)
+        if (node.item.isPreviewOnly && node.parent != nil) || (node.item.cliPreview != nil && !node.item.isExpandable) {
+            presentCLIPreview(node)
+            return
+        }
+        let openInTabRequested = NSEvent.modifierFlags.contains(.command) && node.item.cliPreview == nil
         if openInTabRequested || !node.item.isExpandable {
             onOpenInNewTab?(node.item.url.deletingLastPathComponent(), [node.item.url])
             return
@@ -2316,6 +2350,13 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
 
     private func buildItemContextMenu(for node: JunkTreeNode) -> NSMenu {
         let menu = NSMenu()
+        if node.item.cliPreview != nil || (node.item.isPreviewOnly && node.parent != nil) {
+            let preview = NSMenuItem(title: L("查看清理预览", "View Cleanup Preview"), action: #selector(contextCLIPreview(_:)), keyEquivalent: "")
+            preview.target = self
+            preview.representedObject = node
+            menu.addItem(preview)
+            return menu
+        }
         if node.item.isExpandable {
             let expanded = itemsOutline.isItemExpanded(node)
             let toggle = NSMenuItem(
@@ -2347,6 +2388,41 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
             menu.addItem(ignore)
         }
         return menu
+    }
+
+    @objc private func contextCLIPreview(_ sender: NSMenuItem) {
+        guard let node = sender.representedObject as? JunkTreeNode else { return }
+        presentCLIPreview(node)
+    }
+
+    private func presentCLIPreview(_ node: JunkTreeNode) {
+        let target = node.item.isPreviewOnly ? node.parent : node
+        guard let item = target?.item, let preview = item.cliPreview else { return }
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = item.name + " · " + preview.summaryText
+        alert.informativeText = preview.statusText + "\n" + preview.explanation
+        if !preview.entries.isEmpty {
+            let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 500, height: min(240, max(80, preview.entries.count * 18))))
+            scroll.hasVerticalScroller = true
+            scroll.borderType = .bezelBorder
+            let text = NSTextView(frame: scroll.bounds)
+            text.isEditable = false
+            text.isSelectable = true
+            text.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+            text.textColor = .labelColor
+            text.textContainerInset = NSSize(width: 8, height: 8)
+            text.isVerticallyResizable = true
+            text.autoresizingMask = [.width]
+            text.string = preview.entries.map { entry in
+                (entry.bytes.map { FileItem.formattedSize($0) } ?? "—") + "  " + entry.label
+            }.joined(separator: "\n")
+            scroll.documentView = text
+            alert.accessoryView = scroll
+        }
+        alert.addButton(withTitle: L("关闭", "Close"))
+        if let window { alert.beginSheetModal(for: window) }
+        else { alert.runModal() }
     }
 
     @objc private func contextToggleExpand(_ sender: NSMenuItem) {
@@ -2493,8 +2569,12 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
             "确定要清理所选的 \(targets.count) 项垃圾吗？",
             "Clean \(targets.count) selected junk item(s)?"
         )
+        let cliLabels = targets.compactMap { item -> String? in
+            guard let preview = item.cliPreview else { return nil }
+            return "• " + item.name + " · " + preview.summaryText + " (" + preview.statusText + ")"
+        }
         let cliNotice = hasCLICleanup
-            ? L("包含 CLI 命令行清理项（如 brew / docker / pnpm / conda），将直接调用对应命令且无法通过废纸篓还原。", "Includes CLI cleanup tasks (brew / docker / pnpm / conda) which run directly and cannot be restored from Trash.")
+            ? L("以下所选 CLI 操作将由各工具直接执行，无法通过废纸篓还原；占用上限不是释放承诺。", "Selected owner-tool commands run directly and cannot be restored from Trash; allocation bounds are not a reclamation promise.") + "\n" + cliLabels.joined(separator: "\n")
             : ""
         let informativeText: String
         if hasDirectEmpty && (hasTrashTargets || hasSharedBlobReclaim) {
@@ -2577,10 +2657,23 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
                 }
 
                 // P0 Pre-Delete Re-Validation: dev/ino, symlink, protected path, cloud root, live running apps, lsof
+                let currentCommands: [String]
+                let currentApps: JunkCleanupScanner.RunningAppSnapshot
+                if case .runCLICleanup = item.cleanupStrategy {
+                    currentCommands = JunkCleanupScanner.captureActiveProcessCommands()
+                    currentApps = JunkCleanupScanner.RunningAppSnapshot.capture()
+                } else if item.isScopedCacheLeaf {
+                    currentCommands = JunkCleanupScanner.captureActiveProcessCommands()
+                    currentApps = JunkCleanupScanner.RunningAppSnapshot.capture()
+                } else {
+                    currentCommands = activeProcessCommands
+                    currentApps = liveRunningApps
+                }
                 if case .skipped(let reason) = JunkCleanupScanner.validateBeforeCleanup(
                     item: item,
-                    runningApps: liveRunningApps,
-                    activeProcessCommands: activeProcessCommands
+                    runningApps: currentApps,
+                    activeProcessCommands: currentCommands,
+                    control: control
                 ) {
                     DebugLog.warn("JunkClean", "Skipped [\(item.category.rawValue)] reason=\(reason) path=\(item.url.path)")
                     skippedMessages.append("\(item.name): \(reason)")
@@ -2689,14 +2782,17 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
                     }
 
                 case .runCLICleanup(let tool):
-                    let res = JunkCleanupScanner.runCLICleanupTool(tool)
+                    let res = JunkCleanupScanner.runCLICleanupTool(tool, expected: item.cliPreview,
+                                                                   binary: item.url.path, control: control)
                     if res.success {
                         removedIDs.insert(item.id)
                         cliCompleted += 1
-                        let freed: Int64 = 0 // CLI reports success but does not measure bytes.
-                        DebugLog.info("JunkClean", "Cleaned [\(item.category.rawValue)] strategy=cli(\(tool.rawValue)) bytes=\(freed)")
-                    } else {
-                        DebugLog.warn("JunkClean", "Failed [\(item.category.rawValue)] strategy=cli(\(tool.rawValue)) error=\(res.summary)")
+                        let reported = max(0, res.reportedBytes ?? 0)
+                        freedBytes += reported
+                        categoryFreed[item.category, default: 0] += reported
+                        DebugLog.info("JunkClean", "Cleaned [\(item.category.rawValue)] strategy=cli(\(tool.rawValue)) toolReportedBytes=\(res.reportedBytes.map(String.init) ?? "unknown")")
+                    } else if !res.cancelled {
+                        DebugLog.warn("JunkClean", "Failed [\(item.category.rawValue)] strategy=cli(\(tool.rawValue))")
                         errors.append("\(item.name): \(res.summary)")
                     }
 
@@ -2776,8 +2872,10 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
                     else { failedTargets += 1 }
                 }
                 let byteDelta = max(0, freedBytes - bytesBeforeTarget)
-                if case .emptyDirectoryContents = item.cleanupStrategy { removedBytes += byteDelta }
-                else { trashedBytes += byteDelta }
+                switch item.cleanupStrategy {
+                case .emptyDirectoryContents, .runCLICleanup: removedBytes += byteDelta
+                default: trashedBytes += byteDelta
+                }
                 let doneAfter = idx + 1
                 let freedAfter = freedBytes
                 DispatchQueue.main.async { [weak self] in
@@ -3070,11 +3168,12 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
                 return v
             }()
             if let cb = cell.subviews.first as? NSButton {
-                let total = roots.count
+                let selectableRoots = roots.filter { $0.item.isCleanupSelectable }
+                let total = selectableRoots.count
                 cb.isEnabled = total > 0
                 if total == 0 || checkedInCat.isEmpty {
                     cb.state = .off
-                } else if roots.allSatisfy({ checkState(for: $0) == .on }) {
+                } else if selectableRoots.allSatisfy({ checkState(for: $0) == .on }) {
                     cb.state = .on
                 } else {
                     cb.state = .mixed
@@ -3128,6 +3227,7 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
 
         case "catSize":
             let scannedBytes = summary.totalBytes
+            let guestBytes = summary.items.reduce(Int64(0)) { $0 + ($1.cliPreview?.guestEstimatedBytes ?? 0) }
             let isActiveScanCat = isScanning && (summary.category == activeScanningCategory)
             let isQueuedScanCat = isScanning && summary.items.isEmpty && !visitedCategories.contains(summary.category) && !isActiveScanCat
             let cell = (tableView.makeView(withIdentifier: id, owner: self) as? JunkCenteredTextCellView) ?? {
@@ -3138,8 +3238,21 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
                 v.identifier = id
                 return v
             }()
+            let occupancyRows = summary.items.filter(\.isPreviewOnly)
+            let knownOccupancy = occupancyRows.compactMap(\.previewSpecificBytes).reduce(Int64(0), +)
+            var notes: [String] = []
+            if guestBytes > 0 { notes.append(L("虚拟机内图层估算：", "VM layer estimate: ") + FileItem.formattedSize(guestBytes)) }
+            if !occupancyRows.isEmpty {
+                notes.append(L("另有只读占用（可能重叠；不计入清理量）：", "Read-only allocation (may overlap; excluded from cleanup): ") +
+                    (knownOccupancy > 0 ? FileItem.formattedSize(knownOccupancy) : L("未知", "Unknown")))
+            }
+            cell.toolTip = notes.isEmpty ? nil : notes.joined(separator: "\n")
             if scannedBytes > 0 {
-                cell.configure(text: FileItem.formattedSize(scannedBytes), color: .labelColor)
+                cell.configure(text: FileItem.formattedSize(scannedBytes) + (guestBytes > 0 ? " +" : ""), color: .labelColor)
+            } else if guestBytes > 0 {
+                cell.configure(text: "VM ≈" + FileItem.formattedSize(guestBytes), color: .secondaryLabelColor)
+            } else if !occupancyRows.isEmpty {
+                cell.configure(text: L("仅占用", "Allocation"), color: .secondaryLabelColor)
             } else if isActiveScanCat {
                 cell.configure(text: L("扫描中…", "Scanning…"), color: .controlAccentColor)
             } else if isQueuedScanCat {
@@ -3248,7 +3361,9 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
                 return v
             }()
             if let cb = cell.subviews.first as? NSButton {
-                cb.isHidden = node.isPlaceholder
+                cb.isHidden = node.isPlaceholder || junkItem.isPreviewOnly
+                cb.isEnabled = junkItem.isCleanupSelectable
+                cb.toolTip = junkItem.cliPreview?.explanation
                 cb.state = checkState(for: node)
             }
             return cell
@@ -3308,7 +3423,10 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
             }
 
             let symCfg = NSImage.SymbolConfiguration(pointSize: 13, weight: .medium)
-            switch junkItem.cleanupStrategy {
+            if junkItem.isPreviewOnly {
+                cell.imageView?.image = NSImage(systemSymbolName: "doc.text.magnifyingglass", accessibilityDescription: nil)?.withSymbolConfiguration(symCfg)
+                cell.imageView?.contentTintColor = .secondaryLabelColor
+            } else { switch junkItem.cleanupStrategy {
             case .ollamaManifest:
                 cell.imageView?.image = NSImage(systemSymbolName: "cube.box", accessibilityDescription: nil)?.withSymbolConfiguration(symCfg)
                 cell.imageView?.contentTintColor = junkItem.tagStyle?.color ?? NSColor.secondaryLabelColor
@@ -3323,7 +3441,7 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
                 cell.imageView?.image = FileIconCache.shared.asyncIcon(forPath: junkItem.url.path, pointSize: 16) { [weak self] in
                     self?.scheduleVisibleIconReload()
                 }
-            }
+            } }
 
             if let tagText = junkItem.tagText, !tagText.isEmpty {
                 tagBadge.isHidden = false
@@ -3333,7 +3451,7 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
             }
 
             cell.configureText(name: junkItem.name, detail: junkItem.detail, isPlaceholder: false)
-            cell.toolTip = junkItem.url.path
+            cell.toolTip = junkItem.cliPreview.map { $0.explanation + "\n" + L("展开或双击查看预览明细", "Expand or double-click to inspect preview") } ?? (junkItem.isPreviewOnly && node.parent != nil ? junkItem.name : junkItem.url.path)
             return cell
 
         case "itemSafety":
@@ -3344,8 +3462,15 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
                 badge.isHidden = true
             } else {
                 badge.isHidden = false
-                let color: NSColor = (junkItem.safety == .safe) ? .systemGreen : .systemOrange
-                badge.configure(text: junkItem.safety.badgeText, color: color, tooltip: nil)
+                if junkItem.isPreviewOnly {
+                    badge.configure(text: node.parent == nil ? L("仅占用", "Allocation") : L("明细", "Detail"), color: .secondaryLabelColor, tooltip: nil)
+                } else if let preview = junkItem.cliPreview, !preview.canExecute {
+                    badge.configure(text: preview.kind == .readOnly ? L("仅预览", "Preview only") :
+                        (preview.kind == .empty ? L("无需清理", "No cleanup") : L("不可执行", "Unavailable")), color: .secondaryLabelColor, tooltip: preview.explanation)
+                } else {
+                    let color: NSColor = (junkItem.safety == .safe) ? .systemGreen : .systemOrange
+                    badge.configure(text: junkItem.safety.badgeText, color: color, tooltip: nil)
+                }
             }
             return badge
 
@@ -3361,9 +3486,17 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
             if node.isPlaceholder {
                 cell.configure(text: "", color: .tertiaryLabelColor)
                 cell.toolTip = nil
-            } else if case .runCLICleanup = junkItem.cleanupStrategy, junkItem.bytes == 0 {
-                cell.configure(text: L("CLI 执行", "CLI Run"), color: .secondaryLabelColor)
-                cell.toolTip = L("通过命令行工具按需清理，释放空间以实际执行结果为准", "Cleaned on demand via CLI tool; freed space depends on execution")
+            } else if let preview = junkItem.cliPreview {
+                cell.configure(text: preview.summaryText, color: preview.canExecute ? .labelColor : .secondaryLabelColor)
+                cell.toolTip = preview.statusText + "\n" + preview.explanation
+            } else if junkItem.isPreviewOnly {
+                let amount = junkItem.previewSpecificBytes.map { FileItem.formattedSize($0) }
+                cell.configure(text: node.parent == nil
+                    ? (amount.map { L("占用 ", "Size ") + $0 } ?? L("占用未知", "Size unknown"))
+                    : (amount ?? "—"), color: .secondaryLabelColor)
+                cell.toolTip = node.parent == nil
+                    ? L("只显示占用，不计入可清理总量；可定位到原目录", "Allocation only, excluded from cleanable totals; reveal in original folder")
+                    : L("只读明细，不能直接删除", "Read-only detail; not a deletion target")
             } else {
                 cell.configure(text: FileItem.formattedSize(junkItem.bytes), color: .labelColor)
                 cell.toolTip = nil

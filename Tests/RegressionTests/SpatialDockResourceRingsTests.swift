@@ -7,7 +7,7 @@ final class SpatialDockResourceRingsTests: XCTestCase {
     private func state(cpu: Double, memory: Double?, gpu: Double?, signal: SpatialDockPressurePolicy.Signal? = nil,
                        available: Bool = true) -> SpatialDockActivitySnapshot {
         SpatialDockPressurePresentation.snapshot(.init(cpuPercent: cpu,
-            memoryPressure: signal == .memoryCritical ? .critical : .normal,
+            memoryPressure: signal == .memoryCritical ? .critical : signal == .memoryWarning ? .warning : .normal,
             thermalState: signal == .thermalCritical ? .critical : .nominal,
             cpuAvailable: available, memoryPercent: memory, gpuPercent: gpu),signal:signal)
     }
@@ -66,7 +66,13 @@ final class SpatialDockResourceRingsTests: XCTestCase {
                     return 0.2126*l(r)+0.7152*l(g)+0.0722*l(b)
                 }
                 let bg=luminance(backdrop.0,backdrop.1,backdrop.2)
-                for ink in arcs.compactMap({$0.strokeColor.flatMap(NSColor.init(cgColor:))}) + labels.compactMap(\.textColor) {
+                let solid = shell.alphaComponent == 1
+                for ink in arcs.compactMap({$0.strokeColor.flatMap(NSColor.init(cgColor:))}) {
+                    let c=try XCTUnwrap(ink.usingColorSpace(.sRGB))
+                    let fg=luminance(c.redComponent,c.greenComponent,c.blueComponent)
+                    XCTAssertGreaterThanOrEqual((max(fg,bg)+0.05)/(min(fg,bg)+0.05),solid ? 4.5 : 3.5)
+                }
+                for ink in labels.compactMap(\.textColor) {
                     let c=try XCTUnwrap(ink.usingColorSpace(.sRGB))
                     let fg=luminance(c.redComponent,c.greenComponent,c.blueComponent)
                     XCTAssertGreaterThanOrEqual((max(fg,bg)+0.05)/(min(fg,bg)+0.05),4.5)
@@ -106,22 +112,77 @@ final class SpatialDockResourceRingsTests: XCTestCase {
     }
 
     @MainActor
-    func testSharedGlassPaletteContrastAcrossAccentAndAccessibilityModes() throws {
+    func testSharedGlassPaletteContrastAcrossAppearanceAndAccessibilityModes() throws {
         for dark in [false,true] {
             for solid in [false,true] {
                 let surface=LiquidGlassTokens.DockActivitySurface(dark:dark,solid:solid)
                 let bg=LiquidGlassTokens.DockActivitySurface.luminance(surface.worstBackdrop)
-                for accent in [NSColor.black,.white,.systemBlue,.systemYellow,.systemGreen,.systemPink,.systemOrange,.systemPurple] {
-                    let p=SpatialDockResourceRingsView.Palette.make(dark:dark,solid:solid,accent:accent)
-                    XCTAssertEqual(p.shell,surface.shell)
-                    for (index,ink) in (p.arcs + [p.label,surface.primary,surface.secondary,surface.readable(accent)]).enumerated() {
-                        let fg=LiquidGlassTokens.DockActivitySurface.luminance(ink)
-                        XCTAssertGreaterThanOrEqual((max(bg,fg)+0.05)/(min(bg,fg)+0.05),4.5,"dark=\(dark) solid=\(solid) index=\(index) accent=\(accent) fg=\(fg) bg=\(bg)")
-                        XCTAssertEqual(ink.alphaComponent,1,accuracy:0.01)
-                    }
+                let p=SpatialDockResourceRingsView.Palette.make(dark:dark,solid:solid)
+                XCTAssertEqual(p.shell,surface.shell)
+                for ink in p.arcs + [p.warningArc,p.criticalArc] {
+                    let fg=LiquidGlassTokens.DockActivitySurface.luminance(ink)
+                    XCTAssertGreaterThanOrEqual((max(bg,fg)+0.05)/(min(bg,fg)+0.05),solid ? 4.5 : 3.5)
+                    XCTAssertEqual(ink.alphaComponent,1,accuracy:0.01)
                 }
+                for ink in p.valueInks + [p.warningInk,p.criticalInk,p.label] {
+                    let fg=LiquidGlassTokens.DockActivitySurface.luminance(ink)
+                    XCTAssertGreaterThanOrEqual((max(bg,fg)+0.05)/(min(bg,fg)+0.05),4.5)
+                    XCTAssertEqual(ink.alphaComponent,1,accuracy:0.01)
+                }
+                let colors = try p.arcs.map { try XCTUnwrap($0.usingColorSpace(.sRGB)) }
+                XCTAssertEqual(Set(colors).count,3)
+                XCTAssertGreaterThan(colors[0].blueComponent,colors[0].redComponent+0.15)
+                XCTAssertGreaterThan(colors[1].greenComponent,colors[1].redComponent+0.15)
+                XCTAssertGreaterThan(colors[2].greenComponent,colors[2].blueComponent+0.12)
+                XCTAssertEqual(p.valueInks,Array(repeating:surface.primary,count:3))
             }
         }
+    }
+
+    @MainActor
+    func testPerMetricSeverityChangesIndependentlyAndRecoversWithoutRelayout() throws {
+        _ = NSApplication.shared
+        let pill=SpatialDockActivityPill(frame:.zero)
+        defer { pill.releaseResources() }
+        pill.appearance=NSAppearance(named:.aqua)
+        pill.place(baseCenter:87,center:87,width:SpatialDockResourceRingsView.expandedWidth,immediate:true)
+        let ring=try XCTUnwrap(pill.subviews.compactMap{$0 as? SpatialDockResourceRingsView}.first)
+        let arcs=(ring.layer?.sublayers ?? []).compactMap{$0 as? CAShapeLayer}.filter{$0.name?.hasPrefix("dock.resource.arc.") == true}
+        let tracks=(ring.layer?.sublayers ?? []).compactMap{$0 as? CAShapeLayer}.filter{$0.name?.hasPrefix("dock.resource.track.") == true}
+        let fields=ring.subviews.compactMap{$0 as? NSTextField}
+        func update(_ cpu:Double,_ ram:Double?,_ gpu:Double?,_ signal:SpatialDockPressurePolicy.Signal?=nil) {
+            pill.apply(state(cpu:cpu,memory:ram,gpu:gpu,signal:signal),expanded:true)
+        }
+        func expect(_ tones:[SpatialDockResourceRingsView.LoadTone],dark:Bool) {
+            let solid=NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency || NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+            let p=SpatialDockResourceRingsView.Palette.make(dark:dark,solid:solid)
+            for (index,tone) in tones.enumerated() {
+                XCTAssertEqual(arcs[index].strokeColor,p.ink(index:index,tone:tone,text:false).cgColor)
+                XCTAssertEqual(fields[index*2].textColor,p.ink(index:index,tone:tone,text:true))
+            }
+        }
+        update(74,97,79)
+        expect([.normal,.normal,.normal],dark:false) // RAM occupancy is not memory pressure
+        let geometry=arcs.map(\.path)
+        let baselineTracks=tracks.map(\.strokeColor)
+        update(75,97,80,.memoryWarning)
+        expect([.warning,.warning,.warning],dark:false)
+        XCTAssertEqual(tracks.map(\.strokeColor),baselineTracks)
+        update(80,40,85,.memoryCritical)
+        expect([.critical,.critical,.critical],dark:false)
+        XCTAssertEqual(arcs.map(\.path),geometry)
+        pill.appearance=NSAppearance(named:.darkAqua)
+        expect([.critical,.critical,.critical],dark:true)
+        update(40,95,nil)
+        expect([.normal,.normal,.unavailable],dark:true)
+        XCTAssertNotNil(tracks[2].lineDashPattern)
+        update(40,95,0)
+        expect([.normal,.normal,.normal],dark:true)
+        XCTAssertNil(tracks[2].lineDashPattern)
+        XCTAssertTrue(arcs[2].isHidden)
+        update(40,95,55)
+        expect([.normal,.normal,.normal],dark:true)
+        XCTAssertFalse(arcs[2].isHidden)
     }
 
     @MainActor
@@ -161,8 +222,8 @@ final class SpatialDockResourceRingsTests: XCTestCase {
             window.isReleasedWhenClosed=false;window.contentView=root;defer{window.close()}
             var pills:[SpatialDockActivityPill]=[]
             defer { for pill in pills { pill.releaseResources() } }
-            let states=[state(cpu:35,memory:72,gpu:66),state(cpu:96,memory:84,gpu:70,signal:.cpu),
-                        state(cpu:71,memory:99,gpu:48,signal:.memoryCritical),state(cpu:0,memory:40,gpu:nil)]
+            let states=[state(cpu:23,memory:63,gpu:55),state(cpu:76,memory:84,gpu:82,signal:.memoryWarning),
+                        state(cpu:96,memory:99,gpu:88,signal:.memoryCritical),state(cpu:0,memory:40,gpu:nil)]
             let compactHost=NSView(frame:CGRect(x:12,y:77,width:372,height:64));root.addSubview(compactHost)
             for (i,item) in states.enumerated() {
                 let pill=SpatialDockActivityPill(frame:.zero);compactHost.addSubview(pill);pills.append(pill)
@@ -170,7 +231,7 @@ final class SpatialDockResourceRingsTests: XCTestCase {
                 pill.place(baseCenter:x,center:x,width:SpatialDockResourceRingsView.compactWidth,immediate:true);pill.apply(item,expanded:false)
             }
             let wideHost=NSView(frame:CGRect(x:12,y:9,width:372,height:64));root.addSubview(wideHost)
-            for (i,item) in [states[0],states[3]].enumerated() {
+            for (i,item) in [states[0],state(cpu:76,memory:63,gpu:88)].enumerated() {
                 let pill=SpatialDockActivityPill(frame:.zero);wideHost.addSubview(pill);pills.append(pill)
                 let x=87+CGFloat(i)*186
                 pill.place(baseCenter:x,center:x,width:SpatialDockResourceRingsView.expandedWidth,immediate:true);pill.apply(item,expanded:true)
@@ -212,7 +273,7 @@ final class SpatialDockResourceRingsTests: XCTestCase {
             window.isReleasedWhenClosed=false;window.contentView=root
             let bar=SpatialDockBarView(frame:CGRect(x:12,y:12,width:width-24,height:64));root.addSubview(bar)
             defer{bar.releaseResources();window.close()}
-            let item=state(cpu:35,memory:72,gpu:66)
+            let item=state(cpu:23,memory:63,gpu:55)
             _=bar.renderRail([],media:track,availableWidth:900,activities:[.playing(track),item],musicPinned:true,icon:{_ in nil})
             bar.settle(immediate:true)
             let pill=try XCTUnwrap(bar.subviews.flatMap(\.subviews).compactMap{$0 as? SpatialDockActivityPill}.first)
@@ -249,7 +310,7 @@ final class SpatialDockResourceRingsTests: XCTestCase {
         let track=SpatialMediaTrack(source:.qqMusic,title:"示例曲目",artist:"示例歌手",playing:false,duration:nil,position:nil,updatedAt:ProcessInfo.processInfo.systemUptime)
         let pins=["/System/Applications/App Store.app","/System/Applications/Notes.app"].compactMap{SpatialDockPin.make(url:URL(fileURLWithPath:$0),kind:.application)}
         let rail=SpatialDockRailPolicy.compose(pins:pins,groups:[],applications:[],includeTrash:true)
-        let item=state(cpu:35,memory:72,gpu:66)
+        let item=state(cpu:23,memory:63,gpu:55)
         try FileManager.default.createDirectory(atPath:dir,withIntermediateDirectories:true)
         for (name,appearance,bg) in [
             ("light",NSAppearance.Name.aqua,NSColor(srgbRed:0.69,green:0.76,blue:0.87,alpha:1)),

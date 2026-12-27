@@ -70,6 +70,51 @@ struct SpatialDockWindowChoice: Sendable {
     }
 }
 
+/// Monotonic timestamps from one probe, rather than treating waiting on
+/// a queue or delivery to the main actor as WindowServer execution time.
+struct SpatialDockProbeTiming: Sendable {
+    let generation: UInt64
+    let submitted: TimeInterval
+    let workerStarted: TimeInterval
+    var topology: TimeInterval?
+    var metadata: TimeInterval?
+    var membership: TimeInterval?
+    var workerFinished: TimeInterval = 0
+    var delivered: TimeInterval = 0
+    var stale = false
+    var metadataDetail: SpatialDockSpaceScope.MetadataTiming?
+    var membershipDetail: SpatialDockSpaceScope.MembershipTiming?
+    var preview:TimeInterval?
+    var previewProduced=false
+
+    private func ms(_ duration: TimeInterval) -> Int { Int(max(0, duration) * 1000) }
+    var queueMs: Int { ms(workerStarted - submitted) }
+    var workerMs: Int { ms(workerFinished - workerStarted) }
+    var deliveryMs: Int { ms(delivered - workerFinished) }
+    var stages: String {
+        func stage(_ value: TimeInterval?) -> String { value.map { String(ms($0)) } ?? "na" }
+        let post = workerFinished - workerStarted - (topology ?? 0) - (metadata ?? 0) - (membership ?? 0) - (preview ?? 0)
+        // Monotonic uptime stamps align a generation with the main-thread
+        // watchdog and let traces reconstruct overlaps between probes.
+        return "epoch=\(generation) submitUptimeMs=\(ms(submitted)) workerStartUptimeMs=\(ms(workerStarted)) workerEndUptimeMs=\(ms(workerFinished)) mainUptimeMs=\(ms(delivered)) queueMs=\(queueMs) workerMs=\(workerMs) topologyMs=\(stage(topology)) metadataMs=\(stage(metadata)) membershipMs=\(stage(membership)) postMs=\(ms(post)) deliveryMs=\(deliveryMs) stale=\(stale)" + (preview.map { " previewMs=\(ms($0)) previewProduced=\(previewProduced)" } ?? "") + (metadataDetail.map { " " + $0.stages } ?? "") + (membershipDetail.map { " " + $0.stages } ?? "")
+    }
+}
+
+/// A native IPC has no hard cancellation deadline. Try once per epoch,
+/// and cool down after a slow first wave instead of piling on calls.
+struct SpatialDockPreviewAttemptPolicy {
+    private var claimedEpoch:UInt64?
+    private var backoffUntil:TimeInterval=0
+    mutating func claim(epoch:UInt64,now:TimeInterval)->Bool {
+        guard claimedEpoch != epoch,now>=backoffUntil else{return false}
+        claimedEpoch=epoch
+        return true
+    }
+    mutating func completed(elapsed:TimeInterval,now:TimeInterval) {
+        if elapsed>=0.050 {backoffUntil=now+30}
+    }
+}
+
 /// One shared Quartz enumeration for all screens, no screen capture. AX is
 /// contacted only after intentional tile interaction or for our own minimized
 /// windows. Explicit pin clicks may move one verified window through the
@@ -85,6 +130,7 @@ final class SpatialDockWindowIndex: @unchecked Sendable {
     private let spaceIdentityQueue = DispatchQueue(label: "com.local.FinderX.spatialDock.identity", qos: .utility)
     private let lock = NSLock()
     private var generation: UInt64 = 0
+    private var previewAttemptPolicy=SpatialDockPreviewAttemptPolicy()
     private var interaction: UInt64 = 0
     private struct Parked {
         let window: SpatialDockWindow
@@ -138,6 +184,19 @@ final class SpatialDockWindowIndex: @unchecked Sendable {
 
     private func epoch() -> UInt64 { lock.lock(); defer { lock.unlock() }; return generation }
     private func isCurrent(_ token: UInt64) -> Bool { epoch() == token }
+    private func claimPreview(_ token:UInt64)->Bool {
+        lock.lock();defer{lock.unlock()}
+        guard generation==token else{return false}
+        return previewAttemptPolicy.claim(epoch:token,now:ProcessInfo.processInfo.systemUptime)
+    }
+
+    private func recordPreviewDuration(_ elapsed:TimeInterval) {
+        guard elapsed>=0.050 else{return}
+        lock.lock();defer{lock.unlock()}
+        // A synchronous API may stall past the soft budget. Don't repeatedly
+        // pay that extra cost during a burst of native space transitions.
+        previewAttemptPolicy.completed(elapsed:elapsed,now:ProcessInfo.processInfo.systemUptime)
+    }
 
     static func currentWindows(regularPIDs: Set<pid_t>) -> [SpatialDockWindow]? {
         guard let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
@@ -205,28 +264,113 @@ final class SpatialDockWindowIndex: @unchecked Sendable {
             desktopOrder: Dictionary(uniqueKeysWithValues: scope.desktops.map { ($0.display,$0.ordinaryIDs) }),
             fullscreenGroups: scope.fullscreenGroups,
             fullscreenDisplays: Set(scope.desktops.filter { $0.currentType == 4 }.map(\.display)),
-            deferredWindowVerificationCount: deferred.count, globalPIDs: scope.globalPIDs)
+            deferredWindowVerificationCount: deferred.count, globalPIDs: scope.globalPIDs, unlistedApps: scope.unlistedApps, unlistedEvidence:scope.unlistedEvidence)
+    }
+
+    /// The fast path already has exact membership. A second immediate full
+    /// scan is needed only when AX verification was withheld or a new event
+    /// arrived. Otherwise the normal periodic reconciliation remains enough.
+    static func needsImmediateReconciliation(_ snapshot: SpatialDockSnapshot?, rescanQueued: Bool) -> Bool {
+        rescanQueued || snapshot?.authoritativeSpace != true || (snapshot?.deferredWindowVerificationCount ?? 0) > 0
+    }
+
+    /// Coalesce visual work if the full sample has already finished before
+    /// the main actor is able to service the provisional callback.
+    private final class PreviewDeliveryGate: @unchecked Sendable {
+        private let lock=NSLock()
+        private var complete=false
+        func finish() {lock.lock();complete=true;lock.unlock()}
+        func allowsDelivery()->Bool {lock.lock();defer{lock.unlock()};return !complete}
+    }
+
+    static func provisionalProjection(scope:SpatialDockSpaceMembership,metadata:SpatialDockSpaceScope.WindowMetadata,
+                                      displays:[SpatialDockDisplay],parked:[SpatialDockWindow],previous:SpatialDockSnapshot) -> SpatialDockSnapshot? {
+        guard previous.authoritativeSpace,!previous.provisionalSpacePreview,previous.blockedDisplays.isEmpty,
+              scope.blocked.isEmpty,previous.globalPIDs.isSubset(of:scope.globalPIDs),
+              Set(previous.fullscreenGroups.map(\.pid)) == Set(scope.fullscreenGroups.map(\.pid)),
+              let candidate=transitionProjection(scope:scope,metadata:metadata,displays:displays,parked:parked) else{return nil}
+        guard candidate.desktopOrder==previous.desktopOrder,
+              SpatialDockSpaceTransition.identityChanged(candidate.activeSpaceIDs,previous:previous.activeSpaceIDs) else{return nil}
+        var result=candidate
+        result.authoritativeSpace=false
+        result.provisionalSpacePreview=true
+        result.unlistedApps=[:]
+        result.unlistedEvidence=nil
+        return result
     }
 
     /// Read-only current Space membership, with the same forward window order,
     /// Quartz metadata and topology recheck as normal snapshots. No AX handles
     /// or mutable ledger access. Nil requests the existing conservative path.
     func transitionSnapshot(regularPIDs: Set<pid_t>, displays: [SpatialDockDisplay],
-                            previousOwners: [CGWindowID:CGDirectDisplayID] = [:],
+                            previousOwners: [CGWindowID: CGDirectDisplayID] = [:],
+                            diagnostic: (@MainActor @Sendable (SpatialDockProbeTiming) -> Void)? = nil,
+                            previewBase:SpatialDockSnapshot?=nil,
+                            preview: (@MainActor @Sendable (SpatialDockSnapshot,TimeInterval) -> Void)?=nil,
                             completion: @escaping @MainActor @Sendable (SpatialDockSnapshot?) -> Void) {
         let token = epoch()
+        let submitted = ProcessInfo.processInfo.systemUptime
+        let previewGate=PreviewDeliveryGate()
         transitionQueue.async { [self] in
+            let started = ProcessInfo.processInfo.systemUptime
+            var timing = SpatialDockProbeTiming(generation: token, submitted: submitted, workerStarted: started)
             let result: SpatialDockSnapshot? = autoreleasepool {
-                guard isCurrent(token), let topology = SpatialDockSpaceScope.topology(displays: displays) else { return nil }
+                guard isCurrent(token) else { return nil }
+                let topology = SpatialDockSpaceScope.topology(displays: displays)
+                var stageStart = ProcessInfo.processInfo.systemUptime
+                timing.topology = stageStart - started
+                guard isCurrent(token), let topology else { return nil }
+                if let previewBase,let preview,let hints=previewBase.unlistedEvidence,
+                   topology.allSatisfy(\.isOrdinary),previewBase.blockedDisplays.isEmpty,
+                   SpatialDockSpaceTransition.identityChanged(
+                    Dictionary(uniqueKeysWithValues:topology.map{($0.display,$0.currentID)}),previous:previewBase.activeSpaceIDs),
+                   Dictionary(uniqueKeysWithValues:topology.map{($0.display,$0.ordinaryIDs)})==previewBase.desktopOrder,
+                   claimPreview(token) {
+                    let previewStarted=ProcessInfo.processInfo.systemUptime
+                    let deadline=previewStarted+0.050
+                    if let (scope,metadata)=SpatialDockSpaceScope.previewMembership(displays:displays,pids:regularPIDs,
+                        topology:topology,previousOwners:previousOwners,hints:hints,
+                        shouldContinue:{isCurrent(token) && ProcessInfo.processInfo.systemUptime<deadline}),
+                       let parked=transitionParkedMirror(token:token),
+                       let sample=Self.provisionalProjection(scope:scope,metadata:metadata,displays:displays,parked:parked,previous:previewBase) {
+                        timing.previewProduced=true
+                        let previewObservedAt=ProcessInfo.processInfo.systemUptime
+                        DispatchQueue.main.async { [self] in
+                            guard isCurrent(token),previewGate.allowsDelivery() else{return}
+                            preview(sample,previewObservedAt)
+                        }
+                    }
+                    let afterPreview=ProcessInfo.processInfo.systemUptime
+                    timing.preview=afterPreview-previewStarted
+                    recordPreviewDuration(afterPreview-previewStarted)
+                    stageStart=afterPreview
+                    guard isCurrent(token) else{return nil}
+                }
                 let needsMetadata = topology.contains { $0.isOrdinary || !$0.fullscreenIDs.isEmpty }
-                let metadata = needsMetadata ? SpatialDockSpaceScope.windowMetadata(regularPIDs: regularPIDs) : nil
-                guard !needsMetadata || metadata != nil,
-                      let scope = SpatialDockSpaceScope.membership(displays: displays, pids: regularPIDs,
-                          metadata: metadata, knownTopology: topology, previousOwners: previousOwners, includeFullscreen: true),
-                      let parked = transitionParkedMirror(token: token) else { return nil }
+                let metadata = needsMetadata ? SpatialDockSpaceScope.windowMetadata(regularPIDs: regularPIDs, measureTiming: diagnostic != nil) : nil
+                timing.metadataDetail = metadata?.timing
+                let metadataAt = ProcessInfo.processInfo.systemUptime
+                timing.metadata = metadataAt - stageStart
+                stageStart = metadataAt
+                guard isCurrent(token), !needsMetadata || metadata != nil else { return nil }
+                let membershipDiagnostic = diagnostic != nil ? SpatialDockSpaceScope.MembershipDiagnostics() : nil
+                let scope = SpatialDockSpaceScope.membership(displays: displays, pids: regularPIDs,
+                    metadata: metadata, knownTopology: topology, previousOwners: previousOwners, includeFullscreen: true, diagnostics:membershipDiagnostic)
+                timing.membershipDetail = membershipDiagnostic?.timing
+                timing.membership = ProcessInfo.processInfo.systemUptime - stageStart
+                guard let scope, let parked = transitionParkedMirror(token: token) else { return nil }
                 return Self.transitionProjection(scope: scope, metadata: metadata, displays: displays, parked: parked)
             }
-            DispatchQueue.main.async { [self] in completion(isCurrent(token) ? result : nil) }
+            previewGate.finish()
+            timing.workerFinished = ProcessInfo.processInfo.systemUptime
+            let workerTiming = timing
+            DispatchQueue.main.async { [self] in
+                var timing = workerTiming
+                timing.delivered = ProcessInfo.processInfo.systemUptime
+                timing.stale = !isCurrent(token)
+                diagnostic?(timing)
+                completion(isCurrent(token) ? result : nil)
+            }
         }
     }
 
@@ -249,18 +393,44 @@ final class SpatialDockWindowIndex: @unchecked Sendable {
     }
     #endif
 
-    func snapshot(regularPIDs: Set<pid_t>, displays: [SpatialDockDisplay], previousOwners:[CGWindowID:CGDirectDisplayID]=[:], completion: @escaping @MainActor @Sendable (SpatialDockSnapshot?) -> Void) {
+    func snapshot(regularPIDs: Set<pid_t>, displays: [SpatialDockDisplay], previousOwners:[CGWindowID:CGDirectDisplayID]=[:],
+                  diagnostic: (@MainActor @Sendable (SpatialDockProbeTiming) -> Void)? = nil,
+                  completion: @escaping @MainActor @Sendable (SpatialDockSnapshot?) -> Void) {
         let token = epoch()
+        let submitted = ProcessInfo.processInfo.systemUptime
         queue.async { [self] in
-            guard isCurrent(token) else{DispatchQueue.main.async{completion(nil)};return}
+            let started = ProcessInfo.processInfo.systemUptime
+            var timing = SpatialDockProbeTiming(generation: token, submitted: submitted, workerStarted: started)
+            func deliver(_ result: SpatialDockSnapshot?) {
+                timing.workerFinished = ProcessInfo.processInfo.systemUptime
+                let workerTiming = timing
+                DispatchQueue.main.async { [self] in
+                    var timing = workerTiming
+                    timing.delivered = ProcessInfo.processInfo.systemUptime
+                    timing.stale = !isCurrent(token)
+                    diagnostic?(timing)
+                    completion(isCurrent(token) ? result : nil)
+                }
+            }
+            guard isCurrent(token) else { deliver(nil); return }
             let topology=SpatialDockSpaceScope.topology(displays:displays)
+            let topologyAt = ProcessInfo.processInfo.systemUptime
+            timing.topology = topologyAt - started
+            guard isCurrent(token) else { deliver(nil); return }
             let needsMetadata=topology.map { scopes in
                 scopes.contains { $0.isOrdinary || !$0.fullscreenIDs.isEmpty }
             } ?? false
-            let metadata=needsMetadata ? SpatialDockSpaceScope.windowMetadata(regularPIDs:regularPIDs):nil
-            let scope=topology.flatMap{SpatialDockSpaceScope.membership(displays:displays,pids:regularPIDs,metadata:metadata,knownTopology:$0,previousOwners:previousOwners,includeFullscreen:true)}
-            if scope == nil, topology != nil {
-                DispatchQueue.main.async {completion(nil)};return
+            let metadata=needsMetadata ? SpatialDockSpaceScope.windowMetadata(regularPIDs:regularPIDs,measureTiming:diagnostic != nil):nil
+            timing.metadataDetail = metadata?.timing
+            let metadataAt = ProcessInfo.processInfo.systemUptime
+            timing.metadata = metadataAt - topologyAt
+            guard isCurrent(token) else { deliver(nil); return }
+            let membershipDiagnostic = diagnostic != nil ? SpatialDockSpaceScope.MembershipDiagnostics() : nil
+            let scope=topology.flatMap{SpatialDockSpaceScope.membership(displays:displays,pids:regularPIDs,metadata:metadata,knownTopology:$0,previousOwners:previousOwners,includeFullscreen:true,diagnostics:membershipDiagnostic)}
+            timing.membershipDetail=membershipDiagnostic?.timing
+            timing.membership = ProcessInfo.processInfo.systemUptime - metadataAt
+            if !isCurrent(token) || (scope == nil && topology != nil) {
+                deliver(nil); return
             }
             var windows:[SpatialDockWindow]
             if scope?.blocked.count==displays.count {windows=[]}
@@ -276,7 +446,7 @@ final class SpatialDockWindowIndex: @unchecked Sendable {
                 }
             } else {
                 guard let visible=Self.currentWindows(regularPIDs:regularPIDs) else{
-                    DispatchQueue.main.async{completion(nil)};return
+                    deliver(nil);return
                 }
                 windows=visible
             }
@@ -286,6 +456,7 @@ final class SpatialDockWindowIndex: @unchecked Sendable {
             // Keep the ledger small; no scanning all applications for minimized
             // windows. A manually restored or closed entry is promptly forgotten.
             for id in Array(parked.keys) {
+                guard isCurrent(token) else { deliver(nil); return }
                 guard var entry = parked[id] else { continue }
                 guard regularPIDs.contains(entry.window.pid),
                       let app = NSRunningApplication(processIdentifier: entry.window.pid),
@@ -326,15 +497,16 @@ final class SpatialDockWindowIndex: @unchecked Sendable {
             // AX verification may take hundreds of milliseconds after the
             // membership query. Never publish B after a native switch to C,
             // even if the public workspace notification has not arrived yet.
+            guard isCurrent(token) else { deliver(nil); return }
             if let scope, SpatialDockSpaceScope.topology(displays: displays) != scope.desktops {
-                DispatchQueue.main.async { completion(nil) }; return
+                deliver(nil); return
             }
             let result = isCurrent(token) ? SpatialDockSnapshot(windows: windows, blockedDisplays: blocked,
                 supplementalApps:scope?.apps ?? [:],activeSpaceIDs:scope?.activeIDs ?? [:], authoritativeSpace:scope?.windowIDsByDisplay != nil,
                 desktopOrder: Dictionary(uniqueKeysWithValues: (scope?.desktops ?? []).map { ($0.display, $0.ordinaryIDs) }),
                 fullscreenGroups:scope?.fullscreenGroups ?? [],
-                fullscreenDisplays: Set((scope?.desktops ?? []).filter { $0.currentType == 4 }.map(\.display)), globalPIDs: scope?.globalPIDs ?? []) : nil
-            DispatchQueue.main.async { completion(result) }
+                fullscreenDisplays: Set((scope?.desktops ?? []).filter { $0.currentType == 4 }.map(\.display)), globalPIDs: scope?.globalPIDs ?? [], unlistedApps: scope?.unlistedApps ?? [:], unlistedEvidence:scope?.unlistedEvidence) : nil
+            deliver(result)
         }
     }
 
@@ -1646,13 +1818,16 @@ final class SpatialDockWindowIndex: @unchecked Sendable {
     func activateScopedApp(pid:pid_t,display:CGDirectDisplayID,displays:[SpatialDockDisplay],
                            expectedIdentity:SpatialDockProcessIdentity,token:UInt64,expectedSpace:UInt64?=nil,
                            allowReopenFallback: Bool = true,
+                           requiresUnlistedAvailability: Bool = false,
                            completion:@escaping @MainActor @Sendable (Bool)->Void) {
         if pid == getpid() {
             queue.async { [self] in
                 guard isInteractionCurrent(token),
-                      let scope=SpatialDockSpaceScope.membership(displays:displays,pids:[pid]),
+                      let scope=SpatialDockSpaceScope.membership(displays:displays,pids:[pid],includeFullscreen:requiresUnlistedAvailability),
                       expectedSpace==nil || scope.activeIDs[display]==expectedSpace,
-                      scope.apps[display]?.contains(pid)==true else{DispatchQueue.main.async{completion(false)};return}
+                      scope.apps[display]?.contains(pid)==true,
+                      !requiresUnlistedAvailability || scope.permitsUnlistedApp(pid:pid,display:display,expectedSpace:expectedSpace)
+                      else{DispatchQueue.main.async{completion(false)};return}
                 let ids=scope.assignedIDs(pid:pid,display:display)
                 let single=scope.desktops.count==1 && scope.desktops.first?.ordinaryCount==1
                 DispatchQueue.main.async {
@@ -1665,7 +1840,7 @@ final class SpatialDockWindowIndex: @unchecked Sendable {
                     if let native=candidates.first(where:{$0.isMiniaturized}) ?? candidates.first(where:{$0.isVisible}) {
                         if native.isMiniaturized {native.deminiaturize(nil)}
                         NSApp.activate(ignoringOtherApps:true);native.makeKeyAndOrderFront(nil);completion(true)
-                    } else if allowReopenFallback, single,let delegate=AppDelegate.shared {
+                    } else if allowReopenFallback, (single || requiresUnlistedAvailability),let delegate=AppDelegate.shared {
                         _=delegate.applicationShouldHandleReopen(NSApp,hasVisibleWindows:NSApp.windows.contains{$0.isVisible && !$0.isMiniaturized && !($0 is NSPanel)})
                         NSApp.activate(ignoringOtherApps:true);completion(true)
                     } else {completion(false)}
@@ -1674,23 +1849,24 @@ final class SpatialDockWindowIndex: @unchecked Sendable {
             return
         }
         queue.async { [self] in
-            let success=activateScopedAppNow(pid:pid,display:display,displays:displays,expectedIdentity:expectedIdentity,token:token,expectedSpace:expectedSpace,allowReopenFallback:allowReopenFallback)
+            let success=activateScopedAppNow(pid:pid,display:display,displays:displays,expectedIdentity:expectedIdentity,token:token,expectedSpace:expectedSpace,allowReopenFallback:allowReopenFallback,requiresUnlistedAvailability:requiresUnlistedAvailability)
             DispatchQueue.main.async {completion(success)}
         }
     }
 
     private func activateScopedAppNow(pid:pid_t,display:CGDirectDisplayID,displays:[SpatialDockDisplay],
-                                      expectedIdentity:SpatialDockProcessIdentity,token:UInt64,expectedSpace:UInt64?,allowReopenFallback: Bool = true)->Bool {
+                                      expectedIdentity:SpatialDockProcessIdentity,token:UInt64,expectedSpace:UInt64?,allowReopenFallback: Bool = true,requiresUnlistedAvailability: Bool = false)->Bool {
         guard pid != getpid(),isInteractionCurrent(token),
               let app=NSRunningApplication(processIdentifier:pid),SpatialDockProcessIdentity.read(app)==expectedIdentity,
-              let scope=SpatialDockSpaceScope.membership(displays:displays,pids:[pid]),
+              let scope=SpatialDockSpaceScope.membership(displays:displays,pids:[pid],includeFullscreen:requiresUnlistedAvailability),
               expectedSpace==nil || scope.activeIDs[display]==expectedSpace,
               scope.apps[display]?.contains(pid)==true,
+              !requiresUnlistedAvailability || scope.permitsUnlistedApp(pid:pid,display:display,expectedSpace:expectedSpace),
               let desktop=scope.desktops.first(where:{$0.display==display}),desktop.isOrdinary else{return false}
         let singleOrdinary = scope.desktops.count==1 && desktop.ordinaryCount==1
         let workspaceIDs=scope.assignedIDs(pid:pid,display:display)
         let exactGlobalIDs = scope.globalWindowIDs.filter { scope.windowPIDs[$0] == pid }
-        if AXIsProcessTrusted(),
+        if !requiresUnlistedAvailability, AXIsProcessTrusted(),
            let ids=SpatialDockSpaceScope.windowIDs(regularPIDs:[pid])?[pid],
            let handles=DockWindowActionExecutor.windows(of:DockWindowActionExecutor.makeAXApp(pid)) {
             let idsSet=Set(ids)
@@ -1714,7 +1890,7 @@ final class SpatialDockWindowIndex: @unchecked Sendable {
         // On a single screen, a click on the app icon is explicit app-level
         // intent. In multi-display mode avoid jumping to a different display.
         guard allowReopenFallback,isInteractionCurrent(token),SpatialDockProcessIdentity.read(app)==expectedIdentity,
-              (SpatialDockSpaceScope.explicitlyGlobal(app) ||
+              (requiresUnlistedAvailability || SpatialDockSpaceScope.explicitlyGlobal(app) ||
                 SpatialDockSpaceScope.permitsAppReopen(pid:pid,display:display,scope:scope,displays:displays)) else{return false}
         // Some regular apps have no windows. Native reopen, rather than mere
         // frontmost state, ensures clicking a windowless App does something.

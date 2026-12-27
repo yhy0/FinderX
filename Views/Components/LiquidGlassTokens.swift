@@ -114,7 +114,7 @@ enum LiquidGlassTokens {
         let solid: Bool
         var shell: NSColor {
             dark ? NSColor(srgbRed: 0.12, green: 0.14, blue: 0.17, alpha: solid ? 1 : 0.81)
-                 : NSColor(srgbRed: 0.97, green: 0.98, blue: 0.99, alpha: solid ? 1 : 0.65)
+                 : NSColor(srgbRed: 0.97, green: 0.98, blue: 0.99, alpha: solid ? 1 : 0.76)
         }
         var border: NSColor {
             dark ? NSColor.white.withAlphaComponent(solid ? 0.56 : 0.18)
@@ -138,8 +138,12 @@ enum LiquidGlassTokens {
         }
         func readable(_ color: NSColor, minimum: CGFloat = 5) -> NSColor {
             let bg = Self.luminance(worstBackdrop)
-            let goal = primary
-            let source = color.usingColorSpace(.sRGB) ?? goal
+            // Fade chromatic ink toward the corresponding achromatic pole,
+            // not slate blue: this preserves orange, red and green identity
+            // when a bright glass surface demands darker ink.
+            let pole: CGFloat = dark ? 1 : 0
+            let goal = NSColor(srgbRed:pole,green:pole,blue:pole,alpha:1)
+            let source = color.usingColorSpace(.sRGB) ?? primary
             func at(_ amount: CGFloat) -> NSColor {
                 NSColor(srgbRed:source.redComponent+(goal.redComponent-source.redComponent)*amount,
                         green:source.greenComponent+(goal.greenComponent-source.greenComponent)*amount,

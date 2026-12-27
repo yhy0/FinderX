@@ -124,7 +124,8 @@ enum SpatialDockPressurePresentation {
     static func snapshot(_ sample: SystemPressureSample, signal: SpatialDockPressurePolicy.Signal?,
                          trend: [Double] = []) -> SpatialDockActivitySnapshot {
         let usage = SpatialDockResourceUsage(cpu: sample.cpuAvailable ? sample.cpuPercent : nil,
-                                             memory: sample.memoryPercent, gpu: sample.gpuPercent)
+                                             memory: sample.memoryPercent, gpu: sample.gpuPercent,
+                                             memoryPressure: sample.memoryPressure)
         let memory: String
         switch sample.memoryPressure {
         case .normal: memory = L("内存正常", "RAM OK")

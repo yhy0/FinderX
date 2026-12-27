@@ -172,6 +172,96 @@ struct MainThreadWatchdogSuppressionState {
     }
 }
 
+/// Capture thread CPU deltas only when the existing process CPU accounting
+/// shows a hot interval. At most one two-sample episode per minute; unlike
+/// wall-clock render spans, per-thread CPU counters represent execution.
+struct DebugHotThreadTraceGate {
+    enum Action: Equatable { case none, begin, finish }
+    private var pending = false
+    private var nextAllowed: TimeInterval = 0
+
+    mutating func observe(cpuPercent: Double?, at uptime: TimeInterval) -> Action {
+        guard let cpuPercent, cpuPercent.isFinite, cpuPercent >= 0 else {
+            pending = false
+            return .none
+        }
+        if pending {
+            pending = false
+            nextAllowed = uptime + 60
+            return .finish
+        }
+        guard uptime >= nextAllowed, cpuPercent >= 90 else { return .none }
+        pending = true
+        nextAllowed = uptime + 60
+        return .begin
+    }
+}
+
+struct DebugHotThreadCounter: Equatable {
+    let id: UInt64
+    let name: String
+    let cpuNanoseconds: UInt64
+
+    struct Delta: Equatable {
+        let id: UInt64
+        let name: String
+        let oneCorePercent: Double
+    }
+
+    /// Do not match across a disappearing thread or a reset counter. The
+    /// kernel's 64-bit thread identifier also permits correlation with sample.
+    static func hottest(before: [Self], after: [Self], seconds: Double, limit: Int = 6) -> [Delta] {
+        guard seconds.isFinite, seconds > 0, limit > 0 else { return [] }
+        let prior = Dictionary(before.map { ($0.id, $0.cpuNanoseconds) }, uniquingKeysWith: { _, second in second })
+        return Array(after.compactMap { thread -> Delta? in
+            guard let old = prior[thread.id], thread.cpuNanoseconds >= old else { return nil }
+            let percent = Double(thread.cpuNanoseconds - old) / (seconds * 1_000_000_000) * 100
+            guard percent.isFinite, percent >= 5 else { return nil }
+            return Delta(id: thread.id, name: thread.name, oneCorePercent: percent)
+        }.sorted { a, b in
+            a.oneCorePercent == b.oneCorePercent ? a.id < b.id : a.oneCorePercent > b.oneCorePercent
+        }.prefix(limit))
+    }
+
+    /// No stack unwinding, thread suspension, external profiling subprocess,
+    /// or dereference of private dispatch-queue state. Each port and the
+    /// returned Mach array are released, including threads outside the cap.
+    static func readOwnThreads() -> [Self] {
+        var threads: thread_act_array_t?
+        var count: mach_msg_type_number_t = 0
+        guard task_threads(mach_task_self_, &threads, &count) == KERN_SUCCESS,
+              let threads else { return [] }
+        defer {
+            for i in 0..<Int(count) { mach_port_deallocate(mach_task_self_, threads[i]) }
+            vm_deallocate(mach_task_self_, vm_address_t(bitPattern: threads),
+                          vm_size_t(Int(count) * MemoryLayout<thread_t>.stride))
+        }
+        var values: [Self] = []
+        for i in 0..<min(Int(count), 512) {
+            var identity = thread_identifier_info_data_t()
+            var size = mach_msg_type_number_t(MemoryLayout<thread_identifier_info_data_t>.stride / MemoryLayout<integer_t>.stride)
+            let result = withUnsafeMutablePointer(to: &identity) { pointer in
+                pointer.withMemoryRebound(to: integer_t.self, capacity: Int(size)) { info in
+                    thread_info(threads[i], thread_flavor_t(THREAD_IDENTIFIER_INFO), info, &size)
+                }
+            }
+            guard result == KERN_SUCCESS, identity.thread_id != 0 else { continue }
+            var thread = proc_threadinfo()
+            let stride = Int32(MemoryLayout<proc_threadinfo>.stride)
+            // PROC_PIDLISTTHREADS returns kernel handle addresses, not this
+            // thread identifier. PIDTHREADID64INFO explicitly accepts the ID.
+            guard proc_pidinfo(getpid(), PROC_PIDTHREADID64INFO, identity.thread_id, &thread, stride) == stride else { continue }
+            let name = withUnsafeBytes(of: &thread.pth_name) { bytes in
+                String(decoding: bytes.prefix(while: { $0 != 0 }).prefix(48), as: UTF8.self)
+                    .map { $0.isNewline || $0.isWhitespace ? "_" : $0 }
+            }
+            values.append(Self(id: identity.thread_id, name: String(name),
+                               cpuNanoseconds: thread.pth_user_time &+ thread.pth_system_time))
+        }
+        return values
+    }
+}
+
 private final class DebugSelfTelemetry: @unchecked Sendable {
     static let shared = DebugSelfTelemetry()
 
@@ -181,6 +271,12 @@ private final class DebugSelfTelemetry: @unchecked Sendable {
 
     private var heartbeatTimer: DispatchSourceTimer?
     private var watchdogTimer: DispatchSourceTimer?
+    private var hotThreadTimer: DispatchSourceTimer?
+    private var hotThreadGate = DebugHotThreadTraceGate()
+    private var hotThreadEpoch: UInt64 = 0
+    private var hotThreadPrevious: (ticks: UInt64, timeNs: UInt64)?
+    private var hotThreadBaseline: (time: TimeInterval, threads: [DebugHotThreadCounter])?
+    private var mainThreadID: UInt64 = 0
     private var isRunning = false
     private var suppression = MainThreadWatchdogSuppressionState()
     private var workspaceObservers: [NSObjectProtocol] = []
@@ -228,8 +324,21 @@ private final class DebugSelfTelemetry: @unchecked Sendable {
         isRunning = true
         suppression.reset()
         resetAccumulatorsLocked()
+        hotThreadEpoch &+= 1
+        hotThreadGate = DebugHotThreadTraceGate()
+        hotThreadPrevious = nil
+        hotThreadBaseline = nil
+        let epoch = hotThreadEpoch
         lock.unlock()
 
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            var id: UInt64 = 0
+            pthread_threadid_np(nil, &id)
+            self.lock.lock()
+            if self.isRunning && self.hotThreadEpoch == epoch { self.mainThreadID = id }
+            self.lock.unlock()
+        }
         installWatchdogEnvironmentObservers()
 
         // Initialize baseline CPU ticks so the first 60s heartbeat reports accurate CPU%
@@ -254,15 +363,24 @@ private final class DebugSelfTelemetry: @unchecked Sendable {
         }
         wd.resume()
 
+        // Independent of a blocked main-thread watchdog. The normal tick is
+        // one inexpensive proc_taskinfo read every 3s, debug logging only.
+        let hot = DispatchSource.makeTimerSource(queue: monitorQueue)
+        hot.schedule(deadline: .now() + 3, repeating: 3.0, leeway: .milliseconds(500))
+        hot.setEventHandler { [weak self] in self?.probeHotThreads(epoch: epoch) }
+        hot.resume()
+
         lock.lock()
-        if isRunning {
+        if isRunning && hotThreadEpoch == epoch {
             heartbeatTimer = hb
             watchdogTimer = wd
+            hotThreadTimer = hot
             lock.unlock()
         } else {
             lock.unlock()
             hb.cancel()
             wd.cancel()
+            hot.cancel()
         }
     }
 
@@ -270,8 +388,15 @@ private final class DebugSelfTelemetry: @unchecked Sendable {
         lock.lock()
         let hb = heartbeatTimer
         let wd = watchdogTimer
+        let hot = hotThreadTimer
         heartbeatTimer = nil
         watchdogTimer = nil
+        hotThreadTimer = nil
+        hotThreadEpoch &+= 1
+        hotThreadGate = DebugHotThreadTraceGate()
+        hotThreadPrevious = nil
+        hotThreadBaseline = nil
+        mainThreadID = 0
         isRunning = false
         prevCPUTicks = 0
         prevCPUTimeNs = 0
@@ -281,6 +406,7 @@ private final class DebugSelfTelemetry: @unchecked Sendable {
 
         hb?.cancel()
         wd?.cancel()
+        hot?.cancel()
         removeWatchdogEnvironmentObservers()
     }
 
@@ -454,6 +580,54 @@ private final class DebugSelfTelemetry: @unchecked Sendable {
         let ticks = ti.pti_total_user &+ ti.pti_total_system
         let nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
         return (ticks, nowNs, Int(ti.pti_threadnum))
+    }
+
+    private func probeHotThreads(epoch: UInt64) {
+        guard AppSettings.shared.debugLoggingEnabled else { return }
+        guard let sample = readOwnTaskInfo() else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        lock.lock()
+        guard isRunning, epoch == hotThreadEpoch else { lock.unlock(); return }
+        let prior = hotThreadPrevious
+        hotThreadPrevious = (sample.cpuTicks, sample.timeNs)
+        var cpuPercent: Double?
+        if !suppression.isSystemAsleep, let prior, sample.timeNs > prior.timeNs,
+           sample.cpuTicks >= prior.ticks {
+            let dt = Double(sample.timeNs - prior.timeNs)
+            // A delayed tick after sleep or suspension cannot establish a
+            // current sustained spike, so start from fresh counters.
+            if dt >= 1_000_000_000, dt <= 10_000_000_000 {
+                let delta = Double(sample.cpuTicks - prior.ticks) * Double(max(1, timebaseInfo.numer)) / Double(max(1, timebaseInfo.denom))
+                cpuPercent = delta / dt * 100
+            }
+        }
+        let action = hotThreadGate.observe(cpuPercent: cpuPercent, at: now)
+        let baseline = hotThreadBaseline
+        if action != .begin { hotThreadBaseline = nil }
+        let mainID = mainThreadID
+        lock.unlock()
+        guard action != .none else { return }
+        let threads = DebugHotThreadCounter.readOwnThreads()
+        let collectedAt = ProcessInfo.processInfo.systemUptime
+        lock.lock()
+        guard isRunning, epoch == hotThreadEpoch else { lock.unlock(); return }
+        if action == .begin {
+            hotThreadBaseline = (collectedAt, threads)
+            lock.unlock()
+            return
+        }
+        lock.unlock()
+        guard let baseline, collectedAt - baseline.time <= 10 else { return }
+        let seconds = collectedAt - baseline.time
+        let hottest = DebugHotThreadCounter.hottest(before: baseline.threads, after: threads, seconds: seconds)
+        // Thread names are optional. IDs correlate with external sample
+        // thread headings; an unnamed worker is not assumed to be any feature.
+        let top = hottest.map { value in
+            let name = value.id == mainID ? "main" : (value.name.isEmpty ? "unnamed" : value.name)
+            return String(format: "%llu:%@=%.1f%%", value.id, name, value.oneCorePercent)
+        }.joined(separator: ",")
+        DebugLog.info("SelfPerf", String(format: "hotCPUTrace interval=%.2fs process=%.1f%% observedThreads=%d->%d top=[%@] (CPU deltas, not stack attribution)",
+                                       seconds, cpuPercent ?? 0, baseline.threads.count, threads.count, top))
     }
 
     private func emitSelfPerfHeartbeat() {

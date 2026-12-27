@@ -225,7 +225,7 @@ final class SpatialDockTests: XCTestCase {
     }
 
     @MainActor
-    func testRealAppKitBarHasBoundedOverflowAndNoFullscreenOverlay() {
+    func testRealAppKitBarKeepsAllControlsAndNoFullscreenOverlay() {
         _ = NSApplication.shared
         let panel = SpatialDockPanel(displayID: 1)
         defer { panel.close() }
@@ -240,7 +240,7 @@ final class SpatialDockTests: XCTestCase {
         panel.bar.frame = NSRect(x: 0, y: 0, width: width, height: 76)
         panel.bar.layoutSubtreeIfNeeded()
         XCTAssertLessThanOrEqual(width, 340)
-        XCTAssertEqual(panel.bar.visibleTileCount, SpatialDockMagnification.tileCapacity(availableWidth: 340))
+        XCTAssertEqual(panel.bar.railItemIDs.count, values.count)
         XCTAssertEqual(panel.panel.level, .floating)
         XCTAssertTrue(panel.panel.styleMask.contains(.nonactivatingPanel))
         XCTAssertFalse(panel.panel.collectionBehavior.contains(.fullScreenAuxiliary))

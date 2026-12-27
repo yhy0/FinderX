@@ -769,6 +769,154 @@ final class SpatialDockScopeTests:XCTestCase {
         XCTAssertFalse(scope.permitsParked(.init(id:3,pid:88,bounds:spanning.bounds,minimized:true,scopeDisplay:1,scopeSpaceID:10),display:1))
     }
 
+    func testUnlistedRunningAppsUseCompleteInventoryWithoutLeakingRealRemoteWindows() {
+        // 1 = Gemini-like document on Space 20; 2 = Screen Sharing-like
+        // retained singleton Space; 3 = QuickTime-like detached placeholder;
+        // 4 = running app without any Quartz surface; 5 = known fullscreen;
+        // 6 = ambiguous reverse-only helper; 7 = reverse query failure;
+        // 8 = non-document surface positively listed in a remote Space.
+        let pids: Set<pid_t> = [1,2,3,4,5,6,7,8]
+        let bounds = CGRect(x:50,y:100,width:600,height:400)
+        let records: [CGWindowID:SpatialDockWindow] = [
+            101:.init(id:101,pid:1,bounds:bounds),
+            201:.init(id:201,pid:2,bounds:bounds),
+            301:.init(id:301,pid:3,bounds:bounds),
+            501:.init(id:501,pid:5,bounds:one.bounds),
+            601:.init(id:601,pid:6,bounds:bounds),
+            701:.init(id:701,pid:7,bounds:bounds)]
+        let owners: [CGWindowID:pid_t] = [101:1,102:1,201:2,202:2,301:3,302:3,501:5,601:6,701:7,801:8]
+        let allOrders: [UInt64:[CGWindowID]] = [10:[],20:[101,801],30:[501]]
+        var reverseBatches: [Set<CGWindowID>] = []
+        let reverse: ([CGWindowID])->Set<UInt64>? = { ids in
+            let batch = Set(ids); reverseBatches.append(batch)
+            switch batch {
+            case [201,202]: return [20]
+            case [301,302]: return []
+            case [601]: return [10,20]
+            default: return nil
+            }
+        }
+        func desktop(_ current: UInt64) -> SpatialDockDesktopScope {
+            .init(display:1,currentID:current,currentType:0,ordinaryCount:2,
+                  ordinaryIDs:[10,20],allSpaceIDs:[10,20,30],fullscreenIDs:[30])
+        }
+        var availability = SpatialDockSpaceScope.unlistedAppAvailability(desktops:[desktop(10)],pids:pids,
+            rawOwners:owners,allWorkspaceOrders:allOrders,reverseSpaces:reverse)
+        XCTAssertEqual(availability,[1:[3,4]],"Detached/windowless apps only; existing remote apps remain absent")
+        XCTAssertEqual(Set(reverseBatches),Set<Set<CGWindowID>>([[201,202],[301,302],[601],[701]]),
+            "No reverse IPC for positively ordered apps, no per-window AX query")
+        var scope = SpatialDockSpaceScope.project(desktops:[desktop(10)],displays:[one],pids:pids,
+            records:records,workspaceOrders:[1:[]],fullscreenOrders:[30:[501]],
+            inactiveOrdinaryWindows:[101,801],unlistedApps:availability)
+        XCTAssertEqual(scope.apps[1],[3,4])
+        XCTAssertTrue(scope.windowOwners?.isEmpty == true)
+        XCTAssertTrue(scope.globalPIDs.isEmpty,"App-only launchers are not global window bindings")
+        XCTAssertTrue(scope.permitsUnlistedApp(pid:3,display:1,expectedSpace:10))
+        XCTAssertFalse(scope.permitsUnlistedApp(pid:2,display:1,expectedSpace:10))
+        XCTAssertFalse(scope.permitsUnlistedApp(pid:3,display:1,expectedSpace:20), "Stale Space click is refused")
+        XCTAssertFalse(scope.permitsUnlistedApp(pid:3,display:1,expectedSpace:nil), "Unknown Space cannot authorize a reopen")
+
+        availability = SpatialDockSpaceScope.unlistedAppAvailability(desktops:[desktop(20)],pids:pids,
+            rawOwners:owners,allWorkspaceOrders:allOrders,reverseSpaces:reverse)
+        XCTAssertEqual(availability,[1:[2,3,4]],"Singleton retained app appears only on its own desktop")
+        scope = SpatialDockSpaceScope.project(desktops:[desktop(20)],displays:[one],pids:pids,
+            records:records,workspaceOrders:[1:[101,801]],fullscreenOrders:[30:[501]],unlistedApps:availability)
+        XCTAssertEqual(scope.apps[1],[1,2,3,4])
+        XCTAssertEqual(scope.windowOwners,[101:1])
+        XCTAssertEqual(scope.assignedIDs(pid:2,display:1),[],"Retained app never gets a synthetic action target")
+        XCTAssertEqual(scope.assignedIDs(pid:3,display:1),[])
+        XCTAssertTrue(scope.permitsUnlistedApp(pid:2,display:1,expectedSpace:20))
+        XCTAssertFalse(scope.permitsUnlistedApp(pid:1,display:1,expectedSpace:20), "Real window uses its normal exact path")
+        let sample = SpatialDockWindowIndex.transitionProjection(scope:scope,metadata:nil,displays:[one],parked:[])
+        XCTAssertEqual(sample?.unlistedApps,[1:[2,3,4]])
+        XCTAssertEqual(sample?.supplementalApps,[1:[1,2,3,4]])
+    }
+
+    func testUnlistedAvailabilityAbstainsOnIncompleteTopologyAndSharedReverseOwner() {
+        let desktop = SpatialDockDesktopScope(display:1,currentID:10,currentType:0,ordinaryCount:2,
+            ordinaryIDs:[10,20],allSpaceIDs:[10,20,30],fullscreenIDs:[30])
+        let shared = SpatialDockDesktopScope(display:2,currentID:10,currentType:0,ordinaryCount:2,
+            ordinaryIDs:[10,20],allSpaceIDs:[10,20,30],fullscreenIDs:[30])
+        let owners: [CGWindowID:pid_t] = [1:1,2:2,3:3,4:4]
+        let pids: Set<pid_t> = [1,2,3,4]
+        let reverse: ([CGWindowID])->Set<UInt64>? = { ids in
+            switch ids.first {
+            case 1: return [10]
+            case 2: return [30]
+            case 3: return nil
+            case 4: return []
+            default: return nil
+            }
+        }
+        XCTAssertEqual(SpatialDockSpaceScope.unlistedAppAvailability(desktops:[desktop],pids:pids,
+            rawOwners:owners,allWorkspaceOrders:[10:[],20:[]],reverseSpaces:{ _ in
+                XCTFail("Incomplete fullscreen list cannot prove absence"); return []
+            }),[:])
+        XCTAssertEqual(SpatialDockSpaceScope.unlistedAppAvailability(desktops:[desktop,shared],pids:pids,
+            rawOwners:owners,allWorkspaceOrders:[10:[],20:[],30:[]],reverseSpaces:reverse),[1:[4],2:[4]],
+            "Do not guess which physical display owns a reverse-only shared-Space app")
+        let blocked = SpatialDockDesktopScope(display:1,currentID:30,currentType:4,ordinaryCount:2,
+            ordinaryIDs:[10,20],allSpaceIDs:[10,20,30],fullscreenIDs:[30])
+        XCTAssertEqual(SpatialDockSpaceScope.unlistedAppAvailability(desktops:[blocked],pids:pids,
+            rawOwners:owners,allWorkspaceOrders:[10:[],20:[],30:[]],reverseSpaces:{ _ in
+                XCTFail("No ordinary rail should request additional app availability"); return []
+            }),[:])
+    }
+
+    /// Read-only real membership verification for the three apps reported
+    /// 2026-12-27; never activates, opens, closes or moves a user window.
+    @MainActor
+    func testLiveReportedUnlistedAppsReadOnly() throws {
+        guard ProcessInfo.processInfo.environment["FINDERX_UNLISTED_APPS_READ_ONLY"] == "1" else {
+            throw XCTSkip("Opt-in read-only inventory of reported running applications")
+        }
+        let names = ["Gemini":"com.google.GeminiMacOS","ScreenSharing":"com.apple.ScreenSharing",
+                     "QuickTime":"com.apple.QuickTimePlayerX"]
+        var apps: [String:pid_t] = [:]
+        for (name,bundle) in names {
+            guard let app = NSRunningApplication.runningApplications(withBundleIdentifier:bundle)
+                .first(where:{$0.activationPolicy == .regular && !$0.isTerminated}) else {
+                throw XCTSkip("Reported applications are not all running")
+            }
+            apps[name] = app.processIdentifier
+        }
+        let displays = NSScreen.screens.compactMap { SpatialDockController.displayGeometry($0) }
+        let topology = try XCTUnwrap(SpatialDockSpaceScope.topology(displays:displays))
+        let ordinary = topology.filter(\.isOrdinary)
+        guard !ordinary.isEmpty, Set(topology.flatMap(\.ordinaryIDs)).count >= 2 else {
+            throw XCTSkip("Need stable multi-desktop ordinary topology")
+        }
+        let pids = Set(NSWorkspace.shared.runningApplications.filter {
+            $0.activationPolicy == .regular && !$0.isTerminated
+        }.map(\.processIdentifier))
+        let metadata = try XCTUnwrap(SpatialDockSpaceScope.windowMetadata(regularPIDs:pids))
+        let known = Set(topology.flatMap(\.allSpaceIDs))
+        var orders: [UInt64:[CGWindowID]] = [:]
+        for sid in known { orders[sid] = try XCTUnwrap(SpatialDockSpaceScope.workspaceWindowOrder(spaceID:sid)) }
+        let scope = try XCTUnwrap(SpatialDockSpaceScope.membership(displays:displays,pids:pids,metadata:metadata,
+            knownTopology:topology,includeFullscreen:true))
+        for (name,pid) in apps.sorted(by:{$0.key<$1.key}) {
+            let ids = Set(metadata.rawOwners.compactMap { $0.value == pid ? $0.key : nil })
+            let forward = Set(orders.compactMap { sid,order in order.contains(where:ids.contains) ? sid : nil })
+            let reverse = try XCTUnwrap(SpatialDockSpaceScope.spaces(for:Array(ids)))
+            let shown = Set(ordinary.filter { scope.apps[$0.display]?.contains(pid) == true }.map(\.display))
+            let unlisted = Set(ordinary.filter { scope.unlistedApps[$0.display]?.contains(pid) == true }.map(\.display))
+            if !forward.isEmpty {
+                XCTAssertTrue(unlisted.isEmpty,"Known document or surface must not enter app-only fallback")
+            } else if reverse.isEmpty {
+                XCTAssertEqual(shown,Set(ordinary.map(\.display)))
+                XCTAssertEqual(unlisted,shown)
+            } else if reverse.count == 1, let sid = reverse.first,
+                      !topology.flatMap(\.fullscreenIDs).contains(sid) {
+                let owners = topology.filter { $0.ordinaryIDs.contains(sid) }
+                let expected = Set(owners.count == 1 ? owners.filter{$0.isOrdinary && $0.currentID==sid}.map(\.display) : [])
+                XCTAssertEqual(unlisted,expected)
+            }
+            print("UNLISTED_READ_ONLY \(name) forwardSpaces=\(forward.count) reverseSpaces=\(reverse.count) ordinaryTiles=\(shown.count) appOnlyTiles=\(unlisted.count)")
+        }
+        XCTAssertEqual(SpatialDockSpaceScope.topology(displays:displays),topology)
+    }
+
     func testWindowOwnershipProjectionInvariantAcrossUnrelatedProcesses(){
         let screens=[one,two,SpatialDockDisplay(id:3,bounds:CGRect(x:-1280,y:0,width:1280,height:900))]
         let desktops=screens.map{SpatialDockDesktopScope(display:$0.id,currentID:UInt64($0.id)+20,currentType:0,ordinaryCount:3)}
@@ -905,6 +1053,29 @@ final class SpatialDockScopeTests:XCTestCase {
         XCTAssertEqual(SpatialDockSpaceTransition.minimumSettle, 0.28, "Fallback must remain conservative")
     }
 
+    func testAuthoritativeTransitionOnlyReconcilesImmediatelyIfWorkRemains() {
+        let exact = SpatialDockSnapshot(windows: [], blockedDisplays: [], authoritativeSpace: true)
+        XCTAssertFalse(SpatialDockWindowIndex.needsImmediateReconciliation(exact, rescanQueued: false))
+        XCTAssertTrue(SpatialDockWindowIndex.needsImmediateReconciliation(exact, rescanQueued: true))
+        var deferred = exact
+        deferred.deferredWindowVerificationCount = 1
+        XCTAssertTrue(SpatialDockWindowIndex.needsImmediateReconciliation(deferred, rescanQueued: false))
+        var unknown = exact
+        unknown.authoritativeSpace = false
+        XCTAssertTrue(SpatialDockWindowIndex.needsImmediateReconciliation(unknown, rescanQueued: false))
+        XCTAssertTrue(SpatialDockWindowIndex.needsImmediateReconciliation(nil, rescanQueued: false))
+    }
+
+    func testProbeTimingSeparatesQueueExecutionAndMainActorDelivery() {
+        let timing = SpatialDockProbeTiming(generation: 42, submitted: 10, workerStarted: 10.2,
+            topology: 0.005, metadata: 0.02, membership: 0.02, workerFinished: 10.25, delivered: 10.65)
+        XCTAssertEqual(Double(timing.queueMs), 200, accuracy: 1)
+        XCTAssertEqual(Double(timing.workerMs), 50, accuracy: 1)
+        XCTAssertEqual(Double(timing.deliveryMs), 400, accuracy: 1)
+        XCTAssertTrue(timing.stages.contains("epoch=42"))
+        XCTAssertTrue(timing.stages.contains("topologyMs=5"))
+    }
+
     #if DEBUG
     @MainActor
     func testLiveTransitionReadBypassesOccupiedInteractionQueue() throws {
@@ -927,11 +1098,12 @@ final class SpatialDockScopeTests:XCTestCase {
         let base = ProcessInfo.processInfo.systemUptime
         var fast: SpatialDockSnapshot?, fastFinished = false, serial: SpatialDockSnapshot?, serialFinished = false
         var fastMs = 0.0, serialMs = 0.0, identityMs = 0.0
+        var fastTiming: SpatialDockProbeTiming?, serialTiming: SpatialDockProbeTiming?
         var identity: [CGDirectDisplayID: UInt64]?, identityFinished = false
-        index.snapshot(regularPIDs: pids, displays: displays) { value in
+        index.snapshot(regularPIDs: pids, displays: displays, diagnostic: { serialTiming = $0 }) { value in
             serial = value; serialFinished = true; serialMs = (ProcessInfo.processInfo.systemUptime - base) * 1000
         }
-        index.transitionSnapshot(regularPIDs: pids, displays: displays) { value in
+        index.transitionSnapshot(regularPIDs: pids, displays: displays, diagnostic: { fastTiming = $0 }) { value in
             fast = value; fastFinished = true; fastMs = (ProcessInfo.processInfo.systemUptime - base) * 1000
         }
         index.activeSpaceIdentity(displays: displays) { value, observedAt in
@@ -961,9 +1133,76 @@ final class SpatialDockScopeTests:XCTestCase {
         }
         XCTAssertLessThan(fastMs, serialMs)
         XCTAssertLessThan(identityMs, serialMs)
+        let fastStages = try XCTUnwrap(fastTiming)
+        let serialStages = try XCTUnwrap(serialTiming)
+        XCTAssertFalse(fastStages.stale)
+        XCTAssertGreaterThan(serialStages.queueMs, 250)
+        XCTAssertLessThan(fastStages.queueMs, serialStages.queueMs)
+        XCTAssertNotNil(fastStages.topology)
+        XCTAssertNotNil(fastStages.metadata)
+        XCTAssertNotNil(fastStages.membership)
+        print("SPATIAL_TRANSITION_STAGES fast \(fastStages.stages) serial \(serialStages.stages)")
         print(String(format: "SPATIAL_TRANSITION_QUEUE identity %.1fms fast %.1fms serial_occupied %.1fms saved %.1fms", identityMs, fastMs, serialMs, serialMs-fastMs))
     }
     #endif
+
+    /// Independent native calls, on a background worker like the production
+    /// transition reader. Reports only counts and timing; no titles, Space IDs,
+    /// moves, AX actions or real user input.
+    @MainActor
+    func testReadOnlyTransitionStageLatency() async throws {
+        guard ProcessInfo.processInfo.environment["FINDERX_SPACE_STAGE_PERF"] == "1" else {
+            throw XCTSkip("Opt-in read-only Space stage latency")
+        }
+        _=NSApplication.shared
+        let displays=NSScreen.screens.compactMap { SpatialDockController.displayGeometry($0) }
+        let pids=Set(NSWorkspace.shared.runningApplications.filter{$0.activationPolicy == .regular && !$0.isTerminated}.map(\.processIdentifier))
+        let samples=await Task.detached(priority:.userInitiated) { () -> [String:[Double]] in
+            var data:[String:[Double]]=[:]
+            func add(_ name:String,_ value:Double){data[name,default:[]].append(value)}
+            for step in 0..<20 {
+                autoreleasepool {
+                    let t0=ProcessInfo.processInfo.systemUptime
+                    guard let topology=SpatialDockSpaceScope.topology(displays:displays) else {add("unavailable",1);return}
+                    let t1=ProcessInfo.processInfo.systemUptime
+                    guard let metadata=SpatialDockSpaceScope.windowMetadata(regularPIDs:pids,measureTiming:true) else {add("unavailable",1);return}
+                    let t2=ProcessInfo.processInfo.systemUptime
+                    let membership=SpatialDockSpaceScope.membership(displays:displays,pids:pids,metadata:metadata,knownTopology:topology,includeFullscreen:true)
+                    let t3=ProcessInfo.processInfo.systemUptime
+                    add("topology",(t1-t0)*1000);add("quartz-metadata",(t2-t1)*1000)
+                    if let detail=metadata.timing {
+                        add("quartz-fetch",detail.fetch*1000)
+                        add("quartz-bridge",detail.bridge*1000)
+                        add("quartz-project",detail.projection*1000)
+                    }
+                    if membership != nil {
+                        add("verified-membership",(t3-t2)*1000);add("worker-total",(t3-t0)*1000)
+                    } else {add("invalidated",1)}
+                    // Separate observational pass; don't count as part of full membership above.
+                    if step%4==0 {
+                        let active=Set(topology.filter(\.isOrdinary).map(\.currentID))
+                        let all=Set(topology.flatMap(\.ordinaryIDs)+topology.flatMap(\.fullscreenIDs))
+                        add("ordinary-count",Double(Set(topology.flatMap(\.ordinaryIDs)).count))
+                        add("fullscreen-count",Double(Set(topology.flatMap(\.fullscreenIDs)).count))
+                        let a=ProcessInfo.processInfo.systemUptime
+                        for id in active { _=SpatialDockSpaceScope.workspaceWindowOrder(spaceID:id) }
+                        let b=ProcessInfo.processInfo.systemUptime
+                        for id in all.subtracting(active) { _=SpatialDockSpaceScope.workspaceWindowOrder(spaceID:id) }
+                        let c=ProcessInfo.processInfo.systemUptime
+                        add("active-forward-orders",(b-a)*1000);add("other-forward-orders",(c-b)*1000)
+                    }
+                }
+                try? await Task.sleep(nanoseconds:160_000_000)
+            }
+            return data
+        }.value
+        func p(_ x:[Double],_ q:Double)->Double {let v=x.sorted();return v.isEmpty ? 0:v[max(0,Int(ceil(Double(v.count)*q))-1)]}
+        for key in samples.keys.sorted() {
+            let v=samples[key] ?? []
+            print(String(format:"SPACE_STAGE_READ_ONLY %@ n=%d P50=%.2f P95=%.2f max=%.2f",key,v.count,p(v,0.5),p(v,0.95),v.max() ?? 0))
+        }
+        XCTAssertGreaterThan(samples["worker-total"]?.count ?? 0,0,"At least one independently verified snapshot required")
+    }
 
     @MainActor
     func testLiveScopeUsesWindowServerMembershipNotOnlyOnScreen() throws {

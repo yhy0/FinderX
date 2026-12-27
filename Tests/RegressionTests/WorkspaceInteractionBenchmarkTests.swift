@@ -114,7 +114,21 @@ final class WorkspaceInteractionBenchmarkTests: XCTestCase {
         XCTAssertEqual(folderNode.children?.count, 24)
         XCTAssertTrue(outline.isItemExpanded(folderNode))
         outline.collapseItem(folderNode)
-        try measure("inspector-dock-toggle") { _ in inspector.toggle() }
+        #if DEBUG
+        var inspectorTimings: [WorkspaceInspector.ToggleTiming] = []
+        #endif
+        try measure("inspector-dock-toggle") { _ in
+            inspector.toggle()
+            #if DEBUG
+            if let timing = inspector.lastToggleTiming { inspectorTimings.append(timing) }
+            #endif
+        }
+        #if DEBUG
+        for (index, timing) in inspectorTimings.enumerated() {
+            print(String(format: "INSPECTOR_PHASE action=%d opening=%@ prepare=%.3fms nativePresentation=%.3fms",
+                         index, timing.opening ? "yes" : "no", timing.prepareMilliseconds, timing.presentationMilliseconds))
+        }
+        #endif
         // Six toggles may be interrupted by scheduling. Read the actual dock state, not a guessed parity.
         if split.splitViewItems.last?.isCollapsed == true { inspector.toggle() }
         RunLoop.main.run(until: Date().addingTimeInterval(0.4))
@@ -126,4 +140,134 @@ final class WorkspaceInteractionBenchmarkTests: XCTestCase {
         RunLoop.main.run(until: Date().addingTimeInterval(0.4))
         try measure("inspector-closed-recovery")
     }
+
+    #if DEBUG
+    /// Same native button/split/popover entry as the product, but only a
+    /// disposable directory. No real file actions or user settings.
+    @MainActor
+    func testNativeInspectorWarmReuseSelectionReversalAndCompactFallback() throws {
+        guard ProcessInfo.processInfo.environment["FINDERX_PRODUCT_BENCHMARK"] == "1" else {
+            throw XCTSkip("Opt-in native inspector fixture")
+        }
+        _ = NSApplication.shared
+        let screen = try XCTUnwrap(NSScreen.main)
+        let width = min(1040, screen.visibleFrame.width - 36)
+        guard width >= 920 else { throw XCTSkip("Need wide and compact fixture sizes") }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("FinderXInspectorFixture-" + UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        for name in ["Alpha.txt", "Beta.txt", "Gamma.txt"] {
+            try Data(name.utf8).write(to: directory.appendingPathComponent(name))
+        }
+        let grid = QuadGridViewController(initialLayout: .one, initialPanePaths: Array(repeating: directory.path, count: 4))
+        let split = NSSplitViewController()
+        split.addSplitViewItem(NSSplitViewItem(viewController: grid))
+        let inspector = WorkspaceInspector(dockMinimumWidth: 880)
+        inspector.attach(to: split)
+        let pane = grid.activePane
+        grid.onInspectionChanged = { [weak inspector] pane in inspector?.update(for: pane) }
+        grid.onActivePaneChanged = { [weak inspector] pane in inspector?.update(for: pane) }
+        let panel = NSPanel(contentRect: CGRect(x: screen.visibleFrame.midX - width / 2, y: screen.visibleFrame.midY - 245,
+                                                width: width, height: 490),
+                            styleMask: [.titled, .nonactivatingPanel], backing: .buffered, defer: false, screen: screen)
+        panel.isReleasedWhenClosed = false
+        panel.hidesOnDeactivate = false
+        panel.contentViewController = split
+        panel.setContentSize(CGSize(width: width, height: 490))
+        panel.orderFrontRegardless()
+        defer { grid.setTabActive(false); panel.orderOut(nil); panel.close() }
+        split.view.layoutSubtreeIfNeeded()
+        pane.setBrowsingMode(.list, persist: false)
+        inspector.update(for: pane)
+        func findOutline(_ view: NSView) -> NSOutlineView? {
+            if let outline = view as? NSOutlineView { return outline }
+            return view.subviews.lazy.compactMap(findOutline).first
+        }
+        let outline = try XCTUnwrap(findOutline(pane.view))
+        let scrollDeadline = Date().addingTimeInterval(3)
+        while outline.numberOfRows < 3, Date() < scrollDeadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+        XCTAssertEqual(outline.numberOfRows, 3)
+        outline.deselectAll(nil)
+        inspector.update(for: pane)
+        func click() { inspector.button.performClick(nil) }
+        func settle() { RunLoop.main.run(until: Date().addingTimeInterval(0.46)) }
+        XCTAssertGreaterThanOrEqual(panel.contentLayoutRect.width, 880)
+        let collapsedWidth = split.splitView.subviews.first?.frame.width ?? 0
+        XCTAssertGreaterThan(collapsedWidth, 880)
+        click()
+        let cold = try XCTUnwrap(inspector.lastToggleTiming)
+        // Sample both actual NSView geometry and its presentation layer where
+        // available; the latter may be ahead of the model while AppKit drives
+        // its native split animation. This is not GPU-presented frame timing.
+        var boundaryWidths: [CGFloat] = []
+        let boundaryDeadline = Date().addingTimeInterval(0.36)
+        while Date() < boundaryDeadline {
+            if let view = split.splitView.subviews.first {
+                boundaryWidths.append(view.layer?.presentation()?.frame.width ?? view.frame.width)
+            }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        settle()
+        XCTAssertTrue(inspector.fixturePresentation.visible)
+        XCTAssertTrue(inspector.fixturePresentation.docked)
+        XCTAssertFalse(inspector.fixturePresentation.popover)
+        let dockedWidth = split.splitView.subviews.first?.frame.width ?? collapsedWidth
+        XCTAssertGreaterThan(collapsedWidth - dockedWidth, 240)
+        let intermediate = boundaryWidths.filter { $0 > dockedWidth + 2 && $0 < collapsedWidth - 2 }.count
+        print("INSPECTOR_BOUNDARY collapsed=\(collapsedWidth) docked=\(dockedWidth) intermediateSamples=\(intermediate)")
+        if !FinderMotion.shouldReduceMotion {
+            XCTAssertGreaterThan(intermediate, 0, "Native split boundary must move through intermediate geometry with motion enabled")
+        }
+        let rebuilds = inspector.fixturePresentation.rebuilds
+        XCTAssertGreaterThan(rebuilds, 0)
+        XCTAssertTrue(inspector.fixturePresentation.labels.contains(directory.path))
+        click(); settle()
+        XCTAssertFalse(inspector.fixturePresentation.visible)
+        XCTAssertTrue(split.splitViewItems.last?.isCollapsed == true)
+        click()
+        let warm = try XCTUnwrap(inspector.lastToggleTiming)
+        settle()
+        XCTAssertEqual(inspector.fixturePresentation.rebuilds, rebuilds, "Unchanged folder projection must not rebuild on warm open")
+        XCTAssertTrue(inspector.fixturePresentation.labels.contains(directory.path))
+        print(String(format: "INSPECTOR_REUSE cold prepare=%.3fms presentation=%.3fms warm prepare=%.3fms presentation=%.3fms rebuilds=%d",
+                     cold.prepareMilliseconds, cold.presentationMilliseconds, warm.prepareMilliseconds, warm.presentationMilliseconds, rebuilds))
+        // Changing selection while closed must never show the cached folder
+        // or the previously selected file when native presentation reopens.
+        click(); settle()
+        outline.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+        inspector.update(for: pane)
+        let first = try XCTUnwrap(pane.selectedFileItems().first)
+        click(); settle()
+        XCTAssertTrue(inspector.fixturePresentation.labels.contains(first.name))
+        click()
+        outline.selectRowIndexes(IndexSet(integer: 1), byExtendingSelection: false)
+        inspector.update(for: pane)
+        let second = try XCTUnwrap(pane.selectedFileItems().first)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.04))
+        click(); settle()
+        XCTAssertTrue(inspector.fixturePresentation.visible)
+        XCTAssertTrue(inspector.fixturePresentation.docked)
+        XCTAssertTrue(inspector.fixturePresentation.labels.contains(second.name))
+        XCTAssertFalse(inspector.fixturePresentation.labels.contains(first.name))
+        // A real resize crosses between the native split item and popover.
+        panel.setContentSize(CGSize(width: 760, height: 490))
+        inspector.windowResized(); settle()
+        XCTAssertTrue(inspector.fixturePresentation.visible)
+        XCTAssertTrue(inspector.fixturePresentation.popover)
+        XCTAssertTrue(split.splitViewItems.last?.isCollapsed == true)
+        XCTAssertTrue(inspector.fixturePresentation.labels.contains(second.name))
+        panel.setContentSize(CGSize(width: width, height: 490))
+        inspector.windowResized(); settle()
+        XCTAssertTrue(inspector.fixturePresentation.visible)
+        XCTAssertTrue(inspector.fixturePresentation.docked)
+        XCTAssertFalse(inspector.fixturePresentation.popover)
+        XCTAssertTrue(inspector.fixturePresentation.labels.contains(second.name))
+        click(); settle()
+        XCTAssertFalse(inspector.fixturePresentation.visible)
+        XCTAssertTrue(split.splitViewItems.last?.isCollapsed == true)
+    }
+    #endif
+
 }

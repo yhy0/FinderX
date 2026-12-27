@@ -145,7 +145,7 @@ final class SpatialDockPinsStore {
 
 enum SpatialDockRailSection: Int, Hashable, Sendable { case pinnedApps, windows, fullscreenWindows, activity, resources }
 enum SpatialDockRailID: Hashable, Sendable {
-    case pin(String), process(pid_t), fullscreen(pid_t), trash, overflow, music, activity(SpatialDockActivityKind)
+    case pin(String), process(pid_t), fullscreen(pid_t), trash, music, activity(SpatialDockActivityKind)
     var activityKind:SpatialDockActivityKind? {
         switch self {case .music:return .music;case .activity(let kind):return kind;default:return nil}
     }
@@ -176,7 +176,7 @@ struct SpatialDockRailItem: Equatable, Sendable {
     static func dynamic(_ group: SpatialDockAppGroup, name: String) -> Self {
         Self(id: .process(group.pid), section: .windows, title: name, group: group)
     }
-    var isFullscreen: Bool { section == .fullscreenWindows && id != .overflow }
+    var isFullscreen: Bool { section == .fullscreenWindows }
     var displayTitle: String { isFullscreen ? title + L(" · 全屏", " · Full Screen") : title }
     // WindowServer may publish both a fullscreen window and its composition
     // container. The rail counts Spaces, not internal window candidates.
@@ -331,30 +331,8 @@ enum SpatialDockRailPolicy {
     enum UnifiedSelection: Equatable { case nativeOpen, contextMenu, ignore }
     static func unifiedSelection(_ entry: SpatialDockRailItem, fullscreenReveal: Bool, forceMenu: Bool) -> UnifiedSelection? {
         guard entry.isUnifiedApplication else { return nil }
-        guard fullscreenReveal else { return .ignore } // stale overflow/menu click after a Space change
+        guard fullscreenReveal else { return .ignore } // stale menu click after a Space change
         return forceMenu ? .contextMenu : .nativeOpen
-    }
-
-    /// Keep fixed anchors ahead of dynamic items when width is constrained.
-    /// Overflow remains accessible; never silently drop a pinned item.
-    static func bounded(_ items: [SpatialDockRailItem], capacity: Int, forceOverflow: Bool = false) -> (shown: [SpatialDockRailItem], overflow: [SpatialDockRailItem]) {
-        guard items.count > capacity || (forceOverflow && !items.isEmpty && items.count == capacity) else { return (items, []) }
-        let limit = max(0, capacity-1)
-        let fullscreen = items.filter { $0.section == .fullscreenWindows }
-        let prioritized = items.filter { $0.id == .trash } +
-            items.filter { $0.section == .pinnedApps } +
-            items.filter { $0.section == .resources && $0.id != .trash } +
-            Array(fullscreen.prefix(1)) + items.filter { $0.section == .windows } + Array(fullscreen.dropFirst())
-        let selected = Set(prioritized.prefix(limit).map(\.id))
-        var shown = items.filter { selected.contains($0.id) }
-        let overflow = items.filter { !selected.contains($0.id) }
-        let insert = shown.firstIndex(where: { $0.section == .resources }) ?? shown.count
-        // Don't invent a third divider just because all visible app tiles
-        // are pins. Overflow belongs beside the last visible app group, or
-        // alongside the only remaining resource group.
-        let moreSection = shown.prefix(insert).last?.section ?? shown.first?.section ?? .windows
-        shown.insert(SpatialDockRailItem(id: .overflow, section: moreSection, title: L("更多 · \(overflow.count) 项", "More · \(overflow.count) items")), at: insert)
-        return (shown, overflow)
     }
 }
 
@@ -362,7 +340,7 @@ struct SpatialDockRailSlot: Equatable {
     let id: SpatialDockRailID
     let section: SpatialDockRailSection
     var width: CGFloat = SpatialDockMagnification.iconSide
-    var magnifies: Bool { id.activityKind == nil && id != .overflow }
+    var magnifies: Bool { id.activityKind == nil }
 }
 struct SpatialDockRailPlacement: Equatable {
     let id: SpatialDockRailID
@@ -377,14 +355,12 @@ enum SpatialDockRailLayout {
     static let mediaSmall: CGFloat = 108
     static let mediaPinned: CGFloat = 172
     static let mediaLarge: CGFloat = 230
-    static let minimumFullscreenIconSide: CGFloat = 32
-    static let overflowSide: CGFloat = 30
+    static let minimumIconSide: CGFloat = 32
 
-    struct FullscreenFit {
+    struct RailFit {
         let shown: [SpatialDockRailItem]
-        let overflow: [SpatialDockRailItem]
         let iconSide: CGFloat
-        let activityExpansionBudget: CGFloat
+        let contentWidth: CGFloat
     }
 
     /// Shared by fitting and the real renderer, so separators and fixed
@@ -393,55 +369,68 @@ enum SpatialDockRailLayout {
                       activitySlots: [SpatialDockRailSlot]) -> [SpatialDockRailSlot] {
         var result = items.map { item in
             SpatialDockRailSlot(id:item.id, section:item.section,
-                                width:item.id == .overflow ? overflowSide : iconSide)
+                                width:iconSide)
         }
         let insert=result.firstIndex(where:{$0.section == .resources}) ?? result.count
         result.insert(contentsOf:activitySlots,at:insert)
         return result
     }
 
-    /// Fullscreen is a unified launcher: fit all unique applications before
-    /// reserving cosmetic magnification. The fixed activity controls keep
-    /// their usable expanded width. Never shrink an app below 32pt, and
-    /// never impose an arbitrary count cap when there is real room.
-    static func fitFullscreen(_ items: [SpatialDockRailItem], availableWidth: CGFloat,
-                              activitySlots: [SpatialDockRailSlot], activityExpansion: CGFloat) -> FullscreenFit {
-        let usableWidth = availableWidth.isFinite ? max(0,availableWidth) : 0
+    /// Use the same adaptive rail on ordinary and fullscreen desktops.
+    /// Never replace an application with a menu. If even 32pt cannot fit,
+    /// keep the real controls in order in a horizontally traversable rail.
+    static func fitRail(_ items: [SpatialDockRailItem], availableWidth: CGFloat,
+                              activitySlots: [SpatialDockRailSlot], activityExpansion: CGFloat) -> RailFit {
+        let usableWidth = availableWidth.isFinite ? max(0, availableWidth) : 0
         let padding = SpatialDockMagnification.compactSlack
-        let expansion = activityExpansion.isFinite ? max(0,activityExpansion) : 0
-        func used(_ shown:[SpatialDockRailItem], side:CGFloat) -> CGFloat {
-            total(slots(items:shown,iconSide:side,activitySlots:activitySlots)) + padding
+        let expansion = activityExpansion.isFinite ? max(0, activityExpansion) : 0
+        func used(_ side: CGFloat) -> CGFloat {
+            total(slots(items: items, iconSide: side, activitySlots: activitySlots)) + padding
         }
-        func result(_ shown:[SpatialDockRailItem], _ overflow:[SpatialDockRailItem], side:CGFloat) -> FullscreenFit {
-            .init(shown:shown,overflow:overflow,iconSide:side,
-                  activityExpansionBudget:max(0,usableWidth-used(shown,side:side)))
+        func result(_ side: CGFloat) -> RailFit {
+            .init(shown: items, iconSide: side, contentWidth: used(side))
         }
-        guard !items.isEmpty else { return result([],[],side:SpatialDockMagnification.iconSide) }
-        // Prefer the largest size that also accommodates expanded activity
-        // controls. If that alone would force an overflow, fit all at rest
-        // first and permit only expansions with real remaining room.
-        let fixed = used(items,side:0)
-        for allowance in [expansion,0] {
+        guard !items.isEmpty else { return result(SpatialDockMagnification.iconSide) }
+        let fixed = used(0)
+        for allowance in [expansion, 0] {
             let largest = floor((usableWidth-fixed-allowance)/CGFloat(items.count))
-            let side = min(SpatialDockMagnification.iconSide,largest)
-            if side >= minimumFullscreenIconSide, used(items,side:side)+allowance <= usableWidth+0.01 {
-                return result(items,[],side:side)
+            let side = min(SpatialDockMagnification.iconSide, largest)
+            if side >= minimumIconSide, used(side)+allowance <= usableWidth+0.01 {
+                return result(side)
             }
         }
-        // The 30pt overflow icon occupies one short slot; keep the maximum
-        // number of directly visible apps at the safe minimum size without
-        // evicting more icons just to reserve hover effects.
-        let tileStride = minimumFullscreenIconSide + SpatialDockMagnification.gap
-        let room = usableWidth-total(activitySlots)-padding-overflowSide-SpatialDockMagnification.gap
-        let upper = max(1,Int(min(CGFloat(items.count),max(0,floor(room/tileStride)+1))))
-        for capacity in stride(from:upper,through:1,by:-1) {
-            let bounded=SpatialDockRailPolicy.bounded(items,capacity:capacity,forceOverflow:true)
-            if used(bounded.shown,side:minimumFullscreenIconSide)<=usableWidth+0.01 {
-                return result(bounded.shown,bounded.overflow,side:minimumFullscreenIconSide)
-            }
+        return result(minimumIconSide)
+    }
+
+    static func scrollLimit(_ slots: [SpatialDockRailSlot], width: CGFloat) -> CGFloat {
+        max(0, total(slots) + SpatialDockMagnification.compactSlack - width)
+    }
+
+    /// Edge-hover speed is proportional to penetration, not event frequency.
+    /// Leave the rail, move toward its center or reach the end to stop.
+    static func edgeScrollVelocity(pointer: CGPoint, width: CGFloat, offset: CGFloat, limit: CGFloat) -> CGFloat {
+        guard limit > 0.5, pointer.y >= 0, pointer.y <= SpatialDockMagnification.baseHeight,
+              pointer.x >= 0, pointer.x <= width else { return 0 }
+        let edge = min(24, width / 5)
+        guard edge > 0 else { return 0 }
+        if pointer.x < edge, offset > 0.5 { return -(100 + 440 * (1 - pointer.x / edge)) }
+        if pointer.x > width-edge, offset < limit-0.5 { return 100 + 440 * (1 - (width-pointer.x)/edge) }
+        return 0
+    }
+
+    static func viewportPlacements(_ slots: [SpatialDockRailSlot], width: CGFloat, offset: CGFloat,
+                                   pointer: CGFloat?, reduced: Bool, playerAnchor: CGFloat? = nil, preserveEdgePadding: Bool = true) -> [SpatialDockRailPlacement] {
+        let limit = scrollLimit(slots, width: width)
+        guard limit > 0.5 else {
+            return placements(slots, width: width, pointer: pointer, reduced: reduced,
+                              playerAnchor: playerAnchor, preserveEdgePadding: preserveEdgePadding)
         }
-        let bounded=SpatialDockRailPolicy.bounded(items,capacity:1,forceOverflow:items.count>1)
-        return result(bounded.shown,bounded.overflow,side:minimumFullscreenIconSide)
+        let clamped = min(limit, max(0, offset))
+        return placements(slots, width: width+limit, pointer: nil, reduced: true).map { placement in
+            // Keep real view frames in viewport coordinates for AX and drag placement.
+            .init(id: placement.id, baseCenter: placement.baseCenter-clamped,
+                  center: placement.center-clamped, width: placement.width, scale: placement.scale)
+        }
     }
 
     static func separators(_ slots: [SpatialDockRailSlot]) -> CGFloat {

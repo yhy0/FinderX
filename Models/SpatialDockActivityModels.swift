@@ -41,14 +41,18 @@ struct SpatialDockResourceUsage: Equatable, Sendable {
     let cpu: Int?
     let memory: Int?
     let gpu: Int?
+    /// Actual kernel pressure, independent of the amount of RAM occupied.
+    let memoryPressure: MemoryPressureLevel?
 
-    init(cpu: Double? = nil, memory: Double? = nil, gpu: Double? = nil) {
+    init(cpu: Double? = nil, memory: Double? = nil, gpu: Double? = nil,
+         memoryPressure: MemoryPressureLevel? = nil) {
         func percent(_ value: Double?) -> Int? {
             SystemPressureSample.validPercent(value).map { Int($0.rounded()) }
         }
         self.cpu = percent(cpu)
         self.memory = percent(memory)
         self.gpu = percent(gpu)
+        self.memoryPressure = memoryPressure
     }
 
     var values: [Int?] { [cpu, memory, gpu] }

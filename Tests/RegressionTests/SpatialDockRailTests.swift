@@ -82,7 +82,7 @@ final class SpatialDockRailTests: XCTestCase {
         XCTAssertEqual(SpatialDockRailPolicy.compose(pins:[fixed],groups:[group(10,3)],applications:relocated).count,2)
     }
 
-    func testFullscreenSectionIsGlobalDistinctFromNormalAndRetainedInOverflow() {
+    func testFullscreenSectionIsGlobalDistinctFromNormalAndRetainedInDenseRail() {
         let pin = app("/Applications/A.app", "A", bundle: "app.a")
         let apps = [SpatialDockAppDescriptor(pid: 10, path: pin.path, title: "A", bundleID: "app.a"),
                     SpatialDockAppDescriptor(pid: 20, path: nil, title: "B")]
@@ -96,9 +96,9 @@ final class SpatialDockRailTests: XCTestCase {
         XCTAssertEqual(one.filter(\.isFullscreen).map { $0.group?.windows.first?.id }, [100, 200])
         XCTAssertTrue(one.filter(\.isFullscreen).allSatisfy { $0.indicator == .elsewhere })
         XCTAssertTrue(one.filter(\.isFullscreen).allSatisfy { $0.displayTitle != $0.title })
-        let bounded = SpatialDockRailPolicy.bounded(one, capacity: 3)
-        XCTAssertEqual(Set(bounded.shown.filter { $0.id != .overflow }.map(\.id) + bounded.overflow.map(\.id)), Set(one.map(\.id)))
-        XCTAssertTrue(bounded.overflow.contains { $0.isFullscreen })
+        let fit = SpatialDockRailLayout.fitRail(one,availableWidth:120,activitySlots:[],activityExpansion:0)
+        XCTAssertEqual(fit.shown.map(\.id),one.map(\.id))
+        XCTAssertGreaterThan(fit.contentWidth,120)
         let local = SpatialDockRailPolicy.compose(pins: [], groups: [group(20, 2)], applications: apps, fullscreenGroups: fullscreen)
         XCTAssertEqual(local.map(\.id), [.process(20), .fullscreen(10), .fullscreen(20), .trash])
     }
@@ -162,10 +162,9 @@ final class SpatialDockRailTests: XCTestCase {
         XCTAssertTrue(reveal.dropFirst().dropLast(2).dropFirst().allSatisfy { $0.indicator == .global })
         XCTAssertNil(SpatialDockRailPolicy.unifiedSelection(ordinary1[2], fullscreenReveal: false, forceMenu: false))
         XCTAssertNil(SpatialDockRailPolicy.unifiedSelection(reveal[reveal.count - 2], fullscreenReveal: true, forceMenu: false))
-        let bounded = SpatialDockRailPolicy.bounded(reveal, capacity: 5)
-        XCTAssertEqual(Set(bounded.shown.filter { $0.id != .overflow }.map(\.id) + bounded.overflow.map(\.id)), Set(reveal.map(\.id)))
-        XCTAssertTrue(bounded.shown.contains { $0.id == .overflow })
-        XCTAssertTrue(bounded.overflow.filter(\.isUnifiedApplication).allSatisfy {
+        let fit = SpatialDockRailLayout.fitRail(reveal,availableWidth:160,activitySlots:[],activityExpansion:0)
+        XCTAssertEqual(fit.shown.map(\.id),reveal.map(\.id))
+        XCTAssertTrue(fit.shown.filter(\.isUnifiedApplication).allSatisfy {
             SpatialDockRailPolicy.unifiedSelection($0, fullscreenReveal: true, forceMenu: false) == .nativeOpen
         })
     }
@@ -208,9 +207,9 @@ final class SpatialDockRailTests: XCTestCase {
     }
 
     @MainActor
-    func testFullscreenUnifiedRailNativeControlDispatchAndOverflow() throws {
+    func testFullscreenUnifiedRailNativeControlDispatchAndScroll() throws {
         _ = NSApplication.shared
-        let bar = SpatialDockBarView(frame: CGRect(x: 0, y: 0, width: 900, height: 64))
+        let bar = SpatialDockBarView(frame: CGRect(x: 0, y: 0, width: 430, height: 64))
         defer { bar.releaseResources() }
         let fixed = app("/Applications/Pinned.app", "Pinned")
         let apps: [SpatialDockAppDescriptor] = (1...12).map { number in
@@ -219,20 +218,19 @@ final class SpatialDockRailTests: XCTestCase {
         let rail = SpatialDockRailPolicy.composeFullscreenReveal(pins: [fixed], applications: apps)
         bar.setFullscreenLayout(true)
         bar.renderRail(rail, media: nil, availableWidth: 430, icon: { _ in nil }); bar.settle(immediate: true)
-        var selected: [SpatialDockRailItem] = [], overflow: [SpatialDockRailItem] = []
+        var selected: [SpatialDockRailItem] = []
         bar.selectItem = { entry, _, _ in selected.append(entry) }
-        bar.selectOverflow = { entries, _ in overflow = entries }
         let buttons = bar.subviews.flatMap(\.subviews).compactMap { $0 as? NSButton }
         let pinControl = try XCTUnwrap(buttons.first { $0.accessibilityLabel() == fixed.title })
         pinControl.performClick(nil)
         XCTAssertEqual(selected.map(\.id), [fixed.id])
         XCTAssertEqual(SpatialDockRailPolicy.unifiedSelection(selected[0], fullscreenReveal: true, forceMenu: false), .nativeOpen)
-        let more = try XCTUnwrap(buttons.first { $0.accessibilityLabel()?.hasPrefix(L("更多", "More")) == true })
-        more.performClick(nil)
-        XCTAssertFalse(overflow.isEmpty)
-        XCTAssertTrue(overflow.allSatisfy(\.isUnifiedApplication))
-        XCTAssertEqual(Set(bar.railItemIDs.filter { $0 != .overflow } + overflow.map(\.id)), Set(rail.map(\.id)))
-        XCTAssertTrue(overflow.allSatisfy { SpatialDockRailPolicy.unifiedSelection($0, fullscreenReveal: false, forceMenu: false) == .ignore })
+        let last = try XCTUnwrap(rail.last(where: { $0.isUnifiedApplication }))
+        let lastControl = try XCTUnwrap(buttons.first { $0.accessibilityLabel()?.hasPrefix(last.title) == true })
+        lastControl.performClick(nil)
+        XCTAssertEqual(selected.map(\.id), [fixed.id,last.id])
+        XCTAssertEqual(bar.railItemIDs, rail.map(\.id))
+        XCTAssertEqual(SpatialDockRailPolicy.unifiedSelection(last, fullscreenReveal: false, forceMenu: false), .ignore)
         #if DEBUG
         if let firstVisibleRunning = bar.railItemIDs.first(where: { id in rail.contains { $0.id == id && $0.indicator == .global } }) {
             let style = try XCTUnwrap(bar.indicatorStyleForTesting(firstVisibleRunning))
@@ -241,17 +239,17 @@ final class SpatialDockRailTests: XCTestCase {
         #endif
     }
 
-    func testMovePinsWithinZoneAndOverflowRetainsEverything() {
+    func testMovePinsWithinZoneAndDenseRailRetainsEverything() {
         let a=app("/Applications/A.app","A"),b=app("/Applications/B.app","B"),c=app("/Applications/C.app","C")
         let r=folder("/Users/sample/Downloads"),s=folder("/Users/sample/Documents")
         let moved=SpatialDockPinsStore.inserting(c,before:a.id,in:[a,b,r,s,c])
         XCTAssertEqual(moved,[c,a,b,r,s])
         XCTAssertEqual(SpatialDockPinsStore.inserting(s,before:r.id,in:moved),[c,a,b,s,r])
         let rail=SpatialDockRailPolicy.compose(pins:moved,groups:[group(9,9)],applications:[])
-        let compact=SpatialDockRailPolicy.bounded(rail,capacity:4)
-        XCTAssertEqual(compact.shown.count,4)
+        let compact=SpatialDockRailLayout.fitRail(rail,availableWidth:160,activitySlots:[],activityExpansion:0)
+        XCTAssertEqual(compact.shown.map(\.id),rail.map(\.id))
         XCTAssertTrue(compact.shown.contains(where:{$0.id == .trash}))
-        XCTAssertEqual(Set(compact.shown.filter{$0.id != .overflow}.map(\.id)+compact.overflow.map(\.id)),Set(rail.map(\.id)))
+        XCTAssertGreaterThan(compact.contentWidth,160)
     }
 
     func testExternalFileDropClassificationWithoutMovingFiles() throws {

@@ -9,32 +9,98 @@ final class SpatialDockResourceRingsView: NSView {
     static let compactWidth: CGFloat = 52
     static let expandedWidth: CGFloat = 174
     static let metricLabels = ["CPU", "RAM", "GPU"]
-    /// A single system-accent family, in three mineral-ink tones. The rail
-    /// already supplies the native refraction, so the activity only adds a
-    /// translucent inset veil rather than an additional glass effect.
+    /// Resource load is not the same thing as a sustained pressure alarm.
+    /// Match the dashboard's per-resource warning thresholds; RAM uses actual
+    /// kernel pressure, not the percentage of memory currently occupied.
+    enum LoadTone: Equatable {
+        case normal, warning, critical, unavailable
+
+        static func forMetric(_ index: Int, usage: SpatialDockResourceUsage?) -> LoadTone {
+            guard let usage, let value = usage.values[index] else { return .unavailable }
+            switch index {
+            case 0: return value >= 80 ? .critical : value >= 75 ? .warning : .normal
+            case 1:
+                switch usage.memoryPressure {
+                case .critical: return .critical
+                case .warning: return .warning
+                default: return .normal
+                }
+            default: return value >= 85 ? .critical : value >= 80 ? .warning : .normal
+            }
+        }
+    }
+
+    /// High-clarity chart accents in blue, mint and fresh lime. Orange/red
+    /// are reserved for actual warning states. Normal numeric text remains
+    /// native foreground ink; each thin track retains its metric identity.
+    /// One native glass rail supplies refraction: don't add a coloured fill
+    /// or a second material behind the rings.
     struct Palette {
         let shell: NSColor
         let border: NSColor
         let label: NSColor
         let arcs: [NSColor]
+        let valueInks: [NSColor]
+        let warningArc: NSColor
+        let warningInk: NSColor
+        let criticalArc: NSColor
+        let criticalInk: NSColor
         let unknown: NSColor
         let trackAlpha: CGFloat
 
-        static func make(dark: Bool, solid: Bool, accent: NSColor) -> Palette {
+        static func make(dark: Bool, solid: Bool) -> Palette {
             let surface = LiquidGlassTokens.DockActivitySurface(dark:dark,solid:solid)
-            let hue = accent.usingColorSpace(.sRGB) ?? surface.primary
-            let arcs = [0.38, 0.20, 0.07].map {
-                surface.readable(surface.primary.blended(withFraction:$0,of:hue) ?? surface.primary)
+            let appearance = NSAppearance(named:dark ? .darkAqua : .aqua)
+            var palette: Palette?
+            appearance?.performAsCurrentDrawingAppearance {
+                // Coordinated blue/mint/lime ramp, rather than unrelated
+                // saturated swatches. The two modes have separate source
+                // tones because luminous ink and printed ink differ.
+                func rgb(_ hex: UInt32) -> NSColor {
+                    NSColor(srgbRed:CGFloat((hex >> 16) & 255)/255,
+                            green:CGFloat((hex >> 8) & 255)/255,
+                            blue:CGFloat(hex & 255)/255,alpha:1)
+                }
+                let tones: [UInt32] = dark
+                    ? [0x76A4F6, 0x53DDB6, 0xC3E85D]
+                    : [0x2867C7, 0x008A72, 0x77931C]
+                // Graphical indicators and text have different contrast
+                // requirements. Exceed the 3:1 graphic minimum with 3.5:1,
+                // and retain the stronger 4.5:1 for high contrast mode.
+                let graphicContrast: CGFloat = solid ? 4.5 : 3.5
+                let arcs = tones.map { surface.readable(rgb($0),minimum:graphicContrast) }
+                let values = Array(repeating:surface.primary,count:3)
+                palette = .init(shell:surface.shell,border:surface.border,label:surface.secondary,
+                                arcs:arcs,valueInks:values,
+                                warningArc:surface.readable(.systemOrange,minimum:graphicContrast),
+                                warningInk:surface.readable(.systemOrange),
+                                criticalArc:surface.readable(.systemRed,minimum:graphicContrast),
+                                criticalInk:surface.readable(.systemRed),
+                                unknown:surface.secondary.withAlphaComponent(solid ? 0.60 : 0.40),
+                                trackAlpha:solid ? 0.32 : 0.18)
             }
-            return .init(shell:surface.shell,border:surface.border,label:surface.secondary,
-                         arcs:arcs,unknown:surface.secondary.withAlphaComponent(solid ? 0.60 : 0.40),
-                         trackAlpha:solid ? 0.32 : 0.18)
+            // Aqua and Dark Aqua are built into AppKit; a neutral fallback
+            // still keeps unavailable/normal states readable if resolution fails.
+            return palette ?? .init(shell:surface.shell,border:surface.border,label:surface.secondary,
+                                    arcs:Array(repeating:surface.primary,count:3),
+                                    valueInks:Array(repeating:surface.primary,count:3),
+                                    warningArc:surface.readable(.systemOrange),warningInk:surface.readable(.systemOrange),
+                                    criticalArc:surface.readable(.systemRed),criticalInk:surface.readable(.systemRed),
+                                    unknown:surface.secondary.withAlphaComponent(0.40),trackAlpha:0.18)
+        }
+
+        func ink(index: Int, tone: LoadTone, text: Bool) -> NSColor {
+            switch tone {
+            case .normal: return text ? valueInks[index] : arcs[index]
+            case .warning: return text ? warningInk : warningArc
+            case .critical: return text ? criticalInk : criticalArc
+            case .unavailable: return label
+            }
         }
     }
     private var palette: Palette {
         Palette.make(dark: isDarkAppearance,
-                     solid: NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency || NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast,
-                     accent: LiquidGlassTokens.cyanAccent)
+                     solid: NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency || NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast)
     }
     private var resolvedPalette: Palette?
     private var tracks: [CAShapeLayer] = []
@@ -90,7 +156,9 @@ final class SpatialDockResourceRingsView: NSView {
             let target = CGFloat(percent ?? 0) / 100
             tracks[i].lineDashPattern = percent == nil ? [2, 3] : nil
             tracks[i].lineCap = percent == nil ? .butt : .round
-            tracks[i].strokeColor = trackColor(index:i,available:percent != nil)
+            if LoadTone.forMetric(i,usage:previous) != LoadTone.forMetric(i,usage:next) || previous == nil {
+                applyTints(index:i, colors:resolvedPalette ?? palette)
+            }
             values[i].isHidden = !expanded; labels[i].isHidden = !expanded
             arcs[i].isHidden = percent == nil || percent == 0
             arcs[i].strokeEnd = target
@@ -118,7 +186,7 @@ final class SpatialDockResourceRingsView: NSView {
         // and optical margins instead of three cramped horizontal rows.
         let art = min(34,bounds.height-8,bounds.width-10)
         guard art > 15 else { return }
-        let line = art * 2.8 / 34
+        let line = art * 3.2 / 34
         let separation = art * 5.1 / 34
         let radius = (art-line)/2
         let center = CGPoint(x:wide ? 26 : bounds.midX, y:bounds.midY)
@@ -147,16 +215,21 @@ final class SpatialDockResourceRingsView: NSView {
         return (available ? colors.arcs[index].withAlphaComponent(colors.trackAlpha) : colors.unknown).cgColor
     }
 
+    private func applyTints(index: Int, colors: Palette) {
+        let tone = LoadTone.forMetric(index,usage:usage)
+        tracks[index].strokeColor=trackColor(index:index,available:tone != .unavailable)
+        arcs[index].strokeColor=colors.ink(index:index,tone:tone,text:false).cgColor
+        values[index].textColor=colors.ink(index:index,tone:tone,text:true)
+    }
+
     func refreshAppearance(dark: Bool? = nil, solid: Bool? = nil) {
         let colors = if let dark, let solid {
-            Palette.make(dark:dark,solid:solid,accent:LiquidGlassTokens.cyanAccent)
+            Palette.make(dark:dark,solid:solid)
         } else { palette }
         resolvedPalette = colors
         CATransaction.begin(); CATransaction.setDisableActions(true)
         for i in tracks.indices {
-            tracks[i].strokeColor=trackColor(index:i,available:usage?.values[i] != nil)
-            arcs[i].strokeColor=colors.arcs[i].cgColor
-            values[i].textColor=colors.arcs[i]
+            applyTints(index:i, colors:colors)
             labels[i].textColor=colors.label
         }
         CATransaction.commit()

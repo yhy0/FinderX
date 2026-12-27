@@ -79,6 +79,13 @@ final class WorkspaceInspector: NSObject, NSPopoverDelegate {
 
     func attach(to split: NSSplitViewController) {
         self.split = split
+        // Build the stable dock hierarchy while it is collapsed, not during
+        // the first visible split-view animation. Narrow windows move this
+        // same content into the existing popover path when requested.
+        if content.superview !== dock.view {
+            content.showsDockedBackdrop = true
+            install(in: dock.view, useSafeAreaTop: true)
+        }
         split.addSplitViewItem(dockItem)
     }
 
@@ -87,30 +94,76 @@ final class WorkspaceInspector: NSObject, NSPopoverDelegate {
     }
 
     func update(for pane: FilePaneViewController) {
+        let targetChanged = self.pane !== pane || spaceTab != nil
         self.pane = pane
         self.spaceTab = nil
-        guard visible else { return }
+        guard visible else {
+            if targetChanged { content.invalidateHiddenProjection() }
+            return
+        }
         content.display(pane)
     }
 
     func update(for spaceTab: SpaceCleanupTabViewController) {
+        let targetChanged = self.spaceTab !== spaceTab || pane != nil
         self.spaceTab = spaceTab
         self.pane = nil
-        guard visible else { return }
+        guard visible else {
+            if targetChanged { content.invalidateHiddenProjection() }
+            return
+        }
         content.display(spaceTab)
     }
 
     func windowResized() {
-        if visible { present(animated: false) }
+        guard visible, let window = split?.view.window else { return }
+        let wantsDock = window.contentLayoutRect.width >= dockMinimumWidth
+        // AppKit sends resize notifications during geometry changes. Only
+        // switch presentation if the hosting mode actually changed; avoid
+        // retargeting the native animation (or closing an already nil popover)
+        // on every notification within the same mode.
+        if wantsDock, content.superview === dock.view, popover == nil, !dockItem.isCollapsed { return }
+        if !wantsDock, popover?.isShown == true, dockItem.isCollapsed { return }
+        present(animated: false)
     }
+
+    #if DEBUG
+    struct ToggleTiming {
+        let opening: Bool
+        let prepareMilliseconds: Double
+        let presentationMilliseconds: Double
+    }
+    private(set) var lastToggleTiming: ToggleTiming?
+    var fixturePresentation: (visible: Bool, docked: Bool, popover: Bool, rebuilds: Int, labels: [String]) {
+        (visible, content.superview === dock.view && !dockItem.isCollapsed, popover?.isShown == true,
+         content.fixtureRebuilds, content.fixtureLabels)
+    }
+    #endif
 
     @objc func toggle() {
         visible.toggle()
+        #if DEBUG
+        let started = ProcessInfo.processInfo.systemUptime
+        #endif
         if visible {
-            present(animated: true)
+            // Validate the current target (or reuse an unchanged, unselected
+            // folder projection) before changing the visible split boundary.
+            // Otherwise a cold content build competes with the native resize.
             refreshCurrentTarget()
+            #if DEBUG
+            let prepared = ProcessInfo.processInfo.systemUptime
+            #endif
+            present(animated: true)
+            #if DEBUG
+            lastToggleTiming = .init(opening: true, prepareMilliseconds: (prepared - started) * 1000,
+                                     presentationMilliseconds: (ProcessInfo.processInfo.systemUptime - prepared) * 1000)
+            #endif
         } else {
             close(animated: true)
+            #if DEBUG
+            lastToggleTiming = .init(opening: false, prepareMilliseconds: 0,
+                                     presentationMilliseconds: (ProcessInfo.processInfo.systemUptime - started) * 1000)
+            #endif
         }
         updateButton()
     }
@@ -193,7 +246,10 @@ final class WorkspaceInspector: NSObject, NSPopoverDelegate {
         NSAnimationContext.runAnimationGroup({ context in
             context.duration = FinderMotion.Duration.smooth
             context.timingFunction = FinderMotion.Timing.easeOutExpo
-            context.allowsImplicitAnimation = true
+            // The animator proxy already animates the actual NSSplitView
+            // boundary. Don't also opt the entire descendant constraint tree
+            // into implicit animations while the browser relayouts.
+            context.allowsImplicitAnimation = false
             dockItem.animator().isCollapsed = collapsed
         }, completionHandler: {
             completion?()
@@ -209,7 +265,7 @@ final class WorkspaceInspector: NSObject, NSPopoverDelegate {
             // Do not clear the inspector during collapse, or if a rapid reverse toggle
             // has already reopened it with a new selection.
             guard let self, !self.visible, self.dockTransitionGeneration == generation else { return }
-            self.content.clear()
+            self.content.finishHidden()
         }
     }
 
@@ -217,7 +273,7 @@ final class WorkspaceInspector: NSObject, NSPopoverDelegate {
         guard (notification.object as? NSPopover) === popover else { return }
         popover = nil
         visible = false
-        content.clear()
+        content.finishHidden()
         updateButton()
     }
 
@@ -342,6 +398,12 @@ private final class InspectorContentView: NSView {
     private var previewGeneration = 0
     private var renderSignature: RenderSignature?
     private var renderCursor = 0
+    #if DEBUG
+    private(set) var fixtureRebuilds = 0
+    var fixtureLabels: [String] {
+        stack.arrangedSubviews.compactMap { ($0 as? NSTextField)?.stringValue }
+    }
+    #endif
 
     private struct RenderSignature: Equatable {
         let target: ObjectIdentifier
@@ -444,14 +506,30 @@ private final class InspectorContentView: NSView {
         mediaCancellation?()
         mediaCancellation = nil
         filePreview = nil
+        // Keep the already-mounted image visible through the closing
+        // animation, but never reuse completed preview data for a subsequent
+        // selection after cancellation.
+        thumbnailImage = nil
+        mediaMetadata = nil
+        // Keep only a lightweight unchanged folder projection. Actual file
+        // selections (including multi-selection and expensive size/symlink
+        // calculations) are revalidated when reopened; late preview callbacks
+        // cannot publish after suspension.
+        if renderSignature?.items.isEmpty != true { renderSignature = nil }
+    }
+
+    func invalidateHiddenProjection() {
         renderSignature = nil
     }
 
-    func clear() {
+    // This deliberately keeps mounted lightweight folder rows. It is not
+    // a general content clear: a new target invalidates the signature, and
+    // settings changes also invalidate it before any subsequent open.
+    func finishHidden() {
         suspendPreview()
         thumbnailImage = nil
         mediaMetadata = nil
-        renderSignature = nil
+        imageView?.image = nil
         imageView = nil
         pane = nil
         spaceTab = nil
@@ -501,6 +579,9 @@ private final class InspectorContentView: NSView {
         let signature = RenderSignature(target: ObjectIdentifier(target), items: items, details: details,
                                         metadata: mediaMetadata, language: AppSettings.shared.language)
         guard renderSignature != signature else { return }
+        #if DEBUG
+        fixtureRebuilds += 1
+        #endif
         let previousSignature = renderSignature
         let targetChanged: Bool = {
             guard let prev = previousSignature else { return false }

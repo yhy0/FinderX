@@ -154,6 +154,22 @@ final class ClipboardLifecycleTests: XCTestCase {
         let fallback = await db.drawerPageAsync(limit: 24, kind: .text, pinnedOnly: false, sourceAppName: "Removed source", search: nil)
         XCTAssertEqual(fallback.total, 24)
         XCTAssertEqual(fallback.items.count, 24)
+
+        // Pagination shares one deterministic ordering even when multiple
+        // writes occur in the same millisecond. A cancelled read must not
+        // enqueue obsolete work or prevent the next request from completing.
+        let first = await db.fetchItemsAsync(limit: 8)
+        let second = await db.fetchItemsAsync(limit: 16, offset: 8)
+        XCTAssertEqual((first + second).map(\.eventID), fallback.items.map(\.eventID))
+        XCTAssertEqual(Set((first + second).map(\.eventID)).count, 24)
+        let cancelled = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return await db.fetchItemsAsync(limit: 8, offset: 8)
+        }
+        let cancelledItems = await cancelled.value
+        XCTAssertTrue(cancelledItems.isEmpty)
+        let recovered = await db.fetchItemsAsync(limit: 16, offset: 8)
+        XCTAssertEqual(recovered.map(\.eventID), second.map(\.eventID))
     }
 
     @MainActor

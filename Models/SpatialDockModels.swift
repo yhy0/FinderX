@@ -74,6 +74,11 @@ struct SpatialDockSnapshot: Sendable {
     /// live AX state is still unverified. A normal snapshot clears this count.
     var deferredWindowVerificationCount = 0
     var globalPIDs: Set<pid_t> = []
+    var unlistedApps: [CGDirectDisplayID:Set<pid_t>] = [:]
+    var unlistedEvidence: SpatialDockUnlistedEvidence? = nil
+    /// A scoped provisional picture, not an authoritative result. The
+    /// controller intentionally keeps its accepted snapshot and input gates.
+    var provisionalSpacePreview = false
 
     /// Managed Space IDs are opaque. Use the order on this display, even if
     /// Mission Control has reordered desktops since the previous snapshot.
@@ -137,7 +142,7 @@ struct SpatialDockSpaceTransition {
 
     static func acceptsAuthoritative(_ sample:SpatialDockSnapshot,previous:[CGDirectDisplayID:UInt64]?,
                                      allowMatching: Bool = false) -> Bool {
-        guard sample.authoritativeSpace,let previous,!previous.isEmpty,!sample.activeSpaceIDs.isEmpty else{return false}
+        guard !sample.provisionalSpacePreview,sample.authoritativeSpace,let previous,!previous.isEmpty,!sample.activeSpaceIDs.isEmpty else{return false}
         return sample.activeSpaceIDs != previous || allowMatching
     }
 
@@ -155,6 +160,26 @@ struct SpatialDockSpaceTransition {
         !previous.isEmpty && Set(observed.keys) == Set(previous.keys) && observed.values.allSatisfy { $0 != 0 }
     }
 
+    /// An early picture is never accepted as a committed model. Use only
+    /// an exact, changed ordinary destination with the same desktop layout;
+    /// a new event can still cancel it before the final result is delivered.
+    static func permitsPreview(_ sample:SpatialDockSnapshot,previous:SpatialDockSnapshot?,
+                               destination:[CGDirectDisplayID:UInt64]?) -> Bool {
+        guard sample.provisionalSpacePreview,!sample.authoritativeSpace,
+              let previous,previous.authoritativeSpace,!previous.provisionalSpacePreview,
+              previous.blockedDisplays.isEmpty,sample.blockedDisplays.isEmpty,
+              sample.desktopOrder==previous.desktopOrder,
+              sample.unlistedApps.isEmpty,sample.unlistedEvidence==nil,
+              identityChanged(sample.activeSpaceIDs,previous:previous.activeSpaceIDs) else{return false}
+        return matchesObservedDestination(sample,destination:destination)
+    }
+
+    /// A watchdog read issued before a newer topology validation must not
+    /// be interpreted as a reverse gesture merely because delivery is late.
+    static func isFreshIdentityObservation(requestedAt:TimeInterval,latestObservedAt:TimeInterval?)->Bool {
+        latestObservedAt.map { requestedAt >= $0 } ?? true
+    }
+
     /// A confirmed newer native destination invalidates even an otherwise
     /// authoritative result from the preceding transition.
     static func matchesObservedDestination(_ sample: SpatialDockSnapshot,
@@ -169,6 +194,7 @@ struct SpatialDockSpaceTransition {
     }
 
     mutating func accepts(_ sample: SpatialDockSnapshot, displays: [SpatialDockDisplay], now: TimeInterval) -> Bool {
+        guard !sample.provisionalSpacePreview else{return false}
         let signature = Signature(members: Set(sample.windows.filter { !$0.minimized }.compactMap { window in
             SpatialDockPolicy.owner(of: window, displays: displays).map {
                 WindowKey(id: window.id, pid: window.pid, display: $0)

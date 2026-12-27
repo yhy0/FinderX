@@ -129,6 +129,13 @@ final class ClipboardExpandedPerformanceTests: XCTestCase {
         XCTAssertEqual(drawer.performanceState.total, total)
         XCTAssertGreaterThan(drawer.performanceState.liveCells, 0)
         print(String(format:"CLIPBOARD_EXPANDED cold open including query and transition %.2fms", (CACurrentMediaTime()-beforeOpen)*1000))
+        let openTiming = drawer.performanceState
+        XCTAssertGreaterThan(openTiming.firstPageReadyMS, 0)
+        XCTAssertGreaterThan(openTiming.transitionReadyMS, 0)
+        print(String(format:"CLIPBOARD_OPEN_PHASES setup %.2fms (build %.2fms present %.2fms) query incl delivery %.2fms apply %.2fms first-page %.2fms animation-ready %.2fms",
+                     openTiming.openSetupMS, openTiming.openBuildMS, openTiming.openPresentationMS,
+                     openTiming.queryMS, openTiming.applyMS,
+                     openTiming.firstPageReadyMS, openTiming.transitionReadyMS))
         let host = try XCTUnwrap(drawer.performanceHostView)
         try measure("idle visible history", host: host, seconds: 2.2)
 
@@ -172,10 +179,31 @@ final class ClipboardExpandedPerformanceTests: XCTestCase {
         // current page end, not by directly appending fake view models.
         let pageBefore = drawer.performanceState.loaded
         let paginationStart = CACurrentMediaTime()
-        drawer.performanceScrollToEnd()
-        _ = try waitUntil("next SQL page", timeout: 6) { drawer.performanceState.loaded > pageBefore }
-        print(String(format:"CLIPBOARD_EXPANDED next page %d -> %d, viewport approach plus SQL/insert %.2fms",
-                     pageBefore,drawer.performanceState.loaded,(CACurrentMediaTime()-paginationStart)*1000))
+        let previousIDs = drawer.performanceLoadedEventIDs
+        let oldPageEnd = drawer.performanceState.maxScrollX
+        drawer.performanceApproachPageBoundary()
+        XCTAssertLessThan(drawer.performanceState.scrollX, oldPageEnd - 520,
+                          "Start fetching before the old two-card boundary")
+        _ = try waitUntil("next SQL page", timeout: 6) { drawer.performanceState.loaded > pageBefore && !drawer.performanceState.loading }
+        let paged = drawer.performanceLoadedEventIDs
+        XCTAssertEqual(Array(paged.prefix(previousIDs.count)), previousIDs, "Appending preserves established reader identity")
+        XCTAssertEqual(Set(paged).count, paged.count, "No duplicate rows at a page boundary")
+        print(String(format:"CLIPBOARD_EXPANDED next page %d -> %d, lookahead to SQL/insert %.2fms (query %.2fms apply %.2fms)",
+                     pageBefore,drawer.performanceState.loaded,(CACurrentMediaTime()-paginationStart)*1000,
+                     drawer.performanceState.pagingQueryMS, drawer.performanceState.pagingApplyMS))
+
+        // Start a native page request, then replace it twice in the same event
+        // turn. Only the latest filter may publish; stale offset rows cannot
+        // collide with the new first-page selection.
+        drawer.performanceApproachPageBoundary()
+        drawer.performanceSearch("fx-bench-token-1")
+        drawer.performanceSearch("fx-bench-token-2")
+        _ = try waitUntil("latest search wins") {
+            let state = drawer.performanceState
+            return !state.loading && state.query == "fx-bench-token-2" && state.total == total/8
+        }
+        let expected = database.fetchItems(limit: 80, search: "fx-bench-token-2").map(\.eventID)
+        XCTAssertEqual(drawer.performanceLoadedEventIDs, expected)
 
         // Restore a fresh first page to measure repeated real arrows without
         // hitting any paste/delete/preview path.
@@ -227,7 +255,10 @@ final class ClipboardExpandedPerformanceTests: XCTestCase {
         print(String(format:"CLIPBOARD_EXPANDED lifecycle open %d P95 %.2fms, close %d P95 %.2fms",
                      opens.count,percentile95(opens),closes.count,percentile95(closes)))
 
+        // A hidden drawer cancels both latest search and next page work.
+        drawer.performanceSearch("fx-bench-token-3")
         drawer.performanceDispose()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.20))
         _ = try waitUntil("window released") { drawer.performanceHostView == nil && drawer.performanceState.loaded == 0 }
         RunLoop.main.run(until:Date().addingTimeInterval(0.35))
         let final = try XCTUnwrap(MotionLabResourceSample.read())
