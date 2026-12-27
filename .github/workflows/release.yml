@@ -36,6 +36,17 @@ jobs:
               raise SystemExit("Release requires macOS SDK 27.3+ for native Liquid Glass and Live Activities")
           print("Release SDK:", sys.argv[1])
           PYSDK
+          # Exercise the exact artifact verification command before the long build.
+          fixture="$(mktemp -d "$RUNNER_TEMP/finderx-arch-fixture.XXXXXX")"
+          trap 'rm -rf "$fixture"' EXIT
+          printf 'int main(void) { return 0; }\n' > "$fixture/main.c"
+          xcrun clang -arch arm64 -arch x86_64 -mmacosx-version-min=13.0 "$fixture/main.c" -o "$fixture/universal"
+          bash .github/scripts/verify_universal_binary.sh "$fixture/universal"
+          xcrun lipo "$fixture/universal" -thin arm64 -output "$fixture/thin"
+          if bash .github/scripts/verify_universal_binary.sh "$fixture/thin"; then
+            echo "::error::Architecture guard accepted a thin binary"
+            exit 1
+          fi
           python3 -B -m unittest discover -s docs/qa -p 'test_*.py'
           swift test -Xswiftc -D -Xswiftc FINDERX_NATIVE_ACTIVITYKIT
 
@@ -96,12 +107,10 @@ jobs:
           chmod +x build_app.sh
           ./build_app.sh
           host="Finder X.app/Contents/MacOS/FinderX"
-          lipo -info "$host"
-          lipo -verify_arch arm64 x86_64 "$host"
-          for arch in arm64 x86_64; do
-            xcrun vtool -arch "$arch" -show-build "$host"
-          done
-          test -x "Finder X.app/Contents/PlugIns/FinderXLiveActivity.appex/Contents/MacOS/FinderXLiveActivity"
+          widget="Finder X.app/Contents/PlugIns/FinderXLiveActivity.appex/Contents/MacOS/FinderXLiveActivity"
+          bash .github/scripts/verify_universal_binary.sh "$host"
+          test -x "$widget"
+          bash .github/scripts/verify_universal_binary.sh "$widget"
 
       - name: Package ZIP and DMG
         env:
