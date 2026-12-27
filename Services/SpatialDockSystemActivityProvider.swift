@@ -156,6 +156,104 @@ struct SpatialDockCalendarTiming: Equatable, Sendable {
     let end: Date
 }
 
+/// In-memory-only upcoming meeting snapshot for the transient top Dynamic Island HUD.
+/// Never written to logs or persisted; never exposed to the Dock projection.
+struct SpatialDockUpcomingMeeting: Equatable, Sendable {
+    let key: String
+    let title: String
+    let start: Date
+    let meetingURL: URL?
+}
+
+enum MeetingLinkExtractor {
+    private static let meetingHosts: [String] = [
+        "zoom.us", "zoomgov.com",
+        "meet.google.com",
+        "teams.microsoft.com", "teams.live.com",
+        "webex.com",
+        "vc.feishu.cn", "vc.larksuite.com",
+        "meeting.tencent.com", "voovmeeting.com",
+        "meeting.dingtalk.com",
+        "facetime.apple.com"
+    ]
+
+    static func extract(url: URL?, location: String?, notes: String?) -> URL? {
+        if let url, isMeetingURL(url) { return url }
+        for text in [location, notes].compactMap({ $0 }) where !text.isEmpty {
+            if let found = firstMeetingURL(in: text) { return found }
+        }
+        return nil
+    }
+
+    private static func isMeetingURL(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http" || scheme == "zoommtg",
+              let host = url.host?.lowercased() else { return false }
+        return meetingHosts.contains { host == $0 || host.hasSuffix("." + $0) }
+    }
+
+    private static let detectorLock = NSLock()
+    private static let linkDetector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
+
+    private static func firstMeetingURL(in text: String) -> URL? {
+        guard let detector = linkDetector else { return nil }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        let matches: [NSTextCheckingResult] = detectorLock.withLock {
+            detector.matches(in: text, options: [], range: range)
+        }
+        for match in matches {
+            if let url = match.url, isMeetingURL(url) { return url }
+        }
+        return nil
+    }
+}
+
+enum SpatialDockUpcomingMeetingPolicy {
+    static let reminderWindow: TimeInterval = 300
+    static let notifiedRetentionPastStart: TimeInterval = 600
+    // Bound both in-memory lists. The usual 2s delivery cadence cannot fill
+    // this ledger within the 15-minute eligibility/retention lifetime.
+    static let maxNotifiedEntries = 512
+    static let maxCandidatesPerPriority = 256
+
+    /// Bound each priority independently: a dense calendar of plain entries
+    /// must not exclude all joinable meetings before the reminder policy runs.
+    static func boundedCandidates(_ meetings: [SpatialDockUpcomingMeeting]) -> [SpatialDockUpcomingMeeting] {
+        let ordered = meetings.sorted(by: startsBefore)
+        return Array(ordered.lazy.filter { $0.meetingURL != nil }.prefix(maxCandidatesPerPriority))
+            + Array(ordered.lazy.filter { $0.meetingURL == nil }.prefix(maxCandidatesPerPriority))
+    }
+
+    private static func startsBefore(_ lhs: SpatialDockUpcomingMeeting,
+                                     _ rhs: SpatialDockUpcomingMeeting) -> Bool {
+        if lhs.start != rhs.start { return lhs.start < rhs.start }
+        return lhs.key < rhs.key
+    }
+
+    /// Mark a reminder delivered only after its presentation is accepted.
+    /// A busy/hovered HUD rejects the candidate without losing it; the next
+    /// normal tick retries the still-eligible candidate. Never evict a live
+    /// ledger entry under pressure, since doing so can re-notify that meeting.
+    static func nextReminder(from meetings: [SpatialDockUpcomingMeeting],
+                             now: Date,
+                             notified: inout [String: Date],
+                             present: (SpatialDockUpcomingMeeting) -> Bool = { _ in true }) -> SpatialDockUpcomingMeeting? {
+        let cutoff = now.addingTimeInterval(-notifiedRetentionPastStart)
+        notified = notified.filter { $0.value >= cutoff }
+        // If an unusually dense calendar fills the ledger, wait for natural
+        // expiry instead of losing the duplicate protection for active events.
+        guard notified.count < maxNotifiedEntries else { return nil }
+        let eligible = meetings.filter { meeting in
+            let remaining = meeting.start.timeIntervalSince(now)
+            return remaining > 0 && remaining <= reminderWindow && notified[meeting.key] == nil
+        }
+        guard let chosen = eligible.filter({ $0.meetingURL != nil }).min(by: startsBefore)
+                ?? eligible.min(by: startsBefore),
+              present(chosen) else { return nil }
+        notified[chosen.key] = chosen.start
+        return chosen
+    }
+}
+
 struct SpatialDockCalendarPolicy {
     static let horizon: TimeInterval = 15 * 60
     enum Refresh: Sendable { case wait, validate, query }
@@ -242,7 +340,7 @@ private final class SpatialDockCalendarWorker: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.local.FinderX.spatialDock.calendar", qos: .utility)
     private var storage: EKEventStore?
 
-    private static var hasReadAccess: Bool {
+    fileprivate static var hasReadAccess: Bool {
         // SwiftPM fixtures and an unbundled development executable must not
         // query a user's calendars, even if their parent process has access.
         guard Bundle.main.bundleIdentifier == "com.local.FinderX",
@@ -254,17 +352,17 @@ private final class SpatialDockCalendarWorker: @unchecked Sendable {
     }
 
     func query(now: Date, reusing cached: [SpatialDockCalendarTiming]?,
-               completion: @escaping @Sendable ([SpatialDockCalendarTiming]) -> Void) {
+               completion: @escaping @Sendable (Bool, [SpatialDockCalendarTiming], [SpatialDockUpcomingMeeting]) -> Void) {
         queue.async { [self] in
-            guard Self.hasReadAccess else { storage = nil; completion([]); return }
-            if let cached { completion(cached); return }
+            guard Self.hasReadAccess else { storage = nil; completion(false, [], []); return }
+            if let cached { completion(true, cached, []); return }
             let store = storage ?? EKEventStore()
             storage = store
             let predicate = store.predicateForEvents(withStart: now, end: now.addingTimeInterval(SpatialDockCalendarPolicy.horizon), calendars: nil)
             // Query a bounded time window, not an entire calendar history.
-            // Keep only timing for the nearest upcoming/in-progress event.
             let events = store.events(matching: predicate)
             var next: SpatialDockCalendarTiming?
+            var upcoming: [SpatialDockUpcomingMeeting] = []
             var current: SpatialDockCalendarTiming?
             for event in events {
                 guard !event.isAllDay, event.status != .canceled,
@@ -272,10 +370,21 @@ private final class SpatialDockCalendarWorker: @unchecked Sendable {
                 let timing = SpatialDockCalendarTiming(start: start, end: end)
                 if start >= now, start.timeIntervalSince(now) <= SpatialDockCalendarPolicy.horizon {
                     if next.map({ start < $0.start }) ?? true { next = timing }
+                    let title = (event.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    let meetingURL = MeetingLinkExtractor.extract(url: event.url, location: event.location, notes: event.notes)
+                    let key = "\(event.eventIdentifier ?? title)|\(Int(start.timeIntervalSince1970))"
+                    upcoming.append(SpatialDockUpcomingMeeting(
+                        key: key,
+                        title: title.isEmpty ? L("即将开始的日程", "Upcoming Event") : String(title.prefix(80)),
+                        start: start,
+                        meetingURL: meetingURL
+                    ))
                 } else if start < now, current.map({ end > $0.end }) ?? true { current = timing }
             }
+            upcoming = SpatialDockUpcomingMeetingPolicy.boundedCandidates(upcoming)
             // Permission can be revoked while an EventKit query is pending.
-            completion(Self.hasReadAccess ? [next, current].compactMap { $0 } : [])
+            let permitted = Self.hasReadAccess
+            completion(permitted, permitted ? [next, current].compactMap { $0 } : [], permitted ? upcoming : [])
         }
     }
 
@@ -328,6 +437,15 @@ extension SpatialDockActivityStore {
 
 @MainActor
 final class SpatialDockSystemActivityProvider {
+    /// Action-time permission revalidation closes the gap from the periodic
+    /// calendar worker to an explicit user click, without prompting or
+    /// contacting CalendarDaemon synchronously on the HUD/main thread.
+    nonisolated static func validateCalendarReadAccess(_ completion: @escaping @Sendable (Bool) -> Void) {
+        DispatchQueue.global(qos: .utility).async {
+            completion(SpatialDockCalendarWorker.hasReadAccess)
+        }
+    }
+
     struct PressureSource {
         let subscribe: (Bool, @escaping (SystemPressureSample) -> Void) -> UUID
         let setResourceUsage: (UUID, Bool) -> Void
@@ -368,6 +486,8 @@ final class SpatialDockSystemActivityProvider {
     private var calendarSnapshot: SpatialDockActivitySnapshot?
     private var liveCalendar = false
     private var timings: [SpatialDockCalendarTiming] = []
+    private var upcomingMeetings: [SpatialDockUpcomingMeeting] = []
+    private var notifiedMeetingExpiries: [String: Date] = [:]
     private var lastCalendarRefresh: TimeInterval?
     private var scanningCalendar = false
     private var calendarDirty = false
@@ -443,6 +563,8 @@ final class SpatialDockSystemActivityProvider {
         calendarSnapshot = nil
         liveCalendar = false
         timings = []
+        upcomingMeetings = []
+        DynamicIslandHUD.shared.clearMeetingReminder()
         lastCalendarRefresh = nil
         scanningCalendar = false
         calendarDirty = false
@@ -469,7 +591,7 @@ final class SpatialDockSystemActivityProvider {
                         self.calendarAccessRequested = false
                         if allowed { self.refreshCalendar(force: true) }
                         else {
-                            self.timings = []
+                            self.clearRevokedCalendarState()
                             self.updateCalendarPresentation(now: Date())
                             self.calendarWorker.releaseStore()
                         }
@@ -531,7 +653,8 @@ final class SpatialDockSystemActivityProvider {
         // Authorization can synchronously contact CalendarDaemon. Keep it
         // off the main thread, and revalidate visible timings before reuse.
         let refresh = SpatialDockCalendarPolicy.refresh(at: uptime, last: lastCalendarRefresh,
-                                                       dirty: calendarDirty, hasTimings: !timings.isEmpty)
+                                                       dirty: calendarDirty,
+                                                       hasTimings: !timings.isEmpty || DynamicIslandHUD.shared.hasVisibleMeetingReminder)
         guard refresh != .wait else { return }
         if refresh == .query {
             lastCalendarRefresh = uptime
@@ -539,11 +662,18 @@ final class SpatialDockSystemActivityProvider {
         }
         scanningCalendar = true
         let gen = generation
-        calendarWorker.query(now: Date(), reusing: refresh == .validate ? timings : nil) { [weak self] result in
+        calendarWorker.query(now: Date(), reusing: refresh == .validate ? timings : nil) { [weak self] authorized, result, meetings in
             Task { @MainActor [weak self] in
                 guard let self, self.generation == gen, self.pressureToken != nil else { return }
                 self.scanningCalendar = false
-                self.timings = result
+                if !authorized {
+                    self.clearRevokedCalendarState()
+                } else {
+                    self.timings = result
+                    if refresh == .query {
+                        self.upcomingMeetings = meetings
+                    }
+                }
                 self.updateCalendarPresentation(now: Date())
                 if self.calendarDirty && refresh == .query {
                     // A burst of database notifications during an in-flight
@@ -557,6 +687,30 @@ final class SpatialDockSystemActivityProvider {
     private func updateCalendarPresentation(now: Date) {
         calendar = SpatialDockCalendarPolicy.select(timings,now:now)
         updateCalendarSnapshot(now:now)
+        maybePresentUpcomingMeetingHUD(now: now)
+    }
+
+    private func clearRevokedCalendarState() {
+        timings = []
+        upcomingMeetings = []
+        notifiedMeetingExpiries.removeAll()
+        // Clear an already displayed or hover-expanded meeting as well as
+        // the provider cache. Its stale join target must not survive denial.
+        DynamicIslandHUD.shared.clearMeetingReminder()
+    }
+
+    private func maybePresentUpcomingMeetingHUD(now: Date) {
+        _ = SpatialDockUpcomingMeetingPolicy.nextReminder(
+            from: upcomingMeetings,
+            now: now,
+            notified: &notifiedMeetingExpiries,
+            present: { meeting in
+                let remaining = meeting.start.timeIntervalSince(now)
+                let minutes = max(1, Int(ceil(remaining / 60)))
+                let detail = minutes <= 1 ? L("即将开始", "Starting soon") : L("\(minutes) 分钟后开始", "Starts in \(minutes) min")
+                return DynamicIslandHUD.shared.showMeeting(title: meeting.title, detail: detail, meetingURL: meeting.meetingURL)
+            }
+        )
     }
 
     private func updateCalendarSnapshot(now: Date) {

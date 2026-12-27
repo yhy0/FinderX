@@ -101,6 +101,36 @@ struct VolumeCapacityRefreshState {
     }
 }
 
+/// Exact POSIX locations used by the macOS Trash, not arbitrary folders
+/// called Trash or nested .Trash. Evaluated only for detailed Space Analysis.
+struct SpaceAnalysisTrashExclusion {
+    let home: String
+    let volume: String
+    init(home: URL = FileManager.default.homeDirectoryForCurrentUser, volume: URL) {
+        self.home = home.resolvingSymlinksInPath().standardizedFileURL.path
+        self.volume = volume.resolvingSymlinksInPath().standardizedFileURL.path
+    }
+    func contains(_ path: String) -> Bool {
+        func isWithin(_ root: String) -> Bool { path == root || path.hasPrefix(root + "/") }
+        if isWithin(home + "/.Trash") || isWithin((volume == "/" ? "" : volume) + "/.Trashes")
+            || isWithin("/System/Volumes/Data/.Trashes") { return true }
+        // Typical home locations and APFS Data alias. Only the dedicated
+        // user-home/volume-root component is treated as system Trash.
+        let parts = path.split(separator: "/")
+        if parts.count >= 3 {
+            if parts[0] == "Users", parts[2] == ".Trash" { return true }
+            if parts[0] == "Volumes", parts[2] == ".Trashes" { return true }
+        }
+        if parts.count >= 6, parts[0] == "System", parts[1] == "Volumes",
+           parts[2] == "Data", parts[3] == "Users", parts[5] == ".Trash" { return true }
+        return false
+    }
+    func excludesChild(name: String, parent: String) -> Bool {
+        guard name == ".Trash" || name == ".Trashes" else { return false }
+        return contains((parent == "/" ? "" : parent) + "/" + name)
+    }
+}
+
 struct DirectorySpaceReport {
     enum State: Equatable {
         case complete, partial, unavailable
@@ -119,7 +149,7 @@ struct DirectorySpaceReport {
     }
 
     enum Category: CaseIterable {
-        case children, largeFiles, oldDownloads, installers, buildProducts
+        case children, largeFiles, oldDownloads, installers, buildProducts, duplicates
 
         var title: String {
             switch self {
@@ -128,6 +158,7 @@ struct DirectorySpaceReport {
             case .oldDownloads: return L("旧下载", "Older Downloads")
             case .installers: return L("旧安装包", "Older Installers")
             case .buildProducts: return L("构建产物候选", "Build Candidates")
+            case .duplicates: return L("重复文件", "Duplicates")
             }
         }
 
@@ -136,6 +167,7 @@ struct DirectorySpaceReport {
             let activeDays = AppSettings.shared.spaceActiveProjectDays
             switch self {
             case .children, .largeFiles: return nil
+            case .duplicates: return L("按内容核验重复文件；请手动勾选，每组至少留下一个副本。", "Content-verified duplicates. Check items manually and leave at least one copy in each group.")
             case .oldDownloads:
                 return L("下载目录中超过 \(oldDays) 天未修改的文件", "Files in Downloads modified over \(oldDays) days ago")
             case .installers:
@@ -283,6 +315,7 @@ struct DirectorySpaceReport {
     var bytes: Int64 = 0
     var files = 0
     var excludedVolumes = 0
+    var excludedTrash = false
     var errors = 0
     var state: State = .complete
     var rankings: [Category: Ranking] = [:]
@@ -899,6 +932,7 @@ enum DirectorySpaceScanner {
         var bytes: Int64 = 0
         var files: Int = 0
         var excludedVolumes: Int = 0
+        var excludedTrash = false
         var errors: Int = 0
         var largeFiles = DirectorySpaceReport.Ranking()
         var oldDownloads = DirectorySpaceReport.Ranking()
@@ -1108,6 +1142,7 @@ enum DirectorySpaceScanner {
         downloads: URL? = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first,
         now: Date = Date(), oldFileDays: Int = 90, activeProjectDays: Int = 14,
         entryLimit: Int? = nil, detailed: Bool = true, reportProgress: Bool = false,
+        trashExclusion: SpaceAnalysisTrashExclusion? = nil,
         progress: @escaping (Progress) -> Void = { _ in }
     ) -> DirectorySpaceReport {
         let canonicalRoot = root.resolvingSymlinksInPath().standardizedFileURL
@@ -1124,6 +1159,14 @@ enum DirectorySpaceScanner {
         }
 
         let rootPath = canonicalRoot.path
+        let exclusion = detailed ? (trashExclusion ?? SpaceAnalysisTrashExclusion(
+            volume: (try? canonicalRoot.resourceValues(forKeys: [.volumeURLKey]))?.volume ?? URL(fileURLWithPath: "/")
+        )) : nil
+        if exclusion?.contains(rootPath) == true {
+            report.state = .unavailable
+            report.excludedTrash = true
+            return report
+        }
         let rootDev = rootStat.st_dev
         let isRootSlash = (rootPath == "/")
         let downloadPath = downloads?.resolvingSymlinksInPath().standardizedFileURL.path
@@ -1140,6 +1183,7 @@ enum DirectorySpaceScanner {
         var directChildren: [DirectChild] = []
         var rootErrors = 0
         var rootExcludedVolumes = 0
+        var rootExcludedTrash = false
         var rootVisited = 0
         var rootLimited = false
 
@@ -1150,6 +1194,7 @@ enum DirectorySpaceScanner {
             }
             let name = nameString(from: ent)
             if name == "." || name == ".." { continue }
+            if exclusion?.excludesChild(name: name, parent: rootPath) == true { rootExcludedTrash = true; continue }
             rootVisited += 1
 
             let dtype = ent.pointee.d_type
@@ -1308,6 +1353,7 @@ enum DirectorySpaceScanner {
                         cutoffSec: cutoffSec,
                         activeCutoff: activeCutoff,
                         detailed: detailed,
+                        trashExclusion: exclusion,
                         control: control,
                         accumulator: accumulator,
                         liveTree: liveTree
@@ -1331,6 +1377,7 @@ enum DirectorySpaceScanner {
         report.files = fileCount
         report.errors = rootErrors
         report.excludedVolumes = rootExcludedVolumes
+        report.excludedTrash = rootExcludedTrash
         if detailed {
             report.rankings[.children] = topChildrenRanking
             report.rankings[.largeFiles] = topLargeFiles
@@ -1343,6 +1390,7 @@ enum DirectorySpaceScanner {
             report.files += result.files
             report.errors += result.errors
             report.excludedVolumes += result.excludedVolumes
+            report.excludedTrash = report.excludedTrash || result.excludedTrash
             if detailed {
                 report.rankings[.children, default: .init()].append(result.childEntry)
                 report.rankings[.largeFiles, default: .init()].merge(result.largeFiles)
@@ -1399,6 +1447,7 @@ enum DirectorySpaceScanner {
         cutoffSec: Int,
         activeCutoff: Date,
         detailed: Bool,
+        trashExclusion: SpaceAnalysisTrashExclusion?,
         control: FileOperationCancellation,
         accumulator: ScanAccumulator,
         liveTree: SpaceSubtreeIndex?
@@ -1485,6 +1534,7 @@ enum DirectorySpaceScanner {
                 while !control.isCancelled, let ent = readdir(dir) {
                     let name = nameString(from: ent)
                     if name == "." || name == ".." { continue }
+                    if trashExclusion?.excludesChild(name: name, parent: frame.path) == true { result.excludedTrash = true; continue }
 
                     batchVisited += 1
                     if batchVisited >= 256 || accumulator.entryLimit != nil {

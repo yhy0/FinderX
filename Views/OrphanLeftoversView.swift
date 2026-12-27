@@ -58,21 +58,12 @@ final class OrphanLeftoversView: NSView, NSTableViewDataSource, NSTableViewDeleg
     }
 
     private func adjustTableColumnWidths() {
-        let availWidth = scrollView.contentSize.width
-        guard availWidth > 320 else { return }
-        guard let checkCol = tableView.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier("orphanCheck")),
-              let nameCol = tableView.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier("orphanName")),
-              let groupCol = tableView.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier("orphanGroup")),
-              let ageCol = tableView.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier("orphanAge")),
-              let sizeCol = tableView.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier("orphanSize")) else {
-            return
-        }
-        let spacing = tableView.intercellSpacing.width * 5
-        let fixedWidth = checkCol.width + groupCol.width + ageCol.width + sizeCol.width + spacing + 8
-        let targetNameWidth = max(nameCol.minWidth, floor(availWidth - fixedWidth))
-        if abs(nameCol.width - targetNameWidth) > 1 {
-            nameCol.width = targetNameWidth
-        }
+        MaintenanceTableColumnFit.apply(to: tableView, viewport: scrollView.contentSize.width,
+            primaryID: "orphanName", primaryMinimum: 80,
+            fixed: [.init(id:"orphanAge",preferred:145,minimum:66),
+                    .init(id:"orphanGroup",preferred:145,minimum:64),
+                    .init(id:"orphanCheck",preferred:28,minimum:28),
+                    .init(id:"orphanSize",preferred:106,minimum:92)])
     }
 
     func ensureLoaded() {
@@ -296,8 +287,8 @@ final class OrphanLeftoversView: NSView, NSTableViewDataSource, NSTableViewDeleg
         tableView.addTableColumn(groupCol)
         tableView.addTableColumn(ageCol)
         tableView.addTableColumn(sizeCol)
-        tableView.allowsColumnResizing = true
-        tableView.columnAutoresizingStyle = .sequentialColumnAutoresizingStyle
+        tableView.allowsColumnResizing = false
+        tableView.columnAutoresizingStyle = .noColumnAutoresizing
         tableView.style = .plain
         tableView.rowHeight = max(28, AppSettings.shared.listRowHeight + 2)
         tableView.backgroundColor = .clear

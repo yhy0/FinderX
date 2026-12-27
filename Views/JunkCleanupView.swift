@@ -1576,7 +1576,7 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         categoryTable.addTableColumn(catCheckCol)
         categoryTable.addTableColumn(catNameCol)
         categoryTable.addTableColumn(catSizeCol)
-        categoryTable.allowsColumnResizing = true
+        categoryTable.allowsColumnResizing = false
         categoryTable.columnAutoresizingStyle = .noColumnAutoresizing
         categoryTable.intercellSpacing = NSSize(width: 6, height: 2)
         categoryTable.style = .plain
@@ -1666,7 +1666,7 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         itemsOutline.outlineTableColumn = itemNameCol
         itemsOutline.indentationPerLevel = 16
         itemsOutline.autoresizesOutlineColumn = true
-        itemsOutline.allowsColumnResizing = true
+        itemsOutline.allowsColumnResizing = false
         itemsOutline.columnAutoresizingStyle = .noColumnAutoresizing
         itemsOutline.intercellSpacing = NSSize(width: 6, height: 2)
         itemsOutline.style = .plain
@@ -1893,36 +1893,18 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
     }
 
     private func adjustCategoryColumnWidths() {
-        let availWidth = leftScroll.contentSize.width
-        guard availWidth > 180 else { return }
-        guard let checkCol = categoryTable.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier("catCheck")),
-              let nameCol = categoryTable.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier("catName")),
-              let sizeCol = categoryTable.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier("catSize")) else {
-            return
-        }
-        let spacing = categoryTable.intercellSpacing.width * 3
-        let fixedWidth = checkCol.width + sizeCol.width + spacing + 8
-        let targetNameWidth = max(110, floor(availWidth - fixedWidth))
-        if abs(nameCol.width - targetNameWidth) > 1 {
-            nameCol.width = targetNameWidth
-        }
+        MaintenanceTableColumnFit.apply(to: categoryTable, viewport: leftScroll.contentSize.width,
+            primaryID: "catName", primaryMinimum: 70,
+            fixed: [.init(id:"catCheck",preferred:28,minimum:28),
+                    .init(id:"catSize",preferred:96,minimum:84)])
     }
 
     private func adjustOutlineColumnWidths() {
-        let availWidth = rightScroll.contentSize.width
-        guard availWidth > 260 else { return }
-        guard let checkCol = itemsOutline.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier("itemCheck")),
-              let nameCol = itemsOutline.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier("itemName")),
-              let safetyCol = itemsOutline.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier("itemSafety")),
-              let sizeCol = itemsOutline.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier("itemSize")) else {
-            return
-        }
-        let spacing = itemsOutline.intercellSpacing.width * 4
-        let fixedWidth = checkCol.width + safetyCol.width + sizeCol.width + spacing + 14
-        let targetNameWidth = max(120, floor(availWidth - fixedWidth))
-        if abs(nameCol.width - targetNameWidth) > 1 {
-            nameCol.width = targetNameWidth
-        }
+        MaintenanceTableColumnFit.apply(to: itemsOutline, viewport: rightScroll.contentSize.width,
+            primaryID: "itemName", primaryMinimum: 80,
+            fixed: [.init(id:"itemSafety",preferred:82,minimum:64),
+                    .init(id:"itemCheck",preferred:28,minimum:28),
+                    .init(id:"itemSize",preferred:104,minimum:96)])
     }
 
     func splitViewDidResizeSubviews(_ notification: Notification) {

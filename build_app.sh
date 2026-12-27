@@ -8,11 +8,29 @@ APP_BUNDLE="$PROJECT_DIR/$DISPLAY_NAME.app"
 STAGE_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/finderx-build.XXXXXX")"
 trap 'rm -rf "$STAGE_ROOT"' EXIT
 STAGE_BUNDLE="$STAGE_ROOT/$DISPLAY_NAME.app"
-SDK_PATH="$(xcrun --show-sdk-path)"
+SDK_PATH="$(xcrun --sdk macosx --show-sdk-path)"
 ARCH="$(uname -m)"
+SDK_VERSION="$(xcrun --sdk macosx --show-sdk-version)"
+MACOS_DEPLOYMENT_TARGET=13.0
+# AppKit gates native Liquid Glass on the linked SDK, separately from minOS.
+# Explicitly record the real selected SDK; do not accidentally link as SDK 13.
+HOST_LINK_ARGS=(-Xlinker -platform_version -Xlinker macos -Xlinker "$MACOS_DEPLOYMENT_TARGET" -Xlinker "$SDK_VERSION")
+SDK_MAJOR="${SDK_VERSION%%.*}"
+SDK_REST="${SDK_VERSION#*.}"
+SDK_MINOR="${SDK_REST%%.*}"
+NATIVE_ACTIVITYKIT=0
+if [[ "$SDK_MAJOR" -gt 27 || ( "$SDK_MAJOR" -eq 27 && "$SDK_MINOR" -ge 3 ) ]]; then
+    NATIVE_ACTIVITYKIT=1
+fi
+NATIVE_SWIFT_ARGS=()
+NATIVE_SWIFTPM_ARGS=()
+if [[ "$NATIVE_ACTIVITYKIT" == "1" ]]; then
+    NATIVE_SWIFT_ARGS=(-D FINDERX_NATIVE_ACTIVITYKIT)
+    NATIVE_SWIFTPM_ARGS=(-Xswiftc -D -Xswiftc FINDERX_NATIVE_ACTIVITYKIT)
+fi
 EXACT_TAG="$(git -C "$PROJECT_DIR" describe --tags --exact-match --match 'v[0-9]*' 2>/dev/null || true)"
 APP_VERSION="${APP_VERSION:-${EXACT_TAG#v}}"
-APP_VERSION="${APP_VERSION:-0.7.0}"
+APP_VERSION="${APP_VERSION:-0.7.1}"
 UNIVERSAL="${UNIVERSAL:-0}"
 FAST="${FAST:-0}"
 for arg in "$@"; do
@@ -42,6 +60,9 @@ FS_BUNDLE="$STAGE_BUNDLE/Contents/PlugIns/$FS_NAME.appex"
 SAVER_NAME="FinderXPetWorld"
 SAVER_SOURCE="$PROJECT_DIR/Extensions/PetWorldScreenSaver"
 SAVER_BUNDLE="$STAGE_BUNDLE/Contents/Resources/$SAVER_NAME.saver"
+LIVE_NAME="FinderXLiveActivity"
+LIVE_SOURCE="$PROJECT_DIR/Extensions/LiveActivity"
+LIVE_BUNDLE="$STAGE_BUNDLE/Contents/PlugIns/$LIVE_NAME.appex"
 
 cd "$PROJECT_DIR"
 
@@ -59,7 +80,7 @@ if [[ "$FAST" == "1" ]]; then
         echo "Note: --fast builds native $ARCH debug only (ignoring UNIVERSAL=1)."
     fi
     echo "Building $DISPLAY_NAME v${APP_VERSION} (fast incremental $ARCH debug)..."
-    swift build -c debug --product "$EXEC_NAME"
+    swift build -c debug --product "$EXEC_NAME" "${HOST_LINK_ARGS[@]}" ${NATIVE_SWIFTPM_ARGS[@]+"${NATIVE_SWIFTPM_ARGS[@]}"}
     BIN_PATH="$(swift build -c debug --show-bin-path)"
     cp "$BIN_PATH/$EXEC_NAME" "$STAGE_BUNDLE/Contents/MacOS/$EXEC_NAME"
     if [[ -d "$BIN_PATH/FinderX_FinderX.bundle" ]]; then
@@ -135,8 +156,9 @@ else
         swiftc \
             -O \
             -swift-version 5 \
-            -target "${target_arch}-apple-macosx13.0" \
+            -target "${target_arch}-apple-macosx${MACOS_DEPLOYMENT_TARGET}" \
             -sdk "$SDK_PATH" \
+            "${HOST_LINK_ARGS[@]}" \
             -Xlinker -dead_strip \
             -framework AppKit \
             -framework ImageIO \
@@ -178,7 +200,7 @@ else
         echo "Building $DISPLAY_NAME v${APP_VERSION} (native $ARCH release)..."
     fi
 
-    BUILD_SPACE_BRIDGE=1 compile_binary "$STAGE_BUNDLE/Contents/MacOS/$EXEC_NAME" -framework WebKit -framework Security -framework ServiceManagement -framework FinderSync -framework IOKit -framework CoreAudio -framework AudioToolbox -framework CoreBluetooth -framework IOBluetooth -I "$PROJECT_DIR/CArchive" -I "$PROJECT_DIR/CNVMeSMART" -larchive -lsqlite3 "${SWIFT_FILES[@]}"
+    BUILD_SPACE_BRIDGE=1 compile_binary "$STAGE_BUNDLE/Contents/MacOS/$EXEC_NAME" ${NATIVE_SWIFT_ARGS[@]+"${NATIVE_SWIFT_ARGS[@]}"} -framework WebKit -framework Security -framework ServiceManagement -framework FinderSync -framework IOKit -framework CoreAudio -framework AudioToolbox -framework CoreBluetooth -framework IOBluetooth -I "$PROJECT_DIR/CArchive" -I "$PROJECT_DIR/CNVMeSMART" -larchive -lsqlite3 "${SWIFT_FILES[@]}"
     mkdir -p "$STAGE_BUNDLE/Contents/Helpers"
     if [[ "$UNIVERSAL" == "1" ]]; then
         clang -O2 -Wl,-dead_strip -arch arm64 -mmacosx-version-min=13.0 -isysroot "$SDK_PATH" -framework CoreFoundation -framework IOKit -I "$PROJECT_DIR/CNVMeSMART" "$PROJECT_DIR/CNVMeSMART/fan_helper.c" -o "$TMP_DIR/FinderXFanHelper-arm64"
@@ -236,6 +258,66 @@ else
     fi
 fi
 
+# Fail closed before signing or replacing the old bundle. Inspect every host
+# Mach-O slice, not just the running architecture: a valid deployment target
+# alone does not imply native Liquid Glass is enabled by AppKit.
+verify_host_build_sdk() {
+    local executable="$1"
+    local slice receipt
+    local slices=("$ARCH")
+    if [[ "$UNIVERSAL" == "1" && "$FAST" != "1" ]]; then
+        slices=(arm64 x86_64)
+    fi
+    for slice in "${slices[@]}"; do
+        receipt="$(xcrun vtool -arch "$slice" -show-build "$executable")"
+        if ! printf '%s\n' "$receipt" | awk -v expectedMin="$MACOS_DEPLOYMENT_TARGET" -v expectedSDK="$SDK_VERSION" '
+            function normalized(version, parts) {
+                split(version, parts, ".")
+                return sprintf("%d.%d.%d", parts[1], parts[2], parts[3])
+            }
+            $1 == "platform" && $2 == "MACOS" { platform = 1 }
+            $1 == "minos" { minimum = $2 }
+            $1 == "sdk" { sdk = $2 }
+            END {
+                if (!platform || !minimum || !sdk ||
+                    normalized(minimum) != normalized(expectedMin) ||
+                    normalized(sdk) != normalized(expectedSDK)) exit 1
+            }'; then
+            echo "Refusing package: $slice host must link SDK $SDK_VERSION (deployment $MACOS_DEPLOYMENT_TARGET)." >&2
+            printf '%s\n' "$receipt" >&2
+            return 1
+        fi
+        echo "Verified $slice host: deployment $MACOS_DEPLOYMENT_TARGET, linked SDK $SDK_VERSION"
+    done
+}
+verify_host_build_sdk "$STAGE_BUNDLE/Contents/MacOS/$EXEC_NAME"
+
+# Build the nested WidgetKit executable only when the selected SDK exposes
+# ActivityKit on macOS. Never reuse a potentially incompatible cached widget.
+rm -rf "$LIVE_BUNDLE"
+LIVE_PLIST_ENTRY=""
+if [[ "$NATIVE_ACTIVITYKIT" == "1" ]]; then
+    echo "Building native Live Activity widget (SDK $SDK_VERSION)..."
+    mkdir -p "$LIVE_BUNDLE/Contents/MacOS"
+    cp "$LIVE_SOURCE/Info.plist" "$LIVE_BUNDLE/Contents/Info.plist"
+    /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $APP_VERSION" "$LIVE_BUNDLE/Contents/Info.plist"
+    /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $APP_VERSION" "$LIVE_BUNDLE/Contents/Info.plist"
+    compile_live_widget() {
+        swiftc -O -swift-version 5 -parse-as-library -application-extension \
+            -target "$1-apple-macosx27.3" -sdk "$SDK_PATH" -module-name FinderX \
+            -D FINDERX_NATIVE_ACTIVITYKIT \
+            "$PROJECT_DIR/Models/NativeIslandActivityAttributes.swift" "$LIVE_SOURCE/LiveActivityWidget.swift" -o "$2"
+    }
+    if [[ "$UNIVERSAL" == "1" && "$FAST" != "1" ]]; then
+        compile_live_widget arm64 "$STAGE_ROOT/live-arm64"
+        compile_live_widget x86_64 "$STAGE_ROOT/live-x86_64"
+        lipo -create "$STAGE_ROOT/live-arm64" "$STAGE_ROOT/live-x86_64" -output "$LIVE_BUNDLE/Contents/MacOS/$LIVE_NAME"
+    else
+        compile_live_widget "$ARCH" "$LIVE_BUNDLE/Contents/MacOS/$LIVE_NAME"
+    fi
+    LIVE_PLIST_ENTRY="    <key>NSSupportsLiveActivities</key><true/>"
+fi
+
 cat > "$STAGE_BUNDLE/Contents/Info.plist" << EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -261,6 +343,7 @@ cat > "$STAGE_BUNDLE/Contents/Info.plist" << EOF
     <string>${APP_VERSION}</string>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
+${LIVE_PLIST_ENTRY}
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSSupportsAutomaticGraphicsSwitching</key>
@@ -383,6 +466,9 @@ if [[ "$SIGNING_IDENTITY" != "-" ]]; then
     if [[ "$SIGNING_IDENTITY" == Developer\ ID\ Application* ]]; then
         SIGNING_OPTIONS+=(--timestamp)
     fi
+fi
+if [[ "$NATIVE_ACTIVITYKIT" == "1" ]]; then
+    codesign "${SIGNING_OPTIONS[@]}" --entitlements "$LIVE_SOURCE/LiveActivity.entitlements" "$LIVE_BUNDLE"
 fi
 if [[ "$FAST" != "1" ]]; then
     codesign "${SIGNING_OPTIONS[@]}" "$STAGE_BUNDLE/Contents/Helpers/FinderXFanHelper"

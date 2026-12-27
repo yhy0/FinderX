@@ -18,6 +18,7 @@ final class SystemEnhancementsSettingsView: NSObject {
     private let fileShelfTTLPopup = NSPopUpButton()
     private let fileShelfAutoScreenshotsSwitch = NSSwitch()
     private let fileShelfAutoCopiedFilesSwitch = NSSwitch()
+    private let fileShelfRemoveAfterDragOutSwitch = NSSwitch()
 
     // MARK: - Dock Click Minimize Controls
     private let dockClickSwitch = NSSwitch()
@@ -142,6 +143,9 @@ final class SystemEnhancementsSettingsView: NSObject {
         fileShelfAutoCopiedFilesSwitch.target = self
         fileShelfAutoCopiedFilesSwitch.action = #selector(fileShelfAutoCopiedFilesChanged)
 
+        fileShelfRemoveAfterDragOutSwitch.target = self
+        fileShelfRemoveAfterDragOutSwitch.action = #selector(fileShelfRemoveAfterDragOutChanged)
+
         let card = SettingsUI.makeCard(rows: [
             SettingsUI.makeRow(
                 title: L("暂存内容生命周期（自动清空）", "Shelf Item Lifecycle (Auto-Clear)"),
@@ -157,6 +161,11 @@ final class SystemEnhancementsSettingsView: NSObject {
                 title: L("复制本地文件自动液滴飞入暂存架", "Auto-Capture Copied Files to File Shelf"),
                 subtitle: L("在访达或任意应用内 ⌘C 复制文件后自动以水滴弧线收入暂存架，方便跨应用连续拖拽投递", "Automatically tucks copied local files (⌘C) into the File Shelf for effortless cross-app drag & drop"),
                 control: fileShelfAutoCopiedFilesSwitch
+            ),
+            SettingsUI.makeRow(
+                title: L("拖出后自动移除暂存条目", "Auto-Remove Items After Drag-Out"),
+                subtitle: L("将文件从暂存架成功拖出到其他应用后，自动移除对应列表记录（绝不删除磁盘原文件）", "Automatically remove shelf entries once dragged out to another app. Original files on disk are never deleted."),
+                control: fileShelfRemoveAfterDragOutSwitch, searchAliases: "Shelf drag remove 拖出 自动移除 暂存架"
             )
         ])
         stack.addArrangedSubview(card)
@@ -315,6 +324,7 @@ final class SystemEnhancementsSettingsView: NSObject {
         }
         fileShelfAutoScreenshotsSwitch.state = s.fileShelfAutoCaptureScreenshots ? .on : .off
         fileShelfAutoCopiedFilesSwitch.state = s.fileShelfAutoCaptureCopiedFiles ? .on : .off
+        fileShelfRemoveAfterDragOutSwitch.state = s.fileShelfRemoveAfterDragOut ? .on : .off
 
         dynamicIslandHUDSwitch.state = s.dynamicIslandHUDEnabled ? .on : .off
         systemMediaVolumeHUDSwitch.state = s.systemMediaVolumeHUDEnabled ? .on : .off
@@ -438,6 +448,10 @@ final class SystemEnhancementsSettingsView: NSObject {
 
     @objc private func fileShelfAutoCopiedFilesChanged() {
         AppSettings.shared.fileShelfAutoCaptureCopiedFiles = (fileShelfAutoCopiedFilesSwitch.state == .on)
+    }
+
+    @objc private func fileShelfRemoveAfterDragOutChanged() {
+        AppSettings.shared.fileShelfRemoveAfterDragOut = (fileShelfRemoveAfterDragOutSwitch.state == .on)
     }
 
     @objc private func dynamicIslandHUDChanged() {

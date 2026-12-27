@@ -10,6 +10,23 @@ final class PaneSpaceAnalysis {
     private(set) var scanRoot: URL?
     private var cachedTree: SpaceSubtreeIndex?
     private var operation: FileOperationCancellation?
+    private var duplicateControl: FileOperationCancellation?
+    private let includesDuplicates: Bool
+    let duplicatePolicy: DuplicateSpacePolicy
+    private(set) var duplicateReport: DuplicateSpaceReport?
+    private(set) var duplicateProgress: DuplicateSpaceProgress?
+    private(set) var duplicateStale = false
+    private(set) var duplicateScanCount = 0
+    private var duplicateViewCache: (directory: URL, revision: Int, report: DuplicateSpaceReport)?
+    var isVerifyingDuplicates: Bool { duplicateControl != nil }
+    var viewedDuplicateReport: DuplicateSpaceReport? {
+        guard let duplicateReport, let directory else { return nil }
+        if directory == scanRoot { return duplicateReport }
+        if let cached = duplicateViewCache, cached.directory == directory, cached.revision == reportRevision { return cached.report }
+        let projected = duplicateReport.restricting(to: directory)
+        duplicateViewCache = (directory, reportRevision, projected)
+        return projected
+    }
     private var directory: URL?
     private var cachedReportControl: FileOperationCancellation?
     private var pendingCachedRefresh = false
@@ -59,9 +76,11 @@ final class PaneSpaceAnalysis {
 
     private nonisolated(unsafe) var memoryReclaimObserver: NSObjectProtocol?
 
-    var isScanning: Bool { operation != nil }
+    var isScanning: Bool { operation != nil || duplicateControl != nil }
 
-    init() {
+    init(includesDuplicates: Bool = false, duplicatePolicy: DuplicateSpacePolicy = .init()) {
+        self.includesDuplicates = includesDuplicates
+        self.duplicatePolicy = duplicatePolicy
         memoryReclaimObserver = NotificationCenter.default.addObserver(
             forName: .finderXReclaimTransientMemory,
             object: nil,
@@ -75,6 +94,7 @@ final class PaneSpaceAnalysis {
 
     deinit {
         operation?.cancel()
+        duplicateControl?.cancel()
         cachedReportControl?.cancel()
         if let observer = memoryReclaimObserver {
             NotificationCenter.default.removeObserver(observer)
@@ -113,6 +133,7 @@ final class PaneSpaceAnalysis {
             }
             self.directory = target
             self.scanRoot = nil
+            clearDuplicateState()
             replaceReport(nil)
             self.cachedTree = nil
             self.stale = false
@@ -123,6 +144,7 @@ final class PaneSpaceAnalysis {
 
     func scan(_ directory: URL) {
         operation?.cancel()
+        clearDuplicateState()
         cancelCachedReport()
         let directory = directory.standardizedFileURL
         self.directory = directory
@@ -135,6 +157,7 @@ final class PaneSpaceAnalysis {
         lastTrashFeedback = nil
         progress = .init(files: 0, bytes: 0)
         onChange?()
+        let sizeSeedRevision = FolderSizeCalculator.shared.seedRevision()
         DirectorySpaceScanner.start(in: directory, control: control, progress: { [weak self] update in
             guard let self, self.operation === control else { return }
             self.progress = update
@@ -159,6 +182,7 @@ final class PaneSpaceAnalysis {
             guard let self, self.operation === control else { return }
             self.operation = nil
             self.progress = nil
+            if self.includesDuplicates, !control.isCancelled, !self.duplicateStale { self.startDuplicateVerification(directory) }
             if let tree = report.treeIndex {
                 self.cachedTree = tree
             }
@@ -167,15 +191,68 @@ final class PaneSpaceAnalysis {
             } else {
                 self.replaceReport(report)
             }
-            FolderSizeCalculator.shared.seedCache(from: report)
+            if !self.stale && !report.excludedTrash { FolderSizeCalculator.shared.seedCache(from: report, ifUnchangedSince: sizeSeedRevision) }
             self.onChange?()
         })
+    }
+
+    private func clearDuplicateState() {
+        duplicateControl?.cancel()
+        duplicateControl = nil
+        duplicateReport = nil
+        duplicateViewCache = nil
+        duplicateProgress = nil
+        duplicateStale = false
+    }
+
+    private func startDuplicateVerification(_ target: URL) {
+        let token = FileOperationCancellation()
+        duplicateControl = token
+        duplicateScanCount += 1
+        duplicateProgress = .init(phase: .discovering, visited: 0, verified: 0, bytesRead: 0)
+        let policy = duplicatePolicy
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let value = HeavyScanCoordinator.shared.run(name: "SpaceDuplicates", control: token) {
+                DuplicateSpaceScanner.scan(target, policy: policy, control: token) { progress in
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, self.duplicateControl === token else { return }
+                        self.duplicateProgress = progress
+                        self.onChange?()
+                    }
+                }
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.duplicateControl === token else { return }
+                self.duplicateControl = nil
+                self.duplicateProgress = nil
+                self.duplicateReport = value
+                self.reportRevision &+= 1
+                self.onChange?()
+            }
+        }
+    }
+
+    func invalidateDuplicates() {
+        guard includesDuplicates else { return }
+        duplicateControl?.cancel()
+        duplicateControl = nil
+        duplicateProgress = nil
+        duplicateStale = true
+        reportRevision &+= 1
+        onChange?()
     }
 
     func recordTrashFeedback(_ message: String?, removedURLs: [URL] = [], preResolvedPaths: Set<String> = []) {
         lastTrashFeedback = message
         if !removedURLs.isEmpty || !preResolvedPaths.isEmpty {
             let removedPaths = preResolvedPaths.union(DirectorySpaceReport.canonicalRemovalPaths(for: removedURLs))
+            duplicateReport = duplicateReport?.removing(removedPaths)
+            if duplicateControl != nil {
+                duplicateControl?.cancel()
+                duplicateControl = nil
+                duplicateProgress = nil
+                duplicateStale = true
+            }
             if let tree = cachedTree {
                 tree.removeTrashed(urls: removedURLs, preResolvedPaths: removedPaths)
                 // Remove confirmed targets immediately, then reconcile the complete report off-main.
@@ -200,6 +277,7 @@ final class PaneSpaceAnalysis {
         let root = (cachedTree?.rootPath ?? directory.resolvingSymlinksInPath().path)
         let changed = changedDirectory.resolvingSymlinksInPath().path
         guard changed == root || changed.hasPrefix(root == "/" ? "/" : root + "/") else { return }
+        if includesDuplicates, !duplicateStale { invalidateDuplicates() }
         if !stale {
             stale = true
             onChange?()
@@ -215,6 +293,7 @@ final class PaneSpaceAnalysis {
             cancelCachedReport()
             self.directory = nil
             self.scanRoot = nil
+            clearDuplicateState()
             replaceReport(nil)
             cachedTree = nil
             stale = false
@@ -225,11 +304,21 @@ final class PaneSpaceAnalysis {
 
     func stop() {
         let wasLoading = isLoadingCachedReport
-        cancelCachedReport()
-        guard let operation else { if wasLoading { onChange?() }; return }
-        operation.cancel()
-        self.operation = nil
+        // A completed metadata report may still be materializing from the
+        // index while duplicate verification runs. Cancelling only content
+        // verification must not throw away the completed space analysis.
+        if operation != nil || duplicateControl == nil { cancelCachedReport() }
+        let wasScanning = isScanning
+        operation?.cancel()
+        operation = nil
         progress = nil
-        onChange?()
+        if duplicateControl != nil {
+            duplicateControl?.cancel()
+            duplicateControl = nil
+            duplicateProgress = nil
+            duplicateReport = nil
+            duplicateStale = true
+        }
+        if wasScanning || wasLoading { onChange?() }
     }
 }

@@ -12,11 +12,17 @@ final class SystemHUDMonitorService {
     static let shared = SystemHUDMonitorService()
 
     private var isStarted = false
+    private var isMonitoringActive = false
+    private var settingsGeneration: UInt64 = 0
     private var settingsObserver: NSObjectProtocol?
 
     // CoreAudio listeners
+    private var audioGeneration: UInt64 = 0
     private var defaultDeviceListenerBlock: AudioObjectPropertyListenerBlock?
     private var activeDeviceID: AudioDeviceID = kAudioObjectUnknown
+    private var lastDefaultOutputDeviceID: AudioDeviceID = kAudioObjectUnknown
+    private var lastBluetoothDeviceID: AudioDeviceID = kAudioObjectUnknown
+    private var lastBluetoothNotificationAt: TimeInterval = -.infinity
     private var activeVolumeAddress: AudioObjectPropertyAddress?
     private var volumeListenerBlock: AudioObjectPropertyListenerBlock?
     private var muteListenerBlock: AudioObjectPropertyListenerBlock?
@@ -38,6 +44,9 @@ final class SystemHUDMonitorService {
     private init() {}
 
     func start() {
+        isMonitoringActive = true
+        settingsGeneration &+= 1
+        let currentSettingsGen = settingsGeneration
         if settingsObserver == nil {
             settingsObserver = NotificationCenter.default.addObserver(
                 forName: .appSettingsDidChange,
@@ -46,7 +55,8 @@ final class SystemHUDMonitorService {
             ) { [weak self] note in
                 guard note.affectsSettingsDomain(.hud) else { return }
                 Task { @MainActor in
-                    self?.syncEnabledState()
+                    guard let self, self.isMonitoringActive, self.settingsGeneration == currentSettingsGen else { return }
+                    self.syncEnabledState()
                 }
             }
         }
@@ -54,6 +64,8 @@ final class SystemHUDMonitorService {
     }
 
     func stop() {
+        isMonitoringActive = false
+        settingsGeneration &+= 1
         if let obs = settingsObserver {
             NotificationCenter.default.removeObserver(obs)
             settingsObserver = nil
@@ -93,9 +105,12 @@ final class SystemHUDMonitorService {
             mElement: kAudioObjectPropertyElementMain
         )
 
+        audioGeneration &+= 1
+        let currentAudioGen = audioGeneration
         let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
             Task { @MainActor in
-                self?.rebindDefaultOutputDevice()
+                guard let self, self.isStarted, self.audioGeneration == currentAudioGen else { return }
+                self.rebindDefaultOutputDevice(isInitialBind: false)
             }
         }
         defaultDeviceListenerBlock = block
@@ -106,10 +121,11 @@ final class SystemHUDMonitorService {
             block
         )
 
-        rebindDefaultOutputDevice()
+        rebindDefaultOutputDevice(isInitialBind: true)
     }
 
     private func removeAudioListeners() {
+        audioGeneration &+= 1
         unbindActiveDevice()
         if let block = defaultDeviceListenerBlock {
             var addr = AudioObjectPropertyAddress(
@@ -125,12 +141,15 @@ final class SystemHUDMonitorService {
             )
             defaultDeviceListenerBlock = nil
         }
+        lastDefaultOutputDeviceID = kAudioObjectUnknown
+        lastBluetoothDeviceID = kAudioObjectUnknown
         hasSeededVolumeBaseline = false
         lastReportedVolume = -1
         lastReportedMute = nil
     }
 
-    private func rebindDefaultOutputDevice() {
+    private func rebindDefaultOutputDevice(isInitialBind: Bool) {
+        guard isStarted else { return }
         unbindActiveDevice()
 
         var deviceID = AudioDeviceID(kAudioObjectUnknown)
@@ -151,17 +170,26 @@ final class SystemHUDMonitorService {
         )
         guard status == noErr, deviceID != kAudioObjectUnknown else { return }
 
+        let previousDeviceID = lastDefaultOutputDeviceID
+        lastDefaultOutputDeviceID = deviceID
         activeDeviceID = deviceID
         hasSeededVolumeBaseline = false
 
+        if !isInitialBind && previousDeviceID != kAudioObjectUnknown && previousDeviceID != deviceID {
+            notifyBluetoothAudioSwitchIfNeeded(deviceID)
+        }
+
+        let currentAudioGen = audioGeneration
         let volBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
             Task { @MainActor in
-                self?.handleAudioStateChanged()
+                guard let self, self.isStarted, self.audioGeneration == currentAudioGen else { return }
+                self.handleAudioStateChanged()
             }
         }
         let muteBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
             Task { @MainActor in
-                self?.handleAudioStateChanged()
+                guard let self, self.isStarted, self.audioGeneration == currentAudioGen else { return }
+                self.handleAudioStateChanged()
             }
         }
         volumeListenerBlock = volBlock
@@ -296,6 +324,32 @@ final class SystemHUDMonitorService {
         }
 
         // 3. Fallback: inspect localized device name for common headphone keywords
+        if let name = audioDeviceName(deviceID) {
+            let lower = name.lowercased()
+            let keywords = ["airpods", "headphone", "headset", "earphone", "earbuds", "beats", "bose", "耳机"]
+            if keywords.contains(where: { lower.contains($0) }) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    private func isBluetoothAudioDevice(_ deviceID: AudioDeviceID) -> Bool {
+        var transportType: UInt32 = 0
+        var transportSize = UInt32(MemoryLayout<UInt32>.size)
+        var transportAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyTransportType,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        guard AudioObjectGetPropertyData(deviceID, &transportAddr, 0, nil, &transportSize, &transportType) == noErr else {
+            return false
+        }
+        return transportType == kAudioDeviceTransportTypeBluetooth || transportType == kAudioDeviceTransportTypeBluetoothLE
+    }
+
+    private func audioDeviceName(_ deviceID: AudioDeviceID) -> String? {
         var unmanagedName: Unmanaged<CFString>?
         var nameSize = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
         var nameAddr = AudioObjectPropertyAddress(
@@ -306,15 +360,43 @@ final class SystemHUDMonitorService {
         let gotName = withUnsafeMutablePointer(to: &unmanagedName) { ptr in
             AudioObjectGetPropertyData(deviceID, &nameAddr, 0, nil, &nameSize, ptr) == noErr
         }
-        if gotName, let name = unmanagedName?.takeRetainedValue() as String? {
-            let lower = name.lowercased()
-            let keywords = ["airpods", "headphone", "headset", "earphone", "earbuds", "beats", "bose", "耳机"]
-            if keywords.contains(where: { lower.contains($0) }) {
-                return true
-            }
-        }
+        guard gotName, let name = unmanagedName?.takeRetainedValue() as String? else { return nil }
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
 
-        return false
+    private func bluetoothAudioSymbol(for deviceName: String) -> String {
+        let lower = deviceName.lowercased()
+        if lower.contains("airpods max") { return "airpodsmax" }
+        if lower.contains("airpods pro") { return "airpodspro" }
+        if lower.contains("airpods") { return "airpods.gen3" }
+        if lower.contains("beats") { return "beats.headphones" }
+        if lower.contains("homepod") || lower.contains("speaker") || lower.contains("音箱") { return "hifispeaker.fill" }
+        return "headphones"
+    }
+
+    private func notifyBluetoothAudioSwitchIfNeeded(_ deviceID: AudioDeviceID) {
+        guard isStarted else { return }
+        guard isBluetoothAudioDevice(deviceID), let name = audioDeviceName(deviceID) else {
+            // Leaving Bluetooth (e.g. A -> Built-in -> A) clears the debounce so reconnecting to A notifies again.
+            lastBluetoothDeviceID = kAudioObjectUnknown
+            lastBluetoothNotificationAt = -.infinity
+            return
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        // Debounce duplicate events for the same device only; rapid switches to a different device must notify.
+        if lastBluetoothDeviceID == deviceID && now - lastBluetoothNotificationAt < 1.2 {
+            return
+        }
+        lastBluetoothDeviceID = deviceID
+        lastBluetoothNotificationAt = now
+        DynamicIslandHUD.shared.tryShowNonInterruptingStatus(
+            symbol: bluetoothAudioSymbol(for: name),
+            title: name,
+            detail: L("已连接", "Connected"),
+            accentColor: .systemBlue,
+            duration: 1.8
+        )
     }
 
     private func readCurrentVolumeAndMute(deviceID: AudioDeviceID) -> (Float?, Bool) {
@@ -348,14 +430,14 @@ final class SystemHUDMonitorService {
         return (volOK ? max(0, min(1, volume)) : nil, muteOK && muteVal != 0)
     }
 
-    // MARK: - Media Now Playing (Apple Music / Spotify / QQ 音乐)
+    // MARK: - Media Now Playing (Apple Music / Spotify / QQ 音乐 / 通用系统媒体)
 
     private func installMediaListeners() {
         guard mediaSubscription == nil else { return }
         mediaSubscription = SpatialDockMediaService.shared.subscribeEvents { [weak self] track in
-            self?.handleMediaNotification(title: track.title, artist: track.artist,
-                state: track.playing ? "playing" : "paused", appName: track.source == .music ? "Music" : track.source.title)
+            self?.handleMediaTrack(track)
         }
+
     }
 
     private func removeMediaListeners() {
@@ -363,21 +445,18 @@ final class SystemHUDMonitorService {
         lastMediaSignature = ""
     }
 
-    private func handleMediaNotification(title: String, artist: String, state: String, appName: String) {
-        guard isStarted, !title.isEmpty else { return }
-        let lower = state.lowercased()
-        guard lower == "playing" || lower == "paused" else { return }
-
-        let signature = "\(appName)|\(title)|\(artist)|\(lower)"
-        guard signature != lastMediaSignature else { return }
+    private func handleMediaTrack(_ track: SpatialMediaTrack) {
+        guard isStarted, !track.title.isEmpty else { return }
+        let appName = track.source == .music ? "Music" : track.displaySourceName
+        let state = track.playing ? "playing" : "paused"
+        let signature = "\(track.resolvedBundleID ?? appName)|\(track.title)|\(track.artist)|\(state)"
+        guard signature != lastMediaSignature else {
+            DynamicIslandHUD.shared.refreshCurrentMediaTrack(track)
+            return
+        }
         lastMediaSignature = signature
 
-        DynamicIslandHUD.shared.showMedia(
-            title: title,
-            artist: artist,
-            isPlaying: lower == "playing",
-            appName: appName
-        )
+        DynamicIslandHUD.shared.showMedia(track: track)
     }
 
     // MARK: - Display Brightness (Key-Event Triggered, Zero Polling)

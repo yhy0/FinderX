@@ -28,7 +28,12 @@ final class JunkScopedCleanupRulesTests: XCTestCase {
             try directory(outside + "/Cache")
             let secondProfile = URL(fileURLWithPath: profile).deletingLastPathComponent().path + "/p3/Cache"
             try directory(secondProfile)
-            let expected = Set(["Cache", "Code Cache", "GPUCache", "Service Worker/CacheStorage"].flatMap { [profile + "/" + $0, wecom + "/" + $0] } + [secondProfile])
+            let cacheLeaves: [String] = ["Cache", "Code Cache", "GPUCache", "Service Worker/CacheStorage"]
+            var expected: Set<String> = [secondProfile]
+            for leaf in cacheLeaves {
+                expected.insert(profile + "/" + leaf)
+                expected.insert(wecom + "/" + leaf)
+            }
             let candidates = JunkScopedCleanupRules.cacheLeaves(home: home, control: FileOperationCancellation())
             XCTAssertEqual(Set(candidates.map(\.path)), expected)
             XCTAssertEqual(Set(candidates.map(\.name)).count, expected.count, "Repeated profile caches have distinct human labels")

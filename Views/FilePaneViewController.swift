@@ -343,6 +343,9 @@ final class FilePaneViewController: NSViewController,
         didSet { if oldValue != showHiddenFiles { sortedNodes = nil } }
     }
 
+    private let folderSizeSubscriber = UUID()
+    private let folderSizes: FolderSizeCalculator
+    private let folderSizesEnabled: () -> Bool
     private var allItems: [FileItem] = [] {
         didSet { sortedNodes = nil }
     }
@@ -478,13 +481,17 @@ final class FilePaneViewController: NSViewController,
     private let virtualQueryStarter: (NSMetadataQuery) -> Bool
 
     init(paneIndex: Int, initialURL: URL, initialSelection: [URL] = [],
-         virtualQueryStarter: @escaping (NSMetadataQuery) -> Bool = { $0.start() }) {
+         virtualQueryStarter: @escaping (NSMetadataQuery) -> Bool = { $0.start() },
+         folderSizes: FolderSizeCalculator = .shared,
+         folderSizesEnabled: @escaping () -> Bool = { AppSettings.shared.calculateFolderSizes }) {
         self.paneIndex = paneIndex
         let std = initialURL.standardizedFileURL
         self.currentDirectory = std
         self.paneMode = .directory(std)
         self.initialSelection = initialSelection.map(\.standardizedFileURL)
         self.virtualQueryStarter = virtualQueryStarter
+        self.folderSizes = folderSizes
+        self.folderSizesEnabled = folderSizesEnabled
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -535,6 +542,10 @@ final class FilePaneViewController: NSViewController,
         if let observation = directoryObservation {
             Task { @MainActor in DirectoryContents.shared.removeObserver(observation.token, from: observation.url) }
         }
+        let sizeOwner = folderSizeSubscriber
+        folderSizes.unsubscribe(sizeOwner)
+        let sizeCalculator = folderSizes
+        Task { @MainActor in sizeCalculator.releaseWatch(owner: sizeOwner) }
         stopVirtualQuery()
         if let filterClickMonitor { NSEvent.removeMonitor(filterClickMonitor) }
         statusToastTimer?.invalidate()
@@ -1128,6 +1139,9 @@ final class FilePaneViewController: NSViewController,
         NotificationCenter.default.addObserver(
             self, selector: #selector(spaceContentsChanged(_:)), name: .directoryContentsDidChange, object: nil
         )
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(folderSizesInvalidated(_:)), name: .folderSizeDidInvalidate, object: nil
+        )
     }
 
     @objc private func spaceContentsChanged(_ note: Notification) {
@@ -1135,7 +1149,44 @@ final class FilePaneViewController: NSViewController,
         spaceAnalysis.invalidate(containing: directory)
     }
 
+    @objc private func folderSizesInvalidated(_ note: Notification) {
+        guard (note.object as? FolderSizeCalculator) === folderSizes,
+              let paths = note.userInfo?["paths"] as? Set<String> else { return }
+        reloadVisibleFolderSizes(paths: paths)
+    }
+
+    private func reloadVisibleFolderSizes(paths: Set<String>? = nil) {
+        guard !updatesPaused, presentationActive, renameEditor == nil,
+              folderSizesEnabled() else { return }
+        let column = outlineView.column(withIdentifier: NSUserInterfaceItemIdentifier(FileSortColumn.size.rawValue))
+        guard column >= 0 else { return }
+        let visible = outlineView.rows(in: outlineView.visibleRect)
+        guard visible.location != NSNotFound else { return }
+        var changed = IndexSet()
+        for row in visible.location..<NSMaxRange(visible) {
+            guard let node = outlineView.item(atRow: row) as? FileNode,
+                  node.item.isDirectory,
+                  paths?.contains(node.item.url.standardizedFileURL.path) ?? true else { continue }
+            changed.insert(row)
+        }
+        if !changed.isEmpty {
+            outlineView.reloadData(forRowIndexes: changed, columnIndexes: IndexSet(integer: column))
+            if !changed.intersection(outlineView.selectedRowIndexes).isEmpty { updateStatusBar() }
+        }
+    }
+
+    private static func folderSizeText(_ measurement: FolderSizeCalculator.Measurement, stale: Bool = false) -> String {
+        guard measurement.state != .unavailable else { return "—" }
+        let formatted = FileItem.formattedSize(measurement.bytes)
+        if stale { return "≈ " + formatted + "…" }
+        return measurement.state == .partial ? "≥ " + formatted : formatted
+    }
+
     @objc private func settingsDidChange(_ note: Notification) {
+        if note.affectsSettings(.calculateFolderSizes), folderSizesEnabled(),
+           !updatesPaused, !isCurrentDirectoryRemote, case .directory(let url) = paneMode {
+            folderSizes.watchDirectory(url, owner: folderSizeSubscriber)
+        }
         if note.affectsSettings(.showHiddenFilesGlobal) { setShowHiddenFiles(AppSettings.shared.showHiddenFilesGlobal) }
         if note.affectsSettingsDomain(.language) { capacityCache = nil }
         // Keyboard preferences are read on demand, not a reason to re-render a directory.
@@ -1560,12 +1611,6 @@ final class FilePaneViewController: NSViewController,
         let isAncestor = newParts.count < oldParts.count && oldParts.starts(with: newParts)
         let direction = explicitDirection ?? (isAncestor ? .backward : .forward)
         stopVirtualQuery()
-        let previousDirectory: URL?
-        if case .directory(let previous) = paneMode, previous.path != target.path {
-            previousDirectory = previous
-        } else {
-            previousDirectory = nil
-        }
         if pushHistory && target != currentDirectory {
             backHistory.append(currentDirectory)
             forwardHistory.removeAll()
@@ -1588,10 +1633,8 @@ final class FilePaneViewController: NSViewController,
         breadcrumbBar.update(url: target)
         updateNavButtons()
         stopWatching()
-        // 仅当其他分区或标签页均未在观察旧目录时，才取消旧目录下尚未完成的后台扫描；已完成的结果保留在全局 300s 缓存中
-        if let previousDirectory, !DirectoryContents.shared.isObserved(previousDirectory) {
-            FolderSizeCalculator.shared.cancelPending(under: previousDirectory)
-        }
+        // Scans belong to the shared cache, not the pane that requested them.
+        // stopWatching() has detached this pane without cancelling shared work.
         if !selection.isEmpty {
             pendingSelection = selection
         }
@@ -1609,6 +1652,9 @@ final class FilePaneViewController: NSViewController,
 
     private func startWatching(url: URL) {
         guard !updatesPaused else { return }
+        if folderSizesEnabled(), !isCurrentDirectoryRemote {
+            folderSizes.watchDirectory(url, owner: folderSizeSubscriber)
+        }
         let token = DirectoryContents.shared.observe(url) { [weak self] snapshot in
             guard let self, self.paneMode == .directory(url) else { return }
             self.applyDirectorySnapshot(snapshot)
@@ -1621,6 +1667,8 @@ final class FilePaneViewController: NSViewController,
             DirectoryContents.shared.removeObserver(observation.token, from: observation.url)
             directoryObservation = nil
         }
+        folderSizes.releaseWatch(owner: folderSizeSubscriber)
+        folderSizes.unsubscribe(folderSizeSubscriber)
     }
 
     func setUpdatesPaused(_ paused: Bool) {
@@ -1649,7 +1697,6 @@ final class FilePaneViewController: NSViewController,
             hideFilterField()
             removeDirectoryObservation()
             stopVirtualQuery()
-            FolderSizeCalculator.shared.cancelPending(under: currentDirectory)
             spaceAnalysis.leave(currentDirectory, discard: true)
             // 释放隐藏/后台面板持有的文件项与树节点数组，恢复可见时通过 DirectoryContents 自动重载
             allItems.removeAll(keepingCapacity: false)
@@ -1676,9 +1723,13 @@ final class FilePaneViewController: NSViewController,
         if !active {
             paneFluidMotion.cancel(); pendingDirectoryMotion = nil
             capacityOperation?.cancel(); capacityOperation = nil; capacityQueryID = nil
-        } else if !updatesPaused, let snapshot = deferredDirectorySnapshot {
-            deferredDirectorySnapshot = nil
-            applyDirectorySnapshot(snapshot)
+        } else if !updatesPaused {
+            if let snapshot = deferredDirectorySnapshot {
+                deferredDirectorySnapshot = nil
+                applyDirectorySnapshot(snapshot)
+            } else {
+                reloadVisibleFolderSizes()
+            }
         }
     }
 
@@ -1720,6 +1771,9 @@ final class FilePaneViewController: NSViewController,
         isLoadingDirectory = false
         switch snapshot {
         case .success(let items):
+            if folderSizesEnabled(), !isCurrentDirectoryRemote, case .directory(let url) = paneMode {
+                folderSizes.watchDirectory(url, owner: folderSizeSubscriber)
+            }
             directoryError = nil
             if previouslyLoaded, items != allItems { spaceAnalysis.invalidate(containing: currentDirectory) }
             allItems = items
@@ -1911,7 +1965,7 @@ final class FilePaneViewController: NSViewController,
             statusLabel.stringValue = L("\(total) 个项目", "\(total) items") + (freeSpace.isEmpty ? "" : " · " + freeSpace)
         } else {
             totalSelectedSize = selected.compactMap { item in
-                item.fileSize ?? FolderSizeCalculator.shared.cachedSize(for: item.url, modifiedAt: item.modificationDate)
+                item.fileSize ?? folderSizes.cachedSize(for: item.url, modifiedAt: item.modificationDate)
             }.reduce(0, +)
             let sizePart = totalSelectedSize > 0 ? " " + FileItem.formattedSize(totalSelectedSize) : ""
             statusLabel.stringValue = L(
@@ -2975,7 +3029,7 @@ final class FilePaneViewController: NSViewController,
         guard !updatesPaused else { return }
         switch paneMode {
         case .directory(let directory):
-            FolderSizeCalculator.shared.invalidate(containing: directory, includingDescendants: true)
+            folderSizes.invalidate(containing: directory, includingDescendants: true)
             reloadFilesFromDisk()
         case .recents:
             showRecents()
@@ -3463,14 +3517,16 @@ final class FilePaneViewController: NSViewController,
                 cell.textField?.stringValue = FileItem.formattedDate(fileItem.modificationDate)
             case .size:
                 let shouldCalculateDirectorySize = (fileItem.isNavigableFolder || (fileItem.isDirectory && fileItem.isPackage))
-                    && AppSettings.shared.calculateFolderSizes
-                    && !isCurrentDirectoryRemote
+                    && folderSizesEnabled()
+                    && !isCurrentDirectoryRemote && !updatesPaused && presentationActive
                 if shouldCalculateDirectorySize {
-                    let sizes = FolderSizeCalculator.shared
-                    if let cached = sizes.cachedSize(for: fileItem.url, modifiedAt: fileItem.modificationDate) {
-                        cell.textField?.stringValue = FileItem.formattedSize(cached)
+                    let sizes = folderSizes
+                    if let cached = sizes.cachedMeasurement(for: fileItem.url, modifiedAt: fileItem.modificationDate) {
+                        cell.textField?.stringValue = Self.folderSizeText(cached)
                     } else {
-                        if let partial = sizes.inFlightProgress(for: fileItem.url) {
+                        if let stale = sizes.lastMeasurement(for: fileItem.url), stale.state != .unavailable {
+                            cell.textField?.stringValue = Self.folderSizeText(stale, stale: true)
+                        } else if let partial = sizes.inFlightProgress(for: fileItem.url) {
                             cell.textField?.stringValue = FileItem.formattedSize(partial) + "…"
                         } else {
                             cell.textField?.stringValue = L("计算中…", "Calculating…")
@@ -3478,22 +3534,36 @@ final class FilePaneViewController: NSViewController,
                         sizes.calculateSize(
                             for: fileItem.url,
                             modifiedAt: fileItem.modificationDate,
+                            subscriber: folderSizeSubscriber,
                             onProgress: { [weak self, weak node] _, partialBytes in
-                                guard let self, let node, !self.updatesPaused else { return }
+                                guard let self, let node, !self.updatesPaused, self.presentationActive, self.folderSizesEnabled() else { return }
                                 let row = self.outlineView.row(forItem: node)
                                 let column = self.outlineView.column(withIdentifier: NSUserInterfaceItemIdentifier(FileSortColumn.size.rawValue))
                                 guard row >= 0, column >= 0 else { return }
                                 if let sizeCell = self.outlineView.view(atColumn: column, row: row, makeIfNecessary: false) as? NSTableCellView {
-                                    sizeCell.textField?.stringValue = FileItem.formattedSize(partialBytes) + "…"
+                                    if let stale = self.folderSizes.lastMeasurement(for: node.item.url), stale.state != .unavailable {
+                                        sizeCell.textField?.stringValue = Self.folderSizeText(stale, stale: true)
+                                    } else {
+                                        sizeCell.textField?.stringValue = FileItem.formattedSize(partialBytes) + "…"
+                                    }
                                 }
                             },
                             completion: { [weak self, weak node] _, _ in
-                                guard let self, let node, !self.updatesPaused else { return }
+                                guard let self, let node, !self.updatesPaused, self.presentationActive, self.folderSizesEnabled() else { return }
                                 let row = self.outlineView.row(forItem: node)
                                 let column = self.outlineView.column(withIdentifier: NSUserInterfaceItemIdentifier(FileSortColumn.size.rawValue))
                                 guard row >= 0, column >= 0 else { return }
-                                self.outlineView.reloadData(forRowIndexes: IndexSet(integer: row), columnIndexes: IndexSet(integer: column))
-                                if self.outlineView.selectedRowIndexes.contains(row) { self.updateStatusBar() }
+                                if let sizeCell = self.outlineView.view(atColumn: column, row: row, makeIfNecessary: false) as? NSTableCellView {
+                                    if let result = self.folderSizes.cachedMeasurement(for: node.item.url) {
+                                        sizeCell.textField?.stringValue = Self.folderSizeText(result)
+                                    } else if let stale = self.folderSizes.lastMeasurement(for: node.item.url) {
+                                        sizeCell.textField?.stringValue = Self.folderSizeText(stale, stale: true)
+                                    }
+                                }
+                                if self.outlineView.selectedRowIndexes.contains(row) {
+                                    self.updateStatusBar()
+                                    self.onInspectionChanged?(self)
+                                }
                             }
                         )
                     }

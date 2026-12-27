@@ -136,10 +136,12 @@ final class TransferWindowController: NSWindowController {
         required init?(coder: NSCoder) { nil }
 
         @objc private func cancelTransfer() {
+            guard !finished, !control.isCancelled else { return }
             control.cancel()
             cancel.isEnabled = false
             detail.stringValue = L("正在取消…", "Cancelling…")
             NotificationCenter.default.post(name: TransferWindowController.activityDidChange, object: self)
+            restoreProgressHUD()
         }
 
         func update(_ progress: FileTransferProgress) {
@@ -186,7 +188,8 @@ final class TransferWindowController: NSWindowController {
                 title: title,
                 detail: control.isCancelled ? L("正在取消…", "Cancelling…") : hudDetail,
                 fraction: control.isCancelled ? nil : hudFraction,
-                accentColor: .controlAccentColor
+                accentColor: .controlAccentColor,
+                onCancel: control.isCancelled ? nil : { [weak self] in self?.cancelTransfer() }
             )
         }
 

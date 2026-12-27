@@ -368,7 +368,7 @@ final class AppUninstallerView: NSView, NSTableViewDataSource, NSTableViewDelega
         appNameCol.title = L("已安装应用", "Installed Apps")
         appNameCol.minWidth = 170
         appNameCol.width = 240
-        appNameCol.resizingMask = [.autoresizingMask, .userResizingMask]
+        appNameCol.resizingMask = []
 
         let appSizeCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("appSize"))
         appSizeCol.title = L("总占用 ↓", "Total Size ↓")
@@ -378,8 +378,8 @@ final class AppUninstallerView: NSView, NSTableViewDataSource, NSTableViewDelega
 
         appsTable.addTableColumn(appNameCol)
         appsTable.addTableColumn(appSizeCol)
-        appsTable.allowsColumnResizing = true
-        appsTable.columnAutoresizingStyle = .firstColumnOnlyAutoresizingStyle
+        appsTable.allowsColumnResizing = false
+        appsTable.columnAutoresizingStyle = .noColumnAutoresizing
         appsTable.style = .plain
         appsTable.rowHeight = max(32, AppSettings.shared.listRowHeight + 4)
         appsTable.backgroundColor = .clear
@@ -472,7 +472,7 @@ final class AppUninstallerView: NSView, NSTableViewDataSource, NSTableViewDelega
         pathCol.title = L("关联文件与目录", "Related Files & Folders")
         pathCol.minWidth = 180
         pathCol.width = 260
-        pathCol.resizingMask = [.autoresizingMask, .userResizingMask]
+        pathCol.resizingMask = []
 
         let catCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("assocCat"))
         catCol.title = L("类型", "Category")
@@ -490,8 +490,8 @@ final class AppUninstallerView: NSView, NSTableViewDataSource, NSTableViewDelega
         assocTable.addTableColumn(pathCol)
         assocTable.addTableColumn(catCol)
         assocTable.addTableColumn(sizeCol)
-        assocTable.allowsColumnResizing = true
-        assocTable.columnAutoresizingStyle = .firstColumnOnlyAutoresizingStyle
+        assocTable.allowsColumnResizing = false
+        assocTable.columnAutoresizingStyle = .noColumnAutoresizing
         assocTable.style = .plain
         assocTable.rowHeight = max(28, AppSettings.shared.listRowHeight + 2)
         assocTable.backgroundColor = .clear
@@ -571,6 +571,22 @@ final class AppUninstallerView: NSView, NSTableViewDataSource, NSTableViewDelega
     override func layout() {
         super.layout()
         ensureBalancedSplitIfNeeded()
+        adjustMaintenanceColumns()
+    }
+
+    private func adjustMaintenanceColumns() {
+        MaintenanceTableColumnFit.apply(to: appsTable, viewport: leftScroll.contentSize.width,
+            primaryID: "appName", primaryMinimum: 70,
+            fixed: [.init(id:"appSize",preferred:105,minimum:85)])
+        MaintenanceTableColumnFit.apply(to: assocTable, viewport: rightScroll.contentSize.width,
+            primaryID: "assocPath", primaryMinimum: 70,
+            fixed: [.init(id:"assocCat",preferred:130,minimum:54),
+                    .init(id:"assocCheck",preferred:28,minimum:28),
+                    .init(id:"assocSize",preferred:96,minimum:80)])
+    }
+
+    func splitViewDidResizeSubviews(_ notification: Notification) {
+        adjustMaintenanceColumns()
     }
 
     private func ensureBalancedSplitIfNeeded() {

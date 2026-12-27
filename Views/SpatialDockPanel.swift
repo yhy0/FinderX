@@ -32,6 +32,12 @@ enum SpatialDockIconRaster {
 @MainActor
 private final class SpatialDockTile: NSButton {
     private let picture = CALayer()
+    private let nativeBadgeLayer = CALayer()
+    private var nativeBadge: String?
+    private var nativeBadgeSide: CGFloat = 0
+    #if DEBUG
+    private(set) var nativeBadgeRasterCount=0
+    #endif
     private(set) var currentPicture: CGImage?
     let indicator = NSView()
     var invoked: (() -> Void)?
@@ -41,6 +47,86 @@ private final class SpatialDockTile: NSButton {
     private var lastBaseSide: CGFloat = SpatialDockMagnification.iconSide
     private var lastTitle: String?
     private var indicatorState: SpatialDockIndicator = .none
+    private var attentionRequested=false
+    private static let attentionMotionKey="spatialDock.attention"
+    #if DEBUG
+    private(set) var attentionAnimationStarts=0
+    #endif
+    private var attentionAnimationActive:Bool { picture.animation(forKey:Self.attentionMotionKey) != nil }
+
+    func updateAttention(_ requested:Bool) {
+        let changed=attentionRequested != requested
+        attentionRequested=requested
+        if changed { refreshIndicator();refreshAccessibleLabel() }
+        if !requested || FinderMotion.shouldReduceMotion {
+            if attentionAnimationActive {picture.removeAnimation(forKey:Self.attentionMotionKey)}
+            return
+        }
+        guard !attentionAnimationActive else{return}
+        // Animate only artwork, independently of the tile's magnification,
+        // desktop morph, running indicator and hit target. Native CA drives
+        // the bounce without per-frame Swift work or a second animation timer.
+        let bounce=CAKeyframeAnimation(keyPath:"transform.translation.y")
+        bounce.values=[0,18,0,6,0,0]
+        bounce.keyTimes=[0,0.16,0.36,0.48,0.60,1]
+        bounce.timingFunctions=Array(repeating:CAMediaTimingFunction(name:.easeInEaseOut),count:5)
+        bounce.duration=1.45
+        bounce.repeatCount = .infinity
+        #if DEBUG
+        attentionAnimationStarts += 1
+        #endif
+        picture.add(bounce,forKey:Self.attentionMotionKey)
+    }
+    var attentionMotionRunning:Bool {attentionAnimationActive}
+    func updateBadge(_ value: String?) {
+        let next = value.flatMap(SpatialDockBadgePolicy.normalized)
+        guard nativeBadge != next else { return }
+        nativeBadge = next
+        nativeBadgeSide = 0
+        layoutNativeBadge()
+        refreshAccessibleLabel()
+    }
+
+    private func layoutNativeBadge() {
+        let side = picture.bounds.width
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        guard let nativeBadge else {
+            nativeBadgeLayer.isHidden = true
+            nativeBadgeLayer.contents = nil
+            nativeBadgeSide = 0
+            return
+        }
+        guard abs(nativeBadgeSide-side) > 0.01,
+              let art = SpatialDockBadgeArtwork.render(nativeBadge, side: side) else { return }
+        nativeBadgeSide = side
+        nativeBadgeLayer.frame = art.frame
+        nativeBadgeLayer.contents = art.image
+        nativeBadgeLayer.isHidden = false
+        #if DEBUG
+        nativeBadgeRasterCount += 1
+        #endif
+    }
+
+    #if DEBUG
+    var nativeBadgeForTesting: String? { nativeBadge }
+    var nativeBadgeFrameForTesting: CGRect? { nativeBadgeLayer.isHidden ? nil : nativeBadgeLayer.frame }
+    var nativeBadgeIsArtworkChildForTesting: Bool { nativeBadgeLayer.superlayer === picture }
+    #endif
+    var hitFrame:CGRect {
+        let base=visibleFrame
+        guard bounds.width > 0, bounds.height > 0 else { return base }
+        let lift = attentionRequested ? max(0,picture.presentation()?.transform.m42 ?? 0) : 0
+        let sx = base.width/bounds.width, sy = base.height/bounds.height
+        var hit = base.union(base.offsetBy(dx: 0, dy: lift*sy))
+        if !nativeBadgeLayer.isHidden {
+            let badge = nativeBadgeLayer.frame
+            hit = hit.union(CGRect(x: base.minX+badge.minX*sx,
+                                   y: base.maxY-badge.maxY*sy+lift*sy,
+                                   width: badge.width*sx, height: badge.height*sy))
+        }
+        return hit
+    }
 
     init(image: CGImage?, title: String) {
         let size = SpatialDockMagnification.iconSide
@@ -59,6 +145,13 @@ private final class SpatialDockTile: NSButton {
         picture.magnificationFilter = .linear
         picture.minificationFilter = .trilinear
         layer?.addSublayer(picture)
+        picture.masksToBounds = false
+        nativeBadgeLayer.isHidden = true
+        nativeBadgeLayer.contentsScale = 4
+        nativeBadgeLayer.contentsGravity = .resize
+        nativeBadgeLayer.magnificationFilter = .linear
+        nativeBadgeLayer.minificationFilter = .trilinear
+        picture.addSublayer(nativeBadgeLayer)
         // A real, separately positioned NSView, not a flipped AppKit backing
         // layer sublayer. The running dot stays BELOW the icon and never scales.
         indicator.wantsLayer = true
@@ -95,19 +188,25 @@ private final class SpatialDockTile: NSButton {
         case .minimized: status = L("窗口已最小化", "Window minimized")
         case .elsewhere: status = L("其他桌面运行中", "Running on another desktop")
         case .global: status = L("运行中（全局）", "Running (global)")
+        case .background: status = SpatialDockHoverStatus.background.subtitle
         }
-        setAccessibilityLabel(status.isEmpty ? lastTitle : "\(lastTitle) · \(status)")
+        var parts = [lastTitle]
+        if !status.isEmpty { parts.append(status) }
+        if attentionRequested { parts.append(L("需要注意","Needs attention")) }
+        if let nativeBadge { parts.append(L("角标：\(nativeBadge)", "Badge: \(nativeBadge)")) }
+        setAccessibilityLabel(parts.joined(separator: " · "))
     }
     private func refreshIndicator() {
-        indicator.isHidden = indicatorState == .none
+        indicator.isHidden = indicatorState == .none && !attentionRequested
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            let ink=NSColor.labelColor.withAlphaComponent(0.96).cgColor
+            let opacity:CGFloat = indicatorState == .background && !attentionRequested ? 0.58 : 0.96
+            let ink=(attentionRequested ? NSColor.systemOrange : NSColor.labelColor).withAlphaComponent(opacity).cgColor
             let keyline=(isDarkAppearance ? NSColor.black : NSColor.white).cgColor
             guard let layer=indicator.layer else{return}
             // Keep the exact 4pt geometry and animation, but distinguish
             // minimized (square), elsewhere (hollow), and local (filled).
             layer.cornerRadius=indicatorState == .minimized ? 0.6 : 2
-            layer.backgroundColor=indicatorState == .elsewhere ? NSColor.clear.cgColor : ink
+            layer.backgroundColor=indicatorState == .elsewhere && !attentionRequested ? NSColor.clear.cgColor : ink
             layer.borderColor=indicatorState == .elsewhere ? ink : keyline
             layer.borderWidth=indicatorState == .elsewhere ? 0.9 : 0.45
         }
@@ -147,6 +246,7 @@ private final class SpatialDockTile: NSButton {
             dotLayer.transform = CATransform3DIdentity
             frame = NSRect(x: baseCenter.x-side/2, y: baseCenter.y-side/2, width: side, height: side)
             picture.frame = bounds
+            layoutNativeBadge()
             let dotY = max(SpatialDockMagnification.dotBottom, baseCenter.y-side/2-6)
             indicator.frame = NSRect(x: baseCenter.x-2, y: dotY, width: 4, height: 4)
         }
@@ -208,6 +308,7 @@ private final class SpatialDockTile: NSButton {
         guard let layer, let dot = indicator.layer else { return }
         invoked = nil
         setAccessibilityElement(false)
+        updateAttention(false)
         SpatialDockScopeMotion.fadeOut(layer, dot: dot)
     }
 
@@ -241,6 +342,8 @@ private final class SpatialDockTile: NSButton {
         CATransaction.setDisableActions(true)
         layer?.removeAllAnimations(); indicator.layer?.removeAllAnimations()
         picture.removeAllAnimations(); picture.contents = nil; currentPicture = nil
+        nativeBadgeLayer.removeAllAnimations(); nativeBadgeLayer.contents = nil
+        nativeBadgeLayer.removeFromSuperlayer()
         picture.removeFromSuperlayer()
         CATransaction.commit()
         indicator.removeFromSuperview(); removeFromSuperview()
@@ -330,10 +433,11 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
     private var hoverName:SpatialDockHoverName?
     private var hoverNameWork:DispatchWorkItem?
     private var hoveredNameID:SpatialDockRailID?
+    var hoverStatusResolver:((SpatialDockRailItem)->SpatialDockHoverStatus?)?
     var magnificationChanged: (() -> Void)?
     var selectItem: ((SpatialDockRailItem, NSPoint, Bool) -> Void)?
     var pinDrop: ((SpatialDockPin, SpatialDockRailID?) -> Void)?
-    var mediaCommand: ((SpatialMediaSource, SpatialMediaCommand) -> Void)?
+    var mediaCommand: ((SpatialMediaTrack, SpatialMediaCommand) -> Void)?
     var activityOpen:((SpatialDockActivityKind)->Void)?
     var activityMenu:((SpatialDockActivityKind?,NSPoint)->Void)?
     var activityMove:((SpatialDockActivityKind,SpatialDockActivityKind?)->Void)?
@@ -406,7 +510,7 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
             if state.kind == .music {
                 if mediaPill == nil {
                     let view=SpatialDockMediaPill(frame:.zero)
-                    view.onCommand={[weak self] source,command in self?.mediaCommand?(source,command)}
+                    view.onCommand={[weak self] track,command in self?.mediaCommand?(track,command)}
                     view.onOpen={[weak self] in self?.performActivityOpen(.music) ?? false}
                     iconHost.addSubview(view);mediaPill=view
                 }
@@ -461,7 +565,14 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
         activities[index] = .playing(track)
         mediaPill.apply(track, expanded: expandedActivity == .music, pinned: showsPinnedTrack)
     }
-    var desiredHeight: CGFloat { magnifying || expandedForRetreat ? SpatialDockMagnification.expandedHeight : SpatialDockMagnification.baseHeight }
+    var desiredHeight: CGFloat {
+        let expanded=magnifying || expandedForRetreat
+        let base=expanded ? SpatialDockMagnification.expandedHeight : SpatialDockMagnification.baseHeight
+        let bouncing=shown.contains(where:{$0.requestsAttention}) && !FinderMotion.shouldReduceMotion
+        // Preserve the ordinary glass and its reserved work area; only grow
+        // the transparent backing store above it to avoid clipping artwork.
+        return base+(bouncing ? (expanded ? 36:24):0)
+    }
     func desiredWidth(availableWidth: CGFloat) -> CGFloat {
         // The activity expansion fits inside the same slack as a magnified
         // icon. Crossing between the two should not resize the window twice.
@@ -590,9 +701,29 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
             if item.id == .trash || item.pin?.kind == .folder { tiles[item.id]?.updatePicture(icon(item)) }
             tiles[item.id]?.updateLabel(label)
             tiles[item.id]?.updateIndicator(item.indicator)
+            tiles[item.id]?.updateAttention(item.requestsAttention)
+            tiles[item.id]?.updateBadge(item.notificationBadge)
         }
         return max(1,desiredWidth(availableWidth:availableWidth))
     }
+
+    /// Native badge labels are updated in place on all extant tiles. A
+    /// polling notification change must never recalculate rail geometry.
+    func updateNativeBadges(_ snapshot: SpatialDockNativeTileSnapshot,
+                           applications: [SpatialDockAppDescriptor]) {
+        items = SpatialDockBadgePolicy.project(items, applications: applications, snapshot: snapshot)
+        shown = SpatialDockBadgePolicy.project(shown, applications: applications, snapshot: snapshot)
+        for item in shown { tiles[item.id]?.updateBadge(item.notificationBadge) }
+    }
+
+    #if DEBUG
+    func nativeBadgeTileForTesting(_ id: SpatialDockRailID) ->
+        (identity: ObjectIdentifier, label: String?, frame: CGRect?, artworkChild: Bool, rasterCount: Int, accessibilityLabel: String?)? {
+        guard let tile = tiles[id] else { return nil }
+        return (ObjectIdentifier(tile), tile.nativeBadgeForTesting, tile.nativeBadgeFrameForTesting,
+                tile.nativeBadgeIsArtworkChildForTesting, tile.nativeBadgeRasterCount, tile.accessibilityLabel())
+    }
+    #endif
 
     /// Artwork-only state change: preserve the actual button, its transform,
     /// hit area, hover state, accessibility focus and neighboring glass.
@@ -601,6 +732,10 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
     }
 
     #if DEBUG
+    func attentionTileForTesting(_ id:SpatialDockRailID)->(ObjectIdentifier,Bool,String?,Int)? {
+        guard let tile=tiles[id] else{return nil}
+        return (ObjectIdentifier(tile),tile.attentionMotionRunning,tile.accessibilityLabel(),tile.attentionAnimationStarts)
+    }
     var trashTileIdentityForTesting: ObjectIdentifier? { tiles[.trash].map(ObjectIdentifier.init) }
     var trashPictureForTesting: CGImage? { tiles[.trash]?.currentPicture }
     func indicatorStyleForTesting(_ id:SpatialDockRailID)->(radius:CGFloat,fillAlpha:CGFloat,borderWidth:CGFloat,label:String?)? {
@@ -967,7 +1102,6 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
            },fallbackName:{[weak self] in self?.updateHoverName(for:id)}) {
             hideHoverName();return
         }
-        let title=entry.displayTitle
         if hoveredNameID != id {
             hoverNameWork?.cancel();hoverNameWork=nil
             hoverName?.hide()
@@ -979,15 +1113,32 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
         guard hoverNameWork==nil else{return}
         let delay:TimeInterval=hoverName?.isVisible==true ? 0.10 : 0.14
         let work=DispatchWorkItem { [weak self] in
-            guard let self,self.hoveredNameID==id,let tile=self.tiles[id],
-                  let window=self.window,let screen=window.screen,window.isVisible,!window.ignoresMouseEvents else{return}
+            guard let self,self.hoveredNameID==id else{return}
             self.hoverNameWork=nil
-            if self.hoverName==nil {self.hoverName=SpatialDockHoverName()}
-            let anchor=window.convertToScreen(self.convert(self.viewportRect(tile.visibleFrame),to:nil))
-            self.hoverName?.present(title:title,anchor:anchor,screen:screen)
+            self.presentCurrentHoverName(for:id)
         }
         hoverNameWork=work
         DispatchQueue.main.asyncAfter(deadline:.now()+delay,execute:work)
+    }
+
+    private func presentCurrentHoverName(for id:SpatialDockRailID) {
+        guard hoveredNameID==id,!edgeScrollInFlight,down==nil,
+              let current=shown.first(where:{$0.id==id}),let tile=tiles[id],
+              let window,let screen=window.screen,window.isVisible,!window.ignoresMouseEvents else {
+            hideHoverName();return
+        }
+        if hoverName==nil {hoverName=SpatialDockHoverName()}
+        let anchor=window.convertToScreen(convert(viewportRect(tile.visibleFrame),to:nil))
+        let status=hoverStatusResolver?(current) ?? (current.nativeBackgroundRunning ? .background : nil)
+        hoverName?.present(title:current.displayTitle,subtitle:status?.subtitle,
+                           anchor:anchor,screen:screen,appearance:window.effectiveAppearance)
+    }
+
+    /// Called only when authoritative rail/native runtime state changes.
+    /// Updating a visible bubble must not reset its hover dwell or recreate it.
+    func refreshVisibleHoverStatus() {
+        guard hoverName?.isVisible == true, let id=hoveredNameID else{return}
+        presentCurrentHoverName(for:id)
     }
 
     func hideHoverName() {
@@ -995,6 +1146,11 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
         hoverName?.hide()
     }
     var visibleHoverTitle:String? {hoverName?.title}
+    var visibleHoverSubtitle:String? {hoverName?.subtitle}
+    #if DEBUG
+    var visibleHoverWindowNumberForTesting:Int? {hoverName?.isVisible == true ? hoverName?.windowNumberForTesting:nil}
+    var visibleHoverLabelFramesForTesting:(CGRect,CGRect?)? {hoverName?.isVisible == true ? hoverName?.labelFramesForTesting:nil}
+    #endif
     var visibleHoverFrame:NSRect? {hoverName?.isVisible==true ? hoverName?.frame:nil}
 
     private func retract(immediate:Bool=false) {
@@ -1162,7 +1318,7 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
         let origin=presentedEdgeTranslation
         for item in shown {
             guard let tile=tiles[item.id] else {continue}
-            let rect=tile.visibleFrame.offsetBy(dx:-origin,dy:0)
+            let rect=tile.hitFrame.offsetBy(dx:-origin,dy:0)
             guard rect.insetBy(dx: -3, dy: -3).contains(point) else { continue }
             let delta = abs(rect.midX - point.x)
             if delta < distance { distance = delta; best = item.id }
@@ -1659,10 +1815,13 @@ final class SpatialDockPanel {
         // visibleFrame synchronously consults WindowServer. Take one measurement
         // for this render, so activity selection and placement see the same Space.
         let visible = availableFrame ?? ((nativeDockSuppressed || isFullscreenReveal) ? screen.frame : screen.visibleFrame)
-        guard (!items.isEmpty || media != nil || activities?.isEmpty==false), visible.width > 160 else { bar.stopEdgeScroll(); panel.orderOut(nil); return }
+        guard (!items.isEmpty || media != nil || activities?.isEmpty==false), visible.width > 160 else {
+            bar.stopEdgeScroll();bar.hideHoverName();panel.orderOut(nil);return
+        }
         let sameAvailableFrame = lastRenderAvailableFrame == visible
         lastRenderAvailableFrame = visible
         if sameAvailableFrame, panel.isVisible, !animatedMembership, desktopMovement == nil,
+           abs(bar.bounds.height-bar.desiredHeight)<0.5,
            bar.updateActivityContentIfUnchanged(items, media: media, availableWidth: visible.width - Self.shadowPadding * 2,
                                                 requestedActivities: activities, musicPinned: musicPinned) {
             self.screen = screen

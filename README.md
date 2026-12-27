@@ -1,8 +1,42 @@
 # Finder X
 
-> 当前版本：**v0.7.0** · [GPL-3.0 开源](LICENSE) · macOS 13+ · [微信 / 支付宝赞赏](#支持-finder-x)  / [![`☕ Support on Ko-fi`](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/yhy00)
+> 当前版本：**v0.7.1** · [GPL-3.0 开源](LICENSE) · macOS 13+ · [微信 / 支付宝赞赏](#支持-finder-x)  / [![`☕ Support on Ko-fi`](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/yhy00)
 >
 > 纯原生 macOS 多分区文件管理器、系统状态与空间清理、AI Agent 管理、剪贴板历史及桌面小组件工具（Swift + AppKit + QuickLookUI + SQLite3 + libarchive + IOKit），支持液态玻璃 / 毛玻璃材质与深浅色主题切换。
+
+## 安装与使用
+
+**下载安装包（推荐）**
+
+前往 [GitHub Releases](https://github.com/yhy0/FinderX/releases/latest) 下载最新版 DMG 或 ZIP（Apple Silicon / Intel，macOS 13+），将 `Finder X.app` 放入「应用程序」。
+
+**Homebrew 安装**
+
+```bash
+brew tap yhy0/finderx https://github.com/yhy0/FinderX
+brew install --cask yhy0/finderx/finder-x
+```
+
+更新（先正常退出 Finder X）：
+
+```bash
+brew update
+brew upgrade --cask yhy0/finderx/finder-x
+```
+
+卸载：
+
+```bash
+brew uninstall --cask yhy0/finderx/finder-x
+```
+
+首次启动如被 macOS 拦截，可前往「系统设置 → 隐私与安全性」选择「仍要打开」。如果仍无法启动，确认安装包来自官方 Release 后可执行 `xattr -dr com.apple.quarantine "/Applications/Finder X.app"`。
+
+**快速上手**
+
+- 打开 Finder X 即可使用多分区文件管理、空间分析、剪贴板抽屉（`⌘⇧V`）与增强聚焦（`⌥ Space`）。
+- 访达右键、Dock、窗口管理及键鼠热力图等增强功能，可按需在设置中授予系统权限。
+- 按 `⌥⇧S` 或拖动文件至屏幕边缘可呼出暂存架；悬停顶部灵动岛展开音乐、传输与会议微控。
 
 ![Finder X 多分区工作区预览](Resources/Preview.png)
 
@@ -94,7 +128,7 @@
 - **访达定位兼容性**：默认保留 macOS 原生「在访达中显示」。在「设置 → 访达集成」可开启自动兼容定位：根据应用签名保守识别非沙盒普通应用，仅为无既有定位偏好的应用写入独立关联；沙盒、未知、系统应用保留原生全局处理器。不轮询、不注入、不改权限；部分应用在启用或关闭后需重新启动。关闭时只撤销 Finder X 自己的关联，卸载前请先关闭，不影响默认打开文件夹关联。详见 [兼容性实测](docs/FINDER_REVEAL_COMPATIBILITY.md)。
 - **更多原生细节**：`⌘K` 连接服务器（SMB / AFP / NFS / FTP / WebDAV）、`⌘⇧H` 全局隐藏文件、安全输入锁警告、文件撤销历史、文件 / 文件夹对比与媒体轻处理右键直达、默认终端 / 编辑器快捷启动、`服务 → 在 Finder X 中打开`。
 
-## 编译与运行
+## 从源码编译与运行
 
 ```bash
 chmod +x build_app.sh

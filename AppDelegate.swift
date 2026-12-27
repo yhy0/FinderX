@@ -52,6 +52,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        DynamicIslandHUD.shared.recoverOrphanedNativeActivities()
         let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "unknown"
         let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "unknown"
         DebugLog.info("Lifecycle", "Finder X launched (v\(ver) build=\(build), macOS \(ProcessInfo.processInfo.operatingSystemVersionString))")
@@ -290,6 +291,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         if note.affectsSettings(.clipboardEnabled, .clipboardHotKey) { syncClipboardRuntime() }
         if note.affectsSettingsDomain(.spotlight) { syncSpotlightAndWindowRuntime() }
         if note.affectsSettings(.developerIndexGuardEnabled, .developerIndexGuardRoots) { DeveloperIndexGuardService.shared.syncRunningState() }
+        if note.affectsSettings(.dynamicIslandHUDEnabled), !AppSettings.shared.dynamicIslandHUDEnabled {
+            DynamicIslandHUD.shared.dismissImmediately()
+        }
         if note.affectsSettings(.developerIndexGuardNotificationsEnabled, .dynamicIslandHUDEnabled) {
             DeveloperIndexGuardService.shared.refreshDiscoveryReminder()
         }
@@ -540,6 +544,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             if let host = mainWindowController?.tabHostVC, !host.prepareForWindowClose() {
                 return .terminateCancel
             }
+            if DynamicIslandHUD.shared.nativeCleanupPending {
+                Task { @MainActor in
+                    await DynamicIslandHUD.shared.finishNativeForTermination()
+                    sender.reply(toApplicationShouldTerminate: true)
+                }
+                return .terminateLater
+            }
             return .terminateNow
         }
         NSApp.activate(ignoringOtherApps: true)
@@ -769,6 +780,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         let fileURLs = paths.map { URL(fileURLWithPath: $0).standardizedFileURL }
 
         switch action {
+        case "island-progress":
+            guard let token = queryItems.first(where: { $0.name == "token" })?.value,
+                  UUID(uuidString: token) != nil else { return }
+            let cancel = queryItems.first(where: { $0.name == "action" })?.value == "cancel"
+            DynamicIslandHUD.shared.handleNativeAction(token: token, cancel: cancel)
         case "open":
             if !fileURLs.isEmpty {
                 openExternalURLs(fileURLs, as: .open)

@@ -50,6 +50,17 @@ final class SpatialDockController {
     private var dragStart: NSPoint?
     private var refreshTimer: Timer?
     private var spaceIdentityTimer: Timer?
+    private lazy var attentionReader = SpatialDockAttentionReader()
+    private let nativeTileReader = SpatialDockNativeTileReader()
+    private var nativeTileSnapshot = SpatialDockNativeTileSnapshot.empty
+    private var nativeTileProbeInFlight = false
+    private var nativeTileLastProbe: TimeInterval = -.infinity
+    private var nativeTileRetention = SpatialDockNativeTileRetentionState()
+    private var nativeTileGeneration: UInt64 = 0
+    private var attentionRequests:[pid_t:SpatialDockProcessIdentity]=[:]
+    private var attentionProbeInFlight=false
+    private var attentionLastProbe:TimeInterval = -.infinity
+    private var attentionRuntimeGeneration:UInt64=0
     private var spaceIdentityProbeInFlight = false
     private var spaceSerialFallbackInFlight = false
     private var observedTransitionDestination: [CGDirectDisplayID: UInt64]?
@@ -113,6 +124,8 @@ final class SpatialDockController {
     func fixtureCommitPreview(_ snapshot:SpatialDockSnapshot?) { commit(snapshot);cancelPendingRefresh() }
     func fixtureExpirePreview() { probeSpaceIdentity();cancelPendingRefresh() }
     func fixturePreviewBar(display:CGDirectDisplayID)->SpatialDockBarView? { panels[display]?.bar }
+    func fixtureSetAttentionIdentities(_ identities:[pid_t:SpatialDockProcessIdentity]) {appIdentities=identities}
+    func fixtureAcceptAttention(_ result:[pid_t:SpatialDockProcessIdentity]) {applyAttentionResult(result)}
     func fixturePreviewState(display:CGDirectDisplayID,pid:pid_t)->(confirmed:UInt64?,presented:UInt64?,visible:Bool,interactive:Bool,ids:[SpatialDockRailID],tile:ObjectIdentifier?) {
         let panel=panels[display]
         return (lastSnapshot?.activeSpaceIDs[display],presentedPreview?.activeSpaceIDs[display],
@@ -378,7 +391,11 @@ final class SpatialDockController {
             timer.tolerance = 0.35
             refreshTimer = timer
             let identityTimer = Timer(timeInterval: SpatialDockSpaceTransition.identityWatchInterval, repeats: true) { [weak self] _ in
-                MainActor.assumeIsolated { self?.probeSpaceIdentity() }
+                MainActor.assumeIsolated {
+                    self?.probeSpaceIdentity()
+                    self?.probeAttention()
+                    self?.probeNativeTiles()
+                }
             }
             identityTimer.tolerance = 0.03
             RunLoop.main.add(identityTimer, forMode: .common)
@@ -522,6 +539,13 @@ final class SpatialDockController {
     }
 
     private func suspendRuntime() {
+        nativeTileGeneration &+= 1
+        nativeTileSnapshot = .empty
+        nativeTileLastProbe = -.infinity
+        nativeTileRetention.reset()
+        attentionRuntimeGeneration &+= 1
+        attentionRequests.removeAll()
+        attentionLastProbe = -.infinity
         stopEdgeReveal(restoreOrdinary: false)
         SpatialDockWorkArea.shared.clear()
         guard refreshTimer != nil || spaceIdentityTimer != nil || globalMouseUp != nil || localMouseUp != nil ||
@@ -946,6 +970,69 @@ final class SpatialDockController {
         SpatialNativeDockVisibility.shared.setDesired(false)
     }
 
+    private func probeNativeTiles() {
+        // Reuse the existing session watchdog. Bounded AX IPC is on its own
+        // utility queue, never the Space/window probe or main render path.
+        let now = ProcessInfo.processInfo.systemUptime
+        guard refreshTimer != nil, shouldRun, !nativeTileProbeInFlight,
+              now-nativeTileLastProbe >= 0.75 else { return }
+        nativeTileProbeInFlight = true
+        nativeTileLastProbe = now
+        let generation = nativeTileGeneration
+        nativeTileReader.sample { [weak self] result in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.nativeTileProbeInFlight = false
+                guard self.nativeTileGeneration == generation, self.shouldRun else { return }
+                self.applyNativeTileSample(result)
+            }
+        }
+    }
+
+    private func applyNativeTileSample(_ result: SpatialDockNativeTileSample) {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard let next = nativeTileRetention.resolve(result, now: now) else { return }
+        let previous = nativeTileSnapshot
+        guard previous != next else { return }
+        nativeTileSnapshot = next
+        if !nativeTileSnapshotDidChange(previous: previous) {
+            // Artwork-only update: no AppKit rail layout, Space probe,
+            // icon regeneration, pointer/hover cancellation or magnification.
+            for panel in panels.values {
+                panel.bar.updateNativeBadges(next, applications: applications)
+            }
+        }
+    }
+
+    private func probeAttention() {
+        // Reuse the existing active-session Space watchdog cadence. No new
+        // timer and no runningApplications enumeration; sampled LS calls stay
+        // off-main and updates only render when a real flag changes.
+        let now=ProcessInfo.processInfo.systemUptime
+        guard refreshTimer != nil,shouldRun,!attentionProbeInFlight,
+              now-attentionLastProbe >= 0.24,!appIdentities.isEmpty,
+              let reader=attentionReader else{return}
+        attentionProbeInFlight=true
+        attentionLastProbe=now
+        let generation=attentionRuntimeGeneration
+        reader.sample(appIdentities) { [weak self] result in
+            Task { @MainActor [weak self] in
+                guard let self else{return}
+                self.attentionProbeInFlight=false
+                guard self.attentionRuntimeGeneration==generation,self.shouldRun else{return}
+                self.applyAttentionResult(result)
+            }
+        }
+    }
+
+    private func applyAttentionResult(_ result:[pid_t:SpatialDockProcessIdentity]) {
+        let valid=result.filter { appIdentities[$0.key]==$0.value && processIsCurrent($0.key) }
+        guard valid != attentionRequests else{return}
+        attentionRequests=valid
+        guard spaceTransition==nil,!menuOpen,let snapshot=lastSnapshot else{return}
+        autoreleasepool {render(snapshot,animatedMembership:false)}
+    }
+
     private func render(_ snapshot: SpatialDockSnapshot, animatedMembership: Bool, presentationOnly:Bool=false) {
         guard presentationOnly == snapshot.provisionalSpacePreview else{return}
         let previous = presentedPreview ?? lastSnapshot
@@ -990,14 +1077,20 @@ final class SpatialDockController {
             // Native fullscreen has no ordinary destination Space. Its reveal
             // is one unified app launcher; ordinary rails remain precisely
             // scoped, with independent verified fullscreen targets.
-            let rail = nativeFullscreen
+            let baseRail = nativeFullscreen
                 ? SpatialDockRailPolicy.composeFullscreenReveal(pins: pins ?? [], applications: applications, identities: appIdentities, hideNativeFinder: true)
                 : SpatialDockRailPolicy.compose(pins: pins ?? [], groups: result.groups[id] ?? [], applications: applications,
                                                 fullscreenGroups: snapshot.fullscreenGroups, hideNativeFinder: true)
+            let backgroundRail = SpatialDockNativeBackgroundPolicy.project(baseRail,
+                applications:applications,nativeSnapshot:nativeTileSnapshot)
+            let attention=attentionRequests.filter{appIdentities[$0.key]==$0.value}
+            let attentionRail = id == activeID ? SpatialDockAttentionPolicy.project(backgroundRail,apps:applications,requested:attention) : backgroundRail
+            let rail = SpatialDockBadgePolicy.project(attentionRail, applications: applications, snapshot: nativeTileSnapshot)
             let item: SpatialDockPanel
             if let existing = panels[id] { item = existing }
             else {
                 item = SpatialDockPanel(displayID: id)
+                item.bar.hoverStatusResolver = { [weak self] entry in self?.hoverStatus(for:entry,display:id) }
                 item.bar.selectItem = { [weak self,weak item] entry,anchor,menu in
                     if let item { self?.selectRail(entry,in:item,anchor:anchor,forceMenu:menu) }
                 }
@@ -1018,15 +1111,21 @@ final class SpatialDockController {
                     guard let self,let item,self.shouldRun,self.spaceTransition==nil,self.panels[item.displayID]===item else{return false}
                     return self.transferShelf.acceptFiles(urls)
                 }
-                item.bar.mediaCommand = { [weak self,weak item] source,command in
+                item.bar.mediaCommand = { [weak self,weak item] rendered,command in
                     guard let self,let item,self.shouldRun,self.spaceTransition == nil,
-                          self.panels[item.displayID] === item,self.mediaTrack?.source == source else { return }
-                    SpatialDockMediaService.shared.perform(command,source:source) { success in
+                          self.panels[item.displayID] === item, let live = self.mediaTrack,
+                          rendered.matchesTransportTrack(live), rendered.canPerform(command) else { return }
+                    let source = rendered.source
+                    let expectedBundleID = rendered.resolvedBundleID
+                    SpatialDockMediaService.shared.perform(command, source: source, expectedBundleID: expectedBundleID) { success in
                         if !success {
                             NSSound.beep()
-                            let help = source == .qqMusic
-                                ? L("请检查 QQ 音乐和辅助功能权限", "Check QQ Music and Accessibility access")
-                                : L("请检查播放器和自动化权限", "Check the player and Automation access")
+                            let help: String
+                            switch source {
+                            case .qqMusic: help = L("请检查 QQ 音乐和辅助功能权限", "Check QQ Music and Accessibility access")
+                            case .system: help = L("当前播放器暂不支持此控制指令", "This player does not support that command")
+                            default: help = L("请检查播放器和自动化权限", "Check the player and Automation access")
+                            }
                             DynamicIslandHUD.shared.tryShowPassiveStatus(symbol:"exclamationmark.circle",
                                 title:L("无法控制播放器","Player control unavailable"),
                                 detail:help,accentColor:.systemOrange)
@@ -1049,6 +1148,7 @@ final class SpatialDockController {
                 self?.icon(for:entry)
             }, animatedMembership: animatedMembership && !nativeFullscreen,
                 desktopMovement: nativeFullscreen ? nil : snapshot.movement(on: id, from: previous), present: present)
+            item.bar.refreshVisibleHoverStatus()
             if !nativeFullscreen {
                 ordinaryDockFrames[id] = item.restingDockContentFrame
             }
@@ -1082,7 +1182,9 @@ final class SpatialDockController {
             let visible=Set(result.groups.values.flatMap { $0.map(\.pid) })
             icons=icons.filter { visible.contains($0.key) }
         }
-        let pinnedKeys = Set((pins ?? []).map(\.path))
+        let backgroundKeys = Set(SpatialDockNativeBackgroundPolicy.candidates(applications:applications,
+            nativeSnapshot:nativeTileSnapshot).map(\.path))
+        let pinnedKeys = Set((pins ?? []).map(\.path)).union(backgroundKeys)
         pinIcons = pinIcons.filter { pinnedKeys.contains($0.key) }
     }
 
@@ -1104,7 +1206,13 @@ final class SpatialDockController {
             return value
         }
         if entry.id == .trash { return trashArtwork() }
-        guard let pid = entry.group?.pid ?? entry.unifiedPIDs.first else { return nil }
+        if entry.nativeBackgroundRunning, let candidate=entry.pinCandidate {
+            if let cached=pinIcons[candidate.path] {return cached}
+            let value = autoreleasepool { SpatialDockIconRaster.image(NSWorkspace.shared.icon(forFile:candidate.path)) }
+            pinIcons[candidate.path]=value
+            return value
+        }
+        guard let pid = entry.group?.pid ?? entry.unifiedPIDs.first ?? entry.attentionOnlyPID else { return nil }
         if let cached = icons[pid] { return cached }
         let value: CGImage? = autoreleasepool { NSRunningApplication(processIdentifier:pid)?.icon.flatMap(SpatialDockIconRaster.image) }
         icons[pid] = value; return value
@@ -1366,7 +1474,7 @@ final class SpatialDockController {
             // An unrelated running player must not steal a stale track click.
             let displayed=panel.bar.displayedMediaSource
             let recent=mediaTrack?.source ?? mediaIdleSource ?? lastMediaSource
-            let running=SpatialMediaSource.allCases.filter{NSRunningApplication.runningApplications(withBundleIdentifier:$0.bundleID).contains{!$0.isTerminated}}
+            let running=SpatialMediaSource.knownApps.filter{NSRunningApplication.runningApplications(withBundleIdentifier:$0.bundleID).contains{!$0.isTerminated}}
             let source = SpatialMediaSource.openTarget(displayed: displayed, recent: recent, running: running,
                                                        frontmostBundleID: NSWorkspace.shared.frontmostApplication?.bundleIdentifier)
             openPlayer(source, in:panel)
@@ -1375,9 +1483,15 @@ final class SpatialDockController {
 
     private func openPlayer(_ source:SpatialMediaSource, in panel:SpatialDockPanel) {
         guard shouldRun,spaceTransition==nil,panels[panel.displayID]===panel else{return}
-        let running=NSRunningApplication.runningApplications(withBundleIdentifier:source.bundleID).filter{!$0.isTerminated}
-        let url=running.count==1 ? running.first?.bundleURL ?? NSWorkspace.shared.urlForApplication(withBundleIdentifier:source.bundleID) : NSWorkspace.shared.urlForApplication(withBundleIdentifier:source.bundleID)
-        guard let url,let pin=SpatialDockPin.make(url:url,kind:.application,title:source.title,bundleID:source.bundleID) else {
+        let resolvedBundleID = source == .system ? (mediaTrack?.appBundleID ?? "") : source.bundleID
+        guard !resolvedBundleID.isEmpty else {
+            DebugLog.info("SpatialDock", "mediaOpenUnavailable source=\(source.rawValue) reason=missingBundleID")
+            return
+        }
+        let resolvedTitle = source == .system ? (mediaTrack?.displaySourceName ?? source.title) : source.title
+        let running=NSRunningApplication.runningApplications(withBundleIdentifier:resolvedBundleID).filter{!$0.isTerminated}
+        let url=running.count==1 ? running.first?.bundleURL ?? NSWorkspace.shared.urlForApplication(withBundleIdentifier:resolvedBundleID) : NSWorkspace.shared.urlForApplication(withBundleIdentifier:resolvedBundleID)
+        guard let url,let pin=SpatialDockPin.make(url:url,kind:.application,title:resolvedTitle,bundleID:resolvedBundleID) else {
             DebugLog.info("SpatialDock", "mediaOpenUnavailable source=\(source.rawValue) reason=missingBundle")
             return
         }
@@ -1437,7 +1551,7 @@ final class SpatialDockController {
             }
             rows.append(RailMenuEntry(title:L("音乐显示样式","Music Display Style"),children:styles))
             if let qq=qqPlaybackMenu(){rows.append(qq)}
-            let players=SpatialMediaSource.allCases.filter{NSWorkspace.shared.urlForApplication(withBundleIdentifier:$0.bundleID) != nil}.map{source in
+            let players=SpatialMediaSource.knownApps.filter{NSWorkspace.shared.urlForApplication(withBundleIdentifier:$0.bundleID) != nil}.map{source in
                 RailMenuEntry(title:source.title){[weak self,weak panel] in if let panel {self?.openPlayer(source,in:panel)}}
             }
             if !players.isEmpty {rows.append(RailMenuEntry(title:L("打开播放器","Open Player"),children:players))}
@@ -1475,6 +1589,9 @@ final class SpatialDockController {
             return pid
         }
         if let pid=item.group?.pid {return processIsCurrent(pid) ? pid:nil}
+        if let pid=item.attentionOnlyPID,let identity=item.attentionIdentity {
+            return appIdentities[pid] == identity && processIsCurrent(pid) ? pid:nil
+        }
         guard let pin=item.pin, pin.kind == .application else{return nil}
         let exact=applications.filter{$0.path==pin.path}
         let matches=exact.isEmpty ? applications.filter{pin.bundleID != nil && $0.bundleID==pin.bundleID} : exact
@@ -1691,8 +1808,96 @@ final class SpatialDockController {
         menuOpen=false; activeMenu=nil; requestRefresh()
     }
 
+    private func openAttentionHere(_ entry:SpatialDockRailItem,in panel:SpatialDockPanel) {
+        guard shouldRun,spaceTransition==nil,panels[panel.displayID]===panel,
+              let pid=entry.attentionOnlyPID,let identity=entry.attentionIdentity,
+              attentionRequests[pid]==identity,appIdentities[pid]==identity,processIsCurrent(pid) else{return}
+        let token=index.beginInteraction(),current=lifecycle
+        index.openRunningPinnedAppHere(pid:pid,display:panel.displayID,displays:displaySnapshot(),
+            expectedIdentity:identity,token:token,expectedSpace:lastSnapshot?.activeSpaceIDs[panel.displayID],
+            moveMode:AppSettings.shared.spatialDockAppMoveMode.effectiveOnCurrentSystem,
+            openOwnWindow:{false}) { [weak self,weak panel] result in
+                guard let self,let panel,self.lifecycle==current,self.shouldRun,self.spaceTransition==nil,
+                      self.panels[panel.displayID]===panel,self.index.isInteractionCurrent(token),
+                      self.appIdentities[pid]==identity,self.processIsCurrent(pid) else{return}
+                // Explicit user click only. Use the same confirmed fallback
+                // policy as pinned-app routing; receiving attention never opens.
+                if SpatialDockNativeFallbackPolicy.shouldOpen(for:result,current:true) {
+                    self.nativeOpenApplication(entry,preferredPID:pid,reason:"attentionHere.\(result)")
+                }
+                self.requestRefresh()
+            }
+    }
+
+    /// A native-only app is a presentation launcher, not a process/window
+    /// identity. Refresh real regular-app inventory at the explicit click;
+    /// never send a move/activation request to a guessed background helper.
+    private func openNativeBackground(_ entry:SpatialDockRailItem,in panel:SpatialDockPanel) {
+        guard shouldRun,spaceTransition == nil,panels[panel.displayID] === panel else{return}
+        let regular = NSWorkspace.shared.runningApplications.filter { !$0.isTerminated && $0.activationPolicy == .regular }.map {
+            SpatialDockAppDescriptor(pid:$0.processIdentifier,path:$0.bundleURL?.standardizedFileURL.path,
+                title:$0.localizedName ?? "",bundleID:$0.bundleIdentifier)
+        }
+        guard SpatialDockNativeBackgroundPolicy.permitsOpen(entry,applications:regular,nativeSnapshot:nativeTileSnapshot) else {
+            requestRefresh();return
+        }
+        _ = index.beginInteraction()
+        nativeOpenApplication(entry)
+    }
+
+    private func hoverStatus(for entry:SpatialDockRailItem,display:CGDirectDisplayID) -> SpatialDockHoverStatus? {
+        SpatialDockHoverStatusPolicy.resolve(entry:entry,applications:applications,snapshot:lastSnapshot,
+            display:display,foregroundPID:NSWorkspace.shared.frontmostApplication?.processIdentifier)
+    }
+
+    private func refreshHoverStatuses() {
+        for panel in panels.values {panel.bar.refreshVisibleHoverStatus()}
+    }
+
+    /// A native status/badge-only refresh must not recalculate rail geometry.
+    /// Real background app appearance/disappearance is membership, however.
+    /// If input is gated let the accepted scope/normal menu reconciliation
+    /// consume the new snapshot. Return true only if we rendered membership.
+    @discardableResult
+    private func nativeTileSnapshotDidChange(previous: SpatialDockNativeTileSnapshot) -> Bool {
+        let before=SpatialDockNativeBackgroundPolicy.candidates(applications:applications,nativeSnapshot:previous)
+        let after=SpatialDockNativeBackgroundPolicy.candidates(applications:applications,nativeSnapshot:nativeTileSnapshot)
+        guard before != after else {refreshHoverStatuses();return false}
+        guard shouldRun,spaceTransition == nil,!menuOpen,let snapshot=lastSnapshot else {
+            requestRefresh();refreshHoverStatuses();return false
+        }
+        autoreleasepool {render(snapshot,animatedMembership:false)}
+        return true
+    }
+
     private func selectRail(_ entry:SpatialDockRailItem,in panel:SpatialDockPanel,anchor:NSPoint,forceMenu:Bool) {
         guard shouldRun,spaceTransition == nil,panels[panel.displayID] === panel else { return }
+        if case .nativeBackground = entry.id {
+            if forceMenu {
+                var rows=[RailMenuEntry(title:L("打开","Open")){[weak self,weak panel] in
+                    guard let self,let panel else{return}
+                    self.openNativeBackground(entry,in:panel)
+                }]
+                let pins=pinMenu(entry)
+                if !pins.isEmpty {rows += [.divider]+pins}
+                showMenu(entry.title,entries:rows,in:panel,anchor:anchor,anchorID:entry.id)
+            } else {openNativeBackground(entry,in:panel)}
+            return
+        }
+        if let pid=entry.attentionOnlyPID {
+            guard let identity=entry.attentionIdentity,attentionRequests[pid]==identity,
+                  appIdentities[pid]==identity,processIsCurrent(pid) else {requestRefresh();return}
+            if forceMenu {
+                var rows=[RailMenuEntry(title:L("在这里打开","Open Here")) { [weak self,weak panel] in
+                    guard let self,let panel else{return}
+                    self.openAttentionHere(entry,in:panel)
+                }]
+                let pins=pinMenu(entry)
+                if !pins.isEmpty {rows += [.divider]+pins}
+                showMenu(entry.title,entries:rows,in:panel,anchor:anchor,anchorID:entry.id)
+            } else {openAttentionHere(entry,in:panel)}
+            return
+        }
         switch SpatialDockRailPolicy.unifiedSelection(entry, fullscreenReveal: panel.isFullscreenReveal, forceMenu: forceMenu) {
         case .some(.nativeOpen): open(entry); return
         case .some(.ignore): return

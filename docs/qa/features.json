@@ -207,6 +207,149 @@
       }
     },
     {
+      "id": "folder_size",
+      "priority": "P1",
+      "feature": "目录与文件大小实时缓存",
+      "entry": "文件列表大小列、跨标签切换、目录事件",
+      "entry_acceptance": {
+        "status": "fixture-only",
+        "evidence": [
+          {
+            "test": "FolderSizeCalculatorTests.testRealPanePauseResumeSharesScanAndNativeEventUpdatesSizeCell",
+            "file": "Tests/RegressionTests/FolderSizeCalculatorTests.swift",
+            "layer": "N",
+            "execution": "default"
+          },
+          {
+            "test": "FolderSizeCalculatorTests.testNativeDirectFileWriteRefreshesRealListMetadata",
+            "file": "Tests/RegressionTests/FolderSizeCalculatorTests.swift",
+            "layer": "N",
+            "execution": "default"
+          }
+        ],
+        "gap": "原生隔离窗格与实际文件事件通过；签名安装版 Tab 点击、多屏和长期使用仍待验收。"
+      },
+      "scenarios": {
+        "normal": {
+          "target": "共享后台扫描和结果；Tab切换不重新计算；文件与深层目录自动更新",
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "FolderSizeCalculatorTests.testRealPanePauseResumeSharesScanAndNativeEventUpdatesSizeCell",
+              "file": "Tests/RegressionTests/FolderSizeCalculatorTests.swift",
+              "layer": "N",
+              "execution": "default"
+            },
+            {
+              "test": "FolderSizeCalculatorTests.testNativeDirectFileWriteRefreshesRealListMetadata",
+              "file": "Tests/RegressionTests/FolderSizeCalculatorTests.swift",
+              "layer": "N",
+              "execution": "default"
+            }
+          ],
+          "gap": "完整签名 App 多窗口待验收。"
+        },
+        "error": {
+          "target": "不可访问与超出扫描上限不冒充完整大小",
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "FolderSizeCalculatorTests.testUnavailableDirectoryIsNotReportedAsExactZero",
+              "file": "Tests/RegressionTests/FolderSizeCalculatorTests.swift",
+              "layer": "I",
+              "execution": "default"
+            },
+            {
+              "test": "FolderSizeCalculatorTests.testPartialScanIsCachedButNeverPresentedAsComplete",
+              "file": "Tests/RegressionTests/FolderSizeCalculatorTests.swift",
+              "layer": "I",
+              "execution": "default"
+            }
+          ],
+          "gap": "沙盒、网络卷与权限恢复入口待验收。"
+        },
+        "cancel": {
+          "target": "隐藏窗格仅解除订阅；显式关闭计算取消任务且不发布陈旧结果",
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "FolderSizeCalculatorTests.testExplicitCancellationDoesNotPublishOrCacheObsoleteResult",
+              "file": "Tests/RegressionTests/FolderSizeCalculatorTests.swift",
+              "layer": "I",
+              "execution": "default"
+            },
+            {
+              "test": "FolderSizeCalculatorTests.testRealPanePauseResumeSharesScanAndNativeEventUpdatesSizeCell",
+              "file": "Tests/RegressionTests/FolderSizeCalculatorTests.swift",
+              "layer": "N",
+              "execution": "default"
+            }
+          ],
+          "gap": "设置开关真实入口待验收。"
+        },
+        "recovery": {
+          "target": "隐藏期间的深层变化仅标记受影响目录；旧扫描不得覆盖新数据",
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "FolderSizeCalculatorTests.testNativeNestedWritesInvalidateOnlyChangedBranchWhileTabIsAway",
+              "file": "Tests/RegressionTests/FolderSizeCalculatorTests.swift",
+              "layer": "I",
+              "execution": "default"
+            },
+            {
+              "test": "FolderSizeCalculatorTests.testOldSpaceAnalysisCannotOverwriteNewerMeasurement",
+              "file": "Tests/RegressionTests/FolderSizeCalculatorTests.swift",
+              "layer": "I",
+              "execution": "default"
+            },
+            {
+              "test": "FolderSizeCalculatorTests.testScanInvalidatedDuringReadPublishesFreshSize",
+              "file": "Tests/RegressionTests/FolderSizeCalculatorTests.swift",
+              "layer": "I",
+              "execution": "default"
+            }
+          ],
+          "gap": "卷断开、事件丢失与监听上限压力待验收。"
+        },
+        "performance": {
+          "target": "10,000 文件冷扫描和热命中；快速切换避免重复扫描",
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "FolderSizeCalculatorTests.testFolderSizeCachePerformance",
+              "file": "Tests/RegressionTests/FolderSizeCalculatorTests.swift",
+              "layer": "P",
+              "execution": "opt-in",
+              "env": {
+                "FINDERX_FOLDER_SIZE_BENCHMARK": "1"
+              }
+            },
+            {
+              "test": "FolderSizeCalculatorTests.testRealPanePauseResumeSharesScanAndNativeEventUpdatesSizeCell",
+              "file": "Tests/RegressionTests/FolderSizeCalculatorTests.swift",
+              "layer": "N",
+              "execution": "default"
+            }
+          ],
+          "gap": "真实长期 CPU/功耗及大规模活跃目录变化待验收。"
+        },
+        "visual": {
+          "target": "加载/估算/部分/不可用状态的文字、深浅色可读性",
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "FolderSizeCalculatorTests.testRealPanePauseResumeSharesScanAndNativeEventUpdatesSizeCell",
+              "file": "Tests/RegressionTests/FolderSizeCalculatorTests.swift",
+              "layer": "N",
+              "execution": "default"
+            }
+          ],
+          "gap": "已验证实际大小列更新；估算/部分/不可用状态视觉截图和深浅色待验收。"
+        }
+      }
+    },
+    {
       "id": "recents_tags_volumes",
       "priority": "P1",
       "feature": "最近项目、标签、收藏、卷",
@@ -683,7 +826,7 @@
           "gap": "尚无此场景的直接验证断言；补足隔离fixture及真实入口。"
         },
         "duplicate_content_review": {
-          "target": "空间分析主动重复文件扫描：内容逐字节确认，范围及IO预算，保护系统/云/硬链接/Git；独立分组展示，不默认选，至少保留一份，扫描/移动前复核，取消与不覆盖恢复；窄窗口仍可进入，逻辑重复量不冒充实际可回收空间",
+          "target": "空间分析自动核验重复文件并作为同一分类 Tab 展示；内容逐字节确认，范围/IO预算、系统/云/硬链接/Git保护；分组显示、手动勾选且每组保留一份，切分类不重新扫描；预览、移动前复核、部分结果、取消及不覆盖恢复；逻辑重复量不冒充实际可回收空间",
           "status": "partial",
           "evidence": [
             {
@@ -735,13 +878,13 @@
               "execution": "default"
             },
             {
-              "test": "DuplicateSpaceScannerTests.testIdleSpaceAnalysisHeaderOpensNativeReviewWithoutAutomaticRead",
+              "test": "DuplicateSpaceScannerTests.testSpaceAnalysisIntegratedDuplicateCategoryStartsOnlyWithAnalysis",
               "file": "Tests/RegressionTests/DuplicateSpaceScannerTests.swift",
               "layer": "N",
               "execution": "default"
             },
             {
-              "test": "DuplicateSpaceScannerTests.testNativeSheetScansRealFixtureAndDisallowsLastCopySelection",
+              "test": "DuplicateSpaceScannerTests.testIntegratedDuplicateCategoryScansRealFixtureAndDisallowsLastCopySelection",
               "file": "Tests/RegressionTests/DuplicateSpaceScannerTests.swift",
               "layer": "N",
               "execution": "default"
@@ -751,9 +894,53 @@
               "file": "Tests/RegressionTests/DuplicateSpaceScannerTests.swift",
               "layer": "P",
               "execution": "default"
+            },
+            {
+              "test": "DuplicateSpaceScannerTests.testIntegratedDuplicateScopeCancellationAndRescan",
+              "file": "Tests/RegressionTests/DuplicateSpaceScannerTests.swift",
+              "layer": "N",
+              "execution": "default"
+            },
+            {
+              "test": "DuplicateSpaceScannerTests.testIntegratedDuplicateTrashConfirmationRemainderAndRestore",
+              "file": "Tests/RegressionTests/DuplicateSpaceScannerTests.swift",
+              "layer": "N",
+              "execution": "default"
             }
           ],
-          "gap": "合成文件的实际内容/安全清理回归与原生按钮/窗口宽度/浅深色验证；不将用户文件测试或签名 App 全入口验收冒充已完成。"
+          "gap": "合成内容安全回归和实际原生空间分析分类、深浅色、勾选/确认取消/移动且保留副本/还原/重扫验证；真实签名应用大型卷和长时负载待验收。",
+          "regression_reason": "用户明确移除独立入口和弹窗，旧 UI 入口测试被新同一空间分析分类/真实文件夹、取消重扫测试等价替代；原内容与数据安全回归保留。"
+        },
+        "trash_scope_and_size_column": {
+          "target": "空间分析排除真实废纸篓目录而非任意同名目录，已确认移入废纸篓的项目从原表格及时消失；长项目名不挤掉大小列",
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "DirectorySpaceScannerTests.testDetailedAnalysisExcludesOnlyRealTrashRootsAndNeverCountsTheirContents",
+              "file": "Tests/RegressionTests/DirectorySpaceScannerTests.swift",
+              "layer": "I",
+              "execution": "default"
+            },
+            {
+              "test": "DirectorySpaceScannerTests.testRemoveTrashedPersistsAcrossLiveUpdatesAndRemovesFromAllRankings",
+              "file": "Tests/RegressionTests/DirectorySpaceScannerTests.swift",
+              "layer": "I",
+              "execution": "default"
+            },
+            {
+              "test": "DuplicateSpaceScannerTests.testIntegratedDuplicateCategoryScansRealFixtureAndDisallowsLastCopySelection",
+              "file": "Tests/RegressionTests/DuplicateSpaceScannerTests.swift",
+              "layer": "N",
+              "execution": "default"
+            },
+            {
+              "test": "MaintenanceColumnFitTests.testNarrowNativeTableKeepsTrailingSizeVisibleAndReexpandsName",
+              "file": "Tests/RegressionTests/MaintenanceColumnFitTests.swift",
+              "layer": "N",
+              "execution": "default"
+            }
+          ],
+          "gap": "真实原生隔离列表和合成数据通过；真实签名 App 多窗口、非本应用外部变更的完整入口待验收。"
         }
       }
     },
@@ -969,6 +1156,19 @@
             }
           ],
           "gap": "已覆盖合成安全/视图及本机只读库存；未执行真实用户数据删除、不可用模拟器删除、完整签名入口或许可不足的系统级清理。"
+        },
+        "maintenance_size_column_fit": {
+          "target": "清理、卸载与残留列表的项目名称按窗口宽度截断，优先保留占用大小与关键状态，无普通宽度横向滚动",
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "MaintenanceColumnFitTests.testNarrowNativeTableKeepsTrailingSizeVisibleAndReexpandsName",
+              "file": "Tests/RegressionTests/MaintenanceColumnFitTests.swift",
+              "layer": "N",
+              "execution": "default"
+            }
+          ],
+          "gap": "共享原生 NSTableView 窄宽模型与几何已验证；签名安装版各维护页面视觉及手工拖宽待验收。"
         }
       }
     },
@@ -1228,6 +1428,28 @@
           "status": "missing",
           "evidence": [],
           "gap": "尚无此场景的直接验证断言；补足隔离fixture及真实入口。"
+        },
+        "card_selected_readability_wrapping": {
+          "target": "剪贴板历史卡片正常/选中/取消选中/复用：长单行内容原生换行，底部类型字符数与快捷键可读，不与动作重叠，固定卡片高度和深浅色玻璃",
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "ClipboardCardVisualTests.testNativeCardWrapsLongOneLineAndKeepsFooterWhileSelectedAndReused",
+              "file": "Tests/RegressionTests/ClipboardCardVisualTests.swift",
+              "layer": "N",
+              "execution": "default"
+            },
+            {
+              "test": "ClipboardCardVisualTests.testActualClipboardDrawerSelectionAndWindowPixelsInBothAppearances",
+              "file": "Tests/RegressionTests/ClipboardCardVisualTests.swift",
+              "layer": "N",
+              "execution": "opt-in",
+              "env": {
+                "FINDERX_CLIPBOARD_VISUAL_QA": "1"
+              }
+            }
+          ],
+          "gap": "真实临时数据库/合成 Clipboard Drawer 窗口、键盘选择和受控壁纸像素对比验证；完整签名应用含真实用户内容、超大数据滚动压力仍需长期体验。"
         }
       }
     },
@@ -2173,6 +2395,68 @@
             }
           ],
           "gap": "原生隔离真实 HUD 层级、亮暗背景、实际像素对比/透光差及 Dock 同材质原生参考截图、状态/动画恢复；签名版真实系统按键和复杂动态壁纸仍待验收；不在测试中调整系统音量亮度。"
+        },
+        "island_native_compatibility": {
+          "target": "真实物理刘海单一连续黑色轮廓、紧凑音量不重复、悬停展开与像素接缝验证、进度恢复；SDK/系统/机型/授权/前台启动动态适配；原生请求失败、用户取消和过期身份自动降级",
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "IslandPresentationTests.testMeasuredShouldersAndPhysicalTopOnOffsetDisplay",
+              "file": "Tests/RegressionTests/IslandPresentationTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "IslandPresentationTests.testNativeEligibilityRequiresEveryCapability",
+              "file": "Tests/RegressionTests/IslandPresentationTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "IslandPresentationTests.testNativeSuccessFallbackCancellationRecoveryAndStaleToken",
+              "file": "Tests/RegressionTests/IslandPresentationTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "IslandPresentationTests.testActualNotchPanelClosedHoverExpandFoldAndRestore",
+              "file": "Tests/RegressionTests/IslandPresentationTests.swift",
+              "layer": "N",
+              "execution": "opt-in",
+              "env": {
+                "FINDERX_NOTCH_QA": "1"
+              }
+            }
+          ],
+          "gap": "旧刘海实机非激活面板及合成输入可测；原生 Live Activity 的 WidgetKit 包装、编译和后台失败可检验，仍需支持原生灵动岛的 PROLED 设备实际前台入口、系统渲染、手动悬停、取消和多屏全屏验收。"
+        },
+        "native_category_material_compatibility": {
+          "target": "支持原生液态玻璃且启用时使用系统分段控件；旧系统或毛玻璃模式复用同一圆角、滑动选中与点击行为；不透明模式不引入毛玻璃；发布每架构声明真实 SDK",
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "SpaceCategoryAppearanceTests.testFrostedCompatibilityTrackLayoutSelectionAndDynamicItems",
+              "file": "Tests/RegressionTests/SpaceCategoryAppearanceTests.swift",
+              "layer": "N",
+              "execution": "default"
+            },
+            {
+              "test": "SpaceCategoryAppearanceTests.testExplicitSolidDoesNotInstallGlassEffect",
+              "file": "Tests/RegressionTests/SpaceCategoryAppearanceTests.swift",
+              "layer": "N",
+              "execution": "default"
+            },
+            {
+              "test": "SpaceCategoryAppearanceTests.testOptInCategoryAppearanceFixture",
+              "file": "Tests/RegressionTests/SpaceCategoryAppearanceTests.swift",
+              "layer": "N",
+              "execution": "opt-in",
+              "env": {
+                "FINDERX_CATEGORY_GLASS_QA": "1"
+              }
+            }
+          ],
+          "gap": "当前系统原生窗口 SDK13 vs 27.3 A/B 及强制毛玻璃真实窗口；未在实际 macOS13–25 设备和发布签名版验收。"
         }
       }
     },
@@ -2778,6 +3062,175 @@
           ],
           "gap": "真实本机只读运行应用清单与原生组件/鼠标事件fixture、缩放模型；签名应用用户真实全屏交互仍须验收。",
           "regression_reason": "用户明确选择无 More 按钮，旧 testOnlyRealOverflowUsesCompactStableButtonAndPreservesEveryEntry 与 testActualBarFullscreenWidthRecoveryOverflowClickAndOrdinaryRestoration 被边缘自动悬浮滚动、全量图标、实际点击取消及宽度恢复测试替代，而非隐去未测功能。"
+        },
+        "application_attention": {
+          "target": "真实普通/持续注意力请求：当前普通桌面复用图标或临时呈现未固定远端应用；结束、取消、退出、身份变化后停止；不自动激活/搬窗/切Space，不改变固定项和工作区，Reduce Motion 保留可访问反馈。",
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "SpatialDockAttentionTests.testProjectionReusesPinnedAndScopedTilesAndRetainsRemoteIdentity",
+              "file": "Tests/RegressionTests/SpatialDockAttentionTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "SpatialDockAttentionTests.testExactPIDAndFullscreenProjectionDoNotCreateDuplicateTile",
+              "file": "Tests/RegressionTests/SpatialDockAttentionTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "SpatialDockAttentionTests.testAmbiguousPinDoesNotClaimOtherProcessesAttention",
+              "file": "Tests/RegressionTests/SpatialDockAttentionTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "SpatialDockAttentionTests.testNativeTileBouncePreservesTileAndGlassThenCancels",
+              "file": "Tests/RegressionTests/SpatialDockAttentionTests.swift",
+              "layer": "N",
+              "execution": "opt-in",
+              "env": {
+                "FINDERX_ATTENTION_NATIVE": "1"
+              }
+            },
+            {
+              "test": "SpatialDockAttentionTests.testLiveSystemRequestProjectsAndCancelsWithoutSpaceOrFocusChange",
+              "file": "Tests/RegressionTests/SpatialDockAttentionTests.swift",
+              "layer": "E",
+              "execution": "opt-in",
+              "env": {
+                "FINDERX_ATTENTION_LIVE": "1"
+              }
+            }
+          ],
+          "gap": "实机隔离进程真实 LS 请求与非激活原生 Dock controller 已验证；签名版多显示器、全屏边缘、超宽滚动和长时功耗仍待验收，不覆盖真实用户 App。"
+        },
+        "native_app_badges": {
+          "target": "复用系统 Dock 实际 AXStatusLabel，安装路径身份匹配、数字/自定义标签/清除/异常后恢复，缩放跳动时角标同图标且无重新布局",
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "SpatialDockBadgeTests.testExactNativeInstalledPathNotTitleOrAmbiguousBundle",
+              "file": "Tests/RegressionTests/SpatialDockBadgeTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "SpatialDockBadgeTests.testProjectionPreservesMembershipPinsFullscreenAndClearsNativeLabels",
+              "file": "Tests/RegressionTests/SpatialDockBadgeTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "SpatialDockBadgeTests.testStatusValueIsNotGuessedAndCustomLabelsRemainBounded",
+              "file": "Tests/RegressionTests/SpatialDockBadgeTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "SpatialDockBadgeTests.testUnavailableNativeSnapshotRetainsBrieflyThenClearsAndRecovers",
+              "file": "Tests/RegressionTests/SpatialDockBadgeTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "SpatialDockBadgeTests.testArtworkContrastSizeAndActualNativeBadgeLayerReuse",
+              "file": "Tests/RegressionTests/SpatialDockBadgeTests.swift",
+              "layer": "N",
+              "execution": "default"
+            },
+            {
+              "test": "SpatialDockBadgeTests.testRealNativeDockBadgeLifecycleAndIsolatedRailRendering",
+              "file": "Tests/RegressionTests/SpatialDockBadgeTests.swift",
+              "layer": "N",
+              "execution": "opt-in",
+              "env": {
+                "FINDERX_BADGE_NATIVE": "1"
+              }
+            },
+            {
+              "test": "SpatialDockBadgeTests.testPerAppNativeTileRetentionIsolatesFailuresExpiryAndRecovery",
+              "file": "Tests/RegressionTests/SpatialDockBadgeTests.swift",
+              "layer": "I",
+              "execution": "default"
+            },
+            {
+              "test": "SpatialDockBadgeTests.testMissingApplicationIdentityIsPartialAndDoesNotClearOtherBadges",
+              "file": "Tests/RegressionTests/SpatialDockBadgeTests.swift",
+              "layer": "I",
+              "execution": "default"
+            },
+            {
+              "test": "SpatialDockBadgeTests.testKnownNonApplicationItemsProveRemovalAndKnownFailureOnlyRetainsThatPath",
+              "file": "Tests/RegressionTests/SpatialDockBadgeTests.swift",
+              "layer": "I",
+              "execution": "default"
+            },
+            {
+              "test": "SpatialDockBadgeTests.testDuplicatePathPartialReadCannotManufactureAnUnambiguousBadge",
+              "file": "Tests/RegressionTests/SpatialDockBadgeTests.swift",
+              "layer": "I",
+              "execution": "default"
+            }
+          ],
+          "gap": "实际独立应用 NSDockTile badgeLabel→原生 AX→真实空间 Dock 隔离图标、角标像素已验收；完整签名应用实际用户通知、各桌面和全屏极端布局仍待实机验收。"
+        },
+        "native_background_hover": {
+          "target": "基于真实 AXIsApplicationRunning 和完整窗口证据展示原生后台运行应用、悬浮状态与退出恢复；不编造 PID 或窗口、不自动固定",
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "SpatialDockHoverStatusTests.testNativeBackgroundAppearancePromotionAndDisappearanceAreExactAndNotPins",
+              "file": "Tests/RegressionTests/SpatialDockHoverStatusTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "SpatialDockHoverStatusTests.testRealLocalMinimizedForegroundFullscreenAndUnknownStatus",
+              "file": "Tests/RegressionTests/SpatialDockHoverStatusTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "SpatialDockHoverStatusTests.testWindowEvidenceDoesNotMistakeUnknownOrRemoteForBackground",
+              "file": "Tests/RegressionTests/SpatialDockHoverStatusTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "SpatialDockHoverStatusTests.testOwnedLiveHoverSubtitleGeometryRefreshAndBackgroundDismissal",
+              "file": "Tests/RegressionTests/SpatialDockHoverStatusTests.swift",
+              "layer": "N",
+              "execution": "opt-in",
+              "env": {
+                "FINDERX_DOCK_HOVER_STATUS_LIVE": "1"
+              }
+            }
+          ],
+          "gap": "Obsidian Prism 实际原生 AX 正证据及隔离双行浮层已验证；完整签名应用真实点击后台入口、快捷菜单、全屏多屏交接仍待验收。"
+        },
+        "native_context_menu_recents": {
+          "target": "新旧系统最近文档/项目格式按实际版本读取；清空历史后不得恢复旧版记录；仅在右键请求时加载",
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "SpatialDockContextMenuTests.testModernRecentDocumentsTakePrecedenceAndClearedHistoryStaysCleared",
+              "file": "Tests/RegressionTests/SpatialDockContextMenuTests.swift",
+              "layer": "I",
+              "execution": "default"
+            },
+            {
+              "test": "SpatialDockContextMenuTests.testReadOnlyCurrentVSCodeRecentDocumentFormat",
+              "file": "Tests/RegressionTests/SpatialDockContextMenuTests.swift",
+              "layer": "I",
+              "execution": "opt-in",
+              "env": {
+                "FINDERX_DOCK_RECENTS_LIVE": "1"
+              }
+            }
+          ],
+          "gap": "现有系统最近项目真实文件只读验证；应用自定义原生 Dock 菜单及跨桌面窗口完整入口待验收。"
         }
       }
     },
@@ -3070,6 +3523,98 @@
             }
           ],
           "gap": "隔离真实设置通知与系统 provider、原生轻量采样回归；实际签名应用菜单固定/取消/重固定及日历权限入口尚需验收。"
+        },
+        "universal_media_transport": {
+          "target": "通用媒体源空闲降频、CoreAudio输出变化唤醒、显示实际播放器身份，未知目标禁止控制，当前目标切换拒绝，超时输出有界",
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "MediaAndMeetingPolicyTests.testMediaRemotePollingPolicyBacksOffWhenPausedOrIdle",
+              "file": "Tests/RegressionTests/MediaAndMeetingPolicyTests.swift",
+              "layer": "I",
+              "execution": "default"
+            },
+            {
+              "test": "MediaAndMeetingPolicyTests.testMediaRemoteCommandJXAEmbedsLiveTargetVerification",
+              "file": "Tests/RegressionTests/MediaAndMeetingPolicyTests.swift",
+              "layer": "I",
+              "execution": "default"
+            },
+            {
+              "test": "MediaAndMeetingPolicyTests.testOutputWakeCoalescesUnchangedStateAndDetectsPlaybackTransitions",
+              "file": "Tests/RegressionTests/MediaAndMeetingPolicyTests.swift",
+              "layer": "I",
+              "execution": "default"
+            },
+            {
+              "test": "MediaAndMeetingPolicyTests.testUniversalTransportRejectsUnknownOrChangedPlayerIdentity",
+              "file": "Tests/RegressionTests/MediaAndMeetingPolicyTests.swift",
+              "layer": "I",
+              "execution": "default"
+            },
+            {
+              "test": "MediaAndMeetingPolicyTests.testNormalLargeOutputAndInheritedWriterTimeout",
+              "file": "Tests/RegressionTests/MediaAndMeetingPolicyTests.swift",
+              "layer": "I",
+              "execution": "default"
+            },
+            {
+              "test": "MediaAndMeetingPolicyTests.testRunProcessHandlesNormalOutputAndTimeoutCleanly",
+              "file": "Tests/RegressionTests/MediaAndMeetingPolicyTests.swift",
+              "layer": "I",
+              "execution": "default"
+            },
+            {
+              "test": "SpatialDockMediaPillTests.testUniversalUnknownPlayerIsReadOnlyAndKnownTargetTravelsWithControl",
+              "file": "Tests/RegressionTests/SpatialDockMediaPillTests.swift",
+              "layer": "N",
+              "execution": "default"
+            }
+          ],
+          "gap": "真实系统音频属性监听只读验证；真实三方播放器切换与长期能耗、系统私有传输命令可用性、真正 Native ActivityKit 未完全验收。"
+        },
+        "meeting_reminder_lifecycle": {
+          "target": "优先可入会会议，忙碌/悬停不覆盖、不丢提醒，去重活跃记录自然过期，权限撤销清理内容，过期链接拒绝操作并恢复传输",
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "MeetingReminderLifecycleTests.testBusyHUDDoesNotMarkOrReplacePendingReminder",
+              "file": "Tests/RegressionTests/MeetingReminderLifecycleTests.swift",
+              "layer": "I",
+              "execution": "default"
+            },
+            {
+              "test": "MeetingReminderLifecycleTests.testLiveDedupEntriesAreNeverEvictedEvenAtCapacity",
+              "file": "Tests/RegressionTests/MeetingReminderLifecycleTests.swift",
+              "layer": "I",
+              "execution": "default"
+            },
+            {
+              "test": "MeetingReminderLifecycleTests.testDensePlainCalendarCannotHideJoinableCandidate",
+              "file": "Tests/RegressionTests/MeetingReminderLifecycleTests.swift",
+              "layer": "I",
+              "execution": "default"
+            },
+            {
+              "test": "MeetingReminderLifecycleTests.testRealMeetingHUDRejectsReplacementAndRevocationRestoresTransfer",
+              "file": "Tests/RegressionTests/MeetingReminderLifecycleTests.swift",
+              "layer": "N",
+              "execution": "opt-in",
+              "env": {
+                "FINDERX_MEETING_HUD_QA": "1"
+              }
+            },
+            {
+              "test": "MeetingReminderLifecycleTests.testRealMeetingHUDRevocationWithoutProgressHidesAndPreservesOtherHUD",
+              "file": "Tests/RegressionTests/MeetingReminderLifecycleTests.swift",
+              "layer": "N",
+              "execution": "opt-in",
+              "env": {
+                "FINDERX_MEETING_HUD_QA": "1"
+              }
+            }
+          ],
+          "gap": "隔离策略和真实 AppKit HUD fixture；未操作用户真实日历、实际授权撤销或打开真实会议链接。"
         }
       }
     },

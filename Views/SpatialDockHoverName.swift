@@ -11,10 +11,16 @@ final class SpatialDockHoverName {
     private let bubble:SpatialDockHoverBubble
     private static let shadowPadding:CGFloat=7
     private var lastTitle:String?
+    private var lastSubtitle:String?
     private var lastAnchor:CGRect?
     var isVisible:Bool {panel.isVisible}
     var title:String? {isVisible ? lastTitle:nil}
+    var subtitle:String? {isVisible ? lastSubtitle:nil}
     var frame:NSRect {panel.convertToScreen(bubble.convert(bubble.bounds,to:nil))}
+    #if DEBUG
+    var windowNumberForTesting:Int {panel.windowNumber}
+    var labelFramesForTesting:(CGRect,CGRect?) { (bubble.label.frame,bubble.subtitle.isHidden ? nil:bubble.subtitle.frame) }
+    #endif
     init() {
         panel=NSPanel(contentRect:.init(x:0,y:0,width:64,height:34),styleMask:[.borderless,.nonactivatingPanel],backing:.buffered,defer:false)
         panel.isOpaque=false;panel.backgroundColor = .clear;panel.hasShadow=false
@@ -30,23 +36,32 @@ final class SpatialDockHoverName {
         panel.contentView=host
     }
 
-    func present(title:String,anchor:NSRect,screen:NSScreen) {
+    func present(title:String,subtitle:String?=nil,anchor:NSRect,screen:NSScreen,appearance:NSAppearance?=nil) {
         let trimmed=title.trimmingCharacters(in:.whitespacesAndNewlines)
         guard !trimmed.isEmpty else{hide();return}
-        if lastTitle != trimmed {
+        let rawDetail=subtitle?.trimmingCharacters(in:.whitespacesAndNewlines)
+        let detail=rawDetail?.isEmpty == false ? rawDetail : nil
+        let changed=lastTitle != trimmed || lastSubtitle != detail
+        let appearanceChanged=panel.appearance?.name != appearance?.name
+        if appearanceChanged {panel.appearance=appearance}
+        if changed {
             bubble.label.stringValue=trimmed
-            lastTitle=trimmed
-        } else if panel.isVisible,let old=lastAnchor,
+            bubble.subtitle.stringValue=detail ?? ""
+            bubble.subtitle.isHidden=detail==nil
+            lastTitle=trimmed;lastSubtitle=detail
+        } else if !appearanceChanged,panel.isVisible,let old=lastAnchor,
                   abs(old.midX-anchor.midX)<1.5,abs(old.maxY-anchor.maxY)<1.5 {return}
         lastAnchor=anchor
-        let maxWidth=min(240,screen.frame.width-16)
-        let width=max(44,min(maxWidth,ceil(bubble.label.intrinsicContentSize.width)+24))
-        let height:CGFloat=32
+        let maxWidth=max(44,min(240,screen.frame.width-16))
+        let intrinsic=max(bubble.label.intrinsicContentSize.width,
+                          detail == nil ? 0 : bubble.subtitle.intrinsicContentSize.width)
+        let width=max(44,min(maxWidth,ceil(intrinsic)+24))
+        let height:CGFloat=detail == nil ? 32:42
         let x=min(max(anchor.midX-width/2,screen.frame.minX+8),screen.frame.maxX-width-8)
         let scale=max(1,screen.backingScaleFactor)
         func align(_ v:CGFloat)->CGFloat {(v*scale).rounded()/scale}
         let target=NSRect(x:align(x),y:align(anchor.maxY+5),width:width,height:height)
-        let tip=min(width-12,max(12,anchor.midX-target.minX))
+        let tip=min(width-19,max(19,anchor.midX-target.minX))
         let envelope=target.insetBy(dx:-Self.shadowPadding,dy:-Self.shadowPadding)
         if panel.frame != envelope {panel.setFrame(envelope,display:panel.isVisible)}
         bubble.setTail(tip)
@@ -62,6 +77,7 @@ final class SpatialDockHoverName {
 @MainActor
 private final class SpatialDockHoverBubble:NSView {
     let label=NSTextField(labelWithString:"")
+    let subtitle=NSTextField(labelWithString:"")
     private let material=NSVisualEffectView()
     private let maskShape=CAShapeLayer()
     private let outline=CAShapeLayer()
@@ -82,6 +98,13 @@ private final class SpatialDockHoverBubble:NSView {
         label.lineBreakMode = .byTruncatingTail
         label.maximumNumberOfLines=1
         addSubview(label)
+        subtitle.font = .systemFont(ofSize:11,weight:.regular)
+        subtitle.alignment = .center
+        subtitle.textColor = LiquidGlassTokens.readableSecondaryText
+        subtitle.lineBreakMode = .byTruncatingTail
+        subtitle.maximumNumberOfLines=1
+        subtitle.isHidden=true
+        addSubview(subtitle)
         outline.fillColor=NSColor.clear.cgColor
         outline.strokeColor=NSColor.white.withAlphaComponent(0.16).cgColor
         outline.lineWidth=0.6
@@ -97,9 +120,10 @@ private final class SpatialDockHoverBubble:NSView {
         CATransaction.begin();CATransaction.setDisableActions(true)
         material.frame=bounds
         let w=bounds.width,h=bounds.height,r:CGFloat=13,t:CGFloat=6
-        let x=min(w-12,max(12,tailX))
+        let x=min(w-r-6,max(r+6,tailX))
         let p=CGMutablePath()
-        // Rounded 26pt body with a small centered native-style pointer below.
+        // A single native tooltip silhouette. Add only the height needed for
+        // its secondary status row, and keep the pointer beneath the icon.
         p.move(to:CGPoint(x:r,y:t));p.addLine(to:CGPoint(x:x-6,y:t))
         p.addQuadCurve(to:CGPoint(x:x-2,y:1),control:CGPoint(x:x-4,y:t))
         p.addQuadCurve(to:CGPoint(x:x+2,y:1),control:CGPoint(x:x,y:-1))
@@ -123,7 +147,12 @@ private final class SpatialDockHoverBubble:NSView {
         layer?.shadowOpacity=isDarkAppearance ? 0.23:0.13
         layer?.shadowRadius=4
         layer?.shadowOffset=CGSize(width:0,height:-1)
-        label.frame=CGRect(x:10,y:t+2,width:max(0,w-20),height:h-t-4)
+        if subtitle.isHidden {
+            label.frame=CGRect(x:10,y:t+2,width:max(0,w-20),height:h-t-4)
+        } else {
+            subtitle.frame=CGRect(x:10,y:t+3,width:max(0,w-20),height:14)
+            label.frame=CGRect(x:10,y:t+17,width:max(0,w-20),height:h-t-19)
+        }
         CATransaction.commit()
     }
 }

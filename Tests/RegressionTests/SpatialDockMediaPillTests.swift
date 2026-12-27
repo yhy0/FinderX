@@ -59,6 +59,32 @@ final class SpatialDockMediaPillTests: XCTestCase {
         XCTAssertFalse(open.handler?() ?? false);XCTAssertFalse(calendar.accessibilityPerformPress())
     }
 
+    @MainActor
+    func testUniversalUnknownPlayerIsReadOnlyAndKnownTargetTravelsWithControl() throws {
+        _ = NSApplication.shared
+        let pill = SpatialDockMediaPill(frame: CGRect(x:0,y:0,width:230,height:46))
+        defer { pill.releaseResources() }
+        func track(_ bundle: String?) -> SpatialMediaTrack {
+            .init(source:.system,title:"Fixture",artist:"Synthetic",playing:true,duration:120,
+                  position:30,updatedAt:ProcessInfo.processInfo.systemUptime,appBundleID:bundle)
+        }
+        var sent: [(SpatialMediaTrack, SpatialMediaCommand)] = []
+        pill.onCommand = { sent.append(($0,$1)) }
+        pill.apply(track(nil),expanded:true)
+        let buttons = pill.subviews.compactMap { $0 as? NSButton }
+        XCTAssertEqual(buttons.count, 3)
+        XCTAssertTrue(buttons.allSatisfy { !$0.isEnabled })
+        buttons[0].performClick(nil)
+        XCTAssertTrue(sent.isEmpty)
+        let known = track("com.fixture.player")
+        pill.apply(known,expanded:true)
+        XCTAssertTrue(buttons.allSatisfy { $0.isEnabled })
+        buttons[0].performClick(nil)
+        XCTAssertEqual(sent.count,1)
+        XCTAssertEqual(sent.first?.0.resolvedBundleID,known.resolvedBundleID)
+        XCTAssertEqual(sent.first?.1,.previous)
+    }
+
     /// Native, controlled, nonactivating fixture. No track or artist is read
     /// from a real player; only production pill geometry and typography render.
     @MainActor

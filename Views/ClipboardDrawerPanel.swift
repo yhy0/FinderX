@@ -440,6 +440,7 @@ private final class ClipboardCardItem: NSCollectionViewItem, NSTextFieldDelegate
 
     // Body variants
     private let bodyContainer = NSView()
+    private var bodyBottomConstraint: NSLayoutConstraint!
     private let textBodyLabel = NSTextField(wrappingLabelWithString: "")
     private let imageBodyView = NSImageView()
     private let colorSwatchView = NSView()
@@ -598,8 +599,17 @@ private final class ClipboardCardItem: NSCollectionViewItem, NSTextFieldDelegate
 
         textBodyLabel.font = .systemFont(ofSize: 12, weight: .regular)
         textBodyLabel.textColor = .labelColor
-        textBodyLabel.maximumNumberOfLines = 6
-        textBodyLabel.lineBreakMode = .byTruncatingTail
+        // Tail-truncating the cell's lineBreakMode disables wrapping even
+        // on a wrappingLabel. Keep the native wrapping layout and truncate
+        // only the last *visible* line when the bounded preview fills.
+        textBodyLabel.maximumNumberOfLines = 0
+        textBodyLabel.lineBreakMode = .byWordWrapping
+        textBodyLabel.cell?.usesSingleLineMode = false
+        textBodyLabel.cell?.isScrollable = false
+        textBodyLabel.cell?.wraps = true
+        textBodyLabel.cell?.truncatesLastVisibleLine = true
+        textBodyLabel.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
+        textBodyLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         textBodyLabel.translatesAutoresizingMaskIntoConstraints = false
 
         imageBodyView.imageScaling = .scaleProportionallyUpOrDown
@@ -619,6 +629,7 @@ private final class ClipboardCardItem: NSCollectionViewItem, NSTextFieldDelegate
         colorCodeLabel.font = .monospacedSystemFont(ofSize: LiquidGlassTokens.FontSize.body, weight: .semibold)
         colorCodeLabel.textColor = .labelColor
         colorCodeLabel.alignment = .center
+        colorCodeLabel.setContentCompressionResistancePriority(.required, for: .vertical)
         colorCodeLabel.translatesAutoresizingMaskIntoConstraints = false
 
         fileIconView.translatesAutoresizingMaskIntoConstraints = false
@@ -639,11 +650,15 @@ private final class ClipboardCardItem: NSCollectionViewItem, NSTextFieldDelegate
             bodyContainer.addSubview(sub)
         }
 
+        let swatchHeight = colorSwatchView.heightAnchor.constraint(equalToConstant: 76)
+        // Selected cards can reserve their own controls above the footer;
+        // let the swatch adapt rather than covering the color code.
+        swatchHeight.priority = .defaultLow
         NSLayoutConstraint.activate([
             textBodyLabel.topAnchor.constraint(equalTo: bodyContainer.topAnchor),
             textBodyLabel.leadingAnchor.constraint(equalTo: bodyContainer.leadingAnchor),
             textBodyLabel.trailingAnchor.constraint(equalTo: bodyContainer.trailingAnchor),
-            textBodyLabel.bottomAnchor.constraint(lessThanOrEqualTo: bodyContainer.bottomAnchor),
+            textBodyLabel.bottomAnchor.constraint(equalTo: bodyContainer.bottomAnchor),
 
             imageBodyView.topAnchor.constraint(equalTo: bodyContainer.topAnchor),
             imageBodyView.bottomAnchor.constraint(equalTo: bodyContainer.bottomAnchor),
@@ -653,11 +668,12 @@ private final class ClipboardCardItem: NSCollectionViewItem, NSTextFieldDelegate
             colorSwatchView.topAnchor.constraint(equalTo: bodyContainer.topAnchor, constant: 2),
             colorSwatchView.leadingAnchor.constraint(equalTo: bodyContainer.leadingAnchor, constant: 4),
             colorSwatchView.trailingAnchor.constraint(equalTo: bodyContainer.trailingAnchor, constant: -4),
-            colorSwatchView.heightAnchor.constraint(equalToConstant: 76),
+            swatchHeight,
 
             colorCodeLabel.topAnchor.constraint(equalTo: colorSwatchView.bottomAnchor, constant: 8),
             colorCodeLabel.leadingAnchor.constraint(equalTo: bodyContainer.leadingAnchor),
             colorCodeLabel.trailingAnchor.constraint(equalTo: bodyContainer.trailingAnchor),
+            colorCodeLabel.bottomAnchor.constraint(lessThanOrEqualTo: bodyContainer.bottomAnchor),
 
             fileIconView.topAnchor.constraint(equalTo: bodyContainer.topAnchor, constant: 4),
             fileIconView.centerXAnchor.constraint(equalTo: bodyContainer.centerXAnchor),
@@ -683,14 +699,15 @@ private final class ClipboardCardItem: NSCollectionViewItem, NSTextFieldDelegate
         kindPill.wantsLayer = true
         kindPill.layer?.cornerRadius = 5
         kindPill.setContentHuggingPriority(.required, for: .horizontal)
+        kindPill.setContentCompressionResistancePriority(.required, for: .horizontal)
 
-        footerLabel.font = .monospacedDigitSystemFont(ofSize: 10, weight: .medium)
-        footerLabel.textColor = .secondaryLabelColor
+        footerLabel.font = .monospacedDigitSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .medium)
+        footerLabel.textColor = LiquidGlassTokens.readableSecondaryText
         footerLabel.lineBreakMode = .byTruncatingTail
         footerLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         shortcutPill.font = .monospacedDigitSystemFont(ofSize: 10, weight: .semibold)
-        shortcutPill.textColor = .secondaryLabelColor
+        shortcutPill.textColor = LiquidGlassTokens.readableSecondaryText
         shortcutPill.alignment = .center
         shortcutPill.wantsLayer = true
         shortcutPill.layer?.cornerRadius = 5
@@ -705,7 +722,8 @@ private final class ClipboardCardItem: NSCollectionViewItem, NSTextFieldDelegate
         }
         cardSurfaceView.addSubview(footerRow)
 
-        // Liquefied Floating Glass Quick-Action Pill (hidden at rest, morphs in on hover/select)
+        // Floating controls use their own row above the footer, never
+        // covering or dimming the item's readable metadata.
         quickActionPill.translatesAutoresizingMaskIntoConstraints = false
         quickActionPill.alphaValue = 0
         quickActionPill.isHidden = true
@@ -750,6 +768,7 @@ private final class ClipboardCardItem: NSCollectionViewItem, NSTextFieldDelegate
         rimGlintView.translatesAutoresizingMaskIntoConstraints = false
         cardSurfaceView.addSubview(rimGlintView)
 
+        bodyBottomConstraint = bodyContainer.bottomAnchor.constraint(equalTo: footerSep.topAnchor, constant: -8)
         NSLayoutConstraint.activate([
             headerBanner.topAnchor.constraint(equalTo: cardSurfaceView.topAnchor),
             headerBanner.leadingAnchor.constraint(equalTo: cardSurfaceView.leadingAnchor),
@@ -768,7 +787,7 @@ private final class ClipboardCardItem: NSCollectionViewItem, NSTextFieldDelegate
             bodyContainer.topAnchor.constraint(equalTo: headerBanner.bottomAnchor, constant: 10),
             bodyContainer.leadingAnchor.constraint(equalTo: cardSurfaceView.leadingAnchor, constant: 12),
             bodyContainer.trailingAnchor.constraint(equalTo: cardSurfaceView.trailingAnchor, constant: -12),
-            bodyContainer.bottomAnchor.constraint(equalTo: footerSep.topAnchor, constant: -8),
+            bodyBottomConstraint,
 
             footerSep.leadingAnchor.constraint(equalTo: cardSurfaceView.leadingAnchor, constant: 10),
             footerSep.trailingAnchor.constraint(equalTo: cardSurfaceView.trailingAnchor, constant: -10),
@@ -781,7 +800,7 @@ private final class ClipboardCardItem: NSCollectionViewItem, NSTextFieldDelegate
             footerRow.heightAnchor.constraint(equalToConstant: 18),
 
             quickActionPill.centerXAnchor.constraint(equalTo: cardSurfaceView.centerXAnchor),
-            quickActionPill.bottomAnchor.constraint(equalTo: cardSurfaceView.bottomAnchor, constant: -6),
+            quickActionPill.bottomAnchor.constraint(equalTo: footerSep.topAnchor, constant: -4),
             quickActionPill.heightAnchor.constraint(equalToConstant: 24),
 
             quickActionStack.leadingAnchor.constraint(equalTo: quickActionPill.contentContainer.leadingAnchor, constant: 6),
@@ -908,6 +927,10 @@ private final class ClipboardCardItem: NSCollectionViewItem, NSTextFieldDelegate
         isQuickBarVisible = shouldShow
 
         if shouldShow {
+            // 24pt controls + 4pt gap to separator + 8pt body clearance.
+            // Reflow just the bounded body; cards and their footer never
+            // change size or position during selection/scrolling.
+            bodyBottomConstraint.constant = -36
             quickActionPill.isHidden = false
             quickActionPill.glassView.applyCurrentSettings()
         }
@@ -916,7 +939,7 @@ private final class ClipboardCardItem: NSCollectionViewItem, NSTextFieldDelegate
         if reduceMotion {
             quickActionPill.alphaValue = shouldShow ? 1.0 : 0.0
             quickActionPill.isHidden = !shouldShow
-            footerRow.alphaValue = shouldShow ? 0.14 : 1.0
+            bodyBottomConstraint.constant = shouldShow ? -36 : -8
             return
         }
 
@@ -934,11 +957,11 @@ private final class ClipboardCardItem: NSCollectionViewItem, NSTextFieldDelegate
             ctx.duration = shouldShow ? 0.16 : 0.13
             ctx.timingFunction = shouldShow ? FinderMotion.Timing.easeOut : FinderMotion.Timing.easeIn
             quickActionPill.animator().alphaValue = shouldShow ? 1.0 : 0.0
-            footerRow.animator().alphaValue = shouldShow ? 0.14 : 1.0
         }, completionHandler: { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self, !self.isQuickBarVisible else { return }
                 self.quickActionPill.isHidden = true
+                self.bodyBottomConstraint.constant = -8
             }
         })
     }
@@ -994,8 +1017,8 @@ private final class ClipboardCardItem: NSCollectionViewItem, NSTextFieldDelegate
         pinButton.contentTintColor = item.isPinned ? .systemYellow : .secondaryLabelColor
 
         kindPill.stringValue = " \(item.kind.title) "
-        kindPill.textColor = item.kind.accentColor
-        kindPill.layer?.backgroundColor = item.kind.accentColor.withAlphaComponent(0.13).cgColor
+        // Resolve semantic ink against the currently active glass appearance
+        // in updateAppearanceColors, not a low-contrast raw system accent.
 
         // Reset body views
         textBodyLabel.isHidden = true
@@ -1106,6 +1129,26 @@ private final class ClipboardCardItem: NSCollectionViewItem, NSTextFieldDelegate
                     : LiquidGlassTokens.cardBorderColor(isDark: isDark)
                 ).cgColor
             }
+            if let kind = currentItem?.kind {
+                let surface = LiquidGlassTokens.DockActivitySurface(
+                    dark: isDark,
+                    solid: reduceTransparency || AppSettings.shared.backgroundMaterial == .solid
+                )
+                // Light glass over busy or dark backdrops can still resolve
+                // to medium gray, especially under the selected blue glow.
+                // Keep chromatic ink but leave extra contrast headroom.
+                kindPill.textColor = surface.readable(kind.accentColor, minimum: isDark ? 5.8 : 10.0)
+                let kindFill = isDark ? kind.accentColor.withAlphaComponent(0.13)
+                    : (kind.accentColor.blended(withFraction: 0.58, of: .white) ?? kind.accentColor).withAlphaComponent(0.21)
+                kindPill.layer?.backgroundColor = kindFill.cgColor
+            }
+            // A tiny metadata row needs strong opaque ink on either glass.
+            // The light glass can resolve considerably darker than a paper
+            // background; ordinary secondary text is too low-contrast there.
+            let metadataInk = isDark ? LiquidGlassTokens.readableSecondaryText
+                : NSColor(srgbRed: 0.08, green: 0.10, blue: 0.13, alpha: 1)
+            footerLabel.textColor = metadataInk
+            shortcutPill.textColor = metadataInk
             shortcutPill.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(isDark ? 0.12 : 0.065).cgColor
             colorSwatchView.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.45).cgColor
         }
@@ -3015,7 +3058,101 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
 
 
 #if DEBUG
+/// Read-only geometry from the exact production cell, used by isolated
+/// fixture tests. No clipboard access, input posting or settings writes.
+@MainActor
+struct ClipboardCardVisualState {
+    let view: NSView
+    let cardSize: CGSize
+    let bodyFrame: CGRect
+    let footerFrame: CGRect
+    let kindFrame: CGRect
+    let detailFrame: CGRect
+    let shortcutFrame: CGRect
+    let actionsFrame: CGRect
+    let visibleBodyFrames: [CGRect]
+    let actionsVisible: Bool
+    let footerAlpha: CGFloat
+    let kindColor: NSColor
+    let detailColor: NSColor
+    let shortcutColor: NSColor
+    let text: String
+    let textVisible: Bool
+    let detail: String
+    let textCellSize: CGSize
+    let wraps: Bool
+    let truncatesLastVisibleLine: Bool
+}
+
+extension ClipboardCardItem {
+    fileprivate func visualState() -> ClipboardCardVisualState {
+        view.layoutSubtreeIfNeeded()
+        func rect(_ child: NSView) -> CGRect { child.convert(child.bounds, to: view) }
+        let cell = textBodyLabel.cell
+        var kindColor = NSColor.labelColor
+        var detailColor = NSColor.labelColor
+        var shortcutColor = NSColor.labelColor
+        view.effectiveAppearance.performAsCurrentDrawingAppearance {
+            kindColor = kindPill.textColor?.usingColorSpace(.sRGB) ?? .labelColor
+            detailColor = footerLabel.textColor?.usingColorSpace(.sRGB) ?? .labelColor
+            shortcutColor = shortcutPill.textColor?.usingColorSpace(.sRGB) ?? .labelColor
+        }
+        return ClipboardCardVisualState(view: view, cardSize: view.bounds.size,
+            bodyFrame: rect(bodyContainer), footerFrame: rect(footerRow),
+            kindFrame: rect(kindPill), detailFrame: rect(footerLabel),
+            shortcutFrame: rect(shortcutPill), actionsFrame: rect(quickActionPill),
+            visibleBodyFrames: bodyContainer.subviews.filter { !$0.isHidden }.map(rect),
+            actionsVisible: isQuickBarVisible && !quickActionPill.isHidden,
+            footerAlpha: footerRow.alphaValue, kindColor: kindColor, detailColor: detailColor,
+            shortcutColor: shortcutColor, text: textBodyLabel.stringValue,
+            textVisible: !textBodyLabel.isHidden, detail: footerLabel.stringValue,
+            textCellSize: cell?.cellSize(forBounds: textBodyLabel.bounds) ?? .zero,
+            wraps: cell?.wraps == true,
+            truncatesLastVisibleLine: cell?.truncatesLastVisibleLine == true)
+    }
+}
+
+/// A real card mounted without requiring a live database or screen window.
+@MainActor
+final class ClipboardCardVisualFixture {
+    private let card: ClipboardCardItem
+    fileprivate init(size: CGSize, item: ClipboardItem) {
+        card = ClipboardCardItem()
+        card.view.frame = CGRect(origin: .zero, size: size)
+        card.configure(with: item, index: 0, quickModifier: .command)
+    }
+    var view: NSView { card.view }
+    var state: ClipboardCardVisualState { card.visualState() }
+    func configure(_ item: ClipboardItem) {
+        card.prepareForReuse()
+        card.configure(with: item, index: 0, quickModifier: .command)
+    }
+    func setSelected(_ selected: Bool) {
+        card.settleVisualFixtureSelection(selected)
+    }
+}
+
+extension ClipboardCardItem {
+    fileprivate func settleVisualFixtureSelection(_ selected: Bool) {
+        isSelected = selected
+        // Drive the same selection layout without waiting for animations on
+        // an unpresented card; the drawer test exercises the animated path.
+        updateQuickActionBarVisibility(animated: false)
+        view.layoutSubtreeIfNeeded()
+    }
+}
+
 extension ClipboardDrawerController {
+    static func makeCardVisualFixture(item: ClipboardItem) -> ClipboardCardVisualFixture {
+        ClipboardCardVisualFixture(size: NSSize(width: cardWidth, height: cardHeight), item: item)
+    }
+
+    func visualFixtureCard(at index: Int) -> ClipboardCardVisualState? {
+        precondition(fixtureDatabase != nil)
+        panel?.contentView?.layoutSubtreeIfNeeded()
+        return (collectionView.item(at: IndexPath(item: index, section: 0)) as? ClipboardCardItem)?.visualState()
+    }
+
     struct PerformanceFixtureState {
         let total: Int
         let loaded: Int

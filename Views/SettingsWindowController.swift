@@ -1143,6 +1143,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTo
         let enabled = (calcSizeSwitch.state == .on)
         if !enabled {
             FolderSizeCalculator.shared.cancelAll()
+            FolderSizeCalculator.shared.stopWatches()
         }
         AppSettings.shared.calculateFolderSizes = enabled
     }

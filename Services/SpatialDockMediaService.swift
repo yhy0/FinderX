@@ -5,13 +5,16 @@ import ImageIO
 import UniformTypeIdentifiers
 
 enum SpatialMediaSource: String, CaseIterable, Codable, Sendable {
-    case music, spotify, qqMusic
+    case music, spotify, qqMusic, system
+
+    static var knownApps: [SpatialMediaSource] { [.music, .spotify, .qqMusic] }
+    var isKnownApp: Bool { self != .system }
 
     /// Keep the selection order explicit for older Swift type checkers and
     /// ensure opening a displayed track cannot select an unrelated player.
     static func openTarget(displayed: Self?, recent: Self?, running: [Self], frontmostBundleID: String?) -> Self {
         if let displayed { return displayed }
-        if let recent, running.contains(recent) { return recent }
+        if let recent, recent == .system || running.contains(recent) { return recent }
         if let frontmostBundleID, let frontmost = running.first(where: { $0.bundleID == frontmostBundleID }) {
             return frontmost
         }
@@ -23,6 +26,7 @@ enum SpatialMediaSource: String, CaseIterable, Codable, Sendable {
         case .music: return "com.apple.Music"
         case .spotify: return "com.spotify.client"
         case .qqMusic: return "com.tencent.QQMusicMac"
+        case .system: return ""
         }
     }
     var title: String {
@@ -30,6 +34,7 @@ enum SpatialMediaSource: String, CaseIterable, Codable, Sendable {
         case .music: return "Apple Music"
         case .spotify: return "Spotify"
         case .qqMusic: return "QQ 音乐"
+        case .system: return L("正在播放", "Now Playing")
         }
     }
 }
@@ -67,6 +72,41 @@ struct SpatialMediaTrack: Equatable, Sendable {
     let position: Double?
     let updatedAt: TimeInterval
     var artwork: Data? = nil
+    var appName: String? = nil
+    var appBundleID: String? = nil
+
+    var displaySourceName: String {
+        if let appName, !appName.isEmpty { return appName }
+        return source.title
+    }
+
+    var resolvedBundleID: String? {
+        if let appBundleID = appBundleID?.trimmingCharacters(in: .whitespacesAndNewlines), !appBundleID.isEmpty { return appBundleID }
+        return source.bundleID.isEmpty ? nil : source.bundleID
+    }
+
+    /// A universal track with no verified app identity is display-only.
+    var hasVerifiedTransport: Bool { source != .system || resolvedBundleID != nil }
+
+    func targetsSamePlayer(as other: Self) -> Bool {
+        guard source == other.source, hasVerifiedTransport, other.hasVerifiedTransport else { return false }
+        if source != .system { return true }
+        guard let a = resolvedBundleID, let b = other.resolvedBundleID else { return false }
+        return a.caseInsensitiveCompare(b) == .orderedSame
+    }
+
+    func matchesTransportTrack(_ other: Self) -> Bool {
+        targetsSamePlayer(as: other) && title == other.title && artist == other.artist
+    }
+
+    func canPerform(_ command: SpatialMediaCommand) -> Bool {
+        guard hasVerifiedTransport else { return false }
+        if case .seek(let seconds) = command {
+            return source != .qqMusic && seconds.isFinite && seconds >= 0 &&
+                duration.map { $0 > 0 && seconds <= $0 + 1 } == true && position != nil
+        }
+        return true
+    }
 
     func estimatedPosition(at now: TimeInterval) -> Double? {
         guard let position, let duration, duration > 0 else { return nil }
@@ -76,13 +116,15 @@ struct SpatialMediaTrack: Equatable, Sendable {
     func settingPlayback(_ playing: Bool, at now: TimeInterval) -> Self {
         guard self.playing != playing else { return self }
         return Self(source: source, title: title, artist: artist, playing: playing, duration: duration,
-                    position: estimatedPosition(at: now), updatedAt: now, artwork: artwork)
+                    position: estimatedPosition(at: now), updatedAt: now, artwork: artwork,
+                    appName: appName, appBundleID: appBundleID)
     }
 
     /// Notifications are metadata, never commands. Allowlisted provider, bounded
     /// text and sane timing; missing timestamps are not invented.
     static func event(source: SpatialMediaSource, title: String, artist: String, state: String,
-                      durationMS: Double?, positionMS: Double?, now: TimeInterval, artwork: Data? = nil) -> Self? {
+                      durationMS: Double?, positionMS: Double?, now: TimeInterval, artwork: Data? = nil,
+                      appName: String? = nil, appBundleID: String? = nil) -> Self? {
         let state = state.lowercased()
         guard state == "playing" || state == "paused", !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
         let duration = durationMS.flatMap { $0.isFinite && $0 > 0 && $0 <= 86_400_000 ? $0/1000 : nil }
@@ -90,7 +132,8 @@ struct SpatialMediaTrack: Equatable, Sendable {
             p.isFinite && p >= 0 && duration.map { p/1000 <= $0 + 2 } == true ? p/1000 : nil
         }
         return Self(source: source, title: String(title.prefix(180)), artist: String(artist.prefix(120)),
-                    playing: state == "playing", duration: duration, position: position, updatedAt: now,artwork:artwork)
+                    playing: state == "playing", duration: duration, position: position, updatedAt: now,
+                    artwork: artwork, appName: appName, appBundleID: appBundleID)
     }
 }
 
@@ -104,9 +147,17 @@ struct SpatialMediaState {
         guard let old = tracks[source] else { tracks[source] = track; activityAt[source] = track.updatedAt; return }
         guard track.updatedAt >= old.updatedAt else { return }
         // A late artist lookup is metadata enrichment, not a song change.
-        // Only a different title or two distinct verified artists establish
-        // a new song and move this provider to the front of the active order.
-        let sameSong = old.title == track.title &&
+        // Different players (bundleID) must never inherit each other's artwork or clock,
+        // even when playing a track with the same title and artist.
+        let samePlayer: Bool
+        if source == .system {
+            let oldBID = old.appBundleID?.lowercased() ?? ""
+            let newBID = track.appBundleID?.lowercased() ?? ""
+            samePlayer = oldBID == newBID
+        } else {
+            samePlayer = true
+        }
+        let sameSong = samePlayer && old.title == track.title &&
             (old.artist == track.artist || old.artist.isEmpty || track.artist.isEmpty)
         guard sameSong else { tracks[source] = track; activityAt[source] = track.updatedAt; return }
         if track.playing != old.playing { activityAt[source] = track.updatedAt }
@@ -115,12 +166,16 @@ struct SpatialMediaState {
         let artist = track.artist.isEmpty ? old.artist : track.artist
         let duration = track.duration ?? old.duration
         let position = track.position ?? old.estimatedPosition(at: track.updatedAt)
+        let appName = track.appName ?? old.appName
+        let appBundleID = track.appBundleID ?? old.appBundleID
         if track.playing == old.playing, artist == old.artist, duration == old.duration,
+           appName == old.appName, appBundleID == old.appBundleID,
            track.position == nil || (!track.playing && position == old.position),
            track.artwork == nil || track.artwork == old.artwork { return }
         tracks[source] = SpatialMediaTrack(source: source, title: track.title, artist: artist,
             playing: track.playing, duration: duration, position: position.map { min($0, duration ?? $0) },
-            updatedAt: track.updatedAt, artwork: track.artwork ?? old.artwork)
+            updatedAt: track.updatedAt, artwork: track.artwork ?? old.artwork,
+            appName: appName, appBundleID: appBundleID)
     }
     func activityTimestamp(for track: SpatialMediaTrack) -> TimeInterval { activityAt[track.source] ?? track.updatedAt }
     func active(now: TimeInterval, keepsPaused: Bool = false) -> SpatialMediaTrack? {
@@ -140,7 +195,7 @@ enum SpatialMediaPollingPolicy {
     /// strand an otherwise running provider behind the idle placeholder.
     static func shouldProbe(_ source: SpatialMediaSource, track: SpatialMediaTrack?, keepsPaused: Bool,
                             lastAttempt: TimeInterval, now: TimeInterval) -> Bool {
-        guard source != .qqMusic else { return false }
+        guard source.isKnownApp && source != .qqMusic else { return false }
         if track?.playing == true { return now - lastAttempt >= 8 }
         return keepsPaused && now - lastAttempt >= 10
     }
@@ -179,11 +234,11 @@ final class SpatialDockMediaService {
     private var lastRunningDiscovery: TimeInterval = -.infinity
     private var runningSourceHint: SpatialMediaSource? {
         if let preferredRunningSource, runningSources.contains(preferredRunningSource) { return preferredRunningSource }
-        return SpatialMediaSource.allCases.first { runningSources.contains($0) }
+        return SpatialMediaSource.knownApps.first { runningSources.contains($0) }
     }
     private func refreshRunningSources() {
         lastRunningDiscovery = ProcessInfo.processInfo.systemUptime
-        runningSources = Set(SpatialMediaSource.allCases.filter { source in
+        runningSources = Set(SpatialMediaSource.knownApps.filter { source in
             NSRunningApplication.runningApplications(withBundleIdentifier: source.bundleID).contains { !$0.isTerminated }
         })
         if let preferredRunningSource, !runningSources.contains(preferredRunningSource) { self.preferredRunningSource = nil }
@@ -193,6 +248,7 @@ final class SpatialDockMediaService {
     private var pauseExpiry: DispatchWorkItem?
     private var generation: UInt64 = 0
     private var seedRequested = false
+    private var eventRecoveryTimer: Timer?
     private let scriptQueue = DispatchQueue(label: "com.local.FinderX.spatialDock.media", qos: .utility)
     private let qqQueue = DispatchQueue(label: "com.local.FinderX.spatialDock.qqMusic", qos: .userInitiated)
     private let qqControls = SpatialQQMusicControls()
@@ -203,6 +259,7 @@ final class SpatialDockMediaService {
     func subscribe(keepsPaused: Bool = false, _ callback: @escaping (SpatialMediaTrack?, SpatialMediaSource?) -> Void) -> UUID {
         let token = UUID(); subscribers[token] = Subscriber(keepsPaused: keepsPaused, callback: callback)
         startIfNeeded()
+        syncEventRecoveryTimer()
         seedIfNeeded()
         publish()
         return token
@@ -212,15 +269,16 @@ final class SpatialDockMediaService {
         subscribers[token]?.keepsPaused = value
         if value {
             scheduleQQRefresh(event: false)
-            for source in SpatialMediaSource.allCases where source != .qqMusic {
+            for source in SpatialMediaSource.knownApps where source != .qqMusic {
                 refreshScript(source, includeArtwork: state.tracks[source]?.artwork == nil)
             }
+            MediaRemoteAdapterService.shared.probeNow(force: true)
         }
         publish()
     }
     @discardableResult
     func subscribeEvents(_ callback: @escaping (SpatialMediaTrack) -> Void) -> UUID {
-        let token = UUID(); eventSubscribers[token] = callback; startIfNeeded(); return token
+        let token = UUID(); eventSubscribers[token] = callback; startIfNeeded(); syncEventRecoveryTimer(); return token
     }
     func unsubscribe(_ token: UUID) {
         subscribers.removeValue(forKey: token); eventSubscribers.removeValue(forKey: token)
@@ -230,6 +288,25 @@ final class SpatialDockMediaService {
             if eventSubscribers.isEmpty { stop() }
             else { qqQueue.async { [qqControls] in qqControls.reset() } }
         }
+        syncEventRecoveryTimer()
+    }
+
+    private func syncEventRecoveryTimer() {
+        // Dock already owns a 2s recovery tick. Only a HUD-only subscriber
+        // without a Dock media subscription needs the shared fallback timer.
+        guard subscribers.isEmpty, !eventSubscribers.isEmpty else {
+            eventRecoveryTimer?.invalidate(); eventRecoveryTimer = nil
+            return
+        }
+        guard eventRecoveryTimer == nil else { return }
+        let timer = Timer.scheduledTimer(withTimeInterval: 4, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.subscribers.isEmpty, !self.eventSubscribers.isEmpty else { return }
+                MediaRemoteAdapterService.shared.probeIfNeeded()
+            }
+        }
+        timer.tolerance = 1
+        eventRecoveryTimer = timer
     }
 
     private func startIfNeeded() {
@@ -254,10 +331,14 @@ final class SpatialDockMediaService {
         terminated = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didTerminateApplicationNotification, object:nil, queue:.main) { [weak self] note in
             let bundle = (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier
             Task { @MainActor in
-                if let self, let source = SpatialMediaSource.allCases.first(where: { $0.bundleID == bundle }) {
+                guard let self else { return }
+                if let source = SpatialMediaSource.knownApps.first(where: { $0.bundleID == bundle }) {
                     self.refreshRunningSources()
                     if source == .qqMusic { self.stopQQ(); self.startQQIfRunning() }
                     else { self.state.receive(nil, source: source) }
+                    self.publish()
+                } else if let bundle, self.state.tracks[.system]?.appBundleID == bundle {
+                    self.state.receive(nil, source: .system)
                     self.publish()
                 }
             }
@@ -266,7 +347,7 @@ final class SpatialDockMediaService {
         for name in [NSWorkspace.didLaunchApplicationNotification,NSWorkspace.didActivateApplicationNotification] {
             qqWorkspaceObservers.append(ws.addObserver(forName:name,object:nil,queue:.main){[weak self] note in
                 let bundle=(note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier
-                guard let source = SpatialMediaSource.allCases.first(where: { $0.bundleID == bundle }) else { return }
+                guard let source = SpatialMediaSource.knownApps.first(where: { $0.bundleID == bundle }) else { return }
                 Task { @MainActor in
                     guard let self,!self.distributed.isEmpty else{return}
                     self.runningSources.insert(source)
@@ -287,6 +368,10 @@ final class SpatialDockMediaService {
             })
         }
         startQQIfRunning()
+        MediaRemoteAdapterService.shared.onSnapshot = { [weak self] snapshot in
+            self?.receiveMediaRemoteSnapshot(snapshot)
+        }
+        MediaRemoteAdapterService.shared.start()
     }
 
     private func startQQIfRunning() {
@@ -352,13 +437,14 @@ final class SpatialDockMediaService {
            now - lastQQProbe >= (needsFastCheck ? 1.5 : 9) {
             scheduleQQRefresh(event: false)
         }
-        for source in SpatialMediaSource.allCases {
+        for source in SpatialMediaSource.knownApps {
             let track = state.tracks[source]
             if SpatialMediaPollingPolicy.shouldProbe(source, track: track, keepsPaused: keepsPaused,
                                                      lastAttempt: scriptReadAt[source] ?? -.infinity, now: now) {
                 refreshScript(source, includeArtwork: track == nil)
             }
         }
+        MediaRemoteAdapterService.shared.probeIfNeeded()
     }
 
     private func scheduleQQRefresh(event: Bool, retry: Bool = false) {
@@ -431,15 +517,16 @@ final class SpatialDockMediaService {
         guard !seedRequested, !subscribers.isEmpty else { return }
         seedRequested = true
         if qqTarget != nil { scheduleQQRefresh(event: false) }
-        for source in SpatialMediaSource.allCases where source != .qqMusic {
+        for source in SpatialMediaSource.knownApps where source != .qqMusic {
             refreshScript(source, includeArtwork: true)
         }
+        MediaRemoteAdapterService.shared.probeNow(force: true)
     }
 
     /// Only query an already-authorized, running player. Discard replies that
     /// raced a newer notification or a relaunch of the same bundle.
     private func refreshScript(_ source: SpatialMediaSource, includeArtwork: Bool) {
-        guard source != .qqMusic, !subscribers.isEmpty, !scriptInFlight.contains(source) else { return }
+        guard source.isKnownApp, source != .qqMusic, !subscribers.isEmpty, !scriptInFlight.contains(source) else { return }
         // Count absent or unauthorized players as attempts as well. Avoid
         // re-enumerating them on every 2-second Dock refresh.
         scriptReadAt[source] = ProcessInfo.processInfo.systemUptime
@@ -484,9 +571,72 @@ final class SpatialDockMediaService {
         if let terminated { NSWorkspace.shared.notificationCenter.removeObserver(terminated); self.terminated = nil }
         for token in qqWorkspaceObservers {NSWorkspace.shared.notificationCenter.removeObserver(token)}
         qqWorkspaceObservers.removeAll()
+        MediaRemoteAdapterService.shared.onSnapshot = nil
+        MediaRemoteAdapterService.shared.stop()
         stopQQ()
         pauseExpiry?.cancel(); pauseExpiry = nil
         state = SpatialMediaState()
+    }
+
+    /// Receives universal Now Playing updates from MediaRemoteAdapterService
+    /// (NetEase Cloud Music, browsers, YouTube Music, IINA, VLC, etc.).
+    private func receiveMediaRemoteSnapshot(_ snapshot: MediaRemoteSnapshot?) {
+        guard !distributed.isEmpty else { return }
+        guard let snapshot else {
+            if state.tracks[.system] != nil {
+                state.receive(nil, source: .system)
+                publish()
+            }
+            return
+        }
+        // Avoid duplicating tracks already handled natively by Apple Music, Spotify, or QQ Music.
+        if let bid = snapshot.bundleIdentifier,
+           let known = SpatialMediaSource.knownApps.first(where: { $0.bundleID.caseInsensitiveCompare(bid) == .orderedSame }),
+           state.tracks[known] != nil {
+            if state.tracks[.system] != nil {
+                state.receive(nil, source: .system)
+                publish()
+            }
+            return
+        }
+        let old = state.tracks[.system]
+        let sameSystemIdentity = (old?.appBundleID?.lowercased() ?? "") == (snapshot.bundleIdentifier?.lowercased() ?? "")
+            && old?.title == snapshot.title
+            && old?.artist == snapshot.artist
+        let track = SpatialMediaTrack(
+            source: .system,
+            title: snapshot.title,
+            artist: snapshot.artist,
+            playing: snapshot.playing,
+            duration: snapshot.duration,
+            position: snapshot.position,
+            updatedAt: snapshot.updatedAt,
+            artwork: sameSystemIdentity ? old?.artwork : nil,
+            appName: snapshot.appName,
+            appBundleID: snapshot.bundleIdentifier
+        )
+        let changedSongOrState = old == nil || !sameSystemIdentity || old?.playing != track.playing
+        let changedPosition = old?.estimatedPosition(at: track.updatedAt).flatMap { before in track.position.map { abs($0 - before) > 2 } } ?? false
+        state.receive(track, source: .system)
+        if changedSongOrState || changedPosition {
+            for callback in Array(eventSubscribers.values) { callback(track) }
+        }
+        publish()
+        if let rawArtwork = snapshot.artworkData, state.tracks[.system]?.artwork == nil {
+            let current = generation
+            let expectedBID = track.appBundleID?.lowercased() ?? ""
+            scriptQueue.async { [weak self] in
+                guard let thumb = SpatialMediaArtwork.thumbnail(rawArtwork) else { return }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.generation == current, var active = self.state.tracks[.system],
+                          (active.appBundleID?.lowercased() ?? "") == expectedBID,
+                          active.title == track.title, active.artist == track.artist else { return }
+                    active.artwork = thumb
+                    self.state.receive(active, source: .system)
+                    self.publish()
+                }
+            }
+        }
     }
 
     private func receive(source: SpatialMediaSource, title: String, artist: String, playerState: String,
@@ -549,7 +699,24 @@ final class SpatialDockMediaService {
     /// Only a direct UI invocation calls this. The Apple Events permission
     /// prompt, if required, belongs to this user action. Unsupported commands
     /// do not send fake global media keys or launch an inactive player.
-    func perform(_ command: SpatialMediaCommand, source: SpatialMediaSource, completion: @escaping @MainActor (Bool) -> Void) {
+    func perform(_ command: SpatialMediaCommand, source: SpatialMediaSource, expectedBundleID: String? = nil, completion: @escaping @MainActor (Bool) -> Void) {
+        if source == .system {
+            // Use the identity carried by the actual rendered control. Do not
+            // replace a missing target with whichever player is active now.
+            guard !distributed.isEmpty,
+                  let targetBID = expectedBundleID?.trimmingCharacters(in: .whitespacesAndNewlines), !targetBID.isEmpty,
+                  let track = state.tracks[.system], track.canPerform(command),
+                  track.resolvedBundleID?.caseInsensitiveCompare(targetBID) == .orderedSame else {
+                completion(false); return
+            }
+            let current = generation
+            MediaRemoteAdapterService.shared.sendCommand(command, expectedBundleID: targetBID) { [weak self] accepted in
+                // Acceptance is not confirmation of playback state. The
+                // adapter schedules a fresh authoritative snapshot instead.
+                completion(accepted && self?.generation == current)
+            }
+            return
+        }
         if source == .qqMusic {
             guard let target=qqTarget,!distributed.isEmpty else {completion(false);return}
             if case .seek=command {completion(false);return}
@@ -599,7 +766,9 @@ final class SpatialDockMediaService {
                     switch fresh {
                     case .track(let track):
                         if self.state.tracks[source] == old || self.state.tracks[source]?.title == track.title {
+                            let changed = self.state.tracks[source] != track
                             self.state.receive(track, source: source)
+                            if changed { for callback in Array(self.eventSubscribers.values) { callback(track) } }
                         }
                     case .stopped:
                         if self.state.tracks[source] == old { self.state.receive(nil, source: source) }

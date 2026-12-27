@@ -168,5 +168,30 @@ final class DirectorySpaceScannerTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: root) }
         try action(root)
     }
+    func testDetailedAnalysisExcludesOnlyRealTrashRootsAndNeverCountsTheirContents() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("FinderXTrashScope-" + UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let paths = [".Trash/old.zip", ".Trashes/501/old.dmg", "ordinary/Trash/keep.zip", "ordinary/.Trash/keep.dmg", "ordinary/.Trashes/also-keep.bin"]
+        for name in paths {
+            let file = root.appendingPathComponent(name)
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(repeating: 5, count: 8192).write(to: file)
+        }
+        let policy = SpaceAnalysisTrashExclusion(home: root, volume: root)
+        let report = DirectorySpaceScanner.scan(root, trashExclusion: policy)
+        XCTAssertTrue(report.excludedTrash)
+        XCTAssertEqual(report.files, 3)
+        XCTAssertEqual(Set(report.ranking(.largeFiles).entries.map { $0.url.lastPathComponent }), Set(["keep.zip", "keep.dmg", "also-keep.bin"]))
+        XCTAssertFalse(report.ranking(.children).entries.contains { [".Trash", ".Trashes"].contains($0.url.lastPathComponent) })
+        XCTAssertNil(report.treeIndex?.report(for: root.appendingPathComponent(".Trash")))
+        let inside = DirectorySpaceScanner.scan(root.appendingPathComponent(".Trashes/501"), trashExclusion: policy)
+        XCTAssertEqual(inside.state, .unavailable)
+        XCTAssertEqual(inside.files, 0)
+        // Folder-size-only calculations still mean actual directory contents;
+        // detailed Space Analysis's excluded total is never seeded as exact.
+        let size = DirectorySpaceScanner.scan(root, detailed: false, trashExclusion: policy)
+        XCTAssertEqual(size.files, 5)
+    }
+
 }
 

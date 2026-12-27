@@ -110,7 +110,9 @@ final class DynamicIslandHUDLegibilityTests: XCTestCase {
         under.collectionBehavior = [.canJoinAllSpaces,.stationary]
         let backdrop = HUDTestBackdrop(frame: CGRect(origin: .zero, size: frame.size))
         under.contentView = backdrop
-        let fixture = DynamicIslandHUD.motionFixture()
+        // This optical comparison isolates the exact glass body; the separate notch QA
+        // exercises the physical black camera bridge and attached layout.
+        let fixture = DynamicIslandHUD.motionFixture(useAttachedNotch: false)
         defer { fixture.dismissMotionFixture(); under.orderOut(nil); under.close() }
         let captureDir = ProcessInfo.processInfo.environment["FINDERX_HUD_CAPTURE_DIR"]
         if let captureDir {

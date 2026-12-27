@@ -121,13 +121,22 @@ private final class ReadableLiquidGlassCapsuleView: NSView {
     #if DEBUG
     var testNativeStyle: Int? { dockSurface.glassView.nativeGlassStyleForTesting }
     var testUsesDockGlass: Bool { dockSurface.glassView.usesSystemDockMaterialForTesting
-        && dockSurface.glassView.resolvedMaterial == .liquidGlass && dockSurface.glassView.resolvedClarity == 1 }
+        && dockSurface.glassView.resolvedMaterial == .liquidGlass && dockSurface.glassView.resolvedClarity == 1 && !dockSurface.isHidden }
     var testForegroundSeparateFromNativeGlass: Bool { subviews.count == 2 && contentContainer.superview === self }
     #endif
 
     func setCornerRadius(_ radius: CGFloat) { dockSurface.setCornerRadius(radius) }
+
+    // The camera aperture is physically black. Its expanded content shares
+    // that same black silhouette rather than a second optical surface.
+    func setIslandContentOnly(_ enabled: Bool) {
+        guard dockSurface.isHidden != enabled else { return }
+        dockSurface.isHidden = enabled
+        appearance = enabled ? NSAppearance(named: .darkAqua) : nil
+    }
+
     func refreshAppearance() {
-        dockSurface.glassView.applyCurrentSettings()
+        if !dockSurface.isHidden { dockSurface.glassView.applyCurrentSettings() }
         updateInkEdges(in: contentContainer)
     }
 
@@ -145,13 +154,14 @@ private final class ReadableLiquidGlassCapsuleView: NSView {
         } else if view is NSTextField || view is NSImageView {
             if !view.wantsLayer { view.wantsLayer = true }
             let edge = DynamicIslandHUDPalette(dark: isDarkAppearance, solid: false).contrastEdge.cgColor
-            if let layer = view.layer, layer.shadowColor != edge || layer.shadowOpacity != 0.85 {
+            let opacity: Float = dockSurface.isHidden ? 0 : 0.85
+            if let layer = view.layer, layer.shadowColor != edge || layer.shadowOpacity != opacity {
                 // Do not invalidate existing foreground layers for every
                 // repeat hardware key event; only new glyphs or appearance changes.
                 layer.shadowColor = edge
                 layer.shadowOffset = .zero
                 layer.shadowRadius = 0.8
-                layer.shadowOpacity = 0.85
+                layer.shadowOpacity = opacity
                 layer.masksToBounds = false
             }
         }
@@ -269,6 +279,8 @@ final class SegmentedLiquidMeterView: NSView {
 private final class DynamicIslandProgressView: NSView {
     var onToggleExpand: (() -> Void)?
     var onOpenTransfers: (() -> Void)?
+    var onCancel: (() -> Void)?
+    var onHoverChanged: ((Bool) -> Void)?
 
     private let headerTapArea = NSView()
     private let iconView = NSImageView()
@@ -278,11 +290,14 @@ private final class DynamicIslandProgressView: NSView {
     private let trackView = NSView()
     private let fillView = NSView()
     private var fillWidthConstraint: NSLayoutConstraint!
+    private var collapsedBottomConstraint: NSLayoutConstraint!
+    private var expandedBottomConstraint: NSLayoutConstraint!
 
     private let expandedSection = NSView()
     private let separator = NSView()
     private let expandedHintLabel = NSTextField(labelWithString: "")
     private let openTransfersButton = NSButton()
+    private let cancelButton = NSButton()
     private let collapseButton = NSButton()
 
     private var lastSymbol: String = ""
@@ -367,6 +382,14 @@ private final class DynamicIslandProgressView: NSView {
             action: #selector(openTransfersClicked)
         )
         configureActionButton(
+            cancelButton,
+            title: L("取消", "Cancel"),
+            symbol: "xmark",
+            accent: false,
+            action: #selector(cancelClicked)
+        )
+        cancelButton.isHidden = true
+        configureActionButton(
             collapseButton,
             title: L("收起", "Collapse"),
             symbol: "chevron.up",
@@ -374,7 +397,7 @@ private final class DynamicIslandProgressView: NSView {
             action: #selector(collapseClicked)
         )
 
-        let buttonRow = NSStackView(views: [expandedHintLabel, openTransfersButton, collapseButton])
+        let buttonRow = NSStackView(views: [expandedHintLabel, openTransfersButton, cancelButton, collapseButton])
         buttonRow.orientation = .horizontal
         buttonRow.alignment = .centerY
         buttonRow.spacing = 6
@@ -417,7 +440,6 @@ private final class DynamicIslandProgressView: NSView {
             expandedSection.topAnchor.constraint(equalTo: headerTapArea.bottomAnchor),
             expandedSection.leadingAnchor.constraint(equalTo: leadingAnchor),
             expandedSection.trailingAnchor.constraint(equalTo: trailingAnchor),
-            expandedSection.bottomAnchor.constraint(equalTo: bottomAnchor),
 
             separator.topAnchor.constraint(equalTo: expandedSection.topAnchor, constant: 2),
             separator.leadingAnchor.constraint(equalTo: expandedSection.leadingAnchor, constant: 15),
@@ -429,6 +451,10 @@ private final class DynamicIslandProgressView: NSView {
             buttonRow.trailingAnchor.constraint(equalTo: expandedSection.trailingAnchor, constant: -15),
             buttonRow.bottomAnchor.constraint(lessThanOrEqualTo: expandedSection.bottomAnchor, constant: -10)
         ])
+        collapsedBottomConstraint = headerTapArea.bottomAnchor.constraint(equalTo: bottomAnchor)
+        expandedBottomConstraint = expandedSection.bottomAnchor.constraint(equalTo: bottomAnchor)
+        collapsedBottomConstraint.isActive = true
+        expandedBottomConstraint.isActive = false
 
         updateColors()
     }
@@ -466,6 +492,8 @@ private final class DynamicIslandProgressView: NSView {
             trackView.layer?.backgroundColor = palette.meterTrack.cgColor
             separator.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(isDark ? 0.12 : 0.10).cgColor
             openTransfersButton.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(isDark ? 0.22 : 0.14).cgColor
+            cancelButton.layer?.backgroundColor = NSColor.systemRed.withAlphaComponent(isDark ? 0.20 : 0.12).cgColor
+            cancelButton.contentTintColor = .systemRed
             collapseButton.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(isDark ? 0.10 : 0.07).cgColor
             if let accent = lastAccent {
                 let readable = DynamicIslandHUDPalette.dynamicAccent(accent)
@@ -491,11 +519,13 @@ private final class DynamicIslandProgressView: NSView {
     override func mouseEntered(with event: NSEvent) {
         isHovered = true
         chevronView.contentTintColor = .labelColor
+        onHoverChanged?(true)
     }
 
     override func mouseExited(with event: NSEvent) {
         isHovered = false
         chevronView.contentTintColor = .tertiaryLabelColor
+        onHoverChanged?(false)
     }
 
     override func mouseUp(with event: NSEvent) {
@@ -516,7 +546,9 @@ private final class DynamicIslandProgressView: NSView {
         fraction: Double?,
         accent: NSColor,
         expanded: Bool,
-        animated: Bool
+        animated: Bool,
+        canCancel: Bool = false,
+        islandContent: Bool = false
     ) {
         if lastSymbol != symbol {
             lastSymbol = symbol
@@ -533,10 +565,15 @@ private final class DynamicIslandProgressView: NSView {
             }
         }
         if titleLabel.stringValue != title { titleLabel.stringValue = title }
-        if detailLabel.stringValue != detail { detailLabel.stringValue = detail }
-
+        let progressSummary = fraction.flatMap {
+            $0.isFinite ? "\(Int((min(1,max(0,$0))*100).rounded()))%" : nil
+        }
+        let displayedDetail = islandContent && expanded ? (progressSummary ?? "") : detail
+        if detailLabel.stringValue != displayedDetail { detailLabel.stringValue = displayedDetail }
         let hintText = detail.isEmpty ? L("正在传输…", "Transferring…") : detail
         if expandedHintLabel.stringValue != hintText { expandedHintLabel.stringValue = hintText }
+        expandedHintLabel.isHidden = islandContent && expanded && !displayedDetail.isEmpty && hintText == displayedDetail
+        cancelButton.isHidden = !canCancel
 
         let trackWidth: CGFloat = expanded ? 290 : 258
         let clamped = fraction.map { max(0.0, min(1.0, $0)) }
@@ -557,6 +594,13 @@ private final class DynamicIslandProgressView: NSView {
 
         if isExpanded != expanded {
             isExpanded = expanded
+            if expanded {
+                collapsedBottomConstraint.isActive = false
+                expandedBottomConstraint.isActive = true
+            } else {
+                expandedBottomConstraint.isActive = false
+                collapsedBottomConstraint.isActive = true
+            }
             let chevCfg = NSImage.SymbolConfiguration(pointSize: 10, weight: .semibold)
             chevronView.image = NSImage(
                 systemSymbolName: expanded ? "chevron.up" : "chevron.down",
@@ -598,9 +642,841 @@ private final class DynamicIslandProgressView: NSView {
         onOpenTransfers?()
     }
 
+    @objc private func cancelClicked() {
+        FinderHaptics.tap()
+        onCancel?()
+    }
+
     @objc private func collapseClicked() {
         FinderHaptics.tap()
         onToggleExpand?()
+    }
+}
+
+// MARK: - Hover-Expandable Media Micro-Control Capsule View
+
+@MainActor
+private final class DynamicIslandMediaView: NSView {
+    var onHoverChanged: ((Bool) -> Void)?
+    var onCommand: ((SpatialMediaCommand) -> Void)?
+    var onOpenApp: (() -> Void)?
+
+    private let headerTapArea = NSView()
+    private let artworkView = NSImageView()
+    private let eqContainer = NSView()
+    private var eqBars: [NSView] = []
+    private let titleLabel = NSTextField(labelWithString: "")
+    private let subtitleLabel = NSTextField(labelWithString: "")
+    private let stateIcon = NSImageView()
+    private let chevronView = NSImageView()
+
+    private let expandedSection = NSView()
+    private let separator = NSView()
+    private let timelineRow = NSView()
+    private let elapsedLabel = NSTextField(labelWithString: "0:00")
+    private let durationLabel = NSTextField(labelWithString: "0:00")
+    private let seekTrack = NSView()
+    private let seekFill = NSView()
+    private var seekFillWidthConstraint: NSLayoutConstraint!
+    private var timelineHeightConstraint: NSLayoutConstraint!
+    private var collapsedBottomConstraint: NSLayoutConstraint!
+    private var expandedBottomConstraint: NSLayoutConstraint!
+    private var timelineUpdateTimer: Timer?
+
+    private let prevButton = NSButton()
+    private let playPauseButton = NSButton()
+    private let nextButton = NSButton()
+    private let openAppButton = NSButton()
+
+    private var trackingAreaRef: NSTrackingArea?
+    private var currentTrack: SpatialMediaTrack?
+    private var lastArtworkHash: Int?
+    private var isExpanded = false
+    private var isPlayingEq = false
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        setupUI()
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    private func setupUI() {
+        headerTapArea.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(headerTapArea)
+
+        artworkView.wantsLayer = true
+        artworkView.layer?.cornerRadius = 6
+        artworkView.layer?.cornerCurve = .continuous
+        artworkView.layer?.masksToBounds = true
+        artworkView.imageScaling = .scaleProportionallyUpOrDown
+        artworkView.isHidden = true
+        artworkView.translatesAutoresizingMaskIntoConstraints = false
+        headerTapArea.addSubview(artworkView)
+
+        eqContainer.translatesAutoresizingMaskIntoConstraints = false
+        headerTapArea.addSubview(eqContainer)
+
+        let barHeights: [CGFloat] = [8, 14, 10]
+        for idx in 0..<3 {
+            let bar = NSView()
+            bar.wantsLayer = true
+            bar.layer?.cornerRadius = 1.5
+            bar.translatesAutoresizingMaskIntoConstraints = false
+            eqContainer.addSubview(bar)
+            NSLayoutConstraint.activate([
+                bar.leadingAnchor.constraint(equalTo: eqContainer.leadingAnchor, constant: CGFloat(idx) * 5.5),
+                bar.bottomAnchor.constraint(equalTo: eqContainer.bottomAnchor),
+                bar.widthAnchor.constraint(equalToConstant: 3),
+                bar.heightAnchor.constraint(equalToConstant: barHeights[idx])
+            ])
+            eqBars.append(bar)
+        }
+
+        titleLabel.font = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
+        titleLabel.textColor = .labelColor
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        subtitleLabel.font = NSFont.systemFont(ofSize: 11, weight: .regular)
+        subtitleLabel.textColor = LiquidGlassTokens.readableSecondaryText
+        subtitleLabel.lineBreakMode = .byTruncatingTail
+        subtitleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        let textStack = NSStackView(views: [titleLabel, subtitleLabel])
+        textStack.orientation = .vertical
+        textStack.alignment = .leading
+        textStack.spacing = 1
+        textStack.translatesAutoresizingMaskIntoConstraints = false
+        headerTapArea.addSubview(textStack)
+
+        stateIcon.translatesAutoresizingMaskIntoConstraints = false
+        headerTapArea.addSubview(stateIcon)
+
+        let chevCfg = NSImage.SymbolConfiguration(pointSize: 10, weight: .semibold)
+        chevronView.image = NSImage(systemSymbolName: "chevron.down", accessibilityDescription: nil)?
+            .withSymbolConfiguration(chevCfg)
+        chevronView.contentTintColor = .tertiaryLabelColor
+        chevronView.translatesAutoresizingMaskIntoConstraints = false
+        headerTapArea.addSubview(chevronView)
+
+        expandedSection.translatesAutoresizingMaskIntoConstraints = false
+        expandedSection.isHidden = true
+        expandedSection.alphaValue = 0
+        addSubview(expandedSection)
+
+        separator.wantsLayer = true
+        separator.translatesAutoresizingMaskIntoConstraints = false
+        expandedSection.addSubview(separator)
+
+        timelineRow.translatesAutoresizingMaskIntoConstraints = false
+        expandedSection.addSubview(timelineRow)
+
+        elapsedLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .medium)
+        elapsedLabel.textColor = LiquidGlassTokens.readableSecondaryText
+        elapsedLabel.setContentHuggingPriority(.required, for: .horizontal)
+        elapsedLabel.translatesAutoresizingMaskIntoConstraints = false
+        timelineRow.addSubview(elapsedLabel)
+
+        durationLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .medium)
+        durationLabel.textColor = LiquidGlassTokens.readableSecondaryText
+        durationLabel.alignment = .right
+        durationLabel.setContentHuggingPriority(.required, for: .horizontal)
+        durationLabel.translatesAutoresizingMaskIntoConstraints = false
+        timelineRow.addSubview(durationLabel)
+
+        seekTrack.wantsLayer = true
+        seekTrack.layer?.cornerRadius = 2.5
+        seekTrack.translatesAutoresizingMaskIntoConstraints = false
+        timelineRow.addSubview(seekTrack)
+
+        seekFill.wantsLayer = true
+        seekFill.layer?.cornerRadius = 2.5
+        seekFill.translatesAutoresizingMaskIntoConstraints = false
+        seekTrack.addSubview(seekFill)
+        seekFillWidthConstraint = seekFill.widthAnchor.constraint(equalToConstant: 0)
+        timelineHeightConstraint = timelineRow.heightAnchor.constraint(equalToConstant: 20)
+
+        configureControlButton(prevButton, symbol: "backward.fill", pointSize: 12.5, accent: false, width: 32, height: 28, action: #selector(prevClicked))
+        configureControlButton(playPauseButton, symbol: "pause.fill", pointSize: 13.5, accent: true, width: 38, height: 30, action: #selector(playPauseClicked))
+        configureControlButton(nextButton, symbol: "forward.fill", pointSize: 12.5, accent: false, width: 32, height: 28, action: #selector(nextClicked))
+        configureControlButton(openAppButton, symbol: "arrow.up.right.square", pointSize: 11.5, accent: false, width: 28, height: 26, action: #selector(openAppClicked))
+        openAppButton.toolTip = L("打开播放器", "Open Player")
+
+        let leftSpacer = NSView()
+        leftSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let rightSpacer = NSView()
+        rightSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let controlsRow = NSStackView(views: [leftSpacer, prevButton, playPauseButton, nextButton, rightSpacer, openAppButton])
+        controlsRow.orientation = .horizontal
+        controlsRow.alignment = .centerY
+        controlsRow.spacing = 8
+        controlsRow.translatesAutoresizingMaskIntoConstraints = false
+        expandedSection.addSubview(controlsRow)
+
+        NSLayoutConstraint.activate([
+            headerTapArea.topAnchor.constraint(equalTo: topAnchor),
+            headerTapArea.leadingAnchor.constraint(equalTo: leadingAnchor),
+            headerTapArea.trailingAnchor.constraint(equalTo: trailingAnchor),
+            headerTapArea.heightAnchor.constraint(equalToConstant: 46),
+
+            artworkView.leadingAnchor.constraint(equalTo: headerTapArea.leadingAnchor, constant: 12),
+            artworkView.centerYAnchor.constraint(equalTo: headerTapArea.centerYAnchor),
+            artworkView.widthAnchor.constraint(equalToConstant: 28),
+            artworkView.heightAnchor.constraint(equalToConstant: 28),
+
+            eqContainer.leadingAnchor.constraint(equalTo: headerTapArea.leadingAnchor, constant: 16),
+            eqContainer.centerYAnchor.constraint(equalTo: headerTapArea.centerYAnchor),
+            eqContainer.widthAnchor.constraint(equalToConstant: 16),
+            eqContainer.heightAnchor.constraint(equalToConstant: 16),
+
+            textStack.leadingAnchor.constraint(equalTo: artworkView.trailingAnchor, constant: 8),
+            textStack.trailingAnchor.constraint(lessThanOrEqualTo: stateIcon.leadingAnchor, constant: -8),
+            textStack.centerYAnchor.constraint(equalTo: headerTapArea.centerYAnchor),
+
+            stateIcon.trailingAnchor.constraint(equalTo: chevronView.leadingAnchor, constant: -6),
+            stateIcon.centerYAnchor.constraint(equalTo: headerTapArea.centerYAnchor),
+            stateIcon.widthAnchor.constraint(equalToConstant: 15),
+            stateIcon.heightAnchor.constraint(equalToConstant: 15),
+
+            chevronView.trailingAnchor.constraint(equalTo: headerTapArea.trailingAnchor, constant: -13),
+            chevronView.centerYAnchor.constraint(equalTo: headerTapArea.centerYAnchor),
+            chevronView.widthAnchor.constraint(equalToConstant: 10),
+            chevronView.heightAnchor.constraint(equalToConstant: 10),
+
+            expandedSection.topAnchor.constraint(equalTo: headerTapArea.bottomAnchor),
+            expandedSection.leadingAnchor.constraint(equalTo: leadingAnchor),
+            expandedSection.trailingAnchor.constraint(equalTo: trailingAnchor),
+
+            separator.topAnchor.constraint(equalTo: expandedSection.topAnchor, constant: 1),
+            separator.leadingAnchor.constraint(equalTo: expandedSection.leadingAnchor, constant: 14),
+            separator.trailingAnchor.constraint(equalTo: expandedSection.trailingAnchor, constant: -14),
+            separator.heightAnchor.constraint(equalToConstant: 0.75),
+
+            timelineRow.topAnchor.constraint(equalTo: separator.bottomAnchor, constant: 7),
+            timelineRow.leadingAnchor.constraint(equalTo: expandedSection.leadingAnchor, constant: 14),
+            timelineRow.trailingAnchor.constraint(equalTo: expandedSection.trailingAnchor, constant: -14),
+            timelineHeightConstraint,
+
+            elapsedLabel.leadingAnchor.constraint(equalTo: timelineRow.leadingAnchor),
+            elapsedLabel.centerYAnchor.constraint(equalTo: timelineRow.centerYAnchor),
+            elapsedLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 28),
+
+            durationLabel.trailingAnchor.constraint(equalTo: timelineRow.trailingAnchor),
+            durationLabel.centerYAnchor.constraint(equalTo: timelineRow.centerYAnchor),
+            durationLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 28),
+
+            seekTrack.leadingAnchor.constraint(equalTo: elapsedLabel.trailingAnchor, constant: 8),
+            seekTrack.trailingAnchor.constraint(equalTo: durationLabel.leadingAnchor, constant: -8),
+            seekTrack.centerYAnchor.constraint(equalTo: timelineRow.centerYAnchor),
+            seekTrack.heightAnchor.constraint(equalToConstant: 5),
+
+            seekFill.leadingAnchor.constraint(equalTo: seekTrack.leadingAnchor),
+            seekFill.topAnchor.constraint(equalTo: seekTrack.topAnchor),
+            seekFill.bottomAnchor.constraint(equalTo: seekTrack.bottomAnchor),
+            seekFillWidthConstraint,
+
+            controlsRow.topAnchor.constraint(equalTo: timelineRow.bottomAnchor, constant: 6),
+            controlsRow.leadingAnchor.constraint(equalTo: expandedSection.leadingAnchor, constant: 14),
+            controlsRow.trailingAnchor.constraint(equalTo: expandedSection.trailingAnchor, constant: -14),
+            controlsRow.bottomAnchor.constraint(lessThanOrEqualTo: expandedSection.bottomAnchor, constant: -10),
+
+            leftSpacer.widthAnchor.constraint(equalTo: rightSpacer.widthAnchor)
+        ])
+        collapsedBottomConstraint = headerTapArea.bottomAnchor.constraint(equalTo: bottomAnchor)
+        expandedBottomConstraint = expandedSection.bottomAnchor.constraint(equalTo: bottomAnchor)
+        collapsedBottomConstraint.isActive = true
+        expandedBottomConstraint.isActive = false
+
+        updateColors()
+    }
+
+    private func configureControlButton(
+        _ button: NSButton,
+        symbol: String,
+        pointSize: CGFloat,
+        accent: Bool,
+        width: CGFloat,
+        height: CGFloat,
+        action: Selector
+    ) {
+        button.isBordered = false
+        button.wantsLayer = true
+        button.layer?.cornerRadius = height * 0.5
+        button.layer?.cornerCurve = .continuous
+        button.title = ""
+        let cfg = NSImage.SymbolConfiguration(pointSize: pointSize, weight: .semibold)
+        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
+            .withSymbolConfiguration(cfg)
+        button.imagePosition = .imageOnly
+        button.contentTintColor = accent ? .controlAccentColor : .labelColor
+        button.target = self
+        button.action = action
+        button.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            button.widthAnchor.constraint(equalToConstant: width),
+            button.heightAnchor.constraint(equalToConstant: height)
+        ])
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateColors()
+    }
+
+    private func updateColors() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let isDark = isDarkAppearance
+            let palette = DynamicIslandHUDPalette(dark: isDark, solid: NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency)
+            separator.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(isDark ? 0.12 : 0.10).cgColor
+            seekTrack.layer?.backgroundColor = palette.meterTrack.cgColor
+            seekFill.layer?.backgroundColor = DynamicIslandHUDPalette.dynamicAccent(.controlAccentColor).cgColor
+            playPauseButton.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(isDark ? 0.24 : 0.15).cgColor
+            let neutralBg = NSColor.labelColor.withAlphaComponent(isDark ? 0.10 : 0.07).cgColor
+            prevButton.layer?.backgroundColor = neutralBg
+            nextButton.layer?.backgroundColor = neutralBg
+            openAppButton.layer?.backgroundColor = neutralBg
+            let eqColor = (currentTrack?.playing == true ? NSColor.controlAccentColor : NSColor.tertiaryLabelColor).cgColor
+            for bar in eqBars { bar.layer?.backgroundColor = eqColor }
+        }
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingAreaRef { removeTrackingArea(existing) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingAreaRef = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        chevronView.contentTintColor = .labelColor
+        onHoverChanged?(true)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        chevronView.contentTintColor = .tertiaryLabelColor
+        onHoverChanged?(false)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let local = convert(event.locationInWindow, from: nil)
+        if isExpanded, !timelineRow.isHidden {
+            let inTrack = seekTrack.convert(local, from: self)
+            let hitRect = seekTrack.bounds.insetBy(dx: 0, dy: -6)
+            if hitRect.contains(inTrack), let track = currentTrack, track.canPerform(.seek(0)), let duration = track.duration, duration > 0 {
+                let w = max(1, seekTrack.bounds.width)
+                let ratio = max(0, min(1, Double(inTrack.x / w)))
+                FinderHaptics.tap()
+                seekFillWidthConstraint.constant = CGFloat(ratio) * w
+                elapsedLabel.stringValue = Self.formatTime(ratio * duration)
+                onCommand?(.seek(ratio * duration))
+                return
+            }
+        }
+        if headerTapArea.frame.contains(local) {
+            FinderHaptics.tap()
+            onOpenApp?()
+            return
+        }
+        super.mouseUp(with: event)
+    }
+
+    func update(track: SpatialMediaTrack, expanded: Bool, animated: Bool) {
+        currentTrack = track
+        for button in [prevButton, playPauseButton, nextButton] { button.isEnabled = track.hasVerifiedTransport }
+        openAppButton.isEnabled = track.resolvedBundleID != nil
+        titleLabel.stringValue = track.title
+        let sourceName = track.displaySourceName
+        subtitleLabel.stringValue = track.artist.isEmpty ? sourceName : "\(track.artist) · \(sourceName)"
+
+        if let data = track.artwork, !data.isEmpty {
+            let hash = data.hashValue
+            if lastArtworkHash != hash {
+                lastArtworkHash = hash
+                artworkView.image = NSImage(data: data)
+            }
+            artworkView.isHidden = false
+            eqContainer.isHidden = true
+            stopEqualizer()
+        } else {
+            lastArtworkHash = nil
+            artworkView.image = nil
+            artworkView.isHidden = true
+            eqContainer.isHidden = false
+            if track.playing && !FinderMotion.shouldReduceMotion {
+                startEqualizer()
+            } else {
+                stopEqualizer()
+            }
+        }
+
+        let stateCfg = NSImage.SymbolConfiguration(pointSize: 12.5, weight: .semibold)
+        stateIcon.image = NSImage(
+            systemSymbolName: track.playing ? "waveform" : "pause.fill",
+            accessibilityDescription: nil
+        )?.withSymbolConfiguration(stateCfg)
+        stateIcon.contentTintColor = track.playing ? .controlAccentColor : .secondaryLabelColor
+
+        let playCfg = NSImage.SymbolConfiguration(pointSize: 13.5, weight: .semibold)
+        playPauseButton.image = NSImage(
+            systemSymbolName: track.playing ? "pause.fill" : "play.fill",
+            accessibilityDescription: track.playing ? L("暂停", "Pause") : L("播放", "Play")
+        )?.withSymbolConfiguration(playCfg)
+
+        let now = ProcessInfo.processInfo.systemUptime
+        if let duration = track.duration, duration > 0, let pos = track.estimatedPosition(at: now) {
+            timelineRow.isHidden = false
+            timelineHeightConstraint.constant = 20
+            elapsedLabel.stringValue = Self.formatTime(pos)
+            durationLabel.stringValue = Self.formatTime(duration)
+            let fraction = max(0, min(1, pos / duration))
+            let trackW: CGFloat = max(seekTrack.bounds.width, 224)
+            seekFillWidthConstraint.constant = CGFloat(fraction) * trackW
+        } else {
+            timelineRow.isHidden = true
+            timelineHeightConstraint.constant = 0
+        }
+
+        updateColors()
+
+        syncTimelineTimer(active: expanded && track.playing && (track.duration ?? 0) > 0 && track.position != nil)
+
+        if isExpanded != expanded {
+            isExpanded = expanded
+            if expanded {
+                collapsedBottomConstraint.isActive = false
+                expandedBottomConstraint.isActive = true
+            } else {
+                expandedBottomConstraint.isActive = false
+                collapsedBottomConstraint.isActive = true
+            }
+            let chevCfg = NSImage.SymbolConfiguration(pointSize: 10, weight: .semibold)
+            chevronView.image = NSImage(
+                systemSymbolName: expanded ? "chevron.up" : "chevron.down",
+                accessibilityDescription: nil
+            )?.withSymbolConfiguration(chevCfg)
+            if expanded {
+                expandedSection.isHidden = false
+                if animated && !FinderMotion.shouldReduceMotion {
+                    NSAnimationContext.runAnimationGroup { ctx in
+                        ctx.duration = FinderMotion.Duration.quick
+                        ctx.timingFunction = FinderMotion.Timing.easeOut
+                        expandedSection.animator().alphaValue = 1
+                    }
+                } else {
+                    expandedSection.alphaValue = 1
+                }
+            } else {
+                if animated && !FinderMotion.shouldReduceMotion {
+                    NSAnimationContext.runAnimationGroup({ ctx in
+                        ctx.duration = FinderMotion.Duration.fast
+                        ctx.timingFunction = FinderMotion.Timing.easeIn
+                        expandedSection.animator().alphaValue = 0
+                    }, completionHandler: { [weak self] in
+                        Task { @MainActor in
+                            guard let self, !self.isExpanded else { return }
+                            self.expandedSection.isHidden = true
+                        }
+                    })
+                } else {
+                    expandedSection.alphaValue = 0
+                    expandedSection.isHidden = true
+                }
+            }
+        }
+    }
+
+    func preferredSize(for track: SpatialMediaTrack, expanded: Bool) -> NSSize {
+        if expanded {
+            let hasTimeline = (track.duration ?? 0) > 0 && track.position != nil
+            return NSSize(width: 344, height: hasTimeline ? 124 : 102)
+        }
+        let textWidth = max(titleLabel.intrinsicContentSize.width, subtitleLabel.intrinsicContentSize.width)
+        let pillWidth = max(248, min(344, ceil(textWidth + 104)))
+        return NSSize(width: pillWidth, height: 46)
+    }
+
+    func startEqualizer() {
+        guard !isPlayingEq else { return }
+        isPlayingEq = true
+        let durations: [CFTimeInterval] = [0.46, 0.34, 0.52]
+        let minScales: [CGFloat] = [0.35, 0.28, 0.40]
+        for (idx, bar) in eqBars.enumerated() {
+            guard let layer = bar.layer else { continue }
+            let anim = CABasicAnimation(keyPath: "transform.scale.y")
+            anim.fromValue = minScales[idx % minScales.count]
+            anim.toValue = 1.0
+            anim.duration = durations[idx % durations.count]
+            anim.autoreverses = true
+            anim.repeatCount = .infinity
+            anim.timingFunction = FinderMotion.Timing.easeInEaseOut
+            layer.add(anim, forKey: "finderx.hud.media.eq")
+        }
+    }
+
+    private func syncTimelineTimer(active: Bool) {
+        if active {
+            guard timelineUpdateTimer == nil else { return }
+            timelineUpdateTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+                Task { @MainActor in
+                    self?.tickTimeline()
+                }
+            }
+        } else {
+            stopTimelineTimer()
+        }
+    }
+
+    func stopTimelineTimer() {
+        timelineUpdateTimer?.invalidate()
+        timelineUpdateTimer = nil
+    }
+
+    private func tickTimeline() {
+        guard isExpanded, let track = currentTrack, track.playing,
+              let duration = track.duration, duration > 0,
+              let pos = track.estimatedPosition(at: ProcessInfo.processInfo.systemUptime) else {
+            stopTimelineTimer()
+            return
+        }
+        elapsedLabel.stringValue = Self.formatTime(pos)
+        durationLabel.stringValue = Self.formatTime(duration)
+        let fraction = max(0, min(1, pos / duration))
+        let trackW: CGFloat = max(seekTrack.bounds.width, 224)
+        seekFillWidthConstraint.constant = CGFloat(fraction) * trackW
+    }
+
+    func stopEqualizer() {
+        guard isPlayingEq else { return }
+        isPlayingEq = false
+        for bar in eqBars {
+            bar.layer?.removeAnimation(forKey: "finderx.hud.media.eq")
+        }
+    }
+
+    private static func formatTime(_ seconds: Double) -> String {
+        let total = max(0, Int(seconds.rounded(.down)))
+        let mins = total / 60
+        let secs = total % 60
+        return String(format: "%d:%02d", mins, secs)
+    }
+
+    @objc private func prevClicked() {
+        guard currentTrack?.canPerform(.previous) == true else { return }
+        FinderHaptics.tap()
+        onCommand?(.previous)
+    }
+
+    @objc private func playPauseClicked() {
+        guard currentTrack?.canPerform(.toggle) == true else { return }
+        FinderHaptics.tap()
+        onCommand?(.toggle)
+    }
+
+    @objc private func nextClicked() {
+        guard currentTrack?.canPerform(.next) == true else { return }
+        FinderHaptics.tap()
+        onCommand?(.next)
+    }
+
+    @objc private func openAppClicked() {
+        guard currentTrack?.resolvedBundleID != nil else { return }
+        FinderHaptics.tap()
+        onOpenApp?()
+    }
+}
+
+// MARK: - Hover-Expandable Upcoming Meeting Capsule View
+
+@MainActor
+private final class DynamicIslandMeetingView: NSView {
+    var onHoverChanged: ((Bool) -> Void)?
+    var onJoinMeeting: (() -> Void)?
+    var onOpenCalendar: (() -> Void)?
+    var onDismiss: (() -> Void)?
+
+    private let headerTapArea = NSView()
+    private let iconView = NSImageView()
+    private let titleLabel = NSTextField(labelWithString: "")
+    private let detailLabel = NSTextField(labelWithString: "")
+    private let chevronView = NSImageView()
+
+    private let expandedSection = NSView()
+    private let separator = NSView()
+    private let joinButton = NSButton()
+    private let calendarButton = NSButton()
+    private let dismissButton = NSButton()
+
+    private var trackingAreaRef: NSTrackingArea?
+    private var isExpanded = false
+    private var hasMeetingURL = false
+    private var collapsedBottomConstraint: NSLayoutConstraint!
+    private var expandedBottomConstraint: NSLayoutConstraint!
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        setupUI()
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    private func setupUI() {
+        headerTapArea.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(headerTapArea)
+
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        headerTapArea.addSubview(iconView)
+
+        titleLabel.font = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
+        titleLabel.textColor = .labelColor
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        detailLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+        detailLabel.textColor = LiquidGlassTokens.readableSecondaryText
+        detailLabel.lineBreakMode = .byTruncatingTail
+        detailLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        let textStack = NSStackView(views: [titleLabel, detailLabel])
+        textStack.orientation = .vertical
+        textStack.alignment = .leading
+        textStack.spacing = 1
+        textStack.translatesAutoresizingMaskIntoConstraints = false
+        headerTapArea.addSubview(textStack)
+
+        let chevCfg = NSImage.SymbolConfiguration(pointSize: 10, weight: .semibold)
+        chevronView.image = NSImage(systemSymbolName: "chevron.down", accessibilityDescription: nil)?
+            .withSymbolConfiguration(chevCfg)
+        chevronView.contentTintColor = .tertiaryLabelColor
+        chevronView.translatesAutoresizingMaskIntoConstraints = false
+        headerTapArea.addSubview(chevronView)
+
+        expandedSection.translatesAutoresizingMaskIntoConstraints = false
+        expandedSection.isHidden = true
+        expandedSection.alphaValue = 0
+        addSubview(expandedSection)
+
+        separator.wantsLayer = true
+        separator.translatesAutoresizingMaskIntoConstraints = false
+        expandedSection.addSubview(separator)
+
+        configurePillButton(joinButton, title: L("一键入会", "Join Meeting"), symbol: "video.fill", accent: true, action: #selector(joinClicked))
+        configurePillButton(calendarButton, title: L("打开日历", "Calendar"), symbol: "calendar", accent: false, action: #selector(calendarClicked))
+        configurePillButton(dismissButton, title: "", symbol: "xmark", accent: false, action: #selector(dismissClicked))
+        dismissButton.toolTip = L("关闭提醒", "Dismiss")
+
+        let spacer = NSView()
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let actionRow = NSStackView(views: [joinButton, calendarButton, spacer, dismissButton])
+        actionRow.orientation = .horizontal
+        actionRow.alignment = .centerY
+        actionRow.spacing = 6
+        actionRow.translatesAutoresizingMaskIntoConstraints = false
+        expandedSection.addSubview(actionRow)
+
+        NSLayoutConstraint.activate([
+            headerTapArea.topAnchor.constraint(equalTo: topAnchor),
+            headerTapArea.leadingAnchor.constraint(equalTo: leadingAnchor),
+            headerTapArea.trailingAnchor.constraint(equalTo: trailingAnchor),
+            headerTapArea.heightAnchor.constraint(equalToConstant: 46),
+
+            iconView.leadingAnchor.constraint(equalTo: headerTapArea.leadingAnchor, constant: 15),
+            iconView.centerYAnchor.constraint(equalTo: headerTapArea.centerYAnchor),
+            iconView.widthAnchor.constraint(equalToConstant: 18),
+            iconView.heightAnchor.constraint(equalToConstant: 18),
+
+            textStack.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 10),
+            textStack.trailingAnchor.constraint(lessThanOrEqualTo: chevronView.leadingAnchor, constant: -8),
+            textStack.centerYAnchor.constraint(equalTo: headerTapArea.centerYAnchor),
+
+            chevronView.trailingAnchor.constraint(equalTo: headerTapArea.trailingAnchor, constant: -14),
+            chevronView.centerYAnchor.constraint(equalTo: headerTapArea.centerYAnchor),
+            chevronView.widthAnchor.constraint(equalToConstant: 10),
+            chevronView.heightAnchor.constraint(equalToConstant: 10),
+
+            expandedSection.topAnchor.constraint(equalTo: headerTapArea.bottomAnchor),
+            expandedSection.leadingAnchor.constraint(equalTo: leadingAnchor),
+            expandedSection.trailingAnchor.constraint(equalTo: trailingAnchor),
+
+            separator.topAnchor.constraint(equalTo: expandedSection.topAnchor, constant: 1),
+            separator.leadingAnchor.constraint(equalTo: expandedSection.leadingAnchor, constant: 14),
+            separator.trailingAnchor.constraint(equalTo: expandedSection.trailingAnchor, constant: -14),
+            separator.heightAnchor.constraint(equalToConstant: 0.75),
+
+            actionRow.topAnchor.constraint(equalTo: separator.bottomAnchor, constant: 10),
+            actionRow.leadingAnchor.constraint(equalTo: expandedSection.leadingAnchor, constant: 14),
+            actionRow.trailingAnchor.constraint(equalTo: expandedSection.trailingAnchor, constant: -14),
+            actionRow.bottomAnchor.constraint(lessThanOrEqualTo: expandedSection.bottomAnchor, constant: -10)
+        ])
+        collapsedBottomConstraint = headerTapArea.bottomAnchor.constraint(equalTo: bottomAnchor)
+        expandedBottomConstraint = expandedSection.bottomAnchor.constraint(equalTo: bottomAnchor)
+        collapsedBottomConstraint.isActive = true
+        expandedBottomConstraint.isActive = false
+
+        updateColors()
+    }
+
+    private func configurePillButton(_ button: NSButton, title: String, symbol: String, accent: Bool, action: Selector) {
+        button.isBordered = false
+        button.wantsLayer = true
+        button.layer?.cornerRadius = 12
+        button.layer?.cornerCurve = .continuous
+        button.title = title.isEmpty ? "" : " \(title) "
+        let symCfg = NSImage.SymbolConfiguration(pointSize: 10.5, weight: .semibold)
+        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)?
+            .withSymbolConfiguration(symCfg)
+        button.imagePosition = title.isEmpty ? .imageOnly : .imageLeading
+        button.imageHugsTitle = true
+        button.font = .systemFont(ofSize: 11, weight: .semibold)
+        button.contentTintColor = accent ? .systemGreen : .secondaryLabelColor
+        button.target = self
+        button.action = action
+        button.setContentHuggingPriority(.required, for: .horizontal)
+        button.translatesAutoresizingMaskIntoConstraints = false
+        button.heightAnchor.constraint(equalToConstant: 24).isActive = true
+        if title.isEmpty {
+            button.widthAnchor.constraint(equalToConstant: 24).isActive = true
+        }
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateColors()
+    }
+
+    private func updateColors() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let isDark = isDarkAppearance
+            separator.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(isDark ? 0.12 : 0.10).cgColor
+            joinButton.layer?.backgroundColor = NSColor.systemGreen.withAlphaComponent(isDark ? 0.24 : 0.15).cgColor
+            let neutralBg = NSColor.labelColor.withAlphaComponent(isDark ? 0.10 : 0.07).cgColor
+            calendarButton.layer?.backgroundColor = neutralBg
+            dismissButton.layer?.backgroundColor = neutralBg
+        }
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingAreaRef { removeTrackingArea(existing) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingAreaRef = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        chevronView.contentTintColor = .labelColor
+        onHoverChanged?(true)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        chevronView.contentTintColor = .tertiaryLabelColor
+        onHoverChanged?(false)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let local = convert(event.locationInWindow, from: nil)
+        if headerTapArea.frame.contains(local) {
+            FinderHaptics.tap()
+            if hasMeetingURL { onJoinMeeting?() } else { onOpenCalendar?() }
+            return
+        }
+        super.mouseUp(with: event)
+    }
+
+    func update(title: String, detail: String, hasMeetingURL: Bool, expanded: Bool, animated: Bool) {
+        self.hasMeetingURL = hasMeetingURL
+        titleLabel.stringValue = title
+        detailLabel.stringValue = detail
+        joinButton.isHidden = !hasMeetingURL
+
+        let iconCfg = NSImage.SymbolConfiguration(pointSize: 14.5, weight: .semibold)
+        let symbol = hasMeetingURL ? "video.fill" : "calendar.badge.clock"
+        iconView.image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)?
+            .withSymbolConfiguration(iconCfg)
+        iconView.contentTintColor = DynamicIslandHUDPalette.dynamicAccent(hasMeetingURL ? .systemGreen : .systemOrange)
+
+        if isExpanded != expanded {
+            isExpanded = expanded
+            if expanded {
+                collapsedBottomConstraint.isActive = false
+                expandedBottomConstraint.isActive = true
+            } else {
+                expandedBottomConstraint.isActive = false
+                collapsedBottomConstraint.isActive = true
+            }
+            let chevCfg = NSImage.SymbolConfiguration(pointSize: 10, weight: .semibold)
+            chevronView.image = NSImage(
+                systemSymbolName: expanded ? "chevron.up" : "chevron.down",
+                accessibilityDescription: nil
+            )?.withSymbolConfiguration(chevCfg)
+            if expanded {
+                expandedSection.isHidden = false
+                if animated && !FinderMotion.shouldReduceMotion {
+                    NSAnimationContext.runAnimationGroup { ctx in
+                        ctx.duration = FinderMotion.Duration.quick
+                        ctx.timingFunction = FinderMotion.Timing.easeOut
+                        expandedSection.animator().alphaValue = 1
+                    }
+                } else {
+                    expandedSection.alphaValue = 1
+                }
+            } else {
+                if animated && !FinderMotion.shouldReduceMotion {
+                    NSAnimationContext.runAnimationGroup({ ctx in
+                        ctx.duration = FinderMotion.Duration.fast
+                        ctx.timingFunction = FinderMotion.Timing.easeIn
+                        expandedSection.animator().alphaValue = 0
+                    }, completionHandler: { [weak self] in
+                        Task { @MainActor in
+                            guard let self, !self.isExpanded else { return }
+                            self.expandedSection.isHidden = true
+                        }
+                    })
+                } else {
+                    expandedSection.alphaValue = 0
+                    expandedSection.isHidden = true
+                }
+            }
+        }
+    }
+
+    func preferredSize(expanded: Bool) -> NSSize {
+        if expanded { return NSSize(width: 348, height: 96) }
+        let textWidth = max(titleLabel.intrinsicContentSize.width, detailLabel.intrinsicContentSize.width)
+        let pillWidth = max(256, min(348, ceil(textWidth + 86)))
+        return NSSize(width: pillWidth, height: 46)
+    }
+
+    @objc private func joinClicked() {
+        FinderHaptics.tap()
+        onJoinMeeting?()
+    }
+
+    @objc private func calendarClicked() {
+        FinderHaptics.tap()
+        onOpenCalendar?()
+    }
+
+    @objc private func dismissClicked() {
+        FinderHaptics.tap()
+        onDismiss?()
     }
 }
 
@@ -637,17 +1513,28 @@ final class DynamicIslandHUD {
         let fraction: Double?
         let accent: NSColor
         let onOpenDetails: (() -> Void)?
+        let onCancel: (() -> Void)?
+    }
+
+    private struct MeetingBannerState {
+        let id = UUID()
+        let title: String
+        let detail: String
+        let meetingURL: URL?
     }
 
     private enum Mode {
         case status(symbol: String, title: String, detail: String?, accent: NSColor)
         case meter(symbol: String, label: String, level: Double, accent: NSColor, isMuted: Bool)
-        case media(title: String, artist: String, isPlaying: Bool, appName: String)
+        case media(track: SpatialMediaTrack, expanded: Bool)
+        case meeting(MeetingBannerState, expanded: Bool)
         case progress(PersistentProgressState, expanded: Bool)
 
         var isInteractive: Bool {
-            if case .progress = self { return true }
-            return false
+            switch self {
+            case .progress, .media, .meeting: return true
+            case .status, .meter: return false
+            }
         }
 
         var isTransient: Bool {
@@ -659,6 +1546,16 @@ final class DynamicIslandHUD {
     private var panel: NSPanel?
     private var glassView: ReadableLiquidGlassCapsuleView?
     private var contentHost: NSView?
+    private var islandHeader: IslandNotchHeaderView?
+    private var activeNotch: IslandNotchGeometry?
+    private var requestedIslandFrame: CGRect?
+    private var presentationScreen: NSScreen?
+    private var lastNotches: [CGDirectDisplayID: IslandNotchGeometry] = [:]
+    private var screenObserver: NSObjectProtocol?
+    private var currentMode: Mode?
+    private var nativeProgress = NativeIslandProgressCoordinator()
+    private var allowsNativeProgress = true
+    private var allowsAttachedNotch = true
 
     // Cached reusable mode containers (avoid rebuilding view trees on volume <-> progress switches)
     private var meterContainer: NSView?
@@ -668,17 +1565,27 @@ final class DynamicIslandHUD {
     private var meterLabel: String?
 
     private var progressView: DynamicIslandProgressView?
+    private var mediaView: DynamicIslandMediaView?
+    private var meetingView: DynamicIslandMeetingView?
     private var transientContainer: NSView?
 
-    // Two-slot priority state
+    // Two-slot priority & hover-expand state
     private var persistentProgress: PersistentProgressState?
-    private var dockTransferVisible=false
+    private var dockTransferVisible = false
     private var activeProgressID: String?
     private var isProgressExpanded = false
+    private var isProgressPinnedExpanded = false
+    private var activeMediaTrack: SpatialMediaTrack?
+    private var isMediaHovered = false
+    private var activeMeeting: MeetingBannerState?
+    private var meetingActionInFlight: UUID?
+    private var hasCachedMeetingContent = false
+    private var isMeetingHovered = false
     private var isShowingTransient = false
     private var currentModeKind: String = ""
 
     private var dismissWorkItem: DispatchWorkItem?
+    private var hoverCollapseWorkItem: DispatchWorkItem?
     private var presentationGeneration = 0
     private var isVisible = false
     private var equalizerBars: [NSView] = []
@@ -687,7 +1594,59 @@ final class DynamicIslandHUD {
 
     #if DEBUG
     /// Own panel only, not shared HUD or system volume/brightness/media monitoring.
-    static func motionFixture() -> DynamicIslandHUD { DynamicIslandHUD() }
+    static func motionFixture(useAttachedNotch: Bool = true) -> DynamicIslandHUD {
+        let fixture = DynamicIslandHUD()
+        fixture.allowsNativeProgress = false
+        fixture.allowsAttachedNotch = useAttachedNotch
+        return fixture
+    }
+    var motionFixtureAttached: Bool { activeNotch != nil }
+    var motionFixtureHeader: NSView? { islandHeader }
+    func motionFixtureHover(_ hovered: Bool) {
+        guard let panel, let root = panel.contentView as? IslandHoverRootView,
+              let event = NSEvent.enterExitEvent(with: hovered ? .mouseEntered : .mouseExited,
+                    location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                    windowNumber: panel.windowNumber, context: nil, eventNumber: 0,
+                    trackingNumber: 0, userData: nil) else { return }
+        if hovered { root.mouseEntered(with: event) } else { root.mouseExited(with: event) }
+    }
+    func presentNotchMediaFixture() {
+        let track = SpatialMediaTrack(source: .music, title: "Fixture music", artist: "Fixture artist",
+            playing: true, duration: 180, position: 90,
+            updatedAt: ProcessInfo.processInfo.systemUptime, appName: "Fixture")
+        activeMediaTrack = track
+        isShowingTransient = true
+        present(mode: .media(track: track, expanded: false), duration: 3.6)
+    }
+    func presentNotchMeetingFixture() {
+        let meeting = MeetingBannerState(title: "Fixture meeting", detail: "5 min", meetingURL: nil)
+        activeMeeting = meeting
+        isShowingTransient = true
+        present(mode: .meeting(meeting, expanded: false), duration: 6)
+    }
+    @discardableResult
+    func tryPresentMeetingFixture(title: String, meetingURL: URL?, duration: TimeInterval = 6.0,
+                                  enabled: Bool = true) -> Bool {
+        presentMeetingReminder(title: title, detail: "Fixture countdown", meetingURL: meetingURL,
+                               duration: duration, enabled: enabled)
+    }
+    var motionFixtureMeetingTitle: String? { activeMeeting?.title }
+    var motionFixtureMeetingHasURL: Bool { activeMeeting?.meetingURL != nil }
+    var motionFixtureMeetingHovered: Bool { isMeetingHovered }
+    func motionFixtureMeetingHover(_ hovered: Bool) { handleMeetingHoverChanged(hovered) }
+
+
+    private(set) var motionFixtureCancelCount = 0
+    func presentNotchProgressFixture(expanded: Bool = false, fraction: Double = 0.42) {
+        let state = PersistentProgressState(id: "fixture", symbol: "arrow.down.circle",
+            title: "Fixture transfer", detail: "\(Int(fraction*100))%", fraction: fraction, accent: .systemBlue,
+            onOpenDetails: {}, onCancel: { [weak self] in self?.motionFixtureCancelCount += 1 })
+        persistentProgress = state
+        activeProgressID = state.id
+        isShowingTransient = false
+        isProgressExpanded = expanded
+        present(mode: .progress(state, expanded: expanded), duration: nil)
+    }
 
     var motionFixtureView: NSView? { panel?.contentView }
 
@@ -696,7 +1655,7 @@ final class DynamicIslandHUD {
         case 0:
             let state = PersistentProgressState(id: "fixture", symbol: "arrow.down", title: "Fixture transfer",
                                                 detail: "Synthetic progress", fraction: Double(step % 100)/100,
-                                                accent: .systemBlue, onOpenDetails: {})
+                                                accent: .systemBlue, onOpenDetails: {}, onCancel: nil)
             persistentProgress = state
             activeProgressID = state.id
             isShowingTransient = false
@@ -708,7 +1667,13 @@ final class DynamicIslandHUD {
                     duration: 0.22)
         case 3:
             isShowingTransient = true
-            present(mode: .media(title: "Fixture track", artist: "Synthetic artist", isPlaying: true, appName: "Fixture"), duration: 0.22)
+            let fixtureTrack = SpatialMediaTrack(
+                source: .music, title: "Fixture track", artist: "Synthetic artist",
+                playing: true, duration: 180, position: 42,
+                updatedAt: ProcessInfo.processInfo.systemUptime, appName: "Fixture"
+            )
+            activeMediaTrack = fixtureTrack
+            present(mode: .media(track: fixtureTrack, expanded: false), duration: 0.22)
         default:
             isShowingTransient = true
             present(mode: .status(symbol: "checkmark", title: "Fixture completion", detail: "Synthetic status", accent: .systemGreen), duration: 0.22)
@@ -738,6 +1703,10 @@ final class DynamicIslandHUD {
         panel?.contentView = nil
         panel?.close()
         panel = nil
+        if let screenObserver { NotificationCenter.default.removeObserver(screenObserver) }
+        screenObserver = nil
+        islandHeader = nil
+        currentMode = nil
         glassView = nil
         contentHost = nil
         meterContainer = nil
@@ -746,6 +1715,8 @@ final class DynamicIslandHUD {
         meterSymbol = nil
         meterLabel = nil
         progressView = nil
+        mediaView = nil
+        meetingView = nil
         transientContainer = nil
         equalizerBars.removeAll()
     }
@@ -784,6 +1755,18 @@ final class DynamicIslandHUD {
         return isVisible
     }
 
+    /// Shows a brief informational status (e.g. Bluetooth output switch) without interrupting an actively hovered or expanded HUD.
+    @discardableResult
+    func tryShowNonInterruptingStatus(symbol: String, title: String, detail: String? = nil,
+                                      accentColor: NSColor = .controlAccentColor, duration: TimeInterval = 1.8) -> Bool {
+        guard AppSettings.shared.dynamicIslandHUDEnabled else { return false }
+        if isVisible && (isMediaHovered || isMeetingHovered || isProgressExpanded || isProgressPinnedExpanded) {
+            return false
+        }
+        showStatus(symbol: symbol, title: title, detail: detail, accentColor: accentColor, duration: duration)
+        return isVisible
+    }
+
     /// 显示原生液态玻璃分段刻度音量 / 亮度悬浮胶囊（若当前有进行中的传输任务，结束后自动恢复）
     func showMeter(
         symbol: String,
@@ -804,23 +1787,125 @@ final class DynamicIslandHUD {
         )
     }
 
-    /// 显示顶部正在播放媒体胶囊（Apple Music / Spotify）
+    /// 显示顶部正在播放媒体胶囊（支持悬停直达展开迷你播放控制卡）
+    func showMedia(
+        track: SpatialMediaTrack,
+        duration: TimeInterval = 3.6
+    ) {
+        guard AppSettings.shared.dynamicIslandHUDEnabled,
+              AppSettings.shared.systemMediaVolumeHUDEnabled,
+              !SpatialDockController.shared.isShowingActivity(.music) else { return }
+        hoverCollapseWorkItem?.cancel()
+        hoverCollapseWorkItem = nil
+        activeMediaTrack = track
+        isShowingTransient = true
+        isProgressExpanded = false
+        let keepExpanded = isMediaHovered && currentModeKind == "media" && isVisible
+        present(
+            mode: .media(track: track, expanded: keepExpanded),
+            duration: keepExpanded ? nil : duration
+        )
+    }
+
+    /// 兼容旧签名：显示顶部正在播放媒体胶囊
     func showMedia(
         title: String,
         artist: String,
         isPlaying: Bool,
         appName: String,
-        duration: TimeInterval = 3.2
+        duration: TimeInterval = 3.6
     ) {
-        guard AppSettings.shared.dynamicIslandHUDEnabled,
-              AppSettings.shared.systemMediaVolumeHUDEnabled,
-              !SpatialDockController.shared.isShowingActivity(.music) else {return}
+        let source: SpatialMediaSource
+        switch appName.lowercased() {
+        case let s where s.contains("music") && !s.contains("qq") && !s.contains("youtube"): source = .music
+        case let s where s.contains("spotify"): source = .spotify
+        case let s where s.contains("qq"): source = .qqMusic
+        default: source = .system
+        }
+        let track = SpatialMediaTrack(
+            source: source,
+            title: title,
+            artist: artist,
+            playing: isPlaying,
+            duration: nil,
+            position: nil,
+            updatedAt: ProcessInfo.processInfo.systemUptime,
+            appName: appName
+        )
+        showMedia(track: track, duration: duration)
+    }
+
+    /// 显示临近日程会议胶囊（悬停展开一键入会与打开日历微控）
+    /// Calendar reminders are passive: never replace an existing transient,
+    /// especially a meeting that the user is currently reading or hovering.
+    @discardableResult
+    func showMeeting(
+        title: String,
+        detail: String,
+        meetingURL: URL?,
+        duration: TimeInterval = 6.0
+    ) -> Bool {
+        presentMeetingReminder(title: title, detail: detail, meetingURL: meetingURL,
+                               duration: duration, enabled: AppSettings.shared.dynamicIslandHUDEnabled)
+    }
+
+    private func presentMeetingReminder(title: String, detail: String, meetingURL: URL?,
+                                        duration: TimeInterval, enabled: Bool) -> Bool {
+        guard enabled, !(isVisible && (isShowingTransient || currentModeKind == "meeting" ||
+                                      isProgressExpanded || isProgressPinnedExpanded)) else { return false }
+        hoverCollapseWorkItem?.cancel()
+        hoverCollapseWorkItem = nil
+        let state = MeetingBannerState(title: title, detail: detail, meetingURL: meetingURL)
+        activeMeeting = state
+        isMeetingHovered = false
         isShowingTransient = true
         isProgressExpanded = false
-        present(
-            mode: .media(title: title, artist: artist, isPlaying: isPlaying, appName: appName),
-            duration: duration
-        )
+        present(mode: .meeting(state, expanded: false), duration: duration)
+        let accepted = isVisible && currentModeKind == "meeting" && activeMeeting != nil
+        if !accepted {
+            activeMeeting = nil
+            isShowingTransient = false
+        }
+        return accepted
+    }
+
+    /// Revocation/disable must remove private meeting content and all hit
+    /// targets immediately, even if the user had expanded or hovered it.
+    /// Leave an unrelated active HUD alone; restore any underlying transfer.
+    var hasVisibleMeetingReminder: Bool {
+        isVisible && currentModeKind == "meeting" && activeMeeting != nil
+    }
+
+    func clearMeetingReminder() {
+        guard hasCachedMeetingContent || activeMeeting != nil || currentModeKind == "meeting" else { return }
+        let wasVisible = currentModeKind == "meeting" && (isVisible || panel?.isVisible == true)
+        scrubMeetingContent()
+        if currentModeKind == "meeting" { currentModeKind = "" }
+        guard wasVisible else { return }
+        presentationGeneration += 1
+        dismissWorkItem?.cancel(); dismissWorkItem = nil
+        hoverCollapseWorkItem?.cancel(); hoverCollapseWorkItem = nil
+        panel?.ignoresMouseEvents = true
+        panel?.orderOut(nil)
+        isVisible = false
+        isShowingTransient = false
+        currentModeKind = ""
+        if !dockTransferVisible, let active = persistentProgress {
+            present(mode: .progress(active, expanded: isProgressExpanded), duration: nil)
+        }
+    }
+
+    private func scrubMeetingContent() {
+        activeMeeting = nil
+        meetingActionInFlight = nil
+        hasCachedMeetingContent = false
+        isMeetingHovered = false
+        meetingView?.update(title: "", detail: "", hasMeetingURL: false, expanded: false, animated: false)
+        meetingView?.isHidden = true
+        if currentModeKind == "meeting" {
+            currentMode = nil
+            islandHeader?.update(symbol: "calendar", value: "", title: "", interactive: false)
+        }
     }
 
     /// Transfer progress has one sustained presentation. Keep its underlying
@@ -830,6 +1915,7 @@ final class DynamicIslandHUD {
         guard dockTransferVisible != visible else{return}
         dockTransferVisible=visible
         if visible {
+            nativeProgress.end()
             if isVisible,currentModeKind=="progress",!isShowingTransient {dismissAnimated()}
         } else if AppSettings.shared.dynamicIslandHUDEnabled,!isShowingTransient,let state=persistentProgress {
             present(mode:.progress(state,expanded:false),duration:nil)
@@ -845,7 +1931,8 @@ final class DynamicIslandHUD {
         detail: String,
         fraction: Double?,
         accentColor: NSColor = .controlAccentColor,
-        onOpenDetails: (() -> Void)? = nil
+        onOpenDetails: (() -> Void)? = nil,
+        onCancel: (() -> Void)? = nil
     ) {
         guard AppSettings.shared.dynamicIslandHUDEnabled else { return }
         let state = PersistentProgressState(
@@ -855,7 +1942,8 @@ final class DynamicIslandHUD {
             detail: detail,
             fraction: fraction,
             accent: accentColor,
-            onOpenDetails: onOpenDetails
+            onOpenDetails: onOpenDetails,
+            onCancel: onCancel
         )
         persistentProgress = state
         activeProgressID = id
@@ -863,6 +1951,8 @@ final class DynamicIslandHUD {
 
         // Respect active transient overlay (e.g., volume scrubbing) — restore seamlessly once it finishes.
         if isShowingTransient && isVisible {
+            if let nativeID = nativeProgress.activeID, nativeID != id { nativeProgress.end() }
+            nativeProgress.updateIfActive(id: id, symbol: symbol, fraction: fraction, canCancel: onCancel != nil)
             return
         }
 
@@ -887,6 +1977,7 @@ final class DynamicIslandHUD {
         // update. The final transfer must release stale progress ownership.
         guard Self.canFinishProgress(activeID: activeProgressID, requestedID: id,
                                      allTransfersFinished: allTransfersFinished) else { return }
+        nativeProgress.end()
         activeProgressID = nil
         persistentProgress = nil
         isProgressExpanded = false
@@ -906,12 +1997,22 @@ final class DynamicIslandHUD {
         presentationGeneration += 1
         dismissWorkItem?.cancel()
         dismissWorkItem = nil
+        hoverCollapseWorkItem?.cancel()
+        hoverCollapseWorkItem = nil
+        nativeProgress.end()
         activeProgressID = nil
         persistentProgress = nil
         isProgressExpanded = false
+        isProgressPinnedExpanded = false
+        activeMediaTrack = nil
+        isMediaHovered = false
+        scrubMeetingContent()
         isShowingTransient = false
         stopEqualizerAnimation()
+        mediaView?.stopEqualizer()
+        mediaView?.stopTimelineTimer()
         isVisible = false
+        currentMode = nil
         if let layer = glassView?.layer {
             FinderMotion.clearSpringTracks(for: layer)
             layer.removeAllAnimations()
@@ -925,22 +2026,182 @@ final class DynamicIslandHUD {
         // Explicit dismissal is not an idle invitation to present another HUD.
     }
 
+    func recoverOrphanedNativeActivities() { nativeProgress.recoverOrphans() }
+    var nativeCleanupPending: Bool { nativeProgress.hasPendingCleanup }
+    func finishNativeForTermination() async { await nativeProgress.finishForTermination() }
+
+    func handleNativeAction(token: String, cancel: Bool) {
+        guard !token.isEmpty, nativeProgress.matches(token: token),
+              let state = persistentProgress, state.id == nativeProgress.activeID else { return }
+        if cancel { state.onCancel?() } else { openTransferDetails() }
+    }
+
     private func notifyIdle() {
         NotificationCenter.default.post(name: Self.didBecomeIdle, object: self)
     }
 
-    // MARK: - Interactive Transfer Capsule Actions
+    // MARK: - Interactive Hover & Micro-Control Actions
 
     private func toggleProgressExpanded() {
         guard let active = persistentProgress, !isShowingTransient else { return }
+        hoverCollapseWorkItem?.cancel()
+        hoverCollapseWorkItem = nil
         isProgressExpanded.toggle()
+        isProgressPinnedExpanded = isProgressExpanded
         present(mode: .progress(active, expanded: isProgressExpanded), duration: nil)
+    }
+
+    private func handleProgressHoverChanged(_ hovered: Bool) {
+        guard let active = persistentProgress, !isShowingTransient, currentModeKind == "progress" else { return }
+        hoverCollapseWorkItem?.cancel()
+        hoverCollapseWorkItem = nil
+        if hovered {
+            guard !isProgressExpanded else { return }
+            isProgressExpanded = true
+            present(mode: .progress(active, expanded: true), duration: nil)
+        } else {
+            guard isProgressExpanded, !isProgressPinnedExpanded else { return }
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, let active = self.persistentProgress,
+                      !self.isShowingTransient, self.currentModeKind == "progress",
+                      !self.isProgressPinnedExpanded else { return }
+                self.isProgressExpanded = false
+                self.present(mode: .progress(active, expanded: false), duration: nil)
+            }
+            hoverCollapseWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.30, execute: work)
+        }
+    }
+
+    private func handleMediaHoverChanged(_ hovered: Bool) {
+        guard currentModeKind == "media", let track = activeMediaTrack, isVisible else { return }
+        hoverCollapseWorkItem?.cancel()
+        hoverCollapseWorkItem = nil
+        isMediaHovered = hovered
+        if hovered {
+            dismissWorkItem?.cancel()
+            dismissWorkItem = nil
+            present(mode: .media(track: track, expanded: true), duration: nil)
+        } else {
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, !self.isMediaHovered, self.currentModeKind == "media",
+                      let track = self.activeMediaTrack, self.isVisible else { return }
+                self.present(mode: .media(track: track, expanded: false), duration: 1.6)
+            }
+            hoverCollapseWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
+        }
+    }
+
+    /// Update a currently visible media card from a verified snapshot without
+    /// starting a new transient notification or extending its lifetime.
+    func refreshCurrentMediaTrack(_ track: SpatialMediaTrack) {
+        guard currentModeKind == "media", isVisible, let current = activeMediaTrack,
+              current.matchesTransportTrack(track) else { return }
+        activeMediaTrack = track
+        mediaView?.update(track: track, expanded: isMediaHovered, animated: false)
+    }
+
+    private func performMediaCommand(_ command: SpatialMediaCommand) {
+        guard let track = activeMediaTrack, track.canPerform(command) else { return }
+        // Never flip play/pause before dispatch is accepted and real playback
+        // is confirmed. A failed/mismatched command must keep the original UI.
+        SpatialDockMediaService.shared.perform(command, source: track.source, expectedBundleID: track.resolvedBundleID) { [weak self] success in
+            guard let self, self.currentModeKind == "media", self.isVisible,
+                  let current = self.activeMediaTrack, current.matchesTransportTrack(track) else { return }
+            if !success {
+                self.mediaView?.update(track: current, expanded: self.isMediaHovered, animated: false)
+                NSSound.beep()
+            }
+        }
+    }
+
+    private func openActiveMediaPlayer() {
+        guard let track = activeMediaTrack, let bundleID = track.resolvedBundleID else { return }
+        if let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
+            let config = NSWorkspace.OpenConfiguration()
+            config.activates = true
+            NSWorkspace.shared.openApplication(at: appURL, configuration: config) { _, _ in }
+        }
+    }
+
+    private func handleMeetingHoverChanged(_ hovered: Bool) {
+        guard currentModeKind == "meeting", let meeting = activeMeeting, isVisible else { return }
+        hoverCollapseWorkItem?.cancel()
+        hoverCollapseWorkItem = nil
+        isMeetingHovered = hovered
+        if hovered {
+            dismissWorkItem?.cancel()
+            dismissWorkItem = nil
+            present(mode: .meeting(meeting, expanded: true), duration: nil)
+        } else {
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, !self.isMeetingHovered, self.currentModeKind == "meeting",
+                      let meeting = self.activeMeeting, self.isVisible else { return }
+                self.present(mode: .meeting(meeting, expanded: false), duration: 2.0)
+            }
+            hoverCollapseWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
+        }
+    }
+
+    private func dismissMeetingAndRestoreIfNeeded() {
+        guard isVisible, currentModeKind == "meeting", activeMeeting != nil else { return }
+        hoverCollapseWorkItem?.cancel()
+        hoverCollapseWorkItem = nil
+        dismissWorkItem?.cancel()
+        dismissWorkItem = nil
+        activeMeeting = nil
+        meetingActionInFlight = nil
+        isMeetingHovered = false
+        isShowingTransient = false
+        if !dockTransferVisible, let active = persistentProgress {
+            present(mode: .progress(active, expanded: isProgressExpanded), duration: nil)
+        } else {
+            dismissAnimated()
+        }
+    }
+
+    private func joinActiveMeeting() {
+        performAuthorizedMeetingAction(openLink: true)
+    }
+
+    private func openCalendarApp() {
+        performAuthorizedMeetingAction(openLink: false)
+    }
+
+    private func performAuthorizedMeetingAction(openLink: Bool) {
+        guard isVisible, currentModeKind == "meeting", let meeting = activeMeeting,
+              meetingActionInFlight == nil else { return }
+        let id = meeting.id
+        meetingActionInFlight = id
+        SpatialDockSystemActivityProvider.validateCalendarReadAccess { [weak self] authorized in
+            Task { @MainActor [weak self] in
+                guard let self, self.meetingActionInFlight == id else { return }
+                self.meetingActionInFlight = nil
+                guard self.isVisible, self.currentModeKind == "meeting",
+                      let current = self.activeMeeting, current.id == id else { return }
+                guard authorized else {
+                    self.clearMeetingReminder()
+                    return
+                }
+                if openLink, let url = current.meetingURL {
+                    NSWorkspace.shared.open(url)
+                } else if let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.iCal") {
+                    let config = NSWorkspace.OpenConfiguration()
+                    config.activates = true
+                    NSWorkspace.shared.openApplication(at: appURL, configuration: config) { _, _ in }
+                }
+                self.dismissMeetingAndRestoreIfNeeded()
+            }
+        }
     }
 
     private func openTransferDetails() {
         let handler = persistentProgress?.onOpenDetails
         if isProgressExpanded {
             isProgressExpanded = false
+            isProgressPinnedExpanded = false
             if let active = persistentProgress, !isShowingTransient {
                 present(mode: .progress(active, expanded: false), duration: nil)
             }
@@ -957,6 +2218,41 @@ final class DynamicIslandHUD {
     // MARK: - Core Presentation & Continuous Spring Morph
 
     private func present(mode: Mode, duration: TimeInterval?) {
+        // A non-meeting transient (e.g. volume) may still preempt a reminder.
+        // Drop the old meeting's model and cached action/text rather than
+        // allowing a later stale mouse event to open its URL.
+        if case .meeting = mode {
+            hasCachedMeetingContent = true
+        } else if hasCachedMeetingContent || activeMeeting != nil || currentModeKind == "meeting" {
+            scrubMeetingContent()
+        }
+        let screen = targetScreen()
+        let notch = screen.flatMap { notchGeometry(for: $0) }
+        let displayID = (screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
+        let nativeDisplay = displayID.map { CGDisplayIsBuiltin($0) != 0 } ?? false
+        if allowsNativeProgress, case .progress(let state, _) = mode,
+           nativeProgress.present(id: state.id, symbol: state.symbol, fraction: state.fraction,
+                                  canCancel: state.onCancel != nil, onNativeDisplay: nativeDisplay,
+                                  onLost: { [weak self] id in
+                                      guard let self, self.activeProgressID == id,
+                                            !self.dockTransferVisible, !self.isShowingTransient,
+                                            AppSettings.shared.dynamicIslandHUDEnabled,
+                                            let state = self.persistentProgress else { return }
+                                      self.present(mode: .progress(state, expanded: false), duration: nil)
+                                  }) {
+            // The accepted native activity owns this progress. No parallel
+            // AppKit progress panel, even if the system later chooses menu bar.
+            dismissWorkItem?.cancel()
+            dismissWorkItem = nil
+            hoverCollapseWorkItem?.cancel()
+            hoverCollapseWorkItem = nil
+            presentationGeneration += 1
+            isVisible = false
+            currentModeKind = "nativeProgress"
+            currentMode = mode
+            panel?.orderOut(nil)
+            return
+        }
         ensurePanel()
         guard let panel, let glassView, let contentHost else { return }
         presentationGeneration += 1
@@ -964,8 +2260,33 @@ final class DynamicIslandHUD {
         dismissWorkItem?.cancel()
         dismissWorkItem = nil
 
+        currentMode = mode
+        presentationScreen = screen
+        // Do not paint over a real Dynamic Island owned by ActivityKit.
+        // Older physical notches use the attached compatibility header.
+        let attached = allowsAttachedNotch && notch != nil && !IslandPresentationPolicy.supportsNativeIsland(model: IslandPresentationPolicy.hardwareModel)
+        let wasAttached = activeNotch != nil
+        let previousModeKind = currentModeKind
+        activeNotch = attached ? notch : nil
         let targetSize = buildOrUpdateContent(for: mode, in: contentHost)
-        let targetFrame = computeTopDockedFrame(for: targetSize)
+        let showBody: Bool
+        switch mode {
+        case .progress(_, let expanded), .media(_, let expanded), .meeting(_, let expanded): showBody = expanded
+        case .meter: showBody = false
+        case .status: showBody = true
+        }
+        let targetFrame: NSRect
+        if let activeNotch, let screen {
+            targetFrame = activeNotch.frame(on: screen.frame, body: showBody ? targetSize : nil)
+        } else {
+            targetFrame = computeTopDockedFrame(for: targetSize, screen: screen)
+        }
+        let islandTargetChanged = requestedIslandFrame.map { !rectsNearlyEqual($0, targetFrame) } ?? true
+        let animateIslandMorph = attached && wasAttached && isVisible &&
+            mode.isInteractive && previousModeKind == currentModeKind && !FinderMotion.shouldReduceMotion
+        requestedIslandFrame = attached ? targetFrame : nil
+        configureIsland(mode: mode, showBody: showBody, targetFrame: targetFrame,
+                        preferredBodySize: targetSize, animateBody: animateIslandMorph)
 
         let desiredIgnoresMouse = !mode.isInteractive
         if panel.ignoresMouseEvents != desiredIgnoresMouse {
@@ -985,7 +2306,7 @@ final class DynamicIslandHUD {
             panel.contentView?.layoutSubtreeIfNeeded()
             if !wasOnScreen { panel.orderFrontRegardless() }
 
-            if FinderMotion.shouldReduceMotion {
+            if FinderMotion.shouldReduceMotion || attached {
                 panel.alphaValue = 1
             } else {
                 animateContinuousEntrance(panel: panel, glassView: glassView, resuming: wasOnScreen)
@@ -994,7 +2315,7 @@ final class DynamicIslandHUD {
             // The entrance already targets identity. Retarget only if the
             // model actually differs; a burst of meter values must not start
             // three new spring animations per update.
-            if !FinderMotion.shouldReduceMotion, let layer = glassView.layer,
+            if !attached, !FinderMotion.shouldReduceMotion, let layer = glassView.layer,
                !CATransform3DIsIdentity(layer.transform) {
                 animateCapsuleTransformSpring(
                     layer: layer,
@@ -1010,8 +2331,22 @@ final class DynamicIslandHUD {
                 )
             }
 
-            if FinderMotion.shouldReduceMotion {
+            if FinderMotion.shouldReduceMotion || (attached && !animateIslandMorph) {
                 if frameChanged { panel.setFrame(targetFrame, display: true) }
+                panel.contentView?.layoutSubtreeIfNeeded()
+                if panel.alphaValue < 0.99 { panel.alphaValue = 1 }
+            } else if attached {
+                // A single window morphs around its fixed physical top.
+                // Repeated meter/progress events do not restart this animation.
+                if frameChanged && islandTargetChanged {
+                    NSAnimationContext.runAnimationGroup { context in
+                        context.duration = 0.20
+                        context.timingFunction = FinderMotion.Timing.easeOutExpo
+                        panel.animator().setFrame(targetFrame, display: true)
+                    }
+                } else if !frameChanged {
+                    panel.contentView?.layoutSubtreeIfNeeded()
+                }
                 if panel.alphaValue < 0.99 { panel.alphaValue = 1 }
             } else if frameChanged || panel.alphaValue < 0.99 {
                 NSAnimationContext.runAnimationGroup { ctx in
@@ -1073,88 +2408,226 @@ final class DynamicIslandHUD {
         p.isReleasedWhenClosed = false
         p.animationBehavior = .none
 
-        let root = NSView(frame: NSRect(x: 0, y: 0, width: 272, height: 44))
+        let root = IslandHoverRootView(frame: NSRect(x: 0, y: 0, width: 272, height: 44))
         root.wantsLayer = true
         p.contentView = root
 
         let glass = ReadableLiquidGlassCapsuleView(cornerRadius: 22)
-        glass.translatesAutoresizingMaskIntoConstraints = false
+        glass.frame = root.bounds
+        glass.translatesAutoresizingMaskIntoConstraints = true
         root.addSubview(glass)
+        root.body = glass
+        let header = IslandNotchHeaderView(frame: .zero)
+        root.addSubview(header, positioned: .below, relativeTo: glass)
+        root.header = header
+        header.isHidden = true
+        header.onPress = { [weak self] in self?.handleIslandPress() }
+        root.onHover = { [weak self] hovered in self?.handleIslandHover(hovered) }
+        self.islandHeader = header
 
         let host = NSView()
         host.translatesAutoresizingMaskIntoConstraints = false
         glass.contentContainer.addSubview(host)
 
+        let bodyBottom = host.bottomAnchor.constraint(equalTo: glass.contentContainer.bottomAnchor)
+        // The child may switch from 46 to 124 pt before the window frame
+        // changes. The final layout still fills the glass, but this flexible
+        // transition pin prevents conflicting required constraints mid-morph.
+        bodyBottom.priority = NSLayoutConstraint.Priority(999)
         NSLayoutConstraint.activate([
-            glass.leadingAnchor.constraint(equalTo: root.leadingAnchor),
-            glass.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            glass.topAnchor.constraint(equalTo: root.topAnchor),
-            glass.bottomAnchor.constraint(equalTo: root.bottomAnchor),
-
             host.leadingAnchor.constraint(equalTo: glass.contentContainer.leadingAnchor),
             host.trailingAnchor.constraint(equalTo: glass.contentContainer.trailingAnchor),
             host.topAnchor.constraint(equalTo: glass.contentContainer.topAnchor),
-            host.bottomAnchor.constraint(equalTo: glass.contentContainer.bottomAnchor)
+            bodyBottom
         ])
 
         self.panel = p
         self.glassView = glass
         self.contentHost = host
+        screenObserver = NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.isVisible, let mode = self.currentMode else { return }
+                // Existing expiry stays authoritative; only reflow geometry.
+                self.presentationScreen = nil
+                self.repositionVisibleIsland(mode: mode)
+            }
+        }
     }
 
     // MARK: - Top-Docked Geometry (Notch-Aware)
 
-    private func computeTopDockedFrame(for size: NSSize) -> NSRect {
-        let mouseLoc = NSEvent.mouseLocation
-        let screen = NSScreen.screens.first(where: { $0.frame.contains(mouseLoc) })
-            ?? NSScreen.main
-            ?? NSScreen.screens.first
-
-        guard let screen else {
-            return NSRect(x: 400, y: 800, width: size.width, height: size.height)
+    private func targetScreen() -> NSScreen? {
+        let key = NSDeviceDescriptionKey("NSScreenNumber")
+        if isVisible, let id = presentationScreen?.deviceDescription[key] as? NSNumber,
+           let screen = NSScreen.screens.first(where: { ($0.deviceDescription[key] as? NSNumber) == id }) {
+            return screen
         }
+        let mouse = NSEvent.mouseLocation
+        return NSScreen.screens.first(where: { $0.frame.contains(mouse) }) ?? NSScreen.main ?? NSScreen.screens.first
+    }
 
-        let hasNotch: Bool
-        var minNotchWidth: CGFloat = 0
-        if #available(macOS 12.0, *),
-           let left = screen.auxiliaryTopLeftArea,
-           let right = screen.auxiliaryTopRightArea,
-           left.width > 0, right.width > 0 {
-            hasNotch = true
-            let gap = screen.frame.width - left.width - right.width
-            if gap > 60 {
-                minNotchWidth = gap + 24
+    private func notchGeometry(for screen: NSScreen) -> IslandNotchGeometry? {
+        let id = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
+        if let geometry = IslandNotchGeometry(frame: screen.frame, safeTop: screen.safeAreaInsets.top,
+                left: screen.auxiliaryTopLeftArea, right: screen.auxiliaryTopRightArea) {
+            if let id { lastNotches[id] = geometry }
+            return geometry
+        }
+        // Some fullscreen/menu-bar transitions temporarily omit auxiliary
+        // areas. Only reuse a measured gap if its coordinates still fit.
+        if let id, let cached = lastNotches[id], screen.safeAreaInsets.top > 0,
+           abs(cached.height-screen.safeAreaInsets.top) < 1,
+           abs(cached.center-screen.frame.midX) < 2 { return cached }
+        return nil
+    }
+
+    private func computeTopDockedFrame(for size: NSSize, screen: NSScreen?) -> NSRect {
+        guard let screen else { return NSRect(x: 400, y: 800, width: size.width, height: size.height) }
+        let top = min(screen.visibleFrame.maxY, screen.frame.maxY-screen.safeAreaInsets.top)
+        return CGRect(x: (screen.frame.midX-size.width/2).rounded(), y: (top-size.height-8).rounded(),
+                      width: size.width, height: size.height)
+    }
+
+    private func configureIsland(mode: Mode, showBody: Bool, targetFrame: CGRect, preferredBodySize: CGSize,
+                                 animateBody: Bool = false) {
+        guard let panel, let root = panel.contentView as? IslandHoverRootView,
+              let header = islandHeader, let glassView else { return }
+        let attached = activeNotch != nil
+        let wasBodyVisible = root.bodyVisible
+        if attached && !root.attached, let layer = glassView.layer {
+            FinderMotion.clearSpringTracks(for: layer)
+            layer.removeAllAnimations()
+            CATransaction.begin(); CATransaction.setDisableActions(true)
+            layer.transform = CATransform3DIdentity
+            CATransaction.commit()
+        }
+        root.attached = attached
+        root.layer?.masksToBounds = attached
+        root.tracksIsland = attached && mode.isInteractive
+        root.headerHeight = activeNotch?.height ?? 0
+        root.bodyVisible = !attached || showBody
+        header.isHidden = !attached
+        glassView.isHidden = !root.bodyVisible
+        glassView.setIslandContentOnly(attached)
+        root.bodyTargetSize = attached
+            ? CGSize(width: max(1, targetFrame.width - 2*(activeNotch?.shoulderFlare ?? 0)),
+                     height: showBody ? preferredBodySize.height : 0)
+            : preferredBodySize
+        panel.level = attached ? NSWindow.Level(rawValue: NSWindow.Level.mainMenu.rawValue+3) : .statusBar
+        panel.hasShadow = !attached
+        if attached, let activeNotch {
+            header.geometry = activeNotch
+            header.showsShoulders = !showBody
+            switch mode {
+            case .progress(let state, _):
+                let value = state.fraction.flatMap { $0.isFinite ? "\(Int((min(1,max(0,$0))*100).rounded()))%" : nil } ?? "…"
+                header.update(symbol: state.symbol, value: value, title: state.title, interactive: true)
+            case .media(let track, _):
+                header.update(symbol: "music.note",
+                              value: "", title: [track.title, track.artist].filter { !$0.isEmpty }.joined(separator: " · "),
+                              artworkData: track.artwork, interactive: true,
+                              trailingSymbol: track.playing ? "waveform" : "pause.fill")
+                if !showBody { mediaView?.stopEqualizer(); mediaView?.stopTimelineTimer() }
+            case .meeting(let meeting, _):
+                header.update(symbol: "calendar", value: "", title: meeting.title + " · " + meeting.detail, interactive: true, trailingSymbol: "clock")
+            case .meter(let symbol, let label, let value, _, let muted):
+                header.update(symbol: symbol, value: muted ? "0%" : "\(Int((min(1,max(0,value))*100).rounded()))%", title: label)
+            case .status(let symbol, let title, let detail, _):
+                header.update(symbol: symbol, value: detail ?? "", title: title)
             }
-        } else {
-            hasNotch = false
         }
-
-        let width = max(size.width, minNotchWidth)
-        let height = size.height
-        let x = round(screen.frame.midX - width / 2)
-
-        var topBoundary = screen.visibleFrame.maxY
-        if #available(macOS 12.0, *), screen.safeAreaInsets.top > 0 {
-            topBoundary = min(topBoundary, screen.frame.maxY - screen.safeAreaInsets.top)
+        // Size the real glass content before the window changes. In compact
+        // mode retain the last usable body frame rather than constraining it
+        // to zero (hidden Auto Layout rows still carry constraints).
+        if root.bodyVisible {
+            let bodyWidth = attached ? max(1, root.bodyTargetSize.width) : targetFrame.width
+            glassView.frame = CGRect(x: (targetFrame.width-bodyWidth)/2, y: 0,
+                                    width: bodyWidth, height: targetFrame.height-root.headerHeight)
         }
-        let y = round(topBoundary - height - (hasNotch ? 6 : 8))
+        // Shape always follows the currently real window bounds, including
+        // while the WindowServer animates a hover morph.
+        header.frame = root.bounds
+        root.needsLayout = true
+        // Animate the controls, never the camera bridge. A frame resized
+        // immediately avoids stealing clicks in an invisible expanding canvas.
+        if animateBody, showBody, !wasBodyVisible {
+            glassView.alphaValue = 0.65
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.14
+                context.timingFunction = FinderMotion.Timing.easeOut
+                glassView.animator().alphaValue = 1
+            }
+        } else if glassView.alphaValue < 1 {
+            glassView.alphaValue = 1
+        }
+    }
 
-        return NSRect(x: x, y: y, width: width, height: height)
+    private func repositionVisibleIsland(mode: Mode) {
+        guard let panel, let host = contentHost else { return }
+        let screen = targetScreen()
+        presentationScreen = screen
+        activeNotch = !allowsAttachedNotch || IslandPresentationPolicy.supportsNativeIsland(model: IslandPresentationPolicy.hardwareModel)
+            ? nil : screen.flatMap { notchGeometry(for: $0) }
+        let size = buildOrUpdateContent(for: mode, in: host)
+        let showBody: Bool
+        switch mode {
+        case .progress(_, let expanded), .media(_, let expanded), .meeting(_, let expanded): showBody = expanded
+        case .meter: showBody = false
+        case .status: showBody = true
+        }
+        let frame = activeNotch.flatMap { g in screen.map { g.frame(on: $0.frame, body: showBody ? size : nil) } }
+            ?? computeTopDockedFrame(for: size, screen: screen)
+        requestedIslandFrame = activeNotch != nil ? frame : nil
+        configureIsland(mode: mode, showBody: showBody, targetFrame: frame, preferredBodySize: size)
+        panel.setFrame(frame, display: true)
+        panel.contentView?.layoutSubtreeIfNeeded()
+    }
+
+    private func handleIslandHover(_ hovered: Bool) {
+        guard activeNotch != nil, isVisible else { return }
+        switch currentModeKind {
+        case "progress": handleProgressHoverChanged(hovered)
+        case "media": handleMediaHoverChanged(hovered)
+        case "meeting": handleMeetingHoverChanged(hovered)
+        default: break
+        }
+    }
+
+    private func handleIslandPress() {
+        guard isVisible else { return }
+        switch currentModeKind {
+        case "progress": openTransferDetails()
+        case "media": openActiveMediaPlayer()
+        case "meeting": handleMeetingHoverChanged(true)
+        default: break
+        }
     }
 
     // MARK: - Content Builders (Reusable Containers)
+
+    private func activateOnly(_ active: NSView, in host: NSView) {
+        for sub in host.subviews where sub !== active {
+            sub.isHidden = true
+            sub.removeFromSuperview()
+        }
+        if active.superview !== host {
+            host.addSubview(active)
+            NSLayoutConstraint.activate([
+                active.leadingAnchor.constraint(equalTo: host.leadingAnchor),
+                active.trailingAnchor.constraint(equalTo: host.trailingAnchor),
+                active.topAnchor.constraint(equalTo: host.topAnchor),
+                active.bottomAnchor.constraint(equalTo: host.bottomAnchor)
+            ])
+        }
+        active.isHidden = false
+    }
 
     private func ensureMeterContainer(in host: NSView) -> NSView {
         if let existing = meterContainer { return existing }
         let container = NSView()
         container.translatesAutoresizingMaskIntoConstraints = false
-        host.addSubview(container)
-        NSLayoutConstraint.activate([
-            container.leadingAnchor.constraint(equalTo: host.leadingAnchor),
-            container.trailingAnchor.constraint(equalTo: host.trailingAnchor),
-            container.topAnchor.constraint(equalTo: host.topAnchor),
-            container.bottomAnchor.constraint(equalTo: host.bottomAnchor)
-        ])
+
 
         let iconView = SystemMeterGlyphView()
         iconView.translatesAutoresizingMaskIntoConstraints = false
@@ -1188,14 +2661,44 @@ final class DynamicIslandHUD {
         view.translatesAutoresizingMaskIntoConstraints = false
         view.onToggleExpand = { [weak self] in self?.toggleProgressExpanded() }
         view.onOpenTransfers = { [weak self] in self?.openTransferDetails() }
-        host.addSubview(view)
-        NSLayoutConstraint.activate([
-            view.leadingAnchor.constraint(equalTo: host.leadingAnchor),
-            view.trailingAnchor.constraint(equalTo: host.trailingAnchor),
-            view.topAnchor.constraint(equalTo: host.topAnchor),
-            view.bottomAnchor.constraint(equalTo: host.bottomAnchor)
-        ])
+        view.onCancel = { [weak self] in self?.persistentProgress?.onCancel?() }
+        view.onHoverChanged = { [weak self] hovered in
+            guard let self, self.activeNotch == nil else { return }
+            self.handleProgressHoverChanged(hovered)
+        }
+
         progressView = view
+        return view
+    }
+
+    private func ensureMediaView(in host: NSView) -> DynamicIslandMediaView {
+        if let existing = mediaView { return existing }
+        let view = DynamicIslandMediaView()
+        view.translatesAutoresizingMaskIntoConstraints = false
+        view.onHoverChanged = { [weak self] hovered in
+            guard let self, self.activeNotch == nil else { return }
+            self.handleMediaHoverChanged(hovered)
+        }
+        view.onCommand = { [weak self] cmd in self?.performMediaCommand(cmd) }
+        view.onOpenApp = { [weak self] in self?.openActiveMediaPlayer() }
+
+        mediaView = view
+        return view
+    }
+
+    private func ensureMeetingView(in host: NSView) -> DynamicIslandMeetingView {
+        if let existing = meetingView { return existing }
+        let view = DynamicIslandMeetingView()
+        view.translatesAutoresizingMaskIntoConstraints = false
+        view.onHoverChanged = { [weak self] hovered in
+            guard let self, self.activeNotch == nil else { return }
+            self.handleMeetingHoverChanged(hovered)
+        }
+        view.onJoinMeeting = { [weak self] in self?.joinActiveMeeting() }
+        view.onOpenCalendar = { [weak self] in self?.openCalendarApp() }
+        view.onDismiss = { [weak self] in self?.dismissMeetingAndRestoreIfNeeded() }
+
+        meetingView = view
         return view
     }
 
@@ -1203,13 +2706,7 @@ final class DynamicIslandHUD {
         if let existing = transientContainer { return existing }
         let container = NSView()
         container.translatesAutoresizingMaskIntoConstraints = false
-        host.addSubview(container)
-        NSLayoutConstraint.activate([
-            container.leadingAnchor.constraint(equalTo: host.leadingAnchor),
-            container.trailingAnchor.constraint(equalTo: host.trailingAnchor),
-            container.topAnchor.constraint(equalTo: host.topAnchor),
-            container.bottomAnchor.constraint(equalTo: host.bottomAnchor)
-        ])
+
         transientContainer = container
         return container
     }
@@ -1218,12 +2715,16 @@ final class DynamicIslandHUD {
         switch mode {
         case .status(let symbol, let title, let detail, let accent):
             stopEqualizerAnimation()
+            mediaView?.stopEqualizer()
+            mediaView?.stopTimelineTimer()
             meterContainer?.isHidden = true
             progressView?.isHidden = true
+            mediaView?.isHidden = true
+            meetingView?.isHidden = true
             currentModeKind = "status"
 
             let container = ensureTransientContainer(in: host)
-            container.isHidden = false
+            activateOnly(container, in: host)
             container.subviews.forEach { $0.removeFromSuperview() }
 
             let row = NSStackView()
@@ -1280,16 +2781,26 @@ final class DynamicIslandHUD {
 
         case .meter(let symbol, let label, let level, _, let isMuted):
             stopEqualizerAnimation()
+            mediaView?.stopEqualizer()
+            mediaView?.stopTimelineTimer()
             transientContainer?.isHidden = true
             progressView?.isHidden = true
+            mediaView?.isHidden = true
+            meetingView?.isHidden = true
 
             let pillWidth: CGFloat = 272
             let pillHeight: CGFloat = 44
             let wasMeter = (currentModeKind == "meter")
             currentModeKind = "meter"
+            if activeNotch != nil {
+                // Compact volume/brightness owns only the two shoulders.
+                // No offscreen segmented meter, layer animations or glass.
+                meterContainer?.isHidden = true
+                return NSSize(width: pillWidth, height: pillHeight)
+            }
 
             let container = ensureMeterContainer(in: host)
-            container.isHidden = false
+            activateOnly(container, in: host)
 
             if let iconView = meterIconView, let segBar = meterSegmentedBar {
                 if meterSymbol != symbol || meterLabel != label {
@@ -1305,102 +2816,76 @@ final class DynamicIslandHUD {
             glassView?.setCornerRadius(pillHeight * 0.5)
             return NSSize(width: pillWidth, height: pillHeight)
 
-        case .media(let title, let artist, let isPlaying, let appName):
-            stopEqualizerAnimation()
-            meterContainer?.isHidden = true
-            progressView?.isHidden = true
-            currentModeKind = "media"
-
-            let container = ensureTransientContainer(in: host)
-            container.isHidden = false
-            container.subviews.forEach { $0.removeFromSuperview() }
-
-            let eqContainer = NSView()
-            eqContainer.translatesAutoresizingMaskIntoConstraints = false
-            container.addSubview(eqContainer)
-
-            var bars: [NSView] = []
-            let barHeights: [CGFloat] = isPlaying ? [8, 14, 10] : [5, 5, 5]
-            for idx in 0..<3 {
-                let bar = NSView()
-                bar.wantsLayer = true
-                bar.layer?.cornerRadius = 1.5
-                bar.layer?.backgroundColor = (isPlaying ? NSColor.controlAccentColor : NSColor.tertiaryLabelColor).cgColor
-                bar.translatesAutoresizingMaskIntoConstraints = false
-                eqContainer.addSubview(bar)
-                NSLayoutConstraint.activate([
-                    bar.leadingAnchor.constraint(equalTo: eqContainer.leadingAnchor, constant: CGFloat(idx) * 5.5),
-                    bar.bottomAnchor.constraint(equalTo: eqContainer.bottomAnchor),
-                    bar.widthAnchor.constraint(equalToConstant: 3),
-                    bar.heightAnchor.constraint(equalToConstant: barHeights[idx])
-                ])
-                bars.append(bar)
-            }
-            equalizerBars = bars
-
-            let titleLabel = NSTextField(labelWithString: title)
-            titleLabel.font = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
-            titleLabel.textColor = .labelColor
-            titleLabel.lineBreakMode = .byTruncatingTail
-
-            let subText = artist.isEmpty ? appName : "\(artist) · \(appName)"
-            let artistLabel = NSTextField(labelWithString: subText)
-            artistLabel.font = NSFont.systemFont(ofSize: 11, weight: .regular)
-            artistLabel.textColor = LiquidGlassTokens.readableSecondaryText
-            artistLabel.lineBreakMode = .byTruncatingTail
-
-            let textStack = NSStackView(views: [titleLabel, artistLabel])
-            textStack.orientation = .vertical
-            textStack.alignment = .leading
-            textStack.spacing = 1
-            textStack.translatesAutoresizingMaskIntoConstraints = false
-            container.addSubview(textStack)
-
-            let stateIcon = NSImageView()
-            let stateCfg = NSImage.SymbolConfiguration(pointSize: 12.5, weight: .semibold)
-            stateIcon.image = NSImage(
-                systemSymbolName: isPlaying ? "waveform" : "pause.fill",
-                accessibilityDescription: nil
-            )?.withSymbolConfiguration(stateCfg)
-            stateIcon.contentTintColor = isPlaying ? .controlAccentColor : .secondaryLabelColor
-            stateIcon.translatesAutoresizingMaskIntoConstraints = false
-            container.addSubview(stateIcon)
-
-            NSLayoutConstraint.activate([
-                eqContainer.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 16),
-                eqContainer.centerYAnchor.constraint(equalTo: container.centerYAnchor),
-                eqContainer.widthAnchor.constraint(equalToConstant: 16),
-                eqContainer.heightAnchor.constraint(equalToConstant: 16),
-
-                textStack.leadingAnchor.constraint(equalTo: eqContainer.trailingAnchor, constant: 10),
-                textStack.trailingAnchor.constraint(lessThanOrEqualTo: stateIcon.leadingAnchor, constant: -10),
-                textStack.centerYAnchor.constraint(equalTo: container.centerYAnchor),
-
-                stateIcon.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -16),
-                stateIcon.centerYAnchor.constraint(equalTo: container.centerYAnchor),
-                stateIcon.widthAnchor.constraint(equalToConstant: 16),
-                stateIcon.heightAnchor.constraint(equalToConstant: 16)
-            ])
-
-            if isPlaying && !FinderMotion.shouldReduceMotion {
-                startEqualizerAnimation()
-            }
-
-            let textWidth = max(titleLabel.intrinsicContentSize.width, artistLabel.intrinsicContentSize.width)
-            let pillWidth = max(236, min(344, ceil(textWidth + 84)))
-            glassView?.setCornerRadius(23)
-            return NSSize(width: pillWidth, height: 46)
-
-        case .progress(let state, let expanded):
+        case .media(let track, let expanded):
             stopEqualizerAnimation()
             transientContainer?.isHidden = true
             meterContainer?.isHidden = true
+            progressView?.isHidden = true
+            meetingView?.isHidden = true
+
+            let wasMedia = (currentModeKind == "media")
+            currentModeKind = "media"
+            if activeNotch != nil && !expanded {
+                mediaView?.isHidden = true
+                mediaView?.stopEqualizer()
+                mediaView?.stopTimelineTimer()
+                return NSSize(width: 0, height: 0)
+            }
+
+            let view = ensureMediaView(in: host)
+            activateOnly(view, in: host)
+            view.update(track: track, expanded: expanded, animated: wasMedia)
+            let size = view.preferredSize(for: track, expanded: expanded)
+            glassView?.setCornerRadius(expanded ? 20 : 23)
+            return size
+
+        case .meeting(let meeting, let expanded):
+            stopEqualizerAnimation()
+            mediaView?.stopEqualizer()
+            mediaView?.stopTimelineTimer()
+            transientContainer?.isHidden = true
+            meterContainer?.isHidden = true
+            progressView?.isHidden = true
+            mediaView?.isHidden = true
+
+            let wasMeeting = (currentModeKind == "meeting")
+            currentModeKind = "meeting"
+            if activeNotch != nil && !expanded {
+                meetingView?.isHidden = true
+                return NSSize(width: 0, height: 0)
+            }
+
+            let view = ensureMeetingView(in: host)
+            activateOnly(view, in: host)
+            view.update(
+                title: meeting.title,
+                detail: meeting.detail,
+                hasMeetingURL: meeting.meetingURL != nil,
+                expanded: expanded,
+                animated: wasMeeting
+            )
+            let size = view.preferredSize(expanded: expanded)
+            glassView?.setCornerRadius(expanded ? 20 : 23)
+            return size
+
+        case .progress(let state, let expanded):
+            stopEqualizerAnimation()
+            mediaView?.stopEqualizer()
+            mediaView?.stopTimelineTimer()
+            transientContainer?.isHidden = true
+            meterContainer?.isHidden = true
+            mediaView?.isHidden = true
+            meetingView?.isHidden = true
 
             let wasProgress = (currentModeKind == "progress")
             currentModeKind = "progress"
+            if activeNotch != nil && !expanded {
+                progressView?.isHidden = true
+                return NSSize(width: 0, height: 0)
+            }
 
             let view = ensureProgressView(in: host)
-            view.isHidden = false
+            activateOnly(view, in: host)
             view.update(
                 symbol: state.symbol,
                 title: state.title,
@@ -1408,7 +2893,9 @@ final class DynamicIslandHUD {
                 fraction: state.fraction,
                 accent: state.accent,
                 expanded: expanded,
-                animated: wasProgress
+                animated: wasProgress,
+                canCancel: state.onCancel != nil,
+                islandContent: activeNotch != nil
             )
 
             let pillWidth: CGFloat = expanded ? 348 : 316
@@ -1521,14 +3008,26 @@ final class DynamicIslandHUD {
 
     private func dismissAnimated() {
         guard isVisible, let panel, let glassView else { return }
+        hoverCollapseWorkItem?.cancel()
+        hoverCollapseWorkItem = nil
         isVisible = false
         isShowingTransient = false
         isProgressExpanded = false
+        isProgressPinnedExpanded = false
+        isMediaHovered = false
+        isMeetingHovered = false
+        if currentModeKind == "meeting" {
+            activeMeeting = nil
+            meetingActionInFlight = nil
+            currentMode = nil
+        }
         panel.ignoresMouseEvents = true
         stopEqualizerAnimation()
+        mediaView?.stopEqualizer()
+        mediaView?.stopTimelineTimer()
         let generation = presentationGeneration
 
-        if FinderMotion.shouldReduceMotion {
+        if FinderMotion.shouldReduceMotion || activeNotch != nil {
             panel.orderOut(nil)
             notifyIdle()
             return

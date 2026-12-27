@@ -145,7 +145,7 @@ final class SpatialDockPinsStore {
 
 enum SpatialDockRailSection: Int, Hashable, Sendable { case pinnedApps, windows, fullscreenWindows, activity, resources }
 enum SpatialDockRailID: Hashable, Sendable {
-    case pin(String), process(pid_t), fullscreen(pid_t), trash, music, activity(SpatialDockActivityKind)
+    case pin(String), process(pid_t), fullscreen(pid_t), nativeBackground(String), trash, music, activity(SpatialDockActivityKind)
     var activityKind:SpatialDockActivityKind? {
         switch self {case .music:return .music;case .activity(let kind):return kind;default:return nil}
     }
@@ -160,11 +160,22 @@ struct SpatialDockRailItem: Equatable, Sendable {
     var pin: SpatialDockPin? = nil
     var pinCandidate: SpatialDockPin? = nil
     var runningElsewhere = false
+    /// Positive native Dock running evidence for an installed app without a regular app process.
+    var nativeBackgroundRunning = false
     /// A fullscreen reveal is an app launcher across all Spaces. An app
     /// descriptor proves it is running, not where any of its windows live.
     var isUnifiedApplication = false
     var unifiedPIDs: [pid_t] = []
     var unifiedIdentity: SpatialDockProcessIdentity? = nil
+    /// Attention is presentation state, never evidence of window membership.
+    var requestsAttention = false
+    /// Exact native Dock tile status, independent of attention and Space ownership.
+    var notificationBadge: String? = nil
+    var attentionIdentity: SpatialDockProcessIdentity? = nil
+    var attentionOnlyPID: pid_t? {
+        guard attentionIdentity != nil,case let .process(pid)=id else{return nil}
+        return pid
+    }
     /// Only a single unambiguous running process may be targeted by PID.
     /// An installed app with several processes still has one launcher tile.
     var appPID: pid_t? { group?.pid ?? (unifiedPIDs.count == 1 ? unifiedPIDs.first : nil) }
@@ -185,13 +196,14 @@ struct SpatialDockRailItem: Equatable, Sendable {
         return isFullscreen ? Set(group.windows.compactMap(\.scopeSpaceID)).count : group.windows.count
     }
     var indicator: SpatialDockIndicator {
+        if nativeBackgroundRunning { return .background }
         if isUnifiedApplication { return unifiedPIDs.isEmpty ? .none : .global }
         if isFullscreen { return .elsewhere }
         if let group { return !group.windows.isEmpty && group.windows.allSatisfy(\.minimized) ? .minimized : .local }
         return runningElsewhere ? .elsewhere : .none
     }
 }
-enum SpatialDockIndicator: Equatable { case none, local, minimized, elsewhere, global }
+enum SpatialDockIndicator: Equatable { case none, local, minimized, elsewhere, global, background }
 
 /// The enhancement must never hold up ordinary app use. Only a current,
 /// unsuccessful primary click may use the native app-opening path. A

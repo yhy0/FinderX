@@ -13,7 +13,7 @@ final class GlassSelectionCapsuleView: NSView {
     private let topSpecularLayer = CAGradientLayer()
     private var tintColorOverride: NSColor?
 
-    init(cornerRadius: CGFloat = 8, prefersUnadornedNativeGlass: Bool = false) {
+    init(cornerRadius: CGFloat = 8, prefersUnadornedNativeGlass: Bool = false, allowsNativeGlass: Bool = true) {
         self.cornerRadius = cornerRadius
         self.prefersUnadornedNativeGlass = prefersUnadornedNativeGlass
         super.init(frame: .zero)
@@ -22,7 +22,7 @@ final class GlassSelectionCapsuleView: NSView {
         layer?.cornerCurve = .continuous
         layer?.masksToBounds = true
 
-        if let glass = GlassSurfaceView.makeNativeEffect(cornerRadius: cornerRadius, usesClearStyle: false) {
+        if allowsNativeGlass, let glass = GlassSurfaceView.makeNativeEffect(cornerRadius: cornerRadius, usesClearStyle: false) {
             glass.translatesAutoresizingMaskIntoConstraints = false
             addSubview(glass)
             NSLayoutConstraint.activate([

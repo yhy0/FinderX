@@ -517,6 +517,7 @@ final class GlassSurfaceView: NSView {
 
     private let role: GlassSurfaceRole
     private let systemDockMaterial: Bool
+    private let materialOverride: AppBackgroundMaterial?
     private var surfaceCornerRadius: CGFloat
     private var surfaceMaskedCorners: CACornerMask
 
@@ -559,10 +560,12 @@ final class GlassSurfaceView: NSView {
         ],
         enablesRimGlint: Bool = false,
         allowsNonKeyGlint: Bool = false,
-        systemDockMaterial: Bool = false
+        systemDockMaterial: Bool = false,
+        materialOverride: AppBackgroundMaterial? = nil
     ) {
         self.role = role
         self.systemDockMaterial = systemDockMaterial
+        self.materialOverride = materialOverride
         self.surfaceCornerRadius = max(0, cornerRadius)
         self.surfaceMaskedCorners = maskedCorners
         super.init(frame: .zero)
@@ -700,7 +703,7 @@ final class GlassSurfaceView: NSView {
 
 
     func applyCurrentSettings() {
-        let material:AppBackgroundMaterial = systemDockMaterial ? .liquidGlass : AppSettings.shared.backgroundMaterial
+        let material:AppBackgroundMaterial = materialOverride ?? (systemDockMaterial ? .liquidGlass : AppSettings.shared.backgroundMaterial)
         let clarity:CGFloat = systemDockMaterial ? 1 : AppSettings.shared.glassTranslucency
         guard material != appliedMaterial || clarity != appliedClarity else { return }
         if material != appliedMaterial {

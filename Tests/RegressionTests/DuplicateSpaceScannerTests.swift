@@ -256,146 +256,291 @@ final class DuplicateSpaceScannerTests: XCTestCase {
     }
 
     @MainActor
-    func testIdleSpaceAnalysisHeaderOpensNativeReviewWithoutAutomaticRead() throws {
+    private func descendants(_ view: NSView) -> [NSView] {
+        [view] + view.subviews.flatMap(descendants)
+    }
+
+    @MainActor
+    private func selectCategory(_ category: DirectorySpaceReport.Category, in controller: SpaceCleanupTabViewController) throws {
+        let control = try XCTUnwrap(descendants(controller.view).compactMap { $0 as? NSSegmentedControl }.first {
+            $0.segmentCount == DirectorySpaceReport.Category.allCases.count && $0.label(forSegment: 0) == DirectorySpaceReport.Category.children.title
+        })
+        let index = try XCTUnwrap(DirectorySpaceReport.Category.allCases.firstIndex(of: category))
+        control.selectedSegment = index
+        XCTAssertTrue(control.sendAction(control.action, to: control.target))
+        controller.view.layoutSubtreeIfNeeded()
+    }
+
+    @MainActor
+    private func startAnalysis(_ controller: SpaceCleanupTabViewController) throws {
+        let button = try XCTUnwrap(descendants(controller.view).compactMap { $0 as? NSButton }.first {
+            $0.title == L("开始分析空间", "Start Space Analysis") && !$0.isHiddenOrHasHiddenAncestor
+        })
+        button.performClick(nil)
+        let deadline = Date().addingTimeInterval(12)
+        while (controller.spaceAnalysis.isScanning || controller.spaceAnalysis.isLoadingCachedReport) && Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+        XCTAssertFalse(controller.spaceAnalysis.isScanning)
+        XCTAssertNotNil(controller.spaceAnalysis.report)
+        XCTAssertNotNil(controller.spaceAnalysis.duplicateReport)
+    }
+
+    @MainActor
+    func testSpaceAnalysisIntegratedDuplicateCategoryStartsOnlyWithAnalysis() throws {
         _ = NSApplication.shared
-        try fixture { root, _ in
-            let item = try file("synthetic-file.bin", in: root)
-            let controller = SpaceCleanupTabViewController(initialURL: root)
+        try fixture { root, policy in
+            let item = try file("a.bin", in: root)
+            _ = try file("b.bin", in: root)
+            let controller = SpaceCleanupTabViewController(initialURL: root, duplicatePolicy: policy)
             let owner = NSWindow(contentViewController: controller)
             owner.isReleasedWhenClosed = false
+            defer { controller.stopAllScans(); owner.orderOut(nil); owner.close() }
             owner.setContentSize(NSSize(width: 1100, height: 700))
-            defer {
-                if let sheet = owner.attachedSheet { owner.endSheet(sheet) }
-                owner.orderOut(nil)
-                controller.stopAllScans()
-                owner.close()
-            }
+            controller.setTabActive(true)
             _ = controller.view
             controller.focusEntry(.init(url: item, isDirectory: false, isPackage: false,
                                         modified: Date(), identity: try FileIdentity(item), bytes: 65_536))
             owner.contentView?.layoutSubtreeIfNeeded()
-            // Discover and click the production header control, rather than
-            // constructing the review window directly.
-            func find(_ view: NSView) -> NSButton? {
-                if let button = view as? NSButton, button.title == L("重复文件", "Duplicates") {
-                    return button
-                }
-                return view.subviews.lazy.compactMap(find).first
-            }
-            let button = try XCTUnwrap(find(controller.view))
-            XCTAssertFalse(button.isHiddenOrHasHiddenAncestor)
-            XCTAssertTrue(button.isEnabled)
-            for width: CGFloat in [640, 760, 840, 1100] {
+            XCTAssertFalse(controller.spaceAnalysis.isScanning)
+            XCTAssertEqual(controller.spaceAnalysis.duplicateScanCount, 0)
+            XCTAssertNil(controller.spaceAnalysis.duplicateReport)
+            XCTAssertFalse(descendants(controller.view).compactMap { $0 as? NSButton }.contains {
+                $0.title == L("重复文件", "Duplicates") && !$0.isHiddenOrHasHiddenAncestor
+            }, "No isolated duplicate scan header/button")
+            try startAnalysis(controller)
+            XCTAssertEqual(controller.spaceAnalysis.duplicateScanCount, 1)
+            XCTAssertEqual(controller.spaceAnalysis.duplicateReport?.groups.count, 1)
+            try selectCategory(.duplicates, in: controller)
+            XCTAssertNil(owner.attachedSheet, "The category lives in the existing table, not a review window")
+            let segment = try XCTUnwrap(descendants(controller.view).compactMap { $0 as? NSSegmentedControl }.first {
+                $0.segmentCount == DirectorySpaceReport.Category.allCases.count && $0.label(forSegment: 0) == DirectorySpaceReport.Category.children.title
+            })
+            for width: CGFloat in [640, 720, 760, 840, 1100] {
                 owner.setContentSize(NSSize(width: width, height: 700))
                 owner.contentView?.layoutSubtreeIfNeeded()
                 controller.viewDidLayout()
                 owner.contentView?.layoutSubtreeIfNeeded()
-                let frame = button.convert(button.bounds, to: controller.view)
-                XCTAssertGreaterThanOrEqual(frame.minX, -1, "duplicate entry @ \(width)")
-                XCTAssertLessThanOrEqual(frame.maxX, controller.view.bounds.maxX + 1, "duplicate entry @ \(width)")
-                XCTAssertGreaterThanOrEqual(frame.width, 36)
-                XCTAssertFalse(button.isHiddenOrHasHiddenAncestor)
-                XCTAssertEqual(button.title, L("重复文件", "Duplicates"))
-                guard let header = button.superview as? NSStackView else { XCTFail("Missing header"); continue }
-                for sibling in header.arrangedSubviews where !sibling.isHidden {
-                    let rect = sibling.convert(sibling.bounds, to: controller.view)
-                    XCTAssertGreaterThanOrEqual(rect.minX, -1, "header row @ \(width)")
-                    XCTAssertLessThanOrEqual(rect.maxX, controller.view.bounds.maxX + 1, "header row @ \(width)")
-                }
+                let frame = segment.convert(segment.bounds, to: controller.view)
+                XCTAssertGreaterThanOrEqual(frame.minX, -1, "category row @ \(width)")
+                XCTAssertLessThanOrEqual(frame.maxX, controller.view.bounds.maxX + 1, "category row @ \(width)")
             }
-            XCTAssertFalse(controller.spaceAnalysis.isScanning)
-            button.performClick(nil)
-            let deadline = Date().addingTimeInterval(2)
-            while owner.attachedSheet == nil && Date() < deadline {
-                RunLoop.main.run(until: Date().addingTimeInterval(0.02))
-            }
-            let sheet = try XCTUnwrap(owner.attachedSheet)
-            XCTAssertEqual(sheet.title, L("重复文件", "Duplicate Files"))
-            XCTAssertFalse(controller.spaceAnalysis.isScanning)
-            // The sheet is opt-in: opening it alone does not walk user files.
-            owner.endSheet(sheet)
-            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            try selectCategory(.largeFiles, in: controller)
+            try selectCategory(.duplicates, in: controller)
+            XCTAssertEqual(controller.spaceAnalysis.duplicateScanCount, 1, "Category changes reuse verified results")
+            XCTAssertNil(owner.attachedSheet)
         }
     }
 
     @MainActor
-    func testNativeSheetScansRealFixtureAndDisallowsLastCopySelection() throws {
+    func testIntegratedDuplicateCategoryScansRealFixtureAndDisallowsLastCopySelection() throws {
         _ = NSApplication.shared
         try fixture { root, policy in
-            _ = try file("Synthetic travel archive with a long file name for truncation testing.bin", in: root.appendingPathComponent("A very long synthetic folder path/Photos from holiday"))
-            _ = try file("copy.bin", in: root.appendingPathComponent("Archive/2026"))
-            _ = try file("third.bin", in: root.appendingPathComponent("Downloads"))
+            let item = try file("Photos/" + String(repeating: "long-archive-", count: 12) + ".bin", in: root)
+            _ = try file("Photos/b.bin", in: root)
+            _ = try file("Archive/c.bin", in: root)
             _ = try file("video-one.mov", in: root.appendingPathComponent("Movies"), data: Data(repeating: 0x51, count: 128 * 1024))
             _ = try file("video-duplicate.mov", in: root, data: Data(repeating: 0x51, count: 128 * 1024))
-            let controller = DuplicateSpaceReviewController(directory: root, policy: policy,
-                                                         onRemoved: { _,_,_ in XCTFail("No actual cleanup") },
-                                                         onRestored: { _ in XCTFail("No actual restore") })
-            controller.testingScan()
-            let deadline = Date().addingTimeInterval(8)
-            while controller.testingBusy && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
-            XCTAssertFalse(controller.testingBusy)
-            XCTAssertEqual(controller.testingRowCount, 7)
-            XCTAssertEqual(controller.testingSelectedCount, 0)
-            XCTAssertFalse(controller.testingTrashEnabled)
-            // The first group sorts by logical size (ties deterministic). It
-            // has 2 or 3 copies. Attempt each row; at least 1 must remain.
-            controller.testingToggleRow(1)
-            controller.testingToggleRow(2)
-            let afterTwo = controller.testingSelectedCount
-            XCTAssertEqual(afterTwo, 2)
-            controller.testingToggleRow(3) // this would remove the last copy
-            XCTAssertEqual(controller.testingSelectedCount, 2)
-            XCTAssertTrue(controller.testingTrashEnabled)
-
-            #if DEBUG
-            if let directory = ProcessInfo.processInfo.environment["FINDERX_DUPLICATE_CAPTURE_DIR"],
-               let window = controller.window {
-                let destination = URL(fileURLWithPath: directory)
-                try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
-                let screen = try XCTUnwrap(NSScreen.screens.first)
-                let bounds = screen.frame
-                let frame = NSRect(x: round(bounds.midX - window.frame.width / 2),
-                                   y: round(bounds.midY - window.frame.height / 2),
-                                   width: window.frame.width, height: window.frame.height)
-                let crop = frame.insetBy(dx: -4, dy: -4)
-                guard bounds.contains(crop) else { throw XCTSkip("Controlled capture cannot fit on this display") }
-                let under = NSPanel(contentRect: frame.insetBy(dx: -16, dy: -16),
-                                    styleMask: [.borderless, .nonactivatingPanel],
-                                    backing: .buffered, defer: false)
-                under.isReleasedWhenClosed = false
-                let backdrop = NSView(frame: under.contentView!.bounds)
-                backdrop.wantsLayer = true
-                let gradient = CAGradientLayer()
-                gradient.frame = backdrop.bounds
-                gradient.colors = [NSColor(srgbRed: 0.20, green: 0.42, blue: 0.65, alpha: 1).cgColor,
-                                   NSColor(srgbRed: 0.73, green: 0.82, blue: 0.78, alpha: 1).cgColor,
-                                   NSColor(srgbRed: 0.85, green: 0.73, blue: 0.60, alpha: 1).cgColor]
-                backdrop.layer?.addSublayer(gradient)
-                under.contentView = backdrop
-                under.isOpaque = true
-                under.hasShadow = false
-                under.ignoresMouseEvents = true
-                under.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
-                under.level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 6)
-                window.level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 7)
-                window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
-                window.setFrame(frame, display: true)
-                defer { window.orderOut(nil); under.orderOut(nil); under.close() }
-                under.orderFrontRegardless()
-                window.orderFrontRegardless()
-                for (name, appearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
-                    window.appearance = NSAppearance(named: appearance)
-                    window.contentView?.layoutSubtreeIfNeeded()
-                    RunLoop.main.run(until: Date().addingTimeInterval(0.35))
-                    let capture = Process()
-                    capture.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
-                    let region = "\(Int(crop.minX)),\(Int(bounds.maxY-crop.maxY)),\(Int(crop.width)),\(Int(crop.height))"
-                    capture.arguments = ["-x", "-R", region, destination.appendingPathComponent("duplicate-review-\(name).png").path]
-                    try capture.run(); capture.waitUntilExit()
-                    XCTAssertEqual(capture.terminationStatus, 0)
-                }
+            let controller = SpaceCleanupTabViewController(initialURL: root, duplicatePolicy: policy)
+            let window = NSWindow(contentViewController: controller)
+            window.isReleasedWhenClosed = false
+            window.setContentSize(NSSize(width: 1100, height: 700))
+            defer { controller.stopAllScans(); window.orderOut(nil); window.close() }
+            controller.setTabActive(true)
+            _ = controller.view
+            controller.focusEntry(.init(url: item, isDirectory: false, isPackage: false,
+                                        modified: Date(), identity: try FileIdentity(item), bytes: 65_536))
+            try startAnalysis(controller)
+            try selectCategory(.duplicates, in: controller)
+            let table = try XCTUnwrap(descendants(controller.view).compactMap { $0 as? NSTableView }.first {
+                !$0.isHiddenOrHasHiddenAncestor && $0.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier("check")) != nil
+            })
+            XCTAssertEqual(table.numberOfRows, 5)
+            let sizeColumn = table.column(withIdentifier: NSUserInterfaceItemIdentifier("size"))
+            let scroll = try XCTUnwrap(table.enclosingScrollView)
+            for width: CGFloat in [640, 720, 840, 1100] {
+                window.setContentSize(NSSize(width: width, height: 700))
+                window.contentView?.layoutSubtreeIfNeeded()
+                controller.viewDidLayout()
+                window.contentView?.layoutSubtreeIfNeeded()
+                XCTAssertGreaterThanOrEqual(table.tableColumns[sizeColumn].width, 92)
+                let used = table.tableColumns.filter { !$0.isHidden }.map(\.width).reduce(0, +)
+                XCTAssertLessThanOrEqual(used, scroll.contentSize.width + 1, "Trailing size column remains within viewport @ \(width)")
+                XCTAssertFalse(scroll.hasHorizontalScroller)
             }
-            #endif
+            let groupColumn = table.column(withIdentifier: NSUserInterfaceItemIdentifier("meta"))
+            let groupText = try XCTUnwrap(table.view(atColumn: groupColumn, row: 0, makeIfNecessary: true) as? NSTextField)
+            XCTAssertTrue(groupText.stringValue.contains(L("组", "Group")))
+            let checkColumn = table.column(withIdentifier: NSUserInterfaceItemIdentifier("check"))
+            XCTAssertGreaterThanOrEqual(checkColumn, 0)
+            let trashButton = try XCTUnwrap(descendants(controller.view).compactMap { $0 as? NSButton }.first {
+                $0.title == L("移到废纸篓", "Move to Trash") && !$0.isHiddenOrHasHiddenAncestor
+            })
+            XCTAssertFalse(trashButton.isEnabled)
+            // Both groups retain a copy; actual native checkbox actions invoke
+            // the shared table's production rowCheckToggled guard.
+            let firstGroup = try XCTUnwrap(controller.spaceAnalysis.viewedDuplicateReport?.groups.first)
+            let groupCount = firstGroup.files.count
+            for row in 0..<groupCount {
+                table.scrollRowToVisible(row)
+                table.layoutSubtreeIfNeeded()
+                let cell = try XCTUnwrap(table.view(atColumn: checkColumn, row: row, makeIfNecessary: true))
+                let checkbox = try XCTUnwrap(cell.subviews.first as? NSButton)
+                XCTAssertEqual(checkbox.state, .off)
+                checkbox.performClick(nil)
+                XCTAssertEqual(checkbox.state, row == groupCount - 1 ? .off : .on)
+            }
+            XCTAssertTrue(trashButton.isEnabled)
+            if let output = ProcessInfo.processInfo.environment["FINDERX_DUPLICATE_CAPTURE_DIR"] {
+                try captureDuplicateCategory(window, in: URL(fileURLWithPath: output))
+            }
+            let before = controller.spaceAnalysis.duplicateScanCount
+            controller.openDirectory(root.appendingPathComponent("Photos"))
+            let deadline = Date().addingTimeInterval(3)
+            while controller.spaceAnalysis.isLoadingCachedReport && Date() < deadline {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+            }
+            XCTAssertEqual(controller.spaceAnalysis.viewedDuplicateReport?.groups.count, 1)
+            XCTAssertEqual(controller.spaceAnalysis.viewedDuplicateReport?.groups.first?.files.count, 2)
+            XCTAssertEqual(controller.spaceAnalysis.duplicateScanCount, before)
+            XCTAssertEqual(table.numberOfRows, 2)
+            XCTAssertFalse(trashButton.isEnabled)
+        }
+    }
+
+    @MainActor
+    private func captureDuplicateCategory(_ window: NSWindow, in directory: URL) throws {
+        let screen = try XCTUnwrap(NSScreen.main)
+        let frame = NSRect(x: screen.visibleFrame.midX - 550, y: screen.visibleFrame.midY - 350, width: 1100, height: 700)
+        guard screen.visibleFrame.contains(frame) else { return }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let background = NSPanel(contentRect: frame.insetBy(dx: -12, dy: -12),
+                                 styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        background.isReleasedWhenClosed = false
+        background.backgroundColor = NSColor(srgbRed: 0.28, green: 0.44, blue: 0.61, alpha: 1)
+        background.isOpaque = true
+        background.ignoresMouseEvents = true
+        background.hasShadow = false
+        background.level = .floating
+        window.level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1)
+        window.ignoresMouseEvents = true
+        window.setFrame(frame, display: true)
+        defer { window.orderOut(nil); background.orderOut(nil); background.close(); window.ignoresMouseEvents = false }
+        background.orderFrontRegardless()
+        window.orderFrontRegardless()
+        for (name, appearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
+            window.appearance = NSAppearance(named: appearance)
+            window.contentView?.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.25))
+            let capture = Process()
+            capture.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+            // Window-only capture: never read or include unrelated desktop windows.
+            capture.arguments = ["-x", "-o", "-l", String(window.windowNumber),
+                                 directory.appendingPathComponent("duplicate-category-\(name).png").path]
+            try capture.run(); capture.waitUntilExit()
+            XCTAssertEqual(capture.terminationStatus, 0)
+        }
+    }
+
+    @MainActor
+    func testIntegratedDuplicateTrashConfirmationRemainderAndRestore() throws {
+        _ = NSApplication.shared
+        try fixture { root, policy in
+            let a = try file("a.bin", in: root)
+            let b = try file("b.bin", in: root)
+            let c = try file("c.bin", in: root)
+            let fakeTrash = root.appendingPathComponent(".Trash", isDirectory: true)
+            try FileManager.default.createDirectory(at: fakeTrash, withIntermediateDirectories: true)
+            let controller = SpaceCleanupTabViewController(initialURL: root, duplicatePolicy: policy,
+                                                            duplicateTrashProvider: { staged in
+                let destination = fakeTrash.appendingPathComponent(staged.lastPathComponent)
+                try FileManager.default.moveItem(at: staged, to: destination)
+                return destination
+            })
+            let window = NSWindow(contentViewController: controller)
+            window.isReleasedWhenClosed = false
+            window.setContentSize(NSSize(width: 1100, height: 700))
+            defer {
+                if let sheet = window.attachedSheet { window.endSheet(sheet, returnCode: .alertSecondButtonReturn) }
+                controller.stopAllScans(); window.orderOut(nil); window.close()
+            }
+            controller.setTabActive(true)
+            _ = controller.view
+            controller.focusEntry(.init(url: a, isDirectory: false, isPackage: false,
+                                        modified: Date(), identity: try FileIdentity(a), bytes: 65_536))
+            try startAnalysis(controller)
+            try selectCategory(.duplicates, in: controller)
+            let table = try XCTUnwrap(descendants(controller.view).compactMap { $0 as? NSTableView }.first {
+                !$0.isHiddenOrHasHiddenAncestor && $0.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier("check")) != nil
+            })
+            let first = try XCTUnwrap(controller.spaceAnalysis.viewedDuplicateReport?.groups.first?.files.first?.url)
+            let checkColumn = table.column(withIdentifier: NSUserInterfaceItemIdentifier("check"))
+            table.scrollRowToVisible(0)
+            table.layoutSubtreeIfNeeded()
+            let cell = try XCTUnwrap(table.view(atColumn: checkColumn, row: 0, makeIfNecessary: true))
+            let checkbox = try XCTUnwrap(cell.subviews.first as? NSButton)
+            checkbox.performClick(nil)
+            let trash = try XCTUnwrap(descendants(controller.view).compactMap { $0 as? NSButton }.first {
+                !$0.isHiddenOrHasHiddenAncestor && $0.title.hasPrefix(L("移到废纸篓", "Move to Trash"))
+            })
+            XCTAssertTrue(trash.isEnabled)
+            trash.performClick(nil)
+            let cancelled = try XCTUnwrap(window.attachedSheet)
+            window.endSheet(cancelled, returnCode: .alertSecondButtonReturn)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+            XCTAssertTrue(FileManager.default.fileExists(atPath: first.path))
+            XCTAssertTrue(trash.isEnabled)
+            trash.performClick(nil)
+            let confirmed = try XCTUnwrap(window.attachedSheet)
+            window.endSheet(confirmed, returnCode: .alertFirstButtonReturn)
+            let deadline = Date().addingTimeInterval(8)
+            while (FileManager.default.fileExists(atPath: first.path) || controller.spaceAnalysis.viewedDuplicateReport?.groups.first?.files.count != 2) && Date() < deadline {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+            }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: first.path))
+            XCTAssertEqual(controller.spaceAnalysis.viewedDuplicateReport?.groups.first?.files.count, 2)
+            XCTAssertFalse(controller.spaceAnalysis.duplicateStale, "Own confirmed removals must not invalidate remaining verified groups")
+            XCTAssertEqual([a,b,c].filter { FileManager.default.fileExists(atPath: $0.path) }.count, 2)
+            let restore = try XCTUnwrap(descendants(controller.view).compactMap { $0 as? NSButton }.first {
+                $0.title == L("还原", "Restore") && !$0.isHiddenOrHasHiddenAncestor
+            })
+            XCTAssertTrue(restore.isEnabled)
+            restore.performClick(nil)
+            let restoreDeadline = Date().addingTimeInterval(8)
+            while (!FileManager.default.fileExists(atPath: first.path) || !controller.spaceAnalysis.duplicateStale) && Date() < restoreDeadline {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+            }
+            XCTAssertTrue(FileManager.default.fileExists(atPath: first.path))
+            XCTAssertTrue(FileManager.default.fileExists(atPath: a.path))
+            XCTAssertTrue(FileManager.default.fileExists(atPath: b.path))
+            XCTAssertTrue(FileManager.default.fileExists(atPath: c.path))
+            XCTAssertTrue(controller.spaceAnalysis.duplicateStale, "Restoring a copy requires refreshed grouping")
+            XCTAssertTrue(restore.isHiddenOrHasHiddenAncestor)
+        }
+    }
+
+    @MainActor
+    func testIntegratedDuplicateScopeCancellationAndRescan() throws {
+        try fixture { root, policy in
+            _ = try file("a.bin", in: root)
+            _ = try file("b.bin", in: root)
+            let coordinator = PaneSpaceAnalysis(includesDuplicates: true, duplicatePolicy: policy)
+            coordinator.scan(root)
+            coordinator.stop()
+            XCTAssertFalse(coordinator.isScanning)
+            XCTAssertNil(coordinator.duplicateReport)
+            coordinator.scan(root)
+            let deadline = Date().addingTimeInterval(12)
+            while (coordinator.isScanning || coordinator.isLoadingCachedReport) && Date() < deadline {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+            }
+            XCTAssertEqual(coordinator.duplicateReport?.state, .complete)
+            XCTAssertEqual(coordinator.duplicateReport?.groups.count, 1)
+            coordinator.invalidate(containing: root)
+            XCTAssertTrue(coordinator.duplicateStale)
+            coordinator.leave(root, discard: true)
+            XCTAssertNil(coordinator.duplicateReport)
+            XCTAssertFalse(coordinator.isScanning)
         }
     }
 }

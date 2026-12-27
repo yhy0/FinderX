@@ -10,7 +10,11 @@ permissions:
 
 jobs:
   build-and-release:
-    runs-on: macos-26
+    # The old SDK remains covered by quality.yml. Release builds must use
+    # the real modern SDK so native Liquid Glass and ActivityKit ship.
+    runs-on: xcode-27
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.3.app/Contents/Developer
 
     steps:
       - name: Checkout repository
@@ -18,13 +22,22 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Run regression tests
+      - name: Verify release toolchain and run regression tests
         run: |
+          set -euo pipefail
           sw_vers
           xcodebuild -version
           swift --version
+          sdk="$(xcrun --sdk macosx --show-sdk-version)"
+          python3 - "$sdk" <<'PYSDK'
+          import sys
+          version = tuple(map(int, sys.argv[1].split(".")))
+          if version < (27, 3):
+              raise SystemExit("Release requires macOS SDK 27.3+ for native Liquid Glass and Live Activities")
+          print("Release SDK:", sys.argv[1])
+          PYSDK
           python3 -B -m unittest discover -s docs/qa -p 'test_*.py'
-          swift test
+          swift test -Xswiftc -D -Xswiftc FINDERX_NATIVE_ACTIVITYKIT
 
       - name: Extract version from tag
         id: meta
@@ -82,7 +95,13 @@ jobs:
         run: |
           chmod +x build_app.sh
           ./build_app.sh
-          lipo -info "Finder X.app/Contents/MacOS/FinderX"
+          host="Finder X.app/Contents/MacOS/FinderX"
+          lipo -info "$host"
+          lipo -verify_arch arm64 x86_64 "$host"
+          for arch in arm64 x86_64; do
+            xcrun vtool -arch "$arch" -show-build "$host"
+          done
+          test -x "Finder X.app/Contents/PlugIns/FinderXLiveActivity.appex/Contents/MacOS/FinderXLiveActivity"
 
       - name: Package ZIP and DMG
         env:
@@ -143,10 +162,31 @@ jobs:
           NOTES: ${{ runner.temp }}/FinderX-release-notes.md
         run: |
           if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release edit "${TAG}" \
-              --title "Finder X ${TAG}" \
-              --notes-file "$NOTES"
-            gh release upload "${TAG}" dist/* --clobber
+            # Keep public installer bytes immutable once a Cask pins their SHA.
+            existing="$RUNNER_TEMP/finderx-existing-release.json"
+            gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" > "$existing"
+            python3 -B .github/scripts/update_homebrew_cask.py \
+              --release-json "$existing" --guard-existing-binaries --tag "$TAG" --dist dist
+            if [[ "$(jq -r '.draft' "$existing")" == "true" ]]; then
+              # A draft has never been distributed; repair it before publishing.
+              gh release upload "${TAG}" dist/* --clobber
+              gh release edit "${TAG}" --draft=false \
+                --title "Finder X ${TAG}" --notes-file "$NOTES"
+            else
+              # Do not delete/re-upload even an identical public installer.
+              # Fill only missing assets; keep existing URLs continuously valid.
+              missing=()
+              for asset in dist/*; do
+                name="${asset##*/}"
+                if ! jq -e --arg name "$name" '.assets | any(.name == $name)' "$existing" >/dev/null; then
+                  missing+=("$asset")
+                fi
+              done
+              if (( ${#missing[@]} )); then
+                gh release upload "${TAG}" "${missing[@]}"
+              fi
+              gh release edit "${TAG}" --title "Finder X ${TAG}" --notes-file "$NOTES"
+            fi
           else
             gh release create "${TAG}" \
               dist/* \
@@ -160,3 +200,10 @@ jobs:
           if [[ -f "$RUNNER_TEMP/finderx-signing.keychain-db" ]]; then
             security delete-keychain "$RUNNER_TEMP/finderx-signing.keychain-db"
           fi
+
+
+  update-homebrew:
+    needs: build-and-release
+    permissions:
+      contents: write
+    uses: ./.github/workflows/homebrew.yml

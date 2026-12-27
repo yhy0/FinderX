@@ -1447,14 +1447,21 @@ final class SpacePathFooterBar: NSView {
 @MainActor
 final class SpaceCategoryPillBar: NSView {
     private let segmentedControl = NSSegmentedControl()
+    private var fallback: SpaceFrostedCategoryControl?
+    private var fallbackMaterial: AppBackgroundMaterial?
+    private var rendererConstraints: [NSLayoutConstraint] = []
+    private var items: [(title: String, symbol: String?)] = []
+    private let forcedFallbackMaterial: AppBackgroundMaterial?
     private(set) var selectedIndex: Int = 0
     var onSelect: ((Int) -> Void)?
 
     init(
         titles: [String],
         controlSize: NSControl.ControlSize = .regular,
-        fontSize: CGFloat? = nil
+        fontSize: CGFloat? = nil,
+        forcedFallbackMaterial: AppBackgroundMaterial? = nil
     ) {
+        self.forcedFallbackMaterial = forcedFallbackMaterial
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
 
@@ -1486,15 +1493,15 @@ final class SpaceCategoryPillBar: NSView {
         segmentedControl.translatesAutoresizingMaskIntoConstraints = false
         segmentedControl.setContentHuggingPriority(.required, for: .horizontal)
         segmentedControl.setContentCompressionResistancePriority(.required, for: .horizontal)
-        addSubview(segmentedControl)
-
-        NSLayoutConstraint.activate([
-            segmentedControl.leadingAnchor.constraint(equalTo: leadingAnchor),
-            segmentedControl.trailingAnchor.constraint(equalTo: trailingAnchor),
-            segmentedControl.topAnchor.constraint(greaterThanOrEqualTo: topAnchor),
-            segmentedControl.bottomAnchor.constraint(lessThanOrEqualTo: bottomAnchor),
-            segmentedControl.centerYAnchor.constraint(equalTo: centerYAnchor)
-        ])
+        updateRenderer()
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(appearanceSettingsChanged(_:)),
+            name: .appSettingsDidChange, object: nil
+        )
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(accessibilitySettingsChanged),
+            name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil
+        )
 
         updateTitles(titles)
         if !titles.isEmpty {
@@ -1505,8 +1512,67 @@ final class SpaceCategoryPillBar: NSView {
 
     required init?(coder: NSCoder) { nil }
 
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
+    }
+
+    @objc private func appearanceSettingsChanged(_ note: Notification) {
+        guard note.affectsSettingsDomain(.appearance) else { return }
+        updateRenderer()
+    }
+
+    @objc private func accessibilitySettingsChanged() { updateRenderer() }
+
+    private func updateRenderer() {
+        let material = forcedFallbackMaterial ?? AppSettings.shared.backgroundMaterial
+        let useNative: Bool = {
+            if #available(macOS 26, *), forcedFallbackMaterial == nil,
+               material == .liquidGlass,
+               !NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency {
+                return true
+            }
+            return false
+        }()
+        let resolvedFallback: AppBackgroundMaterial = material == .solid ? .solid : .frostedGlass
+        if useNative, segmentedControl.superview === self { return }
+        if !useNative, fallback != nil, fallbackMaterial == resolvedFallback { return }
+        NSLayoutConstraint.deactivate(rendererConstraints)
+        segmentedControl.removeFromSuperview()
+        fallback?.removeFromSuperview()
+        fallback = nil
+        fallbackMaterial = nil
+
+        let renderer: NSView
+        if useNative {
+            renderer = segmentedControl
+        } else {
+            let control = SpaceFrostedCategoryControl(
+                controlSize: segmentedControl.controlSize,
+                font: segmentedControl.font ?? .systemFont(ofSize: 12, weight: .medium),
+                material: resolvedFallback
+            )
+            control.onSelect = { [weak self] index in self?.userSelected(index) }
+            control.updateItems(items, selectedIndex: selectedIndex)
+            fallback = control
+            fallbackMaterial = resolvedFallback
+            renderer = control
+        }
+        renderer.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(renderer)
+        rendererConstraints = [
+            renderer.leadingAnchor.constraint(equalTo: leadingAnchor),
+            renderer.trailingAnchor.constraint(equalTo: trailingAnchor),
+            renderer.topAnchor.constraint(greaterThanOrEqualTo: topAnchor),
+            renderer.bottomAnchor.constraint(lessThanOrEqualTo: bottomAnchor),
+            renderer.centerYAnchor.constraint(equalTo: centerYAnchor)
+        ]
+        NSLayoutConstraint.activate(rendererConstraints)
+        invalidateIntrinsicContentSize()
+    }
+
     override var intrinsicContentSize: NSSize {
-        let size = segmentedControl.intrinsicContentSize
+        let size = fallback?.intrinsicContentSize ?? segmentedControl.intrinsicContentSize
         let minHeight: CGFloat = segmentedControl.controlSize == .large ? 34 : 26
         return NSSize(width: size.width, height: max(size.height, minHeight))
     }
@@ -1516,6 +1582,7 @@ final class SpaceCategoryPillBar: NSView {
     }
 
     func updateItems(_ items: [(title: String, symbol: String?)]) {
+        self.items = items
         segmentedControl.segmentCount = items.count
         let symSize: CGFloat = segmentedControl.controlSize == .small ? 10.5 : 11.5
         let symCfg = NSImage.SymbolConfiguration(pointSize: symSize, weight: .medium)
@@ -1537,6 +1604,7 @@ final class SpaceCategoryPillBar: NSView {
             selectedIndex = clamped
             segmentedControl.selectedSegment = clamped
         }
+        fallback?.updateItems(items, selectedIndex: selectedIndex)
         invalidateIntrinsicContentSize()
     }
 
@@ -1544,14 +1612,134 @@ final class SpaceCategoryPillBar: NSView {
         guard index >= 0, index < segmentedControl.segmentCount else { return }
         selectedIndex = index
         segmentedControl.selectedSegment = index
+        fallback?.select(index: index, animated: animated)
     }
 
     @objc private func segmentChanged(_ sender: NSSegmentedControl) {
-        let idx = sender.selectedSegment
-        guard idx >= 0, idx < sender.segmentCount, idx != selectedIndex else { return }
-        selectedIndex = idx
-        onSelect?(idx)
+        userSelected(sender.selectedSegment)
     }
+
+    private func userSelected(_ index: Int) {
+        guard index >= 0, index < items.count, index != selectedIndex else { return }
+        select(index: index, animated: true)
+        onSelect?(index)
+    }
+}
+
+/// Shared compatibility renderer: an AppKit frosted track and the existing
+/// selection capsule, instead of the old rectangular segmented-control bezel.
+@MainActor
+private final class SpaceFrostedCategoryControl: NSView {
+    private let surface: GlassSurfaceView
+    private let selection: GlassSelectionCapsuleView
+    private let font: NSFont
+    private let controlSize: NSControl.ControlSize
+    private let trackHeight: CGFloat
+    private var buttons: [NSButton] = []
+    private var widths: [CGFloat] = []
+    private var selectedIndex = 0
+    var onSelect: ((Int) -> Void)?
+
+    init(controlSize: NSControl.ControlSize, font: NSFont, material: AppBackgroundMaterial) {
+        self.controlSize = controlSize
+        self.font = font
+        let height: CGFloat
+        switch controlSize {
+        case .large: height = 32
+        case .small: height = 22
+        case .mini: height = 20
+        default: height = 24
+        }
+        trackHeight = height
+        surface = GlassSurfaceView(role: .floatingPill, cornerRadius: height / 2, materialOverride: material)
+        selection = GlassSelectionCapsuleView(cornerRadius: (height - 4) / 2, allowsNativeGlass: false)
+        super.init(frame: .zero)
+        addSubview(surface)
+        surface.contentContainer.addSubview(selection)
+        setContentHuggingPriority(.required, for: .horizontal)
+        setContentCompressionResistancePriority(.required, for: .horizontal)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override var intrinsicContentSize: NSSize {
+        NSSize(width: widths.reduce(4, +), height: trackHeight)
+    }
+
+    func updateItems(_ items: [(title: String, symbol: String?)], selectedIndex: Int) {
+        buttons.forEach { $0.removeFromSuperview() }
+        buttons = []
+        widths = []
+        let symSize: CGFloat = controlSize == .small ? 10.5 : 11.5
+        let symCfg = NSImage.SymbolConfiguration(pointSize: symSize, weight: .medium)
+        for (index, item) in items.enumerated() {
+            let button = NSButton(title: item.title, target: self, action: #selector(buttonPressed(_:)))
+            button.tag = index
+            button.font = font
+            button.controlSize = controlSize
+            button.isBordered = false
+            button.setButtonType(.momentaryChange)
+            button.setAccessibilityRole(.radioButton)
+            button.setAccessibilityLabel(item.title)
+            button.imagePosition = .imageLeading
+            if let name = item.symbol {
+                button.image = NSImage(systemSymbolName: name, accessibilityDescription: item.title)?.withSymbolConfiguration(symCfg)
+            }
+            let titleWidth = (item.title as NSString).size(withAttributes: [.font: font]).width
+            let imageWidth = button.image.map { $0.size.width + 5 } ?? 0
+            widths.append(max(40, ceil(titleWidth + imageWidth + 26)))
+            surface.contentContainer.addSubview(button)
+            buttons.append(button)
+        }
+        self.selectedIndex = selectedIndex
+        updateSelectionState()
+        invalidateIntrinsicContentSize()
+        needsLayout = true
+    }
+
+    override func layout() {
+        super.layout()
+        surface.frame = bounds
+        var x: CGFloat = 2
+        for (index, button) in buttons.enumerated() {
+            button.frame = NSRect(x: x, y: 2, width: widths[index], height: trackHeight - 4)
+            x += widths[index]
+        }
+        selection.frame = selectedFrame
+    }
+
+    private var selectedFrame: NSRect {
+        guard buttons.indices.contains(selectedIndex) else { return .zero }
+        return buttons[selectedIndex].frame
+    }
+
+    private func updateSelectionState() {
+        for (index, button) in buttons.enumerated() {
+            let selected = index == selectedIndex
+            // The selected capsule conveys selection; all labels retain
+            // primary semantic contrast on frosted light/dark surfaces.
+            button.contentTintColor = .labelColor
+            button.setAccessibilityValue(NSNumber(value: selected))
+        }
+        selection.isHidden = buttons.isEmpty
+    }
+
+    func select(index: Int, animated: Bool) {
+        let oldFrame = selection.frame
+        selectedIndex = index
+        updateSelectionState()
+        let newFrame = selectedFrame
+        if animated, !oldFrame.isEmpty, !newFrame.isEmpty {
+            FinderMotion.animateIndicatorFrame(selection, from: oldFrame, to: newFrame, preset: .indicator) { [weak selection] in
+                selection?.layoutSpecular()
+            }
+        } else {
+            FinderMotion.cancelIndicatorFrameAnimation(on: selection)
+            selection.frame = newFrame
+        }
+    }
+
+    @objc private func buttonPressed(_ button: NSButton) { onSelect?(button.tag) }
 }
 
 // MARK: - Rolling Number Odometer Label

@@ -90,6 +90,14 @@ final class DirectoryContents {
         if !entry.reading { schedule(entry) }
     }
 
+    /// Event batches may contain thousands of nested paths; only active
+    /// directory readers need a new direct-list snapshot.
+    func refreshObservedDirectories(_ paths: Set<String>) {
+        for key in Array(entries.keys) where paths.contains(key) {
+            if let entry = entries[key] { refresh(entry.url) }
+        }
+    }
+
     private func refreshIncludingObservedAncestors(_ url: URL) {
         var cursor = url.standardizedFileURL
         var visited = Set<String>()

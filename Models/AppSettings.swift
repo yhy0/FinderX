@@ -221,6 +221,7 @@ enum AppSettingsKey: String, CaseIterable {
     case fileShelfTTLSeconds
     case fileShelfAutoCaptureScreenshots
     case fileShelfAutoCaptureCopiedFiles
+    case fileShelfRemoveAfterDragOut
     case dynamicIslandHUDEnabled
     case systemMediaVolumeHUDEnabled
     case presenceEnabled
@@ -252,7 +253,7 @@ enum AppSettingsKey: String, CaseIterable {
         case .dockClickMinimizeEnabled, .dockHoverWindowListEnabled, .spatialDockEnabled, .spatialDockMode, .spatialDockAppMoveMode, .spatialDockHidesNativeDock, .dockClickBehavior, .dockClickFallbackToHide, .dockClickExcludedApps: return .dock
         case .appInputSourceAutoSwitchEnabled, .appInputSourceShowIndicator, .appInputSourceIndicatorPosition, .appInputSourceRules, .hasSeededDefaultInputSourceRules: return .inputSource
         case .batteryKeepAwakeEnabled, .batteryLowProtectionEnabled, .batteryLowProtectionThreshold, .batteryPowerAlertsEnabled, .batteryChargeLimitEnabled, .batteryChargeLimitPercent: return .battery
-        case .fileShelfTTLSeconds, .fileShelfAutoCaptureScreenshots, .fileShelfAutoCaptureCopiedFiles: return .shelf
+        case .fileShelfTTLSeconds, .fileShelfAutoCaptureScreenshots, .fileShelfAutoCaptureCopiedFiles, .fileShelfRemoveAfterDragOut: return .shelf
         case .presenceEnabled, .presenceTrustedDevices, .presenceLockOnAwayEnabled, .presenceWakeOnApproachEnabled, .presencePauseMediaOnAway, .presenceManualLockGuardEnabled, .presenceMatchMode, .presenceDepartureProtectionSeconds: return .presence
         case .showMenuBarIcon, .hasCompletedOnboarding: return .general
         }
@@ -423,6 +424,7 @@ final class AppSettings {
             Keys.fileShelfTTLSeconds.storageKey: 300,
             Keys.fileShelfAutoCaptureScreenshots.storageKey: true,
             Keys.fileShelfAutoCaptureCopiedFiles.storageKey: true,
+            Keys.fileShelfRemoveAfterDragOut.storageKey: false,
             Keys.dynamicIslandHUDEnabled.storageKey: true,
             Keys.systemMediaVolumeHUDEnabled.storageKey: true,
             Keys.presenceEnabled.storageKey: false,
@@ -1315,6 +1317,14 @@ final class AppSettings {
         get { defaults.bool(forKey: Keys.fileShelfAutoCaptureCopiedFiles.storageKey) }
         set {
             setAndNotify(newValue, key: .fileShelfAutoCaptureCopiedFiles)
+        }
+    }
+
+    /// 从暂存架拖出文件并投递成功后，自动从暂存架移除对应条目（不删除磁盘上的原文件）。
+    var fileShelfRemoveAfterDragOut: Bool {
+        get { defaults.bool(forKey: Keys.fileShelfRemoveAfterDragOut.storageKey) }
+        set {
+            setAndNotify(newValue, key: .fileShelfRemoveAfterDragOut)
         }
     }
 

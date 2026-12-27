@@ -76,6 +76,7 @@ struct SpatialDockSnapshot: Sendable {
     var globalPIDs: Set<pid_t> = []
     var unlistedApps: [CGDirectDisplayID:Set<pid_t>] = [:]
     var unlistedEvidence: SpatialDockUnlistedEvidence? = nil
+    var hoverWindowEvidence: SpatialDockHoverWindowEvidence = .init()
     /// A scoped provisional picture, not an authoritative result. The
     /// controller intentionally keeps its accepted snapshot and input gates.
     var provisionalSpacePreview = false

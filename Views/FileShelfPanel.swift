@@ -204,8 +204,9 @@ final class ShelfCountdownPillButton: NSButton {
 
 @MainActor
 private final class ShelfDragAllGripView: NSView, NSDraggingSource {
-    var urlsProvider: (() -> [URL])?
+    var itemsProvider: (() -> [(id: UUID, url: URL)])?
     var onDragSessionStateChanged: ((Bool) -> Void)?
+    var onDragSucceeded: (([UUID]) -> Void)?
 
     // Prevent NSPanel.isMovableByWindowBackground from hijacking drag-all mouse drags.
     override var mouseDownCanMoveWindow: Bool { false }
@@ -215,6 +216,7 @@ private final class ShelfDragAllGripView: NSView, NSDraggingSource {
     private var isHovered = false { didSet { updateStyle() } }
     private var trackingRef: NSTrackingArea?
     private var mouseDownPoint: NSPoint?
+    private var draggedItemIDs: [UUID] = []
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -280,18 +282,19 @@ private final class ShelfDragAllGripView: NSView, NSDraggingSource {
             let current = convert(event.locationInWindow, from: nil)
             if hypot(current.x - start.x, current.y - start.y) < 3 { return }
         }
-        guard let urls = urlsProvider?(), !urls.isEmpty else { return }
+        guard let staged = itemsProvider?(), !staged.isEmpty else { return }
         mouseDownPoint = nil
-        let items: [NSDraggingItem] = urls.enumerated().map { idx, url in
-            let dragItem = NSDraggingItem(pasteboardWriter: url as NSURL)
-            let icon = FileIconCache.shared.icon(forPath: url.path, pointSize: 36)
+        draggedItemIDs = staged.map(\.id)
+        let items: [NSDraggingItem] = staged.enumerated().map { idx, entry in
+            let dragItem = NSDraggingItem(pasteboardWriter: entry.url as NSURL)
+            let icon = FileIconCache.shared.icon(forPath: entry.url.path, pointSize: 36)
             let offset = CGFloat(min(idx, 5) * 4)
             dragItem.setDraggingFrame(NSRect(x: offset, y: offset, width: 36, height: 36), contents: icon)
             return dragItem
         }
         onDragSessionStateChanged?(true)
         let session = beginDraggingSession(with: items, event: event, source: self)
-        FileObjectMotion.configureDrag(session, count: urls.count)
+        FileObjectMotion.configureDrag(session, count: staged.count)
     }
 
     func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
@@ -299,7 +302,12 @@ private final class ShelfDragAllGripView: NSView, NSDraggingSource {
     }
 
     func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
+        let completedIDs = draggedItemIDs
+        draggedItemIDs = []
         onDragSessionStateChanged?(false)
+        if operation != [], !completedIDs.isEmpty {
+            onDragSucceeded?(completedIDs)
+        }
     }
 }
 
@@ -312,12 +320,14 @@ private final class ShelfCollapsedThumbnailDragView: NSView, NSDraggingSource {
     var onMouseDown: (() -> Void)?
     var onClick: (() -> Void)?
     var onDragSessionStateChanged: ((Bool) -> Void)?
+    var onDragSucceeded: ((UUID) -> Void)?
 
     private let imageView = ShelfPreviewImageView(iconMaxSide: 24)
     private var currentImage: NSImage?
     private var currentIsThumbnail = false
     private var mouseDownPoint: NSPoint?
     private var didStartDrag = false
+    private var draggedItemID: UUID?
     private var isHovered = false
     private var hoverTrackingArea: NSTrackingArea?
 
@@ -419,6 +429,7 @@ private final class ShelfCollapsedThumbnailDragView: NSView, NSDraggingSource {
 
         didStartDrag = true
         mouseDownPoint = nil
+        draggedItemID = item.id
         let dragItem = NSDraggingItem(pasteboardWriter: item.url as NSURL)
         let dragSize: CGFloat = currentIsThumbnail ? 44 : 36
         let dragImage = (currentIsThumbnail ? currentImage : nil)
@@ -449,10 +460,207 @@ private final class ShelfCollapsedThumbnailDragView: NSView, NSDraggingSource {
     }
 
     func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
+        let completedID = draggedItemID
+        draggedItemID = nil
         onDragSessionStateChanged?(false)
         if operation == [] {
             FinderMotion.animateTapPop(self, scale: 0.84)
+        } else if let completedID {
+            onDragSucceeded?(completedID)
         }
+    }
+}
+
+@MainActor
+private final class ShelfAirDropDelegate: NSObject, NSSharingServiceDelegate {
+    private weak var sourceWindow: NSWindow?
+    private let detail: String
+    private let onFinished: () -> Void
+    private var didFinish = false
+
+    init(sourceWindow: NSWindow?, detail: String, onFinished: @escaping () -> Void) {
+        self.sourceWindow = sourceWindow
+        self.detail = detail
+        self.onFinished = onFinished
+        super.init()
+    }
+
+    func sharingService(_ sharingService: NSSharingService, sourceWindowForShareItems items: [Any], sharingContentScope: UnsafeMutablePointer<NSSharingService.SharingContentScope>) -> NSWindow? {
+        sourceWindow
+    }
+
+    func sharingService(_ sharingService: NSSharingService, didShareItems items: [Any]) {
+        guard !didFinish else { return }
+        didFinish = true
+        DynamicIslandHUD.shared.showStatus(
+            symbol: "checkmark.circle.fill",
+            title: L("隔空投送已发送", "AirDrop Sent"),
+            detail: detail,
+            accentColor: .systemGreen,
+            duration: 2.2
+        )
+        onFinished()
+    }
+
+    func sharingService(_ sharingService: NSSharingService, didFailToShareItems items: [Any], error: any Error) {
+        guard !didFinish else { return }
+        didFinish = true
+        let nsError = error as NSError
+        let isCancelled = (nsError.domain == NSCocoaErrorDomain && nsError.code == NSUserCancelledError)
+        DynamicIslandHUD.shared.showStatus(
+            symbol: isCancelled ? "xmark.circle" : "exclamationmark.triangle.fill",
+            title: isCancelled ? L("已取消隔空投送", "AirDrop Cancelled") : L("隔空投送失败", "AirDrop Failed"),
+            detail: isCancelled ? nil : nsError.localizedDescription,
+            accentColor: isCancelled ? .secondaryLabelColor : .systemRed,
+            duration: 2.4
+        )
+        onFinished()
+    }
+}
+
+/// Quick-action drop target pill inside the File Shelf (e.g. AirDrop / Quick ZIP).
+/// Accepts direct file drags (external or from the shelf list) as well as clicks to act on selected/all shelf items.
+@MainActor
+private final class ShelfQuickActionDropZoneView: NSView {
+    var onDropURLs: (([URL]) -> Void)?
+    var onClick: (() -> Void)?
+    var onDragHoverChanged: ((Bool) -> Void)?
+
+    override var mouseDownCanMoveWindow: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    private let accent: NSColor
+    private let iconView = NSImageView()
+    private let titleLabel = NSTextField(labelWithString: "")
+    private var isPointerHovered = false { didSet { updateStyle() } }
+    private var isDragTargeted = false { didSet { updateStyle() } }
+    private var trackingRef: NSTrackingArea?
+
+    init(title: String, symbol: String, accent: NSColor, toolTip: String) {
+        self.accent = accent
+        super.init(frame: .zero)
+        self.toolTip = toolTip
+        wantsLayer = true
+        layer?.cornerRadius = 8
+        layer?.cornerCurve = .continuous
+        layer?.borderWidth = 1.0
+        translatesAutoresizingMaskIntoConstraints = false
+        registerForDraggedTypes([.fileURL])
+
+        let cfg = NSImage.SymbolConfiguration(pointSize: 11.5, weight: .semibold)
+        iconView.image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)?.withSymbolConfiguration(cfg)
+        iconView.contentTintColor = accent
+        iconView.setContentHuggingPriority(.required, for: .horizontal)
+
+        titleLabel.stringValue = title
+        titleLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .semibold)
+        titleLabel.textColor = .labelColor
+        titleLabel.lineBreakMode = .byTruncatingTail
+
+        let stack = NSStackView(views: [iconView, titleLabel])
+        stack.orientation = .horizontal
+        stack.alignment = .centerY
+        stack.spacing = 5
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(stack)
+
+        NSLayoutConstraint.activate([
+            heightAnchor.constraint(equalToConstant: 28),
+            stack.centerXAnchor.constraint(equalTo: centerXAnchor),
+            stack.centerYAnchor.constraint(equalTo: centerYAnchor),
+            stack.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: 8),
+            stack.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -8)
+        ])
+
+        updateStyle()
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateStyle()
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingRef { removeTrackingArea(existing) }
+        let area = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self, userInfo: nil)
+        addTrackingArea(area)
+        trackingRef = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isPointerHovered = true
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isPointerHovered = false
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let local = convert(event.locationInWindow, from: nil)
+        if bounds.contains(local) {
+            FinderHaptics.tap()
+            FinderMotion.animateTapPop(self, scale: 0.94)
+            onClick?()
+        }
+    }
+
+    private func updateStyle() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let isDark = isDarkAppearance
+            if isDragTargeted {
+                layer?.backgroundColor = accent.withAlphaComponent(isDark ? 0.28 : 0.18).cgColor
+                layer?.borderColor = accent.withAlphaComponent(0.88).cgColor
+                titleLabel.textColor = accent
+            } else if isPointerHovered {
+                layer?.backgroundColor = accent.withAlphaComponent(isDark ? 0.16 : 0.10).cgColor
+                layer?.borderColor = accent.withAlphaComponent(0.42).cgColor
+                titleLabel.textColor = .labelColor
+            } else {
+                layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(isDark ? 0.06 : 0.045).cgColor
+                layer?.borderColor = NSColor.labelColor.withAlphaComponent(isDark ? 0.12 : 0.09).cgColor
+                titleLabel.textColor = .secondaryLabelColor
+            }
+        }
+    }
+
+    private func extractURLs(from sender: NSDraggingInfo) -> [URL] {
+        (sender.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]) ?? []
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard !extractURLs(from: sender).isEmpty else { return [] }
+        isDragTargeted = true
+        FinderHaptics.alignment()
+        onDragHoverChanged?(true)
+        return .copy
+    }
+
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        extractURLs(from: sender).isEmpty ? [] : .copy
+    }
+
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+        isDragTargeted = false
+        onDragHoverChanged?(false)
+    }
+
+    override func draggingEnded(_ sender: NSDraggingInfo) {
+        isDragTargeted = false
+        onDragHoverChanged?(false)
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        isDragTargeted = false
+        onDragHoverChanged?(false)
+        let urls = extractURLs(from: sender)
+        guard !urls.isEmpty else { return false }
+        FinderHaptics.alignment()
+        FinderMotion.animateTapPop(self, scale: 0.92)
+        onDropURLs?(urls)
+        return true
     }
 }
 
@@ -993,6 +1201,8 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
 
     var onRevealInFinderX: ((URL, [URL]) -> Void)?
     private var isInternalDragActive = false
+    private var didDropInsideSelf = false
+    private var activeAirDropDelegates: [UUID: ShelfAirDropDelegate] = [:]
     private var isArmedDropTarget = false
     private var armedGeneration = 0
     private var renderedItemIDs: [UUID] = []
@@ -1049,9 +1259,23 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
     private let emptyTitle = NSTextField(labelWithString: "")
     private let emptySubtitle = NSTextField(wrappingLabelWithString: "")
 
+    private let airDropQuickDrop = ShelfQuickActionDropZoneView(
+        title: L("隔空投送", "AirDrop"),
+        symbol: "paperplane.fill",
+        accent: .systemBlue,
+        toolTip: L("拖入文件或点击：通过隔空投送发送", "Drop files or click to send via AirDrop")
+    )
+    private let zipQuickDrop = ShelfQuickActionDropZoneView(
+        title: L("打包 ZIP", "Zip Files"),
+        symbol: "doc.zipper",
+        accent: .systemOrange,
+        toolTip: L("拖入文件或点击：快速打包为 ZIP 并加入暂存架", "Drop files or click to compress as ZIP and add to shelf")
+    )
     private let dragAllGrip = ShelfDragAllGripView()
     private let copyAllButton = SpacePillButton(title: L("复制全部", "Copy All"), symbol: "doc.on.doc", tone: .subtle)
     private let clearButton = SpacePillButton(title: L("清除临时", "Clear Temp"), symbol: "trash", tone: .subtle)
+    private var activeTableDraggedIDs: Set<UUID> = []
+    private var activeQuickZipTasks: [String: Progress] = [:]
 
     // Collapsed countdown-only pill container
     private let armedDropContainer = ShelfCompactDropTargetView()
@@ -1919,6 +2143,9 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
         let root = ShelfDropContainerView(frame: NSRect(origin: .zero, size: initialRect.size))
         root.wantsLayer = true
         root.onFilesDropped = { [weak self] urls, origin in
+            if self?.isInternalDragActive == true {
+                self?.didDropInsideSelf = true
+            }
             let accepted = ShelfCaptureOverlayController.shared.acceptDirectDrop(urls: urls, from: origin)
             self?.refreshPointerStateAndScheduleInactivity()
             return accepted
@@ -2013,6 +2240,7 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
         }
         collapsedThumbDragView.onDragSessionStateChanged = { [weak self] active in
             self?.isInternalDragActive = active
+            if active { self?.didDropInsideSelf = false }
             FileShelfService.shared.setDragSessionActive(active)
             if active {
                 self?.cancelHoverExpandTimer()
@@ -2020,6 +2248,9 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
             } else {
                 self?.refreshPointerStateAndScheduleInactivity()
             }
+        }
+        collapsedThumbDragView.onDragSucceeded = { [weak self] id in
+            self?.removeDraggedItemsIfEnabled(ids: [id])
         }
         let collapsedStack = NSStackView(views: [collapsedThumbDragView, collapsedIconView, collapsedTimeLabel])
         collapsedStack.orientation = .horizontal
@@ -2130,21 +2361,59 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
         emptyStack.translatesAutoresizingMaskIntoConstraints = false
         emptyZone.addSubview(emptyStack)
 
+        // Quick Drop Actions Strip (AirDrop / Quick ZIP)
+        airDropQuickDrop.onDropURLs = { [weak self] urls in
+            if self?.isInternalDragActive == true { self?.didDropInsideSelf = true }
+            self?.performAirDrop(urls: urls)
+        }
+        airDropQuickDrop.onClick = { [weak self] in
+            guard let self else { return }
+            self.performAirDrop(urls: self.selectedOrAllShelfURLs())
+        }
+        airDropQuickDrop.onDragHoverChanged = { [weak self] hovering in
+            if hovering { self?.cancelInactivityTimer() }
+        }
+
+        zipQuickDrop.onDropURLs = { [weak self] urls in
+            if self?.isInternalDragActive == true { self?.didDropInsideSelf = true }
+            self?.performQuickZip(urls: urls)
+        }
+        zipQuickDrop.onClick = { [weak self] in
+            guard let self else { return }
+            self.performQuickZip(urls: self.selectedOrAllShelfURLs())
+        }
+        zipQuickDrop.onDragHoverChanged = { [weak self] hovering in
+            if hovering { self?.cancelInactivityTimer() }
+        }
+
+        let quickActionRow = NSStackView(views: [airDropQuickDrop, zipQuickDrop])
+        quickActionRow.orientation = .horizontal
+        quickActionRow.distribution = .fillEqually
+        quickActionRow.alignment = .centerY
+        quickActionRow.spacing = 6
+        quickActionRow.translatesAutoresizingMaskIntoConstraints = false
+
         // Bottom Bar
         let bottomSep = SoftSeparatorView(axis: .horizontal)
         bottomSep.translatesAutoresizingMaskIntoConstraints = false
 
-        dragAllGrip.urlsProvider = {
-            FileShelfService.shared.items.map(\.url).filter { FileManager.default.fileExists(atPath: $0.path) }
+        dragAllGrip.itemsProvider = {
+            FileShelfService.shared.items
+                .filter { FileManager.default.fileExists(atPath: $0.path) }
+                .map { (id: $0.id, url: $0.url) }
         }
         dragAllGrip.onDragSessionStateChanged = { [weak self] active in
             self?.isInternalDragActive = active
+            if active { self?.didDropInsideSelf = false }
             FileShelfService.shared.setDragSessionActive(active)
             if active {
                 self?.cancelInactivityTimer()
             } else {
                 self?.refreshPointerStateAndScheduleInactivity()
             }
+        }
+        dragAllGrip.onDragSucceeded = { [weak self] ids in
+            self?.removeDraggedItemsIfEnabled(ids: Set(ids))
         }
         copyAllButton.target = self
         copyAllButton.action = #selector(copyAllClicked)
@@ -2171,6 +2440,7 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
         expandedContainer.addSubview(topSep)
         expandedContainer.addSubview(scrollView)
         expandedContainer.addSubview(emptyZone)
+        expandedContainer.addSubview(quickActionRow)
         expandedContainer.addSubview(bottomSep)
         expandedContainer.addSubview(footerRow)
 
@@ -2217,17 +2487,21 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
             scrollView.topAnchor.constraint(equalTo: topSep.bottomAnchor),
             scrollView.leadingAnchor.constraint(equalTo: expandedContainer.leadingAnchor),
             scrollView.trailingAnchor.constraint(equalTo: expandedContainer.trailingAnchor),
-            scrollView.bottomAnchor.constraint(equalTo: bottomSep.topAnchor),
+            scrollView.bottomAnchor.constraint(equalTo: quickActionRow.topAnchor, constant: -6),
 
             emptyZone.topAnchor.constraint(equalTo: topSep.bottomAnchor),
             emptyZone.leadingAnchor.constraint(equalTo: expandedContainer.leadingAnchor),
             emptyZone.trailingAnchor.constraint(equalTo: expandedContainer.trailingAnchor),
-            emptyZone.bottomAnchor.constraint(equalTo: bottomSep.topAnchor),
+            emptyZone.bottomAnchor.constraint(equalTo: quickActionRow.topAnchor, constant: -6),
 
             emptyStack.centerXAnchor.constraint(equalTo: emptyZone.centerXAnchor),
             emptyStack.centerYAnchor.constraint(equalTo: emptyZone.centerYAnchor),
             emptyStack.leadingAnchor.constraint(greaterThanOrEqualTo: emptyZone.leadingAnchor, constant: 16),
             emptyStack.trailingAnchor.constraint(lessThanOrEqualTo: emptyZone.trailingAnchor, constant: -16),
+
+            quickActionRow.leadingAnchor.constraint(equalTo: expandedContainer.leadingAnchor, constant: 10),
+            quickActionRow.trailingAnchor.constraint(equalTo: expandedContainer.trailingAnchor, constant: -10),
+            quickActionRow.bottomAnchor.constraint(equalTo: bottomSep.topAnchor, constant: -7),
 
             bottomSep.leadingAnchor.constraint(equalTo: expandedContainer.leadingAnchor),
             bottomSep.trailingAnchor.constraint(equalTo: expandedContainer.trailingAnchor),
@@ -2744,6 +3018,22 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
             )
         })
 
+        let autoRemoveEnabled = AppSettings.shared.fileShelfRemoveAfterDragOut
+        menuItems.append(.action(
+            title: L("拖出后自动移除条目", "Auto-Remove After Drag-Out"),
+            symbol: "arrow.up.right.square",
+            isSelected: autoRemoveEnabled
+        ) {
+            let next = !AppSettings.shared.fileShelfRemoveAfterDragOut
+            AppSettings.shared.fileShelfRemoveAfterDragOut = next
+            DynamicIslandHUD.shared.showStatus(
+                symbol: "arrow.up.right.square",
+                title: L("拖出后自动移除", "Auto-Remove After Drag"),
+                detail: next ? L("已开启", "On") : L("已关闭", "Off"),
+                accentColor: next ? .controlAccentColor : .secondaryLabelColor
+            )
+        })
+
         menuItems.append(.separator())
         menuItems.append(.sectionHeader(L("生命周期 · 仅清空暂存架，不删原文件", "Auto-Clear TTL · Original Files Untouched")))
 
@@ -3127,15 +3417,191 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
 
     func tableView(_ tableView: NSTableView, draggingSession session: NSDraggingSession, willBeginAt screenPoint: NSPoint, forRowIndexes rowIndexes: IndexSet) {
         FileObjectMotion.configureDrag(session, count: rowIndexes.count)
+        let items = FileShelfService.shared.items
+        activeTableDraggedIDs = Set(rowIndexes.compactMap { items.indices.contains($0) ? items[$0].id : nil })
+        didDropInsideSelf = false
         isInternalDragActive = true
         FileShelfService.shared.setDragSessionActive(true)
         cancelInactivityTimer()
     }
 
     func tableView(_ tableView: NSTableView, draggingSession session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
+        let draggedIDs = activeTableDraggedIDs
+        activeTableDraggedIDs.removeAll()
         isInternalDragActive = false
         FileShelfService.shared.setDragSessionActive(false)
+        if operation != [], !draggedIDs.isEmpty {
+            removeDraggedItemsIfEnabled(ids: draggedIDs)
+        }
         refreshPointerStateAndScheduleInactivity()
+    }
+
+    // MARK: - Quick Drop Actions (AirDrop / Quick ZIP) & Auto-Remove After Drag-Out
+
+    private func selectedOrAllShelfURLs() -> [URL] {
+        let items = FileShelfService.shared.items
+        let selectedRows = tableView.selectedRowIndexes
+        let chosen: [FileShelfItem]
+        if !selectedRows.isEmpty {
+            chosen = selectedRows.compactMap { items.indices.contains($0) ? items[$0] : nil }
+        } else {
+            chosen = items
+        }
+        return chosen.map(\.url).filter { FileManager.default.fileExists(atPath: $0.path) }
+    }
+
+    private func removeDraggedItemsIfEnabled(ids: Set<UUID>) {
+        let droppedInsideSelf = didDropInsideSelf
+        didDropInsideSelf = false
+        guard !droppedInsideSelf, AppSettings.shared.fileShelfRemoveAfterDragOut, !ids.isEmpty else { return }
+        let validIDs = Set(FileShelfService.shared.items.map(\.id)).intersection(ids)
+        guard !validIDs.isEmpty else { return }
+        FileShelfService.shared.remove(ids: validIDs)
+    }
+
+    private func performAirDrop(urls: [URL]) {
+        let existing = urls.filter { FileManager.default.fileExists(atPath: $0.path) }
+        guard !existing.isEmpty else {
+            DynamicIslandHUD.shared.showStatus(
+                symbol: "paperplane",
+                title: L("请先拖入或选择文件", "Drop or Select Files First"),
+                accentColor: .secondaryLabelColor
+            )
+            return
+        }
+        guard let service = NSSharingService(named: .sendViaAirDrop) else {
+            DynamicIslandHUD.shared.showStatus(
+                symbol: "exclamationmark.triangle",
+                title: L("隔空投送不可用", "AirDrop Unavailable"),
+                accentColor: .systemOrange
+            )
+            return
+        }
+        let detail = existing.count == 1
+            ? existing[0].lastPathComponent
+            : L("共 \(existing.count) 项", "\(existing.count) items")
+        let token = UUID()
+        let delegate = ShelfAirDropDelegate(sourceWindow: panel, detail: detail) { [weak self] in
+            self?.activeAirDropDelegates.removeValue(forKey: token)
+        }
+        activeAirDropDelegates[token] = delegate
+        service.delegate = delegate
+        DynamicIslandHUD.shared.showStatus(
+            symbol: "paperplane.fill",
+            title: L("隔空投送", "AirDrop"),
+            detail: detail,
+            accentColor: .systemBlue,
+            duration: 2.0
+        )
+        service.perform(withItems: existing)
+    }
+
+    private func cancelQuickZip(id: String) {
+        activeQuickZipTasks[id]?.cancel()
+    }
+
+    private func performQuickZip(urls: [URL]) {
+        let existing = urls.filter { FileManager.default.fileExists(atPath: $0.path) }
+        guard !existing.isEmpty else {
+            DynamicIslandHUD.shared.showStatus(
+                symbol: "doc.zipper",
+                title: L("请先拖入或选择文件", "Drop or Select Files First"),
+                accentColor: .secondaryLabelColor
+            )
+            return
+        }
+
+        let preferredDir = existing[0].deletingLastPathComponent()
+        let directory: URL
+        if FileManager.default.isWritableFile(atPath: preferredDir.path) {
+            directory = preferredDir
+        } else {
+            directory = FileManager.default.urls(for: .desktopDirectory, in: .userDomainMask).first ?? preferredDir
+        }
+
+        let baseName: String
+        if existing.count == 1 {
+            let raw = existing[0].deletingPathExtension().lastPathComponent
+            baseName = raw.isEmpty ? existing[0].lastPathComponent : raw
+        } else {
+            baseName = L("暂存归档", "Shelf Archive")
+        }
+
+        let settings = ArchiveSettings(
+            format: .zip,
+            level: .balanced,
+            flags: [ArchiveFlags(.omitOriginalExtension)]
+        )
+        let request = ArchiveRequest(
+            action: .compress,
+            sources: existing,
+            directory: directory,
+            settings: settings,
+            archiveName: baseName
+        )
+
+        let opID = "shelf-quick-zip-\(UUID().uuidString)"
+        let itemSummary = existing.count == 1
+            ? existing[0].lastPathComponent
+            : L("\(existing.count) 项", "\(existing.count) items")
+        let cancelAction: () -> Void = { [weak self] in
+            self?.cancelQuickZip(id: opID)
+        }
+        DynamicIslandHUD.shared.showProgress(
+            id: opID,
+            symbol: "doc.zipper",
+            title: L("正在打包 ZIP", "Compressing ZIP"),
+            detail: itemSummary,
+            fraction: nil,
+            accentColor: .systemOrange,
+            onOpenDetails: { [weak self] in self?.show() },
+            onCancel: cancelAction
+        )
+
+        let progress = FileOperations.runArchive(request, onActivity: { [weak self] activity in
+            guard self?.activeQuickZipTasks[opID] != nil else { return }
+            let bytesText = activity.bytesWritten.map {
+                ByteCountFormatter.string(fromByteCount: $0, countStyle: .file)
+            } ?? itemSummary
+            DynamicIslandHUD.shared.showProgress(
+                id: opID,
+                symbol: "doc.zipper",
+                title: L("正在打包 ZIP", "Compressing ZIP"),
+                detail: bytesText,
+                fraction: nil,
+                accentColor: .systemOrange,
+                onOpenDetails: { [weak self] in self?.show() },
+                onCancel: cancelAction
+            )
+        }, completion: { [weak self] result in
+            self?.activeQuickZipTasks.removeValue(forKey: opID)
+            switch result {
+            case .success(let created):
+                if !created.isEmpty {
+                    FileShelfService.shared.add(urls: created)
+                }
+                let zipName = created.first?.lastPathComponent ?? "\(baseName).zip"
+                DynamicIslandHUD.shared.finishProgress(
+                    id: opID,
+                    symbol: "checkmark.circle.fill",
+                    title: L("已打包并加入暂存架", "Zipped & Added to Shelf"),
+                    detail: zipName,
+                    accentColor: .systemGreen
+                )
+            case .failure(let error):
+                let nsError = error as NSError
+                let isCancelled = (nsError.domain == NSCocoaErrorDomain && nsError.code == NSUserCancelledError)
+                    || error is CancellationError
+                DynamicIslandHUD.shared.finishProgress(
+                    id: opID,
+                    symbol: isCancelled ? "xmark.circle" : "exclamationmark.triangle.fill",
+                    title: isCancelled ? L("已取消打包", "Compression Cancelled") : L("打包失败", "Compression Failed"),
+                    detail: isCancelled ? nil : error.localizedDescription,
+                    accentColor: isCancelled ? .secondaryLabelColor : .systemRed
+                )
+            }
+        })
+        activeQuickZipTasks[opID] = progress
     }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {

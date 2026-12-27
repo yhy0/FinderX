@@ -35,7 +35,7 @@ final class SpatialDockMediaPill: NSView {
     private var seekRecovery: DispatchWorkItem?
     private var lastToggleX: CGFloat?
     private var lastWaveCenter: CGPoint?
-    var onCommand: ((SpatialMediaSource, SpatialMediaCommand) -> Void)?
+    var onCommand: ((SpatialMediaTrack, SpatialMediaCommand) -> Void)?
     var onOpen: (() -> Bool)?
 
     override init(frame frameRect: NSRect) {
@@ -171,6 +171,7 @@ final class SpatialDockMediaPill: NSView {
         case .qqMusic: accent = NSColor(srgbRed: 0.29, green: 0.92, blue: 0.72, alpha: 1)
         case .spotify: accent = NSColor(srgbRed: 0.39, green: 0.93, blue: 0.56, alpha: 1)
         case .music: accent = NSColor(srgbRed: 1, green: 0.49, blue: 0.58, alpha: 1)
+        case .system: accent = NSColor(srgbRed: 0.45, green: 0.72, blue: 1.0, alpha: 1)
         case nil: accent = NSColor(calibratedWhite: 0.82, alpha: 1)
         }
         CATransaction.begin()
@@ -185,14 +186,14 @@ final class SpatialDockMediaPill: NSView {
         fill.backgroundColor = accent.cgColor
         for bar in bars { bar.backgroundColor = (track?.playing == true ? accent : NSColor.white.withAlphaComponent(0.55)).cgColor }
         for button in [previous, toggle, next] {
-            button.contentTintColor = button === toggle ? NSColor(calibratedWhite: 0.1, alpha: 1) : .white
+            button.contentTintColor = (button === toggle ? NSColor(calibratedWhite: 0.1, alpha: 1) : .white).withAlphaComponent(button.isEnabled ? 1 : 0.42)
             button.layer?.backgroundColor = buttonColor(button)
         }
         CATransaction.commit()
     }
 
     private func buttonColor(_ button: NSButton) -> CGColor {
-        let alpha: CGFloat = button === toggle ? (button === hovered ? 1 : 0.92) : (button === hovered ? 0.18 : 0)
+        let alpha: CGFloat = button === toggle ? (button.isEnabled ? (button === hovered ? 1 : 0.92) : 0.42) : (button === hovered && button.isEnabled ? 0.18 : 0)
         return NSColor.white.withAlphaComponent(alpha).cgColor
     }
 
@@ -200,8 +201,8 @@ final class SpatialDockMediaPill: NSView {
     @objc private func togglePressed() { command(.toggle) }
     @objc private func nextPressed() { command(.next) }
     private func command(_ value: SpatialMediaCommand) {
-        guard let track else { return }
-        onCommand?(track.source, value)
+        guard let track, track.canPerform(value) else { return }
+        onCommand?(track, value)
     }
 
     func apply(_ track: SpatialMediaTrack?, expanded: Bool, pinned: Bool = false, idleSource: SpatialMediaSource? = nil) {
@@ -211,7 +212,7 @@ final class SpatialDockMediaPill: NSView {
         let detailed = expanded || pinned
         let layoutChanged = self.expanded != expanded || self.detailed != detailed
         guard !configured || old != track || layoutChanged || idleSourceChanged else { return }
-        let songChanged = old?.source != track?.source || old?.title != track?.title || old?.artist != track?.artist
+        let songChanged = old?.source != track?.source || old?.resolvedBundleID != track?.resolvedBundleID || old?.title != track?.title || old?.artist != track?.artist
         let artworkChanged = !configured || old?.artwork != track?.artwork
         let stateChanged = !configured || old?.playing != track?.playing
         if configured {
@@ -232,6 +233,7 @@ final class SpatialDockMediaPill: NSView {
             clearPendingSeek()
         }
         self.track = track
+        for button in [previous, toggle, next] { button.isEnabled = track?.hasVerifiedTransport == true }
         self.idleSource = nextIdleSource
         self.expanded = expanded
         self.detailed = detailed
@@ -500,7 +502,7 @@ final class SpatialDockMediaPill: NSView {
     }
 
     private func button(at point: CGPoint) -> NSButton? {
-        guard track != nil else { return nil }
+        guard track?.hasVerifiedTransport == true else { return nil }
         let p = local(point)
         for button in [toggle, previous, next] where expanded || button === toggle {
             let buttonFrame = button.layer?.presentation()?.frame ?? button.frame
@@ -511,7 +513,7 @@ final class SpatialDockMediaPill: NSView {
     }
 
     func overCompactControl(at point: CGPoint) -> Bool {
-        guard !expanded, track != nil else { return false }
+        guard !expanded, track?.hasVerifiedTransport == true else { return false }
         let p = local(point)
         return toggle.frame.insetBy(dx: -3, dy: -3).contains(p) ||
             (!progress.isHidden && progress.frame.insetBy(dx: 0, dy: -3).contains(p))
@@ -540,10 +542,10 @@ final class SpatialDockMediaPill: NSView {
     }
 
     func beginPress(at point: CGPoint) {
-        guard let track else { return }
+        guard let track, track.hasVerifiedTransport else { return }
         let p = local(point)
         let line = progress.presentation()?.frame ?? progress.frame
-        if !progress.isHidden, track.source != .qqMusic, line.insetBy(dx: 0, dy: -3).contains(p) {
+        if !progress.isHidden, track.canPerform(.seek(0)), line.insetBy(dx: 0, dy: -3).contains(p) {
             updateScrub(at: point)
         } else if let button = button(at: point) {
             pressed = button

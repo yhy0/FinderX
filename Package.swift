@@ -35,6 +35,7 @@ let package = Package(
                 "Resources/FinderX.entitlements",
                 "Resources/zh_CN.lproj",
                 "docs",
+                "Casks",
                 "marketing",
                 "Tests",
                 "Extensions",

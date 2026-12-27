@@ -8,7 +8,7 @@ import QuartzCore
 
 @MainActor
 final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate, NSSplitViewDelegate {
-    let spaceAnalysis = PaneSpaceAnalysis()
+    let spaceAnalysis: PaneSpaceAnalysis
     private(set) var currentDirectory: URL
     private var backHistory: [URL] = []
     private var forwardHistory: [URL] = []
@@ -45,7 +45,6 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
     private let volumePopup = NSPopUpButton()
     private let openInWorkspaceButton = SpacePillButton(tone: .subtle)
     private let scanButton = SpacePillButton(tone: .accent)
-    private let duplicateButton = SpacePillButton(title: L("重复文件", "Duplicates"), symbol: "doc.on.doc", tone: .subtle)
     private var breadcrumbMinimumWidth: NSLayoutConstraint?
     private let spinner = NSProgressIndicator()
     private let spaceScanMotion = ScanMotionController()
@@ -125,6 +124,23 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
     private let clearChecksButton = SpacePillButton(tone: .subtle)
     private let revealButton = SpacePillButton(tone: .subtle)
     private let trashCheckedButton = SpacePillButton(tone: .destructive)
+    private let undoDuplicateTrashButton = SpacePillButton(tone: .subtle)
+    private var duplicateConfirmation = false
+    private var duplicateOwnNotifications = Set<URL>()
+    private nonisolated(unsafe) var directoryChangeObserver: NSObjectProtocol?
+    private let duplicateTrashProvider: ((URL) throws -> URL?)?
+    private var duplicateMutation: FileOperationCancellation?
+    private var ordinaryMutation: FileOperationCancellation?
+    private var ordinaryConfirmation = false
+    private var duplicateBusy: Bool { duplicateConfirmation || duplicateMutation != nil || ordinaryConfirmation || ordinaryMutation != nil }
+    private var duplicateGroupLabels: [URL: String] = [:]
+    private static var duplicateReceipts: [String: [DuplicateSpaceScanner.TrashReceipt]] = [:]
+    private var duplicateReceiptKey: String { (spaceAnalysis.scanRoot ?? currentDirectory).standardizedFileURL.path }
+    private var canReviewDuplicates: Bool {
+        guard !duplicateBusy, !spaceAnalysis.isScanning, !spaceAnalysis.duplicateStale,
+              let report = spaceAnalysis.viewedDuplicateReport else { return false }
+        return report.state == .complete || report.state == .partial
+    }
 
     private enum ChildrenKindFilter: Int {
         case all = 0, foldersOnly = 1, filesOnly = 2
@@ -172,7 +188,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
 
     private var isCleanupCategory: Bool {
         switch category {
-        case .oldDownloads, .installers, .buildProducts: return true
+        case .oldDownloads, .installers, .buildProducts, .duplicates: return true
         case .children, .largeFiles: return false
         }
     }
@@ -286,7 +302,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         idleReclaimTask = Task { [weak self] in
             do { try await Task.sleep(for: .seconds(30)) } catch { return }
             guard let self, !self.isTabActive else { return }
-            if !self.spaceAnalysis.isScanning && !self.spaceAnalysis.isLoadingCachedReport {
+            if !self.duplicateBusy && !self.spaceAnalysis.isScanning && !self.spaceAnalysis.isLoadingCachedReport {
                 self.spaceAnalysis.leave(self.currentDirectory, discard: true)
             }
             if let v = self.junkCleanupView, !v.isScanning, !v.isCleaning {
@@ -323,14 +339,14 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
                 self.presenceView = nil
             }
             // A scan that outlived the first idle deadline must not pin results forever.
-            if self.spaceAnalysis.isScanning || self.spaceAnalysis.isLoadingCachedReport || self.junkCleanupView?.isScanning == true || self.junkCleanupView?.isCleaning == true || self.appUninstallerView?.isScanning == true || self.orphanLeftoversView?.isScanning == true || self.startupItemsView?.isScanning == true || self.agentHubView?.isScanning == true {
+            if self.duplicateBusy || self.spaceAnalysis.isScanning || self.spaceAnalysis.isLoadingCachedReport || self.junkCleanupView?.isScanning == true || self.junkCleanupView?.isCleaning == true || self.appUninstallerView?.isScanning == true || self.orphanLeftoversView?.isScanning == true || self.startupItemsView?.isScanning == true || self.agentHubView?.isScanning == true {
                 self.scheduleIdleMemoryReclaim()
             }
         }
     }
 
     func prepareForClose() -> Bool {
-        agentHubView?.prepareForClose() ?? true
+        !duplicateBusy && (agentHubView?.prepareForClose() ?? true)
     }
 
     func stopAllScans() {
@@ -343,7 +359,10 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         systemStatusView?.stopMonitoring()
     }
 
-    init(initialURL: URL) {
+    init(initialURL: URL, duplicatePolicy: DuplicateSpacePolicy = .init(),
+         duplicateTrashProvider: ((URL) throws -> URL?)? = nil) {
+        self.duplicateTrashProvider = duplicateTrashProvider
+        self.spaceAnalysis = PaneSpaceAnalysis(includesDuplicates: true, duplicatePolicy: duplicatePolicy)
         self.currentDirectory = initialURL.standardizedFileURL
         super.init(nibName: nil, bundle: nil)
     }
@@ -364,9 +383,11 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         NotificationCenter.default.addObserver(
             self, selector: #selector(settingsDidChange(_:)), name: .appSettingsDidChange, object: nil
         )
-        NotificationCenter.default.addObserver(
-            self, selector: #selector(directoryContentsChanged(_:)), name: .directoryContentsDidChange, object: nil
-        )
+        directoryChangeObserver = NotificationCenter.default.addObserver(
+            forName: .directoryContentsDidChange, object: nil, queue: .main
+        ) { [weak self] note in
+            MainActor.assumeIsolated { self?.directoryContentsChanged(note) }
+        }
         NotificationCenter.default.addObserver(
             self, selector: #selector(refreshVolumeCapacity), name: NSApplication.didBecomeActiveNotification, object: nil
         )
@@ -398,6 +419,23 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         if openInWorkspaceButton.title != title { openInWorkspaceButton.title = title }
         let minimum: CGFloat = compact ? 74 : 140
         if breadcrumbMinimumWidth?.constant != minimum { breadcrumbMinimumWidth?.constant = minimum }
+        fitSpaceTableColumns()
+    }
+
+    /// Allocate visible columns from the *actual* scroll clip width, never
+    /// from a long filename or a previously larger pane. The path/name label
+    /// truncates in the middle; size and metadata remain visible without a
+    /// horizontal scrollbar, including the treemap's narrowed right pane.
+    private func fitSpaceTableColumns() {
+        guard !spaceContentContainer.isHidden,
+              let meta = tableView.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier("meta")),
+              let check = tableView.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier("check")) else { return }
+        var fixed: [MaintenanceTableColumnFit.Fixed] = []
+        if !meta.isHidden { fixed.append(.init(id: "meta", preferred: 165, minimum: 64)) }
+        if !check.isHidden { fixed.append(.init(id: "check", preferred: 28, minimum: 28)) }
+        fixed.append(.init(id: "size", preferred: 138, minimum: 92))
+        MaintenanceTableColumnFit.apply(to: tableView, viewport: tableScroll.contentSize.width,
+                                        primaryID: "name", primaryMinimum: 64, fixed: fixed)
     }
 
     private func applySpaceContentLayout(showTreemap: Bool, forceSplitBalance: Bool) {
@@ -484,11 +522,13 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
     }
 
     deinit {
+        if let directoryChangeObserver { NotificationCenter.default.removeObserver(directoryChangeObserver) }
         NotificationCenter.default.removeObserver(self)
         NSWorkspace.shared.notificationCenter.removeObserver(self)
     }
 
     func openDirectory(_ url: URL, pushHistory: Bool = true) {
+        guard !duplicateBusy else { return }
         let target = url.standardizedFileURL
         if pushHistory && target != currentDirectory {
             backHistory.append(currentDirectory)
@@ -633,10 +673,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         scanButton.target = self
         scanButton.action = #selector(scanAction)
 
-        duplicateButton.target = self
-        duplicateButton.action = #selector(openDuplicateReview)
-        duplicateButton.toolTip = L("按内容检测当前目录的重复文件，单独核对后清理", "Find identical files in this folder, then review them before cleanup")
-        for v in [backButton, forwardButton, upButton, breadcrumbBar, volumePopup, openInWorkspaceButton, duplicateButton, spinner, scanButton] {
+        for v in [backButton, forwardButton, upButton, breadcrumbBar, volumePopup, openInWorkspaceButton, spinner, scanButton] {
             headerBar.addArrangedSubview(v)
         }
         headerBar.orientation = .horizontal
@@ -655,7 +692,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         volumePopup.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
         volumePopup.setContentHuggingPriority(.required, for: .horizontal)
         volumePopup.cell?.lineBreakMode = .byTruncatingTail
-        for fixedBtn in [backButton, forwardButton, upButton, openInWorkspaceButton, duplicateButton, scanButton] as [NSView] {
+        for fixedBtn in [backButton, forwardButton, upButton, openInWorkspaceButton, scanButton] as [NSView] {
             fixedBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
             fixedBtn.setContentHuggingPriority(.required, for: .horizontal)
         }
@@ -1003,28 +1040,28 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
 
         let nameCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("name"))
         nameCol.title = L("项目", "Item")
-        nameCol.minWidth = 170
+        nameCol.minWidth = 26
         nameCol.width = 240
-        nameCol.resizingMask = [.autoresizingMask, .userResizingMask]
+        nameCol.resizingMask = []
 
         let metaCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("meta"))
         metaCol.title = L("状态 / 距今 ▾", "Status / Age ▾")
-        metaCol.minWidth = 125
+        metaCol.minWidth = 24
         metaCol.width = 165
-        metaCol.resizingMask = .userResizingMask
+        metaCol.resizingMask = []
 
         let sizeCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("size"))
         sizeCol.title = L("占用估算 ↓", "Estimated Size ↓")
-        sizeCol.minWidth = 100
+        sizeCol.minWidth = 46
         sizeCol.width = 128
-        sizeCol.resizingMask = .userResizingMask
+        sizeCol.resizingMask = []
 
         tableView.addTableColumn(checkCol)
         tableView.addTableColumn(nameCol)
         tableView.addTableColumn(metaCol)
         tableView.addTableColumn(sizeCol)
-        tableView.allowsColumnResizing = true
-        tableView.columnAutoresizingStyle = .firstColumnOnlyAutoresizingStyle
+        tableView.allowsColumnResizing = false
+        tableView.columnAutoresizingStyle = .noColumnAutoresizing
         tableView.style = .plain
         tableView.rowHeight = max(28, AppSettings.shared.listRowHeight + 2)
         tableView.backgroundColor = .clear
@@ -1046,6 +1083,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         tableScroll.documentView = tableView
         tableScroll.drawsBackground = false
         tableScroll.hasVerticalScroller = true
+        tableScroll.hasHorizontalScroller = false
         tableScroll.autohidesScrollers = true
         tableScroll.borderType = .noBorder
     }
@@ -1076,7 +1114,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
             return true
         }
         if flags == .command && chars == "r" {
-            spaceAnalysis.scan(currentDirectory)
+            if !duplicateBusy { spaceAnalysis.scan(currentDirectory) }
             return true
         }
         if flags == .command && chars == "f" {
@@ -1125,11 +1163,18 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         trashCheckedButton.target = self
         trashCheckedButton.action = #selector(trashCheckedAction)
 
+        undoDuplicateTrashButton.title = L("还原", "Restore")
+        undoDuplicateTrashButton.setSymbol("arrow.uturn.backward")
+        undoDuplicateTrashButton.target = self
+        undoDuplicateTrashButton.action = #selector(restoreDuplicateTrash)
+        undoDuplicateTrashButton.toolTip = L("核验并还原本次已移入废纸篓的重复文件，不覆盖已有文件。", "Restore verified duplicate files from Trash, without overwriting.")
+        undoDuplicateTrashButton.isHidden = true
+
         let spacer = NSView()
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
         let barStack = NSStackView(views: [
-            cleanupSummaryLabel, spacer, selectRecommendedButton, clearChecksButton, revealButton, trashCheckedButton
+            cleanupSummaryLabel, spacer, selectRecommendedButton, clearChecksButton, revealButton, undoDuplicateTrashButton, trashCheckedButton
         ])
         barStack.orientation = .horizontal
         barStack.alignment = .centerY
@@ -1192,6 +1237,16 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         guard isTabActive, isSpaceAnalysisTab else { return }
         let scanning = spaceAnalysis.isScanning
         let loading = spaceAnalysis.isLoadingCachedReport
+        if lastRenderedSpaceRevision == spaceAnalysis.reportRevision,
+           lastRenderedSpaceScanning == scanning, lastRenderedSpaceLoading == loading,
+           lastRenderedSpaceStale == spaceAnalysis.stale, lastRenderedSpaceFeedback == spaceAnalysis.lastTrashFeedback,
+           let progress = spaceAnalysis.duplicateProgress {
+            if category == .duplicates { reasonBanner.stringValue = duplicateProgressText(progress) }
+            if let report = spaceAnalysis.report {
+                filesCard.update(value: "\(report.files)", subtitle: L("核验重复文件…", "Verifying duplicates…"))
+            }
+            return
+        }
         if lastRenderedSpaceRevision == spaceAnalysis.reportRevision, lastRenderedSpaceScanning == scanning, lastRenderedSpaceLoading == loading,
            lastRenderedSpaceStale == spaceAnalysis.stale, lastRenderedSpaceFeedback == spaceAnalysis.lastTrashFeedback,
            let progress = spaceAnalysis.progress, spaceAnalysis.scanRoot == currentDirectory {
@@ -1321,7 +1376,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         subModeRow.isHidden = !(isSpaceAnalysisTab && hasSpaceDataOrScanning)
 
         // Scanning vs completed vs idle state for Space Analysis
-        let isSpaceScanningNow = (spaceAnalysis.progress != nil && isTabActive && isSpaceAnalysisTab)
+        let isSpaceScanningNow = (spaceAnalysis.isScanning && isTabActive && isSpaceAnalysisTab)
         if isSpaceScanningNow && !wasSpaceScanning {
             spaceScanMotion.beginScan(indeterminate: true)
         } else if !isSpaceScanningNow && wasSpaceScanning {
@@ -1400,6 +1455,21 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
             }
         }
 
+        if spaceAnalysis.isVerifyingDuplicates {
+            scanButton.title = L("取消", "Cancel")
+            scanButton.setSymbol("xmark")
+            scanButton.tone = .subtle
+            if let report = spaceAnalysis.report {
+                filesCard.update(value: "\(report.files)", subtitle: L("核验重复文件…", "Verifying duplicates…"))
+            }
+        }
+        if duplicateMutation != nil || ordinaryMutation != nil {
+            scanButton.title = L("取消清理", "Cancel Cleanup")
+            scanButton.setSymbol("xmark")
+            scanButton.tone = .subtle
+        }
+        scanButton.isEnabled = !duplicateConfirmation && !ordinaryConfirmation
+
         // Banner text
         reasonBanner.isHidden = isSystemStatusTab
         if isJunkCleanupTab {
@@ -1451,6 +1521,9 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
                 "Passively senses trusted BLE devices (iPhone, Apple Watch) for walk-away auto-lock and presence triggers; zero password storage and zero overhead when off."
             )
             reasonBanner.textColor = .secondaryLabelColor
+        } else if isSpaceAnalysisTab && category == .duplicates && hasSpaceDataOrScanning {
+            reasonBanner.stringValue = duplicateBannerText()
+            reasonBanner.textColor = spaceAnalysis.duplicateStale ? .systemOrange : .secondaryLabelColor
         } else if let feedback = spaceAnalysis.lastTrashFeedback {
             reasonBanner.stringValue = feedback
             reasonBanner.textColor = .controlAccentColor
@@ -1505,6 +1578,20 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
             case .filesOnly:
                 ranked = report.directFiles.isEmpty ? base.filter { !$0.isDirectory } : report.directFiles
             }
+        } else if category == .duplicates {
+            duplicateGroupLabels.removeAll(keepingCapacity: true)
+            ranked = []
+            if let duplicateReport = spaceAnalysis.viewedDuplicateReport {
+                for (index, group) in duplicateReport.groups.enumerated() {
+                    let label = L("第 \(index + 1) 组 · \(group.files.count) 份", "Group \(index + 1) · \(group.files.count) copies")
+                    for file in group.files {
+                        duplicateGroupLabels[file.url.standardizedFileURL] = label
+                        ranked.append(.init(url: file.url, isDirectory: false, isPackage: false,
+                                            modified: file.modified, identity: file.identity, bytes: file.bytes))
+                    }
+                }
+            }
+            checkedURLs.formIntersection(Set(ranked.map(\.url)))
         } else {
             ranked = spaceAnalysis.report?.ranking(category).entries ?? []
         }
@@ -1521,7 +1608,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
                 ranked = ranked.filter { $0.projectActivity == .active }
             }
         }
-        switch tableSortMode {
+        if category != .duplicates { switch tableSortMode {
         case .sizeDesc:
             ranked.sort { ($0.bytes ?? -1) > ($1.bytes ?? -1) }
         case .sizeAsc:
@@ -1532,24 +1619,27 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
             ranked.sort { ($0.activityReferenceDate ?? .distantPast) > ($1.activityReferenceDate ?? .distantPast) }
         case .nameAsc:
             ranked.sort { $0.url.lastPathComponent.localizedStandardCompare($1.url.lastPathComponent) == .orderedAscending }
-        }
+        } }
         entries = ranked
         maximumBytes = max(entries.compactMap(\.bytes).max() ?? 0, 1)
 
         // Update column header titles to reflect active filter & sort
         if let nameCol = tableView.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier("name")) {
-            nameCol.title = tableSortMode == .nameAsc ? L("项目 ↑", "Item ↑") : L("项目", "Item")
+            nameCol.title = category != .duplicates && tableSortMode == .nameAsc ? L("项目 ↑", "Item ↑") : L("项目", "Item")
         }
         if let sizeCol = tableView.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier("size")) {
-            switch tableSortMode {
+            if category == .duplicates { sizeCol.title = L("文件大小", "File Size") }
+            else { switch tableSortMode {
             case .sizeDesc: sizeCol.title = L("占用估算 ↓", "Estimated Size ↓")
             case .sizeAsc: sizeCol.title = L("占用估算 ↑", "Estimated Size ↑")
             default: sizeCol.title = L("占用估算", "Estimated Size")
-            }
+            } }
         }
         if let metaCol = tableView.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier("meta")) {
             metaCol.isHidden = (category == .children)
-            if category == .buildProducts {
+            if category == .duplicates {
+                metaCol.title = L("组别 / 副本", "Group / Copies")
+            } else if category == .buildProducts {
                 switch buildStatusFilter {
                 case .all: metaCol.title = L("状态 / 距今 ▾", "Status / Age ▾")
                 case .idleOnly: metaCol.title = L("状态：仅闲置 ▾", "Status: Idle ▾")
@@ -1574,11 +1664,14 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
             }
         }
 
+        fitSpaceTableColumns()
         tableView.reloadData()
         if !previousSelection.isEmpty {
             let restoredRows = entries.indices.filter { previousSelection.contains(entries[$0].url.standardizedFileURL) }
             if !restoredRows.isEmpty {
                 tableView.selectRowIndexes(IndexSet(restoredRows), byExtendingSelection: false)
+            } else {
+                tableView.deselectAll(nil)
             }
         }
         let selectedURLSet = Set(selectedSpaceEntries.map { $0.url.standardizedFileURL })
@@ -1602,18 +1695,30 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
     }
 
     private func updateCleanupBar() {
-        selectRecommendedButton.isHidden = !isCleanupCategory
+        selectRecommendedButton.isHidden = !isCleanupCategory || category == .duplicates
+        let isDuplicates = category == .duplicates
+        undoDuplicateTrashButton.isHidden = !isDuplicates || (Self.duplicateReceipts[duplicateReceiptKey]?.isEmpty ?? true)
+        undoDuplicateTrashButton.isEnabled = !duplicateBusy && !spaceAnalysis.isScanning
         clearChecksButton.isHidden = !isCleanupCategory || checkedURLs.isEmpty
 
         let actionEntries: [DirectorySpaceReport.Entry]
         if isCleanupCategory {
-            actionEntries = entries.filter { checkedURLs.contains($0.url.standardizedFileURL) }
+            actionEntries = entries.filter { checkedURLs.contains(checkKey($0)) }
         } else {
             actionEntries = selectedSpaceEntries
         }
 
         let totalBytes = actionEntries.compactMap(\.bytes).reduce(0, +)
-        if isCleanupCategory {
+        if isDuplicates {
+            if duplicateMutation != nil {
+                cleanupSummaryLabel.stringValue = L("正在核验及处理文件…", "Verifying and processing files…")
+            } else if actionEntries.isEmpty {
+                let count = spaceAnalysis.viewedDuplicateReport?.groups.count ?? 0
+                cleanupSummaryLabel.stringValue = L("\(count) 组 · \(entries.count) 份 · 手动勾选，每组保留一份", "\(count) groups · \(entries.count) copies · Check manually; retain one per group")
+            } else {
+                cleanupSummaryLabel.stringValue = L("已勾选 \(actionEntries.count) 份 · 逻辑大小 \(FileItem.formattedSize(totalBytes))", "\(actionEntries.count) checked · logical size \(FileItem.formattedSize(totalBytes))")
+            }
+        } else if isCleanupCategory {
             if actionEntries.isEmpty {
                 cleanupSummaryLabel.stringValue = L("未勾选（共 \(entries.count) 项）· 勾选要清理的项目，或点「勾选建议项」", "0 checked (\(entries.count) found) · Check items or click Select Recommended")
             } else {
@@ -1644,7 +1749,11 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
 
         let hasSelection = !selectedSpaceEntries.isEmpty
         revealButton.isEnabled = hasSelection
-        trashCheckedButton.isEnabled = !actionEntries.isEmpty
+        trashCheckedButton.isEnabled = !duplicateBusy && !actionEntries.isEmpty && (!isDuplicates || (
+            canReviewDuplicates && (spaceAnalysis.viewedDuplicateReport.map {
+                DuplicateSpaceScanner.canSelect(Set(actionEntries.map(\.url)), in: $0.groups)
+            } ?? false)
+        ))
         if isCleanupCategory {
             trashCheckedButton.title = actionEntries.isEmpty
                 ? L("移到废纸篓", "Move to Trash")
@@ -1659,6 +1768,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
     // MARK: - Actions
 
     @objc private func goBack() {
+        guard !duplicateBusy else { return }
         guard let prev = backHistory.popLast() else { return }
         let departing = currentDirectory.standardizedFileURL
         if category == .children && !spaceContentContainer.isHidden { treemapView.prepareDrillTransition() }
@@ -1671,6 +1781,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
     }
 
     @objc private func goForward() {
+        guard !duplicateBusy else { return }
         guard let next = forwardHistory.popLast() else { return }
         let canAnimate = (category == .children && !spaceContentContainer.isHidden)
         let originRect = canAnimate ? treemapView.tileRect(for: next) : nil
@@ -1683,6 +1794,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
     }
 
     @objc private func goUp() {
+        guard !duplicateBusy else { return }
         let departing = currentDirectory.standardizedFileURL
         let parent = currentDirectory.deletingLastPathComponent().standardizedFileURL
         guard parent != currentDirectory else { return }
@@ -1705,6 +1817,9 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
     }
 
     @objc private func scanAction() {
+        if isSpaceAnalysisTab, let duplicateMutation { duplicateMutation.cancel(); return }
+        if isSpaceAnalysisTab, let ordinaryMutation { ordinaryMutation.cancel(); return }
+        guard !duplicateBusy else { return }
         if isJunkCleanupTab {
             let v = ensureJunkCleanupView()
             if v.isScanning { v.stopScan() }
@@ -1735,6 +1850,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
     }
 
     @objc private func startSpaceAnalysisClicked() {
+        guard !duplicateBusy else { return }
         spaceAnalysis.scan(currentDirectory)
     }
 
@@ -1861,23 +1977,130 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         }
     }
 
-    @objc private func openDuplicateReview() {
-        guard isSpaceAnalysisTab, let owner = view.window else { return }
-        DuplicateSpaceReviewController.present(from: owner, directory: currentDirectory, onRemoved: { [weak self] urls, paths, uncertain in
+    private func duplicateProgressText(_ progress: DuplicateSpaceProgress) -> String {
+        let bytes = FileItem.formattedSize(progress.bytesRead)
+        switch progress.phase {
+        case .discovering: return L("空间分析正在发现候选文件 · 已读取 \(progress.visited) 项", "Space Analysis is discovering candidates · \(progress.visited) entries")
+        case .verifying: return L("正在核验重复内容 · 已读取 \(bytes) · 可切换其他分类", "Verifying matching content · \(bytes) read · Other categories are available")
+        }
+    }
+
+    private func duplicateBannerText() -> String {
+        if duplicateMutation != nil { return L("正在核验保留副本与文件内容，请稍候。", "Rechecking retained copies and file content…") }
+        if spaceAnalysis.duplicateStale {
+            return spaceAnalysis.lastTrashFeedback ?? L("文件状态已变化或扫描已取消，重新分析后才能清理。", "Files changed or scan cancelled. Rescan before removing duplicates.")
+        }
+        if let progress = spaceAnalysis.duplicateProgress { return duplicateProgressText(progress) }
+        guard let report = spaceAnalysis.viewedDuplicateReport else {
+            return L("目录占用扫描完成后将自动核验重复文件。", "Duplicates will be verified automatically after the folder size scan.")
+        }
+        if report.state == .unavailable {
+            return L("此范围不支持安全内容核验（仅支持有权限的本地文件；系统、网络、受保护项目不参与）。", "Content verification is unavailable in this scope. Only eligible local files are supported.")
+        }
+        let summary = L("\(report.groups.count) 组重复内容 · 逻辑冗余 \(FileItem.formattedSize(report.logicalDuplicateBytes))（非实际可释放空间）", "\(report.groups.count) groups · \(FileItem.formattedSize(report.logicalDuplicateBytes)) logical duplicates (not guaranteed reclaimable)")
+        let partial = report.state == .partial ? L(" · 部分结果", " · Partial results") : ""
+        let scope = report.scope.map { root in
+            currentDirectory.path == "/" || currentDirectory.path == "/System/Volumes/Data"
+                ? L(" · 核验范围：\(root.path)", " · Scope: \(root.path)") : ""
+        } ?? ""
+        let result = summary + partial + scope
+        if let feedback = spaceAnalysis.lastTrashFeedback { return feedback + " · " + result }
+        return result
+    }
+
+    private func confirmDuplicateTrash(_ entries: [DirectorySpaceReport.Entry]) {
+        guard canReviewDuplicates, let report = spaceAnalysis.viewedDuplicateReport,
+              let window = view.window, window.attachedSheet == nil else { NSSound.beep(); return }
+        let chosen = Set(entries.map(\.url))
+        guard !chosen.isEmpty, DuplicateSpaceScanner.canSelect(chosen, in: report.groups) else { NSSound.beep(); return }
+        duplicateConfirmation = true
+        updateCleanupBar()
+        let scopeKey = duplicateReceiptKey
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = L("将选中的 \(chosen.count) 个重复文件移到废纸篓？", "Move \(chosen.count) selected duplicate files to Trash?")
+        alert.informativeText = L("将重新核验内容和保留副本，发生变动的文件会跳过。不会永久删除；可还原已核验的废纸篓项目。", "Content and retained copies are rechecked. Changed files are skipped. Nothing is permanently deleted; verified Trash items can be restored.")
+        alert.addButton(withTitle: L("移到废纸篓", "Move to Trash"))
+        alert.addButton(withTitle: L("取消", "Cancel"))
+        AlertPresenter.present(alert, in: window) { [weak self] response in
             guard let self else { return }
-            let feedback = L("重复文件：已移到废纸篓 \(urls.count) 项", "Duplicates: moved \(urls.count) items to Trash")
-            for path in Set(urls.map({ $0.deletingLastPathComponent() })) {
-                FileOperations.notifyChange(in: path)
+            self.duplicateConfirmation = false
+            guard response == .alertFirstButtonReturn, self.canReviewDuplicates,
+                  self.duplicateReceiptKey == scopeKey else { self.refreshUI(); return }
+            self.performDuplicateTrash(chosen, report: report, receiptKey: scopeKey)
+        }
+    }
+
+    private func performDuplicateTrash(_ chosen: Set<URL>, report: DuplicateSpaceReport, receiptKey: String) {
+        let token = FileOperationCancellation()
+        duplicateMutation = token
+        refreshUI()
+        let safety = spaceAnalysis.duplicatePolicy
+        let fixtureProvider = duplicateTrashProvider
+        FileOperations.performMutation({
+            HeavyScanCoordinator.shared.run(name: "DuplicateSpaceTrash", control: token) {
+                if let fixtureProvider {
+                    return DuplicateSpaceScanner.trashSelected(chosen, report: report, policy: safety, control: token, trash: fixtureProvider)
+                }
+                return DuplicateSpaceScanner.trashSelected(chosen, report: report, policy: safety, control: token)
             }
-            self.spaceAnalysis.recordTrashFeedback(feedback, removedURLs: urls, preResolvedPaths: paths)
-            if uncertain { self.spaceAnalysis.invalidate(containing: self.currentDirectory) }
+        }, completion: { [weak self] outcome in
+            guard let self, self.duplicateMutation === token else { return }
+            self.duplicateMutation = nil
+            self.checkedURLs.removeAll()
+            switch outcome {
+            case .success(let result):
+                if let result {
+                    Self.duplicateReceipts[receiptKey, default: []].append(contentsOf: result.receipts)
+                    // Notify all other observers, including folder-size
+                    // caches, while this controller reconciles exact confirmed
+                    // removals from its own verified groups. External changes
+                    // still mark the analysis stale.
+                    let ownFolders = Set(result.moved.map { $0.deletingLastPathComponent().standardizedFileURL })
+                    self.duplicateOwnNotifications = ownFolders
+                    for folder in ownFolders { FileOperations.notifyChange(in: folder) }
+                    self.duplicateOwnNotifications.removeAll()
+                    let uncertain = result.moved.count != chosen.count || result.cancelled || !result.errors.isEmpty
+                    let feedback = uncertain
+                        ? L("重复文件：已移到废纸篓 \(result.moved.count) 项 · 跳过或未确认 \(max(0, chosen.count - result.moved.count)) 项。请重新分析。", "Duplicates: moved \(result.moved.count) · \(max(0, chosen.count - result.moved.count)) skipped/unconfirmed. Rescan to update.")
+                        : L("已移到废纸篓 \(result.moved.count) 项，已更新重复分组。", "Moved \(result.moved.count) items to Trash; duplicate groups updated.")
+                    self.spaceAnalysis.recordTrashFeedback(feedback, removedURLs: result.moved, preResolvedPaths: result.removedPaths)
+                    if uncertain { self.spaceAnalysis.invalidateDuplicates() }
+                    if !result.errors.isEmpty { AlertPresenter.showWarning(title: L("请检查部分清理结果", "Review cleanup results"), message: result.errors.prefix(5).joined(separator: "\n"), in: self.view.window) }
+                } else {
+                    self.spaceAnalysis.recordTrashFeedback(L("操作已取消", "Operation cancelled"))
+                    self.spaceAnalysis.invalidateDuplicates()
+                }
+            case .failure(let error):
+                self.spaceAnalysis.invalidateDuplicates()
+                AlertPresenter.showError(title: L("清理失败", "Cleanup failed"), error: error, in: self.view.window)
+            }
             self.volumeCapacityRefresh.invalidate()
             self.refreshUI()
-        }, onRestored: { [weak self] urls in
-            guard let self, !urls.isEmpty else { return }
-            for path in Set(urls.map({ $0.deletingLastPathComponent() })) {
-                FileOperations.notifyChange(in: path)
-                self.spaceAnalysis.invalidate(containing: path)
+        })
+    }
+
+    @objc private func restoreDuplicateTrash() {
+        let key = duplicateReceiptKey
+        guard !duplicateBusy, !spaceAnalysis.isScanning, let saved = Self.duplicateReceipts[key], !saved.isEmpty else { return }
+        let token = FileOperationCancellation()
+        duplicateMutation = token
+        refreshUI()
+        let safety = spaceAnalysis.duplicatePolicy
+        FileOperations.performMutation({
+            DuplicateSpaceScanner.restore(saved, policy: safety, control: token)
+        }, completion: { [weak self] outcome in
+            guard let self, self.duplicateMutation === token else { return }
+            self.duplicateMutation = nil
+            switch outcome {
+            case .success(let result):
+                Self.duplicateReceipts[key] = result.remaining.isEmpty ? nil : result.remaining
+                for folder in Set(result.restored.map { $0.deletingLastPathComponent() }) { FileOperations.notifyChange(in: folder) }
+                self.spaceAnalysis.recordTrashFeedback(L("已还原 \(result.restored.count) 项 · 未还原 \(result.remaining.count) 项（不会覆盖新文件）。请重新分析。", "Restored \(result.restored.count) · \(result.remaining.count) remaining (no overwrites). Rescan to update."))
+                self.spaceAnalysis.invalidateDuplicates()
+                if !result.errors.isEmpty { AlertPresenter.showWarning(title: L("部分文件仍保留在废纸篓", "Some files remain in Trash"), message: result.errors.prefix(5).joined(separator: "\n"), in: self.view.window) }
+            case .failure(let error):
+                AlertPresenter.showError(title: L("还原失败", "Restore failed"), error: error, in: self.view.window)
             }
             self.volumeCapacityRefresh.invalidate()
             self.refreshUI()
@@ -1885,6 +2108,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
     }
 
     @objc private func selectRecommendedCleanup() {
+        guard category != .duplicates, !duplicateBusy else { return }
         checkedURLs.removeAll()
         for entry in entries {
             // Never auto-check recently active build products (Mole purge safety rule)
@@ -1906,7 +2130,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
     @objc private func trashCheckedAction() {
         let targets: [DirectorySpaceReport.Entry]
         if isCleanupCategory {
-            targets = entries.filter { checkedURLs.contains($0.url.standardizedFileURL) }
+            targets = entries.filter { checkedURLs.contains(checkKey($0)) }
         } else {
             targets = selectedSpaceEntries
         }
@@ -1918,46 +2142,93 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
     }
 
     private func moveEntriesToTrash(_ targetEntries: [DirectorySpaceReport.Entry]) {
-        let items = targetEntries.compactMap(\.availableItem)
-        guard !items.isEmpty else {
-            NSSound.beep()
+        guard !duplicateBusy else { return }
+        if category == .duplicates { confirmDuplicateTrash(targetEntries); return }
+        guard !targetEntries.isEmpty else { NSSound.beep(); return }
+        // Freeze identities before confirmation; do not silently trash the
+        // path of a replacement or skip unavailable selected rows.
+        let targets: [FileRemovalTarget]
+        do {
+            targets = try targetEntries.map { entry in
+                let current = try FileIdentity(entry.url)
+                guard entry.identity == nil || entry.identity == current else {
+                    throw CocoaError(.fileWriteUnknown, userInfo: [NSLocalizedDescriptionKey: L("项目已变化，请重新分析。", "An item changed. Rescan before removing.")])
+                }
+                return FileRemovalTarget(url: entry.url, identity: current)
+            }
+        } catch {
+            spaceAnalysis.invalidate(containing: currentDirectory)
+            AlertPresenter.showError(title: L("无法确认删除对象", "Couldn’t Verify Removal Targets"), error: error, in: view.window)
             return
         }
         let estimatedBytes = targetEntries.compactMap(\.bytes).reduce(0, +)
-        let messageText = items.count == 1
-            ? L("确定要将“\(items[0].name)”移到废纸篓吗？", "Move “\(items[0].name)” to Trash?")
-            : L("确定要将这 \(items.count) 个项目移到废纸篓吗？", "Move \(items.count) items to Trash?")
+        let messageText = targets.count == 1
+            ? L("确定要将“\(targets[0].url.lastPathComponent)”移到废纸篓吗？", "Move “\(targets[0].url.lastPathComponent)” to Trash?")
+            : L("确定要将这 \(targets.count) 个项目移到废纸篓吗？", "Move \(targets.count) items to Trash?")
         let sizeInfo = estimatedBytes > 0 ? L("（预计约 \(FileItem.formattedSize(estimatedBytes))）", " (~\(FileItem.formattedSize(estimatedBytes)))") : ""
         let informativeText = L("文件将移入系统废纸篓\(sizeInfo)，可在废纸篓中还原。", "Items will be moved to Trash\(sizeInfo) and can be restored from Trash.")
-
-        AlertPresenter.confirmTrash(
-            messageText: messageText,
-            informativeText: informativeText,
-            in: view.window
-        ) { [weak self] in
-            self?.performMoveEntriesToTrash(items: items, estimatedBytes: estimatedBytes)
+        guard AppSettings.shared.confirmBeforeTrash else { performMoveEntriesToTrash(targets); return }
+        guard let window = view.window, window.attachedSheet == nil else { return }
+        ordinaryConfirmation = true
+        updateCleanupBar()
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = messageText
+        alert.informativeText = informativeText
+        alert.addButton(withTitle: L("移到废纸篓", "Move to Trash"))
+        alert.addButton(withTitle: L("取消", "Cancel"))
+        AlertPresenter.present(alert, in: window) { [weak self] response in
+            guard let self else { return }
+            self.ordinaryConfirmation = false
+            if response == .alertFirstButtonReturn { self.performMoveEntriesToTrash(targets) }
+            else { self.refreshUI() }
         }
     }
 
-    private func performMoveEntriesToTrash(items: [FileItem], estimatedBytes: Int64) {
-        do {
-            let urls = items.map(\.url)
-            let preResolvedPaths = DirectorySpaceReport.canonicalRemovalPaths(for: urls)
-            try FileOperations.moveToTrash(urls: urls)
-            checkedURLs.subtract(urls.map(\.standardizedFileURL))
-            let freeText = VolumeCapacityInfo.read(for: currentDirectory)?.shortFreeText
-                ?? FileOperations.availableDiskSpaceString(for: currentDirectory)
-            let sizePart = estimatedBytes > 0 ? L("（约 \(FileItem.formattedSize(estimatedBytes))）", " (~\(FileItem.formattedSize(estimatedBytes)))") : ""
-            let feedback = L(
-                "已移到废纸篓：\(items.count) 项\(sizePart) · 当前卷 \(freeText)",
-                "Moved \(items.count) item(s) to Trash\(sizePart) · Volume \(freeText)"
-            )
-            spaceAnalysis.recordTrashFeedback(feedback, removedURLs: urls, preResolvedPaths: preResolvedPaths)
-            volumeCapacityRefresh.invalidate()
-            refreshUI()
-        } catch {
-            AlertPresenter.showError(title: L("移到废纸篓失败", "Couldn’t Move to Trash"), error: error, in: view.window)
-        }
+    private func performMoveEntriesToTrash(_ targets: [FileRemovalTarget]) {
+        guard !duplicateBusy else { return }
+        let token = FileOperationCancellation()
+        ordinaryMutation = token
+        refreshUI()
+        let fixtureProvider = duplicateTrashProvider
+        FileOperations.performMutation({
+            // Publish affected directory notifications on main after the
+            // successful prefix is known so even partial batches reconcile.
+            var affected = Set<URL>()
+            let report: FileRemovalReport
+            if let fixtureProvider {
+                report = FileOperations.remove(targets, mode: .trash, control: token, trash: fixtureProvider,
+                                               notify: { affected.insert($0.standardizedFileURL) })
+            } else {
+                report = FileOperations.remove(targets, mode: .trash, control: token,
+                                               notify: { affected.insert($0.standardizedFileURL) })
+            }
+            return (report, affected)
+        }, completion: { [weak self] result in
+            guard let self, self.ordinaryMutation === token else { return }
+            self.ordinaryMutation = nil
+            switch result {
+            case .success(let (report, affected)):
+                FileUndoHistory.shared.record(.trash, changes: report.trashChanges)
+                self.checkedURLs.subtract(report.completed.map(\.standardizedFileURL))
+                self.duplicateOwnNotifications = affected
+                for folder in affected { FileOperations.notifyChange(in: folder) }
+                self.duplicateOwnNotifications.removeAll()
+                let feedback = report.isComplete
+                    ? L("已移到废纸篓：\(report.completed.count) 项", "Moved \(report.completed.count) items to Trash")
+                    : report.countsText
+                self.spaceAnalysis.recordTrashFeedback(feedback, removedURLs: report.completed, preResolvedPaths: report.removedPaths)
+                if report.needsReview {
+                    self.spaceAnalysis.invalidate(containing: self.currentDirectory)
+                    AlertPresenter.showWarning(title: L("检查删除结果", "Review Removal Results"), message: report.reviewText, in: self.view.window)
+                }
+            case .failure(let error):
+                self.spaceAnalysis.invalidate(containing: self.currentDirectory)
+                AlertPresenter.showError(title: L("移到废纸篓失败", "Couldn’t Move to Trash"), error: error, in: self.view.window)
+            }
+            self.volumeCapacityRefresh.invalidate()
+            self.refreshUI()
+        })
     }
 
     @objc private func tableDoubleClicked() {
@@ -1967,6 +2238,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
     }
 
     private func handleEntryDoubleClick(_ entry: DirectorySpaceReport.Entry) {
+        guard !duplicateBusy else { return }
         let exists = entry.availableItem != nil || FileManager.default.fileExists(atPath: entry.url.path)
         guard exists else {
             NSSound.beep()
@@ -1993,6 +2265,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
 
     private func buildContextMenu(for targetEntries: [DirectorySpaceReport.Entry]) -> NSMenu {
         let menu = NSMenu()
+        if category == .duplicates { menu.autoenablesItems = false }
         if let first = targetEntries.first {
             if first.isDirectory && !first.isPackage {
                 let drill = NSMenuItem(title: L("进入此目录分析", "Analyze This Folder"), action: #selector(contextDrillDown(_:)), keyEquivalent: "")
@@ -2014,12 +2287,18 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
             let trash = NSMenuItem(title: L("移到废纸篓", "Move to Trash"), action: #selector(contextTrash(_:)), keyEquivalent: "")
             trash.target = self
             trash.representedObject = targetEntries
+            if category == .duplicates {
+                trash.isEnabled = canReviewDuplicates && (spaceAnalysis.viewedDuplicateReport.map {
+                    DuplicateSpaceScanner.canSelect(Set(targetEntries.map(\.url)), in: $0.groups)
+                } ?? false)
+            }
             menu.addItem(trash)
         }
         return menu
     }
 
     @objc private func contextDrillDown(_ sender: NSMenuItem) {
+        guard !duplicateBusy else { return }
         guard let url = sender.representedObject as? URL else { return }
         let canSnapshot = (category == .children && !spaceContentContainer.isHidden)
         let originRect = canSnapshot ? treemapView.tileRect(for: url) : nil
@@ -2048,11 +2327,26 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         moveEntriesToTrash(targetEntries)
     }
 
+    private func checkKey(_ entry: DirectorySpaceReport.Entry) -> URL {
+        // Match original duplicate scan URLs (physical checked path); regular
+        // analysis rows preserve the existing standardized URL selection.
+        category == .duplicates ? entry.url : entry.url.standardizedFileURL
+    }
+
     @objc private func rowCheckToggled(_ sender: NSButton) {
         let row = tableView.row(for: sender)
         guard entries.indices.contains(row) else { return }
-        let url = entries[row].url.standardizedFileURL
+        let url = checkKey(entries[row])
         if sender.state == .on {
+            if category == .duplicates {
+                let proposed = checkedURLs.union([url])
+                guard canReviewDuplicates, let report = spaceAnalysis.viewedDuplicateReport,
+                      DuplicateSpaceScanner.canSelect(proposed, in: report.groups) else {
+                    sender.state = .off
+                    NSSound.beep()
+                    return
+                }
+            }
             checkedURLs.insert(url)
         } else {
             checkedURLs.remove(url)
@@ -2096,6 +2390,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
 
     @objc private func directoryContentsChanged(_ note: Notification) {
         guard let changed = note.object as? URL else { return }
+        if duplicateOwnNotifications.contains(changed.standardizedFileURL) { return }
         spaceAnalysis.invalidate(containing: changed)
         if isTabActive { refreshVolumeCapacity() }
     }
@@ -2131,7 +2426,8 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
                 return v
             }()
             if let cb = cell.subviews.first as? NSButton {
-                cb.state = checkedURLs.contains(entry.url.standardizedFileURL) ? .on : .off
+                cb.state = checkedURLs.contains(checkKey(entry)) ? .on : .off
+                cb.isEnabled = !duplicateBusy && (category != .duplicates || canReviewDuplicates)
             }
             return cell
 
@@ -2169,10 +2465,20 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
                 let parentName = entry.url.deletingLastPathComponent().lastPathComponent
                 cell.textField?.stringValue = "\(entry.url.lastPathComponent)  ·  \(parentName)"
             }
-            cell.toolTip = nil
+            cell.toolTip = entry.url.path
             return cell
 
         case "meta":
+            if category == .duplicates {
+                let cell = (tableView.makeView(withIdentifier: id, owner: self) as? NSTextField) ?? NSTextField(labelWithString: "")
+                cell.identifier = id
+                cell.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .medium)
+                cell.lineBreakMode = .byTruncatingTail
+                cell.stringValue = duplicateGroupLabels[entry.url.standardizedFileURL] ?? "—"
+                cell.textColor = .secondaryLabelColor
+                cell.toolTip = entry.url.path
+                return cell
+            }
             if category == .buildProducts, let activity = entry.projectActivity {
                 let badgeID = NSUserInterfaceItemIdentifier("metaBadge")
                 let badge = (tableView.makeView(withIdentifier: badgeID, owner: self) as? SpaceStatusBadgeCell) ?? SpaceStatusBadgeCell()
@@ -2209,7 +2515,8 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
             let viewedBytes = spaceAnalysis.report?.bytes ?? 0
             let total = max(viewedBytes > 0 ? viewedBytes : (spaceAnalysis.progress?.bytes ?? 1), 1)
             let pct = Double(entry.bytes ?? 0) / Double(total) * 100
-            cell.percentLabel.stringValue = pct >= 0.1 ? String(format: "%.1f%%", pct) : "<0.1%"
+            cell.percentLabel.isHidden = category == .duplicates || (tableColumn?.width ?? 138) < 118
+            cell.percentLabel.stringValue = cell.percentLabel.isHidden ? "" : (pct >= 0.1 ? String(format: "%.1f%%", pct) : "<0.1%")
             cell.bar.fraction = Double(entry.bytes ?? 0) / Double(maximumBytes)
             cell.toolTip = nil
             return cell
@@ -2220,6 +2527,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
     }
 
     func tableView(_ tableView: NSTableView, didClick tableColumn: NSTableColumn) {
+        guard category != .duplicates else { return } // verified groups stay together
         switch tableColumn.identifier.rawValue {
         case "meta":
             if category == .buildProducts {
@@ -2325,6 +2633,8 @@ private final class SpaceTabSizeCell: NSTableCellView {
         super.init(frame: .zero)
         sizeLabel.font = .monospacedDigitSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .medium)
         sizeLabel.alignment = .right
+        sizeLabel.lineBreakMode = .byTruncatingTail
+        sizeLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
         percentLabel.font = .monospacedDigitSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .regular)
         percentLabel.textColor = .secondaryLabelColor
         percentLabel.alignment = .left

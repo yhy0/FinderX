@@ -119,6 +119,46 @@ final class SpatialDockContextMenuTests: XCTestCase {
         XCTAssertTrue(SpatialDockRecentDocuments.parseArchiveData(Data("not a plist".utf8)).isEmpty)
     }
 
+    func testModernRecentDocumentsTakePrecedenceAndClearedHistoryStaysCleared() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let old = root.appendingPathComponent("old.txt")
+        let new = root.appendingPathComponent("current-project", isDirectory: true)
+        try Data().write(to: old)
+        try FileManager.default.createDirectory(at: new, withIntermediateDirectories: false)
+        func archive(_ urls: [URL], format: String) throws {
+            let items = try urls.map { ["Bookmark": try $0.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)] }
+            let data = try NSKeyedArchiver.archivedData(withRootObject: ["items": items], requiringSecureCoding: true)
+            try data.write(to: root.appendingPathComponent("com.fixture.editor." + format))
+        }
+        try archive([old], format: "sfl3")
+        XCTAssertEqual(SpatialDockRecentDocuments.recentURLs(bundleIdentifier: "com.Fixture.Editor", limit: 10, baseDirectory: root).map(\.lastPathComponent), ["old.txt"])
+        try archive([new], format: "sfl4")
+        XCTAssertTrue(SpatialDockRecentDocuments.recentURLs(bundleIdentifier: "com.Fixture.Editor", limit: 0, baseDirectory: root).isEmpty)
+        XCTAssertEqual(SpatialDockRecentDocuments.recentURLs(bundleIdentifier: "com.Fixture.Editor", limit: 10, baseDirectory: root).map(\.lastPathComponent), ["current-project"])
+        try archive([], format: "sfl4")
+        XCTAssertTrue(SpatialDockRecentDocuments.recentURLs(bundleIdentifier: "com.Fixture.Editor", limit: 10, baseDirectory: root).isEmpty)
+        try Data("corrupt".utf8).write(to: root.appendingPathComponent("com.fixture.editor.sfl4"))
+        XCTAssertTrue(SpatialDockRecentDocuments.recentURLs(bundleIdentifier: "com.Fixture.Editor", limit: 10, baseDirectory: root).isEmpty)
+    }
+
+    func testReadOnlyCurrentVSCodeRecentDocumentFormat() throws {
+        guard ProcessInfo.processInfo.environment["FINDERX_DOCK_RECENTS_LIVE"] == "1" else {
+            throw XCTSkip("Opt-in read-only current system VS Code recent list")
+        }
+        let root = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(
+            "Library/Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.ApplicationRecentDocuments")
+        let archive = root.appendingPathComponent("com.microsoft.vscode.sfl4")
+        guard FileManager.default.fileExists(atPath: archive.path) else { throw XCTSkip("No VS Code .sfl4 on this system") }
+        guard SpatialDockRecentDocuments.defaultLimit > 0 else { throw XCTSkip("Recent items disabled by system settings") }
+        let start = ProcessInfo.processInfo.systemUptime
+        let result = SpatialDockRecentDocuments.recentURLs(bundleIdentifier: "com.microsoft.VSCode", baseDirectory: root)
+        XCTAssertFalse(result.isEmpty, "Current .sfl4 recents should be recognized")
+        XCTAssertLessThanOrEqual(result.count, SpatialDockRecentDocuments.defaultLimit)
+        print(String(format: "Native current-format VS Code recent documents: %d entries, %.2fms (names omitted)", result.count, (ProcessInfo.processInfo.systemUptime - start)*1000))
+    }
+
     func testAutomaticNewWindowOnlyAcceptsExplicitStandardEnabledPressAction() {
         func eligible(_ title: String, role: String? = "AXMenuItem", enabled: Bool? = true,
                       actions: [String] = ["AXPress"]) -> Bool {

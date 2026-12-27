@@ -89,29 +89,25 @@ struct SpatialDockAppContextPayload: Sendable {
 }
 
 enum SpatialDockRecentDocuments {
-    static let defaultLimit = 8
+    static var defaultLimit: Int {
+        let configured = UserDefaults.standard.object(forKey: "NSRecentDocumentsLimit") as? NSNumber
+        return min(20, max(0, configured?.intValue ?? 10))
+    }
+    private static let maxArchiveBytes = 2 * 1024 * 1024
 
-    /// Parses a macOS `.sfl3` / `.sfl2` NSKeyedArchiver recent-documents plist
-    /// without mounting remote volumes or triggering UI prompts.
+    /// Parses macOS .sfl4/.sfl3/.sfl2 NSKeyedArchiver recent-document
+    /// lists without invoking arbitrary archived classes or mounting volumes.
     static func parseArchiveData(_ data: Data, limit: Int = defaultLimit, verifyExistence: Bool = true) -> [URL] {
-        guard !data.isEmpty, limit > 0 else { return [] }
-        let unarchiver: NSKeyedUnarchiver
-        do {
-            unarchiver = try NSKeyedUnarchiver(forReadingFrom: data)
-        } catch {
-            return []
-        }
-        unarchiver.requiresSecureCoding = false
-        defer { unarchiver.finishDecoding() }
-        guard let root = try? unarchiver.decodeTopLevelObject(forKey: NSKeyedArchiveRootObjectKey) as? [String: Any],
-              let items = root["items"] as? [[String: Any]] else {
-            return []
-        }
+        guard !data.isEmpty, data.count <= maxArchiveBytes, limit > 0 else { return [] }
+        let classes: [AnyClass] = [NSDictionary.self, NSArray.self, NSString.self,
+                                   NSData.self, NSNumber.self, NSDate.self, NSUUID.self, NSNull.self, NSURL.self]
+        guard let root = (try? NSKeyedUnarchiver.unarchivedObject(ofClasses: classes, from: data)) as? [String: Any],
+              let items = root["items"] as? [[String: Any]] else { return [] }
         let deadline = ProcessInfo.processInfo.systemUptime + 0.08
         var seen = Set<String>()
         var urls: [URL] = []
         for entry in items {
-            if urls.count >= limit || ProcessInfo.processInfo.systemUptime >= deadline { break }
+            if urls.count >= min(limit, 20) || ProcessInfo.processInfo.systemUptime >= deadline { break }
             guard let bookmark = entry["Bookmark"] as? Data else { continue }
             var stale = false
             guard let url = try? URL(
@@ -122,28 +118,31 @@ enum SpatialDockRecentDocuments {
             ), url.isFileURL else { continue }
             let standardized = url.standardizedFileURL
             if verifyExistence && !FileManager.default.fileExists(atPath: standardized.path) { continue }
-            if seen.insert(standardized.path).inserted {
-                urls.append(standardized)
-            }
+            if seen.insert(standardized.path).inserted { urls.append(standardized) }
         }
         return urls
     }
 
-    static func recentURLs(bundleIdentifier: String?, limit: Int = defaultLimit) -> [URL] {
-        guard let raw = bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+    static func recentURLs(bundleIdentifier: String?, limit: Int = defaultLimit,
+                           baseDirectory: URL? = nil) -> [URL] {
+        guard limit > 0, let raw = bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty,
+              raw.unicodeScalars.allSatisfy({ CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-").contains($0) }) else {
             return []
         }
-        let base = FileManager.default.homeDirectoryForCurrentUser
+        let base = baseDirectory ?? FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.ApplicationRecentDocuments", isDirectory: true)
-        let lower = raw.lowercased()
-        let candidates = Array(NSOrderedSet(array: [
-            "\(lower).sfl3", "\(lower).sfl2", "\(raw).sfl3", "\(raw).sfl2"
-        ])) as? [String] ?? []
-        for name in candidates {
-            let fileURL = base.appendingPathComponent(name, isDirectory: false)
-            guard let data = try? Data(contentsOf: fileURL, options: .mappedIfSafe) else { continue }
-            let parsed = parseArchiveData(data, limit: limit)
-            if !parsed.isEmpty { return parsed }
+        let identities = Array(NSOrderedSet(array: [raw.lowercased(), raw])) as? [String] ?? []
+        // The new archive is authoritative, even if the user has cleared its
+        // items. Never resurrect old history from a previous format.
+        for version in ["sfl4", "sfl3", "sfl2"] {
+            for identifier in identities {
+                let url = base.appendingPathComponent("\(identifier).\(version)", isDirectory: false)
+                guard FileManager.default.fileExists(atPath: url.path) else { continue }
+                guard let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize,
+                      size <= maxArchiveBytes,
+                      let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return [] }
+                return parseArchiveData(data, limit: limit)
+            }
         }
         return []
     }

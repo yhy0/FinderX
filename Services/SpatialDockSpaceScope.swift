@@ -53,6 +53,7 @@ struct SpatialDockSpaceMembership: Equatable, Sendable {
     var globalWindowIDs: Set<CGWindowID> = []
     var unlistedApps: [CGDirectDisplayID:Set<pid_t>] = [:]
     var unlistedEvidence: SpatialDockUnlistedEvidence? = nil
+    var hoverWindowEvidence: SpatialDockHoverWindowEvidence = .init()
     func permitsUnlistedApp(pid:pid_t,display:CGDirectDisplayID,expectedSpace:UInt64?) -> Bool {
         guard let desktop = desktops.first(where:{$0.display==display}), desktop.isOrdinary,
               expectedSpace == desktop.currentID,
@@ -873,6 +874,12 @@ enum SpatialDockSpaceScope {
                            directFullscreenOrders:directFullscreenOrders,unlistedApps:unlisted,fullscreenReverseSpaces:{ id in timed(diagnostics,.insetReverse){spaces(for:[id])} }) }
             guard timed(diagnostics,.topologyRecheck,{ topology(displays:displays) })==desktops else{return nil}
             projection.unlistedEvidence=hints
+            if includeFullscreen {
+                projection.hoverWindowEvidence = SpatialDockHoverWindowEvidence.project(
+                    regularPIDs:pids, records:metadata.records,
+                    workspaceOrders:bySpace.merging(fullscreenOrders) { first,_ in first },
+                    detached:hints?.detached ?? [], completeMetadata:complete)
+            }
             return projection
         }
         guard timed(diagnostics,.topologyRecheck,{ topology(displays:displays) })==desktops else{return nil}

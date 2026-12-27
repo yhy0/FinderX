@@ -264,7 +264,10 @@ final class SpatialDockWindowIndex: @unchecked Sendable {
             desktopOrder: Dictionary(uniqueKeysWithValues: scope.desktops.map { ($0.display,$0.ordinaryIDs) }),
             fullscreenGroups: scope.fullscreenGroups,
             fullscreenDisplays: Set(scope.desktops.filter { $0.currentType == 4 }.map(\.display)),
-            deferredWindowVerificationCount: deferred.count, globalPIDs: scope.globalPIDs, unlistedApps: scope.unlistedApps, unlistedEvidence:scope.unlistedEvidence)
+            deferredWindowVerificationCount: deferred.count, globalPIDs: scope.globalPIDs,
+            unlistedApps: scope.unlistedApps, unlistedEvidence:scope.unlistedEvidence,
+            hoverWindowEvidence:.init(spacesByPID:scope.hoverWindowEvidence.spacesByPID,
+                                      backgroundPIDs:scope.hoverWindowEvidence.backgroundPIDs.subtracting(deferredPIDs)))
     }
 
     /// The fast path already has exact membership. A second immediate full
@@ -505,7 +508,7 @@ final class SpatialDockWindowIndex: @unchecked Sendable {
                 supplementalApps:scope?.apps ?? [:],activeSpaceIDs:scope?.activeIDs ?? [:], authoritativeSpace:scope?.windowIDsByDisplay != nil,
                 desktopOrder: Dictionary(uniqueKeysWithValues: (scope?.desktops ?? []).map { ($0.display, $0.ordinaryIDs) }),
                 fullscreenGroups:scope?.fullscreenGroups ?? [],
-                fullscreenDisplays: Set((scope?.desktops ?? []).filter { $0.currentType == 4 }.map(\.display)), globalPIDs: scope?.globalPIDs ?? [], unlistedApps: scope?.unlistedApps ?? [:], unlistedEvidence:scope?.unlistedEvidence) : nil
+                fullscreenDisplays: Set((scope?.desktops ?? []).filter { $0.currentType == 4 }.map(\.display)), globalPIDs: scope?.globalPIDs ?? [], unlistedApps: scope?.unlistedApps ?? [:], unlistedEvidence:scope?.unlistedEvidence, hoverWindowEvidence:scope?.hoverWindowEvidence ?? .init()) : nil
             deliver(result)
         }
     }

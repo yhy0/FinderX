@@ -2,8 +2,8 @@ import Darwin
 import Foundation
 import CryptoKit
 
-/// The duplicate search is deliberately opt-in. Space Analysis's metadata-only
-/// scan remains unchanged; this worker is the only code that reads file content.
+/// Space Analysis explicitly starts this content-verification phase after its
+/// metadata scan. This is the only worker that reads file contents.
 struct DuplicateSpaceFile: Equatable {
     let url: URL
     let identity: FileIdentity
@@ -31,6 +31,47 @@ struct DuplicateSpaceReport {
     let inaccessible: Int
     let protected: Int
     let bytesRead: Int64
+    /// A drilled view only shows groups with at least two retained copies
+    /// inside that view. Keep the original verified scan scope for the
+    /// scanner's revalidation; never invent equivalence outside it.
+    func restricting(to directory: URL) -> DuplicateSpaceReport {
+        let root = DuplicateSpacePolicy.canonicalSystemAlias(directory.standardized.path)
+        // Root views may have been narrowed to the user's home. An unrelated
+        // drilled directory must not look like a verified zero-result scan.
+        guard let scope, DuplicateSpacePolicy.contains(root, in: scope.path)
+                || DuplicateSpacePolicy.contains(scope.path, in: root) else {
+            return .init(scope: nil, state: .unavailable, groups: [], visited: 0, candidates: 0,
+                         inaccessible: 0, protected: 0, bytesRead: 0)
+        }
+        let projected = groups.compactMap { group -> DuplicateSpaceGroup? in
+            let copies = group.files.filter { DuplicateSpacePolicy.contains($0.url.path, in: root) }
+            return copies.count > 1 ? DuplicateSpaceGroup(files: copies) : nil
+        }
+        return replacingGroups(projected)
+    }
+
+    func removing(_ paths: Set<String>) -> DuplicateSpaceReport {
+        replacingGroups(groups.compactMap { group in
+            let copies = group.files.filter { file in
+                // Check path ancestors against the removal set instead of
+                // comparing every candidate with every removed file.
+                var path = file.url.path
+                while true {
+                    if paths.contains(path) { return false }
+                    if path == "/" { return true }
+                    path = (path as NSString).deletingLastPathComponent
+                    if path.isEmpty { path = "/" }
+                }
+            }
+            return copies.count > 1 ? DuplicateSpaceGroup(files: copies) : nil
+        })
+    }
+
+    private func replacingGroups(_ groups: [DuplicateSpaceGroup]) -> DuplicateSpaceReport {
+        .init(scope: scope, state: state, groups: groups, visited: visited, candidates: candidates,
+              inaccessible: inaccessible, protected: protected, bytesRead: bytesRead)
+    }
+
     var logicalDuplicateBytes: Int64 {
         groups.reduce(0) { DuplicateSpaceScanner.saturatingAdd($0, $1.logicalDuplicateBytes) }
     }
@@ -83,7 +124,11 @@ struct DuplicateSpacePolicy {
         if lexical.path == "/" || lexical.path == "/System/Volumes/Data" {
             root = home
         } else {
-            root = lexical
+            // Foundation's standardizedFileURL can normalize the system
+            // /private/var and /private/tmp aliases back to /var and /tmp.
+            // Normalize only these known OS aliases, never arbitrary symlink
+            // ancestors; checkedDirectory still opens every component safely.
+            root = URL(fileURLWithPath: Self.canonicalSystemAlias(lexical.path), isDirectory: true)
         }
         guard allowed(root.path), let fd = checkedDirectory(root.path) else { return nil }
         defer { close(fd) }
@@ -91,6 +136,13 @@ struct DuplicateSpacePolicy {
         guard fstatfs(fd, &fs) == 0, (fs.f_flags & UInt32(MNT_LOCAL)) != 0,
               (fs.f_flags & UInt32(MNT_RDONLY)) == 0 else { return nil }
         return root
+    }
+
+    static func canonicalSystemAlias(_ path: String) -> String {
+        if path == "/var" || path.hasPrefix("/var/") || path == "/tmp" || path.hasPrefix("/tmp/") {
+            return "/private" + path
+        }
+        return path
     }
 
     func allowed(_ path: String) -> Bool {
