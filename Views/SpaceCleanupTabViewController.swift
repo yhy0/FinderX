@@ -85,7 +85,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
 
     // Primary section bar + Space Analysis sub-category bar + filter
     private let primaryModeBar = SpaceCategoryPillBar(titles: SpaceCleanupTabViewController.primarySectionTitles, controlSize: .large)
-    private let categoryBar = SpaceCategoryPillBar(titles: SpaceCleanupTabViewController.spaceSubCategoryTitles)
+    private let categoryBar: SpaceCategoryPillBar
     private let childrenKindFilterBar = SpaceCategoryPillBar(titles: SpaceCleanupTabViewController.childrenKindFilterTitles)
     private let subModeRow = NSStackView()
     private let filterField = FinderSearchField(style: .compact)
@@ -360,7 +360,10 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
     }
 
     init(initialURL: URL, duplicatePolicy: DuplicateSpacePolicy = .init(),
-         duplicateTrashProvider: ((URL) throws -> URL?)? = nil) {
+         duplicateTrashProvider: ((URL) throws -> URL?)? = nil,
+         categoryMaterialOverride: AppBackgroundMaterial? = nil) {
+        self.categoryBar = SpaceCategoryPillBar(titles: Self.spaceSubCategoryTitles,
+                                                forcedFallbackMaterial: categoryMaterialOverride)
         self.duplicateTrashProvider = duplicateTrashProvider
         self.spaceAnalysis = PaneSpaceAnalysis(includesDuplicates: true, duplicatePolicy: duplicatePolicy)
         self.currentDirectory = initialURL.standardizedFileURL

@@ -261,13 +261,36 @@ final class DuplicateSpaceScannerTests: XCTestCase {
     }
 
     @MainActor
+    private func categoryBar(in controller: SpaceCleanupTabViewController) throws -> SpaceCategoryPillBar {
+        let titles = DirectorySpaceReport.Category.allCases.map(\.title)
+        return try XCTUnwrap(descendants(controller.view).compactMap { $0 as? SpaceCategoryPillBar }.first { bar in
+            let views = descendants(bar)
+            if let native = views.compactMap({ $0 as? NSSegmentedControl }).first {
+                return native.segmentCount == titles.count &&
+                    (0..<native.segmentCount).map { native.label(forSegment: $0) ?? "" } == titles
+            }
+            let buttons = views.compactMap { $0 as? NSButton }.sorted { $0.tag < $1.tag }
+            return buttons.map(\.title) == titles
+        }, "Find the production category bar, independently of its appearance renderer")
+    }
+
+    @MainActor
     private func selectCategory(_ category: DirectorySpaceReport.Category, in controller: SpaceCleanupTabViewController) throws {
-        let control = try XCTUnwrap(descendants(controller.view).compactMap { $0 as? NSSegmentedControl }.first {
-            $0.segmentCount == DirectorySpaceReport.Category.allCases.count && $0.label(forSegment: 0) == DirectorySpaceReport.Category.children.title
-        })
+        let bar = try categoryBar(in: controller)
+        XCTAssertFalse(bar.isHiddenOrHasHiddenAncestor)
         let index = try XCTUnwrap(DirectorySpaceReport.Category.allCases.firstIndex(of: category))
-        control.selectedSegment = index
-        XCTAssertTrue(control.sendAction(control.action, to: control.target))
+        let views = descendants(bar)
+        if let native = views.compactMap({ $0 as? NSSegmentedControl }).first {
+            native.selectedSegment = index
+            XCTAssertTrue(native.sendAction(native.action, to: native.target))
+        } else {
+            let button = try XCTUnwrap(views.compactMap { $0 as? NSButton }.first {
+                $0.tag == index && $0.title == category.title && !$0.isHiddenOrHasHiddenAncestor
+            })
+            XCTAssertTrue(button.isEnabled)
+            button.performClick(nil)
+        }
+        XCTAssertEqual(bar.selectedIndex, index)
         controller.view.layoutSubtreeIfNeeded()
     }
 
@@ -288,11 +311,18 @@ final class DuplicateSpaceScannerTests: XCTestCase {
 
     @MainActor
     func testSpaceAnalysisIntegratedDuplicateCategoryStartsOnlyWithAnalysis() throws {
+        for material: AppBackgroundMaterial? in [nil, .frostedGlass, .solid] {
+            try verifySpaceAnalysisIntegratedDuplicateCategoryStartsOnlyWithAnalysis(categoryMaterial: material)
+        }
+    }
+
+    @MainActor
+    private func verifySpaceAnalysisIntegratedDuplicateCategoryStartsOnlyWithAnalysis(categoryMaterial: AppBackgroundMaterial?) throws {
         _ = NSApplication.shared
         try fixture { root, policy in
             let item = try file("a.bin", in: root)
             _ = try file("b.bin", in: root)
-            let controller = SpaceCleanupTabViewController(initialURL: root, duplicatePolicy: policy)
+            let controller = SpaceCleanupTabViewController(initialURL: root, duplicatePolicy: policy, categoryMaterialOverride: categoryMaterial)
             let owner = NSWindow(contentViewController: controller)
             owner.isReleasedWhenClosed = false
             defer { controller.stopAllScans(); owner.orderOut(nil); owner.close() }
@@ -313,9 +343,7 @@ final class DuplicateSpaceScannerTests: XCTestCase {
             XCTAssertEqual(controller.spaceAnalysis.duplicateReport?.groups.count, 1)
             try selectCategory(.duplicates, in: controller)
             XCTAssertNil(owner.attachedSheet, "The category lives in the existing table, not a review window")
-            let segment = try XCTUnwrap(descendants(controller.view).compactMap { $0 as? NSSegmentedControl }.first {
-                $0.segmentCount == DirectorySpaceReport.Category.allCases.count && $0.label(forSegment: 0) == DirectorySpaceReport.Category.children.title
-            })
+            let segment = try categoryBar(in: controller)
             for width: CGFloat in [640, 720, 760, 840, 1100] {
                 owner.setContentSize(NSSize(width: width, height: 700))
                 owner.contentView?.layoutSubtreeIfNeeded()
@@ -334,6 +362,13 @@ final class DuplicateSpaceScannerTests: XCTestCase {
 
     @MainActor
     func testIntegratedDuplicateCategoryScansRealFixtureAndDisallowsLastCopySelection() throws {
+        for material: AppBackgroundMaterial? in [nil, .frostedGlass, .solid] {
+            try verifyIntegratedDuplicateCategoryScansRealFixtureAndDisallowsLastCopySelection(categoryMaterial: material)
+        }
+    }
+
+    @MainActor
+    private func verifyIntegratedDuplicateCategoryScansRealFixtureAndDisallowsLastCopySelection(categoryMaterial: AppBackgroundMaterial?) throws {
         _ = NSApplication.shared
         try fixture { root, policy in
             let item = try file("Photos/" + String(repeating: "long-archive-", count: 12) + ".bin", in: root)
@@ -341,7 +376,7 @@ final class DuplicateSpaceScannerTests: XCTestCase {
             _ = try file("Archive/c.bin", in: root)
             _ = try file("video-one.mov", in: root.appendingPathComponent("Movies"), data: Data(repeating: 0x51, count: 128 * 1024))
             _ = try file("video-duplicate.mov", in: root, data: Data(repeating: 0x51, count: 128 * 1024))
-            let controller = SpaceCleanupTabViewController(initialURL: root, duplicatePolicy: policy)
+            let controller = SpaceCleanupTabViewController(initialURL: root, duplicatePolicy: policy, categoryMaterialOverride: categoryMaterial)
             let window = NSWindow(contentViewController: controller)
             window.isReleasedWhenClosed = false
             window.setContentSize(NSSize(width: 1100, height: 700))
@@ -444,6 +479,13 @@ final class DuplicateSpaceScannerTests: XCTestCase {
 
     @MainActor
     func testIntegratedDuplicateTrashConfirmationRemainderAndRestore() throws {
+        for material: AppBackgroundMaterial? in [nil, .frostedGlass, .solid] {
+            try verifyIntegratedDuplicateTrashConfirmationRemainderAndRestore(categoryMaterial: material)
+        }
+    }
+
+    @MainActor
+    private func verifyIntegratedDuplicateTrashConfirmationRemainderAndRestore(categoryMaterial: AppBackgroundMaterial?) throws {
         _ = NSApplication.shared
         try fixture { root, policy in
             let a = try file("a.bin", in: root)
@@ -456,7 +498,7 @@ final class DuplicateSpaceScannerTests: XCTestCase {
                 let destination = fakeTrash.appendingPathComponent(staged.lastPathComponent)
                 try FileManager.default.moveItem(at: staged, to: destination)
                 return destination
-            })
+            }, categoryMaterialOverride: categoryMaterial)
             let window = NSWindow(contentViewController: controller)
             window.isReleasedWhenClosed = false
             window.setContentSize(NSSize(width: 1100, height: 700))
