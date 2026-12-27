@@ -65,7 +65,9 @@ def render_notes(tag, repo, previous, raw_log):
         subject = parts[1].strip() if len(parts) > 1 else ""
         body = parts[2].strip() if len(parts) > 2 else ""
         lines.append(f"- {subject} (`{short_sha}`)")
-        for body_line in body.splitlines():
+        # Preserve bullet formatting even when a CLI caller supplied literal
+        # backslash-n separators; do not decode other escapes in commit text.
+        for body_line in body.replace(r"\n- ", "\n- ").splitlines():
             if body_line.strip().startswith("- "):
                 lines.append(f"  {body_line.strip()}")
     if not entries:

@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / ".github/scripts"))
-from release_notes import expected_assets, generate, previous_binary_release
+from release_notes import expected_assets, generate, previous_binary_release, render_notes
 
 
 def published(tag, *, draft=False, prerelease=False, missing=None):
@@ -34,6 +34,12 @@ class ReleaseNotesTests(unittest.TestCase):
         self.assertIsNone(previous_binary_release("v0.1.0", []))
         with self.assertRaises(ValueError):
             previous_binary_release("next", [])
+
+    def test_literal_cli_newline_keeps_release_bullets_separate(self):
+        raw = "abc123\x1fPolish UI\x1f" + r"- Keep vinyl\n- Improve sidebar" + "\x1e"
+        notes = render_notes("v0.7.0", "owner/repo", "v0.6.9", raw)
+        self.assertIn("  - Keep vinyl\n  - Improve sidebar\n", notes)
+        self.assertNotIn(r"\n- ", notes)
 
     def test_same_notes_and_verified_range_used_in_manifest(self):
         with tempfile.TemporaryDirectory() as work:
