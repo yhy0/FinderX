@@ -226,6 +226,21 @@ enum PresenceLockStatus: String, Equatable {
     }
 }
 
+/// Monotonic timestamps retained only across a confirmed-near peer's radio
+/// gap. The last receipt and its original soft deadline remain fixed when a
+/// real extreme-weak advertisement returns; a non-extreme receipt invalidates
+/// the anchor even when several packets are coalesced in one callback batch.
+struct PresenceRadioGapAnchor: Equatable {
+    let lastNearPacketTime: TimeInterval
+    let softLossOnset: TimeInterval
+    let nearRSSI: Double
+}
+
+struct PresenceRadioGapEvidence: Equatable {
+    let anchor: PresenceRadioGapAnchor
+    var weakReturnTime: TimeInterval? = nil
+}
+
 /// Live telemetry for a single trusted device.
 struct PresenceTrustedDeviceTelemetry: Equatable {
     let device: PresenceTrustedDevice
@@ -247,6 +262,7 @@ struct PresenceTrustedDeviceTelemetry: Equatable {
     var windowMinRSSI: Double? = nil
     var windowMaxRSSI: Double? = nil
     var trendDBPerSecond: Double? = nil
+    var radioGapEvidence: PresenceRadioGapEvidence? = nil
 }
 
 /// One meaningful user choice for a confirmed departure. Ambiguous evidence

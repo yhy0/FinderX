@@ -376,7 +376,7 @@ final class FilePreviewController: NSObject, @preconcurrency QLPreviewPanelDataS
     }
 }
 
-private final class CodePreviewPanel: NSPanel {
+final class CodePreviewPanel: NSPanel {
     private let summary = NSTextField(labelWithString: "")
     private let tabs = NSSegmentedControl(labels: [L("网页", "Page"), L("源码", "Source")],
                                           trackingMode: .selectOne, target: nil, action: nil)
@@ -566,7 +566,7 @@ private final class CodePreviewPanel: NSPanel {
 
     func showSourceReloadRequired() {
         sourceReloadRequired = true
-        sourceSummaryText = L("源码已变化或读取失败", "Source changed or could not be read")
+        sourceSummaryText = L("源码已变化或读取失败", "Source changed or unreadable")
         sourceIsTruncated = false
         textView.string = L("已停止读取以避免拼接不同版本。请重新读取源码。", "Reading stopped to avoid mixing file versions. Reload the source to continue.")
         setLoadMoreBusy(false)

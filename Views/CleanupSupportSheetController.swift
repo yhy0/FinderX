@@ -144,7 +144,7 @@ final class CleanupSupportSheetController {
 
         let noteLine = NSTextField(labelWithString: L("开源免费 · 赞赏完全自愿，不影响任何功能", "Free & open-source · Support is completely voluntary"))
         noteLine.font = .systemFont(ofSize: 11)
-        noteLine.textColor = .tertiaryLabelColor
+        noteLine.textColor = LiquidGlassTokens.readableSecondaryText
         noteLine.alignment = .center
 
         heroStack.orientation = .vertical
@@ -189,7 +189,7 @@ final class CleanupSupportSheetController {
 
         let qrHint = NSTextField(labelWithString: "Free & Open Source · No Ads · No Subscriptions")
         qrHint.font = .systemFont(ofSize: 11)
-        qrHint.textColor = .tertiaryLabelColor
+        qrHint.textColor = LiquidGlassTokens.readableSecondaryText
         qrHint.alignment = .center
 
         qrRevealStack.orientation = .vertical
@@ -207,7 +207,7 @@ final class CleanupSupportSheetController {
         dontAskButton.bezelStyle = .inline
         dontAskButton.isBordered = false
         dontAskButton.font = .systemFont(ofSize: 11.5)
-        dontAskButton.contentTintColor = .tertiaryLabelColor
+        dontAskButton.contentTintColor = LiquidGlassTokens.readableSecondaryText
         dontAskButton.target = self
         dontAskButton.action = #selector(dontAskClicked)
 
@@ -298,6 +298,14 @@ final class CleanupSupportSheetController {
         }
         // Mark permanently opted-out so supporters aren't prompted again.
         CleanupSupportPromptPolicy.recordPermanentOptOut()
+        revealSupportOptions(animate: !FinderMotion.shouldReduceMotion)
+    }
+
+    #if DEBUG
+    func layoutAuditReveal() { revealSupportOptions(animate: false) }
+    #endif
+
+    private func revealSupportOptions(animate: Bool) {
         showingQR = true
         heroStack.isHidden = true
         qrRevealStack.isHidden = false
@@ -311,6 +319,6 @@ final class CleanupSupportSheetController {
         let delta = targetHeight - frame.height
         frame.origin.y -= delta
         frame.size.height = targetHeight
-        sheetPanel.setFrame(frame, display: true, animate: !FinderMotion.shouldReduceMotion)
+        sheetPanel.setFrame(frame, display: sheetPanel.isVisible, animate: animate)
     }
 }

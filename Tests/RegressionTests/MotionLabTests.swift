@@ -133,11 +133,19 @@ final class MotionLabTests: XCTestCase {
         panel.orderFrontRegardless()
         pane.view.layoutSubtreeIfNeeded()
         let list = try XCTUnwrap(pane.view.subviews.compactMap { ($0 as? NSScrollView)?.documentView as? NSOutlineView }.first)
-        let deadline = Date().addingTimeInterval(4)
-        while list.numberOfRows < 320 && Date() < deadline {
+        // This test measures row recycling and selection correctness, not
+        // directory-load latency. The preceding native window matrix can
+        // temporarily occupy the main run loop and metadata workers. Wait
+        // for the full real snapshot with a bounded deadline; report the
+        // observed load time separately (performance has its own gates).
+        let loadStart = ProcessInfo.processInfo.systemUptime
+        let deadline = loadStart + 12
+        while list.numberOfRows < 320 && ProcessInfo.processInfo.systemUptime < deadline {
             RunLoop.main.run(until: Date().addingTimeInterval(0.02))
         }
-        guard list.numberOfRows == 320 else { return XCTFail("Directory fixture did not load") }
+        let elapsed = ProcessInfo.processInfo.systemUptime - loadStart
+        print("MOTION_ROW_RECYCLE_FIXTURE_LOAD elapsed=\(elapsed)s rows=\(list.numberOfRows)")
+        guard list.numberOfRows == 320 else { return XCTFail("Directory fixture did not load: \(list.numberOfRows)/320 rows in \(elapsed)s; observed=\(DirectoryContents.shared.isObserved(root))") }
         var identities = Set<ObjectIdentifier>()
         for index in 0..<36 {
             let target = (index * 53) % 310

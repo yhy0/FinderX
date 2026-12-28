@@ -23,7 +23,7 @@ final class OrphanLeftoversView: NSView, NSTableViewDataSource, NSTableViewDeleg
     private let trashBtn = SpacePillButton(title: L("移到废纸篓", "Move to Trash"), symbol: "trash", tone: .destructive)
 
     private let tableCard = SpaceRoundedCardView(cornerRadius: LiquidGlassTokens.Radius.card, showsBorder: true)
-    private let scrollView = GlassScrollView()
+    private let scrollView = ColumnFittingScrollView()
     private let tableView = ContextMenuTableView()
     private let pathFooterBar = SpacePathFooterBar()
     private let statusOverlay = NSTextField(labelWithString: "")
@@ -58,7 +58,7 @@ final class OrphanLeftoversView: NSView, NSTableViewDataSource, NSTableViewDeleg
     }
 
     private func adjustTableColumnWidths() {
-        MaintenanceTableColumnFit.apply(to: tableView, viewport: scrollView.contentSize.width,
+        MaintenanceTableColumnFit.apply(to: tableView, viewport: scrollView.contentView.bounds.width,
             primaryID: "orphanName", primaryMinimum: 80,
             fixed: [.init(id:"orphanAge",preferred:145,minimum:66),
                     .init(id:"orphanGroup",preferred:145,minimum:64),
@@ -145,6 +145,13 @@ final class OrphanLeftoversView: NSView, NSTableViewDataSource, NSTableViewDeleg
         tableView.rowHeight = max(28, AppSettings.shared.listRowHeight + 2)
     }
 
+    #if DEBUG
+    func installTableLayoutFixture(_ items: [OrphanLeftoverItem]) {
+        allItems = items; hasLoadedOnce = true
+        applyFilter()
+    }
+    #endif
+
     private func applyFilter() {
         let ignored = Set(AppSettings.shared.ignoredOrphanPaths)
         var list = allItems.filter { !ignored.contains($0.id) }
@@ -216,13 +223,26 @@ final class OrphanLeftoversView: NSView, NSTableViewDataSource, NSTableViewDeleg
                 "0 checked · 0 B (\(visibleItems.count) total: \(safeCount) safe · \(reviewCount) review · 60d inactive · Right-click to ignore)"
             )
         }
+        summaryLabel.toolTip = summaryLabel.stringValue
+        if isScanning {
+            let progress = scanTotalCount > 0 ? " \(scanDoneCount)/\(scanTotalCount)" : ""
+            summaryLabel.stringValue = L("扫描\(progress) · \(visibleItems.count) 项 · 勾选 \(checkedItems.count)", "Scan\(progress) · \(visibleItems.count) found · \(checkedItems.count) checked")
+        } else if !checkedItems.isEmpty {
+            summaryLabel.stringValue = L("勾选 \(checkedItems.count) · 预计 \(FileItem.formattedSize(checkedBytes))", "\(checkedItems.count) checked · ~\(FileItem.formattedSize(checkedBytes))")
+        } else {
+            let safe = visibleItems.filter { $0.isSafeAutoSelect }.count
+            let review = visibleItems.count - safe
+            summaryLabel.stringValue = L("共 \(visibleItems.count) · 安全 \(safe) · 核对 \(review)", "\(visibleItems.count) total · \(safe) safe · \(review) review")
+        }
+        summaryLabel.toolTip = summaryLabel.stringValue + "\n" + (summaryLabel.toolTip ?? "")
+        summaryLabel.setAccessibilityLabel(summaryLabel.toolTip)
     }
 
     private func setupUI() {
         summaryLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .medium)
-        summaryLabel.textColor = .secondaryLabelColor
-        summaryLabel.lineBreakMode = .byTruncatingTail
-        summaryLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        summaryLabel.textColor = LiquidGlassTokens.readableSecondaryText
+        SettingsUI.configureWrappingLabel(summaryLabel)
+        summaryLabel.maximumNumberOfLines = 2
 
         groupFilterBtn.target = self
         groupFilterBtn.action = #selector(showGroupFilterMenu(_:))
@@ -304,6 +324,7 @@ final class OrphanLeftoversView: NSView, NSTableViewDataSource, NSTableViewDeleg
         }
 
         scrollView.documentView = tableView
+        scrollView.onViewportWidthChange = { [weak self] in self?.adjustTableColumnWidths() }
         scrollView.drawsBackground = false
         scrollView.hasVerticalScroller = true
         scrollView.hasHorizontalScroller = false
@@ -571,6 +592,7 @@ final class OrphanLeftoversView: NSView, NSTableViewDataSource, NSTableViewDeleg
             }()
             if let cb = cell.subviews.first as? NSButton {
                 cb.state = checkedIDs.contains(item.id) ? .on : .off
+                cb.setAccessibilityLabel(L("选择", "Select") + " " + item.name)
             }
             return cell
 
@@ -603,7 +625,7 @@ final class OrphanLeftoversView: NSView, NSTableViewDataSource, NSTableViewDeleg
                 self?.scheduleVisibleIconReload()
             }
             cell.textField?.stringValue = item.name
-            cell.toolTip = nil
+            cell.toolTip = item.name + "\n" + item.url.path
             return cell
 
         case "orphanGroup":
@@ -625,6 +647,7 @@ final class OrphanLeftoversView: NSView, NSTableViewDataSource, NSTableViewDeleg
             } else {
                 tf.stringValue = "—"
             }
+            tf.toolTip = tf.stringValue
             return tf
 
         case "orphanSize":
@@ -634,6 +657,7 @@ final class OrphanLeftoversView: NSView, NSTableViewDataSource, NSTableViewDeleg
             tf.alignment = .right
             tf.textColor = .labelColor
             tf.stringValue = FileItem.formattedSize(item.bytes)
+            tf.toolTip = tf.stringValue
             return tf
 
         default:

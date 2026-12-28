@@ -11,7 +11,7 @@ final class AppUninstallerView: NSView, NSTableViewDataSource, NSTableViewDelega
 
     private let splitView = NSSplitView()
     private let leftCard = SpaceRoundedCardView(cornerRadius: LiquidGlassTokens.Radius.card, showsBorder: true)
-    private let leftScroll = GlassScrollView()
+    private let leftScroll = ColumnFittingScrollView()
     private let appsTable = NSTableView()
 
     private let rightCard = SpaceRoundedCardView(cornerRadius: LiquidGlassTokens.Radius.card, showsBorder: true)
@@ -23,7 +23,7 @@ final class AppUninstallerView: NSView, NSTableViewDataSource, NSTableViewDelega
     private let revealAppBtn = SpacePillButton(title: L("新标签页定位", "Reveal"), symbol: "plus.rectangle.on.folder", tone: .subtle)
     private let uninstallBtn = SpacePillButton(title: L("彻底卸载", "Uninstall"), symbol: "trash", tone: .destructive)
     private let rightSeparator = SoftSeparatorView(axis: .horizontal)
-    private let rightScroll = GlassScrollView()
+    private let rightScroll = ColumnFittingScrollView()
     private let assocTable = NSTableView()
     private let pathFooterBar = SpacePathFooterBar()
     private let rightEmptyLabel = NSTextField(wrappingLabelWithString: "")
@@ -254,6 +254,17 @@ final class AppUninstallerView: NSView, NSTableViewDataSource, NSTableViewDelega
         }
     }
 
+    #if DEBUG
+    /// Layout fixture: render a disposable report through the real list and
+    /// detail selection path; never enumerate installed apps or trash files.
+    func installTableLayoutFixture(_ apps: [InstalledAppInfo]) {
+        allApps = apps
+        hasLoadedOnce = true
+        updateAppsColumnHeader(done: apps.count, total: apps.count, scanning: false)
+        applyFilter(preservingSelection: false)
+    }
+    #endif
+
     private func selectAppRow(_ row: Int) {
         rememberChecks()
         guard visibleApps.indices.contains(row) else {
@@ -374,6 +385,7 @@ final class AppUninstallerView: NSView, NSTableViewDataSource, NSTableViewDelega
         appSizeCol.title = L("总占用 ↓", "Total Size ↓")
         appSizeCol.minWidth = 85
         appSizeCol.width = 105
+        appSizeCol.headerCell.alignment = .right
         appSizeCol.resizingMask = .userResizingMask
 
         appsTable.addTableColumn(appNameCol)
@@ -388,6 +400,7 @@ final class AppUninstallerView: NSView, NSTableViewDataSource, NSTableViewDelega
         appsTable.delegate = self
 
         leftScroll.documentView = appsTable
+        leftScroll.onViewportWidthChange = { [weak self] in self?.adjustMaintenanceColumns() }
         leftScroll.drawsBackground = false
         leftScroll.hasVerticalScroller = true
         leftScroll.autohidesScrollers = true
@@ -484,6 +497,7 @@ final class AppUninstallerView: NSView, NSTableViewDataSource, NSTableViewDelega
         sizeCol.title = L("大小", "Size")
         sizeCol.minWidth = 80
         sizeCol.width = 96
+        sizeCol.headerCell.alignment = .right
         sizeCol.resizingMask = .userResizingMask
 
         assocTable.addTableColumn(checkCol)
@@ -502,6 +516,7 @@ final class AppUninstallerView: NSView, NSTableViewDataSource, NSTableViewDelega
         assocTable.doubleAction = #selector(assocDoubleClicked)
 
         rightScroll.documentView = assocTable
+        rightScroll.onViewportWidthChange = { [weak self] in self?.adjustMaintenanceColumns() }
         rightScroll.drawsBackground = false
         rightScroll.hasVerticalScroller = true
         rightScroll.autohidesScrollers = true
@@ -575,11 +590,11 @@ final class AppUninstallerView: NSView, NSTableViewDataSource, NSTableViewDelega
     }
 
     private func adjustMaintenanceColumns() {
-        MaintenanceTableColumnFit.apply(to: appsTable, viewport: leftScroll.contentSize.width,
+        MaintenanceTableColumnFit.apply(to: appsTable, viewport: leftScroll.contentView.bounds.width,
             primaryID: "appName", primaryMinimum: 70,
             fixed: [.init(id:"appSize",preferred:105,minimum:85)])
-        MaintenanceTableColumnFit.apply(to: assocTable, viewport: rightScroll.contentSize.width,
-            primaryID: "assocPath", primaryMinimum: 70,
+        MaintenanceTableColumnFit.apply(to: assocTable, viewport: rightScroll.contentView.bounds.width,
+            primaryID: "assocPath", primaryMinimum: 64,
             fixed: [.init(id:"assocCat",preferred:130,minimum:54),
                     .init(id:"assocCheck",preferred:28,minimum:28),
                     .init(id:"assocSize",preferred:96,minimum:80)])
@@ -770,7 +785,7 @@ final class AppUninstallerView: NSView, NSTableViewDataSource, NSTableViewDelega
                 }
                 let extra = max(0, app.associatedItems.count - 1)
                 cell.textField?.stringValue = extra > 0 ? "\(app.name)  (\(extra))" : app.name
-                cell.toolTip = nil
+                cell.toolTip = "\(cell.textField?.stringValue ?? app.name)\n\(app.url.path)"
                 return cell
             } else {
                 let tf = (tableView.makeView(withIdentifier: id, owner: self) as? NSTextField) ?? NSTextField(labelWithString: "")
@@ -779,6 +794,7 @@ final class AppUninstallerView: NSView, NSTableViewDataSource, NSTableViewDelega
                 tf.alignment = .right
                 tf.textColor = .secondaryLabelColor
                 tf.stringValue = FileItem.formattedSize(app.totalBytes)
+                tf.toolTip = tf.stringValue
                 return tf
             }
         }
@@ -802,6 +818,7 @@ final class AppUninstallerView: NSView, NSTableViewDataSource, NSTableViewDelega
             }()
             if let cb = cell.subviews.first as? NSButton {
                 cb.state = checkedItemIDs.contains(item.id) ? .on : .off
+                cb.setAccessibilityLabel(L("选择", "Select") + " " + item.url.lastPathComponent)
             }
             return cell
 
@@ -834,7 +851,7 @@ final class AppUninstallerView: NSView, NSTableViewDataSource, NSTableViewDelega
                 self?.scheduleAssocIconReload()
             }
             cell.textField?.stringValue = item.url.lastPathComponent
-            cell.toolTip = nil
+            cell.toolTip = item.url.path
             return cell
 
         case "assocCat":
@@ -848,7 +865,7 @@ final class AppUninstallerView: NSView, NSTableViewDataSource, NSTableViewDelega
             case .launchAgents: color = .systemPurple
             default: color = .systemTeal
             }
-            badge.configure(text: item.category.title, color: color, tooltip: nil)
+            badge.configure(text: item.category.title, color: color, tooltip: item.category.title)
             return badge
 
         case "assocSize":
@@ -858,6 +875,7 @@ final class AppUninstallerView: NSView, NSTableViewDataSource, NSTableViewDelega
             tf.alignment = .right
             tf.textColor = .labelColor
             tf.stringValue = FileItem.formattedSize(item.bytes)
+            tf.toolTip = tf.stringValue
             return tf
 
         default:

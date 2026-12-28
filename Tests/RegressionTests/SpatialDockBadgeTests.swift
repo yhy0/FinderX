@@ -44,7 +44,7 @@ final class SpatialDockBadgeTests: XCTestCase {
         XCTAssertNil(projected.first { $0.id == folder.id }?.notificationBadge)
         XCTAssertNil(projected.first { $0.id == .trash }?.notificationBadge)
         XCTAssertEqual(SpatialDockBadgePolicy.project(projected,applications:[a,copy,b],snapshot:.empty),items)
-        let fullscreen = SpatialDockRailPolicy.composeFullscreenReveal(pins:[pin],applications:[a,copy,b])
+        let fullscreen = SpatialDockRailPolicy.composeUnifiedApplications(pins:[pin],applications:[a,copy,b])
         let native = SpatialDockBadgePolicy.project(fullscreen,applications:[a,copy,b],snapshot:snapshot)
         XCTAssertEqual(native.map(\.id),fullscreen.map(\.id))
         XCTAssertNil(native.first{$0.id == .process(copy.pid)}?.notificationBadge)
@@ -210,17 +210,34 @@ final class SpatialDockBadgeTests: XCTestCase {
     @MainActor
     func testArtworkContrastSizeAndActualNativeBadgeLayerReuse() throws {
         _ = NSApplication.shared
-        let rgb=try XCTUnwrap(SpatialDockBadgeArtwork.red.components)
-        func linear(_ value:CGFloat)->CGFloat {value <= 0.04045 ? value/12.92 : pow((value+0.055)/1.055,2.4)}
-        let lum=0.2126*linear(rgb[0])+0.7152*linear(rgb[1])+0.0722*linear(rgb[2])
-        XCTAssertGreaterThanOrEqual(1.05/(lum+0.05),4.5)
+        func contrast(_ color: CGColor) throws -> CGFloat {
+            let rgb=try XCTUnwrap(color.components)
+            func linear(_ value:CGFloat)->CGFloat {value <= 0.04045 ? value/12.92 : pow((value+0.055)/1.055,2.4)}
+            let lum=0.2126*linear(rgb[0])+0.7152*linear(rgb[1])+0.0722*linear(rgb[2])
+            return 1.05/(lum+0.05)
+        }
+        // Native warm red measures roughly 3.5–3.8:1 against white.
+        // Increased Contrast restores >4.5 rather than recoloring all users.
+        for color in [SpatialDockBadgeArtwork.topRed,SpatialDockBadgeArtwork.bottomRed] {
+            XCTAssertGreaterThanOrEqual(try contrast(color),3.5)
+        }
+        for color in [SpatialDockBadgeArtwork.accessibleTopRed,SpatialDockBadgeArtwork.accessibleBottomRed] {
+            XCTAssertGreaterThanOrEqual(try contrast(color),4.5)
+        }
         for side: CGFloat in [32,40,48] {
-            for value in ["1","99+","NEW","0","12345"] {
+            let single = try XCTUnwrap(SpatialDockBadgeArtwork.render("2",side:side))
+            XCTAssertEqual(single.frame.width,single.frame.height,accuracy:0.01)
+            XCTAssertEqual(single.frame.midX/side,0.81,accuracy:0.02)
+            XCTAssertEqual(single.frame.midY/side,0.19,accuracy:0.01)
+            for value in ["1","99+","NEW","0","12345","测试测试","😀😀😀😀"] {
                 let art = try XCTUnwrap(SpatialDockBadgeArtwork.render(value,side:side))
                 XCTAssertGreaterThanOrEqual(art.frame.height,13)
-                XCTAssertLessThanOrEqual(art.frame.maxX,side+4.01)
-                XCTAssertLessThan(art.frame.midY,side/2) // AppKit view-backed layer is top-down
+                XCTAssertEqual(art.frame.maxX,single.frame.maxX,accuracy:0.01)
+                XCTAssertGreaterThanOrEqual(art.frame.minX,0)
+                XCTAssertLessThanOrEqual(art.frame.maxX,side+0.01)
+                XCTAssertEqual(art.frame.midY,single.frame.midY,accuracy:0.01)
                 XCTAssertGreaterThan(art.image.width,Int(art.frame.width)*2)
+                XCTAssertEqual(art.displayText,SpatialDockBadgePolicy.display(value))
             }
         }
         let bar = SpatialDockBarView(frame:CGRect(x:0,y:0,width:300,height:SpatialDockMagnification.baseHeight))
@@ -239,6 +256,20 @@ final class SpatialDockBadgeTests: XCTestCase {
         XCTAssertTrue(after.accessibilityLabel?.contains("1") == true)
         for _ in 0..<10 {bar.updateNativeBadges(snap,applications:[a])}
         XCTAssertEqual(bar.nativeBadgeTileForTesting(item.id)?.rasterCount,after.rasterCount)
+        // macOS 27 currently aliases explicit high-contrast NSAppearance
+        // names to ordinary Aqua. Exercise the actual raster update with
+        // the authoritative NSWorkspace contrast setting seam instead.
+        let contrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+        bar.setNativeBadgeContrastForTesting(!contrast)
+        let highContrastChange = try XCTUnwrap(bar.nativeBadgeTileForTesting(item.id))
+        XCTAssertEqual(highContrastChange.identity,after.identity)
+        XCTAssertEqual(highContrastChange.frame,after.frame)
+        XCTAssertEqual(highContrastChange.rasterCount,after.rasterCount+1)
+        bar.setNativeBadgeContrastForTesting(!contrast)
+        XCTAssertEqual(bar.nativeBadgeTileForTesting(item.id)?.rasterCount,highContrastChange.rasterCount)
+        bar.setNativeBadgeContrastForTesting(contrast)
+        XCTAssertEqual(bar.nativeBadgeTileForTesting(item.id)?.rasterCount,highContrastChange.rasterCount+1)
+
         bar.updateNativeBadges(.empty,applications:[a])
         let cleared = try XCTUnwrap(bar.nativeBadgeTileForTesting(item.id))
         XCTAssertEqual(cleared.identity,after.identity)
@@ -247,6 +278,101 @@ final class SpatialDockBadgeTests: XCTestCase {
     }
 
     #if DEBUG
+    @MainActor
+    func testIsolatedBadgeTileRenderingAtRestAndZoom() throws {
+        _ = NSApplication.shared
+        let bar = SpatialDockBarView(frame:CGRect(x:0,y:0,width:300,height:SpatialDockMagnification.expandedHeight))
+        defer { bar.releaseResources() }
+        let item = SpatialDockRailItem.dynamic(.init(pid:a.pid,windows:[]),name:"Fixture")
+        let icon = try XCTUnwrap(SpatialDockIconRaster.image(NSWorkspace.shared.icon(forFile:"/System/Applications/Messages.app")))
+        bar.renderRail([item],media:nil,availableWidth:300,icon:{_ in icon})
+        let captureDir = ProcessInfo.processInfo.environment["FINDERX_BADGE_CAPTURE_OFFSCREEN_DIR"]
+        let fixture: NSPanel?
+        if captureDir != nil, CGPreflightScreenCaptureAccess(), let screen = NSScreen.main {
+            // Opaque, non-activating test window; capture only this window ID.
+            // It never moves the physical pointer or modifies the real Dock.
+            let panel = NSPanel(contentRect:CGRect(x:screen.frame.midX-150,y:screen.frame.midY-62,width:300,height:124),
+                                styleMask:[.borderless,.nonactivatingPanel],backing:.buffered,defer:false)
+            panel.isReleasedWhenClosed = false
+            panel.isOpaque = true
+            panel.hasShadow = false
+            panel.ignoresMouseEvents = true
+            panel.level = .floating
+            panel.contentView = bar
+            panel.orderFrontRegardless()
+            fixture = panel
+        } else {
+            fixture = nil
+        }
+        defer { fixture?.orderOut(nil); fixture?.close() }
+        let foregroundBefore = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        for (name, appearance) in [("light",NSAppearance.Name.aqua),("dark",.darkAqua)] {
+            bar.appearance = NSAppearance(named:appearance)
+            fixture?.appearance = NSAppearance(named:appearance)
+            fixture?.backgroundColor = name == "light" ? NSColor(srgbRed:0.82,green:0.86,blue:0.91,alpha:1)
+                                                        : NSColor(srgbRed:0.18,green:0.23,blue:0.30,alpha:1)
+            for badge in ["2","99+","12345"] {
+                let snapshot = SpatialDockNativeTileSnapshot(records:[.init(path:a.path!,bundleID:a.bundleID,badge:badge,isRunning:true)])
+                bar.updateNativeBadges(snapshot,applications:[a])
+                bar.setNativeBadgeFixturePointerForTesting(nil)
+                let resting = try XCTUnwrap(bar.nativeBadgeFixtureModelFrameForTesting(item.id))
+                let before = try XCTUnwrap(bar.nativeBadgeTileForTesting(item.id))
+                for zoom in [false,true] {
+                    bar.setNativeBadgeFixturePointerForTesting(zoom ? resting.midX : nil)
+                    let current = try XCTUnwrap(bar.nativeBadgeTileForTesting(item.id))
+                    XCTAssertEqual(current.identity,before.identity)
+                    XCTAssertEqual(current.frame,before.frame)
+                    XCTAssertEqual(current.rasterCount,before.rasterCount)
+                    let placed = try XCTUnwrap(bar.nativeBadgeFixtureModelFrameForTesting(item.id))
+                    if !FinderMotion.shouldReduceMotion && zoom {
+                        XCTAssertGreaterThan(placed.width,resting.width)
+                    } else {
+                        XCTAssertEqual(placed.width,resting.width,accuracy:0.05)
+                    }
+                    guard let dir = captureDir, let fixture else { continue }
+                    let file = dir+"/badge-\(name)-\(badge)-\(zoom ? "zoom" : "rest").png"
+                    try FileManager.default.createDirectory(atPath:dir,withIntermediateDirectories:true)
+                    RunLoop.main.run(until:Date().addingTimeInterval(0.10))
+                    let capture = Process()
+                    capture.executableURL = URL(fileURLWithPath:"/usr/sbin/screencapture")
+                    capture.arguments = ["-x","-o","-l","\(fixture.windowNumber)",file]
+                    try capture.run(); capture.waitUntilExit()
+                    XCTAssertEqual(capture.terminationStatus,0)
+                    let bitmap = try XCTUnwrap(NSBitmapImageRep(data:Data(contentsOf:URL(fileURLWithPath:file))))
+                    var redPixels = 0
+                    var minRedX = bitmap.pixelsWide, minRedY = bitmap.pixelsHigh, maxRedX = 0, maxRedY = 0
+                    for y in 0..<bitmap.pixelsHigh {
+                        for x in 0..<bitmap.pixelsWide {
+                            guard let color = bitmap.colorAt(x:x,y:y)?.usingColorSpace(.sRGB),
+                                  color.redComponent>0.65,
+                                  color.redComponent-color.greenComponent>0.25,
+                                  color.redComponent-color.blueComponent>0.22 else { continue }
+                            redPixels += 1
+                            minRedX=min(minRedX,x); minRedY=min(minRedY,y)
+                            maxRedX=max(maxRedX,x); maxRedY=max(maxRedY,y)
+                        }
+                    }
+                    XCTAssertGreaterThan(redPixels,20,"The captured real tile must show its notification badge")
+                    let scale = CGFloat(bitmap.pixelsWide)/bar.bounds.width
+                    let badgeFrame = try XCTUnwrap(current.frame)
+                    let badgeScale = placed.width/resting.width
+                    let expectedRight = (placed.minX + badgeFrame.maxX*badgeScale)*scale
+                    let expectedMidY = (bar.bounds.height-placed.maxY+badgeFrame.midY*badgeScale)*scale
+                    XCTAssertEqual(CGFloat(maxRedX),expectedRight,accuracy:5)
+                    XCTAssertEqual(CGFloat(minRedY+maxRedY)/2,expectedMidY,accuracy:5)
+                    XCTAssertEqual(CGFloat(maxRedY-minRedY+1),badgeFrame.height*badgeScale*scale,accuracy:4)
+                    XCTAssertGreaterThan(maxRedX,minRedX)
+                    XCTAssertGreaterThan(maxRedY,minRedY)
+
+                }
+            }
+        }
+        if let fixture { XCTAssertFalse(fixture.isKeyWindow) }
+        if NSWorkspace.shared.frontmostApplication?.processIdentifier != foregroundBefore {
+            XCTAssertNotEqual(NSWorkspace.shared.frontmostApplication?.processIdentifier,ProcessInfo.processInfo.processIdentifier)
+        }
+    }
+
     private func stopDisposableFixture(_ child: Process, commandURL: URL) {
         try? "quit".write(to:commandURL,atomically:true,encoding:.utf8)
         if child.isRunning { Thread.sleep(forTimeInterval:0.30) }

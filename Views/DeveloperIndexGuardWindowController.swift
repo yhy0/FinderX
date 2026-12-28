@@ -25,9 +25,9 @@ final class DeveloperIndexGuardWindowController: NSWindowController, NSWindowDel
     private let removeRootButton = NSButton(title: L("移除监听", "Stop Watching"), target: nil, action: nil)
     private let pinRootButton = NSButton(title: L("固定监听", "Watch Project"), target: nil, action: nil)
     private let stateLabel = NSTextField(wrappingLabelWithString: "")
-    private let copyButton = NSButton(title: L("复制选中路径", "Copy Selected Paths"), target: nil, action: nil)
+    private let copyButton = NSButton(title: L("复制路径", "Copy Paths"), target: nil, action: nil)
     private let selectButton = NSButton(title: L("全选", "Select All"), target: nil, action: nil)
-    private let verifyButton = NSButton(title: L("检查索引结果", "Check Index Results"), target: nil, action: nil)
+    private let verifyButton = NSButton(title: L("检查索引", "Check Index"), target: nil, action: nil)
     private let verificationLabel = NSTextField(wrappingLabelWithString: "")
     private enum Row: Sendable {
         case automatic(DeveloperIndexCandidate), custom(DeveloperIndexCustomDirectory), tool(DeveloperToolInventoryEntry)
@@ -128,8 +128,9 @@ final class DeveloperIndexGuardWindowController: NSWindowController, NSWindowDel
         customControls.orientation = .horizontal; customControls.spacing = 8; customControls.alignment = .centerY
         let refreshToolsButton = NSButton(title: L("刷新工具目录", "Refresh Tool Paths"), target: self, action: #selector(refreshTools))
         refreshToolsButton.bezelStyle = .rounded
-        let vmHint = NSTextField(labelWithString: L("不启动容器，不遍历缓存或虚拟机", "No container wake-up or cache/VM traversal"))
+        let vmHint = NSTextField(wrappingLabelWithString: L("不启动容器，不遍历缓存或虚拟机", "No container wake-up or cache/VM traversal"))
         vmHint.font = .systemFont(ofSize: 12); vmHint.textColor = .secondaryLabelColor
+        SettingsUI.configureWrappingLabel(vmHint)
         toolControls = NSStackView(views: [refreshToolsButton, vmHint])
         toolControls.orientation = .horizontal; toolControls.spacing = 8; toolControls.alignment = .centerY
         for controls in [automaticControls!, customControls!, toolControls!] {
@@ -169,8 +170,11 @@ final class DeveloperIndexGuardWindowController: NSWindowController, NSWindowDel
         let scroll = GlassScrollView()
         scroll.documentView = table; scroll.hasVerticalScroller = true; scroll.borderType = .bezelBorder
 
-        let openSettings = NSButton(title: L("打开系统搜索隐私", "Open Search Privacy Settings"), target: self, action: #selector(openPrivacySettings))
+        let openSettings = NSButton(title: L("搜索隐私设置…", "Search Privacy…"), target: self, action: #selector(openPrivacySettings))
         openSettings.bezelStyle = .rounded
+        openSettings.toolTip = L("打开系统搜索隐私", "Open Search Privacy Settings")
+        copyButton.toolTip = L("复制选中路径", "Copy Selected Paths")
+        verifyButton.toolTip = L("检查索引结果", "Check Index Results")
         openSettings.keyEquivalent = ""
         selectButton.target = self; selectButton.action = #selector(selectAllCandidates)
         copyButton.target = self; copyButton.action = #selector(copyPaths)
@@ -262,17 +266,48 @@ final class DeveloperIndexGuardWindowController: NSWindowController, NSWindowDel
     @objc private func changeCandidateMode() {
         verificationID = UUID(); verificationTask?.cancel(); verificationTask = nil
         table.deselectAll(nil)
+        renderCandidateMode()
+        DeveloperIndexGuardService.shared.setManagerState(isCustom || isTool ? .other : .automatic)
+        if isTool { refreshTools() } else { updateState() }
+    }
+
+    private func renderCandidateMode() {
         automaticControls.isHidden = isCustom || isTool; customControls.isHidden = !isCustom; toolControls.isHidden = !isTool
         selectButton.title = isTool ? L("选择有命中缓存", "Select Indexed Caches") : L("全选", "Select All")
-        DeveloperIndexGuardService.shared.setManagerState(isCustom || isTool ? .other : .automatic)
         verificationLabel.stringValue = isTool
             ? L("建议先检查索引，选择有命中缓存；也可手选缓存。自定义工具路径需确认后加入自定义列表。虚拟机数据仅查看；宿主机挂载的数据库、日志可手动添加，源码保留。Docker 空闲节能在其自身设置中开启。",
                 "Check index hits first, then select indexed caches or select cache rows manually. Review configured paths in Custom folders. VM data is inspect-only; add host-mounted database/log folders manually, preserve source. Enable Docker Resource Saver in Docker settings.")
             : isCustom
             ? L("可输入 ~/.claude、~/.codex 等路径。自定义列表只是候选，未自动加入系统搜索隐私；目录被替换后请重新选择确认。", "Enter paths such as ~/.claude or ~/.codex. Custom entries are candidates, not automatically applied system exclusions. Reselect a folder if replaced.")
             : L("选中需要排除的目录，打开系统搜索隐私并拖入。零命中不表示已确认排除。", "Select folders, open Search Privacy and drag them into the system list. Zero hits do not prove exclusion.")
-        if isTool { refreshTools() } else { updateState() }
     }
+
+    #if DEBUG
+    static func layoutAuditFixture() -> DeveloperIndexGuardWindowController {
+        let controller = DeveloperIndexGuardWindowController()
+        // Closing this isolated panel cannot change the shared service's manager state.
+        controller.window?.delegate = nil
+        return controller
+    }
+
+    func layoutAuditInstallCandidate(_ url: URL) {
+        guard let item=DeveloperIndexCustomDirectory(url) else{return}
+        candidates=[.custom(item)]
+        table.reloadData()
+    }
+
+    func layoutAuditRenderMode(_ segment: Int) {
+        mode.selectedSegment = segment
+        renderCandidateMode()
+        rootsPopup.removeAllItems()
+        let name = String(repeating:"long-project-",count:14)
+        let path = "/synthetic/" + name
+        rootsPopup.addItem(withTitle: name)
+        rootsPopup.lastItem?.toolTip = path
+        rootsPopup.toolTip = path
+        stateLabel.stringValue = L("发现 12 项候选目录；部分目录等待核验。", "12 candidate folders found; some still need verification.")
+    }
+    #endif
 
     @objc private func refreshTools() {
         guard toolTask == nil else { return }
@@ -337,6 +372,7 @@ final class DeveloperIndexGuardWindowController: NSWindowController, NSWindowDel
     }
 
     @objc private func rootSelectionChanged() {
+        rootsPopup.toolTip = selectedRoot
         let watched = selectedRoot.map { AppSettings.shared.developerIndexGuardRoots.contains($0) } ?? false
         removeRootButton.isEnabled = selectedRoot != nil && watched
         pinRootButton.isEnabled = selectedRoot != nil && !watched

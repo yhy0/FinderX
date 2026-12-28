@@ -325,6 +325,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTo
         ])
         mount(launchCard, in: launcher)
         mount(shortcutsSettingsView.shortcuts, in: launcher)
+        launcher.setCustomSpacing(22, after: launchCard)
         launcher.addArrangedSubview(makeSectionHeader(L("更多全局快捷键", "More Global Shortcuts")))
         let searchLink = NSButton(title: L("搜索与命令…", "Search & Commands…"), target: self, action: #selector(showSearchShortcuts))
         searchLink.bezelStyle = .rounded

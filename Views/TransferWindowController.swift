@@ -30,6 +30,11 @@ private extension TransferOutcome.Kind {
         default: return .systemOrange
         }
     }
+    var receiptInk: NSColor {
+        if self == .complete { return .labelColor }
+        return LiquidGlassTokens.semanticText(self == .failed ? .destructive : .warning)
+    }
+
 }
 
 @MainActor
@@ -37,7 +42,7 @@ private func transferCounts(completed: Int, requested: Int, skipped: Int, unfini
     var parts = [L("已完成 \(completed)/\(requested) 项", "Completed \(completed)/\(requested) items")]
     if skipped > 0 { parts.append(L("跳过 \(skipped) 项", "\(skipped) skipped")) }
     if unfinished > 0 { parts.append(L("未完成 \(unfinished) 项", "\(unfinished) unfinished")) }
-    if warnings > 0 { parts.append(L("\(warnings) 项警告", "\(warnings) warnings")) }
+    if warnings > 0 { parts.append(L("\(warnings) 项警告", warnings == 1 ? "1 warning" : "\(warnings) warnings")) }
     return parts.joined(separator: " · ")
 }
 
@@ -50,6 +55,22 @@ struct TransferActivityState: Equatable, Sendable {
     let currentFilePercent: Int?
     let cancelling: Bool
     let waitingForConflict: Bool
+}
+
+/// Keep the scroll document sized from the actual viewport. Cross-clip
+/// Auto Layout constraints can collapse the clip to zero when a wrapping
+/// transfer row has no initial width.
+@MainActor
+private final class TransferScrollView: GlassScrollView {
+    var onViewportChange: (() -> Void)?
+    private var lastViewport = NSSize.zero
+    override func tile() {
+        super.tile()
+        let size = contentView.bounds.size
+        guard size.width > 0, size.height > 0, size != lastViewport else { return }
+        lastViewport = size
+        onViewportChange?()
+    }
 }
 
 @MainActor
@@ -83,6 +104,9 @@ final class TransferWindowController: NSWindowController {
         private(set) var finished = false
         var conflictChoice: FileConflictChoice?
         let hudActivityID = UUID().uuidString
+        private let publishesProgressHUD: Bool
+        fileprivate var onLayoutChange: (() -> Void)?
+        private var lastMeasuredDetailHeight: CGFloat?
         private var lastHUDUpdateTime: CFAbsoluteTime = 0
         private var hudDetail = L("等待开始…", "Queued…")
         private var hudFraction: Double?
@@ -95,7 +119,8 @@ final class TransferWindowController: NSWindowController {
             }
         }
 
-        init(request: FileTransferRequest) {
+        init(request: FileTransferRequest, publishesProgressHUD: Bool = true) {
+            self.publishesProgressHUD = publishesProgressHUD
             total = request.urls.count
             let directory = request.destination.lastPathComponent.isEmpty ? request.destination.path : request.destination.lastPathComponent
             title = request.copy
@@ -109,17 +134,21 @@ final class TransferWindowController: NSWindowController {
             let heading = NSTextField(labelWithString: title)
             heading.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.body, weight: .semibold)
             heading.lineBreakMode = .byTruncatingTail
-            heading.toolTip = request.destination.path
+            heading.toolTip = title + "\n" + request.destination.path
             heading.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
             let header = NSStackView(views: [heading, cancel])
+            header.spacing = LiquidGlassTokens.Spacing.control
+            heading.setContentHuggingPriority(.defaultLow, for: .horizontal)
+            heading.maximumNumberOfLines = 1
             cancel.bezelStyle = .rounded
             cancel.target = self
             cancel.action = #selector(cancelTransfer)
             cancel.setContentHuggingPriority(.required, for: .horizontal)
+            cancel.setContentCompressionResistancePriority(.required, for: .horizontal)
 
             detail.stringValue = L("等待开始…", "Queued…")
             detail.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
-            detail.textColor = .secondaryLabelColor
+            detail.textColor = LiquidGlassTokens.readableSecondaryText
             detail.isSelectable = true
             SettingsUI.configureWrappingLabel(detail)
             meter.translatesAutoresizingMaskIntoConstraints = false
@@ -140,6 +169,7 @@ final class TransferWindowController: NSWindowController {
             control.cancel()
             cancel.isEnabled = false
             detail.stringValue = L("正在取消…", "Cancelling…")
+            updateLayoutIfHeightChanged()
             NotificationCenter.default.post(name: TransferWindowController.activityDidChange, object: self)
             restoreProgressHUD()
         }
@@ -164,6 +194,7 @@ final class TransferWindowController: NSWindowController {
                 fraction = nil
                 hudDetail = count
             }
+            updateLayoutIfHeightChanged()
             self.hudDetail = hudDetail
             let previousPercent = activityPercent
             let previousProcessed = activityProcessed
@@ -180,8 +211,29 @@ final class TransferWindowController: NSWindowController {
             }
         }
 
+        fileprivate func prepareLayout(for width: CGFloat) {
+            detail.preferredMaxLayoutWidth = width
+            lastMeasuredDetailHeight = measuredDetailHeight()
+        }
+
+        private func measuredDetailHeight() -> CGFloat? {
+            let width = detail.preferredMaxLayoutWidth
+            guard width > 0 else { return nil }
+            return detail.cell.map {
+                ceil($0.cellSize(forBounds: NSRect(x: 0, y: 0, width: width, height: 100_000)).height)
+            }
+        }
+
+        private func updateLayoutIfHeightChanged() {
+            guard onLayoutChange != nil else { return }
+            let height = measuredDetailHeight()
+            guard height != lastMeasuredDetailHeight || height == nil else { return }
+            lastMeasuredDetailHeight = height
+            onLayoutChange?()
+        }
+
         func restoreProgressHUD() {
-            guard !finished else { return }
+            guard publishesProgressHUD, !finished else { return }
             DynamicIslandHUD.shared.showProgress(
                 id: hudActivityID,
                 symbol: "arrow.up.arrow.down.circle.fill",
@@ -204,6 +256,7 @@ final class TransferWindowController: NSWindowController {
                 meter.wake()
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.55) { [weak self] in
                     self?.meter.isHidden = true
+                    self?.onLayoutChange?()
                 }
             } else {
                 meter.isHidden = true
@@ -229,18 +282,33 @@ final class TransferWindowController: NSWindowController {
                 message.append(L("跳过：", "Skipped: ") + report.skipped.map(\.lastPathComponent).joined(separator: " · "))
             }
             message += report.cleanupWarnings
-            detail.textColor = outcome.kind == .complete ? .secondaryLabelColor : outcome.kind.accent
-            detail.stringValue = message.joined(separator: "\n")
+            let text = message.joined(separator: "\n")
+            let styled = NSMutableAttributedString(string: text, attributes: [
+                .font: NSFont.systemFont(ofSize: LiquidGlassTokens.FontSize.secondary),
+                .foregroundColor: LiquidGlassTokens.readableSecondaryText
+            ])
+            styled.addAttributes([
+                .font: NSFont.systemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .semibold),
+                .foregroundColor: outcome.kind.receiptInk
+            ], range: NSRange(location: 0, length: (message[0] as NSString).length))
+            detail.attributedStringValue = styled
+            onLayoutChange?()
         }
     }
 
     private let list = NSStackView()
+    private let scroll = TransferScrollView()
+    private let transferDocument = FlippedDocumentView(frame: NSRect(x: 0, y: 0, width: 460, height: 270))
+    private var layingOutRows = false
+    #if DEBUG
+    private(set) var layoutPassesForFixture = 0
+    #endif
     private let empty = NSTextField(labelWithString: L("暂无传输任务", "No transfers"))
     private let auraView = SemanticAuraView()
     private var rows: [Row] = []
     private var batchOutcome = TransferBatchOutcome()
 
-    private init() {
+    init() {
         let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 460, height: 270),
                             styleMask: [.titled, .closable, .resizable, .utilityWindow], backing: .buffered, defer: false)
         panel.title = L("文件传输", "File Transfers")
@@ -252,13 +320,12 @@ final class TransferWindowController: NSWindowController {
         super.init(window: panel)
 
         let root = NSView()
-        let scroll = GlassScrollView()
         scroll.translatesAutoresizingMaskIntoConstraints = false
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
         scroll.drawsBackground = false
-        let document = NSView()
-        scroll.documentView = document
+        scroll.hasHorizontalScroller = false
+        scroll.documentView = transferDocument
 
         auraView.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(scroll)
@@ -269,7 +336,7 @@ final class TransferWindowController: NSWindowController {
         list.alignment = .leading
         list.spacing = 16
         list.translatesAutoresizingMaskIntoConstraints = false
-        document.addSubview(list)
+        transferDocument.addSubview(list)
         NSLayoutConstraint.activate([
             scroll.topAnchor.constraint(equalTo: root.topAnchor),
             scroll.bottomAnchor.constraint(equalTo: root.bottomAnchor),
@@ -281,27 +348,25 @@ final class TransferWindowController: NSWindowController {
             auraView.bottomAnchor.constraint(equalTo: root.bottomAnchor),
             auraView.heightAnchor.constraint(equalToConstant: 54),
 
-            document.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor),
-            list.leadingAnchor.constraint(equalTo: document.leadingAnchor, constant: 16),
-            list.trailingAnchor.constraint(equalTo: document.trailingAnchor, constant: -16),
-            list.topAnchor.constraint(equalTo: document.topAnchor, constant: 16),
-            list.bottomAnchor.constraint(equalTo: document.bottomAnchor, constant: -16)
+            list.leadingAnchor.constraint(equalTo: transferDocument.leadingAnchor, constant: 16),
+            list.trailingAnchor.constraint(equalTo: transferDocument.trailingAnchor, constant: -16),
+            list.topAnchor.constraint(equalTo: transferDocument.topAnchor, constant: 16)
         ])
         empty.textColor = .secondaryLabelColor
         list.addArrangedSubview(empty)
+        scroll.onViewportChange = { [weak self] in self?.layoutRows() }
+        layoutRows()
     }
 
     required init?(coder: NSCoder) { nil }
 
     func add(_ row: Row) {
-        empty.isHidden = true
         // New burst; previously retained rows remain inspectable but do not
         // contaminate the next batch's completion receipt.
         if !Self.hasActiveTransfers { batchOutcome = TransferBatchOutcome() }
         rows.insert(row, at: 0)
         Self.hasActiveTransfers = rows.contains { !$0.finished }
-        list.insertArrangedSubview(row, at: 0)
-        row.widthAnchor.constraint(equalTo: list.widthAnchor).isActive = true
+        attachRow(row)
         auraView.setState(.running)
         prune()
         NotificationCenter.default.post(name: Self.activityDidChange, object: self)
@@ -310,6 +375,47 @@ final class TransferWindowController: NSWindowController {
             self.window?.orderFront(nil)
         }
     }
+
+    private func attachRow(_ row: Row) {
+        empty.isHidden = true
+        list.insertArrangedSubview(row, at: 0)
+        row.widthAnchor.constraint(equalTo: list.widthAnchor).isActive = true
+        row.onLayoutChange = { [weak self] in self?.layoutRows() }
+        layoutRows()
+    }
+
+    private func layoutRows() {
+        let viewport = scroll.contentView.bounds.size
+        guard !layingOutRows, viewport.width > 0, viewport.height > 0 else { return }
+        layingOutRows = true
+        #if DEBUG
+        layoutPassesForFixture += 1
+        #endif
+        defer { layingOutRows = false }
+        let rowWidth = max(1, viewport.width - 32)
+        // Set the width before asking a wrapping label for intrinsic height.
+        for row in list.arrangedSubviews.compactMap({ $0 as? Row }) {
+            row.prepareLayout(for: rowWidth)
+        }
+        if transferDocument.frame.width != viewport.width {
+            transferDocument.setFrameSize(NSSize(width: viewport.width, height: max(1, transferDocument.frame.height)))
+        }
+        transferDocument.layoutSubtreeIfNeeded()
+        let height = max(viewport.height, ceil(list.fittingSize.height) + 32)
+        if transferDocument.frame.height != height {
+            transferDocument.setFrameSize(NSSize(width: viewport.width, height: height))
+        }
+        transferDocument.layoutSubtreeIfNeeded()
+        scroll.reflectScrolledClipView(scroll.contentView)
+    }
+
+    #if DEBUG
+    /// Layout the real panel and rows without starting transfers, posting activity
+    /// notifications, changing the production singleton, or presenting a window.
+    func installLayoutFixture(_ row: Row) {
+        attachRow(row)
+    }
+    #endif
 
     func complete(_ row: Row, result: Result<FileTransferReport, Error>) {
         guard !row.finished, rows.contains(where: { $0 === row }) else { return }
@@ -374,6 +480,7 @@ final class TransferWindowController: NSWindowController {
             row.removeFromSuperview()
         }
         rows.removeAll { row in retired.contains { $0 === row } }
+        if !retired.isEmpty { layoutRows() }
     }
 
     nonisolated func resolve(_ conflict: FileConflict, for row: Row) -> FileConflictChoice {
@@ -393,19 +500,10 @@ final class TransferWindowController: NSWindowController {
         var choice = FileConflictChoice.cancel
     }
 
-    private func present(_ conflict: FileConflict, for row: Row, answer: @escaping (FileConflictChoice) -> Void) {
-        guard !row.control.isCancelled, let window else {
-            answer(.cancel)
-            return
-        }
-        if let choice = row.conflictChoice {
-            answer(choice)
-            return
-        }
-
+    static func conflictAlert(_ conflict: FileConflict) -> NSAlert {
         let alert = NSAlert()
-        alert.messageText = L("已存在“\(conflict.destination.lastPathComponent)”", "“\(conflict.destination.lastPathComponent)” already exists")
-        alert.informativeText = conflict.destination.deletingLastPathComponent().path
+        alert.messageText = L("目标位置已有同名项目", "An Item with the Same Name Exists")
+        alert.informativeText = "“\(conflict.destination.lastPathComponent)”\n\n" + conflict.destination.deletingLastPathComponent().path
         alert.addButton(withTitle: L("保留两份", "Keep Both"))
         let replace = alert.addButton(withTitle: L("替换", "Replace"))
         if #available(macOS 11.0, *) {
@@ -416,6 +514,20 @@ final class TransferWindowController: NSWindowController {
         cancel.keyEquivalent = "\u{1b}"
         alert.showsSuppressionButton = true
         alert.suppressionButton?.title = L("对此任务的其余冲突使用相同选择", "Apply to remaining conflicts in this transfer")
+        return alert
+    }
+
+    private func present(_ conflict: FileConflict, for row: Row, answer: @escaping (FileConflictChoice) -> Void) {
+        guard !row.control.isCancelled, let window else {
+            answer(.cancel)
+            return
+        }
+        if let choice = row.conflictChoice {
+            answer(choice)
+            return
+        }
+
+        let alert = Self.conflictAlert(conflict)
         window.makeKeyAndOrderFront(nil)
         row.waitingForConflict = true
         alert.beginSheetModal(for: window) { response in

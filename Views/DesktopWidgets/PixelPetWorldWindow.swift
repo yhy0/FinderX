@@ -458,6 +458,8 @@ final class PixelPetWorldCanvasView: NSView {
     var motionFixtureCacheBytes: Int { actorSpriteCache.bytes + sealedCardSpriteCache.bytes }
     var motionFixtureIsRunning: Bool { timer != nil }
     var motionFixtureActorCount: Int { actors.count }
+    var motionFixtureActorPositions: [CGPoint] { actors.map(\.pos) }
+    var motionFixtureExitRect: CGRect { exitButtonRect }
     func startMotionFixtureCounting() {
         motionFixtureDrawCosts.removeAll(keepingCapacity: true)
         motionFixtureCounting = true

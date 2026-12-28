@@ -85,7 +85,12 @@ final class TransferOutcomeTests: XCTestCase {
         row.finish(result, outcome: TransferOutcome(requested: 4, result: result))
         XCTAssertTrue(row.finished)
         XCTAssertTrue(row.meter.isHidden)
-        XCTAssertEqual(row.detail.textColor, .systemOrange)
+        let receipt = row.detail.attributedStringValue
+        let statusInk = receipt.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor
+        let bodyInk = receipt.attribute(.foregroundColor, at: receipt.length - 1, effectiveRange: nil) as? NSColor
+        XCTAssertNotNil(statusInk)
+        XCTAssertEqual(bodyInk, LiquidGlassTokens.readableSecondaryText)
+        XCTAssertNotEqual(statusInk, bodyInk)
         XCTAssertTrue(row.detail.stringValue.contains("2/4"))
         XCTAssertTrue(row.detail.stringValue.contains("synthetic recovery warning"))
         XCTAssertTrue(row.detail.stringValue.contains("skip-0"))

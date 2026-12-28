@@ -43,8 +43,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
 
     private static let frameAutosaveName = "FinderXMainWindow"
 
-    init() {
-        let tabHost = WorkspaceTabHostViewController()
+    init(tabHost: WorkspaceTabHostViewController? = nil) {
+        let tabHost = tabHost ?? WorkspaceTabHostViewController()
         self.tabHostVC = tabHost
         let initialRect = FileWindowSizing.initialFrame(
             in: FileWindowSizing.launchScreenFrame, layout: .workspace(tabHost.activeWorkspaceGrid.layout), rowHeight: AppSettings.shared.listRowHeight
@@ -138,6 +138,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         }
 
         window?.contentViewController = rootSplitVC
+        tabHostVC.syncMaintenanceNavigationFocus()
         refreshInspectorForActiveTab()
     }
 

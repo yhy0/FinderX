@@ -30,6 +30,27 @@ final class RuntimeStabilityTests: XCTestCase {
         XCTAssertFalse(state.shouldSuppress(at: 206.0))
     }
 
+    func testWatchdogProbeDetectsTrackingThatBeginsAndEndsBeforeDelivery() {
+        var state = MainThreadWatchdogSuppressionState()
+        let revision = state.intervalRevision
+        XCTAssertTrue(state.shouldReportProbe(startRevision:revision,at:100))
+        state.enterTrackingMode()
+        state.exitTrackingMode()
+        XCTAssertFalse(state.shouldSuppress(at: 105))
+        XCTAssertFalse(state.shouldReportProbe(startRevision:revision,at:105))
+        XCTAssertTrue(state.shouldReportProbe(startRevision:state.intervalRevision,at:105))
+        // Likewise for short modal scopes or sleep/wake between probes.
+        let trackingRevision = state.intervalRevision
+        state.enterModalMode()
+        state.exitModalMode()
+        XCTAssertNotEqual(state.intervalRevision, trackingRevision)
+        let modalRevision = state.intervalRevision
+        state.markSleepOrSessionResigned()
+        state.markWakeOrSessionActive(at: 110, graceSeconds: 0)
+        XCTAssertNotEqual(state.intervalRevision, modalRevision)
+        XCTAssertFalse(state.shouldSuppress(at: 111))
+    }
+
     func testHotThreadTraceStartsOnlyOnHighCPUAndRateLimitsEpisodes() {
         var gate = DebugHotThreadTraceGate()
         XCTAssertEqual(gate.observe(cpuPercent: 17, at: 100), .none)

@@ -65,7 +65,7 @@ final class DesktopBoxWidgetPanel: DesktopWidgetBasePanel, NSTableViewDataSource
 
     private let filterSegment = NSSegmentedControl()
     private let bodyContainer = DropTargetView()
-    private let scrollView = GlassScrollView()
+    private let scrollView = ColumnFittingScrollView()
     private let tableView = NSTableView()
     private let footerLabel = NSTextField(labelWithString: "")
 
@@ -80,6 +80,18 @@ final class DesktopBoxWidgetPanel: DesktopWidgetBasePanel, NSTableViewDataSource
             Task { @MainActor in self?.reconcileVisibility() }
         }
     }
+
+    #if DEBUG
+    init(tableLayoutFixture items: [FileItem], directory: URL) {
+        self.directoryURL = directory
+        super.init(size: NSSize(width:316,height:340))
+        isCollapsed = false
+        setupContent()
+        bodyContainer.isHidden = false
+        allItems = items; visibleItems = items
+        tableView.reloadData()
+    }
+    #endif
 
     func stopAndClose() {
         if let visibilityObserver { NotificationCenter.default.removeObserver(visibilityObserver); self.visibilityObserver = nil }
@@ -192,7 +204,7 @@ final class DesktopBoxWidgetPanel: DesktopWidgetBasePanel, NSTableViewDataSource
 
         tableView.addTableColumn(nameCol)
         tableView.addTableColumn(sizeCol)
-        tableView.columnAutoresizingStyle = .firstColumnOnlyAutoresizingStyle
+        tableView.columnAutoresizingStyle = .noColumnAutoresizing
         tableView.intercellSpacing = NSSize(width: 4, height: 0)
         tableView.headerView = nil
         tableView.style = .plain
@@ -205,6 +217,12 @@ final class DesktopBoxWidgetPanel: DesktopWidgetBasePanel, NSTableViewDataSource
         tableView.doubleAction = #selector(rowDoubleClicked)
 
         scrollView.documentView = tableView
+        scrollView.onViewportWidthChange = { [weak self] in
+            guard let self else { return }
+            MaintenanceTableColumnFit.apply(to:self.tableView,viewport:self.scrollView.contentView.bounds.width,
+                primaryID:"name",primaryMinimum:90,fixed:[
+                    .init(id:"size",preferred:70,minimum:58)])
+        }
         scrollView.drawsBackground = false
         scrollView.hasVerticalScroller = true
         scrollView.hasHorizontalScroller = false

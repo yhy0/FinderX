@@ -9,7 +9,7 @@ permissions:
 jobs:
   regression:
     runs-on: macos-26
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
@@ -32,7 +32,17 @@ jobs:
           sw_vers
           xcodebuild -version
           swift --version
-          swift test --enable-code-coverage
+          set -o pipefail
+          export FINDERX_MODAL_CAPTURE_DIR="$RUNNER_TEMP/native-fixtures/modals"
+          export FINDERX_DESIGN_COMPLIANCE_DIR="$RUNNER_TEMP/native-fixtures/design-system"
+          swift test --enable-code-coverage 2>&1 | tee "$RUNNER_TEMP/default-regression.log"
+      - name: Report default conditional coverage
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B docs/qa/conditional_tests.py require-classified "$RUNNER_TEMP/default-regression.log" > "$RUNNER_TEMP/conditional-report.txt"
+          { echo '### Default XCTest conditional results'; echo '~~~'; head -n 8 "$RUNNER_TEMP/conditional-report.txt"; echo '~~~'; } >> "$GITHUB_STEP_SUMMARY"
       - name: Archive coverage data
         if: always()
         uses: actions/upload-artifact@v4
@@ -41,3 +51,19 @@ jobs:
           path: .build/**/codecov/FinderX.json
           if-no-files-found: warn
           include-hidden-files: true
+      - name: Run isolated native fixture gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash docs/qa/run_required_fixtures.sh "$RUNNER_TEMP/native-fixtures" --enable-code-coverage
+          python3 -B docs/qa/design_system_report.py "$RUNNER_TEMP/native-fixtures/design-system" --complete --json "$RUNNER_TEMP/native-fixtures/design-system-summary.json"
+      - name: Archive conditional test evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: conditional-test-evidence
+          path: |
+            ${{ runner.temp }}/default-regression.log
+            ${{ runner.temp }}/conditional-report.txt
+            ${{ runner.temp }}/native-fixtures/
+          if-no-files-found: warn

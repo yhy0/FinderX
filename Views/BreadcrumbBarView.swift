@@ -15,6 +15,10 @@ final class BreadcrumbBarView: NSView, NSTextFieldDelegate {
     private var isEditingPath = false
     private var editingStartedAt: Date = .distantPast
     private var outsideClickMonitor: Any?
+    private var lastComponentCapacity = 1
+    private var lastLeadingDisclosure = false
+    private var widthHint: CGFloat?
+    private static let targetSide: CGFloat = 24
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -48,6 +52,8 @@ final class BreadcrumbBarView: NSView, NSTextFieldDelegate {
         emptySpaceButton.target = self
         emptySpaceButton.action = #selector(emptySpaceClicked)
         emptySpaceButton.toolTip = L("点击此处输入或修改路径 (⌘L)", "Click here to edit path (⌘L)")
+        emptySpaceButton.setAccessibilityIdentifier("breadcrumb.editPath")
+        emptySpaceButton.setAccessibilityLabel(L("编辑路径", "Edit Path"))
         emptySpaceButton.translatesAutoresizingMaskIntoConstraints = false
 
         stackView.orientation = .horizontal
@@ -70,6 +76,7 @@ final class BreadcrumbBarView: NSView, NSTextFieldDelegate {
         (pathInputField.cell as? NSTextFieldCell)?.isScrollable = true
         pathInputField.delegate = self
         pathInputField.placeholderString = L("输入或粘贴路径后按回车 (例如 ~/Documents)", "Type or paste a path and press Return (e.g. ~/Documents)")
+        pathInputField.setAccessibilityLabel(L("文件夹路径", "Folder Path"))
         pathInputField.translatesAutoresizingMaskIntoConstraints = false
 
         addSubview(emptySpaceButton)
@@ -86,8 +93,8 @@ final class BreadcrumbBarView: NSView, NSTextFieldDelegate {
 
             stackView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
             stackView.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -4),
-            stackView.topAnchor.constraint(greaterThanOrEqualTo: topAnchor, constant: 2),
-            stackView.bottomAnchor.constraint(lessThanOrEqualTo: bottomAnchor, constant: -2),
+            stackView.topAnchor.constraint(greaterThanOrEqualTo: topAnchor, constant: 1),
+            stackView.bottomAnchor.constraint(lessThanOrEqualTo: bottomAnchor, constant: -1),
             stackView.centerYAnchor.constraint(equalTo: centerYAnchor),
 
             pathInputField.leadingAnchor.constraint(equalTo: leadingAnchor),
@@ -108,6 +115,8 @@ final class BreadcrumbBarView: NSView, NSTextFieldDelegate {
 
     func refreshLocalization() {
         emptySpaceButton.toolTip = L("点击此处输入或修改路径 (⌘L)", "Click here to edit path (⌘L)")
+        emptySpaceButton.setAccessibilityLabel(L("编辑路径", "Edit Path"))
+        pathInputField.setAccessibilityLabel(L("文件夹路径", "Folder Path"))
         pathInputField.placeholderString = L("输入或粘贴路径后按回车 (例如 ~/Documents)", "Type or paste a path and press Return (e.g. ~/Documents)")
         if !isEditingPath {
             rebuildBreadcrumbs()
@@ -197,6 +206,37 @@ final class BreadcrumbBarView: NSView, NSTextFieldDelegate {
         }
     }
 
+    /// Each component and its adjacent disclosure action has a genuine
+    /// 24pt hit region. At narrow pane widths reduce ancestors, not target
+    /// sizes; the leading disclosure still reaches sibling folders and
+    /// Cmd-L still exposes the complete path.
+    private func componentCapacity(for width: CGFloat) -> Int {
+        guard width > 0 else { return 1 }
+        // n components + up to n+1 disclosures, 1pt gaps and 4pt margins.
+        return max(1, min(4, Int(max(0, width - 32) / 50)))
+    }
+
+    /// A shared toolbar can supply its conservative available space before
+    /// Auto Layout computes the window minimum on a width shrink.
+    func setAvailableWidthHint(_ width: CGFloat?) {
+        guard widthHint != width else { return }
+        widthHint=width
+        if !isEditingPath { rebuildBreadcrumbs() }
+    }
+
+    private var effectiveWidth: CGFloat {
+        if let hint=widthHint { return bounds.width>0 ? min(bounds.width,hint) : hint }
+        return bounds.width
+    }
+
+    override func layout() {
+        super.layout()
+        let capacity = componentCapacity(for: effectiveWidth)
+        if (capacity != lastComponentCapacity || (effectiveWidth >= 82) != lastLeadingDisclosure), !isEditingPath {
+            rebuildBreadcrumbs()
+        }
+    }
+
     private func rebuildBreadcrumbs() {
         stackView.arrangedSubviews.forEach {
             stackView.removeArrangedSubview($0)
@@ -215,9 +255,11 @@ final class BreadcrumbBarView: NSView, NSTextFieldDelegate {
             return
         }
 
-        let components = displayComponents(for: currentURL)
+        lastComponentCapacity = componentCapacity(for: effectiveWidth)
+        lastLeadingDisclosure = effectiveWidth >= 82
+        let components = Array(displayComponents(for: currentURL).suffix(lastComponentCapacity))
 
-        if let firstParent = components.first?.url.deletingLastPathComponent(),
+        if lastLeadingDisclosure, let firstParent = components.first?.url.deletingLastPathComponent(),
            firstParent.standardizedFileURL != components.first?.url.standardizedFileURL {
             stackView.addArrangedSubview(makeChevronButton(for: firstParent, color: chevronColor))
         }
@@ -235,6 +277,7 @@ final class BreadcrumbBarView: NSView, NSTextFieldDelegate {
             button.font = .systemFont(ofSize: 12, weight: isLast ? .medium : .regular)
             button.contentTintColor = isLast ? primaryColor : secondaryColor
             button.toolTip = item.url.path
+            button.setAccessibilityLabel(item.title)
             button.representedObject = item.url
             button.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
@@ -244,6 +287,10 @@ final class BreadcrumbBarView: NSView, NSTextFieldDelegate {
                 button.imagePosition = .imageLeading
             }
             stackView.addArrangedSubview(button)
+            let targetWidth = button.widthAnchor.constraint(greaterThanOrEqualToConstant: Self.targetSide)
+            targetWidth.priority = NSLayoutConstraint.Priority(999)
+            targetWidth.isActive = true
+            button.heightAnchor.constraint(equalToConstant: Self.targetSide).isActive = true
         }
 
         stackView.addArrangedSubview(makeChevronButton(for: currentURL, color: chevronColor))
@@ -256,7 +303,12 @@ final class BreadcrumbBarView: NSView, NSTextFieldDelegate {
         btn.font = .systemFont(ofSize: 10, weight: .semibold)
         btn.contentTintColor = color
         btn.representedObject = directoryURL
-        btn.toolTip = L("浏览子文件夹", "Browse subfolders")
+        btn.toolTip = L("浏览子文件夹", "Browse subfolders") + " · " + directoryURL.path
+        btn.setAccessibilityLabel(L("浏览 \(directoryURL.lastPathComponent) 的子文件夹", "Browse subfolders of \(directoryURL.lastPathComponent)"))
+        let targetWidth = btn.widthAnchor.constraint(equalToConstant: Self.targetSide)
+        targetWidth.priority = NSLayoutConstraint.Priority(999)
+        targetWidth.isActive = true
+        btn.heightAnchor.constraint(equalToConstant: Self.targetSide).isActive = true
         btn.setContentCompressionResistancePriority(.required, for: .horizontal)
         return btn
     }

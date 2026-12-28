@@ -121,6 +121,7 @@ final class SpatialDockPreviewTests:XCTestCase {
         var policy=SpatialDockPreviewAttemptPolicy()
         XCTAssertTrue(policy.claim(epoch:1,now:100))
         XCTAssertFalse(policy.claim(epoch:1,now:101))
+        XCTAssertFalse(policy.claim(epoch:2,now:101), "A blocked optional probe cannot enqueue another across epochs")
         policy.completed(elapsed:0.005,now:101)
         XCTAssertTrue(policy.claim(epoch:2,now:102))
         policy.completed(elapsed:0.055,now:102)
@@ -263,7 +264,7 @@ final class SpatialDockPreviewTests:XCTestCase {
         let displays=NSScreen.screens.compactMap{SpatialDockController.displayGeometry($0)}
         let pids=Set(NSWorkspace.shared.runningApplications.filter{!$0.isTerminated && $0.activationPolicy == .regular}.map(\.processIdentifier))
         var previous:SpatialDockSnapshot?
-        var produced=0,delivered=0,complete=0
+        var produced=0,delivered=0,complete=0,scheduled=0
         let index=SpatialDockWindowIndex()
         for _ in 0..<8 {
             guard let top=SpatialDockSpaceScope.topology(displays:displays),top.allSatisfy(\.isOrdinary),
@@ -288,6 +289,7 @@ final class SpatialDockPreviewTests:XCTestCase {
             XCTAssertFalse(result.provisionalSpacePreview)
             XCTAssertNotNil(diagnostics.membershipDetail)
             complete+=1
+            if diagnostics.previewScheduled{scheduled+=1}
             if diagnostics.previewProduced{produced+=1}
             if let callback {
                 delivered+=1
@@ -297,10 +299,15 @@ final class SpatialDockPreviewTests:XCTestCase {
                 XCTAssertTrue(callback.unlistedApps.isEmpty)
             }
         }
-        XCTAssertGreaterThan(complete,0)
-        XCTAssertGreaterThan(produced,0,"Actual native scope can produce a provisional wave")
-        XCTAssertGreaterThan(delivered,0,"Main actor receives the early wave when complete inventory is still in flight")
-        let base=try XCTUnwrap(previous)
+        guard complete>0,let base=previous else {
+            throw XCTSkip("Current native desktop topology cannot exercise an ordinary Space preview")
+        }
+        // The optional lane is now a race, not a prerequisite. A fast exact
+        // sample winning every race is healthy; the separate native parity
+        // fixture proves the preview projection can produce valid results.
+        XCTAssertGreaterThan(scheduled,0,"Actual native topology should exercise the optional scheduler")
+        XCTAssertLessThanOrEqual(delivered,scheduled)
+        XCTAssertLessThanOrEqual(produced,scheduled)
         index.invalidate(preserveScopedParked:true)
         var stalePreview=false
         var staleDiagnostic:SpatialDockProbeTiming?
@@ -314,6 +321,56 @@ final class SpatialDockPreviewTests:XCTestCase {
         XCTAssertEqual(staleDiagnostic?.stale,true)
         print("SPACE_PREVIEW_WORKER complete=\(complete) produced=\(produced) delivered=\(delivered) cancelled=true")
     }
+
+    #if DEBUG
+    @MainActor
+    func testLiveBlockedOptionalPreviewDoesNotDelayAuthority() async throws {
+        guard ProcessInfo.processInfo.environment["FINDERX_SPACE_PREVIEW_LIVE"]=="1" else {
+            throw XCTSkip("Opt-in read-only native preview queue isolation")
+        }
+        _ = NSApplication.shared
+        let allDisplays=NSScreen.screens.compactMap{SpatialDockController.displayGeometry($0)}
+        guard let allTopology=SpatialDockSpaceScope.topology(displays:allDisplays),
+              let ordinary=allTopology.first(where:{$0.isOrdinary && $0.ordinaryIDs.count > 1}),
+              let alternative=ordinary.ordinaryIDs.first(where:{$0 != ordinary.currentID}) else {
+            throw XCTSkip("No native ordinary multi-Space display")
+        }
+        // Isolate one ordinary display even if another display is fullscreen.
+        // This is a read-only worker fixture, never a production rail snapshot.
+        let displays=allDisplays.filter{$0.id==ordinary.display}
+        let pids=Set(NSWorkspace.shared.runningApplications.filter{!$0.isTerminated && $0.activationPolicy == .regular}.map(\.processIdentifier))
+        guard let top=SpatialDockSpaceScope.topology(displays:displays),
+              let metadata=SpatialDockSpaceScope.windowMetadata(regularPIDs:pids),
+              let scope=SpatialDockSpaceScope.membership(displays:displays,pids:pids,metadata:metadata,knownTopology:top,includeFullscreen:true),
+              scope.unlistedEvidence != nil,
+              var base=SpatialDockWindowIndex.transitionProjection(scope:scope,metadata:metadata,displays:displays,parked:[]) else {
+            throw XCTSkip("Native scope changed during fixture preparation")
+        }
+        base.activeSpaceIDs[ordinary.display]=alternative
+        let index=SpatialDockWindowIndex()
+        let release=DispatchSemaphore(value:0), started=DispatchSemaphore(value:0)
+        index.holdPreviewQueueForTesting(release,started:started)
+        defer{release.signal()}
+        XCTAssertEqual(started.wait(timeout:.now()+1),.success)
+        var diagnostic:SpatialDockProbeTiming?
+        var latePreview=false
+        let blockedStart=ProcessInfo.processInfo.systemUptime
+        let result:SpatialDockSnapshot?=await withCheckedContinuation { cont in
+            index.transitionSnapshot(regularPIDs:pids,displays:displays,diagnostic:{diagnostic=$0},
+                previewBase:base,preview:{_,_ in latePreview=true},completion:{cont.resume(returning:$0)})
+        }
+        let blockedElapsed=ProcessInfo.processInfo.systemUptime-blockedStart
+        release.signal()
+        XCTAssertEqual(result?.authoritativeSpace,true)
+        XCTAssertEqual(result?.activeSpaceIDs,scope.activeIDs)
+        XCTAssertEqual(diagnostic?.previewScheduled,true)
+        XCTAssertNil(diagnostic?.preview,"Authority must not join the held optional queue")
+        XCTAssertLessThan(blockedElapsed,3.0)
+        try await Task.sleep(nanoseconds:100_000_000)
+        XCTAssertFalse(latePreview,"A delayed preview must not replace authority")
+        print("SPACE_PREVIEW_BLOCKED_AUTHORITY ms=\(Int(blockedElapsed*1000))")
+    }
+    #endif
 
     /// Read-only current native topology, no synthetic input or moved user
     /// windows. Compare both actual APIs; topology changes abort a sample.
@@ -354,13 +411,16 @@ final class SpatialDockPreviewTests:XCTestCase {
             }
             return metrics
         }.value
-        XCTAssertGreaterThan(result.valid,0,"Requires actual multi-Space ordinary desktop")
+        guard result.valid>0 else {
+            throw XCTSkip("Requires actual multi-Space ordinary desktop; no qualifying native topology")
+        }
         XCTAssertGreaterThan(result.previewed,0,"Native targeted metadata entry must work")
         XCTAssertGreaterThan(result.stable,0,"Actual unchanged native evidence must be sampled")
         // A genuinely changed snapshot is excluded rather than called a
         // parity failure; stable samples should retain the same complete tiles.
         XCTAssertEqual(result.stable,result.parity)
         let times=result.times.sorted()
+        guard !times.isEmpty else { return } // The assertion above reports the unmet budget; no index crash.
         let p95=times[max(0,Int(ceil(Double(times.count)*0.95))-1)]
         print(String(format:"SPACE_PREVIEW_LIVE valid=%d preview=%d stable=%d parity=%d P95=%.2fms",
             result.valid,result.previewed,result.stable,result.parity,p95))

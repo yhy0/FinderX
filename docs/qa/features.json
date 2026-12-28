@@ -101,9 +101,37 @@
         },
         "visual": {
           "target": "不同窗格布局、窄宽、选中与焦点",
-          "status": "missing",
-          "evidence": [],
-          "gap": "尚无此场景的直接验证断言；补足隔离fixture及真实入口。"
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "WorkspaceSpacingAuditTests.testFourWorkspaceLayoutsAtNarrowAndWideWindowWidths",
+              "file": "Tests/RegressionTests/WorkspaceSpacingAuditTests.swift",
+              "layer": "N",
+              "execution": "opt-in",
+              "env": {
+                "FINDERX_WORKSPACE_SPACING_AUDIT": "1"
+              }
+            },
+            {
+              "test": "IndependentPanelSpacingTests.testIndependentPanelsNativeWidthMatrix",
+              "file": "Tests/RegressionTests/IndependentPanelSpacingTests.swift",
+              "layer": "N",
+              "execution": "default"
+            },
+            {
+              "test": "DesignSystemComplianceTests.testBreadcrumbPointerTargetsLongPathNarrowWidthAndEditingRecovery",
+              "file": "Tests/RegressionTests/DesignSystemComplianceTests.swift",
+              "layer": "N",
+              "execution": "default"
+            },
+            {
+              "test": "DesignSystemComplianceTests.testFileListMaximumTypographyAtNarrowAndWideWidthsInHighContrast",
+              "file": "Tests/RegressionTests/DesignSystemComplianceTests.swift",
+              "layer": "N",
+              "execution": "default"
+            }
+          ],
+          "gap": "工作区四种布局与单窗格实际窗口中英文深浅窄宽、面包屑完整路径 tooltip；实际签名入口、悬浮检查器和动态数据截图仍待验收。"
         }
       }
     },
@@ -200,9 +228,22 @@
         },
         "visual": {
           "target": "列表与网格长名、选择、检查器深浅色",
-          "status": "missing",
-          "evidence": [],
-          "gap": "尚无此场景的直接验证断言；补足隔离fixture及真实入口。"
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "DesignSystemComplianceTests.testBreadcrumbPointerTargetsLongPathNarrowWidthAndEditingRecovery",
+              "file": "Tests/RegressionTests/DesignSystemComplianceTests.swift",
+              "layer": "N",
+              "execution": "default"
+            },
+            {
+              "test": "DesignSystemComplianceTests.testFileListMaximumTypographyAtNarrowAndWideWidthsInHighContrast",
+              "file": "Tests/RegressionTests/DesignSystemComplianceTests.swift",
+              "layer": "N",
+              "execution": "default"
+            }
+          ],
+          "gap": "原生路径按钮 24pt、狭窄祖先折叠、点击和路径编辑取消恢复；13/22pt 列表字体、高对比 appearance、长文件名完整提示；真实 VoiceOver 与系统焦点顺序尚未验收。"
         }
       }
     },
@@ -413,9 +454,16 @@
         },
         "visual": {
           "target": "虚拟目录加载失败、空态与截断提示",
-          "status": "missing",
-          "evidence": [],
-          "gap": "尚无此场景的直接验证断言；补足隔离fixture及真实入口。"
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "IndependentPanelSpacingTests.testIndependentPanelsNativeWidthMatrix",
+              "file": "Tests/RegressionTests/IndependentPanelSpacingTests.swift",
+              "layer": "N",
+              "execution": "default"
+            }
+          ],
+          "gap": "真实文件/卷占用检测窗口长路径、操作列与扫描/结果状态，以及单窗格面包屑、标签原生确认，未执行实机结束进程、推出或系统标签写入。"
         },
         "sidebar_layout": {
           "target": "文件侧栏原生对齐，188–260pt 宽度、标题/图标/文字/单一玻璃选中、隐藏推出按钮不占空间、浅深色",
@@ -506,15 +554,41 @@
         },
         "performance": {
           "target": "代表性压力下测量响应、取消、回收及空闲消耗",
-          "status": "missing",
-          "evidence": [],
-          "gap": "尚无此场景的直接验证断言；补足隔离fixture及真实入口。"
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "TransferConfirmationVisualTests.testProgressTickDoesNotRelayoutUnchangedRowGeometry",
+              "file": "Tests/RegressionTests/TransferConfirmationVisualTests.swift",
+              "layer": "N",
+              "execution": "default"
+            }
+          ],
+          "gap": "20 已完成传输 + 60 高频同高文本更新不重复整表布局、长短文本变化正确重排；真实文件传输 I/O 和签名 UI 帧统计仍需补。"
         },
         "visual": {
           "target": "部分成功、取消、冲突和回执无完成辉光",
-          "status": "missing",
-          "evidence": [],
-          "gap": "尚无此场景的直接验证断言；补足隔离fixture及真实入口。"
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "IndependentWindowSpacingTests.testIndependentWindowGeometryMatrix",
+              "file": "Tests/RegressionTests/IndependentWindowSpacingTests.swift",
+              "layer": "N",
+              "execution": "default"
+            },
+            {
+              "test": "TransferConfirmationVisualTests.testTransferRealPanelNarrowWideProgressCancelPartialAndRecovery",
+              "file": "Tests/RegressionTests/TransferConfirmationVisualTests.swift",
+              "layer": "N",
+              "execution": "default"
+            },
+            {
+              "test": "TransferConfirmationVisualTests.testPermanentRemovalAndTransferConflictNativeConfirmations",
+              "file": "Tests/RegressionTests/TransferConfirmationVisualTests.swift",
+              "layer": "N",
+              "execution": "default"
+            }
+          ],
+          "gap": "实际独立批量重命名各模式与无效输入恢复、传输最小窗口380×200 及进度取消回执、冲突确认键盘；未宣称真实拖放和签名应用系统层验收。"
         }
       }
     },
@@ -595,9 +669,16 @@
         },
         "visual": {
           "target": "明确显示部分成功、失败、未执行",
-          "status": "missing",
-          "evidence": [],
-          "gap": "尚无此场景的直接验证断言；补足隔离fixture及真实入口。"
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "TransferConfirmationVisualTests.testPermanentRemovalAndTransferConflictNativeConfirmations",
+              "file": "Tests/RegressionTests/TransferConfirmationVisualTests.swift",
+              "layer": "N",
+              "execution": "default"
+            }
+          ],
+          "gap": "原生 NSAlert 长名称完整换行、不可逆文案、Return 不触发删除/Esc 取消/明确按钮、真实按钮记录回调；部分删除真实文件入口仍需完整验收。"
         }
       }
     },
@@ -677,6 +758,12 @@
               "execution": "default"
             },
             {
+              "test": "RuntimeStabilityTests.testWatchdogProbeDetectsTrackingThatBeginsAndEndsBeforeDelivery",
+              "file": "Tests/RegressionTests/RuntimeStabilityTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
               "test": "RuntimeStabilityTests.testHotThreadCPUAttributionUsesDeltaAndStableID",
               "file": "Tests/RegressionTests/RuntimeStabilityTests.swift",
               "layer": "U",
@@ -690,6 +777,43 @@
           "status": "missing",
           "evidence": [],
           "gap": "尚无此场景的直接验证断言；补足隔离fixture及真实入口。"
+        },
+        "maintenance_window_width": {
+          "target": "主窗口从宽布局缩至声明的 840pt 最小宽度，功能选择、容量、筛选和侧栏仍可用；恢复宽布局保留选择和筛选内容",
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "MaintenanceWindowWidthTests.testActualMainWindowCanResizeWithSidebarAndToolbar",
+              "file": "Tests/RegressionTests/MaintenanceWindowWidthTests.swift",
+              "layer": "N",
+              "execution": "default"
+            },
+            {
+              "test": "MaintenanceWindowWidthTests.testPrimaryHeaderAdaptsAndHiddenPagesDoNotHoldWindowWidth",
+              "file": "Tests/RegressionTests/MaintenanceWindowWidthTests.swift",
+              "layer": "N",
+              "execution": "default"
+            },
+            {
+              "test": "MaintenanceWindowWidthTests.testActualMainWindowJunkLandingDoesNotGrowOrLockHeight",
+              "file": "Tests/RegressionTests/MaintenanceWindowWidthTests.swift",
+              "layer": "N",
+              "execution": "default"
+            },
+            {
+              "test": "MaintenanceWindowWidthTests.testMaintenanceFallbackSegmentRebuildAndResizeDoNotFocusSearch",
+              "file": "Tests/RegressionTests/MaintenanceWindowWidthTests.swift",
+              "layer": "N",
+              "execution": "default"
+            },
+            {
+              "test": "MaintenanceWindowWidthTests.testMaintenanceSearchDoesNotTakeFocusDuringNavigation",
+              "file": "Tests/RegressionTests/MaintenanceWindowWidthTests.swift",
+              "layer": "N",
+              "execution": "default"
+            }
+          ],
+          "gap": "原生隔离窗口验证 840pt、侧栏、工具栏溢出及中英文三种材质的宽窄切换；真实分区按钮/选择器切换、540/680/780pt 高度、滚动、合成扫描取消及恢复均覆盖；尚待签名安装 App 的真实拖拽和视觉验收。"
         }
       }
     },
@@ -938,6 +1062,12 @@
               "file": "Tests/RegressionTests/MaintenanceColumnFitTests.swift",
               "layer": "N",
               "execution": "default"
+            },
+            {
+              "test": "TableLayoutAuditTests.testSpaceAndDirectoryDiffUseRealDisposableRows",
+              "file": "Tests/RegressionTests/TableLayoutAudit.swift",
+              "layer": "N",
+              "execution": "default"
             }
           ],
           "gap": "真实原生隔离列表和合成数据通过；真实签名 App 多窗口、非本应用外部变更的完整入口待验收。"
@@ -1071,9 +1201,16 @@
         },
         "visual": {
           "target": "危险动作和部分结果、预计和实际大小",
-          "status": "missing",
-          "evidence": [],
-          "gap": "尚无此场景的直接验证断言；补足隔离fixture及真实入口。"
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "IndependentPanelSpacingTests.testIndependentPanelsNativeWidthMatrix",
+              "file": "Tests/RegressionTests/IndependentPanelSpacingTests.swift",
+              "layer": "N",
+              "execution": "default"
+            }
+          ],
+          "gap": "维护任务入口与清理支持弹层（初始、展开）几何、执行操作可达、文字对比；完整清理确认和实际删除回执仍需独立验收。"
         },
         "mole_scoped_cache_and_read_only_inventory": {
           "target": "微信、企微、Obsidian 精确缓存叶与共享容器保护；工具真实路径并重新验证；模拟器可用性、版本、系统只读占用不误删；可选择与只读项目分离、未知及取消失败关闭",
@@ -1166,6 +1303,18 @@
               "file": "Tests/RegressionTests/MaintenanceColumnFitTests.swift",
               "layer": "N",
               "execution": "default"
+            },
+            {
+              "test": "TableLayoutAuditTests.testAppUninstallerRealColumnsAcrossSplitAndWindowResize",
+              "file": "Tests/RegressionTests/TableLayoutAudit.swift",
+              "layer": "N",
+              "execution": "default"
+            },
+            {
+              "test": "TableLayoutAuditTests.testAllLoadedMaintenanceTablesAtWideNarrowAndRecovery",
+              "file": "Tests/RegressionTests/TableLayoutAudit.swift",
+              "layer": "N",
+              "execution": "default"
             }
           ],
           "gap": "共享原生 NSTableView 窄宽模型与几何已验证；签名安装版各维护页面视觉及手工拖宽待验收。"
@@ -1211,6 +1360,12 @@
               "file": "Tests/RegressionTests/StartupItemsMutationTests.swift",
               "layer": "I",
               "execution": "default"
+            },
+            {
+              "test": "TableLayoutAuditTests.testStartupSelectionIdentityAndHiddenScopeAcrossFilterResizeAndCancel",
+              "file": "Tests/RegressionTests/TableLayoutAudit.swift",
+              "layer": "N",
+              "execution": "default"
             }
           ],
           "gap": "现有证据仅覆盖列出的断言，仍需通过该工作流的真实入口核实结果、异常及恢复。"
@@ -1230,9 +1385,16 @@
         },
         "visual": {
           "target": "授权提示、拒绝、部分错误",
-          "status": "missing",
-          "evidence": [],
-          "gap": "尚无此场景的直接验证断言；补足隔离fixture及真实入口。"
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "IndependentPanelSpacingTests.testIndependentPanelsNativeWidthMatrix",
+              "file": "Tests/RegressionTests/IndependentPanelSpacingTests.swift",
+              "layer": "N",
+              "execution": "default"
+            }
+          ],
+          "gap": "系统维护工具箱最小宽度、真实单列任务执行按钮可见性、长文案、中英文深浅；用户授权弹窗、拒绝和真实维护结果尚需验收。"
         }
       }
     },
@@ -1587,9 +1749,16 @@
         },
         "visual": {
           "target": "密码、冲突、取消与进度状态",
-          "status": "missing",
-          "evidence": [],
-          "gap": "尚无此场景的直接验证断言；补足隔离fixture及真实入口。"
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "IndependentWindowSpacingTests.testIndependentWindowGeometryMatrix",
+              "file": "Tests/RegressionTests/IndependentWindowSpacingTests.swift",
+              "layer": "N",
+              "execution": "default"
+            }
+          ],
+          "gap": "中英文深浅色、原生压缩/解压配置、运行与恢复、密码本、预览及锁定窗口几何与操作状态；仍须签名 App 真正压缩/解压密码错误和冲突窗口验收。"
         }
       }
     },
@@ -1721,9 +1890,16 @@
         },
         "visual": {
           "target": "各画风、深浅环境、大小与减少动态效果",
-          "status": "missing",
-          "evidence": [],
-          "gap": "尚无此场景的直接验证断言；补足隔离fixture及真实入口。"
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "RemainingPanelSpacingTests.testStaticPetWorldCanvasExitAndInitialActorGeometry",
+              "file": "Tests/RegressionTests/RemainingPanelSpacingTests.swift",
+              "layer": "N",
+              "execution": "default"
+            }
+          ],
+          "gap": "真实静态画布 12 组，12 角色与退出控件在三分辨率中英文深浅内可见；实际全屏窗口退出、持续渲染和屏保入口需独立会话。"
         }
       }
     },
@@ -2191,9 +2367,16 @@
         },
         "visual": {
           "target": "长文件、代码字号、错误提示",
-          "status": "missing",
-          "evidence": [],
-          "gap": "尚无此场景的直接验证断言；补足隔离fixture及真实入口。"
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "IndependentWindowSpacingTests.testIndependentWindowGeometryMatrix",
+              "file": "Tests/RegressionTests/IndependentWindowSpacingTests.swift",
+              "layer": "N",
+              "execution": "default"
+            }
+          ],
+          "gap": "实际源码预览与重新加载的独立窗口中英文深浅色窄宽几何；Quick Look、图片、PDF、网页系统预览仍需真实入口。"
         }
       }
     },
@@ -2268,9 +2451,22 @@
         },
         "visual": {
           "target": "计划确认与部分失败",
-          "status": "missing",
-          "evidence": [],
-          "gap": "尚无此场景的直接验证断言；补足隔离fixture及真实入口。"
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "IndependentWindowSpacingTests.testIndependentWindowGeometryMatrix",
+              "file": "Tests/RegressionTests/IndependentWindowSpacingTests.swift",
+              "layer": "N",
+              "execution": "default"
+            },
+            {
+              "test": "RemainingPanelSpacingTests.testDirectorySyncPlanNativeConfirmationGeometry",
+              "file": "Tests/RegressionTests/RemainingPanelSpacingTests.swift",
+              "layer": "N",
+              "execution": "default"
+            }
+          ],
+          "gap": "真实文件差异内容、独立窗口与同步计划确认共六状态，覆盖/镜像明确确认、Return 不触发危险动作、Esc 取消；真实同步部分失败仍待完整签名入口。"
         }
       }
     },
@@ -2367,6 +2563,82 @@
             }
           ],
           "gap": "本次新增针对性回归，仍须完整真实入口验收及未覆盖子场景；测试执行结果另行记录。"
+        },
+        "overall_spacing_matrix": {
+          "target": "以实际布局几何量化中英文、深浅色、宽窄窗口的间距、对齐、重叠、剪裁和最小宽度；同组紧凑、跨组留白，记录合理的原生控件例外",
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "OverallSpacingAuditTests.testOverallSpacingMatrixOnNativeMaintenanceAndSettingsViews",
+              "file": "Tests/RegressionTests/OverallSpacingAuditTests.swift",
+              "layer": "N",
+              "execution": "opt-in",
+              "env": {
+                "FINDERX_SPACING_AUDIT": "1"
+              }
+            },
+            {
+              "test": "SystemStatusResponsiveLayoutTests.testNativeMetricGridAdaptsAndTableStaysReachable",
+              "file": "Tests/RegressionTests/SystemStatusResponsiveLayoutTests.swift",
+              "layer": "N",
+              "execution": "default"
+            },
+            {
+              "test": "JunkResponsiveLayoutTests.testNativeLandingWrapsCategoriesAndKeepsScanReachableWhenResized",
+              "file": "Tests/RegressionTests/JunkResponsiveLayoutTests.swift",
+              "layer": "N",
+              "execution": "default"
+            },
+            {
+              "test": "JunkResponsiveLayoutTests.testNativeResultsWrapActionsAndPreserveSelectionCancelAndRecovery",
+              "file": "Tests/RegressionTests/JunkResponsiveLayoutTests.swift",
+              "layer": "N",
+              "execution": "default"
+            },
+            {
+              "test": "JunkResponsiveLayoutTests.testMaintenanceEntryHasStableLandingGeometryAcrossAppearanceAndWidth",
+              "file": "Tests/RegressionTests/JunkResponsiveLayoutTests.swift",
+              "layer": "N",
+              "execution": "default"
+            },
+            {
+              "test": "WidgetResponsiveLayoutTests.testAllStudioTabsFitAndReturnToWideLayoutWithoutChangingPreferences",
+              "file": "Tests/RegressionTests/WidgetResponsiveLayoutTests.swift",
+              "layer": "N",
+              "execution": "default"
+            },
+            {
+              "test": "AgentHubResponsiveLayoutTests.testNativeToolbarAndDetailKeepControlsAndDraftAcrossResponsiveWidths",
+              "file": "Tests/RegressionTests/AgentHubResponsiveLayoutTests.swift",
+              "layer": "N",
+              "execution": "default"
+            },
+            {
+              "test": "DesignSystemComplianceTests.testBreadcrumbPointerTargetsLongPathNarrowWidthAndEditingRecovery",
+              "file": "Tests/RegressionTests/DesignSystemComplianceTests.swift",
+              "layer": "N",
+              "execution": "default"
+            },
+            {
+              "test": "DesignSystemComplianceTests.testFileListMaximumTypographyAtNarrowAndWideWidthsInHighContrast",
+              "file": "Tests/RegressionTests/DesignSystemComplianceTests.swift",
+              "layer": "N",
+              "execution": "default"
+            },
+            {
+              "test": "DesignSystemComplianceTests.testMaterialVariantsPreserveRealControlHitAndSemanticContrast",
+              "file": "Tests/RegressionTests/DesignSystemComplianceTests.swift",
+              "layer": "N",
+              "execution": "default"
+            },
+            {
+              "test": "DesignSystemComplianceTests.testSettingsShortcutSectionRhythmAndCardOrder",
+              "file": "Tests/RegressionTests/DesignSystemComplianceTests.swift",
+              "layer": "N",
+              "execution": "default"
+            }
+          ],
+          "gap": "Apple HIG 布局与材质、Carbon 间距、Material 响应式及 WCAG 客观指标适配原生 AppKit；1000 组矩阵要求完整 JSON，实际 24pt 或足够间隔、圆角、分组、对比及可恢复截断；真实 VoiceOver、全键盘访问、WindowServer 壁纸/系统设置和签名入口仍需隔离 GUI 验收，不称 WCAG 认证。"
         },
         "hud_transient_legibility": {
           "target": "亮度/音量及进度 HUD 深浅色、相反/复杂背景下文字和图形可读，精确复用 Dock 原生 clear 液态玻璃组件，无额外背景层；实际像素对照透光、前景描边保持辨识度；连续更新、取消、退出和进度恢复",
@@ -2787,9 +3059,15 @@
               "file": "Tests/RegressionTests/SpatialDockRailTests.swift",
               "layer": "N",
               "execution": "default"
+            },
+            {
+              "test": "SpatialDockUnifiedModeTests.testUnifiedFullscreenEdgeRevealUsesVerifiedTopologyWithoutExactWindowMembership",
+              "file": "Tests/RegressionTests/SpatialDockUnifiedModeTests.swift",
+              "layer": "U",
+              "execution": "default"
             }
           ],
-          "gap": "隔离模型及真实 AppKit rail 控件，不代表实机两桌面/两屏的全屏手势及跨Space点击最终焦点，签名版实测待执行。",
+          "gap": "隔离模型及真实 AppKit rail 控件，不代表实机两桌面/两屏的全屏手势及跨Space点击最终焦点，签名版实测待执行。 新增真实拓扑投影→全屏边缘资格判断的红绿回归，明确不提升窗口归属权限；签名运行版的真实底边悬停仍待验收。",
           "regression_reason": "用户明确移除 More/Overflow 按钮，旧 testFullscreenUnifiedRailNativeControlDispatchAndOverflow 不再对应产品入口；testFullscreenUnifiedRailNativeControlDispatchAndScroll 验收替代的边缘滚动与派发，保留全屏统一入口约束。"
         },
         "unlisted_app_availability": {
@@ -2975,6 +3253,15 @@
               }
             },
             {
+              "test": "SpatialDockPreviewTests.testLiveBlockedOptionalPreviewDoesNotDelayAuthority",
+              "file": "Tests/RegressionTests/SpatialDockPreviewTests.swift",
+              "layer": "P",
+              "execution": "opt-in",
+              "env": {
+                "FINDERX_SPACE_PREVIEW_LIVE": "1"
+              }
+            },
+            {
               "test": "SpatialDockPreviewTests.testDelayedIdentityWatchCannotInvalidateNewlyObservedPreview",
               "file": "Tests/RegressionTests/SpatialDockPreviewTests.swift",
               "layer": "U",
@@ -2982,6 +3269,89 @@
             }
           ],
           "gap": "完整签名真实桌面手势长尾仍需观察；正向预览不授权交互；隔离 native 控制器及真实只读原生对账已纳入证据。"
+        },
+        "unified_dock_mode": {
+          "target": "统一 Dock 不按屏幕或桌面分组，公共应用列表、常驻活动、当前桌面精确打开以及全屏原生打开互不混淆；切换模式时拒绝陈旧作用目标",
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "SpatialDockUnifiedModeTests.testUnifiedTopologyIsNotWindowAuthorityAndKeepsNativeFullscreenSeparate",
+              "file": "Tests/RegressionTests/SpatialDockUnifiedModeTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "SpatialDockUnifiedModeTests.testUnifiedTransitionCommitsTopologyWithoutWaitingForWindowMembership",
+              "file": "Tests/RegressionTests/SpatialDockUnifiedModeTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "SpatialDockUnifiedModeTests.testUnifiedAppIdentityAndRoutesAreIndependentOfSpace",
+              "file": "Tests/RegressionTests/SpatialDockUnifiedModeTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "SpatialDockUnifiedModeTests.testLiveUnifiedNativeTopologyDoesNotReadExactMembership",
+              "file": "Tests/RegressionTests/SpatialDockUnifiedModeTests.swift",
+              "layer": "P",
+              "execution": "opt-in",
+              "env": {
+                "FINDERX_UNIFIED_DOCK_LIVE": "1"
+              }
+            },
+            {
+              "test": "SpatialDockUnifiedModeTests.testIsolatedNativeUnifiedRailsRemainStableAndRetainActivityThroughSwitch",
+              "file": "Tests/RegressionTests/SpatialDockUnifiedModeTests.swift",
+              "layer": "N",
+              "execution": "opt-in",
+              "env": {
+                "FINDERX_UNIFIED_DOCK_NATIVE": "1"
+              }
+            },
+            {
+              "test": "SpatialDockUnifiedModeTests.testUnifiedFullscreenEdgeRevealUsesVerifiedTopologyWithoutExactWindowMembership",
+              "file": "Tests/RegressionTests/SpatialDockUnifiedModeTests.swift",
+              "layer": "U",
+              "execution": "default"
+            }
+          ],
+          "gap": "真实双屏原生读取与隔离控制器列表/活动/点击路由/取消/模式恢复；仍需签名应用实机通过统一入口搬移外部临时应用及全屏边缘恢复，不以只读或注入点击冒充。 新增真实拓扑投影→全屏边缘资格判断的红绿回归，明确不提升窗口归属权限；签名运行版的真实底边悬停仍待验收。"
+        },
+        "pinned_click_coalescence": {
+          "target": "同一应用、同一桌面、同一进程身份的连续点击合并为一次搬移和聚焦；不同应用/桌面/进程复用立即取消旧操作；AX 窗口 ID 暂时不可读时仅在全部所属窗口明确本地的证据下激活应用",
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "SpatialDockPinnedClickTests.testRepeatedPinnedClicksKeepPendingMoveAndDifferentIntentSupersedes",
+              "file": "Tests/RegressionTests/SpatialDockPinnedClickTests.swift",
+              "layer": "I",
+              "execution": "default"
+            },
+            {
+              "test": "SpatialDockPinnedClickTests.testPinnedClickCoalescenceNeverCrossesSpaceProcessIdentityOrMoveMode",
+              "file": "Tests/RegressionTests/SpatialDockPinnedClickTests.swift",
+              "layer": "I",
+              "execution": "default"
+            },
+            {
+              "test": "SpatialDockPinnedClickTests.testAllLocalQuartzProofPermitsAppFocusWithoutGuessingAXWindowID",
+              "file": "Tests/RegressionTests/SpatialDockPinnedClickTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "SpatialDockPinnedClickTests.testLiveReadOnlyLocalActivationProofForObservedApps",
+              "file": "Tests/RegressionTests/SpatialDockPinnedClickTests.swift",
+              "layer": "N",
+              "execution": "opt-in",
+              "env": {
+                "FINDERX_PIN_LOCAL_READ_ONLY": "1"
+              }
+            }
+          ],
+          "gap": "已覆盖实际交互令牌合并、取消、回退、恢复及严格本地原生窗口证据；真实签名应用的连续物理点击和视觉呈现延迟须继续验证，不把只读探测视作完成聚焦。"
         },
         "fullscreen_fit_overflow": {
           "target": "普通与全屏按实际宽度优先显示全部真实应用，48–32pt自适应；极窄时边缘悬停自动横向浏览、直接点击、离开取消、恢复宽屏；无更多入口",
@@ -3010,6 +3380,15 @@
               "file": "Tests/RegressionTests/SpatialDockFullscreenFitTests.swift",
               "layer": "N",
               "execution": "default"
+            },
+            {
+              "test": "SpatialDockFullscreenFitTests.testNativeActualBarHoverScrollClickCancellationAndWidthRecovery",
+              "file": "Tests/RegressionTests/SpatialDockFullscreenFitTests.swift",
+              "layer": "N",
+              "execution": "opt-in",
+              "env": {
+                "FINDERX_NATIVE_DOCK_HOVER": "1"
+              }
             },
             {
               "test": "SpatialDockFullscreenFitTests.testDenseNativeRailScrollRenderBudget",
@@ -3136,6 +3515,12 @@
             },
             {
               "test": "SpatialDockBadgeTests.testArtworkContrastSizeAndActualNativeBadgeLayerReuse",
+              "file": "Tests/RegressionTests/SpatialDockBadgeTests.swift",
+              "layer": "N",
+              "execution": "default"
+            },
+            {
+              "test": "SpatialDockBadgeTests.testIsolatedBadgeTileRenderingAtRestAndZoom",
               "file": "Tests/RegressionTests/SpatialDockBadgeTests.swift",
               "layer": "N",
               "execution": "default"
@@ -3676,9 +4061,16 @@
         },
         "visual": {
           "target": "候选、拒绝与需授权提示",
-          "status": "missing",
-          "evidence": [],
-          "gap": "尚无此场景的直接验证断言；补足隔离fixture及真实入口。"
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "RemainingPanelSpacingTests.testDeveloperIndexAndOnboardingNativeGeometry",
+              "file": "Tests/RegressionTests/RemainingPanelSpacingTests.swift",
+              "layer": "N",
+              "execution": "default"
+            }
+          ],
+          "gap": "实际索引保护三模式、长路径、窄中宽、中英文深浅，完整 tooltip 与动作可达；真实 Spotlight 配置及恢复需隔离系统验收。"
         }
       }
     },
@@ -3761,9 +4153,16 @@
         },
         "visual": {
           "target": "跨 OS 原生对话框、权限及升级提示",
-          "status": "missing",
-          "evidence": [],
-          "gap": "尚无此场景的直接验证断言；补足隔离fixture及真实入口。"
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "RemainingPanelSpacingTests.testDeveloperIndexAndOnboardingNativeGeometry",
+              "file": "Tests/RegressionTests/RemainingPanelSpacingTests.swift",
+              "layer": "N",
+              "execution": "default"
+            }
+          ],
+          "gap": "首次引导原生窗口授权/未授权、路由恢复预览，中英文深浅；真实系统授权、路由、扩展注册仍需隔离验证。"
         }
       }
     },
@@ -3783,6 +4182,12 @@
           "status": "partial",
           "evidence": [
             {
+              "test": "PresenceTests.testCorroboratedWaterBreakUsesSelectedDelayAfterBothAdaptiveSoftGaps",
+              "file": "Tests/RegressionTests/PresenceTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
               "test": "PresenceTests.testEMASmoothingAndAsymmetricDwell",
               "file": "Tests/RegressionTests/PresenceTests.swift",
               "layer": "U",
@@ -3796,6 +4201,12 @@
           "status": "partial",
           "evidence": [
             {
+              "test": "PresenceTests.testObservedWaterBreakDualSilenceAndOneWeakPacketRemainsLossProtection",
+              "file": "Tests/RegressionTests/PresenceTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
               "test": "PresenceTests.testSignalLossTimeoutIsUncertainBeforeLongLossConfirmation",
               "file": "Tests/RegressionTests/PresenceTests.swift",
               "layer": "U",
@@ -3808,6 +4219,24 @@
           "target": "手动解锁与冷却守卫",
           "status": "partial",
           "evidence": [
+            {
+              "test": "PresenceTests.testCorroboratedFreshExtremeReceiptRestartsSelectedGuard",
+              "file": "Tests/RegressionTests/PresenceTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "PresenceTests.testPolicyRequiresExplicitCorroborationToAuthorizeUnknownState",
+              "file": "Tests/RegressionTests/PresenceTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "PresenceTests.testCorroboratedWaterBreakDoesNotRelaxOrdinaryLossAndActivitySafety",
+              "file": "Tests/RegressionTests/PresenceTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
             {
               "test": "PresenceTests.testPolicyEngineLockWakeManualGuardAndCooldown",
               "file": "Tests/RegressionTests/PresenceTests.swift",

@@ -52,7 +52,7 @@ final class StartupItemsView: NSView, NSTableViewDataSource, NSTableViewDelegate
     private let trashBtn = SpacePillButton(title: L("移到废纸篓", "Move to Trash"), symbol: "trash", tone: .destructive)
 
     private let tableCard = SpaceRoundedCardView(cornerRadius: LiquidGlassTokens.Radius.card, showsBorder: true)
-    private let scrollView = GlassScrollView()
+    private let scrollView = ColumnFittingScrollView()
     private let tableView = ContextMenuTableView()
     private let pathFooterBar = SpacePathFooterBar()
     private let statusOverlay = NSTextField(labelWithString: "")
@@ -123,9 +123,9 @@ final class StartupItemsView: NSView, NSTableViewDataSource, NSTableViewDelegate
 
     private func setupUI() {
         summaryLabel.font = .systemFont(ofSize: 12, weight: .medium)
-        summaryLabel.textColor = .secondaryLabelColor
-        summaryLabel.lineBreakMode = .byTruncatingTail
-        summaryLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        summaryLabel.textColor = LiquidGlassTokens.readableSecondaryText
+        SettingsUI.configureWrappingLabel(summaryLabel)
+        summaryLabel.maximumNumberOfLines = 2
 
         filterBtn.target = self
         filterBtn.action = #selector(showFilterMenu)
@@ -160,6 +160,7 @@ final class StartupItemsView: NSView, NSTableViewDataSource, NSTableViewDelegate
         setupTable()
 
         scrollView.documentView = tableView
+        scrollView.onViewportWidthChange = { [weak self] in self?.fitTableColumns() }
         scrollView.drawsBackground = false
         scrollView.hasVerticalScroller = true
         scrollView.autohidesScrollers = true
@@ -246,7 +247,7 @@ final class StartupItemsView: NSView, NSTableViewDataSource, NSTableViewDelegate
         tableView.backgroundColor = .clear
         tableView.usesAlternatingRowBackgroundColors = false
         tableView.allowsMultipleSelection = true
-        tableView.columnAutoresizingStyle = .sequentialColumnAutoresizingStyle
+        tableView.columnAutoresizingStyle = .noColumnAutoresizing
         tableView.dataSource = self
         tableView.delegate = self
         tableView.target = self
@@ -260,6 +261,38 @@ final class StartupItemsView: NSView, NSTableViewDataSource, NSTableViewDelegate
             self?.buildContextMenu(clickedRow: clickedRow)
         }
     }
+
+    /// Preserve the selectable row, scope, running state and Enable action.
+    /// At compact widths the command and trigger remain in the full row
+    /// tooltip instead of forcing the actual action column offscreen.
+    private func fitTableColumns() {
+        let width = scrollView.contentView.bounds.width
+        guard width > 80 else { return }
+        func setHidden(_ id: String, _ hidden: Bool) {
+            let col = tableView.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier(id))
+            if col?.isHidden != hidden { col?.isHidden = hidden }
+        }
+        setHidden("target", width < 820)
+        setHidden("trigger", width < 690)
+        var fixed: [MaintenanceTableColumnFit.Fixed] = [
+            .init(id:"check",preferred:30,minimum:30),
+            .init(id:"scope",preferred:106,minimum:66),
+            .init(id:"status",preferred:126,minimum:88),
+            .init(id:"toggle",preferred:58,minimum:54)
+        ]
+        if width >= 690 { fixed.insert(.init(id:"trigger",preferred:130,minimum:74),at:0) }
+        if width >= 820 { fixed.insert(.init(id:"target",preferred:280,minimum:114),at:0) }
+        // The name is the flexible primary, not the status/enable control.
+        MaintenanceTableColumnFit.apply(to: tableView, viewport: width, primaryID:"name",
+                                       primaryMinimum:114,fixed:fixed)
+    }
+
+    #if DEBUG
+    func installTableLayoutFixture(_ items: [StartupItem]) {
+        allItems = items; hasLoadedOnce = true
+        applyFilter()
+    }
+    #endif
 
     // MARK: - 筛选与状态栏更新
 
@@ -317,6 +350,7 @@ final class StartupItemsView: NSView, NSTableViewDataSource, NSTableViewDelegate
         let runningCount = allItems.filter { $0.state.isRunning }.count
         let brokenCount = allItems.filter { $0.state.isBroken }.count
         let checkedCount = checkedIDs.count
+        let hiddenCheckedCount = checkedIDs.subtracting(visibleItems.map(\.id)).count
 
         if checkedCount > 0 {
             summaryLabel.stringValue = L(
@@ -330,6 +364,19 @@ final class StartupItemsView: NSView, NSTableViewDataSource, NSTableViewDelegate
             )
         }
 
+        summaryLabel.toolTip = summaryLabel.stringValue
+        summaryLabel.stringValue = checkedCount > 0
+            ? L("选 \(checkedCount)/\(total) · 运行 \(runningCount) · 失效 \(brokenCount)", "\(checkedCount)/\(total) · \(runningCount) running · \(brokenCount) broken")
+            : L("共 \(total) · 运行 \(runningCount) · 失效 \(brokenCount)", "\(total) total · \(runningCount) running · \(brokenCount) broken")
+        if hiddenCheckedCount > 0 {
+            let hiddenNote = L("当前筛选隐藏 \(hiddenCheckedCount) 个已勾选项；清理仍包含这些项目。",
+                               "\(hiddenCheckedCount) checked item(s) are hidden by the current filter and remain selected for cleanup.")
+            summaryLabel.stringValue = L("选 \(checkedCount) · 隐藏 \(hiddenCheckedCount)",
+                                         "\(checkedCount) checked · \(hiddenCheckedCount) hidden")
+            summaryLabel.toolTip = [summaryLabel.toolTip, hiddenNote].compactMap { $0 }.joined(separator: "\n")
+        }
+        summaryLabel.toolTip = summaryLabel.stringValue + "\n" + (summaryLabel.toolTip ?? "")
+        summaryLabel.setAccessibilityLabel(summaryLabel.toolTip)
         selectBrokenBtn.isHidden = (brokenCount == 0)
         clearChecksBtn.isHidden = (checkedCount == 0)
         trashBtn.isEnabled = checkedCount > 0 && !isScanning && busyIDs.isEmpty
@@ -395,11 +442,18 @@ final class StartupItemsView: NSView, NSTableViewDataSource, NSTableViewDelegate
             ? L("\n\n包含系统目录启动项，移入废纸篓时将请求管理员授权。", "\n\nIncludes system items; administrator permission will be requested.")
             : ""
 
+        let visibleIDs = Set(visibleItems.map(\.id))
+        let hiddenCount = targets.filter { !visibleIDs.contains($0.id) }.count
+        let hiddenNote = hiddenCount > 0
+            ? L("\n\n其中 \(hiddenCount) 项被当前筛选隐藏，仍会执行清理。",
+                "\n\nIncludes \(hiddenCount) item(s) hidden by the current filter.")
+            : ""
+
         AlertPresenter.confirmTrash(
             messageText: L("确定将 \(targets.count) 个启动项移到废纸篓？", "Move \(targets.count) startup item(s) to Trash?"),
             informativeText: L(
-                "将先停止对应的后台服务，再把配置文件移到废纸篓：\n\(names)\(more)\(adminNote)",
-                "Services will be unloaded before moving their plist files to Trash:\n\(names)\(more)\(adminNote)"
+                "将先停止对应的后台服务，再把配置文件移到废纸篓：\n\(names)\(more)\(hiddenNote)\(adminNote)",
+                "Services will be unloaded before moving their plist files to Trash:\n\(names)\(more)\(hiddenNote)\(adminNote)"
             ),
             in: window,
             alwaysConfirm: true
@@ -668,7 +722,7 @@ final class StartupItemsView: NSView, NSTableViewDataSource, NSTableViewDelegate
                 c.identifier = id
                 return c
             }()
-            cell.configure(text: item.scope.title, color: item.scope.badgeColor, tooltip: nil)
+            cell.configure(text: item.scope.title, color: item.scope.badgeColor, tooltip: item.scope.title)
             return cell
 
         case "trigger":
@@ -676,7 +730,7 @@ final class StartupItemsView: NSView, NSTableViewDataSource, NSTableViewDelegate
             let cell = (tableView.makeView(withIdentifier: id, owner: nil) as? StartupTextCell) ?? StartupTextCell(identifier: id)
             cell.label.stringValue = item.triggerSummary
             cell.label.textColor = .secondaryLabelColor
-            cell.toolTip = nil
+            cell.toolTip = item.triggerSummary
             return cell
 
         case "target":
@@ -685,7 +739,7 @@ final class StartupItemsView: NSView, NSTableViewDataSource, NSTableViewDelegate
             cell.label.stringValue = item.commandSummary
             cell.label.font = .monospacedSystemFont(ofSize: max(10.5, AppSettings.shared.fontSize - 1.5), weight: .regular)
             cell.label.textColor = item.state.isBroken ? .systemRed : .secondaryLabelColor
-            cell.toolTip = nil
+            cell.toolTip = item.commandSummary
             return cell
 
         case "status":
@@ -695,7 +749,7 @@ final class StartupItemsView: NSView, NSTableViewDataSource, NSTableViewDelegate
                 c.identifier = id
                 return c
             }()
-            cell.configure(text: item.state.badgeText, color: item.state.badgeColor, tooltip: nil)
+            cell.configure(text: item.state.badgeText, color: item.state.badgeColor, tooltip: item.state.badgeText)
             return cell
 
         case "toggle":
@@ -831,6 +885,7 @@ private final class StartupNameCell: NSTableCellView {
         iconView.contentTintColor = item.state.isBroken ? .systemRed : nil
         primaryLabel.stringValue = item.displayName
         secondaryLabel.stringValue = item.label
-        toolTip = nil
+        toolTip = [item.displayName, item.label, item.scope.title, item.state.badgeText,
+                   item.triggerSummary, item.commandSummary, item.itemURL.path].joined(separator:"\n")
     }
 }

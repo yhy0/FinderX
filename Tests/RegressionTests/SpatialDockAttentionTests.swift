@@ -32,7 +32,7 @@ final class SpatialDockAttentionTests: XCTestCase {
         XCTAssertEqual(result[0].group,group)
         XCTAssertTrue(result[0].requestsAttention)
         XCTAssertNil(result[0].attentionOnlyPID)
-        let unified=SpatialDockRailPolicy.composeFullscreenReveal(pins:[],applications:[a,b],identities:[a.pid:identity,b.pid:identity])
+        let unified=SpatialDockRailPolicy.composeUnifiedApplications(pins:[],applications:[a,b],identities:[a.pid:identity,b.pid:identity])
         let target=SpatialDockAttentionPolicy.project(unified,apps:[a,b],requested:[b.pid:identity])
         XCTAssertEqual(target.map(\.id),unified.map(\.id))
         XCTAssertEqual(target.filter(\.requestsAttention).count,1)

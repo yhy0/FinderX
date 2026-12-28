@@ -42,6 +42,49 @@ enum AlertPresenter {
         present(alert, in: window)
     }
 
+    /// Critical, irreversible confirmation must never submit destructive work
+    /// on a stray Return. Keep native NSAlert styling and Escape cancellation.
+    static func confirmationAlert(
+        title: String,
+        message: String,
+        confirmTitle: String,
+        cancelTitle: String = L("取消", "Cancel"),
+        style: NSAlert.Style = .warning
+    ) -> NSAlert {
+        let alert = NSAlert()
+        alert.alertStyle = style
+        alert.messageText = title
+        alert.informativeText = message
+        let confirm = alert.addButton(withTitle: confirmTitle)
+        let cancel = alert.addButton(withTitle: cancelTitle)
+        if style == .critical {
+            confirm.hasDestructiveAction = true
+            alert.layout()
+            alert.window.defaultButtonCell = nil
+            confirm.keyEquivalent = ""
+            cancel.keyEquivalent = "\u{1b}"
+        }
+        return alert
+    }
+
+    static func permanentRemovalAlert(names: [String]) -> NSAlert {
+        let single = names.count == 1
+        let warning = single
+            ? L("此操作不可撤销，文件将不会进入废纸篓。", "This item will be deleted immediately. You can’t undo this action.")
+            : L("此操作不可撤销，文件将不会进入废纸篓。", "These items will be deleted immediately. You can’t undo this action.")
+        // Keep the consequence visible even for a legal 255-byte filename.
+        // The full name remains in the native wrapping informative text.
+        let message = single ? "“\(names[0])”\n\n" + warning : warning
+        return confirmationAlert(
+            title: single
+                ? L("确定要彻底删除此项目吗？", "Delete This Item Immediately?")
+                : L("确定要彻底删除这 \(names.count) 个项目吗？", "Delete \(names.count) items immediately?"),
+            message: message,
+            confirmTitle: L("彻底删除", "Delete Immediately"),
+            style: .critical
+        )
+    }
+
     static func confirm(
         title: String,
         message: String,
@@ -51,12 +94,8 @@ enum AlertPresenter {
         in window: NSWindow?,
         onConfirm: @escaping () -> Void
     ) {
-        let alert = NSAlert()
-        alert.alertStyle = style
-        alert.messageText = title
-        alert.informativeText = message
-        alert.addButton(withTitle: confirmTitle)
-        alert.addButton(withTitle: cancelTitle)
+        let alert = confirmationAlert(title: title, message: message, confirmTitle: confirmTitle,
+                                      cancelTitle: cancelTitle, style: style)
         present(alert, in: window) { response in
             if response == .alertFirstButtonReturn {
                 onConfirm()

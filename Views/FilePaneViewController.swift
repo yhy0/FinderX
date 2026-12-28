@@ -680,26 +680,26 @@ final class FilePaneViewController: NSViewController,
 
             backButton.leadingAnchor.constraint(equalTo: navContent.leadingAnchor, constant: 10),
             backButton.centerYAnchor.constraint(equalTo: navContent.centerYAnchor),
-            backButton.widthAnchor.constraint(equalToConstant: 20),
+            backButton.widthAnchor.constraint(equalToConstant: 24),
 
             forwardButton.leadingAnchor.constraint(equalTo: backButton.trailingAnchor, constant: 2),
             forwardButton.centerYAnchor.constraint(equalTo: navContent.centerYAnchor),
-            forwardButton.widthAnchor.constraint(equalToConstant: 20),
+            forwardButton.widthAnchor.constraint(equalToConstant: 24),
 
             moreButton.trailingAnchor.constraint(equalTo: navContent.trailingAnchor, constant: -10),
             moreButton.centerYAnchor.constraint(equalTo: navContent.centerYAnchor),
-            moreButton.widthAnchor.constraint(equalToConstant: 20),
+            moreButton.widthAnchor.constraint(equalToConstant: 24),
 
             focusZoomButton.trailingAnchor.constraint(equalTo: moreButton.leadingAnchor, constant: -2),
             focusZoomButton.centerYAnchor.constraint(equalTo: navContent.centerYAnchor),
 
             browsingButton.trailingAnchor.constraint(equalTo: focusZoomButton.leadingAnchor, constant: -2),
             browsingButton.centerYAnchor.constraint(equalTo: navContent.centerYAnchor),
-            browsingButton.widthAnchor.constraint(equalToConstant: 20),
+            browsingButton.widthAnchor.constraint(equalToConstant: 24),
 
             filterToggleButton.trailingAnchor.constraint(equalTo: browsingButton.leadingAnchor, constant: -4),
             filterToggleButton.centerYAnchor.constraint(equalTo: navContent.centerYAnchor),
-            filterToggleButton.widthAnchor.constraint(equalToConstant: 20),
+            filterToggleButton.widthAnchor.constraint(equalToConstant: 24),
 
             filterField.leadingAnchor.constraint(equalTo: breadcrumbBar.leadingAnchor),
             filterField.trailingAnchor.constraint(equalTo: breadcrumbBar.trailingAnchor),
@@ -717,7 +717,7 @@ final class FilePaneViewController: NSViewController,
 
             hiddenToggleButton.leadingAnchor.constraint(equalTo: statusContainer.leadingAnchor, constant: 10),
             hiddenToggleButton.centerYAnchor.constraint(equalTo: statusContainer.centerYAnchor),
-            hiddenToggleButton.widthAnchor.constraint(equalToConstant: 20),
+            hiddenToggleButton.widthAnchor.constraint(equalToConstant: 24),
 
             statusContent.leadingAnchor.constraint(equalTo: hiddenToggleButton.trailingAnchor, constant: 8),
             statusContent.trailingAnchor.constraint(equalTo: statusContainer.trailingAnchor, constant: -12),
@@ -1029,6 +1029,8 @@ final class FilePaneViewController: NSViewController,
         button.imagePosition = .imageOnly
         button.contentTintColor = .secondaryLabelColor
         button.toolTip = tooltip
+        button.setAccessibilityLabel(tooltip)
+        button.heightAnchor.constraint(equalToConstant: 24).isActive = true
         button.target = self
         button.action = action
         button.translatesAutoresizingMaskIntoConstraints = false
@@ -2362,7 +2364,7 @@ final class FilePaneViewController: NSViewController,
 
     func setFocusZoomState(visible: Bool, maximized: Bool) {
         let tip = maximized ? L("恢复多分区布局", "Restore Multi-Pane Layout") : L("专注放大当前分区", "Focus Zoom Pane")
-        let width: CGFloat = visible ? 20 : 0
+        let width: CGFloat = visible ? 24 : 0
         guard focusZoomButton.toolTip != tip || focusZoomButton.isHidden == visible || focusZoomWidthConstraint?.constant != width else { return }
         focusZoomButton.isHidden = !visible
         focusZoomWidthConstraint?.constant = width
@@ -2370,6 +2372,7 @@ final class FilePaneViewController: NSViewController,
         focusZoomButton.image = NSImage(systemSymbolName: symbol, accessibilityDescription: tip)
         focusZoomButton.contentTintColor = maximized ? .controlAccentColor : .secondaryLabelColor
         focusZoomButton.toolTip = tip
+        focusZoomButton.setAccessibilityLabel(tip)
     }
 
     @objc private func focusZoomClicked(_ sender: NSButton) {
@@ -2975,14 +2978,7 @@ final class FilePaneViewController: NSViewController,
 
     func deletePermanentlyItems(_ items: [FileItem]) {
         guard !items.isEmpty, let targets = removalTargets(for: items) else { return }
-        let alert = NSAlert()
-        alert.alertStyle = .critical
-        alert.messageText = items.count == 1
-            ? L("确定要彻底删除“\(items[0].name)”吗？", "Delete “\(items[0].name)” Immediately?")
-            : L("确定要彻底删除这 \(items.count) 个项目吗？", "Delete \(items.count) items immediately?")
-        alert.informativeText = L("此操作不可撤销，文件将不会进入废纸篓。", "This item will be deleted immediately. You can’t undo this action.")
-        alert.addButton(withTitle: L("彻底删除", "Delete Immediately"))
-        alert.addButton(withTitle: L("取消", "Cancel"))
+        let alert = AlertPresenter.permanentRemovalAlert(names: items.map(\.name))
 
         AlertPresenter.present(alert, in: view.window) { [weak self] response in
             if response == .alertFirstButtonReturn { self?.performRemoval(targets, mode: .permanent) }
@@ -3462,6 +3458,7 @@ final class FilePaneViewController: NSViewController,
             }
             cell.textField?.font = AppSettings.shared.listFont()
             cell.textField?.stringValue = fileItem.name
+            cell.textField?.toolTip = fileItem.name
             cell.alphaValue = alpha
 
             if let tagStack = cell.subviews.first(where: { $0.identifier?.rawValue == "TagDotStack" }) as? NSStackView {

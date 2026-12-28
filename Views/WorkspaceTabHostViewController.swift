@@ -1799,6 +1799,32 @@ final class WorkspaceTabHostViewController: NSViewController {
         if let tabMotionKeyMonitor { NSEvent.removeMonitor(tabMotionKeyMonitor); self.tabMotionKeyMonitor = nil }
     }
 
+    private weak var maintenanceInitialResponder: NSView?
+    private weak var maintenanceFocusWindow: NSWindow?
+
+    // Called both on initial attachment (restored session) and on actual tab
+    // changes. Set an explicit initial target rather than allow AppKit's
+    // default first valid key view to be the maintenance search field.
+    func syncMaintenanceNavigationFocus() {
+        guard let window = view.window else { return }
+        if case .space(let page) = activeEntry.kind,
+           let responder = page.defaultNavigationResponder {
+            let changed = maintenanceInitialResponder !== responder || maintenanceFocusWindow !== window
+            if changed {
+                maintenanceInitialResponder = responder
+                maintenanceFocusWindow = window
+                window.initialFirstResponder = responder
+                page.focusForTabNavigation()
+            }
+        } else if let responder = maintenanceInitialResponder {
+            if maintenanceFocusWindow === window && window.initialFirstResponder === responder {
+                window.initialFirstResponder = nil
+            }
+            maintenanceInitialResponder = nil
+            maintenanceFocusWindow = nil
+        }
+    }
+
     private func updateTabPresentation(animated: Bool, animateContentTransition: Bool = false) {
         cancelTabMotion()
         updateIndicatorAppearance()
@@ -1823,6 +1849,7 @@ final class WorkspaceTabHostViewController: NSViewController {
         }
 
         let incomingView = activeEntry.kind.viewController.view
+        syncMaintenanceNavigationFocus()
         incomingView.alphaValue = 1
         if animateContentTransition, windowPresentationActive, !FinderMotion.shouldReduceMotion,
            let layer = incomingView.layer, view.window?.isVisible == true {

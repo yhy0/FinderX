@@ -270,12 +270,12 @@ final class SystemEnhancementsSettingsView: NSObject {
             ),
             SettingsUI.makeRow(
                 title: L("空间感知 Dock（实验）", "Spatial Dock (Experimental)"),
-                subtitle: L("按屏幕及当前普通桌面显示窗口；⌃←/→ 或触控板手势切换系统桌面时自动跟随。替换原生 Dock 时，全屏可在底边停留唤出。窗口操作需辅助功能权限。", "Show windows by display and active desktop. Follows native Control-Left/Right and trackpad Space gestures. When replacing the native Dock, dwell at the bottom edge to reveal it in full screen. Window actions use Accessibility."),
+                subtitle: L("统一 Dock：每个屏幕与桌面显示同一应用列表，窗口跟随当前桌面，即时活动照常使用。按屏幕/桌面模式保持独立窗口分组。替代系统 Dock 时，全屏底边可唤出。", "Unified Dock: the same apps on every display and Space, with app-following and live activities. Scoped modes group windows by display and desktop. Dwell at the bottom edge to reveal the replacement in full screen."),
                 control: spatialDockModePopup, searchAliases: "Spatial Dock Spaces virtual desktop multi monitor display 多屏 多桌面 显示器 独立 程序坞"
             ),
             SettingsUI.makeRow(
                 title: L("跨桌面打开应用", "Open Apps Across Desktops"),
-                subtitle: L("常驻应用在当前桌面无窗口时迁移过来。整个进程模式包含应用的所有普通窗口及后续新窗口。macOS 27.3 起自动使用整个进程模式。", "Bring pinned apps here when they have no local window. Entire-process mode includes the app’s ordinary windows and future windows. macOS 27.3 and later use process mode automatically."),
+                subtitle: L("按桌面模式迁移常驻应用；统一 Dock 中所有明确的运行应用均可跟随当前桌面。整个进程模式包含所有普通窗口及后续新窗口，macOS 27.3 起自动使用。", "Bring pinned apps here in scoped modes, or any unambiguous running app in Unified Dock. Entire-process mode includes ordinary and future windows; automatic on macOS 27.3 and later."),
                 control: spatialDockMovePopup, searchAliases: "Space app process move window 迁移 搬移 单窗口 进程"
             ),
             SettingsUI.makeRow(

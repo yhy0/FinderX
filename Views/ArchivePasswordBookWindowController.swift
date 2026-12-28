@@ -35,7 +35,7 @@ final class ArchivePasswordBookWindowController: NSWindowController, NSWindowDel
     private let exportButton = NSButton()
     private let hintLabel = NSTextField(wrappingLabelWithString: "")
 
-    private init() {
+    init() {
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 520, height: 420),
             styleMask: [.titled, .closable, .resizable],
@@ -126,15 +126,19 @@ final class ArchivePasswordBookWindowController: NSWindowController, NSWindowDel
         exportButton.target = self
         exportButton.action = #selector(exportClicked)
 
-        let bottomBar = NSStackView(views: [addButton, removeButton, showPlaintextCheck, NSView(), importButton, exportButton])
+        let displayRow = NSStackView(views: [NSView(), showPlaintextCheck])
+        displayRow.alignment = .centerY
+        displayRow.spacing = 8
+        let bottomBar = NSStackView(views: [addButton, removeButton, NSView(), importButton, exportButton])
         bottomBar.orientation = .horizontal
         bottomBar.alignment = .centerY
         bottomBar.spacing = 8
 
-        let stack = NSStackView(views: [tabControl, hintLabel, scrollView, bottomBar])
+        let stack = NSStackView(views: [tabControl, hintLabel, displayRow, scrollView, bottomBar])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 12
+        stack.setCustomSpacing(4, after: displayRow)
         stack.translatesAutoresizingMaskIntoConstraints = false
         content.addSubview(stack)
 
@@ -143,6 +147,7 @@ final class ArchivePasswordBookWindowController: NSWindowController, NSWindowDel
             stack.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 18),
             stack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -18),
             stack.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -16),
+            displayRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
             hintLabel.widthAnchor.constraint(equalTo: stack.widthAnchor),
             scrollView.widthAnchor.constraint(equalTo: stack.widthAnchor),
             bottomBar.widthAnchor.constraint(equalTo: stack.widthAnchor)
@@ -166,6 +171,17 @@ final class ArchivePasswordBookWindowController: NSWindowController, NSWindowDel
         importButton.title = L("导入…", "Import…")
         exportButton.title = L("导出…", "Export…")
     }
+
+    #if DEBUG
+    func configureLayoutAudit(tab: Tab) {
+        currentTab = tab
+        tabControl.selectedSegment = tab.rawValue
+        entries = ["synthetic-long-password-placeholder"]
+        applyLocalization()
+        tableView.reloadData()
+        updateButtons()
+    }
+    #endif
 
     private func reloadEntries() {
         do {

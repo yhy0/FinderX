@@ -25,7 +25,7 @@ final class DeveloperLoadSummaryView: NSView, NSTableViewDataSource, NSTableView
 
     override init(frame: NSRect) {
         super.init(frame: frame)
-        let scroll = GlassScrollView()
+        let scroll = ColumnFittingScrollView()
         scroll.translatesAutoresizingMaskIntoConstraints = false
         scroll.documentView = table
         scroll.drawsBackground = false
@@ -37,7 +37,7 @@ final class DeveloperLoadSummaryView: NSView, NSTableViewDataSource, NSTableView
         table.rowHeight = max(26, AppSettings.shared.listRowHeight + 2)
         table.allowsColumnResizing = true
         table.cornerView = NSView()
-        table.columnAutoresizingStyle = .firstColumnOnlyAutoresizingStyle
+        table.columnAutoresizingStyle = .noColumnAutoresizing
         table.dataSource = self
         table.delegate = self
         let columns: [(SortColumn, CGFloat, CGFloat)] = [
@@ -51,6 +51,14 @@ final class DeveloperLoadSummaryView: NSView, NSTableViewDataSource, NSTableView
             table.addTableColumn(col)
         }
 
+        scroll.onViewportWidthChange = { [weak self, weak scroll] in
+            guard let self, let scroll else { return }
+            MaintenanceTableColumnFit.apply(to: self.table, viewport: scroll.contentView.bounds.width,
+                primaryID: "group", primaryMinimum: 100, fixed: [
+                    .init(id:"count",preferred:85,minimum:65),
+                    .init(id:"cpu",preferred:104,minimum:78),
+                    .init(id:"rss",preferred:104,minimum:85)])
+        }
         addSubview(scroll)
         NSLayoutConstraint.activate([
             scroll.topAnchor.constraint(equalTo: topAnchor),
@@ -179,6 +187,7 @@ final class DeveloperLoadSummaryView: NSView, NSTableViewDataSource, NSTableView
         case "rss": label.stringValue = value.count > 0 ? SystemTelemetrySnapshot.formatMemoryBytes(value.rssBytes) : "—"
         default: return nil
         }
+        label.toolTip = label.stringValue
         return label
     }
 }

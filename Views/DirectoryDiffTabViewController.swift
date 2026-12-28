@@ -57,7 +57,7 @@ final class DirectoryDiffTabViewController: NSViewController, NSTableViewDataSou
     private let scanMotion = ScanMotionController()
 
     private let tableCard = SpaceRoundedCardView(cornerRadius: LiquidGlassTokens.Radius.card, showsBorder: true)
-    private let scrollView = GlassScrollView()
+    private let scrollView = ColumnFittingScrollView()
     private let tableView = ContextMenuTableView()
     private let emptyStateLabel = NSTextField(labelWithString: "")
     private let pathFooter = SpacePathFooterBar()
@@ -331,7 +331,7 @@ final class DirectoryDiffTabViewController: NSViewController, NSTableViewDataSou
         let leftCol = NSTableColumn(identifier: ColID.leftSide)
         leftCol.title = L("左侧目录", "Left Folder")
         leftCol.width = 360
-        leftCol.minWidth = 180
+        leftCol.minWidth = 120
         leftCol.resizingMask = .userResizingMask
 
         let centerCol = NSTableColumn(identifier: ColID.centerStatus)
@@ -344,7 +344,7 @@ final class DirectoryDiffTabViewController: NSViewController, NSTableViewDataSou
         let rightCol = NSTableColumn(identifier: ColID.rightSide)
         rightCol.title = L("右侧目录", "Right Folder")
         rightCol.width = 360
-        rightCol.minWidth = 180
+        rightCol.minWidth = 120
         rightCol.resizingMask = .userResizingMask
 
         tableView.addTableColumn(leftCol)
@@ -365,6 +365,7 @@ final class DirectoryDiffTabViewController: NSViewController, NSTableViewDataSou
         }
 
         scrollView.documentView = tableView
+        scrollView.onViewportWidthChange = { [weak self] in self?.resizeSplitColumns() }
         scrollView.hasVerticalScroller = true
         scrollView.autohidesScrollers = true
         scrollView.drawsBackground = false
@@ -460,8 +461,8 @@ final class DirectoryDiffTabViewController: NSViewController, NSTableViewDataSou
         let totalWidth = scrollView.contentView.bounds.width
         guard totalWidth > 360 else { return }
         let centerWidth: CGFloat = 166
-        let spacing: CGFloat = 6
-        let sideWidth = max(180, floor((totalWidth - centerWidth - spacing) * 0.5))
+        let spacing = MaintenanceTableColumnFit.nativeOverhead(of: tableView)
+        let sideWidth = max(120, floor((totalWidth - centerWidth - spacing) * 0.5))
         tableView.tableColumn(withIdentifier: ColID.leftSide)?.width = sideWidth
         tableView.tableColumn(withIdentifier: ColID.centerStatus)?.width = centerWidth
         tableView.tableColumn(withIdentifier: ColID.rightSide)?.width = sideWidth
@@ -892,6 +893,27 @@ final class DirectoryDiffTabViewController: NSViewController, NSTableViewDataSou
             rightSnapshot: summary.rightRootSnapshot
         )
 
+        let alert = Self.syncPlanAlert(plan)
+        if plan.operations.isEmpty {
+            if let win = view.window { alert.beginSheetModal(for: win) } else { alert.runModal() }
+            return
+        }
+
+        let runSync: (NSApplication.ModalResponse) -> Void = { [weak self] resp in
+            guard resp == .alertFirstButtonReturn, let self,
+                  self.canWriteDiff, self.scanGeneration == generation else { return }
+            self.executeSync(plan)
+        }
+        if let win = view.window {
+            alert.beginSheetModal(for: win, completionHandler: runSync)
+        } else {
+            runSync(alert.runModal())
+        }
+    }
+
+    @MainActor
+    static func syncPlanAlert(_ plan: SyncActionPlan) -> NSAlert {
+        let mode = plan.mode
         let alert = NSAlert()
         if plan.operations.isEmpty {
             alert.alertStyle = (plan.skippedConflictCount + plan.skippedSafetyCount) > 0 ? .warning : .informational
@@ -909,12 +931,13 @@ final class DirectoryDiffTabViewController: NSViewController, NSTableViewDataSou
                 alert.informativeText = L("「\(mode.title)」下没有需要复制或更新的项目。", "No items need copying or updating under “\(mode.title)”.")
             }
             alert.addButton(withTitle: L("好的", "OK"))
-            if let win = view.window { alert.beginSheetModal(for: win) } else { alert.runModal() }
-            return
+            return alert
         }
 
-        alert.alertStyle = (plan.trashCount > 0 || plan.skippedConflictCount > 0 || plan.skippedSafetyCount > 0) ? .warning : .informational
-        alert.messageText = L("确认执行「\(mode.title)」？", "Confirm “\(mode.title)”?")
+        // Replacing or removing existing files needs explicit confirmation;
+        // preserve Return as the normal shortcut for copy-only plans.
+        let style: NSAlert.Style = (plan.trashCount > 0 || plan.overwriteCount > 0) ? .critical
+            : (plan.skippedConflictCount > 0 || plan.skippedSafetyCount > 0) ? .warning : .informational
 
         var lines: [String] = []
         if plan.copyToRightCount > 0 {
@@ -938,20 +961,11 @@ final class DirectoryDiffTabViewController: NSViewController, NSTableViewDataSou
         let sizeStr = Self.byteFormatter.string(fromByteCount: plan.totalTransferBytes)
         lines.append(L("• 预计传输体积：\(sizeStr)", "• Estimated transfer: \(sizeStr)"))
 
-        alert.informativeText = lines.joined(separator: "\n")
-        alert.addButton(withTitle: L("开始同步", "Start Sync"))
-        alert.addButton(withTitle: L("取消", "Cancel"))
+        return AlertPresenter.confirmationAlert(
+            title: L("确认执行「\(mode.title)」？", "Confirm “\(mode.title)”?"),
+            message: lines.joined(separator: "\n"),
+            confirmTitle: L("开始同步", "Start Sync"), style: style)
 
-        let runSync: (NSApplication.ModalResponse) -> Void = { [weak self] resp in
-            guard resp == .alertFirstButtonReturn, let self,
-                  self.canWriteDiff, self.scanGeneration == generation else { return }
-            self.executeSync(plan)
-        }
-        if let win = view.window {
-            alert.beginSheetModal(for: win, completionHandler: runSync)
-        } else {
-            runSync(alert.runModal())
-        }
     }
 
     private func executeSync(_ plan: SyncActionPlan) {

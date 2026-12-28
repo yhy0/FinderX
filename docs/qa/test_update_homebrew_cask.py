@@ -1,5 +1,6 @@
 import copy
 import hashlib
+import re
 import tempfile
 import unittest
 import sys
@@ -37,7 +38,15 @@ def release(tag, *, dmg=b"installer", zip_bytes=b"archive", draft=False, prerele
 
 class HomebrewCaskTests(unittest.TestCase):
     def setUp(self):
-        self.cask = (Path(__file__).resolve().parents[2] / "Casks/finder-x.rb").read_text()
+        # The release workflow advances the real Cask after publishing. Use
+        # its current stanzas but a stable, synthetic pre-release baseline;
+        # otherwise every successful release invalidates these fixtures.
+        source = (Path(__file__).resolve().parents[2] / "Casks/finder-x.rb").read_text()
+        self.cask, versions = re.subn(r'(?m)^  version "[0-9]+\.[0-9]+\.[0-9]+"$',
+                                     '  version "0.7.0"', source)
+        self.cask, hashes = re.subn(r'(?m)^  sha256 "[0-9a-f]{64}"$',
+                                   f'  sha256 "{sha(b"old fixture installer")}"', self.cask)
+        self.assertEqual((versions, hashes), (1, 1), "Live Cask must pin one version and real checksum")
 
     def test_update_preserves_all_other_stanzas_and_verified_digest(self):
         pub, sums, files = release("v0.7.1")

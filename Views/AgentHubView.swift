@@ -38,11 +38,19 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
     private let spinner = NSProgressIndicator()
     private let scanMotion = ScanMotionController()
     private let statusLabel = NSTextField(labelWithString: "")
+    private var responsiveToolbar: AgentHubResponsiveToolbar!
+    private var statusText: String {
+        get { statusLabel.stringValue }
+        set {
+            statusLabel.stringValue = newValue
+            statusLabel.toolTip = newValue
+        }
+    }
 
     // Master-detail split
     private let splitView = NSSplitView()
     private let tableCard = SpaceRoundedCardView(cornerRadius: LiquidGlassTokens.Radius.card, showsBorder: true)
-    private let tableScroll = GlassScrollView()
+    private let tableScroll = ColumnFittingScrollView()
     private let tableView = NSTableView()
 
     private let detailCard = SpaceRoundedCardView(cornerRadius: LiquidGlassTokens.Radius.card, showsBorder: true)
@@ -139,6 +147,9 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
     private var currentRenderedBaseDir: URL?
     private var detailRenderGeneration: Int = 0
     private var hasAppliedInitialSplit = false
+    private var wideDividerFraction: CGFloat = 0.45
+    private var stackedDividerFraction: CGFloat = 0.37
+    private var isChangingSplitOrientation = false
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -158,24 +169,55 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
 
     override func layout() {
         super.layout()
+        responsiveToolbar?.updateLayout(for: bounds.width)
         ensureBalancedSplitIfNeeded()
     }
 
+    /// Both cards remain mounted, including the live source editor. In a
+    /// narrow window the table moves above the detail instead of forcing
+    /// either pane below its readable horizontal width.
     private func ensureBalancedSplitIfNeeded() {
         let w = splitView.bounds.width
-        guard w > 360 else { return }
-        let minLeft: CGFloat = 220
-        let minRight: CGFloat = 300
-        let maxLeft = max(minLeft, w - minRight)
-        let leftW = tableCard.frame.width
-        let rightW = detailCard.frame.width
-        if !hasAppliedInitialSplit || tableCard.isHidden || detailCard.isHidden || leftW < minLeft || rightW < minRight {
-            tableCard.isHidden = false
-            detailCard.isHidden = false
-            let target = min(maxLeft, max(minLeft, round(w * 0.45)))
+        let h = splitView.bounds.height
+        guard w > 0, h > 0, !isChangingSplitOrientation else { return }
+        // The table's fixed-minimum columns need approximately 334pt and
+        // the detail header needs room for its document controls and title.
+        // A 740pt threshold leaves space for both at normal density.
+        let vertical = w >= 740
+        let changedOrientation = splitView.isVertical != vertical
+        if changedOrientation {
+            isChangingSplitOrientation = true
+            if hasAppliedInitialSplit {
+                if splitView.isVertical {
+                    wideDividerFraction = tableCard.frame.width / max(1, tableCard.frame.width + detailCard.frame.width)
+                } else {
+                    stackedDividerFraction = tableCard.frame.height / max(1, tableCard.frame.height + detailCard.frame.height)
+                }
+            }
+            splitView.isVertical = vertical
+            splitView.adjustSubviews()
+            hasAppliedInitialSplit = false
+            isChangingSplitOrientation = false
+        }
+        let available = max(0, (vertical ? w : h) - splitView.dividerThickness)
+        let minFirst = splitMinimum(available: available, vertical: vertical, first: true)
+        let minSecond = splitMinimum(available: available, vertical: vertical, first: false)
+        let firstLength = vertical ? tableCard.frame.width : tableCard.frame.height
+        let secondLength = vertical ? detailCard.frame.width : detailCard.frame.height
+        if !hasAppliedInitialSplit || firstLength < minFirst - 1 || secondLength < minSecond - 1 {
+            let fraction = vertical ? wideDividerFraction : stackedDividerFraction
+            let target = min(max(minFirst, available - minSecond), max(minFirst, round(available * fraction)))
             splitView.setPosition(target, ofDividerAt: 0)
             hasAppliedInitialSplit = true
         }
+    }
+
+    private func splitMinimum(available: CGFloat, vertical: Bool, first: Bool) -> CGFloat {
+        if vertical { return min(first ? 334 : 350, available * 0.5) }
+        // Keep both the list and source pane accessible even in the
+        // declared minimum-height workspace. At very short heights allow
+        // the divider to proportionally shrink rather than grow the window.
+        return first ? min(128, available * 0.40) : min(156, available * 0.48)
     }
 
     func setPresentationActive(_ active: Bool) {
@@ -226,6 +268,7 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
 
     func syncRowHeight() {
         subTabBar.updateTitles(SubTab.allCases.map(\.title))
+        responsiveToolbar?.updateTitles(SubTab.allCases.map(\.title), selectedIndex: activeSubTab.rawValue)
         tableView.rowHeight = max(32, AppSettings.shared.listRowHeight + 6)
         updateContextualButtons()
         if presentationActive, activeSubTab == .prompts, loadedTabs.contains(activeSubTab),
@@ -266,26 +309,21 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         spinner.controlSize = .small
         spinner.isDisplayedWhenStopped = false
 
-        let topSpacer = NSView()
-        topSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-
-        let toolbarRow1 = NSStackView(views: [subTabBar, topSpacer, productFilterPopup, spinner, refreshButton, openHubButton])
-        toolbarRow1.orientation = .horizontal
-        toolbarRow1.alignment = .centerY
-        toolbarRow1.spacing = 8
-
         statusLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .medium)
         statusLabel.textColor = .secondaryLabelColor
         statusLabel.lineBreakMode = .byTruncatingTail
         statusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-
-        let actionSpacer = NSView()
-        actionSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-
-        let toolbarRow2 = NSStackView(views: [statusLabel, actionSpacer, secondaryActionButton, primaryActionButton])
-        toolbarRow2.orientation = .horizontal
-        toolbarRow2.alignment = .centerY
-        toolbarRow2.spacing = 8
+        responsiveToolbar = AgentHubResponsiveToolbar(
+            tabs: subTabBar, titles: SubTab.allCases.map(\.title),
+            utilities: [productFilterPopup, spinner, refreshButton, openHubButton],
+            status: statusLabel, actions: [secondaryActionButton, primaryActionButton]
+        )
+        responsiveToolbar.onSelect = { [weak self] idx in
+            guard let self else { return }
+            self.subTabBar.select(index: idx, animated: false)
+            self.subTabSelected(idx)
+            self.responsiveToolbar.syncSelection(self.activeSubTab.rawValue)
+        }
 
         // 2. Left Table
         let agentCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("agent"))
@@ -309,7 +347,7 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         tableView.addTableColumn(agentCol)
         tableView.addTableColumn(titleCol)
         tableView.addTableColumn(metaCol)
-        tableView.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
+        tableView.columnAutoresizingStyle = .noColumnAutoresizing
         tableView.style = .plain
         tableView.intercellSpacing = NSSize(width: 8, height: 2)
         tableView.rowHeight = max(32, AppSettings.shared.listRowHeight + 6)
@@ -320,6 +358,12 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         tableView.allowsEmptySelection = true
 
         tableScroll.documentView = tableView
+        tableScroll.onViewportWidthChange = { [weak self] in
+            guard let self else { return }
+            MaintenanceTableColumnFit.apply(to: self.tableView, viewport: self.tableScroll.contentView.bounds.width,
+                primaryID:"title", primaryMinimum:100, fixed: [
+                    .init(id:"agent",preferred:84,minimum:70), .init(id:"meta",preferred:136,minimum:88)])
+        }
         tableScroll.drawsBackground = false
         tableScroll.hasVerticalScroller = true
         tableScroll.autohidesScrollers = true
@@ -364,28 +408,19 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         detailCard.setContentHuggingPriority(.init(1), for: .vertical)
         detailCard.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-        toolbarRow1.setHuggingPriority(.required, for: .vertical)
-        toolbarRow1.setContentHuggingPriority(.required, for: .vertical)
-        toolbarRow1.setContentCompressionResistancePriority(.required, for: .vertical)
-        toolbarRow2.setHuggingPriority(.required, for: .vertical)
-        toolbarRow2.setContentHuggingPriority(.required, for: .vertical)
-        toolbarRow2.setContentCompressionResistancePriority(.required, for: .vertical)
+        responsiveToolbar.setContentHuggingPriority(.required, for: .vertical)
+        responsiveToolbar.setContentCompressionResistancePriority(.required, for: .vertical)
 
-        for v in [toolbarRow1, toolbarRow2, splitView] {
+        for v in [responsiveToolbar!, splitView] {
             v.translatesAutoresizingMaskIntoConstraints = false
             addSubview(v)
         }
 
         NSLayoutConstraint.activate([
-            toolbarRow1.topAnchor.constraint(equalTo: topAnchor),
-            toolbarRow1.leadingAnchor.constraint(equalTo: leadingAnchor),
-            toolbarRow1.trailingAnchor.constraint(equalTo: trailingAnchor),
-
-            toolbarRow2.topAnchor.constraint(equalTo: toolbarRow1.bottomAnchor, constant: 8),
-            toolbarRow2.leadingAnchor.constraint(equalTo: leadingAnchor),
-            toolbarRow2.trailingAnchor.constraint(equalTo: trailingAnchor),
-
-            splitView.topAnchor.constraint(equalTo: toolbarRow2.bottomAnchor, constant: 8),
+            responsiveToolbar.topAnchor.constraint(equalTo: topAnchor),
+            responsiveToolbar.leadingAnchor.constraint(equalTo: leadingAnchor),
+            responsiveToolbar.trailingAnchor.constraint(equalTo: trailingAnchor),
+            splitView.topAnchor.constraint(equalTo: responsiveToolbar.bottomAnchor, constant: LiquidGlassTokens.Spacing.related),
             splitView.leadingAnchor.constraint(equalTo: leadingAnchor),
             splitView.trailingAnchor.constraint(equalTo: trailingAnchor),
             splitView.bottomAnchor.constraint(equalTo: bottomAnchor)
@@ -585,7 +620,7 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         tabLoadGeneration[tab] = gen
         isScanning = true
         scanMotion.beginScan(indeterminate: true)
-        statusLabel.stringValue = L("正在按需流式扫描 \(tab.title)…", "Scanning \(tab.title) on demand…")
+        statusText = L("正在按需流式扫描 \(tab.title)…", "Scanning \(tab.title) on demand…")
         let startedAt = Date()
 
         loadTasks[tab] = Task { [weak self] in
@@ -656,11 +691,15 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
     }
 
     func splitView(_ splitView: NSSplitView, constrainMinCoordinate proposedMinimumPosition: CGFloat, ofSubviewAt dividerIndex: Int) -> CGFloat {
-        220
+        let length = splitView.isVertical ? splitView.bounds.width : splitView.bounds.height
+        let available = max(0, length - splitView.dividerThickness)
+        return splitMinimum(available: available, vertical: splitView.isVertical, first: true)
     }
 
     func splitView(_ splitView: NSSplitView, constrainMaxCoordinate proposedMaximumPosition: CGFloat, ofSubviewAt dividerIndex: Int) -> CGFloat {
-        max(240, splitView.bounds.width - 300)
+        let length = splitView.isVertical ? splitView.bounds.width : splitView.bounds.height
+        let available = max(0, length - splitView.dividerThickness)
+        return max(0, available - splitMinimum(available: available, vertical: splitView.isVertical, first: false))
     }
 
     private func promptFilterKey() -> PromptFilterKey {
@@ -725,7 +764,7 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         }
         promptFiltering = true
         tableView.isEnabled = false
-        statusLabel.stringValue = L("正在筛选用户输入…", "Filtering user prompts…")
+        statusText = L("正在筛选用户输入…", "Filtering user prompts…")
         updateSelectionActions()
         let source = allPrompts
         promptFilterTask = Task.detached(priority: .userInitiated) { [weak self] in
@@ -752,7 +791,7 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         let changed = displayedTab != .prompts || displayedIdentities != projection.identities
         filteredPrompts = projection.items
         projectedPromptKey = projection.key
-        statusLabel.stringValue = L(
+        statusText = L(
             "已提取 \(filteredPrompts.count) 条用户输入（仅流式读取，不驻留全量日志）",
             "\(filteredPrompts.count) user prompts extracted (streamed on demand)"
         )
@@ -790,7 +829,7 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
                 return true
             }
             let linkedCount = filteredSkills.filter(\.isLinkedToHub).count
-            statusLabel.stringValue = L(
+            statusText = L(
                 "共 \(filteredSkills.count) 个 Skill（已软链至 ~/.agents/skills：\(linkedCount)）",
                 "\(filteredSkills.count) skills (\(linkedCount) symlinked to ~/.agents/skills)"
             )
@@ -805,7 +844,7 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
                 }
                 return true
             }
-            statusLabel.stringValue = L(
+            statusText = L(
                 "统一管理 CLAUDE.md / GEMINI.md / AGENTS.md 等全局指令（支持直接编辑与软链到 ~/.agents/AGENTS.md）",
                 "Manage CLAUDE.md / GEMINI.md / AGENTS.md with inline editing & ~/.agents/AGENTS.md symlinking"
             )
@@ -820,7 +859,7 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
                 }
                 return true
             }
-            statusLabel.stringValue = L(
+            statusText = L(
                 "共发现 \(filteredMCP.count) 个 MCP 服务配置，可一键汇总并软链至 ~/.agents/mcp.json",
                 "\(filteredMCP.count) MCP servers found; consolidate & symlink to ~/.agents/mcp.json"
             )
@@ -836,7 +875,7 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
                 return true
             }
             let totalBytes = filteredArtifacts.reduce(Int64(0)) { $0 + $1.byteCount }
-            statusLabel.stringValue = L(
+            statusText = L(
                 "共 \(filteredArtifacts.count) 个 Agent Artifacts · 共 \(FileItem.formattedSize(totalBytes))",
                 "\(filteredArtifacts.count) Agent Artifacts · \(FileItem.formattedSize(totalBytes))"
             )
@@ -959,6 +998,7 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
             primaryActionButton.isHidden = false
             secondaryActionButton.isHidden = true
         }
+        responsiveToolbar?.needsLayout = true
     }
 
     // MARK: - Actions
@@ -968,10 +1008,12 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         guard next != activeSubTab else { return }
         guard resolveUnsavedEdit() else {
             subTabBar.select(index: activeSubTab.rawValue, animated: false)
+            responsiveToolbar.syncSelection(activeSubTab.rawValue)
             return
         }
         cancelLoads()
         activeSubTab = next
+        responsiveToolbar.syncSelection(next.rawValue)
         presentedIdentity = nil
         updateContextualButtons()
         showDetailEmpty(L("在左侧选择一条记录查看详情。", "Select an item on the left."))
@@ -1231,7 +1273,7 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
     }
 
     private func showFeedback(_ msg: String) {
-        statusLabel.stringValue = msg
+        statusText = msg
         onStatusMessage?(msg)
     }
 
@@ -1792,6 +1834,30 @@ private final class AgentTableTextCell: NSTableCellView {
 
 #if DEBUG
 extension AgentHubView {
+    struct ResponsiveFixtureGeometry {
+        let toolbarStacked: Bool
+        let toolbar: NSRect
+        let toolbarControls: [NSRect]
+        let splitVertical: Bool
+        let table: NSRect
+        let detail: NSRect
+        let detailActions: [NSRect]
+    }
+
+    /// Observe the actual mounted production controls, not a parallel
+    /// sizing model. Used by the isolated native resize regression.
+    var responsiveFixtureGeometry: ResponsiveFixtureGeometry {
+        precondition(isPerformanceFixture)
+        let toolbarFrames = responsiveToolbar.visibleControls.map { $0.convert($0.bounds, to: self) }
+        let detailActions = [detailModeTabs, detailCopyButton, detailSaveButton, detailDiscardButton, detailRevealButton]
+            .filter { !$0.isHidden }.map { $0.convert($0.bounds, to: self) }
+        return ResponsiveFixtureGeometry(toolbarStacked: responsiveToolbar.stacked,
+            toolbar: responsiveToolbar.convert(responsiveToolbar.bounds, to: self),
+            toolbarControls: toolbarFrames, splitVertical: splitView.isVertical,
+            table: tableCard.convert(tableCard.bounds, to: self),
+            detail: detailCard.convert(detailCard.bounds, to: self), detailActions: detailActions)
+    }
+
     struct PerformanceFixtureState {
         let tab: Int
         let rows: Int

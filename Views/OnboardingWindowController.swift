@@ -20,7 +20,7 @@ final class OnboardingWindowController: NSWindowController, NSWindowDelegate {
     private let singlePaneSwitch = NSSwitch()
     private var updatingDefaultViewer = false
 
-    private init() {
+    private init(auditFixture: Bool = false) {
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 560, height: 500),
             styleMask: [.titled, .closable],
@@ -34,9 +34,11 @@ final class OnboardingWindowController: NSWindowController, NSWindowDelegate {
         super.init(window: window)
         window.delegate = self
         setupUI()
-        syncState()
-        NotificationCenter.default.addObserver(self, selector: #selector(syncRevealRoutingStatus),
-                                               name: SelectiveRevealRouting.statusDidChange, object: nil)
+        if !auditFixture {
+            syncState()
+            NotificationCenter.default.addObserver(self, selector: #selector(syncRevealRoutingStatus),
+                                                   name: SelectiveRevealRouting.statusDidChange, object: nil)
+        }
     }
 
     deinit { NotificationCenter.default.removeObserver(self) }
@@ -205,7 +207,12 @@ final class OnboardingWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func syncState() {
-        let granted = PermissionManager.isGranted(.fullDiskAccess)
+        renderFDA(granted: PermissionManager.isGranted(.fullDiskAccess))
+        singlePaneSwitch.state = AppSettings.shared.openExternalPathsInSinglePane ? .on : .off
+        syncRevealRoutingStatus()
+    }
+
+    private func renderFDA(granted: Bool) {
         fdaIcon.image = NSImage(
             systemSymbolName: granted ? "checkmark.circle.fill" : "exclamationmark.circle.fill",
             accessibilityDescription: nil
@@ -215,9 +222,22 @@ final class OnboardingWindowController: NSWindowController, NSWindowDelegate {
             ? L("完全磁盘访问权限（已授权）", "Full Disk Access (Granted)")
             : L("完全磁盘访问权限（未授权）", "Full Disk Access (Not Granted)")
 
-        singlePaneSwitch.state = AppSettings.shared.openExternalPathsInSinglePane ? .on : .off
-        syncRevealRoutingStatus()
     }
+
+    #if DEBUG
+    static func layoutAuditFixture(granted: Bool, routingRecovery: Bool) -> OnboardingWindowController {
+        let controller = OnboardingWindowController(auditFixture: true)
+        controller.window?.delegate = nil
+        controller.renderFDA(granted: granted)
+        controller.singlePaneSwitch.state = .on
+        controller.defaultViewerSwitch.state = routingRecovery ? .off : .on
+        controller.defaultViewerStatusLabel.stringValue = routingRecovery
+            ? L("部分应用配置需要恢复，未触及其他应用的原有偏好。", "Some app configurations need recovery. Existing preferences in other apps are untouched.")
+            : L("已启用兼容定位；未知应用保留原生。", "Compatible routing enabled; unknown apps remain native.")
+        controller.defaultViewerStatusLabel.textColor = routingRecovery ? .systemOrange : .secondaryLabelColor
+        return controller
+    }
+    #endif
 
     @objc private func syncRevealRoutingStatus() {
         let viewerStatus = DefaultFileViewer.shared.status

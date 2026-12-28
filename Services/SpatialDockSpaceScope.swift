@@ -155,6 +155,37 @@ struct SpatialDockOrdinaryInventory {
         return attached
     }
 
+    /// App-level activation is safe without guessing any AX window ID when
+    /// every process-owned layer-zero surface is positively local or
+    /// detached, and there is a real ordinary window in native order.
+    /// This authorizes activation only, never a remote move or new window.
+    func localProcessFocusIDs(pid: pid_t, currentSpace: UInt64, display: CGDirectDisplayID,
+                              allOwnedIDs: Set<CGWindowID>, knownAXIDs: Set<CGWindowID>,
+                              contradicted: Set<CGWindowID>,
+                              reverseSpaces: (CGWindowID) -> Set<UInt64>?) -> Set<CGWindowID>? {
+        let ordinary = Set(desktops.flatMap(\.ordinaryIDs)).subtracting(Set(desktops.flatMap(\.fullscreenIDs)))
+        guard desktops.contains(where: { $0.display == display && $0.currentID == currentSpace && $0.isOrdinary }),
+              desktops.filter({ $0.ordinaryIDs.contains(currentSpace) }).count == 1,
+              ordinary.contains(currentSpace), ordinary.isSubset(of: Set(orders.keys)),
+              !allOwnedIDs.isEmpty, allOwnedIDs.count < 128, knownAXIDs.isSubset(of: allOwnedIDs),
+              Set(records.values.filter { $0.pid == pid }.map(\.id)).isSubset(of: allOwnedIDs) else { return nil }
+        var documents = Set<CGWindowID>()
+        for id in allOwnedIDs {
+            guard id != 0, let reverse = reverseSpaces(id) else { return nil }
+            if let record = records[id], record.id != id || record.pid != pid { return nil }
+            let forward = Set(orders.compactMap { $0.value.contains(id) ? $0.key : nil })
+            if reverse.isEmpty, forward.isEmpty { continue }
+            guard reverse == Set([currentSpace]), forward.isEmpty || forward == reverse else { return nil }
+            if !contradicted.contains(id), forward == reverse,
+               let record = records[id], record.id == id, record.pid == pid,
+               plausibleQuartzFrame(record.bounds),
+               target(id: id, pid: pid, bounds: nil, reverseSpaces: reverse)?.scopeDisplay == display {
+                documents.insert(id)
+            }
+        }
+        return documents.isEmpty ? nil : documents
+    }
+
     /// A positively identified real local surface must prevent selecting a
     /// different remote sibling when AX has omitted the local window. This
     /// is a veto only, never a focus target. In shared-Spaces topology an

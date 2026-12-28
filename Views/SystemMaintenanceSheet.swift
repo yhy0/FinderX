@@ -1,6 +1,23 @@
 import AppKit
 import Foundation
 
+/// Single-column maintenance table must follow the actual clip viewport;
+/// the initial 660pt column is otherwise retained at the 620pt window minimum.
+private final class MaintenanceTableScrollView: GlassScrollView {
+    private var updatingColumn = false
+    override func tile() {
+        super.tile()
+        guard !updatingColumn, let table = documentView as? NSTableView,
+              let column = table.tableColumns.first, contentView.bounds.width > 0 else { return }
+        let width = contentView.bounds.width
+        guard abs(column.width - width) > 0.5 else { return }
+        updatingColumn = true
+        column.width = width
+        table.sizeToFit()
+        updatingColumn = false
+    }
+}
+
 // MARK: - System Maintenance & Admin Cleanup Sheet (Mole Optimize Parity)
 
 @MainActor
@@ -18,7 +35,7 @@ final class SystemMaintenanceSheetController: NSWindowController, NSTableViewDat
     private let headerTitle = NSTextField(labelWithString: L("系统维护与高级清理工具箱", "System Maintenance & Admin Cleanup"))
     private let headerSubtitle = NSTextField(labelWithString: L("用户态维护无需密码；系统级清理会弹出 macOS 原生管理员授权窗口。", "User tasks need no password; system tasks prompt for macOS administrator authorization."))
     private let tableView = NSTableView()
-    private let scrollView = GlassScrollView()
+    private let scrollView = MaintenanceTableScrollView()
     private let statusLabel = NSTextField(labelWithString: "")
     private let closeButton = NSButton(title: L("完成", "Done"), target: nil, action: nil)
 
@@ -223,12 +240,14 @@ final class SystemMaintenanceSheetController: NSWindowController, NSTableViewDat
             titleLbl.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.body, weight: .medium)
             titleLbl.textColor = .labelColor
             titleLbl.lineBreakMode = .byTruncatingTail
+            titleLbl.toolTip = task.title
             titleLbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
             let subLbl = NSTextField(labelWithString: task.subtitle)
             subLbl.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
             subLbl.textColor = .secondaryLabelColor
             subLbl.lineBreakMode = .byTruncatingTail
+            subLbl.toolTip = task.subtitle
             subLbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
             let textStack = NSStackView(views: [titleLbl, subLbl])

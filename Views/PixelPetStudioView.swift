@@ -2,6 +2,234 @@ import AppKit
 import Foundation
 import QuartzCore
 
+// A logical control group stays intact as the studio narrows. Its natural
+// width is measured locally and never becomes a required width of the window.
+// The same AppKit controls are laid out in rows; resizing never recreates them
+// or changes their selection, targets, keyboard focus, or live state.
+@MainActor
+final class StudioAdaptiveRow: NSView {
+    struct Item {
+        let view: NSView
+        var separatorBefore = false
+        var alignTrailing = false
+    }
+
+    private let items: [Item]
+    private var separators: [Int: SoftSeparatorView] = [:]
+    private let horizontalGap: CGFloat
+    private let verticalGap: CGFloat
+    private var measuredHeight: CGFloat = 26
+
+    init(items: [Item], horizontalGap: CGFloat = LiquidGlassTokens.Spacing.related, verticalGap: CGFloat = LiquidGlassTokens.Spacing.control) {
+        self.items = items
+        self.horizontalGap = horizontalGap
+        self.verticalGap = verticalGap
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        for (index, item) in items.enumerated() {
+            item.view.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(item.view)
+            if item.separatorBefore {
+                let separator = SoftSeparatorView(axis: .vertical)
+                separator.translatesAutoresizingMaskIntoConstraints = false
+                addSubview(separator)
+                separators[index] = separator
+            }
+        }
+        measuredHeight = plan(width: 580).height
+    }
+
+    required init?(coder: NSCoder) { nil }
+    override var isFlipped: Bool { true }
+    override var intrinsicContentSize: NSSize {
+        NSSize(width: NSView.noIntrinsicMetric, height: measuredHeight)
+    }
+
+    static func group(_ views: [NSView], spacing: CGFloat = LiquidGlassTokens.Spacing.control) -> NSStackView {
+        let group = NSStackView(views: views)
+        group.orientation = .horizontal
+        group.alignment = .centerY
+        group.spacing = spacing
+        return group
+    }
+
+    private func itemSize(_ view: NSView, available: CGFloat) -> NSSize {
+        if let label = view as? NSTextField, !label.isEditable {
+            // Explanatory text may wrap but the controls alongside it never
+            // lose a segment or a button merely because localization is long.
+            let font = label.font ?? .systemFont(ofSize: NSFont.systemFontSize)
+            let unwrapped = (label.stringValue as NSString).size(withAttributes: [.font: font])
+            // NSTextFieldCell's width includes a small native inset. Measure
+            // the unwrapped string so a previously narrow frame cannot make
+            // a short label stay permanently compressed when widened again.
+            let width = min(available, ceil(max(unwrapped.width + 4, 1)))
+            let height = label.cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: width, height: 10000)).height
+                ?? unwrapped.height
+            return NSSize(width: width, height: ceil(max(height, unwrapped.height)))
+        }
+        let size = view.fittingSize
+        return NSSize(width: min(available, ceil(max(0, size.width))), height: ceil(max(0, size.height)))
+    }
+
+    private struct Placement {
+        var index: Int
+        var frame: NSRect
+        var separatorX: CGFloat?
+    }
+
+    private func plan(width: CGFloat) -> (placements: [Placement], height: CGFloat) {
+        var rows: [[Placement]] = []
+        var row: [Placement] = []
+        var rowHeight: CGFloat = 0
+        var used: CGFloat = 0
+        var heights: [CGFloat] = []
+        func flush() {
+            guard !row.isEmpty else { return }
+            // Move a logical action group to the trailing edge without
+            // introducing a flexible spacer that participates in sizing.
+            if let index = row.firstIndex(where: { items[$0.index].alignTrailing }) {
+                let extra = max(0, width - used)
+                for i in index..<row.count {
+                    row[i].frame.origin.x += extra
+                    if let sep = row[i].separatorX { row[i].separatorX = sep + extra }
+                }
+            }
+            rows.append(row)
+            heights.append(rowHeight)
+            row.removeAll(keepingCapacity: true)
+            used = 0
+            rowHeight = 0
+        }
+
+        for (index, item) in items.enumerated() where !item.view.isHidden {
+            let size = itemSize(item.view, available: width)
+            let dividerGap = horizontalGap * 2 + 1
+            let spacing = row.isEmpty ? 0 : (item.separatorBefore ? dividerGap : horizontalGap)
+            if !row.isEmpty, used + spacing + size.width > width + 0.01 { flush() }
+            let gap = row.isEmpty ? 0 : (item.separatorBefore ? dividerGap : horizontalGap)
+            let separatorX = !row.isEmpty && item.separatorBefore ? used + horizontalGap : nil
+            let x = used + gap
+            row.append(Placement(index: index, frame: NSRect(x: x, y: 0, width: size.width, height: size.height), separatorX: separatorX))
+            used = x + size.width
+            rowHeight = max(rowHeight, size.height)
+        }
+        flush()
+        var y: CGFloat = 0
+        var placements: [Placement] = []
+        for (index, row) in rows.enumerated() {
+            for var placement in row {
+                placement.frame.origin.y = y + (heights[index] - placement.frame.height) / 2
+                placements.append(placement)
+            }
+            y += heights[index] + verticalGap
+        }
+        return (placements, max(0, y - (rows.isEmpty ? 0 : verticalGap)))
+    }
+
+    func refreshLayout() {
+        let width = bounds.width > 0 ? bounds.width : 580
+        updateMeasurement(plan(width: width).height)
+        needsLayout = true
+    }
+
+    private func updateMeasurement(_ height: CGFloat) {
+        let h = ceil(height)
+        guard abs(h - measuredHeight) > 0.5 else { return }
+        measuredHeight = h
+        invalidateIntrinsicContentSize()
+    }
+
+    override func layout() {
+        super.layout()
+        guard bounds.width > 0 else { return }
+        let arrangement = plan(width: bounds.width)
+        updateMeasurement(arrangement.height)
+        let visibleSeparators = Set(arrangement.placements.compactMap { $0.separatorX == nil ? nil : $0.index })
+        for (index, separator) in separators {
+            let hidden = !visibleSeparators.contains(index)
+            if separator.isHidden != hidden { separator.isHidden = hidden }
+        }
+        for placement in arrangement.placements {
+            items[placement.index].view.frame = placement.frame
+            if let x = placement.separatorX, let separator = separators[placement.index] {
+                separator.frame = NSRect(x: x, y: placement.frame.midY - 8, width: 1, height: 16)
+            }
+        }
+    }
+}
+
+/// Equal-width cards with content-derived minimum sizes. Preserve the wide
+/// arrangement, but add rows rather than scaling text or cropping cards.
+@MainActor
+final class StudioAdaptiveGrid: NSView {
+    let cards: [NSView]
+    private let maximumColumns: Int
+    private let minimumCardWidth: CGFloat
+    private let gap: CGFloat
+    private var height: CGFloat = 0
+    private(set) var columns: Int = 1
+
+    init(cards: [NSView], maximumColumns: Int, minimumCardWidth: CGFloat, gap: CGFloat = LiquidGlassTokens.Spacing.control) {
+        self.cards = cards
+        self.maximumColumns = maximumColumns
+        self.minimumCardWidth = minimumCardWidth
+        self.gap = gap
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        for card in cards {
+            card.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(card)
+        }
+        height = dimensions(width: 580).height
+    }
+
+    required init?(coder: NSCoder) { nil }
+    override var isFlipped: Bool { true }
+    override var intrinsicContentSize: NSSize {
+        NSSize(width: NSView.noIntrinsicMetric, height: height)
+    }
+
+    private func dimensions(width: CGFloat) -> (columns: Int, width: CGFloat, cardHeight: CGFloat, height: CGFloat) {
+        let sizes = cards.map(\.fittingSize)
+        let natural = max(minimumCardWidth, sizes.map(\.width).max() ?? 0)
+        // Pick a divisor of the card count where possible, avoiding a
+        // lonely item in a mostly empty final row (12 zodiac cards, 4 KPIs).
+        let fit = max(1, min(maximumColumns, Int(floor((width + gap) / (natural + gap)))))
+        let cols = (1...fit).reversed().first(where: { cards.count % $0 == 0 }) ?? fit
+        let cardWidth = max(0, (width - CGFloat(cols - 1) * gap) / CGFloat(cols))
+        let cardHeight = ceil(sizes.map(\.height).max() ?? 0)
+        let rows = Int(ceil(Double(cards.count) / Double(cols)))
+        return (cols, cardWidth, cardHeight, CGFloat(rows) * cardHeight + CGFloat(max(0, rows - 1)) * gap)
+    }
+
+    func refreshLayout() {
+        let sizing = dimensions(width: bounds.width > 0 ? bounds.width : 580)
+        if abs(height - sizing.height) > 0.5 {
+            height = sizing.height
+            invalidateIntrinsicContentSize()
+        }
+        needsLayout = true
+    }
+
+    override func layout() {
+        super.layout()
+        guard bounds.width > 0 else { return }
+        let sizing = dimensions(width: bounds.width)
+        columns = sizing.columns
+        if abs(height - sizing.height) > 0.5 {
+            height = sizing.height
+            invalidateIntrinsicContentSize()
+        }
+        for (index, card) in cards.enumerated() {
+            card.frame = NSRect(
+                x: CGFloat(index % columns) * (sizing.width + gap),
+                y: CGFloat(index / columns) * (sizing.cardHeight + gap),
+                width: sizing.width, height: sizing.cardHeight
+            )
+        }
+    }
+}
+
 // MARK: - Pixel Pet & Desktop Widgets Studio (inside the "Finder X" Tab)
 
 @MainActor
@@ -33,6 +261,7 @@ final class PixelPetStudioView: NSView {
     private let shichenAutoSwitch = NSSwitch()
     private let shichenStatusLabel = NSTextField(labelWithString: "")
     private var themeCards: [PixelPetTheme: PetCharacterCardView] = [:]
+    private var shichenControlRow: StudioAdaptiveRow?
 
     // Tab 2: Widgets
     private let widgetsScrollView = GlassScrollView()
@@ -276,25 +505,14 @@ final class PixelPetStudioView: NSView {
         randomBtn.target = self
         randomBtn.action = #selector(randomThemeClicked)
 
-        let spacer = NSView()
-        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-
-        let row = NSStackView(views: [
-            showPetSwitch, showTitle,
-            makeVerticalDivider(),
-            sizeLbl, scaleSegmented,
-            makeVerticalDivider(),
-            autoRoamSwitch, roamLbl,
-            makeVerticalDivider(),
-            avoidCursorSwitch, avoidLbl,
-            makeVerticalDivider(),
-            audioRhythmSwitch, audioLbl,
-            spacer,
-            randomBtn, castSkillBtn
-        ])
-        row.orientation = .horizontal
-        row.alignment = .centerY
-        row.spacing = 10
+        let row = StudioAdaptiveRow(items: [
+            .init(view: StudioAdaptiveRow.group([showPetSwitch, showTitle])),
+            .init(view: StudioAdaptiveRow.group([sizeLbl, scaleSegmented]), separatorBefore: true),
+            .init(view: StudioAdaptiveRow.group([autoRoamSwitch, roamLbl]), separatorBefore: true),
+            .init(view: StudioAdaptiveRow.group([avoidCursorSwitch, avoidLbl]), separatorBefore: true),
+            .init(view: StudioAdaptiveRow.group([audioRhythmSwitch, audioLbl]), separatorBefore: true),
+            .init(view: StudioAdaptiveRow.group([randomBtn, castSkillBtn]), alignTrailing: true)
+        ], horizontalGap: 10)
 
         let hDivider1 = NSView()
         hDivider1.wantsLayer = true
@@ -311,25 +529,19 @@ final class PixelPetStudioView: NSView {
 
         shichenStatusLabel.font = .monospacedDigitSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .regular)
         shichenStatusLabel.textColor = .secondaryLabelColor
+        SettingsUI.configureWrappingLabel(shichenStatusLabel)
 
         let previewStageBtn = SpacePillButton(title: L("演示时辰换场", "Preview Transition"), symbol: "wand.and.stars", tone: .subtle)
         previewStageBtn.toolTip = L("立即演示当前生肖退场与下一时辰生肖登场的专属特效", "Preview signature stage exit & entrance choreography for the next Shichen zodiac")
         previewStageBtn.target = self
         previewStageBtn.action = #selector(previewStageClicked)
 
-        let shichenSpacer = NSView()
-        shichenSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-
-        let shichenRow = NSStackView(views: [
-            shichenAutoSwitch, shichenLbl,
-            makeVerticalDivider(),
-            shichenStatusLabel,
-            shichenSpacer,
-            previewStageBtn
-        ])
-        shichenRow.orientation = .horizontal
-        shichenRow.alignment = .centerY
-        shichenRow.spacing = 10
+        let shichenRow = StudioAdaptiveRow(items: [
+            .init(view: StudioAdaptiveRow.group([shichenAutoSwitch, shichenLbl])),
+            .init(view: shichenStatusLabel, separatorBefore: true),
+            .init(view: previewStageBtn, alignTrailing: true)
+        ], horizontalGap: 10)
+        shichenControlRow = shichenRow
 
         let hDivider = NSView()
         hDivider.wantsLayer = true
@@ -355,20 +567,12 @@ final class PixelPetStudioView: NSView {
         openWorldBtn.target = self
         openWorldBtn.action = #selector(openPetWorldClicked)
 
-        let worldSpacer = NSView()
-        worldSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-
-        let worldRow = NSStackView(views: [
-            worldTitleLbl,
-            makeVerticalDivider(),
-            worldHintLbl,
-            worldSpacer,
-            installSaverBtn,
-            openWorldBtn
-        ])
-        worldRow.orientation = .horizontal
-        worldRow.alignment = .centerY
-        worldRow.spacing = 10
+        SettingsUI.configureWrappingLabel(worldHintLbl)
+        let worldRow = StudioAdaptiveRow(items: [
+            .init(view: worldTitleLbl),
+            .init(view: worldHintLbl, separatorBefore: true),
+            .init(view: StudioAdaptiveRow.group([installSaverBtn, openWorldBtn]), alignTrailing: true)
+        ], horizontalGap: 10)
 
         let styleRow = makeStyleRow()
         let expressionRow = makeDragonExpressionRow()
@@ -421,20 +625,11 @@ final class PixelPetStudioView: NSView {
         styleHint.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
         styleHint.textColor = .secondaryLabelColor
 
-        let spacer = NSView()
-        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-
-        let styleRow = NSStackView(views: [
-            styleLbl,
-            styleSegmented,
-            makeVerticalDivider(),
-            styleHint,
-            spacer
-        ])
-        styleRow.orientation = .horizontal
-        styleRow.alignment = .centerY
-        styleRow.spacing = 10
-        return styleRow
+        SettingsUI.configureWrappingLabel(styleHint)
+        return StudioAdaptiveRow(items: [
+            .init(view: StudioAdaptiveRow.group([styleLbl, styleSegmented])),
+            .init(view: styleHint, separatorBefore: true)
+        ], horizontalGap: 10)
     }
 
     private func makeDragonExpressionRow() -> NSView {
@@ -455,60 +650,21 @@ final class PixelPetStudioView: NSView {
         exprHint.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
         exprHint.textColor = .secondaryLabelColor
 
-        let spacer = NSView()
-        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-
-        let exprRow = NSStackView(views: [
-            exprLbl,
-            dragonExpressionSegmented,
-            makeVerticalDivider(),
-            exprHint,
-            spacer
-        ])
-        exprRow.orientation = .horizontal
-        exprRow.alignment = .centerY
-        exprRow.spacing = 10
-        return exprRow
-    }
-
-    private func makeVerticalDivider() -> NSView {
-        let v = SoftSeparatorView(axis: .vertical)
-        v.translatesAutoresizingMaskIntoConstraints = false
-        v.heightAnchor.constraint(equalToConstant: 16).isActive = true
-        return v
+        SettingsUI.configureWrappingLabel(exprHint)
+        return StudioAdaptiveRow(items: [
+            .init(view: StudioAdaptiveRow.group([exprLbl, dragonExpressionSegmented])),
+            .init(view: exprHint, separatorBefore: true)
+        ], horizontalGap: 10)
     }
 
     private func buildCharacterGrid(themes: [PixelPetTheme], columns: Int) -> NSView {
-        let outer = NSStackView()
-        outer.orientation = .vertical
-        outer.alignment = .leading
-        outer.spacing = 8
-
-        var idx = 0
-        while idx < themes.count {
-            let rowStack = NSStackView()
-            rowStack.orientation = .horizontal
-            rowStack.distribution = .fillEqually
-            rowStack.spacing = 8
-            for col in 0..<columns {
-                let itemIdx = idx + col
-                if itemIdx < themes.count {
-                    let theme = themes[itemIdx]
-                    let card = PetCharacterCardView(theme: theme)
-                    card.onSelect = { [weak self] selected in
-                        self?.selectTheme(selected)
-                    }
-                    themeCards[theme] = card
-                    rowStack.addArrangedSubview(card)
-                } else {
-                    rowStack.addArrangedSubview(NSView())
-                }
-            }
-            outer.addArrangedSubview(rowStack)
-            rowStack.widthAnchor.constraint(equalTo: outer.widthAnchor).isActive = true
-            idx += columns
+        let cards = themes.map { theme in
+            let card = PetCharacterCardView(theme: theme)
+            card.onSelect = { [weak self] selected in self?.selectTheme(selected) }
+            themeCards[theme] = card
+            return card
         }
-        return outer
+        return StudioAdaptiveGrid(cards: cards, maximumColumns: columns, minimumCardWidth: 88)
     }
 
     private func buildWidgetsCard() -> NSView {
@@ -614,6 +770,7 @@ final class PixelPetStudioView: NSView {
             "Now: \(curShichen.name) (\(curShichen.rangeText)) · \(curShichen.theme.title)"
         )
 
+        shichenControlRow?.refreshLayout()
         for (theme, card) in themeCards {
             card.isSelected = (theme == s.pixelPetTheme)
             card.updateVisualStyle(s.pixelPetVisualStyle)

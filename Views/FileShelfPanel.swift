@@ -1086,9 +1086,9 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
     private static var performanceShared: FileShelfController?
     static var shared: FileShelfController { performanceShared ?? liveShared }
 
-    static func beginPerformanceFixture() -> FileShelfController? {
+    static func beginPerformanceFixture(tableLayoutOnly: Bool = false) -> FileShelfController? {
         guard FileShelfService.isPerformanceFixtureActive, performanceShared == nil,
-              ProcessInfo.processInfo.environment["FINDERX_EXTENDED_PERF"] == "1" else { return nil }
+              tableLayoutOnly || ProcessInfo.processInfo.environment["FINDERX_EXTENDED_PERF"] == "1" else { return nil }
         let fixture=FileShelfController()
         fixture.performanceFixture=true
         performanceShared=fixture
@@ -1108,6 +1108,13 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
         fixture.collapsedThumbDragView.clearPreview()
         NotificationCenter.default.removeObserver(fixture)
         performanceShared=nil
+    }
+
+    func tableLayoutFixtureWindow() -> NSWindow? {
+        guard performanceFixture, FileShelfService.isPerformanceFixtureActive else { return nil }
+        ensurePanel()
+        reloadData()
+        return panel
     }
 
     var performanceMeterView: NSView? { rootDropView }
@@ -3657,9 +3664,10 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
         )
         cell.pinButton.contentTintColor = item.isPinned ? .controlAccentColor : .tertiaryLabelColor
         cell.setPresentation(pinned: item.isPinned, selected: tableView.selectedRowIndexes.contains(row))
-        cell.toolTip = managed
-            ? L("Finder X 保存的剪贴板图像副本；不再被暂存架引用且超过 24 小时后，可在下次启动自动清理。原始文件不受影响。", "Finder X clipboard image copy. Once unreferenced and older than 24 hours, it may be cleaned at next launch. Original files are untouched.") + "\n" + item.path
-            : item.path
+        let explanation = managed
+            ? L("Finder X 保存的剪贴板图像副本；不再被暂存架引用且超过 24 小时后，可在下次启动自动清理。原始文件不受影响。", "Finder X clipboard image copy. Once unreferenced and older than 24 hours, it may be cleaned at next launch. Original files are untouched.")
+            : ""
+        cell.toolTip = [cell.nameLabel.stringValue,cell.metaLabel.stringValue,item.path,explanation].filter{!$0.isEmpty}.joined(separator:"\n")
         return cell
     }
 }

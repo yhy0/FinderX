@@ -77,6 +77,21 @@ final class SettingsLayoutTests: XCTestCase {
                         XCTAssertLessThanOrEqual(s.frame.width, width + 1, label)
                         XCTAssertEqual(doc.bounds.width, s.contentView.bounds.width, accuracy: 1, label)
                         XCTAssertFalse(s.hasHorizontalScroller, label)
+                        if widthIndex == 1 {
+                            for height in [820, SettingsNavigationController.minimumSize.height, SettingsNavigationController.initialSize.height] {
+                                window.setContentSize(NSSize(width: width, height: height))
+                                for _ in 0..<3 { window.contentView?.layoutSubtreeIfNeeded() }
+                                XCTAssertEqual(try XCTUnwrap(window.contentView).bounds.height, height, accuracy: 1, label + " height recovery")
+                                XCTAssertLessThanOrEqual(s.bounds.height, height, label)
+                                XCTAssertEqual(doc.bounds.width, s.contentView.bounds.width, accuracy: 1, label)
+                            }
+                            print("SETTINGS_HEIGHT_RECOVERY \(label)")
+                            #if DEBUG
+                            if route == .general {
+                                TableLayoutAudit.record(nav.view,context:"loaded-settings-sidebar-\(language.rawValue)-\(style.rawValue)")
+                            }
+                            #endif
+                        }
                         if widthIndex == 0, style == .overlay, let captureDir, let rep = page.bitmapImageRepForCachingDisplay(in: page.bounds) {
                             page.cacheDisplay(in: page.bounds, to: rep)
                             let dir = URL(fileURLWithPath: captureDir, isDirectory: true)

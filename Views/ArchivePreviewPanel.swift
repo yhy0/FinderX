@@ -77,11 +77,11 @@ final class ArchivePreviewPanel: NSPanel,
     private let outlineView = NSOutlineView()
     private let scrollView = GlassScrollView()
     private let spinner = NSProgressIndicator()
-    private let statusLabel = NSTextField(labelWithString: "")
+    private let statusLabel = NSTextField(wrappingLabelWithString: "")
     private let extractSelectedButton = NSButton()
     private let extractAllButton = NSButton()
 
-    private init() {
+    init() {
         super.init(
             contentRect: NSRect(x: 0, y: 0, width: 680, height: 500),
             styleMask: [.titled, .closable, .resizable, .utilityWindow],
@@ -111,6 +111,7 @@ final class ArchivePreviewPanel: NSPanel,
         self.searchField.stringValue = ""
         applyLocalization()
         titleLabel.stringValue = archiveURL.lastPathComponent
+        titleLabel.toolTip = archiveURL.lastPathComponent
         summaryLabel.stringValue = L("正在读取归档目录…", "Reading archive contents…")
         unlockButton.isHidden = true
         allRootNodes = []
@@ -218,10 +219,12 @@ final class ArchivePreviewPanel: NSPanel,
 
         titleLabel.font = .systemFont(ofSize: 15, weight: .semibold)
         titleLabel.lineBreakMode = .byTruncatingMiddle
+        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         summaryLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
         summaryLabel.textColor = .secondaryLabelColor
         summaryLabel.lineBreakMode = .byTruncatingMiddle
+        summaryLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         let titleStack = NSStackView(views: [titleLabel, summaryLabel])
         titleStack.orientation = .vertical
@@ -301,7 +304,8 @@ final class ArchivePreviewPanel: NSPanel,
 
         statusLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
         statusLabel.textColor = .secondaryLabelColor
-        statusLabel.lineBreakMode = .byTruncatingMiddle
+        statusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        SettingsUI.configureWrappingLabel(statusLabel)
 
         extractSelectedButton.bezelStyle = .rounded
         extractSelectedButton.target = self
@@ -312,12 +316,17 @@ final class ArchivePreviewPanel: NSPanel,
         extractAllButton.target = self
         extractAllButton.action = #selector(extractAllClicked)
 
-        let footerRow = NSStackView(views: [spinner, statusLabel, NSView(), extractSelectedButton, extractAllButton])
+        // The assistance text is longer than the actions in English. Keep the
+        // actions in their own row and allow the text to wrap at minimum width.
+        let statusRow = NSStackView(views: [spinner, statusLabel])
+        statusRow.spacing = 8
+        statusRow.alignment = .centerY
+        let footerRow = NSStackView(views: [NSView(), extractSelectedButton, extractAllButton])
         footerRow.orientation = .horizontal
         footerRow.alignment = .centerY
         footerRow.spacing = 8
 
-        let stack = NSStackView(views: [headerRow, toolbarRow, scrollView, footerRow])
+        let stack = NSStackView(views: [headerRow, toolbarRow, scrollView, statusRow, footerRow])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 10
@@ -332,6 +341,7 @@ final class ArchivePreviewPanel: NSPanel,
             headerRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
             toolbarRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
             scrollView.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            statusRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
             footerRow.widthAnchor.constraint(equalTo: stack.widthAnchor)
         ])
     }
@@ -353,6 +363,33 @@ final class ArchivePreviewPanel: NSPanel,
             }
         }
     }
+
+    #if DEBUG
+    /// Isolated native layout state; never presents a window or opens a keychain.
+    func configureLayoutAudit(title: String, encrypted: Bool) {
+        titleLabel.stringValue = title
+        titleLabel.toolTip = title
+        summaryLabel.stringValue = encrypted
+            ? L("此归档已加密，需要密码才能查看内容", "This archive is encrypted and requires a password")
+            : "ZIP · 10 " + L("项", "items") + " · 3.4 MB"
+        unlockButton.isHidden = !encrypted
+        summaryLabel.toolTip = summaryLabel.stringValue
+        if encrypted {
+            allRootNodes = []
+            statusLabel.stringValue = L("密码不正确，请输入正确的密码后重试", "Could not unlock the archive; enter the correct password and try again.")
+        } else {
+            allRootNodes = Self.buildTree(from: [
+                ArchiveEntryInfo(path: "synthetic/long-descriptive-测试文件.txt", isDirectory: false, size: 1234, modificationDate: nil, isEncrypted: false),
+                ArchiveEntryInfo(path: "README.txt", isDirectory: false, size: 42, modificationDate: nil, isEncrypted: false)
+            ])
+            summaryLabel.stringValue = "ZIP · 2 " + L("项", "items") + " · 1.2 KB"
+            statusLabel.stringValue = L("选中文件按空格或双击可快速预览，Esc 关闭，或直接拖拽按需提取", "Press Space or double-click a file to preview, Esc to close, or drag out to extract")
+        }
+        summaryLabel.toolTip = summaryLabel.stringValue
+        applyFilterAndReload()
+        outlineView.expandItem(nil, expandChildren: true)
+    }
+    #endif
 
     private func startInspection(for url: URL, explicitPassword: String?) {
         guard currentArchiveURL == url, isVisible else { return }
@@ -409,6 +446,7 @@ final class ArchivePreviewPanel: NSPanel,
                     }
                     self.updateFooterButtons()
                 }
+                self.summaryLabel.toolTip = self.summaryLabel.stringValue
             }
         }
     }

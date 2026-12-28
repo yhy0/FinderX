@@ -147,9 +147,9 @@ final class SpatialDockRailTests: XCTestCase {
                                                      fullscreenGroups: [group(5, 55)], hideNativeFinder: true)
         XCTAssertEqual(ordinary1.map(\.id), [fixed.id, notRunning.id, .process(2), .fullscreen(5), resource.id, .trash])
         XCTAssertEqual(ordinary2.map(\.id), [fixed.id, notRunning.id, .process(4), .fullscreen(5), resource.id, .trash])
-        let reveal = SpatialDockRailPolicy.composeFullscreenReveal(pins: pins, applications: apps, hideNativeFinder: true)
+        let reveal = SpatialDockRailPolicy.composeUnifiedApplications(pins: pins, applications: apps, hideNativeFinder: true)
         XCTAssertEqual(reveal.map(\.id), [fixed.id, notRunning.id, .process(2), .process(3), .process(4), .process(5), .process(6), resource.id, .trash])
-        XCTAssertEqual(reveal, SpatialDockRailPolicy.composeFullscreenReveal(pins: pins, applications: Array(apps.reversed()), hideNativeFinder: true),
+        XCTAssertEqual(reveal, SpatialDockRailPolicy.composeUnifiedApplications(pins: pins, applications: Array(apps.reversed()), hideNativeFinder: true),
                        "Each display and Space sees one stable unified order regardless of running-app enumeration")
         for entry in reveal where entry.isUnifiedApplication {
             XCTAssertNil(entry.group, "A global app icon must not fabricate a current-desktop window group")
@@ -178,29 +178,29 @@ final class SpatialDockRailTests: XCTestCase {
             .init(pid: 22, path: "/tmp/Other Copy.app", title: "Moved", bundleID: "fixture.same"),
             .init(pid: -1, path: nil, title: "Malformed process")
         ]
-        let pinned = SpatialDockRailPolicy.composeFullscreenReveal(pins: [original, exact], applications: apps, includeTrash: false)
+        let pinned = SpatialDockRailPolicy.composeUnifiedApplications(pins: [original, exact], applications: apps, includeTrash: false)
         XCTAssertEqual(pinned.map(\.id), [original.id, exact.id, .process(22)])
         XCTAssertEqual(pinned[0].unifiedPIDs, [])
         XCTAssertEqual(pinned[1].unifiedPIDs, [20,21]); XCTAssertNil(pinned[1].appPID)
         XCTAssertEqual(pinned[2].appPID, 22)
-        let unpinned = SpatialDockRailPolicy.composeFullscreenReveal(pins: [], applications: apps, includeTrash: false)
+        let unpinned = SpatialDockRailPolicy.composeUnifiedApplications(pins: [], applications: apps, includeTrash: false)
         XCTAssertEqual(Set(unpinned.map(\.id)), [.process(20), .process(22)])
         XCTAssertNil(unpinned.first(where: { $0.id == .process(20) })?.appPID, "Never pick an arbitrary PID for context actions")
         let identity = SpatialDockProcessIdentity.launch(Date(timeIntervalSince1970: 1))
         let reused = SpatialDockProcessIdentity.launch(Date(timeIntervalSince1970: 2))
-        let relocated = SpatialDockRailPolicy.composeFullscreenReveal(pins: [original], applications: [apps[0]],
+        let relocated = SpatialDockRailPolicy.composeUnifiedApplications(pins: [original], applications: [apps[0]],
                                                                        identities: [20: identity], includeTrash: false)
         XCTAssertEqual(relocated.map(\.id), [original.id]); XCTAssertEqual(relocated.first?.appPID, 20)
         XCTAssertTrue(relocated[0].permitsUnifiedPID(20, identity: identity))
         XCTAssertFalse(relocated[0].permitsUnifiedPID(20, identity: reused))
         XCTAssertFalse(relocated[0].permitsUnifiedPID(20, identity: nil))
         XCTAssertFalse(relocated[0].permitsUnifiedPID(22, identity: identity))
-        let urlLess = SpatialDockRailPolicy.composeFullscreenReveal(pins: [], applications: [.init(pid: 30, path: nil, title: "URL-less app")],
+        let urlLess = SpatialDockRailPolicy.composeUnifiedApplications(pins: [], applications: [.init(pid: 30, path: nil, title: "URL-less app")],
                                                                      identities: [30: identity], includeTrash: false)
         XCTAssertNil(urlLess[0].pinCandidate)
         XCTAssertTrue(urlLess[0].permitsUnifiedPID(30, identity: identity))
         XCTAssertFalse(urlLess[0].permitsUnifiedPID(30, identity: reused), "No stale or recycled PID activation when no bundle URL is available")
-        let exited = SpatialDockRailPolicy.composeFullscreenReveal(pins: [original], applications: [], includeTrash: false)
+        let exited = SpatialDockRailPolicy.composeUnifiedApplications(pins: [original], applications: [], includeTrash: false)
         XCTAssertEqual(exited.map(\.id), [original.id]); XCTAssertEqual(exited.first?.indicator, SpatialDockIndicator.none)
         XCTAssertEqual(SpatialDockRailPolicy.unifiedSelection(exited[0], fullscreenReveal: true, forceMenu: false), .nativeOpen,
                        "The stopped pin remains an ordinary native launch target")
@@ -215,7 +215,7 @@ final class SpatialDockRailTests: XCTestCase {
         let apps: [SpatialDockAppDescriptor] = (1...12).map { number in
             .init(pid: pid_t(number), path: "/Applications/Fixture\(number).app", title: "Fixture \(number)")
         }
-        let rail = SpatialDockRailPolicy.composeFullscreenReveal(pins: [fixed], applications: apps)
+        let rail = SpatialDockRailPolicy.composeUnifiedApplications(pins: [fixed], applications: apps)
         bar.setFullscreenLayout(true)
         bar.renderRail(rail, media: nil, availableWidth: 430, icon: { _ in nil }); bar.settle(immediate: true)
         var selected: [SpatialDockRailItem] = []
@@ -234,7 +234,7 @@ final class SpatialDockRailTests: XCTestCase {
         #if DEBUG
         if let firstVisibleRunning = bar.railItemIDs.first(where: { id in rail.contains { $0.id == id && $0.indicator == .global } }) {
             let style = try XCTUnwrap(bar.indicatorStyleForTesting(firstVisibleRunning))
-            XCTAssertTrue(style.label?.contains(L("运行中（全局）", "Running (global)")) == true)
+            XCTAssertTrue(style.label?.contains(L("运行中", "Running")) == true)
         }
         #endif
     }

@@ -654,7 +654,7 @@ final class SpaceStatusBadgeCell: NSTableCellView {
     func configure(text: String, color: NSColor, tooltip: String?) {
         label.stringValue = text
         badgeColor = color
-        toolTip = tooltip
+        toolTip = tooltip ?? text
         updateColors()
     }
 
@@ -1304,7 +1304,7 @@ final class SpacePathFooterBar: NSView {
         iconView.translatesAutoresizingMaskIntoConstraints = false
 
         pathLabel.font = .monospacedSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .regular)
-        pathLabel.textColor = .tertiaryLabelColor
+        pathLabel.textColor = LiquidGlassTokens.readableSecondaryText
         pathLabel.lineBreakMode = .byTruncatingMiddle
         pathLabel.usesSingleLineMode = true
         pathLabel.isSelectable = true
@@ -1317,6 +1317,7 @@ final class SpacePathFooterBar: NSView {
         copyButton.target = self
         copyButton.action = #selector(copyClicked)
         copyButton.toolTip = L("复制完整路径", "Copy Full Path")
+        copyButton.setAccessibilityLabel(L("复制完整路径", "Copy Full Path"))
         copyButton.isHidden = true
         copyButton.translatesAutoresizingMaskIntoConstraints = false
         applyCopyButtonIcon(copied: false)
@@ -1345,8 +1346,8 @@ final class SpacePathFooterBar: NSView {
 
             copyButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
             copyButton.centerYAnchor.constraint(equalTo: centerYAnchor),
-            copyButton.widthAnchor.constraint(equalToConstant: 22),
-            copyButton.heightAnchor.constraint(equalToConstant: 20)
+            copyButton.widthAnchor.constraint(equalToConstant: 24),
+            copyButton.heightAnchor.constraint(equalToConstant: 24)
         ])
 
         setPath(nil)
@@ -1377,7 +1378,8 @@ final class SpacePathFooterBar: NSView {
         iconView.image = FileIconCache.shared.icon(forPath: url.path, pointSize: 16)
         iconView.contentTintColor = nil
         pathLabel.stringValue = url.path
-        pathLabel.textColor = .secondaryLabelColor
+        pathLabel.toolTip = url.path
+        pathLabel.textColor = LiquidGlassTokens.readableSecondaryText
         copyButton.isHidden = false
     }
 
@@ -1388,7 +1390,8 @@ final class SpacePathFooterBar: NSView {
             iconView.image = NSImage(systemSymbolName: "folder", accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
             iconView.contentTintColor = .tertiaryLabelColor
             pathLabel.stringValue = placeholder
-            pathLabel.textColor = .tertiaryLabelColor
+            pathLabel.toolTip = placeholder
+            pathLabel.textColor = LiquidGlassTokens.readableSecondaryText
             copyButton.isHidden = true
             return
         }
@@ -1396,7 +1399,8 @@ final class SpacePathFooterBar: NSView {
         iconView.image = FileIconCache.shared.icon(forPath: path, pointSize: 16)
         iconView.contentTintColor = nil
         pathLabel.stringValue = path
-        pathLabel.textColor = .secondaryLabelColor
+        pathLabel.toolTip = path
+        pathLabel.textColor = LiquidGlassTokens.readableSecondaryText
         copyButton.isHidden = false
     }
 
@@ -1452,16 +1456,22 @@ final class SpaceCategoryPillBar: NSView {
     private var rendererConstraints: [NSLayoutConstraint] = []
     private var items: [(title: String, symbol: String?)] = []
     private let forcedFallbackMaterial: AppBackgroundMaterial?
+    /// Optional total title padding, applied to both the native renderer
+    /// and legacy material renderer. Other bars keep their system default.
+    private let segmentTitlePadding: CGFloat?
     private(set) var selectedIndex: Int = 0
     var onSelect: ((Int) -> Void)?
+    var onWillReplaceRenderer: (() -> Void)?
 
     init(
         titles: [String],
         controlSize: NSControl.ControlSize = .regular,
         fontSize: CGFloat? = nil,
-        forcedFallbackMaterial: AppBackgroundMaterial? = nil
+        forcedFallbackMaterial: AppBackgroundMaterial? = nil,
+        segmentTitlePadding: CGFloat? = nil
     ) {
         self.forcedFallbackMaterial = forcedFallbackMaterial
+        self.segmentTitlePadding = segmentTitlePadding
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
 
@@ -1537,6 +1547,7 @@ final class SpaceCategoryPillBar: NSView {
         let resolvedFallback: AppBackgroundMaterial = material == .solid ? .solid : .frostedGlass
         if useNative, segmentedControl.superview === self { return }
         if !useNative, fallback != nil, fallbackMaterial == resolvedFallback { return }
+        onWillReplaceRenderer?()
         NSLayoutConstraint.deactivate(rendererConstraints)
         segmentedControl.removeFromSuperview()
         fallback?.removeFromSuperview()
@@ -1550,7 +1561,8 @@ final class SpaceCategoryPillBar: NSView {
             let control = SpaceFrostedCategoryControl(
                 controlSize: segmentedControl.controlSize,
                 font: segmentedControl.font ?? .systemFont(ofSize: 12, weight: .medium),
-                material: resolvedFallback
+                material: resolvedFallback,
+                segmentTitlePadding: segmentTitlePadding
             )
             control.onSelect = { [weak self] index in self?.userSelected(index) }
             control.updateItems(items, selectedIndex: selectedIndex)
@@ -1595,6 +1607,14 @@ final class SpaceCategoryPillBar: NSView {
             } else {
                 segmentedControl.setImage(nil, forSegment: idx)
             }
+            if let padding = segmentTitlePadding, let font = segmentedControl.font {
+                let textWidth = (item.title as NSString).size(withAttributes: [.font: font]).width
+                let iconWidth = segmentedControl.image(forSegment: idx).map { $0.size.width + 5 } ?? 0
+                // Native AppKit still owns the track, selection, hit testing
+                // and focus. Only the matching measured per-segment width
+                // is tightened; the labels keep their original legibility.
+                segmentedControl.setWidth(max(40, ceil(textWidth + iconWidth) + padding), forSegment: idx)
+            }
         }
         if items.isEmpty {
             selectedIndex = 0
@@ -1604,6 +1624,7 @@ final class SpaceCategoryPillBar: NSView {
             selectedIndex = clamped
             segmentedControl.selectedSegment = clamped
         }
+        if fallback != nil { onWillReplaceRenderer?() }
         fallback?.updateItems(items, selectedIndex: selectedIndex)
         invalidateIntrinsicContentSize()
     }
@@ -1635,14 +1656,16 @@ private final class SpaceFrostedCategoryControl: NSView {
     private let font: NSFont
     private let controlSize: NSControl.ControlSize
     private let trackHeight: CGFloat
+    private let segmentTitlePadding: CGFloat
     private var buttons: [NSButton] = []
     private var widths: [CGFloat] = []
     private var selectedIndex = 0
     var onSelect: ((Int) -> Void)?
 
-    init(controlSize: NSControl.ControlSize, font: NSFont, material: AppBackgroundMaterial) {
+    init(controlSize: NSControl.ControlSize, font: NSFont, material: AppBackgroundMaterial, segmentTitlePadding: CGFloat? = nil) {
         self.controlSize = controlSize
         self.font = font
+        self.segmentTitlePadding = segmentTitlePadding ?? 26
         let height: CGFloat
         switch controlSize {
         case .large: height = 32
@@ -1687,7 +1710,7 @@ private final class SpaceFrostedCategoryControl: NSView {
             }
             let titleWidth = (item.title as NSString).size(withAttributes: [.font: font]).width
             let imageWidth = button.image.map { $0.size.width + 5 } ?? 0
-            widths.append(max(40, ceil(titleWidth + imageWidth + 26)))
+            widths.append(max(40, ceil(titleWidth + imageWidth) + segmentTitlePadding))
             surface.contentContainer.addSubview(button)
             buttons.append(button)
         }

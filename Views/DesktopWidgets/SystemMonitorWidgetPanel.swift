@@ -148,6 +148,12 @@ final class SystemMonitorWidgetPanel: DesktopWidgetBasePanel {
 
     #if DEBUG
     /// Native widget fixture; it does not subscribe to hardware telemetry or restore/save positions.
+    static func processTableLayoutFixture(_ snapshot: SystemTelemetrySnapshot) -> NSPanel {
+        let panel = SystemDetailPopoverPanel(mode: .cpu)
+        panel.render(snapshot)
+        return panel
+    }
+
     init(motionFixture snapshot: SystemTelemetrySnapshot) {
         super.init(size: NSSize(width: 308, height: 420))
         setupContent()
@@ -804,7 +810,7 @@ private final class SystemDetailPopoverPanel: DesktopWidgetBasePanel, NSTableVie
     private let modeSwitch = NSSegmentedControl()
     private let closeButton = NSButton()
     private let summaryLabel = NSTextField(wrappingLabelWithString: "")
-    private let scrollView = GlassScrollView()
+    private let scrollView = ColumnFittingScrollView()
     private let tableView = NSTableView()
 
     // Disk health detail view (shown when mode == .disk)
@@ -1077,7 +1083,7 @@ private final class SystemDetailPopoverPanel: DesktopWidgetBasePanel, NSTableVie
 
         tableView.addTableColumn(nameCol)
         tableView.addTableColumn(valCol)
-        tableView.columnAutoresizingStyle = .firstColumnOnlyAutoresizingStyle
+        tableView.columnAutoresizingStyle = .noColumnAutoresizing
         tableView.intercellSpacing = NSSize(width: 4, height: 0)
         tableView.headerView = nil
         tableView.style = .plain
@@ -1090,6 +1096,12 @@ private final class SystemDetailPopoverPanel: DesktopWidgetBasePanel, NSTableVie
         tableView.action = #selector(tableRowClicked)
 
         scrollView.documentView = tableView
+        scrollView.onViewportWidthChange = { [weak self] in
+            guard let self else { return }
+            MaintenanceTableColumnFit.apply(to:self.tableView,viewport:self.scrollView.contentView.bounds.width,
+                primaryID:"procName",primaryMinimum:100,fixed:[
+                    .init(id:"procVal",preferred:84,minimum:76)])
+        }
         scrollView.drawsBackground = false
         scrollView.hasVerticalScroller = true
         scrollView.hasHorizontalScroller = false

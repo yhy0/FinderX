@@ -454,11 +454,19 @@ enum SpatialDockContextMenuService {
         runningPID: pid_t?,
         completion: @escaping @MainActor @Sendable (SpatialDockAppContextPayload) -> Void
     ) {
+        let submitted=ProcessInfo.processInfo.systemUptime
         queue.async {
+            let started=ProcessInfo.processInfo.systemUptime
             let recents = SpatialDockRecentDocuments.recentURLs(bundleIdentifier: bundleIdentifier)
+            let recentsAt=ProcessInfo.processInfo.systemUptime
             let actions = runningPID.map { SpatialDockQuickActions.discover(pid: $0) } ?? []
+            let finished=ProcessInfo.processInfo.systemUptime
             let payload = SpatialDockAppContextPayload(recentDocuments: recents, quickActions: actions)
-            DispatchQueue.main.async { completion(payload) }
+            DispatchQueue.main.async {
+                let delivered=ProcessInfo.processInfo.systemUptime
+                DebugLog.info("SpatialDock","menuPayload queueMs=\(Int((started-submitted)*1000)) recentsMs=\(Int((recentsAt-started)*1000)) actionsMs=\(Int((finished-recentsAt)*1000)) deliveryMs=\(Int((delivered-finished)*1000)) recents=\(recents.count) actions=\(actions.count)")
+                completion(payload)
+            }
         }
     }
 

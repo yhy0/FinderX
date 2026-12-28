@@ -85,7 +85,7 @@ final class FileDiffWindowController: NSWindowController, NSWindowDelegate, NSTa
         static let gitCode = NSUserInterfaceItemIdentifier("gitCode")
     }
 
-    private init(leftURL: URL, rightURL: URL, onCopied: (() -> Void)?) {
+    init(leftURL: URL, rightURL: URL, onCopied: (() -> Void)?) {
         self.leftURL = leftURL.standardizedFileURL
         self.rightURL = rightURL.standardizedFileURL
         self.onCopied = onCopied
@@ -144,6 +144,8 @@ final class FileDiffWindowController: NSWindowController, NSWindowDelegate, NSTa
         // Header controls bar
         statsLabel.font = .monospacedDigitSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .semibold)
         statsLabel.textColor = .secondaryLabelColor
+        statsLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        statsLabel.lineBreakMode = .byTruncatingTail
         statsLabel.stringValue = L("正在对比…", "Comparing…")
 
         onlyDiffsCheckbox.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
@@ -175,22 +177,22 @@ final class FileDiffWindowController: NSWindowController, NSWindowDelegate, NSTa
         ])
         toolbarRow.orientation = .horizontal
         toolbarRow.alignment = .centerY
-        toolbarRow.spacing = 8
+        toolbarRow.spacing = 7
         toolbarRow.translatesAutoresizingMaskIntoConstraints = false
 
         // Left / Right file path headers (Git --- / +++ style)
         leftPathLabel.font = .monospacedSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .medium)
-        leftPathLabel.textColor = .systemRed
+        leftPathLabel.textColor = LiquidGlassTokens.semanticText(.destructive)
         leftPathLabel.lineBreakMode = .byTruncatingMiddle
         leftPathLabel.stringValue = "--- a/" + leftURL.path
-        leftPathLabel.toolTip = leftURL.path
+        leftPathLabel.toolTip = leftPathLabel.stringValue
         leftPathLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         rightPathLabel.font = .monospacedSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .medium)
-        rightPathLabel.textColor = .systemGreen
+        rightPathLabel.textColor = LiquidGlassTokens.semanticText(.success)
         rightPathLabel.lineBreakMode = .byTruncatingMiddle
         rightPathLabel.stringValue = "+++ b/" + rightURL.path
-        rightPathLabel.toolTip = rightURL.path
+        rightPathLabel.toolTip = rightPathLabel.stringValue
         rightPathLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         let pathBar = NSStackView(views: [leftPathLabel, rightPathLabel])
@@ -515,8 +517,16 @@ final class FileDiffWindowController: NSWindowController, NSWindowDelegate, NSTa
                     "Left: \(fmt.string(fromByteCount: lSize))\nRight: \(fmt.string(fromByteCount: rSize))\nYou can still copy Left ↔ Right using the buttons above."
                 )
             }
+            statsLabel.toolTip = statsLabel.stringValue
         }
     }
+
+    #if DEBUG
+    func selectSideBySideLayoutFixture() {
+        modeSegmented.selectedSegment = DisplayMode.sideBySide.rawValue
+        modeChanged()
+    }
+    #endif
 
     @objc private func modeChanged() {
         displayMode = DisplayMode(rawValue: modeSegmented.selectedSegment) ?? .unifiedGit

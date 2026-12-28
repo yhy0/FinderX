@@ -1,7 +1,7 @@
 import AppKit
 
 final class ArchiveOperationSheet: NSObject {
-    private let panel: NSPanel
+    let panel: NSPanel
     private let nameField = NSTextField(string: "")
     private let suffix = NSTextField(labelWithString: "")
     private let directoryField = NSTextField(string: "")
@@ -513,6 +513,13 @@ final class ArchiveOperationSheet: NSObject {
             applyOptionState()
         }
     }
+
+    #if DEBUG
+    func configureLayoutAudit(running: Bool, failure: String? = nil) {
+        setRunning(running)
+        if let failure { showStatusError(failure) }
+    }
+    #endif
 
     private func showError(_ error: Error) {
         showStatusError(error.localizedDescription)

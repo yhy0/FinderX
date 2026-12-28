@@ -302,7 +302,7 @@ final class PresenceSettingsView: NSView {
             ),
             SettingsUI.makeRow(
                 title: L("离开保护时间", "Departure Protection"),
-                subtitle: L("确认离开且 Mac 保持闲置时，等待此时间再锁屏；失联自动延长保护。", "Wait this long after confirmed departure with no recent Mac activity. Signal loss extends protection."),
+                subtitle: L("确认离开后按此时间锁屏；严格双设备同时失联可联合确认，单设备失联仍延长保护。期间任何输入均取消。", "Lock after this confirmation delay. In All Devices mode two independent signal gaps may corroborate departure; single-device loss keeps extended protection. Input cancels."),
                 control: protectionPopup,
                 searchAliases: L("离开延迟 无信号超时 自动锁屏等待 RSSI 阈值", "away delay signal loss timeout auto lock RSSI threshold")
             ),

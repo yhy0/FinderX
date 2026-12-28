@@ -40,6 +40,18 @@ enum LiquidGlassTokens {
         static let card: CGFloat = 10
     }
 
+    /// Semantic spacing scale: short label/icon relationships, controls in
+    /// one group, adjacent rows/cards, panel internals and major sections.
+    /// Preserve measured platform-native insets, dense list rhythm and
+    /// intentional optical corrections rather than rounding them globally.
+    enum Spacing {
+        static let tight: CGFloat = 4
+        static let control: CGFloat = 8
+        static let related: CGFloat = 12
+        static let inset: CGFloat = 16
+        static let section: CGFloat = 24
+    }
+
     /// 3-tier typography scale (secondary, body, display title).
     enum FontSize {
         static let secondary: CGFloat = 11
@@ -59,6 +71,25 @@ enum LiquidGlassTokens {
         let dark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         return NSColor(srgbRed: dark ? 0.80 : 0.31, green: dark ? 0.80 : 0.31,
                        blue: dark ? 0.80 : 0.31, alpha: 1)
+    }
+
+    /// Semantic small-text ink. Raw system tint is excellent for icons and
+    /// accents, but can be too light for text on pearl/frosted glass.
+    /// Status text also carries an explicit word/symbol; hue is never the
+    /// only indication. Keep the same tones across independent windows.
+    enum SemanticTextTone { case destructive, success, warning }
+    static func semanticText(_ tone: SemanticTextTone) -> NSColor {
+        NSColor(name: nil) { appearance in
+            let dark = appearance.bestMatch(from: [.darkAqua,.aqua]) == .darkAqua
+            switch (tone,dark) {
+            case (.destructive,false): return NSColor(srgbRed:0.63,green:0.09,blue:0.09,alpha:1)
+            case (.destructive,true):  return NSColor(srgbRed:1,green:0.62,blue:0.58,alpha:1)
+            case (.success,false):     return NSColor(srgbRed:0.10,green:0.37,blue:0.19,alpha:1)
+            case (.success,true):      return NSColor(srgbRed:0.46,green:0.87,blue:0.55,alpha:1)
+            case (.warning,false):     return NSColor(srgbRed:0.57,green:0.26,blue:0.02,alpha:1)
+            case (.warning,true):      return NSColor(srgbRed:1,green:0.68,blue:0.31,alpha:1)
+            }
+        }
     }
 
     /// Unified single accent color across progress bars, trend lines, and primary highlights.

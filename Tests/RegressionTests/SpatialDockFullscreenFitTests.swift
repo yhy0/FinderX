@@ -89,11 +89,109 @@ final class SpatialDockFullscreenFitTests: XCTestCase {
         XCTAssertLessThan(p95(moveTimes),1)
     }
 
+    #if DEBUG
+    /// Real production bar with an injected monotonic frame source, not a
+    /// duplicate model. The undisplayed panel cannot receive real pointer or
+    /// occlusion events from the user's desktop.
     @MainActor
     func testActualBarHoverScrollClickCancellationAndWidthRecovery() throws {
+        _ = NSApplication.shared
+        let bar = SpatialDockBarView(frame:CGRect(x:0,y:0,width:920,height:64))
+        bar.useManualEdgeClockForTesting()
+        let window = NSPanel(contentRect:CGRect(x:0,y:0,width:920,height:64),
+                             styleMask:[.borderless,.nonactivatingPanel],backing:.buffered,defer:false)
+        window.isReleasedWhenClosed=false
+        window.contentView=bar
+        defer { bar.releaseResources(); window.close() }
+        XCTAssertFalse(window.isVisible)
+        let source = rail(31)
+        var selected:[SpatialDockRailID]=[]
+        bar.selectItem={item,_,_ in selected.append(item.id)}
+        func render(_ width:CGFloat,fullscreen:Bool) {
+            bar.setFullscreenLayout(fullscreen)
+            window.setContentSize(.init(width:width,height:64))
+            bar.frame=CGRect(x:0,y:0,width:width,height:64)
+            _=bar.renderRail(source,media:nil,availableWidth:width,icon:{_ in nil})
+            bar.layoutSubtreeIfNeeded()
+            bar.settle(immediate:true)
+        }
+        func event(_ type:NSEvent.EventType,_ point:CGPoint) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.mouseEvent(with:type,location:bar.convert(point,to:nil),modifierFlags:[],
+                timestamp:0,windowNumber:window.windowNumber,context:nil,eventNumber:0,
+                clickCount:type == .mouseMoved ? 0:1,pressure:type == .mouseMoved ? 0:1))
+        }
+        var now:Double=1
+        func frames(_ n:Int,hz:Double=120) {
+            for _ in 0..<n { now += 1/hz; bar.tickEdgeClockForTesting(timestamp:now,interval:1/hz) }
+        }
+        func move(_ x:CGFloat) throws {bar.mouseMoved(with:try event(.mouseMoved,CGPoint(x:x,y:32)))}
+        render(920,fullscreen:true)
+        XCTAssertEqual(bar.railItemIDs,source.map(\.id))
+        let initial=try XCTUnwrap(bar.membershipFrames[.trash]).minX
+        XCTAssertGreaterThan(initial,bar.bounds.maxX)
+        try move(918)
+        XCTAssertTrue(bar.edgeScrollInFlight)
+        frames(30)
+        XCTAssertEqual(try XCTUnwrap(bar.membershipFrames[.trash]).minX,initial,accuracy:0.01,"No movement before dwell")
+        bar.finishEdgeDwellForTesting()
+        frames(30)
+        XCTAssertLessThan(try XCTUnwrap(bar.membershipFrames[.trash]).minX,initial-50)
+        // Center leave cancels the real clock and preserves viewport geometry.
+        try move(460)
+        XCTAssertFalse(bar.edgeScrollInFlight)
+        let stopped=try XCTUnwrap(bar.membershipFrames[.trash]).minX
+        frames(120)
+        XCTAssertEqual(try XCTUnwrap(bar.membershipFrames[.trash]).minX,stopped,accuracy:0.5)
+        // Same real responder path at a different refresh cadence reaches the
+        // last control without guessing a scroll transform or click index.
+        try move(918)
+        bar.finishEdgeDwellForTesting()
+        frames(240,hz:60)
+        let trash=try XCTUnwrap(bar.membershipFrames[.trash])
+        XCTAssertTrue(bar.bounds.contains(trash))
+        let click=CGPoint(x:trash.midX,y:trash.midY)
+        bar.mouseDown(with:try event(.leftMouseDown,click))
+        bar.mouseUp(with:try event(.leftMouseUp,click))
+        XCTAssertEqual(selected,[.trash])
+        try move(2)
+        bar.finishEdgeDwellForTesting()
+        frames(18)
+        bar.prepareForScopeChange()
+        XCTAssertFalse(bar.edgeScrollInFlight)
+        let reset=try XCTUnwrap(bar.membershipFrames[source[0].id]).minX
+        frames(60)
+        XCTAssertEqual(try XCTUnwrap(bar.membershipFrames[source[0].id]).minX,reset,accuracy:0.5)
+        // A pending dwell cannot survive view hide or detachment.
+        try move(918)
+        bar.isHidden=true
+        XCTAssertFalse(bar.edgeScrollInFlight)
+        bar.isHidden=false
+        render(1704,fullscreen:false)
+        XCTAssertEqual(bar.railItemIDs,source.map(\.id))
+        XCTAssertTrue(bar.membershipFrames.values.allSatisfy{bar.bounds.contains($0)})
+        XCTAssertGreaterThanOrEqual(try XCTUnwrap(bar.membershipFrames[source[0].id]).width,32)
+        render(1900,fullscreen:true)
+        XCTAssertEqual(try XCTUnwrap(bar.membershipFrames[source[0].id]).width,48,accuracy:0.01)
+        print("DOCK_EDGE_MANUAL nativeResponder=1 dwell=1 cadence60=1 cadence120=1 cancellation=1 scopeReset=1 click=1 widthRecovery=1")
+    }
+    #endif
+
+    /// Real WindowServer/cadence acceptance remains separate from required
+    /// deterministic geometry because the physical pointer and session are
+    /// not owned by XCTest. This never posts input to the user's desktop.
+    @MainActor
+    func testNativeActualBarHoverScrollClickCancellationAndWidthRecovery() throws {
+        guard ProcessInfo.processInfo.environment["FINDERX_NATIVE_DOCK_HOVER"] == "1" ||
+              ProcessInfo.processInfo.environment["FINDERX_EXTENDED_PERF"] == "1" else {
+            throw XCTSkip("Opt-in live WindowServer edge-hover and real cadence; deterministic responder/geometry is mandatory separately")
+        }
         _=NSApplication.shared
-        guard let screen=NSScreen.main,screen.visibleFrame.width>=920 else {
-            throw XCTSkip("Native hover driver requires a visible display")
+        func locked()->Bool {
+            let session=CGSessionCopyCurrentDictionary() as? [String:Any] ?? [:]
+            return (session["CGSSessionScreenIsLocked"] as? NSNumber)?.boolValue == true
+        }
+        guard !locked(),let screen=NSScreen.main,screen.visibleFrame.width>=920 else {
+            throw XCTSkip("Native hover driver requires an unlocked visible display")
         }
         let bar=SpatialDockBarView(frame:CGRect(x:0,y:0,width:920,height:64))
         let window=NSPanel(contentRect:CGRect(x:screen.visibleFrame.midX-460,y:screen.visibleFrame.midY+100,width:920,height:64),
@@ -121,23 +219,40 @@ final class SpatialDockFullscreenFitTests: XCTestCase {
         render(920,fullscreen:true)
         // Nonactivating panels may be ordered on screen while WindowServer's
         // occlusion bit is false. Delivered hover events are the start signal.
-        XCTAssertTrue(window.isVisible)
+        guard window.isVisible,window.occlusionState.contains(.visible),!locked() else {
+            throw XCTSkip("Native hover fixture is not actually visible to WindowServer")
+        }
+        let pointerBefore=NSEvent.mouseLocation
+        // The synthetic responder event must not race a physical tracking
+        // event. Explicitly detect physical pointer changes or session loss.
+        func assertUninterrupted() throws {
+            if locked() || !window.isVisible || !window.occlusionState.contains(.visible) {
+                throw XCTSkip("Native hover interrupted by lock/occlusion")
+            }
+            if hypot(NSEvent.mouseLocation.x-pointerBefore.x,NSEvent.mouseLocation.y-pointerBefore.y)>2 {
+                throw XCTSkip("Native hover interrupted by physical pointer movement")
+            }
+        }
         XCTAssertEqual(bar.railItemIDs,source.map(\.id))
         let initial=try XCTUnwrap(bar.membershipFrames[.trash]).minX
         XCTAssertGreaterThan(initial,bar.bounds.maxX)
         // Correctness, not a fixed-time performance assertion: the native
         // screen link may start late when another AppKit test window is
         // retiring. The separate cadence benchmark measures the real delay.
-        func waitFor(_ seconds: TimeInterval, _ condition: () -> Bool) -> Bool {
+        func waitFor(_ seconds: TimeInterval, _ condition: () -> Bool) throws -> Bool {
             let deadline = Date().addingTimeInterval(seconds)
             while !condition(), Date() < deadline {
+                try assertUninterrupted()
                 RunLoop.main.run(until: Date().addingTimeInterval(0.02))
             }
+            try assertUninterrupted()
             return condition()
         }
         try move(CGPoint(x:918,y:32))
-        XCTAssertTrue(waitFor(1.8) { (bar.membershipFrames[.trash]?.minX ?? initial) < initial-50 },
-                      "Hover alone advances the actual controls")
+        guard try waitFor(1.8,{ (bar.membershipFrames[.trash]?.minX ?? initial) < initial-50 }) else {
+            XCTFail("Uninterrupted native hover must advance actual controls; dwell/clock stalled")
+            return
+        }
         try move(CGPoint(x:460,y:32))
         XCTAssertFalse(bar.edgeScrollInFlight)
         RunLoop.main.run(until:Date().addingTimeInterval(0.08))
@@ -145,7 +260,10 @@ final class SpatialDockFullscreenFitTests: XCTestCase {
         RunLoop.main.run(until:Date().addingTimeInterval(0.25))
         XCTAssertEqual(try XCTUnwrap(bar.membershipFrames[.trash]).minX,stopped,accuracy:0.5)
         try move(CGPoint(x:918,y:32))
-        XCTAssertTrue(waitFor(2.6) { bar.membershipFrames[.trash].map{ bar.bounds.contains($0) } ?? false })
+        guard try waitFor(2.6,{bar.membershipFrames[.trash].map{bar.bounds.contains($0)} ?? false}) else {
+            XCTFail("Uninterrupted native hover must reach final control")
+            return
+        }
         let trash=try XCTUnwrap(bar.membershipFrames[.trash])
         XCTAssertTrue(bar.bounds.contains(trash), "The last real control becomes directly clickable")
         let clickPoint=CGPoint(x:trash.midX,y:trash.midY)
@@ -413,7 +531,7 @@ final class SpatialDockFullscreenFitTests: XCTestCase {
         let descriptors=NSWorkspace.shared.runningApplications.filter{$0.activationPolicy == .regular && !$0.isTerminated}.map { app in
             SpatialDockAppDescriptor(pid:app.processIdentifier,path:app.bundleURL?.standardizedFileURL.path,title:app.localizedName ?? "Application",bundleID:app.bundleIdentifier)
         }
-        let source=SpatialDockRailPolicy.composeFullscreenReveal(pins:saved,applications:descriptors,hideNativeFinder:true)
+        let source=SpatialDockRailPolicy.composeUnifiedApplications(pins:saved,applications:descriptors,hideNativeFinder:true)
         let width=try XCTUnwrap(NSScreen.main).frame.width-SpatialDockPanel.shadowPadding*2
         let fit=SpatialDockRailLayout.fitRail(source,availableWidth:width,activitySlots:activities,activityExpansion:SpatialDockResourceRingsView.expandedWidth-SpatialDockResourceRingsView.compactWidth)
         XCTAssertEqual(fit.shown.map(\.id),source.map(\.id))

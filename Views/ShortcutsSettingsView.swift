@@ -52,6 +52,7 @@ final class ShortcutsSettingsView: NSObject {
         setupClipboardSection(shortcuts)
         setupWindowManagementSection(windows)
         setupBuiltinReferenceSection(shortcuts)
+        for stack in [search, shortcuts, windows] { SettingsUI.applySectionSpacing(to: stack) }
     }
 
     // MARK: - Category 1: 聚焦搜索与命令面板

@@ -23,6 +23,7 @@ final class ProximityEstimator {
         var weakSince: TimeInterval?
         var weakLast: TimeInterval?
         var weakCount = 0
+        var weakReturnGap: PresenceRadioGapEvidence?
 
         mutating func clearWeak() { weakSince = nil; weakLast = nil; weakCount = 0 }
         mutating func clearNear() { nearSince = nil; nearLast = nil; nearCount = 0 }
@@ -55,6 +56,21 @@ final class ProximityEstimator {
         return (soft, max(60, soft * 2, 2 * config.effectiveProtectionSeconds))
     }
 
+    private func nearGapAnchor(_ track: DeviceTrack, softLoss: TimeInterval,
+                               config: PresenceConfig) -> PresenceRadioGapAnchor? {
+        // A hysteretic near label alone is insufficient: demand a real strong
+        // last packet and a strong filtered baseline before the silence.
+        guard track.state == .near, let last = track.lastSample,
+              let raw = track.raw, let ema = track.ema,
+              raw >= config.nearThresholdDBm, ema >= Double(config.nearThresholdDBm) else { return nil }
+        return .init(lastNearPacketTime: last, softLossOnset: last + softLoss,
+                     nearRSSI: min(Double(raw), ema))
+    }
+
+    static func isExtremeWeak(_ raw: Double, relativeTo baseline: Double, config: PresenceConfig) -> Bool {
+        raw <= Double(min(-85, config.effectiveAwayThresholdDBm - 10)) && baseline - raw >= 20
+    }
+
     func ingest(deviceID: UUID, rawRSSI: Int, timestamp: TimeInterval, config: PresenceConfig) {
         guard Self.isValidRSSI(rawRSSI), timestamp.isFinite else { return }
         var track = tracks[deviceID] ?? DeviceTrack()
@@ -64,6 +80,15 @@ final class ProximityEstimator {
         let raw = Double(rawRSSI)
         let oldWindows = lossWindows(track, config: config)
         if let last = track.lastSample, timestamp - last >= oldWindows.soft {
+            // The gate must already have observed this exact near-to-gap
+            // anchor before a weak return can corroborate a second peer.
+            if let anchor = nearGapAnchor(track, softLoss: oldWindows.soft, config: config),
+               Self.isExtremeWeak(raw, relativeTo: anchor.nearRSSI, config: config) {
+                track.weakReturnGap = .init(anchor: anchor, weakReturnTime: timestamp)
+            } else {
+                track.weakReturnGap = nil
+            }
+
             // Old smoothed RSSI/dwell is no longer evidence. A previously near
             // device returning in the Schmitt deadband is eligible to re-confirm
             // without needing to cross the stricter first-detection threshold.
@@ -71,6 +96,18 @@ final class ProximityEstimator {
             track.state = .unknown
             track.samples.removeAll(); track.ema = nil; track.median = nil; track.lastFilter = nil
             track.clearWeak(); track.clearNear()
+        } else if let gap = track.weakReturnGap {
+            // No new weak sample may renew an expired witness. Any mid/strong
+            // receipt revokes the entire witness, even before bucket filtering.
+            if let previous = gap.weakReturnTime,
+               timestamp - previous <= PresenceCorroboratedDepartureGate.weakFreshness,
+               Self.isExtremeWeak(raw, relativeTo: gap.anchor.nearRSSI, config: config) {
+                if timestamp - previous >= Self.bucketSeconds {
+                    track.weakReturnGap?.weakReturnTime = timestamp
+                }
+            } else {
+                track.weakReturnGap = nil
+            }
         }
         if let last = track.lastSample {
             let gap = timestamp - last
@@ -181,13 +218,23 @@ final class ProximityEstimator {
                 // security decision or a distance measurement.
                 return (last.value - first.value) / (last.time - first.time)
             }()
+            let radioGap: PresenceRadioGapEvidence?
+            if evidence == .signalGap || evidence == .lossConfirmed,
+               let anchor = nearGapAnchor(track, softLoss: windows.soft, config: config) {
+                radioGap = .init(anchor: anchor)
+            } else if (evidence == .weakPending || evidence == .weakConfirmed),
+                      let gap = track.weakReturnGap, let returned = gap.weakReturnTime,
+                      now >= returned, now - returned <= PresenceCorroboratedDepartureGate.weakFreshness {
+                radioGap = gap
+            } else { radioGap = nil }
             results.append(PresenceTrustedDeviceTelemetry(device: device, rawRSSI: track.raw,
                 smoothedRSSI: track.ema, state: state, lastSeen: lastSeen, isTimedOut: timedOut,
                 evidence: evidence, medianRSSI: track.median, ageSeconds: age, intervalP90: percentile90(track.intervals),
                 softLossSeconds: windows.soft, hardLossSeconds: windows.hard,
                 weakSamples: track.weakCount, weakDwellSeconds: track.weakSince.flatMap { start in track.weakLast.map { max(0, $0 - start) } } ?? 0,
                 validPacketCount: track.validPacketCount, windowBucketCount: windowValues.count,
-                windowMinRSSI: windowValues.min(), windowMaxRSSI: windowValues.max(), trendDBPerSecond: trend))
+                windowMinRSSI: windowValues.min(), windowMaxRSSI: windowValues.max(), trendDBPerSecond: trend,
+                radioGapEvidence: radioGap))
         }
         return (config.matchMode.aggregate(results), results)
     }
@@ -215,11 +262,141 @@ private extension PresenceDeviceMatchMode {
     }
 }
 
+/// Extra evidence, not a relaxed signal-loss rule. Only exactly two previously
+/// confirmed-near peers in strict mode may use this path. Observe their original
+/// independent adaptive soft gaps and new other BLE advertisements during the
+/// selected protection interval. In strict two-peer mode the joint absence is
+/// stronger evidence than a single loss; the raw estimator still says unknown.
+/// An actual extreme weak receipt after both gaps restarts a separate fresh
+/// corroboration interval. Any nonqualifying receipt or user input cancels.
+private struct PresenceCorroboratedDepartureGate {
+    static let weakFreshness: TimeInterval = 8
+    static let ambientFreshness: TimeInterval = 20
+    private static let maximumObservationGap: TimeInterval = 4
+    private static let maximumPacketTimeDifference: TimeInterval = 10
+    private static let maximumSoftOnsetDifference: TimeInterval = 12
+
+    private var expectedIDs: Set<UUID> = []
+    private var anchors: [UUID: PresenceRadioGapAnchor] = [:]
+    private var bothGapsObservedAt: TimeInterval?
+    private var lastObservation: TimeInterval?
+    private var lastAmbientReceipt: TimeInterval?
+    private var weakID: UUID?
+    private var weakSince: TimeInterval?
+    private var invalidated = false
+
+    struct Decision {
+        let timing: PresenceAutoLockGate.Timing
+        let eligible: Bool
+    }
+
+    mutating func arm(ids: Set<UUID>) {
+        self = Self()
+        expectedIDs = ids
+    }
+    mutating func cancel() { invalidated = true }
+
+    mutating func observe(telemetry: [PresenceTrustedDeviceTelemetry], now: TimeInterval,
+                          hidIdle: TimeInterval?, otherAdvertisementTime: TimeInterval?,
+                          protectionSeconds: TimeInterval)
+        -> Decision? {
+        guard !invalidated else { return nil }
+        guard expectedIDs.count == 2, telemetry.count == 2,
+              Set(telemetry.map { $0.device.id }) == expectedIDs else { cancel(); return nil }
+        guard now.isFinite else { cancel(); return nil }
+        let hasGap = telemetry.contains { item in
+            item.radioGapEvidence?.weakReturnTime == nil &&
+                item.radioGapEvidence != nil && (item.evidence == .signalGap || item.evidence == .lossConfirmed)
+        }
+        guard !anchors.isEmpty || hasGap else { cancel(); return nil }
+        guard let idle = hidIdle, idle.isFinite, idle >= 0,
+              let ambient = otherAdvertisementTime, ambient.isFinite,
+              ambient <= now, now - ambient < Self.ambientFreshness else { cancel(); return nil }
+        if let previous = lastObservation,
+           now < previous || now - previous > Self.maximumObservationGap { cancel(); return nil }
+        if let previous = lastAmbientReceipt,
+           ambient < previous || ambient - previous >= Self.ambientFreshness { cancel(); return nil }
+        lastObservation = now; lastAmbientReceipt = ambient
+
+        // Capture absent-peer anchors before considering any weak return. A
+        // snapshot after a scheduler/scanner gap cannot manufacture history.
+        let observedBothBefore = bothGapsObservedAt
+        var stillMissing: [UUID] = []
+        var weakReturns: [(UUID, TimeInterval)] = []
+        for item in telemetry {
+            let id = item.device.id
+            if let gap = item.radioGapEvidence, gap.weakReturnTime == nil,
+               item.evidence == .signalGap || item.evidence == .lossConfirmed {
+                let anchor = gap.anchor
+                guard anchor.lastNearPacketTime.isFinite, anchor.softLossOnset.isFinite,
+                      anchor.softLossOnset > anchor.lastNearPacketTime, anchor.softLossOnset <= now else {
+                    cancel(); return nil
+                }
+                if let earlier = anchors[id], earlier != anchor { cancel(); return nil }
+                anchors[id] = anchor
+                stillMissing.append(id)
+            } else if let gap = item.radioGapEvidence, let returned = gap.weakReturnTime,
+                      item.evidence == .weakPending || item.evidence == .weakConfirmed {
+                guard let both = observedBothBefore, let earlier = anchors[id], earlier == gap.anchor,
+                      returned.isFinite, returned >= both, returned <= now,
+                      now - returned <= Self.weakFreshness else { cancel(); return nil }
+                weakReturns.append((id, returned))
+            } else if anchors[id] != nil || item.state != .near || item.evidence != .near {
+                // Any mid/strong reappearance, nonqualifying weak receipt or
+                // missing anchor cancels this accelerated path until both near.
+                cancel(); return nil
+            }
+        }
+        guard let first = anchors.values.map(\.lastNearPacketTime).min(),
+              now - idle <= first + 0.5 else { cancel(); return nil }
+        if anchors.count == 2 {
+            let values = Array(anchors.values)
+            guard abs(values[0].lastNearPacketTime - values[1].lastNearPacketTime) <= Self.maximumPacketTimeDifference,
+                  abs(values[0].softLossOnset - values[1].softLossOnset) <= Self.maximumSoftOnsetDifference else {
+                cancel(); return nil
+            }
+            if bothGapsObservedAt == nil, stillMissing.count == 2 { bothGapsObservedAt = now }
+        }
+        if weakID != nil, weakReturns.count != 1 { cancel(); return nil }
+        guard anchors.count == 2, let both = bothGapsObservedAt,
+              let latestNear = anchors.values.map(\.lastNearPacketTime).max() else { return nil }
+        let requiredDelay = TimeInterval(PresenceDepartureProtection.normalized(protectionSeconds))
+        let evidence: PresenceAutoLockGate.EvidenceKind
+        let began: TimeInterval
+        if stillMissing.count == 2 && weakReturns.isEmpty {
+            evidence = .dualSignalGap
+            began = both
+        } else if weakReturns.count == 1 && stillMissing.count == 1, let weak = weakReturns.first {
+            // A new extreme weak receipt is positive radio evidence, but it
+            // does not borrow elapsed time from the earlier pure-silence path.
+            if let earlier = weakID, earlier != weak.0 { cancel(); return nil }
+            if weakSince == nil { weakSince = now }
+            weakID = weak.0
+            evidence = .corroboratedLoss
+            began = weakSince ?? now
+        } else { cancel(); return nil }
+        let age = max(0, now - began)
+        // Require real unrelated scanner traffic after both last near packets
+        // AND during the confirmation interval; health cached before the
+        // shared gap cannot qualify. The original adaptive soft deadlines and
+        // continuous, input-free observations remain mandatory.
+        let eligible = age >= requiredDelay && idle >= requiredDelay &&
+            ambient > latestNear && ambient > began
+        return .init(timing: .init(evidence: evidence, episodeAge: max(0, now - first),
+                                   confirmedAge: age, requiredDelay: requiredDelay,
+                                   requiredIdle: requiredDelay),
+                     eligible: eligible)
+    }
+}
+
 /// An independent action gate. No BLE label alone is sufficient to lock the Mac.
 /// A canceled/attempted departure cannot re-lock after manual unlock until a
 /// new confirmed near episode. Gate decisions use aggregate HID idle seconds only.
 struct PresenceAutoLockGate {
-    enum EvidenceKind: String, Equatable { case measured, mixed, loss }
+    enum EvidenceKind: String, Equatable {
+        case measured, mixed, loss, corroboratedLoss, dualSignalGap
+        var isDualCorroboration: Bool { self == .corroboratedLoss || self == .dualSignalGap }
+    }
     struct Timing: Equatable {
         let evidence: EvidenceKind
         let episodeAge: TimeInterval
@@ -241,6 +418,7 @@ struct PresenceAutoLockGate {
     private var evidenceDeviceIDs: Set<UUID> = []
     private var nearSinceVeto: Set<UUID> = []
     private var lastMode: PresenceDeviceMatchMode?
+    private var corroboration = PresenceCorroboratedDepartureGate()
     private(set) var timing: Timing?
 
     mutating func reset() { self = Self() }
@@ -251,7 +429,8 @@ struct PresenceAutoLockGate {
                            now: TimeInterval, hidIdle: TimeInterval?, scanHealthy: Bool,
                            screenLocked: Bool, enabled: Bool,
                            protectionSeconds: TimeInterval = TimeInterval(PresenceDepartureProtection.recommendedSeconds),
-                           matchMode: PresenceDeviceMatchMode = .anyTrustedNear) -> PresenceLockStatus {
+                           matchMode: PresenceDeviceMatchMode = .anyTrustedNear,
+                           otherAdvertisementTime: TimeInterval? = nil) -> PresenceLockStatus {
         timing = nil
         guard enabled else { reset(); return .disabled }
         guard scanHealthy else { reset(); return .unavailable }
@@ -263,9 +442,12 @@ struct PresenceAutoLockGate {
         let nearIDs = Set(telemetry.filter { $0.state == .near && $0.evidence == .near }.map { $0.device.id })
         if state == .near && aggregate == .near {
             armed = true; attempted = false; activityVetoed = false; nearSinceVeto.removeAll(); clearEpisode()
+            if matchMode == .allTrustedNear && !screenLocked && telemetry.count == 2 {
+                corroboration.arm(ids: nearIDs)
+            } else { corroboration.cancel() }
             return .present
         }
-        if screenLocked { clearEpisode(); return .screenLocked }
+        if screenLocked { clearEpisode(); corroboration.cancel(); return .screenLocked }
         if matchMode == .anyTrustedNear && aggregate == .near {
             armed = true; attempted = false; activityVetoed = false; nearSinceVeto.removeAll(); clearEpisode()
             return .deviceConflict
@@ -285,7 +467,32 @@ struct PresenceAutoLockGate {
                 activityVetoed = false; nearSinceVeto.removeAll(); clearEpisode()
             }
         }
-        guard state == .away && aggregate == .away else { clearEpisode(); return .uncertain }
+        let corroborated: PresenceCorroboratedDepartureGate.Decision?
+        if matchMode == .allTrustedNear && !activityVetoed {
+            corroborated = corroboration.observe(telemetry: telemetry, now: now, hidIdle: hidIdle,
+                                                otherAdvertisementTime: otherAdvertisementTime,
+                                                protectionSeconds: protectionSeconds)
+        } else {
+            corroboration.cancel()
+            corroborated = nil
+        }
+        // The estimator's raw aggregate intentionally stays unknown before a
+        // hard timeout. Only this independent joint gate may authorize during
+        // that uncertain interval; never relabel it as measured departure, and
+        // never accelerate an ordinary one-peer loss/mixed state.
+        if state == aggregate, state != .near, measured.isEmpty, !activityVetoed,
+           let corroborated, corroborated.eligible {
+            timing = corroborated.timing
+            return .eligible
+        }
+        guard state == .away && aggregate == .away else {
+            clearEpisode()
+            if state == aggregate, !activityVetoed, let corroborated {
+                timing = corroborated.timing
+                return .confirming
+            }
+            return .uncertain
+        }
         guard !activityVetoed else { return .activityVeto }
         let evidence: EvidenceKind
         let witnesses: Set<UUID>
@@ -314,6 +521,7 @@ struct PresenceAutoLockGate {
         case .measured: delay = protection; requiredIdle = protection
         case .mixed: delay = max(Self.mixedDelaySeconds, protection); requiredIdle = Self.mixedIdleSeconds
         case .loss: delay = max(Self.lostDelaySeconds, protection); requiredIdle = Self.lostIdleSeconds
+        case .corroboratedLoss, .dualSignalGap: delay = protection; requiredIdle = protection // handled independently above
         }
         timing = Timing(evidence: evidence, episodeAge: max(0, now - (awaySince ?? now)),
                         confirmedAge: max(0, now - (evidenceSince ?? now)), requiredDelay: delay, requiredIdle: requiredIdle)
@@ -322,6 +530,7 @@ struct PresenceAutoLockGate {
         // evidence. It cancels the whole episode, including a future mode change.
         if now - hidIdle > (awaySince ?? now) + 0.5 {
             activityVetoed = true
+            corroboration.cancel()
             nearSinceVeto = nearIDs
             return .activityVeto
         }
@@ -352,6 +561,7 @@ struct PresencePolicyInput: Equatable {
     let now: TimeInterval
     let config: PresenceConfig
     var autoLockAuthorized = false
+    var autoLockEvidence: PresenceAutoLockGate.EvidenceKind? = nil
     var confirmedDepartureForWakeGuard = false
 }
 
@@ -385,9 +595,15 @@ enum PresencePolicyEngine {
             if input.isManualLockGuarded && input.confirmedDepartureForWakeGuard && input.previousState != .away {
                 clearManualGuard = true
             }
-            if input.autoLockAuthorized && input.config.lockOnAwayEnabled && !input.isScreenLocked {
-                actions.append(.lockScreen(pauseMedia: input.config.pauseMediaOnAway))
-            }
+        }
+        // An explicit independent joint gate may authorize while BLE state
+        // remains unknown. The wake/manual-guard transition above remains
+        // unchanged and an unknown state alone can never authorize a lock.
+        let jointAuthorization = input.currentState == .unknown &&
+            input.autoLockEvidence?.isDualCorroboration == true
+        if (input.currentState == .away || jointAuthorization) && input.autoLockAuthorized &&
+            input.config.lockOnAwayEnabled && !input.isScreenLocked {
+            actions.append(.lockScreen(pauseMedia: input.config.pauseMediaOnAway))
         }
 
         // Approaching desk (.away -> .near):

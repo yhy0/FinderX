@@ -9,9 +9,14 @@ enum SpatialDockEdgeRevealPolicy {
     static let edgeDepth: CGFloat = 3
 
     static func fullscreenEligible(snapshot: SpatialDockSnapshot, nativeSuppressed: Bool) -> Set<CGDirectDisplayID> {
-        guard nativeSuppressed, snapshot.authoritativeSpace else { return [] }
+        // All that edge reveal needs is fresh native desktop topology,
+        // not exact window ownership. Unified mode deliberately never
+        // asserts authoritativeSpace: its double-checked topology already
+        // distinguishes native type-4 fullscreen from other system Spaces.
+        guard nativeSuppressed, !snapshot.provisionalSpacePreview,
+              snapshot.authoritativeSpace || snapshot.unifiedTopology else { return [] }
         return snapshot.fullscreenDisplays.intersection(snapshot.blockedDisplays).filter {
-            snapshot.activeSpaceIDs[$0] != nil
+            (snapshot.activeSpaceIDs[$0] ?? 0) != 0
         }
     }
 

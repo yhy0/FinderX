@@ -125,6 +125,7 @@ final class InputSourceSettingsView: NSView {
         let rulesCard = SettingsUI.makeCard(rows: [rulesContainer])
         stack.addArrangedSubview(rulesCard)
         rulesCard.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        SettingsUI.applySectionSpacing(to: stack)
     }
 
     // MARK: - Sync

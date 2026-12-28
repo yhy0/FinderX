@@ -84,11 +84,14 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
     }
 
     // Primary section bar + Space Analysis sub-category bar + filter
-    private let primaryModeBar = SpaceCategoryPillBar(titles: SpaceCleanupTabViewController.primarySectionTitles, controlSize: .large)
+    private let primaryModeBar = SpaceCategoryPillBar(
+        titles: SpaceCleanupTabViewController.primarySectionTitles,
+        controlSize: .regular, fontSize: 13, segmentTitlePadding: 18
+    )
     private let categoryBar: SpaceCategoryPillBar
     private let childrenKindFilterBar = SpaceCategoryPillBar(titles: SpaceCleanupTabViewController.childrenKindFilterTitles)
     private let subModeRow = NSStackView()
-    private let filterField = FinderSearchField(style: .compact)
+    private let filterField = NSSearchField()
     private let reasonBanner = NSTextField(wrappingLabelWithString: "")
 
     // Space Analysis idle landing container (sits directly on window canvas without an extra white card mask)
@@ -98,13 +101,19 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
 
     // Content area (lazily instantiated per section to keep launch/idle memory minimal)
     private let topSection = NSStackView()
+    private var primaryHeader: MaintenancePrimaryHeaderView?
+    // Cached sections retain their state, but must not impose either
+    // dimension on the active page. In particular, a hidden status view
+    // with no width can reflow into one tall column; vertical pins would
+    // export that height to the whole main window.
+    private var optionalSectionConstraints: [ObjectIdentifier: [NSLayoutConstraint]] = [:]
     private var junkCleanupView: JunkCleanupView?
     private let spaceContentContainer = NSView()
     private let contentSplit = NSSplitView()
     private let treemapView = SpaceTreemapView()
     private let splitRightContainer = NSView()
     private let tableCard = SpaceRoundedCardView(cornerRadius: LiquidGlassTokens.Radius.card, showsBorder: true)
-    private let tableScroll = GlassScrollView()
+    private let tableScroll = ColumnFittingScrollView()
     private let tableView = ContextMenuTableView()
     private let tablePathFooterBar = SpacePathFooterBar()
     private var tableCardHostConstraints: [NSLayoutConstraint] = []
@@ -221,6 +230,14 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         }
     }
 
+    // Owned by the outer tab host. Presentation/occlusion and data refresh
+    // must not end an intentional edit or change the first responder.
+    var defaultNavigationResponder: NSView? { primaryHeader }
+
+    func focusForTabNavigation() {
+        primaryHeader?.focusNavigation()
+    }
+
     private var isTabActive = false
     private var idleReclaimTask: Task<Void, Never>?
 
@@ -306,36 +323,36 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
                 self.spaceAnalysis.leave(self.currentDirectory, discard: true)
             }
             if let v = self.junkCleanupView, !v.isScanning, !v.isCleaning {
-                v.removeFromSuperview()
+                self.reclaimSectionView(v)
                 self.junkCleanupView = nil
             }
             if let v = self.appUninstallerView, !v.isScanning {
-                v.removeFromSuperview()
+                self.reclaimSectionView(v)
                 self.appUninstallerView = nil
             }
             if let v = self.orphanLeftoversView, !v.isScanning {
-                v.removeFromSuperview()
+                self.reclaimSectionView(v)
                 self.orphanLeftoversView = nil
             }
             if let v = self.startupItemsView, !v.isScanning {
-                v.removeFromSuperview()
+                self.reclaimSectionView(v)
                 self.startupItemsView = nil
             }
             if let v = self.systemStatusView {
                 v.stopMonitoring()
-                v.removeFromSuperview()
+                self.reclaimSectionView(v)
                 self.systemStatusView = nil
             }
             if let v = self.pixelPetStudioView {
-                v.removeFromSuperview()
+                self.reclaimSectionView(v)
                 self.pixelPetStudioView = nil
             }
             if let v = self.agentHubView, v.canReclaim {
-                v.removeFromSuperview()
+                self.reclaimSectionView(v)
                 self.agentHubView = nil
             }
             if let v = self.presenceView {
-                v.removeFromSuperview()
+                self.reclaimSectionView(v)
                 self.presenceView = nil
             }
             // A scan that outlived the first idle deadline must not pin results forever.
@@ -417,11 +434,13 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         // only compact the secondary open-in-tab control.
         let width = view.bounds.width
         guard width > 0 else { return }
+        primaryHeader?.updateLayout(for: max(0, width - 32))
         let compact = width < 800
         let title = compact ? "" : L("新标签页打开", "Open in New Tab")
         if openInWorkspaceButton.title != title { openInWorkspaceButton.title = title }
         let minimum: CGFloat = compact ? 74 : 140
         if breadcrumbMinimumWidth?.constant != minimum { breadcrumbMinimumWidth?.constant = minimum }
+        breadcrumbBar.setAvailableWidthHint(compact ? max(74, width-600) : nil)
         fitSpaceTableColumns()
     }
 
@@ -437,7 +456,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         if !meta.isHidden { fixed.append(.init(id: "meta", preferred: 165, minimum: 64)) }
         if !check.isHidden { fixed.append(.init(id: "check", preferred: 28, minimum: 28)) }
         fixed.append(.init(id: "size", preferred: 138, minimum: 92))
-        MaintenanceTableColumnFit.apply(to: tableView, viewport: tableScroll.contentSize.width,
+        MaintenanceTableColumnFit.apply(to: tableView, viewport: tableScroll.contentView.bounds.width,
                                         primaryID: "name", primaryMinimum: 64, fixed: fixed)
     }
 
@@ -627,25 +646,32 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         volumePill.setContentHuggingPriority(.required, for: .horizontal)
         volumePill.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-        filterField.placeholderString = L("筛选路径或名称…", "Filter path or name…")
+        // Use AppKit's own capsule bezel, search/cancel glyphs and focus
+        // ring instead of the hand-drawn rectangular search imitation.
+        filterField.placeholderString = L("搜索", "Search")
+        filterField.setAccessibilityLabel(L("筛选路径或名称", "Filter paths or names"))
+        filterField.toolTip = L("筛选路径或名称", "Filter paths or names")
+        filterField.controlSize = .large
+        filterField.bezelStyle = .roundedBezel
+        filterField.sendsSearchStringImmediately = true
+        if #available(macOS 26.1, *) { filterField.borderShape = .capsule }
         filterField.delegate = self
         filterField.target = self
         filterField.action = #selector(filterChanged)
-        let preferredFilterW = filterField.widthAnchor.constraint(equalToConstant: 184)
-        preferredFilterW.priority = .defaultHigh
-        preferredFilterW.isActive = true
-        filterField.widthAnchor.constraint(greaterThanOrEqualToConstant: 120).isActive = true
-
-        let primarySpacer = NSView()
-        primarySpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        primarySpacer.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        let primaryRow = NSStackView(views: [primaryModeBar, primarySpacer, volumePill, filterField])
-        primaryRow.orientation = .horizontal
-        primaryRow.alignment = .centerY
-        primaryRow.spacing = 10
-        primaryRow.setContentHuggingPriority(.required, for: .vertical)
-        primaryRow.setContentCompressionResistancePriority(.required, for: .vertical)
-        primaryRow.heightAnchor.constraint(greaterThanOrEqualToConstant: 36).isActive = true
+        // Keep the native segmented control at its natural width, but do
+        // not let its intrinsic width become the minimum of the whole window.
+        // A medium window gets two rows; a genuinely narrow one gets a native
+        // section picker with the same selection and all nine destinations.
+        let primaryRow = MaintenancePrimaryHeaderView(
+            tabs: primaryModeBar, titles: Self.primarySectionTitles,
+            volume: volumePill, filter: filterField
+        )
+        primaryRow.onSelect = { [weak self] index in
+            guard let self, self.primaryModeBar.selectedIndex != index else { return }
+            self.primaryModeBar.select(index: index, animated: false)
+            self.primarySectionChanged()
+        }
+        primaryHeader = primaryRow
 
         // 3. Space Analysis directory header bar
         configureIconBtn(backButton, symbol: "chevron.left", tooltip: L("后退 (⌘[)", "Back (⌘[)"), action: #selector(goBack))
@@ -684,7 +710,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         headerBar.spacing = 6
         breadcrumbBar.setContentHuggingPriority(.defaultLow, for: .horizontal)
         breadcrumbBar.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        breadcrumbBar.heightAnchor.constraint(equalToConstant: 26).isActive = true
+        breadcrumbBar.heightAnchor.constraint(equalToConstant: 28).isActive = true
         let crumbMinimum = breadcrumbBar.widthAnchor.constraint(greaterThanOrEqualToConstant: 140)
         crumbMinimum.isActive = true
         breadcrumbMinimumWidth = crumbMinimum
@@ -800,7 +826,9 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         topSection.setContentHuggingPriority(.required, for: .vertical)
         topSection.setContentCompressionResistancePriority(.required, for: .vertical)
         for v in [primaryRow, headerBar, cardsStack, subModeRow, reasonBanner] {
-            v.widthAnchor.constraint(equalTo: topSection.widthAnchor).isActive = true
+            let width = v.widthAnchor.constraint(equalTo: topSection.widthAnchor)
+            if v === primaryRow { width.isActive = true }
+            else { registerOptionalSectionConstraints([width], for: v) }
         }
 
         for v in [topSection, analysisIdleCard, cleanupBar, spaceContentContainer] {
@@ -814,27 +842,65 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
             topSection.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
 
             analysisIdleCard.topAnchor.constraint(equalTo: topSection.bottomAnchor, constant: 8),
-            analysisIdleCard.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
-            analysisIdleCard.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
             analysisIdleCard.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -12),
 
             cleanupBar.topAnchor.constraint(equalTo: topSection.bottomAnchor, constant: 8),
-            cleanupBar.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
-            cleanupBar.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
             cleanupBar.heightAnchor.constraint(equalToConstant: 38),
 
             spaceContentContainer.topAnchor.constraint(equalTo: cleanupBar.bottomAnchor, constant: 8),
+            // The table is reparented between this container and its split
+            // pane, so keep the container's geometry stable while hidden.
             spaceContentContainer.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
             spaceContentContainer.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
             spaceContentContainer.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -12)
         ])
+
+        for section in [analysisIdleCard, cleanupBar] {
+            registerOptionalSectionConstraints([
+                section.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
+                section.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16)
+            ], for: section)
+        }
 
         // 恢复上次选择的功能分区，仅按需实例化当前激活的那个子视图
         let savedIdx = AppStorage.spaceCleanupSectionIndex
         if savedIdx >= 0 && savedIdx < Self.primarySectionTitles.count {
             primaryModeBar.select(index: savedIdx, animated: false)
         }
+        primaryHeader?.syncSelection()
         activateCurrentSectionView()
+    }
+
+    private func registerOptionalSectionConstraints(_ constraints: [NSLayoutConstraint], for section: NSView) {
+        optionalSectionConstraints[ObjectIdentifier(section)] = constraints
+        if !section.isHidden { NSLayoutConstraint.activate(constraints) }
+    }
+
+    private func setSectionHidden(_ section: NSView?, _ hidden: Bool) {
+        guard let section else { return }
+        let constraints = optionalSectionConstraints[ObjectIdentifier(section)] ?? []
+        if section.isHidden != hidden { section.isHidden = hidden }
+        let changed = constraints.filter { $0.isActive == hidden }
+        if hidden { NSLayoutConstraint.deactivate(changed) }
+        else { NSLayoutConstraint.activate(changed) }
+    }
+
+    private func syncCachedSectionVisibility() {
+        setSectionHidden(junkCleanupView, !isJunkCleanupTab)
+        setSectionHidden(appUninstallerView, !isAppUninstallerTab)
+        setSectionHidden(orphanLeftoversView, !isOrphanLeftoversTab)
+        setSectionHidden(startupItemsView, !isStartupItemsTab)
+        setSectionHidden(systemStatusView, !isSystemStatusTab)
+        setSectionHidden(pixelPetStudioView, !isPetAndWidgetsTab)
+        setSectionHidden(agentHubView, !isAIAgentsTab)
+        setSectionHidden(presenceView, !isPresenceTab)
+    }
+
+    private func reclaimSectionView(_ section: NSView) {
+        if let constraints = optionalSectionConstraints.removeValue(forKey: ObjectIdentifier(section)) {
+            NSLayoutConstraint.deactivate(constraints)
+        }
+        section.removeFromSuperview()
     }
 
     private func pinSectionView(_ sectionView: NSView) {
@@ -842,12 +908,12 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         sectionView.setContentHuggingPriority(.init(1), for: .vertical)
         sectionView.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
         view.addSubview(sectionView)
-        NSLayoutConstraint.activate([
+        registerOptionalSectionConstraints([
             sectionView.topAnchor.constraint(equalTo: topSection.bottomAnchor, constant: 8),
+            sectionView.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -12),
             sectionView.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
-            sectionView.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
-            sectionView.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -12)
-        ])
+            sectionView.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16)
+        ], for: sectionView)
     }
 
     @discardableResult
@@ -990,6 +1056,8 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         analysisIdlePathLabel.textColor = .labelColor
         analysisIdlePathLabel.lineBreakMode = .byTruncatingMiddle
         analysisIdlePathLabel.alignment = .center
+        analysisIdlePathLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        descLbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         let homeBtn = SpacePillButton(title: L("用户目录 (~)", "Home (~)"), symbol: "house", tone: .subtle)
         homeBtn.target = self
@@ -1054,6 +1122,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         metaCol.resizingMask = []
 
         let sizeCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("size"))
+        sizeCol.headerCell.alignment = .right
         sizeCol.title = L("占用估算 ↓", "Estimated Size ↓")
         sizeCol.minWidth = 46
         sizeCol.width = 128
@@ -1084,6 +1153,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         }
 
         tableScroll.documentView = tableView
+        tableScroll.onViewportWidthChange = { [weak self] in self?.fitSpaceTableColumns() }
         tableScroll.drawsBackground = false
         tableScroll.hasVerticalScroller = true
         tableScroll.hasHorizontalScroller = false
@@ -1303,6 +1373,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
     private func renderVolumeCapacity() {
         if let capacity = volumeCapacityRefresh.capacity {
             volumeLabel.stringValue = capacity.shortFreeText
+            primaryHeader?.needsLayout = true
             volumeLabel.toolTip = capacity.summaryText
             volumeBar.toolTip = capacity.summaryText
             volumeBar.fraction = capacity.usedFraction
@@ -1318,6 +1389,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
             let unavailable = volumeCapacityRefresh.hasCompleted
             let status = unavailable ? L("无法读取卷容量", "Volume info unavailable") : L("正在读取卷容量…", "Reading volume…")
             volumeLabel.stringValue = unavailable ? L("不可用", "Unavailable") : L("读取中…", "Reading…")
+            primaryHeader?.needsLayout = true
             volumeLabel.toolTip = status
             volumeBar.toolTip = status
             volumeBar.fraction = 0
@@ -1372,11 +1444,12 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         // Update Space Analysis idle card path label
         let displayTarget = currentDirectory.path == "/" ? "Macintosh HD (/)" : currentDirectory.path
         analysisIdlePathLabel.stringValue = L("当前目标：\(displayTarget)", "Target: \(displayTarget)")
+        analysisIdlePathLabel.toolTip = analysisIdlePathLabel.stringValue
 
         let hasSpaceDataOrScanning = (spaceAnalysis.report != nil || spaceAnalysis.isScanning)
-        headerBar.isHidden = !isSpaceAnalysisTab
-        cardsStack.isHidden = !(isSpaceAnalysisTab && hasSpaceDataOrScanning)
-        subModeRow.isHidden = !(isSpaceAnalysisTab && hasSpaceDataOrScanning)
+        setSectionHidden(headerBar, !isSpaceAnalysisTab)
+        setSectionHidden(cardsStack, !(isSpaceAnalysisTab && hasSpaceDataOrScanning))
+        setSectionHidden(subModeRow, !(isSpaceAnalysisTab && hasSpaceDataOrScanning))
 
         // Scanning vs completed vs idle state for Space Analysis
         let isSpaceScanningNow = (spaceAnalysis.isScanning && isTabActive && isSpaceAnalysisTab)
@@ -1474,7 +1547,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         scanButton.isEnabled = !duplicateConfirmation && !ordinaryConfirmation
 
         // Banner text
-        reasonBanner.isHidden = isSystemStatusTab
+        setSectionHidden(reasonBanner, isSystemStatusTab)
         if isJunkCleanupTab {
             if let feedback = junkCleanupView?.lastCompletionFeedback {
                 reasonBanner.stringValue = feedback
@@ -1541,21 +1614,14 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
             reasonBanner.textColor = .secondaryLabelColor
         }
 
-        junkCleanupView?.isHidden = !isJunkCleanupTab
-        appUninstallerView?.isHidden = !isAppUninstallerTab
-        orphanLeftoversView?.isHidden = !isOrphanLeftoversTab
-        startupItemsView?.isHidden = !isStartupItemsTab
-        systemStatusView?.isHidden = !isSystemStatusTab
-        pixelPetStudioView?.isHidden = !isPetAndWidgetsTab
-        agentHubView?.isHidden = !isAIAgentsTab
-        presenceView?.isHidden = !isPresenceTab
+        syncCachedSectionVisibility()
 
         let showSpaceIdle = isSpaceAnalysisTab && !hasSpaceDataOrScanning
         let showSpaceContent = isSpaceAnalysisTab && hasSpaceDataOrScanning
         let contentWasHidden = spaceContentContainer.isHidden
-        if analysisIdleCard.isHidden != !showSpaceIdle { analysisIdleCard.isHidden = !showSpaceIdle }
-        if cleanupBar.isHidden != !showSpaceContent { cleanupBar.isHidden = !showSpaceContent }
-        if spaceContentContainer.isHidden != !showSpaceContent { spaceContentContainer.isHidden = !showSpaceContent }
+        setSectionHidden(analysisIdleCard, !showSpaceIdle)
+        setSectionHidden(cleanupBar, !showSpaceContent)
+        setSectionHidden(spaceContentContainer, !showSpaceContent)
         if !showSpaceContent { pendingTreemapDrill = nil; treemapView.cancelDrillTransition(); return }
 
         // Entries & columns (preserve user selection across live streaming refreshes)
@@ -1878,7 +1944,23 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
     }
 
     @objc private func primarySectionChanged() {
+        // Commit an active edit before changing sections. If the outgoing
+        // content owns focus, land on the stable header before it is hidden.
+        // A click/keyboard selection of a visible section control keeps its
+        // focus; mere data refreshes and resizing never end search editing.
+        if let header = primaryHeader, let window = view.window {
+            let responder = window.firstResponder as? NSView
+            let searchFocused = window.firstResponder === filterField
+                || (filterField.currentEditor() != nil && window.firstResponder === filterField.currentEditor())
+            if searchFocused || (responder.map { $0.isDescendant(of: view) && !$0.isDescendant(of: header) } ?? false) {
+                header.focusNavigation()
+            }
+        }
         AppStorage.spaceCleanupSectionIndex = primaryModeBar.selectedIndex
+        primaryHeader?.syncSelection()
+        // Release outgoing pages before constructing or measuring the new
+        // content, not only after the remainder of refreshUI completes.
+        syncCachedSectionVisibility()
         if !isSpaceAnalysisTab { pendingTreemapDrill = nil; treemapView.cancelDrillTransition() }
         updateSectionPresentation()
         checkedURLs.removeAll()
@@ -1945,6 +2027,17 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
             activeView.animator().alphaValue = 1.0
         }
     }
+
+    #if DEBUG
+    var tableLayoutScanReady: Bool {
+        !spaceAnalysis.isScanning && !spaceAnalysis.isLoadingCachedReport && !spaceAnalysis.isVerifyingDuplicates && spaceAnalysis.report != nil
+    }
+
+    func setCategoryForTableLayoutFixture(_ index:Int) {
+        categoryBar.select(index:index,animated:false)
+        categoryChanged()
+    }
+    #endif
 
     @objc private func categoryChanged() {
         pendingTreemapDrill = nil; treemapView.cancelDrillTransition()
@@ -2377,17 +2470,24 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         switch commandSelector {
         case #selector(NSResponder.cancelOperation(_:)):
             if !filterText.isEmpty || !filterField.stringValue.isEmpty {
-                filterText = ""
                 filterField.stringValue = ""
-                refreshUI()
+                filterChanged()
             }
-            view.window?.makeFirstResponder(tableView)
+            endSearchEditing()
             return true
         case #selector(NSResponder.insertNewline(_:)):
-            view.window?.makeFirstResponder(tableView)
+            endSearchEditing()
             return true
         default:
             return false
+        }
+    }
+
+    private func endSearchEditing() {
+        if isSpaceAnalysisTab && !tableView.isHiddenOrHasHiddenAncestor {
+            view.window?.makeFirstResponder(tableView)
+        } else {
+            primaryHeader?.focusNavigation()
         }
     }
 
@@ -2468,7 +2568,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
                 let parentName = entry.url.deletingLastPathComponent().lastPathComponent
                 cell.textField?.stringValue = "\(entry.url.lastPathComponent)  ·  \(parentName)"
             }
-            cell.toolTip = entry.url.path
+            cell.toolTip = [cell.textField?.stringValue ?? "",entry.url.path].joined(separator:"\n")
             return cell
 
         case "meta":
@@ -2479,7 +2579,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
                 cell.lineBreakMode = .byTruncatingTail
                 cell.stringValue = duplicateGroupLabels[entry.url.standardizedFileURL] ?? "—"
                 cell.textColor = .secondaryLabelColor
-                cell.toolTip = entry.url.path
+                cell.toolTip = cell.stringValue + "\n" + entry.url.path
                 return cell
             }
             if category == .buildProducts, let activity = entry.projectActivity {
@@ -2502,12 +2602,12 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
             if let modified = entry.modified {
                 let days = max(0, Calendar.current.dateComponents([.day], from: modified, to: Date()).day ?? 0)
                 cell.stringValue = "\(FileItem.formattedDate(modified)) · \(DirectorySpaceReport.Entry.formattedDaysAgo(days))"
-                cell.toolTip = nil
-                cell.textColor = .secondaryLabelColor
+                cell.toolTip = cell.stringValue
+                cell.textColor = LiquidGlassTokens.readableSecondaryText
             } else {
                 cell.stringValue = "—"
-                cell.toolTip = nil
-                cell.textColor = .secondaryLabelColor
+                cell.toolTip = cell.stringValue
+                cell.textColor = LiquidGlassTokens.readableSecondaryText
             }
             return cell
 
@@ -2521,7 +2621,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
             cell.percentLabel.isHidden = category == .duplicates || (tableColumn?.width ?? 138) < 118
             cell.percentLabel.stringValue = cell.percentLabel.isHidden ? "" : (pct >= 0.1 ? String(format: "%.1f%%", pct) : "<0.1%")
             cell.bar.fraction = Double(entry.bytes ?? 0) / Double(maximumBytes)
-            cell.toolTip = nil
+            cell.toolTip = [cell.sizeLabel.stringValue,cell.percentLabel.stringValue].filter{!$0.isEmpty}.joined(separator:" · ")
             return cell
 
         default:

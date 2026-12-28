@@ -326,6 +326,7 @@ final class ClipboardSettingsView: NSView {
         ])
         stack.addArrangedSubview(storageCard)
         storageCard.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        SettingsUI.applySectionSpacing(to: stack)
     }
 
     @objc private func relevantSettingsDidChange(_ note: Notification) {

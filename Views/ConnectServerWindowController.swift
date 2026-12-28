@@ -28,7 +28,7 @@ final class ConnectServerWindowController: NSWindowController,
     private var isConnecting = false
     private var requestGeneration = 0
 
-    private init() {
+    init() {
         let panel = NSPanel(
             contentRect: NSRect(x: 0, y: 0, width: 470, height: 340),
             styleMask: [.titled, .closable],
@@ -288,6 +288,15 @@ final class ConnectServerWindowController: NSWindowController,
         }
         updateButtons()
     }
+
+    #if DEBUG
+    func configureLayoutAudit(connecting: Bool, error: String? = nil) {
+        addressField.stringValue = "smb://synthetic.invalid/a-very-long-shared-folder"
+        favorites = ["smb://synthetic.invalid/a-very-long-shared-folder", "smb://example.invalid/fixture"]
+        favoritesTable.reloadData()
+        setConnecting(connecting, statusMessage: error, isError: error != nil)
+    }
+    #endif
 
     // MARK: - Actions
 

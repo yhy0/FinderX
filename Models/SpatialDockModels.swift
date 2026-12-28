@@ -2,16 +2,18 @@ import AppKit
 import CoreGraphics
 import SpaceBridge
 
-/// A single scope selector. Both enabled modes use the window membership of
-/// the CURRENT native desktop on each physical display; no parallel workspaces.
+/// A single scope selector. Scoped modes use current native window membership;
+/// unified mode shows the same app launcher on each display and verifies the
+/// actual destination only when the person selects an app.
 enum SpatialDockMode: String, Codable, CaseIterable {
-    case off, multipleDisplays, allDesktops
+    case off, multipleDisplays, allDesktops, unified
 
     var title: String {
         switch self {
         case .off: return L("关闭", "Off")
         case .multipleDisplays: return L("仅多屏启用", "Multiple Displays")
         case .allDesktops: return L("所有普通桌面", "All Desktops")
+        case .unified: return L("统一 Dock（不分桌面）", "Unified Dock (No Space Grouping)")
         }
     }
     var enabled: Bool { self != .off }
@@ -20,7 +22,7 @@ enum SpatialDockMode: String, Codable, CaseIterable {
         switch self {
         case .off: return false
         case .multipleDisplays: return displayCount > 1
-        case .allDesktops: return true
+        case .allDesktops, .unified: return true
         }
     }
 }
@@ -65,6 +67,9 @@ struct SpatialDockSnapshot: Sendable {
     var supplementalApps: [CGDirectDisplayID:[pid_t]] = [:]
     var activeSpaceIDs: [CGDirectDisplayID:UInt64] = [:]
     var authoritativeSpace = false
+    /// A fresh native topology plus visible geometry, NOT exact membership.
+    /// Only unified app rails consume this; work-area moves still need authority.
+    var unifiedTopology = false
     var desktopOrder: [CGDirectDisplayID: [UInt64]] = [:]
     var fullscreenGroups: [SpatialDockAppGroup] = []
     /// Current native type-4 Spaces only. Unknown/auxiliary system Spaces
@@ -145,6 +150,24 @@ struct SpatialDockSpaceTransition {
                                      allowMatching: Bool = false) -> Bool {
         guard !sample.provisionalSpacePreview,sample.authoritativeSpace,let previous,!previous.isEmpty,!sample.activeSpaceIDs.isEmpty else{return false}
         return sample.activeSpaceIDs != previous || allowMatching
+    }
+
+    /// The unified rail does not depend on window membership. Accept a fresh,
+    /// complete native topology without claiming authority over any window.
+    /// A matching unverified workspace notification still uses the ordinary
+    /// confirmation delay so a click cannot target the old arriving Space.
+    mutating func acceptsUnifiedTopology(_ sample:SpatialDockSnapshot,previousIDs:[CGDirectDisplayID:UInt64]?,
+                                        displays:[SpatialDockDisplay],now:TimeInterval)->Bool {
+        guard sample.unifiedTopology,!sample.authoritativeSpace,!sample.provisionalSpacePreview,
+              Set(sample.activeSpaceIDs.keys)==Set(displays.map(\.id)),
+              !sample.activeSpaceIDs.isEmpty,sample.activeSpaceIDs.values.allSatisfy({$0 != 0}) else{return false}
+        if let previousIDs,Self.identityChanged(sample.activeSpaceIDs,previous:previousIDs) || allowsMatchingAuthoritative {return true}
+        // Use only topology, never geometry or changing app membership, for
+        // repeated same-Space notification confirmation.
+        let signature=Signature(members:[],fullscreen:[],blocked:sample.blockedDisplays,
+            fullscreenDisplays:sample.fullscreenDisplays,apps:[:],activeSpaceIDs:sample.activeSpaceIDs)
+        if previous != signature {previous=signature;firstStableAt=now;return false}
+        return now-startedAt>=Self.minimumSettle && now-(firstStableAt ?? now)>=Self.confirmationInterval
     }
 
     /// WindowServer identity may change before the public workspace event.

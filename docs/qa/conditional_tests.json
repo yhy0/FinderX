@@ -1,0 +1,1105 @@
+{
+  "baseline": "2026-12-28 historical 112 skips plus later WorkspaceSpacingAuditTests",
+  "groups": {
+    "FINDERX_EXTENDED_PERF": {
+      "tier": "controlled_performance",
+      "cases": [
+        {
+          "test": "AgentHubExpandedPerformanceTests/testNativeAgentHubLargeListsFilteringTabSwitchAndDetail",
+          "reason": "Opt-in native Agent Hub synthetic dataset"
+        },
+        {
+          "test": "ClipboardExpandedPerformanceTests/testExpandedNativeClipboardHistorySearchScrollKeyboardAndLifecycle",
+          "reason": "Opt-in isolated full native history drawer benchmark"
+        },
+        {
+          "test": "DiffSearchMotionBenchmarkTests/testLargeSourceAndStructuredPreviewBudget",
+          "reason": "Opt-in extended preview workload"
+        },
+        {
+          "test": "PetExpandedPerformanceTests/testAllZodiacNativeRasterAndInkGlassCadence",
+          "reason": "Opt-in native extended motion fixture"
+        },
+        {
+          "test": "PetExpandedPerformanceTests/testNativeTwelveActorPetWorldAndRelease",
+          "reason": "Opt-in native extended motion fixture"
+        },
+        {
+          "test": "ProductCompositePerformanceTests/testCompositeDockPetStatusDirectoryAndRecovery",
+          "reason": "Opt-in safe composite fixture"
+        },
+        {
+          "test": "ShelfExpandedPerformanceTests/testActualShelfPanelShakeDropPreviewDragAndMorph",
+          "reason": "Opt-in real shelf panel with isolated synthetic references"
+        },
+        {
+          "test": "ShelfExpandedPerformanceTests/testVisibleShelfThumbnailsRecoverAfterSweepReplacementAndHide",
+          "reason": "Opt-in isolated native shelf thumbnail recovery"
+        },
+        {
+          "test": "SpatialDockExpandedPerformanceTests/testModelOnlyThreeDisplayWindowGroupingThroughput",
+          "reason": "Opt-in synthetic multi-display model benchmark",
+          "ci_required": true
+        },
+        {
+          "test": "SpatialDockExpandedPerformanceTests/testNativeCombinedHoverStackActivityAndScopePerformance",
+          "reason": "Opt-in native expanded Dock performance"
+        },
+        {
+          "test": "SpatialDockFullscreenFitTests/testDenseEdgeDisplayLinkLifecycleAndReverse",
+          "reason": "Opt-in native edge driver lifecycle"
+        },
+        {
+          "test": "SpatialDockFullscreenFitTests/testNativeDenseEdgeHoverCadence",
+          "reason": "Opt-in native dense rail cadence"
+        },
+        {
+          "test": "SpatialDockTransferShelfProviderTests/testSharedShelfDisplayClockRespectsVisibleDemandAndPause",
+          "reason": "Opt-in disposable shelf service fixture",
+          "ci_required": true
+        },
+        {
+          "test": "StatusExpandedPerformanceTests/testDynamicIslandHUDMixedEventBurst",
+          "reason": "Opt-in expanded performance fixture"
+        },
+        {
+          "test": "StatusExpandedPerformanceTests/testProcessAndPortSortBurst",
+          "reason": "Opt-in expanded performance fixture"
+        },
+        {
+          "test": "StatusExpandedPerformanceTests/testSettingsNavigationAndSearchWithSyntheticNativeRows",
+          "reason": "Opt-in expanded performance fixture"
+        },
+        {
+          "test": "WorkflowCoverageTests/testLiveClipboardLatestSearchWinsAndKeyboardRevealsTheSelectedCard",
+          "reason": "Opt-in synthetic native drawer"
+        }
+      ]
+    },
+    "FINDERX_MOTION_BENCHMARK": {
+      "tier": "controlled_performance",
+      "cases": [
+        {
+          "test": "CleanupMotionBenchmarkTests/testNativeCleanupComponentsAndTempSpaceScan",
+          "reason": "Opt-in visible cleanup benchmark"
+        },
+        {
+          "test": "ClipboardMotionBenchmarkTests/testSyntheticClipboardAndFileObjectComponents",
+          "reason": "Opt-in visible component benchmark"
+        },
+        {
+          "test": "DiffSearchMotionBenchmarkTests/testCodePreviewTextAndFileDiffEngine",
+          "reason": "Opt-in visible diff/search/preview benchmark"
+        },
+        {
+          "test": "DiffSearchMotionBenchmarkTests/testDirectoryDiffScanFilterScroll",
+          "reason": "Opt-in visible diff/search/preview benchmark"
+        },
+        {
+          "test": "DiffSearchMotionBenchmarkTests/testRecursiveFilenameSearchService",
+          "reason": "Opt-in synthetic filename search benchmark",
+          "ci_required": true
+        },
+        {
+          "test": "DiffSearchMotionBenchmarkTests/testSpotlightCapsuleAndCommands",
+          "reason": "Opt-in visible diff/search/preview benchmark"
+        },
+        {
+          "test": "DiffSearchMotionBenchmarkTests/testSpotlightSyntheticFileResultsVirtualized",
+          "reason": "Opt-in visible diff/search/preview benchmark"
+        },
+        {
+          "test": "MotionWorkspaceBenchmarkTests/testDisplayLinkCadenceForRealWorkspace",
+          "reason": "Opt-in visible workspace benchmark"
+        },
+        {
+          "test": "StatusMotionBenchmarkTests/testNativeDashboardRendering",
+          "reason": "Opt-in visible status benchmark"
+        },
+        {
+          "test": "StatusMotionBenchmarkTests/testNativePetRasterCadence",
+          "reason": "Opt-in visible status benchmark"
+        },
+        {
+          "test": "StatusMotionBenchmarkTests/testNativeSystemWidgetRendering",
+          "reason": "Opt-in visible status benchmark"
+        }
+      ]
+    },
+    "FINDERX_CLIPBOARD_VISUAL_QA": {
+      "tier": "interactive_windowserver",
+      "cases": [
+        {
+          "test": "ClipboardCardVisualTests/testActualClipboardDrawerSelectionAndWindowPixelsInBothAppearances",
+          "reason": "Opt-in actual nonactivating clipboard drawer screenshot"
+        }
+      ]
+    },
+    "FINDERX_CORE_BENCHMARK": {
+      "tier": "controlled_performance",
+      "cases": [
+        {
+          "test": "CorePerformanceBenchmarkTests/testCoreFileManagementBenchmark",
+          "reason": "Opt-in synthetic core performance benchmark",
+          "ci_required": true
+        }
+      ]
+    },
+    "FINDERX_INDEX_QUERY_TEST": {
+      "tier": "machine_integration",
+      "cases": [
+        {
+          "test": "DeveloperIndexGuardTests/testLiveQueryAndInventoryPositiveControl",
+          "reason": "Opt-in read-only Spotlight positive control on indexed checkout"
+        }
+      ]
+    },
+    "FINDERX_INDEX_WATCH_TEST": {
+      "tier": "ci_fixture",
+      "cases": [
+        {
+          "test": "DeveloperIndexGuardTests/testNativeScopedWatcherDeliversNewDirectoryEvent",
+          "reason": "Opt-in actual FSEvents integration fixture"
+        }
+      ]
+    },
+    "FINDERX_HUD_GLASS_QA": {
+      "tier": "interactive_windowserver",
+      "cases": [
+        {
+          "test": "DynamicIslandHUDLegibilityTests/testNativeHUDGlassOpposingBackdropsAndMeterRecovery",
+          "reason": "Opt-in native, isolated HUD fixture"
+        }
+      ]
+    },
+    "FINDERX_FOLDER_SIZE_BENCHMARK": {
+      "tier": "controlled_performance",
+      "cases": [
+        {
+          "test": "FolderSizeCalculatorTests/testFolderSizeCachePerformance",
+          "reason": "Opt-in 10,000-file cache benchmark",
+          "ci_required": true
+        }
+      ]
+    },
+    "FINDERX_INK_PROOF_DIR": {
+      "tier": "design_artifact",
+      "cases": [
+        {
+          "test": "InkSpiritDesignTests/testExportInkSpiritContactSheet",
+          "reason": "Opt-in actual renderer design proof"
+        }
+      ]
+    },
+    "FINDERX_NOTCH_QA": {
+      "tier": "interactive_windowserver",
+      "cases": [
+        {
+          "test": "IslandPresentationTests/testActualNotchPanelClosedHoverExpandFoldAndRestore",
+          "reason": "Opt-in real nonactivating window fixture"
+        }
+      ]
+    },
+    "FINDERX_CLI_PREVIEW_LIVE": {
+      "tier": "machine_integration",
+      "cases": [
+        {
+          "test": "JunkCLICleanupPreviewTests/testLiveReadOnlyCLIInventory",
+          "reason": "Opt-in read-only package-tool inventory"
+        }
+      ]
+    },
+    "FINDERX_SCOPED_CLEANUP_LIVE": {
+      "tier": "machine_integration",
+      "cases": [
+        {
+          "test": "JunkScopedCleanupRulesTests/testLiveReadOnlyScopedCacheInventory",
+          "reason": "Opt-in local cache allocation and owner discovery"
+        }
+      ]
+    },
+    "FINDERX_MEETING_HUD_QA": {
+      "tier": "interactive_windowserver",
+      "cases": [
+        {
+          "test": "MeetingReminderLifecycleTests/testRealMeetingHUDRejectsReplacementAndRevocationRestoresTransfer",
+          "reason": "Opt-in isolated nonactivating HUD fixture"
+        },
+        {
+          "test": "MeetingReminderLifecycleTests/testRealMeetingHUDRevocationWithoutProgressHidesAndPreservesOtherHUD",
+          "reason": "Opt-in isolated nonactivating HUD fixture"
+        }
+      ]
+    },
+    "FINDERX_SPACING_AUDIT": {
+      "tier": "ci_fixture",
+      "cases": [
+        {
+          "test": "OverallSpacingAuditTests/testOverallSpacingMatrixOnNativeMaintenanceAndSettingsViews",
+          "reason": "Opt-in actual AppKit view geometry audit, no visible user windows or system mutations"
+        }
+      ]
+    },
+    "FINDERX_PREVIEW_LIVE": {
+      "tier": "interactive_windowserver",
+      "cases": [
+        {
+          "test": "PreviewTests/testNativeQuickLookClosesToRequestedVisibleIcon",
+          "reason": "Opt-in native Quick Look fixture"
+        },
+        {
+          "test": "PreviewTests/testNativeSourcePreviewReloadsAfterReplacementWithoutMixingChunks",
+          "reason": "Opt-in native source preview fixture"
+        }
+      ]
+    },
+    "FINDERX_WORKFLOW_PERF": {
+      "tier": "controlled_performance",
+      "cases": [
+        {
+          "test": "ProductCompositePerformanceTests/testConcurrentScansSearchClipboardPresenceAndDesktopMotion",
+          "reason": "Opt-in simultaneous app workflows"
+        }
+      ]
+    },
+    "FINDERX_FILE_SIDEBAR_CAPTURE_DIR": {
+      "tier": "interactive_windowserver",
+      "cases": [
+        {
+          "test": "SettingsLayoutTests/testLiveFileSidebarNativeMarginAppearance",
+          "reason": "Opt-in native sidebar visual"
+        }
+      ]
+    },
+    "FINDERX_SETTINGS_GLASS_QA": {
+      "tier": "interactive_windowserver",
+      "cases": [
+        {
+          "test": "SettingsLayoutTests/testLiveSettingsGlassOnControlledBackground",
+          "reason": "Opt-in single-display settings visual fixture"
+        }
+      ]
+    },
+    "FINDERX_SHARED_HOVER_LIVE": {
+      "tier": "interactive_windowserver",
+      "cases": [
+        {
+          "test": "SharedDockHoverTests/testLiveOwnedSpatialHoverUsesSharedPanelAndReleases",
+          "reason": "Opt-in native owned-window hover fixture"
+        }
+      ]
+    },
+    "FINDERX_SHELF_COLOR_CAPTURE_DIR": {
+      "tier": "ci_fixture",
+      "cases": [
+        {
+          "test": "ShelfCountdownPaletteTests/testOffscreenNativeShelfAndDockCountdownAppearance",
+          "reason": "Opt-in offscreen native component capture"
+        }
+      ]
+    },
+    "FINDERX_CATEGORY_GLASS_QA": {
+      "tier": "interactive_windowserver",
+      "cases": [
+        {
+          "test": "SpaceCategoryAppearanceTests/testOptInCategoryAppearanceFixture",
+          "reason": "Opt-in native window fixture"
+        }
+      ]
+    },
+    "FINDERX_DOCK_RESOURCE_SUBSCRIPTION_LIVE": {
+      "tier": "machine_integration",
+      "cases": [
+        {
+          "test": "SpatialDockActivityDemandTests/testLivePersistedPressurePinGetsRealUsageWithoutDashboard",
+          "reason": "Opt-in shared sampler with saved fan mode Auto"
+        },
+        {
+          "test": "SpatialDockSystemActivityTests/testLivePressureResourceSubscriptionOnlyCollectsUsageOnDemand",
+          "reason": "Opt-in shared sampler with saved fan mode Auto"
+        }
+      ]
+    },
+    "FINDERX_DOCK_ACTIVITY_LIVE": {
+      "tier": "interactive_windowserver",
+      "cases": [
+        {
+          "test": "SpatialDockActivityTests/testLiveDualActivityAppearance",
+          "reason": "Opt-in controlled native screenshot"
+        },
+        {
+          "test": "SpatialDockActivityTests/testLiveOptionalDataOnlyAppearance",
+          "reason": "Opt-in controlled native screenshot"
+        },
+        {
+          "test": "SpatialDockMediaPillTests/testLiveLongMusicMetadataInBothAppearances",
+          "reason": "Opt-in controlled music fixture"
+        }
+      ]
+    },
+    "FINDERX_DOCK_ACTIVITY_PERF": {
+      "tier": "controlled_performance",
+      "cases": [
+        {
+          "test": "SpatialDockActivityTests/testLiveDualActivityPerformance",
+          "reason": "Opt-in native callback / activity progress benchmark"
+        },
+        {
+          "test": "SpatialDockMediaPillTests/testPlaybackUpdatesAndViewRelease",
+          "reason": "Opt-in local playback update and release benchmark",
+          "ci_required": true
+        }
+      ]
+    },
+    "FINDERX_SPATIAL_DOCK_RAIL_LIVE": {
+      "tier": "interactive_windowserver",
+      "cases": [
+        {
+          "test": "SpatialDockActivityTests/testNativeContentOnlyRefreshUsesLastFrameAndDoesNotChangeMembership",
+          "reason": "Opt-in native panel"
+        },
+        {
+          "test": "SpatialDockDesktopMotionTests/testLiveDesktopChangesRetargetAndReleaseTransientLayers",
+          "reason": "Opt-in desktop transition fixture using a nonactivating panel"
+        },
+        {
+          "test": "SpatialDockDesktopMotionTests/testProgressiveMembershipBatchDoesNotReplaySpaceReflection",
+          "reason": "Opt-in native Dock progressive membership fixture"
+        },
+        {
+          "test": "SpatialDockMediaPillTests/testLivePlayerBodyOpensDisplayedQQSourceWithoutTransportCommand",
+          "reason": "Opt-in native nonactivating rail fixture"
+        },
+        {
+          "test": "SpatialDockMediaPillTests/testLivePlayerClicksDuringHoverAndRailAlignment",
+          "reason": "Opt-in native nonactivating rail fixture"
+        },
+        {
+          "test": "SpatialDockRailTests/testLiveRailActivityExpandsAndDispatchesFixtureOnly",
+          "reason": "Opt-in real native panel with synthetic media; no player commands"
+        },
+        {
+          "test": "SpatialDockRailTests/testLiveReadOnlyNativeImport",
+          "reason": "Opt-in read-only native pinned metadata"
+        }
+      ]
+    },
+    "FINDERX_ATTENTION_LIVE": {
+      "tier": "machine_integration",
+      "cases": [
+        {
+          "test": "SpatialDockAttentionTests/testLiveSystemRequestProjectsAndCancelsWithoutSpaceOrFocusChange",
+          "reason": "Opt-in temporary external application"
+        }
+      ]
+    },
+    "FINDERX_ATTENTION_NATIVE": {
+      "tier": "interactive_windowserver",
+      "cases": [
+        {
+          "test": "SpatialDockAttentionTests/testNativeTileBouncePreservesTileAndGlassThenCancels",
+          "reason": "Opt-in native nonactivating panel"
+        }
+      ]
+    },
+    "FINDERX_BADGE_NATIVE": {
+      "tier": "machine_integration",
+      "cases": [
+        {
+          "test": "SpatialDockBadgeTests/testRealNativeDockBadgeLifecycleAndIsolatedRailRendering",
+          "reason": "Opt-in temporary native Dock app fixture"
+        }
+      ]
+    },
+    "FINDERX_DOCK_RECENTS_LIVE": {
+      "tier": "machine_integration",
+      "cases": [
+        {
+          "test": "SpatialDockContextMenuTests/testReadOnlyCurrentVSCodeRecentDocumentFormat",
+          "reason": "Opt-in read-only current system VS Code recent list"
+        }
+      ]
+    },
+    "FINDERX_DOCK_EDGE_QA": {
+      "tier": "interactive_windowserver",
+      "cases": [
+        {
+          "test": "SpatialDockEdgeRenderingTests/testLiveWindowShadowEdgeComparison",
+          "reason": "Opt-in cropped native visual fixture"
+        }
+      ]
+    },
+    "FINDERX_DOCK_FULLSCREEN_EDGE_QA": {
+      "tier": "interactive_windowserver",
+      "cases": [
+        {
+          "test": "SpatialDockEdgeRevealTests/testLiveFullscreenAuxiliaryPanelIsNonactivatingAndHiddenDoesNotIntercept",
+          "reason": "Opt-in nonactivating native panel fixture"
+        }
+      ]
+    },
+    "FINDERX_SPATIAL_DOCK_FOLDER_LIVE": {
+      "tier": "interactive_windowserver",
+      "cases": [
+        {
+          "test": "SpatialDockFolderStackTests/testLiveGridPopoverOpensAndClosesFromNativeRail",
+          "reason": "Opt-in native transient popover"
+        },
+        {
+          "test": "SpatialDockFolderStackTests/testLiveNativeStackConfigurationAndPreviewWithoutPrintingFiles",
+          "reason": "Opt-in local native stack read-only"
+        }
+      ]
+    },
+    "FINDERX_FULLSCREEN_FIT_READ_ONLY": {
+      "tier": "machine_integration",
+      "cases": [
+        {
+          "test": "SpatialDockFullscreenFitTests/testLiveReadOnlyFullscreenFitForCurrentAppsAndDisplay",
+          "reason": "Opt-in read-only running app/profile layout"
+        }
+      ]
+    },
+    "FINDERX_FULLSCREEN_FIT_CAPTURE_DIR": {
+      "tier": "ci_fixture",
+      "cases": [
+        {
+          "test": "SpatialDockFullscreenFitTests/testOffscreenNativeFullscreenFitAppearance",
+          "reason": "Opt-in native offscreen screenshot"
+        }
+      ]
+    },
+    "FINDERX_DOCK_HOVER_STATUS_LIVE": {
+      "tier": "interactive_windowserver",
+      "cases": [
+        {
+          "test": "SpatialDockHoverStatusTests/testOwnedLiveHoverSubtitleGeometryRefreshAndBackgroundDismissal",
+          "reason": "Opt-in native AppKit hover status fixture"
+        }
+      ]
+    },
+    "FINDERX_METADATA_STAGE_PERF": {
+      "tier": "machine_integration",
+      "cases": [
+        {
+          "test": "SpatialDockMetadataProjectionTests/testLiveReadOnlyMetadataReferenceParityAndStages",
+          "reason": "Opt-in read-only Quartz metadata stage measurement"
+        }
+      ]
+    },
+    "FINDERX_SPATIAL_DOCK_PERF": {
+      "tier": "controlled_performance",
+      "cases": [
+        {
+          "test": "SpatialDockMotionBenchmarkTests/testNativeDockIdleInteractiveAndRelease",
+          "reason": "Opt-in native Spatial Dock performance"
+        }
+      ]
+    },
+    "FINDERX_SPATIAL_DOCK_MEMORY": {
+      "tier": "controlled_performance",
+      "cases": [
+        {
+          "test": "SpatialDockMotionBenchmarkTests/testNativeDockResourceReleaseCycles",
+          "reason": "Opt-in real resource lifecycle"
+        }
+      ]
+    },
+    "FINDERX_SPACE_PREVIEW_LIVE": {
+      "tier": "machine_integration",
+      "cases": [
+        {
+          "test": "SpatialDockPreviewTests/testLiveBlockedOptionalPreviewDoesNotDelayAuthority",
+          "reason": "Opt-in read-only native preview queue isolation"
+        },
+        {
+          "test": "SpatialDockPreviewTests/testLiveReadOnlyPreviewScopeParityAndBudget",
+          "reason": "Opt-in read-only native targeted scope"
+        },
+        {
+          "test": "SpatialDockPreviewTests/testLiveReadOnlyTransitionWorkerPreviewAndGenerationCancellation",
+          "reason": "Opt-in real transition worker, no real Space action"
+        }
+      ]
+    },
+    "FINDERX_SPACE_PREVIEW_NATIVE": {
+      "tier": "interactive_windowserver",
+      "cases": [
+        {
+          "test": "SpatialDockPreviewTests/testLiveNativeControllerPreviewCancellationRecoveryAndInputShield",
+          "reason": "Opt-in isolated native nonactivating Dock controller"
+        }
+      ]
+    },
+    "FINDERX_SPATIAL_DOCK_PROCESS_MOVE_LIVE": {
+      "tier": "machine_integration",
+      "cases": [
+        {
+          "test": "SpatialDockProcessMoveLiveTests/testLiveExternalAppMovesBothWindowsThroughPinnedEntry",
+          "reason": "Opt-in temporary external application, two ordinary desktops required"
+        }
+      ]
+    },
+    "FINDERX_RESOURCE_RING_LIVE_CAPTURE,FINDERX_RESOURCE_RING_CAPTURE_DIR": {
+      "tier": "interactive_windowserver",
+      "cases": [
+        {
+          "test": "SpatialDockResourceRingsTests/testLiveGlassRailWithBothActivities",
+          "reason": "Opt-in WindowServer visual check"
+        }
+      ]
+    },
+    "FINDERX_DOCK_RESOURCE_LIVE": {
+      "tier": "machine_integration",
+      "cases": [
+        {
+          "test": "SpatialDockResourceRingsTests/testLiveResourceSamplerRemainsReadOnlyAndMeasuresActualMemoryGPU",
+          "reason": "Opt-in native telemetry reads"
+        }
+      ]
+    },
+    "FINDERX_RESOURCE_RING_CAPTURE_DIR": {
+      "tier": "ci_fixture",
+      "cases": [
+        {
+          "test": "SpatialDockResourceRingsTests/testOffscreenResourceRingsVisualAndUpdateBudget",
+          "reason": "Opt-in offscreen visual fixture"
+        },
+        {
+          "test": "SpatialDockResourceRingsTests/testOffscreenResourceRingsWithinActualDockRail",
+          "reason": "Opt-in native visual fixture"
+        }
+      ]
+    },
+    "FINDERX_SPATIAL_DOCK_HIDDEN_FIXTURE_PID": {
+      "tier": "machine_integration",
+      "cases": [
+        {
+          "test": "SpatialDockScopeTests/testLiveHiddenFixtureAppCanBeActivatedFromScope",
+          "reason": "Opt-in owned fixture only"
+        }
+      ]
+    },
+    "FINDERX_SPATIAL_DOCK_SCOPE_LIVE": {
+      "tier": "interactive_windowserver",
+      "cases": [
+        {
+          "test": "SpatialDockScopeTests/testLiveHoverNameAnchoredAboveIconAndDismisses",
+          "reason": "Opt-in native hover bubble fixture"
+        },
+        {
+          "test": "SpatialDockScopeTests/testLiveScopeUsesWindowServerMembershipNotOnlyOnScreen",
+          "reason": "Opt-in read-only actual topology"
+        },
+        {
+          "test": "SpatialDockScopeTests/testLiveTransitionReadBypassesOccupiedInteractionQueue",
+          "reason": "Opt-in read-only native scope timing"
+        },
+        {
+          "test": "SpatialDockScopeTests/testLocalWindowActivationNeverUsesBackgroundAX",
+          "reason": "Opt-in local owned AppKit window"
+        }
+      ]
+    },
+    "FINDERX_SPATIAL_DOCK_FULLSCREEN_LIVE": {
+      "tier": "machine_integration",
+      "cases": [
+        {
+          "test": "SpatialDockScopeTests/testLiveNativeFullscreenInventoryAndExactReturn",
+          "reason": "Opt-in test changes to a disposable native fullscreen Space"
+        }
+      ]
+    },
+    "FINDERX_SPATIAL_DOCK_GROUP_FIXTURE_PID": {
+      "tier": "machine_integration",
+      "cases": [
+        {
+          "test": "SpatialDockScopeTests/testLiveOwnedExternalGroupMinimizeAndRestore",
+          "reason": "Opt-in disposable external window fixture"
+        }
+      ]
+    },
+    "FINDERX_SPATIAL_DOCK_PINNED_MOVE_LIVE": {
+      "tier": "machine_integration",
+      "cases": [
+        {
+          "test": "SpatialDockScopeTests/testLivePinnedExistingWindowMovesWithoutCreatingOrSwitching",
+          "reason": "Opt-in native ordinary-space move with a disposable window"
+        }
+      ]
+    },
+    "FINDERX_UNLISTED_APPS_READ_ONLY": {
+      "tier": "machine_integration",
+      "cases": [
+        {
+          "test": "SpatialDockScopeTests/testLiveReportedUnlistedAppsReadOnly",
+          "reason": "Opt-in read-only inventory of reported running applications"
+        }
+      ]
+    },
+    "FINDERX_WETERM_FULLSCREEN_READ_ONLY": {
+      "tier": "machine_integration",
+      "cases": [
+        {
+          "test": "SpatialDockScopeTests/testLiveWeTERMNativeFullscreenReadOnly",
+          "reason": "Opt-in read-only inventory of an existing WeTERM fullscreen window"
+        }
+      ]
+    },
+    "FINDERX_SPACE_STAGE_PERF": {
+      "tier": "machine_integration",
+      "cases": [
+        {
+          "test": "SpatialDockScopeTests/testReadOnlyTransitionStageLatency",
+          "reason": "Opt-in read-only Space stage latency"
+        }
+      ]
+    },
+    "FINDERX_SPATIAL_DOCK_PRESSURE_LIVE": {
+      "tier": "machine_integration",
+      "cases": [
+        {
+          "test": "SpatialDockSystemActivityTests/testLivePressureOnlySamplingDoesNotPublishDashboard",
+          "reason": "Opt-in native pressure sampler with saved fan mode Auto"
+        }
+      ]
+    },
+    "FINDERX_SPATIAL_DOCK_SPACE": {
+      "tier": "interactive_windowserver",
+      "cases": [
+        {
+          "test": "SpatialDockTests/testLiveAllDesktopsModeObservesSpaceChangeAndReleasesStaleInteraction",
+          "reason": "Opt-in visible real panel and in-process Space notification"
+        }
+      ]
+    },
+    "FINDERX_SPATIAL_DOCK_LIFECYCLE": {
+      "tier": "interactive_windowserver",
+      "cases": [
+        {
+          "test": "SpatialDockTests/testLiveEnabledModeStartsAndStopsNativePanel",
+          "reason": "Opt-in enabled native panel, no foreign-window input"
+        }
+      ]
+    },
+    "FINDERX_SPATIAL_DOCK_LIVE": {
+      "tier": "machine_integration",
+      "cases": [
+        {
+          "test": "SpatialDockTests/testLiveQuartzMetadataSamplingCostWithoutWindowTitles",
+          "reason": "Opt-in read-only real WindowServer metadata timing"
+        }
+      ]
+    },
+    "FINDERX_SPATIAL_DOCK_MENU_LIVE": {
+      "tier": "interactive_windowserver",
+      "cases": [
+        {
+          "test": "SpatialDockTests/testLiveRightClickPresentsNativeOptionsMenu",
+          "reason": "Opt-in real AppKit menu; no action is invoked"
+        }
+      ]
+    },
+    "FINDERX_SPATIAL_DOCK_ACTION_FIXTURE_PID": {
+      "tier": "machine_integration",
+      "cases": [
+        {
+          "test": "SpatialDockTests/testLiveStageManagerFixtureActivation",
+          "reason": "Opt-in owned external fixture"
+        }
+      ]
+    },
+    "FINDERX_SPATIAL_DOCK_WORKAREA_LIVE": {
+      "tier": "interactive_windowserver",
+      "cases": [
+        {
+          "test": "SpatialDockWorkAreaTests/testNativeFixtureBothSplitInputsRemainAboveDock",
+          "reason": "Opt-in disposable native windows"
+        }
+      ]
+    },
+    "FINDERX_QQ_MUSIC_READONLY": {
+      "tier": "machine_integration",
+      "cases": [
+        {
+          "test": "SpatialQQMusicTests/testLiveQQReadOnlyCoreAudioListener",
+          "reason": "Opt-in read-only CoreAudio listener"
+        },
+        {
+          "test": "SpatialQQMusicTests/testLiveQQReadOnlyPlaybackMenuAndStrip",
+          "reason": "Set FINDERX_QQ_MUSIC_READONLY=1 for the read-only QQ Music fixture"
+        }
+      ]
+    },
+    "FINDERX_QQ_MUSIC_METADATA_READONLY": {
+      "tier": "machine_integration",
+      "cases": [
+        {
+          "test": "SpatialQQMusicTests/testLiveQQReadOnlyMetadataRecovery",
+          "reason": "Opt-in read-only QQ Music metadata fixture"
+        }
+      ]
+    },
+    "FINDERX_PRODUCT_BENCHMARK": {
+      "tier": "controlled_performance",
+      "cases": [
+        {
+          "test": "WorkspaceInteractionBenchmarkTests/testNativeBrowserTreeAndInspector",
+          "reason": "Opt-in visible product fixture"
+        },
+        {
+          "test": "WorkspaceInteractionBenchmarkTests/testNativeInspectorWarmReuseSelectionReversalAndCompactFallback",
+          "reason": "Opt-in native inspector fixture"
+        }
+      ]
+    },
+    "FINDERX_ZODIAC_RIG_PROOF": {
+      "tier": "design_artifact",
+      "cases": [
+        {
+          "test": "ZodiacArticulationStudyTests/testRabbitArticulatedMotionStudy",
+          "reason": "Opt-in native textured-mesh art study"
+        }
+      ]
+    },
+    "FINDERX_PET_RASTER_BENCHMARK": {
+      "tier": "controlled_performance",
+      "cases": [
+        {
+          "test": "ZodiacRendererBenchmarkTests/testAllZodiacMaterialRasterCosts",
+          "reason": "Opt-in all-zodiac offscreen raster benchmark",
+          "ci_required": true
+        }
+      ]
+    },
+    "FINDERX_ZODIAC_AUDIT_DIR": {
+      "tier": "design_artifact",
+      "cases": [
+        {
+          "test": "ZodiacVisualAuditTests/testExportArtDirectionFrames",
+          "reason": "Opt-in frame-by-frame design review"
+        }
+      ]
+    },
+    "FINDERX_WORKSPACE_SPACING_AUDIT": {
+      "tier": "ci_fixture",
+      "cases": [
+        {
+          "test": "WorkspaceSpacingAuditTests/testFourWorkspaceLayoutsAtNarrowAndWideWindowWidths",
+          "reason": "Opt-in native workspace geometry audit"
+        }
+      ]
+    },
+    "FINDERX_PIN_LOCAL_READ_ONLY": {
+      "tier": "machine_integration",
+      "cases": [
+        {
+          "test": "SpatialDockPinnedClickTests/testLiveReadOnlyLocalActivationProofForObservedApps",
+          "reason": "Opt-in read-only inventory of ChatGPT and WeCom, never activates or moves",
+          "not_in_historical_skip_count": true
+        }
+      ]
+    },
+    "FINDERX_UNIFIED_DOCK_LIVE": {
+      "tier": "machine_integration",
+      "cases": [
+        {
+          "test": "SpatialDockUnifiedModeTests/testLiveUnifiedNativeTopologyDoesNotReadExactMembership",
+          "reason": "Opt-in read-only real unified topology",
+          "not_in_historical_skip_count": true
+        }
+      ]
+    },
+    "FINDERX_UNIFIED_DOCK_NATIVE": {
+      "tier": "interactive_windowserver",
+      "cases": [
+        {
+          "test": "SpatialDockUnifiedModeTests/testIsolatedNativeUnifiedRailsRemainStableAndRetainActivityThroughSwitch",
+          "reason": "Opt-in isolated native Dock panel",
+          "not_in_historical_skip_count": true
+        }
+      ]
+    },
+    "platform_prerequisite": {
+      "tier": "platform_prerequisite",
+      "cases": [
+        {
+          "test": "DuplicateSpaceScannerTests/testProtectHardLinksCloudHiddenGitPackageLibraryAndResourceFork",
+          "reason": "Resource forks not supported by this fixture volume",
+          "not_in_historical_skip_count": true
+        },
+        {
+          "test": "SpatialDockTests/testFinderMissingLaunchDateStillHasStrictIdentity",
+          "reason": "No Finder",
+          "not_in_historical_skip_count": true
+        }
+      ]
+    },
+    "FINDERX_NATIVE_DOCK_HOVER": {
+      "tier": "interactive_windowserver",
+      "cases": [
+        {
+          "test": "SpatialDockFullscreenFitTests/testNativeActualBarHoverScrollClickCancellationAndWidthRecovery",
+          "reason": "Opt-in live WindowServer edge-hover and real cadence; deterministic responder/geometry is mandatory separately",
+          "not_in_historical_skip_count": true
+        }
+      ]
+    }
+  },
+  "known_runtime_reasons": {
+    "AgentHubExpandedPerformanceTests": [
+      "Display link unavailable",
+      "Fixture needs sufficient visible window area",
+      "Requires display-linked motion"
+    ],
+    "CleanupMotionBenchmarkTests": [
+      "Display-link unavailable",
+      "No display",
+      "Reduce Motion enabled"
+    ],
+    "ClipboardExpandedPerformanceTests": [
+      "Display-link sampling unavailable",
+      "Requires a visible display and motion"
+    ],
+    "ClipboardMotionBenchmarkTests": [
+      "Display link unavailable",
+      "No display",
+      "Reduce Motion is enabled"
+    ],
+    "DeveloperIndexGuardTests": [
+      "Opt-in actual FSEvents integration fixture",
+      "Opt-in read-only Spotlight positive control on indexed checkout"
+    ],
+    "DiffSearchMotionBenchmarkTests": [
+      "Could not safely confirm window-actions mode",
+      "Display link unavailable",
+      "Opt-in extended preview workload",
+      "Opt-in synthetic filename search benchmark",
+      "Opt-in visible diff/search/preview benchmark",
+      "Reduce Motion is enabled"
+    ],
+    "IslandPresentationTests": [
+      "Requires pointer on physical, non-native notch display"
+    ],
+    "MeetingReminderLifecycleTests": [
+      "Requires an AppKit screen"
+    ],
+    "MotionWorkspaceBenchmarkTests": [
+      "Display link unavailable",
+      "No display",
+      "Reduce Motion is enabled"
+    ],
+    "PetExpandedPerformanceTests": [
+      "Native display link unavailable",
+      "No actual AppKit draw delivered on this session"
+    ],
+    "PreviewTests": [
+      "Opt-in native Quick Look fixture",
+      "Opt-in native source preview fixture"
+    ],
+    "ProductCompositePerformanceTests": [
+      "Display link unavailable",
+      "Opt-in safe composite fixture",
+      "Opt-in simultaneous app workflows"
+    ],
+    "SettingsLayoutTests": [
+      "Display locked",
+      "Opt-in native sidebar visual",
+      "Opt-in single-display settings visual fixture"
+    ],
+    "SharedDockHoverTests": [
+      "Current Space is native fullscreen",
+      "Fixture window not assigned a CG ID",
+      "Need ordinary display"
+    ],
+    "ShelfExpandedPerformanceTests": [
+      "Display link or motion unavailable",
+      "Display link unavailable",
+      "Opt-in isolated native shelf thumbnail recovery",
+      "Opt-in real shelf panel with isolated synthetic references"
+    ],
+    "SpatialDockActivityDemandTests": [
+      "Requires no dashboard subscriber"
+    ],
+    "SpatialDockActivityTests": [
+      "Mac display is locked; no capture attempted",
+      "Native display link unavailable",
+      "Opt-in controlled native screenshot",
+      "Opt-in native callback / activity progress benchmark",
+      "Opt-in native panel",
+      "WindowServer capture unavailable",
+      "WindowServer screen capture unavailable in this session; native panel layout is tested separately"
+    ],
+    "SpatialDockAttentionTests": [
+      "Fixture unexpectedly activated",
+      "Opt-in native nonactivating panel",
+      "Opt-in temporary external application",
+      "Private read-only capability unavailable",
+      "Single ordinary display fixture required"
+    ],
+    "SpatialDockBadgeTests": [
+      "Accessibility access unavailable"
+    ],
+    "SpatialDockContextMenuTests": [
+      "No VS Code .sfl4 on this system",
+      "Recent items disabled by system settings"
+    ],
+    "SpatialDockDesktopMotionTests": [
+      "Opt-in desktop transition fixture using a nonactivating panel",
+      "Opt-in native Dock progressive membership fixture"
+    ],
+    "SpatialDockEdgeRenderingTests": [
+      "Single display fixture"
+    ],
+    "SpatialDockExpandedPerformanceTests": [
+      "Current display is native fullscreen; no real Space switch is performed",
+      "Fixture was not assigned a native window ID",
+      "Native display link unavailable",
+      "Need usable native desktop for full fixture",
+      "No actual CADisplayLink callbacks; desktop may be locked or occluded",
+      "Opt-in native expanded Dock performance",
+      "Opt-in synthetic multi-display model benchmark",
+      "Requires native display link and motion"
+    ],
+    "SpatialDockFolderStackTests": [
+      "No native stack config",
+      "Opt-in local native stack read-only",
+      "Opt-in native transient popover"
+    ],
+    "SpatialDockFullscreenFitTests": [
+      "Display link unavailable",
+      "Native hover driver requires an unlocked visible display",
+      "Native hover fixture is not actually visible to WindowServer",
+      "Native hover interrupted by lock/occlusion",
+      "Native hover interrupted by physical pointer movement",
+      "Need a visible display",
+      "Opt-in native dense rail cadence",
+      "Opt-in native edge driver lifecycle",
+      "Opt-in native offscreen screenshot",
+      "Opt-in read-only running app/profile layout"
+    ],
+    "SpatialDockMediaPillTests": [
+      "Opt-in controlled music fixture",
+      "Opt-in local playback update and release benchmark",
+      "Opt-in native nonactivating rail fixture"
+    ],
+    "SpatialDockMotionBenchmarkTests": [
+      "No native display link",
+      "Opt-in native Spatial Dock performance",
+      "Opt-in real resource lifecycle",
+      "Requires display link and motion"
+    ],
+    "SpatialDockPinnedClickTests": [
+      "Named apps absent"
+    ],
+    "SpatialDockPreviewTests": [
+      "Current native desktop topology cannot exercise an ordinary Space preview",
+      "Native scope changed during fixture preparation",
+      "No native ordinary multi-Space display",
+      "Opt-in isolated native nonactivating Dock controller",
+      "Opt-in read-only native preview queue isolation",
+      "Opt-in read-only native targeted scope",
+      "Opt-in real transition worker, no real Space action",
+      "Requires actual multi-Space ordinary desktop; no qualifying native topology",
+      "Single display fixture"
+    ],
+    "SpatialDockProcessMoveLiveTests": [
+      "Could not prove fixture ownership on starting desktop",
+      "Desktop changed while preparing fixture",
+      "Fixture not ready or desktop changed",
+      "Process assignment symbol unavailable",
+      "Single display with two ordinary desktops required"
+    ],
+    "SpatialDockRailTests": [
+      "Opt-in read-only native pinned metadata",
+      "Opt-in real native panel with synthetic media; no player commands"
+    ],
+    "SpatialDockResourceRingsTests": [
+      "Display locked",
+      "Opt-in WindowServer visual check",
+      "Opt-in native telemetry reads",
+      "Opt-in native visual fixture",
+      "Opt-in offscreen visual fixture"
+    ],
+    "SpatialDockScopeTests": [
+      "Accessibility unavailable",
+      "Current WeTERM windows do not match the measured fullscreen reservation fixture",
+      "Fixture could not be hidden in this session",
+      "Fixture is not in an active ordinary desktop (e.g. fullscreen)",
+      "Fixture must be foreground with two real windows",
+      "Native move bridge unavailable",
+      "Need stable multi-desktop ordinary topology",
+      "No authoritative native topology",
+      "OS AX returns success but does not minimize the disposable Stage Manager window (independently reproduced)",
+      "OS rejects native minimize on disposable fixture",
+      "Opt-in disposable external window fixture",
+      "Opt-in local owned AppKit window",
+      "Opt-in native hover bubble fixture",
+      "Opt-in native ordinary-space move with a disposable window",
+      "Opt-in owned fixture only",
+      "Opt-in read-only Space stage latency",
+      "Opt-in read-only actual topology",
+      "Opt-in read-only inventory of an existing WeTERM fullscreen window",
+      "Opt-in read-only inventory of reported running applications",
+      "Opt-in read-only native scope timing",
+      "Opt-in test changes to a disposable native fullscreen Space",
+      "Reported applications are not all running",
+      "Requires two ordinary desktops on the same display",
+      "Start the fixture from an ordinary Space",
+      "System did not return to the ordinary fixture window",
+      "System settings did not switch to the ordinary fixture window",
+      "WeTERM is not running"
+    ],
+    "SpatialDockSystemActivityTests": [
+      "Opt-in native pressure sampler with saved fan mode Auto",
+      "Opt-in shared sampler with saved fan mode Auto",
+      "Requires no active dashboard subscriber",
+      "Requires no dashboard subscriber"
+    ],
+    "SpatialDockTests": [
+      "Accessibility permission unavailable",
+      "No Finder",
+      "Opt-in enabled native panel, no foreign-window input",
+      "Opt-in owned external fixture",
+      "Opt-in read-only real WindowServer metadata timing",
+      "Opt-in real AppKit menu; no action is invoked",
+      "Opt-in visible real panel and in-process Space notification"
+    ],
+    "SpatialDockUnifiedModeTests": [
+      "No display",
+      "Opt-in isolated native Dock panel",
+      "Opt-in read-only real unified topology",
+      "Topology changed during every sample"
+    ],
+    "SpatialDockWorkAreaTests": [
+      "Native environment cannot hold the two disposable fixture windows at the requested frames",
+      "Native work area already reserves enough",
+      "Needs an ordinary native desktop"
+    ],
+    "SpatialQQMusicTests": [
+      "Accessibility trust is missing for the process running this fixture; no action was attempted",
+      "Accessibility trust missing; no action attempted",
+      "Opt-in read-only CoreAudio listener",
+      "Opt-in read-only QQ Music metadata fixture",
+      "QQ Music not running",
+      "Set FINDERX_QQ_MUSIC_READONLY=1 for the read-only QQ Music fixture"
+    ],
+    "StatusExpandedPerformanceTests": [
+      "Display link requires macOS 14+, motion enabled",
+      "Display link unavailable"
+    ],
+    "StatusMotionBenchmarkTests": [
+      "Display link unavailable",
+      "Native display link requires macOS 14+, motion enabled"
+    ],
+    "WorkspaceInteractionBenchmarkTests": [
+      "Display link unavailable",
+      "Need wide and compact fixture sizes",
+      "No room for docked inspector fixture",
+      "No screen",
+      "Opt-in native inspector fixture",
+      "Opt-in visible product fixture",
+      "Reduce Motion enabled"
+    ]
+  }
+}

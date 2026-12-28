@@ -132,6 +132,10 @@ final class SpatialDockTests: XCTestCase {
         XCTAssertTrue(SpatialDockMode.allDesktops.runs(displayCount: 1))
         XCTAssertTrue(SpatialDockMode.allDesktops.runs(displayCount: 3))
         XCTAssertFalse(SpatialDockMode.allDesktops.runs(displayCount: 0))
+        XCTAssertTrue(SpatialDockMode.unified.runs(displayCount: 1))
+        XCTAssertTrue(SpatialDockMode.unified.runs(displayCount: 3))
+        XCTAssertFalse(SpatialDockMode.unified.runs(displayCount: 0))
+        XCTAssertEqual(SpatialDockMode.allCases.count,4)
     }
 
     func testNativeFullscreenNotOrdinaryMaximizeOrTile() {
@@ -288,6 +292,10 @@ final class SpatialDockTests: XCTestCase {
         settings.spatialDockMode = .allDesktops
         XCTAssertTrue(settings.spatialDockEnabled)
         XCTAssertEqual(settings.spatialDockMode, .allDesktops)
+        settings.spatialDockMode = .unified
+        XCTAssertTrue(settings.spatialDockEnabled)
+        XCTAssertEqual(settings.spatialDockMode, .unified)
+        XCTAssertEqual(defaults.string(forKey:AppSettingsKey.spatialDockMode.storageKey), "unified")
         settings.spatialDockMode = .off
         XCTAssertFalse(settings.spatialDockEnabled)
         XCTAssertEqual(AppSettingsKey.spatialDockMode.domain, .dock)

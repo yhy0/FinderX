@@ -489,6 +489,7 @@ private final class JunkCategoryNameCellView: NSTableCellView {
         imageView?.image = icon
         textField?.stringValue = title
         subtitleLabel.stringValue = subtitle
+        toolTip = [title,subtitle].filter{!$0.isEmpty}.joined(separator:"\n")
         updateColors()
     }
 
@@ -696,6 +697,200 @@ private final class JunkGlassOrbView: NSView {
     }
 }
 
+// MARK: - Width-adaptive cleanup controls
+
+/// A local flow host whose children retain their natural AppKit sizes without
+/// exporting a single long row's compression constraints to the main window.
+/// It repositions the same controls; targets, state, focus and accessibility
+/// objects never change across a resize.
+@MainActor
+private final class JunkResponsiveFlowView: NSView {
+    enum Arrangement: Equatable { case categoryPills, actionBar }
+    private let arrangement: Arrangement
+    private var leadingItems: [NSView] = []
+    private var trailingItems: [NSView] = []
+    private weak var flexibleSummary: NSTextField?
+    private var placements: [(NSView, CGRect)] = []
+    private(set) var requiredHeight: CGFloat = 26
+    private(set) var rowCount = 0
+
+    init(arrangement: Arrangement) {
+        self.arrangement = arrangement
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+    }
+
+    required init?(coder: NSCoder) { nil }
+    override var isFlipped: Bool { true }
+    override var intrinsicContentSize: NSSize {
+        NSSize(width: NSView.noIntrinsicMetric, height: requiredHeight)
+    }
+
+    func configure(leading: [NSView], trailing: [NSView] = [], summary: NSTextField? = nil) {
+        leadingItems = leading
+        trailingItems = trailing
+        flexibleSummary = summary
+        for view in leading + trailing + (summary.map { [$0 as NSView] } ?? []) {
+            view.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(view)
+        }
+    }
+
+    private func measure(_ view: NSView, limit: CGFloat) -> CGSize {
+        let intrinsic = view.intrinsicContentSize
+        let fitting = intrinsic.width >= 0 && intrinsic.height >= 0 ? intrinsic : view.fittingSize
+        let width = intrinsic.width >= 0 ? intrinsic.width : fitting.width
+        let height = intrinsic.height >= 0 ? intrinsic.height : fitting.height
+        return CGSize(width: min(limit, max(1, ceil(width))), height: max(1, ceil(height)))
+    }
+
+    /// Returns true only when the vertical allocation changes.
+    @discardableResult
+    func updateLayout(for width: CGFloat) -> Bool {
+        guard width > 0 else { return false }
+        let gap = LiquidGlassTokens.Spacing.control
+        let rowGap = LiquidGlassTokens.Spacing.control
+        typealias Item = (view: NSView, size: CGSize)
+        let leading: [Item] = leadingItems.filter { !$0.isHidden }.map { ($0, measure($0, limit: width)) }
+        let trailing: [Item] = trailingItems.filter { !$0.isHidden }.map { ($0, measure($0, limit: width)) }
+
+        func lineWidth(_ items: [Item]) -> CGFloat {
+            items.reduce(CGFloat(0)) { $0 + $1.size.width } + gap * CGFloat(max(0, items.count - 1))
+        }
+
+        func packedRows(_ items: [Item], maxItems: Int) -> [[Item]] {
+            var result: [[Item]] = []
+            var line: [Item] = []
+            for item in items {
+                if !line.isEmpty && (line.count >= maxItems || lineWidth(line) + gap + item.size.width > width + 0.01) {
+                    result.append(line)
+                    line = []
+                }
+                line.append(item)
+            }
+            if !line.isEmpty { result.append(line) }
+            return result
+        }
+
+        placements.removeAll(keepingCapacity: true)
+        var y: CGFloat = 0
+        rowCount = 0
+
+        func placeRow(_ items: [Item], x: CGFloat, at rowY: CGFloat, rowHeight: CGFloat) {
+            var cursor = x
+            for item in items {
+                placements.append((item.view, CGRect(x: cursor, y: rowY + (rowHeight - item.size.height) / 2,
+                                                      width: item.size.width, height: item.size.height)))
+                cursor += item.size.width + gap
+            }
+        }
+
+        func appendRow(_ items: [Item], alignment: NSTextAlignment) {
+            guard !items.isEmpty else { return }
+            if rowCount > 0 { y += rowGap }
+            let h = max(arrangement == .actionBar ? 26 : 0, items.map { $0.size.height }.max() ?? 0)
+            let free = max(0, width - lineWidth(items))
+            let x = alignment == .center ? free / 2 : (alignment == .right ? free : 0)
+            placeRow(items, x: x, at: y, rowHeight: h)
+            y += h
+            rowCount += 1
+        }
+
+        switch arrangement {
+        case .categoryPills:
+            // Retain the original balanced two rows at normal widths. At
+            // narrow widths wrap by the actual localized pill measurements.
+            for row in packedRows(leading, maxItems: max(1, (leading.count + 1) / 2)) {
+                appendRow(row, alignment: .center)
+            }
+        case .actionBar:
+            let summary: Item? = flexibleSummary.flatMap { label in
+                guard !label.isHidden, !label.stringValue.isEmpty else { return nil }
+                return (label, measure(label, limit: width))
+            }
+            let leftW = lineWidth(leading)
+            let rightW = lineWidth(trailing)
+            let crossGap = (!leading.isEmpty && !trailing.isEmpty) ? gap * 2 : 0
+            // Preserve the wide one-line layout only when the two independent
+            // control groups and a useful summary can coexist.
+            let summaryMin = summary.map { min($0.size.width, 90) + gap } ?? 0
+            if leftW + rightW + crossGap + summaryMin <= width {
+                let h = max(26, (leading + trailing).map { $0.size.height }.max() ?? 0, summary?.size.height ?? 0)
+                placeRow(leading, x: 0, at: 0, rowHeight: h)
+                placeRow(trailing, x: width - rightW, at: 0, rowHeight: h)
+                if let summary {
+                    let x = leftW + (leading.isEmpty ? 0 : gap)
+                    let end = width - rightW - (trailing.isEmpty ? 0 : gap)
+                    placements.append((summary.view, CGRect(x: x, y: (h - summary.size.height) / 2,
+                                                             width: max(0, end - x), height: summary.size.height)))
+                }
+                rowCount = 1
+                y = h
+            } else {
+                var rows = packedRows(leading, maxItems: Int.max)
+                if let summary {
+                    if let last = rows.last {
+                        let remaining = width - lineWidth(last) - gap
+                        if remaining >= min(summary.size.width, 90) {
+                            rows[rows.count - 1].append((summary.view, CGSize(width: min(summary.size.width, remaining),
+                                                                            height: summary.size.height)))
+                        } else {
+                            rows.append([summary])
+                        }
+                    } else {
+                        rows.append([summary])
+                    }
+                }
+                for row in rows { appendRow(row, alignment: .left) }
+                // Buttons retain their text and target, including Cancel
+                // during scanning and the destructive Clean action.
+                for row in packedRows(trailing, maxItems: Int.max) {
+                    appendRow(row, alignment: .right)
+                }
+            }
+        }
+        if let summary = flexibleSummary, !placements.contains(where: { $0.0 === summary }) {
+            summary.frame = .zero
+        }
+        let height = max(1, ceil(y))
+        let changed = requiredHeight != height
+        if changed {
+            requiredHeight = height
+            invalidateIntrinsicContentSize()
+        }
+        for (view, rect) in placements where view.frame != rect { view.frame = rect }
+        return changed
+    }
+
+    override func layout() {
+        super.layout()
+        _ = updateLayout(for: bounds.width)
+    }
+}
+
+/// The clip view can finish tiling after the owner's Auto Layout pass,
+/// especially when changing appearance and window size together. Notify the
+/// landing page from the actual viewport instead of waiting for another
+/// owner layout that might never be scheduled.
+@MainActor
+private final class JunkLandingScrollView: GlassScrollView {
+    var onViewportChange: (() -> Void)?
+    private var lastViewport = NSSize.zero
+
+    override func tile() {
+        super.tile()
+        let viewport = contentView.bounds.size
+        guard viewport.width > 0, viewport.height > 0, viewport != lastViewport else { return }
+        lastViewport = viewport
+        onViewportChange?()
+    }
+}
+
+@MainActor
+private final class JunkLandingDocumentView: NSView {
+    override var isFlipped: Bool { true }
+}
+
 // MARK: - Junk Cleanup View (Prototype Bento KPI Grid + Category/Detail Tree Split + Floating Action Dock)
 
 @MainActor
@@ -710,7 +905,13 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
     private let landingOrb = JunkGlassOrbView(size: 104, symbol: "sparkles", primaryTint: .controlAccentColor, secondaryTint: .secondaryLabelColor)
     private let landingTitle = NSTextField(labelWithString: "")
     private let landingSubtitle = NSTextField(wrappingLabelWithString: "")
-    private let landingPillsGrid = NSStackView()
+    private let landingPillsGrid = JunkResponsiveFlowView(arrangement: .categoryPills)
+    private let landingScroll = JunkLandingScrollView()
+    private let landingDocument = JunkLandingDocumentView(frame: NSRect(x: 0, y: 0, width: 620, height: 650))
+    private var landingStack: NSStackView?
+    private var updatingLandingGeometry = false
+    private var landingPins: [NSLayoutConstraint] = []
+    private var resultPins: [NSLayoutConstraint] = []
     private let startScanButton = SpacePillButton(title: L("开始智能扫描", "Start Smart Scan"), symbol: "sparkles", tone: .accent)
     private let landingMaintenanceBtn = SpacePillButton(title: L("系统维护工具箱", "Maintenance"), symbol: "wrench.and.screwdriver", tone: .subtle)
 
@@ -751,6 +952,8 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
 
     // Cleanup Action Bar (positioned directly under the KPI strip)
     private let actionBar = SpaceRoundedCardView(cornerRadius: LiquidGlassTokens.Radius.card, showsBorder: true, castsShadow: true)
+    private let actionFlow = JunkResponsiveFlowView(arrangement: .actionBar)
+    private var actionBarHeight: NSLayoutConstraint?
     private let scanSpinner = NSProgressIndicator()
     private let dockPrefixLabel = NSTextField(labelWithString: L("已选处理量（估算）", "Selected (est.)"))
     private let heroSizeLabel = RollingNumberLabel(
@@ -770,7 +973,7 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
 
     private let splitView = NSSplitView()
     private let leftCard = SpaceRoundedCardView(cornerRadius: LiquidGlassTokens.Radius.card, showsBorder: true)
-    private let leftScroll = GlassScrollView()
+    private let leftScroll = ColumnFittingScrollView()
     private let categoryTable = NSTableView()
 
     private let rightCard = SpaceRoundedCardView(cornerRadius: LiquidGlassTokens.Radius.card, showsBorder: true)
@@ -779,7 +982,7 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
     private let rightSubtitleLabel = NSTextField(labelWithString: "")
     private let managePurgePathsBtn = SpacePillButton(title: L("扫描路径", "Scan Paths"), symbol: "folder.badge.plus", tone: .subtle)
     private let rightSeparator = SoftSeparatorView(axis: .horizontal)
-    private let rightScroll = GlassScrollView()
+    private let rightScroll = ColumnFittingScrollView()
     private let itemsOutline = ContextMenuOutlineView()
     private let rightEmptyStack = NSStackView()
     private let rightScanSpinner = NSProgressIndicator()
@@ -1222,6 +1425,7 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
 
     #if DEBUG
     func installCLIPreviewFixture(_ items: [JunkItem]) {
+        showingOverviewOverride = false
         selectedCategory = .developerCaches
         let report = JunkScanReport(categories: [.init(category: .developerCaches, items: items)],
                                     skippedRunningApps: [], scannedAt: Date())
@@ -1232,6 +1436,33 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
     var testCLISelectedIDs: Set<String> { Set(selectedEffectiveNodes().map(\.item.id)) }
     var testCLICleanEnabled: Bool { cleanSelectedBtn.isEnabled }
     func testCLIRowID(_ row: Int) -> String? { (itemsOutline.item(atRow: row) as? JunkTreeNode)?.item.id }
+    var testResponsiveLandingScroll: NSScrollView { landingScroll }
+    var testResponsiveLandingStack: NSView? { landingStack }
+    var testResponsiveCategoryRows: Int { landingPillsGrid.rowCount }
+    var testResponsivePills: [NSView] { landingPillsGrid.subviews }
+    var testResponsiveActionRows: Int { actionFlow.rowCount }
+    var testResponsiveActionBounds: CGRect { actionFlow.bounds }
+    var testResponsiveActionButtons: [NSButton] { actionFlow.subviews.compactMap { $0 as? NSButton }.filter { !$0.isHidden } }
+    var testResponsiveScanButton: NSButton { rescanBtn }
+    var testResponsiveOverviewButton: NSButton { backToOverviewBtn }
+    var testResponsiveCleanButton: NSButton { cleanSelectedBtn }
+    var testResponsiveDetailWidth: CGFloat { rightCard.bounds.width }
+    var testResponsiveDetailClipWidth: CGFloat { rightScroll.contentView.bounds.width }
+    var testResponsiveCategoryClipWidth: CGFloat { leftScroll.contentView.bounds.width }
+    var testResponsiveCategoryTable: NSTableView { categoryTable }
+
+    /// Drive only the real controls and cancellation state with an existing
+    /// synthetic report; no filesystem scan is ever started by the fixture.
+    func testBeginScanningLayoutFixture() {
+        precondition(report != nil && scanControl == nil)
+        scanControl = FileOperationCancellation()
+        scanningCategoryTitle = L("开发工具缓存", "Developer Tool Caches")
+        activeScanningCategory = .developerCaches
+        scanFraction = 0.21
+        beginScanProgressVisuals()
+        refreshStateVisibility()
+        updateSummaryBar()
+    }
     #endif
 
     // MARK: - UI Construction
@@ -1243,13 +1474,17 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         for v in [landingCard, resultsContainer] {
             v.translatesAutoresizingMaskIntoConstraints = false
             addSubview(v)
-            NSLayoutConstraint.activate([
+            let pins = [
                 v.topAnchor.constraint(equalTo: topAnchor),
                 v.bottomAnchor.constraint(equalTo: bottomAnchor),
                 v.leadingAnchor.constraint(equalTo: leadingAnchor),
                 v.trailingAnchor.constraint(equalTo: trailingAnchor)
-            ])
+            ]
+            if v === landingCard { landingPins = pins } else { resultPins = pins }
         }
+        // Hidden siblings must not contribute width to the active page.
+        NSLayoutConstraint.activate(landingPins)
+        resultsContainer.isHidden = true
     }
 
     private func setupLandingCard() {
@@ -1264,23 +1499,13 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         landingSubtitle.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.body)
         landingSubtitle.textColor = .secondaryLabelColor
         landingSubtitle.alignment = .center
-        landingSubtitle.maximumNumberOfLines = 2
+        landingSubtitle.maximumNumberOfLines = 0
+        landingSubtitle.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        landingTitle.lineBreakMode = .byTruncatingTail
+        landingTitle.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        landingTitle.toolTip = landingTitle.stringValue
 
-        landingPillsGrid.orientation = .vertical
-        landingPillsGrid.alignment = .centerX
-        landingPillsGrid.spacing = 7
-        let allCats = JunkCategory.allCases
-        let splitIdx = (allCats.count + 1) / 2
-        let row1 = NSStackView(views: allCats.prefix(splitIdx).map { makeCategoryPreviewPill($0) })
-        row1.orientation = .horizontal
-        row1.alignment = .centerY
-        row1.spacing = 8
-        let row2 = NSStackView(views: allCats.dropFirst(splitIdx).map { makeCategoryPreviewPill($0) })
-        row2.orientation = .horizontal
-        row2.alignment = .centerY
-        row2.spacing = 8
-        landingPillsGrid.addArrangedSubview(row1)
-        landingPillsGrid.addArrangedSubview(row2)
+        landingPillsGrid.configure(leading: JunkCategory.allCases.map { makeCategoryPreviewPill($0) })
 
         startScanButton.target = self
         startScanButton.action = #selector(startScanClicked)
@@ -1312,20 +1537,42 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         mainStack.setCustomSpacing(18, after: landingActionsRow)
         mainStack.translatesAutoresizingMaskIntoConstraints = false
 
-        let preferredHistoryWidth = historyCard.widthAnchor.constraint(equalTo: landingCard.widthAnchor, multiplier: 0.88)
+        let preferredHistoryWidth = historyCard.widthAnchor.constraint(equalTo: landingDocument.widthAnchor, multiplier: 0.88)
         preferredHistoryWidth.priority = NSLayoutConstraint.Priority(450)
         let minHistoryWidth = historyCard.widthAnchor.constraint(greaterThanOrEqualToConstant: 460)
         minHistoryWidth.priority = NSLayoutConstraint.Priority(460)
 
-        landingCard.addSubview(mainStack)
+        // Keep the landing centered on generous windows; on shorter
+        // windows the same content can scroll vertically instead of
+        // clipping scan controls or forcing the host taller/wider.
+        landingScroll.translatesAutoresizingMaskIntoConstraints = false
+        landingScroll.drawsBackground = false
+        landingScroll.hasVerticalScroller = true
+        landingScroll.hasHorizontalScroller = false
+        landingScroll.autohidesScrollers = true
+        landingScroll.borderType = .noBorder
+        landingScroll.documentView = landingDocument
+        landingCard.addSubview(landingScroll)
+        landingDocument.addSubview(mainStack)
+        landingStack = mainStack
+        landingScroll.onViewportChange = { [weak self] in self?.updateLandingGeometry() }
+
+        let side = LiquidGlassTokens.Spacing.section
         NSLayoutConstraint.activate([
-            mainStack.centerXAnchor.constraint(equalTo: landingCard.centerXAnchor),
-            mainStack.centerYAnchor.constraint(equalTo: landingCard.centerYAnchor),
-            mainStack.leadingAnchor.constraint(greaterThanOrEqualTo: landingCard.leadingAnchor, constant: 24),
-            mainStack.trailingAnchor.constraint(lessThanOrEqualTo: landingCard.trailingAnchor, constant: -24),
+            landingScroll.topAnchor.constraint(equalTo: landingCard.topAnchor),
+            landingScroll.bottomAnchor.constraint(equalTo: landingCard.bottomAnchor),
+            landingScroll.leadingAnchor.constraint(equalTo: landingCard.leadingAnchor),
+            landingScroll.trailingAnchor.constraint(equalTo: landingCard.trailingAnchor),
+            mainStack.centerXAnchor.constraint(equalTo: landingDocument.centerXAnchor),
+            mainStack.centerYAnchor.constraint(equalTo: landingDocument.centerYAnchor),
+            mainStack.leadingAnchor.constraint(greaterThanOrEqualTo: landingDocument.leadingAnchor, constant: side),
+            mainStack.trailingAnchor.constraint(lessThanOrEqualTo: landingDocument.trailingAnchor, constant: -side),
+            landingPillsGrid.widthAnchor.constraint(equalTo: landingDocument.widthAnchor, constant: -side * 2),
             landingSubtitle.widthAnchor.constraint(lessThanOrEqualToConstant: 580),
+            landingSubtitle.widthAnchor.constraint(lessThanOrEqualTo: landingDocument.widthAnchor, constant: -side * 2),
             preferredHistoryWidth,
             historyCard.widthAnchor.constraint(lessThanOrEqualToConstant: 780),
+            historyCard.widthAnchor.constraint(lessThanOrEqualTo: landingDocument.widthAnchor, constant: -side * 2),
             minHistoryWidth
         ])
     }
@@ -1346,7 +1593,7 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         lastCleanupValueLabel.lineBreakMode = .byTruncatingTail
 
         let kpi1 = SpaceRoundedCardView.makeKPICard(
-            title: L("累计处理量（估算）", "Total Processed (est.)"),
+            title: L("累计处理量（估算）", "Processed (est.)"),
             symbol: "arrow.down.circle.fill",
             valueView: totalFreedValueLabel
         )
@@ -1361,11 +1608,12 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
             valueView: lastCleanupValueLabel
         )
 
+        for card in [kpi1, kpi2, kpi3] { makeKPITextResponsive(card) }
         let kpiRow = NSStackView(views: [kpi1, kpi2, kpi3])
         kpiRow.orientation = .horizontal
         kpiRow.distribution = .fillEqually
         kpiRow.alignment = .top
-        kpiRow.spacing = 10
+        kpiRow.spacing = LiquidGlassTokens.Spacing.related
 
         insightMessageLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
         insightMessageLabel.textColor = .secondaryLabelColor
@@ -1403,6 +1651,16 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
     }
 
 
+    /// Title labels and secondary values may wrap/truncate locally instead
+    /// of setting an accidental minimum width for all three equal columns.
+    private func makeKPITextResponsive(_ view: NSView) {
+        if let field = view as? NSTextField, !field.isEditable {
+            field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            if !field.stringValue.isEmpty { field.toolTip = field.stringValue }
+        }
+        for child in view.subviews { makeKPITextResponsive(child) }
+    }
+
     func refreshHistoryDashboard() {
         let records = JunkCleanupHistoryStore.shared.loadRecords()
         let totalBytes = records.reduce(Int64(0)) { $0 + $1.freedBytes }
@@ -1420,6 +1678,9 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
             lastCleanupValueLabel.stringValue = "—"
         }
 
+        totalCleanupsValueLabel.toolTip = totalCleanupsValueLabel.stringValue
+        totalFreedValueLabel.toolTip = totalFreedValueLabel.stringValue
+        lastCleanupValueLabel.toolTip = lastCleanupValueLabel.stringValue
         let insight = JunkCleanupHistoryStore.insight(for: records)
         insightBadge.configure(text: insight.badgeTitle, color: insight.accentColor, tooltip: nil)
         insightMessageLabel.stringValue = insight.message
@@ -1485,8 +1746,9 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         junkKPIRow.orientation = .horizontal
         junkKPIRow.distribution = .fillEqually
         junkKPIRow.alignment = .top
-        junkKPIRow.spacing = 10
+        junkKPIRow.spacing = LiquidGlassTokens.Spacing.related
         for card in [kpiCard1, kpiCard2, kpiCard3] {
+            makeKPITextResponsive(card)
             card.heightAnchor.constraint(equalToConstant: 110).isActive = true
             junkKPIRow.addArrangedSubview(card)
         }
@@ -1533,19 +1795,15 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         cleanSelectedBtn.target = self
         cleanSelectedBtn.action = #selector(cleanSelectedItems)
 
-        let spacer = NSView()
-        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        let barStack = NSStackView(views: [scanSpinner, dockPrefixLabel, heroSizeLabel, selectSafeBtn, clearChecksBtn, summaryLabel, spacer, maintenanceBtn, backToOverviewBtn, rescanBtn, cleanSelectedBtn])
-        barStack.orientation = .horizontal
-        barStack.alignment = .centerY
-        barStack.spacing = 8
-        barStack.translatesAutoresizingMaskIntoConstraints = false
-        actionBar.addSubview(barStack)
+        actionFlow.configure(leading: [scanSpinner, dockPrefixLabel, heroSizeLabel, selectSafeBtn, clearChecksBtn],
+                             trailing: [maintenanceBtn, backToOverviewBtn, rescanBtn, cleanSelectedBtn],
+                             summary: summaryLabel)
+        actionBar.addSubview(actionFlow)
         actionBar.addSubview(scanProgressBar)
         NSLayoutConstraint.activate([
-            barStack.leadingAnchor.constraint(equalTo: actionBar.leadingAnchor, constant: 14),
-            barStack.trailingAnchor.constraint(equalTo: actionBar.trailingAnchor, constant: -14),
-            barStack.centerYAnchor.constraint(equalTo: actionBar.centerYAnchor),
+            actionFlow.leadingAnchor.constraint(equalTo: actionBar.leadingAnchor, constant: 14),
+            actionFlow.trailingAnchor.constraint(equalTo: actionBar.trailingAnchor, constant: -14),
+            actionFlow.centerYAnchor.constraint(equalTo: actionBar.centerYAnchor),
 
             scanProgressBar.leadingAnchor.constraint(equalTo: actionBar.leadingAnchor, constant: 14),
             scanProgressBar.trailingAnchor.constraint(equalTo: actionBar.trailingAnchor, constant: -14),
@@ -1587,6 +1845,7 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         categoryTable.delegate = self
 
         leftScroll.documentView = categoryTable
+        leftScroll.onViewportWidthChange = { [weak self] in self?.adjustCategoryColumnWidths() }
         leftScroll.drawsBackground = false
         leftScroll.hasVerticalScroller = true
         leftScroll.autohidesScrollers = true
@@ -1603,6 +1862,8 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         // Right detail header (with adaptive tinted Liquid Glass category badge)
 
         rightTitleLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.body, weight: .semibold)
+        rightTitleLabel.lineBreakMode = .byTruncatingTail
+        rightTitleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         rightSubtitleLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
         rightSubtitleLabel.textColor = .secondaryLabelColor
         rightSubtitleLabel.lineBreakMode = .byTruncatingTail
@@ -1683,6 +1944,7 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         }
 
         rightScroll.documentView = itemsOutline
+        rightScroll.onViewportWidthChange = { [weak self] in self?.adjustOutlineColumnWidths() }
         rightScroll.drawsBackground = false
         rightScroll.hasVerticalScroller = true
         rightScroll.hasHorizontalScroller = false
@@ -1760,18 +2022,20 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
             v.translatesAutoresizingMaskIntoConstraints = false
             resultsContainer.addSubview(v)
         }
+        let barHeight = actionBar.heightAnchor.constraint(equalToConstant: 48)
+        actionBarHeight = barHeight
         NSLayoutConstraint.activate([
             junkKPIRow.topAnchor.constraint(equalTo: resultsContainer.topAnchor),
             junkKPIRow.leadingAnchor.constraint(equalTo: resultsContainer.leadingAnchor),
             junkKPIRow.trailingAnchor.constraint(equalTo: resultsContainer.trailingAnchor),
             junkKPIRow.heightAnchor.constraint(equalToConstant: 110),
 
-            actionBar.topAnchor.constraint(equalTo: junkKPIRow.bottomAnchor, constant: 10),
+            actionBar.topAnchor.constraint(equalTo: junkKPIRow.bottomAnchor, constant: LiquidGlassTokens.Spacing.related),
             actionBar.leadingAnchor.constraint(equalTo: resultsContainer.leadingAnchor),
             actionBar.trailingAnchor.constraint(equalTo: resultsContainer.trailingAnchor),
-            actionBar.heightAnchor.constraint(equalToConstant: 48),
+            barHeight,
 
-            splitView.topAnchor.constraint(equalTo: actionBar.bottomAnchor, constant: 10),
+            splitView.topAnchor.constraint(equalTo: actionBar.bottomAnchor, constant: LiquidGlassTokens.Spacing.related),
             splitView.leadingAnchor.constraint(equalTo: resultsContainer.leadingAnchor),
             splitView.trailingAnchor.constraint(equalTo: resultsContainer.trailingAnchor),
             splitView.bottomAnchor.constraint(equalTo: resultsContainer.bottomAnchor),
@@ -1869,16 +2133,55 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
 
     override func layout() {
         super.layout()
+        updateResponsiveLayout()
         applyInitialSplitRatioIfNeeded()
         adjustCategoryColumnWidths()
         adjustOutlineColumnWidths()
+    }
+
+    private func updateResponsiveLayout() {
+        if !landingCard.isHidden {
+            updateLandingGeometry()
+        } else if !resultsContainer.isHidden {
+            _ = actionFlow.updateLayout(for: max(1, bounds.width - 28))
+            let targetHeight = max(48, actionFlow.requiredHeight + 22)
+            if actionBarHeight?.constant != targetHeight {
+                actionBarHeight?.constant = targetHeight
+                needsLayout = true
+            }
+        }
+    }
+
+    private func updateLandingGeometry() {
+        guard !landingCard.isHidden, let stack = landingStack, !updatingLandingGeometry else { return }
+        let viewport = landingScroll.contentView.bounds.size
+        guard viewport.width > 0, viewport.height > 0 else { return }
+        updatingLandingGeometry = true
+        defer { updatingLandingGeometry = false }
+        let available = max(1, viewport.width - 2 * LiquidGlassTokens.Spacing.section)
+        _ = landingPillsGrid.updateLayout(for: available)
+        let labelWidth = min(580, available)
+        if landingSubtitle.preferredMaxLayoutWidth != labelWidth {
+            landingSubtitle.preferredMaxLayoutWidth = labelWidth
+        }
+        if landingDocument.frame.width != viewport.width {
+            landingDocument.setFrameSize(NSSize(width: viewport.width, height: max(1, landingDocument.frame.height)))
+        }
+        let documentHeight = max(viewport.height, ceil(stack.fittingSize.height) + 24)
+        let size = NSSize(width: viewport.width, height: documentHeight)
+        if landingDocument.frame.size != size {
+            landingDocument.setFrameSize(size)
+        }
+        landingDocument.layoutSubtreeIfNeeded()
     }
 
     private func applyInitialSplitRatioIfNeeded(force: Bool = false) {
         guard !resultsContainer.isHidden else { return }
         let w = splitView.bounds.width
         guard w > 360 else { return }
-        let targetLeft = min(max(240, round(w * 0.30)), max(240, w - 420))
+        let compact = w < 700
+        let minLeft: CGFloat = compact ? 220 : 240
+        let targetLeft = min(max(minLeft, round(w * 0.30)), max(minLeft, w - 420))
         let needsReset = force
             || !hasAppliedInitialSplitRatio
             || leftCard.isHidden
@@ -1893,14 +2196,14 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
     }
 
     private func adjustCategoryColumnWidths() {
-        MaintenanceTableColumnFit.apply(to: categoryTable, viewport: leftScroll.contentSize.width,
+        MaintenanceTableColumnFit.apply(to: categoryTable, viewport: leftScroll.contentView.bounds.width,
             primaryID: "catName", primaryMinimum: 70,
             fixed: [.init(id:"catCheck",preferred:28,minimum:28),
                     .init(id:"catSize",preferred:96,minimum:84)])
     }
 
     private func adjustOutlineColumnWidths() {
-        MaintenanceTableColumnFit.apply(to: itemsOutline, viewport: rightScroll.contentSize.width,
+        MaintenanceTableColumnFit.apply(to: itemsOutline, viewport: rightScroll.contentView.bounds.width,
             primaryID: "itemName", primaryMinimum: 80,
             fixed: [.init(id:"itemSafety",preferred:82,minimum:64),
                     .init(id:"itemCheck",preferred:28,minimum:28),
@@ -1925,14 +2228,25 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
     }
 
     func splitView(_ splitView: NSSplitView, constrainMaxCoordinate proposedMaximumPosition: CGFloat, ofSubviewAt dividerIndex: Int) -> CGFloat {
-        min(round(splitView.bounds.width * 0.45), max(260, splitView.bounds.width - 420))
+        let width = splitView.bounds.width
+        if width < 700 {
+            // At the declared main-window minimum reserve a readable detail
+            // pane rather than letting the old divider target pinch it.
+            return max(220, min(round(width * 0.45), width - 381))
+        }
+        return min(round(width * 0.45), max(260, width - 420))
     }
 
     private func refreshStateVisibility() {
         let wasShowingResults = !resultsContainer.isHidden
         let showResults = (report != nil) && !showingOverviewOverride
-        landingCard.isHidden = showResults
-        resultsContainer.isHidden = !showResults
+        if showResults != wasShowingResults {
+            NSLayoutConstraint.deactivate(showResults ? landingPins : resultPins)
+            landingCard.isHidden = showResults
+            resultsContainer.isHidden = !showResults
+            NSLayoutConstraint.activate(showResults ? resultPins : landingPins)
+            needsLayout = true
+        }
 
         if showResults && !wasShowingResults {
             hasAppliedInitialSplitRatio = false
@@ -1972,7 +2286,9 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         } else {
             rightTitleLabel.stringValue = "\(selectedCategory.title)  ·  \(L("已选", "Selected")) " + (checkedBytes == 0 && (hasUnmeasured || guestBytes > 0) ? L("\(checkedInCat.count) 项", "\(checkedInCat.count) items") : FileItem.formattedSize(checkedBytes)) + (guestBytes > 0 ? " · VM ≈" + FileItem.formattedSize(guestBytes) : "") + (hasUnmeasured ? L(" · 含未知", " · unknown included") : "")
         }
+        rightTitleLabel.toolTip = rightTitleLabel.stringValue
         rightSubtitleLabel.stringValue = selectedCategory.subtitle
+        rightSubtitleLabel.toolTip = rightSubtitleLabel.stringValue
         managePurgePathsBtn.isHidden = (selectedCategory != .projectArtifacts)
     }
 
@@ -2148,6 +2464,12 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
                 : (hasNonHostEstimate && checkedBytes == 0
                    ? L("清理所选 \(checkedNodes.count) 项", "Clean \(checkedNodes.count) selected")
                    : L("立即安全清理 (\(FileItem.formattedSize(checkedBytes))\(unmeasured > 0 ? "+" : ""))", "Clean Safely (\(FileItem.formattedSize(checkedBytes))\(unmeasured > 0 ? "+" : ""))")))
+        let existingTooltip = summaryLabel.toolTip
+        if !summaryLabel.stringValue.isEmpty {
+            summaryLabel.toolTip = ([summaryLabel.stringValue] + (existingTooltip.map { [$0] } ?? [])).joined(separator: "\n\n")
+        }
+        needsLayout = true
+
     }
 
     // MARK: - Actions
@@ -3433,7 +3755,7 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
             }
 
             cell.configureText(name: junkItem.name, detail: junkItem.detail, isPlaceholder: false)
-            cell.toolTip = junkItem.cliPreview.map { $0.explanation + "\n" + L("展开或双击查看预览明细", "Expand or double-click to inspect preview") } ?? (junkItem.isPreviewOnly && node.parent != nil ? junkItem.name : junkItem.url.path)
+            cell.toolTip = [cell.textField?.stringValue ?? junkItem.name,junkItem.url.path,junkItem.cliPreview?.explanation ?? ""].filter{!$0.isEmpty}.joined(separator:"\n")
             return cell
 
         case "itemSafety":
@@ -3481,7 +3803,7 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
                     : L("只读明细，不能直接删除", "Read-only detail; not a deletion target")
             } else {
                 cell.configure(text: FileItem.formattedSize(junkItem.bytes), color: .labelColor)
-                cell.toolTip = nil
+                cell.toolTip = FileItem.formattedSize(junkItem.bytes)
             }
             return cell
 

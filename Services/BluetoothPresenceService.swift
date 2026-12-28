@@ -27,6 +27,15 @@ private final class PresenceAdvertisementInbox: @unchecked Sendable {
         scheduled = true
         return true
     }
+    func hasPendingTrustedSample(manager: ObjectIdentifier, trustedUUIDs: Set<String>,
+                                 since: TimeInterval) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return samples.contains { sample in
+            sample.manager == manager && sample.timestamp >= since &&
+                trustedUUIDs.contains(sample.uuid.lowercased())
+        }
+    }
+
     func drain() -> [PresenceAdvertisement] {
         lock.lock(); defer { lock.unlock() }
         let result = samples
@@ -67,6 +76,9 @@ final class BluetoothPresenceService: NSObject {
     private var evaluationTimer: Timer?
     private var sleepResumeWorkItem: DispatchWorkItem?
     private var lastAnyAdvertisementTime: TimeInterval?
+    // Timestamp only, no identity or retained advertisement payload. This
+    // distinguishes a two-peer radio gap from a shared scanner outage.
+    private var lastOtherAdvertisementTime: TimeInterval?
     private var lastScanRestartTime: TimeInterval = 0
     private var lastIOBluetoothRefreshTime: TimeInterval = 0
     private var lastWakeTimestamp: TimeInterval?
@@ -400,6 +412,7 @@ final class BluetoothPresenceService: NSObject {
     }
 
     private func resetPresenceEvidence() {
+        lastOtherAdvertisementTime = nil
         estimator.reset(); autoLockGate.reset()
         overallState = .unknown; trustedTelemetry = []
         lockStatus = AppSettings.shared.presenceEnabled && AppSettings.shared.presenceLockOnAwayEnabled ? .unavailable : .disabled
@@ -435,6 +448,14 @@ final class BluetoothPresenceService: NSObject {
         evaluateNow()
     }
 
+    private func scanIsHealthy(at now: TimeInterval) -> Bool {
+        isScanning && bluetoothState == .poweredOn && centralManager?.state == .poweredOn &&
+            CBManager.authorization == .allowedAlways &&
+            !isPausedForSystemSleep && !screenSecurity.isSystemAsleep &&
+            now - lastScanRestartTime >= 2 &&
+            lastAnyAdvertisementTime.map { now >= $0 && now - $0 < 20 } == true
+    }
+
     private func evaluateNow() {
         let trusted = AppSettings.shared.presenceTrustedDevices
         let config = currentConfig()
@@ -442,10 +463,7 @@ final class BluetoothPresenceService: NSObject {
 
         let result = estimator.evaluate(trustedDevices: trusted, now: now, config: config)
         let previousState = overallState
-        let scanHealthy = isScanning && bluetoothState == .poweredOn && CBManager.authorization == .allowedAlways
-            && !isPausedForSystemSleep && !screenSecurity.isSystemAsleep
-            && now - lastScanRestartTime >= 2
-            && lastAnyAdvertisementTime.map { now - $0 < 20 } == true
+        let scanHealthy = scanIsHealthy(at: now)
         overallState = scanHealthy ? result.overall : .unknown
         trustedTelemetry = result.telemetry
 
@@ -454,7 +472,8 @@ final class BluetoothPresenceService: NSObject {
             lockStatus = autoLockGate.evaluate(state: overallState, telemetry: trustedTelemetry, now: now,
                                                hidIdle: idle, scanHealthy: scanHealthy, screenLocked: screenSecurity.isScreenLocked,
                                                enabled: config.lockOnAwayEnabled, protectionSeconds: config.effectiveProtectionSeconds,
-                                               matchMode: config.matchMode)
+                                               matchMode: config.matchMode,
+                                               otherAdvertisementTime: lastOtherAdvertisementTime)
             tracePresence(now: now, idle: idle, scanHealthy: scanHealthy, config: config,
                           force: previousState != overallState)
             let policyInput = PresencePolicyInput(
@@ -468,6 +487,7 @@ final class BluetoothPresenceService: NSObject {
                 now: now,
                 config: config,
                 autoLockAuthorized: lockStatus == .eligible,
+                autoLockEvidence: autoLockGate.timing?.evidence,
                 confirmedDepartureForWakeGuard: trustedTelemetry.contains { $0.evidence == .weakConfirmed }
             )
             let decision = PresencePolicyEngine.evaluate(policyInput)
@@ -484,19 +504,49 @@ final class BluetoothPresenceService: NSObject {
                 case .lockScreen(let pauseMedia):
                     // Recheck immediately before invoking the real system lock;
                     // the user may have interacted after the periodic decision.
+                    // Drain packets already delivered by CoreBluetooth and
+                    // recompute both radio and input evidence immediately;
+                    // a near/mid packet may have arrived during callbacks.
+                    drainAdvertisements()
+                    let latestConfig = currentConfig()
+                    let latestTrusted = AppSettings.shared.presenceTrustedDevices
+                    guard latestConfig == config, Set(latestTrusted.map(\.id)) == Set(trusted.map(\.id)) else {
+                        autoLockGate.reset(); lockStatus = .notArmed
+                        DebugLog.info("Presence", "Pre-lock recheck canceled after settings or trusted-device change")
+                        continue
+                    }
+                    let latestLocked = screenSecurity.isScreenLocked || ScreenSecurityService.querySessionScreenIsLocked()
                     let latestIdle = ScreenSecurityService.currentHIDIdleSeconds()
-                    lockStatus = autoLockGate.evaluate(state: overallState, telemetry: trustedTelemetry,
-                        now: ProcessInfo.processInfo.systemUptime, hidIdle: latestIdle, scanHealthy: scanHealthy,
-                        screenLocked: screenSecurity.isScreenLocked || ScreenSecurityService.querySessionScreenIsLocked(),
-                        enabled: AppSettings.shared.presenceEnabled && AppSettings.shared.presenceLockOnAwayEnabled,
-                        protectionSeconds: AppSettings.shared.presenceDepartureProtectionSeconds,
-                        matchMode: AppSettings.shared.presenceMatchMode)
+                    let latestNow = ProcessInfo.processInfo.systemUptime
+                    let latestHealthy = scanIsHealthy(at: latestNow)
+                    let latest = estimator.evaluate(trustedDevices: latestTrusted, now: latestNow, config: latestConfig)
+                    let latestState = latestHealthy ? latest.overall : .unknown
+                    lockStatus = autoLockGate.evaluate(state: latestState, telemetry: latest.telemetry,
+                        now: latestNow, hidIdle: latestIdle, scanHealthy: latestHealthy,
+                        screenLocked: latestLocked,
+                        enabled: AppSettings.shared.presenceEnabled && latestConfig.lockOnAwayEnabled,
+                        protectionSeconds: latestConfig.effectiveProtectionSeconds,
+                        matchMode: latestConfig.matchMode,
+                        otherAdvertisementTime: lastOtherAdvertisementTime)
                     guard lockStatus == .eligible else {
-                        tracePresence(now: now, idle: latestIdle, scanHealthy: scanHealthy, config: config, force: true)
+                        tracePresence(now: latestNow, idle: latestIdle, scanHealthy: latestHealthy, config: latestConfig, force: true,
+                                      stateOverride: latestState, telemetryOverride: latest.telemetry)
+                        continue
+                    }
+                    // If another trusted receipt is already waiting on the
+                    // callback queue, do not commit an accelerated lock from a
+                    // stale snapshot. The next evaluation handles that packet.
+                    if autoLockGate.timing?.evidence.isDualCorroboration == true,
+                       let central = centralManager,
+                       advertisementInbox.hasPendingTrustedSample(
+                        manager: ObjectIdentifier(central),
+                        trustedUUIDs: Set(latestTrusted.map { $0.peripheralUUID.lowercased() }),
+                        since: lastScanRestartTime) {
                         continue
                     }
                     autoLockGate.markAttempted()
-                    tracePresence(now: now, idle: latestIdle, scanHealthy: scanHealthy, config: config, force: true)
+                    tracePresence(now: latestNow, idle: latestIdle, scanHealthy: latestHealthy, config: latestConfig, force: true,
+                                      stateOverride: latestState, telemetryOverride: latest.telemetry)
                     if screenSecurity.lockScreenNow(reason: "confirmed-presence-departure") {
                         if pauseMedia { screenSecurity.pauseRunningMediaPlayersIfNeeded() }
                         lastEventSummary = L("可信设备已离开，自动锁屏", "Trusted device away — locked screen")
@@ -528,20 +578,25 @@ final class BluetoothPresenceService: NSObject {
 
     /// Bounded snapshots of trusted peers only; no names, UUIDs, MAC addresses,
     /// raw advertisement payloads, keystrokes or untrusted-device tracking.
-    private func tracePresence(now: TimeInterval, idle: TimeInterval, scanHealthy: Bool, config: PresenceConfig, force: Bool) {
+    private func tracePresence(now: TimeInterval, idle: TimeInterval, scanHealthy: Bool, config: PresenceConfig,
+                               force: Bool, stateOverride: PresenceState? = nil,
+                               telemetryOverride: [PresenceTrustedDeviceTelemetry]? = nil) {
         guard DebugLog.isEnabled else { return }
-        let signature = "\(overallState.rawValue)/\(lockStatus.rawValue)/" + trustedTelemetry.map { $0.evidence.rawValue }.joined(separator: ",")
+        let traceState = stateOverride ?? overallState
+        let traceTelemetry = telemetryOverride ?? trustedTelemetry
+        let signature = "\(traceState.rawValue)/\(lockStatus.rawValue)/" + traceTelemetry.map { $0.evidence.rawValue }.joined(separator: ",")
         guard force || signature != lastTraceSignature || now - lastTraceTime >= 2 else { return }
         lastTraceTime = now; lastTraceSignature = signature
         func number(_ value: Double?) -> String { value.map { String(format: "%.1f", $0) } ?? "-" }
-        let devices = trustedTelemetry.enumerated().map { index, t in
+        let devices = traceTelemetry.enumerated().map { index, t in
             "D\(index + 1){raw=\(t.rawRSSI.map(String.init) ?? "-"),median=\(number(t.medianRSSI)),ema=\(number(t.smoothedRSSI)),packets=\(t.validPacketCount),buckets=\(t.windowBucketCount),range=\(number(t.windowMinRSSI))..\(number(t.windowMaxRSSI)),trend=\(number(t.trendDBPerSecond))dB/s,age=\(number(t.ageSeconds)),p90=\(number(t.intervalP90)),soft=\(number(t.softLossSeconds)),hard=\(number(t.hardLossSeconds)),weakN=\(t.weakSamples),weakS=\(number(t.weakDwellSeconds)),evidence=\(t.evidence.rawValue),state=\(t.state.rawValue)}"
         }.joined(separator: " ")
         let timing = autoLockGate.timing
         let gateTiming = "lockEvidence=\(timing?.evidence.rawValue ?? "-") episodeAge=\(number(timing?.episodeAge))s confirmedAge=\(number(timing?.confirmedAge))s requiredDelay=\(number(timing?.requiredDelay))s requiredIdle=\(number(timing?.requiredIdle))s"
+        let ambientAge = lastOtherAdvertisementTime.map { max(0, now - $0) }
         let input = ScreenSecurityService.hidIdleDiagnostics()
-        let idleBreakdown = "keyIdle=\(number(input.keyboard))s pointerIdle=\(number(input.pointer))s wheelIdle=\(number(input.wheel))s hidSystemIdle=\(number(input.hidSystem))s"
-        DebugLog.info("Presence", "Trace mode=\(config.matchMode.rawValue) near=\(config.nearThresholdDBm) away=\(config.effectiveAwayThresholdDBm) protection=\(number(config.effectiveProtectionSeconds))s scanHealthy=\(scanHealthy) overall=\(overallState.rawValue) idle=\(number(idle >= 0 ? idle : nil))s lockGate=\(lockStatus.rawValue) \(gateTiming) \(idleBreakdown) \(devices)")
+        let idleBreakdown = "keyIdle=\(number(input.keyboard))s pointerIdle=\(number(input.pointer))s wheelIdle=\(number(input.wheel))s hidSystemIdle=\(number(input.hidSystem))s otherBLEAge=\(number(ambientAge))s"
+        DebugLog.info("Presence", "Trace mode=\(config.matchMode.rawValue) near=\(config.nearThresholdDBm) away=\(config.effectiveAwayThresholdDBm) protection=\(number(config.effectiveProtectionSeconds))s scanHealthy=\(scanHealthy) overall=\(traceState.rawValue) idle=\(number(idle >= 0 ? idle : nil))s lockGate=\(lockStatus.rawValue) \(gateTiming) \(idleBreakdown) \(devices)")
     }
 
     private func handleStateTransition(from previous: PresenceState, to next: PresenceState, now: TimeInterval) {
@@ -629,7 +684,10 @@ final class BluetoothPresenceService: NSObject {
         // IOBluetooth would incorrectly trust a second device with the same name.
         guard let idx = PresencePolicyEngine.matchTrustedDevice(
             peripheralUUID: peripheralUUID, bluetoothAddress: nil, in: trusted
-        ) else { return }
+        ) else {
+            lastOtherAdvertisementTime = max(lastOtherAdvertisementTime ?? now, now)
+            return
+        }
         estimator.ingest(deviceID: trusted[idx].id, rawRSSI: sample.rssi, timestamp: now, config: config)
     }
 

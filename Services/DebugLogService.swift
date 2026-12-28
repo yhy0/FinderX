@@ -131,6 +131,9 @@ struct MainThreadWatchdogSuppressionState {
     var suppressUntilUptime: TimeInterval = 0
     var modalRunLoopDepth: Int = 0
     var trackingRunLoopDepth: Int = 0
+    // Reject a probe that crossed a modal/tracking interval even when both
+    // its start and its eventual delivery were outside that interval.
+    private(set) var intervalRevision: UInt64 = 0
 
     func shouldSuppress(at uptime: TimeInterval) -> Bool {
         isSystemAsleep
@@ -139,16 +142,23 @@ struct MainThreadWatchdogSuppressionState {
             || trackingRunLoopDepth > 0
     }
 
+    func shouldReportProbe(startRevision:UInt64, at uptime:TimeInterval) -> Bool {
+        intervalRevision == startRevision && !shouldSuppress(at: uptime)
+    }
+
     mutating func markSleepOrSessionResigned() {
+        intervalRevision &+= 1
         isSystemAsleep = true
     }
 
     mutating func markWakeOrSessionActive(at uptime: TimeInterval, graceSeconds: TimeInterval = 6.0) {
+        intervalRevision &+= 1
         isSystemAsleep = false
         suppressUntilUptime = max(suppressUntilUptime, uptime + graceSeconds)
     }
 
     mutating func enterModalMode() {
+        intervalRevision &+= 1
         modalRunLoopDepth += 1
     }
 
@@ -157,6 +167,7 @@ struct MainThreadWatchdogSuppressionState {
     }
 
     mutating func enterTrackingMode() {
+        intervalRevision &+= 1
         trackingRunLoopDepth += 1
     }
 
@@ -165,6 +176,7 @@ struct MainThreadWatchdogSuppressionState {
     }
 
     mutating func reset() {
+        intervalRevision &+= 1
         isSystemAsleep = false
         suppressUntilUptime = 0
         modalRunLoopDepth = 0
@@ -719,6 +731,7 @@ private final class DebugSelfTelemetry: @unchecked Sendable {
         let probeStartUptime = ProcessInfo.processInfo.systemUptime
         lock.lock()
         let suppressedBefore = suppression.shouldSuppress(at: probeStartUptime)
+        let probeRevision = suppression.intervalRevision
         lock.unlock()
         if suppressedBefore { return }
 
@@ -737,8 +750,7 @@ private final class DebugSelfTelemetry: @unchecked Sendable {
             let now = ProcessInfo.processInfo.systemUptime
             var shouldLog = false
             lock.lock()
-            let suppressedAfter = suppression.shouldSuppress(at: now)
-            if !suppressedAfter, now - lastStallLogUptime >= 5.0 {
+            if suppression.shouldReportProbe(startRevision:probeRevision,at:now), now - lastStallLogUptime >= 5.0 {
                 lastStallLogUptime = now
                 shouldLog = true
             }

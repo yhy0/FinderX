@@ -158,7 +158,8 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
     private var batteryGuardPopover: NSPopover?
     private var batteryGuardController: BatteryGuardPopoverController?
 
-    // 8 Metric Cards (2 rows x 4 columns — sculpted Liquid Glass Bento tiles)
+    // 8 Metric Cards — shared native cards keep their identity when the
+    // viewport adapts, so sampling/hover/control state survives a resize.
     private let healthCard = SpaceRoundedCardView(cornerRadius: LiquidGlassTokens.Radius.card, showsBorder: true, isInteractive: true)
     private let healthChipLabel = NSTextField(labelWithString: "")
     private let healthScoreLabel = RollingNumberLabel(initialText: "—")
@@ -207,6 +208,28 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
     private let fanBar = VolumeCapacityBar()
     private let fanFooterLabel = NSTextField(labelWithString: "")
 
+    // The metric area scrolls only when its natural grid height does not
+    // fit above a usable process table. A separate viewport prevents the
+    // narrow layout's vertical growth from making the table unreachable.
+    private let metricScroll = GlassScrollView()
+    private let metricDocument = FlippedDocumentView()
+    private var metricViewportHeight: NSLayoutConstraint?
+    private struct MetricCardPlacement {
+        let leading: NSLayoutConstraint
+        let top: NSLayoutConstraint
+        let width: NSLayoutConstraint
+        let height: NSLayoutConstraint
+    }
+    private var metricPlacements: [MetricCardPlacement] = []
+    private var metricColumns = 4
+    private var metricLayoutWidth: CGFloat = 0
+    private var metricLayoutHeight: CGFloat = 0
+    private let metricsMinimumCardWidth: CGFloat = 272
+    private let metricsMinimumTableHeight: CGFloat = 176
+    private var metricCards: [NSView] {
+        [healthCard, cpuCard, gpuCard, memCard, batteryCard, diskCard, netCard, fanCard]
+    }
+
     // Process & Listening Ports Table Card
     private let processCard = SpaceRoundedCardView(cornerRadius: LiquidGlassTokens.Radius.card, showsBorder: true)
     private let modeTabBar = SpaceCategoryPillBar(titles: TableMode.allCases.map(\.title))
@@ -214,9 +237,9 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
     private let activityBtn = SpacePillButton(title: L("活动监视器", "Activity Monitor"), symbol: "waveform.path.ecg", tone: .subtle)
     private let portsRefreshBtn = SpacePillButton(title: L("刷新端口", "Refresh"), symbol: "arrow.clockwise", tone: .subtle)
     private let procSeparator = SoftSeparatorView(axis: .horizontal)
-    private let procScroll = GlassScrollView()
+    private let procScroll = ColumnFittingScrollView()
     private let procTable = ContextMenuTableView()
-    private let portsScroll = GlassScrollView()
+    private let portsScroll = ColumnFittingScrollView()
     private let portsTable = ContextMenuTableView()
     private let procPathFooterBar = SpacePathFooterBar()
     private lazy var developerLoadView = DeveloperLoadSummaryView(frame: .zero)
@@ -349,7 +372,7 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
             footerLabel: healthFooterLabel
         )
         healthStatusLabel.font = .systemFont(ofSize: 12, weight: .medium)
-        healthStatusLabel.textColor = .secondaryLabelColor
+        healthStatusLabel.textColor = LiquidGlassTokens.readableSecondaryText
 
         configureMetricCard(
             card: cpuCard,
@@ -443,54 +466,137 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
         fanCard.addGestureRecognizer(NSClickGestureRecognizer(target: self, action: #selector(fanCardClicked)))
         fanCard.toolTip = L("点击开启智能温控或切换散热模式", "Click to configure smart temperature-based fan cooling")
 
-        let row1 = NSStackView(views: [healthCard, cpuCard, gpuCard, memCard])
-        row1.orientation = .horizontal
-        row1.distribution = .fillEqually
-        row1.spacing = 12
-
-        let row2 = NSStackView(views: [batteryCard, diskCard, netCard, fanCard])
-        row2.orientation = .horizontal
-        row2.distribution = .fillEqually
-        row2.spacing = 12
-
-        for card in [healthCard, cpuCard, gpuCard, memCard, batteryCard, diskCard, netCard, fanCard] {
+        // Exactly one native card view per metric; lay out the document
+        // explicitly (no row's intrinsic width can force four columns).
+        for (index, card) in metricCards.enumerated() {
             card.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            card.translatesAutoresizingMaskIntoConstraints = false
+            metricDocument.addSubview(card)
+            // Constraints terminate inside the scroll document. Merely
+            // assigning frames to views with internal Auto Layout can let
+            // AppKit resize them to fittingSize on its next pass.
+            let placement = MetricCardPlacement(
+                leading: card.leadingAnchor.constraint(equalTo: metricDocument.leadingAnchor),
+                top: card.topAnchor.constraint(equalTo: metricDocument.topAnchor),
+                width: card.widthAnchor.constraint(equalToConstant: metricsMinimumCardWidth),
+                height: card.heightAnchor.constraint(equalToConstant: index < 4 ? 134 : 130)
+            )
+            metricPlacements.append(placement)
+            NSLayoutConstraint.activate([placement.leading,placement.top,placement.width,placement.height])
         }
-        NSLayoutConstraint.activate([
-            cpuCard.widthAnchor.constraint(equalTo: healthCard.widthAnchor),
-            gpuCard.widthAnchor.constraint(equalTo: healthCard.widthAnchor),
-            memCard.widthAnchor.constraint(equalTo: healthCard.widthAnchor),
-            diskCard.widthAnchor.constraint(equalTo: batteryCard.widthAnchor),
-            netCard.widthAnchor.constraint(equalTo: batteryCard.widthAnchor),
-            fanCard.widthAnchor.constraint(equalTo: batteryCard.widthAnchor)
-        ])
-
-        let gridStack = NSStackView(views: [row1, row2])
-        gridStack.orientation = .vertical
-        gridStack.alignment = .leading
-        gridStack.spacing = 12
-        row1.widthAnchor.constraint(equalTo: gridStack.widthAnchor).isActive = true
-        row2.widthAnchor.constraint(equalTo: gridStack.widthAnchor).isActive = true
-        row1.heightAnchor.constraint(equalToConstant: 134).isActive = true
-        row2.heightAnchor.constraint(equalToConstant: 130).isActive = true
+        metricScroll.documentView = metricDocument
+        metricScroll.hasHorizontalScroller = false
+        metricScroll.hasVerticalScroller = false
+        metricScroll.setAccessibilityLabel(L("系统指标", "System metrics"))
 
         setupProcessCard()
-
-        gridStack.translatesAutoresizingMaskIntoConstraints = false
+        metricScroll.translatesAutoresizingMaskIntoConstraints = false
         processCard.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(gridStack)
+        addSubview(metricScroll)
         addSubview(processCard)
 
+        // Express the natural metrics height and minimum table height to
+        // Auto Layout. Computing a viewport from our pre-layout bounds can
+        // leave the first real tab presentation at zero height; the split
+        // host may assign its final height only after this view lays out.
+        let height = metricScroll.heightAnchor.constraint(equalToConstant: 276)
+        // This is a preferred scroll viewport, not a window minimum.
+        // Default-high can grow the split-view/window instead of scrolling.
+        height.priority = .defaultLow
+        metricViewportHeight = height
+        let tableMinimum = processCard.heightAnchor.constraint(greaterThanOrEqualToConstant: metricsMinimumTableHeight)
+        tableMinimum.priority = .init(999)
         NSLayoutConstraint.activate([
-            gridStack.topAnchor.constraint(equalTo: topAnchor),
-            gridStack.leadingAnchor.constraint(equalTo: leadingAnchor),
-            gridStack.trailingAnchor.constraint(equalTo: trailingAnchor),
-
-            processCard.topAnchor.constraint(equalTo: gridStack.bottomAnchor, constant: 12),
+            metricScroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 0),
+            tableMinimum,
+            metricScroll.topAnchor.constraint(equalTo: topAnchor),
+            metricScroll.leadingAnchor.constraint(equalTo: leadingAnchor),
+            metricScroll.trailingAnchor.constraint(equalTo: trailingAnchor),
+            height,
+            processCard.topAnchor.constraint(equalTo: metricScroll.bottomAnchor, constant: LiquidGlassTokens.Spacing.related),
             processCard.leadingAnchor.constraint(equalTo: leadingAnchor),
             processCard.trailingAnchor.constraint(equalTo: trailingAnchor),
             processCard.bottomAnchor.constraint(equalTo: bottomAnchor)
         ])
+    }
+
+    override func layout() {
+        super.layout()
+        layoutMetricGrid()
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        let changed = frame.size != newSize
+        super.setFrameSize(newSize)
+        // Split view constraints can resize this page without changing the
+        // telemetry or any child constraints. Reconcile width policy at the
+        // actual frame assignment, not only when another child happens to
+        // trigger layout.
+        if changed, metricViewportHeight != nil {
+            layoutMetricGrid()
+            needsLayout = true
+        }
+    }
+
+    private func layoutMetricGrid() {
+        let width = bounds.width
+        guard width > 0 else { return }
+        let gap = LiquidGlassTokens.Spacing.related
+        // Size for localized metric labels, not a transient telemetry value:
+        // e.g. long wattage, memory/swap or device model. No oscillation when
+        // a live number changes, and never a partially readable 146pt card.
+        let cols: Int
+        if width >= metricsMinimumCardWidth * 4 + gap * 3 { cols = 4 }
+        else if width >= metricsMinimumCardWidth * 2 + gap { cols = 2 }
+        else { cols = 1 }
+        let rowCount = (metricCards.count + cols - 1) / cols
+        func rowHeight(_ row: Int, columns: Int) -> CGFloat {
+            row * columns < 4 ? 134 : 130
+        }
+        func topOfRow(_ row: Int, columns: Int) -> CGFloat {
+            (0..<row).reduce(CGFloat.zero) { $0 + rowHeight($1, columns: columns) + gap }
+        }
+        let naturalHeight = topOfRow(rowCount, columns: cols) - gap
+        guard let heightConstraint = metricViewportHeight else { return }
+        if abs(heightConstraint.constant - naturalHeight) > 0.25 { heightConstraint.constant = naturalHeight }
+
+        let previousOrigin = max(0, metricScroll.contentView.bounds.minY)
+        let changedColumns = cols != metricColumns
+        let changedGeometry = changedColumns || abs(width-metricLayoutWidth) > 0.25 ||
+            abs(naturalHeight-metricLayoutHeight) > 0.25
+        var anchor = 0
+        if changedColumns && previousOrigin > 0 {
+            let previousRows = (metricCards.count + metricColumns - 1) / metricColumns
+            for row in 0..<previousRows where topOfRow(row, columns: metricColumns) <= previousOrigin {
+                anchor = row * metricColumns
+            }
+        }
+
+        if changedGeometry {
+            metricColumns = cols
+            metricLayoutWidth = width
+            metricLayoutHeight = naturalHeight
+            metricDocument.frame = CGRect(x: 0, y: 0, width: width, height: naturalHeight)
+            let tileWidth = max(0, (width - CGFloat(cols-1)*gap) / CGFloat(cols))
+            for (index, placement) in metricPlacements.enumerated() {
+                let row = index / cols
+                let col = index % cols
+                placement.leading.constant = CGFloat(col)*(tileWidth+gap)
+                placement.top.constant = topOfRow(row,columns:cols)
+                placement.width.constant = tileWidth
+                placement.height.constant = rowHeight(row,columns:cols)
+            }
+            metricDocument.layoutSubtreeIfNeeded()
+        }
+        let viewport = metricScroll.contentView.bounds.height
+        let scrollable = naturalHeight > viewport + 0.5
+        if metricScroll.hasVerticalScroller != scrollable { metricScroll.hasVerticalScroller = scrollable }
+        let wantedY = changedColumns ? topOfRow(anchor/cols,columns:cols) : previousOrigin
+        let clamped = scrollable ? max(0, min(wantedY,naturalHeight-viewport)) : 0
+        if abs(metricScroll.contentView.bounds.minY - clamped) > 0.5 {
+            metricScroll.contentView.scroll(to: NSPoint(x:0,y:clamped))
+            metricScroll.reflectScrolledClipView(metricScroll.contentView)
+        }
     }
 
     private func configureMetricCard(
@@ -514,11 +620,12 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
 
         let titleLbl = NSTextField(labelWithString: title)
         titleLbl.font = .systemFont(ofSize: 12, weight: .semibold)
-        titleLbl.textColor = .secondaryLabelColor
-        titleLbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        titleLbl.textColor = LiquidGlassTokens.readableSecondaryText
+        titleLbl.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
+        titleLbl.lineBreakMode = .byTruncatingTail
 
         rightLabel.font = .monospacedDigitSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .medium)
-        rightLabel.textColor = .secondaryLabelColor
+        rightLabel.textColor = LiquidGlassTokens.readableSecondaryText
         rightLabel.alignment = .right
         rightLabel.lineBreakMode = .byTruncatingTail
         rightLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -529,7 +636,8 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
         let topRow = NSStackView(views: [iconBadge, titleLbl, spacer, rightLabel])
         topRow.orientation = .horizontal
         topRow.alignment = .centerY
-        topRow.spacing = 7
+        topRow.spacing = LiquidGlassTokens.Spacing.control
+        topRow.setCustomSpacing(LiquidGlassTokens.Spacing.tight, after: iconBadge)
         topRow.setContentHuggingPriority(.required, for: .vertical)
         topRow.setContentCompressionResistancePriority(.required, for: .vertical)
 
@@ -540,7 +648,7 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
         bigLabel.setContentHuggingPriority(.required, for: .vertical)
 
         footerLabel.font = .monospacedDigitSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .regular)
-        footerLabel.textColor = .secondaryLabelColor
+        footerLabel.textColor = LiquidGlassTokens.readableSecondaryText
         footerLabel.lineBreakMode = .byTruncatingTail
         footerLabel.setContentHuggingPriority(.required, for: .vertical)
         footerLabel.setContentCompressionResistancePriority(.required, for: .vertical)
@@ -562,21 +670,21 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
         vStack.orientation = .vertical
         vStack.alignment = .leading
         vStack.spacing = 0
-        vStack.setCustomSpacing(8, after: topRow)
+        vStack.setCustomSpacing(LiquidGlassTokens.Spacing.control, after: topRow)
         vStack.translatesAutoresizingMaskIntoConstraints = false
         card.addSubview(vStack)
 
         NSLayoutConstraint.activate([
-            vStack.topAnchor.constraint(equalTo: card.topAnchor, constant: 12),
-            vStack.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -12),
+            vStack.topAnchor.constraint(equalTo: card.topAnchor, constant: LiquidGlassTokens.Spacing.related),
+            vStack.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -LiquidGlassTokens.Spacing.related),
             vStack.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 14),
             vStack.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -14),
             topRow.widthAnchor.constraint(equalTo: vStack.widthAnchor),
             bigLabel.widthAnchor.constraint(equalTo: vStack.widthAnchor),
             middleView.widthAnchor.constraint(equalTo: vStack.widthAnchor),
             footerLabel.widthAnchor.constraint(equalTo: vStack.widthAnchor),
-            upperFlex.heightAnchor.constraint(greaterThanOrEqualToConstant: 4),
-            lowerFlex.heightAnchor.constraint(greaterThanOrEqualToConstant: 4),
+            upperFlex.heightAnchor.constraint(greaterThanOrEqualToConstant: LiquidGlassTokens.Spacing.tight),
+            lowerFlex.heightAnchor.constraint(greaterThanOrEqualToConstant: LiquidGlassTokens.Spacing.tight),
             lowerFlex.heightAnchor.constraint(equalTo: upperFlex.heightAnchor)
         ])
     }
@@ -618,18 +726,21 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
         memCol.title = L("内存", "Memory")
         memCol.minWidth = 86
         memCol.width = 104
+        memCol.headerCell.alignment = .right
         memCol.resizingMask = .userResizingMask
 
         let cpuCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("pCPU"))
         cpuCol.title = "% CPU"
         cpuCol.minWidth = 86
         cpuCol.width = 104
+        cpuCol.headerCell.alignment = .right
         cpuCol.resizingMask = .userResizingMask
 
         let pidCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("pPID"))
         pidCol.title = "PID"
         pidCol.minWidth = 64
         pidCol.width = 76
+        pidCol.headerCell.alignment = .right
         pidCol.resizingMask = .userResizingMask
 
         let rowH = max(26, AppSettings.shared.listRowHeight + 2)
@@ -638,7 +749,7 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
         procTable.addTableColumn(cpuCol)
         procTable.addTableColumn(pidCol)
         procTable.allowsColumnResizing = true
-        procTable.columnAutoresizingStyle = .firstColumnOnlyAutoresizingStyle
+        procTable.columnAutoresizingStyle = .noColumnAutoresizing
         procTable.style = .plain
         procTable.rowHeight = rowH
         procTable.backgroundColor = .clear
@@ -655,6 +766,7 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
         ptPortCol.title = L("端口", "Port")
         ptPortCol.minWidth = 76
         ptPortCol.width = 96
+        ptPortCol.headerCell.alignment = .right
         ptPortCol.resizingMask = .userResizingMask
 
         let ptProcCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("ptProc"))
@@ -679,6 +791,7 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
         ptPIDCol.title = "PID"
         ptPIDCol.minWidth = 64
         ptPIDCol.width = 76
+        ptPIDCol.headerCell.alignment = .right
         ptPIDCol.resizingMask = .userResizingMask
 
         portsTable.addTableColumn(ptPortCol)
@@ -687,7 +800,7 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
         portsTable.addTableColumn(ptUserCol)
         portsTable.addTableColumn(ptPIDCol)
         portsTable.allowsColumnResizing = true
-        portsTable.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
+        portsTable.columnAutoresizingStyle = .noColumnAutoresizing
         portsTable.style = .plain
         portsTable.rowHeight = rowH
         portsTable.backgroundColor = .clear
@@ -703,6 +816,7 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
         updatePortSortHeaderTitles()
 
         procScroll.documentView = procTable
+        procScroll.onViewportWidthChange = { [weak self] in self?.fitProcessColumns() }
         procScroll.drawsBackground = false
         procScroll.hasVerticalScroller = true
         procScroll.autohidesScrollers = true
@@ -710,6 +824,7 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
         procScroll.translatesAutoresizingMaskIntoConstraints = false
 
         portsScroll.documentView = portsTable
+        portsScroll.onViewportWidthChange = { [weak self] in self?.fitPortColumns() }
         portsScroll.drawsBackground = false
         portsScroll.hasVerticalScroller = true
         portsScroll.autohidesScrollers = true
@@ -758,9 +873,37 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
         switchTableMode(.processes, animated: false)
     }
 
+    private func fitProcessColumns() {
+        MaintenanceTableColumnFit.apply(to: procTable, viewport: procScroll.contentView.bounds.width,
+            primaryID: "pName", primaryMinimum: 100, fixed: [
+                .init(id:"pMem",preferred:104,minimum:82),
+                .init(id:"pCPU",preferred:104,minimum:78),
+                .init(id:"pPID",preferred:76,minimum:60)])
+    }
+
+    private func fitPortColumns() {
+        MaintenanceTableColumnFit.apply(to: portsTable, viewport: portsScroll.contentView.bounds.width,
+            primaryID: "ptProc", primaryMinimum: 108, fixed: [
+                .init(id:"ptAddr",preferred:160,minimum:96),
+                .init(id:"ptUser",preferred:90,minimum:58),
+                .init(id:"ptPort",preferred:96,minimum:66),
+                .init(id:"ptPID",preferred:76,minimum:60)])
+    }
+
     // MARK: - Render Live Telemetry
 
     #if DEBUG
+    /// The entire document (not just its visible clip) is measured by the
+    /// isolated spacing audit. Offscreen scrolling is not an overflow bug.
+    var metricGridForLayoutFixture: NSView { metricDocument }
+    var metricScrollForLayoutFixture: NSScrollView { metricScroll }
+    var metricCardsForLayoutFixture: [NSView] { metricCards }
+    var metricColumnsForLayoutFixture: Int { metricColumns }
+    var processCardForLayoutFixture: NSView { processCard }
+    func setTableModeForLayoutFixture(_ mode: Int) {
+        if let mode = TableMode(rawValue: mode) { switchTableMode(mode, animated: false) }
+    }
+
     /// Native-view benchmark input only. No subscription, OS sampling or port discovery.
     func renderMotionFixture(_ snapshot: SystemTelemetrySnapshot) {
         render(snapshot)
@@ -914,7 +1057,7 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
                     diskTotalLabel.textColor = .systemGreen
                 }
             case .notSupported, .unknown:
-                diskTotalLabel.textColor = .secondaryLabelColor
+                diskTotalLabel.textColor = LiquidGlassTokens.readableSecondaryText
             }
             var tipLines: [String] = [
                 "\(dh.modelName) · \(dh.smartStatus.title)",
@@ -926,7 +1069,7 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
             diskCard.toolTip = tipLines.joined(separator: "\n")
         } else {
             diskTotalLabel.stringValue = FileItem.formattedSize(s.diskTotalBytes)
-            diskTotalLabel.textColor = .secondaryLabelColor
+            diskTotalLabel.textColor = LiquidGlassTokens.readableSecondaryText
             diskCard.toolTip = L("点击查看硬盘 S.M.A.R.T. 健康详情", "Click to view Disk S.M.A.R.T. health details")
         }
         diskFreeLabel.setText(FileItem.formattedSize(s.diskAvailableBytes), animated: true)
@@ -1078,6 +1221,21 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
         case .serious: fanCard.setAmbientTint(.systemOrange, intensity: 0.65)
         case .fair, .nominal: fanCard.setAmbientTint(nil)
         @unknown default: fanCard.setAmbientTint(nil)
+        }
+
+        // Long localized secondary values should still be available when
+        // the document is extremely narrow, without enlarging the window.
+        for label in [healthChipLabel, healthStatusLabel, healthFooterLabel, cpuTempLabel, cpuFooterLabel,
+                      gpuTempLabel, gpuFooterLabel, memPressureLabel, memFooterLabel, batteryHealthLabel,
+                      batteryFooterLabel, diskTotalLabel, diskIOLabel, netTypeLabel, netUpLabel,
+                      fanPctLabel, fanFooterLabel] {
+            let text = label.stringValue.isEmpty ? nil : label.stringValue
+            if label.toolTip != text { label.toolTip = text }
+        }
+        for label in [healthScoreLabel,cpuValueLabel,gpuValueLabel,memValueLabel,batteryValueLabel,
+                      diskFreeLabel,netDownLabel,fanValueLabel] {
+            let text = label.stringValue.isEmpty ? nil : label.stringValue
+            if label.toolTip != text { label.toolTip = text }
         }
 
         // Processes
@@ -1726,6 +1884,7 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
                 tf.alignment = .left
                 tf.textColor = entry.port < 1024 ? .systemOrange : .controlAccentColor
                 tf.stringValue = ":\(entry.port)"
+                tf.toolTip = tf.stringValue
                 return tf
 
             case "ptProc":
@@ -1755,7 +1914,7 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
                 }()
                 cell.imageView?.image = cachedProcessIcon(for: entry.revealURL.path)
                 cell.textField?.stringValue = entry.processName
-                cell.toolTip = entry.executablePath.isEmpty ? nil : entry.executablePath
+                cell.toolTip = [entry.processName,entry.executablePath].filter{!$0.isEmpty}.joined(separator:"\n")
                 return cell
 
             case "ptAddr":
@@ -1765,6 +1924,7 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
                 tf.lineBreakMode = .byTruncatingTail
                 tf.textColor = .secondaryLabelColor
                 tf.stringValue = "\(entry.protocolName)  \(entry.endpointDisplay)"
+                tf.toolTip = tf.stringValue
                 return tf
 
             case "ptUser":
@@ -1774,6 +1934,7 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
                 tf.lineBreakMode = .byTruncatingTail
                 tf.textColor = .secondaryLabelColor
                 tf.stringValue = entry.userName
+                tf.toolTip = tf.stringValue
                 return tf
 
             case "ptPID":
@@ -1783,6 +1944,7 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
                 tf.alignment = .right
                 tf.textColor = .secondaryLabelColor
                 tf.stringValue = "\(entry.pid)"
+                tf.toolTip = tf.stringValue
                 return tf
 
             default:
@@ -1821,7 +1983,7 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
             }()
             cell.imageView?.image = cachedProcessIcon(for: p.revealURL.path)
             cell.textField?.stringValue = p.name
-            cell.toolTip = nil
+            cell.toolTip = [p.name,p.executablePath].filter{!$0.isEmpty}.joined(separator:"\n")
             return cell
 
         case "pMem":
@@ -1831,6 +1993,7 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
             tf.alignment = .right
             tf.textColor = .labelColor
             tf.stringValue = SystemTelemetrySnapshot.formatMemoryBytes(p.memoryBytes)
+            tf.toolTip = tf.stringValue
             return tf
 
         case "pCPU":
@@ -1839,7 +2002,8 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
             tf.font = .monospacedDigitSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .semibold)
             tf.alignment = .right
             tf.stringValue = String(format: "%.1f%%", p.cpuPercent)
-            tf.textColor = p.cpuPercent >= 80 ? .systemRed : (p.cpuPercent >= 35 ? .systemOrange : .secondaryLabelColor)
+            tf.textColor = p.cpuPercent >= 80 ? LiquidGlassTokens.semanticText(.destructive) : (p.cpuPercent >= 35 ? LiquidGlassTokens.semanticText(.warning) : LiquidGlassTokens.readableSecondaryText)
+            tf.toolTip = tf.stringValue
             return tf
 
         case "pPID":
@@ -1849,6 +2013,7 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
             tf.alignment = .right
             tf.textColor = .secondaryLabelColor
             tf.stringValue = "\(p.pid)"
+            tf.toolTip = tf.stringValue
             return tf
 
         default:

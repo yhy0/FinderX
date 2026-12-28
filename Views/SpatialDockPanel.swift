@@ -35,6 +35,7 @@ private final class SpatialDockTile: NSButton {
     private let nativeBadgeLayer = CALayer()
     private var nativeBadge: String?
     private var nativeBadgeSide: CGFloat = 0
+    private var nativeBadgeIncreasedContrast = false
     #if DEBUG
     private(set) var nativeBadgeRasterCount=0
     #endif
@@ -87,7 +88,7 @@ private final class SpatialDockTile: NSButton {
         refreshAccessibleLabel()
     }
 
-    private func layoutNativeBadge() {
+    private func layoutNativeBadge(contrastOverride: Bool? = nil) {
         let side = picture.bounds.width
         CATransaction.begin(); CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
@@ -97,15 +98,28 @@ private final class SpatialDockTile: NSButton {
             nativeBadgeSide = 0
             return
         }
-        guard abs(nativeBadgeSide-side) > 0.01,
-              let art = SpatialDockBadgeArtwork.render(nativeBadge, side: side) else { return }
+        let increasedContrast = contrastOverride ?? NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+        guard abs(nativeBadgeSide-side) > 0.01 || nativeBadgeIncreasedContrast != increasedContrast,
+              let art = SpatialDockBadgeArtwork.render(nativeBadge, side: side, increasedContrast: increasedContrast) else { return }
         nativeBadgeSide = side
+        nativeBadgeIncreasedContrast = increasedContrast
         nativeBadgeLayer.frame = art.frame
         nativeBadgeLayer.contents = art.image
+        // An explicit path avoids recalculating a content-derived shadow
+        // during icon zoom. The notification follows the icon and its bounce.
+        let badgeHeight = art.frame.height
+        nativeBadgeLayer.shadowPath = CGPath(roundedRect: CGRect(origin: .zero, size: art.frame.size),
+            cornerWidth: badgeHeight/2, cornerHeight: badgeHeight/2, transform: nil)
+        nativeBadgeLayer.shadowRadius = badgeHeight*0.08
+        nativeBadgeLayer.shadowOffset = CGSize(width: 0, height: badgeHeight*0.045)
         nativeBadgeLayer.isHidden = false
         #if DEBUG
         nativeBadgeRasterCount += 1
         #endif
+    }
+
+    func refreshNativeBadgeContrast(override: Bool? = nil) {
+        layoutNativeBadge(contrastOverride: override)
     }
 
     #if DEBUG
@@ -147,7 +161,9 @@ private final class SpatialDockTile: NSButton {
         layer?.addSublayer(picture)
         picture.masksToBounds = false
         nativeBadgeLayer.isHidden = true
-        nativeBadgeLayer.contentsScale = 4
+        nativeBadgeLayer.contentsScale = SpatialDockBadgeArtwork.rasterScale
+        nativeBadgeLayer.shadowColor = CGColor(gray: 0, alpha: 1)
+        nativeBadgeLayer.shadowOpacity = 0.20
         nativeBadgeLayer.contentsGravity = .resize
         nativeBadgeLayer.magnificationFilter = .linear
         nativeBadgeLayer.minificationFilter = .trilinear
@@ -187,7 +203,7 @@ private final class SpatialDockTile: NSButton {
         case .local: status = L("当前桌面运行中", "Running on this desktop")
         case .minimized: status = L("窗口已最小化", "Window minimized")
         case .elsewhere: status = L("其他桌面运行中", "Running on another desktop")
-        case .global: status = L("运行中（全局）", "Running (global)")
+        case .global: status = L("运行中", "Running")
         case .background: status = SpatialDockHoverStatus.background.subtitle
         }
         var parts = [lastTitle]
@@ -213,6 +229,7 @@ private final class SpatialDockTile: NSButton {
     }
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance(); refreshIndicator()
+        layoutNativeBadge()
     }
 
     func place(baseCenter: CGPoint, center: CGPoint, baseSide: CGFloat, scale: CGFloat, immediate: Bool) {
@@ -396,7 +413,32 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
     private var edgeScrollSawVisible = false
     private var edgeScrollGeneration: UInt64 = 0
     private var lastEdgeScrollTime: CFTimeInterval?
-    private var edgeScrollDriving: Bool { edgeScrollDisplayLink != nil || edgeScrollTimer != nil }
+    #if DEBUG
+    // Opt-in fixture driver. It exercises the actual view responder, one-shot
+    // dwell, and elapsed-time scroll implementation with no WindowServer
+    // tracking events or display-link timing dependency.
+    private var manualEdgeClock = false
+    private var manualEdgeDriving = false
+    func useManualEdgeClockForTesting() { manualEdgeClock = true }
+    func finishEdgeDwellForTesting() { if manualEdgeClock { edgeScrollWork?.perform() } }
+    func tickEdgeClockForTesting(timestamp: CFTimeInterval, interval: CFTimeInterval) {
+        guard manualEdgeClock, manualEdgeDriving else { return }
+        stepEdgeScroll(timestamp:timestamp,interval:interval)
+    }
+    #endif
+    private var isManualEdgeClock: Bool {
+        #if DEBUG
+        manualEdgeClock
+        #else
+        false
+        #endif
+    }
+    private var edgeScrollDriving: Bool {
+        #if DEBUG
+        if manualEdgeDriving { return true }
+        #endif
+        return edgeScrollDisplayLink != nil || edgeScrollTimer != nil
+    }
     var edgeScrollInFlight: Bool { edgeScrollWork != nil || edgeScrollDriving }
     private var scrollLimit: CGFloat { SpatialDockRailLayout.scrollLimit(slots, width: bounds.width) }
     private var separators: [CALayer] = []
@@ -467,6 +509,11 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
         registerForDraggedTypes([.fileURL, Self.pinPasteboard,Self.activityPasteboard])
         setAccessibilityRole(.group)
         setAccessibilityLabel(L("空间感知 Dock","Spatial Dock"))
+        NSWorkspace.shared.notificationCenter.addObserver(self,selector:#selector(nativeBadgeAccessibilityChanged),
+            name:NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,object:nil)
+    }
+    @objc private func nativeBadgeAccessibilityChanged() {
+        for tile in tiles.values { tile.refreshNativeBadgeContrast() }
     }
     required init?(coder: NSCoder) { nil }
     override var acceptsFirstResponder: Bool { false }
@@ -723,6 +770,17 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
         return (ObjectIdentifier(tile), tile.nativeBadgeForTesting, tile.nativeBadgeFrameForTesting,
                 tile.nativeBadgeIsArtworkChildForTesting, tile.nativeBadgeRasterCount, tile.accessibilityLabel())
     }
+    func setNativeBadgeContrastForTesting(_ enabled: Bool) {
+        for tile in tiles.values { tile.refreshNativeBadgeContrast(override:enabled) }
+    }
+    func nativeBadgeFixtureModelFrameForTesting(_ id: SpatialDockRailID) -> CGRect? {
+        tiles[id]?.layer?.frame
+    }
+    func setNativeBadgeFixturePointerForTesting(_ x: CGFloat?) {
+        magnifying = x != nil
+        pointerX = x
+        settle(immediate: true)
+    }
     #endif
 
     /// Artwork-only state change: preserve the actual button, its transform,
@@ -896,7 +954,10 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
     /// NSView bounds also move, so AppKit accessibility conversions remain
     /// consistent with the actual viewport and no control identity changes.
     private var presentedEdgeTranslation: CGFloat {
-        iconHost.layer?.presentation()?.bounds.minX ?? iconHost.bounds.minX
+        // An offscreen fixture cannot rely on a WindowServer presentation
+        // layer; its submitted model geometry is exactly the frame sampled.
+        if isManualEdgeClock { return iconHost.bounds.minX }
+        return iconHost.layer?.presentation()?.bounds.minX ?? iconHost.bounds.minX
     }
 
     private func viewportRect(_ rect: CGRect) -> CGRect {
@@ -914,6 +975,9 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
             link.invalidate()
         }
         edgeScrollDisplayLink=nil
+        #if DEBUG
+        manualEdgeDriving=false
+        #endif
         edgeScrollTimer?.invalidate(); edgeScrollTimer=nil
         if let window=edgeScrollWindow {
             let center=NotificationCenter.default
@@ -952,9 +1016,13 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
         }
     }
 
+    private func edgeClockWindowAvailable(_ window: NSWindow) -> Bool {
+        isManualEdgeClock || (window.isVisible && window.screen != nil)
+    }
+
     @discardableResult
     private func updateEdgeHover(at point: CGPoint) -> Bool {
-        guard let window,window.isVisible,window.screen != nil,!window.ignoresMouseEvents,!isHiddenOrHasHiddenAncestor,
+        guard let window,edgeClockWindowAvailable(window),!window.ignoresMouseEvents,!isHiddenOrHasHiddenAncestor,
               down == nil, draggedPin == nil, draggedActivity == nil, mediaPill?.isScrubbing != true,
               SpatialDockRailLayout.edgeScrollVelocity(pointer:point,width:bounds.width,offset:railScrollOffset,limit:scrollLimit) != 0 else {
             stopEdgeScroll(); return false
@@ -967,9 +1035,11 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
         mediaPill?.hover(at:nil)
         edgeScrollWindow=window
         edgeScrollSawVisible=window.occlusionState.contains(.visible)
-        for name in [NSWindow.didChangeOcclusionStateNotification, NSWindow.didChangeScreenNotification,
-                     NSWindow.didMiniaturizeNotification, NSWindow.willCloseNotification] {
-            NotificationCenter.default.addObserver(self, selector:#selector(edgeScrollWindowChanged(_:)),name:name,object:window)
+        if !isManualEdgeClock {
+            for name in [NSWindow.didChangeOcclusionStateNotification, NSWindow.didChangeScreenNotification,
+                         NSWindow.didMiniaturizeNotification, NSWindow.willCloseNotification] {
+                NotificationCenter.default.addObserver(self, selector:#selector(edgeScrollWindowChanged(_:)),name:name,object:window)
+            }
         }
         edgeScrollGeneration &+= 1
         let generation=edgeScrollGeneration
@@ -979,12 +1049,12 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
             self.beginEdgeScroll()
         }
         edgeScrollWork=work
-        DispatchQueue.main.asyncAfter(deadline:.now()+0.16,execute:work)
+        if !isManualEdgeClock { DispatchQueue.main.asyncAfter(deadline:.now()+0.16,execute:work) }
         return true
     }
 
     private func canDriveEdgeScroll() -> Bool {
-        guard let window,window===edgeScrollWindow,window.isVisible,window.screen != nil,
+        guard let window,window===edgeScrollWindow,edgeClockWindowAvailable(window),
               !window.ignoresMouseEvents,!isHiddenOrHasHiddenAncestor,
               down==nil,draggedPin==nil,draggedActivity==nil,
               mediaPill?.isScrubbing != true,let point=edgeScrollPoint else { return false }
@@ -993,8 +1063,10 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
         // actual event to start; once WindowServer confirms visibility, stop
         // at a subsequent loss of that state. An occlusion notification also
         // cancels independently, as do mouseExited and explicit panel hides.
-        if window.occlusionState.contains(.visible) { edgeScrollSawVisible=true }
-        else if edgeScrollSawVisible { return false }
+        if !isManualEdgeClock {
+            if window.occlusionState.contains(.visible) { edgeScrollSawVisible=true }
+            else if edgeScrollSawVisible { return false }
+        }
         return SpatialDockRailLayout.edgeScrollVelocity(pointer:point,width:bounds.width,
                 offset:railScrollOffset,limit:scrollLimit) != 0
     }
@@ -1002,6 +1074,12 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
     private func beginEdgeScroll() {
         guard canDriveEdgeScroll() else { stopEdgeScroll(); return }
         lastEdgeScrollTime=nil
+        #if DEBUG
+        if manualEdgeClock {
+            manualEdgeDriving=true
+            return
+        }
+        #endif
         let target=SpatialDockEdgeFrameTarget(owner:self)
         if #available(macOS 14.0, *),let screen=window?.screen {
             // A view/window display link pauses when orderOut hides the
@@ -1337,7 +1415,9 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
         return true
     }
     override func mouseDown(with event:NSEvent) {
-        guard acceptPointerEvent() else { return }
+        guard acceptPointerEvent() else {
+            DebugLog.info("SpatialDock","railClickRejected stage=press reason=inputGate");return
+        }
         down=nil
         stopEdgeScroll()
         DockHoverWindowListService.shared.endSpatialHover(owner:self,immediately:true)
@@ -1345,6 +1425,8 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
         hideHoverName()
         let point=convert(event.locationInWindow,from:nil)
         if let id=item(at:point) {
+            let pid = shown.first(where:{$0.id==id})?.appPID ?? 0
+            DebugLog.info("SpatialDock","railClickPress pid=\(pid)")
             down=(id,point)
             if id == .music {
                 activityHoverWork?.cancel(); activityHoverWork = nil
@@ -1370,7 +1452,9 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
         move(event)
     }
     override func mouseUp(with event:NSEvent) {
-        guard acceptPointerEvent() else { return }
+        guard acceptPointerEvent() else {
+            DebugLog.info("SpatialDock","railClickRejected stage=release reason=inputGate");return
+        }
         let point=convert(event.locationInWindow,from:nil)
         let selected=down
         // Resolve the release against what was actually visible at mouse-up,
@@ -1381,7 +1465,13 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
             if !bounds.contains(point) { retract() }
             return
         }
-        guard let selected,hypot(point.x-selected.1.x,point.y-selected.1.y)<=7,released==selected.0 else { return }
+        guard let selected else {
+            if released != nil { DebugLog.info("SpatialDock","railClickRejected stage=release reason=missingPress") }
+            return
+        }
+        guard hypot(point.x-selected.1.x,point.y-selected.1.y)<=7,released==selected.0 else {
+            DebugLog.info("SpatialDock","railClickRejected stage=release reason=dragOrHitChanged");return
+        }
         if let kind=selected.0.activityKind {
             _ = performActivityOpen(kind)
         } else {invoke(selected.0,menu:false)}
@@ -1567,10 +1657,11 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
             tile.animateScopeArrival(from: oldFrames[id], movement: movement, gap: gap)
         }
     }
-    func prepareForScopeChange(animated: Bool = false) {
+    func prepareForScopeChange(animated: Bool = false,preserveViewport:Bool=false) {
         DockHoverWindowListService.shared.endSpatialHover(owner:self,immediately:true)
         down=nil; retreatWork?.cancel(); retreatWork=nil
-        stopEdgeScroll(); railScrollOffset=0
+        stopEdgeScroll()
+        if !preserveViewport {railScrollOffset=0}
         retract(immediate: !animated)
         if !animated { flushRetiredTiles() }
         resetDrop()
@@ -1580,6 +1671,8 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
         retiredTiles.removeAll()
     }
     func releaseResources() {
+        NSWorkspace.shared.notificationCenter.removeObserver(self,
+            name:NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,object:nil)
         DockHoverWindowListService.shared.endSpatialHover(owner:self,immediately:true)
         cancelCollapse()
         hideHoverName();hoverName?.close();hoverName=nil
@@ -1976,12 +2069,13 @@ final class SpatialDockPanel {
         if panel.isVisible { updateFrame(animateNativeShift: true) }
     }
 
-    func setScopeInteractionEnabled(_ enabled: Bool,readyMetric:(startedAt:TimeInterval,generation:UInt64)?=nil) {
+    func setScopeInteractionEnabled(_ enabled: Bool,readyMetric:(startedAt:TimeInterval,generation:UInt64)?=nil,
+                                    preserveViewport:Bool=false) {
         scopeInteractionRequested = enabled
         scopeReadyMetric = enabled && panel.isVisible && !isFullscreenReveal && !edgeHidden && DebugLog.isEnabled ? readyMetric:nil
         if !enabled {
             membershipMotionWork?.cancel(); membershipMotionWork = nil; membershipMotionActive = false
-            bar.prepareForScopeChange(animated: panel.isVisible && !FinderMotion.shouldReduceMotion)
+            bar.prepareForScopeChange(animated: panel.isVisible && !FinderMotion.shouldReduceMotion,preserveViewport:preserveViewport)
         }
         syncInputPolicy()
     }

@@ -162,8 +162,8 @@ struct SpatialDockRailItem: Equatable, Sendable {
     var runningElsewhere = false
     /// Positive native Dock running evidence for an installed app without a regular app process.
     var nativeBackgroundRunning = false
-    /// A fullscreen reveal is an app launcher across all Spaces. An app
-    /// descriptor proves it is running, not where any of its windows live.
+    /// A unified rail (ordinary or fullscreen) is an app launcher across all
+    /// Spaces. An app descriptor proves it is running, not window ownership.
     var isUnifiedApplication = false
     var unifiedPIDs: [pid_t] = []
     var unifiedIdentity: SpatialDockProcessIdentity? = nil
@@ -283,7 +283,7 @@ enum SpatialDockRailPolicy {
     /// inventing off-Space window ownership or querying each application's AX
     /// state. Treat this as a native app launcher, not a scoped window rail.
     /// Distinct copies of an installed bundle at different URLs stay distinct.
-    static func composeFullscreenReveal(pins: [SpatialDockPin], applications: [SpatialDockAppDescriptor],
+    static func composeUnifiedApplications(pins: [SpatialDockPin], applications: [SpatialDockAppDescriptor],
                                         identities: [pid_t: SpatialDockProcessIdentity] = [:],
                                         includeTrash: Bool = true, hideNativeFinder: Bool = false) -> [SpatialDockRailItem] {
         let pins = hideNativeFinder ? pins.filter { !$0.isNativeFinder } : pins
@@ -340,11 +340,13 @@ enum SpatialDockRailPolicy {
         return result
     }
 
-    enum UnifiedSelection: Equatable { case nativeOpen, contextMenu, ignore }
-    static func unifiedSelection(_ entry: SpatialDockRailItem, fullscreenReveal: Bool, forceMenu: Bool) -> UnifiedSelection? {
+    enum UnifiedSelection: Equatable { case nativeOpen, openHere, contextMenu, ignore }
+    static func unifiedSelection(_ entry: SpatialDockRailItem, fullscreenReveal: Bool,
+                                 forceMenu: Bool, ordinaryUnified: Bool = false) -> UnifiedSelection? {
         guard entry.isUnifiedApplication else { return nil }
-        guard fullscreenReveal else { return .ignore } // stale menu click after a Space change
-        return forceMenu ? .contextMenu : .nativeOpen
+        if fullscreenReveal { return forceMenu ? .contextMenu : .nativeOpen }
+        guard ordinaryUnified else { return .ignore } // stale tile/menu from a different mode
+        return forceMenu ? .contextMenu : .openHere
     }
 }
 

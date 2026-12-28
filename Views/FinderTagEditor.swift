@@ -9,21 +9,8 @@ final class FinderTagEditor: NSObject, NSTokenFieldDelegate {
         }
 
         let editor = FinderTagEditor()
-        let alert = NSAlert()
-        alert.messageText = L("编辑标签", "Edit Tags")
-        alert.informativeText = urls.count == 1 ? first.lastPathComponent
-            : L("编辑 \(urls.count) 个项目的共同标签。", "Edit the shared tags for \(urls.count) items.")
-        alert.addButton(withTitle: L("保存", "Save"))
-        alert.addButton(withTitle: L("取消", "Cancel"))
-
-        let field = NSTokenField(frame: NSRect(x: 0, y: 0, width: 370, height: 27))
-        field.tokenizingCharacterSet = CharacterSet(charactersIn: ",，")
-        field.placeholderString = L("输入或选择标签", "Type or choose a tag")
-        field.setAccessibilityLabel(L("标签", "Tags"))
-        field.delegate = editor
-        field.objectValue = firstTags.filter(common.contains)
-        alert.accessoryView = field
-        alert.window.initialFirstResponder = field
+        let (alert, field) = editor.makeAlert(itemName: urls.count == 1 ? first.lastPathComponent : nil,
+                                              count: urls.count, tags: firstTags.filter(common.contains))
 
         alert.beginSheetModal(for: window) { [editor] result in
             withExtendedLifetime(editor) {
@@ -43,6 +30,26 @@ final class FinderTagEditor: NSObject, NSTokenFieldDelegate {
                 }
             }
         }
+    }
+
+    func makeAlert(itemName: String?, count: Int, tags: [String]) -> (NSAlert, NSTokenField) {
+        let alert = NSAlert()
+        alert.messageText = L("编辑标签", "Edit Tags")
+        alert.informativeText = itemName
+            ?? L("编辑 \(count) 个项目的共同标签。", "Edit the shared tags for \(count) items.")
+        alert.addButton(withTitle: L("保存", "Save"))
+        alert.addButton(withTitle: L("取消", "Cancel"))
+
+        let field = NSTokenField(frame: NSRect(x: 0, y: 0, width: 370, height: 27))
+        field.tokenizingCharacterSet = CharacterSet(charactersIn: ",，")
+        field.placeholderString = L("输入或选择标签", "Type or choose a tag")
+        field.setAccessibilityLabel(L("标签", "Tags"))
+        field.delegate = self
+        field.objectValue = tags
+        alert.accessoryView = field
+        alert.window.initialFirstResponder = field
+
+        return (alert, field)
     }
 
     func tokenField(

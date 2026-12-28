@@ -1,6 +1,55 @@
 import AppKit
 import Foundation
 
+/// Keep the keyboard usable at narrow widths. The keyboard needs at least
+/// 520 pt for its keycaps, so on smaller viewports the mouse moves beneath
+/// it into the same scroll document instead of crushing the drawing.
+@MainActor
+private final class StudioHeatmapHardwareLayout: NSView {
+    private let keyboard: NSView
+    private let mouse: NSView
+    private let gap = LiquidGlassTokens.Spacing.related
+    private let mouseWidth: CGFloat = 204
+    private let hardwareHeight: CGFloat = 292
+    private var stacked = true
+
+    init(keyboard: NSView, mouse: NSView) {
+        self.keyboard = keyboard
+        self.mouse = mouse
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        for child in [keyboard, mouse] {
+            child.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(child)
+        }
+    }
+
+    required init?(coder: NSCoder) { nil }
+    override var isFlipped: Bool { true }
+    override var intrinsicContentSize: NSSize {
+        NSSize(width: NSView.noIntrinsicMetric, height: stacked ? hardwareHeight * 2 + gap : hardwareHeight)
+    }
+
+    override func layout() {
+        super.layout()
+        guard bounds.width > 0 else { return }
+        let needsStack = bounds.width < 520 + mouseWidth + gap
+        if needsStack != stacked {
+            stacked = needsStack
+            invalidateIntrinsicContentSize()
+        }
+        if stacked {
+            keyboard.frame = NSRect(x: 0, y: 0, width: bounds.width, height: hardwareHeight)
+            mouse.frame = NSRect(x: max(0, (bounds.width - mouseWidth) / 2), y: hardwareHeight + gap,
+                                 width: min(mouseWidth, bounds.width), height: hardwareHeight)
+        } else {
+            let keyboardWidth = bounds.width - mouseWidth - gap
+            keyboard.frame = NSRect(x: 0, y: 0, width: keyboardWidth, height: hardwareHeight)
+            mouse.frame = NSRect(x: keyboardWidth + gap, y: 0, width: mouseWidth, height: hardwareHeight)
+        }
+    }
+}
+
 // MARK: - Pixel-Art Keyboard & Mouse Heatmap Studio
 
 @MainActor
@@ -20,6 +69,11 @@ final class PixelInputHeatmapView: NSView {
             }
         }
     }
+
+    private var responsiveToolbar: StudioAdaptiveRow?
+    private var responsiveMetrics: StudioAdaptiveGrid?
+    private var responsiveFooter: StudioAdaptiveRow?
+    private var responsiveRankingHeader: StudioAdaptiveRow?
 
     private var timeRange: TimeRange = .today
     private var snapshot: InputStatsSnapshot = GlobalInputStatsService.shared.currentSnapshot()
@@ -189,10 +243,11 @@ final class PixelInputHeatmapView: NSView {
         secureInputBanner.widthAnchor.constraint(equalTo: rootStack.widthAnchor).isActive = true
 
         // 2. 4 Summary Metric Cards
-        let metricsRow = NSStackView(views: [keystrokesCard, clicksCard, scrollCard, distanceCard])
-        metricsRow.orientation = .horizontal
-        metricsRow.distribution = .fillEqually
-        metricsRow.spacing = 10
+        let metricsRow = StudioAdaptiveGrid(
+            cards: [keystrokesCard, clicksCard, scrollCard, distanceCard],
+            maximumColumns: 4, minimumCardWidth: 150, gap: 10
+        )
+        responsiveMetrics = metricsRow
         rootStack.addArrangedSubview(metricsRow)
         metricsRow.widthAnchor.constraint(equalTo: rootStack.widthAnchor).isActive = true
 
@@ -223,23 +278,19 @@ final class PixelInputHeatmapView: NSView {
         resetTodayButton.target = self
         resetTodayButton.action = #selector(resetTodayClicked)
 
-        let spacer = NSView()
-        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-
-        let row = NSStackView(views: [rangeTabBar, permissionBadge, spacer, permissionButton, resetTodayButton])
-        row.orientation = .horizontal
-        row.alignment = .centerY
-        row.spacing = 8
+        SettingsUI.configureWrappingLabel(permissionBadge)
+        let row = StudioAdaptiveRow(items: [
+            .init(view: rangeTabBar),
+            .init(view: permissionBadge),
+            .init(view: permissionButton, alignTrailing: true),
+            .init(view: resetTodayButton)
+        ])
+        responsiveToolbar = row
         return row
     }
 
     private func buildPixelDeskCard() -> NSView {
         let card = SpaceRoundedCardView(cornerRadius: LiquidGlassTokens.Radius.card, showsBorder: true)
-
-        let titleRow = NSStackView()
-        titleRow.orientation = .horizontal
-        titleRow.alignment = .centerY
-        titleRow.spacing = 8
 
         let titleLbl = NSTextField(labelWithString: L("像素键鼠热力图", "Pixel Keyboard & Mouse Heatmap"))
         titleLbl.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.body, weight: .semibold)
@@ -249,41 +300,29 @@ final class PixelInputHeatmapView: NSView {
         hintLbl.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
         hintLbl.textColor = .secondaryLabelColor
 
-        let titleSpacer = NSView()
-        titleSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        titleRow.addArrangedSubview(titleLbl)
-        titleRow.addArrangedSubview(titleSpacer)
-        titleRow.addArrangedSubview(hintLbl)
+        SettingsUI.configureWrappingLabel(hintLbl)
+        let titleRow = StudioAdaptiveRow(items: [
+            .init(view: titleLbl),
+            .init(view: hintLbl, alignTrailing: true)
+        ])
 
-        keyboardView.translatesAutoresizingMaskIntoConstraints = false
-        keyboardView.heightAnchor.constraint(equalToConstant: 292).isActive = true
-        keyboardView.setContentHuggingPriority(.defaultLow, for: .horizontal)
         keyboardView.onHoverKey = { [weak self] spec, count, total in
             self?.updateHoverDetail(spec: spec, count: count, total: total)
         }
-
-        mouseView.translatesAutoresizingMaskIntoConstraints = false
-        mouseView.widthAnchor.constraint(equalToConstant: 204).isActive = true
-        mouseView.heightAnchor.constraint(equalToConstant: 292).isActive = true
-
-        let hardwareRow = NSStackView(views: [keyboardView, mouseView])
-        hardwareRow.orientation = .horizontal
-        hardwareRow.alignment = .centerY
-        hardwareRow.spacing = 12
+        let hardwareRow = StudioHeatmapHardwareLayout(keyboard: keyboardView, mouse: mouseView)
 
         hoverDetailLabel.font = .monospacedDigitSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .medium)
         hoverDetailLabel.textColor = .secondaryLabelColor
         hoverDetailLabel.lineBreakMode = .byTruncatingTail
         hoverDetailLabel.stringValue = L("悬停任意像素按键查看次数详情 · 实时敲击会点亮对应键帽", "Hover any pixel key for details · Live typing lights up keys")
 
+        SettingsUI.configureWrappingLabel(hoverDetailLabel)
         let legend = buildHeatLegend()
-        let footerSpacer = NSView()
-        footerSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-
-        let footerRow = NSStackView(views: [hoverDetailLabel, footerSpacer, legend])
-        footerRow.orientation = .horizontal
-        footerRow.alignment = .centerY
-        footerRow.spacing = 10
+        let footerRow = StudioAdaptiveRow(items: [
+            .init(view: hoverDetailLabel),
+            .init(view: legend, alignTrailing: true)
+        ])
+        responsiveFooter = footerRow
 
         let stack = NSStackView(views: [titleRow, hardwareRow, footerRow])
         stack.orientation = .vertical
@@ -343,12 +382,12 @@ final class PixelInputHeatmapView: NSView {
         peakHintLabel.textColor = .secondaryLabelColor
         peakHintLabel.alignment = .right
 
-        let headerSpacer = NSView()
-        headerSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        let headerRow = NSStackView(views: [topHeader, headerSpacer, peakHintLabel])
-        headerRow.orientation = .horizontal
-        headerRow.alignment = .centerY
-        headerRow.spacing = 8
+        SettingsUI.configureWrappingLabel(peakHintLabel)
+        let headerRow = StudioAdaptiveRow(items: [
+            .init(view: topHeader),
+            .init(view: peakHintLabel, alignTrailing: true)
+        ])
+        responsiveRankingHeader = headerRow
 
         topKeysStack.orientation = .vertical
         topKeysStack.alignment = .leading
@@ -530,6 +569,9 @@ final class PixelInputHeatmapView: NSView {
                 ? L("累计记录 \(totalDays) 天 · 活跃 \(activeDays) 天", "\(totalDays) recorded · \(activeDays) active days")
                 : ""
         }
+        responsiveToolbar?.refreshLayout()
+        responsiveMetrics?.refreshLayout()
+        responsiveRankingHeader?.refreshLayout()
     }
 
     private func handleLivePulse(_ pulse: InputPulseEvent) {
@@ -546,6 +588,7 @@ final class PixelInputHeatmapView: NSView {
     private func updateHoverDetail(spec: PixelKeySpec?, count: Int, total: Int) {
         guard let spec else {
             hoverDetailLabel.stringValue = L("悬停任意像素按键查看次数详情 · 实时敲击会点亮对应键帽", "Hover any pixel key for details · Live typing lights up keys")
+            responsiveFooter?.refreshLayout()
             return
         }
         let pct = total > 0 ? (Double(count) / Double(total) * 100.0) : 0.0
@@ -554,6 +597,7 @@ final class PixelInputHeatmapView: NSView {
             "按键 \(spec.fullName) · \(Self.formatCount(count)) 次 · 占比 \(pctStr)",
             "Key \(spec.fullName) · \(Self.formatCount(count)) presses · \(pctStr)"
         )
+        responsiveFooter?.refreshLayout()
     }
 
     private func rebuildTopKeysList(sortedKeys: [(key: UInt16, value: Int)], totalKeystrokes: Int) {
@@ -740,11 +784,11 @@ private final class SecureInputWarningBanner: NSView {
 
         titleLabel.font = .systemFont(ofSize: 12, weight: .semibold)
         titleLabel.textColor = .labelColor
-        titleLabel.lineBreakMode = .byTruncatingTail
+        SettingsUI.configureWrappingLabel(titleLabel)
 
         detailLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
         detailLabel.textColor = .secondaryLabelColor
-        detailLabel.maximumNumberOfLines = 3
+        SettingsUI.configureWrappingLabel(detailLabel)
 
         let textStack = NSStackView(views: [titleLabel, detailLabel])
         textStack.orientation = .vertical

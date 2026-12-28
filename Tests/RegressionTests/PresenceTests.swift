@@ -336,6 +336,188 @@ final class PresenceTests: XCTestCase {
         XCTAssertEqual(estimator.evaluate(trustedDevices: [phone, watch], now: 100, config: config).overall, .near)
     }
 
+    func testObservedWaterBreakDualSilenceAndOneWeakPacketRemainsLossProtection() {
+        // Replays logged estimator snapshots, not inferred raw BLE packets. Both
+        // peers were nearby, their broadcasts went quiet within roughly 3.3s,
+        // and one peer later returned exactly one independent -90 dBm sample.
+        // Protect the existing distinction between radio loss and measured
+        // departure: this historical miss is not a failed system lock call.
+        let first = makeDevice(name: "Fixture A"), second = makeDevice(name: "Fixture B")
+        func snapshot(_ device: PresenceTrustedDevice, raw: Int, state: PresenceState,
+                      evidence: PresenceSignalEvidence, age: Double,
+                      weakSamples: Int = 0) -> PresenceTrustedDeviceTelemetry {
+            .init(device: device, rawRSSI: raw, smoothedRSSI: Double(raw), state: state,
+                  lastSeen: nil, isTimedOut: evidence == .signalGap || evidence == .lossConfirmed,
+                  evidence: evidence, ageSeconds: age, weakSamples: weakSamples)
+        }
+        var gate = PresenceAutoLockGate()
+        func step(_ now: Double, idle: Double, state: PresenceState,
+                  _ devices: [PresenceTrustedDeviceTelemetry]) -> PresenceLockStatus {
+            gate.evaluate(state: state, telemetry: devices, now: now, hidIdle: idle,
+                          scanHealthy: true, screenLocked: false, enabled: true,
+                          protectionSeconds: 5, matchMode: .allTrustedNear)
+        }
+        let nearA = snapshot(first, raw: -52, state: .near, evidence: .near, age: 1)
+        let nearB = snapshot(second, raw: -60, state: .near, evidence: .near, age: 1)
+        XCTAssertEqual(step(0, idle: 0, state: .near, [nearA, nearB]), .present)
+        let gapA = snapshot(first, raw: -52, state: .unknown, evidence: .signalGap, age: 33.6)
+        let gapB = snapshot(second, raw: -60, state: .unknown, evidence: .signalGap, age: 30.3)
+        XCTAssertEqual(step(36.6, idle: 36.6, state: .unknown, [gapA, gapB]), .uncertain)
+        let weakA = snapshot(first, raw: -90, state: .unknown, evidence: .weakPending, age: 0, weakSamples: 1)
+        let lateGapB = snapshot(second, raw: -60, state: .unknown, evidence: .signalGap, age: 57.3)
+        XCTAssertEqual(step(63.6, idle: 63.6, state: .unknown, [weakA, lateGapB]), .uncertain)
+        let pendingA = snapshot(first, raw: -90, state: .unknown, evidence: .weakPending, age: 3, weakSamples: 1)
+        let lostB = snapshot(second, raw: -60, state: .away, evidence: .lossConfirmed, age: 60.3)
+        XCTAssertEqual(step(66.6, idle: 66.6, state: .away, [pendingA, lostB]), .extendedProtection)
+        XCTAssertEqual(gate.timing?.evidence, .loss)
+        XCTAssertEqual(gate.timing?.requiredDelay, 30)
+        XCTAssertEqual(gate.timing?.requiredIdle, 90)
+        let deadbandA = snapshot(first, raw: -73, state: .unknown, evidence: .deadband, age: 2.3)
+        let stillLostB = snapshot(second, raw: -60, state: .away, evidence: .lossConfirmed, age: 79.4)
+        XCTAssertEqual(step(85.7, idle: 85.7, state: .away, [deadbandA, stillLostB]), .extendedProtection)
+        XCTAssertEqual(gate.timing?.confirmedAge ?? -1, 19.1, accuracy: 0.01)
+        let returningB = snapshot(second, raw: -55, state: .unknown, evidence: .deadband, age: 0)
+        XCTAssertEqual(step(87.6, idle: 87.6, state: .unknown, [deadbandA, returningB]), .uncertain)
+        XCTAssertNil(gate.timing)
+        XCTAssertEqual(step(91.6, idle: 0.6, state: .near, [nearA, nearB]), .present)
+    }
+
+    private enum CorroboratedFixtureCase: CaseIterable, Hashable {
+        case waterBreak, bothSilent, freshWeakAfterJointGap, onePeerAtDesk, sharedScannerStall,
+             missingAmbientReceipts, midReturnInBurst, peerReappearance, inputDuringGap,
+             unknownIdle, staleWeakReceipt, singlePeer, anyDeviceMode,
+             missingEvaluation, noPriorJointNear, nonSimultaneousGaps
+    }
+
+    private func replayCorroboratedFixture(_ scenario: CorroboratedFixtureCase,
+                                            protection: Double = 5) -> (eligible: [Int], firstEvidence: PresenceAutoLockGate.EvidenceKind?) {
+        // Relative to the last real input in the reported water break:
+        // last near packets around +3.0/+6.3s; the earlier soft loss at
+        // +27.3s, the second around +36s; -90 dBm at +63.6s; the silent
+        // peer's 60s hard loss at +66.3s; reappearance around +87.6s.
+        // The source log contains snapshots, not individual advertisements.
+        // Recreate the measured cadence and assume continuous independent
+        // scan traffic only for cases expressly testing that healthy condition.
+        let estimator = ProximityEstimator(), first = makeDevice(name: "Fixture A"), second = makeDevice(name: "Fixture B")
+        let config = PresenceConfig(matchMode: scenario == .anyDeviceMode ? .anyTrustedNear : .allTrustedNear,
+                                    departureProtectionSeconds: protection)
+        let devices = scenario == .singlePeer ? [first] : [first, second]
+        var gate = PresenceAutoLockGate()
+        var eligible: [Int] = []
+        var evidence: PresenceAutoLockGate.EvidenceKind?
+        let origin: Double = 200
+        func ingest(_ device: PresenceTrustedDevice, _ raw: Int, _ t: Double) {
+            estimator.ingest(deviceID: device.id, rawRSSI: raw, timestamp: origin + t, config: config)
+        }
+        // A close initial burst independently confirms near, then mixed
+        // normal intervals establish realistic gap windows without relying
+        // on the user's actual device identities.
+        for t in [-60.0, -58, -56, -48, -40, -32, -24, -16, -8, 0, 3] {
+            ingest(first, -52, t)
+        }
+        if scenario != .noPriorJointNear {
+            for t in [-60.0, -58, -56, -46, -36, -26, -16, -6, 4, 6.3] {
+                ingest(second, -60, t)
+            }
+        }
+        // Establish gate's joint near episode at the last nearby evidence.
+        let initial = estimator.evaluate(trustedDevices: devices, now: origin + 7, config: config)
+        _ = gate.evaluate(state: initial.overall, telemetry: initial.telemetry, now: origin + 7,
+                          hidIdle: 7, scanHealthy: true, screenLocked: false, enabled: true,
+                          protectionSeconds: protection, matchMode: config.matchMode,
+                          otherAdvertisementTime: origin + 6)
+
+        // The 1s production evaluation stream must actually see both soft gaps
+        // before the extreme receipt; do not backdate a decision across a gap.
+        for t in 8...85 {
+            if scenario == .onePeerAtDesk && t.isMultiple(of: 3) { ingest(second, -52, Double(t)) }
+            if scenario == .nonSimultaneousGaps && t <= 25 && t.isMultiple(of: 5) { ingest(second, -52, Double(t)) }
+            if scenario == .noPriorJointNear && t == 33 { ingest(second, -60, Double(t)) }
+            let weakAt = (scenario == .freshWeakAfterJointGap || scenario == .staleWeakReceipt) ? 38 : 64
+            if scenario != .bothSilent && t == weakAt { ingest(first, -90, Double(t)) }
+            if scenario == .midReturnInBurst && t == 39 {
+                ingest(first, -60, Double(t) - 0.1)
+                ingest(first, -90, Double(t))
+            }
+            if scenario == .peerReappearance && t == 40 { ingest(second, -52, Double(t)) }
+            if scenario == .missingEvaluation && (38...49).contains(t) { continue }
+            let now = origin + Double(t)
+            let result = estimator.evaluate(trustedDevices: devices, now: now, config: config)
+            // Still initially healthy when both hit their soft deadline, but
+            // the missing-ambient case cannot prove a new receipt during guard.
+            let ambient = scenario == .missingAmbientReceipts && t >= 35 ? origin + 35 :
+                origin + Double(t - t % 5)
+            let idle: TimeInterval? = scenario == .unknownIdle && t == 39 ? nil :
+                scenario == .inputDuringGap && t >= 39 ? Double(t - 39) : Double(t)
+            let status = gate.evaluate(state: result.overall, telemetry: result.telemetry, now: now, hidIdle: idle,
+                scanHealthy: !(scenario == .sharedScannerStall && t == 39),
+                screenLocked: false, enabled: true, protectionSeconds: protection,
+                matchMode: config.matchMode, otherAdvertisementTime: ambient)
+            if status == .eligible {
+                eligible.append(t)
+                evidence = evidence ?? gate.timing?.evidence
+                // The action path rechecks the same snapshot immediately; it
+                // must not inherit or consume eligibility merely by checking.
+                XCTAssertEqual(gate.evaluate(state: result.overall, telemetry: result.telemetry, now: now,
+                    hidIdle: idle, scanHealthy: true, screenLocked: false, enabled: true, protectionSeconds: protection,
+                    matchMode: config.matchMode, otherAdvertisementTime: ambient), .eligible)
+                gate.markAttempted()
+            }
+        }
+        return (eligible, evidence)
+    }
+
+    func testCorroboratedWaterBreakUsesSelectedDelayAfterBothAdaptiveSoftGaps() {
+        // Source had no weak receipt until +63.6s; do not invent earlier
+        // measured attenuation. Joint soft gaps + independent live ambient
+        // traffic provide a distinct strict-mode confirmation before that.
+        for protection in [5.0, 10, 15] {
+            let result = replayCorroboratedFixture(.waterBreak, protection: protection)
+            XCTAssertEqual(result.firstEvidence, .dualSignalGap)
+            XCTAssertEqual(result.eligible, [37 + Int(protection)])
+        }
+        let purelySilent = replayCorroboratedFixture(.bothSilent)
+        XCTAssertEqual(purelySilent.firstEvidence, .dualSignalGap)
+        XCTAssertEqual(purelySilent.eligible, [42])
+    }
+
+    func testCorroboratedFreshExtremeReceiptRestartsSelectedGuard() {
+        let result = replayCorroboratedFixture(.freshWeakAfterJointGap)
+        XCTAssertEqual(result.firstEvidence, .corroboratedLoss)
+        XCTAssertEqual(result.eligible, [43], "New real weak receipt starts its own protection interval")
+    }
+
+    func testCorroboratedWaterBreakDoesNotRelaxOrdinaryLossAndActivitySafety() {
+        let positiveCases: Set<CorroboratedFixtureCase> = [.waterBreak, .bothSilent, .freshWeakAfterJointGap]
+        for scenario in CorroboratedFixtureCase.allCases where !positiveCases.contains(scenario) {
+            // An old weak receipt cannot be promoted when a longer preferred
+            // guard needs fresh independent samples to remain qualifying.
+            let protection = scenario == .staleWeakReceipt ? 10.0 : 5.0
+            let result = replayCorroboratedFixture(scenario, protection: protection)
+            XCTAssertTrue(result.eligible.isEmpty, "Do not authorize early lock: \(scenario)")
+        }
+    }
+
+    func testPolicyRequiresExplicitCorroborationToAuthorizeUnknownState() {
+        func decision(state: PresenceState, authorized: Bool, evidence: PresenceAutoLockGate.EvidenceKind?,
+                      asleep: Bool = false, locked: Bool = false) -> PresencePolicyDecision {
+            PresencePolicyEngine.evaluate(.init(previousState: .near, currentState: state,
+                isScreenLocked: locked, isDisplayAsleep: false, isSystemAsleep: asleep,
+                isManualLockGuarded: true, lastWakeTimestamp: nil, now: 100,
+                config: .init(matchMode: .allTrustedNear), autoLockAuthorized: authorized,
+                autoLockEvidence: evidence))
+        }
+        XCTAssertTrue(decision(state: .unknown, authorized: true, evidence: nil).actions.isEmpty)
+        XCTAssertTrue(decision(state: .unknown, authorized: true, evidence: .loss).actions.isEmpty)
+        XCTAssertTrue(decision(state: .unknown, authorized: false, evidence: .dualSignalGap).actions.isEmpty)
+        XCTAssertEqual(decision(state: .unknown, authorized: true, evidence: .dualSignalGap).actions, [.lockScreen(pauseMedia: false)])
+        XCTAssertFalse(decision(state: .unknown, authorized: true, evidence: .dualSignalGap).clearManualLockGuard)
+        XCTAssertEqual(decision(state: .unknown, authorized: true, evidence: .corroboratedLoss).actions, [.lockScreen(pauseMedia: false)])
+        XCTAssertTrue(decision(state: .near, authorized: true, evidence: .dualSignalGap).actions.isEmpty)
+        XCTAssertTrue(decision(state: .unknown, authorized: true, evidence: .dualSignalGap, asleep: true).actions.isEmpty)
+        XCTAssertTrue(decision(state: .unknown, authorized: true, evidence: .dualSignalGap, locked: true).actions.isEmpty)
+    }
+
     func testOneWeakReadAndAdvertisementBurstCannotConfirmDepartureByTimer() {
         let estimator = ProximityEstimator(timeConstant: 0.2), device = makeDevice()
         let config = PresenceConfig(nearThresholdDBm: -58, awayThresholdDBm: -75, nearConfirmSeconds: 0,

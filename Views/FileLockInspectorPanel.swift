@@ -1,6 +1,31 @@
 import AppKit
 import Foundation
 
+/// Preserve the PID and destructive-action columns at the minimum window
+/// width. Let the two path/name columns truncate with their full tooltips.
+private final class LockInspectorTableScrollView: GlassScrollView {
+    private var updatingColumns = false
+    private var previousViewport: CGFloat = 0
+    override func tile() {
+        super.tile()
+        guard !updatingColumns, let table = documentView as? NSTableView,
+              table.tableColumns.count == 4 else { return }
+        let width = contentView.bounds.width
+        guard width > 0, abs(width - previousViewport) > 0.5 else { return }
+        previousViewport = width
+        updatingColumns = true
+        defer { updatingColumns = false }
+        let columns = table.tableColumns
+        let pidWidth: CGFloat = 66, actionWidth: CGFloat = 112
+        let available = max(0, width - pidWidth - actionWidth - table.intercellSpacing.width * CGFloat(columns.count))
+        columns[0].width = max(columns[0].minWidth, floor(available * 0.5))
+        columns[1].width = pidWidth
+        columns[2].width = max(columns[2].minWidth, available - columns[0].width)
+        columns[3].width = actionWidth
+        table.sizeToFit()
+    }
+}
+
 @MainActor
 final class FileLockInspectorWindowController: NSWindowController, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate {
     private static var activeController: FileLockInspectorWindowController?
@@ -19,7 +44,7 @@ final class FileLockInspectorWindowController: NSWindowController, NSWindowDeleg
     private let statusLabel = NSTextField(labelWithString: "")
     private let spinner = NSProgressIndicator()
     private let tableView = NSTableView()
-    private let scrollView = GlassScrollView()
+    private let scrollView = LockInspectorTableScrollView()
     private let emptyHintLabel = NSTextField(wrappingLabelWithString: "")
 
     private let rescanButton = NSButton()
@@ -83,6 +108,22 @@ final class FileLockInspectorWindowController: NSWindowController, NSWindowDeleg
         setupUI()
     }
 
+    #if DEBUG
+    /// Construct the actual production window without presenting it or scanning real processes.
+    static func layoutAuditFixture(target: LockInspectionTarget) -> FileLockInspectorWindowController {
+        FileLockInspectorWindowController(target: target, onWillEjectVolume: nil, onDidEjectVolume: nil)
+    }
+    func layoutAuditRender(holders: [FileLockHolder], scanning: Bool) {
+        self.holders = holders
+        isScanning = scanning
+        statusLabel.stringValue = scanning
+            ? L("正在扫描占用进程…", "Scanning open handles…")
+            : L("发现 \(holders.count) 个占用进程（扫描超时，结果可能不完整）", "\(holders.count) process(es) (timed out, partial)")
+        updateActionButtons()
+        tableView.reloadData()
+    }
+    #endif
+
     required init?(coder: NSCoder) { nil }
 
     func windowWillClose(_ notification: Notification) {
@@ -105,17 +146,24 @@ final class FileLockInspectorWindowController: NSWindowController, NSWindowDeleg
 
         titleLabel.stringValue = target.displayName
         titleLabel.font = .systemFont(ofSize: 15, weight: .semibold)
-        titleLabel.lineBreakMode = .byTruncatingMiddle
+        SettingsUI.configureTruncatingLabel(titleLabel, mode: .byTruncatingMiddle)
+        titleLabel.toolTip = target.displayName
 
         pathLabel.stringValue = target.url.path
         pathLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
         pathLabel.textColor = .secondaryLabelColor
-        pathLabel.lineBreakMode = .byTruncatingMiddle
+        SettingsUI.configureTruncatingLabel(pathLabel, mode: .byTruncatingMiddle)
+        pathLabel.toolTip = target.url.path
 
         let titleStack = NSStackView(views: [titleLabel, pathLabel])
         titleStack.orientation = .vertical
         titleStack.alignment = .leading
         titleStack.spacing = 2
+        titleStack.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        titleStack.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        for label in [titleLabel, pathLabel] {
+            label.widthAnchor.constraint(equalTo: titleStack.widthAnchor).isActive = true
+        }
 
         spinner.style = .spinning
         spinner.controlSize = .small
@@ -124,12 +172,16 @@ final class FileLockInspectorWindowController: NSWindowController, NSWindowDeleg
 
         statusLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .medium)
         statusLabel.textColor = .secondaryLabelColor
-        statusLabel.alignment = .right
-        statusLabel.setContentHuggingPriority(.required, for: .horizontal)
+        statusLabel.alignment = .left
+        // A long filename and a partial/timeout result must not compete for
+        // the same row. Keep the filename/path compact and give feedback
+        // the full width on its own line.
+        SettingsUI.configureWrappingLabel(statusLabel)
+        titleStack.addArrangedSubview(statusLabel)
+        titleStack.setCustomSpacing(5, after: pathLabel)
+        statusLabel.widthAnchor.constraint(equalTo: titleStack.widthAnchor).isActive = true
 
-        let headerSpacer = NSView()
-        headerSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        let headerRow = NSStackView(views: [targetIconView, titleStack, headerSpacer, spinner, statusLabel])
+        let headerRow = NSStackView(views: [targetIconView, titleStack, spinner])
         headerRow.orientation = .horizontal
         headerRow.alignment = .centerY
         headerRow.spacing = 10
@@ -140,7 +192,7 @@ final class FileLockInspectorWindowController: NSWindowController, NSWindowDeleg
 
         let procCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("lockProc"))
         procCol.title = L("占用进程", "Process")
-        procCol.minWidth = 150
+        procCol.minWidth = 120
         procCol.width = 185
         procCol.resizingMask = [.autoresizingMask, .userResizingMask]
 
@@ -152,7 +204,7 @@ final class FileLockInspectorWindowController: NSWindowController, NSWindowDeleg
 
         let handleCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("lockHandle"))
         handleCol.title = L("占用文件 / 句柄", "Open Handle")
-        handleCol.minWidth = 130
+        handleCol.minWidth = 100
         handleCol.width = 185
         handleCol.resizingMask = [.autoresizingMask, .userResizingMask]
 
@@ -169,7 +221,7 @@ final class FileLockInspectorWindowController: NSWindowController, NSWindowDeleg
         tableView.rowHeight = 32
         tableView.style = .plain
         tableView.usesAlternatingRowBackgroundColors = true
-        tableView.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
+        tableView.columnAutoresizingStyle = .noColumnAutoresizing
         tableView.dataSource = self
         tableView.delegate = self
 
@@ -475,7 +527,7 @@ final class FileLockInspectorWindowController: NSWindowController, NSWindowDeleg
             }()
             cell.imageView?.image = FileIconCache.shared.icon(forPath: holder.revealURL.path, pointSize: 18)
             cell.textField?.stringValue = holder.processName
-            cell.toolTip = holder.executablePath
+            cell.toolTip = [holder.processName,holder.executablePath].filter{!$0.isEmpty}.joined(separator:"\n")
             return cell
 
         case "lockPID":
@@ -502,7 +554,7 @@ final class FileLockInspectorWindowController: NSWindowController, NSWindowDeleg
             if holder.isSystemCritical || holder.isCurrentApp {
                 let lbl = NSTextField(labelWithString: holder.isCurrentApp ? L("当前应用", "This App") : L("系统保护", "Protected"))
                 lbl.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
-                lbl.textColor = .tertiaryLabelColor
+                lbl.textColor = LiquidGlassTokens.readableSecondaryText
                 lbl.translatesAutoresizingMaskIntoConstraints = false
                 container.addSubview(lbl)
                 NSLayoutConstraint.activate([

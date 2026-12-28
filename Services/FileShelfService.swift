@@ -136,8 +136,8 @@ final class FileShelfService {
 
     /// An opt-in benchmark receives an empty, in-memory service restricted
     /// to its own disposable temporary directory, never the user's shelf.
-    static func beginPerformanceFixture(root: URL) -> FileShelfService? {
-        guard ProcessInfo.processInfo.environment["FINDERX_EXTENDED_PERF"] == "1",
+    static func beginPerformanceFixture(root: URL, tableLayoutOnly: Bool = false) -> FileShelfService? {
+        guard tableLayoutOnly || ProcessInfo.processInfo.environment["FINDERX_EXTENDED_PERF"] == "1",
               performanceShared == nil, root.isFileURL else { return nil }
         let safe = root.standardizedFileURL
         let temp = FileManager.default.temporaryDirectory.standardizedFileURL.path
