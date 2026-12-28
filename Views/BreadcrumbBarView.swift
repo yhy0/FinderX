@@ -1,6 +1,23 @@
 import AppKit
 import Foundation
 
+/// Retain native button tracking/keyboard/VoiceOver actions while exposing
+/// the click count of a real pointer action. A second mouse-down cancels
+/// the pending single action before native tracking waits for mouse-up.
+private final class BreadcrumbPointerButton: NSButton {
+    private(set) var pointerClickCount: Int?
+    private(set) var pointerDownTimestamp: TimeInterval?
+    var onDoubleMouseDown: (() -> Void)?
+
+    override func mouseDown(with event: NSEvent) {
+        pointerClickCount = event.clickCount
+        pointerDownTimestamp = event.timestamp
+        if event.clickCount >= 2 { onDoubleMouseDown?() }
+        defer { pointerClickCount = nil; pointerDownTimestamp = nil }
+        super.mouseDown(with: event)
+    }
+}
+
 final class BreadcrumbBarView: NSView, NSTextFieldDelegate {
     var onNavigate: ((URL) -> Void)?
     var onActivatePane: (() -> Void)?
@@ -9,7 +26,7 @@ final class BreadcrumbBarView: NSView, NSTextFieldDelegate {
     private var virtualTitle: String?
     private var isActivePane: Bool = false
 
-    private let emptySpaceButton = NSButton()
+    private let emptySpaceButton = BreadcrumbPointerButton()
     private let stackView = NSStackView()
     private let pathInputField = NSTextField()
     private var isEditingPath = false
@@ -18,6 +35,8 @@ final class BreadcrumbBarView: NSView, NSTextFieldDelegate {
     private var lastComponentCapacity = 1
     private var lastLeadingDisclosure = false
     private var widthHint: CGFloat?
+    private var pendingNavigation: DispatchWorkItem?
+    private var navigationGeneration: UInt64 = 0
     private static let targetSide: CGFloat = 24
 
     override init(frame frameRect: NSRect) {
@@ -31,6 +50,7 @@ final class BreadcrumbBarView: NSView, NSTextFieldDelegate {
     }
 
     deinit {
+        pendingNavigation?.cancel()
         removeOutsideClickMonitor()
     }
 
@@ -51,7 +71,8 @@ final class BreadcrumbBarView: NSView, NSTextFieldDelegate {
         emptySpaceButton.layer?.borderWidth = 0
         emptySpaceButton.target = self
         emptySpaceButton.action = #selector(emptySpaceClicked)
-        emptySpaceButton.toolTip = L("点击此处输入或修改路径 (⌘L)", "Click here to edit path (⌘L)")
+        emptySpaceButton.onDoubleMouseDown = { [weak self] in self?.cancelPendingNavigation() }
+        emptySpaceButton.toolTip = L("双击此处输入或修改路径 (⌘L)", "Double-click here to edit path (⌘L)")
         emptySpaceButton.setAccessibilityIdentifier("breadcrumb.editPath")
         emptySpaceButton.setAccessibilityLabel(L("编辑路径", "Edit Path"))
         emptySpaceButton.translatesAutoresizingMaskIntoConstraints = false
@@ -106,6 +127,7 @@ final class BreadcrumbBarView: NSView, NSTextFieldDelegate {
     }
 
     func setActive(_ active: Bool) {
+        guard isActivePane != active else { return }
         isActivePane = active
         updateActiveAppearance()
         if !isEditingPath {
@@ -114,7 +136,7 @@ final class BreadcrumbBarView: NSView, NSTextFieldDelegate {
     }
 
     func refreshLocalization() {
-        emptySpaceButton.toolTip = L("点击此处输入或修改路径 (⌘L)", "Click here to edit path (⌘L)")
+        emptySpaceButton.toolTip = L("双击此处输入或修改路径 (⌘L)", "Double-click here to edit path (⌘L)")
         emptySpaceButton.setAccessibilityLabel(L("编辑路径", "Edit Path"))
         pathInputField.setAccessibilityLabel(L("文件夹路径", "Folder Path"))
         pathInputField.placeholderString = L("输入或粘贴路径后按回车 (例如 ~/Documents)", "Type or paste a path and press Return (e.g. ~/Documents)")
@@ -128,12 +150,18 @@ final class BreadcrumbBarView: NSView, NSTextFieldDelegate {
         emptySpaceButton.layer?.borderColor = NSColor.clear.cgColor
     }
 
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil { cancelPendingNavigation() }
+    }
+
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
         updateActiveAppearance()
     }
 
     func update(url: URL) {
+        cancelPendingNavigation()
         virtualTitle = nil
         currentURL = url.standardizedFileURL
         exitEditMode()
@@ -141,16 +169,31 @@ final class BreadcrumbBarView: NSView, NSTextFieldDelegate {
     }
 
     func updateVirtual(title: String) {
+        cancelPendingNavigation()
         virtualTitle = title
         exitEditMode()
         rebuildBreadcrumbs()
     }
 
     @objc private func emptySpaceClicked() {
+        // A single click between labels only activates the pane. Keyboard
+        // and accessibility activation of the explicit Edit Path button
+        // remain immediate; pointer editing is exclusively a double-click.
+        if emptySpaceButton.pointerClickCount == 1 {
+            onActivatePane?()
+            return
+        }
         beginEditingPath()
     }
 
+    private func cancelPendingNavigation() {
+        navigationGeneration &+= 1
+        pendingNavigation?.cancel()
+        pendingNavigation = nil
+    }
+
     func beginEditingPath() {
+        cancelPendingNavigation()
         isEditingPath = true
         editingStartedAt = Date()
         onActivatePane?()
@@ -229,6 +272,24 @@ final class BreadcrumbBarView: NSView, NSTextFieldDelegate {
         return bounds.width
     }
 
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let local = convert(point, from: superview)
+        guard bounds.contains(local), !isHiddenOrHasHiddenAncestor else { return nil }
+        if !isEditingPath {
+            // AppKit's stack view can temporarily have a stale/undersized
+            // hit-test frame while displaying its arranged children (initial
+            // pane layout and resize). Prefer the exact displayed native
+            // control rects over the full-width transparent editing surface.
+            for case let button as NSButton in stackView.arrangedSubviews.reversed()
+                where !button.isHiddenOrHasHiddenAncestor && button.isEnabled {
+                if button.convert(button.bounds, to: self).contains(local) {
+                    return button
+                }
+            }
+        }
+        return super.hitTest(point)
+    }
+
     override func layout() {
         super.layout()
         let capacity = componentCapacity(for: effectiveWidth)
@@ -271,7 +332,8 @@ final class BreadcrumbBarView: NSView, NSTextFieldDelegate {
             }
 
             let isLast = (idx == components.count - 1)
-            let button = NSButton(title: item.title, target: self, action: #selector(breadcrumbClicked(_:)))
+            let button = BreadcrumbPointerButton(title: item.title, target: self, action: #selector(breadcrumbClicked(_:)))
+            button.onDoubleMouseDown = { [weak self] in self?.cancelPendingNavigation() }
             button.isBordered = false
             button.bezelStyle = .inline
             button.font = .systemFont(ofSize: 12, weight: isLast ? .medium : .regular)
@@ -314,6 +376,7 @@ final class BreadcrumbBarView: NSView, NSTextFieldDelegate {
     }
 
     @objc private func chevronClicked(_ sender: NSButton) {
+        cancelPendingNavigation()
         onActivatePane?()
         guard let dirURL = sender.representedObject as? URL else { return }
         let fm = FileManager.default
@@ -411,10 +474,37 @@ final class BreadcrumbBarView: NSView, NSTextFieldDelegate {
     }
 
     @objc private func breadcrumbClicked(_ sender: NSButton) {
-        onActivatePane?()
-        if let url = sender.representedObject as? URL {
-            onNavigate?(url)
+        guard let url = sender.representedObject as? URL else { return }
+        let pointer = sender as? BreadcrumbPointerButton
+        let count = pointer?.pointerClickCount
+        let pointerDown = pointer?.pointerDownTimestamp
+        cancelPendingNavigation()
+        if let count, count >= 2 {
+            // Keep the original full path. The first click of this gesture
+            // has not mutated navigation/history.
+            beginEditingPath()
+            return
         }
+        let generation = navigationGeneration
+        let originalURL = currentURL
+        onActivatePane?()
+        guard count == 1 else {
+            onNavigate?(url)
+            return
+        }
+        // Exclusive single/double-click gestures require the OS double-click
+        // interval. Don't navigate and then roll back on a double-click.
+        let action = DispatchWorkItem { [weak self] in
+            guard let self, self.navigationGeneration == generation,
+                  self.currentURL == originalURL, self.virtualTitle == nil,
+                  !self.isEditingPath, !self.isHiddenOrHasHiddenAncestor else { return }
+            self.pendingNavigation = nil
+            self.onNavigate?(url)
+        }
+        pendingNavigation = action
+        let elapsed = pointerDown.map { max(0, ProcessInfo.processInfo.systemUptime - $0) } ?? 0
+        let remaining = max(0, NSEvent.doubleClickInterval - elapsed)
+        DispatchQueue.main.asyncAfter(deadline: .now() + remaining, execute: action)
     }
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {

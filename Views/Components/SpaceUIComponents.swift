@@ -1492,9 +1492,7 @@ final class SpaceCategoryPillBar: NSView {
         // macOS 26+: capsule borderShape; macOS 27+: `.tabs` role unlocks the native
         // Liquid Glass capsule track + chromatic refractive floating lens pill (as in Apple Music).
         // Set via runtime selectors so older macOS 15/26 SDKs still compile cleanly.
-        if segmentedControl.responds(to: NSSelectorFromString("setBorderShape:")) {
-            segmentedControl.setValue(NSNumber(value: 1), forKey: "borderShape")
-        }
+        NativeControlShape.applyCapsule(to: segmentedControl)
         if segmentedControl.responds(to: NSSelectorFromString("setRole:")) {
             segmentedControl.setValue(NSNumber(value: 1), forKey: "role")
         }

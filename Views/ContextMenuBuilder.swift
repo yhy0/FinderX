@@ -4,6 +4,7 @@ import Foundation
 @MainActor
 protocol ContextMenuActionHandler: AnyObject {
     var currentDirectory: URL { get }
+    var sharingSourceWindow: NSWindow? { get }
 
     func openItems(_ items: [FileItem])
     func openItem(_ item: FileItem, withApplication appURL: URL)
@@ -28,6 +29,7 @@ protocol ContextMenuActionHandler: AnyObject {
 }
 
 extension ContextMenuActionHandler {
+    var sharingSourceWindow: NSWindow? { nil }
     func previewArchive(_ item: FileItem) {}
     func pasteMoveIntoDirectory(_ directory: URL) {}
     func duplicateItems(_ items: [FileItem]) {}
@@ -63,12 +65,13 @@ protocol WorkspaceContextMenuActionHandler: ContextMenuActionHandler {
 @MainActor
 final class ContextMenuBuilder {
     static func buildMenu(
-        for items: [FileItem], handler: ContextMenuActionHandler, openInFinderX: (() -> Void)? = nil
+        for items: [FileItem], handler: ContextMenuActionHandler,
+        airDrop: AirDropCoordinator? = nil, openInFinderX: (() -> Void)? = nil
     ) -> NSMenu {
         let menu = NSMenu()
         menu.autoenablesItems = false
 
-        let target = MenuActionProxy(handler: handler, items: items, openInFinderX: openInFinderX)
+        let target = MenuActionProxy(handler: handler, items: items, airDrop: airDrop ?? .shared, openInFinderX: openInFinderX)
         menu.representedProxy = target
         target.menu = menu
 
@@ -321,6 +324,18 @@ final class ContextMenuBuilder {
         )
         info.representedObject = items.map(\.url)
         menu.addItem(info)
+        let airDrop = makeItem(
+            title: L("隔空投送…", "AirDrop…"), symbol: "airdrop",
+            action: #selector(MenuActionProxy.airDropAction), target: target
+        )
+        if airDrop.image == nil {
+            airDrop.image = NSImage(systemSymbolName: "airplay.audio", accessibilityDescription: airDrop.title)
+        }
+        // Capture item identities without a system capability lookup; probing
+        // is performed only after the user actually chooses AirDrop.
+        target.airDropSelection = AirDropSelection(items.map(\.url))
+        airDrop.isEnabled = target.airDropSelection != nil
+        menu.addItem(airDrop)
         menu.addItem(makeItem(
             title: L("共享…", "Share…"), symbol: "square.and.arrow.up",
             action: #selector(MenuActionProxy.shareAction), target: target
@@ -710,13 +725,16 @@ final class ContextMenuBuilder {
 private final class MenuActionProxy: NSObject {
     weak var handler: ContextMenuActionHandler?
     let items: [FileItem]
+    let airDrop: AirDropCoordinator
+    var airDropSelection: AirDropSelection?
     let openInFinderX: (() -> Void)?
     weak var menu: NSMenu?
     var quickTags: [FinderTag] = []
 
-    init(handler: ContextMenuActionHandler, items: [FileItem], openInFinderX: (() -> Void)?) {
+    init(handler: ContextMenuActionHandler, items: [FileItem], airDrop: AirDropCoordinator, openInFinderX: (() -> Void)?) {
         self.handler = handler
         self.items = items
+        self.airDrop = airDrop
         self.openInFinderX = openInFinderX
     }
 
@@ -737,6 +755,17 @@ private final class MenuActionProxy: NSObject {
         handler?.createNewItem(template: pair.0, in: pair.1)
     }
     @objc func shareAction() { handler?.shareItems(items) }
+
+    @objc func airDropAction() {
+        guard let handler, let selection = airDropSelection else { return }
+        let window = handler.sharingSourceWindow
+        let coordinator = airDrop
+        // Leave native menu tracking before showing the system AirDrop chooser.
+        // The original menu selection remains frozen; no workspace is opened
+        // or selected on behalf of the user.
+        menu?.cancelTracking()
+        DispatchQueue.main.async { coordinator.send(selection, from: window) }
+    }
 
     @objc func editTagsAction() { handler?.editFinderTags(on: items) }
 

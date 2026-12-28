@@ -5,6 +5,27 @@ import XCTest
 
 final class MaintenanceWindowWidthTests: XCTestCase {
     @MainActor
+    func testNativeCapsuleShapeUsesRuntimeCapabilityWithoutStaticSDKDependency() {
+        _ = NSApplication.shared
+        let plain = NSControl()
+        XCTAssertFalse(plain.responds(to: NSSelectorFromString("setBorderShape:")))
+        XCTAssertFalse(NativeControlShape.applyCapsule(to: plain))
+        let search = NSSearchField()
+        search.bezelStyle = .roundedBezel
+        let getter = NSSelectorFromString("borderShape")
+        let setter = NSSelectorFromString("setBorderShape:")
+        let supports = search.responds(to: getter) && search.responds(to: setter)
+        XCTAssertEqual(NativeControlShape.applyCapsule(to: search), supports)
+        XCTAssertEqual(search.bezelStyle, .roundedBezel)
+        if supports { XCTAssertEqual((search.value(forKey: "borderShape") as? NSNumber)?.intValue, 1) }
+        let segment = NSSegmentedControl()
+        if segment.responds(to: getter) && segment.responds(to: setter) {
+            XCTAssertTrue(NativeControlShape.applyCapsule(to: segment))
+            XCTAssertEqual((segment.value(forKey: "borderShape") as? NSNumber)?.intValue, 1)
+        }
+    }
+
+    @MainActor
     func testPrimaryHeaderAdaptsAndHiddenPagesDoNotHoldWindowWidth() throws {
         _ = NSApplication.shared
         let defaults = UserDefaults.standard
@@ -466,8 +487,9 @@ final class MaintenanceWindowWidthTests: XCTestCase {
             XCTAssertTrue(header.filter.isBezeled, label)
             XCTAssertEqual(header.filter.bezelStyle, .roundedBezel, label)
             XCTAssertTrue(type(of: header.filter) == NSSearchField.self, label)
-            if #available(macOS 26.1, *) {
-                XCTAssertEqual(header.filter.borderShape, .capsule, label)
+            if header.filter.responds(to: NSSelectorFromString("borderShape")),
+               header.filter.responds(to: NSSelectorFromString("setBorderShape:")) {
+                XCTAssertEqual((header.filter.value(forKey: "borderShape") as? NSNumber)?.intValue, 1, label)
             }
             XCTAssertEqual(header.filter.placeholderString, english ? "Search" : "搜索", label)
             XCTAssertTrue(header.filter.sendsSearchStringImmediately, label)

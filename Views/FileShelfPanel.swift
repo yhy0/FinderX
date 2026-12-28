@@ -471,53 +471,6 @@ private final class ShelfCollapsedThumbnailDragView: NSView, NSDraggingSource {
     }
 }
 
-@MainActor
-private final class ShelfAirDropDelegate: NSObject, NSSharingServiceDelegate {
-    private weak var sourceWindow: NSWindow?
-    private let detail: String
-    private let onFinished: () -> Void
-    private var didFinish = false
-
-    init(sourceWindow: NSWindow?, detail: String, onFinished: @escaping () -> Void) {
-        self.sourceWindow = sourceWindow
-        self.detail = detail
-        self.onFinished = onFinished
-        super.init()
-    }
-
-    func sharingService(_ sharingService: NSSharingService, sourceWindowForShareItems items: [Any], sharingContentScope: UnsafeMutablePointer<NSSharingService.SharingContentScope>) -> NSWindow? {
-        sourceWindow
-    }
-
-    func sharingService(_ sharingService: NSSharingService, didShareItems items: [Any]) {
-        guard !didFinish else { return }
-        didFinish = true
-        DynamicIslandHUD.shared.showStatus(
-            symbol: "checkmark.circle.fill",
-            title: L("隔空投送已发送", "AirDrop Sent"),
-            detail: detail,
-            accentColor: .systemGreen,
-            duration: 2.2
-        )
-        onFinished()
-    }
-
-    func sharingService(_ sharingService: NSSharingService, didFailToShareItems items: [Any], error: any Error) {
-        guard !didFinish else { return }
-        didFinish = true
-        let nsError = error as NSError
-        let isCancelled = (nsError.domain == NSCocoaErrorDomain && nsError.code == NSUserCancelledError)
-        DynamicIslandHUD.shared.showStatus(
-            symbol: isCancelled ? "xmark.circle" : "exclamationmark.triangle.fill",
-            title: isCancelled ? L("已取消隔空投送", "AirDrop Cancelled") : L("隔空投送失败", "AirDrop Failed"),
-            detail: isCancelled ? nil : nsError.localizedDescription,
-            accentColor: isCancelled ? .secondaryLabelColor : .systemRed,
-            duration: 2.4
-        )
-        onFinished()
-    }
-}
-
 /// Quick-action drop target pill inside the File Shelf (e.g. AirDrop / Quick ZIP).
 /// Accepts direct file drags (external or from the shelf list) as well as clicks to act on selected/all shelf items.
 @MainActor
@@ -1209,7 +1162,6 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
     var onRevealInFinderX: ((URL, [URL]) -> Void)?
     private var isInternalDragActive = false
     private var didDropInsideSelf = false
-    private var activeAirDropDelegates: [UUID: ShelfAirDropDelegate] = [:]
     private var isArmedDropTarget = false
     private var armedGeneration = 0
     private var renderedItemIDs: [UUID] = []
@@ -3476,31 +3428,7 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
             )
             return
         }
-        guard let service = NSSharingService(named: .sendViaAirDrop) else {
-            DynamicIslandHUD.shared.showStatus(
-                symbol: "exclamationmark.triangle",
-                title: L("隔空投送不可用", "AirDrop Unavailable"),
-                accentColor: .systemOrange
-            )
-            return
-        }
-        let detail = existing.count == 1
-            ? existing[0].lastPathComponent
-            : L("共 \(existing.count) 项", "\(existing.count) items")
-        let token = UUID()
-        let delegate = ShelfAirDropDelegate(sourceWindow: panel, detail: detail) { [weak self] in
-            self?.activeAirDropDelegates.removeValue(forKey: token)
-        }
-        activeAirDropDelegates[token] = delegate
-        service.delegate = delegate
-        DynamicIslandHUD.shared.showStatus(
-            symbol: "paperplane.fill",
-            title: L("隔空投送", "AirDrop"),
-            detail: detail,
-            accentColor: .systemBlue,
-            duration: 2.0
-        )
-        service.perform(withItems: existing)
+        AirDropCoordinator.shared.send(existing, from: panel)
     }
 
     private func cancelQuickZip(id: String) {

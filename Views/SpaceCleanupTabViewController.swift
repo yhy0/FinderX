@@ -654,7 +654,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         filterField.controlSize = .large
         filterField.bezelStyle = .roundedBezel
         filterField.sendsSearchStringImmediately = true
-        if #available(macOS 26.1, *) { filterField.borderShape = .capsule }
+        NativeControlShape.applyCapsule(to: filterField)
         filterField.delegate = self
         filterField.target = self
         filterField.action = #selector(filterChanged)

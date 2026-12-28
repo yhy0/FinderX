@@ -237,6 +237,18 @@
               "execution": "default"
             },
             {
+              "test": "DesignSystemComplianceTests.testBreadcrumbRealPointerSingleNavigationDoubleEditAndCancellation",
+              "file": "Tests/RegressionTests/DesignSystemComplianceTests.swift",
+              "layer": "N",
+              "execution": "default"
+            },
+            {
+              "test": "DesignSystemComplianceTests.testBreadcrumbRealPanePointerHitTesting",
+              "file": "Tests/RegressionTests/DesignSystemComplianceTests.swift",
+              "layer": "N",
+              "execution": "default"
+            },
+            {
               "test": "DesignSystemComplianceTests.testFileListMaximumTypographyAtNarrowAndWideWidthsInHighContrast",
               "file": "Tests/RegressionTests/DesignSystemComplianceTests.swift",
               "layer": "N",
@@ -808,6 +820,12 @@
             },
             {
               "test": "MaintenanceWindowWidthTests.testMaintenanceSearchDoesNotTakeFocusDuringNavigation",
+              "file": "Tests/RegressionTests/MaintenanceWindowWidthTests.swift",
+              "layer": "N",
+              "execution": "default"
+            },
+            {
+              "test": "MaintenanceWindowWidthTests.testNativeCapsuleShapeUsesRuntimeCapabilityWithoutStaticSDKDependency",
               "file": "Tests/RegressionTests/MaintenanceWindowWidthTests.swift",
               "layer": "N",
               "execution": "default"
@@ -1830,6 +1848,83 @@
           "status": "missing",
           "evidence": [],
           "gap": "尚无此场景的直接验证断言；补足隔离fixture及真实入口。"
+        },
+        "airdrop_normal": {
+          "target": "文件、目录与混合多选均可从右键菜单直接调用隔空投送；Finder 入口不额外打开工作区，窗口内入口保留来源窗口",
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "AirDropContextMenuTests.testFinderMenuAirDropSingleFileFolderAndMixedSelectionWithoutOpeningWorkspace",
+              "file": "Tests/RegressionTests/AirDropContextMenuTests.swift",
+              "layer": "N",
+              "execution": "default"
+            },
+            {
+              "test": "AirDropContextMenuTests.testInternalPaneMenuUsesItsOwnWindowAndReportsCompletion",
+              "file": "Tests/RegressionTests/AirDropContextMenuTests.swift",
+              "layer": "N",
+              "execution": "default"
+            }
+          ],
+          "gap": "实际原生 NSMenu 动作走隔离系统服务替身，尚未验证签名 App 调出真实 AirDrop 设备选择器及发送链路。"
+        },
+        "airdrop_error": {
+          "target": "空选不展示命令；无法确认文件身份时禁用，点击后才探测系统能力，重新校验完整选择（包括同路径替换与软链接目标）并拒绝变化项，不发送部分文件",
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "AirDropContextMenuTests.testUnavailableAndStaleSelectionNeverInvokesSharing",
+              "file": "Tests/RegressionTests/AirDropContextMenuTests.swift",
+              "layer": "N",
+              "execution": "default"
+            }
+          ],
+          "gap": "隔离菜单及服务替身验证未发送，尚未覆盖真实设备、系统权限与各 macOS 版本的系统错误。"
+        },
+        "airdrop_cancel": {
+          "target": "系统取消结果与错误明确区分，取消不报告发送成功且不改变本地文件",
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "AirDropContextMenuTests.testFinderMenuAirDropSingleFileFolderAndMixedSelectionWithoutOpeningWorkspace",
+              "file": "Tests/RegressionTests/AirDropContextMenuTests.swift",
+              "layer": "N",
+              "execution": "default"
+            },
+            {
+              "test": "AirDropContextMenuTests.testSystemCancellationIsDistinguishedFromFailure",
+              "file": "Tests/RegressionTests/AirDropContextMenuTests.swift",
+              "layer": "U",
+              "execution": "default"
+            }
+          ],
+          "gap": "隔离回调验证；未实际取消系统 AirDrop 设备选择器。"
+        },
+        "airdrop_recovery": {
+          "target": "取消完成后可再次发起，重复完成回调不会覆盖已取消结果",
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "AirDropContextMenuTests.testFinderMenuAirDropSingleFileFolderAndMixedSelectionWithoutOpeningWorkspace",
+              "file": "Tests/RegressionTests/AirDropContextMenuTests.swift",
+              "layer": "N",
+              "execution": "default"
+            }
+          ],
+          "gap": "隔离回调验证，尚未验证系统 AirDrop 异常中断后的真实恢复。"
+        },
+        "airdrop_visual": {
+          "target": "与共享并列的直接隔空投送菜单项，不进入共享子菜单，并保留系统图标",
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "AirDropContextMenuTests.testFinderMenuAirDropSingleFileFolderAndMixedSelectionWithoutOpeningWorkspace",
+              "file": "Tests/RegressionTests/AirDropContextMenuTests.swift",
+              "layer": "N",
+              "execution": "default"
+            }
+          ],
+          "gap": "原生 NSMenu 结构已验证，尚未记录签名 App 真正显示菜单与设备选择器的截图。"
         }
       }
     },

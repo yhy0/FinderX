@@ -2999,6 +2999,8 @@ final class FilePaneViewController: NSViewController,
         FileActions.showInfoInFinder(urls, relativeTo: view.window)
     }
 
+    var sharingSourceWindow: NSWindow? { isViewLoaded ? view.window : nil }
+
     func shareItems(_ items: [FileItem]) {
         guard !items.isEmpty else { return }
         let picker = NSSharingServicePicker(items: items.map(\.url))

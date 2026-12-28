@@ -31,6 +31,27 @@ extension NSView {
     }
 }
 
+// MARK: - SDK-independent native control shape
+
+/// AppKit's public Objective-C borderShape property arrived on different
+/// control classes at different SDK versions. A runtime availability check
+/// alone cannot compile an accessor missing from the selected SDK.
+/// NSControlBorderShapeCapsule is 1 in the public SDK header. Keep the
+/// existing AppKit bezel on systems where the selector is not exposed.
+@MainActor
+enum NativeControlShape {
+    private static let setter = NSSelectorFromString("setBorderShape:")
+    private static let getter = NSSelectorFromString("borderShape")
+    private static let capsuleRawValue = 1
+
+    @discardableResult
+    static func applyCapsule(to control: NSControl) -> Bool {
+        guard control.responds(to: setter), control.responds(to: getter) else { return false }
+        control.setValue(NSNumber(value: capsuleRawValue), forKey: "borderShape")
+        return true
+    }
+}
+
 // MARK: - Design System Tokens
 
 enum LiquidGlassTokens {

@@ -58,6 +58,100 @@ final class DesignSystemComplianceTests: XCTestCase {
     }
 
     @MainActor
+    func testBreadcrumbRealPanePointerHitTesting() throws {
+        _ = NSApplication.shared
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("FinderX-BreadcrumbHit-" + UUID().uuidString, isDirectory: true)
+        let deep = root.appendingPathComponent("Synthetic/中文合成目录/Chapter001/Leaf", isDirectory: true)
+        try FileManager.default.createDirectory(at: deep, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let pane = FilePaneViewController(paneIndex: 0, initialURL: deep, folderSizesEnabled: { false })
+        let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1100, height: 420), styleMask: [.titled,.resizable], backing: .buffered, defer: false)
+        win.isReleasedWhenClosed = false; win.contentViewController = pane
+        defer { pane.setUpdatesPaused(true); win.contentViewController = nil; win.close() }
+        for width: CGFloat in [1100, 800, 500, 350, 1100] {
+            win.setContentSize(NSSize(width: width,height: 420))
+            for _ in 0..<4 { pane.view.layoutSubtreeIfNeeded() }
+            let bar = try XCTUnwrap(descendants(pane.view).compactMap { $0 as? BreadcrumbBarView }.first)
+            let buttons = descendants(bar).compactMap { $0 as? NSButton }.filter { $0.toolTip?.hasPrefix("/") == true && $0.title != "▸" }
+            for button in buttons {
+                let point = button.convert(NSPoint(x: button.bounds.midX,y: button.bounds.midY), to: pane.view.superview)
+                let hit = pane.view.hitTest(point)
+                print("BREADCRUMB_HIT width=\(width) title=\(button.title) frame=\(button.convert(button.bounds,to:bar)) hit=\(String(describing:hit))")
+                XCTAssertTrue(hit === button || hit?.isDescendant(of: button) == true, "Visible crumb must receive click, not the edit overlay")
+            }
+        }
+    }
+
+    @MainActor
+    func testBreadcrumbRealPointerSingleNavigationDoubleEditAndCancellation() throws {
+        _ = NSApplication.shared
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("FinderX-BreadcrumbGestures-" + UUID().uuidString)
+        let deep = root.appendingPathComponent("Alpha/Beta/Gamma/Leaf", isDirectory: true)
+        try FileManager.default.createDirectory(at: deep, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let pane = FilePaneViewController(paneIndex: 0, initialURL: deep, folderSizesEnabled: { false })
+        let win = NSWindow(contentRect: NSRect(x: 0,y: 0,width: 1100,height: 420),styleMask: [.titled,.resizable],backing: .buffered,defer: false)
+        win.isReleasedWhenClosed = false; win.contentViewController = pane
+        defer { pane.setUpdatesPaused(true); win.contentViewController = nil; win.close() }
+        func settle() { for _ in 0..<3 { pane.view.layoutSubtreeIfNeeded() } }
+        settle()
+        let bar = try XCTUnwrap(descendants(pane.view).compactMap { $0 as? BreadcrumbBarView }.first)
+        let ancestor = deep.deletingLastPathComponent().deletingLastPathComponent()
+        func crumb(_ url: URL) throws -> NSButton {
+            let button = try XCTUnwrap(descendants(bar).compactMap { $0 as? NSButton }.first { $0.toolTip == url.path && $0.title != "▸" })
+            let point = button.convert(NSPoint(x: button.bounds.midX,y: button.bounds.midY), to: pane.view.superview)
+            let hit = try XCTUnwrap(pane.view.hitTest(point) as? NSButton)
+            print("BREADCRUMB_GESTURE target=\(button.title) actual=\(hit.title) bar=\(bar.bounds) button=\(button.frame) hit=\(hit.frame)")
+            XCTAssertTrue(hit === button)
+            return hit
+        }
+        func editor() -> NSTextField? { descendants(bar).compactMap { $0 as? NSTextField }.first { $0.isEditable } }
+        func click(_ button: NSButton, count: Int) throws {
+            let loc = button.convert(NSPoint(x:button.bounds.midX,y:button.bounds.midY),to:nil)
+            let time = ProcessInfo.processInfo.systemUptime
+            let down = try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseDown, location: loc, modifierFlags: [], timestamp: time,
+                windowNumber: win.windowNumber, context: nil, eventNumber: count, clickCount: count, pressure: 1))
+            let up = try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseUp, location: loc, modifierFlags: [], timestamp: time + 0.01,
+                windowNumber: win.windowNumber, context: nil, eventNumber: count, clickCount: count, pressure: 0))
+            NSApp.postEvent(up, atStart:true)
+            button.mouseDown(with:down)
+        }
+        func waitForSingle() { RunLoop.main.run(until: Date().addingTimeInterval(NSEvent.doubleClickInterval + 0.12)) }
+        try click(crumb(ancestor), count:1)
+        waitForSingle()
+        XCTAssertEqual(pane.currentDirectory.standardizedFileURL,ancestor.standardizedFileURL)
+        XCTAssertNil(editor(), "single component click navigates and must not edit")
+        pane.navigate(to:deep); settle()
+        try click(crumb(ancestor), count:1)
+        try click(crumb(ancestor), count:2)
+        waitForSingle()
+        XCTAssertEqual(pane.currentDirectory.standardizedFileURL, deep.standardizedFileURL, "double-click must not navigate first")
+        let input = try XCTUnwrap(editor())
+        XCTAssertEqual(input.stringValue, deep.standardizedFileURL.path)
+        XCTAssertTrue(bar.control(input,textView:NSTextView(),doCommandBy:#selector(NSResponder.cancelOperation(_:))))
+        settle()
+        XCTAssertNil(editor())
+        // The blank edit surface must not steal ordinary clicks.
+        let blank = try XCTUnwrap(descendants(bar).compactMap { $0 as? NSButton }.first { $0.accessibilityIdentifier() == "breadcrumb.editPath" })
+        let blankLocation = bar.convert(NSPoint(x:bar.bounds.maxX - 3,y:bar.bounds.midY),to:bar.superview)
+        XCTAssertTrue(bar.hitTest(blankLocation) === blank)
+        try click(blank,count:1)
+        XCTAssertNil(editor())
+        try click(blank,count:2)
+        let edited = try XCTUnwrap(editor())
+        edited.stringValue = ancestor.path
+        XCTAssertTrue(bar.control(edited,textView:NSTextView(),doCommandBy:#selector(NSResponder.insertNewline(_:))))
+        XCTAssertEqual(pane.currentDirectory.standardizedFileURL,ancestor.standardizedFileURL)
+        XCTAssertNil(editor())
+        pane.navigate(to:deep); settle()
+        // A separate navigation before expiration invalidates the old click.
+        settle()
+        try click(crumb(ancestor),count:1)
+        pane.navigate(to:root); settle(); waitForSingle()
+        XCTAssertEqual(pane.currentDirectory.standardizedFileURL,root.standardizedFileURL)
+    }
+
+    @MainActor
     func testSettingsShortcutSectionRhythmAndCardOrder() throws {
         _=NSApplication.shared
         let controller=SettingsWindowController()
