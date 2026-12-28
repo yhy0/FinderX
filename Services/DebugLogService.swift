@@ -742,6 +742,9 @@ private final class DebugSelfTelemetry: @unchecked Sendable {
         }
 
         if sem.wait(timeout: .now() + .milliseconds(100)) == .timedOut {
+            // Snapshot the active Dock call while the main actor is still
+            // delayed, not just after it resumes. Never suspend a thread.
+            let dockAtTimeout = SpatialDockMainStageTracker.shared.activeStage(at: ProcessInfo.processInfo.systemUptime)
             // Wait up to 10s for main thread to recover so we capture actual stall duration without hanging on exit.
             let recovered = sem.wait(timeout: .now() + .seconds(10)) == .success
             let stallMs = Int((CFAbsoluteTimeGetCurrent() - start) * 1000.0)
@@ -764,6 +767,11 @@ private final class DebugSelfTelemetry: @unchecked Sendable {
                 }
                 if !activeScans.isEmpty {
                     details.append("scans=\(activeScans.joined(separator: ","))")
+                }
+                if let dockAtTimeout { details.append("dockAtTimeout=\(dockAtTimeout.descriptor)") }
+                let overlaps = SpatialDockMainStageTracker.shared.overlapping(since: probeStartUptime, until: now)
+                if !overlaps.isEmpty {
+                    details.append("dockOverlaps=\(overlaps.map(\.descriptor).joined(separator: ","))")
                 }
                 let suffix = details.isEmpty ? "" : " (\(details.joined(separator: "; ")))"
                 DebugLog.warn("MainThread", "Main thread stall: \(stallMs)ms\(suffix)")

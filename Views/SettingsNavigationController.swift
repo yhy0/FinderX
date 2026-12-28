@@ -102,15 +102,52 @@ struct SettingsSearchText {
     let detail: String
     let aliases: String
 
-    private static func normalize(_ value: String) -> String {
-        value.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: .current)
+    /// A single normalized query is shared by every immutable search entry.
+    /// Preserve locale-sensitive folding even if the host locale changes.
+    struct PreparedQuery {
+        fileprivate let normalized: String
+        fileprivate let terms: [String]
+        fileprivate let locale: Locale
+    }
+
+    private let normalizedTitle: String
+    private let normalizedDetail: String
+    private let normalizedAliases: String
+    private let indexedLocale: Locale
+
+    init(title: String, detail: String, aliases: String) {
+        self.title = title
+        self.detail = detail
+        self.aliases = aliases
+        let locale = Locale.current
+        indexedLocale = locale
+        normalizedTitle = Self.normalize(title, locale: locale)
+        normalizedDetail = Self.normalize(detail, locale: locale)
+        normalizedAliases = Self.normalize(aliases, locale: locale)
+    }
+
+    private static func normalize(_ value: String, locale: Locale) -> String {
+        value.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: locale)
+    }
+
+    static func prepareQuery(_ query: String, locale: Locale = .current) -> PreparedQuery {
+        let normalized = normalize(query, locale: locale).trimmingCharacters(in: .whitespacesAndNewlines)
+        return PreparedQuery(normalized: normalized, terms: normalized.split(whereSeparator: \.isWhitespace).map(String.init),
+                             locale: locale)
     }
 
     func score(for query: String) -> Int? {
-        let q = Self.normalize(query).trimmingCharacters(in: .whitespacesAndNewlines)
-        let terms = q.split(whereSeparator: \.isWhitespace).map(String.init)
+        score(for: Self.prepareQuery(query))
+    }
+
+    func score(for prepared: PreparedQuery) -> Int? {
+        let q = prepared.normalized
+        let terms = prepared.terms
         guard !terms.isEmpty else { return nil }
-        let t = Self.normalize(title), d = Self.normalize(detail), a = Self.normalize(aliases)
+        let sameLocale = indexedLocale == prepared.locale
+        let t = sameLocale ? normalizedTitle : Self.normalize(title, locale: prepared.locale)
+        let d = sameLocale ? normalizedDetail : Self.normalize(detail, locale: prepared.locale)
+        let a = sameLocale ? normalizedAliases : Self.normalize(aliases, locale: prepared.locale)
         guard terms.allSatisfy({ t.contains($0) || a.contains($0) || d.contains($0) }) else { return nil }
         if t == q { return 100 }
         if t.hasPrefix(q) { return 85 }
@@ -245,12 +282,14 @@ final class SettingsNavigationController: NSSplitViewController, NSTableViewData
     private let resultsTable = NSTableView()
     private let resultsScroll = GlassScrollView()
     private let emptyLabel = NSTextField(wrappingLabelWithString: "")
+    private let emptySearchHost = NSView()
     private let body = NSView()
     private var pages: [SettingsRoute: Page] = [:]
     private var rows: [SidebarItem] = []
     private var entries: [SearchEntry] = []
     private var explicitEntries: [SearchEntry] = []
     private var results: [SearchEntry] = []
+    private var resultEntryIndexes: [Int] = []
     private var presented: NSView?
     private var presentedConstraints: [NSLayoutConstraint] = []
     private var highlight: NSView?
@@ -403,6 +442,14 @@ final class SettingsNavigationController: NSSplitViewController, NSTableViewData
         emptyLabel.textColor = .secondaryLabelColor
         emptyLabel.alignment = .center
         SettingsUI.configureWrappingLabel(emptyLabel)
+        emptyLabel.translatesAutoresizingMaskIntoConstraints = false
+        emptySearchHost.addSubview(emptyLabel)
+        NSLayoutConstraint.activate([
+            emptyLabel.centerXAnchor.constraint(equalTo: emptySearchHost.centerXAnchor),
+            emptyLabel.centerYAnchor.constraint(equalTo: emptySearchHost.safeAreaLayoutGuide.centerYAnchor),
+            emptyLabel.leadingAnchor.constraint(equalTo: emptySearchHost.leadingAnchor, constant: 28),
+            emptyLabel.trailingAnchor.constraint(equalTo: emptySearchHost.trailingAnchor, constant: -28)
+        ])
     }
 
     // All panels share one width-constrained document layout, rather than a
@@ -569,6 +616,7 @@ final class SettingsNavigationController: NSSplitViewController, NSTableViewData
     }
 
     private func buildSearchIndex() {
+        resultEntryIndexes.removeAll()
         entries = explicitEntries
         for route in SettingsRoute.allCases {
             guard let page = pages[route] else { continue }
@@ -633,35 +681,31 @@ final class SettingsNavigationController: NSSplitViewController, NSTableViewData
             if let index = rows.firstIndex(where: { $0.route == selectedRoute }) { refreshSidebarForeground(row: index) }
         }
         isSearching = true
+        let prepared = SettingsSearchText.prepareQuery(trimmed)
         let matches = entries.enumerated().compactMap { index, entry -> (Int, Int, SearchEntry)? in
-            guard let score = entry.text.score(for: trimmed) else { return nil }
+            guard let score = entry.text.score(for: prepared) else { return nil }
             return (score, index, entry)
         }
         let specificRoutes = Set(matches.filter { $0.2.target != nil }.map { $0.2.route })
-        results = matches.filter { score, _, entry in
+        let ranked = matches.filter { score, _, entry in
             // Keep exact category matches, but prefer concrete preference
             // results over duplicate broad aliases (e.g. node_modules).
             entry.target != nil || score >= 75 || !specificRoutes.contains(entry.route)
-        }.sorted { a, b in a.0 == b.0 ? a.1 < b.1 : a.0 > b.0 }.map { $0.2 }
+        }.sorted { a, b in a.0 == b.0 ? a.1 < b.1 : a.0 > b.0 }
+        let newIndexes = ranked.map { $0.1 }
+        let changed = resultEntryIndexes != newIndexes || resultsTable.numberOfRows != ranked.count
+        resultEntryIndexes = newIndexes
+        results = ranked.map { $0.2 }
         onTitleChanged?(
             L("所有设置 · \(results.count) 项匹配", "All Settings · \(results.count) matches"),
             L("搜索结果", "Search Results")
         )
-        resultsTable.reloadData()
+        if changed { resultsTable.reloadData() }
         resultsTable.deselectAll(nil)
-        emptyLabel.stringValue = L("没有找到匹配的设置。试试功能名称或更短的关键词。", "No matching settings. Try a feature name or a shorter keyword.")
         if results.isEmpty {
-            let host = NSView()
-            emptyLabel.removeFromSuperview()
-            emptyLabel.translatesAutoresizingMaskIntoConstraints = false
-            host.addSubview(emptyLabel)
-            NSLayoutConstraint.activate([
-                emptyLabel.centerXAnchor.constraint(equalTo: host.centerXAnchor),
-                emptyLabel.centerYAnchor.constraint(equalTo: host.safeAreaLayoutGuide.centerYAnchor),
-                emptyLabel.leadingAnchor.constraint(equalTo: host.leadingAnchor, constant: 28),
-                emptyLabel.trailingAnchor.constraint(equalTo: host.trailingAnchor, constant: -28)
-            ])
-            mount(host, animated: false)
+            let message = L("没有找到匹配的设置。试试功能名称或更短的关键词。", "No matching settings. Try a feature name or a shorter keyword.")
+            if emptyLabel.stringValue != message { emptyLabel.stringValue = message }
+            mount(emptySearchHost, animated: false)
         } else {
             mount(resultsScroll, animated: false)
             resultsTable.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)

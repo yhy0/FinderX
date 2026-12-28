@@ -11,6 +11,7 @@ final class ClipboardDatabase: @unchecked Sendable {
     private var db: OpaquePointer?
 
     private static let inlineMaxBytes = 64 * 1024
+    static let inlineRichTextMaxBytes = 48 * 1024
     private static let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
     let storageDirectory: URL
@@ -184,7 +185,8 @@ final class ClipboardDatabase: @unchecked Sendable {
                 sqlite3_finalize(updStmt)
             } else {
                 let newContentID = UUID().uuidString
-                let isFileBacked = (payload.kind == .image) || (payload.rawData.count > Self.inlineMaxBytes)
+                let isFileBacked = payload.kind == .image || payload.rawData.count > Self.inlineMaxBytes
+                    || (payload.kind == .richText && payload.rawData.count > Self.inlineRichTextMaxBytes)
                 let storageKind: ClipboardStorageKind = isFileBacked ? .file : .inline
                 var filePath: String?
                 var inlineText: String?

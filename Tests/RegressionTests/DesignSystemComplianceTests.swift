@@ -94,6 +94,7 @@ final class DesignSystemComplianceTests: XCTestCase {
         win.isReleasedWhenClosed = false; win.contentViewController = pane
         defer { pane.setUpdatesPaused(true); win.contentViewController = nil; win.close() }
         func settle() { for _ in 0..<3 { pane.view.layoutSubtreeIfNeeded() } }
+        win.setContentSize(NSSize(width: 1100, height: 420))
         settle()
         let bar = try XCTUnwrap(descendants(pane.view).compactMap { $0 as? BreadcrumbBarView }.first)
         let ancestor = deep.deletingLastPathComponent().deletingLastPathComponent()
@@ -106,8 +107,8 @@ final class DesignSystemComplianceTests: XCTestCase {
             return hit
         }
         func editor() -> NSTextField? { descendants(bar).compactMap { $0 as? NSTextField }.first { $0.isEditable } }
-        func click(_ button: NSButton, count: Int) throws {
-            let loc = button.convert(NSPoint(x:button.bounds.midX,y:button.bounds.midY),to:nil)
+        func click(_ button: NSButton, count: Int, location: NSPoint? = nil) throws {
+            let loc = location ?? button.convert(NSPoint(x:button.bounds.midX,y:button.bounds.midY),to:nil)
             let time = ProcessInfo.processInfo.systemUptime
             let down = try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseDown, location: loc, modifierFlags: [], timestamp: time,
                 windowNumber: win.windowNumber, context: nil, eventNumber: count, clickCount: count, pressure: 1))
@@ -131,14 +132,38 @@ final class DesignSystemComplianceTests: XCTestCase {
         XCTAssertTrue(bar.control(input,textView:NSTextView(),doCommandBy:#selector(NSResponder.cancelOperation(_:))))
         settle()
         XCTAssertNil(editor())
-        // The blank edit surface must not steal ordinary clicks.
+        // The genuine trailing blank region is an immediate edit target;
+        // ensure the native pane hit-test, not an overlapping crumb, receives it.
         let blank = try XCTUnwrap(descendants(bar).compactMap { $0 as? NSButton }.first { $0.accessibilityIdentifier() == "breadcrumb.editPath" })
-        let blankLocation = bar.convert(NSPoint(x:bar.bounds.maxX - 3,y:bar.bounds.midY),to:bar.superview)
-        XCTAssertTrue(bar.hitTest(blankLocation) === blank)
-        try click(blank,count:1)
+        let lastControlX = descendants(bar).compactMap { $0 as? NSButton }
+            .filter { $0 !== blank }.map { $0.convert($0.bounds, to: bar).maxX }.max() ?? 0
+        XCTAssertGreaterThan(bar.bounds.maxX - lastControlX, 24, "fixture provides a real trailing blank area")
+        let blankPoint = NSPoint(x:(lastControlX + bar.bounds.maxX) / 2,y:bar.bounds.midY)
+        let blankLocation = bar.convert(blankPoint,to:pane.view.superview)
+        XCTAssertTrue(pane.view.hitTest(blankLocation) === blank)
+        try click(blank,count:1,location:bar.convert(blankPoint,to:nil))
+        let edited = try XCTUnwrap(editor(), "one click in blank space opens the editor immediately")
+        XCTAssertEqual(edited.stringValue,deep.standardizedFileURL.path)
+        waitForSingle()
+        XCTAssertEqual(pane.currentDirectory.standardizedFileURL,deep.standardizedFileURL)
+        XCTAssertTrue(editor() === edited)
+        XCTAssertNotNil(edited.currentEditor(), "the single-click editor accepts keyboard input")
+        XCTAssertTrue(win.firstResponder === edited.currentEditor())
+        edited.stringValue = root.appendingPathComponent("missing-path").path
+        XCTAssertTrue(bar.control(edited,textView:NSTextView(),doCommandBy:#selector(NSResponder.insertNewline(_:))))
+        XCTAssertTrue(editor() === edited, "invalid path remains editable")
+        XCTAssertEqual(pane.currentDirectory.standardizedFileURL,deep.standardizedFileURL)
+        XCTAssertTrue(bar.control(edited,textView:NSTextView(),doCommandBy:#selector(NSResponder.cancelOperation(_:))))
+        settle()
         XCTAssertNil(editor())
-        try click(blank,count:2)
-        let edited = try XCTUnwrap(editor())
+        // A new single click opens the same full path, and Return navigates.
+        XCTAssertTrue(pane.view.hitTest(blankLocation) === blank)
+        try click(crumb(ancestor),count:1)
+        XCTAssertTrue(pane.view.hitTest(blankLocation) === blank)
+        try click(blank,count:1,location:bar.convert(blankPoint,to:nil))
+        XCTAssertTrue(editor() === edited)
+        waitForSingle()
+        XCTAssertEqual(pane.currentDirectory.standardizedFileURL,deep.standardizedFileURL)
         edited.stringValue = ancestor.path
         XCTAssertTrue(bar.control(edited,textView:NSTextView(),doCommandBy:#selector(NSResponder.insertNewline(_:))))
         XCTAssertEqual(pane.currentDirectory.standardizedFileURL,ancestor.standardizedFileURL)

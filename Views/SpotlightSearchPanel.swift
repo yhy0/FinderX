@@ -264,6 +264,70 @@ private final class SpotlightFilterPillButton: NSButton {
     }
 }
 
+// MARK: - Bounded icon hydration for virtualized Spotlight views
+
+/// NSWorkspace icon lookup and AppKit rasterization must stay on the main
+/// actor, but never run synchronously while rebinding a viewport. Keep at
+/// most one pending request per image view; detached/recycled views cannot
+/// deliver a previous item's icon. A cache hit is still immediate.
+@MainActor
+private final class SpotlightIconHydrator {
+    static let shared = SpotlightIconHydrator()
+    private struct Request {
+        weak var view: NSImageView?
+        let key: String
+        let path: String
+        let size: CGFloat
+    }
+    private var requests: [ObjectIdentifier: Request] = [:]
+    private var order: [ObjectIdentifier] = []
+    private var scheduled = false
+
+    func cancel(_ view: NSImageView) {
+        let id = ObjectIdentifier(view)
+        requests.removeValue(forKey: id)
+        order.removeAll { $0 == id }
+    }
+
+    func show(path: String, key: String? = nil, size: CGFloat, folder: Bool = false, in view: NSImageView) {
+        cancel(view)
+        let cacheKey = key ?? path
+        if let hit = FileIconCache.shared.cachedIcon(forKey: cacheKey, pointSize: size) {
+            view.image = hit
+            return
+        }
+        view.image = NSImage(systemSymbolName: folder ? "folder.fill" : "doc", accessibilityDescription: nil)
+        let id = ObjectIdentifier(view)
+        requests[id] = Request(view: view, key: cacheKey, path: path, size: size)
+        order.append(id)
+        schedule()
+    }
+
+    private func schedule() {
+        guard !scheduled, !order.isEmpty else { return }
+        scheduled = true
+        // A single cold icon per slice, not an unbounded sequence of main
+        // queue callbacks. The latest viewport wins during continuous scroll.
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(8)) { [weak self] in
+            self?.hydrateNext()
+        }
+    }
+
+    private func hydrateNext() {
+        scheduled = false
+        while let id = order.popLast() {
+            guard let request = requests.removeValue(forKey: id), let view = request.view,
+                  view.window?.isVisible == true else { continue }
+            let icon = FileIconCache.shared.icon(forKey: request.key, pointSize: request.size) {
+                NSWorkspace.shared.icon(forFile: request.path)
+            }
+            view.image = icon
+            break
+        }
+        schedule()
+    }
+}
+
 // MARK: - Rich Glass List Row View (Zero NSTableView)
 
 private final class SpotlightResultRowView: NSView {
@@ -404,6 +468,7 @@ private final class SpotlightResultRowView: NSView {
     #endif
 
     private func configure(with item: CommandResultItem) {
+        SpotlightIconHydrator.shared.cancel(iconView)
         accentTint = nil
         subtitleLabel.toolTip = nil
         iconView.contentTintColor = nil
@@ -425,7 +490,7 @@ private final class SpotlightResultRowView: NSView {
             trailingLabel.stringValue = L("↩ 复制", "↩ Copy")
 
         case .app(let app):
-            iconView.image = FileIconCache.shared.icon(forPath: app.url.path, pointSize: 32)
+            SpotlightIconHydrator.shared.show(path: app.url.path, size: 32, in: iconView)
             titleLabel.font = .systemFont(ofSize: 13.5, weight: .medium)
             titleLabel.stringValue = app.displayName
             let dir = app.url.deletingLastPathComponent().path
@@ -446,7 +511,7 @@ private final class SpotlightResultRowView: NSView {
 
         case .process(let proc):
             if let bundleURL = proc.bundleURL {
-                iconView.image = FileIconCache.shared.icon(forPath: bundleURL.path, pointSize: 32)
+                SpotlightIconHydrator.shared.show(path: bundleURL.path, size: 32, in: iconView)
             } else {
                 let cfg = NSImage.SymbolConfiguration(pointSize: 16, weight: .medium)
                 iconView.image = NSImage(systemSymbolName: "cpu", accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
@@ -476,13 +541,12 @@ private final class SpotlightResultRowView: NSView {
                 iconView.image = FinderTagStore.tintedFolderIcon(color: primaryTagColor, size: 32)
             } else {
                 if file.isPackage || file.url.path == "/" || file.url.deletingLastPathComponent().path == "/Volumes" {
-                    iconView.image = FileIconCache.shared.icon(forPath: file.url.path, pointSize: 32)
+                    SpotlightIconHydrator.shared.show(path: file.url.path, size: 32, folder: file.isNavigableFolder, in: iconView)
                 } else {
                     let ext = file.url.pathExtension.lowercased()
                     let key = file.isNavigableFolder ? "__folder__" : (ext.isEmpty ? "__file_no_ext__" : "ext:\(ext)")
-                    iconView.image = FileIconCache.shared.icon(forKey: key, pointSize: 32) {
-                        NSWorkspace.shared.icon(forFile: file.url.path)
-                    }
+                    SpotlightIconHydrator.shared.show(path: file.url.path, key: key, size: 32,
+                                                      folder: file.isNavigableFolder, in: iconView)
                 }
             }
             titleLabel.font = .systemFont(ofSize: 13.5, weight: .medium)
@@ -510,10 +574,18 @@ private final class SpotlightResultRowView: NSView {
 
     override func layout() {
         super.layout()
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        bgLayer.frame = bounds.insetBy(dx: 8, dy: 2)
-        CATransaction.commit()
+        let frame = bounds.insetBy(dx: 8, dy: 2)
+        if bgLayer.frame != frame {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            bgLayer.frame = frame
+            CATransaction.commit()
+        }
+    }
+
+    override func viewWillMove(toSuperview newSuperview: NSView?) {
+        if newSuperview == nil { SpotlightIconHydrator.shared.cancel(iconView) }
+        super.viewWillMove(toSuperview: newSuperview)
     }
 
     override func viewDidChangeEffectiveAppearance() {
@@ -523,7 +595,7 @@ private final class SpotlightResultRowView: NSView {
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
-        if let existing = trackingAreaRef { removeTrackingArea(existing) }
+        guard trackingAreaRef == nil else { return }
         let area = NSTrackingArea(
             rect: bounds,
             options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
@@ -625,7 +697,7 @@ private final class SpotlightAppTileView: NSView {
         bgLayer.cornerCurve = .continuous
         layer?.addSublayer(bgLayer)
 
-        iconView.image = FileIconCache.shared.icon(forPath: app.url.path, pointSize: 52)
+        SpotlightIconHydrator.shared.show(path: app.url.path, size: 52, in: iconView)
         iconView.imageScaling = .scaleProportionallyUpOrDown
         iconView.translatesAutoresizingMaskIntoConstraints = false
         addSubview(iconView)
@@ -671,13 +743,20 @@ private final class SpotlightAppTileView: NSView {
 
     required init?(coder: NSCoder) { nil }
 
+    #if DEBUG
+    func matchesIconForTesting(_ image: NSImage) -> Bool { iconView.image === image }
+    #endif
+
     func update(index: Int, app: InstalledAppEntry) {
         self.index = index
         guard representedApp != app else { return }
+        let wasHovered = isHovered
+        isHovered = false
         representedApp = app
         toolTip = "\(app.displayName)\n\(app.url.path)"
-        iconView.image = FileIconCache.shared.icon(forPath: app.url.path, pointSize: 52)
+        SpotlightIconHydrator.shared.show(path: app.url.path, size: 52, in: iconView)
         nameLabel.stringValue = app.displayName
+        if wasHovered { updateVisual() }
     }
 
     override func layout() {
@@ -686,10 +765,18 @@ private final class SpotlightAppTileView: NSView {
         if abs(nameLabel.preferredMaxLayoutWidth - availableLabelWidth) > 0.5 {
             nameLabel.preferredMaxLayoutWidth = availableLabelWidth
         }
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        bgLayer.frame = bounds.insetBy(dx: 2, dy: 2)
-        CATransaction.commit()
+        let frame = bounds.insetBy(dx: 2, dy: 2)
+        if bgLayer.frame != frame {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            bgLayer.frame = frame
+            CATransaction.commit()
+        }
+    }
+
+    override func viewWillMove(toSuperview newSuperview: NSView?) {
+        if newSuperview == nil { SpotlightIconHydrator.shared.cancel(iconView) }
+        super.viewWillMove(toSuperview: newSuperview)
     }
 
     override func viewDidChangeEffectiveAppearance() {
@@ -699,7 +786,7 @@ private final class SpotlightAppTileView: NSView {
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
-        if let existing = trackingAreaRef { removeTrackingArea(existing) }
+        guard trackingAreaRef == nil else { return }
         let area = NSTrackingArea(
             rect: bounds,
             options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
@@ -920,6 +1007,7 @@ private final class SpotlightPreviewPaneView: NSView {
     func update(with item: CommandResultItem?) {
         thumbnailTask?.cancel()
         thumbnailTask = nil
+        SpotlightIconHydrator.shared.cancel(thumbImageView)
         guard let item else {
             currentPathToken = nil
             thumbImageView.image = nil
@@ -957,7 +1045,7 @@ private final class SpotlightPreviewPaneView: NSView {
             openBtn.title = L("启动", "Launch")
             revealBtn.isHidden = false
             copyBtn.isHidden = true
-            thumbImageView.image = FileIconCache.shared.icon(forPath: app.url.path, pointSize: 88)
+            SpotlightIconHydrator.shared.show(path: app.url.path, size: 88, in: thumbImageView)
             thumbImageView.contentTintColor = nil
 
         case .calculator(let calc):
@@ -996,7 +1084,7 @@ private final class SpotlightPreviewPaneView: NSView {
             revealBtn.isHidden = true
             copyBtn.isHidden = true
             if let bundle = proc.bundleURL {
-                thumbImageView.image = FileIconCache.shared.icon(forPath: bundle.path, pointSize: 78)
+                SpotlightIconHydrator.shared.show(path: bundle.path, size: 78, in: thumbImageView)
                 thumbImageView.contentTintColor = nil
             } else {
                 let cfg = NSImage.SymbolConfiguration(pointSize: 42, weight: .medium)
@@ -1021,7 +1109,7 @@ private final class SpotlightPreviewPaneView: NSView {
 
     private func loadPreviewThumbnail(for url: URL, isDirectory: Bool) {
         thumbImageView.contentTintColor = nil
-        thumbImageView.image = FileIconCache.shared.icon(forPath: url.path, pointSize: 80)
+        SpotlightIconHydrator.shared.show(path: url.path, size: 80, folder: isDirectory, in: thumbImageView)
         guard !isDirectory else { return }
         let ext = url.pathExtension.lowercased()
         let imageExts: Set<String> = ["png", "jpg", "jpeg", "heic", "webp", "gif", "tiff", "bmp"]
@@ -1035,6 +1123,7 @@ private final class SpotlightPreviewPaneView: NSView {
         thumbnailTask = Task { [weak self] in
             let loaded = await withTaskCancellationHandler(operation: { await worker.value }, onCancel: { worker.cancel() })
             guard !Task.isCancelled, let self, self.currentPathToken == token, let loaded else { return }
+            SpotlightIconHydrator.shared.cancel(self.thumbImageView)
             self.thumbImageView.image = NSImage(cgImage: loaded, size: NSSize(width: loaded.width, height: loaded.height))
         }
     }
@@ -1330,7 +1419,96 @@ final class SpotlightSearchPanel: NSPanel,
         selectItem(at: index, scrollIntoView: true)
     }
 
+    // The acceptance seam enters only a disposable fixture scope. It runs
+    // the same recursive search, debounce, cancellation and materialization
+    // as a normal files panel; it cannot query the user's Spotlight index.
+    func startScopedDiskSearchForAcceptanceTesting(root: URL, query: String) {
+        let prefix = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
+            .appendingPathComponent("FinderX-SearchAcceptance-").path
+        precondition(root.resolvingSymlinksInPath().path.hasPrefix(prefix))
+        stopQuery()
+        syntheticKeyboardApps = nil
+        syntheticAppActivation = nil
+        syntheticCommandAcceptance = false
+        scopes = [SearchScopeOption(title: "Fixture", subtitle: root.path, scopeURL: root)]
+        scopePopup.removeAllItems()
+        scopePopup.addItem(withTitle: "Fixture")
+        selectedScopeIndex = 0
+        currentMode = .files
+        setDiskMode(true)
+        searchInput.stringValue = query
+        clearButton.isHidden = query.isEmpty
+        setExpanded(true, animated: false)
+        makeFirstResponder(searchInput)
+        runSearch()
+    }
+
+    func changeSearchTextForAcceptanceTesting(_ query: String) {
+        searchInput.stringValue = query
+        controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: searchInput))
+    }
+
+    var acceptanceSearchGeneration: Int { queryGeneration }
+    var acceptanceSearchURLs: [URL] { displayItems.compactMap { $0.fileItem?.url } }
+    var acceptanceResultIDs: [String] { displayItems.map(\.stableID) }
+    var acceptanceSearchBusy: Bool { isGatheringResults || isMaterializingResults || debounceTimer?.isValid == true }
+    var acceptanceStatusLabel: NSTextField { statusLabel }
+    var acceptanceHintLabel: NSTextField { hintLabel }
+
+    private var syntheticCommandAcceptance = false
+
+    func installSyntheticProcessCommandsForAcceptanceTesting(_ entries: [QuickProcessEntry]) {
+        precondition(entries.allSatisfy { $0.pid >= 9_000_000 })
+        stopQuery()
+        syntheticCommandAcceptance = true
+        currentMode = .processAndPorts
+        cachedPorts = []
+        cachedProcesses = entries
+        displayItems = []
+        selectedIndex = -1
+        selectionLost = false
+        transientStatusMessage = nil
+        searchInput.stringValue = ""
+        setExpanded(true, animated: false)
+        rebuildDisplayItems()
+    }
+
+    func installWindowCommandsForAcceptanceTesting() {
+        stopQuery()
+        syntheticCommandAcceptance = true
+        currentMode = .windows
+        displayItems = []
+        selectedIndex = -1
+        selectionLost = false
+        transientStatusMessage = nil
+        searchInput.stringValue = ""
+        setExpanded(true, animated: false)
+        rebuildDisplayItems()
+    }
+
+    /// Only an invalid synthetic process may enter actual activation. No
+    /// signal or AX command can be issued from this test seam.
+    func rejectSelectedUnknownProcessForAcceptanceTesting() {
+        precondition(syntheticCommandAcceptance && displayItems.indices.contains(selectedIndex))
+        guard case .process(let entry) = displayItems[selectedIndex] else { preconditionFailure("Expected synthetic process") }
+        precondition(entry.pid >= 9_000_000 && entry.startIdentity == nil)
+        activateItem(at: selectedIndex)
+    }
+
+    func showTerminationReceiptForAcceptanceTesting(_ result: PortManagerService.ExitResult,
+                                                     pid: Int32, identity: ProcessStartIdentity, name: String) {
+        precondition(syntheticCommandAcceptance && pid >= 9_000_000)
+        presentTerminationReceipt(result, pid: pid, identity: identity, name: name)
+    }
+
     var mountedSearchResultCountForBenchmark: Int { rowViews.count + appTileViews.count }
+    var mountedSearchTilesForBenchmark: Set<ObjectIdentifier> { Set(appTileViews.values.map(ObjectIdentifier.init)) }
+    var selectedAppIconMatchesCacheForTesting: Bool {
+        guard displayItems.indices.contains(selectedIndex), case .app(let app) = displayItems[selectedIndex],
+              let tile = appTileViews[displayItems[selectedIndex].stableID],
+              let expected = FileIconCache.shared.cachedIcon(forKey: app.url.path, pointSize: 52) else { return false }
+        return tile.matchesIconForTesting(expected)
+    }
     var presentationGenerationForBenchmark: Int { presentationGeneration }
     var mountedSearchRowsForBenchmark: Set<ObjectIdentifier> { Set(rowViews.values.map(ObjectIdentifier.init)) }
     var selectedSearchResultIDForBenchmark: String? {
@@ -2874,7 +3052,7 @@ final class SpotlightSearchPanel: NSPanel,
 
     private func renderDisplayItems() {
         isAutoLoadingMore = false
-        updatePreviewPane()
+        updatePreviewPane(rebuildGeometry: false)
         rebuildResultGeometry()
         renderVisibleResults()
     }
@@ -2951,6 +3129,10 @@ final class SpotlightSearchPanel: NSPanel,
         for id in Array(rowViews.keys) where !active.contains(id) || currentMode == .apps {
             if let row = rowViews.removeValue(forKey: id) { reusable.append(row) }
         }
+        var reusableTiles: [SpotlightAppTileView] = []
+        for id in Array(appTileViews.keys) where !active.contains(id) || currentMode != .apps {
+            if let tile = appTileViews.removeValue(forKey: id) { reusableTiles.append(tile) }
+        }
         for element in elements {
             if let header = element.header {
                 let v = headerViews[element.id] ?? {
@@ -2966,6 +3148,10 @@ final class SpotlightSearchPanel: NSPanel,
             let item = displayItems[index]
             if currentMode == .apps, case .app(let app) = item {
                 let tile = appTileViews[element.id] ?? {
+                    if let recycled = reusableTiles.popLast() {
+                        appTileViews[element.id] = recycled
+                        return recycled
+                    }
                     let created = SpotlightAppTileView(index: index, app: app)
                     created.onSelect = { [weak self] i in
                         self?.isNavigatingResults=true
@@ -3004,12 +3190,8 @@ final class SpotlightSearchPanel: NSPanel,
             }
         }
         for row in reusable { row.removeFromSuperview() }
-        for id in Array(appTileViews.keys) where !active.contains(id) { appTileViews.removeValue(forKey: id)?.removeFromSuperview() }
+        for tile in reusableTiles { tile.removeFromSuperview() }
         for id in Array(headerViews.keys) where !active.contains(id) { headerViews.removeValue(forKey: id)?.removeFromSuperview() }
-        if currentMode != .apps {
-            for tile in appTileViews.values { tile.removeFromSuperview() }
-            appTileViews.removeAll()
-        }
     }
 
     private func scrollSelectedResultIntoView() {
@@ -3036,7 +3218,7 @@ final class SpotlightSearchPanel: NSPanel,
         if previousID != id { updatePreviewPane() }
     }
 
-    private func updatePreviewPane() {
+    private func updatePreviewPane(rebuildGeometry: Bool = true) {
         let shouldShow = isExpanded
             && currentMode != .apps
             && selectedIndex >= 0
@@ -3050,7 +3232,7 @@ final class SpotlightSearchPanel: NSPanel,
             previewPane.update(with: item)
         }
         let width = resultGeometryWidth
-        if abs(width - resultLayoutWidth) > 0.5 {
+        if rebuildGeometry, abs(width - resultLayoutWidth) > 0.5 {
             rebuildResultGeometry()
             renderVisibleResults()
         }
@@ -3282,19 +3464,25 @@ final class SpotlightSearchPanel: NSPanel,
             guard !Task.isCancelled, let self, self.isVisible,
                   self.queryGeneration == generation, self.presentationGeneration == presentation else { return }
             self.terminationVerificationTask = nil
-            switch result {
-            case .exited:
-                self.cachedPorts.removeAll { $0.pid == pid && $0.startIdentity == identity }
-                self.cachedProcesses.removeAll { $0.pid == pid && $0.startIdentity == identity }
-                self.rebuildDisplayItems()
-                self.flashStatus(L("已确认进程退出：\(name)", "Process exit confirmed: \(name)"))
-            case .stillRunning:
-                self.flashStatus(L("\(name) 仍在运行，可能正在等待退出确认。", "\(name) is still running; it may be waiting for confirmation."))
-            case .unverified:
-                self.flashStatus(L("无法确认 \(name) 已退出，请刷新。", "Could not verify whether \(name) exited. Refresh to check."))
-            case .cancelled: return
-            }
+            guard result != .cancelled else { return }
+            self.presentTerminationReceipt(result, pid: pid, identity: identity, name: name)
             self.refreshSystemDataIfNeeded(force: true)
+        }
+    }
+
+    private func presentTerminationReceipt(_ result: PortManagerService.ExitResult, pid: Int32,
+                                            identity: ProcessStartIdentity, name: String) {
+        switch result {
+        case .exited:
+            cachedPorts.removeAll { $0.pid == pid && $0.startIdentity == identity }
+            cachedProcesses.removeAll { $0.pid == pid && $0.startIdentity == identity }
+            rebuildDisplayItems()
+            flashStatus(L("已确认进程退出：\(name)", "Process exit confirmed: \(name)"))
+        case .stillRunning:
+            flashStatus(L("\(name) 仍在运行，可能正在等待退出确认。", "\(name) is still running; it may be waiting for confirmation."))
+        case .unverified:
+            flashStatus(L("无法确认 \(name) 已退出，请刷新。", "Could not verify whether \(name) exited. Refresh to check."))
+        case .cancelled: return
         }
     }
 

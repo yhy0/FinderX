@@ -41,6 +41,14 @@ final class ProductivityWidgetPanel: DesktopWidgetBasePanel {
     private let quotaSection = NSStackView()
     private let quotaHeaderLabel = NSTextField(labelWithString: "")
     private let quotaUpdatedLabel = NSTextField(labelWithString: "")
+    private let tokenSummaryContainer = AppearanceAwareView()
+    private let tokenSummaryTitleLabel = NSTextField(labelWithString: "")
+    private let tokenTotalRollingLabel = RollingNumberLabel(
+        font: RollingNumberLabel.makeRoundedTabularFont(size: 21, weight: .semibold),
+        textColor: .labelColor
+    )
+    private let tokenCostDetailLabel = NSTextField(labelWithString: "")
+    private let tokenMeterBar = SegmentedMeterBarView(barHeight: 7, showsLegend: true)
     private let quotaCardsStack = NSStackView()
 
     private let midSeparator = SoftSeparatorView(axis: .horizontal)
@@ -115,6 +123,7 @@ final class ProductivityWidgetPanel: DesktopWidgetBasePanel {
         modeSwitch.setLabel(L("额度", "AI"), forSegment: 2)
         hourlyChartTitle.stringValue = L("今日 24 小时敲击分布", "Today's 24h Keystroke Activity")
         quotaHeaderLabel.stringValue = L("大模型套餐额度", "LLM Quotas")
+        tokenSummaryTitleLabel.stringValue = L("7 日用量样本", "7d Token Sample")
         updateLockIcon()
         if mode != .llmQuota, isVisible, let lastInputSnapshot { renderInput(lastInputSnapshot) }
         if mode != .inputStats, isVisible, let lastQuotaBundle { renderQuotas(lastQuotaBundle, force: true) }
@@ -269,24 +278,64 @@ final class ProductivityWidgetPanel: DesktopWidgetBasePanel {
 
     private func setupQuotaSection() {
         quotaHeaderLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .semibold)
-        quotaHeaderLabel.textColor = .secondaryLabelColor
+        quotaHeaderLabel.textColor = LiquidGlassTokens.readableSecondaryText
 
         quotaUpdatedLabel.font = .monospacedDigitSystemFont(ofSize: 10, weight: .medium)
-        quotaUpdatedLabel.textColor = .tertiaryLabelColor
+        quotaUpdatedLabel.textColor = LiquidGlassTokens.readableSecondaryText
         quotaUpdatedLabel.alignment = .right
 
         let qHeader = NSStackView(views: [quotaHeaderLabel, NSView(), quotaUpdatedLabel])
         qHeader.orientation = .horizontal
         qHeader.alignment = .centerY
 
+        // One hero metric inside the widget's native glass surface. Provider
+        // details are rows below, not another series of nested cards.
+        tokenSummaryTitleLabel.font = .systemFont(ofSize: 10, weight: .semibold)
+        tokenSummaryTitleLabel.textColor = LiquidGlassTokens.readableSecondaryText
+        tokenSummaryTitleLabel.toolTip = L("仅已验证的本地记录；Codex 为最多 40 个文件的限量日志样本，不是完整账单。未支持的提供方不计入。",
+                                           "Verified local records only; Codex reads a bounded sample of up to 40 files. Not a complete bill; unsupported providers are excluded.")
+        tokenSummaryTitleLabel.lineBreakMode = .byTruncatingTail
+        tokenSummaryTitleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        tokenSummaryTitleLabel.stringValue = L("7 日用量样本", "7d Token Sample")
+
+        tokenCostDetailLabel.font = .monospacedDigitSystemFont(ofSize: 10, weight: .medium)
+        tokenCostDetailLabel.textColor = LiquidGlassTokens.readableSecondaryText
+        tokenCostDetailLabel.alignment = .right
+        tokenCostDetailLabel.lineBreakMode = .byTruncatingTail
+
+        tokenTotalRollingLabel.alignment = .right
+        tokenTotalRollingLabel.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
+        let tokenTopRow = NSStackView(views: [tokenSummaryTitleLabel, NSView(), tokenTotalRollingLabel])
+        tokenTopRow.orientation = .horizontal
+        tokenTopRow.alignment = .centerY
+        tokenTopRow.spacing = 6
+
+        let tokenCol = NSStackView(views: [tokenTopRow, tokenMeterBar, tokenCostDetailLabel])
+        tokenCol.orientation = .vertical
+        tokenCol.alignment = .leading
+        tokenCol.spacing = 5
+        tokenCol.translatesAutoresizingMaskIntoConstraints = false
+        tokenSummaryContainer.addSubview(tokenCol)
+        NSLayoutConstraint.activate([
+            tokenCol.topAnchor.constraint(equalTo: tokenSummaryContainer.topAnchor, constant: 4),
+            tokenCol.bottomAnchor.constraint(equalTo: tokenSummaryContainer.bottomAnchor, constant: -8),
+            tokenCol.leadingAnchor.constraint(equalTo: tokenSummaryContainer.leadingAnchor, constant: 4),
+            tokenCol.trailingAnchor.constraint(equalTo: tokenSummaryContainer.trailingAnchor, constant: -4)
+        ])
+        for v in tokenCol.arrangedSubviews {
+            v.widthAnchor.constraint(equalTo: tokenCol.widthAnchor).isActive = true
+        }
+        tokenSummaryContainer.isHidden = true
+
         quotaCardsStack.orientation = .vertical
         quotaCardsStack.alignment = .leading
-        quotaCardsStack.spacing = 8
+        quotaCardsStack.spacing = 0
 
         quotaSection.orientation = .vertical
         quotaSection.alignment = .leading
         quotaSection.spacing = 6
         quotaSection.addArrangedSubview(qHeader)
+        quotaSection.addArrangedSubview(tokenSummaryContainer)
         quotaSection.addArrangedSubview(quotaCardsStack)
 
         for v in quotaSection.arrangedSubviews {
@@ -370,10 +419,56 @@ final class ProductivityWidgetPanel: DesktopWidgetBasePanel {
             quotaUpdatedLabel.stringValue = ""
         }
 
+        var structureChanged = false
+        let totalTokens = bundle.totalTokens7d
+        let shouldShowTokenSummary = totalTokens > 0
+        if tokenSummaryContainer.isHidden == shouldShowTokenSummary {
+            tokenSummaryContainer.isHidden = !shouldShowTokenSummary
+            structureChanged = true
+        }
+        if shouldShowTokenSummary {
+            tokenTotalRollingLabel.setText(
+                "\(LLMQuotaService.formatTokens(totalTokens)) tokens",
+                animated: true
+            )
+            let segments = bundle.tokenBreakdownByProvider.map { item in
+                SegmentedMeterBarView.Segment(
+                    id: item.provider.rawValue,
+                    label: item.provider.shortName,
+                    value: Double(item.tokens),
+                    formattedValue: LLMQuotaService.formatTokens(item.tokens),
+                    color: item.provider.accentColor
+                )
+            }
+            tokenMeterBar.update(segments: segments, animated: true)
+
+            var detailParts: [String] = []
+            if bundle.totalInputTokens7d > 0 || bundle.totalOutputTokens7d > 0 {
+                detailParts.append(L(
+                    "非缓存入 \(LLMQuotaService.formatTokens(bundle.totalInputTokens7d)) · 出 \(LLMQuotaService.formatTokens(bundle.totalOutputTokens7d))",
+                    "Uncached in \(LLMQuotaService.formatTokens(bundle.totalInputTokens7d)) · Out \(LLMQuotaService.formatTokens(bundle.totalOutputTokens7d))"
+                ))
+            }
+            if bundle.totalCacheTokens7d > 0 {
+                detailParts.append(L(
+                    "缓存 \(LLMQuotaService.formatTokens(bundle.totalCacheTokens7d))",
+                    "Cache \(LLMQuotaService.formatTokens(bundle.totalCacheTokens7d))"
+                ))
+            }
+            if bundle.totalEstimatedCostUSD7d > 0.01 {
+                detailParts.append(L(
+                    "部分估算 \(LLMQuotaService.formatUSD(bundle.totalEstimatedCostUSD7d))",
+                    "Partial est. \(LLMQuotaService.formatUSD(bundle.totalEstimatedCostUSD7d))"
+                ))
+            }
+            tokenCostDetailLabel.stringValue = detailParts.joined(separator: " · ")
+            tokenCostDetailLabel.toolTip = tokenCostDetailLabel.stringValue
+            tokenCostDetailLabel.isHidden = detailParts.isEmpty
+        }
+
         let visible = Array(bundle.activeProviders.prefix(mode == .overview ? 3 : bundle.activeProviders.count))
         let compact = mode == .overview
         let desired = Set(visible.map(\.provider))
-        var structureChanged = false
         for provider in Array(quotaCards.keys) where !desired.contains(provider) {
             if let old = quotaCards.removeValue(forKey: provider) {
                 quotaCardsStack.removeArrangedSubview(old.view)
@@ -438,7 +533,7 @@ final class ProductivityWidgetPanel: DesktopWidgetBasePanel {
     private func makeProviderRow(_ snap: LLMProviderQuotaSnapshot, compact: Bool, expanded: Bool) -> NSView {
         let card = QuotaRingCardView()
         card.onClick = { [weak self, weak card] in
-            if let card { FinderMotion.animateTapPop(card, scale: 0.97) }
+            if let card { FinderMotion.animateTapPop(card, scale: 0.985) }
             self?.toggleQuotaCardExpansion(for: snap.provider)
         }
         card.toolTip = L("点击查看重置时间与周期明细（仅读取已有快照）", "Click to view reset time & window details (cached snapshot only)")
@@ -463,16 +558,20 @@ final class ProductivityWidgetPanel: DesktopWidgetBasePanel {
         let name = NSTextField(labelWithString: snap.provider.displayName)
         name.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .semibold)
         name.textColor = .labelColor
+        name.lineBreakMode = .byTruncatingTail
+        name.toolTip = name.stringValue
 
         let badge = NSTextField(labelWithString: snap.planBadge)
         badge.font = .systemFont(ofSize: 10, weight: .medium)
-        badge.textColor = .secondaryLabelColor
+        badge.textColor = LiquidGlassTokens.readableSecondaryText
+        badge.toolTip = badge.stringValue
         badge.alignment = .right
+        badge.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         let chevronName = expanded ? "chevron.up" : "chevron.down"
         let chevronCfg = NSImage.SymbolConfiguration(pointSize: 9, weight: .semibold)
         let chevron = NSImageView(image: NSImage(systemSymbolName: chevronName, accessibilityDescription: nil)?.withSymbolConfiguration(chevronCfg) ?? NSImage())
-        chevron.contentTintColor = .tertiaryLabelColor
+        chevron.contentTintColor = LiquidGlassTokens.readableSecondaryText
 
         let topRow = NSStackView(views: [name, NSView(), badge, chevron])
         topRow.orientation = .horizontal
@@ -493,8 +592,14 @@ final class ProductivityWidgetPanel: DesktopWidgetBasePanel {
         }
         let summaryLabel = NSTextField(labelWithString: summaryText)
         summaryLabel.font = .monospacedDigitSystemFont(ofSize: 10, weight: .medium)
-        summaryLabel.textColor = .secondaryLabelColor
+        summaryLabel.textColor = LiquidGlassTokens.readableSecondaryText
         summaryLabel.lineBreakMode = .byTruncatingTail
+        summaryLabel.toolTip = summaryText
+        summaryLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        card.setAccessibilityElement(true)
+        card.setAccessibilityRole(.button)
+        card.setAccessibilityLabel([snap.provider.displayName, snap.planBadge, summaryText,
+                 expanded ? L("已展开", "Expanded") : L("已折叠", "Collapsed")].joined(separator: ", "))
 
         let rightCol = NSStackView(views: [topRow, summaryLabel])
         rightCol.orientation = .vertical
@@ -506,6 +611,10 @@ final class ProductivityWidgetPanel: DesktopWidgetBasePanel {
         headerRow.orientation = .horizontal
         headerRow.alignment = .centerY
         headerRow.spacing = 9
+        rightCol.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        rightCol.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        rightCol.widthAnchor.constraint(equalTo: headerRow.widthAnchor, constant: -(ringSize + headerRow.spacing)).isActive = true
+        summaryLabel.widthAnchor.constraint(equalTo: rightCol.widthAnchor).isActive = true
 
         let outerStack = NSStackView(views: [headerRow])
         outerStack.orientation = .vertical
@@ -522,7 +631,8 @@ final class ProductivityWidgetPanel: DesktopWidgetBasePanel {
             for win in snap.windows {
                 let wTitle = NSTextField(labelWithString: win.title)
                 wTitle.font = .systemFont(ofSize: 10, weight: .medium)
-                wTitle.textColor = .secondaryLabelColor
+                wTitle.textColor = LiquidGlassTokens.readableSecondaryText
+                wTitle.toolTip = win.title
 
                 var rightText = win.valueText
                 if let reset = win.resetCountdownText {
@@ -533,6 +643,8 @@ final class ProductivityWidgetPanel: DesktopWidgetBasePanel {
                 wVal.textColor = .labelColor
                 wVal.alignment = .right
                 wVal.lineBreakMode = .byTruncatingMiddle
+                wVal.toolTip = rightText
+                wVal.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
                 let wRow = NSStackView(views: [wTitle, NSView(), wVal])
                 wRow.orientation = .horizontal
@@ -543,15 +655,23 @@ final class ProductivityWidgetPanel: DesktopWidgetBasePanel {
             if !snap.detailLine.isEmpty {
                 let detail = NSTextField(labelWithString: snap.detailLine)
                 detail.font = .systemFont(ofSize: 10)
-                detail.textColor = .tertiaryLabelColor
+                detail.textColor = LiquidGlassTokens.readableSecondaryText
                 detail.lineBreakMode = .byTruncatingTail
+                detail.toolTip = detail.stringValue
                 outerStack.addArrangedSubview(detail)
                 detail.widthAnchor.constraint(equalTo: outerStack.widthAnchor).isActive = true
             }
         }
 
         card.addSubview(outerStack)
+        let divider = SoftSeparatorView(axis: .horizontal)
+        divider.translatesAutoresizingMaskIntoConstraints = false
+        card.addSubview(divider)
         NSLayoutConstraint.activate([
+            divider.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 6),
+            divider.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -6),
+            divider.bottomAnchor.constraint(equalTo: card.bottomAnchor),
+            divider.heightAnchor.constraint(equalToConstant: 1),
             outerStack.topAnchor.constraint(equalTo: card.topAnchor, constant: 6),
             outerStack.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -6),
             outerStack.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 8),
@@ -627,6 +747,24 @@ final class ProductivityWidgetPanel: DesktopWidgetBasePanel {
     @objc private func grantPermissionClicked() {
         GlobalInputStatsService.shared.requestPermissionAndStart()
     }
+
+    #if DEBUG
+    func renderQuotaLayoutFixture(_ bundle: LLMQuotaBundle, width: CGFloat, expanded: LLMProviderKind? = nil) {
+        // Never subscribe or request network/permissions in a layout test.
+        mode = .llmQuota
+        modeSwitch.selectedSegment = 2
+        lastQuotaBundle = bundle
+        expandedQuotaProviders = expanded.map { [$0] } ?? []
+        var newFrame = frame
+        newFrame.size.width = width
+        setFrame(newFrame, display: false)
+        applyModeVisibility()
+        renderQuotas(bundle, force: true)
+        widgetContentView.layoutSubtreeIfNeeded()
+    }
+    var quotaRowsForLayoutFixture: [NSView] { quotaCardsStack.arrangedSubviews }
+    var quotaHeroForLayoutFixture: RollingNumberLabel { tokenTotalRollingLabel }
+    #endif
 
     private static func formatCompactInt(_ n: Int) -> String {
         if n >= 100_000 {
@@ -722,9 +860,15 @@ private final class QuotaRingCardView: NSView {
         }
     }
 
+    override func accessibilityPerformPress() -> Bool {
+        guard let onClick else { return false }
+        onClick()
+        return true
+    }
+
     private func updateBackground() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            let alpha: CGFloat = self.isHovered ? 0.10 : 0.05
+            let alpha: CGFloat = self.isHovered ? 0.065 : 0
             self.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(alpha).cgColor
         }
     }

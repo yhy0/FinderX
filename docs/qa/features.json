@@ -66,9 +66,22 @@
         },
         "cancel": {
           "target": "取消关闭/恢复中断且保持焦点",
-          "status": "missing",
-          "evidence": [],
-          "gap": "尚无此场景的直接验证断言；补足隔离fixture及真实入口。"
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "MissingFileWorkflowAcceptanceTests.testWorkspaceCloseVetoPreservesActiveTabAndSelectedFile",
+              "file": "Tests/RegressionTests/MissingFileWorkflowAcceptanceTests.swift",
+              "layer": "N",
+              "execution": "default"
+            },
+            {
+              "test": "MissingFileWorkflowAcceptanceTests.testSpaceNativeConfirmationVetoesCloseUntilCancelled",
+              "file": "Tests/RegressionTests/MissingFileWorkflowAcceptanceTests.swift",
+              "layer": "N",
+              "execution": "default"
+            }
+          ],
+          "gap": "验证离屏工作区及真实隔离确认 sheet；尚缺签名 App 外部恢复操作。"
         },
         "recovery": {
           "target": "重启恢复窗格、标签、路径与视图",
@@ -129,6 +142,21 @@
               "file": "Tests/RegressionTests/DesignSystemComplianceTests.swift",
               "layer": "N",
               "execution": "default"
+            },
+            {
+              "test": "WorkspaceChromeContinuityTests.testFileWindowChromeUsesTheirExistingFullSizeBackdrop",
+              "file": "Tests/RegressionTests/WorkspaceChromeContinuityTests.swift",
+              "layer": "N",
+              "execution": "default"
+            },
+            {
+              "test": "WorkspaceChromeContinuityTests.testNativeWorkspaceToolbarDuringSidebarAndInspectorTransitions",
+              "file": "Tests/RegressionTests/WorkspaceChromeContinuityTests.swift",
+              "layer": "E",
+              "execution": "opt-in",
+              "env": {
+                "FINDERX_WORKSPACE_CHROME_CAPTURE_DIR": "/tmp/finderx-workspace-chrome-captures"
+              }
             }
           ],
           "gap": "工作区四种布局与单窗格实际窗口中英文深浅窄宽、面包屑完整路径 tooltip；实际签名入口、悬浮检查器和动态数据截图仍待验收。"
@@ -454,15 +482,32 @@
         },
         "recovery": {
           "target": "重新查询、恢复卷与标签状态",
-          "status": "missing",
-          "evidence": [],
-          "gap": "尚无此场景的直接验证断言；补足隔离fixture及真实入口。"
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "MissingFileWorkflowAcceptanceTests.testVirtualQueryRetryRestoresTagAndOrdinaryDirectoryAndVolumeReading",
+              "file": "Tests/RegressionTests/MissingFileWorkflowAcceptanceTests.swift",
+              "layer": "N",
+              "execution": "default"
+            }
+          ],
+          "gap": "隔离虚拟查询错误重试及实际目录/卷；未触发真实 mds 与卸载。"
         },
         "performance": {
           "target": "代表性压力下测量响应、取消、回收及空闲消耗",
-          "status": "missing",
-          "evidence": [],
-          "gap": "尚无此场景的直接验证断言；补足隔离fixture及真实入口。"
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "FeaturePerformanceBoundaryTests.testNativeRecentsTagsFailureAndDirectoryRecoveryPerformance",
+              "file": "Tests/RegressionTests/FeaturePerformanceBoundaryTests.swift",
+              "layer": "P",
+              "execution": "opt-in",
+              "env": {
+                "FINDERX_COVERAGE_PERF": "1"
+              }
+            }
+          ],
+          "gap": "隔离原生最近项目/标签失败切换与 500 行恢复，真实 mds 查询、收藏与卷变化端到端仍待验收。"
         },
         "visual": {
           "target": "虚拟目录加载失败、空态与截断提示",
@@ -573,9 +618,18 @@
               "file": "Tests/RegressionTests/TransferConfirmationVisualTests.swift",
               "layer": "N",
               "execution": "default"
+            },
+            {
+              "test": "CorePerformanceBenchmarkTests.testCoreFileManagementBenchmark",
+              "file": "Tests/RegressionTests/CorePerformanceBenchmarkTests.swift",
+              "layer": "P",
+              "execution": "opt-in",
+              "env": {
+                "FINDERX_CORE_BENCHMARK": "1"
+              }
             }
           ],
-          "gap": "20 已完成传输 + 60 高频同高文本更新不重复整表布局、长短文本变化正确重排；真实文件传输 I/O 和签名 UI 帧统计仍需补。"
+          "gap": "真实临时目录创建、复制、移入与缓存；跨卷和长任务实际签名 App 尚未验收。"
         },
         "visual": {
           "target": "部分成功、取消、冲突和回执无完成辉光",
@@ -675,9 +729,19 @@
         },
         "performance": {
           "target": "代表性压力下测量响应、取消、回收及空闲消耗",
-          "status": "missing",
-          "evidence": [],
-          "gap": "尚无此场景的直接验证断言；补足隔离fixture及真实入口。"
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "FeaturePerformanceBoundaryTests.testBatchTrashReceiptAndRestorePerformance",
+              "file": "Tests/RegressionTests/FeaturePerformanceBoundaryTests.swift",
+              "layer": "P",
+              "execution": "opt-in",
+              "env": {
+                "FINDERX_COVERAGE_PERF": "1"
+              }
+            }
+          ],
+          "gap": "400 文件真实临时目录移入替代废纸篓及精确还原；未触碰系统废纸篓及访客文件。"
         },
         "visual": {
           "target": "明确显示部分成功、失败、未执行",
@@ -733,9 +797,16 @@
         },
         "cancel": {
           "target": "取消旧扫描与离开页面停止刷新",
-          "status": "missing",
-          "evidence": [],
-          "gap": "尚无此场景的直接验证断言；补足隔离fixture及真实入口。"
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "MissingWindowMotionAcceptanceTests.testLeavingSystemStatusCancelsPendingPortsAndClearsRows",
+              "file": "Tests/RegressionTests/MissingWindowMotionAcceptanceTests.swift",
+              "layer": "N",
+              "execution": "default"
+            }
+          ],
+          "gap": "隔离控制器取消任务和停止刷新；未覆盖所有真实硬件状态。"
         },
         "recovery": {
           "target": "并发消费者共用 port scan",
@@ -786,9 +857,16 @@
         },
         "visual": {
           "target": "多表格排序与陈旧数据标记",
-          "status": "missing",
-          "evidence": [],
-          "gap": "尚无此场景的直接验证断言；补足隔离fixture及真实入口。"
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "VisualHierarchyRegressionTests.testSystemStatusPreservesIndependentCardsAndMotionSurfaces",
+              "file": "Tests/RegressionTests/VisualHierarchyRegressionTests.swift",
+              "layer": "N",
+              "execution": "default"
+            }
+          ],
+          "gap": "原生受控宽窄、深浅色和入口fixture已覆盖，真实签名App与完整视觉场景仍需验证。"
         },
         "maintenance_window_width": {
           "target": "主窗口从宽布局缩至声明的 840pt 最小宽度，功能选择、容量、筛选和侧栏仍可用；恢复宽布局保留选择和筛选内容",
@@ -861,15 +939,29 @@
         },
         "error": {
           "target": "驱动/辅助程序拒绝与温度读数陈旧",
-          "status": "missing",
-          "evidence": [],
-          "gap": "尚无此场景的直接验证断言；补足隔离fixture及真实入口。"
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "MissingHardwareWidgetAcceptanceTests.testFanPopoverNativeMissingHelperAndUnavailableSensorClearPreviousTemperature",
+              "file": "Tests/RegressionTests/MissingHardwareWidgetAcceptanceTests.swift",
+              "layer": "N",
+              "execution": "default"
+            }
+          ],
+          "gap": "缺 helper 和不可用温度原生界面；实际驱动拒绝和陈旧温度时间边界待验。"
         },
         "cancel": {
           "target": "暂停控制或撤销权限，不持续写硬件",
-          "status": "missing",
-          "evidence": [],
-          "gap": "尚无此场景的直接验证断言；补足隔离fixture及真实入口。"
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "MissingHardwareWidgetAcceptanceTests.testFanAuthorizationGenerationRejectsCommandsAfterModeChangeUninstallOrQuit",
+              "file": "Tests/RegressionTests/MissingHardwareWidgetAcceptanceTests.swift",
+              "layer": "U",
+              "execution": "default"
+            }
+          ],
+          "gap": "真实授权代数策略；未写硬件或撤销系统授权。"
         },
         "recovery": {
           "target": "电量保护死区",
@@ -886,9 +978,32 @@
         },
         "visual": {
           "target": "传感器不可用、策略、警告辨识",
-          "status": "missing",
-          "evidence": [],
-          "gap": "尚无此场景的直接验证断言；补足隔离fixture及真实入口。"
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "MissingHardwareWidgetAcceptanceTests.testFanPopoverNativeMissingHelperAndUnavailableSensorClearPreviousTemperature",
+              "file": "Tests/RegressionTests/MissingHardwareWidgetAcceptanceTests.swift",
+              "layer": "N",
+              "execution": "default"
+            }
+          ],
+          "gap": "原生传感器与策略呈现；需签名 App 实际设备确认。"
+        },
+        "performance": {
+          "target": "隔离代表性负载下的真实路径或安全策略边界",
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "FeaturePerformanceBoundaryTests.testSafetyPoliciesAndStartupCommandBoundaryPerformance",
+              "file": "Tests/RegressionTests/FeaturePerformanceBoundaryTests.swift",
+              "layer": "P",
+              "execution": "opt-in",
+              "env": {
+                "FINDERX_COVERAGE_PERF": "1"
+              }
+            }
+          ],
+          "gap": "电池保护策略模型；不写 IOKit、不改风扇，不等同真实硬件/SMART 延迟。"
         }
       }
     },
@@ -904,7 +1019,7 @@
       },
       "scenarios": {
         "normal": {
-          "target": "排名限制保持真实总量",
+          "target": "排名限制保持真实总量；优先索引浅层目录，真实隐藏目录可正常下钻",
           "status": "partial",
           "evidence": [
             {
@@ -912,16 +1027,55 @@
               "file": "Tests/RegressionTests/DirectorySpaceScannerTests.swift",
               "layer": "I",
               "execution": "default"
+            },
+            {
+              "test": "DirectorySpaceScannerTests.testDeepBranchCannotConsumeReservedShallowSiblingSlots",
+              "file": "Tests/RegressionTests/DirectorySpaceScannerTests.swift",
+              "layer": "I",
+              "execution": "default"
+            },
+            {
+              "test": "DirectorySpaceScannerTests.testLiveLocalDirectoryReadOnlyInspection",
+              "file": "Tests/RegressionTests/DirectorySpaceScannerTests.swift",
+              "layer": "E",
+              "execution": "opt-in",
+              "env": {
+                "FINDERX_SPACE_LOCAL_READ_ONLY": "1"
+              }
             }
           ],
           "gap": "现有证据仅覆盖列出的断言，仍需通过该工作流的真实入口核实结果、异常及恢复。"
         },
         "error": {
-          "target": "不完整测量显示原因",
+          "target": "不完整测量显示原因；聚合大小完整但子项索引缺失时绝不伪造完整列表",
           "status": "partial",
           "evidence": [
             {
               "test": "DirectorySpaceScannerTests.testBoundedAndUnreadableScansReportIncompleteMeasurements",
+              "file": "Tests/RegressionTests/DirectorySpaceScannerTests.swift",
+              "layer": "I",
+              "execution": "default"
+            },
+            {
+              "test": "DirectorySpaceScannerTests.testCompactIndexBudgetOmitsNoDirectorySilentlyOnCachedDrill",
+              "file": "Tests/RegressionTests/DirectorySpaceScannerTests.swift",
+              "layer": "I",
+              "execution": "default"
+            },
+            {
+              "test": "DirectorySpaceScannerTests.testDepthLimitAndPackageGranularityDoNotFakeCompleteDrill",
+              "file": "Tests/RegressionTests/DirectorySpaceScannerTests.swift",
+              "layer": "I",
+              "execution": "default"
+            },
+            {
+              "test": "DirectorySpaceScannerTests.testRootIndexCapRetainsOriginalCompletePrimaryRanking",
+              "file": "Tests/RegressionTests/DirectorySpaceScannerTests.swift",
+              "layer": "I",
+              "execution": "default"
+            },
+            {
+              "test": "DirectorySpaceScannerTests.testIncompleteEnumerationDoesNotFinalizeUnvisitedCachedChildrenAsComplete",
               "file": "Tests/RegressionTests/DirectorySpaceScannerTests.swift",
               "layer": "I",
               "execution": "default"
@@ -951,21 +1105,50 @@
               "file": "Tests/RegressionTests/DirectorySpaceScannerTests.swift",
               "layer": "I",
               "execution": "default"
+            },
+            {
+              "test": "DirectorySpaceScannerTests.testIndexedDrillFallbackStillStartsWithDuplicateVerificationInFlight",
+              "file": "Tests/RegressionTests/DirectorySpaceScannerTests.swift",
+              "layer": "I",
+              "execution": "default"
             }
           ],
           "gap": "现有证据仅覆盖列出的断言，仍需通过该工作流的真实入口核实结果、异常及恢复。"
         },
         "performance": {
           "target": "代表性压力下测量响应、取消、回收及空闲消耗",
-          "status": "missing",
-          "evidence": [],
-          "gap": "尚无此场景的直接验证断言；补足隔离fixture及真实入口。"
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "CleanupMotionBenchmarkTests.testNativeCleanupComponentsAndTempSpaceScan",
+              "file": "Tests/RegressionTests/CleanupMotionBenchmarkTests.swift",
+              "layer": "P",
+              "execution": "opt-in",
+              "env": {
+                "FINDERX_MOTION_BENCHMARK": "1"
+              }
+            }
+          ],
+          "gap": "3584 临时文件扫描及原生 Treemap 交互；全盘扫描、权限受限与 GPU 实呈现待验收。"
         },
         "visual": {
           "target": "长目录名、下钻与进度",
-          "status": "missing",
-          "evidence": [],
-          "gap": "尚无此场景的直接验证断言；补足隔离fixture及真实入口。"
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "AgentUsageAndFeedbackTests.testRollingValueNarrowTruncationAndAccessibility",
+              "file": "Tests/RegressionTests/AgentUsageAndFeedbackTests.swift",
+              "layer": "N",
+              "execution": "default"
+            },
+            {
+              "test": "VisualHierarchyRegressionTests.testSpaceAnalysisActualScanUsesWeightedSummary",
+              "file": "Tests/RegressionTests/VisualHierarchyRegressionTests.swift",
+              "layer": "N",
+              "execution": "default"
+            }
+          ],
+          "gap": "仅新增针对性fixture证据，未覆盖完整签名应用真实入口及此场景的其他边界。"
         },
         "duplicate_content_review": {
           "target": "空间分析自动核验重复文件并作为同一分类 Tab 展示；内容逐字节确认，范围/IO预算、系统/云/硬链接/Git保护；分组显示、手动勾选且每组保留一份，切分类不重新扫描；预览、移动前复核、部分结果、取消及不覆盖恢复；逻辑重复量不冒充实际可回收空间",
@@ -1201,21 +1384,45 @@
         },
         "cancel": {
           "target": "取消计划、取消一项或整批",
-          "status": "missing",
-          "evidence": [],
-          "gap": "尚无此场景的直接验证断言；补足隔离fixture及真实入口。"
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "MissingFileWorkflowAcceptanceTests.testNativeJunkPlanAndWholeScanCancellationPreserveFilesAndSelection",
+              "file": "Tests/RegressionTests/MissingFileWorkflowAcceptanceTests.swift",
+              "layer": "N",
+              "execution": "default"
+            }
+          ],
+          "gap": "原生清理计划与整批扫描取消；真实用户文件及卸载未操作。"
         },
         "recovery": {
           "target": "失败后重试且保留白名单及已完成回执",
-          "status": "missing",
-          "evidence": [],
-          "gap": "尚无此场景的直接验证断言；补足隔离fixture及真实入口。"
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "MissingFileWorkflowAcceptanceTests.testCleanupRetryKeepsWhitelistAndCompletedReceiptOnDisk",
+              "file": "Tests/RegressionTests/MissingFileWorkflowAcceptanceTests.swift",
+              "layer": "I",
+              "execution": "default"
+            }
+          ],
+          "gap": "隔离白名单和回执重试；未运行实际卸载。"
         },
         "performance": {
           "target": "代表性压力下测量响应、取消、回收及空闲消耗",
-          "status": "missing",
-          "evidence": [],
-          "gap": "尚无此场景的直接验证断言；补足隔离fixture及真实入口。"
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "FeaturePerformanceBoundaryTests.testScopedJunkScanAndCancellationPerformance",
+              "file": "Tests/RegressionTests/FeaturePerformanceBoundaryTests.swift",
+              "layer": "P",
+              "execution": "opt-in",
+              "env": {
+                "FINDERX_COVERAGE_PERF": "1"
+              }
+            }
+          ],
+          "gap": "48 个隔离缓存叶扫描和预取消；真实软件卸载与系统清理不执行。运行中旧 Claude 保护用例改为自行编译且校验实际 PID/路径的正向测试进程；不等同所有真实进程/系统版本验收。"
         },
         "visual": {
           "target": "危险动作和部分结果、预计和实际大小",
@@ -1226,18 +1433,36 @@
               "file": "Tests/RegressionTests/IndependentPanelSpacingTests.swift",
               "layer": "N",
               "execution": "default"
+            },
+            {
+              "test": "VisualHierarchyRegressionTests.testJunkCleanupGroupedSummaryPreservesSelectionAndActions",
+              "file": "Tests/RegressionTests/VisualHierarchyRegressionTests.swift",
+              "layer": "N",
+              "execution": "default"
             }
           ],
           "gap": "维护任务入口与清理支持弹层（初始、展开）几何、执行操作可达、文字对比；完整清理确认和实际删除回执仍需独立验收。"
         },
         "mole_scoped_cache_and_read_only_inventory": {
-          "target": "微信、企微、Obsidian 精确缓存叶与共享容器保护；工具真实路径并重新验证；模拟器可用性、版本、系统只读占用不误删；可选择与只读项目分离、未知及取消失败关闭",
+          "target": "微信、企微、Obsidian 精确缓存叶（运行时可预选、退出后方可执行、复核）、小程序仅可重建资源与共享容器保护；工具真实路径并重新验证；模拟器可用性、版本、系统只读占用不误删；Claude 旧二进制仅在当前/最新排除、进程占用及身份核验后手动可选；未知及取消失败关闭",
           "status": "partial",
           "evidence": [
             {
               "test": "JunkScopedCleanupRulesTests.testMessagingCacheLeavesExcludeUserContentAndSymlinkEscape",
               "file": "Tests/RegressionTests/JunkScopedCleanupRulesTests.swift",
               "layer": "I",
+              "execution": "default"
+            },
+            {
+              "test": "JunkScopedCleanupRulesTests.testMiniProgramLeavesNeverIncludeWholeRuntimeOrUserState",
+              "file": "Tests/RegressionTests/JunkScopedCleanupRulesTests.swift",
+              "layer": "I",
+              "execution": "default"
+            },
+            {
+              "test": "JunkScopedCleanupRulesTests.testRunningMessagingCacheCanBeSelectedButNeverCleanedUntilIdle",
+              "file": "Tests/RegressionTests/JunkScopedCleanupRulesTests.swift",
+              "layer": "N",
               "execution": "default"
             },
             {
@@ -1283,6 +1508,18 @@
               "execution": "default"
             },
             {
+              "test": "JunkScopedCleanupRulesTests.testRetiredClaudeBinaryRejectsOccupiedRetargetedUnknownAndCancelled",
+              "file": "Tests/RegressionTests/JunkScopedCleanupRulesTests.swift",
+              "layer": "I",
+              "execution": "default"
+            },
+            {
+              "test": "JunkScopedCleanupRulesTests.testRetiredClaudeScopedScanNativeSelectionAndPrecleanRevalidation",
+              "file": "Tests/RegressionTests/JunkScopedCleanupRulesTests.swift",
+              "layer": "N",
+              "execution": "default"
+            },
+            {
               "test": "JunkScopedCleanupRulesTests.testReadOnlyOldFilesSizeIgnoresNewWrongExtensionAndSymlinks",
               "file": "Tests/RegressionTests/JunkScopedCleanupRulesTests.swift",
               "layer": "I",
@@ -1311,6 +1548,43 @@
             }
           ],
           "gap": "已覆盖合成安全/视图及本机只读库存；未执行真实用户数据删除、不可用模拟器删除、完整签名入口或许可不足的系统级清理。"
+        },
+        "volume_capacity_consistency": {
+          "target": "垃圾清理顶部和卡片共享主目录卷同一份可用容量估算，区分即时空闲；目录变更、隐藏、在途请求和清理后刷新正确，避免每次选择重复查询",
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "VolumeCapacityRefreshTests.testImportantAndPhysicalFreeSpaceAreDistinctInOneSnapshot",
+              "file": "Tests/RegressionTests/VolumeCapacityRefreshTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "VolumeCapacityRefreshTests.testMaintenanceJunkHeaderAndCardShareOneHomeVolumeEstimate",
+              "file": "Tests/RegressionTests/VolumeCapacityRefreshTests.swift",
+              "layer": "N",
+              "execution": "default"
+            },
+            {
+              "test": "VolumeCapacityRefreshTests.testCapacityRequestsOnlyWhenVisibleAndThrottlesFrequentUIRefreshes",
+              "file": "Tests/RegressionTests/VolumeCapacityRefreshTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "VolumeCapacityRefreshTests.testLateReadForOldDirectoryCannotOverwriteNewSelection",
+              "file": "Tests/RegressionTests/VolumeCapacityRefreshTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "VolumeCapacityRefreshTests.testMutationAndUnmountInvalidatePendingAndCachedReadings",
+              "file": "Tests/RegressionTests/VolumeCapacityRefreshTests.swift",
+              "layer": "U",
+              "execution": "default"
+            }
+          ],
+          "gap": "实际维护窗口隔离入口及容量读取状态已验证；不同外置卷与签名安装版仍待验收。"
         },
         "maintenance_size_column_fit": {
           "target": "清理、卸载与残留列表的项目名称按窗口宽度截断，优先保留占用大小与关键状态，无普通宽度横向滚动",
@@ -1352,9 +1626,16 @@
       "scenarios": {
         "normal": {
           "target": "成功启动/停止并读回状态",
-          "status": "missing",
-          "evidence": [],
-          "gap": "尚无此场景的直接验证断言；补足隔离fixture及真实入口。"
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "MissingFileWorkflowAcceptanceTests.testStartupEnableAndDisableVerifyConfigurationAndLoadedReadback",
+              "file": "Tests/RegressionTests/MissingFileWorkflowAcceptanceTests.swift",
+              "layer": "I",
+              "execution": "default"
+            }
+          ],
+          "gap": "注入 launchctl 验证配置与读回；未改变真实启动项。"
         },
         "error": {
           "target": "部分配置不能报告完全成功",
@@ -1413,6 +1694,22 @@
             }
           ],
           "gap": "系统维护工具箱最小宽度、真实单列任务执行按钮可见性、长文案、中英文深浅；用户授权弹窗、拒绝和真实维护结果尚需验收。"
+        },
+        "performance": {
+          "target": "隔离代表性负载下的真实路径或安全策略边界",
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "FeaturePerformanceBoundaryTests.testSafetyPoliciesAndStartupCommandBoundaryPerformance",
+              "file": "Tests/RegressionTests/FeaturePerformanceBoundaryTests.swift",
+              "layer": "P",
+              "execution": "opt-in",
+              "env": {
+                "FINDERX_COVERAGE_PERF": "1"
+              }
+            }
+          ],
+          "gap": "实际无害子进程运行器耗时；未执行 launchctl 修改、系统修复或清理。"
         }
       }
     },
@@ -1434,6 +1731,12 @@
             {
               "test": "AgentHubFilterViewTests.testLatestFilterWinsAndSelectionRecoversAcrossHideAndTabSwitch",
               "file": "Tests/RegressionTests/AgentHubFilterViewTests.swift",
+              "layer": "N",
+              "execution": "default"
+            },
+            {
+              "test": "AgentUsageAndFeedbackTests.testHealthReportIsReadOnlyAndIndependentConfigurationIsNotAnIssue",
+              "file": "Tests/RegressionTests/AgentUsageAndFeedbackTests.swift",
               "layer": "N",
               "execution": "default"
             }
@@ -1487,6 +1790,12 @@
               "file": "Tests/RegressionTests/AgentHubFilterViewTests.swift",
               "layer": "N",
               "execution": "default"
+            },
+            {
+              "test": "AgentUsageAndFeedbackTests.testHealthReportIsReadOnlyAndIndependentConfigurationIsNotAnIssue",
+              "file": "Tests/RegressionTests/AgentUsageAndFeedbackTests.swift",
+              "layer": "N",
+              "execution": "default"
             }
           ],
           "gap": "本次新增针对性回归，仍须完整真实入口验收及未覆盖子场景；测试执行结果另行记录。"
@@ -1509,9 +1818,16 @@
         },
         "visual": {
           "target": "4000条列表、筛选、细节与长文本",
-          "status": "missing",
-          "evidence": [],
-          "gap": "尚无此场景的直接验证断言；补足隔离fixture及真实入口。"
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "AgentUsageAndFeedbackTests.testHealthReportIsReadOnlyAndIndependentConfigurationIsNotAnIssue",
+              "file": "Tests/RegressionTests/AgentUsageAndFeedbackTests.swift",
+              "layer": "N",
+              "execution": "default"
+            }
+          ],
+          "gap": "仅新增针对性fixture证据，未覆盖完整签名应用真实入口及此场景的其他边界。"
         }
       }
     },
@@ -1605,9 +1921,16 @@
         },
         "visual": {
           "target": "多媒体、长文本和来源可读性",
-          "status": "missing",
-          "evidence": [],
-          "gap": "尚无此场景的直接验证断言；补足隔离fixture及真实入口。"
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "MissingSearchClipboardAcceptanceTests.testClipboardHistoryCardsRenderMixedMediaLongTextAndSourceAfterReuse",
+              "file": "Tests/RegressionTests/MissingSearchClipboardAcceptanceTests.swift",
+              "layer": "N",
+              "execution": "default"
+            }
+          ],
+          "gap": "混合媒体/长文本/来源原生卡片与复用；未读取真实剪贴板。"
         },
         "card_selected_readability_wrapping": {
           "target": "剪贴板历史卡片正常/选中/取消选中/复用：长单行内容原生换行，底部类型字符数与快捷键可读，不与动作重叠，固定卡片高度和深浅色玻璃",
@@ -1685,21 +2008,51 @@
         },
         "recovery": {
           "target": "恢复原数据并核实目标投递",
-          "status": "missing",
-          "evidence": [],
-          "gap": "尚无此场景的直接验证断言；补足隔离fixture及真实入口。"
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "MissingSearchClipboardAcceptanceTests.testClipboardPasteRestoresHistoricalPayloadInNamedBoardAndRejectsChangedTarget",
+              "file": "Tests/RegressionTests/MissingSearchClipboardAcceptanceTests.swift",
+              "layer": "I",
+              "execution": "default"
+            },
+            {
+              "test": "MissingSearchClipboardAcceptanceTests.testNamedClipboardCapturePreservesDistinctRichTextFormatsAndDeduplicatesExactBytes",
+              "file": "Tests/RegressionTests/MissingSearchClipboardAcceptanceTests.swift",
+              "layer": "I",
+              "execution": "default"
+            }
+          ],
+          "gap": "独立命名 pasteboard 原始历史 RTF 恢复及目标变化；未向真实外部应用投递。"
         },
         "performance": {
           "target": "代表性压力下测量响应、取消、回收及空闲消耗",
-          "status": "missing",
-          "evidence": [],
-          "gap": "尚无此场景的直接验证断言；补足隔离fixture及真实入口。"
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "FeaturePerformanceBoundaryTests.testInteractionPolicyPerformanceWithoutSystemSideEffects",
+              "file": "Tests/RegressionTests/FeaturePerformanceBoundaryTests.swift",
+              "layer": "P",
+              "execution": "opt-in",
+              "env": {
+                "FINDERX_COVERAGE_PERF": "1"
+              }
+            }
+          ],
+          "gap": "直接粘贴决策模型的 2000 次测量；未写真实系统剪贴板或向用户应用发送按键，实际投递延迟待验收。"
         },
         "visual": {
           "target": "权限失败与目标变化反馈",
-          "status": "missing",
-          "evidence": [],
-          "gap": "尚无此场景的直接验证断言；补足隔离fixture及真实入口。"
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "MissingSearchClipboardAcceptanceTests.testClipboardPasteFallbackFeedbackDisplaysCopyOnlyAndChangedClipboard",
+              "file": "Tests/RegressionTests/MissingSearchClipboardAcceptanceTests.swift",
+              "layer": "N",
+              "execution": "default"
+            }
+          ],
+          "gap": "原生失败反馈；未真实跨进程按键或注入许可。"
         }
       }
     },
@@ -1742,9 +2095,16 @@
         },
         "cancel": {
           "target": "大归档扫描、提取取消，无残留",
-          "status": "missing",
-          "evidence": [],
-          "gap": "尚无此场景的直接验证断言；补足隔离fixture及真实入口。"
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "MissingFileWorkflowAcceptanceTests.testArchiveInspectionAndStagedExtractionCancellationPublishNothing",
+              "file": "Tests/RegressionTests/MissingFileWorkflowAcceptanceTests.swift",
+              "layer": "I",
+              "execution": "default"
+            }
+          ],
+          "gap": "临时归档及 staged extraction 无残留；未实测超大真实归档时间。"
         },
         "recovery": {
           "target": "发布失败报告已完成输出",
@@ -1761,9 +2121,19 @@
         },
         "performance": {
           "target": "代表性压力下测量响应、取消、回收及空闲消耗",
-          "status": "missing",
-          "evidence": [],
-          "gap": "尚无此场景的直接验证断言；补足隔离fixture及真实入口。"
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "FeaturePerformanceBoundaryTests.testEncryptedArchiveCreateInspectAndExtractPerformance",
+              "file": "Tests/RegressionTests/FeaturePerformanceBoundaryTests.swift",
+              "layer": "P",
+              "execution": "opt-in",
+              "env": {
+                "FINDERX_COVERAGE_PERF": "1"
+              }
+            }
+          ],
+          "gap": "实际 libarchive 加密 ZIP 240 文件压缩、检查、单项及完整提取；其他格式、大文件与取消端到端待验收。"
         },
         "visual": {
           "target": "密码、冲突、取消与进度状态",
@@ -1845,9 +2215,16 @@
         },
         "visual": {
           "target": "扩展原生菜单、权限提示",
-          "status": "missing",
-          "evidence": [],
-          "gap": "尚无此场景的直接验证断言；补足隔离fixture及真实入口。"
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "MissingFileWorkflowAcceptanceTests.testFinderNativeMenuAndPermissionGuidanceAreVisibleAndActionable",
+              "file": "Tests/RegressionTests/MissingFileWorkflowAcceptanceTests.swift",
+              "layer": "N",
+              "execution": "default"
+            }
+          ],
+          "gap": "实际原生菜单和权限提示 fixture；未触发系统 Finder extension。"
         },
         "airdrop_normal": {
           "target": "文件、目录与混合多选均可从右键菜单直接调用隔空投送；Finder 入口不额外打开工作区，窗口内入口保留来源窗口",
@@ -1892,13 +2269,14 @@
               "execution": "default"
             },
             {
-              "test": "AirDropContextMenuTests.testSystemCancellationIsDistinguishedFromFailure",
+              "test": "AirDropContextMenuTests.testSystemCancellationAndSheetDismissalFeedback",
               "file": "Tests/RegressionTests/AirDropContextMenuTests.swift",
               "layer": "U",
               "execution": "default"
             }
           ],
-          "gap": "隔离回调验证；未实际取消系统 AirDrop 设备选择器。"
+          "gap": "隔离回调验证；未实际取消系统 AirDrop 设备选择器。",
+          "regression_reason": "旧测试已改名为 testSystemCancellationAndSheetDismissalFeedback，保留取消断言并加入系统面板关闭反馈覆盖。"
         },
         "airdrop_recovery": {
           "target": "取消完成后可再次发起，重复完成回调不会覆盖已取消结果",
@@ -1925,6 +2303,22 @@
             }
           ],
           "gap": "原生 NSMenu 结构已验证，尚未记录签名 App 真正显示菜单与设备选择器的截图。"
+        },
+        "performance": {
+          "target": "隔离代表性负载下的真实路径或安全策略边界",
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "FeaturePerformanceBoundaryTests.testFinderContextMenuAssemblyPerformance",
+              "file": "Tests/RegressionTests/FeaturePerformanceBoundaryTests.swift",
+              "layer": "P",
+              "execution": "opt-in",
+              "env": {
+                "FINDERX_COVERAGE_PERF": "1"
+              }
+            }
+          ],
+          "gap": "实际 AppKit Finder 菜单生成；未向真实设备发送或激活外部应用。"
         }
       }
     },
@@ -1954,9 +2348,16 @@
         },
         "error": {
           "target": "安全输入与暂停不采集隐私",
-          "status": "missing",
-          "evidence": [],
-          "gap": "尚无此场景的直接验证断言；补足隔离fixture及真实入口。"
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "MissingHardwareWidgetAcceptanceTests.testPausedInputIngressDiscardsPendingKeysAndDoesNotReplayOnRecovery",
+              "file": "Tests/RegressionTests/MissingHardwareWidgetAcceptanceTests.swift",
+              "layer": "U",
+              "execution": "default"
+            }
+          ],
+          "gap": "暂停输入 ingress 不重放；实际安全输入系统 tap 未触发。"
         },
         "cancel": {
           "target": "暂停输入统计独立",
@@ -1973,15 +2374,41 @@
         },
         "recovery": {
           "target": "睡眠、唤醒恢复、屏保退出",
-          "status": "missing",
-          "evidence": [],
-          "gap": "尚无此场景的直接验证断言；补足隔离fixture及真实入口。"
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "MissingHardwareWidgetAcceptanceTests.testPetWorldCanvasStopRestartAndRealExitHitTarget",
+              "file": "Tests/RegressionTests/MissingHardwareWidgetAcceptanceTests.swift",
+              "layer": "N",
+              "execution": "default"
+            }
+          ],
+          "gap": "实际 canvas 停止/恢复和退出 hit target；系统睡眠/屏保未触发。"
         },
         "performance": {
           "target": "代表性压力下测量响应、取消、回收及空闲消耗",
-          "status": "missing",
-          "evidence": [],
-          "gap": "尚无此场景的直接验证断言；补足隔离fixture及真实入口。"
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "PetExpandedPerformanceTests.testAllZodiacNativeRasterAndInkGlassCadence",
+              "file": "Tests/RegressionTests/PetExpandedPerformanceTests.swift",
+              "layer": "P",
+              "execution": "opt-in",
+              "env": {
+                "FINDERX_EXTENDED_PERF": "1"
+              }
+            },
+            {
+              "test": "PetExpandedPerformanceTests.testNativeTwelveActorPetWorldAndRelease",
+              "file": "Tests/RegressionTests/PetExpandedPerformanceTests.swift",
+              "layer": "P",
+              "execution": "opt-in",
+              "env": {
+                "FINDERX_EXTENDED_PERF": "1"
+              }
+            }
+          ],
+          "gap": "可见原生组件、12 角色、回收测量；长期 GPU presented FPS 与真实桌宠世界待验收。"
         },
         "visual": {
           "target": "各画风、深浅环境、大小与减少动态效果",
@@ -2018,39 +2445,107 @@
               "file": "Tests/RegressionTests/StatusResourceRegressionTests.swift",
               "layer": "I",
               "execution": "default"
+            },
+            {
+              "test": "AgentUsageAndFeedbackTests.testCodexAdapterActualFileBoundaryAndTimestampedSample",
+              "file": "Tests/RegressionTests/AgentUsageAndFeedbackTests.swift",
+              "layer": "I",
+              "execution": "default"
             }
           ],
           "gap": "现有证据仅覆盖列出的断言，仍需通过该工作流的真实入口核实结果、异常及恢复。"
         },
         "error": {
           "target": "额度401/429/离线/schema与凭据遮蔽",
-          "status": "missing",
-          "evidence": [],
-          "gap": "尚无此场景的直接验证断言；补足隔离fixture及真实入口。"
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "AgentUsageAndFeedbackTests.testCodexTimestampedSamplesDoNotDoubleCountCachedOrRepeatedTotals",
+              "file": "Tests/RegressionTests/AgentUsageAndFeedbackTests.swift",
+              "layer": "I",
+              "execution": "default"
+            },
+            {
+              "test": "AgentUsageAndFeedbackTests.testCodexLargeSessionUsesWindowBoundaryAndExcludesCopiedFork",
+              "file": "Tests/RegressionTests/AgentUsageAndFeedbackTests.swift",
+              "layer": "I",
+              "execution": "default"
+            }
+          ],
+          "gap": "仅新增针对性fixture证据，未覆盖完整签名应用真实入口及此场景的其他边界。"
         },
         "cancel": {
           "target": "暂停/停止刷新和移动取消",
-          "status": "missing",
-          "evidence": [],
-          "gap": "尚无此场景的直接验证断言；补足隔离fixture及真实入口。"
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "MissingHardwareWidgetAcceptanceTests.testQuotaStopRejectsLateProviderResultAndNextRefreshRecovers",
+              "file": "Tests/RegressionTests/MissingHardwareWidgetAcceptanceTests.swift",
+              "layer": "I",
+              "execution": "default"
+            }
+          ],
+          "gap": "停止刷新拒绝迟到结果；桌面拖动取消未完全覆盖。"
         },
         "recovery": {
           "target": "重试、离线恢复、重启锁定",
-          "status": "missing",
-          "evidence": [],
-          "gap": "尚无此场景的直接验证断言；补足隔离fixture及真实入口。"
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "MissingHardwareWidgetAcceptanceTests.testQuotaOfflineRetryAndLastSubscriberStopKeepLastSuccessfulSnapshot",
+              "file": "Tests/RegressionTests/MissingHardwareWidgetAcceptanceTests.swift",
+              "layer": "I",
+              "execution": "default"
+            },
+            {
+              "test": "MissingHardwareWidgetAcceptanceTests.testDesktopWidgetLockRestoresFromIsolatedSettingsAfterRecreation",
+              "file": "Tests/RegressionTests/MissingHardwareWidgetAcceptanceTests.swift",
+              "layer": "I",
+              "execution": "default"
+            }
+          ],
+          "gap": "离线重试与隔离设置锁定恢复；未改变真实 widget。"
         },
         "performance": {
           "target": "代表性压力下测量响应、取消、回收及空闲消耗",
-          "status": "missing",
-          "evidence": [],
-          "gap": "尚无此场景的直接验证断言；补足隔离fixture及真实入口。"
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "StatusMotionBenchmarkTests.testNativeSystemWidgetRendering",
+              "file": "Tests/RegressionTests/StatusMotionBenchmarkTests.swift",
+              "layer": "P",
+              "execution": "opt-in",
+              "env": {
+                "FINDERX_MOTION_BENCHMARK": "1"
+              }
+            },
+            {
+              "test": "AgentUsageAndFeedbackTests.testCodexLargeSessionUsesWindowBoundaryAndExcludesCopiedFork",
+              "file": "Tests/RegressionTests/AgentUsageAndFeedbackTests.swift",
+              "layer": "P",
+              "execution": "default"
+            }
+          ],
+          "gap": "真实小组件与隔离 Codex 累计用量资料；其他提供商、长期功耗与桌面整理仍待验收。"
         },
         "visual": {
           "target": "多屏、额度陈旧和异常",
-          "status": "missing",
-          "evidence": [],
-          "gap": "尚无此场景的直接验证断言；补足隔离fixture及真实入口。"
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "AgentUsageAndFeedbackTests.testSegmentedMeterWithCapacityUsesActualShareAndAccessibleFullValue",
+              "file": "Tests/RegressionTests/AgentUsageAndFeedbackTests.swift",
+              "layer": "N",
+              "execution": "default"
+            },
+            {
+              "test": "VisualHierarchyRegressionTests.testQuotaRowsUseOneHeroAndNativeExpansionWithoutRefresh",
+              "file": "Tests/RegressionTests/VisualHierarchyRegressionTests.swift",
+              "layer": "N",
+              "execution": "default"
+            }
+          ],
+          "gap": "仅新增针对性fixture证据，未覆盖完整签名应用真实入口及此场景的其他边界。"
         }
       }
     },
@@ -2246,27 +2741,73 @@
         },
         "cancel": {
           "target": "取消旧查询、不启动过期应用",
-          "status": "missing",
-          "evidence": [],
-          "gap": "尚无此场景的直接验证断言；补足隔离fixture及真实入口。"
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "MissingSearchClipboardAcceptanceTests.testSpotlightCancelsOldDiskQueryAndStaleSyntheticAppActivation",
+              "file": "Tests/RegressionTests/MissingSearchClipboardAcceptanceTests.swift",
+              "layer": "N",
+              "execution": "default"
+            }
+          ],
+          "gap": "取消隔离磁盘查询及模拟过期激活；不启动真实应用。"
         },
         "recovery": {
           "target": "重新打开热键和查询恢复",
-          "status": "missing",
-          "evidence": [],
-          "gap": "尚无此场景的直接验证断言；补足隔离fixture及真实入口。"
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "MissingSearchClipboardAcceptanceTests.testSpotlightDismissDuringSearchAndReopenScopedQueryRestoresSelection",
+              "file": "Tests/RegressionTests/MissingSearchClipboardAcceptanceTests.swift",
+              "layer": "N",
+              "execution": "default"
+            }
+          ],
+          "gap": "隔离面板关闭/重开与查询恢复；未注册真实热键。"
         },
         "performance": {
           "target": "代表性压力下测量响应、取消、回收及空闲消耗",
-          "status": "missing",
-          "evidence": [],
-          "gap": "尚无此场景的直接验证断言；补足隔离fixture及真实入口。"
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "DiffSearchMotionBenchmarkTests.testSpotlightSyntheticFileResultsVirtualized",
+              "file": "Tests/RegressionTests/DiffSearchMotionBenchmarkTests.swift",
+              "layer": "P",
+              "execution": "opt-in",
+              "env": {
+                "FINDERX_MOTION_BENCHMARK": "1"
+              }
+            },
+            {
+              "test": "DiffSearchMotionBenchmarkTests.testRecursiveFilenameSearchService",
+              "file": "Tests/RegressionTests/DiffSearchMotionBenchmarkTests.swift",
+              "layer": "P",
+              "execution": "opt-in",
+              "env": {
+                "FINDERX_MOTION_BENCHMARK": "1"
+              }
+            },
+            {
+              "test": "MissingSearchClipboardAcceptanceTests.testSpotlightColdAppIconsHydrateOnlyAfterViewportRebindingWithoutStaleDelivery",
+              "file": "Tests/RegressionTests/MissingSearchClipboardAcceptanceTests.swift",
+              "layer": "N",
+              "execution": "default"
+            }
+          ],
+          "gap": "原生 1000 行结果滚动与 2400 文件递归搜索；实际全局 Spotlight 索引及输入至图像待验收。"
         },
         "visual": {
           "target": "路径、快捷键、IME、长名称和焦点",
-          "status": "missing",
-          "evidence": [],
-          "gap": "尚无此场景的直接验证断言；补足隔离fixture及真实入口。"
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "MissingSearchClipboardAcceptanceTests.testSpotlightSearchVisibleLongNamePathShortcutAndIMESelectionOwnership",
+              "file": "Tests/RegressionTests/MissingSearchClipboardAcceptanceTests.swift",
+              "layer": "N",
+              "execution": "default"
+            }
+          ],
+          "gap": "实际面板长名、路径、快捷键和 IME 选择归属；未使用真实输入法键盘。"
         }
       }
     },
@@ -2328,9 +2869,16 @@
         },
         "recovery": {
           "target": "部分窗口调整与超时恢复",
-          "status": "missing",
-          "evidence": [],
-          "gap": "尚无此场景的直接验证断言；补足隔离fixture及真实入口。"
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "MissingSearchClipboardAcceptanceTests.testSpotlightCommandsRejectPartialFrameAndRecoverVerificationAfterTimeout",
+              "file": "Tests/RegressionTests/MissingSearchClipboardAcceptanceTests.swift",
+              "layer": "I",
+              "execution": "default"
+            }
+          ],
+          "gap": "部分窗口 readback、超时与恢复；未修改真实外部窗口。"
         },
         "performance": {
           "target": "代表性负载下的实际生产路径：延迟、长尾、取消和恢复",
@@ -2344,15 +2892,31 @@
               "env": {
                 "FINDERX_EXTENDED_PERF": "1"
               }
+            },
+            {
+              "test": "DiffSearchMotionBenchmarkTests.testSpotlightCapsuleAndCommands",
+              "file": "Tests/RegressionTests/DiffSearchMotionBenchmarkTests.swift",
+              "layer": "P",
+              "execution": "opt-in",
+              "env": {
+                "FINDERX_MOTION_BENCHMARK": "1"
+              }
             }
           ],
-          "gap": "现有基准为受控组件，尚未覆盖完整签名应用、实际 GPU 呈现及全部主链路。"
+          "gap": "原生命令弹层与键盘；不发送真实进程终止及窗管命令。"
         },
         "visual": {
           "target": "命令状态、退出与失败回执",
-          "status": "missing",
-          "evidence": [],
-          "gap": "尚无此场景的直接验证断言；补足隔离fixture及真实入口。"
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "MissingSearchClipboardAcceptanceTests.testSpotlightCommandRowsAndReceiptsDistinguishUnknownRunningAndConfirmedExit",
+              "file": "Tests/RegressionTests/MissingSearchClipboardAcceptanceTests.swift",
+              "layer": "N",
+              "execution": "default"
+            }
+          ],
+          "gap": "原生状态行及退出回执；未终止任何真实进程。"
         }
       }
     },
@@ -2540,9 +3104,19 @@
         },
         "performance": {
           "target": "代表性压力下测量响应、取消、回收及空闲消耗",
-          "status": "missing",
-          "evidence": [],
-          "gap": "尚无此场景的直接验证断言；补足隔离fixture及真实入口。"
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "DiffSearchMotionBenchmarkTests.testDirectoryDiffScanFilterScroll",
+              "file": "Tests/RegressionTests/DiffSearchMotionBenchmarkTests.swift",
+              "layer": "P",
+              "execution": "opt-in",
+              "env": {
+                "FINDERX_MOTION_BENCHMARK": "1"
+              }
+            }
+          ],
+          "gap": "真实目录对比扫描及700+差异行筛选；实际同步策略大规模跨卷吞吐待验收。"
         },
         "visual": {
           "target": "计划确认与部分失败",
@@ -2604,9 +3178,16 @@
         },
         "cancel": {
           "target": "取消/关闭动画，释放过期 HUD",
-          "status": "missing",
-          "evidence": [],
-          "gap": "尚无此场景的直接验证断言；补足隔离fixture及真实入口。"
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "MissingWindowMotionAcceptanceTests.testClosingHUDInvalidatesOldToastExpiryAndAllowsNewPresentation",
+              "file": "Tests/RegressionTests/MissingWindowMotionAcceptanceTests.swift",
+              "layer": "N",
+              "execution": "default"
+            }
+          ],
+          "gap": "隔离真实 HUD 过期任务取消与再显示；未测全部系统 HUD。"
         },
         "recovery": {
           "target": "设置搜索跳转实际偏好",
@@ -2653,6 +3234,12 @@
             {
               "test": "SettingsLayoutTests.testReadableSecondaryTextInLightAndDarkGlass",
               "file": "Tests/RegressionTests/SettingsLayoutTests.swift",
+              "layer": "N",
+              "execution": "default"
+            },
+            {
+              "test": "AgentUsageAndFeedbackTests.testRollingValueNarrowTruncationAndAccessibility",
+              "file": "Tests/RegressionTests/AgentUsageAndFeedbackTests.swift",
               "layer": "N",
               "execution": "default"
             }
@@ -2759,6 +3346,12 @@
               "env": {
                 "FINDERX_HUD_GLASS_QA": "1"
               }
+            },
+            {
+              "test": "AgentUsageAndFeedbackTests.testRealToastTimerInsteadOfForcedExpiry",
+              "file": "Tests/RegressionTests/AgentUsageAndFeedbackTests.swift",
+              "layer": "N",
+              "execution": "default"
             }
           ],
           "gap": "原生隔离真实 HUD 层级、亮暗背景、实际像素对比/透光差及 Dock 同材质原生参考截图、状态/动画恢复；签名版真实系统按键和复杂动态壁纸仍待验收；不在测试中调整系统音量亮度。"
@@ -2853,15 +3446,29 @@
         },
         "error": {
           "target": "拒绝 AX、不可缩放与部分失败",
-          "status": "missing",
-          "evidence": [],
-          "gap": "尚无此场景的直接验证断言；补足隔离fixture及真实入口。"
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "MissingWindowMotionAcceptanceTests.testWindowTilingRejectsAXDenialAndPartialReadBack",
+              "file": "Tests/RegressionTests/MissingWindowMotionAcceptanceTests.swift",
+              "layer": "U",
+              "execution": "default"
+            }
+          ],
+          "gap": "权限否决和部分 frame 验证；实际 AX 部分移动事务回滚尚待实现。"
         },
         "cancel": {
           "target": "放弃当前操作后不移动窗口",
-          "status": "missing",
-          "evidence": [],
-          "gap": "尚无此场景的直接验证断言；补足隔离fixture及真实入口。"
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "MissingWindowMotionAcceptanceTests.testCancellingLinkedResizeInvalidatesQueuedAXEpoch",
+              "file": "Tests/RegressionTests/MissingWindowMotionAcceptanceTests.swift",
+              "layer": "U",
+              "execution": "default"
+            }
+          ],
+          "gap": "实际队列代数取消；未移动外部窗口。"
         },
         "recovery": {
           "target": "原生分屏不被 Dock 遮挡",
@@ -2881,15 +3488,32 @@
         },
         "performance": {
           "target": "代表性压力下测量响应、取消、回收及空闲消耗",
-          "status": "missing",
-          "evidence": [],
-          "gap": "尚无此场景的直接验证断言；补足隔离fixture及真实入口。"
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "FeaturePerformanceBoundaryTests.testInteractionPolicyPerformanceWithoutSystemSideEffects",
+              "file": "Tests/RegressionTests/FeaturePerformanceBoundaryTests.swift",
+              "layer": "P",
+              "execution": "opt-in",
+              "env": {
+                "FINDERX_COVERAGE_PERF": "1"
+              }
+            }
+          ],
+          "gap": "2000 次联动平铺几何规划模型；未缩放用户真实窗口或操作其他应用，不等同 AX 调用/动画耗时。"
         },
         "visual": {
           "target": "移动反馈、布局恢复",
-          "status": "missing",
-          "evidence": [],
-          "gap": "尚无此场景的直接验证断言；补足隔离fixture及真实入口。"
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "MissingWindowMotionAcceptanceTests.testNativeTilingFramesRestoreOriginalSeamWithoutOverlap",
+              "file": "Tests/RegressionTests/MissingWindowMotionAcceptanceTests.swift",
+              "layer": "N",
+              "execution": "default"
+            }
+          ],
+          "gap": "独立原生窗体复位和无重叠；系统多屏外部窗口未验。"
         }
       }
     },
@@ -2935,9 +3559,16 @@
         },
         "cancel": {
           "target": "切换桌面取消 hover，防止旧目标",
-          "status": "missing",
-          "evidence": [],
-          "gap": "尚无此场景的直接验证断言；补足隔离fixture及真实入口。"
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "MissingWindowMotionAcceptanceTests.testNativeDockHoverSpaceChangeClearsTargetAndInvalidatesOldProbe",
+              "file": "Tests/RegressionTests/MissingWindowMotionAcceptanceTests.swift",
+              "layer": "N",
+              "execution": "default"
+            }
+          ],
+          "gap": "隔离真实控制器空间变化取消，未切换用户桌面。"
         },
         "recovery": {
           "target": "快速恢复读回原生最小化",
@@ -2954,15 +3585,32 @@
         },
         "performance": {
           "target": "代表性压力下测量响应、取消、回收及空闲消耗",
-          "status": "missing",
-          "evidence": [],
-          "gap": "尚无此场景的直接验证断言；补足隔离fixture及真实入口。"
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "FeaturePerformanceBoundaryTests.testInteractionPolicyPerformanceWithoutSystemSideEffects",
+              "file": "Tests/RegressionTests/FeaturePerformanceBoundaryTests.swift",
+              "layer": "P",
+              "execution": "opt-in",
+              "env": {
+                "FINDERX_COVERAGE_PERF": "1"
+              }
+            }
+          ],
+          "gap": "2000 次原生 Dock 悬浮几何模型；真实 Dock AX 和最小化/还原端到端待验收。"
         },
         "visual": {
           "target": "小尺寸预览、焦点与无障碍",
-          "status": "missing",
-          "evidence": [],
-          "gap": "尚无此场景的直接验证断言；补足隔离fixture及真实入口。"
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "MissingWindowMotionAcceptanceTests.testNativeDockSmallPreviewRowsAndAccessibilityDoNotStealFocus",
+              "file": "Tests/RegressionTests/MissingWindowMotionAcceptanceTests.swift",
+              "layer": "N",
+              "execution": "default"
+            }
+          ],
+          "gap": "实际小预览行、无障碍、不抢焦点；真实原生 Dock hover 尚待验证。"
         }
       }
     },
@@ -3388,6 +4036,24 @@
               "execution": "default"
             },
             {
+              "test": "SpatialDockUnifiedModeTests.testUnifiedProbeTimingSplitsNativeCallsAndDeliveryDelay",
+              "file": "Tests/RegressionTests/SpatialDockUnifiedModeTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "SpatialDockUnifiedModeTests.testMainStageTraceIdentifiesActiveAndRecoveredStallsWithoutRetainingUnlimitedHistory",
+              "file": "Tests/RegressionTests/SpatialDockUnifiedModeTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "SpatialDockUnifiedModeTests.testDockWatchdogCanReadActiveStageWhileMainActorIsBlocked",
+              "file": "Tests/RegressionTests/SpatialDockUnifiedModeTests.swift",
+              "layer": "I",
+              "execution": "default"
+            },
+            {
               "test": "SpatialDockUnifiedModeTests.testLiveUnifiedNativeTopologyDoesNotReadExactMembership",
               "file": "Tests/RegressionTests/SpatialDockUnifiedModeTests.swift",
               "layer": "P",
@@ -3711,6 +4377,19 @@
             }
           ],
           "gap": "现有系统最近项目真实文件只读验证；应用自定义原生 Dock 菜单及跨桌面窗口完整入口待验收。"
+        },
+        "native_dock_restore_menu": {
+          "target": "恢复原生 Dock 仅在 Dock 空白区右键且原生 Dock 被替代时显示；App/活动菜单不得出现全局恢复",
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "SpatialDockContextMenuTests.testNativeRestoreIsExclusiveToDockBackgroundRightClick",
+              "file": "Tests/RegressionTests/SpatialDockContextMenuTests.swift",
+              "layer": "N",
+              "execution": "default"
+            }
+          ],
+          "gap": "原生 AppKit 组件真实右键命中和菜单范围策略；未实际切换用户的原生 Dock 租约。"
         }
       }
     },
@@ -3784,9 +4463,16 @@
         },
         "cancel": {
           "target": "拖走鼠标取消 hover，不误播放/seek",
-          "status": "missing",
-          "evidence": [],
-          "gap": "尚无此场景的直接验证断言；补足隔离fixture及真实入口。"
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "MissingWindowMotionAcceptanceTests.testCancellingMusicHoverPressAndScrubNeverSendsTransport",
+              "file": "Tests/RegressionTests/MissingWindowMotionAcceptanceTests.swift",
+              "layer": "N",
+              "execution": "default"
+            }
+          ],
+          "gap": "实际活动组件取消和 scrub，未操作真实播放器。"
         },
         "recovery": {
           "target": "固定顺序在活动变化后保持；打开播放器时处理已退出来源与重新启动",
@@ -4137,9 +4823,16 @@
         },
         "cancel": {
           "target": "取消扫描和系统隐私授权",
-          "status": "missing",
-          "evidence": [],
-          "gap": "尚无此场景的直接验证断言；补足隔离fixture及真实入口。"
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "MissingFileWorkflowAcceptanceTests.testIndexGuardCancellationLeavesFixtureAndPrivacyHandoffManual",
+              "file": "Tests/RegressionTests/MissingFileWorkflowAcceptanceTests.swift",
+              "layer": "N",
+              "execution": "default"
+            }
+          ],
+          "gap": "隔离扫描取消/权限手动交接；未触发系统授权。"
         },
         "recovery": {
           "target": "重启/挂载恢复，去重且不误报",
@@ -4166,6 +4859,22 @@
             }
           ],
           "gap": "实际索引保护三模式、长路径、窄中宽、中英文深浅，完整 tooltip 与动作可达；真实 Spotlight 配置及恢复需隔离系统验收。"
+        },
+        "performance": {
+          "target": "隔离代表性负载下的真实路径或安全策略边界",
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "DeveloperIndexGuardTests.testLiveQueryAndInventoryPositiveControl",
+              "file": "Tests/RegressionTests/DeveloperIndexGuardTests.swift",
+              "layer": "P",
+              "execution": "opt-in",
+              "env": {
+                "FINDERX_INDEX_QUERY_TEST": "1"
+              }
+            }
+          ],
+          "gap": "真实只读索引正向对照与工具发现；实际系统索引更改及长期调度待验收。"
         }
       }
     },
@@ -4258,6 +4967,22 @@
             }
           ],
           "gap": "首次引导原生窗口授权/未授权、路由恢复预览，中英文深浅；真实系统授权、路由、扩展注册仍需隔离验证。"
+        },
+        "performance": {
+          "target": "隔离代表性负载下的真实路径或安全策略边界",
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "FeaturePerformanceBoundaryTests.testSafetyPoliciesAndStartupCommandBoundaryPerformance",
+              "file": "Tests/RegressionTests/FeaturePerformanceBoundaryTests.swift",
+              "layer": "P",
+              "execution": "opt-in",
+              "env": {
+                "FINDERX_COVERAGE_PERF": "1"
+              }
+            }
+          ],
+          "gap": "文件对话框路径标准化模型；未写其他应用输入或挂载网络卷。"
         }
       }
     },
@@ -4356,9 +5081,42 @@
         },
         "visual": {
           "target": "信号、离线、手动解锁与许可",
-          "status": "missing",
-          "evidence": [],
-          "gap": "尚无此场景的直接验证断言；补足隔离fixture及真实入口。"
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "MissingHardwareWidgetAcceptanceTests.testPresenceNativeStatusDisambiguatesSignalLossPermissionAndManualGuard",
+              "file": "Tests/RegressionTests/MissingHardwareWidgetAcceptanceTests.swift",
+              "layer": "N",
+              "execution": "default"
+            }
+          ],
+          "gap": "深浅色原生状态展示隔离快照；未实际落锁。"
+        },
+        "performance": {
+          "target": "隔离代表性负载下的真实路径或安全策略边界",
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "FeaturePerformanceBoundaryTests.testSafetyPoliciesAndStartupCommandBoundaryPerformance",
+              "file": "Tests/RegressionTests/FeaturePerformanceBoundaryTests.swift",
+              "layer": "P",
+              "execution": "opt-in",
+              "env": {
+                "FINDERX_COVERAGE_PERF": "1"
+              }
+            },
+            {
+              "test": "ProductCompositePerformanceTests.testConcurrentScansSearchClipboardPresenceAndDesktopMotion",
+              "file": "Tests/RegressionTests/ProductCompositePerformanceTests.swift",
+              "layer": "P",
+              "execution": "opt-in",
+              "env": {
+                "FINDERX_WORKFLOW_PERF": "1",
+                "FINDERX_EXTENDED_PERF": "1"
+              }
+            }
+          ],
+          "gap": "BLE 合成证据与锁屏授权模型，未触发真实屏幕锁或改 trusted 设备；物理离席 5s 实际体验仍待验收。"
         }
       }
     }

@@ -101,6 +101,14 @@ struct ClipboardItem: Identifiable, Equatable, Sendable {
             return try? Data(contentsOf: URL(fileURLWithPath: filePath))
         }
         if let inlineText {
+            if kind == .richText && pasteboardType == .rtf {
+                // Small RTF captures are stored as base64. Older captures in
+                // the 48–64 KiB gap may contain only the plain fallback; do
+                // not advertise those UTF-8 bytes as invalid RTF.
+                guard let data = Data(base64Encoded: inlineText),
+                      data.starts(with: Data("{\\rtf".utf8)) else { return nil }
+                return data
+            }
             return inlineText.data(using: .utf8)
         }
         return nil

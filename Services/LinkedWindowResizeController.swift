@@ -212,6 +212,18 @@ final class LinkedWindowResizeController {
     func cancelGesture() {
         _=epoch.advance();drag=nil;pending=false;pendingFinal=false
     }
+    #if DEBUG
+    /// Test the same epoch gate checked before asynchronous AX operations.
+    func enqueueCancellationFixture() -> UInt64 {
+        pending = true
+        pendingFinal = true
+        return epoch.advance()
+    }
+    func cancellationFixtureIsInvalidated(_ token: UInt64) -> Bool {
+        !epoch.matches(token) && !pending && !pendingFinal && drag == nil
+    }
+    #endif
+
     func stop() {
         cancelGesture();records.removeAll()
         if let global { NSEvent.removeMonitor(global);self.global=nil }

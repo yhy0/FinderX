@@ -3,7 +3,16 @@ import Foundation
 
 struct VolumeCapacityInfo: Equatable, Sendable {
     let totalBytes: Int64
+    /// macOS important-usage capacity (including space the OS may reclaim).
     let availableBytes: Int64
+    /// Present filesystem free blocks; do not conflate this with the OS estimate.
+    let immediatelyAvailableBytes: Int64?
+
+    init(totalBytes: Int64, availableBytes: Int64, immediatelyAvailableBytes: Int64? = nil) {
+        self.totalBytes = totalBytes
+        self.availableBytes = availableBytes
+        self.immediatelyAvailableBytes = immediatelyAvailableBytes
+    }
 
     var usedBytes: Int64 { max(0, totalBytes - availableBytes) }
     var usedFraction: Double {
@@ -15,11 +24,18 @@ struct VolumeCapacityInfo: Equatable, Sendable {
         L("\(FileItem.formattedSize(availableBytes)) 可用", "\(FileItem.formattedSize(availableBytes)) free")
     }
 
+    var immediateFreeText: String? {
+        immediatelyAvailableBytes.map {
+            L("即时空闲 \(FileItem.formattedSize($0))", "Immediately free \(FileItem.formattedSize($0))")
+        }
+    }
+
     var summaryText: String {
-        L(
-            "卷容量：已用 \(FileItem.formattedSize(usedBytes)) / \(FileItem.formattedSize(totalBytes)) · 可用 \(FileItem.formattedSize(availableBytes))",
-            "Volume: \(FileItem.formattedSize(usedBytes)) / \(FileItem.formattedSize(totalBytes)) used · \(FileItem.formattedSize(availableBytes)) free"
+        let headline = L(
+            "卷容量：共 \(FileItem.formattedSize(totalBytes)) · 可用 \(FileItem.formattedSize(availableBytes))（系统估算，可能包含可回收空间）",
+            "Volume: \(FileItem.formattedSize(totalBytes)) total · \(FileItem.formattedSize(availableBytes)) available (OS estimate, may include reclaimable space)"
         )
+        return [headline, immediateFreeText].compactMap { $0 }.joined(separator: "\n")
     }
 
     static func read(for url: URL) -> VolumeCapacityInfo? {
@@ -40,7 +56,9 @@ struct VolumeCapacityInfo: Equatable, Sendable {
         } else {
             return nil
         }
-        return VolumeCapacityInfo(totalBytes: Int64(total), availableBytes: min(Int64(total), available))
+        let immediate = values.volumeAvailableCapacity.flatMap { $0 >= 0 ? min(Int64(total), Int64($0)) : nil }
+        return VolumeCapacityInfo(totalBytes: Int64(total), availableBytes: min(Int64(total), available),
+                                  immediatelyAvailableBytes: immediate)
     }
 }
 
@@ -392,6 +410,9 @@ struct DirectorySpaceReport {
 final class SpaceSubtreeIndex: @unchecked Sendable {
     static let maxIndexedDepth = 10
     static let maxIndexedNodes = 120_000
+    /// Protect navigation into root-level folders from a deep branch that
+    /// reaches the memory cap before a later sibling has even been opened.
+    static let shallowNodeReserve = 4096
 
     private struct CompactNode {
         let name: String
@@ -406,9 +427,14 @@ final class SpaceSubtreeIndex: @unchecked Sendable {
         var excludedVolumes: Int32 = 0
         var state: DirectorySpaceReport.State = .partial
         var isDeleted: Bool = false
+        /// Aggregate bytes may be exact even when one or more immediate
+        /// directories could not be represented in the compact index.
+        var directChildrenOmitted: Bool = false
     }
 
     let rootPath: String
+    private let maximumNodes: Int
+    private let shallowReserve: Int
     private let lock = NSLock()
     private var nodes: [CompactNode] = []
     private var rootLargeFiles: [DirectorySpaceReport.Entry] = []
@@ -417,9 +443,13 @@ final class SpaceSubtreeIndex: @unchecked Sendable {
     private var rootBuildProducts: [DirectorySpaceReport.Entry] = []
     private var trashedPaths: Set<String> = []
 
-    init(rootPath: String) {
+    init(rootPath: String,
+         maximumNodes: Int = SpaceSubtreeIndex.maxIndexedNodes,
+         shallowReserve: Int = SpaceSubtreeIndex.shallowNodeReserve) {
         self.rootPath = rootPath
-        self.nodes.reserveCapacity(4096)
+        self.maximumNodes = max(1, maximumNodes)
+        self.shallowReserve = min(max(0, shallowReserve), max(0, maximumNodes - 1))
+        self.nodes.reserveCapacity(min(4096, self.maximumNodes))
     }
 
     func registerRoot(
@@ -449,7 +479,8 @@ final class SpaceSubtreeIndex: @unchecked Sendable {
         var childIndices: [Int32] = []
         childIndices.reserveCapacity(childDirs.count)
         for child in childDirs {
-            if nodes.count >= Self.maxIndexedNodes {
+            if nodes.count >= maximumNodes {
+                nodes[0].directChildrenOmitted = true
                 childIndices.append(0)
                 continue
             }
@@ -475,13 +506,21 @@ final class SpaceSubtreeIndex: @unchecked Sendable {
         path: String,
         name: String,
         isPackage: Bool,
-        modifiedSec: Int64
+        modifiedSec: Int64,
+        depth: Int
     ) -> Int32? {
         lock.lock()
         defer { lock.unlock() }
-        guard nodes.count < Self.maxIndexedNodes,
-              parentIndex >= 0, Int(parentIndex) < nodes.count,
+        guard parentIndex >= 0, Int(parentIndex) < nodes.count,
               !nodes[Int(parentIndex)].isDeleted else {
+            return nil
+        }
+        // Depth 1 is registered up front; reserve slots for depth 2 so a
+        // huge sibling subtree cannot hide the contents of e.g. ~/Library
+        // or ~/.local after their aggregate totals have been measured.
+        let budget = depth <= 2 ? maximumNodes : maximumNodes - shallowReserve
+        guard nodes.count < budget else {
+            nodes[Int(parentIndex)].directChildrenOmitted = true
             return nil
         }
         let idx = Int32(nodes.count)
@@ -496,6 +535,17 @@ final class SpaceSubtreeIndex: @unchecked Sendable {
         nodes[Int(parentIndex)].firstChild = idx
         nodes.append(node)
         return idx
+    }
+
+    /// A policy limit (depth, package or build-index granularity) is
+    /// distinct from unreadable I/O. Keep the measured aggregate, but refuse
+    /// to materialize an apparently complete direct-child report from it.
+    func markDirectChildrenOmitted(nodeIndex: Int32) {
+        lock.withLock {
+            guard nodeIndex >= 0, Int(nodeIndex) < nodes.count,
+                  !nodes[Int(nodeIndex)].isDeleted else { return }
+            nodes[Int(nodeIndex)].directChildrenOmitted = true
+        }
     }
 
     func recordDirectoryStats(
@@ -565,6 +615,7 @@ final class SpaceSubtreeIndex: @unchecked Sendable {
 
     func finalize(
         rootState: DirectorySpaceReport.State,
+        completeEnumeration: Bool = true,
         largeFiles: [DirectorySpaceReport.Entry],
         oldDownloads: [DirectorySpaceReport.Entry],
         installers: [DirectorySpaceReport.Entry],
@@ -583,8 +634,10 @@ final class SpaceSubtreeIndex: @unchecked Sendable {
             self.rootInstallers = installers.filter { !DirectorySpaceReport.matchesRemoved($0.url, removedPaths: trashed) }
             self.rootBuildProducts = buildProducts.filter { !DirectorySpaceReport.matchesRemoved($0.url, removedPaths: trashed) }
         }
-        for i in nodes.indices where !nodes[i].isDeleted && nodes[i].state == .partial {
-            nodes[i].state = nodes[i].errors > 0 ? .partial : .complete
+        if completeEnumeration {
+            for i in nodes.indices where !nodes[i].isDeleted && nodes[i].state == .partial {
+                nodes[i].state = nodes[i].errors > 0 ? .partial : .complete
+            }
         }
         if !nodes.isEmpty {
             nodes[0].state = rootState
@@ -734,6 +787,12 @@ final class SpaceSubtreeIndex: @unchecked Sendable {
             return nil
         }
         let node = nodes[Int(nodeIdx)]
+        guard !node.directChildrenOmitted else {
+            lock.unlock()
+            // The caller already has a scoped scan fallback. Never show a
+            // lone tiny direct file against an accurately measured huge size.
+            return nil
+        }
         var childDirs: [(name: String, isPackage: Bool, modifiedSec: Int64, bytes: Int64, state: DirectorySpaceReport.State)] = []
         var childIdx = node.firstChild
         while childIdx >= 0 && Int(childIdx) < nodes.count {
@@ -1143,6 +1202,8 @@ enum DirectorySpaceScanner {
         now: Date = Date(), oldFileDays: Int = 90, activeProjectDays: Int = 14,
         entryLimit: Int? = nil, detailed: Bool = true, reportProgress: Bool = false,
         trashExclusion: SpaceAnalysisTrashExclusion? = nil,
+        indexNodeLimit: Int = SpaceSubtreeIndex.maxIndexedNodes,
+        indexShallowReserve: Int = SpaceSubtreeIndex.shallowNodeReserve,
         progress: @escaping (Progress) -> Void = { _ in }
     ) -> DirectorySpaceReport {
         let canonicalRoot = root.resolvingSymlinksInPath().standardizedFileURL
@@ -1225,7 +1286,9 @@ enum DirectorySpaceScanner {
         }
         closedir(rootDir)
 
-        let liveTree: SpaceSubtreeIndex? = detailed ? SpaceSubtreeIndex(rootPath: rootPath) : nil
+        let liveTree: SpaceSubtreeIndex? = detailed
+            ? SpaceSubtreeIndex(rootPath: rootPath, maximumNodes: indexNodeLimit, shallowReserve: indexShallowReserve)
+            : nil
         let accumulator = ScanAccumulator(
             root: report.root,
             entryLimit: entryLimit,
@@ -1412,6 +1475,7 @@ enum DirectorySpaceScanner {
             if let liveTree, !control.isCancelled {
                 liveTree.finalize(
                     rootState: report.state,
+                    completeEnumeration: !limited && !control.isCancelled,
                     largeFiles: report.ranking(.largeFiles).entries,
                     oldDownloads: report.ranking(.oldDownloads).entries,
                     installers: report.ranking(.installers).entries,
@@ -1615,7 +1679,9 @@ enum DirectorySpaceScanner {
                         }
 
                         let shouldIndexSubdir: Bool
-                        if liveTree != nil, frame.isNodeIndexed, !subIsPkg, subDepth <= SpaceSubtreeIndex.maxIndexedDepth {
+                        // Index the package itself for the parent directory's
+                        // breakdown, but never all private package descendants.
+                        if liveTree != nil, frame.isNodeIndexed, !frame.insidePackage, subDepth <= SpaceSubtreeIndex.maxIndexedDepth {
                             if subBuildIndex != nil {
                                 shouldIndexSubdir = subDepth <= subBuildDepth + 1
                             } else {
@@ -1633,11 +1699,15 @@ enum DirectorySpaceScanner {
                                path: subPath,
                                name: name,
                                isPackage: subIsPkg,
-                               modifiedSec: Int64(st.st_mtimespec.tv_sec)
+                               modifiedSec: Int64(st.st_mtimespec.tv_sec),
+                               depth: subDepth
                            ) {
                             subTreeNodeIndex = newIdx
                             subIsIndexed = true
                         } else {
+                            if frame.isNodeIndexed && !shouldIndexSubdir {
+                                liveTree?.markDirectChildrenOmitted(nodeIndex: frame.treeNodeIndex)
+                            }
                             subTreeNodeIndex = frame.treeNodeIndex
                             subIsIndexed = false
                         }
@@ -1714,7 +1784,7 @@ enum DirectorySpaceScanner {
         for build in localBuilds {
             result.buildProducts.append(build)
         }
-        if let liveTree, !control.isCancelled {
+        if let liveTree, !control.isCancelled, childTreeNodeIndex > 0 {
             liveTree.markSubtreeComplete(nodeIndex: childTreeNodeIndex, state: result.childEntry.state)
         }
         return result

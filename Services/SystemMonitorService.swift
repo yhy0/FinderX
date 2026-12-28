@@ -2161,6 +2161,36 @@ private final class AppleSMCReader {
 
 // MARK: - Mole-Style Zero-Config Smart Temperature-Based Fan Control
 
+/// An administrator prompt can complete long after the user selected a new
+/// cooling mode, uninstalled the helper, or requested shutdown. Only the most
+/// recent authorization may derive a command from the *current* cooling intent.
+struct FanAuthorizationGeneration {
+    private var generation: UInt64 = 0
+
+    mutating func begin() -> UInt64 {
+        invalidate()
+        return generation
+    }
+
+    mutating func invalidate() { generation &+= 1 }
+
+    func permits(_ ticket: UInt64) -> Bool { ticket == generation }
+
+    func command(for ticket: UInt64, mode: FanControlMode, fraction: Double?) -> String? {
+        guard permits(ticket) else { return nil }
+        switch mode {
+        case .auto:
+            return "auto\n"
+        case .maxCool:
+            return "set 1.00\n"
+        case .smartCool:
+            guard let fraction, fraction > 0.001 else { return "auto\n" }
+            return String(format: "set %.2f\n", fraction)
+        }
+    }
+}
+
+
 @MainActor
 private final class FanControlManager {
     nonisolated private static let installedHelperPath = "/Library/PrivilegedHelperTools/FinderXFanHelper"
@@ -2176,6 +2206,7 @@ private final class FanControlManager {
     private let controlFilePath: String
     private let workerQueue = DispatchQueue(label: "com.local.finderx.fancontrol", qos: .utility)
     private var helperRunning = false
+    private var authorizationGeneration = FanAuthorizationGeneration()
     private var isApplying = false
     private var lastAppliedFraction: Double?
     private var thermalTemp: Double?
@@ -2317,6 +2348,7 @@ private final class FanControlManager {
         diskTemp: Double?,
         thermalState: ProcessInfo.ThermalState
     ) {
+        authorizationGeneration.invalidate()
         mode = newMode
         AppStorage.fanControlModeRaw = newMode.rawValue
         thermalTemp = nil
@@ -2523,24 +2555,25 @@ private final class FanControlManager {
     }
 
     func authorizeHelper(completion: @escaping (Bool) -> Void) {
-        let initialCmd: String
-        if mode == .maxCool {
-            initialCmd = "set 1.00\n"
-        } else if let frac = lastAppliedFraction, frac > 0.001 {
-            initialCmd = String(format: "set %.2f\n", frac)
-        } else {
-            // 当前处于低温静音区时，守护进程启动后保持系统自动静音，绝不盲目拉高到 40%
-            initialCmd = "auto\n"
-        }
+        let ticket = authorizationGeneration.begin()
 
         // Already installed persistently? Launch silently with zero password prompt.
-        if Self.checkPersistentHelperInstalled() {
+        // The helper version check can pump the main run loop; recheck intent
+        // after returning, just as we do after asynchronous authorization.
+        let alreadyInstalled = Self.checkPersistentHelperInstalled()
+        guard let initialCmd = authorizationGeneration.command(for: ticket, mode: mode, fraction: lastAppliedFraction) else {
+            completion(false)
+            return
+        }
+        if alreadyInstalled {
             helperInstalled = true
             let ok = launchInstalledHelperDaemon(initialCommand: initialCmd)
             if ok {
-                statusMessage = mode == .maxCool
-                    ? L("强力全速降温中", "Max cooling active")
-                    : L("智能控温运行中", "Smart Cool active")
+                switch mode {
+                case .auto: statusMessage = L("已交还系统自动温控", "Controlled by macOS")
+                case .maxCool: statusMessage = L("强力全速降温中", "Max cooling active")
+                case .smartCool: statusMessage = L("智能控温运行中", "Smart Cool active")
+                }
             }
             completion(ok)
             return
@@ -2565,13 +2598,23 @@ private final class FanControlManager {
             let installed = (result != nil && errorInfo == nil) && Self.checkPersistentHelperInstalled()
             DispatchQueue.main.async {
                 guard let self else { return }
+                // Preserve current UI/control intent. The installer may have
+                // succeeded, but it must not start a stale manual command.
+                guard let liveCommand = self.authorizationGeneration.command(
+                    for: ticket, mode: self.mode, fraction: self.lastAppliedFraction
+                ) else {
+                    completion(false)
+                    return
+                }
                 if installed {
                     self.helperInstalled = true
-                    let started = self.launchInstalledHelperDaemon(initialCommand: initialCmd)
+                    let started = self.launchInstalledHelperDaemon(initialCommand: liveCommand)
                     if started {
-                        self.statusMessage = self.mode == .maxCool
-                            ? L("已安装控速助手 · 强力全速降温中", "Helper installed · Max cooling")
-                            : L("已安装控速助手 · 智能控温运行中", "Helper installed · Smart Cool active")
+                        switch self.mode {
+                        case .auto: self.statusMessage = L("已安装控速助手 · 系统自动温控", "Helper installed · macOS Auto")
+                        case .maxCool: self.statusMessage = L("已安装控速助手 · 强力全速降温中", "Helper installed · Max cooling")
+                        case .smartCool: self.statusMessage = L("已安装控速助手 · 智能控温运行中", "Helper installed · Smart Cool active")
+                        }
                         DebugLog.info("FanControl", "Persistent fan helper installed to \(dst) and started")
                     } else {
                         self.statusMessage = L("助手已安装但启动失败", "Helper installed but failed to start")
@@ -2587,6 +2630,7 @@ private final class FanControlManager {
     }
 
     func uninstallHelper(completion: @escaping (Bool) -> Void) {
+        authorizationGeneration.invalidate()
         if helperRunning {
             try? "stop\n".write(toFile: controlFilePath, atomically: true, encoding: .utf8)
             helperRunning = false
@@ -2617,6 +2661,7 @@ private final class FanControlManager {
     }
 
     func shutdownAndRestoreAuto() {
+        authorizationGeneration.invalidate()
         if helperRunning {
             try? "stop\n".write(toFile: controlFilePath, atomically: true, encoding: .utf8)
             return

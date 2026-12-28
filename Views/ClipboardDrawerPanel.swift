@@ -2342,11 +2342,9 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
     }
 
     private func reportPasteFallback(writtenCount: Int) {
-        let unchanged = NSPasteboard.general.changeCount == writtenCount
-        DynamicIslandHUD.shared.showStatus(symbol: unchanged ? "doc.on.clipboard" : "exclamationmark.circle",
-            title: unchanged ? L("已复制，未自动粘贴", "Copied · not auto-pasted") : L("剪贴板已变化，取消粘贴", "Clipboard changed · paste cancelled"),
-            detail: unchanged ? L("原目标不可确认，请手动粘贴", "Original destination not verified; paste manually") : nil,
-            accentColor: .systemOrange)
+        let feedback = ClipboardDirectPastePolicy.fallbackFeedback(clipboardMatches: NSPasteboard.general.changeCount == writtenCount)
+        DynamicIslandHUD.shared.showStatus(symbol: feedback.symbol, title: feedback.title,
+                                           detail: feedback.detail, accentColor: .systemOrange)
     }
 
     private func beginBoundPaste(app: NSRunningApplication, nativeWindow: NSWindow?, externalWindow: AXUIElement?,

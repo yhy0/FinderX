@@ -1241,7 +1241,11 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
     private let collapsedPillContainer = NSView()
     private let collapsedThumbDragView = ShelfCollapsedThumbnailDragView()
     private let collapsedIconView = NSImageView()
-    private let collapsedTimeLabel = NSTextField(labelWithString: "")
+    private let collapsedTimeLabel = RollingNumberLabel(
+        initialText: "",
+        font: RollingNumberLabel.makeRoundedTabularFont(size: 12.5, weight: .semibold),
+        textColor: .controlAccentColor
+    )
     private var collapsedThumbRequestID = 0
     private var collapsedThumbItemKey: String?
     private var collapsedThumbnailAttempted = false
@@ -1798,8 +1802,7 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
     }
 
     private func collapsedPillTargetSize() -> NSSize {
-        collapsedTimeLabel.sizeToFit()
-        let textW = ceil(collapsedTimeLabel.fittingSize.width)
+        let textW = ceil(collapsedTimeLabel.intrinsicContentSize.width)
         let hasThumb = !collapsedThumbDragView.isHidden
         let width = hasThumb
             ? max(136, min(194, textW + 68))
@@ -1899,6 +1902,10 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
         let targetPill: CGFloat = expanded ? 0 : 1
         isMorphingCollapse = true
         rootDropView?.isMorphingPresentation = true
+        // The clip view reports intermediate sizes as the window morphs.
+        // They are not real viewport demand. Running decodes may finish into
+        // the identity cache, but don't start or paint new rows mid-transition.
+        suspendThumbnailDemandForMorph()
         expandedContainer.isHidden = false
         collapsedPillContainer.isHidden = false
 
@@ -1907,10 +1914,10 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
             if let token = self.shelfMorphToken { FileObjectFrameClock.shared.stop(token) }
             self.shelfMorphToken = nil
             self.shelfMorphTracks = nil
-            p.setFrame(destination, display: true)
-            self.expandedContainer.alphaValue = targetExpanded
-            self.collapsedPillContainer.alphaValue = targetPill
-            self.armedDropContainer.alphaValue = 0
+            if p.frame != destination { p.setFrame(destination, display: true) }
+            if self.expandedContainer.alphaValue != targetExpanded { self.expandedContainer.alphaValue = targetExpanded }
+            if self.collapsedPillContainer.alphaValue != targetPill { self.collapsedPillContainer.alphaValue = targetPill }
+            if self.armedDropContainer.alphaValue != 0 { self.armedDropContainer.alphaValue = 0 }
             self.armedDropContainer.isHidden = true
             self.expandedContainer.isHidden = !expanded
             self.collapsedPillContainer.isHidden = expanded
@@ -1969,9 +1976,12 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
             let alphaProgress = min(1, elapsed / alphaDuration)
             let alphaT = CGFloat(1 - pow(1 - alphaProgress, 3))
             func mix(_ a: CGFloat, _ b: CGFloat) -> CGFloat { a + (b - a) * alphaT }
-            self.expandedContainer.alphaValue = mix(fromExpanded, targetExpanded)
-            self.collapsedPillContainer.alphaValue = mix(fromPill, targetPill)
-            self.armedDropContainer.alphaValue = mix(fromArmed, 0)
+            let expandedAlpha = mix(fromExpanded, targetExpanded)
+            let pillAlpha = mix(fromPill, targetPill)
+            let armedAlpha = mix(fromArmed, 0)
+            if self.expandedContainer.alphaValue != expandedAlpha { self.expandedContainer.alphaValue = expandedAlpha }
+            if self.collapsedPillContainer.alphaValue != pillAlpha { self.collapsedPillContainer.alphaValue = pillAlpha }
+            if self.armedDropContainer.alphaValue != armedAlpha { self.armedDropContainer.alphaValue = armedAlpha }
             let settled = (xs.settled || (abs(xs.value - Double(destination.minX)) < 0.5 && abs(xs.velocity) < 6))
                 && (ys.settled || (abs(ys.value - Double(destination.minY)) < 0.5 && abs(ys.velocity) < 6))
                 && (ws.settled || (abs(ws.value - Double(destination.width)) < 0.5 && abs(ws.velocity) < 6))
@@ -2023,7 +2033,6 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
         cancelHoverExpandTimer()
         cancelShelfMorph()
         isCollapsedToPill = false
-        scheduleThumbnailRefresh()
         isMorphingCollapse = false
         rootDropView?.isCollapsedMode = false
         let target = (expandedFrame.width >= 260 && expandedFrame.height >= 200)
@@ -2038,6 +2047,7 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
         p.minSize = NSSize(width: 286, height: 220)
         p.setFrame(target, display: true)
         unfreezeExpandedLayout()
+        scheduleThumbnailRefresh()
     }
 
     private func animateEdgeDropletEmergence(fromLeftEdge: Bool) {
@@ -2184,7 +2194,7 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
 
         // Collapsed Countdown-Only Pill Content
         collapsedIconView.translatesAutoresizingMaskIntoConstraints = false
-        collapsedTimeLabel.font = .monospacedDigitSystemFont(ofSize: 12.5, weight: .semibold)
+        collapsedTimeLabel.font = RollingNumberLabel.makeRoundedTabularFont(size: 12.5, weight: .semibold)
         collapsedTimeLabel.textColor = .controlAccentColor
         collapsedTimeLabel.alignment = .center
         collapsedTimeLabel.translatesAutoresizingMaskIntoConstraints = false
@@ -2872,10 +2882,11 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
             countdownPillButton.title = text
             countdownPillButton.invalidateIntrinsicContentSize()
         }
-        collapsedTimeLabel.stringValue = "\(service.count) · \(text)"
         let tint = ShelfCountdownPalette.collapsedInk(for:tone)
         collapsedIconView.contentTintColor = tint
         collapsedTimeLabel.textColor = tint
+        let collapsedDisplayText = "\(service.count) · \(text)"
+        collapsedTimeLabel.setText(collapsedDisplayText, animated: isCollapsedToPill && !isMorphingCollapse, direction: .auto)
 
         // 折叠胶囊文案变宽（如 1:00:00 / 已暂停）或缩略图显隐时同步更新胶囊尺寸
         if isCollapsedToPill, !isMorphingCollapse, let p = panel, p.isVisible {
@@ -3049,13 +3060,25 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
         scheduleThumbnailRefresh()
     }
 
-    /// Defer until the table has finished reusing/mounting cells. Never force
-    /// an offscreen row into existence to obtain its thumbnail.
+    private func suspendThumbnailDemandForMorph() {
+        thumbnailDemand.removeAll()
+        // Only cancel work that hasn't begun decoding. The bounded in-flight
+        // jobs still validate identity and warm the cache for the final view.
+        for key in Array(thumbnailJobs.keys) {
+            guard let job = thumbnailJobs[key], !job.operation.isExecuting else { continue }
+            job.operation.cancel()
+            thumbnailJobs.removeValue(forKey: key)
+        }
+    }
+
+    /// Coalesce the clip-view notifications (up to 120Hz) into one latest
+    /// viewport, no more than 60 times a second. Cells are read only after
+    /// mounting; a settled morph explicitly requests a new reconciliation.
     private func scheduleThumbnailRefresh() {
-        guard !thumbnailRefreshScheduled else { return }
+        guard !isMorphingCollapse, !thumbnailRefreshScheduled else { return }
         thumbnailRefreshScheduled = true
         let generation = thumbnailGeneration
-        DispatchQueue.main.async { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0/60.0) { [weak self] in
             guard let self, self.thumbnailGeneration == generation else { return }
             self.thumbnailRefreshScheduled = false
             self.reconcileThumbnailDemand()
@@ -3063,6 +3086,7 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
     }
 
     private func reconcileThumbnailDemand() {
+        guard !isMorphingCollapse else { return }
         var demand: [String: ThumbnailDemand] = [:]
         let items = FileShelfService.shared.items
 

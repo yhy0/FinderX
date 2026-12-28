@@ -3,6 +3,47 @@ import XCTest
 @testable import FinderX
 
 final class SpatialDockContextMenuTests: XCTestCase {
+    @MainActor
+    func testNativeRestoreIsExclusiveToDockBackgroundRightClick() throws {
+        _ = NSApplication.shared
+        let screen = try XCTUnwrap(NSScreen.main ?? NSScreen.screens.first)
+        let panel = SpatialDockPanel(displayID:try XCTUnwrap(SpatialDockController.displayID(screen)))
+        defer { panel.close() }
+        let group = SpatialDockAppGroup(pid: 9001, windows: [])
+        let entry = SpatialDockRailItem.dynamic(group, name: "Fixture")
+        let track = try XCTUnwrap(SpatialMediaTrack.event(source:.music,title:"Fixture",artist:"Sample",state:"playing",durationMS:1000,positionMS:0,now:ProcessInfo.processInfo.systemUptime))
+        panel.renderRail([entry], media:track, on:screen, activities:[.playing(track)], icon:{ _ in nil })
+        RunLoop.main.run(until:Date().addingTimeInterval(0.2))
+        var routed: SpatialDockContextMenuScope?
+        panel.bar.selectItem = { _,_,menu in if menu { routed = .item } }
+        panel.bar.activityMenu = { kind,_ in routed = kind == nil ? .dockBackground : .item }
+        func rightClick(_ point:NSPoint) throws {
+            let location = panel.bar.convert(point,to:nil)
+            let event = try XCTUnwrap(NSEvent.mouseEvent(with:.rightMouseDown,location:location,modifierFlags:[],
+                timestamp:ProcessInfo.processInfo.systemUptime,windowNumber:panel.panel.windowNumber,context:nil,eventNumber:1,clickCount:1,pressure:1))
+            panel.bar.rightMouseDown(with:event)
+        }
+        let tile = try XCTUnwrap(panel.bar.membershipFrames[entry.id])
+        try rightClick(NSPoint(x:tile.midX,y:tile.midY))
+        XCTAssertEqual(routed,.item)
+        XCTAssertFalse(try XCTUnwrap(routed).showsNativeDockRestore(hidesNativeDock:true))
+        routed = nil
+        let activity = try XCTUnwrap(panel.bar.activityFrames[.music])
+        try rightClick(NSPoint(x:activity.midX,y:activity.midY))
+        XCTAssertEqual(routed,.item)
+        XCTAssertFalse(try XCTUnwrap(routed).showsNativeDockRestore(hidesNativeDock:true))
+        routed = nil
+        let glass = panel.bar.visibleGlassFrame
+        let empty = NSPoint(x:glass.minX+2,y:glass.midY)
+        XCTAssertTrue(glass.contains(empty))
+        XCTAssertFalse(tile.contains(empty))
+        try rightClick(empty)
+        XCTAssertEqual(routed,.dockBackground)
+        XCTAssertTrue(try XCTUnwrap(routed).showsNativeDockRestore(hidesNativeDock:true))
+        XCTAssertFalse(try XCTUnwrap(routed).showsNativeDockRestore(hidesNativeDock:false))
+        XCTAssertFalse(SpatialDockContextMenuScope.item.showsNativeDockRestore(hidesNativeDock:false))
+    }
+
     func testMenuPopUpPositionCentersAboveIconAndClampsToScreen() {
         let screen = CGRect(x: 0, y: 0, width: 1440, height: 900)
         let menuSize = CGSize(width: 240, height: 220)

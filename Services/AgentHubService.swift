@@ -102,6 +102,50 @@ struct AgentArtifactItem: Identifiable, Sendable {
     let isImage: Bool
 }
 
+struct AgentHubBrokenSymlink: Identifiable, Sendable {
+    let id: String
+    let product: AgentProduct
+    let category: String
+    let path: URL
+    let destination: String
+}
+
+struct AgentProductHealth: Identifiable, Sendable {
+    var id: String { product.rawValue }
+    let product: AgentProduct
+    let skillsLinked: Int
+    let skillsTotal: Int
+    let rulesLinked: Int
+    let rulesTotal: Int
+    let mcpLinked: Int
+    let mcpTotal: Int
+    let brokenSymlinks: [AgentHubBrokenSymlink]
+
+    var totalTracked: Int { skillsTotal + rulesTotal + mcpTotal }
+    var totalLinked: Int { skillsLinked + rulesLinked + mcpLinked }
+    var ununifiedCount: Int { max(0, totalTracked - totalLinked) }
+    var issueCount: Int { brokenSymlinks.count }
+    var coverageFraction: Double {
+        guard totalTracked > 0 else { return 1.0 }
+        return Double(totalLinked) / Double(totalTracked)
+    }
+}
+
+struct AgentHubHealthReport: Sendable {
+    let products: [AgentProductHealth]
+    let brokenSymlinks: [AgentHubBrokenSymlink]
+    let scannedAt: Date
+
+    var totalTracked: Int { products.reduce(0) { $0 + $1.totalTracked } }
+    var totalLinked: Int { products.reduce(0) { $0 + $1.totalLinked } }
+    var totalUnunified: Int { products.reduce(0) { $0 + $1.ununifiedCount } }
+    var totalIssues: Int { brokenSymlinks.count }
+    var overallCoverage: Double {
+        guard totalTracked > 0 else { return 1.0 }
+        return Double(totalLinked) / Double(totalTracked)
+    }
+}
+
 // MARK: - On-Demand Local AI Agent Hub Service
 
 /// Pure on-demand local inspector & `~/.agents` symlink unifier for Claude Code,
@@ -914,6 +958,133 @@ enum AgentHubService {
             return L("已保存 \(url.lastPathComponent)", "Saved \(url.lastPathComponent)") + backupSummary(tx)
         }
     }
+
+    // MARK: - 4.5 Read-only symlink coverage
+
+    static let managedAgents: [AgentProduct] = [.claude, .codex, .cursor, .gemini, .antigravity]
+
+    static func computeHealthReport(
+        skills: [AgentSkillItem],
+        rules: [AgentRuleFileItem],
+        mcp: [AgentMCPServerItem],
+        brokenSymlinks: [AgentHubBrokenSymlink] = [],
+        scannedAt: Date = Date()
+    ) -> AgentHubHealthReport {
+        let productReports: [AgentProductHealth] = managedAgents.map { product in
+            let pSkills = skills.filter { $0.product == product }
+            let skillsTotal = pSkills.count
+            let skillsLinked = pSkills.filter(\.isLinkedToHub).count
+
+            let pRules = rules.filter { $0.product == product && $0.exists }
+            let rulesTotal = pRules.count
+            let rulesLinked = pRules.filter(\.isLinkedToHub).count
+
+            let pMCP = mcp.filter { $0.product == product }
+            var mcpByConfig: [String: Bool] = [:]
+            for item in pMCP {
+                let key = item.configFileURL.standardizedFileURL.path
+                mcpByConfig[key] = (mcpByConfig[key] ?? false) || item.isConfigSymlinkedToHub
+            }
+            let mcpTotal = mcpByConfig.count
+            let mcpLinked = mcpByConfig.values.filter { $0 }.count
+
+            let pBroken = brokenSymlinks.filter { $0.product == product }
+            return AgentProductHealth(
+                product: product,
+                skillsLinked: skillsLinked,
+                skillsTotal: skillsTotal,
+                rulesLinked: rulesLinked,
+                rulesTotal: rulesTotal,
+                mcpLinked: mcpLinked,
+                mcpTotal: mcpTotal,
+                brokenSymlinks: pBroken
+            )
+        }
+        return AgentHubHealthReport(
+            products: productReports,
+            brokenSymlinks: brokenSymlinks,
+            scannedAt: scannedAt
+        )
+    }
+
+    static func scanBrokenSymlinks(home: URL = AgentHubService.homeURL) -> [AgentHubBrokenSymlink] {
+        let fm = FileManager.default
+        var broken: [AgentHubBrokenSymlink] = []
+
+        func checkSymlink(_ url: URL, product: AgentProduct, category: String) {
+            guard let dest = try? fm.destinationOfSymbolicLink(atPath: url.path) else { return }
+            // stat follows the final link. Permission/IO errors do not prove
+            // that a target is absent, so only classify confirmed missing targets.
+            var st = stat()
+            let result = url.path.withCString { fstatat(AT_FDCWD, $0, &st, 0) }
+            let code = errno
+            if result != 0 && (code == ENOENT || code == ENOTDIR) {
+                broken.append(AgentHubBrokenSymlink(
+                    id: "\(product.rawValue)_\(category)_\(url.path)",
+                    product: product,
+                    category: category,
+                    path: url,
+                    destination: dest
+                ))
+            }
+        }
+
+        let skillRoots: [(AgentProduct, String)] = [
+            (.claude, ".claude/skills"),
+            (.codex, ".codex/skills"),
+            (.cursor, ".cursor/skills"),
+            (.gemini, ".gemini/skills"),
+            (.antigravity, ".gemini/antigravity/skills")
+        ]
+        for (product, rel) in skillRoots {
+            if Task.isCancelled { break }
+            let dir = home.appendingPathComponent(rel, isDirectory: true)
+            checkSymlink(dir, product: product, category: "Skill")
+            if let children = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.isSymbolicLinkKey], options: [.skipsHiddenFiles]) {
+                for child in children {
+                    if Task.isCancelled { break }
+                    checkSymlink(child, product: product, category: "Skill")
+                }
+            }
+        }
+
+        let rulePaths: [(AgentProduct, String)] = [
+            (.claude, ".claude/CLAUDE.md"),
+            (.codex, ".codex/AGENTS.md"),
+            (.gemini, ".gemini/GEMINI.md"),
+            (.cursor, ".cursorrules")
+        ]
+        for (product, rel) in rulePaths {
+            if Task.isCancelled { break }
+            checkSymlink(home.appendingPathComponent(rel), product: product, category: "Rule")
+        }
+
+        let mcpPaths: [(AgentProduct, String)] = [
+            (.claude, ".claude.json"),
+            (.claude, ".claude/settings.json"),
+            (.cursor, ".cursor/mcp.json"),
+            (.gemini, ".gemini/settings.json"),
+            (.antigravity, ".gemini/antigravity/mcp_config.json"),
+            (.codex, ".codex/config.toml")
+        ]
+        for (product, rel) in mcpPaths {
+            if Task.isCancelled { break }
+            checkSymlink(home.appendingPathComponent(rel), product: product, category: "MCP")
+        }
+        return broken
+    }
+
+    static func scanHealthReport() async -> AgentHubHealthReport {
+        async let skills = scanSkills()
+        async let rules = scanRuleFiles()
+        async let mcp = scanMCPServers()
+        async let broken = cancellableScan { scanBrokenSymlinks() }
+        return await computeHealthReport(skills: skills, rules: rules, mcp: mcp, brokenSymlinks: broken)
+    }
+
+    // Coverage is observational. Do not mass-rewrite independent Agent
+    // configurations or remove links from a stale audit. Existing per-item
+    // mutation paths have explicit intent, conflict checks and backups.
 
     // MARK: - 5. Agent Artifacts Explorer
 

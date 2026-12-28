@@ -39,6 +39,22 @@ final class PaneSpaceAnalysis {
         reportRevision &+= 1
     }
 
+    #if DEBUG
+    /// Exercise the actual open -> cached materialization -> scoped scan
+    /// path with an exhausted index and an independently in-flight
+    /// duplicate token, without making a large synthetic disk tree.
+    func installCachedTreeFixture(_ tree: SpaceSubtreeIndex, root: URL, duplicateInFlight: Bool) {
+        let std = root.standardizedFileURL
+        cachedTree = tree
+        directory = std
+        scanRoot = std
+        replaceReport(tree.report(for: std))
+        if duplicateInFlight {
+            duplicateControl = FileOperationCancellation()
+        }
+    }
+    #endif
+
     private func cancelCachedReport() {
         cachedReportControl?.cancel()
         cachedReportControl = nil
@@ -61,8 +77,11 @@ final class PaneSpaceAnalysis {
                 self.pendingCachedRefresh = false
                 if let loaded { self.replaceReport(loaded) }
                 else if let fallback, fallback.root == target { self.replaceReport(fallback) }
-                else if !self.isScanning {
-                    // Folder was not indexed (depth/package limit), scan on demand.
+                else if self.operation == nil {
+                    // The directory index may know aggregate bytes but not
+                    // its immediate children (node/depth/package budget).
+                    // Duplicate verification is separate: do not let it
+                    // suppress the existing on-demand scoped scan fallback.
                     self.scan(target); return
                 }
                 self.onChange?()

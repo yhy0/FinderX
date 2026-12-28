@@ -417,6 +417,7 @@ private final class JunkCenteredTextCellView: NSTableCellView {
 private final class JunkCategoryNameCellView: NSTableCellView {
     let subtitleLabel = NSTextField(labelWithString: "")
     private let iconBadge = NSView()
+    private var textLeading: NSLayoutConstraint?
     private var normalIconTint: NSColor = .secondaryLabelColor
     private var normalSubtitleColor: NSColor = .secondaryLabelColor
 
@@ -426,10 +427,6 @@ private final class JunkCategoryNameCellView: NSTableCellView {
 
     override init(frame: NSRect) {
         super.init(frame: frame)
-        iconBadge.wantsLayer = true
-        iconBadge.layer?.cornerRadius = 8
-        iconBadge.layer?.cornerCurve = .continuous
-        iconBadge.layer?.borderWidth = 0.75
         iconBadge.translatesAutoresizingMaskIntoConstraints = false
 
         let iv = NSImageView()
@@ -466,22 +463,32 @@ private final class JunkCategoryNameCellView: NSTableCellView {
         imageView = iv
         textField = titleLbl
 
+        let leading = textStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 24)
+        textLeading = leading
         NSLayoutConstraint.activate([
+            leading,
             iconBadge.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 2),
             iconBadge.centerYAnchor.constraint(equalTo: centerYAnchor),
-            iconBadge.widthAnchor.constraint(equalToConstant: 28),
-            iconBadge.heightAnchor.constraint(equalToConstant: 28),
+            iconBadge.widthAnchor.constraint(equalToConstant: 16),
+            iconBadge.heightAnchor.constraint(equalToConstant: 16),
             iv.centerXAnchor.constraint(equalTo: iconBadge.centerXAnchor),
             iv.centerYAnchor.constraint(equalTo: iconBadge.centerYAnchor),
             iv.widthAnchor.constraint(equalToConstant: 15),
             iv.heightAnchor.constraint(equalToConstant: 15),
-            textStack.leadingAnchor.constraint(equalTo: iconBadge.trailingAnchor, constant: 9),
             textStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
             textStack.centerYAnchor.constraint(equalTo: centerYAnchor)
         ])
     }
 
     required init?(coder: NSCoder) { nil }
+
+    override func layout() {
+        let compact = bounds.width < 120
+        iconBadge.isHidden = compact
+        let inset: CGFloat = compact ? 2 : 24
+        if textLeading?.constant != inset { textLeading?.constant = inset }
+        super.layout()
+    }
 
     func configure(icon: NSImage?, iconTint: NSColor, title: String, subtitle: String, subtitleColor: NSColor) {
         normalIconTint = iconTint
@@ -498,20 +505,7 @@ private final class JunkCategoryNameCellView: NSTableCellView {
         imageView?.contentTintColor = isEmphasized ? .white : normalIconTint
         textField?.textColor = isEmphasized ? .white : .labelColor
         subtitleLabel.textColor = isEmphasized ? NSColor.white.withAlphaComponent(0.84) : normalSubtitleColor
-        effectiveAppearance.performAsCurrentDrawingAppearance {
-            let isDark = isDarkAppearance
-            if isEmphasized {
-                iconBadge.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.20).cgColor
-                iconBadge.layer?.borderColor = NSColor.white.withAlphaComponent(0.36).cgColor
-            } else {
-                iconBadge.layer?.backgroundColor = (isDark
-                    ? NSColor.white.withAlphaComponent(0.08)
-                    : NSColor.black.withAlphaComponent(0.045)).cgColor
-                iconBadge.layer?.borderColor = (isDark
-                    ? NSColor.white.withAlphaComponent(0.14)
-                    : NSColor.black.withAlphaComponent(0.08)).cgColor
-            }
-        }
+
     }
 }
 
@@ -931,21 +925,24 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
     // Results layout (Top 3 Bento KPI Cards + Action Bar + Master-Detail Split)
     private let resultsContainer = NSView()
     private let junkKPIRow = NSStackView()
+    private var kpiSelectedCard: SpaceRoundedCardView?
+    private var kpiFreeCard: SpaceRoundedCardView?
+    private var kpiScanCard: SpaceRoundedCardView?
     private let kpiSelectedValueLabel = RollingNumberLabel(
         initialText: "0 B",
-        font: RollingNumberLabel.makeRoundedTabularFont(size: 22, weight: .bold),
+        font: RollingNumberLabel.makeRoundedTabularFont(size: 26, weight: .semibold),
         textColor: .labelColor
     )
     private let kpiSelectedFootLabel = NSTextField(labelWithString: "")
     private let kpiAfterFreeValueLabel = RollingNumberLabel(
         initialText: "—",
-        font: RollingNumberLabel.makeRoundedTabularFont(size: 22, weight: .bold),
+        font: RollingNumberLabel.makeRoundedTabularFont(size: 18, weight: .medium),
         textColor: .labelColor
     )
     private let kpiAfterFreeFootLabel = NSTextField(labelWithString: "")
     private let kpiScanValueLabel = RollingNumberLabel(
         initialText: "0.0 秒",
-        font: RollingNumberLabel.makeRoundedTabularFont(size: 22, weight: .bold),
+        font: RollingNumberLabel.makeRoundedTabularFont(size: 18, weight: .medium),
         textColor: .labelColor
     )
     private let kpiScanFootLabel = NSTextField(labelWithString: "")
@@ -955,6 +952,7 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
     private let actionFlow = JunkResponsiveFlowView(arrangement: .actionBar)
     private var actionBarHeight: NSLayoutConstraint?
     private let scanSpinner = NSProgressIndicator()
+    private let scanStatusPill = SemanticScanStatusPillView()
     private let dockPrefixLabel = NSTextField(labelWithString: L("已选处理量（估算）", "Selected (est.)"))
     private let heroSizeLabel = RollingNumberLabel(
         initialText: "0 B",
@@ -985,7 +983,7 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
     private let rightScroll = ColumnFittingScrollView()
     private let itemsOutline = ContextMenuOutlineView()
     private let rightEmptyStack = NSStackView()
-    private let rightScanSpinner = NSProgressIndicator()
+    private let rightScanOrb = DotMatrixScanOrbView(size: 36)
     private let rightEmptyLabel = NSTextField(wrappingLabelWithString: "")
     private let rightScanBar = CrystalProgressBarView()
     private let pathFooterBar = SpacePathFooterBar()
@@ -1018,7 +1016,9 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         if !active {
             scanRefreshWorkItem?.cancel(); scanRefreshWorkItem = nil
             scanProgressFadeWorkItem?.cancel(); scanProgressFadeWorkItem = nil
-            scanSpinner.stopAnimation(nil); rightScanSpinner.stopAnimation(nil)
+            scanSpinner.stopAnimation(nil)
+            scanStatusPill.stopScanning()
+            rightScanOrb.isAnimating = false
             scanProgressBar.isIndeterminate = false; rightScanBar.isIndeterminate = false
             scanAuraView.setState(.idle)
             return
@@ -1181,8 +1181,12 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
     private func beginScanProgressVisuals() {
         scanProgressFadeWorkItem?.cancel()
         scanProgressFadeWorkItem = nil
-        scanSpinner.isHidden = false
-        scanSpinner.startAnimation(nil)
+        scanSpinner.stopAnimation(nil)
+        scanSpinner.isHidden = true
+        let status = scanningCategoryTitle.isEmpty
+            ? L("正在准备扫描…", "Preparing scan…")
+            : L("正在扫描：\(scanningCategoryTitle)…", "Scanning: \(scanningCategoryTitle)…")
+        scanStatusPill.startScanning(text: status, tintColor: .controlAccentColor)
         scanProgressBar.tintColor = .controlAccentColor
         scanProgressBar.isHidden = false
         scanProgressBar.alphaValue = 1.0
@@ -1196,6 +1200,9 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         scanProgressFadeWorkItem = nil
         scanSpinner.stopAnimation(nil)
         scanSpinner.isHidden = true
+        scanStatusPill.stopScanning()
+        rightScanOrb.isAnimating = false
+        rightScanOrb.isHidden = true
 
         if completed {
             scanAuraView.setState(.completed)
@@ -1246,7 +1253,7 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
                 if !item.isCleanupSelectable { checkedItemIDs.remove(item.id) }
                 if let existing = existingByID[item.id] {
                     existing.item = item
-                    if item.isPreviewOnly || item.isScopedCacheLeaf {
+                    if item.isPreviewOnly {
                         existing.children = []
                         existing.isLoaded = true
                     } else if item.cliPreview != nil {
@@ -1424,10 +1431,10 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
     }
 
     #if DEBUG
-    func installCLIPreviewFixture(_ items: [JunkItem]) {
+    func installCLIPreviewFixture(_ items: [JunkItem], category: JunkCategory = .developerCaches) {
         showingOverviewOverride = false
-        selectedCategory = .developerCaches
-        let report = JunkScanReport(categories: [.init(category: .developerCaches, items: items)],
+        selectedCategory = category
+        let report = JunkScanReport(categories: [.init(category: category, items: items)],
                                     skippedRunningApps: [], scannedAt: Date())
         applyLiveReport(report, isFinal: true)
         refreshStateVisibility()
@@ -1435,6 +1442,11 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
     var testCLIOutline: NSOutlineView { itemsOutline }
     var testCLISelectedIDs: Set<String> { Set(selectedEffectiveNodes().map(\.item.id)) }
     var testCLICleanEnabled: Bool { cleanSelectedBtn.isEnabled }
+    var testScopedOwnerSnapshot: JunkCleanupScanner.RunningAppSnapshot?
+    var testVolumeCapacityValue: String { kpiAfterFreeValueLabel.stringValue }
+    var testVolumeCapacityFootnote: String { kpiAfterFreeFootLabel.stringValue }
+    var testKPICards: [SpaceRoundedCardView] { [kpiSelectedCard, kpiFreeCard, kpiScanCard].compactMap { $0 } }
+    var testKPIRowView: NSView { junkKPIRow }
     func testCLIRowID(_ row: Int) -> String? { (itemsOutline.item(atRow: row) as? JunkTreeNode)?.item.id }
     var testResponsiveLandingScroll: NSScrollView { landingScroll }
     var testResponsiveLandingStack: NSView? { landingStack }
@@ -1592,28 +1604,29 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         lastCleanupValueLabel.textColor = .labelColor
         lastCleanupValueLabel.lineBreakMode = .byTruncatingTail
 
+        totalFreedValueLabel.font = RollingNumberLabel.makeRoundedTabularFont(size: 26, weight: .semibold)
         let kpi1 = SpaceRoundedCardView.makeKPICard(
             title: L("累计处理量（估算）", "Processed (est.)"),
             symbol: "arrow.down.circle.fill",
-            valueView: totalFreedValueLabel
+            valueView: totalFreedValueLabel,
+            grouped: true
         )
         let kpi2 = SpaceRoundedCardView.makeKPICard(
             title: L("累计清理", "Cleanups"),
             symbol: "sparkles",
-            valueView: totalCleanupsValueLabel
+            valueView: totalCleanupsValueLabel,
+            grouped: true
         )
         let kpi3 = SpaceRoundedCardView.makeKPICard(
             title: L("最近一次", "Last Cleanup"),
             symbol: "clock.arrow.circlepath",
-            valueView: lastCleanupValueLabel
+            valueView: lastCleanupValueLabel,
+            grouped: true
         )
 
         for card in [kpi1, kpi2, kpi3] { makeKPITextResponsive(card) }
-        let kpiRow = NSStackView(views: [kpi1, kpi2, kpi3])
-        kpiRow.orientation = .horizontal
-        kpiRow.distribution = .fillEqually
-        kpiRow.alignment = .top
-        kpiRow.spacing = LiquidGlassTokens.Spacing.related
+        let kpiRow = GroupedMetricStrip(ownSurface: false)
+        kpiRow.setMetrics([kpi1, kpi2, kpi3], primaryWeight: 1.25)
 
         insightMessageLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
         insightMessageLabel.textColor = .secondaryLabelColor
@@ -1714,7 +1727,9 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
     }
 
 
-    private static func currentVolumeFreeBytes() -> Int64? {
+    /// Diagnostic before/after values use physical free blocks, not the
+    /// reclaimable-space estimate displayed in the dashboard.
+    private static func currentPhysicalVolumeFreeBytes() -> Int64? {
         // Same physical-available metric on the volume containing Home before and after.
         let url = FileManager.default.homeDirectoryForCurrentUser
         if let vals = try? url.resourceValues(forKeys: [.volumeAvailableCapacityKey]),
@@ -1722,35 +1737,73 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         return nil
     }
 
+    /// Both the maintenance toolbar and this dashboard receive the same
+    /// home-volume reading. Selection and scan-progress updates do no I/O.
+    func updateVolumeCapacity(_ info: VolumeCapacityInfo?) {
+        kpiAfterFreeValueLabel.setText(info.map { FileItem.formattedSize($0.availableBytes) } ?? "—", animated: true)
+        kpiAfterFreeFootLabel.stringValue = info?.immediateFreeText.map {
+            L("主目录卷", "Home volume") + " · " + $0
+        } ?? L("主目录卷 · 即时空闲未知", "Home volume · immediate free unknown")
+        let tooltip = [info?.summaryText, L("移入废纸篓不会保证释放空间", "Moving to Trash does not guarantee more free space")].compactMap { $0 }.joined(separator: "\n")
+        kpiAfterFreeFootLabel.toolTip = tooltip
+        kpiAfterFreeValueLabel.toolTip = tooltip
+        if let info, info.totalBytes > 0 {
+            let freeRatio = Double(info.availableBytes) / Double(info.totalBytes)
+            if freeRatio < 0.10 {
+                kpiFreeCard?.setAmbientTint(.systemRed, intensity: 0.80)
+            } else if freeRatio < 0.20 {
+                kpiFreeCard?.setAmbientTint(.systemOrange, intensity: 0.65)
+            } else {
+                kpiFreeCard?.setAmbientTint(nil)
+            }
+        } else {
+            kpiFreeCard?.setAmbientTint(nil)
+        }
+    }
+
     private func setupResultsContainer() {
-        // Top 3-Card Bento KPI Grid
+        // Top 3-Card Interactive Bento KPI Grid (matches System Status dashboard cards & motion)
         let kpiCard1 = SpaceRoundedCardView.makeKPICard(
             title: L("已选项目占用（估算）", "Selected Size (est.)"),
             symbol: "sparkles",
+            tint: .controlAccentColor,
             valueView: kpiSelectedValueLabel,
-            footLabel: kpiSelectedFootLabel
+            footLabel: kpiSelectedFootLabel,
+            grouped: false
         )
         let kpiCard2 = SpaceRoundedCardView.makeKPICard(
             title: L("当前卷可用空间", "Current Volume Free"),
             symbol: "arrow.up.right",
             valueView: kpiAfterFreeValueLabel,
-            footLabel: kpiAfterFreeFootLabel
+            footLabel: kpiAfterFreeFootLabel,
+            grouped: false
         )
         let kpiCard3 = SpaceRoundedCardView.makeKPICard(
             title: L("扫描耗时", "Scan Time"),
             symbol: "bolt.fill",
             valueView: kpiScanValueLabel,
-            footLabel: kpiScanFootLabel
+            footLabel: kpiScanFootLabel,
+            grouped: false
         )
+        kpiSelectedCard = kpiCard1
+        kpiFreeCard = kpiCard2
+        kpiScanCard = kpiCard3
+        updateVolumeCapacity(nil)
 
         junkKPIRow.orientation = .horizontal
-        junkKPIRow.distribution = .fillEqually
         junkKPIRow.alignment = .top
+        junkKPIRow.distribution = .fill
         junkKPIRow.spacing = LiquidGlassTokens.Spacing.related
-        for card in [kpiCard1, kpiCard2, kpiCard3] {
+        let cards = [kpiCard1, kpiCard2, kpiCard3]
+        for (idx, card) in cards.enumerated() {
             makeKPITextResponsive(card)
-            card.heightAnchor.constraint(equalToConstant: 110).isActive = true
+            card.translatesAutoresizingMaskIntoConstraints = false
+            card.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
             junkKPIRow.addArrangedSubview(card)
+            card.heightAnchor.constraint(equalTo: junkKPIRow.heightAnchor).isActive = true
+            if idx > 0 {
+                card.widthAnchor.constraint(equalTo: kpiCard1.widthAnchor, multiplier: 1.0 / 1.25).isActive = true
+            }
         }
 
         // Cleanup Action Bar
@@ -1795,7 +1848,7 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         cleanSelectedBtn.target = self
         cleanSelectedBtn.action = #selector(cleanSelectedItems)
 
-        actionFlow.configure(leading: [scanSpinner, dockPrefixLabel, heroSizeLabel, selectSafeBtn, clearChecksBtn],
+        actionFlow.configure(leading: [scanStatusPill, dockPrefixLabel, heroSizeLabel, selectSafeBtn, clearChecksBtn],
                              trailing: [maintenanceBtn, backToOverviewBtn, rescanBtn, cleanSelectedBtn],
                              summary: summaryLabel)
         actionBar.addSubview(actionFlow)
@@ -1952,11 +2005,13 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         rightScroll.borderType = .noBorder
         rightScroll.translatesAutoresizingMaskIntoConstraints = false
 
-        rightScanSpinner.style = .spinning
-        rightScanSpinner.controlSize = .small
-        rightScanSpinner.isDisplayedWhenStopped = false
-        rightScanSpinner.isHidden = true
-        rightScanSpinner.translatesAutoresizingMaskIntoConstraints = false
+        rightScanOrb.tintColor = .controlAccentColor
+        rightScanOrb.isHidden = true
+        rightScanOrb.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            rightScanOrb.widthAnchor.constraint(equalToConstant: 36),
+            rightScanOrb.heightAnchor.constraint(equalToConstant: 36),
+        ])
 
         rightEmptyLabel.font = .systemFont(ofSize: 12)
         rightEmptyLabel.textColor = .secondaryLabelColor
@@ -1970,7 +2025,7 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         rightEmptyStack.orientation = .vertical
         rightEmptyStack.alignment = .centerX
         rightEmptyStack.spacing = 10
-        rightEmptyStack.addArrangedSubview(rightScanSpinner)
+        rightEmptyStack.addArrangedSubview(rightScanOrb)
         rightEmptyStack.addArrangedSubview(rightEmptyLabel)
         rightEmptyStack.addArrangedSubview(rightScanBar)
         rightEmptyStack.translatesAutoresizingMaskIntoConstraints = false
@@ -2024,11 +2079,14 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         }
         let barHeight = actionBar.heightAnchor.constraint(equalToConstant: 48)
         actionBarHeight = barHeight
+        let kpiRowPreferredHeight = junkKPIRow.heightAnchor.constraint(equalToConstant: 108)
+        kpiRowPreferredHeight.priority = .defaultHigh
         NSLayoutConstraint.activate([
             junkKPIRow.topAnchor.constraint(equalTo: resultsContainer.topAnchor),
             junkKPIRow.leadingAnchor.constraint(equalTo: resultsContainer.leadingAnchor),
             junkKPIRow.trailingAnchor.constraint(equalTo: resultsContainer.trailingAnchor),
-            junkKPIRow.heightAnchor.constraint(equalToConstant: 110),
+            junkKPIRow.heightAnchor.constraint(greaterThanOrEqualToConstant: 108),
+            kpiRowPreferredHeight,
 
             actionBar.topAnchor.constraint(equalTo: junkKPIRow.bottomAnchor, constant: LiquidGlassTokens.Spacing.related),
             actionBar.leadingAnchor.constraint(equalTo: resultsContainer.leadingAnchor),
@@ -2337,8 +2395,8 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         if visibleRootNodes.isEmpty {
             if isScanning {
                 rightEmptyLabel.stringValue = L("正在检测此分类缓存与产物…", "Scanning items in this category…")
-                rightScanSpinner.isHidden = false
-                rightScanSpinner.startAnimation(nil)
+                rightScanOrb.isHidden = false
+                rightScanOrb.isAnimating = presentationActive
                 rightScanBar.isHidden = false
                 if scanFraction > 0.001 {
                     rightScanBar.isIndeterminate = false
@@ -2350,16 +2408,16 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
                 rightEmptyLabel.stringValue = rawRoots.isEmpty
                     ? L("此分类下未发现可清理项目，非常干净", "No cleanable items found in this category")
                     : L("没有匹配筛选条件的项目", "No items match your filter")
-                rightScanSpinner.stopAnimation(nil)
-                rightScanSpinner.isHidden = true
+                rightScanOrb.isAnimating = false
+                rightScanOrb.isHidden = true
                 rightScanBar.isIndeterminate = false
                 rightScanBar.isHidden = true
             }
             rightEmptyStack.isHidden = false
             rightScroll.isHidden = true
         } else {
-            rightScanSpinner.stopAnimation(nil)
-            rightScanSpinner.isHidden = true
+            rightScanOrb.isAnimating = false
+            rightScanOrb.isHidden = true
             rightScanBar.isIndeterminate = false
             rightScanBar.isHidden = true
             rightEmptyStack.isHidden = true
@@ -2405,25 +2463,21 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         let totalScannedBytes = categories.reduce(Int64(0)) { $0 + $1.totalBytes }
         let checkedCatCount = categories.filter { !selectedEffectiveNodes(for: $0.category).isEmpty }.count
         let nonEmptyCatCount = max(1, categories.filter { !$0.items.isEmpty }.count)
-        let freeNow = Self.currentVolumeFreeBytes()
-
         // Card 1: 已选项目占用（估算）
         kpiSelectedValueLabel.textColor = checkedBytes > 0 ? .controlAccentColor : .secondaryLabelColor
         kpiSelectedValueLabel.setText(checkedBytes > 0 ? FileItem.formattedSize(checkedBytes) + (unmeasured > 0 ? "+" : "") : (hasNonHostEstimate ? "—" : "0 B"), animated: true)
+        kpiSelectedCard?.setAmbientTint(checkedBytes > 0 ? .controlAccentColor : nil, intensity: 0.72)
         kpiSelectedFootLabel.stringValue = L(
             "已勾选 \(checkedCatCount) / \(nonEmptyCatCount) 个分类 · \(checkedNodes.count) 项",
             "\(checkedCatCount) / \(nonEmptyCatCount) categories · \(checkedNodes.count) items"
         ) + unknownSuffix
-
-        // Card 2: 当前卷可用空间
-        kpiAfterFreeValueLabel.setText(freeNow.map { FileItem.formattedSize($0) } ?? "—", animated: true)
-        kpiAfterFreeFootLabel.stringValue = L("主目录卷实测；移入废纸篓不会保证释放空间", "Home volume; moving to Trash does not guarantee more free space")
 
         // Card 3: 扫描耗时 / 实时进度
         if isScanning {
             let pct = Int(round(min(1.0, max(0.0, scanFraction)) * 100))
             kpiScanValueLabel.textColor = .controlAccentColor
             kpiScanValueLabel.setText("\(pct)%", animated: true)
+            kpiScanCard?.setAmbientTint(.controlAccentColor, intensity: 0.72)
             kpiScanFootLabel.stringValue = L("正在扫描：\(scanningCategoryTitle)", "Scanning: \(scanningCategoryTitle)")
         } else {
             kpiScanValueLabel.textColor = .labelColor
@@ -2431,6 +2485,7 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
                 ? String(format: L("%.1f 秒", "%.1fs"), lastScanDurationSeconds)
                 : L("已完成", "Done")
             kpiScanValueLabel.setText(durText, animated: true)
+            kpiScanCard?.setAmbientTint(nil)
             kpiScanFootLabel.stringValue = L("共发现 \(allRootCount) 个项目\(snapshotSuffix)", "\(allRootCount) items found\(snapshotSuffix)")
         }
 
@@ -2440,6 +2495,14 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
             heroSizeLabel.textColor = .controlAccentColor
             heroSizeLabel.setText(FileItem.formattedSize(max(checkedBytes, totalScannedBytes)), animated: true)
             summaryLabel.stringValue = L("扫描 \(scanningCategoryTitle)…\(skippedSuffix)", "Scanning \(scanningCategoryTitle)…\(skippedSuffix)")
+            let pillText = scanningCategoryTitle.isEmpty
+                ? L("正在扫描…", "Scanning…")
+                : L("正在扫描：\(scanningCategoryTitle)…", "Scanning: \(scanningCategoryTitle)…")
+            if scanStatusPill.isScanning {
+                scanStatusPill.updateStatus(pillText)
+            } else if presentationActive {
+                scanStatusPill.startScanning(text: pillText, tintColor: .controlAccentColor)
+            }
         } else if checkedNodes.isEmpty {
             dockPrefixLabel.stringValue = L("已选处理量（估算）", "Selected (est.)")
             heroSizeLabel.textColor = .secondaryLabelColor
@@ -2452,6 +2515,8 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
             summaryLabel.stringValue = "\(unknownSuffix)\(skippedSuffix)\(snapshotSuffix)".trimmingCharacters(in: CharacterSet(charactersIn: " ·"))
         }
         let busy = isScanning || isCleaning
+        dockPrefixLabel.isHidden = !busy
+        heroSizeLabel.isHidden = !busy
         clearChecksBtn.isHidden = checkedNodes.isEmpty || busy
         selectSafeBtn.isEnabled = !busy
         rescanBtn.isEnabled = !isCleaning
@@ -2769,7 +2834,7 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
     }
 
     private func showCleaningOverlay(totalCount: Int, totalBytes: Int64) {
-        preCleanFreeBytes = Self.currentVolumeFreeBytes()
+        preCleanFreeBytes = Self.currentPhysicalVolumeFreeBytes()
         cleaningOrb.configure(symbol: "sparkles", primaryTint: .controlAccentColor, secondaryTint: .secondaryLabelColor, isSpinning: true)
         cleaningTitleLabel.textColor = .labelColor
         cleaningTitleLabel.stringValue = L("正在处理所选项目（处理量估算）…", "Processing selected items (estimated size)…")
@@ -2850,6 +2915,28 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         let targets = targetNodes.map(\.item)
         guard !targets.isEmpty else { return }
 
+        let liveOwners: JunkCleanupScanner.RunningAppSnapshot
+        #if DEBUG
+        liveOwners = testScopedOwnerSnapshot ?? JunkCleanupScanner.RunningAppSnapshot.capture()
+        #else
+        liveOwners = JunkCleanupScanner.RunningAppSnapshot.capture()
+        #endif
+        let activeOwners = JunkCleanupScanner.activeScopedCacheOwners(in: targets, runningApps: liveOwners)
+        if !activeOwners.isEmpty {
+            let alert = NSAlert()
+            alert.alertStyle = .informational
+            alert.messageText = L("请先退出相关应用", "Quit related apps first")
+            alert.informativeText = L("下列应用仍在运行：\(activeOwners.joined(separator: "、"))。已勾选项目保持不变，退出这些应用后再次点击清理（不会自动关闭应用）。",
+                "Still running: \(activeOwners.joined(separator: ", ")). Your selection is retained; quit these apps and click Clean again. Apps will not be closed automatically.")
+            alert.addButton(withTitle: L("好的", "OK"))
+            if let window { alert.beginSheetModal(for: window) }
+            else { alert.runModal() }
+            return
+        }
+
+        let cacheNotice = targets.contains(where: \.isScopedCacheLeaf)
+            ? L("\n清理前会重新检测应用、后台进程、缓存占用与路径；无法确认时跳过。", "\nApp, background process, cache use and path are checked again before cleanup; unverified items are skipped.")
+            : ""
         let totalBytes = targets.reduce(Int64(0)) { $0 + $1.bytes }
         let hasDirectEmpty = targets.contains { $0.cleanupStrategy == .emptyDirectoryContents }
         let hasCLICleanup = targets.contains {
@@ -2907,7 +2994,7 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
 
         AlertPresenter.confirmTrash(
             messageText: messageText,
-            informativeText: informativeText,
+            informativeText: informativeText + cacheNotice,
             in: window,
             alwaysConfirm: hasDirectEmpty || hasCLICleanup
         ) { [weak self] in
@@ -3215,7 +3302,7 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
                     interrupted: interruptedTargets,
                     noChange: noChange, verificationLimited: verificationLimited, attempted: attempted,
                     cancelled: wasCancelled, trashedBytes: trashedBytes, removedBytes: removedBytes,
-                    cliCompleted: cliCompleted, beforeAvailable: self.preCleanFreeBytes, afterAvailable: Self.currentVolumeFreeBytes())
+                    cliCompleted: cliCompleted, beforeAvailable: self.preCleanFreeBytes, afterAvailable: Self.currentPhysicalVolumeFreeBytes())
                 if DebugLog.isEnabled {
                     if outcome.allSucceeded || outcome.nothingToClean || outcome.cancelled {
                         DebugLog.info("JunkClean", "Outcome: \(outcome.diagnosticSummary)")
@@ -3318,7 +3405,8 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
                         children: node.item.children,
                         cleanupStrategy: node.item.cleanupStrategy,
                         fileIdentity: node.item.fileIdentity,
-                        runningGuardTokens: node.item.runningGuardTokens
+                        runningGuardTokens: node.item.runningGuardTokens,
+                        isScopedCacheLeaf: node.item.isScopedCacheLeaf
                     )
                     deltaBytes += max(0, oldB - upd.remainingBytes)
                     deltaFiles += max(0, oldF - upd.remainingFiles)
@@ -3347,7 +3435,8 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
                             children: node.children.map(\.item),
                             cleanupStrategy: node.item.cleanupStrategy,
                             fileIdentity: node.item.fileIdentity,
-                            runningGuardTokens: node.item.runningGuardTokens
+                            runningGuardTokens: node.item.runningGuardTokens,
+                            isScopedCacheLeaf: node.item.isScopedCacheLeaf
                         )
                         deltaBytes += childDelta.removedBytes
                         deltaFiles += childDelta.removedFiles
@@ -3767,7 +3856,7 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
             } else {
                 badge.isHidden = false
                 if junkItem.isPreviewOnly {
-                    badge.configure(text: node.parent == nil ? L("仅占用", "Allocation") : L("明细", "Detail"), color: .secondaryLabelColor, tooltip: nil)
+                    badge.configure(text: node.parent == nil ? L("仅占用", "Allocation") : L("明细", "Detail"), color: .secondaryLabelColor, tooltip: junkItem.detail)
                 } else if let preview = junkItem.cliPreview, !preview.canExecute {
                     badge.configure(text: preview.kind == .readOnly ? L("仅预览", "Preview only") :
                         (preview.kind == .empty ? L("无需清理", "No cleanup") : L("不可执行", "Unavailable")), color: .secondaryLabelColor, tooltip: preview.explanation)
@@ -3799,7 +3888,7 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
                     ? (amount.map { L("占用 ", "Size ") + $0 } ?? L("占用未知", "Size unknown"))
                     : (amount ?? "—"), color: .secondaryLabelColor)
                 cell.toolTip = node.parent == nil
-                    ? L("只显示占用，不计入可清理总量；可定位到原目录", "Allocation only, excluded from cleanable totals; reveal in original folder")
+                    ? junkItem.detail + "\n" + L("只显示占用，不计入可清理总量；可定位到原目录", "Allocation only, excluded from cleanable totals; reveal in original folder")
                     : L("只读明细，不能直接删除", "Read-only detail; not a deletion target")
             } else {
                 cell.configure(text: FileItem.formattedSize(junkItem.bytes), color: .labelColor)

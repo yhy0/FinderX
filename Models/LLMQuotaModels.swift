@@ -95,6 +95,25 @@ struct LLMQuotaWindow: Equatable, Sendable {
     }
 }
 
+/// Disjoint buckets. For providers whose cached input is included in input,
+/// normalize before building this summary; the sum must not count it twice.
+/// Local log coverage can be partial and is presented as a sample.
+struct LLMTokenUsageSummary: Equatable, Sendable {
+    let inputTokens: Int
+    let outputTokens: Int
+    let cacheReadTokens: Int
+    let cacheWriteTokens: Int
+    let estimatedCostUSD: Double?
+
+    var cacheTokens: Int {
+        cacheReadTokens + cacheWriteTokens
+    }
+
+    var totalTokens: Int {
+        inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens
+    }
+}
+
 struct LLMProviderQuotaSnapshot: Equatable, Sendable {
     let provider: LLMProviderKind
     let status: LLMQuotaStatus
@@ -103,6 +122,27 @@ struct LLMProviderQuotaSnapshot: Equatable, Sendable {
     let detailLine: String
     let sourceLabel: String
     let updatedAt: Date
+    let tokenUsage7d: LLMTokenUsageSummary?
+
+    init(
+        provider: LLMProviderKind,
+        status: LLMQuotaStatus,
+        planBadge: String,
+        windows: [LLMQuotaWindow],
+        detailLine: String,
+        sourceLabel: String,
+        updatedAt: Date,
+        tokenUsage7d: LLMTokenUsageSummary? = nil
+    ) {
+        self.provider = provider
+        self.status = status
+        self.planBadge = planBadge
+        self.windows = windows
+        self.detailLine = detailLine
+        self.sourceLabel = sourceLabel
+        self.updatedAt = updatedAt
+        self.tokenUsage7d = tokenUsage7d
+    }
 
     var highestUsedFraction: Double {
         windows.compactMap(\.usedFraction).max() ?? 0
@@ -122,5 +162,33 @@ struct LLMQuotaBundle: Equatable, Sendable {
         activeProviders
             .filter { $0.highestUsedFraction >= 0.80 }
             .max(by: { $0.highestUsedFraction < $1.highestUsedFraction })
+    }
+
+    var totalTokens7d: Int {
+        providers.compactMap { $0.tokenUsage7d?.totalTokens }.reduce(0, +)
+    }
+
+    var totalInputTokens7d: Int {
+        providers.compactMap { $0.tokenUsage7d?.inputTokens }.reduce(0, +)
+    }
+
+    var totalOutputTokens7d: Int {
+        providers.compactMap { $0.tokenUsage7d?.outputTokens }.reduce(0, +)
+    }
+
+    var totalCacheTokens7d: Int {
+        providers.compactMap { $0.tokenUsage7d?.cacheTokens }.reduce(0, +)
+    }
+
+    var totalEstimatedCostUSD7d: Double {
+        providers.compactMap { $0.tokenUsage7d?.estimatedCostUSD }.reduce(0, +)
+    }
+
+    var tokenBreakdownByProvider: [(provider: LLMProviderKind, tokens: Int)] {
+        providers.compactMap { snap in
+            guard let tokens = snap.tokenUsage7d?.totalTokens, tokens > 0 else { return nil }
+            return (snap.provider, tokens)
+        }
+        .sorted { $0.tokens > $1.tokens }
     }
 }

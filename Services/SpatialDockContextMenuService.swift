@@ -3,6 +3,16 @@ import ApplicationServices
 import CoreGraphics
 import Foundation
 
+/// Recovery changes the Dock lease, not any individual application or activity.
+enum SpatialDockContextMenuScope: Equatable {
+    case item
+    case dockBackground
+
+    func showsNativeDockRestore(hidesNativeDock: Bool) -> Bool {
+        self == .dockBackground && hidesNativeDock
+    }
+}
+
 /// Pure geometry helper that places a Dock context menu centered above the
 /// clicked icon with a crisp clearance gap, clamped inside the screen's
 /// visible frame (matching native macOS Dock menu positioning).

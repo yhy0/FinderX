@@ -122,6 +122,7 @@ final class IslandHoverRootView: NSView {
     var bodyVisible = true
     var headerHeight: CGFloat = 0
     var bodyTargetSize: CGSize = .zero
+    var stackBottomInset: CGFloat = 0
     weak var header: IslandNotchHeaderView?
     weak var body: NSView?
     override func layout() {
@@ -135,6 +136,13 @@ final class IslandHoverRootView: NSView {
                 let height = max(1, bodyTargetSize.height)
                 body?.frame = CGRect(x: (bounds.width-width)/2,
                     y: bounds.height-headerHeight-height, width: width, height: height)
+            } else if stackBottomInset > 0 {
+                body?.frame = CGRect(
+                    x: 0,
+                    y: stackBottomInset,
+                    width: bounds.width,
+                    height: max(1, bounds.height - stackBottomInset)
+                )
             } else {
                 body?.frame = bounds
             }

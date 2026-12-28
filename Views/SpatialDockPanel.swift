@@ -1388,7 +1388,7 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
         }
     }
 
-    private func item(at point:NSPoint)->SpatialDockRailID? {
+    private func item(at point:NSPoint, tolerance:CGFloat = 3)->SpatialDockRailID? {
         guard bounds.contains(point) else { return nil }
         if let kind=activities.first(where:{frame(for:$0.kind)?.contains(point)==true})?.kind {return .slot(for:kind)}
         var best: SpatialDockRailID?
@@ -1397,7 +1397,7 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
         for item in shown {
             guard let tile=tiles[item.id] else {continue}
             let rect=tile.hitFrame.offsetBy(dx:-origin,dy:0)
-            guard rect.insetBy(dx: -3, dy: -3).contains(point) else { continue }
+            guard rect.insetBy(dx: -tolerance, dy: -tolerance).contains(point) else { continue }
             let delta = abs(rect.midX - point.x)
             if delta < distance { distance = delta; best = item.id }
         }
@@ -1487,7 +1487,9 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
         DockHoverWindowListService.shared.endSpatialHover(owner:self,immediately:true)
         hideHoverName()
         let point=convert(event.locationInWindow,from:nil)
-        if let id=item(at:point) {
+        // A right-click in visible space between icons belongs to the Dock,
+        // not the adjacent app's forgiving left-click target.
+        if let id=item(at:point,tolerance:0) {
             if let kind=id.activityKind,let rect=frame(for:kind) {activityMenu?(kind,NSPoint(x:rect.midX,y:max(SpatialDockMagnification.baseHeight,rect.maxY)))}
             else {invoke(id,menu:true)}
         } else if visibleGlassFrame.contains(point) {activityMenu?(nil,NSPoint(x:point.x,y:SpatialDockMagnification.baseHeight))}
@@ -1811,7 +1813,8 @@ final class SpatialDockPanel {
     }
 
     private func updateFrame(animateNativeShift: Bool = false, movingBetweenDesktops: Bool = false,
-                             availableFrame: CGRect? = nil) {
+                             availableFrame: CGRect? = nil, trace: SpatialDockMainTrace? = nil) {
+        trace?.advance("frameGeometry")
         guard let screen else { return }
         let visible = availableFrame ?? ((nativeDockSuppressed || isFullscreenReveal) ? screen.frame : screen.visibleFrame)
         let pad=Self.shadowPadding
@@ -1859,6 +1862,7 @@ final class SpatialDockPanel {
         lastExpandedActivity = bar.expandedActivityKind
         if lastFrame != frame {
             lastFrame = frame
+            trace?.advance("frameSet")
             if animateNativeShift, panel.isVisible, !FinderMotion.shouldReduceMotion {
                 nativeDockMotionGeneration &+= 1
                 let generation = nativeDockMotionGeneration
@@ -1879,11 +1883,14 @@ final class SpatialDockPanel {
                 nativeDockMotionGeneration &+= 1
                 nativeDockMotionActive = false
                 panel.setFrame(frame, display: !movingBetweenDesktops)
+                trace?.advance("frameInputPolicy")
                 syncInputPolicy()
             }
+            trace?.advance("panelLayout")
             bar.layoutSubtreeIfNeeded()
         }
         if animateActivity {
+            trace?.advance("activityMotion")
             // Only once per activity appearance/expansion, never per progress tick.
             bar.settle(immediate:true)
             let dx=oldOrigin.x-panel.frame.minX,dy=oldOrigin.y-panel.frame.minY
@@ -1904,11 +1911,13 @@ final class SpatialDockPanel {
                     activities:[SpatialDockActivitySnapshot]?=nil, musicPinned: Bool = false,
                     icon:(SpatialDockRailItem)->CGImage?,animatedMembership:Bool=false,
                     desktopMovement: SpatialDockDesktopMovement? = nil,
-                    present: Bool = true) {
+                    present: Bool = true, trace: SpatialDockMainTrace? = nil) {
+        trace?.advance("railContent")
         // visibleFrame synchronously consults WindowServer. Take one measurement
         // for this render, so activity selection and placement see the same Space.
         let visible = availableFrame ?? ((nativeDockSuppressed || isFullscreenReveal) ? screen.frame : screen.visibleFrame)
         guard (!items.isEmpty || media != nil || activities?.isEmpty==false), visible.width > 160 else {
+            trace?.advance("railVisibility")
             bar.stopEdgeScroll();bar.hideHoverName();panel.orderOut(nil);return
         }
         let sameAvailableFrame = lastRenderAvailableFrame == visible
@@ -1918,6 +1927,7 @@ final class SpatialDockPanel {
            bar.updateActivityContentIfUnchanged(items, media: media, availableWidth: visible.width - Self.shadowPadding * 2,
                                                 requestedActivities: activities, musicPinned: musicPinned) {
             self.screen = screen
+            trace?.advance("railVisibility")
             if present, edgeHidden { showNormally() }
             else if !present, !edgeHidden { hideForEdgeRetreat(animated: false) }
             return
@@ -1933,11 +1943,13 @@ final class SpatialDockPanel {
         if canAnimate { CATransaction.begin(); CATransaction.setDisableActions(true) }
         defer { if canAnimate { CATransaction.commit() } }
         self.screen=screen
+        trace?.advance("railBuild")
         _=bar.renderRail(items, media:media, availableWidth:visible.width-Self.shadowPadding*2,
                          activities:activities, musicPinned:musicPinned, icon:icon, animatedMembership:canAnimate)
         let changed = canAnimate && oldIDs != bar.railItemIDs
         let moving = changed || (canAnimate && desktopMovement != nil)
-        updateFrame(movingBetweenDesktops: moving, availableFrame: visible)
+        updateFrame(movingBetweenDesktops: moving, availableFrame: visible, trace: trace)
+        trace?.advance("railSettle")
         bar.settle(immediate: moving)
         if moving {
             // The panel grows once before motion, or shrinks once after it.
@@ -1962,6 +1974,7 @@ final class SpatialDockPanel {
             membershipMotionWork=work
             DispatchQueue.main.asyncAfter(deadline: .now() + SpatialDockScopeMotion.duration, execute: work)
         }
+        trace?.advance("railVisibility")
         if present {
             if edgeHidden { showNormally() }
             else if !panel.isVisible { panel.orderFrontRegardless() }

@@ -47,6 +47,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
     private let scanButton = SpacePillButton(tone: .accent)
     private var breadcrumbMinimumWidth: NSLayoutConstraint?
     private let spinner = NSProgressIndicator()
+    private let scanStatusPill = SemanticScanStatusPillView()
     private let spaceScanMotion = ScanMotionController()
     private var wasSpaceScanning = false
     private var mountedVolumes: [(name: String, url: URL)] = []
@@ -55,11 +56,11 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
     private let volumeLabel = NSTextField(labelWithString: "")
     private let volumeBar = VolumeCapacityBar()
     private var volumeCapacityRefresh = VolumeCapacityRefreshState()
-    private let cardsStack = NSStackView()
-    private let dirSizeCard = SpaceMetricStatCardView(title: L("当前目录占用", "Folder Size"))
-    private let filesCard = SpaceMetricStatCardView(title: L("扫描状态与文件数", "Files & Status"))
-    private let cleanableCard = SpaceMetricStatCardView(title: L("可清理候选估算", "Cleanup Candidates"))
-    private let freeSpaceCard = SpaceMetricStatCardView(title: L("当前卷可用空间", "Volume Available"))
+    private let cardsStack = GroupedMetricStrip()
+    private let dirSizeCard = SpaceMetricStatCardView(title: L("当前目录占用", "Folder Size"), grouped: true, primary: true)
+    private let filesCard = SpaceMetricStatCardView(title: L("扫描状态与文件数", "Files & Status"), grouped: true)
+    private let cleanableCard = SpaceMetricStatCardView(title: L("可清理候选估算", "Cleanup Candidates"), grouped: true)
+    private let freeSpaceCard = SpaceMetricStatCardView(title: L("当前卷可用空间", "Volume Available"), grouped: true)
 
     private static var primarySectionTitles: [String] {
         [
@@ -89,8 +90,9 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         controlSize: .regular, fontSize: 13, segmentTitlePadding: 18
     )
     private let categoryBar: SpaceCategoryPillBar
-    private let childrenKindFilterBar = SpaceCategoryPillBar(titles: SpaceCleanupTabViewController.childrenKindFilterTitles)
+    private let childrenKindFilterBar = SpaceCategoryPillBar(titles: SpaceCleanupTabViewController.childrenKindFilterTitles, segmentTitlePadding: 16)
     private let subModeRow = NSStackView()
+    private let subModeSpacer = NSView()
     private let filterField = NSSearchField()
     private let reasonBanner = NSTextField(wrappingLabelWithString: "")
 
@@ -380,7 +382,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
          duplicateTrashProvider: ((URL) throws -> URL?)? = nil,
          categoryMaterialOverride: AppBackgroundMaterial? = nil) {
         self.categoryBar = SpaceCategoryPillBar(titles: Self.spaceSubCategoryTitles,
-                                                forcedFallbackMaterial: categoryMaterialOverride)
+                                                forcedFallbackMaterial: categoryMaterialOverride, segmentTitlePadding: 12)
         self.duplicateTrashProvider = duplicateTrashProvider
         self.spaceAnalysis = PaneSpaceAnalysis(includesDuplicates: true, duplicatePolicy: duplicatePolicy)
         self.currentDirectory = initialURL.standardizedFileURL
@@ -441,7 +443,27 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         let minimum: CGFloat = compact ? 74 : 140
         if breadcrumbMinimumWidth?.constant != minimum { breadcrumbMinimumWidth?.constant = minimum }
         breadcrumbBar.setAvailableWidthHint(compact ? max(74, width-600) : nil)
+        updateSpaceCategoryLayout(for: width)
         fitSpaceTableColumns()
+    }
+
+    /// A secondary kind filter is related to, but not part of, the main
+    /// category selector. Let it move to its own compact row rather than
+    /// forcing the entire workspace wide or compressing native pill labels.
+    private func updateSpaceCategoryLayout(for width: CGFloat) {
+        guard width > 0 else { return }
+        let combinedWidth = categoryBar.intrinsicContentSize.width + childrenKindFilterBar.intrinsicContentSize.width
+            + 32 + LiquidGlassTokens.Spacing.section
+        // Compare localized intrinsic sizes, not a hard-coded English/Chinese
+        // breakpoint. Also leave headroom for the separator and outer insets.
+        let wrap = width < max(800, combinedWidth + 16) && !childrenKindFilterBar.isHidden
+        let wanted: NSUserInterfaceLayoutOrientation = wrap ? .vertical : .horizontal
+        if subModeRow.orientation != wanted {
+            subModeRow.orientation = wanted
+            subModeRow.alignment = wrap ? .leading : .centerY
+            subModeRow.spacing = wrap ? LiquidGlassTokens.Spacing.tight : LiquidGlassTokens.Spacing.control
+            subModeSpacer.isHidden = wrap
+        }
     }
 
     /// Allocate visible columns from the *actual* scroll clip width, never
@@ -726,13 +748,8 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
             fixedBtn.setContentHuggingPriority(.required, for: .horizontal)
         }
 
-        // 4. 4 Hero Stat Cards (shown when Space Analysis is active/completed)
-        for v in [dirSizeCard, filesCard, cleanableCard, freeSpaceCard] {
-            cardsStack.addArrangedSubview(v)
-        }
-        cardsStack.orientation = .horizontal
-        cardsStack.distribution = .fillEqually
-        cardsStack.spacing = 10
+        // Directory size is the focal measure; related facts share one surface.
+        cardsStack.setMetrics([dirSizeCard, filesCard, cleanableCard, freeSpaceCard], primaryWeight: 1.2)
 
         // 5. Space Analysis secondary category bar
         categoryBar.onSelect = { [weak self] _ in
@@ -743,10 +760,11 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
             self.childrenKindFilter = ChildrenKindFilter(rawValue: idx) ?? .all
             self.refreshUI()
         }
-        let subSpacer = NSView()
-        subSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        subModeSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        subModeSpacer.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        subModeRow.detachesHiddenViews = true
         subModeRow.addArrangedSubview(categoryBar)
-        subModeRow.addArrangedSubview(subSpacer)
+        subModeRow.addArrangedSubview(subModeSpacer)
         subModeRow.addArrangedSubview(childrenKindFilterBar)
         subModeRow.orientation = .horizontal
         subModeRow.alignment = .centerY
@@ -1247,7 +1265,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
         let barStack = NSStackView(views: [
-            cleanupSummaryLabel, spacer, selectRecommendedButton, clearChecksButton, revealButton, undoDuplicateTrashButton, trashCheckedButton
+            scanStatusPill, cleanupSummaryLabel, spacer, selectRecommendedButton, clearChecksButton, revealButton, undoDuplicateTrashButton, trashCheckedButton
         ])
         barStack.orientation = .horizontal
         barStack.alignment = .centerY
@@ -1260,6 +1278,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
             barStack.centerYAnchor.constraint(equalTo: cleanupBar.centerYAnchor)
         ])
         spaceScanMotion.bindSpinner(spinner)
+        spaceScanMotion.bindStatusPill(scanStatusPill)
         spaceScanMotion.attachProgressBar(to: cleanupBar, edge: .bottom, height: 3)
         spaceScanMotion.attachAura(to: spaceContentContainer, height: 44)
     }
@@ -1343,8 +1362,11 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
     /// active workspace requests a refresh; the selected directory's metadata
     /// is queried off-main, never by a scan or a repeating timer.
     @objc private func refreshVolumeCapacity() {
+        // Junk cleanup scans the user's home/system stores regardless of
+        // which directory was last opened in Space Analysis.
+        let capacityDirectory = isJunkCleanupTab ? FileManager.default.homeDirectoryForCurrentUser : currentDirectory
         let request = volumeCapacityRefresh.begin(
-            for: currentDirectory, active: isTabActive, now: ProcessInfo.processInfo.systemUptime
+            for: capacityDirectory, active: isTabActive, now: ProcessInfo.processInfo.systemUptime
         )
         renderVolumeCapacity()
         guard let request else { return }
@@ -1371,6 +1393,9 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
     }
 
     private func renderVolumeCapacity() {
+        if isJunkCleanupTab {
+            junkCleanupView?.updateVolumeCapacity(volumeCapacityRefresh.capacity)
+        }
         if let capacity = volumeCapacityRefresh.capacity {
             volumeLabel.stringValue = capacity.shortFreeText
             primaryHeader?.needsLayout = true
@@ -1453,9 +1478,21 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
 
         // Scanning vs completed vs idle state for Space Analysis
         let isSpaceScanningNow = (spaceAnalysis.isScanning && isTabActive && isSpaceAnalysisTab)
-        if isSpaceScanningNow && !wasSpaceScanning {
-            spaceScanMotion.beginScan(indeterminate: true)
-        } else if !isSpaceScanningNow && wasSpaceScanning {
+        if isSpaceScanningNow {
+            let liveScanStatus: String
+            if spaceAnalysis.duplicateProgress != nil {
+                liveScanStatus = L("正在核验重复文件…", "Verifying duplicates…")
+            } else if let progress = spaceAnalysis.progress {
+                liveScanStatus = L("多核扫描 · 已读 \(progress.files) 项", "Scanning · \(progress.files) files")
+            } else {
+                liveScanStatus = L("正在分析空间…", "Analyzing space…")
+            }
+            if !wasSpaceScanning {
+                spaceScanMotion.beginScan(indeterminate: true, statusText: liveScanStatus)
+            } else {
+                spaceScanMotion.updateStatus(liveScanStatus)
+            }
+        } else if wasSpaceScanning {
             if spaceAnalysis.report != nil {
                 spaceScanMotion.finishScan()
             } else {
@@ -1626,6 +1663,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
 
         // Entries & columns (preserve user selection across live streaming refreshes)
         childrenKindFilterBar.isHidden = (category != .children)
+        updateSpaceCategoryLayout(for: view.bounds.width)
         let previousSelection = Set(selectedSpaceEntries.map { $0.url.standardizedFileURL })
         var ranked: [DirectorySpaceReport.Entry]
         if category == .children, let report = spaceAnalysis.report {
@@ -2029,6 +2067,12 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
     }
 
     #if DEBUG
+    var testVolumeCapacityInfo: VolumeCapacityInfo? { volumeCapacityRefresh.capacity }
+    var testVolumeCapacityDirectory: URL? { volumeCapacityRefresh.directory }
+    var testVolumeCapacityHeader: String { volumeLabel.stringValue }
+    var testJunkCapacityValue: String? { junkCleanupView?.testVolumeCapacityValue }
+    var testJunkCapacityFootnote: String? { junkCleanupView?.testVolumeCapacityFootnote }
+
     var tableLayoutScanReady: Bool {
         !spaceAnalysis.isScanning && !spaceAnalysis.isLoadingCachedReport && !spaceAnalysis.isVerifyingDuplicates && spaceAnalysis.report != nil
     }

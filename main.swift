@@ -21,7 +21,16 @@ if args.contains("--dry-run-junk") {
         for item in cat.items {
             let mark = item.defaultSelected ? "[x]" : "[ ]"
             let tag = item.safety == .safe ? "SAFE" : "REVIEW"
-            print("  \(mark) [\(tag)] \(FileItem.formattedSize(item.bytes)) (\(item.fileCount) files) | \(item.name) -> \(item.url.path)")
+            let state = item.isCleanupSelectable ? "SELECTABLE" : "READ_ONLY"
+            let size = item.cliPreview?.summaryText ?? (item.isPreviewOnly
+                ? item.previewSpecificBytes.map { FileItem.formattedSize($0) } ?? "Unknown"
+                : FileItem.formattedSize(item.bytes))
+            print("  \(mark) [\(tag)] [\(state)] \(size) (\(item.fileCount) files) | \(item.name) -> \(item.url.path)")
+            if let preview = item.cliPreview {
+                print("    \(preview.statusText): \(preview.explanation)")
+            } else if item.isPreviewOnly || item.isScopedCacheLeaf {
+                print("    \(item.detail)")
+            }
         }
     }
     exit(0)

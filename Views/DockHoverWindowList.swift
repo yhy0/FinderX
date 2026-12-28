@@ -1104,6 +1104,32 @@ final class DockHoverWindowListService {
         panel?.orderOut(nil); panel?.clearRows(); panel = nil; anchor = nil; targetPID = nil
         invalidateProbe(); choosing = false
     }
+    #if DEBUG
+    /// Isolated real preview, no AX lookup or workspace notification posted.
+    func renderCancellationFixture(anchor: CGRect, screen: NSScreen, count: Int) -> NSPanel? {
+        precondition(!installEventMonitors)
+        dismiss()
+        let rows = (0..<count).map {
+            DockHoverRow(id: UUID(), title: "Fixture window \($0)", minimized: $0 % 2 == 1,
+                         size: CGSize(width: 300, height: 200))
+        }
+        let result = DockHoverResult(app: .init(processIdentifier: getpid(), bundleIdentifier: nil,
+            bundleURL: nil, localizedName: "Fixture App", isHidden: false), anchor: anchor, rows: rows, hasMore: false)
+        let native = DockHoverPanel()
+        native.ignoresMouseEvents = true
+        guard native.render(result, anchor: anchor, screen: screen) else { return nil }
+        panel = native
+        targetPID = getpid()
+        return native
+    }
+    var cancellationFixtureToken: UInt64 { token }
+    var cancellationFixtureHasTarget: Bool { panel != nil || targetPID != nil || pending != nil }
+    func cancelForSpaceChangeFixture() {
+        precondition(!installEventMonitors)
+        workspaceChanged(Notification(name: NSWorkspace.activeSpaceDidChangeNotification))
+    }
+    #endif
+
     private func installWorkspaceObservers() {
         guard workspaceObservers.isEmpty else { return }
         if screenObserver == nil {

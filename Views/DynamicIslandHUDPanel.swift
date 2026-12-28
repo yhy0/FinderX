@@ -1568,6 +1568,14 @@ final class DynamicIslandHUD {
     private var mediaView: DynamicIslandMediaView?
     private var meetingView: DynamicIslandMeetingView?
     private var transientContainer: NSView?
+    private struct StatusControls {
+        let icon: NSImageView
+        let title: NSTextField
+        let separator: NSTextField
+        let detail: NSTextField
+    }
+    private var statusControls: StatusControls?
+    private var lastStatusSymbol: String?
 
     // Two-slot priority & hover-expand state
     private var persistentProgress: PersistentProgressState?
@@ -1583,6 +1591,22 @@ final class DynamicIslandHUD {
     private var isMeetingHovered = false
     private var isShowingTransient = false
     private var currentModeKind: String = ""
+
+    private struct StatusToastEntry {
+        let symbol: String
+        let title: String
+        let detail: String?
+        let accent: NSColor
+        var remaining: TimeInterval
+    }
+
+    // Only the front toast spends its display budget. Covered notifications
+    // retain time to be read when promoted (bounded to three).
+    private var toastFrontDeadline: TimeInterval?
+    private var statusToastStack: [StatusToastEntry] = []
+    private var toastStackBackCards: [FloatingGlassPillView] = []
+    private static let maxToastStackDepth = 3
+    private static let toastStackPeekStep: CGFloat = 7.0
 
     private var dismissWorkItem: DispatchWorkItem?
     private var hoverCollapseWorkItem: DispatchWorkItem?
@@ -1692,11 +1716,37 @@ final class DynamicIslandHUD {
 
     var motionFixturePanel: NSPanel? { panel }
     var motionFixtureMode: String { currentModeKind }
+    private(set) var motionFixtureGeometryPasses = 0
+    var motionFixtureStatusControls: (title: NSTextField, detail: NSTextField)? {
+        statusControls.map { ($0.title, $0.detail) }
+    }
     var motionFixtureGlassStyle: Int? { glassView?.testNativeStyle }
     var motionFixtureUsesDockGlass: Bool { glassView?.testUsesDockGlass == true }
     var motionFixtureForegroundSeparate: Bool { glassView?.testForegroundSeparateFromNativeGlass == true }
     var motionFixtureMeter: SegmentedLiquidMeterView? { meterSegmentedBar }
     var motionFixtureMeterIcon: NSImageView? { meterIconView }
+    var motionFixtureToastStackCount: Int { statusToastStack.count }
+    var motionFixtureVisibleBackCardCount: Int { toastStackBackCards.filter { !$0.isHidden }.count }
+
+    func presentStatusToastFixture(
+        symbol: String = "checkmark.circle",
+        title: String,
+        detail: String? = nil,
+        accentColor: NSColor = .controlAccentColor,
+        duration: TimeInterval = 4.0
+    ) {
+        enqueueStatusToast(
+            symbol: symbol,
+            title: title,
+            detail: detail,
+            accentColor: accentColor,
+            duration: duration
+        )
+    }
+
+    func motionFixtureTriggerCurrentToastExpiry() {
+        promoteNextStackedToastOrDismiss(wasTransient: true)
+    }
 
     func dismissMotionFixture() {
         dismissImmediately()
@@ -1709,6 +1759,8 @@ final class DynamicIslandHUD {
         currentMode = nil
         glassView = nil
         contentHost = nil
+        toastStackBackCards.removeAll()
+        statusToastStack.removeAll()
         meterContainer = nil
         meterIconView = nil
         meterSegmentedBar = nil
@@ -1718,6 +1770,8 @@ final class DynamicIslandHUD {
         mediaView = nil
         meetingView = nil
         transientContainer = nil
+        statusControls = nil
+        lastStatusSymbol = nil
         equalizerBars.removeAll()
     }
     #endif
@@ -1725,6 +1779,7 @@ final class DynamicIslandHUD {
     // MARK: - Public API
 
     /// 显示轻量级状态提示（风扇切档、撤销/重做文件移动、复制成功、隐藏文件切换等）
+    /// 连续触发多条状态提示时按 Bencho Toast Stack 堆叠最多 3 层，前一条自然退居后层并在当前条过期后回升。
     func showStatus(
         symbol: String,
         title: String,
@@ -1733,12 +1788,45 @@ final class DynamicIslandHUD {
         duration: TimeInterval = 2.0
     ) {
         guard AppSettings.shared.dynamicIslandHUDEnabled else { return }
-        isShowingTransient = true
-        isProgressExpanded = false
-        present(
-            mode: .status(symbol: symbol, title: title, detail: detail, accent: accentColor),
+        enqueueStatusToast(
+            symbol: symbol,
+            title: title,
+            detail: detail,
+            accentColor: accentColor,
             duration: duration
         )
+    }
+
+    private func enqueueStatusToast(
+        symbol: String,
+        title: String,
+        detail: String?,
+        accentColor: NSColor,
+        duration: TimeInterval
+    ) {
+        let now = ProcessInfo.processInfo.systemUptime
+        let budget = duration.isFinite ? max(0.4, duration) : 2.0
+        let entry = StatusToastEntry(symbol: symbol, title: title, detail: detail,
+                                     accent: accentColor, remaining: budget)
+        if isVisible && currentModeKind == "status" {
+            if !statusToastStack.isEmpty {
+                statusToastStack[0].remaining = max(0, (toastFrontDeadline ?? now) - now)
+            }
+            // Identical repeated updates refresh the front rather than queueing
+            // several copies of the same status.
+            var remaining = statusToastStack.filter {
+                $0.remaining > 0 && !($0.symbol == symbol && $0.title == title && $0.detail == detail)
+            }
+            remaining.insert(entry, at: 0)
+            statusToastStack = Array(remaining.prefix(Self.maxToastStackDepth))
+        } else {
+            statusToastStack = [entry]
+        }
+        toastFrontDeadline = now + budget
+        isShowingTransient = true
+        isProgressExpanded = false
+        present(mode: .status(symbol: symbol, title: title, detail: detail, accent: accentColor),
+                duration: budget)
     }
 
     /// Only start an informational capsule when the HUD is completely idle.
@@ -2007,6 +2095,7 @@ final class DynamicIslandHUD {
         activeMediaTrack = nil
         isMediaHovered = false
         scrubMeetingContent()
+        clearToastStack()
         isShowingTransient = false
         stopEqualizerAnimation()
         mediaView?.stopEqualizer()
@@ -2242,6 +2331,7 @@ final class DynamicIslandHUD {
                                   }) {
             // The accepted native activity owns this progress. No parallel
             // AppKit progress panel, even if the system later chooses menu bar.
+            clearToastStack()
             dismissWorkItem?.cancel()
             dismissWorkItem = nil
             hoverCollapseWorkItem?.cancel()
@@ -2268,6 +2358,13 @@ final class DynamicIslandHUD {
         let wasAttached = activeNotch != nil
         let previousModeKind = currentModeKind
         activeNotch = attached ? notch : nil
+        let isStatusMode: Bool
+        if case .status = mode {
+            isStatusMode = true
+        } else {
+            isStatusMode = false
+            clearToastStack()
+        }
         let targetSize = buildOrUpdateContent(for: mode, in: contentHost)
         let showBody: Bool
         switch mode {
@@ -2275,18 +2372,26 @@ final class DynamicIslandHUD {
         case .meter: showBody = false
         case .status: showBody = true
         }
+        let stackBackCount = (!attached && isStatusMode) ? max(0, min(Self.maxToastStackDepth - 1, statusToastStack.count - 1)) : 0
+        let stackExtraHeight = CGFloat(stackBackCount) * Self.toastStackPeekStep
         let targetFrame: NSRect
         if let activeNotch, let screen {
             targetFrame = activeNotch.frame(on: screen.frame, body: showBody ? targetSize : nil)
         } else {
-            targetFrame = computeTopDockedFrame(for: targetSize, screen: screen)
+            var frame = computeTopDockedFrame(for: targetSize, screen: screen)
+            if stackExtraHeight > 0 {
+                frame.origin.y -= stackExtraHeight
+                frame.size.height += stackExtraHeight
+            }
+            targetFrame = frame
         }
         let islandTargetChanged = requestedIslandFrame.map { !rectsNearlyEqual($0, targetFrame) } ?? true
         let animateIslandMorph = attached && wasAttached && isVisible &&
             mode.isInteractive && previousModeKind == currentModeKind && !FinderMotion.shouldReduceMotion
         requestedIslandFrame = attached ? targetFrame : nil
         configureIsland(mode: mode, showBody: showBody, targetFrame: targetFrame,
-                        preferredBodySize: targetSize, animateBody: animateIslandMorph)
+                        preferredBodySize: targetSize, animateBody: animateIslandMorph,
+                        stackBackCount: stackBackCount)
 
         let desiredIgnoresMouse = !mode.isInteractive
         if panel.ignoresMouseEvents != desiredIgnoresMouse {
@@ -2367,15 +2472,7 @@ final class DynamicIslandHUD {
             let wasTransient = mode.isTransient
             let work = DispatchWorkItem { [weak self] in
                 guard let self, self.presentationGeneration == generation else { return }
-                self.isShowingTransient = false
-                if Self.shouldRestorePersistentProgress(
-                    hasPersistentProgress: !self.dockTransferVisible && self.persistentProgress != nil,
-                    isTransientMode: wasTransient
-                ), let active = self.persistentProgress {
-                    self.present(mode: .progress(active, expanded: self.isProgressExpanded), duration: nil)
-                } else {
-                    self.dismissAnimated()
-                }
+                self.promoteNextStackedToastOrDismiss(wasTransient: wasTransient)
             }
             dismissWorkItem = work
             DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: work)
@@ -2490,7 +2587,7 @@ final class DynamicIslandHUD {
     }
 
     private func configureIsland(mode: Mode, showBody: Bool, targetFrame: CGRect, preferredBodySize: CGSize,
-                                 animateBody: Bool = false) {
+                                 animateBody: Bool = false, stackBackCount: Int = 0) {
         guard let panel, let root = panel.contentView as? IslandHoverRootView,
               let header = islandHeader, let glassView else { return }
         let attached = activeNotch != nil
@@ -2502,22 +2599,35 @@ final class DynamicIslandHUD {
             layer.transform = CATransform3DIdentity
             CATransaction.commit()
         }
-        root.attached = attached
-        root.layer?.masksToBounds = attached
-        root.tracksIsland = attached && mode.isInteractive
-        root.headerHeight = activeNotch?.height ?? 0
-        root.bodyVisible = !attached || showBody
-        header.isHidden = !attached
-        glassView.isHidden = !root.bodyVisible
-        glassView.setIslandContentOnly(attached)
-        root.bodyTargetSize = attached
+        let headerHeight = activeNotch?.height ?? 0
+        let stackInset = (!attached && stackBackCount > 0) ? CGFloat(stackBackCount) * Self.toastStackPeekStep : 0
+        let bodyVisible = !attached || showBody
+        let bodyTargetSize = attached
             ? CGSize(width: max(1, targetFrame.width - 2*(activeNotch?.shoulderFlare ?? 0)),
                      height: showBody ? preferredBodySize.height : 0)
             : preferredBodySize
-        panel.level = attached ? NSWindow.Level(rawValue: NSWindow.Level.mainMenu.rawValue+3) : .statusBar
-        panel.hasShadow = !attached
+        let geometryChanged = root.attached != attached || root.headerHeight != headerHeight ||
+            root.stackBottomInset != stackInset || root.bodyVisible != bodyVisible || root.bodyTargetSize != bodyTargetSize
+        if geometryChanged {
+            #if DEBUG
+            motionFixtureGeometryPasses += 1
+            #endif
+            root.attached = attached
+            root.layer?.masksToBounds = attached
+            root.headerHeight = headerHeight
+            root.stackBottomInset = stackInset
+            root.bodyVisible = bodyVisible
+            root.bodyTargetSize = bodyTargetSize
+        }
+        root.tracksIsland = attached && mode.isInteractive
+        if header.isHidden == attached { header.isHidden = !attached }
+        if glassView.isHidden == bodyVisible { glassView.isHidden = !bodyVisible }
+        glassView.setIslandContentOnly(attached)
+        let targetLevel: NSWindow.Level = attached ? .init(rawValue: NSWindow.Level.mainMenu.rawValue+3) : .statusBar
+        if panel.level != targetLevel { panel.level = targetLevel }
+        if panel.hasShadow == attached { panel.hasShadow = !attached }
         if attached, let activeNotch {
-            header.geometry = activeNotch
+            if header.geometry != activeNotch { header.geometry = activeNotch }
             header.showsShoulders = !showBody
             switch mode {
             case .progress(let state, _):
@@ -2540,15 +2650,22 @@ final class DynamicIslandHUD {
         // Size the real glass content before the window changes. In compact
         // mode retain the last usable body frame rather than constraining it
         // to zero (hidden Auto Layout rows still carry constraints).
-        if root.bodyVisible {
+        if geometryChanged && root.bodyVisible {
             let bodyWidth = attached ? max(1, root.bodyTargetSize.width) : targetFrame.width
-            glassView.frame = CGRect(x: (targetFrame.width-bodyWidth)/2, y: 0,
-                                    width: bodyWidth, height: targetFrame.height-root.headerHeight)
+            let bottomInset = root.stackBottomInset
+            glassView.frame = CGRect(x: (targetFrame.width-bodyWidth)/2, y: bottomInset,
+                                    width: bodyWidth, height: max(1, targetFrame.height - root.headerHeight - bottomInset))
         }
-        // Shape always follows the currently real window bounds, including
-        // while the WindowServer animates a hover morph.
-        header.frame = root.bounds
-        root.needsLayout = true
+        if geometryChanged || toastStackBackCards.filter({ !$0.isHidden }).count != (attached ? 0 : stackBackCount) {
+            updateToastStackBackCards(count: attached ? 0 : stackBackCount, frontFrame: glassView.frame, animated: isVisible)
+        }
+        // Shape always follows the real window bounds via root.layout() while
+        // the WindowServer animates. A meter/progress-only update does not
+        // reassign the body frame or invalidate that layout.
+        if geometryChanged {
+            if header.frame != root.bounds { header.frame = root.bounds }
+            root.needsLayout = true
+        }
         // Animate the controls, never the camera bridge. A frame resized
         // immediately avoids stealing clicks in an invisible expanding canvas.
         if animateBody, showBody, !wasBodyVisible {
@@ -2620,7 +2737,7 @@ final class DynamicIslandHUD {
                 active.bottomAnchor.constraint(equalTo: host.bottomAnchor)
             ])
         }
-        active.isHidden = false
+        if active.isHidden { active.isHidden = false }
     }
 
     private func ensureMeterContainer(in host: NSView) -> NSView {
@@ -2725,57 +2842,65 @@ final class DynamicIslandHUD {
 
             let container = ensureTransientContainer(in: host)
             activateOnly(container, in: host)
-            container.subviews.forEach { $0.removeFromSuperview() }
+            let controls: StatusControls
+            if let existing = statusControls {
+                controls = existing
+            } else {
+                let row = NSStackView()
+                row.orientation = .horizontal
+                row.alignment = .centerY
+                row.spacing = 8
+                row.detachesHiddenViews = true
+                row.translatesAutoresizingMaskIntoConstraints = false
+                container.addSubview(row)
 
-            let row = NSStackView()
-            row.orientation = .horizontal
-            row.alignment = .centerY
-            row.spacing = 8
-            row.translatesAutoresizingMaskIntoConstraints = false
-            container.addSubview(row)
+                let iconView = NSImageView()
+                iconView.translatesAutoresizingMaskIntoConstraints = false
+                NSLayoutConstraint.activate([
+                    iconView.widthAnchor.constraint(equalToConstant: 20),
+                    iconView.heightAnchor.constraint(equalToConstant: 20)
+                ])
+                row.addArrangedSubview(iconView)
 
-            let iconCfg = NSImage.SymbolConfiguration(pointSize: 15, weight: .semibold)
-            let iconView = NSImageView()
-            iconView.image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)?
-                .withSymbolConfiguration(iconCfg)
-            iconView.contentTintColor = DynamicIslandHUDPalette.dynamicAccent(accent)
-            iconView.translatesAutoresizingMaskIntoConstraints = false
-            NSLayoutConstraint.activate([
-                iconView.widthAnchor.constraint(equalToConstant: 20),
-                iconView.heightAnchor.constraint(equalToConstant: 20)
-            ])
-            row.addArrangedSubview(iconView)
+                let titleLabel = NSTextField(labelWithString: "")
+                titleLabel.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
+                titleLabel.textColor = .labelColor
+                titleLabel.lineBreakMode = .byTruncatingTail
+                row.addArrangedSubview(titleLabel)
 
-            let titleLabel = NSTextField(labelWithString: title)
-            titleLabel.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
-            titleLabel.textColor = .labelColor
-            titleLabel.lineBreakMode = .byTruncatingTail
-            row.addArrangedSubview(titleLabel)
-
-            var extraWidth: CGFloat = 0
-            if let detail, !detail.isEmpty {
                 let dot = NSTextField(labelWithString: "·")
                 dot.font = NSFont.systemFont(ofSize: 12.5, weight: .medium)
                 dot.textColor = .tertiaryLabelColor
                 row.addArrangedSubview(dot)
 
-                let detailLabel = NSTextField(labelWithString: detail)
+                let detailLabel = NSTextField(labelWithString: "")
                 detailLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
                 detailLabel.textColor = LiquidGlassTokens.readableSecondaryText
                 detailLabel.lineBreakMode = .byTruncatingTail
                 row.addArrangedSubview(detailLabel)
-
-                extraWidth = detailLabel.intrinsicContentSize.width + 22
+                NSLayoutConstraint.activate([
+                    row.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 16),
+                    row.trailingAnchor.constraint(lessThanOrEqualTo: container.trailingAnchor, constant: -16),
+                    row.centerYAnchor.constraint(equalTo: container.centerYAnchor)
+                ])
+                controls = StatusControls(icon: iconView, title: titleLabel, separator: dot, detail: detailLabel)
+                statusControls = controls
             }
-
-            NSLayoutConstraint.activate([
-                row.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 16),
-                row.trailingAnchor.constraint(lessThanOrEqualTo: container.trailingAnchor, constant: -16),
-                row.centerYAnchor.constraint(equalTo: container.centerYAnchor)
-            ])
-
-            let titleWidth = titleLabel.intrinsicContentSize.width
-            let totalWidth = max(156, min(368, ceil(titleWidth + extraWidth + 64)))
+            if lastStatusSymbol != symbol || controls.title.stringValue != title {
+                lastStatusSymbol = symbol
+                controls.icon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)?
+                    .withSymbolConfiguration(.init(pointSize: 15, weight: .semibold))
+            }
+            let tint = DynamicIslandHUDPalette.dynamicAccent(accent)
+            if controls.icon.contentTintColor != tint { controls.icon.contentTintColor = tint }
+            if controls.title.stringValue != title { controls.title.stringValue = title }
+            let detailText = detail ?? ""
+            let hasDetail = !detailText.isEmpty
+            if controls.detail.stringValue != detailText { controls.detail.stringValue = detailText }
+            if controls.separator.isHidden == hasDetail { controls.separator.isHidden = !hasDetail }
+            if controls.detail.isHidden == hasDetail { controls.detail.isHidden = !hasDetail }
+            let extraWidth: CGFloat = hasDetail ? controls.detail.intrinsicContentSize.width + 22 : 0
+            let totalWidth = max(156, min(368, ceil(controls.title.intrinsicContentSize.width + extraWidth + 64)))
             glassView?.setCornerRadius(20)
             return NSSize(width: totalWidth, height: 40)
 
@@ -3006,6 +3131,94 @@ final class DynamicIslandHUD {
         FinderMotion.fadeWindow(panel, to: 1, duration: FinderMotion.Duration.quick, timing: FinderMotion.Timing.easeOut)
     }
 
+    // MARK: - Bencho Toast Stack Helpers
+
+    private func clearToastStack() {
+        toastFrontDeadline = nil
+        statusToastStack.removeAll()
+        for card in toastStackBackCards {
+            card.alphaValue = 0
+            card.isHidden = true
+        }
+        if let root = panel?.contentView as? IslandHoverRootView {
+            root.stackBottomInset = 0
+        }
+    }
+
+    private func promoteNextStackedToastOrDismiss(wasTransient: Bool) {
+        if currentModeKind == "status", !statusToastStack.isEmpty {
+            statusToastStack.removeFirst()
+            statusToastStack.removeAll { $0.remaining <= 0 }
+            if let next = statusToastStack.first {
+                let remaining = max(0.4, next.remaining)
+                toastFrontDeadline = ProcessInfo.processInfo.systemUptime + remaining
+                present(
+                    mode: .status(symbol: next.symbol, title: next.title, detail: next.detail, accent: next.accent),
+                    duration: remaining
+                )
+                return
+            }
+            clearToastStack()
+        }
+        isShowingTransient = false
+        if Self.shouldRestorePersistentProgress(
+            hasPersistentProgress: !dockTransferVisible && persistentProgress != nil,
+            isTransientMode: wasTransient
+        ), let active = persistentProgress {
+            present(mode: .progress(active, expanded: isProgressExpanded), duration: nil)
+        } else {
+            dismissAnimated()
+        }
+    }
+
+    private func updateToastStackBackCards(count: Int, frontFrame: CGRect, animated: Bool) {
+        guard let root = panel?.contentView as? IslandHoverRootView, let glassView else { return }
+        let clamped = max(0, min(Self.maxToastStackDepth - 1, count))
+        while toastStackBackCards.count < clamped {
+            let card = FloatingGlassPillView(cornerRadius: 20, systemDockMaterial: true)
+            card.glassView.usesPhysicalPixelOutline = true
+            card.wantsLayer = true
+            card.layer?.allowsEdgeAntialiasing = true
+            card.translatesAutoresizingMaskIntoConstraints = true
+            card.alphaValue = 0
+            card.isHidden = true
+            let anchor: NSView = toastStackBackCards.last ?? glassView
+            root.addSubview(card, positioned: .below, relativeTo: anchor)
+            toastStackBackCards.append(card)
+        }
+        for (idx, card) in toastStackBackCards.enumerated() {
+            if idx < clamped {
+                let depth = idx + 1
+                let scaleX = max(0.84, 1.0 - CGFloat(depth) * 0.065)
+                let cardW = (frontFrame.width * scaleX).rounded()
+                let cardX = (frontFrame.midX - cardW * 0.5).rounded()
+                let cardY = max(0, frontFrame.minY - CGFloat(depth) * Self.toastStackPeekStep)
+                let targetFrame = CGRect(x: cardX, y: cardY, width: cardW, height: frontFrame.height)
+                let targetAlpha: CGFloat = depth == 1 ? 0.72 : 0.46
+                let wasHidden = card.isHidden
+                card.isHidden = false
+                if animated && !FinderMotion.shouldReduceMotion {
+                    if wasHidden {
+                        card.frame = frontFrame
+                        card.alphaValue = 0
+                    }
+                    NSAnimationContext.runAnimationGroup { ctx in
+                        ctx.duration = 0.22
+                        ctx.timingFunction = FinderMotion.Timing.easeOutExpo
+                        card.animator().frame = targetFrame
+                        card.animator().alphaValue = targetAlpha
+                    }
+                } else {
+                    card.frame = targetFrame
+                    card.alphaValue = targetAlpha
+                }
+            } else {
+                card.alphaValue = 0
+                card.isHidden = true
+            }
+        }
+    }
+
     private func dismissAnimated() {
         guard isVisible, let panel, let glassView else { return }
         hoverCollapseWorkItem?.cancel()
@@ -3016,6 +3229,7 @@ final class DynamicIslandHUD {
         isProgressPinnedExpanded = false
         isMediaHovered = false
         isMeetingHovered = false
+        clearToastStack()
         if currentModeKind == "meeting" {
             activeMeeting = nil
             meetingActionInFlight = nil

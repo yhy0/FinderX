@@ -209,6 +209,16 @@
         }
       ]
     },
+    "FINDERX_SPACE_LOCAL_READ_ONLY": {
+      "tier": "machine_integration",
+      "cases": [
+        {
+          "test": "DirectorySpaceScannerTests/testLiveLocalDirectoryReadOnlyInspection",
+          "reason": "Opt-in real metadata-only .local inspection",
+          "not_in_historical_skip_count": true
+        }
+      ]
+    },
     "FINDERX_SCOPED_CLEANUP_LIVE": {
       "tier": "machine_integration",
       "cases": [
@@ -250,6 +260,11 @@
         {
           "test": "PreviewTests/testNativeSourcePreviewReloadsAfterReplacementWithoutMixingChunks",
           "reason": "Opt-in native source preview fixture"
+        },
+        {
+          "test": "ProgressiveSourcePreviewTests/testNativeSourceFirstPaintAndProgressiveColoring",
+          "reason": "Opt-in isolated native preview",
+          "not_in_historical_skip_count": true
         }
       ]
     },
@@ -781,6 +796,16 @@
         }
       ]
     },
+    "FINDERX_WORKSPACE_CHROME_CAPTURE_DIR": {
+      "tier": "interactive_windowserver",
+      "cases": [
+        {
+          "test": "WorkspaceChromeContinuityTests/testNativeWorkspaceToolbarDuringSidebarAndInspectorTransitions",
+          "reason": "Opt-in native workspace glass fixture",
+          "not_in_historical_skip_count": true
+        }
+      ]
+    },
     "FINDERX_WORKSPACE_SPACING_AUDIT": {
       "tier": "ci_fixture",
       "cases": [
@@ -806,6 +831,11 @@
         {
           "test": "SpatialDockUnifiedModeTests/testLiveUnifiedNativeTopologyDoesNotReadExactMembership",
           "reason": "Opt-in read-only real unified topology",
+          "not_in_historical_skip_count": true
+        },
+        {
+          "test": "SpatialDockUnifiedInventoryTests/testLiveUnifiedWorkerFiltersWindowsWithSameFreshInventory",
+          "reason": "Opt-in read-only WindowServer / running application inventory",
           "not_in_historical_skip_count": true
         }
       ]
@@ -844,9 +874,46 @@
           "not_in_historical_skip_count": true
         }
       ]
+    },
+    "FINDERX_COVERAGE_PERF": {
+      "tier": "controlled_performance",
+      "cases": [
+        {
+          "test": "FeaturePerformanceBoundaryTests/testBatchTrashReceiptAndRestorePerformance",
+          "reason": "Opt-in isolated feature-boundary performance"
+        },
+        {
+          "test": "FeaturePerformanceBoundaryTests/testEncryptedArchiveCreateInspectAndExtractPerformance",
+          "reason": "Opt-in isolated feature-boundary performance"
+        },
+        {
+          "test": "FeaturePerformanceBoundaryTests/testNativeRecentsTagsFailureAndDirectoryRecoveryPerformance",
+          "reason": "Opt-in isolated feature-boundary performance"
+        },
+        {
+          "test": "FeaturePerformanceBoundaryTests/testInteractionPolicyPerformanceWithoutSystemSideEffects",
+          "reason": "Opt-in isolated feature-boundary performance"
+        },
+        {
+          "test": "FeaturePerformanceBoundaryTests/testScopedJunkScanAndCancellationPerformance",
+          "reason": "Opt-in isolated feature-boundary performance"
+        },
+        {
+          "test": "FeaturePerformanceBoundaryTests/testFinderContextMenuAssemblyPerformance",
+          "reason": "Opt-in isolated feature-boundary performance"
+        },
+        {
+          "test": "FeaturePerformanceBoundaryTests/testSafetyPoliciesAndStartupCommandBoundaryPerformance",
+          "reason": "Opt-in isolated feature-boundary performance"
+        }
+      ]
     }
   },
   "known_runtime_reasons": {
+    "WorkspaceChromeContinuityTests": [
+      "Display locked",
+      "Docked inspector fixture needs a wide display"
+    ],
     "AgentHubExpandedPerformanceTests": [
       "Display link unavailable",
       "Fixture needs sufficient visible window area",

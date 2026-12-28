@@ -71,8 +71,7 @@ final class BreadcrumbBarView: NSView, NSTextFieldDelegate {
         emptySpaceButton.layer?.borderWidth = 0
         emptySpaceButton.target = self
         emptySpaceButton.action = #selector(emptySpaceClicked)
-        emptySpaceButton.onDoubleMouseDown = { [weak self] in self?.cancelPendingNavigation() }
-        emptySpaceButton.toolTip = L("双击此处输入或修改路径 (⌘L)", "Double-click here to edit path (⌘L)")
+        emptySpaceButton.toolTip = L("单击此处输入或修改路径 (⌘L)", "Click here to edit path (⌘L)")
         emptySpaceButton.setAccessibilityIdentifier("breadcrumb.editPath")
         emptySpaceButton.setAccessibilityLabel(L("编辑路径", "Edit Path"))
         emptySpaceButton.translatesAutoresizingMaskIntoConstraints = false
@@ -136,7 +135,7 @@ final class BreadcrumbBarView: NSView, NSTextFieldDelegate {
     }
 
     func refreshLocalization() {
-        emptySpaceButton.toolTip = L("双击此处输入或修改路径 (⌘L)", "Double-click here to edit path (⌘L)")
+        emptySpaceButton.toolTip = L("单击此处输入或修改路径 (⌘L)", "Click here to edit path (⌘L)")
         emptySpaceButton.setAccessibilityLabel(L("编辑路径", "Edit Path"))
         pathInputField.setAccessibilityLabel(L("文件夹路径", "Folder Path"))
         pathInputField.placeholderString = L("输入或粘贴路径后按回车 (例如 ~/Documents)", "Type or paste a path and press Return (e.g. ~/Documents)")
@@ -176,13 +175,8 @@ final class BreadcrumbBarView: NSView, NSTextFieldDelegate {
     }
 
     @objc private func emptySpaceClicked() {
-        // A single click between labels only activates the pane. Keyboard
-        // and accessibility activation of the explicit Edit Path button
-        // remain immediate; pointer editing is exclusively a double-click.
-        if emptySpaceButton.pointerClickCount == 1 {
-            onActivatePane?()
-            return
-        }
+        // Blank space has no competing navigation action. Edit immediately;
+        // only concrete path components need single/double-click arbitration.
         beginEditingPath()
     }
 

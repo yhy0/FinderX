@@ -96,6 +96,70 @@ final class SpatialDockUnifiedModeTests: XCTestCase {
         XCTAssertFalse(SpatialDockNativeFallbackPolicy.shouldOpen(for:.contextChanged,current:true))
     }
 
+    func testUnifiedProbeTimingSplitsNativeCallsAndDeliveryDelay() {
+        var timing = SpatialDockUnifiedProbeTiming(epoch: 42, submitted: 10, workerStarted: 10.2)
+        timing.topology = 0.025; timing.visibleWindows = 0.050; timing.verifyTopology = 0.020; timing.projection = 0.005
+        timing.workerFinished = 10.3; timing.delivered = 10.9; timing.result = "ready"
+        XCTAssertEqual(Double(timing.queueMs), 200, accuracy: 1)
+        XCTAssertEqual(Double(timing.workerMs), 100, accuracy: 1)
+        XCTAssertEqual(Double(timing.deliveryMs), 600, accuracy: 1)
+        XCTAssertEqual(Double(timing.totalMs), 900, accuracy: 1)
+        for field in ["epoch=42","topologyMs=25","visibleWindowsMs=50","verifyTopologyMs=20","projectionMs=5","result=ready","stale=false"] {
+            XCTAssertTrue(timing.stages.contains(field), field)
+        }
+        timing.stale = true
+        XCTAssertTrue(timing.stages.contains("stale=true"))
+        let failed = SpatialDockUnifiedProbeTiming(epoch: 2, submitted: 1, workerStarted: 2)
+        XCTAssertTrue(failed.stages.contains("visibleWindowsMs=na"))
+    }
+
+    @MainActor
+    func testMainStageTraceIdentifiesActiveAndRecoveredStallsWithoutRetainingUnlimitedHistory() {
+        var now: TimeInterval = 10
+        let tracker = SpatialDockMainStageTracker(capacity: 2)
+        let trace = SpatialDockMainTrace(context: "g30.a39.commit", tracker: tracker, clock: { now })
+        trace.advance("renderGeometry")
+        now = 10.031; trace.advance("railBuild")
+        now = 10.30
+        let during = tracker.activeStage(at: now)
+        XCTAssertEqual(during?.stage, "railBuild")
+        XCTAssertEqual(during?.context, "g30.a39.commit")
+        XCTAssertGreaterThan(during?.duration ?? 0, 0.25)
+        now = 10.70; trace.advance("inputRestore")
+        now = 10.72; trace.finish(); trace.finish()
+        XCTAssertNil(tracker.activeStage(at: now))
+        let recent = tracker.overlapping(since: 10.1, until: now)
+        XCTAssertTrue(recent.contains { $0.stage == "railBuild" })
+        XCTAssertTrue(trace.stages.contains("longest=railBuild"))
+        XCTAssertTrue(trace.stages.contains("inputRestoreMs="))
+        XCTAssertEqual(Double(trace.totalMs), 720, accuracy: 1)
+        let id = tracker.begin(context: "fresh", stage: "frameSet", at: 11)
+        _ = tracker.end(id, at: 11.2)
+        XCTAssertLessThanOrEqual(tracker.overlapping(since: 0, until: 12).count, 2)
+        XCTAssertTrue(tracker.overlapping(since: 12, until: 13).isEmpty)
+    }
+
+    @MainActor
+    func testDockWatchdogCanReadActiveStageWhileMainActorIsBlocked() {
+        let tracker = SpatialDockMainStageTracker()
+        let trace = SpatialDockMainTrace(context: "fixture", tracker: tracker)
+        trace.advance("frameSet")
+        let captured = DispatchSemaphore(value: 0)
+        // Block only the isolated test process; the watchdog queue still
+        // observes the active stage without needing the main actor to respond.
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.12) {
+            let active = tracker.activeStage(at: ProcessInfo.processInfo.systemUptime)
+            XCTAssertEqual(active?.stage, "frameSet")
+            XCTAssertGreaterThanOrEqual(active?.duration ?? 0, 0.10)
+            captured.signal()
+        }
+        XCTAssertEqual(captured.wait(timeout: .now() + 2), .success)
+        let start = trace.started
+        trace.finish()
+        XCTAssertNil(tracker.activeStage(at: ProcessInfo.processInfo.systemUptime))
+        XCTAssertTrue(tracker.overlapping(since: start, until: ProcessInfo.processInfo.systemUptime).contains { $0.stage == "frameSet" })
+    }
+
     @MainActor
     func testLiveUnifiedNativeTopologyDoesNotReadExactMembership() async throws {
         guard ProcessInfo.processInfo.environment["FINDERX_UNIFIED_DOCK_LIVE"]=="1" else {throw XCTSkip("Opt-in read-only real unified topology")}
@@ -108,10 +172,19 @@ final class SpatialDockUnifiedModeTests: XCTestCase {
         var fullscreenProofs=0
         for _ in 0..<10 {
             let start=ProcessInfo.processInfo.systemUptime
+            var diagnostic: SpatialDockUnifiedProbeTiming?
             let result:SpatialDockSnapshot?=await withCheckedContinuation{cont in
-                index.unifiedSnapshot(regularPIDs:pids,displays:displays){cont.resume(returning:$0)}
+                index.unifiedSnapshot(regularPIDs:pids,displays:displays,diagnostic:{ diagnostic = $0 }){cont.resume(returning:$0)}
             }
+            let timing = try XCTUnwrap(diagnostic)
+            XCTAssertGreaterThanOrEqual(timing.workerMs, 0)
+            XCTAssertGreaterThanOrEqual(timing.deliveryMs, 0)
             guard let sample=result else{continue} // native topology changed during read
+            XCTAssertEqual(timing.result, "ready")
+            XCTAssertFalse(timing.stale)
+            XCTAssertNotNil(timing.topology); XCTAssertNotNil(timing.visibleWindows)
+            XCTAssertNotNil(timing.verifyTopology); XCTAssertNotNil(timing.projection)
+            print("UNIFIED_PROBE_STAGES \(timing.stages)")
             XCTAssertTrue(sample.unifiedTopology)
             XCTAssertFalse(sample.authoritativeSpace)
             XCTAssertTrue(sample.windows.allSatisfy{$0.scopeDisplay==nil && $0.scopeSpaceID==nil})
@@ -143,6 +216,8 @@ final class SpatialDockUnifiedModeTests: XCTestCase {
         defaults.removeVolatileDomain(forName:domain);defaults.setVolatileDomain(overrides,forName:domain)
         let pids:[pid_t]=[2_000_001,2_000_002,2_000_003]
         let fixture=SpatialDockController.isolatedPreviewFixture(applications:pids.map{.init(pid:$0,path:nil,title:"Fixture \($0)")})
+        var stageReports:[String] = []
+        fixture.fixtureMainTraceObserver = { stageReports.append($0) }
         fixture.fixturePinActivity(.init(kind:.pressure,title:"Fixture CPU",detail:"30%",symbol:"gauge",active:true))
         defer{fixture.stop(); defaults.removeVolatileDomain(forName:domain);defaults.setVolatileDomain(original,forName:domain)}
         let initialIDs=Dictionary(uniqueKeysWithValues:displays.enumerated().map{($0.element.id,UInt64(100+$0.offset))})
@@ -151,6 +226,11 @@ final class SpatialDockUnifiedModeTests: XCTestCase {
         let initial=SpatialDockSnapshot(windows:[],blockedDisplays:[],activeSpaceIDs:initialIDs,unifiedTopology:true)
         let next=SpatialDockSnapshot(windows:[],blockedDisplays:[],activeSpaceIDs:nextIDs,unifiedTopology:true)
         fixture.fixtureCommitPreview(initial)
+        let initialTrace = try XCTUnwrap(stageReports.last)
+        for field in ["panelCreateMs=", "railBuildMs=", "iconResolveMs=", "frameGeometryMs=", "frameSetMs=", "panelLayoutMs="] {
+            XCTAssertTrue(initialTrace.contains(field), field)
+        }
+        print("UNIFIED_NATIVE_INITIAL_STAGES \(initialTrace)")
         let firstState=fixture.fixturePreviewState(display:first.id,pid:pids[0])
         XCTAssertTrue(firstState.interactive)
         XCTAssertEqual(firstState.ids,pids.map{.process($0)}+[.trash])
@@ -169,6 +249,12 @@ final class SpatialDockUnifiedModeTests: XCTestCase {
         XCTAssertEqual(newState.ids,firstState.ids)
         XCTAssertEqual(newState.tile,firstTile)
         XCTAssertTrue(newState.interactive,"No membership animation input shield in Unified Dock")
+        let transitionTrace = try XCTUnwrap(stageReports.last(where: { $0.contains(".commit") }))
+        for field in ["renderGeometryMs=", "visibleFramesMs=", "displayBoundsMs=", "renderProjectionMs=", "railModelMs=", "panelModeMs=", "railContentMs=", "workAreaMs=", "edgePolicyMs=", "nativeLeaseMs=", "inputRestoreMs="] {
+            XCTAssertTrue(transitionTrace.contains(field), field)
+        }
+        XCTAssertNil(SpatialDockMainStageTracker.shared.activeStage(at: ProcessInfo.processInfo.systemUptime))
+        print("UNIFIED_NATIVE_COMMIT_STAGES \(transitionTrace)")
         XCTAssertTrue(fixture.fixturePreviewBar(display:first.id)?.visibleActivityKinds.contains(.pressure)==true)
         let bar=try XCTUnwrap(fixture.fixturePreviewBar(display:first.id))
         var selections:[SpatialDockRailPolicy.UnifiedSelection]=[]

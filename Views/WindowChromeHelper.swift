@@ -5,6 +5,18 @@ import Foundation
 /// `MainWindowController` and `SinglePaneWindowController` to keep behavior and localization consistent.
 @MainActor
 enum WindowChromeHelper {
+    /// The full-size file window already owns the material behind the toolbar
+    /// (workspace glass, sidebar and inspector). On macOS 26+, AppKit otherwise
+    /// inserts its opaque titlebar background when an inspector is uncollapsed;
+    /// that generated background can remain even after the inspector closes.
+    /// Let the existing material continue beneath the native toolbar platters
+    /// instead. This changes no toolbar hit targets or content safe areas.
+    static func configureFullSizeGlassTitlebar(_ window: NSWindow) {
+        if #available(macOS 26, *), window.styleMask.contains(.fullSizeContentView) {
+            window.titlebarAppearsTransparent = true
+        }
+    }
+
     static func makeSidebarSplitItem(sidebarVC: SidebarViewController) -> NSSplitViewItem {
         let item = NSSplitViewItem(sidebarWithViewController: sidebarVC)
         item.minimumThickness = 188

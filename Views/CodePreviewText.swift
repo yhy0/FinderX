@@ -21,6 +21,21 @@ enum CodePreviewText {
         view.textStorage?.append(attributedString(for: chunk.text, tokens: tokens))
     }
 
+    static func applyHighlightBatch(_ tokens: ArraySlice<CodeToken>, offset: Int,
+                                    chunkLength: Int, in view: NSTextView) {
+        guard let storage = view.textStorage, offset >= 0, chunkLength >= 0,
+              offset <= storage.length, chunkLength <= storage.length - offset else { return }
+        storage.beginEditing()
+        defer { storage.endEditing() }
+        for token in tokens {
+            let range = token.range
+            guard range.location >= 0, range.location <= chunkLength, range.length > 0,
+                  range.length <= chunkLength - range.location else { continue }
+            storage.addAttribute(.foregroundColor, value: color(for: token.kind),
+                                 range: NSRange(location: offset + range.location, length: range.length))
+        }
+    }
+
     private static func attributedString(for source: String, tokens: [CodeToken]) -> NSAttributedString {
         // Shared with standalone QuickLookPreview.appex (compiled without LiquidGlassTokens).
         let text = NSMutableAttributedString(string: source, attributes: [

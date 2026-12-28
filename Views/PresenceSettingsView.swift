@@ -8,6 +8,7 @@ final class PresenceSettingsView: NSView {
     private let documentView = FlippedDocumentView()
     private let stack = NSStackView()
     private let embedded: Bool
+    private let usesLiveState: Bool
 
     // Master & Status
     private let enabledSwitch = NSSwitch()
@@ -77,10 +78,16 @@ final class PresenceSettingsView: NSView {
         }
     }
 
-    init(embedded: Bool = false) {
+    convenience init(embedded: Bool = false) {
+        self.init(embedded: embedded, usesLiveState: true)
+    }
+
+    private init(embedded: Bool, usesLiveState: Bool) {
         self.embedded = embedded
+        self.usesLiveState = usesLiveState
         super.init(frame: .zero)
         setupUI()
+        guard usesLiveState else { return }
         syncFromSettings()
         NotificationCenter.default.addObserver(
             self, selector: #selector(refreshLiveState), name: BluetoothPresenceService.statusDidChange, object: nil
@@ -97,8 +104,10 @@ final class PresenceSettingsView: NSView {
 
     deinit {
         NotificationCenter.default.removeObserver(self)
-        let owner = discoveryOwner
-        Task { @MainActor in BluetoothPresenceService.shared.endDiscoverySession(owner: owner) }
+        if usesLiveState {
+            let owner = discoveryOwner
+            Task { @MainActor in BluetoothPresenceService.shared.endDiscoverySession(owner: owner) }
+        }
     }
 
     func setPresentationActive(_ active: Bool) {
@@ -329,6 +338,7 @@ final class PresenceSettingsView: NSView {
     // MARK: - Sync
 
     @objc func syncFromSettings() {
+        guard usesLiveState else { return }
         let s = AppSettings.shared
         enabledSwitch.state = s.presenceEnabled ? .on : .off
         lockOnAwaySwitch.state = s.presenceLockOnAwayEnabled ? .on : .off
@@ -347,22 +357,42 @@ final class PresenceSettingsView: NSView {
     }
 
     @objc private func refreshLiveState() {
-        guard presentationActive, !isHiddenOrHasHiddenAncestor else { return }
-        let snap = BluetoothPresenceService.shared.liveSnapshot
+        guard usesLiveState, presentationActive, !isHiddenOrHasHiddenAncestor else { return }
+        renderLiveState(BluetoothPresenceService.shared.liveSnapshot,
+                        trusted: AppSettings.shared.presenceTrustedDevices,
+                        bluetoothPermissionGranted: PermissionManager.isGranted(.bluetooth))
+    }
+
+    #if DEBUG
+    /// Render the same settings rows without connecting to the BLE service or
+    /// reading/writing trusted device preferences. Never order this fixture front.
+    static func layoutFixture() -> PresenceSettingsView {
+        PresenceSettingsView(embedded: false, usesLiveState: false)
+    }
+    func renderLayoutFixture(_ snap: PresenceRuntimeSnapshot, trusted: [PresenceTrustedDevice]) {
+        renderLiveState(snap, trusted: trusted, bluetoothPermissionGranted: snap.isBluetoothAuthorized)
+    }
+    var layoutFixtureStatus: NSTextField { statusLabel }
+    var layoutFixturePermissionButton: NSButton { permissionBtn }
+    var layoutFixtureDeviceLabels: [NSTextField] { trustedRows.values.map(\.meta) }
+    #endif
+
+    private func renderLiveState(_ snap: PresenceRuntimeSnapshot, trusted: [PresenceTrustedDevice],
+                                 bluetoothPermissionGranted: @autoclosure () -> Bool) {
         enabledSwitch.state = snap.isEnabled ? .on : .off
 
         permissionBtn.isHidden = true
         if !snap.isEnabled && !isDiscoveryOpen {
             statusLabel.stringValue = L("当前已关闭（零蓝牙扫描与后台耗电）", "Off (zero BLE scanning and zero background overhead)")
             statusLabel.textColor = .secondaryLabelColor
-        } else if !snap.isBluetoothAuthorized && snap.bluetoothStateDescription.contains("权限") || (!snap.isBluetoothAuthorized && PermissionManager.isGranted(.bluetooth) == false && snap.isScanning == false && snap.bluetoothStateDescription.lowercased().contains("permission")) {
+        } else if !snap.isBluetoothAuthorized && snap.bluetoothStateDescription.contains("权限") || (!snap.isBluetoothAuthorized && !bluetoothPermissionGranted() && snap.isScanning == false && snap.bluetoothStateDescription.lowercased().contains("permission")) {
             statusLabel.stringValue = L("需要蓝牙权限才能扫描附近设备。", "Bluetooth permission is required to scan nearby devices.")
             statusLabel.textColor = .systemOrange
             permissionBtn.isHidden = false
         } else if !snap.isBluetoothPoweredOn {
             statusLabel.stringValue = snap.bluetoothStateDescription
             statusLabel.textColor = .systemOrange
-        } else if AppSettings.shared.presenceTrustedDevices.isEmpty {
+        } else if trusted.isEmpty {
             statusLabel.stringValue = L("蓝牙已就绪 · 请点击「扫描附近设备」绑定至少一台可信设备", "Bluetooth ready · Click “Scan Nearby Devices” to bind a trusted device")
             statusLabel.textColor = .secondaryLabelColor
         } else {
@@ -411,14 +441,13 @@ final class PresenceSettingsView: NSView {
             systemNamesLabel.stringValue = (names.isEmpty ? L("系统暂无可读取的配对设备名称。", "No paired-device names available from the system.") : names + truncation) + "\n" + referenceHint
         }
 
-        rebuildTrustedDevices(snap: snap)
+        rebuildTrustedDevices(snap: snap, trusted: trusted)
         if isDiscoveryOpen {
             rebuildDiscoveredDevices(snap: snap)
         }
     }
 
-    private func rebuildTrustedDevices(snap: PresenceRuntimeSnapshot) {
-        let trusted = AppSettings.shared.presenceTrustedDevices
+    private func rebuildTrustedDevices(snap: PresenceRuntimeSnapshot, trusted: [PresenceTrustedDevice]) {
         let ids = trusted.map { $0.id.uuidString }
         let desired = Set(ids)
         for key in Array(trustedRows.keys) where !desired.contains(key) {

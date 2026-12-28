@@ -618,6 +618,341 @@ final class ScanProgressOverlayView: NSView {
     }
 }
 
+// MARK: - DotMatrixScanOrbView: Zero-Idle CoreAnimation Dot-Matrix Particle Orb
+
+/// Lightweight concentric dot-matrix particle orb driven strictly by Core Animation
+/// (`CABasicAnimation` / `CAAnimationGroup`). Runs zero timers and zero animations when idle,
+/// hidden, occluded, or when Reduce Motion is enabled.
+final class DotMatrixScanOrbView: NSView {
+    private struct DotSpec {
+        let layer: CALayer
+        let ringIndex: Int
+        let angleFraction: Double
+        let baseOpacity: Float
+    }
+
+    let orbSize: CGFloat
+
+    var tintColor: NSColor? {
+        didSet { updateDotColors() }
+    }
+
+    var isAnimating: Bool = false {
+        didSet {
+            guard isAnimating != oldValue else { return }
+            reconcileAnimations()
+        }
+    }
+
+    private var dots: [DotSpec] = []
+    private var windowObservers: [NSObjectProtocol] = []
+    private var isPausedForWindow = false
+
+    init(size: CGFloat = 16) {
+        self.orbSize = size
+        super.init(frame: NSRect(x: 0, y: 0, width: size, height: size))
+        setupDots()
+    }
+
+    required init?(coder: NSCoder) {
+        self.orbSize = 16
+        super.init(coder: coder)
+        setupDots()
+    }
+
+    deinit {
+        let nc = NotificationCenter.default
+        for obs in windowObservers {
+            nc.removeObserver(obs)
+        }
+    }
+
+    override var intrinsicContentSize: NSSize {
+        NSSize(width: orbSize, height: orbSize)
+    }
+
+    override var isHidden: Bool {
+        didSet {
+            guard isHidden != oldValue else { return }
+            reconcileAnimations()
+        }
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateDotColors()
+    }
+
+    override func layout() {
+        super.layout()
+        layoutDots()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        detachWindowObservers()
+        guard let win = window else {
+            isPausedForWindow = true
+            reconcileAnimations()
+            return
+        }
+        let nc = NotificationCenter.default
+        windowObservers.append(nc.addObserver(forName: NSWindow.didChangeOcclusionStateNotification, object: win, queue: .main) { [weak self, weak win] _ in
+            MainActor.assumeIsolated {
+                guard let self, let win else { return }
+                let paused = !win.occlusionState.contains(.visible)
+                guard self.isPausedForWindow != paused else { return }
+                self.isPausedForWindow = paused
+                self.reconcileAnimations()
+            }
+        })
+        windowObservers.append(nc.addObserver(forName: NSWindow.willCloseNotification, object: win, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.isPausedForWindow = true
+                self?.reconcileAnimations()
+            }
+        })
+        isPausedForWindow = !win.occlusionState.contains(.visible)
+        reconcileAnimations()
+    }
+
+    private func detachWindowObservers() {
+        let nc = NotificationCenter.default
+        for obs in windowObservers {
+            nc.removeObserver(obs)
+        }
+        windowObservers.removeAll()
+    }
+
+    private func setupDots() {
+        wantsLayer = true
+        translatesAutoresizingMaskIntoConstraints = false
+        guard let root = layer else { return }
+        root.masksToBounds = false
+
+        // Center (1) + Inner ring (6) + Outer ring (12) = 19 concentric dots
+        let rings: [(count: Int, ringIndex: Int, baseOpacity: Float)] = [
+            (1, 0, 0.96),
+            (6, 1, 0.72),
+            (12, 2, 0.44),
+        ]
+        for ring in rings {
+            for i in 0..<ring.count {
+                let dot = CALayer()
+                dot.opacity = ring.baseOpacity
+                root.addSublayer(dot)
+                let fraction = ring.count > 0 ? Double(i) / Double(ring.count) : 0
+                dots.append(DotSpec(layer: dot, ringIndex: ring.ringIndex, angleFraction: fraction, baseOpacity: ring.baseOpacity))
+            }
+        }
+        updateDotColors()
+        layoutDots()
+    }
+
+    private func layoutDots() {
+        let side = min(bounds.width > 0 ? bounds.width : orbSize, bounds.height > 0 ? bounds.height : orbSize)
+        let center = CGPoint(x: bounds.width > 0 ? bounds.midX : orbSize * 0.5,
+                             y: bounds.height > 0 ? bounds.midY : orbSize * 0.5)
+        let centerDotDiameter = max(2.2, side * 0.16)
+        let innerDotDiameter = max(1.8, side * 0.125)
+        let outerDotDiameter = max(1.4, side * 0.095)
+        let innerRadius = side * 0.255
+        let outerRadius = side * 0.435
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for spec in dots {
+            let diameter: CGFloat
+            let radius: CGFloat
+            switch spec.ringIndex {
+            case 0:
+                diameter = centerDotDiameter
+                radius = 0
+            case 1:
+                diameter = innerDotDiameter
+                radius = innerRadius
+            default:
+                diameter = outerDotDiameter
+                radius = outerRadius
+            }
+            let angle = CGFloat(spec.angleFraction * 2.0 * .pi) - .pi * 0.5
+            let x = center.x + cos(angle) * radius
+            let y = center.y + sin(angle) * radius
+            spec.layer.bounds = CGRect(x: 0, y: 0, width: diameter, height: diameter)
+            spec.layer.position = CGPoint(x: x, y: y)
+            spec.layer.cornerRadius = diameter * 0.5
+        }
+        CATransaction.commit()
+    }
+
+    private func updateDotColors() {
+        let color = (tintColor ?? NSColor.controlAccentColor).cgColor
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for spec in dots {
+            spec.layer.backgroundColor = color
+        }
+        CATransaction.commit()
+    }
+
+    private func reconcileAnimations() {
+        for spec in dots {
+            spec.layer.removeAnimation(forKey: "finderMotion.dotPulse")
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            spec.layer.opacity = spec.baseOpacity
+            spec.layer.transform = CATransform3DIdentity
+            CATransaction.commit()
+        }
+
+        guard isAnimating, !isHidden, !isPausedForWindow, window != nil else { return }
+        if FinderMotion.shouldReduceMotion { return }
+
+        let now = CACurrentMediaTime()
+        let cycleDuration: CFTimeInterval = 1.35
+
+        for spec in dots {
+            let ringDelay = Double(spec.ringIndex) * 0.18
+            let angularDelay = spec.angleFraction * 0.36
+            let phaseOffset = ringDelay + angularDelay
+
+            let opacityAnim = CAKeyframeAnimation(keyPath: "opacity")
+            let lowOpacity = max(0.16, spec.baseOpacity * 0.32)
+            let peakOpacity = min(1.0, spec.baseOpacity * 1.38)
+            opacityAnim.values = [lowOpacity, peakOpacity, lowOpacity]
+            opacityAnim.keyTimes = [0.0, 0.42, 1.0]
+
+            let scaleAnim = CAKeyframeAnimation(keyPath: "transform.scale")
+            let peakScale: CGFloat = spec.ringIndex == 0 ? 1.24 : (spec.ringIndex == 1 ? 1.20 : 1.16)
+            scaleAnim.values = [0.78, peakScale, 0.78]
+            scaleAnim.keyTimes = [0.0, 0.42, 1.0]
+
+            let group = CAAnimationGroup()
+            group.animations = [opacityAnim, scaleAnim]
+            group.duration = cycleDuration
+            group.beginTime = now - phaseOffset
+            group.repeatCount = .infinity
+            group.timingFunction = FinderMotion.Timing.easeInEaseOut
+            group.isRemovedOnCompletion = false
+            spec.layer.add(group, forKey: "finderMotion.dotPulse")
+        }
+    }
+
+    /// Exposed for regression tests to verify zero active animations when stopped/hidden.
+    var activeAnimationCount: Int {
+        dots.reduce(0) { $0 + ($1.layer.animation(forKey: "finderMotion.dotPulse") != nil ? 1 : 0) }
+    }
+}
+
+// MARK: - SemanticScanStatusPillView: Compact Dot-Matrix Orb + Semantic Status Capsule
+
+@MainActor
+final class SemanticScanStatusPillView: NSView {
+    let orbView = DotMatrixScanOrbView(size: 16)
+    private let label = NSTextField(labelWithString: "")
+    private let stack = NSStackView()
+
+    private(set) var isScanning: Bool = false
+    var tintColor: NSColor? {
+        didSet {
+            orbView.tintColor = tintColor
+            updateAppearance()
+        }
+    }
+
+    var statusText: String { label.stringValue }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        setupUI()
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        setupUI()
+    }
+
+    private func setupUI() {
+        wantsLayer = true
+        translatesAutoresizingMaskIntoConstraints = false
+        isHidden = true
+
+        label.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+        label.textColor = .labelColor
+        label.lineBreakMode = .byTruncatingTail
+        label.maximumNumberOfLines = 1
+        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        label.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+
+        stack.orientation = .horizontal
+        stack.alignment = .centerY
+        stack.spacing = 6
+        stack.edgeInsets = NSEdgeInsets(top: 3, left: 8, bottom: 3, right: 10)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.addArrangedSubview(orbView)
+        stack.addArrangedSubview(label)
+        addSubview(stack)
+
+        NSLayoutConstraint.activate([
+            orbView.widthAnchor.constraint(equalToConstant: 16),
+            orbView.heightAnchor.constraint(equalToConstant: 16),
+            widthAnchor.constraint(lessThanOrEqualToConstant: 240),
+            heightAnchor.constraint(equalToConstant: 24),
+            stack.topAnchor.constraint(equalTo: topAnchor),
+            stack.bottomAnchor.constraint(equalTo: bottomAnchor),
+            stack.leadingAnchor.constraint(equalTo: leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: trailingAnchor),
+        ])
+
+        setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        setContentHuggingPriority(.defaultHigh, for: .horizontal)
+        updateAppearance()
+    }
+
+    override func layout() {
+        super.layout()
+        layer?.cornerRadius = bounds.height * 0.5
+        layer?.cornerCurve = .continuous
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateAppearance()
+    }
+
+    private func updateAppearance() {
+        let isDark = isDarkAppearance
+        let base = tintColor ?? NSColor.controlAccentColor
+        layer?.backgroundColor = base.withAlphaComponent(isDark ? 0.16 : 0.10).cgColor
+        layer?.borderWidth = 0.5
+        layer?.borderColor = base.withAlphaComponent(isDark ? 0.34 : 0.24).cgColor
+        label.textColor = isDark ? .labelColor : base.blended(withFraction: 0.45, of: .black) ?? .labelColor
+    }
+
+    func startScanning(text: String, tintColor: NSColor? = nil) {
+        if let tintColor {
+            self.tintColor = tintColor
+        }
+        isScanning = true
+        label.stringValue = text
+        isHidden = false
+        orbView.isAnimating = true
+    }
+
+    func updateStatus(_ text: String) {
+        guard isScanning else { return }
+        if label.stringValue != text {
+            label.stringValue = text
+        }
+    }
+
+    func stopScanning() {
+        isScanning = false
+        orbView.isAnimating = false
+        isHidden = true
+    }
+}
+
 // MARK: - ScanMotionController: Unified Reusable Liquid Glass Scanning Feedback
 
 @MainActor
@@ -631,6 +966,7 @@ final class ScanMotionController {
     private(set) var auraView: SemanticAuraView?
     private weak var spinner: NSProgressIndicator?
     private weak var emptyOverlay: ScanProgressOverlayView?
+    private weak var statusPill: SemanticScanStatusPillView?
 
     private var fadeOutWorkItem: DispatchWorkItem?
     private(set) var isActive: Bool = false
@@ -704,17 +1040,38 @@ final class ScanMotionController {
         self.emptyOverlay = overlay
     }
 
+    func bindStatusPill(_ pill: SemanticScanStatusPillView) {
+        self.statusPill = pill
+    }
+
+    func updateStatus(_ text: String) {
+        guard isActive else { return }
+        if let pill = statusPill {
+            if pill.isScanning {
+                pill.updateStatus(text)
+            } else {
+                pill.startScanning(text: text)
+            }
+        }
+    }
+
     func beginScan(
         indeterminate: Bool = true,
         initialFraction: Double = 0.0,
         emptyMessage: String? = nil,
-        showEmptyOverlay: Bool = false
+        showEmptyOverlay: Bool = false,
+        statusText: String? = nil
     ) {
         fadeOutWorkItem?.cancel()
         fadeOutWorkItem = nil
         isActive = true
 
-        if let spinner {
+        if let pill = statusPill {
+            let text = statusText ?? emptyMessage ?? L("正在扫描…", "Scanning…")
+            pill.startScanning(text: text)
+            spinner?.stopAnimation(nil)
+            spinner?.isHidden = true
+        } else if let spinner {
             spinner.isHidden = false
             spinner.startAnimation(nil)
         }
@@ -763,6 +1120,7 @@ final class ScanMotionController {
 
         spinner?.stopAnimation(nil)
         spinner?.isHidden = true
+        statusPill?.stopScanning()
         emptyOverlay?.hideAndStop()
         auraView?.setState(isError ? .error : .completed)
 
@@ -801,6 +1159,7 @@ final class ScanMotionController {
 
         spinner?.stopAnimation(nil)
         spinner?.isHidden = true
+        statusPill?.stopScanning()
         emptyOverlay?.hideAndStop()
         if let bar = progressBar {
             bar.isIndeterminate = false

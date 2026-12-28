@@ -250,7 +250,21 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
     }
     private var selectedProcessID: ProcessRowID?
     private var restoringProcessSelection = false
-    private var selectedPortID: String?
+    private struct PortRowID: Hashable {
+        let key: String
+        let identity: ProcessStartIdentity?
+        init(_ entry: ListeningPortEntry) { key = entry.id; identity = entry.startIdentity }
+    }
+    private var selectedPortID: PortRowID?
+    private var restoringPortSelection = false
+
+    // Icon presentation is cached by verified row identity and executable;
+    // context-menu/reveal/termination operations still resolve live identity.
+    private struct ProcessIconKey: Hashable {
+        let row: ProcessRowID
+        let path: String
+    }
+    private var processIconPaths: [ProcessIconKey: String] = [:]
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -320,6 +334,7 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
         visiblePorts.removeAll(keepingCapacity: false)
         selectedProcessID = nil
         selectedPortID = nil
+        processIconPaths.removeAll(keepingCapacity: false)
         latestSnapshot = nil
         developerLoadView.setSummary(nil)
         procTable.reloadData()
@@ -332,6 +347,7 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
     }
 
     func applySearchFilter(_ text: String) {
+        guard filterText != text else { return }
         filterText = text
         switch tableMode {
         case .processes:
@@ -941,9 +957,29 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
         }
     }
 
+    /// Attach only synthetic work handles; no system polling or port scan is started.
+    func installCancellationFixture(task: Task<Void, Never>, timer: Timer) {
+        precondition(telemetryToken == nil)
+        portsFetchTask = task
+        portsRefreshTimer = timer
+        isFetchingPorts = true
+    }
+    var cancellationFixtureIdle: Bool {
+        telemetryToken == nil && portsFetchTask == nil && portsRefreshTimer == nil
+            && !isFetchingPorts && allProcesses.isEmpty && allPorts.isEmpty && latestSnapshot == nil
+    }
+
     var motionFixtureRowCount: Int {
         tableMode == .ports ? visiblePorts.count : visibleProcesses.count
     }
+    var motionFixturePorts: [ListeningPortEntry] { visiblePorts }
+    var motionFixtureProcesses: [SystemProcessUsage] { visibleProcesses }
+    func selectMotionFixtureRow(_ row: Int) {
+        let table = tableMode == .ports ? portsTable : procTable
+        table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+    }
+    var selectedMotionFixtureRow: Int { tableMode == .ports ? portsTable.selectedRow : procTable.selectedRow }
+
     #endif
 
     private func render(_ s: SystemTelemetrySnapshot) {
@@ -1290,9 +1326,22 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
         restoringProcessSelection = true
         defer { restoringProcessSelection = false }
         visibleProcesses = list
-        if oldIDs == newIDs, procTable.numberOfRows == list.count {
-            let changed = IndexSet(list.indices.filter { previous[$0] != list[$0] })
-            if !changed.isEmpty { procTable.reloadData(forRowIndexes: changed, columnIndexes: IndexSet(integersIn: 0..<procTable.numberOfColumns)) }
+        if previous.count == list.count, procTable.numberOfRows == list.count {
+            // Updating cells at the same positions avoids an edit-distance
+            // calculation and remove/insert churn when usage ranking reshuffles.
+            let wholeRows = IndexSet(list.indices.filter { i in
+                oldIDs[i] != newIDs[i] || previous[i].name != list[i].name
+                    || previous[i].executablePath != list[i].executablePath
+            })
+            if !wholeRows.isEmpty {
+                procTable.reloadData(forRowIndexes: wholeRows, columnIndexes: IndexSet(integersIn: 0..<procTable.numberOfColumns))
+            }
+            let cpuRows = IndexSet(list.indices.filter { !wholeRows.contains($0) && previous[$0].cpuPercent != list[$0].cpuPercent })
+            let memoryRows = IndexSet(list.indices.filter { !wholeRows.contains($0) && previous[$0].memoryBytes != list[$0].memoryBytes })
+            for (id, rows) in [("pCPU", cpuRows), ("pMem", memoryRows)] where !rows.isEmpty {
+                let column = procTable.column(withIdentifier: NSUserInterfaceItemIdentifier(id))
+                if column >= 0 { procTable.reloadData(forRowIndexes: rows, columnIndexes: IndexSet(integer: column)) }
+            }
         } else if procTable.numberOfRows == previous.count, Set(oldIDs).count == oldIDs.count, Set(newIDs).count == newIDs.count {
             // Diff the stable keys; no moving-row animation that could invite a click on the wrong process.
             let difference = newIDs.difference(from: oldIDs)
@@ -1309,7 +1358,7 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
             procTable.reloadData()
         }
         if let selection, let idx = newIDs.firstIndex(of: selection) {
-            procTable.selectRowIndexes(IndexSet(integer: idx), byExtendingSelection: false)
+            if procTable.selectedRow != idx { procTable.selectRowIndexes(IndexSet(integer: idx), byExtendingSelection: false) }
         } else {
             selectedProcessID = nil
             procTable.deselectAll(nil)
@@ -1335,38 +1384,66 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
                     || $0.executablePath.localizedCaseInsensitiveContains(filterText)
             }
         }
+        let ascending = portSortAscending
+        func tie(_ a: ListeningPortEntry, _ b: ListeningPortEntry) -> Bool { a.id < b.id }
         switch portSortColumn {
         case .port:
-            list.sort { portSortAscending ? ($0.port < $1.port) : ($0.port > $1.port) }
+            list.sort { $0.port == $1.port ? tie($0, $1) : (ascending ? $0.port < $1.port : $0.port > $1.port) }
         case .process:
             list.sort {
                 let cmp = $0.processName.localizedStandardCompare($1.processName)
-                return portSortAscending ? (cmp == .orderedAscending) : (cmp == .orderedDescending)
+                return cmp == .orderedSame ? tie($0, $1) : (ascending ? cmp == .orderedAscending : cmp == .orderedDescending)
             }
         case .address:
             list.sort {
                 let cmp = $0.endpointDisplay.localizedStandardCompare($1.endpointDisplay)
-                return portSortAscending ? (cmp == .orderedAscending) : (cmp == .orderedDescending)
+                return cmp == .orderedSame ? tie($0, $1) : (ascending ? cmp == .orderedAscending : cmp == .orderedDescending)
             }
         case .user:
             list.sort {
                 let cmp = $0.userName.localizedStandardCompare($1.userName)
-                return portSortAscending ? (cmp == .orderedAscending) : (cmp == .orderedDescending)
+                return cmp == .orderedSame ? tie($0, $1) : (ascending ? cmp == .orderedAscending : cmp == .orderedDescending)
             }
         case .pid:
-            list.sort { portSortAscending ? ($0.pid < $1.pid) : ($0.pid > $1.pid) }
+            list.sort { $0.pid == $1.pid ? tie($0, $1) : (ascending ? $0.pid < $1.pid : $0.pid > $1.pid) }
         }
-        let changed = (list != visiblePorts)
-        visiblePorts = list
-        if changed || portsTable.numberOfRows != list.count {
-            portsTable.reloadData()
-        }
-        if let id = selectedPortID, let idx = visiblePorts.firstIndex(where: { $0.id == id }) {
-            portsTable.selectRowIndexes(IndexSet(integer: idx), byExtendingSelection: false)
-        }
+        applyPortRows(list)
         if tableMode == .ports {
             updateTableHeaderCount()
             updateProcessPathFooter()
+        }
+    }
+
+    private func applyPortRows(_ list: [ListeningPortEntry]) {
+        let previous = visiblePorts
+        guard previous != list || portsTable.numberOfRows != list.count else { return }
+        let oldIDs = previous.map(PortRowID.init)
+        let newIDs = list.map(PortRowID.init)
+        let anchorRow = portsTable.rows(in: portsScroll.contentView.bounds).location
+        let anchor = oldIDs.indices.contains(anchorRow) ? oldIDs[anchorRow] : nil
+        let offset = oldIDs.indices.contains(anchorRow) ? portsScroll.contentView.bounds.minY - portsTable.rect(ofRow: anchorRow).minY : 0
+        let selection = selectedPortID
+        restoringPortSelection = true
+        defer { restoringPortSelection = false }
+        visiblePorts = list
+        if previous.count == list.count, portsTable.numberOfRows == list.count {
+            let changed = IndexSet(list.indices.filter { previous[$0] != list[$0] })
+            if !changed.isEmpty {
+                portsTable.reloadData(forRowIndexes: changed, columnIndexes: IndexSet(integersIn: 0..<portsTable.numberOfColumns))
+            }
+        } else {
+            portsTable.reloadData()
+        }
+        if let selection, let idx = newIDs.firstIndex(of: selection) {
+            if portsTable.selectedRow != idx { portsTable.selectRowIndexes(IndexSet(integer: idx), byExtendingSelection: false) }
+        } else {
+            selectedPortID = nil
+            if portsTable.selectedRow >= 0 { portsTable.deselectAll(nil) }
+        }
+        if let anchor, let idx = newIDs.firstIndex(of: anchor) {
+            let clip = portsScroll.contentView
+            clip.scroll(to: NSPoint(x: clip.bounds.minX, y: portsTable.rect(ofRow: idx).minY + offset))
+            portsScroll.reflectScrolledClipView(clip)
         }
     }
 
@@ -1820,7 +1897,9 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
     func tableViewSelectionDidChange(_ notification: Notification) {
         if let tv = notification.object as? NSTableView, tv === portsTable {
             let row = portsTable.selectedRow
-            selectedPortID = visiblePorts.indices.contains(row) ? visiblePorts[row].id : nil
+            if !restoringPortSelection {
+                selectedPortID = visiblePorts.indices.contains(row) ? PortRowID(visiblePorts[row]) : nil
+            }
         } else {
             let row = procTable.selectedRow
             if !restoringProcessSelection { selectedProcessID = visibleProcesses.indices.contains(row) ? ProcessRowID(visibleProcesses[row]) : nil }
@@ -1981,7 +2060,17 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
                 ])
                 return v
             }()
-            cell.imageView?.image = cachedProcessIcon(for: p.revealURL.path)
+            let iconKey = ProcessIconKey(row: ProcessRowID(p), path: p.executablePath)
+            let iconPath: String
+            if let cached = processIconPaths[iconKey] {
+                iconPath = cached
+            } else {
+                // Keep the cache bounded across rapidly short-lived processes.
+                if processIconPaths.count >= 1024 { processIconPaths.removeAll(keepingCapacity: true) }
+                iconPath = p.revealURL.path
+                processIconPaths[iconKey] = iconPath
+            }
+            cell.imageView?.image = cachedProcessIcon(for: iconPath)
             cell.textField?.stringValue = p.name
             cell.toolTip = [p.name,p.executablePath].filter{!$0.isEmpty}.joined(separator:"\n")
             return cell
@@ -2276,7 +2365,7 @@ private final class DiskHealthDetailPopoverController: NSViewController {
 // MARK: - Fan & Smart Temperature-Based Cooling Popover
 
 @MainActor
-private final class FanControlPopoverController: NSViewController {
+final class FanControlPopoverController: NSViewController {
     private let iconView = NSImageView()
     private let titleLabel = NSTextField(labelWithString: L("风扇与智能控温", "Fan & Smart Cooling"))
     private let tempBadgeLabel = NSTextField(labelWithString: "")
@@ -2409,6 +2498,15 @@ private final class FanControlPopoverController: NSViewController {
             v.widthAnchor.constraint(equalTo: mainStack.widthAnchor).isActive = true
         }
     }
+
+    #if DEBUG
+    var layoutFixtureTemperature: NSTextField { tempBadgeLabel }
+    var layoutFixtureMode: NSSegmentedControl { modeSwitch }
+    var layoutFixtureDescription: NSTextField { modeDescLabel }
+    var layoutFixtureAuthorization: NSTextField { authHintLabel }
+    var layoutFixtureAuthVisible: Bool { mainStack.arrangedSubviews.contains(authRow) }
+    var layoutFixtureFooter: NSTextField { footerNoteLabel }
+    #endif
 
     func update(snapshot s: SystemTelemetrySnapshot) {
         _ = view

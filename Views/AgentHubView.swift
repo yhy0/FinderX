@@ -36,16 +36,31 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
     private let openHubButton = SpacePillButton(title: "~/.agents", symbol: "folder.badge.gearshape", tone: .subtle)
     private let refreshButton = SpacePillButton(title: L("按需加载", "Load / Refresh"), symbol: "arrow.clockwise", tone: .subtle)
     private let spinner = NSProgressIndicator()
+    private let scanStatusPill = SemanticScanStatusPillView()
     private let scanMotion = ScanMotionController()
     private let statusLabel = NSTextField(labelWithString: "")
     private var responsiveToolbar: AgentHubResponsiveToolbar!
     private var statusText: String {
         get { statusLabel.stringValue }
         set {
-            statusLabel.stringValue = newValue
-            statusLabel.toolTip = newValue
+            if statusLabel.stringValue != newValue { statusLabel.stringValue = newValue }
+            if statusLabel.toolTip != newValue { statusLabel.toolTip = newValue }
         }
     }
+
+    // Compact Health Overview Strip (affectUI) & Artifacts Volume Meter (Bencho Context Meter)
+    private let topInsightsStack = NSStackView()
+    private let healthStripView = AgentHubHealthStripView()
+    private let artifactsMeterContainer = SpaceRoundedCardView(cornerRadius: 10, showsBorder: true)
+    private let artifactsMeterTitleLabel = NSTextField(labelWithString: "")
+    private let artifactsMeterTotalLabel = RollingNumberLabel(
+        initialText: "0 KB",
+        font: RollingNumberLabel.makeRoundedTabularFont(size: 11, weight: .semibold),
+        textColor: .labelColor
+    )
+    private let artifactsMeterBar = SegmentedMeterBarView(barHeight: 6, showsLegend: true)
+    private var healthScanTask: Task<Void, Never>?
+    private var lastHealthReport: AgentHubHealthReport?
 
     // Master-detail split
     private let splitView = NSSplitView()
@@ -97,12 +112,25 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         let items: [AgentPromptEntry]
         let identities: [String]
     }
+    private struct PromptSearchRow: Sendable {
+        let identity: String
+        let project: String
+        let body: String?
+    }
+    /// Only the bounded, disposable UI dataset is indexed; long prompts beyond
+    /// the byte budget use the identical uncached search, never a truncated one.
+    private struct PromptSearchIndex: Sendable {
+        let rows: [PromptSearchRow]
+        let bodyBytes: Int
+    }
+    private var promptSearchIndex: PromptSearchIndex?
 
     private var allPrompts: [AgentPromptEntry] = [] {
         didSet {
             cancelPromptFilter()
             cachedAllPrompts = nil
             cachedRecentPrompts = nil
+            promptSearchIndex = nil
             projectedPromptKey = nil
         }
     }
@@ -115,6 +143,8 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
     private var promptFiltering = false
     private var lastPromptFilterLatencyMs: Double = 0
     private var lastPromptCommitMs: Double = 0
+    private var lastPromptIndexBuildMs: Double = 0
+    private var lastPromptProjectionMs: Double = 0
     private var promptFilterStartedAt: CFAbsoluteTime = 0
     private var displayedTab: SubTab?
     private var displayedIdentities: [String] = []
@@ -240,6 +270,8 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
 
     private func cancelLoads() {
         cancelPromptFilter()
+        healthScanTask?.cancel()
+        healthScanTask = nil
         for (tab, task) in loadTasks {
             task.cancel()
             tabLoadGeneration[tab] = (tabLoadGeneration[tab] ?? 0) + 1
@@ -254,6 +286,7 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         DispatchQueue.main.async { [weak self] in
             self?.ensureBalancedSplitIfNeeded()
         }
+        refreshHealthReport(force: false)
         if !loadedTabs.contains(activeSubTab) {
             loadActiveSubTab(force: false)
         }
@@ -315,7 +348,7 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         statusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         responsiveToolbar = AgentHubResponsiveToolbar(
             tabs: subTabBar, titles: SubTab.allCases.map(\.title),
-            utilities: [productFilterPopup, spinner, refreshButton, openHubButton],
+            utilities: [productFilterPopup, scanStatusPill, refreshButton, openHubButton],
             status: statusLabel, actions: [secondaryActionButton, primaryActionButton]
         )
         responsiveToolbar.onSelect = { [weak self] idx in
@@ -377,6 +410,7 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
             tableScroll.trailingAnchor.constraint(equalTo: tableCard.trailingAnchor)
         ])
         scanMotion.bindSpinner(spinner)
+        scanMotion.bindStatusPill(scanStatusPill)
         scanMotion.attachProgressBar(to: tableCard, edge: .top, height: 3)
         scanMotion.attachAura(to: tableCard, height: 38)
 
@@ -411,7 +445,9 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         responsiveToolbar.setContentHuggingPriority(.required, for: .vertical)
         responsiveToolbar.setContentCompressionResistancePriority(.required, for: .vertical)
 
-        for v in [responsiveToolbar!, splitView] {
+        setupTopInsightsStack()
+
+        for v in [responsiveToolbar!, topInsightsStack, splitView] {
             v.translatesAutoresizingMaskIntoConstraints = false
             addSubview(v)
         }
@@ -420,7 +456,10 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
             responsiveToolbar.topAnchor.constraint(equalTo: topAnchor),
             responsiveToolbar.leadingAnchor.constraint(equalTo: leadingAnchor),
             responsiveToolbar.trailingAnchor.constraint(equalTo: trailingAnchor),
-            splitView.topAnchor.constraint(equalTo: responsiveToolbar.bottomAnchor, constant: LiquidGlassTokens.Spacing.related),
+            topInsightsStack.topAnchor.constraint(equalTo: responsiveToolbar.bottomAnchor, constant: 6),
+            topInsightsStack.leadingAnchor.constraint(equalTo: leadingAnchor),
+            topInsightsStack.trailingAnchor.constraint(equalTo: trailingAnchor),
+            splitView.topAnchor.constraint(equalTo: topInsightsStack.bottomAnchor, constant: 6),
             splitView.leadingAnchor.constraint(equalTo: leadingAnchor),
             splitView.trailingAnchor.constraint(equalTo: trailingAnchor),
             splitView.bottomAnchor.constraint(equalTo: bottomAnchor)
@@ -619,7 +658,7 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         let gen = (tabLoadGeneration[tab] ?? 0) + 1
         tabLoadGeneration[tab] = gen
         isScanning = true
-        scanMotion.beginScan(indeterminate: true)
+        scanMotion.beginScan(indeterminate: true, statusText: L("正在扫描 \(tab.title)…", "Scanning \(tab.title)…"))
         statusText = L("正在按需流式扫描 \(tab.title)…", "Scanning \(tab.title) on demand…")
         let startedAt = Date()
 
@@ -715,8 +754,33 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         if !tableView.isEnabled { tableView.isEnabled = true }
     }
 
+    private nonisolated static func indexPrompts(_ prompts: [AgentPromptEntry]) -> PromptSearchIndex? {
+        let budget = 12 * 1024 * 1024
+        var bytes = 0
+        var rows: [PromptSearchRow] = []
+        rows.reserveCapacity(prompts.count)
+        for (offset, item) in prompts.enumerated() {
+            if offset.isMultiple(of: 32), Task.isCancelled { return nil }
+            var body: String?
+            if item.promptText.utf8.count <= budget - bytes {
+                let normalized = item.promptText.lowercased()
+                let cost = normalized.utf8.count
+                if cost <= budget - bytes {
+                    body = normalized
+                    bytes += cost
+                }
+            }
+            rows.append(PromptSearchRow(
+                identity: AgentHubSelectionIntent.identity(item.id, product: item.product, source: item.sourceFileURL),
+                project: item.projectName.lowercased(), body: body
+            ))
+        }
+        return Task.isCancelled ? nil : PromptSearchIndex(rows: rows, bodyBytes: bytes)
+    }
+
     private nonisolated static func projectPrompts(_ prompts: [AgentPromptEntry],
-                                                   key: PromptFilterKey) -> PromptProjection? {
+                                                   key: PromptFilterKey,
+                                                   index: PromptSearchIndex) -> PromptProjection? {
         var items: [AgentPromptEntry] = []
         var identities: [String] = []
         items.reserveCapacity(prompts.count)
@@ -724,12 +788,13 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         for (offset, item) in prompts.enumerated() {
             if offset.isMultiple(of: 32), Task.isCancelled { return nil }
             if let product = key.product, product != item.product { continue }
+            let row = index.rows[offset]
             if !key.query.isEmpty,
-               !item.promptText.lowercased().contains(key.query),
-               !item.projectName.lowercased().contains(key.query),
-               !(key.productNames[item.product]?.contains(key.query) ?? false) { continue }
+               !row.project.contains(key.query),
+               !(key.productNames[item.product]?.contains(key.query) ?? false),
+               !(row.body ?? item.promptText.lowercased()).contains(key.query) { continue }
             items.append(item)
-            identities.append(AgentHubSelectionIntent.identity(item.id, product: item.product, source: item.sourceFileURL))
+            identities.append(row.identity)
         }
         guard !Task.isCancelled else { return nil }
         return PromptProjection(key: key, items: items, identities: identities)
@@ -741,6 +806,7 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         cancelPromptFilter()
         guard presentationActive else { return }
         if let cached = [cachedAllPrompts, cachedRecentPrompts].compactMap({ $0 }).first(where: { $0.key == key }) {
+            if isPerformanceFixture { lastPromptIndexBuildMs = 0; lastPromptProjectionMs = 0 }
             commitPromptProjection(cached, refreshDetail: refreshDetail)
             return
         }
@@ -767,12 +833,24 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         statusText = L("正在筛选用户输入…", "Filtering user prompts…")
         updateSelectionActions()
         let source = allPrompts
+        let cachedIndex = promptSearchIndex
+        let measureFixture = isPerformanceFixture
         promptFilterTask = Task.detached(priority: .userInitiated) { [weak self] in
-            guard let projection = Self.projectPrompts(source, key: key), !Task.isCancelled else { return }
+            let started = measureFixture ? CFAbsoluteTimeGetCurrent() : 0
+            guard let index = cachedIndex ?? Self.indexPrompts(source) else { return }
+            let indexFinished = measureFixture ? CFAbsoluteTimeGetCurrent() : 0
+            guard let projection = Self.projectPrompts(source, key: key, index: index),
+                  !Task.isCancelled else { return }
+            let projectionFinished = measureFixture ? CFAbsoluteTimeGetCurrent() : 0
             await MainActor.run { [weak self] in
                 guard let self, self.promptFilterGeneration == generation,
                       self.presentationActive, self.activeSubTab == .prompts else { return }
                 self.promptFilterTask = nil
+                self.promptSearchIndex = index
+                if measureFixture {
+                    self.lastPromptIndexBuildMs = cachedIndex == nil ? (indexFinished - started) * 1000 : 0
+                    self.lastPromptProjectionMs = (projectionFinished - indexFinished) * 1000
+                }
                 self.promptFiltering = false
                 self.tableView.isEnabled = true
                 if projection.key.isUnfiltered { self.cachedAllPrompts = projection }
@@ -809,6 +887,7 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
             return
         }
         if activeSubTab == .prompts {
+            artifactsMeterContainer.isHidden = true
             rebuildPromptList(refreshDetail: refreshDetail)
             return
         }
@@ -881,19 +960,22 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
             )
         }
 
+        updateArtifactsMeterBar()
         let identities = buildFilteredIdentities()
-        commitFilteredList(identities: identities, reload: true, refreshDetail: refreshDetail)
+        commitFilteredList(identities: identities,
+                           reload: displayedTab != activeSubTab || displayedIdentities != identities || refreshDetail,
+                           refreshDetail: refreshDetail)
     }
 
     private func commitFilteredList(identities: [String], reload: Bool, refreshDetail: Bool) {
         let wasSameTab = displayedTab == activeSubTab
         // Preserve the visible top-row identity if it survives a same-tab
         // filter. No O(n) identity reconstruction during scrolling/selection.
-        let oldTop: String? = {
+        let oldTop: (String, CGFloat)? = {
             guard wasSameTab, reload else { return nil }
             let top = tableView.rows(in: tableScroll.contentView.bounds).location
             guard displayedIdentities.indices.contains(top) else { return nil }
-            return displayedIdentities[top]
+            return (displayedIdentities[top], tableScroll.contentView.bounds.minY - tableView.rect(ofRow: top).minY)
         }()
         displayedTab = activeSubTab
         displayedIdentities = identities
@@ -905,7 +987,11 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         } else if tableView.selectedRow >= 0 {
             tableView.deselectAll(nil)
         }
-        if let oldTop, let row = identities.firstIndex(of: oldTop) { tableView.scrollRowToVisible(row) }
+        if let (identity, offset) = oldTop, let row = identities.firstIndex(of: identity) {
+            let clip = tableScroll.contentView
+            clip.scroll(to: NSPoint(x: clip.bounds.minX, y: tableView.rect(ofRow: row).minY + offset))
+            tableScroll.reflectScrolledClipView(clip)
+        }
         rebuildingSelection = false
         let nextID = index.map { identities[$0] }
         // Live filtering/refresh may hide a row without discarding its draft.
@@ -1032,7 +1118,156 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
     }
 
     @objc private func refreshClicked() {
+        refreshHealthReport(force: true)
         loadActiveSubTab(force: true)
+    }
+
+    private func setupTopInsightsStack() {
+        topInsightsStack.orientation = .vertical
+        topInsightsStack.alignment = .leading
+        topInsightsStack.spacing = 6
+        topInsightsStack.detachesHiddenViews = true
+        topInsightsStack.setContentHuggingPriority(.required, for: .vertical)
+        topInsightsStack.setContentCompressionResistancePriority(.required, for: .vertical)
+        topInsightsStack.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        healthStripView.onReviewBrokenLinks = { [weak self] in
+            self?.reviewBrokenLinks()
+        }
+        healthStripView.onExpandChanged = { [weak self] _ in
+            DispatchQueue.main.async {
+                self?.ensureBalancedSplitIfNeeded()
+            }
+        }
+
+        artifactsMeterContainer.setContentHuggingPriority(.required, for: .vertical)
+        artifactsMeterContainer.setContentCompressionResistancePriority(.required, for: .vertical)
+        artifactsMeterContainer.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        artifactsMeterContainer.isHidden = true
+
+        artifactsMeterTitleLabel.font = .systemFont(ofSize: 10.5, weight: .semibold)
+        artifactsMeterTitleLabel.textColor = .secondaryLabelColor
+        artifactsMeterTitleLabel.stringValue = L("当前列表体积按 Agent 分布", "Listed Artifacts by Agent")
+        artifactsMeterTitleLabel.lineBreakMode = .byTruncatingTail
+        artifactsMeterTitleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        let headerRow = NSStackView(views: [artifactsMeterTitleLabel, artifactsMeterTotalLabel])
+        headerRow.orientation = .horizontal
+        headerRow.alignment = .centerY
+        headerRow.spacing = 8
+        headerRow.translatesAutoresizingMaskIntoConstraints = false
+
+        let meterStack = NSStackView(views: [headerRow, artifactsMeterBar])
+        meterStack.orientation = .vertical
+        meterStack.alignment = .leading
+        meterStack.spacing = 5
+        meterStack.edgeInsets = NSEdgeInsets(top: 6, left: 10, bottom: 7, right: 10)
+        meterStack.translatesAutoresizingMaskIntoConstraints = false
+        artifactsMeterContainer.addSubview(meterStack)
+        NSLayoutConstraint.activate([
+            meterStack.topAnchor.constraint(equalTo: artifactsMeterContainer.topAnchor),
+            meterStack.bottomAnchor.constraint(equalTo: artifactsMeterContainer.bottomAnchor),
+            meterStack.leadingAnchor.constraint(equalTo: artifactsMeterContainer.leadingAnchor),
+            meterStack.trailingAnchor.constraint(equalTo: artifactsMeterContainer.trailingAnchor),
+            headerRow.widthAnchor.constraint(equalTo: meterStack.widthAnchor, constant: -20),
+            artifactsMeterBar.widthAnchor.constraint(equalTo: meterStack.widthAnchor, constant: -20)
+        ])
+
+        topInsightsStack.addArrangedSubview(healthStripView)
+        topInsightsStack.addArrangedSubview(artifactsMeterContainer)
+        NSLayoutConstraint.activate([
+            healthStripView.widthAnchor.constraint(equalTo: topInsightsStack.widthAnchor),
+            artifactsMeterContainer.widthAnchor.constraint(equalTo: topInsightsStack.widthAnchor)
+        ])
+    }
+
+    private func refreshHealthReport(force: Bool) {
+        if isPerformanceFixture {
+            let report = AgentHubService.computeHealthReport(skills: allSkills, rules: allRules, mcp: allMCP)
+            lastHealthReport = report
+            healthStripView.update(report: report)
+            return
+        }
+        guard presentationActive else { return }
+        if !force {
+            if healthScanTask != nil { return }
+            if let cached = lastHealthReport, Date().timeIntervalSince(cached.scannedAt) < 30 { return }
+        }
+        healthScanTask?.cancel()
+        healthScanTask = Task { [weak self] in
+            let report = await AgentHubService.scanHealthReport()
+            await MainActor.run { [weak self] in
+                guard let self, !Task.isCancelled, self.presentationActive else { return }
+                self.healthScanTask = nil
+                self.lastHealthReport = report
+                self.healthStripView.update(report: report)
+            }
+        }
+    }
+
+    /// The overview is read-only. Review a specific unavailable link in the
+    /// existing workspace; never automatically delete or synchronize files.
+    private func reviewBrokenLinks() {
+        guard !isPerformanceFixture, let report = lastHealthReport,
+              !report.brokenSymlinks.isEmpty else { return }
+        let links = report.brokenSymlinks
+        let alert = NSAlert()
+        alert.messageText = L("查看失效软链", "Review unavailable symlinks")
+        alert.informativeText = L(
+            "请选择一个位置检查。未统一的 Agent 配置不是故障；不会自动删除或修改任何配置。",
+            "Choose one location to inspect. Independent Agent configurations are valid; nothing will be deleted or modified."
+        )
+        let picker = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 420, height: 28))
+        for link in links {
+            picker.addItem(withTitle: link.path.path)
+            picker.lastItem?.toolTip = link.path.path + " → " + link.destination
+        }
+        alert.accessoryView = picker
+        alert.addButton(withTitle: L("查看位置", "Reveal Location"))
+        let cancel = alert.addButton(withTitle: L("取消", "Cancel"))
+        cancel.keyEquivalent = "\u{1b}"
+        guard alert.runModal() == .alertFirstButtonReturn,
+              links.indices.contains(picker.indexOfSelectedItem), resolveUnsavedEdit() else { return }
+        let link = links[picker.indexOfSelectedItem]
+        onOpenInNewTab?(link.path.deletingLastPathComponent(), [link.path])
+    }
+
+    private func updateArtifactsMeterBar() {
+        guard activeSubTab == .artifacts, !filteredArtifacts.isEmpty else {
+            artifactsMeterContainer.isHidden = true
+            return
+        }
+        artifactsMeterContainer.isHidden = false
+        artifactsMeterTitleLabel.stringValue = L(
+            "当前 \(filteredArtifacts.count) 项体积", "\(filteredArtifacts.count) listed items"
+        )
+        artifactsMeterTitleLabel.toolTip = L("仅当前列表，最多 200 个最近项目，不是磁盘总占用。",
+                                           "Current list only, up to 200 recent items, not total disk usage.")
+        var bytesByProduct: [AgentProduct: Int64] = [:]
+        var totalBytes: Int64 = 0
+        for item in filteredArtifacts {
+            bytesByProduct[item.product, default: 0] += max(0, item.byteCount)
+            totalBytes += max(0, item.byteCount)
+        }
+        artifactsMeterTotalLabel.setText(FileItem.formattedSize(totalBytes), animated: true)
+        let segments: [SegmentedMeterBarView.Segment] = bytesByProduct
+            .filter { $0.value > 0 }
+            .sorted { $0.value > $1.value }
+            .map { product, bytes in
+                SegmentedMeterBarView.Segment(
+                    id: product.rawValue,
+                    label: product.shortBadge,
+                    value: Double(bytes),
+                    formattedValue: FileItem.formattedSize(bytes),
+                    color: product.tintColor
+                )
+            }
+        artifactsMeterBar.update(
+            segments: segments,
+            totalCapacity: Double(max(1, totalBytes)),
+            emptyText: L("暂无占用", "0 B"),
+            animated: true
+        )
     }
 
     @objc private func openHubFolderClicked() {
@@ -1070,6 +1305,7 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
             do {
                 let msg = try AgentHubService.unifySkillToHub(skill)
                 DebugLog.info("AgentHub", "Unified skill=\(skill.name) product=\(skill.product.shortBadge)")
+                refreshHealthReport(force: true)
                 showFeedback(msg)
                 loadActiveSubTab(force: true)
             } catch {
@@ -1083,6 +1319,7 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
             do {
                 let msg = try AgentHubService.symlinkRuleToHub(rule)
                 DebugLog.info("AgentHub", "Symlinked rule=\(rule.fileName) product=\(rule.product.shortBadge)")
+                refreshHealthReport(force: true)
                 showFeedback(msg)
                 loadActiveSubTab(force: true)
             } catch {
@@ -1094,6 +1331,7 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
             do {
                 let msg = try AgentHubService.consolidateMCPToHub()
                 DebugLog.info("AgentHub", "Consolidated MCP configs to ~/.agents/mcp.json")
+                refreshHealthReport(force: true)
                 showFeedback(msg)
                 loadActiveSubTab(force: true)
             } catch {
@@ -1132,6 +1370,7 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
             do {
                 let msg = try AgentHubService.unifyAndLinkSkillToInstalledAgents(skill)
                 DebugLog.info("AgentHub", "Synced skill=\(skill.name) to installed agents")
+                refreshHealthReport(force: true)
                 showFeedback(msg)
                 loadActiveSubTab(force: true)
             } catch {
@@ -1143,6 +1382,7 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
             do {
                 let msg = try AgentHubService.symlinkStandaloneMCPConfigsToHub()
                 DebugLog.info("AgentHub", "Symlinked standalone MCP configs to hub")
+                refreshHealthReport(force: true)
                 showFeedback(msg)
                 loadActiveSubTab(force: true)
             } catch {
@@ -1870,6 +2110,9 @@ extension AgentHubView {
         let appliedPromptQuery: String?
         let lastFilterLatencyMs: Double
         let lastCommitMs: Double
+        let promptIndexBytes: Int
+        let lastIndexBuildMs: Double
+        let lastProjectionMs: Double
         let dirty: Bool
         let draft: String
     }
@@ -1931,6 +2174,8 @@ extension AgentHubView {
             scanning: isScanning, filtering: promptFiltering,
             selectionIdentity: presentedIdentity, appliedPromptQuery: projectedPromptKey?.query,
             lastFilterLatencyMs: lastPromptFilterLatencyMs, lastCommitMs: lastPromptCommitMs,
+            promptIndexBytes: promptSearchIndex?.bodyBytes ?? 0,
+            lastIndexBuildMs: lastPromptIndexBuildMs, lastProjectionMs: lastPromptProjectionMs,
             dirty: hasUnsavedChanges, draft: hasUnsavedChanges ? detailTextView.string : "")
     }
 

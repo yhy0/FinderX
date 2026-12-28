@@ -142,6 +142,7 @@ final class SpaceRoundedCardView: NSView {
     private let showsBorder: Bool
     private let isInteractive: Bool
     private let castsShadow: Bool
+    private let groupedCell: Bool
 
     private var hoverTrackingArea: NSTrackingArea?
     private var isHovered = false
@@ -157,16 +158,17 @@ final class SpaceRoundedCardView: NSView {
     private var flowBorderView: BorderFlowLightView?
     private static let spotlightRadius: CGFloat = 120
 
-    init(cornerRadius: CGFloat = LiquidGlassTokens.Radius.card, showsBorder: Bool = true, isInteractive: Bool = false, castsShadow: Bool = false) {
+    init(cornerRadius: CGFloat = LiquidGlassTokens.Radius.card, showsBorder: Bool = true, isInteractive: Bool = false, castsShadow: Bool = false, groupedCell: Bool = false) {
         self.cornerRadius = cornerRadius <= LiquidGlassTokens.Radius.small ? LiquidGlassTokens.Radius.small : LiquidGlassTokens.Radius.card
         self.showsBorder = showsBorder
         self.isInteractive = isInteractive
         self.castsShadow = castsShadow
+        self.groupedCell = groupedCell
         super.init(frame: .zero)
         wantsLayer = true
         configureLayer()
-        setupTopSpecularLayer()
-        if isInteractive {
+        if !groupedCell { setupTopSpecularLayer() }
+        if isInteractive && !groupedCell {
             setupInteractiveOpticalLayers()
         }
         updateColors()
@@ -194,7 +196,7 @@ final class SpaceRoundedCardView: NSView {
         root.cornerRadius = cornerRadius
         root.cornerCurve = .continuous
         root.masksToBounds = !castsShadow
-        root.borderWidth = showsBorder ? 1.0 : 0
+        root.borderWidth = showsBorder && !groupedCell ? 1.0 : 0
     }
 
     private func setupTopSpecularLayer() {
@@ -263,7 +265,7 @@ final class SpaceRoundedCardView: NSView {
     }
 
     private var canShowOpticalLens: Bool {
-        guard isInteractive else { return false }
+        guard isInteractive && !groupedCell else { return false }
         guard AppSettings.shared.backgroundMaterial != .solid else { return false }
         guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return false }
         guard !NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency else { return false }
@@ -287,6 +289,7 @@ final class SpaceRoundedCardView: NSView {
         super.mouseEntered(with: event)
         guard isInteractive else { return }
         isHovered = true
+        if groupedCell { updateColors(); return }
         updateBorderForState()
         FinderMotion.animateHoverLift(self, hovering: true, offsetY: 1.5, animated: true, animationKey: "fx.bentoHoverLift")
         if canShowOpticalLens, let spot = spotlightLayer {
@@ -323,6 +326,7 @@ final class SpaceRoundedCardView: NSView {
         super.mouseExited(with: event)
         guard isInteractive else { return }
         isHovered = false
+        if groupedCell { updateColors(); return }
         updateBorderForState()
         FinderMotion.animateHoverLift(self, hovering: false, offsetY: 1.5, animated: true, animationKey: "fx.bentoHoverLift")
         if let spot = spotlightLayer {
@@ -422,6 +426,14 @@ final class SpaceRoundedCardView: NSView {
 
     private func updateColors() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
+            if groupedCell {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                layer?.backgroundColor = isHovered ? NSColor.labelColor.withAlphaComponent(0.045).cgColor : NSColor.clear.cgColor
+                layer?.borderWidth = 0
+                CATransaction.commit()
+                return
+            }
             let isDark = isDarkAppearance
             layer?.backgroundColor = LiquidGlassTokens.cardFillColor(isDark: isDark).cgColor
             let solidOrReduced = AppSettings.shared.backgroundMaterial == .solid
@@ -1808,6 +1820,8 @@ final class RollingNumberLabel: NSView {
     }
 
     private var currentText: String = ""
+    private let compactTextLayer = CATextLayer()
+    private var isCompact = false
     private var slots: [Slot] = []
     private var lineHeight: CGFloat = 28
     private var uniformDigitWidth: CGFloat = 14
@@ -1823,6 +1837,13 @@ final class RollingNumberLabel: NSView {
         setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         recomputeMetrics()
         currentText = initialText
+        setAccessibilityElement(true)
+        setAccessibilityRole(.staticText)
+        updateFullValue()
+        compactTextLayer.isHidden = true
+        compactTextLayer.isWrapped = false
+        compactTextLayer.truncationMode = .middle
+        layer?.addSublayer(compactTextLayer)
         rebuildSlots(for: initialText, animated: false, oldText: "")
     }
 
@@ -1843,20 +1864,53 @@ final class RollingNumberLabel: NSView {
             ?? NSFont.monospacedDigitSystemFont(ofSize: size, weight: weight)
     }
 
-    func setText(_ newText: String, animated: Bool = true) {
+    enum RollDirection {
+        case auto
+        case up
+        case down
+    }
+
+    func setText(_ newText: String, animated: Bool = true, direction: RollDirection = .auto) {
         let oldText = currentText
         guard newText != oldText else { return }
         currentText = newText
+        updateFullValue()
 
         let shouldAnimate = animated
+            && !isCompact
             && !oldText.isEmpty
             && oldText != "—"
             && !FinderMotion.shouldReduceMotion
             && window != nil
             && !isHiddenOrHasHiddenAncestor
-        rebuildSlots(for: newText, animated: shouldAnimate, oldText: oldText)
+        rebuildSlots(for: newText, animated: shouldAnimate, oldText: oldText, direction: direction)
         invalidateIntrinsicContentSize()
     }
+
+    private func updateFullValue() {
+        setAccessibilityValue(currentText)
+        setAccessibilityLabel(currentText)
+        toolTip = currentText.isEmpty ? nil : currentText
+    }
+
+    private func updateCompactText() {
+        var resolved = textColor
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            resolved = textColor.usingColorSpace(.extendedSRGB) ?? textColor
+        }
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.alignment = alignment
+        paragraph.lineBreakMode = .byTruncatingMiddle
+        compactTextLayer.string = NSAttributedString(string: currentText, attributes: [
+            .font: font, .foregroundColor: resolved, .paragraphStyle: paragraph
+        ])
+        compactTextLayer.contentsScale = currentBackingScale
+        compactTextLayer.alignmentMode = alignment == .center ? .center : alignment == .right ? .right : .left
+    }
+
+    #if DEBUG
+    var usesCompactTextForFixture: Bool { isCompact }
+    #endif
 
     override var intrinsicContentSize: NSSize {
         NSSize(width: max(12, ceil(cachedTotalWidth)), height: lineHeight)
@@ -1970,7 +2024,20 @@ final class RollingNumberLabel: NSView {
         return Double(buf)
     }
 
-    private func rebuildSlots(for newText: String, animated: Bool, oldText: String) {
+    static func extractTimeSeconds(from text: String) -> Double? {
+        let parts = text.split { !$0.isNumber && $0 != ":" }
+        for token in parts where token.contains(":") {
+            let comps = token.split(separator: ":").compactMap { Double($0) }
+            if comps.count == 2 {
+                return comps[0] * 60 + comps[1]
+            } else if comps.count == 3 {
+                return comps[0] * 3600 + comps[1] * 60 + comps[2]
+            }
+        }
+        return nil
+    }
+
+    private func rebuildSlots(for newText: String, animated: Bool, oldText: String, direction: RollDirection = .auto) {
         wantsLayer = true
         guard let root = layer else { return }
         ensureRootLayerConfigured()
@@ -1978,12 +2045,22 @@ final class RollingNumberLabel: NSView {
         let newChars = Array(newText)
         let oldChars = Array(oldText)
         let rollUp: Bool = {
-            if let oldNum = extractFirstNumber(from: oldText),
-               let newNum = extractFirstNumber(from: newText),
-               oldNum != newNum {
-                return newNum > oldNum
+            switch direction {
+            case .up: return true
+            case .down: return false
+            case .auto:
+                if let oldSec = Self.extractTimeSeconds(from: oldText),
+                   let newSec = Self.extractTimeSeconds(from: newText),
+                   oldSec != newSec {
+                    return newSec > oldSec
+                }
+                if let oldNum = extractFirstNumber(from: oldText),
+                   let newNum = extractFirstNumber(from: newText),
+                   oldNum != newNum {
+                    return newNum > oldNum
+                }
+                return true
             }
-            return true
         }()
 
         // Fast path: identical length -> animate only the characters that actually changed
@@ -2153,8 +2230,15 @@ final class RollingNumberLabel: NSView {
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
+        isCompact = bounds.width > 0 && totalW > bounds.width + 0.5
+        compactTextLayer.isHidden = !isCompact
+        if isCompact {
+            updateCompactText()
+            compactTextLayer.frame = CGRect(x: 0, y: originY, width: bounds.width, height: lineHeight)
+        }
         var x = originX
         for slot in slots {
+            slot.container.isHidden = isCompact
             slot.container.frame = CGRect(x: x, y: originY, width: slot.width, height: lineHeight)
             slot.textLayer.frame = CGRect(x: 0, y: 0, width: slot.width, height: lineHeight)
             x += slot.width
@@ -2180,6 +2264,7 @@ final class RollingNumberLabel: NSView {
         for slot in slots {
             slot.textLayer.string = attributedCharacter(slot.character)
         }
+        if isCompact { updateCompactText() }
         CATransaction.commit()
     }
 }
@@ -2358,14 +2443,83 @@ enum ScrollEdgeFadeHelper {
 
 /// Shared compact Liquid Glass KPI stat card (replaces duplicated SpaceStatCardView / InputMetricCard).
 @MainActor
+/// A group owns one material; its children are information cells, not
+/// separate floating cards. Keep the original views and actions intact.
+final class GroupedMetricStrip: NSView {
+    private let surface: SpaceRoundedCardView?
+    private let stack = NSStackView()
+    private(set) var metricCells: [NSView] = []
+
+    init(ownSurface: Bool = true) {
+        surface = ownSurface ? SpaceRoundedCardView(showsBorder: true) : nil
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        let host: NSView = surface.map { $0 as NSView } ?? self
+        if let surface {
+            surface.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(surface)
+            NSLayoutConstraint.activate([
+                surface.leadingAnchor.constraint(equalTo: leadingAnchor),
+                surface.trailingAnchor.constraint(equalTo: trailingAnchor),
+                surface.topAnchor.constraint(equalTo: topAnchor),
+                surface.bottomAnchor.constraint(equalTo: bottomAnchor)
+            ])
+        }
+        stack.orientation = .horizontal
+        stack.alignment = .top
+        stack.distribution = .fill
+        stack.spacing = 0
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        host.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: host.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: host.trailingAnchor),
+            stack.topAnchor.constraint(equalTo: host.topAnchor),
+            stack.bottomAnchor.constraint(equalTo: host.bottomAnchor)
+        ])
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    func setMetrics(_ cells: [NSView], primaryWeight: CGFloat = 1.2) {
+        precondition(metricCells.isEmpty && !cells.isEmpty)
+        metricCells = cells
+        for (i, cell) in cells.enumerated() {
+            cell.translatesAutoresizingMaskIntoConstraints = false
+            cell.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            stack.addArrangedSubview(cell)
+            cell.heightAnchor.constraint(equalTo: stack.heightAnchor).isActive = true
+            if i > 0 {
+                cell.widthAnchor.constraint(equalTo: cells[0].widthAnchor,
+                                            multiplier: 1 / max(1, primaryWeight)).isActive = true
+                let separator = SoftSeparatorView(axis: .vertical)
+                separator.translatesAutoresizingMaskIntoConstraints = false
+                addSubview(separator)
+                NSLayoutConstraint.activate([
+                    separator.leadingAnchor.constraint(equalTo: cell.leadingAnchor),
+                    separator.widthAnchor.constraint(equalToConstant: 1),
+                    separator.topAnchor.constraint(equalTo: topAnchor, constant: 10),
+                    separator.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -10)
+                ])
+            }
+        }
+    }
+}
+
 final class SpaceMetricStatCardView: NSView {
     private let surface: SpaceRoundedCardView
     private let titleLabel = NSTextField(labelWithString: "")
-    private let valueLabel = NSTextField(labelWithString: "—")
+    private let valueLabel: RollingNumberLabel
     private let subtitleLabel = NSTextField(labelWithString: "")
 
-    init(title: String, initialValue: String = "—", valueWeight: NSFont.Weight = .bold, cornerRadius: CGFloat = LiquidGlassTokens.Radius.card) {
-        self.surface = SpaceRoundedCardView(cornerRadius: cornerRadius, showsBorder: true, isInteractive: true)
+    init(title: String, initialValue: String = "—", valueWeight: NSFont.Weight = .bold, cornerRadius: CGFloat = LiquidGlassTokens.Radius.card,
+         grouped: Bool = false, primary: Bool = false) {
+        self.surface = SpaceRoundedCardView(cornerRadius: cornerRadius, showsBorder: !grouped, isInteractive: !grouped, groupedCell: grouped)
+        self.valueLabel = RollingNumberLabel(
+            initialText: initialValue,
+            font: RollingNumberLabel.makeRoundedTabularFont(size: grouped ? (primary ? 26 : 18) : LiquidGlassTokens.FontSize.title, weight: valueWeight),
+            textColor: .labelColor
+        )
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
 
@@ -2374,16 +2528,16 @@ final class SpaceMetricStatCardView: NSView {
 
         titleLabel.stringValue = title
         titleLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .medium)
-        titleLabel.textColor = .secondaryLabelColor
+        titleLabel.textColor = LiquidGlassTokens.readableSecondaryText
+        titleLabel.toolTip = title
+        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         titleLabel.lineBreakMode = .byTruncatingTail
 
-        valueLabel.stringValue = initialValue
-        valueLabel.font = RollingNumberLabel.makeRoundedTabularFont(size: LiquidGlassTokens.FontSize.title, weight: valueWeight)
-        valueLabel.textColor = .labelColor
-        valueLabel.lineBreakMode = .byTruncatingTail
+        valueLabel.translatesAutoresizingMaskIntoConstraints = false
 
         subtitleLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
-        subtitleLabel.textColor = .secondaryLabelColor
+        subtitleLabel.textColor = LiquidGlassTokens.readableSecondaryText
+        subtitleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         subtitleLabel.lineBreakMode = .byTruncatingTail
 
         let stack = NSStackView(views: [titleLabel, valueLabel, subtitleLabel])
@@ -2398,8 +2552,8 @@ final class SpaceMetricStatCardView: NSView {
             surface.bottomAnchor.constraint(equalTo: bottomAnchor),
             surface.leadingAnchor.constraint(equalTo: leadingAnchor),
             surface.trailingAnchor.constraint(equalTo: trailingAnchor),
-            stack.topAnchor.constraint(equalTo: surface.topAnchor, constant: 10),
-            stack.bottomAnchor.constraint(equalTo: surface.bottomAnchor, constant: -10),
+            stack.topAnchor.constraint(equalTo: surface.topAnchor, constant: grouped ? 8 : 10),
+            stack.bottomAnchor.constraint(equalTo: surface.bottomAnchor, constant: grouped ? -8 : -10),
             stack.leadingAnchor.constraint(equalTo: surface.leadingAnchor, constant: 12),
             stack.trailingAnchor.constraint(equalTo: surface.trailingAnchor, constant: -12)
         ])
@@ -2408,9 +2562,9 @@ final class SpaceMetricStatCardView: NSView {
     required init?(coder: NSCoder) { nil }
 
     func update(title: String? = nil, value: String, subtitle: String, accentColor: NSColor? = nil) {
-        if let title { titleLabel.stringValue = title }
-        valueLabel.stringValue = value
+        if let title { titleLabel.stringValue = title; titleLabel.toolTip = title }
         valueLabel.textColor = accentColor ?? .labelColor
+        valueLabel.setText(value, animated: true)
         subtitleLabel.stringValue = subtitle
         subtitleLabel.toolTip = subtitle
     }
@@ -2426,27 +2580,35 @@ extension SpaceRoundedCardView {
         symbol: String,
         tint: NSColor? = nil,
         valueView: NSView,
-        footLabel: NSTextField? = nil
+        footLabel: NSTextField? = nil,
+        grouped: Bool = false
     ) -> SpaceRoundedCardView {
         let card = SpaceRoundedCardView(
             cornerRadius: LiquidGlassTokens.Radius.card,
-            showsBorder: true,
-            isInteractive: true
+            showsBorder: !grouped,
+            isInteractive: !grouped,
+            groupedCell: grouped
         )
 
         let hasFoot = (footLabel != nil)
-        let badge = TintedIconBadgeView(
-            symbol: symbol,
-            tint: tint,
-            size: hasFoot ? 22 : 20,
-            cornerRadius: LiquidGlassTokens.Radius.small,
-            symbolPointSize: LiquidGlassTokens.FontSize.secondary,
-            symbolWeight: .semibold
-        )
+        let badge: NSView
+        if grouped {
+            let config = NSImage.SymbolConfiguration(pointSize: 13, weight: .medium)
+            let icon = NSImageView(image: NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?.withSymbolConfiguration(config) ?? NSImage())
+            icon.contentTintColor = LiquidGlassTokens.readableSecondaryText
+            icon.translatesAutoresizingMaskIntoConstraints = false
+            NSLayoutConstraint.activate([icon.widthAnchor.constraint(equalToConstant: 16), icon.heightAnchor.constraint(equalToConstant: 16)])
+            badge = icon
+        } else {
+            badge = TintedIconBadgeView(symbol: symbol, tint: tint, size: hasFoot ? 22 : 20,
+                cornerRadius: LiquidGlassTokens.Radius.small, symbolPointSize: LiquidGlassTokens.FontSize.secondary, symbolWeight: .semibold)
+        }
 
         let titleLbl = NSTextField(labelWithString: title)
         titleLbl.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .semibold)
-        titleLbl.textColor = .secondaryLabelColor
+        titleLbl.textColor = LiquidGlassTokens.readableSecondaryText
+        titleLbl.toolTip = title
+        titleLbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         titleLbl.lineBreakMode = .byTruncatingTail
 
         let topRow = NSStackView(views: [badge, titleLbl])
@@ -2459,10 +2621,15 @@ extension SpaceRoundedCardView {
             valueView.translatesAutoresizingMaskIntoConstraints = false
 
             footLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
-            footLabel.textColor = .tertiaryLabelColor
+            footLabel.textColor = LiquidGlassTokens.readableSecondaryText
             footLabel.lineBreakMode = .byTruncatingTail
             footLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            footLabel.setContentCompressionResistancePriority(.required, for: .vertical)
+            footLabel.setContentHuggingPriority(.required, for: .vertical)
             footLabel.translatesAutoresizingMaskIntoConstraints = false
+
+            topRow.setContentHuggingPriority(.required, for: .vertical)
+            topRow.setContentCompressionResistancePriority(.required, for: .vertical)
 
             let upperSpacer = NSView()
             let lowerSpacer = NSView()
@@ -2474,12 +2641,12 @@ extension SpaceRoundedCardView {
             }
 
             NSLayoutConstraint.activate([
-                topRow.topAnchor.constraint(equalTo: card.topAnchor, constant: 12),
+                topRow.topAnchor.constraint(equalTo: card.topAnchor, constant: grouped ? 8 : 12),
                 topRow.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 14),
                 topRow.trailingAnchor.constraint(lessThanOrEqualTo: card.trailingAnchor, constant: -14),
 
                 upperSpacer.topAnchor.constraint(equalTo: topRow.bottomAnchor),
-                upperSpacer.heightAnchor.constraint(greaterThanOrEqualToConstant: 4),
+                upperSpacer.heightAnchor.constraint(greaterThanOrEqualToConstant: grouped ? 2 : 4),
 
                 valueView.topAnchor.constraint(equalTo: upperSpacer.bottomAnchor),
                 valueView.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 14),
@@ -2491,19 +2658,19 @@ extension SpaceRoundedCardView {
                 footLabel.topAnchor.constraint(equalTo: lowerSpacer.bottomAnchor),
                 footLabel.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 14),
                 footLabel.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -14),
-                footLabel.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -12)
+                footLabel.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: grouped ? -8 : -12)
             ])
         } else {
             let vStack = NSStackView(views: [topRow, valueView])
             vStack.orientation = .vertical
             vStack.alignment = .leading
-            vStack.spacing = 6
+            vStack.spacing = grouped ? 4 : 6
             vStack.translatesAutoresizingMaskIntoConstraints = false
             card.addSubview(vStack)
 
             NSLayoutConstraint.activate([
-                vStack.topAnchor.constraint(equalTo: card.topAnchor, constant: 10),
-                vStack.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -10),
+                vStack.topAnchor.constraint(equalTo: card.topAnchor, constant: grouped ? 6 : 10),
+                vStack.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: grouped ? -6 : -10),
                 vStack.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 12),
                 vStack.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -12)
             ])

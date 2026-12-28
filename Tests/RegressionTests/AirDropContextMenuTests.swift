@@ -92,7 +92,7 @@ final class AirDropContextMenuTests: XCTestCase {
             callback(.cancelled)
             XCTAssertEqual(feedback.last, .finished(.cancelled, detail: detail))
             let feedbackCount = feedback.count
-            callback(.sent)
+            callback(.completed)
             XCTAssertEqual(feedback.count, feedbackCount, "Ignore redundant callbacks after cancellation")
         }
         XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.file.url.path))
@@ -118,8 +118,8 @@ final class AirDropContextMenuTests: XCTestCase {
         try activate(try XCTUnwrap(item(in: menu)), until: { !session.shared.isEmpty })
         XCTAssertTrue(session.sourceWindow === window)
         XCTAssertEqual(session.shared, [[fixture.file.url]])
-        session.completion?(.sent)
-        XCTAssertEqual(feedback.last, .finished(.sent, detail: fixture.file.name))
+        session.completion?(.completed)
+        XCTAssertEqual(feedback.last, .finished(.completed, detail: fixture.file.name))
     }
 
     @MainActor
@@ -213,9 +213,34 @@ final class AirDropContextMenuTests: XCTestCase {
         XCTAssertTrue(session.shared.isEmpty)
     }
 
-    func testSystemCancellationIsDistinguishedFromFailure() {
+    @MainActor
+    func testSystemCancellationAndSheetDismissalFeedback() {
         XCTAssertEqual(AirDropShareResult(error: NSError(domain: NSCocoaErrorDomain, code: NSUserCancelledError)), .cancelled)
+        XCTAssertEqual(AirDropShareResult(error: CancellationError()), .cancelled)
+        XCTAssertEqual(AirDropShareResult(error: NSError(domain: NSURLErrorDomain, code: NSURLErrorCancelled)), .cancelled)
+        let wrappedCancel = NSError(
+            domain: "com.apple.sharing",
+            code: 1,
+            userInfo: [NSUnderlyingErrorKey: NSError(domain: NSCocoaErrorDomain, code: NSUserCancelledError)]
+        )
+        XCTAssertEqual(AirDropShareResult(error: wrappedCancel), .cancelled)
         let error = NSError(domain: NSCocoaErrorDomain, code: NSFileReadNoSuchFileError)
         XCTAssertEqual(AirDropShareResult(error: error), .failed(error.localizedDescription))
+
+        // AppKit invokes `didShareItems` even when the user cancels/closes the
+        // AirDrop sheet without sending. Never show a misleading "Sent" banner.
+        XCTAssertNil(AirDropCoordinator.hudNotification(for: .finished(.completed, detail: "demo.txt")))
+        XCTAssertEqual(
+            AirDropCoordinator.hudNotification(for: .started("demo.txt"))?.title,
+            L("已打开隔空投送", "AirDrop Opened")
+        )
+        XCTAssertEqual(
+            AirDropCoordinator.hudNotification(for: .finished(.cancelled, detail: "demo.txt"))?.title,
+            L("已取消隔空投送", "AirDrop Cancelled")
+        )
+        XCTAssertEqual(
+            AirDropCoordinator.hudNotification(for: .finished(.failed("Offline"), detail: "demo.txt"))?.title,
+            L("隔空投送失败", "AirDrop Failed")
+        )
     }
 }

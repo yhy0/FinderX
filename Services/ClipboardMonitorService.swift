@@ -376,9 +376,9 @@ final class ClipboardMonitorService {
             let preview = String(rawString.prefix(1200))
 
             if kind == .richText, let rtfData = snapshot.rtfData, rtfData.count <= 2 * 1024 * 1024 {
-                let base64 = rtfData.count <= 48 * 1024 ? rtfData.base64EncodedString() : nil
+                let base64 = rtfData.count <= ClipboardDatabase.inlineRichTextMaxBytes ? rtfData.base64EncodedString() : nil
                 let payload = ClipboardDatabase.CapturePayload(
-                    uniqueHash: ClipboardDatabase.sha256Hex(Data("rtf:".utf8) + Data(rawString.utf8)),
+                    uniqueHash: ClipboardDatabase.sha256Hex(Data("rtf:".utf8) + rtfData),
                     kind: .richText,
                     pasteboardTypeRaw: NSPasteboard.PasteboardType.rtf.rawValue,
                     rawData: rtfData,

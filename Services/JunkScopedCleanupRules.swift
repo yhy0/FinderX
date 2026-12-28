@@ -4,7 +4,7 @@ import Foundation
 
 /// Narrow, independently auditable rules for non-standard cache leaves.
 /// Never treat the containing messaging profile, installed runtime, or shared
-/// group container as disposable. Review-only rows cannot be cleanup targets.
+/// group container as disposable. Allocation-only rows cannot be cleanup targets.
 enum JunkScopedCleanupRules {
     struct Candidate {
         let path: String
@@ -86,7 +86,11 @@ enum JunkScopedCleanupRules {
         }
         let wechat = home + "/Library/Containers/com.tencent.xinWeChat/Data"
         let wecom = home + "/Library/Containers/com.tencent.WeWorkMac/Data"
-        add(wechat + "/.wxapplet/WMPF", L("微信小程序缓存", "WeChat mini-program cache"), wechatOwners)
+        let miniProgram = wechat + "/.wxapplet/WMPF"
+        // Never trash the whole runtime: only preloads and public libraries
+        // are rebuildable. Other mini-program state (including music) stays.
+        add(miniProgram + "/mpfastload", L("微信小程序预加载缓存", "WeChat mini-program preload cache"), wechatOwners)
+        add(miniProgram + "/applet/publicLib", L("微信小程序公共资源缓存", "WeChat mini-program public resource cache"), wechatOwners)
         // Ordinals are stable within the sorted inventory. Show distinct
         // labels without exposing opaque account/profile identifiers; the
         // original path remains available to the user via Reveal/tooltip.
@@ -127,8 +131,8 @@ enum JunkScopedCleanupRules {
     static func cleanableCacheLeaf(_ path: String, home: String) -> Bool {
         guard physical(path, inside: home) else { return false }
         let rel = String(path.dropFirst(home.count + 1))
-        let staticLeaf = "Library/Containers/com.tencent.xinWeChat/Data/.wxapplet/WMPF"
-        if rel == staticLeaf { return true }
+        let miniProgram = "Library/Containers/com.tencent.xinWeChat/Data/.wxapplet/WMPF"
+        if [miniProgram + "/mpfastload", miniProgram + "/applet/publicLib"].contains(rel) { return true }
         let prefixes = [
             "Library/Containers/com.tencent.xinWeChat/Data/Documents/app_data/radium/web/profiles/",
             "Library/Containers/com.tencent.WeWorkMac/Data/Documents/cefcache/"
@@ -157,12 +161,31 @@ enum JunkScopedCleanupRules {
         return false
     }
 
+    /// Allows cleaning either an exact cleanable cache leaf directory or a
+    /// physical file/subdirectory strictly inside one (for selective drill-down).
+    static func cleanableScopedCacheTarget(_ path: String, home: String) -> Bool {
+        guard physical(path, inside: home, directory: false) else { return false }
+        if cleanableCacheLeaf(path, home: home) { return true }
+        let homePrefix = URL(fileURLWithPath: home).standardizedFileURL.path + "/"
+        var current = URL(fileURLWithPath: path).standardizedFileURL.deletingLastPathComponent().path
+        while current.hasPrefix(homePrefix) {
+            if cleanableCacheLeaf(current, home: home) { return true }
+            let parent = URL(fileURLWithPath: current).deletingLastPathComponent().path
+            if parent == current { break }
+            current = parent
+        }
+        return false
+    }
+
     static func ownerIsIdle(_ path: String, control: FileOperationCancellation = FileOperationCancellation(),
                             run: JunkCLICommandRunner.Run = JunkCLICommandRunner.run) -> Bool {
         // A warning, timeout, permission denial or interrupted enumeration is
         // not proof of an idle directory. Never kill another application's
         // processes. lsof only reads descriptor metadata.
-        let result = run("/usr/sbin/lsof", ["-t", "+D", path], [:], 5, control)
+        var st = stat()
+        let isRegularFile = lstat(path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG
+        let args = isRegularFile ? ["-t", "--", path] : ["-t", "+D", path]
+        let result = run("/usr/sbin/lsof", args, [:], 5, control)
         return !control.isCancelled && result.exitCode == 1 && result.output.isEmpty
     }
 
@@ -265,7 +288,6 @@ enum JunkScopedCleanupRules {
             ("Library/Application Support/MobileSync/Backup", L("iOS/iPadOS 设备备份", "iOS/iPadOS device backups")),
             ("Library/Application Support/Codex/staging", "Codex · " + L("更新暂存", "Update staging")),
             ("Library/Application Support/Codex/marketplace-staging", "Codex · " + L("市场暂存", "Marketplace staging")),
-            ("Library/Application Support/Codex/Crashpad/pending", "Codex · " + L("待处理崩溃转储", "Pending crash reports")),
             ("Library/Application Support/Codex/daemon-releases", "Codex · " + L("服务版本（保留活动版本）", "Daemon releases (active versions retained)")),
             (".lima", "Lima VM"), (".colima/_lima", "Colima VM"), ("OrbStack", "OrbStack"),
             ("Library/Containers/com.docker.docker/Data", "Docker Desktop VM"),
@@ -276,7 +298,34 @@ enum JunkScopedCleanupRules {
         ]
         for (path, name) in review {
             let category: JunkCategory = (path.contains("/Codex/") || path.contains("chrome-devtools-mcp") || path.contains("ms-playwright-mcp")) ? .aiToolCaches : .largeCaches
-            add(home + "/" + path, name, payload, category)
+            let reason: String
+            switch path {
+            case "Library/Mail":
+                reason = L("包含邮件、附件和账户索引；属于用户数据，不能作为垃圾清理",
+                           "Contains mail, attachments and account indexes; user data, not junk")
+            case "Library/Developer/CoreSimulator/Devices":
+                reason = L("模拟器可能包含开发中的应用和数据；仅通过 Xcode 清理明确不可用的设备",
+                           "Simulators can contain working apps and data; remove only explicitly unavailable devices through Xcode")
+            case "Library/Application Support/MobileSync/Backup":
+                reason = L("设备备份可能是唯一副本；请通过 Finder 管理备份",
+                           "Device backups may be the only copy; manage backups in Finder")
+            case "Library/Caches/chrome-devtools-mcp", "Library/Caches/ms-playwright-mcp":
+                reason = L("工具缓存可能包含浏览器配置、会话与登录信息；不能批量删除",
+                           "Tool cache may contain browser profiles, sessions and sign-in state; no bulk deletion")
+            case let value where value.hasPrefix("Library/Application Support/Codex/"):
+                reason = L("安装器更新暂存或服务版本；保留安装器管理状态，不能直接删除",
+                           "Installer staging or runtime versions; retain installer-managed state, no direct deletion")
+            case ".ivy2/cache", ".nuget/packages":
+                reason = L("开发依赖仓库可能被现有项目或离线构建使用；由包管理器清理",
+                           "Dependency store may be in use by projects or offline builds; use the package manager")
+            case "Conductor/workspaces", "Conductor/archived-contexts":
+                reason = L("包含工作区或历史上下文；可能是用户成果，不作为垃圾删除",
+                           "Workspaces or archived context may contain user work; not junk")
+            default:
+                reason = L("有效虚拟机、模拟器或已安装开发环境可能仍被引用；由所属工具管理",
+                           "VMs, simulators or installed development environments may still be referenced; owner-managed")
+            }
+            add(home + "/" + path, name, reason, category)
         }
         for (path, name) in [
             (".cache/opencode", "OpenCode"), (".cache/prisma", "Prisma"),
@@ -287,6 +336,13 @@ enum JunkScopedCleanupRules {
             add(home + "/" + path, name + " · " + L("缓存占用", "Cache allocation"), payload,
                 name == "OpenCode" ? .aiToolCaches : .developerCaches, threshold: 128 * 1024)
         }
+        // Pending uploads belong to the crash reporter's queue, not old logs.
+        // Never remove the queue or its payloads as ordinary cache garbage.
+        add(home + "/Library/Application Support/Codex/Crashpad/pending",
+            "Codex · " + L("待处理崩溃转储", "Pending crash reports"),
+            L("崩溃报告仍在待处理队列；不是已归档日志，保留等待应用处理",
+              "Crash reports are still in the pending queue, not archived logs; retained for the app to process"), .aiToolCaches)
+
         // Real Codex daemon installer root. The active symlink and
         // auto-update marker must agree on known physical release names.
         // Only genuinely unreferenced version rows are shown; never delete
@@ -411,6 +467,64 @@ enum JunkScopedCleanupRules {
         guard versions.contains(activeName), versions.count >= 2,
               let newest = versions.max(by: { $0.compare($1, options: .numeric) == .orderedAscending }) else { return [] }
         return versions.filter { $0 != activeName && $0 != newest }.map { root + "/" + $0 }.sorted()
+    }
+
+    static func claudeVersionsRoot(home: String) -> String { home + "/.local/share/claude/versions" }
+
+    /// Only native Claude's flat, user-owned executable layout is supported.
+    /// Unknown or bundled installers remain allocation-only; no directory tree,
+    /// symlink, shared inode, active version or newest version is removable.
+    static func retiredClaudeBinaryCanTrash(_ path: String, home: String, control: FileOperationCancellation,
+                                            run: JunkCLICommandRunner.Run = JunkCLICommandRunner.run) -> Bool {
+        let root = claudeVersionsRoot(home: home)
+        let bin = home + "/.local/bin"
+        let link = bin + "/claude"
+        func identity(_ path: String) -> JunkFileIdentity? {
+            guard physical(path, inside: home, directory: false) else { return nil }
+            var st = stat()
+            guard lstat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG,
+                  st.st_uid == getuid(), st.st_nlink == 1, (st.st_mode & S_IXUSR) != 0 else { return nil }
+            return .init(dev: Int64(st.st_dev), ino: UInt64(st.st_ino), isDirectory: false)
+        }
+        func activeTarget() -> String? {
+            guard physical(bin, inside: home) else { return nil }
+            let target = URL(fileURLWithPath: link).resolvingSymlinksInPath().path
+            guard URL(fileURLWithPath: target).deletingLastPathComponent().path == root,
+                  identity(target) != nil else { return nil }
+            return target
+        }
+        guard !control.isCancelled,
+              URL(fileURLWithPath: path).deletingLastPathComponent().path == root,
+              let before = identity(path), let active = activeTarget(),
+              verifiedRetiredVersions(root: root, activeLink: link, home: home).contains(path) else { return false }
+
+        // Inspect the exact executable, rather than blocking every old release
+        // simply because another Claude version is running. Warnings, denied
+        // access, timeout and cancellation all fail closed.
+        let result = run("/usr/sbin/lsof", ["-t", "--", path], [:], 5, control)
+        guard result.exitCode == 1, result.output.isEmpty, !control.isCancelled,
+              identity(path) == before, activeTarget() == active,
+              verifiedRetiredVersions(root: root, activeLink: link, home: home).contains(path) else { return false }
+        return true
+    }
+
+    static func retiredClaudeBinaries(home: String, control: FileOperationCancellation,
+                                      run: JunkCLICommandRunner.Run = JunkCLICommandRunner.run) -> [Candidate] {
+        let root = claudeVersionsRoot(home: home)
+        let link = home + "/.local/bin/claude"
+        return verifiedRetiredVersions(root: root, activeLink: link, home: home).compactMap { path in
+            guard !control.isCancelled else { return nil }
+            let canTrash = retiredClaudeBinaryCanTrash(path, home: home, control: control, run: run)
+            guard !control.isCancelled else { return nil }
+            return Candidate(path: path,
+                name: "Claude CLI " + L("旧版本", "Old Version") + " " + URL(fileURLWithPath: path).lastPathComponent,
+                detail: canTrash
+                    ? L("已核验闲置的旧版可执行文件，保留当前及最新版本；手动勾选后移入废纸篓",
+                        "Verified idle retired executable; current and newest versions retained. Manually select to move to Trash")
+                    : L("旧版本仍被占用或无法确认安全状态；只显示占用，退出相关进程后重新扫描",
+                        "Retired release is in use or cannot be verified; allocation only. Quit related processes and rescan"),
+                category: .aiToolCaches, owners: [], occupancyOnly: !canTrash, minimumBytes: 1024 * 1024)
+        }
     }
 
     /// Parse simctl's authoritative availability rather than inferring it

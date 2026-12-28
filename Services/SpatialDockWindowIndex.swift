@@ -22,6 +22,26 @@ enum SpatialDockProcessIdentity: Equatable, Sendable {
     }
 }
 
+/// A single fresh enumeration feeds both unified visible-window filtering
+/// and the rail model. AppKit documents runningApplications and
+/// NSRunningApplication's properties as thread-safe; no AppKit view or image
+/// is constructed here. Never cache process membership across probes.
+struct SpatialDockApplicationInventory: Sendable {
+    let applications: [SpatialDockAppDescriptor]
+    let identities: [pid_t: SpatialDockProcessIdentity]
+    var pids: Set<pid_t> { Set(applications.map(\.pid)) }
+
+    static func read(fallbackTitle: String) -> Self {
+        let active = NSWorkspace.shared.runningApplications.filter { !$0.isTerminated && $0.activationPolicy == .regular }
+        let descriptors = active.map {
+            SpatialDockAppDescriptor(pid:$0.processIdentifier,path:$0.bundleURL?.standardizedFileURL.path,title:$0.localizedName ?? fallbackTitle,bundleID:$0.bundleIdentifier)
+        }
+        var identities: [pid_t: SpatialDockProcessIdentity] = [:]
+        for app in active { identities[app.processIdentifier] = SpatialDockProcessIdentity.read(app) }
+        return Self(applications:descriptors,identities:identities)
+    }
+}
+
 /// Optional system compatibility bridge. Stage Manager changes the CG frame
 /// of a window into its thumbnail frame but preserves its ID. Lookup only on
 /// explicit interaction, never poll this private symbol. If absent, the public
@@ -78,6 +98,10 @@ struct SpatialDockWindowChoice: Sendable {
         self.window = window
         self.title = title
         self.isFocused = isFocused
+    }
+
+    var menuDisplayTitle: String {
+        window.minimized ? "◆ " + title : title
     }
 }
 
@@ -473,17 +497,78 @@ final class SpatialDockWindowIndex: @unchecked Sendable {
     }
 
     func unifiedSnapshot(regularPIDs:Set<pid_t>,displays:[SpatialDockDisplay],
+                         diagnostic: (@MainActor @Sendable (SpatialDockUnifiedProbeTiming) -> Void)? = nil,
                          completion:@escaping @MainActor @Sendable (SpatialDockSnapshot?)->Void) {
+        unifiedSnapshot(regularPIDs:regularPIDs, fallbackTitle:nil, displays:displays, diagnostic:diagnostic) { sample,_ in
+            completion(sample)
+        }
+    }
+
+    /// Production unified refresh takes a fresh inventory off-main rather
+    /// than repeatedly querying LaunchServices on the render thread.
+    func unifiedSnapshot(displays:[SpatialDockDisplay], fallbackTitle:String,
+                         diagnostic: (@MainActor @Sendable (SpatialDockUnifiedProbeTiming) -> Void)? = nil,
+                         completion:@escaping @MainActor @Sendable (SpatialDockSnapshot?, SpatialDockApplicationInventory?)->Void) {
+        unifiedSnapshot(regularPIDs:nil, fallbackTitle:fallbackTitle, displays:displays, diagnostic:diagnostic, completion:completion)
+    }
+
+    private func unifiedSnapshot(regularPIDs:Set<pid_t>?, fallbackTitle:String?, displays:[SpatialDockDisplay],
+                         diagnostic: (@MainActor @Sendable (SpatialDockUnifiedProbeTiming) -> Void)?,
+                         completion:@escaping @MainActor @Sendable (SpatialDockSnapshot?, SpatialDockApplicationInventory?)->Void) {
         let token=epoch()
+        let tracing = diagnostic != nil
+        let submitted = tracing ? ProcessInfo.processInfo.systemUptime : 0
         // Independent from AX actions, the exact scoped inventory and preview.
         unifiedQueue.async { [self] in
+            let started = tracing ? ProcessInfo.processInfo.systemUptime : 0
+            var timing = SpatialDockUnifiedProbeTiming(epoch: token, submitted: submitted, workerStarted: started)
+            // Both debug and normal modes use precisely the same native
+            // queries, ordering and stale-epoch guards. No clocks when off.
+            var inventory: SpatialDockApplicationInventory?
             let sample:SpatialDockSnapshot?=autoreleasepool {
-                guard isCurrent(token),let topology=SpatialDockSpaceScope.topology(displays:displays),
-                      let visible=Self.currentWindows(regularPIDs:regularPIDs),
-                      isCurrent(token),SpatialDockSpaceScope.topology(displays:displays)==topology else{return nil}
-                return Self.unifiedTopologyProjection(topology,displays:displays,visibleWindows:visible)
+                guard isCurrent(token) else { timing.result = "staleBeforeTopology"; return nil }
+                if let fallbackTitle {
+                    inventory = SpatialDockApplicationInventory.read(fallbackTitle:fallbackTitle)
+                    if tracing { timing.applicationInventory = ProcessInfo.processInfo.systemUptime - started }
+                }
+                guard let regularPIDs = inventory?.pids ?? regularPIDs,
+                      isCurrent(token) else { timing.result = "staleBeforeTopology"; return nil }
+                let t0 = tracing ? ProcessInfo.processInfo.systemUptime : 0
+                let topology = SpatialDockSpaceScope.topology(displays: displays)
+                let t1 = tracing ? ProcessInfo.processInfo.systemUptime : 0
+                if tracing { timing.topology = t1 - t0 }
+                guard let topology else { timing.result = "topologyUnavailable"; return nil }
+                let visible = Self.currentWindows(regularPIDs: regularPIDs)
+                let t2 = tracing ? ProcessInfo.processInfo.systemUptime : 0
+                if tracing { timing.visibleWindows = t2 - t1 }
+                guard let visible else { timing.result = "windowsUnavailable"; return nil }
+                guard isCurrent(token) else { timing.result = "staleBeforeVerify"; return nil }
+                let verified = SpatialDockSpaceScope.topology(displays: displays)
+                let t3 = tracing ? ProcessInfo.processInfo.systemUptime : 0
+                if tracing { timing.verifyTopology = t3 - t2 }
+                guard verified == topology else { timing.result = "topologyChanged"; return nil }
+                let result = Self.unifiedTopologyProjection(topology, displays: displays, visibleWindows: visible)
+                if tracing { timing.projection = ProcessInfo.processInfo.systemUptime - t3 }
+                timing.result = result == nil ? "projectionUnavailable" : "ready"
+                return result
             }
-            DispatchQueue.main.async {[self] in completion(isCurrent(token) ? sample:nil)}
+            let workerInventory = inventory
+            if let diagnostic {
+                timing.workerFinished = ProcessInfo.processInfo.systemUptime
+                let workerTiming = timing
+                DispatchQueue.main.async { [self] in
+                    var delivered = workerTiming
+                    delivered.delivered = ProcessInfo.processInfo.systemUptime
+                    delivered.stale = !isCurrent(token)
+                    diagnostic(delivered)
+                    completion(delivered.stale ? nil : sample, delivered.stale ? nil : workerInventory)
+                }
+            } else {
+                DispatchQueue.main.async {[self] in
+                    let current = isCurrent(token)
+                    completion(current ? sample:nil, current ? workerInventory:nil)
+                }
+            }
         }
     }
 
@@ -501,6 +586,9 @@ final class SpatialDockWindowIndex: @unchecked Sendable {
     #if DEBUG
     /// A deterministic occupied AX queue for transition latency regression.
     /// This never runs during normal application execution.
+    func holdUnifiedQueueForTesting(_ release: DispatchSemaphore, started: DispatchSemaphore) {
+        unifiedQueue.async { started.signal(); _ = release.wait(timeout: .now() + 3) }
+    }
     func holdInteractionQueueForTesting(_ release: DispatchSemaphore, started: DispatchSemaphore) {
         queue.async { started.signal(); _ = release.wait(timeout: .now() + 3) }
     }
@@ -916,6 +1004,140 @@ final class SpatialDockWindowIndex: @unchecked Sendable {
                 DebugLog.info("SpatialDock","menuWindowChoices pid=\(group.pid) queueMs=\(Int((started-submitted)*1000)) resolveMs=\(Int((resolvedAt-started)*1000)) titlesMs=\(Int((finished-resolvedAt)*1000)) deliveryMs=\(Int((delivered-finished)*1000)) rows=\(rows.count)")
                 completion(rows)
             }
+        }
+    }
+
+    /// Enumerates all currently open standard windows of a running app (across Spaces/displays)
+    /// for the Dock right-click menu, matching native macOS Dock behavior.
+    func allWindowChoices(pid: pid_t, displays: [SpatialDockDisplay],
+                          expectedLaunch: SpatialDockProcessIdentity, token: UInt64,
+                          completion: @escaping @MainActor @Sendable ([SpatialDockWindowChoice]) -> Void) {
+        if pid == getpid() {
+            DispatchQueue.main.async {
+                guard self.isInteractionCurrent(token) else { completion([]); return }
+                let rows: [SpatialDockWindowChoice] = NSApp.windows.compactMap { window in
+                    guard !(window is NSPanel), window.styleMask.contains(.titled),
+                          window.isVisible || window.isMiniaturized || window.styleMask.contains(.fullScreen) else { return nil }
+                    let wid = SpatialDockPolicy.windowID(for: window.windowNumber) ?? 0
+                    var item = SpatialDockWindow(id: wid, pid: pid, bounds: window.frame)
+                    item.minimized = window.isMiniaturized
+                    return SpatialDockWindowChoice(
+                        window: item,
+                        title: window.title.isEmpty ? "Finder X" : window.title,
+                        isFocused: !window.isMiniaturized && (window.isKeyWindow || window.isMainWindow)
+                    )
+                }
+                completion(rows)
+            }
+            return
+        }
+        let submitted = ProcessInfo.processInfo.systemUptime
+        queue.async { [self] in
+            let started = ProcessInfo.processInfo.systemUptime
+            guard isInteractionCurrent(token),
+                  let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated,
+                  SpatialDockProcessIdentity.read(app) == expectedLaunch else {
+                DispatchQueue.main.async { completion([]) }
+                return
+            }
+            let deadline = ProcessInfo.processInfo.systemUptime + 0.45
+            var rows: [SpatialDockWindowChoice] = []
+            var seenIDs: Set<CGWindowID> = []
+            if AXIsProcessTrusted() {
+                let axApp = DockWindowActionExecutor.makeAXApp(pid)
+                AXUIElementSetMessagingTimeout(axApp, 0.08)
+                var focusedRef: CFTypeRef?
+                _ = AXUIElementCopyAttributeValue(axApp, kAXFocusedWindowAttribute as CFString, &focusedRef)
+                if let handles = DockWindowActionExecutor.windows(of: axApp) {
+                    for handle in handles.prefix(64) {
+                        guard isInteractionCurrent(token), ProcessInfo.processInfo.systemUptime < deadline else { break }
+                        AXUIElementSetMessagingTimeout(handle, 0.09)
+                        var ownerPID: pid_t = 0
+                        guard AXUIElementGetPid(handle, &ownerPID) == .success, ownerPID == pid,
+                              DockWindowActionExecutor.isStandard(handle) else { continue }
+                        let state = DockWindowActionExecutor.minimizedState(handle)
+                        guard state != .gone else { continue }
+                        let wid = SpatialDockAXWindowID.read(handle) ?? 0
+                        if wid != 0 && !seenIDs.insert(wid).inserted { continue }
+                        let raw = DockWindowActionExecutor.copyString(kAXTitleAttribute, from: handle)?
+                            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                        let title = raw.isEmpty ? L("窗口", "Window") + " \(rows.count + 1)" : String(raw.prefix(160))
+                        let frame = DockWindowActionExecutor.frame(of: handle) ?? .zero
+                        var item = SpatialDockWindow(id: wid, pid: pid, bounds: frame)
+                        item.minimized = (state == .minimized)
+                        let isFocused = !item.minimized && focusedRef.map { CFEqual($0, handle) } == true
+                        rows.append(SpatialDockWindowChoice(window: item, title: title, isFocused: isFocused))
+                    }
+                }
+            }
+            if rows.isEmpty && isInteractionCurrent(token),
+               let visible = SpatialDockSpaceScope.windowMetadata(regularPIDs: [pid])?.visible.values {
+                let sorted = visible.sorted { $0.id < $1.id }
+                rows = sorted.enumerated().map { index, item in
+                    SpatialDockWindowChoice(window: item, title: L("窗口", "Window") + " \(index + 1)", isFocused: false)
+                }
+            }
+            let finished = ProcessInfo.processInfo.systemUptime
+            DispatchQueue.main.async {
+                DebugLog.info("SpatialDock", "allWindowChoices pid=\(pid) queueMs=\(Int((started - submitted) * 1000)) workMs=\(Int((finished - started) * 1000)) rows=\(rows.count)")
+                completion(self.isInteractionCurrent(token) ? rows : [])
+            }
+        }
+    }
+
+    /// Activates, deminiaturizes, and raises a specific open window selected from the Dock context menu,
+    /// regardless of which Space or display it resides on.
+    func activateAnyWindow(_ window: SpatialDockWindow, expectedTitle: String,
+                           expectedLaunch: SpatialDockProcessIdentity, token: UInt64,
+                           completion: @escaping @MainActor @Sendable (Bool) -> Void) {
+        if window.pid == getpid() {
+            DispatchQueue.main.async {
+                guard self.isInteractionCurrent(token) else { completion(false); return }
+                let target = NSApp.windows.first(where: { SpatialDockPolicy.windowID(for: $0.windowNumber) == window.id && window.id != 0 })
+                    ?? NSApp.windows.first(where: { !($0 is NSPanel) && $0.styleMask.contains(.titled) && $0.title == expectedTitle })
+                guard let native = target else { completion(false); return }
+                if native.isMiniaturized { native.deminiaturize(nil) }
+                NSApp.activate(ignoringOtherApps: true)
+                native.makeKeyAndOrderFront(nil)
+                completion(true)
+            }
+            return
+        }
+        queue.async { [self] in
+            guard isInteractionCurrent(token), AXIsProcessTrusted(),
+                  let app = NSRunningApplication(processIdentifier: window.pid), !app.isTerminated,
+                  SpatialDockProcessIdentity.read(app) == expectedLaunch,
+                  let handles = DockWindowActionExecutor.windows(of: DockWindowActionExecutor.makeAXApp(window.pid)) else {
+                DispatchQueue.main.async { completion(false) }
+                return
+            }
+            let deadline = ProcessInfo.processInfo.systemUptime + 0.65
+            var matched: AXUIElement?
+            for handle in handles.prefix(64) {
+                guard isInteractionCurrent(token), ProcessInfo.processInfo.systemUptime < deadline else { break }
+                AXUIElementSetMessagingTimeout(handle, 0.10)
+                var ownerPID: pid_t = 0
+                guard AXUIElementGetPid(handle, &ownerPID) == .success, ownerPID == window.pid,
+                      DockWindowActionExecutor.isStandard(handle) else { continue }
+                if window.id != 0 {
+                    if SpatialDockAXWindowID.read(handle) == window.id { matched = handle; break }
+                } else {
+                    let title = DockWindowActionExecutor.copyString(kAXTitleAttribute, from: handle)?
+                        .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    if !expectedTitle.isEmpty && title == expectedTitle { matched = handle; break }
+                }
+            }
+            guard let handle = matched, isInteractionCurrent(token) else {
+                DispatchQueue.main.async { completion(false) }
+                return
+            }
+            if app.isHidden { _ = app.unhide() }
+            if DockWindowActionExecutor.minimizedState(handle) == .minimized {
+                _ = AXUIElementSetAttributeValue(handle, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+                if window.id != 0 { parked.removeValue(forKey: window.id) }
+            }
+            let ok = focusWindow(handle, app: app, token: token)
+            DispatchQueue.main.async { completion(ok) }
         }
     }
 

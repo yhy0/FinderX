@@ -106,6 +106,7 @@ final class SinglePaneWindowController: NSWindowController, NSWindowDelegate, NS
         window.backgroundColor = .clear
         window.minSize = NSSize(width: 640, height: 420)
         window.toolbarStyle = .unified
+        WindowChromeHelper.configureFullSizeGlassTitlebar(window)
         window.keepActiveGlassAppearance()
 
         super.init(window: window)

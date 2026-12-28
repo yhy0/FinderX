@@ -3,17 +3,35 @@ import Darwin
 import Foundation
 
 enum AirDropShareResult: Equatable {
-    case sent
+    /// The system AirDrop sheet dismissed without reporting an error.
+    /// AppKit invokes `didShareItems` even when the user closes/cancels the
+    /// AirDrop sheet without selecting a recipient, so this does NOT guarantee
+    /// that a transfer was initiated or accepted.
+    case completed
     case cancelled
     case failed(String)
 
     init(error: Error) {
-        let nsError = error as NSError
-        if nsError.domain == NSCocoaErrorDomain && nsError.code == NSUserCancelledError {
+        if Self.isCancellation(error) {
             self = .cancelled
         } else {
-            self = .failed(nsError.localizedDescription)
+            self = .failed((error as NSError).localizedDescription)
         }
+    }
+
+    private static func isCancellation(_ error: Error) -> Bool {
+        if error is CancellationError { return true }
+        let nsError = error as NSError
+        if nsError.domain == NSCocoaErrorDomain && nsError.code == NSUserCancelledError {
+            return true
+        }
+        if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled {
+            return true
+        }
+        if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? Error {
+            return isCancellation(underlying)
+        }
+        return false
     }
 }
 
@@ -99,7 +117,7 @@ private final class NativeAirDropSharingSession: NSObject, AirDropSharingSession
     }
 
     func sharingService(_ sharingService: NSSharingService, didShareItems items: [Any]) {
-        finish(.sent)
+        finish(items.isEmpty ? .cancelled : .completed)
     }
 
     func sharingService(_ sharingService: NSSharingService, didFailToShareItems items: [Any], error: Error) {
@@ -122,6 +140,14 @@ final class AirDropCoordinator {
         case missingItems
         case started(String)
         case finished(AirDropShareResult, detail: String)
+    }
+
+    struct HUDNotification: Equatable {
+        let symbol: String
+        let title: String
+        let detail: String?
+        let accentColor: NSColor
+        let duration: TimeInterval?
     }
 
     static let shared = AirDropCoordinator(
@@ -181,6 +207,66 @@ final class AirDropCoordinator {
         }
     }
 
+    /// Maps coordinator feedback to an optional Dynamic Island HUD banner.
+    /// Returns `nil` for `.finished(.completed, _)` because macOS's
+    /// `NSSharingService(.sendViaAirDrop)` fires `didShareItems` even when the
+    /// user dismisses or cancels the AirDrop sheet without sending, and the
+    /// system AirDrop UI already presents actual delivery status.
+    static func hudNotification(for event: Feedback) -> HUDNotification? {
+        switch event {
+        case .noSelection:
+            return HUDNotification(
+                symbol: "paperplane",
+                title: L("请先选择文件", "Select Files First"),
+                detail: nil,
+                accentColor: .secondaryLabelColor,
+                duration: nil
+            )
+        case .unavailable:
+            return HUDNotification(
+                symbol: "exclamationmark.triangle",
+                title: L("隔空投送不可用", "AirDrop Unavailable"),
+                detail: nil,
+                accentColor: .systemOrange,
+                duration: nil
+            )
+        case .missingItems:
+            return HUDNotification(
+                symbol: "exclamationmark.triangle",
+                title: L("选择的项目已变化，请重新选择", "Selection Changed; Select Items Again"),
+                detail: nil,
+                accentColor: .systemOrange,
+                duration: nil
+            )
+        case .started(let detail):
+            return HUDNotification(
+                symbol: "paperplane.fill",
+                title: L("已打开隔空投送", "AirDrop Opened"),
+                detail: detail,
+                accentColor: .systemBlue,
+                duration: 2.0
+            )
+        case .finished(.completed, _):
+            return nil
+        case .finished(.cancelled, _):
+            return HUDNotification(
+                symbol: "xmark.circle",
+                title: L("已取消隔空投送", "AirDrop Cancelled"),
+                detail: nil,
+                accentColor: .secondaryLabelColor,
+                duration: 2.0
+            )
+        case .finished(.failed(let message), _):
+            return HUDNotification(
+                symbol: "exclamationmark.triangle.fill",
+                title: L("隔空投送失败", "AirDrop Failed"),
+                detail: message,
+                accentColor: .systemRed,
+                duration: 2.4
+            )
+        }
+    }
+
     private static func showHUD(_ event: Feedback, in window: NSWindow?) {
         // AirDrop errors must not disappear when the optional HUD is off.
         // The system chooser already owns successful/cancelled presentation.
@@ -201,22 +287,22 @@ final class AirDropCoordinator {
             }
             return
         }
-        let hud = DynamicIslandHUD.shared
-        switch event {
-        case .noSelection:
-            hud.showStatus(symbol: "paperplane", title: L("请先选择文件", "Select Files First"), accentColor: .secondaryLabelColor)
-        case .unavailable:
-            hud.showStatus(symbol: "exclamationmark.triangle", title: L("隔空投送不可用", "AirDrop Unavailable"), accentColor: .systemOrange)
-        case .missingItems:
-            hud.showStatus(symbol: "exclamationmark.triangle", title: L("选择的项目已变化，请重新选择", "Selection Changed; Select Items Again"), accentColor: .systemOrange)
-        case .started(let detail):
-            hud.showStatus(symbol: "paperplane.fill", title: L("隔空投送", "AirDrop"), detail: detail, accentColor: .systemBlue, duration: 2.0)
-        case .finished(.sent, let detail):
-            hud.showStatus(symbol: "checkmark.circle.fill", title: L("隔空投送已发送", "AirDrop Sent"), detail: detail, accentColor: .systemGreen, duration: 2.2)
-        case .finished(.cancelled, _):
-            hud.showStatus(symbol: "xmark.circle", title: L("已取消隔空投送", "AirDrop Cancelled"), accentColor: .secondaryLabelColor, duration: 2.4)
-        case .finished(.failed(let message), _):
-            hud.showStatus(symbol: "exclamationmark.triangle.fill", title: L("隔空投送失败", "AirDrop Failed"), detail: message, accentColor: .systemRed, duration: 2.4)
+        guard let notification = hudNotification(for: event) else { return }
+        if let duration = notification.duration {
+            DynamicIslandHUD.shared.showStatus(
+                symbol: notification.symbol,
+                title: notification.title,
+                detail: notification.detail,
+                accentColor: notification.accentColor,
+                duration: duration
+            )
+        } else {
+            DynamicIslandHUD.shared.showStatus(
+                symbol: notification.symbol,
+                title: notification.title,
+                detail: notification.detail,
+                accentColor: notification.accentColor
+            )
         }
     }
 }

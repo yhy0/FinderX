@@ -328,6 +328,16 @@ final class WindowManagementService {
         return nil
     }
 
+    #if DEBUG
+    /// Native fixture uses an unshown owned window and synthetic work area.
+    /// No AX request, real screen work-area lease, registration, or activation.
+    static func snapFixture(_ window: NSWindow, action: WindowSnapAction, workArea: CGRect) {
+        let target = computeTargetCocoaFrame(action: action, currentFrame: window.frame,
+            currentScreenIndex: 0, screens: [.init(frame: workArea, visibleFrame: workArea, displayID: nil)])
+        window.setFrame(target, display: false, animate: false)
+    }
+    #endif
+
     // MARK: - Geometry & Coordinate Conversion (Cocoa bottom-left <-> AX top-left)
 
     nonisolated private static func getAXWindowCocoaFrame(_ axWindow: AXUIElement, primaryScreenTopY: CGFloat) -> NSRect? {
@@ -360,10 +370,17 @@ final class WindowManagementService {
         _ = AXUIElementSetAttributeValue(axWindow, kAXPositionAttribute as CFString, posVal)
         let sizeResult = AXUIElementSetAttributeValue(axWindow, kAXSizeAttribute as CFString, sizeVal)
         let positionResult = AXUIElementSetAttributeValue(axWindow, kAXPositionAttribute as CFString, posVal)
-        guard sizeResult == .success, positionResult == .success,
-              let actual = getAXWindowCocoaFrame(axWindow, primaryScreenTopY: primaryScreenTopY) else { return false }
-        return abs(actual.minX - cocoaFrame.minX) <= 3 && abs(actual.minY - cocoaFrame.minY) <= 3
-            && abs(actual.width - cocoaFrame.width) <= 3 && abs(actual.height - cocoaFrame.height) <= 3
+        return verifiesAXFrame(sizeResult: sizeResult, positionResult: positionResult,
+                               actual: sizeResult == .success && positionResult == .success
+                                   ? getAXWindowCocoaFrame(axWindow, primaryScreenTopY: primaryScreenTopY) : nil,
+                               target: cocoaFrame)
+    }
+
+    nonisolated static func verifiesAXFrame(sizeResult: AXError, positionResult: AXError,
+                                           actual: CGRect?, target: CGRect) -> Bool {
+        guard sizeResult == .success, positionResult == .success, let actual else { return false }
+        return abs(actual.minX - target.minX) <= 3 && abs(actual.minY - target.minY) <= 3
+            && abs(actual.width - target.width) <= 3 && abs(actual.height - target.height) <= 3
     }
 
     nonisolated private static func screenIndex(containing rect: CGRect, in screens: [ScreenGeometry]) -> Int? {

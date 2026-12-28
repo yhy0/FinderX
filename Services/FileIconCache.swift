@@ -21,6 +21,13 @@ final class FileIconCache: @unchecked Sendable {
 
     private init() {}
 
+    /// Non-loading lookup used by callers that schedule their own bounded
+    /// main-actor rendering work. A miss must not invoke NSWorkspace.
+    func cachedIcon(forKey key: String, pointSize: CGFloat = 16) -> NSImage? {
+        let bucket = Int(round(pointSize))
+        return cache.object(forKey: "\(bucket)|\(key)" as NSString)
+    }
+
     /// Synchronous cache-first rasterized icon lookup by file path.
     func icon(forPath path: String, pointSize: CGFloat = 16) -> NSImage {
         guard !path.isEmpty else { return Self.placeholder(pointSize: pointSize) }

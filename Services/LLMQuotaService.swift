@@ -27,7 +27,9 @@ final class LLMQuotaService {
     private var refreshGeneration: UInt64 = 0
     private(set) var latestBundle = LLMQuotaBundle(providers: [], updatedAt: .distantPast, isRefreshing: false)
 
-    private let adapters: [any LLMQuotaAdapter] = [
+    private let adapters: [any LLMQuotaAdapter]
+
+    private static let defaultAdapters: [any LLMQuotaAdapter] = [
         ClaudeQuotaAdapter(),
         CodexQuotaAdapter(),
         AntigravityQuotaAdapter(),
@@ -36,7 +38,12 @@ final class LLMQuotaService {
         OpenRouterQuotaAdapter()
     ]
 
-    private init() {}
+    private init() { adapters = Self.defaultAdapters }
+
+    #if DEBUG
+    /// An isolated service using fixture providers; no local user logs or network.
+    init(adapters: [any LLMQuotaAdapter]) { self.adapters = adapters }
+    #endif
 
     @discardableResult
     func subscribe(_ handler: @escaping (LLMQuotaBundle) -> Void) -> UUID {
@@ -133,7 +140,9 @@ final class LLMQuotaService {
     // MARK: - Formatting Helpers
 
     nonisolated static func formatTokens(_ count: Int) -> String {
-        if count >= 1_000_000 {
+        if count >= 1_000_000_000 {
+            return String(format: "%.2fB", Double(count) / 1_000_000_000.0)
+        } else if count >= 1_000_000 {
             return String(format: "%.1fM", Double(count) / 1_000_000.0)
         } else if count >= 1_000 {
             return String(format: "%.1fK", Double(count) / 1_000.0)
@@ -229,6 +238,15 @@ private struct ClaudeQuotaAdapter: LLMQuotaAdapter {
         ]
 
         let hasUsage = window7d.totalTokens > 0
+        let tokenSummary: LLMTokenUsageSummary? = hasUsage
+            ? LLMTokenUsageSummary(
+                inputTokens: window7d.input,
+                outputTokens: window7d.output,
+                cacheReadTokens: window7d.cacheRead,
+                cacheWriteTokens: window7d.cacheWrite,
+                estimatedCostUSD: window7d.costUSD
+            )
+            : nil
         return LLMProviderQuotaSnapshot(
             provider: .claude,
             status: hasUsage ? .active : .idleNoRecentUsage,
@@ -239,7 +257,8 @@ private struct ClaudeQuotaAdapter: LLMQuotaAdapter {
                     "\(seenMessageIDs.count) turns (7d) · Cache \(LLMQuotaService.formatTokens(window7d.cacheRead))")
                 : L("近 7 天暂无 Claude Code 使用记录", "No Claude Code sessions in last 7 days"),
             sourceLabel: "~/.claude/projects",
-            updatedAt: now
+            updatedAt: now,
+            tokenUsage7d: tokenSummary
         )
     }
 
@@ -361,15 +380,193 @@ private struct ClaudeQuotaAdapter: LLMQuotaAdapter {
     }
 }
 
+// Timestamped token-count events, not file modification time or a full-session
+// cumulative counter. A cache hit is already part of Codex input_tokens.
+struct CodexLocalUsageSample {
+    private(set) var input = 0
+    private(set) var output = 0
+    private(set) var cacheRead = 0
+    private(set) var cacheWrite = 0
+    private(set) var sessionCount = 0
+
+    private struct Counts: Equatable {
+        let input: Int
+        let output: Int
+        let read: Int
+        let write: Int
+        init(input: Int, output: Int, read: Int, write: Int) {
+            self.input = input; self.output = output; self.read = read; self.write = write
+        }
+        func delta(from base: Counts) -> Counts? {
+            let i = input - base.input, o = output - base.output
+            let r = read - base.read, w = write - base.write
+            guard i >= 0, o >= 0, r >= 0, w >= 0, r + w <= i else { return nil }
+            return Counts(input: i, output: o, read: r, write: w)
+        }
+        init?(_ raw: [String: Any]) {
+            func count(_ key: String) -> Int? {
+                guard let n = raw[key] as? Int, n >= 0, n <= 1_000_000_000_000 else { return nil }
+                return n
+            }
+            guard let input = count("input_tokens"), let output = count("output_tokens"),
+                  let total = count("total_tokens"), total == input + output else { return nil }
+            guard let read = raw["cached_input_tokens"] == nil ? 0 : count("cached_input_tokens"),
+                  let write = raw["cache_write_input_tokens"] == nil ? 0 : count("cache_write_input_tokens"),
+                  read + write <= input else { return nil }
+            self.input = input; self.output = output; self.read = read; self.write = write
+        }
+    }
+
+    private struct Anchor {
+        let date: Date
+        let total: Counts
+        let last: Counts?
+    }
+    private var coveredRanges = Set<String>()
+    private static let seekLimit = 18
+    private static let regionBytes = 2_097_152
+
+    /// A bounded cumulative delta between verified timestamps is much more useful
+    /// than summing only the last few turns in multi-GB sessions. Never count a
+    /// fork's inherited starting counter, or a pre-window cumulative total.
+    mutating func scanFile(url: URL, tailLines: [Data], cutoff: Date, now: Date,
+                           remainingBudget: inout Int) {
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let plain = ISO8601DateFormatter()
+        func date(_ raw: String) -> Date? { iso.date(from: raw) ?? plain.date(from: raw) }
+        func anchors(_ lines: [Data]) -> [Anchor] {
+            let needle = Data("\"token_count\"".utf8)
+            var result: [Anchor] = []
+            for line in lines {
+                if Task.isCancelled { break }
+                guard line.range(of: needle) != nil,
+                      let obj = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any],
+                      let payload = obj["payload"] as? [String: Any],
+                      payload["type"] as? String == "token_count",
+                      let stamp = obj["timestamp"] as? String,
+                      let when = date(stamp), when <= now,
+                      let info = payload["info"] as? [String: Any],
+                      let raw = info["total_token_usage"] as? [String: Any],
+                      let total = Counts(raw) else { continue }
+                result.append(Anchor(date: when, total: total,
+                                     last: (info["last_token_usage"] as? [String: Any]).flatMap(Counts.init)))
+            }
+            return result.sorted { $0.date < $1.date }
+        }
+        let tail = anchors(tailLines)
+        guard let final = tail.last, final.date >= cutoff, remainingBudget > 0,
+              let handle = try? FileHandle(forReadingFrom: url) else { return }
+        defer { try? handle.close() }
+        guard let size = try? handle.seekToEnd(), size <= UInt64(Int.max) else { return }
+        let length = Int(size)
+        // Read at most the budget, drop a truncated leading line. At the
+        // trailing edge JSON parsing simply rejects incomplete records.
+        func slice(_ offset: Int, _ count: Int) -> (Data, Int)? {
+            guard !Task.isCancelled, offset >= 0, offset < length, remainingBudget > 0 else { return nil }
+            let requested = min(count, length - offset, remainingBudget)
+            guard requested > 0 else { return nil }
+            do {
+                try handle.seek(toOffset: UInt64(offset))
+                guard let data = try handle.read(upToCount: requested) else { return nil }
+                remainingBudget -= data.count
+                if offset == 0 { return (data, 0) }
+                guard let newline = data.firstIndex(of: 0x0A) else { return nil }
+                let skipped = data.distance(from: data.startIndex, to: newline) + 1
+                return (Data(data.dropFirst(skipped)), offset + skipped)
+            } catch { return nil }
+        }
+        func readAnchors(_ offset: Int, _ bytes: Int) -> [Anchor] {
+            guard let (data, _) = slice(offset, bytes) else { return [] }
+            return anchors(data.split(separator: 0x0A).map { Data($0) })
+        }
+
+        let head = readAnchors(0, 1_048_576)
+        let first = head.first
+        var baseline: Anchor?
+        var baseCounts: Counts?
+        // A file wholly inside the period: starting from its first recorded
+        // counter excludes a predecessor's inherited/forked tokens. Include
+        // first turn only if the counter proves it started at zero.
+        if let first, first.date >= cutoff {
+            baseline = first
+            if first.last == first.total {
+                baseCounts = Counts(input: 0, output: 0, read: 0, write: 0)
+            } else {
+                baseCounts = first.total
+            }
+        } else {
+            let inTail = tail.first { $0.date >= cutoff }
+            if let before = tail.last(where: { $0.date < cutoff }), inTail != nil {
+                baseline = before; baseCounts = before.total
+            } else if let first, first.date < cutoff {
+                // Bounded seek on chronological JSONL timestamps: no full
+                // traversal of multi-GB files. Search only the short header of
+                // the next complete record (never inspect its message text).
+                var low = 0, high = length
+                var sawBefore = false, sawAfter = false
+                let regex = try? NSRegularExpression(pattern: #"^\s*\{\s*"timestamp"\s*:\s*"([^"]+)""#)
+                for _ in 0..<Self.seekLimit {
+                    if Task.isCancelled || high - low < 262_144 || remainingBudget < 262_144 { break }
+                    let mid = low + (high - low) / 2
+                    guard let (data, start) = slice(mid, 262_144),
+                          let regex else { break }
+                    let text = String(decoding: data.prefix(512), as: UTF8.self)
+                    guard let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+                          let range = Range(match.range(at: 1), in: text),
+                          let when = date(String(text[range])) else { break }
+                    if when < cutoff {
+                        sawBefore = true
+                        low = min(high - 1, max(mid + 1, start))
+                    } else {
+                        sawAfter = true
+                        high = mid
+                    }
+                }
+                let regionStart = max(0, low - Self.regionBytes)
+                let boundary = readAnchors(regionStart, Self.regionBytes * 2 + min(Self.regionBytes, max(0, high - low)))
+                let bracketed = sawBefore && sawAfter && high - low <= Self.regionBytes
+                if let before = boundary.last(where: { $0.date < cutoff }),
+                   bracketed || boundary.contains(where: { $0.date >= cutoff }) {
+                    baseline = before; baseCounts = before.total
+                } else if let firstInside = boundary.first(where: { $0.date >= cutoff }), firstInside.date <= final.date {
+                    baseline = firstInside; baseCounts = firstInside.total
+                }
+            }
+            // Unknown boundary: only count the verified in-window sampled
+            // delta, never claim the inherited lifetime total.
+            if baseline == nil, let inTail { baseline = inTail; baseCounts = inTail.total }
+        }
+        guard !Task.isCancelled, let baseline, let baseCounts,
+              baseline.date <= final.date, let change = final.total.delta(from: baseCounts),
+              change.input + change.output > 0 else { return }
+        let identity = first.map { "\($0.date.timeIntervalSince1970)|\($0.total)" }
+            ?? "\(baseline.date.timeIntervalSince1970)|\(baseCounts)"
+        guard coveredRanges.insert(identity).inserted else { return }
+        input += change.input - change.read - change.write
+        output += change.output
+        cacheRead += change.read
+        cacheWrite += change.write
+        sessionCount += 1
+    }
+
+    var summary: LLMTokenUsageSummary? {
+        guard sessionCount > 0 else { return nil }
+        return .init(inputTokens: input, outputTokens: output, cacheReadTokens: cacheRead,
+                     cacheWriteTokens: cacheWrite, estimatedCostUSD: nil)
+    }
+}
+
 // MARK: - 2. OpenAI Codex Adapter (Local ~/.codex/sessions JSONL rate_limits)
 
-private struct CodexQuotaAdapter: LLMQuotaAdapter {
+struct CodexQuotaAdapter: LLMQuotaAdapter {
     let provider: LLMProviderKind = .codex
+    var homeURL = FileManager.default.homeDirectoryForCurrentUser
+    var referenceDate: Date? = nil
 
     func fetchSnapshot() async -> LLMProviderQuotaSnapshot {
-        let now = Date()
-        let home = FileManager.default.homeDirectoryForCurrentUser
-        let codexDir = home.appendingPathComponent(".codex")
+        let now = referenceDate ?? Date()
+        let codexDir = homeURL.appendingPathComponent(".codex")
         let sessionsDir = codexDir.appendingPathComponent("sessions")
 
         guard FileManager.default.fileExists(atPath: codexDir.path) else {
@@ -391,49 +588,48 @@ private struct CodexQuotaAdapter: LLMQuotaAdapter {
         var primaryReset: Date?
         var secondaryPercent: Double?
         var secondaryReset: Date?
-        var latestTotalTokens: Int = 0
+        var usage = CodexLocalUsageSample()
+        var remainingUsageBudget = 96 * 1024 * 1024
 
-        // Files are sorted newest-first; read only the tail 256 KB of each file to avoid loading huge logs.
-        for fileURL in files.prefix(8) {
-            guard let tailData = readFileTail(url: fileURL, maxBytes: 262_144),
-                  let text = String(data: tailData, encoding: .utf8) else { continue }
-            let lines = text.split(separator: "\n", omittingEmptySubsequences: true)
+        // Explicit refresh only; bounded I/O. This is a sample, not a claim of
+        // complete weekly usage. Parse each complete line independently.
+        for fileURL in files.prefix(40) {
+            if Task.isCancelled { break }
+            if remainingUsageBudget <= 0 && (primaryPercent != nil || secondaryPercent != nil) { break }
+            guard let tailData = readFileTail(url: fileURL, maxBytes: 1_048_576) else { continue }
+            let lines = tailData.split(separator: 0x0A).map { Data($0) }
+            remainingUsageBudget = max(0, remainingUsageBudget - tailData.count)
+            usage.scanFile(url: fileURL, tailLines: lines, cutoff: sevenDaysAgo, now: now,
+                           remainingBudget: &remainingUsageBudget)
+            if primaryPercent != nil || secondaryPercent != nil { continue }
+            let needle = Data("\"rate_limits\"".utf8)
             for line in lines.reversed() {
-                guard line.contains("rate_limits") || line.contains("token_count"),
-                      let lineData = String(line).data(using: .utf8),
-                      let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any] else { continue }
-
-                let payload = (obj["payload"] as? [String: Any]) ?? obj
-                if let info = payload["info"] as? [String: Any],
-                   let totalUsage = info["total_token_usage"] as? [String: Any],
-                   let total = totalUsage["total_tokens"] as? Int, total > latestTotalTokens {
-                    latestTotalTokens = total
-                }
-
-                if let rl = payload["rate_limits"] as? [String: Any] {
-                    if let primary = rl["primary"] as? [String: Any],
-                       let usedPct = primary["used_percent"] as? Double {
-                        primaryPercent = min(100, max(0, usedPct))
-                        if let resetSec = primary["resets_at"] as? Double {
-                            primaryReset = Date(timeIntervalSince1970: resetSec)
-                        }
-                    }
-                    if let secondary = rl["secondary"] as? [String: Any],
-                       let usedPct = secondary["used_percent"] as? Double {
-                        secondaryPercent = min(100, max(0, usedPct))
-                        if let resetSec = secondary["resets_at"] as? Double {
-                            secondaryReset = Date(timeIntervalSince1970: resetSec)
-                        }
-                    }
-                    if primaryPercent != nil || secondaryPercent != nil {
-                        break
+                if Task.isCancelled { break }
+                guard line.range(of: needle) != nil,
+                      let obj = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any],
+                      let payload = obj["payload"] as? [String: Any],
+                      payload["type"] as? String == "token_count",
+                      let rl = payload["rate_limits"] as? [String: Any] else { continue }
+                if let primary = rl["primary"] as? [String: Any],
+                   let usedPct = primary["used_percent"] as? Double, usedPct.isFinite {
+                    primaryPercent = min(100, max(0, usedPct))
+                    if let resetSec = primary["resets_at"] as? Double, resetSec.isFinite {
+                        primaryReset = Date(timeIntervalSince1970: resetSec)
                     }
                 }
-            }
-            if primaryPercent != nil || secondaryPercent != nil {
-                break
+                if let secondary = rl["secondary"] as? [String: Any],
+                   let usedPct = secondary["used_percent"] as? Double, usedPct.isFinite {
+                    secondaryPercent = min(100, max(0, usedPct))
+                    if let resetSec = secondary["resets_at"] as? Double, resetSec.isFinite {
+                        secondaryReset = Date(timeIntervalSince1970: resetSec)
+                    }
+                }
+                if primaryPercent != nil || secondaryPercent != nil { break }
             }
         }
+        let tokenSummary = usage.summary
+        let sampledTokens = tokenSummary?.totalTokens ?? 0
+        let hasSample = sampledTokens > 0
 
         var windows: [LLMQuotaWindow] = []
         if let p = primaryPercent {
@@ -455,12 +651,12 @@ private struct CodexQuotaAdapter: LLMQuotaAdapter {
             ))
         }
 
-        let hasData = !windows.isEmpty || latestTotalTokens > 0
-        if windows.isEmpty && latestTotalTokens > 0 {
+        let hasData = !windows.isEmpty || hasSample
+        if windows.isEmpty && hasSample {
             windows.append(LLMQuotaWindow(
-                title: L("最近会话", "Latest Session"),
+                title: L("近7天日志样本", "7d Log Sample"),
                 usedFraction: nil,
-                valueText: "\(LLMQuotaService.formatTokens(latestTotalTokens)) tokens",
+                valueText: "\(LLMQuotaService.formatTokens(sampledTokens)) tokens",
                 resetDate: nil
             ))
         }
@@ -470,11 +666,13 @@ private struct CodexQuotaAdapter: LLMQuotaAdapter {
             status: hasData ? .active : .idleNoRecentUsage,
             planBadge: primaryPercent != nil ? L("官方窗口", "Official") : L("本地会话", "Local"),
             windows: windows,
-            detailLine: hasData
-                ? L("最近会话 \(LLMQuotaService.formatTokens(latestTotalTokens)) tokens", "Latest session \(LLMQuotaService.formatTokens(latestTotalTokens)) tokens")
-                : L("近 7 天暂无 Codex 会话记录", "No Codex sessions in last 7 days"),
+            detailLine: hasSample
+                ? L("近7天已核验 \(usage.sessionCount) 个会话增量 · 非完整统计",
+                    "\(usage.sessionCount) session deltas (7d) · partial")
+                : L("暂无可确认的近7天本地用量样本", "No verified local 7d usage sample"),
             sourceLabel: "~/.codex/sessions",
-            updatedAt: now
+            updatedAt: now,
+            tokenUsage7d: tokenSummary
         )
     }
 }
@@ -867,24 +1065,20 @@ private struct GeminiQuotaAdapter: LLMQuotaAdapter {
             )
         }
 
+        // No verified timestamped Gemini CLI token schema on this machine.
+        // Preserve session discovery, but never invent a cross-provider total.
         let hasOAuth = FileManager.default.fileExists(atPath: geminiDir.appendingPathComponent("oauth_creds.json").path)
-        let windows = [
-            LLMQuotaWindow(
-                title: L("近7天会话", "7d Sessions"),
-                usedFraction: nil,
-                valueText: L("\(recentFiles.count) 个文件", "\(recentFiles.count) files"),
-                resetDate: nil
-            )
-        ]
-
         return LLMProviderQuotaSnapshot(
             provider: .gemini,
             status: .active,
             planBadge: hasOAuth ? "OAuth" : "CLI",
-            windows: windows,
-            detailLine: hasOAuth
-                ? L("已检测到本机 Gemini OAuth 凭据", "Local Gemini OAuth detected")
-                : L("已检测到本机 ~/.gemini 会话", "Local ~/.gemini sessions"),
+            windows: [LLMQuotaWindow(
+                title: L("近期会话文件", "Recent Session Files"),
+                usedFraction: nil,
+                valueText: L("\(recentFiles.count) 个文件", "\(recentFiles.count) files"),
+                resetDate: nil
+            )],
+            detailLine: L("已检测到本机 Gemini 会话；用量暂不可验证", "Local Gemini sessions detected; token usage unavailable"),
             sourceLabel: "~/.gemini",
             updatedAt: now
         )
@@ -999,17 +1193,22 @@ private func maskEmail(_ email: String) -> String {
     return "\(parts[0].prefix(2))***@\(parts[1])"
 }
 
-private func readFileTail(url: URL, maxBytes: UInt64) -> Data? {
+func readFileTail(url: URL, maxBytes: UInt64) -> Data? {
+    guard maxBytes > 0, maxBytes <= UInt64(Int.max) else { return nil }
     guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
     defer { try? handle.close() }
     do {
         let size = try handle.seekToEnd()
         if size > maxBytes {
-            try handle.seek(toOffset: size - maxBytes)
-        } else {
-            try handle.seek(toOffset: 0)
+            try handle.seek(toOffset: size - maxBytes - 1)
+            let preceding = try handle.read(upToCount: 1)?.first
+            guard let data = try handle.read(upToCount: Int(maxBytes)) else { return nil }
+            if preceding == 0x0A { return data }
+            guard let newline = data.firstIndex(of: 0x0A) else { return nil }
+            return Data(data[data.index(after: newline)...])
         }
-        return try handle.readToEnd()
+        try handle.seek(toOffset: 0)
+        return try handle.read(upToCount: Int(maxBytes))
     } catch {
         return nil
     }

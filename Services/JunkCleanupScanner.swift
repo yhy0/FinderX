@@ -30,7 +30,7 @@ enum JunkCategory: String, CaseIterable, Hashable, Sendable {
     var subtitle: String {
         switch self {
         case .appCaches:
-            return L("用户缓存、沙盒容器缓存、App Support 缓存子目录、QuickLook 与 Handoff（自动跳过运行中的应用）", "User, sandbox container, App Support caches, QuickLook & Handoff (running apps skipped)")
+            return L("用户与沙盒缓存、App Support 缓存叶、QuickLook 与 Handoff（运行中的应用须退出后清理）", "User, sandbox & App Support cache leaves, QuickLook & Handoff (quit running apps before cleaning)")
         case .browserCaches:
             return L("仅清理浏览器缓存目录与旧版本框架，绝不触碰书签、密码与 Cookie", "Cache folders & old versions only; bookmarks, passwords, and cookies stay untouched")
         case .systemLogs:
@@ -327,11 +327,16 @@ final class JunkCleanupHistoryStore {
     private let lock = NSLock()
     private var cachedRecords: [JunkCleanupRecord]?
 
-    private init() {
+    private convenience init() {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support")
         let dir = appSupport.appendingPathComponent("FinderX", isDirectory: true)
-        self.fileURL = dir.appendingPathComponent("junk_cleanup_history.json")
+        self.init(fileURL: dir.appendingPathComponent("junk_cleanup_history.json"))
+    }
+
+    /// Separate receipt storage for isolated workflows and tests.
+    init(fileURL: URL) {
+        self.fileURL = fileURL
     }
 
     func loadRecords() -> [JunkCleanupRecord] {
@@ -864,6 +869,17 @@ enum JunkCleanupScanner {
         }
     }
 
+    /// The UI can explain a pending application dependency before starting
+    /// a destructive action; the cleanup worker still performs its own
+    /// fresh app, process, physical path and lsof checks.
+    static func activeScopedCacheOwners(in items: [JunkItem], runningApps: RunningAppSnapshot,
+                                        activeProcessCommands: [String] = []) -> [String] {
+        Set(items.filter(\.isScopedCacheLeaf).compactMap {
+            runningApps.matchingRunningAppDisplayName(forTokens: $0.runningGuardTokens,
+                activeProcessCommands: activeProcessCommands)
+        }).sorted()
+    }
+
     static func startScan(
         control: FileOperationCancellation,
         progress: @escaping @MainActor (JunkCategory, JunkScanReport) -> Void,
@@ -958,10 +974,12 @@ enum JunkCleanupScanner {
         )
     }
 
-    /// A scoped scan measures only immediate application caches under the
-    /// supplied root. It skips global discovery, process enumeration and APFS.
+    /// Scoped scans measure only the requested cache roots or retired
+    /// native Claude releases under the supplied home; no global discovery.
     static func scanSync(
         cacheDirectory: URL? = nil,
+        retiredClaudeHome: String? = nil,
+        scopedCacheHome: String? = nil,
         oldFileDays: Int,
         ignoredPaths: Set<String>,
         runningApps: RunningAppSnapshot,
@@ -969,10 +987,12 @@ enum JunkCleanupScanner {
         progress: (JunkCategory, JunkScanReport) -> Void,
         progressFraction: ((Double, JunkCategory?) -> Void)?
     ) -> JunkScanReport {
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
-        let localSnapshots = control.isCancelled || cacheDirectory != nil ? [] : queryLocalAPFSSnapshots()
+        let home = retiredClaudeHome ?? scopedCacheHome ?? FileManager.default.homeDirectoryForCurrentUser.path
+        let localSnapshots = control.isCancelled || cacheDirectory != nil || retiredClaudeHome != nil || scopedCacheHome != nil ? [] : queryLocalAPFSSnapshots()
         let buildResult = buildCandidateSpecs(
             cacheDirectory: cacheDirectory,
+            retiredClaudeOnly: retiredClaudeHome != nil,
+            scopedCacheOnly: scopedCacheHome != nil,
             home: home,
             oldFileDays: oldFileDays,
             ignoredPaths: ignoredPaths,
@@ -1115,7 +1135,7 @@ enum JunkCleanupScanner {
                     guard !control.isCancelled, (spec.occupancyOnly || bytes >= spec.minimumBytes), files > 0 else { return }
                     let modified = Date(timeIntervalSince1970: TimeInterval(st.st_mtimespec.tv_sec))
                     let isExpandableItem: Bool = {
-                        if spec.occupancyOnly || spec.scopedCacheLeaf { return false }
+                        if spec.occupancyOnly { return false }
                         if case .trashFileList = resolvedStrategy { return false }
                         if case .trashOldFiles = resolvedStrategy { return false }
                         if case .runCLICleanup = resolvedStrategy { return !parsedChildren.isEmpty }
@@ -1184,7 +1204,9 @@ enum JunkCleanupScanner {
         item: JunkItem,
         runningApps: RunningAppSnapshot,
         activeProcessCommands: [String],
-        control: FileOperationCancellation = FileOperationCancellation()
+        control: FileOperationCancellation = FileOperationCancellation(),
+        home: String = FileManager.default.homeDirectoryForCurrentUser.path,
+        freshOwners: () -> (RunningAppSnapshot, [String]) = { (RunningAppSnapshot.capture(), captureActiveProcessCommands()) }
     ) -> JunkPreCleanValidationResult {
         guard item.isCleanupSelectable else { return .skipped(reason: L("此项目仅供预览或当前不可执行", "Preview-only or unavailable item")) }
         let stdPath = item.url.standardizedFileURL.path
@@ -1208,24 +1230,35 @@ enum JunkCleanupScanner {
             return .skipped(reason: L("应用「\(runningName)」正在运行，已自动跳过", "Skipped because \(runningName) is running"))
         }
 
+        // Native Claude binaries require exact path, current/newest version
+        // and open-file validation at the action boundary, not just scan time.
+        let claudeRoot = JunkScopedCleanupRules.claudeVersionsRoot(home: home)
+        if stdPath == claudeRoot || stdPath.hasPrefix(claudeRoot + "/") {
+            guard !control.isCancelled, item.cleanupStrategy == .trashURL,
+                  item.fileIdentity?.isDirectory == false,
+                  JunkScopedCleanupRules.retiredClaudeBinaryCanTrash(stdPath, home: home, control: control) else {
+                return .skipped(reason: L("旧版 CLI 的活动版本、文件身份或占用状态已变更，已跳过",
+                    "CLI active version, file identity or use status changed; skipped"))
+            }
+        }
+
         // CLI cleanup commands operate via the tool itself rather than trashing a single file path
         if case .runCLICleanup = item.cleanupStrategy {
             return .ok
         }
 
         if item.isScopedCacheLeaf {
-            let home = FileManager.default.homeDirectoryForCurrentUser.path
-            guard !activeProcessCommands.isEmpty,
-                  JunkScopedCleanupRules.cleanableCacheLeaf(stdPath, home: home), JunkScopedCleanupRules.ownerIsIdle(stdPath, control: control) else {
+            guard !control.isCancelled, !activeProcessCommands.isEmpty,
+                  JunkScopedCleanupRules.cleanableScopedCacheTarget(stdPath, home: home), JunkScopedCleanupRules.ownerIsIdle(stdPath, control: control) else {
                 return .skipped(reason: L("缓存归属、物理路径或空闲状态无法确认，已跳过", "Cache ownership, physical path or idle state could not be confirmed"))
             }
             // Re-capture after the bounded descriptor query; an owner may
             // have launched while lsof was scanning descendants.
-            let freshCommands = captureActiveProcessCommands()
+            let (freshApps, freshCommands) = freshOwners()
             guard !control.isCancelled, !freshCommands.isEmpty,
-                  RunningAppSnapshot.capture().matchingRunningAppDisplayName(forTokens: item.runningGuardTokens,
+                  freshApps.matchingRunningAppDisplayName(forTokens: item.runningGuardTokens,
                       activeProcessCommands: freshCommands) == nil,
-                  JunkScopedCleanupRules.cleanableCacheLeaf(stdPath, home: home) else {
+                  JunkScopedCleanupRules.cleanableScopedCacheTarget(stdPath, home: home) else {
                 return .skipped(reason: L("应用状态或缓存路径已变更，已跳过", "Owner state or cache path changed"))
             }
         }
@@ -1573,6 +1606,8 @@ enum JunkCleanupScanner {
 
     private static func buildCandidateSpecs(
         cacheDirectory: URL?,
+        retiredClaudeOnly: Bool,
+        scopedCacheOnly: Bool,
         home: String,
         oldFileDays: Int,
         ignoredPaths: Set<String>,
@@ -1582,7 +1617,7 @@ enum JunkCleanupScanner {
         var specs: [CandidateSpec] = []
         var seenPaths = Set<String>()
         var skippedAppSet = Set<String>()
-        let activeProcessCommands = cacheDirectory == nil ? captureActiveProcessCommands() : []
+        let activeProcessCommands = cacheDirectory == nil && !retiredClaudeOnly ? captureActiveProcessCommands() : []
 
         func appendSpec(_ candidate: CandidateSpec) {
             var spec = candidate
@@ -1594,7 +1629,7 @@ enum JunkCleanupScanner {
                 skippedAppSet.insert(runningName)
                 if case .runCLICleanup = spec.cleanupStrategyOverride {
                     spec.cliUnavailableReason = L("工具「\(runningName)」正在运行，暂不可清理；结束后重新扫描。", "\(runningName) is active; cleanup disabled. Rescan when it finishes.")
-                } else if !spec.occupancyOnly { return }
+                } else if !spec.occupancyOnly && !spec.scopedCacheLeaf { return }
             }
             guard seenPaths.insert(dedupKey).inserted else { return }
             specs.append(spec)
@@ -1626,28 +1661,57 @@ enum JunkCleanupScanner {
             }
         }
 
+        func appendClaudeRetiredBinaries() {
+            // Native Claude has a verified flat executable layout. Allow only
+            // inactive retired binaries, individually reviewed and recoverable.
+            for binary in JunkScopedCleanupRules.retiredClaudeBinaries(home: home, control: control) {
+                appendSpec(CandidateSpec(category: binary.category, name: binary.name, detail: binary.detail,
+                    path: binary.path, safety: .review, defaultSelected: false, emptiesContentsDirectly: false,
+                    minimumBytes: binary.minimumBytes, runningGuardTokens: [],
+                    tagText: binary.occupancyOnly ? L("仅占用", "Allocation") : nil,
+                    tagStyle: binary.occupancyOnly ? .info : nil, occupancyOnly: binary.occupancyOnly))
+            }
+        }
+
+        if retiredClaudeOnly {
+            appendClaudeRetiredBinaries()
+            return (specs, [])
+        }
+
         if let cacheDirectory {
             appendGenericCaches(in: cacheDirectory.path)
             return (specs, skippedAppSet.sorted())
         }
 
-        // Exact messaging / web cache leaves. An active owner can be counted
-        // safely as occupancy, but never as a selectable cleanup item.
+        // Exact rebuildable cache leaves are review candidates even when
+        // the owner is active. Users can select them now and quit the owner
+        // before cleaning; the action boundary verifies the current owner
+        // and open files. Ambiguous shared containers remain allocation-only.
         let leafCandidates = JunkScopedCleanupRules.cacheLeaves(home: home, control: control)
         for leaf in leafCandidates {
             let ownerActive = runningApps.matchingRunningAppDisplayName(forTokens: leaf.owners,
                 activeProcessCommands: activeProcessCommands)
-            let occupancyOnly = leaf.occupancyOnly || ownerActive != nil || activeProcessCommands.isEmpty
-            if let ownerActive { skippedAppSet.insert(ownerActive) }
-            appendSpec(CandidateSpec(category: leaf.category, name: leaf.name,
-                detail: occupancyOnly && !leaf.occupancyOnly
-                    ? L("应用运行中或空闲状态未知；关闭后重新扫描，当前只展示占用", "Owner running or idle state unknown; rescan after quitting. Allocation only")
-                    : leaf.detail,
+            let needsVerification = ownerActive != nil || activeProcessCommands.isEmpty
+            let detail: String
+            if leaf.occupancyOnly {
+                detail = leaf.detail
+            } else if let ownerActive {
+                detail = L("扫描时「\(ownerActive)」运行中；可先勾选，退出应用后再清理。保留消息、登录态、数据库与用户文件",
+                    "\(ownerActive) was running at scan time; select now, quit the app before cleaning. Messages, sessions, databases and user files retained")
+            } else if needsVerification {
+                detail = L("可先勾选；执行时核验应用已退出且缓存未占用。无法确认时跳过",
+                    "Select now; cleanup verifies the owner is idle and the cache unused. Skips if unverified")
+            } else {
+                detail = leaf.detail
+            }
+            appendSpec(CandidateSpec(category: leaf.category, name: leaf.name, detail: detail,
                 path: leaf.path, safety: .review, defaultSelected: false, emptiesContentsDirectly: false,
                 minimumBytes: leaf.minimumBytes, runningGuardTokens: leaf.owners,
-                tagText: occupancyOnly ? L("仅占用", "Allocation") : L("缓存叶目录", "Cache leaf"),
-                tagStyle: .info, occupancyOnly: occupancyOnly, scopedCacheLeaf: !occupancyOnly))
+                tagText: leaf.occupancyOnly ? L("仅占用", "Allocation") : (needsVerification ? L("退出后清理", "Quit to clean") : L("缓存叶目录", "Cache leaf")),
+                tagStyle: needsVerification && !leaf.occupancyOnly ? .active : .info,
+                occupancyOnly: leaf.occupancyOnly, scopedCacheLeaf: !leaf.occupancyOnly))
         }
+        if scopedCacheOnly { return (specs, skippedAppSet.sorted()) }
         for item in JunkScopedCleanupRules.reviewRoots(home: home, control: control) {
             appendSpec(CandidateSpec(category: item.category, name: item.name, detail: item.detail,
                 path: item.path, safety: .review, defaultSelected: false, emptiesContentsDirectly: false,
@@ -2260,7 +2324,8 @@ enum JunkCleanupScanner {
                 appendSpec(CandidateSpec(category: .largeCaches, name: tool.displayName,
                     detail: L("Xcode 原生清单与可用状态；只允许不可用设备清理", "Xcode owner inventory and availability; only unavailable devices may be removed"),
                     path: "/usr/bin/xcrun", safety: .review, defaultSelected: false, emptiesContentsDirectly: false,
-                    minimumBytes: 0, runningGuardTokens: ["xcode", "xcodebuild", "simulator", "swift-frontend"],
+                    minimumBytes: 0,
+                    runningGuardTokens: tool == .simulatorRuntimeInventory ? [] : ["xcode", "xcodebuild", "simulator", "swift-frontend"],
                     tagText: "CLI", tagStyle: .info, cleanupStrategyOverride: .runCLICleanup(tool: tool),
                     idOverride: "cli::" + tool.rawValue))
             }
@@ -2326,9 +2391,11 @@ enum JunkCleanupScanner {
             olderThanDays: logRetentionDays
         ))
 
-        // Old versioned AI CLI binaries (keep active symlink target + newest 1 version)
+        appendClaudeRetiredBinaries()
+
+        // Other versioned AI CLI layouts remain installer-managed allocation.
+        // Do not infer that an arbitrary runtime directory is safe to trash.
         let versionedAICLIs: [(label: String, versionsDir: String, activeSymlink: String?, guards: [String])] = [
-            ("Claude CLI", "\(home)/.local/share/claude/versions", "\(home)/.local/bin/claude", ["claude"]),
             ("Claude Desktop Bundled CLI", "\(home)/Library/Application Support/Claude/claude-code", nil, ["com.anthropic.claudefordesktop", "claude"]),
             ("Cursor Agent CLI", "\(home)/.local/share/cursor-agent/versions", "\(home)/.local/bin/cursor-agent", ["cursor-agent", "cursor"]),
             ("Cursor Worker Agent CLI", "\(home)/Library/Application Support/Cursor/User/globalStorage/anysphere.cursor-agent-worker/agent-cli/.local/share/cursor-agent/versions", nil, ["cursor-agent", "cursor"]),
@@ -4669,7 +4736,8 @@ enum JunkCleanupScanner {
                     isDirectory: entry.isDirectory,
                     isExpandable: entry.isDirectory && files > 0,
                     fileIdentity: childIdentity,
-                    runningGuardTokens: parent.runningGuardTokens
+                    runningGuardTokens: parent.runningGuardTokens,
+                    isScopedCacheLeaf: parent.isScopedCacheLeaf
                 ))
             }
             result.sort {
