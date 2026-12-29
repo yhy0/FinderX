@@ -307,7 +307,8 @@
               "execution": "default"
             }
           ],
-          "gap": "原生路径按钮 24pt、狭窄祖先折叠、点击和路径编辑取消恢复；13/22pt 列表字体、高对比 appearance、长文件名完整提示；真实 VoiceOver 与系统焦点顺序尚未验收。"
+          "gap": "原生路径按钮 24pt、狭窄祖先折叠、点击和路径编辑取消恢复；13/22pt 列表字体、高对比 appearance、长文件名完整提示；真实 VoiceOver 与系统焦点顺序尚未验收。",
+          "regression_reason": "按 QSpace 交互合同改为祖先单击立即导航、空白处单击编辑，移除已废弃的双击/延迟导航语义；原 testBreadcrumbRealPointerSingleNavigationDoubleEditAndCancellation 由 testBreadcrumbRealPointerImmediateNavigationBlankEditAndCancellation 替代，保留原生指针、取消恢复及无延迟跳转断言，真实入口缺口不变。"
         }
       }
     },

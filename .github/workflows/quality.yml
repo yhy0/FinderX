@@ -28,6 +28,7 @@ jobs:
           fi
           { echo '### Feature QA registry (mappings, not test passes)'; echo '```'; cat "$RUNNER_TEMP/feature-registry.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       - name: Run default regression suite with coverage
+        id: default_regression
         run: |
           sw_vers
           xcodebuild -version
@@ -37,7 +38,7 @@ jobs:
           export FINDERX_DESIGN_COMPLIANCE_DIR="$RUNNER_TEMP/native-fixtures/design-system"
           swift test --enable-code-coverage 2>&1 | tee "$RUNNER_TEMP/default-regression.log"
       - name: Report default conditional coverage
-        if: always()
+        if: always() && steps.default_regression.outcome != 'skipped'
         shell: bash
         run: |
           set -euo pipefail
