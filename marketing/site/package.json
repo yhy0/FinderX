@@ -1,7 +1,1 @@
-{
-  "name": "finderx-launch-site",
-  "private": true,
-  "version": "0.1.0",
-  "scripts": { "test": "node test.cjs" },
-  "devDependencies": { "linkedom": "0.18.15" }
-}
+{"name":"finderx-interactive-site","private":true,"version":"0.7.1","type":"module","scripts":{"dev":"vite --host 127.0.0.1","build":"vite build","preview":"vite preview --host 127.0.0.1","test":"node test.cjs"},"dependencies":{"@tailwindcss/vite":"4.3.5","@ui-sdk/core":"0.1.0-beta.13","@ui-sdk/react":"0.1.0-beta.13","lucide-react":"1.96.0","react":"19.3.1","react-dom":"19.3.1","tailwindcss":"4.3.5"},"devDependencies":{"@vitejs/plugin-react":"6.4.0","playwright":"1.66.1","vite":"8.4.6"}}

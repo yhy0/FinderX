@@ -57,7 +57,7 @@ private final class WorkspaceTabBarView: NSView {
 
 /// Interactive pill tab item with color tag dot, pin badge, hover feedback, double-click inline rename, and context menu.
 @MainActor
-private final class WorkspaceTabPillView: NSView, NSTextFieldDelegate {
+final class WorkspaceTabPillView: NSView, NSTextFieldDelegate {
     override var mouseDownCanMoveWindow: Bool { false }
 
     private let contentStack = NSStackView()
@@ -91,6 +91,7 @@ private final class WorkspaceTabPillView: NSView, NSTextFieldDelegate {
         self.isPinned = isPinned
         self.canClose = canClose
         super.init(frame: .zero)
+        focusRingType = .default
         wantsLayer = true
         layer?.cornerRadius = LiquidGlassTokens.Radius.small
         layer?.cornerCurve = .continuous
@@ -187,12 +188,63 @@ private final class WorkspaceTabPillView: NSView, NSTextFieldDelegate {
         colorDot.layer?.backgroundColor = self.colorTag.nsColor?.cgColor
         pinBadge.isHidden = !self.isPinned || isRenaming
         closeButton.isHidden = !self.canClose || self.isPinned || isRenaming
+        refreshTabAccessibility()
         updateColors(animated: false)
     }
 
     func setActive(_ active: Bool, animated: Bool) {
+        let changed = isActive != active
         isActive = active
+        setAccessibilitySelected(active)
+        setAccessibilityValue(NSNumber(value: active))
+        if changed, window != nil { NSAccessibility.post(element: self, notification: .valueChanged) }
         updateColors(animated: animated)
+    }
+
+    private func refreshTabAccessibility() {
+        // While renaming, expose the native text field rather than a tab
+        // element that might intercept VoiceOver editing/navigation.
+        setAccessibilityElement(!isRenaming)
+        setAccessibilityRole(.radioButton)
+        setAccessibilityLabel(titleLabel.stringValue)
+        setAccessibilityHelp(isPinned ? L("已固定标签页", "Pinned Tab") : nil)
+        setAccessibilitySelected(isActive)
+        setAccessibilityValue(NSNumber(value: isActive))
+        closeButton.setAccessibilityLabel(L("关闭标签页：", "Close Tab: ") + titleLabel.stringValue)
+        guard !isRenaming else {
+            setAccessibilityCustomActions(nil)
+            return
+        }
+        var actions = [NSAccessibilityCustomAction(name: L("重命名标签页", "Rename Tab"), handler: { [weak self] in
+            guard let self, !self.isRenaming, let rename = self.onRename else { return false }
+            rename()
+            return true
+        })]
+        if canClose && !isPinned {
+            actions.append(NSAccessibilityCustomAction(name: L("关闭标签页", "Close Tab"), handler: { [weak self] in
+                guard let self, !self.isRenaming, self.canClose, !self.isPinned, let close = self.onClose else { return false }
+                close()
+                return true
+            }))
+        }
+        setAccessibilityCustomActions(actions)
+    }
+
+    override func accessibilityPerformPress() -> Bool {
+        guard !isRenaming, let select = onSelect else { return false }
+        select()
+        return true
+    }
+
+    override var acceptsFirstResponder: Bool { !isRenaming }
+    override var focusRingMaskBounds: NSRect { bounds }
+    override func drawFocusRingMask() {
+        NSBezierPath(roundedRect: bounds, xRadius: LiquidGlassTokens.Radius.small,
+                     yRadius: LiquidGlassTokens.Radius.small).fill()
+    }
+    override func keyDown(with event: NSEvent) {
+        if !isRenaming, [36, 49, 76].contains(event.keyCode), accessibilityPerformPress() { return }
+        super.keyDown(with: event)
     }
 
     func beginInlineRename(currentText: String, placeholder: String, onCommit: @escaping (String) -> Void) {
@@ -206,10 +258,12 @@ private final class WorkspaceTabPillView: NSView, NSTextFieldDelegate {
         renameCommitHandler = onCommit
         renameField.stringValue = currentText
         renameField.placeholderString = placeholder
+        renameField.setAccessibilityLabel(L("重命名标签页", "Rename Tab"))
         titleLabel.isHidden = true
         pinBadge.isHidden = true
         closeButton.isHidden = true
         renameField.isHidden = false
+        refreshTabAccessibility()
         onLayoutChange?()
         if let window {
             window.makeFirstResponder(renameField)
@@ -233,6 +287,7 @@ private final class WorkspaceTabPillView: NSView, NSTextFieldDelegate {
         if commit {
             handler?(text)
         }
+        refreshTabAccessibility()
         onLayoutChange?()
     }
 
@@ -1606,6 +1661,9 @@ final class WorkspaceTabHostViewController: NSViewController {
         tabStack.orientation = .horizontal
         tabStack.alignment = .centerY
         tabStack.spacing = 6
+        tabStack.setAccessibilityElement(true)
+        tabStack.setAccessibilityRole(.tabGroup)
+        tabStack.setAccessibilityLabel(L("工作区标签页", "Workspace Tabs"))
         tabStack.wantsLayer = true
         tabStack.layer?.zPosition = 1
         tabStack.translatesAutoresizingMaskIntoConstraints = false
@@ -1848,6 +1906,7 @@ final class WorkspaceTabHostViewController: NSViewController {
             }
         }
 
+        tabStack.setAccessibilitySelectedChildren([activeEntry.pill as Any])
         let incomingView = activeEntry.kind.viewController.view
         syncMaintenanceNavigationFocus()
         incomingView.alphaValue = 1
@@ -1890,6 +1949,7 @@ final class WorkspaceTabHostViewController: NSViewController {
     @objc private func settingsDidChange(_ note: Notification) {
         // GlassSurfaceView independently applies appearance. Do not restart tabs on sliders.
         guard note.affectsSettingsDomain(.language) else { return }
+        tabStack.setAccessibilityLabel(L("工作区标签页", "Workspace Tabs"))
         addWorkspaceButton.toolTip = L("新建工作区标签页", "New Workspace Tab")
         tabManagerButton.toolTip = L("管理标签页（切换、重命名、固定与颜色标记）", "Manage Tabs (Switch, Rename, Pin & Color Tags)")
         refreshTabPills()

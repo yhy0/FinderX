@@ -87,13 +87,10 @@ if [[ "$FAST" == "1" ]]; then
         cp -R "$BIN_PATH/FinderX_FinderX.bundle" "$STAGE_BUNDLE/Contents/Resources/"
     fi
 
-    # Reuse existing helper if available; otherwise compile the tiny C helper (~0.1s)
-    if [[ -f "$APP_BUNDLE/Contents/Helpers/FinderXFanHelper" ]]; then
-        cp -a "$APP_BUNDLE/Contents/Helpers" "$STAGE_BUNDLE/Contents/"
-    else
-        mkdir -p "$STAGE_BUNDLE/Contents/Helpers"
-        clang -O0 -arch "$ARCH" -mmacosx-version-min=13.0 -isysroot "$SDK_PATH" -framework CoreFoundation -framework IOKit -I "$PROJECT_DIR/CNVMeSMART" "$PROJECT_DIR/CNVMeSMART/fan_helper.c" -o "$STAGE_BUNDLE/Contents/Helpers/FinderXFanHelper"
-    fi
+    # The privileged helper protocol and authorization must match this build.
+    # Never reuse a legacy setuid helper, even in fast development bundles.
+    mkdir -p "$STAGE_BUNDLE/Contents/Helpers"
+    clang -O0 -arch "$ARCH" -mmacosx-version-min=13.0 -isysroot "$SDK_PATH" -framework CoreFoundation -framework IOKit -framework Security -I "$PROJECT_DIR/CNVMeSMART" "$PROJECT_DIR/CNVMeSMART/fan_helper.c" -o "$STAGE_BUNDLE/Contents/Helpers/FinderXFanHelper"
 
     # Reuse existing extensions/screensaver if present; otherwise skip in --fast mode
     if [[ -d "$APP_BUNDLE/Contents/PlugIns" ]]; then
@@ -203,12 +200,12 @@ else
     BUILD_SPACE_BRIDGE=1 compile_binary "$STAGE_BUNDLE/Contents/MacOS/$EXEC_NAME" ${NATIVE_SWIFT_ARGS[@]+"${NATIVE_SWIFT_ARGS[@]}"} -framework WebKit -framework Security -framework ServiceManagement -framework FinderSync -framework IOKit -framework CoreAudio -framework AudioToolbox -framework CoreBluetooth -framework IOBluetooth -I "$PROJECT_DIR/CArchive" -I "$PROJECT_DIR/CNVMeSMART" -larchive -lsqlite3 "${SWIFT_FILES[@]}"
     mkdir -p "$STAGE_BUNDLE/Contents/Helpers"
     if [[ "$UNIVERSAL" == "1" ]]; then
-        clang -O2 -Wl,-dead_strip -arch arm64 -mmacosx-version-min=13.0 -isysroot "$SDK_PATH" -framework CoreFoundation -framework IOKit -I "$PROJECT_DIR/CNVMeSMART" "$PROJECT_DIR/CNVMeSMART/fan_helper.c" -o "$TMP_DIR/FinderXFanHelper-arm64"
-        clang -O2 -Wl,-dead_strip -arch x86_64 -mmacosx-version-min=13.0 -isysroot "$SDK_PATH" -framework CoreFoundation -framework IOKit -I "$PROJECT_DIR/CNVMeSMART" "$PROJECT_DIR/CNVMeSMART/fan_helper.c" -o "$TMP_DIR/FinderXFanHelper-x86_64"
+        clang -O2 -Wl,-dead_strip -arch arm64 -mmacosx-version-min=13.0 -isysroot "$SDK_PATH" -framework CoreFoundation -framework IOKit -framework Security -I "$PROJECT_DIR/CNVMeSMART" "$PROJECT_DIR/CNVMeSMART/fan_helper.c" -o "$TMP_DIR/FinderXFanHelper-arm64"
+        clang -O2 -Wl,-dead_strip -arch x86_64 -mmacosx-version-min=13.0 -isysroot "$SDK_PATH" -framework CoreFoundation -framework IOKit -framework Security -I "$PROJECT_DIR/CNVMeSMART" "$PROJECT_DIR/CNVMeSMART/fan_helper.c" -o "$TMP_DIR/FinderXFanHelper-x86_64"
         strip -x "$TMP_DIR/FinderXFanHelper-arm64" "$TMP_DIR/FinderXFanHelper-x86_64"
         lipo -create "$TMP_DIR/FinderXFanHelper-arm64" "$TMP_DIR/FinderXFanHelper-x86_64" -output "$STAGE_BUNDLE/Contents/Helpers/FinderXFanHelper"
     else
-        clang -O2 -Wl,-dead_strip -arch "$ARCH" -mmacosx-version-min=13.0 -isysroot "$SDK_PATH" -framework CoreFoundation -framework IOKit -I "$PROJECT_DIR/CNVMeSMART" "$PROJECT_DIR/CNVMeSMART/fan_helper.c" -o "$STAGE_BUNDLE/Contents/Helpers/FinderXFanHelper"
+        clang -O2 -Wl,-dead_strip -arch "$ARCH" -mmacosx-version-min=13.0 -isysroot "$SDK_PATH" -framework CoreFoundation -framework IOKit -framework Security -I "$PROJECT_DIR/CNVMeSMART" "$PROJECT_DIR/CNVMeSMART/fan_helper.c" -o "$STAGE_BUNDLE/Contents/Helpers/FinderXFanHelper"
         strip -x "$STAGE_BUNDLE/Contents/Helpers/FinderXFanHelper"
     fi
     compile_binary "$QL_BUNDLE/Contents/MacOS/$QL_NAME" -module-name "$QL_NAME" "${EXTENSION_ARGS[@]}" \

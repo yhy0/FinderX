@@ -157,13 +157,14 @@ final class SpatialDockWorkArea {
         attempted.removeAll()
     }
 
-    func update(snapshot:SpatialDockSnapshot, screens:[NSScreen], nativeSuppressed:Bool,
+    func update(snapshot:SpatialDockSnapshot, screenFrames:[(NSScreen, CGRect)], displays:[SpatialDockDisplay], nativeSuppressed:Bool,
                 dockFrames:[CGDirectDisplayID:CGRect], foregroundPID:pid_t?) {
-        let next:[CGDirectDisplayID:SpatialDockWorkAreaGeometry]=Dictionary(uniqueKeysWithValues:screens.compactMap { screen in
+        guard !snapshot.unifiedGeometryPending else { return }
+        let next:[CGDirectDisplayID:SpatialDockWorkAreaGeometry]=Dictionary(uniqueKeysWithValues:screenFrames.compactMap { screen, visible in
             guard let id=SpatialDockController.displayID(screen), !snapshot.blockedDisplays.contains(id),
-                  let dockFrame=dockFrames[id] else { return nil }
-            return (id, SpatialDockWorkAreaGeometry(displayID:id, screen:screen.frame, visible:screen.visibleFrame,
-                quartzScreen:CGDisplayBounds(id), dockFrame:dockFrame, nativeSuppressed:nativeSuppressed))
+                  let dockFrame=dockFrames[id], let display=displays.first(where: {$0.id == id}) else { return nil }
+            return (id, SpatialDockWorkAreaGeometry(displayID:id, screen:screen.frame, visible:visible,
+                quartzScreen:display.bounds, dockFrame:dockFrame, nativeSuppressed:nativeSuppressed))
         })
         // Dock width changes with content and hover. Only the stable work
         // area's actual bounds/Space invalidate queued window adjustments.
@@ -180,7 +181,7 @@ final class SpatialDockWorkArea {
         // for that transitional double-Dock geometry.
         let waitingForReplacement = AppSettings.shared.spatialDockHidesNativeDock && !nativeSuppressed
         let canAdjust = snapshot.authoritativeSpace && !waitingForReplacement && NSEvent.pressedMouseButtons == 0
-        let accessibility = AXIsProcessTrusted()
+        let accessibility = canAdjust && AXIsProcessTrusted()
         for (id,g) in next {
             let local = snapshot.windows.filter { window in
                 // Geometry fallback can drive retreat only; a resize needs

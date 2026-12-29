@@ -1,8 +1,101 @@
 import AppKit
+import ApplicationServices
 import XCTest
 @testable import FinderX
 
 final class SpatialDockContextMenuTests: XCTestCase {
+    func testWindowSelectionPrefersUniqueFocusThenMainWithoutGuessing() {
+        let rows = [SpatialDockWindowChoice(window: SpatialDockWindow(id: 11, pid: 123, bounds: .zero), title: "Same title"),
+                    SpatialDockWindowChoice(window: SpatialDockWindow(id: 12, pid: 123, bounds: .zero), title: "Same title"),
+                    SpatialDockWindowChoice(window: SpatialDockWindow(id: 13, pid: 123, bounds: .zero, minimized: true), title: "Minimized")]
+        func marked(_ focused: [Int], _ main: [Int]) -> [CGWindowID] {
+            SpatialDockWindowMenuSelection.applying(to: rows, focused: focused, main: main).filter(\.isFocused).map { $0.window.id }
+        }
+        XCTAssertEqual(marked([0], [1]), [11])
+        XCTAssertEqual(marked([], [1]), [12])
+        XCTAssertEqual(marked([1], [1]), [12])
+        XCTAssertTrue(marked([], []).isEmpty)
+        XCTAssertTrue(marked([0, 1], [1]).isEmpty)
+        XCTAssertTrue(marked([], [0, 1]).isEmpty)
+        XCTAssertTrue(marked([2], [0]).isEmpty)
+        XCTAssertTrue(marked([], [2]).isEmpty)
+        XCTAssertTrue(marked([3], []).isEmpty)
+        // The mark follows window identity, not duplicate document titles.
+        XCTAssertEqual(SpatialDockWindowMenuSelection.applying(to: rows, focused: [], main: [1]).map(\.menuDisplayTitle),
+                       ["Same title", "Same title", "◆ Minimized"])
+    }
+
+    func testIncompleteAXWindowListOnlyAddsActualFocusAndMainReferences() {
+        func candidates(_ listed: [Int], _ focused: Int?, _ main: Int?) -> [Int] {
+            SpatialDockWindowMenuSelection.supplementaryCandidates(listed, focused: focused, main: main, equal: ==)
+        }
+        XCTAssertEqual(candidates([], nil, nil), [])
+        XCTAssertEqual(candidates([], 1, 2), [1, 2])
+        XCTAssertEqual(candidates([], 1, 1), [1])
+        XCTAssertEqual(candidates([2, 3, 1], 1, 2), [2, 3, 1])
+        XCTAssertEqual(candidates([2, 3], 1, 2), [1, 2, 3])
+        XCTAssertEqual(candidates(Array(1...100), 100, 200).count, 66)
+    }
+
+    /// Read-only real application enumeration. Never activate an app or inspect
+    /// document contents. Compare stable, positive window IDs from AX before
+    /// and after the context-menu entry point so user focus changes don't
+    /// turn this into a false assertion.
+    @MainActor
+    func testLiveWindowChoicesForRunningAppsWithoutActivatingThem() async throws {
+        guard ProcessInfo.processInfo.environment["FINDERX_DOCK_WINDOW_MENU_LIVE"] == "1" else {
+            throw XCTSkip("Opt-in real application AX window list; read-only")
+        }
+        guard AXIsProcessTrusted() else { throw XCTSkip("Accessibility permission unavailable") }
+        _ = NSApplication.shared
+        let displays = NSScreen.screens.compactMap { SpatialDockController.displayGeometry($0) }
+        let apps = NSWorkspace.shared.runningApplications.filter {
+            !$0.isTerminated && $0.activationPolicy == .regular && $0.processIdentifier != getpid()
+        }.prefix(30)
+        let index = SpatialDockWindowIndex()
+        defer { index.invalidate() }
+        func selectedID(pid: pid_t) -> CGWindowID? {
+            let ax = DockWindowActionExecutor.makeAXApp(pid)
+            AXUIElementSetMessagingTimeout(ax, 0.08)
+            for attr in [kAXFocusedWindowAttribute, kAXMainWindowAttribute] {
+                var value: CFTypeRef?
+                guard AXUIElementCopyAttributeValue(ax, attr as CFString, &value) == .success,
+                      let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { continue }
+                let handle = value as! AXUIElement
+                AXUIElementSetMessagingTimeout(handle, 0.08)
+                if DockWindowActionExecutor.isStandard(handle),
+                   DockWindowActionExecutor.minimizedState(handle) != .minimized,
+                   let id = SpatialDockAXWindowID.read(handle) { return id }
+            }
+            return nil
+        }
+        var verifiedApps = 0
+        for app in apps {
+            guard let identity = SpatialDockProcessIdentity.read(app) else { continue }
+            let pid = app.processIdentifier
+            let before = selectedID(pid: pid)
+            let token = index.beginInteraction()
+            let start = ProcessInfo.processInfo.systemUptime
+            let rows: [SpatialDockWindowChoice] = await withCheckedContinuation { continuation in
+                index.allWindowChoices(pid: pid, displays: displays, expectedLaunch: identity, token: token) { continuation.resume(returning: $0) }
+            }
+            let milliseconds = (ProcessInfo.processInfo.systemUptime - start)*1000
+            let marked = rows.filter(\.isFocused)
+            XCTAssertLessThanOrEqual(marked.count, 1)
+            XCTAssertTrue(marked.allSatisfy { !$0.window.minimized })
+            let after = selectedID(pid: pid)
+            if let before, before == after, !app.isTerminated,
+               SpatialDockProcessIdentity.read(app) == identity {
+                XCTAssertEqual(marked.map { $0.window.id }, [before], "Stable native main/focus window must be represented")
+                if marked.first?.window.id == before { verifiedApps += 1 }
+            }
+            print(String(format: "DOCK_WINDOW_MENU_LIVE %@ rows=%d checked=%d elapsed=%.1fms",
+                         app.localizedName ?? "Application", rows.count, marked.count, milliseconds))
+        }
+        guard verifiedApps >= 2 else { throw XCTSkip("Fewer than two apps exposed stable standard window IDs") }
+        print("DOCK_WINDOW_MENU_VERIFIED_APPS \(verifiedApps)")
+    }
+
     @MainActor
     func testNativeRestoreIsExclusiveToDockBackgroundRightClick() throws {
         _ = NSApplication.shared
@@ -14,6 +107,14 @@ final class SpatialDockContextMenuTests: XCTestCase {
         let track = try XCTUnwrap(SpatialMediaTrack.event(source:.music,title:"Fixture",artist:"Sample",state:"playing",durationMS:1000,positionMS:0,now:ProcessInfo.processInfo.systemUptime))
         panel.renderRail([entry], media:track, on:screen, activities:[.playing(track)], icon:{ _ in nil })
         RunLoop.main.run(until:Date().addingTimeInterval(0.2))
+        // Native input is deliberately blocked during panel transitions. Settle
+        // the fixture synchronously so wall-clock scheduling and the real
+        // pointer cannot make the independent context-menu assertion flaky.
+        panel.bar.prepareForScopeChange(animated: false)
+        panel.setScopeInteractionEnabled(true)
+        panel.showNormally()
+        panel.bar.settle(immediate: true)
+        XCTAssertFalse(panel.panel.ignoresMouseEvents)
         var routed: SpatialDockContextMenuScope?
         panel.bar.selectItem = { _,_,menu in if menu { routed = .item } }
         panel.bar.activityMenu = { kind,_ in routed = kind == nil ? .dockBackground : .item }
@@ -34,9 +135,18 @@ final class SpatialDockContextMenuTests: XCTestCase {
         XCTAssertFalse(try XCTUnwrap(routed).showsNativeDockRestore(hidesNativeDock:true))
         routed = nil
         let glass = panel.bar.visibleGlassFrame
-        let empty = NSPoint(x:glass.minX+2,y:glass.midY)
+        // The live pointer may magnify the first icon into the glass edge.
+        // Find genuine visible background, not an assumed fixed 2pt inset.
+        let occupied = Array(panel.bar.membershipFrames.values) + Array(panel.bar.activityFrames.values)
+        let candidates = [glass.midY, glass.minY + 3, glass.maxY - 3].flatMap { y in
+            stride(from: glass.minX + 3, to: glass.maxX - 2, by: 1).map { NSPoint(x: $0, y: y) }
+        }
+        let empty = try XCTUnwrap(candidates.first { point in
+            glass.contains(point) && panel.bar.bounds.contains(point) &&
+                !occupied.contains { $0.insetBy(dx: -1, dy: -1).contains(point) }
+        }, "The fixture must have one true blank point inside the visible Dock glass")
         XCTAssertTrue(glass.contains(empty))
-        XCTAssertFalse(tile.contains(empty))
+        XCTAssertFalse(occupied.contains { $0.contains(empty) })
         try rightClick(empty)
         XCTAssertEqual(routed,.dockBackground)
         XCTAssertTrue(try XCTUnwrap(routed).showsNativeDockRestore(hidesNativeDock:true))

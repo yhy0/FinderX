@@ -70,6 +70,10 @@ struct SpatialDockSnapshot: Sendable {
     /// A fresh native topology plus visible geometry, NOT exact membership.
     /// Only unified app rails consume this; work-area moves still need authority.
     var unifiedTopology = false
+    /// A double-verified topology can re-enable an existing ordinary Unified
+    /// rail before Quartz geometry arrives. Never use this model for work-area,
+    /// reveal/lease decisions, or a render that could imply window ownership.
+    var unifiedGeometryPending = false
     var desktopOrder: [CGDirectDisplayID: [UInt64]] = [:]
     var fullscreenGroups: [SpatialDockAppGroup] = []
     /// Current native type-4 Spaces only. Unknown/auxiliary system Spaces

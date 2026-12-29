@@ -274,6 +274,7 @@ final class PixelPetStudioView: NSView {
     private let hideDesktopIconsSwitch = NSSwitch()
     private let lockWidgetsSwitch = NSSwitch()
     private let openRouterKeyField = NSSecureTextField()
+    private var openRouterKeySavePending = false
 
     // Tab 3: Pixel Keyboard & Mouse Heatmap
     private let inputHeatmapView = PixelInputHeatmapView()
@@ -789,7 +790,7 @@ final class PixelPetStudioView: NSView {
         hideDesktopIconsSwitch.isEnabled = s.desktopWidgetsEnabled && s.showDesktopBoxWidget
         lockWidgetsSwitch.isEnabled = s.desktopWidgetsEnabled
 
-        if openRouterKeyField.currentEditor() == nil {
+        if openRouterKeyField.currentEditor() == nil && !openRouterKeySavePending {
             openRouterKeyField.stringValue = s.openRouterAPIKey
         }
     }
@@ -933,7 +934,28 @@ final class PixelPetStudioView: NSView {
     }
 
     @objc private func openRouterKeyCommitted() {
-        AppSettings.shared.openRouterAPIKey = openRouterKeyField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let key = openRouterKeyField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        openRouterKeySavePending = false
+        guard AppSettings.shared.saveOpenRouterAPIKey(key) else {
+            openRouterKeySavePending = true
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = L("无法保存 API Key", "Could not save API key")
+            alert.informativeText = L("未能确认钥匙串已保存密钥。输入仍保留，请解锁钥匙串后重试。",
+                                      "Could not verify that Keychain saved the key. Your input is retained; unlock Keychain and retry.")
+            alert.addButton(withTitle: L("好", "OK"))
+            if let window, window.attachedSheet == nil {
+                alert.beginSheetModal(for: window)
+            } else if window == nil {
+                // No window from which to present a sheet; keep the pending
+                // value rather than activating or opening an unrelated window.
+                openRouterKeyField.toolTip = alert.informativeText
+            } else {
+                openRouterKeyField.toolTip = alert.informativeText
+            }
+            return
+        }
+        openRouterKeyField.toolTip = nil
         LLMQuotaService.shared.refreshNow()
     }
 

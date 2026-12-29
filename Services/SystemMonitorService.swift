@@ -1,5 +1,7 @@
 import AppKit
 import CNVMeSMART
+import CryptoKit
+import Security
 import Darwin
 import Foundation
 import IOKit
@@ -2174,6 +2176,8 @@ struct FanAuthorizationGeneration {
 
     mutating func invalidate() { generation &+= 1 }
 
+    var current: UInt64 { generation }
+
     func permits(_ ticket: UInt64) -> Bool { ticket == generation }
 
     func command(for ticket: UInt64, mode: FanControlMode, fraction: Double?) -> String? {
@@ -2191,10 +2195,112 @@ struct FanAuthorizationGeneration {
 }
 
 
+/// Shared by the fan and battery controllers. Protocol v4/v5 did not
+/// authenticate callers. Never invoke their hardware commands from a new host.
+enum FanHelperAuthorizationPolicy {
+    static let installedPath = "/Library/PrivilegedHelperTools/FinderXFanHelper"
+    static let policyPath = "/Library/PrivilegedHelperTools/FinderXFanHelper.authorization"
+    static let version = "6"
+
+    static func acceptsProtocol(_ value: String) -> Bool {
+        value.trimmingCharacters(in: .whitespacesAndNewlines) == version
+    }
+
+    static func trustedBinaryStat(_ st: stat) -> Bool {
+        st.st_uid == 0 && (st.st_mode & S_IFMT) == S_IFREG &&
+        (st.st_mode & 0o7777) == 0o4755 && st.st_nlink == 1
+    }
+
+    static func hasTrustedBinary() -> Bool {
+        var st = stat()
+        guard lstat(installedPath, &st) == 0 else { return false }
+        return trustedBinaryStat(st)
+    }
+
+    /// One non-mutating handshake validates protocol and actual signed
+    /// caller. Legacy v4/v5 do not recognize --authorized and fail closed.
+    static func isInstalledAndAuthorized() -> Bool {
+        guard hasTrustedBinary() else { return false }
+        let checker = Process()
+        checker.executableURL = URL(fileURLWithPath: installedPath)
+        checker.arguments = ["--authorized"]
+        let pipe = Pipe()
+        checker.standardOutput = pipe
+        checker.standardError = FileHandle.nullDevice
+        do { try checker.run() } catch { return false }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        checker.waitUntilExit()
+        return checker.terminationStatus == 0 &&
+               acceptsProtocol(String(data: data, encoding: .utf8) ?? "")
+    }
+
+    struct InstallationIdentity {
+        let uid: uid_t
+        let requirementHex: String
+        let helperSHA256: String
+    }
+
+    /// Bind the administrator's approval to the calling signed application
+    /// and the helper bytes inspected before the authorization prompt.
+    static func installationIdentity(for helper: URL) -> InstallationIdentity? {
+        let uid = getuid()
+        guard uid != 0 else { return nil }
+        var selfCode: SecCode?
+        var staticCode: SecStaticCode?
+        var req: SecRequirement?
+        var reqData: CFData?
+        var bundleCode: SecStaticCode?
+        guard SecCodeCopySelf([], &selfCode) == errSecSuccess, let selfCode,
+              SecCodeCheckValidity(selfCode, [], nil) == errSecSuccess,
+              SecCodeCopyStaticCode(selfCode, [], &staticCode) == errSecSuccess, let staticCode,
+              SecCodeCopyDesignatedRequirement(staticCode, [], &req) == errSecSuccess, let req,
+              SecCodeCheckValidity(selfCode, [], req) == errSecSuccess,
+              SecRequirementCopyData(req, [], &reqData) == errSecSuccess, let reqData,
+              SecStaticCodeCreateWithPath(Bundle.main.bundleURL as CFURL, [], &bundleCode) == errSecSuccess,
+              let bundleCode else { return nil }
+        // Require the packaged bundle's nested signed helper and resources to
+        // be valid. The digest is independently verified in the root-owned
+        // staging directory, so swapping bytes during the prompt is denied.
+        let digest: () -> String? = {
+            guard let bytes = try? Data(contentsOf: helper) else { return nil }
+            return SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+        }
+        guard let before = digest(),
+              SecStaticCodeCheckValidity(bundleCode, SecCSFlags(rawValue: kSecCSStrictValidate | kSecCSCheckNestedCode), req) == errSecSuccess,
+              digest() == before else { return nil }
+        let bytes = reqData as Data
+        guard !bytes.isEmpty, bytes.count <= 8192 else { return nil }
+        return InstallationIdentity(uid: uid, requirementHex: bytes.map { String(format: "%02x", $0) }.joined(), helperSHA256: before)
+    }
+
+    static func shellEscape(_ value: String) -> String {
+        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    /// A root-owned directory and private temporary files protect publication.
+    /// Disable the legacy setuid bit before publication; interrupted upgrades
+    /// are fail-closed, rather than leaving an unauthenticated helper active.
+    static func installCommand(helper: URL, identity: InstallationIdentity) -> String {
+        let e = shellEscape
+        return """
+        set -eu; umask 077; d='/Library/PrivilegedHelperTools'; dst=\(e(installedPath)); policy=\(e(policyPath)); \
+        if [ ! -d "$d" ]; then /bin/mkdir -m 755 -p "$d"; fi; \
+        [ ! -L "$d" ] && [ -d "$d" ] && [ "$(/usr/bin/stat -f '%u:%Lp' "$d")" = '0:755' ] || exit 1; \
+        h=$(/usr/bin/mktemp "$d/.FinderXFanHelper.XXXXXX"); a=$(/usr/bin/mktemp "$d/.FinderXFanAuthorization.XXXXXX"); \
+        trap '/bin/rm -f "$h" "$a"' 0; /bin/cp -f \(e(helper.path)) "$h"; \
+        got=$(/usr/bin/shasum -a 256 "$h"); [ "${got%% *}" = \(e(identity.helperSHA256)) ] || exit 1; \
+        /usr/bin/printf '%s\\n' 'FinderXFanHelper-6' \(e(String(identity.uid))) \(e(identity.requirementHex)) > "$a"; \
+        /usr/sbin/chown root:wheel "$h" "$a"; /bin/chmod 700 "$h"; /bin/chmod 600 "$a"; \
+        for p in "$dst" "$policy"; do [ ! -L "$p" ] || exit 1; if [ -e "$p" ]; then [ -f "$p" ] && [ "$(/usr/bin/stat -f '%u' "$p")" = '0' ] || exit 1; fi; done; \
+        if [ -e "$dst" ]; then /bin/chmod u-s "$dst"; fi; \
+        /bin/mv -f "$a" "$policy"; /bin/mv -f "$h" "$dst"; /bin/chmod 4755 "$dst"
+        """
+    }
+}
+
 @MainActor
 private final class FanControlManager {
-    nonisolated private static let installedHelperPath = "/Library/PrivilegedHelperTools/FinderXFanHelper"
-    nonisolated private static let expectedHelperVersion = "5"
+    nonisolated private static let installedHelperPath = FanHelperAuthorizationPolicy.installedPath
 
     private(set) var mode: FanControlMode
     private(set) var targetPercent: Int?
@@ -2203,7 +2309,6 @@ private final class FanControlManager {
     private(set) var statusMessage: String?
 
     private let isAppleSilicon: Bool
-    private let controlFilePath: String
     private let workerQueue = DispatchQueue(label: "com.local.finderx.fancontrol", qos: .utility)
     private var helperRunning = false
     private var authorizationGeneration = FanAuthorizationGeneration()
@@ -2233,12 +2338,11 @@ private final class FanControlManager {
         #else
         self.isAppleSilicon = false
         #endif
-        self.controlFilePath = "/tmp/finderx_fan_ctrl_\(getuid()).txt"
         // Never spawn a subprocess / call Process.waitUntilExit() inside singleton init on the main thread:
         // NSConcreteTask.waitUntilExit pumps the main RunLoop, allowing AppKit window restoration to re-enter
         // SystemMonitorService.shared while its dispatch_once is still in progress (recursive lock SIGTRAP).
         let hasBinary = Self.hasPersistentHelperBinary()
-        self.helperInstalled = hasBinary
+        self.helperInstalled = false // legacy/unverified helpers must not be used for writes
         let savedMode = FanControlMode(rawValue: AppStorage.fanControlModeRaw) ?? .auto
         self.mode = savedMode
         self.needsInitialApply = (savedMode != .auto)
@@ -2253,33 +2357,13 @@ private final class FanControlManager {
         }
     }
 
-    /// Fast, non-blocking filesystem check for the persistent setuid-root fan helper binary.
+    /// Fast filesystem check, before the asynchronous code-identity query.
     nonisolated private static func hasPersistentHelperBinary() -> Bool {
-        let path = installedHelperPath
-        var st = stat()
-        guard stat(path, &st) == 0 else { return false }
-        return st.st_uid == 0 && (st.st_mode & S_ISUID) != 0 && (st.st_mode & S_IXUSR) != 0
+        FanHelperAuthorizationPolicy.hasTrustedBinary()
     }
 
-    /// Verifies that the persistent setuid-root fan helper is installed, root-owned, and matches the current protocol version.
     nonisolated private static func checkPersistentHelperInstalled() -> Bool {
-        guard hasPersistentHelperBinary() else { return false }
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: installedHelperPath)
-        proc.arguments = ["--version"]
-        let pipe = Pipe()
-        proc.standardOutput = pipe
-        proc.standardError = FileHandle.nullDevice
-        do {
-            try proc.run()
-        } catch {
-            return false
-        }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        proc.waitUntilExit()
-        guard proc.terminationStatus == 0 else { return false }
-        let version = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        return version == expectedHelperVersion || version == "4"
+        FanHelperAuthorizationPolicy.isInstalledAndAuthorized()
     }
 
     private func refreshHelperInstalledStatusAsync() {
@@ -2306,36 +2390,87 @@ private final class FanControlManager {
     }
 
     private var helperProcess: Process?
+    private var helperInput: FileHandle?
 
-    /// Spawns the pre-installed setuid-root helper daemon silently with zero password prompt.
-    private func launchInstalledHelperDaemon(initialCommand: String) -> Bool {
-        let ctrl = controlFilePath
-        try? initialCommand.write(toFile: ctrl, atomically: true, encoding: .utf8)
-        if helperRunning, let existing = helperProcess, existing.isRunning {
-            authRequired = false
-            return true
+    /// The anonymous pipe is only writable by the authorized launching
+    /// application. A failed/broken write closes it, triggering the helper's
+    /// EOF auto-restoration. Small nonblocking writes cannot stall AppKit.
+    @discardableResult
+    private func sendHelperCommand(_ command: String) -> Bool {
+        guard let input = helperInput, let data = command.data(using: .utf8),
+              !data.isEmpty, data.count < 64 else { return false }
+        let written = data.withUnsafeBytes { bytes in
+            Darwin.write(input.fileDescriptor, bytes.baseAddress, bytes.count)
         }
-        let pid = ProcessInfo.processInfo.processIdentifier
+        guard written == data.count else {
+            closeHelperInput()
+            DebugLog.warn("FanControl", "Fan helper input closed after command delivery failure")
+            return false
+        }
+        return true
+    }
+
+    private func closeHelperInput() {
+        try? helperInput?.close()
+        helperInput = nil
+        helperRunning = false
+    }
+
+    /// Spawns only the authenticated protocol, never legacy setuid helpers.
+    private func launchInstalledHelperDaemon(initialCommand: String) -> Bool {
+        if let existing = helperProcess, existing.isRunning {
+            guard helperRunning else { return false } // prior helper restoring after EOF
+            return sendHelperCommand(initialCommand)
+        }
+        let ticket = authorizationGeneration.current
+        let installed = Self.checkPersistentHelperInstalled()
+        // Process.waitUntilExit may pump the main run loop. A different
+        // mode, stop, or uninstall may have won while authorization ran.
+        guard authorizationGeneration.permits(ticket) else { return false }
+        guard installed else {
+            helperInstalled = false
+            return false
+        }
+        let pipe = Pipe()
+        let writer = pipe.fileHandleForWriting
+        let fd = writer.fileDescriptor
+        guard fcntl(fd, F_SETNOSIGPIPE, 1) == 0,
+              fcntl(fd, F_SETFD, FD_CLOEXEC) == 0,
+              fcntl(fd, F_SETFL, O_NONBLOCK) == 0 else { return false }
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: Self.installedHelperPath)
-        proc.arguments = ["--daemon", "\(pid)", ctrl]
+        proc.arguments = ["--daemon"]
+        proc.standardInput = pipe
         proc.standardOutput = FileHandle.nullDevice
         proc.standardError = FileHandle.nullDevice
         proc.terminationHandler = { [weak self] terminated in
             DispatchQueue.main.async {
                 guard let self, self.helperProcess === terminated else { return }
-                self.helperRunning = false
+                self.closeHelperInput()
                 self.helperProcess = nil
+                if terminated.terminationStatus == 5 {
+                    self.helperInstalled = false
+                    self.authRequired = self.mode != .auto
+                    self.statusMessage = L("需要重新授权控速助手", "Fan helper must be reauthorized")
+                }
             }
         }
         do {
             try proc.run()
+            try? pipe.fileHandleForReading.close()
             helperProcess = proc
+            helperInput = writer
             helperRunning = true
+            guard authorizationGeneration.permits(ticket) else {
+                closeHelperInput()
+                return false
+            }
+            guard sendHelperCommand(initialCommand) else { return false }
             authRequired = false
-            DebugLog.info("FanControl", "Launched persistent fan helper silently (pid=\(proc.processIdentifier))")
+            DebugLog.info("FanControl", "Launched authorized fan helper (pid=\(proc.processIdentifier))")
             return true
         } catch {
+            try? writer.close()
             DebugLog.warn("FanControl", "Failed to launch persistent fan helper: \(error.localizedDescription)")
             return false
         }
@@ -2588,7 +2723,12 @@ private final class FanControlManager {
         }
 
         let dst = Self.installedHelperPath
-        let installCmd = "mkdir -p /Library/PrivilegedHelperTools && cp -f \(shellEscape(helperURL.path)) \(shellEscape(dst)) && chown root:wheel \(shellEscape(dst)) && chmod 4755 \(shellEscape(dst))"
+        guard let identity = FanHelperAuthorizationPolicy.installationIdentity(for: helperURL) else {
+            statusMessage = L("应用签名或控速助手验证失败，未安装", "App signature or fan helper verification failed; not installed")
+            completion(false)
+            return
+        }
+        let installCmd = FanHelperAuthorizationPolicy.installCommand(helper: helperURL, identity: identity)
         let appleScriptSource = "do shell script \"\(appleScriptEscape(installCmd))\" with administrator privileges"
 
         workerQueue.async { [weak self] in
@@ -2632,8 +2772,8 @@ private final class FanControlManager {
     func uninstallHelper(completion: @escaping (Bool) -> Void) {
         authorizationGeneration.invalidate()
         if helperRunning {
-            try? "stop\n".write(toFile: controlFilePath, atomically: true, encoding: .utf8)
-            helperRunning = false
+            sendHelperCommand("stop\n")
+            closeHelperInput()
         }
         mode = .auto
         AppStorage.fanControlModeRaw = FanControlMode.auto.rawValue
@@ -2642,7 +2782,7 @@ private final class FanControlManager {
         lastAppliedFraction = nil
 
         let dst = Self.installedHelperPath
-        let removeCmd = "rm -f \(shellEscape(dst))"
+        let removeCmd = "/bin/rm -f \(shellEscape(dst)) \(shellEscape(FanHelperAuthorizationPolicy.policyPath))"
         let appleScriptSource = "do shell script \"\(appleScriptEscape(removeCmd))\" with administrator privileges"
         workerQueue.async { [weak self] in
             var errorInfo: NSDictionary?
@@ -2663,9 +2803,11 @@ private final class FanControlManager {
     func shutdownAndRestoreAuto() {
         authorizationGeneration.invalidate()
         if helperRunning {
-            try? "stop\n".write(toFile: controlFilePath, atomically: true, encoding: .utf8)
+            sendHelperCommand("stop\n")
+            closeHelperInput()
             return
         }
+        if helperProcess?.isRunning == true { return }
         let conn = fx_smc_open()
         if conn != 0 {
             _ = fx_smc_restore_all_fans_auto(conn, nil, nil)
@@ -2674,23 +2816,26 @@ private final class FanControlManager {
     }
 
     private func applyManualFractionAsync(_ fraction: Double) {
+        let ticket = authorizationGeneration.current
         lastAppliedFraction = fraction
         let line = String(format: "set %.2f\n", fraction)
         if helperRunning {
-            try? line.write(toFile: controlFilePath, atomically: true, encoding: .utf8)
+            sendHelperCommand(line)
             return
         }
+        if helperProcess?.isRunning == true { return } // wait for EOF restoration
         // If the persistent setuid helper is already installed, launch it silently without prompting!
-        if helperInstalled || Self.checkPersistentHelperInstalled() {
-            helperInstalled = true
+        if helperInstalled || Self.hasPersistentHelperBinary() {
             if launchInstalledHelperDaemon(initialCommand: line) {
+                helperInstalled = true
                 statusMessage = mode == .maxCool
                     ? L("强力全速降温中", "Max cooling active")
                     : L("智能控温运行中", "Smart Cool active")
                 return
             }
         }
-        guard !isApplying else { return }
+        guard authorizationGeneration.permits(ticket), helperProcess?.isRunning != true,
+              !isApplying else { return }
         isApplying = true
         workerQueue.async { [weak self] in
             let conn = fx_smc_open()
@@ -2722,20 +2867,20 @@ private final class FanControlManager {
     }
 
     private func restoreAutoAsync() {
+        let ticket = authorizationGeneration.current
         if helperRunning {
-            try? "auto\n".write(toFile: controlFilePath, atomically: true, encoding: .utf8)
+            sendHelperCommand("auto\n")
             return
         }
+        if helperProcess?.isRunning == true { return } // EOF restoration in progress
         // 若持久化 setuid-root 助手已安装，优先拉起它静默恢复系统自动温控，避免非 root 进程直写 SMC 静默失败
-        if helperInstalled || Self.checkPersistentHelperInstalled() {
-            helperInstalled = true
+        if helperInstalled || Self.hasPersistentHelperBinary() {
             if launchInstalledHelperDaemon(initialCommand: "auto\n") {
+                helperInstalled = true
                 return
             }
         }
-        if FileManager.default.fileExists(atPath: controlFilePath) {
-            try? "auto\n".write(toFile: controlFilePath, atomically: true, encoding: .utf8)
-        }
+        guard authorizationGeneration.permits(ticket), helperProcess?.isRunning != true else { return }
         workerQueue.async {
             let conn = fx_smc_open()
             if conn != 0 {

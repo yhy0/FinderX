@@ -69,6 +69,18 @@ final class SpatialDockMetadataProjectionTests:XCTestCase {
         XCTAssertEqual(Set(current.visible.keys),[1,6])
         XCTAssertEqual(current.ids[42],[1,2,3])
         XCTAssertEqual(current.records[1]?.bounds.width,500)
+        // Ordinary primary clicks need all process-owned layer-zero IDs
+        // before considering an entire-process move. Reuse the very same
+        // Quartz list, including tiny/unknown-geometry surfaces and hidden
+        // windows; omit high-layer or unrelated PID records. The periodic
+        // hot path doesn't allocate these sets.
+        XCTAssertNil(current.layerZeroOwners)
+        let click = try XCTUnwrap(SpatialDockSpaceScope.projectQuartzMetadata(rows:rows,regularPIDs:pids,
+                                                                            collectLayerZeroOwnership:true))
+        XCTAssertTrue(same(click,current))
+        XCTAssertEqual(click.layerZeroOwners?[42],[1,2,3,5,8])
+        XCTAssertEqual(click.layerZeroOwners?[43],[6])
+        XCTAssertNil(click.layerZeroOwners?[44])
         XCTAssertNil(SpatialDockSpaceScope.projectQuartzMetadata(rows:(values+["invalid non-dictionary row"]) as NSArray,regularPIDs:pids),
                      "Incomplete inventory must never authorize app-only absence proof")
     }

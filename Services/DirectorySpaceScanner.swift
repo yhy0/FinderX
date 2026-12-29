@@ -329,8 +329,18 @@ struct DirectorySpaceReport {
         }
     }
 
+    /// Exact logical file totals originating from the final directory walk.
+    /// Space Analysis's `bytes` and rankings measure allocated blocks instead.
+    /// Only these explicitly measured logical values may warm the list cache.
+    struct LogicalFolderSizeSeed {
+        let url: URL
+        let bytes: Int64
+        let modified: Date
+    }
+
     let root: URL
     var bytes: Int64 = 0
+    var logicalFolderSizeSeeds: [LogicalFolderSizeSeed] = []
     var files = 0
     var excludedVolumes = 0
     var excludedTrash = false
@@ -373,6 +383,9 @@ struct DirectorySpaceReport {
 
     mutating func removeTrashed(paths removedPaths: Set<String>) {
         guard !removedPaths.isEmpty else { return }
+        // A post-scan removal adjusts allocated estimates, not the exact
+        // logical totals. Never publish those now-obsolete logical seeds.
+        logicalFolderSizeSeeds.removeAll()
         var removedBytes: Int64 = 0
         var seenRemoved = Set<String>()
         for category in Category.allCases {
@@ -989,6 +1002,8 @@ enum DirectorySpaceScanner {
     private struct SubtreeResult {
         var childEntry: DirectorySpaceReport.Entry
         var bytes: Int64 = 0
+        // Only accumulated in detailed scans; nil means logical overflow.
+        var logicalBytes: Int64? = 0
         var files: Int = 0
         var excludedVolumes: Int = 0
         var excludedTrash = false
@@ -1309,6 +1324,7 @@ enum DirectorySpaceScanner {
         var staticTopEntries: [DirectorySpaceReport.Entry] = []
         var initialDirEntries: [DirectorySpaceReport.Entry] = []
         var fileBytes: Int64 = 0
+        var logicalBytes: Int64? = 0
         var fileCount = 0
         var topChildrenRanking = DirectorySpaceReport.Ranking()
         var topLargeFiles = DirectorySpaceReport.Ranking()
@@ -1343,6 +1359,7 @@ enum DirectorySpaceScanner {
                 fileBytes += bytes
                 fileCount += 1
                 if detailed {
+                    logicalBytes = addingLogicalBytes(logicalBytes, fileBytesFromStat(child.statInfo, detailed: false))
                     let entry = DirectorySpaceReport.Entry(
                         url: url, isDirectory: false, isPackage: false, modified: modified,
                         identity: FileIdentity(child.statInfo), bytes: bytes, state: .complete
@@ -1450,6 +1467,7 @@ enum DirectorySpaceScanner {
 
         for result in subtreeResults.compactMap({ $0 }) {
             report.bytes += result.bytes
+            if detailed { logicalBytes = addingLogicalBytes(logicalBytes, result.logicalBytes) }
             report.files += result.files
             report.errors += result.errors
             report.excludedVolumes += result.excludedVolumes
@@ -1465,12 +1483,34 @@ enum DirectorySpaceScanner {
 
         let limited = rootLimited || accumulator.isLimited
         report.state = (report.errors > 0 || limited || control.isCancelled) ? .partial : .complete
+        // A list walk includes the Trash, while detailed analysis deliberately
+        // excludes it; neither an excluded nor a cancelled walk can warm it.
+        let canSeed = !control.isCancelled && !report.excludedTrash
+        if canSeed, report.state == .complete, let bytes = detailed ? logicalBytes : report.bytes {
+            report.logicalFolderSizeSeeds.append(.init(url: report.root, bytes: bytes, modified: modificationDate(rootStat)))
+        }
         if detailed {
             report.directFiles = staticTopEntries
                 .filter { !$0.isDirectory && $0.state != .unavailable }
                 .sorted { ($0.bytes ?? -1) > ($1.bytes ?? -1) }
             for category in DirectorySpaceReport.Category.allCases {
                 report.rankings[category]?.finish(captureIdentity: true)
+            }
+            if canSeed {
+                // Keep the existing bounded, ranked immediate-directory
+                // reuse policy. The logical sum comes from the *same* stat
+                // observations, so no additional walk or metadata I/O.
+                let rankedDirectories = Set(report.ranking(.children).entries.lazy
+                    .filter { $0.isDirectory && $0.state == .complete }.map(\.url))
+                for (index, result) in subtreeResults.enumerated() {
+                    guard let result, let bytes = result.logicalBytes,
+                          rankedDirectories.contains(result.childEntry.url) else { continue }
+                    // A root-volume walk excludes /System/Volumes, whereas
+                    // a standalone /System list walk does not use that rule.
+                    guard !isRootSlash || dirChildren[index].path != "/System" else { continue }
+                    report.logicalFolderSizeSeeds.append(.init(url: result.childEntry.url, bytes: bytes,
+                                                               modified: modificationDate(dirChildren[index].statInfo)))
+                }
             }
             if let liveTree, !control.isCancelled {
                 liveTree.finalize(
@@ -1723,6 +1763,7 @@ enum DirectorySpaceScanner {
                     } else if modeType == S_IFREG {
                         let bytes = fileBytesFromStat(st, detailed: detailed)
                         result.bytes += bytes
+                        if detailed { result.logicalBytes = addingLogicalBytes(result.logicalBytes, fileBytesFromStat(st, detailed: false)) }
                         result.files += 1
                         batchFiles += 1
                         batchBytes += bytes
@@ -1788,6 +1829,24 @@ enum DirectorySpaceScanner {
             liveTree.markSubtreeComplete(nodeIndex: childTreeNodeIndex, state: result.childEntry.state)
         }
         return result
+    }
+
+    /// A detailed scan must not overflow/trap solely because a sparse
+    /// filesystem's logical total no longer fits Int64. Withhold that seed.
+    @inline(__always)
+    private static func addingLogicalBytes(_ lhs: Int64?, _ rhs: Int64?) -> Int64? {
+        guard let lhs, let rhs else { return nil }
+        let (sum, overflow) = lhs.addingReportingOverflow(rhs)
+        return overflow ? nil : sum
+    }
+
+    /// Preserve the observed subsecond timestamp exactly as Foundation's
+    /// resourceValues do. The ranking's second-resolution display metadata
+    /// cannot serve as a cache validation timestamp.
+    private static func modificationDate(_ st: stat) -> Date {
+        Date(timeIntervalSinceReferenceDate:
+            TimeInterval(st.st_mtimespec.tv_sec) - Date.timeIntervalBetween1970AndReferenceDate
+            + TimeInterval(st.st_mtimespec.tv_nsec) / 1_000_000_000)
     }
 
     @inline(__always)

@@ -59,11 +59,20 @@ enum AlertPresenter {
         let cancel = alert.addButton(withTitle: cancelTitle)
         if style == .critical {
             confirm.hasDestructiveAction = true
-            alert.layout()
+        }
+        // AppKit recognizes the literal English "Cancel" automatically,
+        // but localized labels (for example "取消") may have no Escape
+        // shortcut. Establish button semantics after native layout, for
+        // copy-only and warning confirmations as well as critical ones.
+        alert.layout()
+        if style == .critical {
             alert.window.defaultButtonCell = nil
             confirm.keyEquivalent = ""
-            cancel.keyEquivalent = "\u{1b}"
+        } else {
+            alert.window.defaultButtonCell = confirm.cell as? NSButtonCell
+            confirm.keyEquivalent = "\r"
         }
+        cancel.keyEquivalent = "\u{1b}"
         return alert
     }
 

@@ -24,3 +24,6 @@ unset FINDERX_BENCH_STRICT
 filter="$(python3 -B docs/qa/conditional_tests.py fixture-filter)"
 swift test "$@" --skip-build --filter "$filter" 2>&1 | tee "$out/native-fixture.log"
 python3 -B docs/qa/conditional_tests.py require-fixtures "$out/native-fixture.log"
+# Dynamic signed-caller authorization gate; the fixture is unprivileged and
+# links no SMC/IOKit hardware operations.
+bash Tests/NativeQA/fan-helper-auth.sh 2>&1 | tee "$out/native-helper-auth.log"

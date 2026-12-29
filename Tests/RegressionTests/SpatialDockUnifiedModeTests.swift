@@ -58,6 +58,9 @@ final class SpatialDockUnifiedModeTests: XCTestCase {
         stale.activeSpaceIDs.removeValue(forKey: 2)
         XCTAssertTrue(SpatialDockEdgeRevealPolicy.fullscreenEligible(snapshot: stale, nativeSuppressed: true).isEmpty)
         stale = sample
+        stale.unifiedGeometryPending = true
+        XCTAssertTrue(SpatialDockEdgeRevealPolicy.fullscreenEligible(snapshot: stale, nativeSuppressed: true).isEmpty)
+        stale = sample
         stale.unifiedTopology = false
         XCTAssertTrue(SpatialDockEdgeRevealPolicy.fullscreenEligible(snapshot: stale, nativeSuppressed: true).isEmpty)
     }
@@ -200,6 +203,112 @@ final class SpatialDockUnifiedModeTests: XCTestCase {
         let ordered=durations.sorted()
         print(String(format:"UNIFIED_NATIVE_READ screens=%d samples=%d fullscreenProofs=%d p50=%.2fms max=%.2fms",displays.count,ordered.count,fullscreenProofs,ordered[ordered.count/2],ordered.last!))
     }
+
+    #if DEBUG
+    @MainActor
+    func testNativeFullscreenPanelReuseCancelsRetreatAnimation() throws {
+        guard ProcessInfo.processInfo.environment["FINDERX_UNIFIED_DOCK_NATIVE"] == "1"
+            else { throw XCTSkip("Opt-in isolated native Dock panel") }
+        _ = NSApplication.shared
+        let screen = try XCTUnwrap(NSScreen.main ?? NSScreen.screens.first)
+        let panel = SpatialDockPanel(displayID: try XCTUnwrap(SpatialDockController.displayID(screen)))
+        defer { panel.close() }
+        let entry = SpatialDockRailItem.dynamic(.init(pid: 2_000_005, windows: []), name: "Fixture")
+        panel.setFullscreenReveal(true)
+        panel.renderRail([entry], media: nil, on: screen, availableFrame: screen.frame, icon: { _ in nil }, present: false)
+        let tile = try XCTUnwrap(panel.bar.membershipObjectID(for: 2_000_005))
+        panel.setScopeInteractionEnabled(true)
+        panel.showForEdgeDwell()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+        XCTAssertTrue(panel.panel.isVisible)
+        XCTAssertFalse(panel.panel.ignoresMouseEvents)
+        panel.parkForReuse(animated: true)
+        XCTAssertTrue(panel.panel.ignoresMouseEvents)
+        // Dwell returns while the old exit animation has not completed.
+        panel.parkForReuse(animated: false)
+        XCTAssertFalse(panel.panel.isVisible)
+        panel.renderRail([entry], media: nil, on: screen, availableFrame: screen.frame, icon: { _ in nil }, present: false)
+        panel.setScopeInteractionEnabled(true)
+        panel.showForEdgeDwell()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+        XCTAssertTrue(panel.panel.isVisible, "The previous retreat completion must not hide a reused surface")
+        XCTAssertFalse(panel.panel.ignoresMouseEvents)
+        XCTAssertEqual(panel.bar.membershipObjectID(for: 2_000_005), tile)
+    }
+
+    @MainActor
+    func testIsolatedNativeUnifiedIdentityAndPanelReuse() throws {
+        guard ProcessInfo.processInfo.environment["FINDERX_UNIFIED_DOCK_NATIVE"] == "1"
+            else { throw XCTSkip("Opt-in isolated native Dock panel") }
+        _ = NSApplication.shared
+        let displays = NSScreen.screens.compactMap { SpatialDockController.displayGeometry($0) }
+        guard let first = displays.first else { throw XCTSkip("No display") }
+        let defaults = UserDefaults.standard, domain = UserDefaults.argumentDomain
+        let original = defaults.volatileDomain(forName: domain)
+        var overrides = original
+        overrides[AppSettingsKey.spatialDockMode.storageKey] = SpatialDockMode.unified.rawValue
+        overrides[AppSettingsKey.spatialDockHidesNativeDock.storageKey] = false
+        defaults.removeVolatileDomain(forName: domain); defaults.setVolatileDomain(overrides, forName: domain)
+        let pid: pid_t = 2_000_004
+        let fixture = SpatialDockController.isolatedPreviewFixture(applications: [.init(pid: pid, path: nil, title: "Fixture")])
+        defer { fixture.stop(); defaults.removeVolatileDomain(forName: domain); defaults.setVolatileDomain(original, forName: domain) }
+        let initialIDs = Dictionary(uniqueKeysWithValues: displays.enumerated().map { ($0.element.id, UInt64(100 + $0.offset)) })
+        var ids = initialIDs
+        func sample(blocked: Set<CGDirectDisplayID> = [], pending: Bool = false) -> SpatialDockSnapshot {
+            .init(windows: [], blockedDisplays: blocked, activeSpaceIDs: ids,
+                  unifiedTopology: true, unifiedGeometryPending: pending, fullscreenDisplays: blocked)
+        }
+        fixture.fixtureCommitPreview(sample())
+        let originalPanel = try XCTUnwrap(fixture.fixtureActivePanel(display: first.id))
+        let tile = try XCTUnwrap(fixture.fixturePreviewState(display: first.id, pid: pid).tile)
+        XCTAssertTrue(originalPanel.panel.isVisible)
+        ids[first.id] = 900
+        fixture.fixtureBeginPreview(destination: ids)
+        XCTAssertTrue(originalPanel.panel.ignoresMouseEvents)
+        var stale = sample(pending: true); stale.activeSpaceIDs = initialIDs
+        fixture.fixtureCommitUnifiedIdentity(stale)
+        XCTAssertFalse(fixture.fixtureGeometryPending)
+        XCTAssertTrue(originalPanel.panel.ignoresMouseEvents)
+        fixture.fixtureCommitUnifiedIdentity(sample(pending: true))
+        XCTAssertTrue(fixture.fixtureGeometryPending)
+        XCTAssertFalse(originalPanel.panel.ignoresMouseEvents)
+        XCTAssertTrue(fixture.fixtureActivePanel(display: first.id) === originalPanel)
+        XCTAssertEqual(fixture.fixturePreviewState(display: first.id, pid: pid).tile, tile)
+        fixture.fixtureCommitPreview(sample())
+        XCTAssertFalse(fixture.fixtureGeometryPending)
+
+        // A subsequent topology event invalidates even an accepted first
+        // wave. Fullscreen is never authorized by the geometry-pending path.
+        for cycle in 0..<4 {
+            ids[first.id] = UInt64(1_000 + 2 * cycle)
+            fixture.fixtureBeginPreview(destination: ids)
+            fixture.fixtureCommitUnifiedIdentity(sample(blocked: [first.id], pending: true))
+            XCTAssertTrue(originalPanel.panel.ignoresMouseEvents)
+            fixture.fixtureCommitPreview(sample(blocked: [first.id]))
+            XCTAssertNil(fixture.fixtureActivePanel(display: first.id))
+            XCTAssertTrue(fixture.fixtureParkedPanel(display: first.id) === originalPanel)
+            XCTAssertFalse(originalPanel.panel.isVisible)
+            XCTAssertTrue(originalPanel.panel.ignoresMouseEvents)
+            ids[first.id] = UInt64(1_001 + 2 * cycle)
+            fixture.fixtureBeginPreview(destination: ids)
+            fixture.fixtureCommitUnifiedIdentity(sample(pending: true))
+            // On a multi-display system the unaffected ordinary rail may
+            // already accept input; never present the newly ordinary one yet.
+            XCTAssertNil(fixture.fixtureActivePanel(display: first.id))
+            XCTAssertTrue(originalPanel.panel.ignoresMouseEvents)
+            fixture.fixtureCommitPreview(sample())
+            XCTAssertTrue(fixture.fixtureActivePanel(display: first.id) === originalPanel)
+            XCTAssertNil(fixture.fixtureParkedPanel(display: first.id))
+            XCTAssertFalse(originalPanel.panel.ignoresMouseEvents)
+            XCTAssertEqual(fixture.fixturePreviewState(display: first.id, pid: pid).tile, tile)
+        }
+        fixture.stop()
+        XCTAssertNil(originalPanel.panel.contentView, "Stopping destroys parked/active surfaces")
+        XCTAssertNil(fixture.fixtureActivePanel(display: first.id))
+        XCTAssertNil(fixture.fixtureParkedPanel(display: first.id))
+    }
+
+    #endif
 
     #if DEBUG
     @MainActor

@@ -189,12 +189,27 @@ enum SpatialDockActivityPolicy {
         width >= 560 ? 2 : width >= 320 ? 1 : 0
     }
 
+    /// An activity hint without a real track must not create a music slot
+    /// even if it arrives through a stale render or a caller's explicit list.
+    static func railSnapshots(_ requested: [SpatialDockActivitySnapshot]?,
+                              media: SpatialMediaTrack?, limit: Int) -> [SpatialDockActivitySnapshot] {
+        let source = requested ?? media.map { [.playing($0)] } ?? []
+        var seen = Set<SpatialDockActivityKind>()
+        return Array(source.filter { state in
+            (state.kind != .music || (media != nil && state.active)) && seen.insert(state.kind).inserted
+        }.prefix(max(0, limit)))
+    }
+
     static func select(_ snapshots:[SpatialDockActivitySnapshot],preferences:SpatialDockActivityPreferences,
                        limit:Int=2, includeAutomatic: Bool = true)->[SpatialDockActivitySnapshot] {
         let preferences=preferences.normalized(),limit=max(0,min(SpatialDockActivityPreferences.limit,limit))
+        // A pin reserves preference/priority, not an empty Now Playing
+        // capsule. Known paused tracks are still real, active snapshots.
         let latest=Dictionary(snapshots.map{($0.kind,$0)},uniquingKeysWith:{_,new in new})
+            .filter { $0.key != .music || $0.value.active }
         let pinned=Set(preferences.pinned)
-        var chosen=preferences.order.filter { pinned.contains($0) }.prefix(limit).map{latest[$0] ?? .idle($0)}
+        let eligiblePins=preferences.order.filter { pinned.contains($0) && ($0 != .music || latest[$0] != nil) }
+        var chosen=eligiblePins.prefix(limit).map{latest[$0] ?? .idle($0)}
         guard includeAutomatic, chosen.count < limit else { return chosen }
         let available=latest.values.filter{$0.active && !preferences.hidden.contains($0.kind) && !pinned.contains($0.kind)}
             .sorted { left,right in

@@ -536,7 +536,7 @@ final class BluetoothPresenceService: NSObject {
                     // If another trusted receipt is already waiting on the
                     // callback queue, do not commit an accelerated lock from a
                     // stale snapshot. The next evaluation handles that packet.
-                    if autoLockGate.timing?.evidence.isDualCorroboration == true,
+                    if autoLockGate.timing?.evidence.isAcceleratedRadioEvidence == true,
                        let central = centralManager,
                        advertisementInbox.hasPendingTrustedSample(
                         manager: ObjectIdentifier(central),
@@ -589,7 +589,7 @@ final class BluetoothPresenceService: NSObject {
         lastTraceTime = now; lastTraceSignature = signature
         func number(_ value: Double?) -> String { value.map { String(format: "%.1f", $0) } ?? "-" }
         let devices = traceTelemetry.enumerated().map { index, t in
-            "D\(index + 1){raw=\(t.rawRSSI.map(String.init) ?? "-"),median=\(number(t.medianRSSI)),ema=\(number(t.smoothedRSSI)),packets=\(t.validPacketCount),buckets=\(t.windowBucketCount),range=\(number(t.windowMinRSSI))..\(number(t.windowMaxRSSI)),trend=\(number(t.trendDBPerSecond))dB/s,age=\(number(t.ageSeconds)),p90=\(number(t.intervalP90)),soft=\(number(t.softLossSeconds)),hard=\(number(t.hardLossSeconds)),weakN=\(t.weakSamples),weakS=\(number(t.weakDwellSeconds)),evidence=\(t.evidence.rawValue),state=\(t.state.rawValue)}"
+            "D\(index + 1){raw=\(t.rawRSSI.map(String.init) ?? "-"),median=\(number(t.medianRSSI)),ema=\(number(t.smoothedRSSI)),packets=\(t.validPacketCount),buckets=\(t.windowBucketCount),range=\(number(t.windowMinRSSI))..\(number(t.windowMaxRSSI)),trend=\(number(t.trendDBPerSecond))dB/s,age=\(number(t.ageSeconds)),p90=\(number(t.intervalP90)),soft=\(number(t.softLossSeconds)),hard=\(number(t.hardLossSeconds)),weakN=\(t.weakSamples),weakS=\(number(t.weakDwellSeconds)),weakGap=\(t.weakGapCandidate),strongNear=\(t.strongNearPacket),evidence=\(t.evidence.rawValue),state=\(t.state.rawValue)}"
         }.joined(separator: " ")
         let timing = autoLockGate.timing
         let gateTiming = "lockEvidence=\(timing?.evidence.rawValue ?? "-") episodeAge=\(number(timing?.episodeAge))s confirmedAge=\(number(timing?.confirmedAge))s requiredDelay=\(number(timing?.requiredDelay))s requiredIdle=\(number(timing?.requiredIdle))s"

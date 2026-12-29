@@ -1557,7 +1557,7 @@ final class SpaceCategoryPillBar: NSView {
         let resolvedFallback: AppBackgroundMaterial = material == .solid ? .solid : .frostedGlass
         if useNative, segmentedControl.superview === self { return }
         if !useNative, fallback != nil, fallbackMaterial == resolvedFallback { return }
-        onWillReplaceRenderer?()
+        let focus = focusBeforeReplacingRenderer()
         NSLayoutConstraint.deactivate(rendererConstraints)
         segmentedControl.removeFromSuperview()
         fallback?.removeFromSuperview()
@@ -1591,6 +1591,29 @@ final class SpaceCategoryPillBar: NSView {
         ]
         NSLayoutConstraint.activate(rendererConstraints)
         invalidateIntrinsicContentSize()
+        restoreRendererFocus(focus)
+    }
+
+    /// Preserve focus only if the old renderer owned it. A containing header
+    /// may intentionally park focus before replacement; respect that decision.
+    private func focusBeforeReplacingRenderer() -> Int? {
+        let oldResponder = window?.firstResponder as? NSView
+        let hadFocus = oldResponder.map { $0 === self || $0.isDescendant(of: self) } ?? false
+        let index = oldResponder.flatMap { fallback?.focusedIndex(for: $0) } ?? selectedIndex
+        onWillReplaceRenderer?()
+        guard hadFocus, let current = window?.firstResponder as? NSView,
+              current === self || current.isDescendant(of: self) else { return nil }
+        return index
+    }
+
+    private func restoreRendererFocus(_ index: Int?) {
+        guard let index, !items.isEmpty, !isHiddenOrHasHiddenAncestor, let window else { return }
+        let clamped = min(max(0, index), items.count - 1)
+        if let button = fallback?.buttonForFocus(at: clamped) {
+            window.makeFirstResponder(button)
+        } else if segmentedControl.superview === self {
+            window.makeFirstResponder(segmentedControl)
+        }
     }
 
     override var intrinsicContentSize: NSSize {
@@ -1634,9 +1657,10 @@ final class SpaceCategoryPillBar: NSView {
             selectedIndex = clamped
             segmentedControl.selectedSegment = clamped
         }
-        if fallback != nil { onWillReplaceRenderer?() }
+        let focus = fallback != nil ? focusBeforeReplacingRenderer() : nil
         fallback?.updateItems(items, selectedIndex: selectedIndex)
         invalidateIntrinsicContentSize()
+        restoreRendererFocus(focus)
     }
 
     func select(index: Int, animated: Bool) {
@@ -1770,6 +1794,15 @@ private final class SpaceFrostedCategoryControl: NSView {
             FinderMotion.cancelIndicatorFrameAnimation(on: selection)
             selection.frame = newFrame
         }
+    }
+
+    func focusedIndex(for responder: NSView) -> Int? {
+        buttons.firstIndex { responder === $0 || responder.isDescendant(of: $0) }
+    }
+
+    func buttonForFocus(at index: Int) -> NSButton? {
+        guard buttons.indices.contains(index) else { return nil }
+        return buttons[index]
     }
 
     @objc private func buttonPressed(_ button: NSButton) { onSelect?(button.tag) }

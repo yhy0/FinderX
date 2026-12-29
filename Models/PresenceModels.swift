@@ -263,6 +263,9 @@ struct PresenceTrustedDeviceTelemetry: Equatable {
     var windowMaxRSSI: Double? = nil
     var trendDBPerSecond: Double? = nil
     var radioGapEvidence: PresenceRadioGapEvidence? = nil
+    // Independent weak buckets and a fresh strong near reading, not a hysteretic label.
+    var weakGapCandidate = false
+    var strongNearPacket = false
 }
 
 /// One meaningful user choice for a confirmed departure. Ambiguous evidence

@@ -210,7 +210,9 @@ final class PaneSpaceAnalysis {
             } else {
                 self.replaceReport(report)
             }
-            if !self.stale && !report.excludedTrash { FolderSizeCalculator.shared.seedCache(from: report, ifUnchangedSince: sizeSeedRevision) }
+            // Only the final walk's explicit logical-size seeds can warm
+            // list measurements; allocated-space totals remain for analysis.
+            if !self.stale { FolderSizeCalculator.shared.seedCache(from: report, ifUnchangedSince: sizeSeedRevision) }
             self.onChange?()
         })
     }

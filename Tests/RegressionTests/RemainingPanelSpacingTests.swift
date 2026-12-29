@@ -165,26 +165,40 @@ final class RemainingPanelSpacingTests: XCTestCase {
                     if plan.overwriteCount>0 { XCTAssertTrue(alert.informativeText.contains(lang == .en ? "overwrites" : "覆盖")) }
                     if plan.trashCount>0 { XCTAssertTrue(alert.informativeText.contains(lang == .en ? "Trash" : "废纸篓")) }
                     if !plan.operations.isEmpty {
-                        XCTAssertEqual(alert.buttons[1].keyEquivalent,"\u{1b}")
+                        // Test native action identity, not visual left/right
+                        // ordering of buttons (which varies by OS and locale).
+                        let confirmTitle=lang == .en ? "Start Sync" : "开始同步"
+                        let cancelTitle=lang == .en ? "Cancel" : "取消"
+                        let confirm=try XCTUnwrap(alert.buttons.first{$0.title==confirmTitle})
+                        let cancel=try XCTUnwrap(alert.buttons.first{$0.title==cancelTitle})
+                        XCTAssertEqual(confirm.tag, NSApplication.ModalResponse.alertFirstButtonReturn.rawValue)
+                        XCTAssertEqual(cancel.tag, NSApplication.ModalResponse.alertSecondButtonReturn.rawValue)
+                        XCTAssertEqual(cancel.keyEquivalent,"\u{1b}")
                         let recorder=ButtonRecorder()
                         for button in alert.buttons {button.target=recorder;button.action=#selector(ButtonRecorder.record(_:))}
                         let sensitive=plan.trashCount>0 || plan.overwriteCount>0
                         let didReturn=alert.window.performKeyEquivalent(with:key("\r",36,window:alert.window))
                         if sensitive {
-                            XCTAssertTrue(alert.buttons[0].hasDestructiveAction)
+                            XCTAssertTrue(confirm.hasDestructiveAction)
+                            XCTAssertEqual(confirm.keyEquivalent,"")
+                            XCTAssertNil(alert.window.defaultButtonCell)
                             XCTAssertFalse(didReturn)
                             XCTAssertTrue(recorder.actions.isEmpty)
                         } else {
+                            XCTAssertFalse(confirm.hasDestructiveAction)
+                            XCTAssertEqual(confirm.keyEquivalent,"\r")
+                            XCTAssertTrue(alert.window.defaultButtonCell === confirm.cell)
                             XCTAssertTrue(didReturn)
-                            XCTAssertEqual(recorder.actions,[alert.buttons[0].title])
+                            XCTAssertEqual(recorder.actions,[confirmTitle])
                         }
+                        let beforeEscape=recorder.actions
                         XCTAssertTrue(alert.window.performKeyEquivalent(with:key("\u{1b}",53,window:alert.window)))
-                        XCTAssertEqual(recorder.actions.last,alert.buttons[1].title)
+                        XCTAssertEqual(recorder.actions,beforeEscape+[cancelTitle])
                         if sensitive {
-                            alert.buttons[0].performClick(nil)
-                            XCTAssertEqual(recorder.actions.last,alert.buttons[0].title)
+                            confirm.performClick(nil)
+                            XCTAssertEqual(recorder.actions,beforeEscape+[cancelTitle,confirmTitle])
                         }
-                        print("SYNC_PLAN_KEYS \(name) sensitive=\(sensitive) default=\(alert.buttons[0].keyEquivalent.debugDescription)")
+                        print("SYNC_PLAN_KEYS \(name) sensitive=\(sensitive) default=\(confirm.keyEquivalent.debugDescription)")
                     }
                 }
             }

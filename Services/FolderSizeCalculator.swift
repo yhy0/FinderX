@@ -100,24 +100,20 @@ final class FolderSizeCalculator {
 
     func seedRevision() -> UInt64 { lock.withLock { changeRevision } }
 
-    /// Do not let a longer-running space analysis overwrite a newer list measurement.
+    /// Do not let a longer-running space analysis overwrite a newer list
+    /// measurement. Only the scanner's exact logical seeds are compatible
+    /// with the ordinary list walk, never an allocated-space report total.
     func seedCache(from report: DirectorySpaceReport, ifUnchangedSince revision: UInt64) {
+        guard !report.excludedTrash, !report.logicalFolderSizeSeeds.isEmpty else { return }
         let expires = uptime() + max(cacheLifetime, 60)
-        let rootMod = (try? report.root.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
         lock.lock()
         defer { lock.unlock() }
         guard changeRevision == revision else { return }
-        if report.state == .complete {
-            let rootPath = report.root.standardizedFileURL.path
-            if inFlight[rootPath] == nil, cache[rootPath] == nil {
-                cache[rootPath] = CachedSize(measurement: Measurement(bytes: report.bytes, state: .complete), modificationDate: rootMod, expiresAt: expires)
-            }
-        }
-        for entry in report.ranking(.children).entries where entry.isDirectory && entry.state == .complete {
-            guard let bytes = entry.bytes else { continue }
-            let path = entry.url.standardizedFileURL.path
+        for seed in report.logicalFolderSizeSeeds {
+            let path = seed.url.standardizedFileURL.path
             if inFlight[path] == nil, cache[path] == nil {
-                cache[path] = CachedSize(measurement: Measurement(bytes: bytes, state: .complete), modificationDate: entry.modified, expiresAt: expires)
+                cache[path] = CachedSize(measurement: Measurement(bytes: seed.bytes, state: .complete),
+                                         modificationDate: seed.modified, expiresAt: expires)
             }
         }
         trimCacheLocked()
@@ -397,22 +393,24 @@ final class FolderSizeCalculator {
             let directory = URL(fileURLWithPath: path, isDirectory: true)
             let scanStart = self.uptime()
             let date = (try? directory.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
-            let size = self.measure(directory, control) { [weak self] partialBytes in
-                guard let self, !control.isCancelled, partialBytes > 0 else { return }
-                self.lock.lock()
-                guard var scan = self.inFlight[path], scan.id == scanID else {
+            let size = DebugLog.withWorkScope("FolderSize") {
+                self.measure(directory, control) { [weak self] partialBytes in
+                    guard let self, !control.isCancelled, partialBytes > 0 else { return }
+                    self.lock.lock()
+                    guard var scan = self.inFlight[path], scan.id == scanID else {
+                        self.lock.unlock()
+                        return
+                    }
+                    scan.latestBytes = partialBytes
+                    let listeners = scan.progressCallbacks + scan.subscribers.values.compactMap { $0.1 }
+                    self.inFlight[path] = scan
                     self.lock.unlock()
-                    return
-                }
-                scan.latestBytes = partialBytes
-                let listeners = scan.progressCallbacks + scan.subscribers.values.compactMap { $0.1 }
-                self.inFlight[path] = scan
-                self.lock.unlock()
-                guard !listeners.isEmpty else { return }
-                DispatchQueue.main.async { [weak self] in
-                    guard let self, self.lock.withLock({ self.inFlight[path]?.id == scanID }) else { return }
-                    for callback in listeners {
-                        callback(directory, partialBytes)
+                    guard !listeners.isEmpty else { return }
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, self.lock.withLock({ self.inFlight[path]?.id == scanID }) else { return }
+                        for callback in listeners {
+                            callback(directory, partialBytes)
+                        }
                     }
                 }
             }

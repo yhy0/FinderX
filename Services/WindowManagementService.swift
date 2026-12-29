@@ -189,8 +189,84 @@ final class WindowManagementService {
         isRegistered = false
     }
 
+    /// The palette owns a target captured during its presentation, not an
+    /// implicit later-frontmost app. The native window remains MainActor-only;
+    /// the exact AX handle is consumed on this service's serial AX queue.
+    @MainActor
+    final class CapturedNativeTarget {
+        weak var window: NSWindow?
+        let windowNumber: Int
+        init(_ window: NSWindow) { self.window = window; windowNumber = window.windowNumber }
+    }
+
+    struct CapturedExternalTarget: @unchecked Sendable {
+        let app: NSRunningApplication
+        let identity: SpatialDockProcessIdentity
+        let window: AXUIElement
+        let windowID: CGWindowID
+    }
+
+    enum CapturedCommandTarget {
+        case native(CapturedNativeTarget)
+        case external(CapturedExternalTarget)
+    }
+
+    private final class CommandCancellation: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cancelled = false
+        func cancel() { lock.lock(); cancelled = true; lock.unlock() }
+        var isCancelled: Bool { lock.lock(); defer { lock.unlock() }; return cancelled }
+    }
+
+    func captureCommandTarget(app: NSRunningApplication?, nativeWindow: NSWindow?,
+                              completion: @escaping @MainActor @Sendable (CapturedCommandTarget?) -> Void) {
+        if let nativeWindow {
+            guard !(nativeWindow is NSPanel), nativeWindow.windowNumber > 0, nativeWindow.isVisible,
+                  !nativeWindow.isMiniaturized else { completion(nil); return }
+            completion(.native(CapturedNativeTarget(nativeWindow)))
+            return
+        }
+        guard let app, app.processIdentifier != getpid(),
+              let identity = SpatialDockProcessIdentity.read(app),
+              PermissionManager.isGranted(.accessibility) else { completion(nil); return }
+        let pid = app.processIdentifier
+        axQueue.async {
+            var captured: CapturedExternalTarget?
+            if SpatialDockProcessIdentity.read(app) == identity,
+               let window = Self.exactFocusedAXWindow(for: pid),
+               let id = SpatialDockAXWindowID.read(window) {
+                captured = .init(app: app, identity: identity, window: window, windowID: id)
+            }
+            let result = captured
+            DispatchQueue.main.async { completion(result.map(CapturedCommandTarget.external)) }
+        }
+    }
+
+    @discardableResult
+    func performCapturedCommand(_ action: WindowSnapAction, target: CapturedCommandTarget) async -> Bool {
+        guard !Task.isCancelled else { return false }
+        switch target {
+        case .native(let captured):
+            guard let window = captured.window, window.windowNumber == captured.windowNumber,
+                  NSApp.windows.contains(where: { $0 === window }), window.isVisible, !window.isMiniaturized,
+                  !(window is NSPanel) else { return false }
+            linkedResize.cancelGesture()
+            return applyActionToNSWindow(action == .sideBySideWithFinderX ? .leftHalf : action, window: window)
+        case .external(let captured):
+            guard PermissionManager.isGranted(.accessibility),
+                  SpatialDockProcessIdentity.read(captured.app) == captured.identity else { return false }
+            return await performWindowAction(action, targetApp: captured.app, capturedExternal: captured)
+        }
+    }
+
     @discardableResult
     func perform(_ action: WindowSnapAction, targetApp: NSRunningApplication? = nil) async -> Bool {
+        await performWindowAction(action, targetApp: targetApp, capturedExternal: nil)
+    }
+
+    private func performWindowAction(_ action: WindowSnapAction, targetApp: NSRunningApplication?,
+                                     capturedExternal: CapturedExternalTarget?) async -> Bool {
+        guard !Task.isCancelled else { return false }
         linkedResize.cancelGesture()
         let app = targetApp ?? NSWorkspace.shared.frontmostApplication
         let nativeScreens = NSScreen.screens
@@ -215,16 +291,36 @@ final class WindowManagementService {
         var movedOther = false
         if let app, !isOwn, PermissionManager.isGranted(.accessibility) {
             let pid = app.processIdentifier
-            let result: (Bool, Int, CGWindowID?, LinkedTileRecord?) = await withCheckedContinuation { continuation in
+            let cancellation = CommandCancellation()
+            let result: (Bool, Int, CGWindowID?, LinkedTileRecord?) = await withTaskCancellationHandler(operation: {
+                await withCheckedContinuation { continuation in
                 axQueue.async {
-                    guard !app.isTerminated, let window = Self.focusedAXWindow(for: pid),
+                    guard !cancellation.isCancelled, !app.isTerminated else {
+                        continuation.resume(returning: (false, mouseIndex, nil, nil)); return
+                    }
+                    let selectedWindow: AXUIElement?
+                    if let capturedExternal {
+                        // Never fall back to a different focused/main window.
+                        var owner: pid_t = 0
+                        guard SpatialDockProcessIdentity.read(app) == capturedExternal.identity,
+                              AXUIElementGetPid(capturedExternal.window, &owner) == .success, owner == pid,
+                              SpatialDockAXWindowID.read(capturedExternal.window) == capturedExternal.windowID else {
+                            continuation.resume(returning: (false, mouseIndex, nil, nil)); return
+                        }
+                        selectedWindow = capturedExternal.window
+                    } else {
+                        selectedWindow = Self.focusedAXWindow(for: pid)
+                    }
+                    guard let window = selectedWindow,
                           let current = Self.getAXWindowCocoaFrame(window, primaryScreenTopY: primaryTop) else {
                         continuation.resume(returning: (false, mouseIndex, nil, nil)); return
                     }
                     let index = Self.screenIndex(containing: current, in: screens) ?? mouseIndex
                     let target = Self.computeTargetCocoaFrame(action: action, currentFrame: current, currentScreenIndex: index, screens: screens)
                     let id = SpatialDockAXWindowID.read(window)
-                    guard !app.isTerminated else { continuation.resume(returning: (false, index, id, nil)); return }
+                    guard !cancellation.isCancelled, !app.isTerminated,
+                          capturedExternal.map({ SpatialDockProcessIdentity.read(app) == $0.identity && id == $0.windowID }) ?? true
+                    else { continuation.resume(returning: (false, index, id, nil)); return }
                     let ok = Self.setAXWindowFrame(window, cocoaFrame: target, primaryScreenTopY: primaryTop)
                     var linked:LinkedTileRecord?
                     if ok,action.participatesInLinkedResize,let id,let display=screens[index].displayID,
@@ -242,7 +338,9 @@ final class WindowManagementService {
                     if action == .sideBySideWithFinderX && ok { _ = app.activate(options: []) }
                     continuation.resume(returning: (ok, index, id, linked))
                 }
-            }
+                }
+            }, onCancel: { cancellation.cancel() })
+            guard !Task.isCancelled else { return false }
             movedOther = result.0
             screenIndex = result.1
             if let record=result.3 {linkedResize.record(record)}
@@ -254,6 +352,9 @@ final class WindowManagementService {
             if !movedOther { NSSound.beep() }
             return movedOther
         }
+        // An explicit unavailable external target must never move a different
+        // Finder X window as a fallback.
+        if capturedExternal != nil && !movedOther { return false }
         // No cross-process AX is needed on the main thread. The native Finder X
         // window only moves after the other application's read-back is complete.
         let visible = screens[screenIndex].visibleFrame
@@ -308,6 +409,18 @@ final class WindowManagementService {
     }
 
     // MARK: - Accessibility AXUIElement Snapping
+
+    nonisolated private static func exactFocusedAXWindow(for pid: pid_t) -> AXUIElement? {
+        let appElement = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appElement, 0.20)
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &value) == .success,
+              let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+        let window = value as! AXUIElement
+        var owner: pid_t = 0
+        guard AXUIElementGetPid(window, &owner) == .success, owner == pid else { return nil }
+        return window
+    }
 
     nonisolated private static func focusedAXWindow(for pid: pid_t) -> AXUIElement? {
         let appElement = AXUIElementCreateApplication(pid)

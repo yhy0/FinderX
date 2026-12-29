@@ -43,6 +43,12 @@
               "execution": "default"
             },
             {
+              "test": "MotionLabTests.testWorkspaceDividerGutterCapturesResizeWithoutStealingFileRows",
+              "file": "Tests/RegressionTests/MotionLabTests.swift",
+              "layer": "N",
+              "execution": "default"
+            },
+            {
               "test": "WorkspaceSessionEntryTests.testFolderEntryDeduplicatesSelectsAndCloseRestoresWorkspace",
               "file": "Tests/RegressionTests/WorkspaceSessionEntryTests.swift",
               "layer": "N",
@@ -157,6 +163,24 @@
               "env": {
                 "FINDERX_WORKSPACE_CHROME_CAPTURE_DIR": "/tmp/finderx-workspace-chrome-captures"
               }
+            },
+            {
+              "test": "NativeAccessibilityInteractionTests.testWorkspaceTabExposesSelectedRoleAndGuardedCloseAndRename",
+              "file": "Tests/RegressionTests/NativeAccessibilityInteractionTests.swift",
+              "layer": "N",
+              "execution": "default"
+            },
+            {
+              "test": "NativeAccessibilityInteractionTests.testWorkspaceTabGroupChangesSelectedChildThroughActualHost",
+              "file": "Tests/RegressionTests/NativeAccessibilityInteractionTests.swift",
+              "layer": "N",
+              "execution": "default"
+            },
+            {
+              "test": "NativeAccessibilityInteractionTests.testGlassMenuAXPressRespectsDisabledAndCannotExecuteTwice",
+              "file": "Tests/RegressionTests/NativeAccessibilityInteractionTests.swift",
+              "layer": "N",
+              "execution": "default"
             }
           ],
           "gap": "工作区四种布局与单窗格实际窗口中英文深浅窄宽、面包屑完整路径 tooltip；实际签名入口、悬浮检查器和动态数据截图仍待验收。"
@@ -265,7 +289,7 @@
               "execution": "default"
             },
             {
-              "test": "DesignSystemComplianceTests.testBreadcrumbRealPointerSingleNavigationDoubleEditAndCancellation",
+              "test": "DesignSystemComplianceTests.testBreadcrumbRealPointerImmediateNavigationBlankEditAndCancellation",
               "file": "Tests/RegressionTests/DesignSystemComplianceTests.swift",
               "layer": "N",
               "execution": "default"
@@ -326,6 +350,12 @@
               "file": "Tests/RegressionTests/FolderSizeCalculatorTests.swift",
               "layer": "N",
               "execution": "default"
+            },
+            {
+              "test": "FolderSizeCalculatorTests.testAllocatedSpaceAnalysisSeedsLogicalFolderSizesWithoutRescanning",
+              "file": "Tests/RegressionTests/FolderSizeCalculatorTests.swift",
+              "layer": "I",
+              "execution": "default"
             }
           ],
           "gap": "完整签名 App 多窗口待验收。"
@@ -342,6 +372,12 @@
             },
             {
               "test": "FolderSizeCalculatorTests.testPartialScanIsCachedButNeverPresentedAsComplete",
+              "file": "Tests/RegressionTests/FolderSizeCalculatorTests.swift",
+              "layer": "I",
+              "execution": "default"
+            },
+            {
+              "test": "FolderSizeCalculatorTests.testSpaceSeedRejectsExcludedTrashAndReportsAdjustedAfterRemoval",
               "file": "Tests/RegressionTests/FolderSizeCalculatorTests.swift",
               "layer": "I",
               "execution": "default"
@@ -566,6 +602,12 @@
               "file": "Tests/RegressionTests/FileWorkflowTests.swift",
               "layer": "I",
               "execution": "default"
+            },
+            {
+              "test": "FileTransferReplacementIdentityTests.testDirectoryReplacementStillPublishesWhenIdentityAndVersionAreUnchanged",
+              "file": "Tests/RegressionTests/FileTransferReplacementIdentityTests.swift",
+              "layer": "I",
+              "execution": "default"
             }
           ],
           "gap": "现有证据仅覆盖列出的断言，仍需通过该工作流的真实入口核实结果、异常及恢复。"
@@ -577,6 +619,24 @@
             {
               "test": "FileOperationsTests.testPartialMoveReportsResultsAndRefreshesBothDirectories",
               "file": "Tests/RegressionTests/FileOperationsTests.swift",
+              "layer": "I",
+              "execution": "default"
+            },
+            {
+              "test": "FileTransferReplacementIdentityTests.testCopyAndMoveRejectReplacementCreatedWhileConfirmationIsOpen",
+              "file": "Tests/RegressionTests/FileTransferReplacementIdentityTests.swift",
+              "layer": "I",
+              "execution": "default"
+            },
+            {
+              "test": "FileTransferReplacementIdentityTests.testSameIdentityButEditedDestinationRequiresFreshAuthorization",
+              "file": "Tests/RegressionTests/FileTransferReplacementIdentityTests.swift",
+              "layer": "I",
+              "execution": "default"
+            },
+            {
+              "test": "FileTransferReplacementIdentityTests.testReplacementDuringStagedCopyPreservesBothObjectsAndSource",
+              "file": "Tests/RegressionTests/FileTransferReplacementIdentityTests.swift",
               "layer": "I",
               "execution": "default"
             }
@@ -847,6 +907,18 @@
               "execution": "default"
             },
             {
+              "test": "RuntimeStabilityTests.testRuntimeWorkScopeCoversHotWindowAcrossEntryAndExitAndResetsSafely",
+              "file": "Tests/RegressionTests/RuntimeStabilityTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "RuntimeStabilityTests.testWatchdogMeasuresActualDeliveryNotLateObserverWake",
+              "file": "Tests/RegressionTests/RuntimeStabilityTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
               "test": "RuntimeStabilityTests.testHotThreadCPUAttributionUsesDeltaAndStableID",
               "file": "Tests/RegressionTests/RuntimeStabilityTests.swift",
               "layer": "U",
@@ -946,6 +1018,24 @@
               "file": "Tests/RegressionTests/MissingHardwareWidgetAcceptanceTests.swift",
               "layer": "N",
               "execution": "default"
+            },
+            {
+              "test": "FanHelperAuthorizationTests.testOnlyAuthenticatedCurrentProtocolAccepted",
+              "file": "Tests/RegressionTests/FanHelperAuthorizationTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "FanHelperAuthorizationTests.testBinaryTrustRequiresRegularRootOwnedNonWritableUnlinkedFile",
+              "file": "Tests/RegressionTests/FanHelperAuthorizationTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "FanHelperAuthorizationTests.testInstallerStagesDigestPolicyAndRevokesLegacyBeforePublishing",
+              "file": "Tests/RegressionTests/FanHelperAuthorizationTests.swift",
+              "layer": "U",
+              "execution": "default"
             }
           ],
           "gap": "缺 helper 和不可用温度原生界面；实际驱动拒绝和陈旧温度时间边界待验。"
@@ -1042,6 +1132,12 @@
               "env": {
                 "FINDERX_SPACE_LOCAL_READ_ONLY": "1"
               }
+            },
+            {
+              "test": "FolderSizeCalculatorTests.testAllocatedSpaceAnalysisSeedsLogicalFolderSizesWithoutRescanning",
+              "file": "Tests/RegressionTests/FolderSizeCalculatorTests.swift",
+              "layer": "I",
+              "execution": "default"
             }
           ],
           "gap": "现有证据仅覆盖列出的断言，仍需通过该工作流的真实入口核实结果、异常及恢复。"
@@ -1378,6 +1474,18 @@
               "file": "Tests/RegressionTests/JunkCleanupPresentationTests.swift",
               "layer": "N",
               "execution": "default"
+            },
+            {
+              "test": "JunkCleanupFreshAuthorizationTests.testOrdinaryGuardedBatchRechecksEachTargetAndFailsClosedOnUnknown",
+              "file": "Tests/RegressionTests/JunkCleanupFreshAuthorizationTests.swift",
+              "layer": "I",
+              "execution": "default"
+            },
+            {
+              "test": "JunkCleanupFreshAuthorizationTests.testMailScanManifestRejectsEditedReplacedMissingAndIneligibleMembers",
+              "file": "Tests/RegressionTests/JunkCleanupFreshAuthorizationTests.swift",
+              "layer": "I",
+              "execution": "default"
             }
           ],
           "gap": "现有证据仅覆盖列出的断言，仍需通过该工作流的真实入口核实结果、异常及恢复。"
@@ -1390,6 +1498,12 @@
               "test": "MissingFileWorkflowAcceptanceTests.testNativeJunkPlanAndWholeScanCancellationPreserveFilesAndSelection",
               "file": "Tests/RegressionTests/MissingFileWorkflowAcceptanceTests.swift",
               "layer": "N",
+              "execution": "default"
+            },
+            {
+              "test": "JunkCleanupFreshAuthorizationTests.testMailSiblingMovesDoNotInvalidateOurOwnParentMutationAndCancellationRetainsManifest",
+              "file": "Tests/RegressionTests/JunkCleanupFreshAuthorizationTests.swift",
+              "layer": "I",
               "execution": "default"
             }
           ],
@@ -2076,6 +2190,12 @@
               "file": "Tests/RegressionTests/LibArchiveAndEnhancementsTests.swift",
               "layer": "I",
               "execution": "default"
+            },
+            {
+              "test": "ArchivePublicationTests.testArchiveActivityAndCompletionRespectUIActorContract",
+              "file": "Tests/RegressionTests/ArchivePublicationTests.swift",
+              "layer": "I",
+              "execution": "default"
             }
           ],
           "gap": "现有证据仅覆盖列出的断言，仍需通过该工作流的真实入口核实结果、异常及恢复。"
@@ -2181,6 +2301,12 @@
             {
               "test": "ReleaseAndHandlerTests.testMacOSFolderRejectionLeavesFileRevealEnabledAndCanBeRestored",
               "file": "Tests/RegressionTests/ReleaseAndHandlerTests.swift",
+              "layer": "I",
+              "execution": "default"
+            },
+            {
+              "test": "SecurityBoundaryRegressionTests.testPublicTerminalURLAndCommonDispatchRejectFilesPackagesAndMalformedPaths",
+              "file": "Tests/RegressionTests/SecurityBoundaryRegressionTests.swift",
               "layer": "I",
               "execution": "default"
             }
@@ -2470,6 +2596,30 @@
               "file": "Tests/RegressionTests/AgentUsageAndFeedbackTests.swift",
               "layer": "I",
               "execution": "default"
+            },
+            {
+              "test": "SecurityBoundaryRegressionTests.testOpenRouterKeychainMigrationAndReplacementWithoutPlaintextPersistence",
+              "file": "Tests/RegressionTests/SecurityBoundaryRegressionTests.swift",
+              "layer": "I",
+              "execution": "default"
+            },
+            {
+              "test": "SecurityBoundaryRegressionTests.testOpenRouterMigrationRetainsOnlyLegacyValueOnDeniedOrMismatchedKeychain",
+              "file": "Tests/RegressionTests/SecurityBoundaryRegressionTests.swift",
+              "layer": "I",
+              "execution": "default"
+            },
+            {
+              "test": "SecurityBoundaryRegressionTests.testAntigravityVerifiedProcessBundleAndOwnedIPv4ListenerOnly",
+              "file": "Tests/RegressionTests/SecurityBoundaryRegressionTests.swift",
+              "layer": "I",
+              "execution": "default"
+            },
+            {
+              "test": "SecurityBoundaryRegressionTests.testAntigravityCredentialSessionRejectsAnyRedirectWithoutResumingNetworkTask",
+              "file": "Tests/RegressionTests/SecurityBoundaryRegressionTests.swift",
+              "layer": "I",
+              "execution": "default"
             }
           ],
           "gap": "仅新增针对性fixture证据，未覆盖完整签名应用真实入口及此场景的其他边界。"
@@ -2598,6 +2748,12 @@
               "env": {
                 "FINDERX_EXTENDED_PERF": "1"
               }
+            },
+            {
+              "test": "PresentationLifetimeRegressionTests.testShelfOldHideCompletionCannotDismissNewerPresentationOrTransition",
+              "file": "Tests/RegressionTests/PresentationLifetimeRegressionTests.swift",
+              "layer": "N",
+              "execution": "default"
             }
           ],
           "gap": "视口换代取消排队任务、隐藏取消和异步身份检查；真实签名安装版待验收。"
@@ -2748,6 +2904,12 @@
               "file": "Tests/RegressionTests/MissingSearchClipboardAcceptanceTests.swift",
               "layer": "N",
               "execution": "default"
+            },
+            {
+              "test": "PresentationLifetimeRegressionTests.testSpotlightOldDebounceAndOutsideEventCannotInterfereWithNewPresentation",
+              "file": "Tests/RegressionTests/PresentationLifetimeRegressionTests.swift",
+              "layer": "N",
+              "execution": "default"
             }
           ],
           "gap": "取消隔离磁盘查询及模拟过期激活；不启动真实应用。"
@@ -2849,6 +3011,12 @@
               "test": "StatusResourceRegressionTests.testTerminationVerificationDistinguishesRunningUnknownAndExited",
               "file": "Tests/RegressionTests/StatusResourceRegressionTests.swift",
               "layer": "I",
+              "execution": "default"
+            },
+            {
+              "test": "PresentationLifetimeRegressionTests.testSpotlightWindowCommandUsesOnlyCurrentCapturedWindowAndRejectsOldSubmission",
+              "file": "Tests/RegressionTests/PresentationLifetimeRegressionTests.swift",
+              "layer": "N",
               "execution": "default"
             }
           ],
@@ -3240,6 +3408,12 @@
             {
               "test": "AgentUsageAndFeedbackTests.testRollingValueNarrowTruncationAndAccessibility",
               "file": "Tests/RegressionTests/AgentUsageAndFeedbackTests.swift",
+              "layer": "N",
+              "execution": "default"
+            },
+            {
+              "test": "NativeAccessibilityInteractionTests.testSharedFallbackPillPreservesFocusedButtonAndNeverStealsSearchFocus",
+              "file": "Tests/RegressionTests/NativeAccessibilityInteractionTests.swift",
               "layer": "N",
               "execution": "default"
             }
@@ -4063,6 +4237,33 @@
               }
             },
             {
+              "test": "SpatialDockUnifiedInventoryTests.testLiveIdentityWaveDoesNotWaitForUnifiedGeometryQueue",
+              "file": "Tests/RegressionTests/SpatialDockUnifiedInventoryTests.swift",
+              "layer": "P",
+              "execution": "opt-in",
+              "env": {
+                "FINDERX_UNIFIED_DOCK_NATIVE": "1"
+              }
+            },
+            {
+              "test": "SpatialDockUnifiedModeTests.testIsolatedNativeUnifiedIdentityAndPanelReuse",
+              "file": "Tests/RegressionTests/SpatialDockUnifiedModeTests.swift",
+              "layer": "N",
+              "execution": "opt-in",
+              "env": {
+                "FINDERX_UNIFIED_DOCK_NATIVE": "1"
+              }
+            },
+            {
+              "test": "SpatialDockUnifiedModeTests.testNativeFullscreenPanelReuseCancelsRetreatAnimation",
+              "file": "Tests/RegressionTests/SpatialDockUnifiedModeTests.swift",
+              "layer": "N",
+              "execution": "opt-in",
+              "env": {
+                "FINDERX_UNIFIED_DOCK_NATIVE": "1"
+              }
+            },
+            {
               "test": "SpatialDockUnifiedModeTests.testIsolatedNativeUnifiedRailsRemainStableAndRetainActivityThroughSwitch",
               "file": "Tests/RegressionTests/SpatialDockUnifiedModeTests.swift",
               "layer": "N",
@@ -4095,6 +4296,27 @@
               "file": "Tests/RegressionTests/SpatialDockPinnedClickTests.swift",
               "layer": "I",
               "execution": "default"
+            },
+            {
+              "test": "SpatialDockPinnedClickTests.testExactFocusConfirmsStableIDAcrossAXReferencesAndRejectsSibling",
+              "file": "Tests/RegressionTests/SpatialDockPinnedClickTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "SpatialDockPinnedClickTests.testExactFocusMessagingTimeoutSharesOneFiniteBudget",
+              "file": "Tests/RegressionTests/SpatialDockPinnedClickTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "SpatialDockPinnedClickTests.testLiveOwnedPanelDoesNotBlockWindowlessClick",
+              "file": "Tests/RegressionTests/SpatialDockPinnedClickTests.swift",
+              "layer": "N",
+              "execution": "opt-in",
+              "env": {
+                "FINDERX_PIN_OWN_PANEL_LIVE": "1"
+              }
             },
             {
               "test": "SpatialDockPinnedClickTests.testAllLocalQuartzProofPermitsAppFocusWithoutGuessingAXWindowID",
@@ -4378,6 +4600,55 @@
           ],
           "gap": "现有系统最近项目真实文件只读验证；应用自定义原生 Dock 菜单及跨桌面窗口完整入口待验收。"
         },
+        "native_context_menu_window_selection": {
+          "target": "不同应用的 AX 全窗口列表与主窗口/焦点窗口证据自动适配；右键显示窗口数量及每个窗口，悬停多窗口玻璃卡片展开；无证据和歧义状态不猜测",
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "SpatialDockContextMenuTests.testWindowSelectionPrefersUniqueFocusThenMainWithoutGuessing",
+              "file": "Tests/RegressionTests/SpatialDockContextMenuTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "SpatialDockContextMenuTests.testIncompleteAXWindowListOnlyAddsActualFocusAndMainReferences",
+              "file": "Tests/RegressionTests/SpatialDockContextMenuTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "SpatialDockContextMenuTests.testLiveWindowChoicesForRunningAppsWithoutActivatingThem",
+              "file": "Tests/RegressionTests/SpatialDockContextMenuTests.swift",
+              "layer": "N",
+              "execution": "opt-in",
+              "env": {
+                "FINDERX_DOCK_WINDOW_MENU_LIVE": "1"
+              }
+            },
+            {
+              "test": "MissingWindowMotionAcceptanceTests.testSpatialMultiWindowCardsExposeAllTitlesAndExactSelection",
+              "file": "Tests/RegressionTests/MissingWindowMotionAcceptanceTests.swift",
+              "layer": "N",
+              "execution": "default"
+            },
+            {
+              "test": "MissingWindowMotionAcceptanceTests.testSpatialMultiWindowCardAppearanceFixture",
+              "file": "Tests/RegressionTests/MissingWindowMotionAcceptanceTests.swift",
+              "layer": "N",
+              "execution": "default"
+            },
+            {
+              "test": "SharedDockHoverTests.testLiveOwnedUnifiedHoverExpandsAllWindowCards",
+              "file": "Tests/RegressionTests/SharedDockHoverTests.swift",
+              "layer": "N",
+              "execution": "opt-in",
+              "env": {
+                "FINDERX_SHARED_HOVER_LIVE": "1"
+              }
+            }
+          ],
+          "gap": "真实第三方应用窗口索引只读验收；隔离的原生多卡宽度、滚动到最后一项、准确命中、深浅色及统一模式 hover 入口已验证；完整签名 Dock 菜单点击跨桌面与实际原生全屏仍需验收。"
+        },
         "native_dock_restore_menu": {
           "target": "恢复原生 Dock 仅在 Dock 空白区右键且原生 Dock 被替代时显示；App/活动菜单不得出现全局恢复",
           "status": "partial",
@@ -4435,6 +4706,12 @@
             },
             {
               "test": "SpatialDockMediaPillTests.testAccessibleMusicOpenAndActivityPressNeverTogglePlayback",
+              "file": "Tests/RegressionTests/SpatialDockMediaPillTests.swift",
+              "layer": "N",
+              "execution": "default"
+            },
+            {
+              "test": "SpatialDockMediaPillTests.testPinnedMusicWithoutTrackReleasesSlotAndReturnsWhenMetadataArrives",
               "file": "Tests/RegressionTests/SpatialDockMediaPillTests.swift",
               "layer": "N",
               "execution": "default"
@@ -4527,6 +4804,12 @@
               "env": {
                 "FINDERX_DOCK_ACTIVITY_LIVE": "1"
               }
+            },
+            {
+              "test": "NativeAccessibilityInteractionTests.testMusicCompactAXTransportProgressAndStaleIdentityGuards",
+              "file": "Tests/RegressionTests/NativeAccessibilityInteractionTests.swift",
+              "layer": "N",
+              "execution": "default"
             }
           ],
           "gap": "本次新增针对性回归，仍须完整真实入口验收及未覆盖子场景；测试执行结果另行记录。"
@@ -5008,6 +5291,12 @@
               "execution": "default"
             },
             {
+              "test": "PresenceTests.testWeakGapSingleDeviceDepartureUsesSelectedGuard",
+              "file": "Tests/RegressionTests/PresenceTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
               "test": "PresenceTests.testEMASmoothingAndAsymmetricDwell",
               "file": "Tests/RegressionTests/PresenceTests.swift",
               "layer": "U",
@@ -5022,6 +5311,12 @@
           "evidence": [
             {
               "test": "PresenceTests.testObservedWaterBreakDualSilenceAndOneWeakPacketRemainsLossProtection",
+              "file": "Tests/RegressionTests/PresenceTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "PresenceTests.testWeakGapRejectsFalseLockScenarios",
               "file": "Tests/RegressionTests/PresenceTests.swift",
               "layer": "U",
               "execution": "default"

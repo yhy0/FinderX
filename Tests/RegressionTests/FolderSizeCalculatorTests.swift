@@ -236,6 +236,85 @@ final class FolderSizeCalculatorTests: XCTestCase {
         XCTAssertNil(calculator.cachedSize(for: root))
     }
 
+    func testAllocatedSpaceAnalysisSeedsLogicalFolderSizesWithoutRescanning() async throws {
+        let root = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let branch = try makeDirectory(in: root)
+        let nested = try makeDirectory(in: branch)
+        let sparse = nested.appendingPathComponent("sparse.bin")
+        try Data([1]).write(to: sparse)
+        let sparseLength: UInt64 = 64 * 1024 * 1024
+        let handle = try FileHandle(forWritingTo: sparse)
+        try handle.truncate(atOffset: sparseLength)
+        try handle.close()
+        try Data(count: 31).write(to: root.appendingPathComponent("root.bin"))
+
+        // Real file-list metadata retains subsecond timestamps. Seeding must
+        // not replace those with the ranking's second-resolution display date.
+        let modified = Date(timeIntervalSince1970: 1_700_000_000.25)
+        for directory in [root, branch] {
+            try FileManager.default.setAttributes([.modificationDate: modified], ofItemAtPath: directory.path)
+        }
+
+        let cold = FolderSizeCalculator()
+        let rootLogical = await size(cold, root)
+        let branchLogical = await size(cold, branch)
+        XCTAssertEqual(rootLogical, Int64(sparseLength) + 31)
+        XCTAssertEqual(branchLogical, Int64(sparseLength))
+
+        // This is the same report-to-cache handoff as PaneSpaceAnalysis's
+        // completion; capture the revision before starting the scan.
+        let warm = FolderSizeCalculator(measure: { _ in
+            XCTFail("A completed compatible seed must not start another recursive walk")
+            return -1
+        })
+        let revision = warm.seedRevision()
+        let report = DirectorySpaceScanner.scan(root)
+        XCTAssertEqual(report.state, .complete)
+        XCTAssertLessThan(report.bytes, rootLogical, "Sparse data must keep allocated and logical sizes distinct")
+        let rankedBranch = try XCTUnwrap(report.ranking(.children).entries.first(where: { $0.url.lastPathComponent == branch.lastPathComponent }))
+        XCTAssertLessThan(try XCTUnwrap(rankedBranch.bytes), branchLogical)
+        warm.seedCache(from: report, ifUnchangedSince: revision)
+
+        let rootDate = try XCTUnwrap(root.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)
+        let branchDate = try XCTUnwrap(branch.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)
+        XCTAssertEqual(warm.cachedSize(for: root, modifiedAt: rootDate), rootLogical)
+        XCTAssertEqual(warm.cachedSize(for: branch, modifiedAt: branchDate), branchLogical)
+        let warmedRoot = await size(warm, root, modifiedAt: rootDate)
+        let warmedBranch = await size(warm, branch, modifiedAt: branchDate)
+        XCTAssertEqual(warmedRoot, rootLogical)
+        XCTAssertEqual(warmedBranch, branchLogical)
+    }
+
+    func testSpaceSeedRejectsExcludedTrashAndReportsAdjustedAfterRemoval() async throws {
+        let root = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let home = try makeDirectory(in: root)
+        let trash = home.appendingPathComponent(".Trash", isDirectory: true)
+        try FileManager.default.createDirectory(at: trash, withIntermediateDirectories: false)
+        try Data(count: 17).write(to: trash.appendingPathComponent("fixture"))
+        let branch = try makeDirectory(in: root)
+        let file = branch.appendingPathComponent("ordinary")
+        try Data(count: 23).write(to: file)
+
+        // Only a synthetic home/volume policy; never real user Trash.
+        let report = DirectorySpaceScanner.scan(root, trashExclusion: .init(home: home, volume: root))
+        XCTAssertTrue(report.excludedTrash)
+        let calculator = FolderSizeCalculator()
+        calculator.seedCache(from: report, ifUnchangedSince: calculator.seedRevision())
+        XCTAssertNil(calculator.cachedSize(for: root))
+        XCTAssertNil(calculator.cachedSize(for: branch))
+        let logicalBytes = await size(calculator, root)
+        XCTAssertEqual(logicalBytes, 40, "The ordinary folder walk includes the synthetic Trash")
+
+        var adjusted = DirectorySpaceScanner.scan(branch)
+        // Simulate a post-scan report update without moving anything to Trash.
+        adjusted.removeTrashed(paths: DirectorySpaceReport.canonicalRemovalPaths(for: [file]))
+        let fresh = FolderSizeCalculator()
+        fresh.seedCache(from: adjusted, ifUnchangedSince: fresh.seedRevision())
+        XCTAssertNil(fresh.cachedSize(for: branch), "Allocated report deductions cannot update exact logical seeds")
+    }
+
     func testOldSpaceAnalysisCannotOverwriteNewerMeasurement() async throws {
         let root = try makeDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -311,9 +390,9 @@ final class FolderSizeCalculatorTests: XCTestCase {
         print(String(format: "Folder size benchmark: 10,000 files cold %.2fms; 1,000 warm cache hits %.5fms mean; %.0fx cold/warm", coldMS, hitMS, coldMS / max(hitMS,0.000001)))
     }
 
-    private func size(_ calculator: FolderSizeCalculator, _ url: URL) async -> Int64 {
+    private func size(_ calculator: FolderSizeCalculator, _ url: URL, modifiedAt date: Date? = nil) async -> Int64 {
         await withCheckedContinuation { continuation in
-            calculator.calculateSize(for: url) { _, bytes in continuation.resume(returning: bytes) }
+            calculator.calculateSize(for: url, modifiedAt: date) { _, bytes in continuation.resume(returning: bytes) }
         }
     }
 

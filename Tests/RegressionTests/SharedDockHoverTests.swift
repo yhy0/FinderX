@@ -26,6 +26,66 @@ final class SharedDockHoverTests: XCTestCase {
     }
 
     @MainActor
+    func testLiveOwnedUnifiedHoverExpandsAllWindowCards() throws {
+        guard ProcessInfo.processInfo.environment["FINDERX_SHARED_HOVER_LIVE"] == "1" else {
+            throw XCTSkip("Opt-in native owned unified-window hover fixture")
+        }
+        _ = NSApplication.shared
+        let screen = try XCTUnwrap(NSScreen.main ?? NSScreen.screens.first)
+        let displayID = try XCTUnwrap(SpatialDockController.displayID(screen))
+        let point = CGPoint(x: screen.visibleFrame.midX, y: screen.visibleFrame.minY + 100)
+        let defaults = UserDefaults.standard, domain = UserDefaults.argumentDomain
+        let original = defaults.volatileDomain(forName: domain)
+        var override = original
+        override[AppSettingsKey.dockHoverWindowListEnabled.storageKey] = true
+        defaults.removeVolatileDomain(forName: domain); defaults.setVolatileDomain(override, forName: domain)
+        let service = DockHoverWindowListService(pointerLocation: { point }, installEventMonitors: false)
+        defer {
+            service.stop()
+            defaults.removeVolatileDomain(forName: domain); defaults.setVolatileDomain(original, forName: domain)
+        }
+        let windows = (0..<2).map { i -> NSWindow in
+            let window = NSWindow(contentRect: NSRect(x: screen.visibleFrame.midX-180+CGFloat(i)*30,
+                y: screen.visibleFrame.midY-100+CGFloat(i)*20, width: 360, height: 200),
+                styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
+            window.title = "Unified fixture \(i)"
+            window.isReleasedWhenClosed = false; window.orderFrontRegardless()
+            return window
+        }
+        defer { windows.forEach { $0.close() } }
+        let running = try XCTUnwrap(NSRunningApplication(processIdentifier: getpid()))
+        let identity = try XCTUnwrap(SpatialDockProcessIdentity.read(running))
+        var entry = SpatialDockRailItem.dynamic(SpatialDockAppGroup(pid: getpid(), windows: []), name: "Unified fixture")
+        entry.group = nil; entry.isUnifiedApplication = true
+        entry.unifiedPIDs = [getpid()]; entry.unifiedIdentity = identity
+        let anchor = CGRect(x: point.x-24, y: point.y-24, width: 48, height: 48)
+        let owner = NSObject()
+        var fallback = false
+        service.configure(enabled: true, excluded: [])
+        XCTAssertTrue(service.offerSpatialHover(owner: owner, entry: entry, displayID: displayID, fullscreenReveal: true, anchor: { anchor }, fallbackName: { fallback = true }))
+        let deadline = Date().addingTimeInterval(1.7)
+        while service.spatialHoverPanelFrame == nil && !fallback && Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+        }
+        XCTAssertFalse(fallback)
+        let panel = try XCTUnwrap(service.spatialHoverPanelForTesting)
+        XCTAssertFalse(panel.isKeyWindow)
+        XCTAssertTrue(panel.collectionBehavior.contains(.fullScreenAuxiliary))
+        XCTAssertGreaterThan(panel.level.rawValue, NSWindow.Level.statusBar.rawValue)
+        XCTAssertTrue(service.retainsSpatialHover(owner: owner, point: CGPoint(x: panel.frame.midX, y: panel.frame.midY)))
+        XCTAssertTrue(service.retainsSpatialHover(owner: owner, point: CGPoint(x: anchor.midX, y: anchor.maxY + 4)))
+        XCTAssertFalse(service.retainsSpatialHover(owner: owner, point: CGPoint(x: panel.frame.midX, y: panel.frame.maxY+100)))
+        XCTAssertGreaterThanOrEqual(panel.frame.minY, anchor.maxY+8)
+        panel.contentView?.layoutSubtreeIfNeeded()
+        func descendants(_ root: NSView) -> [NSView] { [root] + root.subviews.flatMap(descendants) }
+        let buttons = descendants(try XCTUnwrap(panel.contentView)).compactMap { $0 as? NSButton }
+        XCTAssertTrue(Set(buttons.map(\.title)).isSuperset(of: windows.map(\.title)))
+        service.endSpatialHover(owner: owner, immediately: true)
+        XCTAssertFalse(panel.isVisible)
+        print("UNIFIED_HOVER_OWNED_CARDS count=\(buttons.count) dismissed=true")
+    }
+
+    @MainActor
     func testLiveOwnedSpatialHoverUsesSharedPanelAndReleases() throws {
         guard ProcessInfo.processInfo.environment["FINDERX_SHARED_HOVER_LIVE"] == "1" else {
             throw XCTSkip("Opt-in native owned-window hover fixture")

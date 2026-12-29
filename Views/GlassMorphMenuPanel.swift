@@ -204,6 +204,16 @@ final class GlassMorphMenu: NSObject, NSWindowDelegate {
         buildRows(items: items, in: glass.contentContainer, paddingV: paddingV, rowSpacing: rowSpacing, scrollable: needsScroll)
     }
 
+    #if DEBUG
+    static func accessibilityFixture(items: [GlassMorphMenuItem]) -> GlassMorphMenu {
+        // Production row routing with an unpresented fixture panel; never
+        // set activeMenu or install actual input monitors.
+        GlassMorphMenu(items: items, anchorScreenRect: NSRect(x: 0, y: 0, width: 100, height: 30),
+                       preferredWidth: 220, alignment: .leading, onDismiss: nil)
+    }
+    var accessibilityFixtureRows: [GlassMorphMenuRowView] { rowViews }
+    #endif
+
     private static func maxVisibleMenuHeight(for anchorScreenRect: NSRect) -> CGFloat {
         let screen = NSScreen.screens.first(where: { $0.frame.intersects(anchorScreenRect) })
             ?? NSScreen.main
@@ -262,6 +272,9 @@ final class GlassMorphMenu: NSObject, NSWindowDelegate {
         stack.orientation = .vertical
         stack.alignment = .width
         stack.spacing = rowSpacing
+        stack.setAccessibilityElement(true)
+        stack.setAccessibilityRole(.menu)
+        stack.setAccessibilityLabel(L("操作菜单", "Actions Menu"))
         stack.translatesAutoresizingMaskIntoConstraints = false
 
         if scrollable {
@@ -451,6 +464,9 @@ final class GlassMorphMenu: NSObject, NSWindowDelegate {
     func dismiss(animated: Bool) {
         guard !isDismissing else { return }
         isDismissing = true
+        // Reject a second late AXPress or pointer activation while the menu
+        // is fading away; commands, including destructive ones, run once.
+        for row in rowViews { row.onActivate = nil }
         removeDismissMonitors()
 
         let key = ObjectIdentifier(self)
@@ -522,8 +538,8 @@ final class GlassMorphMenu: NSObject, NSWindowDelegate {
     }
 
     private func activateRow(at index: Int, handler: @escaping @MainActor () -> Void) {
-        guard rowViews.indices.contains(index), rowViews[index].isEnabled else { return }
-        dismiss(animated: true)
+        guard !isDismissing, rowViews.indices.contains(index), rowViews[index].isEnabled else { return }
+        dismiss(animated: panel.isVisible)
         DispatchQueue.main.async {
             handler()
         }
@@ -644,7 +660,7 @@ private final class GlassMorphMenuKeyPanel: NSPanel {
 
 // MARK: - Interactive Row View
 
-private final class GlassMorphMenuRowView: NSView {
+final class GlassMorphMenuRowView: NSView {
     let isEnabled: Bool
     var onHoverChanged: ((Bool) -> Void)?
     var onActivate: (() -> Void)?
@@ -669,6 +685,13 @@ private final class GlassMorphMenuRowView: NSView {
     ) {
         self.isEnabled = isEnabled
         super.init(frame: .zero)
+        setAccessibilityElement(true)
+        setAccessibilityRole(.menuItem)
+        setAccessibilityLabel(title)
+        setAccessibilityHelp(subtitle)
+        setAccessibilityEnabled(isEnabled)
+        setAccessibilitySelected(isSelected)
+        setAccessibilityValue(NSNumber(value: isSelected))
         translatesAutoresizingMaskIntoConstraints = false
         wantsLayer = true
 
@@ -815,6 +838,12 @@ private final class GlassMorphMenuRowView: NSView {
         if bounds.contains(loc) {
             onActivate?()
         }
+    }
+
+    override func accessibilityPerformPress() -> Bool {
+        guard isEnabled, let activate = onActivate else { return false }
+        activate()
+        return true
     }
 
     func setHighlighted(_ highlighted: Bool) {

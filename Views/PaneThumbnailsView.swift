@@ -16,7 +16,9 @@ enum FileThumbnailLoader {
 
     static func load(_ item: FileItem, edge: CGFloat, scale: CGFloat, into display: @escaping (NSImage) -> Void) -> (() -> Void)? {
         guard !item.isNavigableFolder, !item.isSymlink else {
-            display(FileIconCache.shared.icon(forPath: item.url.path, pointSize: 64))
+            display(DebugLog.withWorkScope("FileThumbnail") {
+            FileIconCache.shared.icon(forPath: item.url.path, pointSize: 64)
+        })
             return nil
         }
         let pixels = Int(edge * scale)
@@ -33,7 +35,9 @@ enum FileThumbnailLoader {
         let request = QLThumbnailGenerator.Request(fileAt: item.url, size: CGSize(width: edge, height: edge),
                                                   scale: scale, representationTypes: [.thumbnail])
         DispatchQueue.global(qos: .utility).async {
-            let values = try? item.url.resourceValues(forKeys: [.isUbiquitousItemKey, .ubiquitousItemDownloadingStatusKey])
+            let values = DebugLog.withWorkScope("FileThumbnail") {
+                try? item.url.resourceValues(forKeys: [.isUbiquitousItemKey, .ubiquitousItemDownloadingStatusKey])
+            }
             if values?.isUbiquitousItem == true, values?.ubiquitousItemDownloadingStatus != .current { return }
             DispatchQueue.main.async {
                 guard !control.isCancelled else { return }

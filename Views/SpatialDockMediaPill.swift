@@ -134,9 +134,7 @@ final class SpatialDockMediaPill: NSView {
         setAccessibilityElement(true)
         // Preserve individually accessible transport controls; offer the
         // equivalent of clicking the capsule's body as a named VO action.
-        setAccessibilityCustomActions([NSAccessibilityCustomAction(name:L("打开播放器","Open Player"),handler:{[weak self] in
-            self?.onOpen?() ?? false
-        })])
+        updateAccessibilityActions(for: nil)
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(accessibilityChanged),
             name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
     }
@@ -205,6 +203,53 @@ final class SpatialDockMediaPill: NSView {
         onCommand?(track, value)
     }
 
+    private func updateAccessibilityActions(for expected: SpatialMediaTrack?) {
+        var actions = [NSAccessibilityCustomAction(name: L("打开播放器", "Open Player"), handler: { [weak self] in
+            self?.onOpen?() ?? false
+        })]
+        // Compact controls intentionally hide their buttons. Provide the
+        // equivalent transport actions without requiring a hover gesture.
+        if let expected, expected.hasVerifiedTransport {
+            for (name, value) in [(L("上一首", "Previous"), SpatialMediaCommand.previous),
+                                  (L("下一首", "Next"), SpatialMediaCommand.next)] {
+                actions.append(NSAccessibilityCustomAction(name: name, handler: { [weak self] in
+                    guard let self, let live = self.track, live.matchesTransportTrack(expected),
+                          live.canPerform(value), self.onCommand != nil else { return false }
+                    self.command(value)
+                    return true
+                }))
+            }
+            if expected.canPerform(.seek(0)) {
+                for (name, delta) in [(L("后退 10 秒", "Back 10 Seconds"), -10.0),
+                                      (L("前进 10 秒", "Forward 10 Seconds"), 10.0)] {
+                    actions.append(NSAccessibilityCustomAction(name: name, handler: { [weak self] in
+                        guard let self, let live = self.track, live.matchesTransportTrack(expected),
+                              let duration = live.duration, duration.isFinite, duration > 0,
+                              let position = live.estimatedPosition(at: ProcessInfo.processInfo.systemUptime),
+                              self.onCommand != nil else { return false }
+                        let current = self.pendingSeekFraction.map { Double($0) * duration } ?? position
+                        let seconds = min(duration, max(0, current + delta))
+                        guard live.canPerform(.seek(seconds)) else { return false }
+                        return self.commitSeek(fraction: CGFloat(seconds / duration))
+                    }))
+                }
+            }
+        }
+        setAccessibilityCustomActions(actions)
+    }
+
+    override func accessibilityValue() -> Any? {
+        guard let track, let duration = track.duration, duration.isFinite, duration > 0,
+              let position = track.estimatedPosition(at: ProcessInfo.processInfo.systemUptime), position.isFinite else { return nil }
+        let current = pendingSeekFraction.map { Double($0) * duration } ?? position
+        func formatted(_ seconds: Double) -> String {
+            let whole = Int(min(86_400, max(0, seconds)))
+            let minutes = whole / 60
+            return String(format: "%d:%02d", minutes, whole % 60)
+        }
+        return L("进度", "Progress") + " " + formatted(current) + " / " + formatted(duration)
+    }
+
     func apply(_ track: SpatialMediaTrack?, expanded: Bool, pinned: Bool = false, idleSource: SpatialMediaSource? = nil) {
         let old = self.track
         let nextIdleSource = track == nil ? idleSource : nil
@@ -233,6 +278,9 @@ final class SpatialDockMediaPill: NSView {
             clearPendingSeek()
         }
         self.track = track
+        if !configured || songChanged || old?.canPerform(.seek(0)) != track?.canPerform(.seek(0)) {
+            updateAccessibilityActions(for: track)
+        }
         for button in [previous, toggle, next] { button.isEnabled = track?.hasVerifiedTransport == true }
         self.idleSource = nextIdleSource
         self.expanded = expanded
@@ -571,20 +619,11 @@ final class SpatialDockMediaPill: NSView {
     /// an "open player" click if the capsule moves while the button is held.
     @discardableResult
     func endPress(at point: CGPoint) -> Bool {
-        if isScrubbing, let duration = track?.duration {
+        if isScrubbing {
             updateScrub(at: point)
             let fraction = scrubFraction ?? 0
-            let target = Double(fraction) * duration
             scrubFraction = nil
-            pendingSeekFraction = fraction
-            let restore = DispatchWorkItem { [weak self] in
-                self?.clearPendingSeek()
-                self?.refreshProgress()
-            }
-            seekRecovery = restore
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: restore)
-            command(.seek(target))
-            return true
+            return commitSeek(fraction: fraction)
         }
         guard let pressed else { return false }
         self.pressed = nil
@@ -594,6 +633,26 @@ final class SpatialDockMediaPill: NSView {
             else if pressed === previous { command(.previous) }
             else if pressed === next { command(.next) }
         }
+        return true
+    }
+
+    @discardableResult
+    private func commitSeek(fraction: CGFloat) -> Bool {
+        guard let track, let duration = track.duration, duration.isFinite, duration > 0,
+              fraction.isFinite, onCommand != nil else { return false }
+        let clamped = min(1, max(0, fraction))
+        let target = Double(clamped) * duration
+        guard track.canPerform(.seek(target)) else { return false }
+        clearPendingSeek()
+        pendingSeekFraction = clamped
+        let restore = DispatchWorkItem { [weak self] in
+            self?.clearPendingSeek()
+            self?.refreshProgress()
+        }
+        seekRecovery = restore
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: restore)
+        refreshProgress()
+        command(.seek(target))
         return true
     }
 

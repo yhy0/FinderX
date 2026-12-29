@@ -79,6 +79,23 @@ final class QuadGridViewController: NSViewController, NSSplitViewDelegate {
     private final class PaneClip: NSView {
         override var isFlipped: Bool { true }
     }
+    /// Reserve a real gutter in the split geometry instead of expanding the
+    /// invisible hit area over live file rows. Native NSSplitView still owns
+    /// mouse tracking, resize cursors, constraints and divider positions.
+    private final class WorkspaceSplitView: NSSplitView {
+        override func drawDivider(in rect: NSRect) {
+            // A generous target need not look like a thick separator.
+            let line: NSRect
+            if isVertical {
+                line = NSRect(x: rect.midX - 0.5, y: rect.minY, width: 1, height: rect.height)
+            } else {
+                line = NSRect(x: rect.minX, y: rect.midY - 0.5, width: rect.width, height: 1)
+            }
+            NSColor.separatorColor.setFill()
+            line.fill()
+        }
+    }
+
     private let rootContainer = WorkspaceRoot()
     private let paneCanvas = PaneCanvas()
     private var paneSlots: [NSView] = []
@@ -87,9 +104,9 @@ final class QuadGridViewController: NSViewController, NSSplitViewDelegate {
     private var isMorphing = false
     private var morphInitialGeometry: [Int: PaneGeometry] = [:]
     private var morphCommittedAt: CFTimeInterval = 0
-    private let verticalSplit = NSSplitView()
-    private let topRowSplit = NSSplitView()
-    private let bottomRowSplit = NSSplitView()
+    private let verticalSplit = WorkspaceSplitView()
+    private let topRowSplit = WorkspaceSplitView()
+    private let bottomRowSplit = WorkspaceSplitView()
 
     private(set) var panes: [FilePaneViewController] = []
     private(set) var activePaneIndex: Int = 0
@@ -227,15 +244,15 @@ final class QuadGridViewController: NSViewController, NSSplitViewDelegate {
 
     private func setupSplitsContainer() {
         topRowSplit.isVertical = true
-        topRowSplit.dividerStyle = .thin
+        topRowSplit.dividerStyle = .paneSplitter
         topRowSplit.delegate = self
 
         bottomRowSplit.isVertical = true
-        bottomRowSplit.dividerStyle = .thin
+        bottomRowSplit.dividerStyle = .paneSplitter
         bottomRowSplit.delegate = self
 
         verticalSplit.isVertical = false
-        verticalSplit.dividerStyle = .thin
+        verticalSplit.dividerStyle = .paneSplitter
         verticalSplit.delegate = self
         verticalSplit.addArrangedSubview(topRowSplit)
         verticalSplit.addArrangedSubview(bottomRowSplit)
@@ -776,7 +793,8 @@ final class QuadGridViewController: NSViewController, NSSplitViewDelegate {
         if self.splitView(splitView, shouldHideDividerAt: dividerIndex) {
             return .zero
         }
-        return proposedEffectiveRect
+        // Keep divider gestures within the real reserved gutter.
+        return drawnRect
     }
 
     func splitView(_ splitView: NSSplitView, constrainMinCoordinate proposedMinimumPosition: CGFloat, ofSubviewAt dividerIndex: Int) -> CGFloat {

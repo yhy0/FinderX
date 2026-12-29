@@ -1,5 +1,6 @@
 import AppKit
 
+@MainActor
 final class ArchiveOperationSheet: NSObject {
     let panel: NSPanel
     private let nameField = NSTextField(string: "")

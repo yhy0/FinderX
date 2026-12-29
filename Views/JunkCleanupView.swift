@@ -3010,16 +3010,17 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         updateSummaryBar()
         onStateChanged?()
         showCleaningOverlay(totalCount: targets.count, totalBytes: totalBytes)
-        let liveRunningApps = JunkCleanupScanner.RunningAppSnapshot.capture()
         let startedAt = Date()
         let startMemMB = DebugLog.isEnabled ? DebugLog.currentFootprintMB() : 0
         DebugLog.info("JunkClean", "Starting async cleanup: items=\(targets.count), totalBytes=\(totalBytes)")
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let fm = FileManager()
-            let activeProcessCommands = JunkCleanupScanner.captureActiveProcessCommands()
             var removedIDs = Set<String>()
             var partialUpdates: [String: (remainingBytes: Int64, remainingFiles: Int)] = [:]
+            var fileListRemainders: [String: [JunkFileListMember]] = [:]
+            var skippedListTargetIDs = Set<String>()
+            var partialListSkipNotices = 0
             var categoryFreed: [JunkCategory: Int64] = [:]
             var freedBytes: Int64 = 0
             var trashedBytes: Int64 = 0, removedBytes: Int64 = 0
@@ -3048,23 +3049,8 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
                 }
 
                 // P0 Pre-Delete Re-Validation: dev/ino, symlink, protected path, cloud root, live running apps, lsof
-                let currentCommands: [String]
-                let currentApps: JunkCleanupScanner.RunningAppSnapshot
-                if case .runCLICleanup = item.cleanupStrategy {
-                    currentCommands = JunkCleanupScanner.captureActiveProcessCommands()
-                    currentApps = JunkCleanupScanner.RunningAppSnapshot.capture()
-                } else if item.isScopedCacheLeaf {
-                    currentCommands = JunkCleanupScanner.captureActiveProcessCommands()
-                    currentApps = JunkCleanupScanner.RunningAppSnapshot.capture()
-                } else {
-                    currentCommands = activeProcessCommands
-                    currentApps = liveRunningApps
-                }
-                if case .skipped(let reason) = JunkCleanupScanner.validateBeforeCleanup(
-                    item: item,
-                    runningApps: currentApps,
-                    activeProcessCommands: currentCommands,
-                    control: control
+                if case .skipped(let reason) = JunkCleanupScanner.validateWithCurrentOwners(
+                    item: item, control: control, owners: { JunkCleanupScanner.captureCurrentOwners(control: control) }
                 ) {
                     DebugLog.warn("JunkClean", "Skipped [\(item.category.rawValue)] reason=\(reason) path=\(item.url.path)")
                     skippedMessages.append("\(item.name): \(reason)")
@@ -3144,33 +3130,37 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
                         errors.append("\(item.name): \(L("无法移入废纸篓（\(res.failedCount) 个文件清理失败）", "Couldn't trash \(res.failedCount) old file(s)"))")
                     }
 
-                case .trashFileList(let urls):
-                    let res = JunkCleanupScanner.cleanFileList(urls, fm: fm, control: control)
-                    if res.failedCount == 0 && !control.isCancelled {
-                        removedIDs.insert(item.id)
-                        let freed = max(0, res.freedBytes)
-                        if res.deletedCount == 0 { noChange += 1 }
+                case .trashFileList(let members):
+                    let res = JunkCleanupScanner.cleanFileList(members, control: control) { url in
+                        try fm.trashItem(at: url, resultingItemURL: nil)
+                    }
+                    let freed = max(0, res.freedBytes)
+                    if res.deletedCount > 0 {
                         freedBytes += freed
                         categoryFreed[item.category, default: 0] += freed
-                        if res.deletedCount > 0 { affectedDirs.insert(item.url) }
-                        DebugLog.info("JunkClean", "Cleaned [\(item.category.rawValue)] strategy=trashFileList deleted=\(res.deletedCount) bytes=\(freed) path=\(item.url.path)")
-                    } else if res.deletedCount > 0 {
-                        let actualFreed = min(max(0, item.bytes), res.freedBytes)
-                        freedBytes += actualFreed
-                        categoryFreed[item.category, default: 0] += actualFreed
-                        partialUpdates[item.id] = (
-                            remainingBytes: max(0, item.bytes - actualFreed),
-                            remainingFiles: max(1, res.failedCount)
-                        )
                         affectedDirs.insert(item.url)
-                        DebugLog.warn("JunkClean", "Partial [\(item.category.rawValue)] strategy=trashFileList deleted=\(res.deletedCount) failed=\(res.failedCount) path=\(item.url.path)")
-                        if res.failedCount > 0 && !control.isCancelled {
-                            errors.append("\(item.name): \(L("已清理 \(res.deletedCount) 个文件，仍有 \(res.failedCount) 个无法移除", "Cleaned \(res.deletedCount) file(s), \(res.failedCount) failed"))")
-                        }
-                    } else if !control.isCancelled {
-                        DebugLog.warn("JunkClean", "Failed [\(item.category.rawValue)] strategy=trashFileList failed=\(res.failedCount) path=\(item.url.path)")
-                        errors.append("\(item.name): \(L("无法移入废纸篓（\(res.failedCount) 个文件清理失败）", "Couldn't trash \(res.failedCount) file(s)"))")
                     }
+                    if res.remaining.isEmpty && !control.isCancelled {
+                        removedIDs.insert(item.id)
+                        if res.deletedCount == 0 { noChange += 1 }
+                    } else if res.deletedCount > 0 {
+                        partialUpdates[item.id] = (
+                            remainingBytes: res.remaining.reduce(Int64(0)) { $0 + $1.allocatedBytes },
+                            remainingFiles: res.remaining.count
+                        )
+                        fileListRemainders[item.id] = res.remaining
+                    } else if res.failedCount == 0 && !res.skipped.isEmpty && !control.isCancelled {
+                        skippedListTargetIDs.insert(item.id)
+                    }
+                    if !res.skipped.isEmpty {
+                        if !skippedListTargetIDs.contains(item.id) { partialListSkipNotices += 1 }
+                        skippedMessages.append("\(item.name): " + L("已跳过 \(res.skipped.count) 个已变更、丢失或不再符合条件的文件，请重新扫描",
+                            "Skipped \(res.skipped.count) changed, missing or ineligible files; rescan"))
+                    }
+                    if res.failedCount > 0 {
+                        errors.append("\(item.name): " + L("无法移入废纸篓（\(res.failedCount) 个文件）", "Could not trash \(res.failedCount) file(s)"))
+                    }
+                    DebugLog.info("JunkClean", "Explicit file list outcome: deleted=\(res.deletedCount) skipped=\(res.skipped.count) failed=\(res.failedCount) remaining=\(res.remaining.count)")
 
                 case .runCLICleanup(let tool):
                     let res = JunkCleanupScanner.runCLICleanupTool(tool, expected: item.cliPreview,
@@ -3258,7 +3248,7 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
                     }
                 }
 
-                if !removedIDs.contains(item.id), partialUpdates[item.id] == nil {
+                if !removedIDs.contains(item.id), partialUpdates[item.id] == nil, !skippedListTargetIDs.contains(item.id) {
                     if control.isCancelled && errors.count == errorsBeforeTarget { interruptedTargets += 1 }
                     else { failedTargets += 1 }
                 }
@@ -3297,7 +3287,7 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
                 let processedCount = max(0, removedIDs.count + partialUpdates.count - noChange)
                 let outcome = JunkCleanupPresentationResult(total: totalCount,
                     completed: max(0, removedIDs.count - noChange - verificationLimited),
-                    partial: partialUpdates.count + verificationLimited, skipped: skippedMessages.count,
+                    partial: partialUpdates.count + verificationLimited, skipped: max(0, skippedMessages.count - partialListSkipNotices),
                     failed: failedTargets,
                     interrupted: interruptedTargets,
                     noChange: noChange, verificationLimited: verificationLimited, attempted: attempted,
@@ -3317,7 +3307,7 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
                         categoryBreakdown: categoryFreed
                     )
                     self.refreshHistoryDashboard()
-                    self.applyCleanupResultsToTree(removedIDs: removedIDs, partialUpdates: partialUpdates)
+                    self.applyCleanupResultsToTree(removedIDs: removedIDs, partialUpdates: partialUpdates, fileListRemainders: fileListRemainders)
 
                     self.rebuildVisibleNodes()
                     self.categoryTable.reloadData()
@@ -3329,7 +3319,7 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
                                                         userInfo: ["freedBytes": Int64(0), "itemCount": processedCount])
                     }
                 } else {
-                    if !removedIDs.isEmpty { self.applyCleanupResultsToTree(removedIDs: removedIDs, partialUpdates: partialUpdates); self.rebuildVisibleNodes(); self.categoryTable.reloadData() }
+                    if !removedIDs.isEmpty { self.applyCleanupResultsToTree(removedIDs: removedIDs, partialUpdates: partialUpdates, fileListRemainders: fileListRemainders); self.rebuildVisibleNodes(); self.categoryTable.reloadData() }
                     self.updateSummaryBar()
                 }
 
@@ -3368,7 +3358,8 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
 
     private func applyCleanupResultsToTree(
         removedIDs: Set<String>,
-        partialUpdates: [String: (remainingBytes: Int64, remainingFiles: Int)]
+        partialUpdates: [String: (remainingBytes: Int64, remainingFiles: Int)],
+        fileListRemainders: [String: [JunkFileListMember]] = [:]
     ) {
         checkedItemIDs.subtract(removedIDs)
 
@@ -3403,7 +3394,7 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
                         isDirectory: node.item.isDirectory,
                         isExpandable: node.item.isExpandable,
                         children: node.item.children,
-                        cleanupStrategy: node.item.cleanupStrategy,
+                        cleanupStrategy: fileListRemainders[node.item.id].map { .trashFileList(members: $0) } ?? node.item.cleanupStrategy,
                         fileIdentity: node.item.fileIdentity,
                         runningGuardTokens: node.item.runningGuardTokens,
                         isScopedCacheLeaf: node.item.isScopedCacheLeaf

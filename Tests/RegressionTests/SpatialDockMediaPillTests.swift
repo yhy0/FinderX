@@ -154,16 +154,15 @@ final class SpatialDockMediaPillTests: XCTestCase {
             bar.settle(immediate: true)
         }
         render(nil)
+        XCTAssertNil(player(in: bar))
+        let first = song()
+        render(first)
         let pill = try XCTUnwrap(player(in: bar))
         XCTAssertEqual(pill.frame.width, SpatialDockRailLayout.mediaPinned)
         XCTAssertEqual(pill.frame.midY, SpatialDockMagnification.baseHeight / 2)
         let buttons = pill.subviews.compactMap { $0 as? NSButton }
         XCTAssertEqual(buttons.count, 3)
-        XCTAssertTrue(buttons.allSatisfy(\.isHidden))
         let labels = pill.subviews.flatMap(\.subviews).compactMap { $0 as? NSTextField }
-        let first = song()
-        render(first)
-        XCTAssertTrue(player(in: bar) === pill)
         XCTAssertEqual(labels.map(\.stringValue), [first.title, first.artist])
         XCTAssertEqual(labels.first?.superview?.alphaValue, 1)
         let toggle = try XCTUnwrap(buttons.dropFirst().first)
@@ -186,44 +185,69 @@ final class SpatialDockMediaPillTests: XCTestCase {
         XCTAssertEqual(pill.frame, frame)
         XCTAssertTrue(player(in: bar) === pill)
         render(nil)
-        XCTAssertTrue(player(in: bar) === pill)
-        XCTAssertTrue(buttons.allSatisfy(\.isHidden))
+        XCTAssertNil(player(in: bar))
+        XCTAssertNil(pill.superview)
+        XCTAssertNil(bar.displayedMediaSource)
         render(next, width: 420)
-        XCTAssertEqual(pill.frame.width, SpatialDockRailLayout.mediaSmall)
+        let resumed = try XCTUnwrap(player(in: bar))
+        XCTAssertFalse(resumed === pill)
+        XCTAssertEqual(resumed.frame.width, SpatialDockRailLayout.mediaSmall)
         render(next, width: 300)
         XCTAssertNil(player(in: bar))
         XCTAssertTrue(wave.allSatisfy { $0.animationKeys()?.isEmpty ?? true })
     }
 
     @MainActor
-    func testPinnedDetectedPlayerDoesNotInventPlaybackAndReusesLiveView() throws {
+    func testPinnedMusicWithoutTrackReleasesSlotAndReturnsWhenMetadataArrives() throws {
         _ = NSApplication.shared
         let bar = SpatialDockBarView(frame: CGRect(x: 0, y: 0, width: 1000, height: 64))
         defer { bar.releaseResources() }
-        let hint = SpatialDockActivitySnapshot(kind: .music, title: SpatialMediaSource.qqMusic.title,
-                                               detail: "Waiting", symbol: "music.note", active: false)
-        bar.renderRail([], media: nil, availableWidth: 1000, activities: [hint], musicPinned: true, icon: { _ in nil })
-        bar.settle(immediate: true)
-        let pill = try XCTUnwrap(player(in: bar))
-        let labels = pill.subviews.flatMap(\.subviews).compactMap { $0 as? NSTextField }
-        let buttons = pill.subviews.compactMap { $0 as? NSButton }
-        XCTAssertEqual(labels.first?.stringValue, SpatialMediaSource.qqMusic.title)
-        XCTAssertEqual(bar.displayedMediaSource,.qqMusic)
-        XCTAssertTrue(buttons.allSatisfy(\.isHidden))
-        XCTAssertFalse(pill.layer?.sublayers?.contains { $0.animation(forKey: "spatialDock.playing") != nil } ?? true)
-        let track = song()
-        bar.updatePlayback(track)
-        XCTAssertEqual(bar.displayedMediaSource,track.source)
-        XCTAssertTrue(player(in: bar) === pill)
-        XCTAssertEqual(labels.first?.stringValue, track.title)
-        XCTAssertFalse(buttons[1].isHidden)
-        if !FinderMotion.shouldReduceMotion {
-            XCTAssertEqual(pill.layer?.sublayers?.filter { $0.animation(forKey: "spatialDock.playing") != nil }.count, 5)
+        var prefs=SpatialDockActivityPreferences()
+        XCTAssertTrue(prefs.pin(.music))
+        XCTAssertTrue(prefs.pin(.pressure))
+        let pressure=SpatialDockActivitySnapshot.idle(.pressure)
+        let transfer=SpatialDockActivitySnapshot(kind:.transfer,title:"Transfer",detail:"1 file",symbol:"arrow.right")
+        let hint=SpatialDockActivitySnapshot(kind:.music,title:SpatialMediaSource.system.title,detail:"Waiting",symbol:"music.note",active:false)
+        let track=song()
+        for limit in [1,2] {
+            let chosen=SpatialDockActivityPolicy.select([hint,pressure,transfer],preferences:prefs,limit:limit)
+            XCTAssertFalse(chosen.contains(where:{$0.kind == .music}))
+            XCTAssertEqual(SpatialDockActivityPolicy.select([hint,pressure],preferences:prefs,limit:limit,includeAutomatic:false).map(\.kind),[.pressure])
+            XCTAssertTrue(prefs.pinned.contains(.music), "Hide presentation, not the user's preference")
         }
-        XCTAssertTrue(bar.updateExistingActivityContent(media: nil, availableWidth: 1000, requestedActivities: [hint], musicPinned: true))
-        XCTAssertEqual(labels.first?.stringValue, SpatialMediaSource.qqMusic.title)
-        XCTAssertTrue(buttons.allSatisfy(\.isHidden))
-        XCTAssertFalse(pill.layer?.sublayers?.contains { $0.animation(forKey: "spatialDock.playing") != nil } ?? true)
+        XCTAssertEqual(Set(SpatialDockActivityPolicy.select([hint,pressure,transfer],preferences:prefs).map(\.kind)),[.pressure,.transfer])
+        XCTAssertEqual(Set(SpatialDockActivityPolicy.select([.playing(track),pressure,transfer],preferences:prefs).map(\.kind)),[.music,.pressure])
+        // A paused verified track remains available to its pin; a running
+        // source hint and a title-less waiting placeholder do not.
+        let paused=track.settingPlayback(false,at:track.updatedAt+1)
+        XCTAssertTrue(SpatialDockActivityPolicy.select([.playing(paused),pressure],preferences:prefs).contains(where:{$0.kind == .music}))
+        bar.renderRail([],media:nil,availableWidth:1000,activities:[hint,pressure,transfer],musicPinned:true,icon:{_ in nil})
+        bar.settle(immediate:true)
+        XCTAssertNil(player(in:bar));XCTAssertFalse(bar.visibleActivityKinds.contains(.music))
+        XCTAssertEqual(bar.visibleActivityKinds,[.pressure,.transfer])
+        let idleWidth=bar.activityDesiredWidth
+        bar.renderRail([],media:track,availableWidth:1000,activities:[.playing(track),pressure],musicPinned:true,icon:{_ in nil})
+        bar.settle(immediate:true)
+        let pill=try XCTUnwrap(player(in:bar))
+        XCTAssertTrue(bar.visibleActivityKinds.contains(.music))
+        XCTAssertEqual(try XCTUnwrap(bar.activityFrames[.music]).width,SpatialDockRailLayout.mediaPinned,accuracy:1)
+        bar.updatePlayback(paused)
+        XCTAssertTrue(player(in:bar) === pill)
+        XCTAssertFalse(bar.updateExistingActivityContent(media:nil,availableWidth:1000,requestedActivities:[hint,pressure,transfer],musicPinned:true),
+                       "Membership change cannot be swallowed by content-only updates")
+        bar.renderRail([],media:nil,availableWidth:1000,activities:[hint,pressure,transfer],musicPinned:true,icon:{_ in nil})
+        bar.settle(immediate:true)
+        XCTAssertNil(player(in:bar));XCTAssertNil(pill.superview)
+        XCTAssertFalse(bar.hasMediaControls)
+        XCTAssertEqual(bar.activityDesiredWidth,idleWidth)
+        XCTAssertEqual(bar.visibleActivityKinds,[.pressure,.transfer])
+        // A stale tick must not recreate the removed pill.
+        bar.updatePlayback(track)
+        XCTAssertNil(player(in:bar))
+        bar.renderRail([],media:track,availableWidth:1000,activities:[.playing(track),pressure],musicPinned:true,icon:{_ in nil})
+        bar.settle(immediate:true)
+        XCTAssertNotNil(player(in:bar))
+        XCTAssertTrue(prefs.pinned.contains(.music))
     }
 
     @MainActor
@@ -335,6 +359,10 @@ final class SpatialDockMediaPillTests: XCTestCase {
         try clickBody()
         let hint=SpatialDockActivitySnapshot(kind:.music,title:SpatialMediaSource.qqMusic.title,detail:"Waiting",symbol:"music.note",active:false)
         panel.renderRail([],media:nil,on:screen,activities:[hint],musicPinned:true,icon:{_ in nil})
+        XCTAssertNil(bar.activityFrames[.music])
+        XCTAssertNil(player(in:bar))
+        XCTAssertFalse(panel.panel.isVisible)
+        panel.renderRail([],media:song(),on:screen,musicPinned:true,icon:{_ in nil})
         try clickBody()
         XCTAssertEqual(opened,[.qqMusic,.qqMusic])
         XCTAssertTrue(commands.isEmpty)
@@ -435,11 +463,15 @@ final class SpatialDockMediaPillTests: XCTestCase {
             bar.prepareForScopeChange()
         }
         let commandCount = actions.count
+        let beforeHide=try XCTUnwrap(bar.activityFrames[.music])
+        let press=CGPoint(x:beforeHide.minX+18,y:beforeHide.midY)
+        panel.panel.sendEvent(try event(.leftMouseDown,press))
         panel.renderRail([app, trash], media: nil, on: screen, activities: [.idle(.music)], musicPinned: true, icon: { _ in nil })
         RunLoop.main.run(until: Date().addingTimeInterval(0.26))
-        let idle = try XCTUnwrap(bar.activityFrame)
-        try click(CGPoint(x: idle.midX, y: idle.midY))
-        XCTAssertEqual(opens, [.music])
+        panel.panel.sendEvent(try event(.leftMouseUp,press))
+        XCTAssertNil(bar.activityFrames[.music])
+        XCTAssertNil(player(in:bar))
+        XCTAssertTrue(opens.isEmpty)
         XCTAssertEqual(actions.count, commandCount)
     }
 

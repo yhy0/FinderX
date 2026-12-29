@@ -282,7 +282,11 @@ extension Notification {
 }
 
 final class AppSettings {
-    static let shared = AppSettings()
+    // A packaged application has its own Keychain identity. Regression
+    // executables use injected stores and must never read the real secret.
+    static let shared = AppSettings(openRouterSecretStorage:
+        Bundle.main.bundleIdentifier == bundleIdentifier && NSClassFromString("XCTestCase") == nil
+        ? KeychainOpenRouterSecretStorage() : nil)
     static let bundleIdentifier = "com.local.FinderX"
     static let availableFontSizes: [CGFloat] = [11, 12, 13, 14, 15, 16, 18, 20]
     static let availableOldFileDays: [Int] = [30, 60, 90, 180]
@@ -319,12 +323,17 @@ final class AppSettings {
 
     private let defaults: UserDefaults
     private let notificationCenter: NotificationCenter
+    private let openRouterCredentials: OpenRouterCredentialStore?
 
     private typealias Keys = AppSettingsKey
 
-    init(defaults: UserDefaults = .standard, notificationCenter: NotificationCenter = .default) {
+    init(defaults: UserDefaults = .standard, notificationCenter: NotificationCenter = .default,
+         openRouterSecretStorage: OpenRouterSecretStorage? = nil) {
         self.defaults = defaults
         self.notificationCenter = notificationCenter
+        self.openRouterCredentials = openRouterSecretStorage.map {
+            OpenRouterCredentialStore(defaults: defaults, key: Keys.openRouterAPIKey.storageKey, storage: $0)
+        }
         let defaultTerminal = Self.firstExistingPath(Self.knownTerminalPaths) ?? "/System/Applications/Utilities/Terminal.app"
         let defaultEditor = Self.firstExistingPath(Self.knownEditorPaths) ?? "/System/Applications/TextEdit.app"
         let defaultMaterial: AppBackgroundMaterial
@@ -380,7 +389,6 @@ final class AppSettings {
             Keys.hideNativeDesktopIcons.storageKey: false,
             Keys.inputStatsEnabled.storageKey: true,
             Keys.llmQuotaEnabled.storageKey: true,
-            Keys.openRouterAPIKey.storageKey: "",
             Keys.showPixelPet.storageKey: false,
             Keys.pixelPetTheme.storageKey: PixelPetTheme.zodiacDragon.rawValue,
             Keys.pixelPetScale.storageKey: PixelPetScale.medium.rawValue,
@@ -787,10 +795,28 @@ final class AppSettings {
     }
 
     var openRouterAPIKey: String {
-        get { defaults.string(forKey: Keys.openRouterAPIKey.storageKey) ?? "" }
-        set {
-            setAndNotify(newValue, key: .openRouterAPIKey)
+        get {
+            #if DEBUG
+            // Preserve explicit test overrides without consulting a Keychain.
+            if let override = defaults.volatileDomain(forName: UserDefaults.argumentDomain)[Keys.openRouterAPIKey.storageKey] as? String {
+                return override
+            }
+            #endif
+            return openRouterCredentials?.read() ?? ""
         }
+        set { _ = saveOpenRouterAPIKey(newValue) }
+    }
+
+    @discardableResult
+    func saveOpenRouterAPIKey(_ value: String) -> Bool {
+        guard let openRouterCredentials,
+              openRouterCredentials.write(value) else {
+            DebugLog.warn("Quota", "OpenRouter credential could not be saved to Keychain")
+            return false
+        }
+        notificationCenter.post(name: .appSettingsDidChange, object: nil,
+                                userInfo: [Notification.appSettingsChangedKeysUserInfoKey: [Keys.openRouterAPIKey.rawValue]])
+        return true
     }
 
     var showPixelPet: Bool {

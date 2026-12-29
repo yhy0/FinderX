@@ -5,12 +5,50 @@ import XCTest
 final class SpatialDockUnifiedInventoryTests: XCTestCase {
     #if DEBUG
     @MainActor
+    func testLiveIdentityWaveDoesNotWaitForUnifiedGeometryQueue() async throws {
+        guard ProcessInfo.processInfo.environment["FINDERX_UNIFIED_DOCK_NATIVE"] == "1"
+            else { throw XCTSkip("Opt-in read-only native identity probe") }
+        _ = NSApplication.shared
+        let displays = NSScreen.screens.compactMap { SpatialDockController.displayGeometry($0) }
+        guard !displays.isEmpty else { throw XCTSkip("No display") }
+        let index = SpatialDockWindowIndex()
+        let release = DispatchSemaphore(value: 0), started = DispatchSemaphore(value: 0)
+        index.holdUnifiedQueueForTesting(release, started: started)
+        let didStart: Bool = await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                continuation.resume(returning: started.wait(timeout: .now() + 2) == .success)
+            }
+        }
+        defer { release.signal() }
+        XCTAssertTrue(didStart)
+        let start = ProcessInfo.processInfo.systemUptime
+        let result: SpatialDockSnapshot? = await withCheckedContinuation { continuation in
+            index.unifiedIdentitySnapshot(displays: displays) { continuation.resume(returning: $0) }
+        }
+        let elapsed = ProcessInfo.processInfo.systemUptime - start
+        guard let result else { throw XCTSkip("Native topology is not stable ordinary desktop on all displays") }
+        XCTAssertTrue(result.unifiedTopology)
+        XCTAssertTrue(result.unifiedGeometryPending)
+        XCTAssertFalse(result.authoritativeSpace)
+        XCTAssertTrue(result.windows.isEmpty)
+        XCTAssertEqual(result.fullscreenDisplays.subtracting(result.blockedDisplays), [])
+        XCTAssertEqual(Set(result.activeSpaceIDs.keys), Set(displays.map(\.id)))
+        XCTAssertLessThan(elapsed, 2.5, "Identity must not wait for the 3s geometry-queue hold")
+        print(String(format: "UNIFIED_IDENTITY_WHILE_GEOMETRY_HELD %.2fms screens=%d", elapsed * 1000, displays.count))
+    }
+
+    @MainActor
     func testInvalidatedQueuedUnifiedInventoryDoesNotPublishState() async throws {
         let index = SpatialDockWindowIndex()
         let release = DispatchSemaphore(value: 0)
         let started = DispatchSemaphore(value: 0)
         index.holdUnifiedQueueForTesting(release, started: started)
-        guard started.wait(timeout: .now() + 2) == .success else {
+        let didStart: Bool = await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                continuation.resume(returning: started.wait(timeout: .now() + 2) == .success)
+            }
+        }
+        guard didStart else {
             release.signal()
             return XCTFail("Worker did not enter fixture hold")
         }

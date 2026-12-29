@@ -90,7 +90,7 @@ final class BatteryGuardService {
     static let shared = BatteryGuardService()
     static let stateDidChangeNotification = Notification.Name("FinderX.batteryGuardStateDidChange")
 
-    nonisolated private static let helperPath = "/Library/PrivilegedHelperTools/FinderXFanHelper"
+    nonisolated private static let helperPath = FanHelperAuthorizationPolicy.installedPath
 
     private var runLoopSource: CFRunLoopSource?
     private var pollTimer: Timer?
@@ -380,32 +380,7 @@ final class BatteryGuardService {
     }
 
     nonisolated private static func checkHelperSupportsChargeControl() -> Bool {
-        var st = stat()
-        guard stat(helperPath, &st) == 0,
-              st.st_uid == 0,
-              (st.st_mode & S_ISUID) != 0,
-              (st.st_mode & S_IXUSR) != 0 else {
-            return false
-        }
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: helperPath)
-        proc.arguments = ["--version"]
-        let pipe = Pipe()
-        proc.standardOutput = pipe
-        proc.standardError = FileHandle.nullDevice
-        do {
-            try proc.run()
-        } catch {
-            return false
-        }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        proc.waitUntilExit()
-        guard proc.terminationStatus == 0,
-              let verStr = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
-              let ver = Int(verStr) else {
-            return false
-        }
-        return ver >= 5
+        FanHelperAuthorizationPolicy.isInstalledAndAuthorized()
     }
 
     private func applyChargeInhibitAsync(_ inhibit: Bool) {
@@ -434,6 +409,9 @@ final class BatteryGuardService {
     }
 
     nonisolated private static func runHelperChargeInhibit(inhibit: Bool, fallbackIntelLimit: Int) -> Bool {
+        // Fresh check: do not allow a stale capability result to reach an
+        // older unauthorized protocol after helper replacement.
+        guard FanHelperAuthorizationPolicy.isInstalledAndAuthorized() else { return false }
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: helperPath)
         proc.arguments = ["--charge-inhibit", inhibit ? "1" : "0"]
@@ -450,6 +428,7 @@ final class BatteryGuardService {
         }
 
         // Intel fallback via BCLM
+        guard FanHelperAuthorizationPolicy.isInstalledAndAuthorized() else { return false }
         let intelProc = Process()
         intelProc.executableURL = URL(fileURLWithPath: helperPath)
         intelProc.arguments = ["--charge-limit", "\(max(20, min(100, fallbackIntelLimit)))"]

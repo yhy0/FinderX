@@ -71,6 +71,96 @@ final class MotionLabTests: XCTestCase {
     }
 
     @MainActor
+    func testWorkspaceDividerGutterCapturesResizeWithoutStealingFileRows() throws {
+        _ = NSApplication.shared
+        let root=FileManager.default.temporaryDirectory.appendingPathComponent("FinderXDivider-\(UUID())",isDirectory:true)
+        try FileManager.default.createDirectory(at:root,withIntermediateDirectories:true)
+        defer { try? FileManager.default.removeItem(at:root) }
+        var paths:[String]=[]
+        for idx in 0..<4 {
+            let folder=root.appendingPathComponent("Pane-\(idx)",isDirectory:true)
+            try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true)
+            try Data("fixture".utf8).write(to:folder.appendingPathComponent("file-\(idx).txt"))
+            paths.append(folder.path)
+        }
+        let grid=QuadGridViewController(initialLayout:.four,initialPanePaths:paths,syncToGlobalStorage:false)
+        let win=NSWindow(contentRect:NSRect(x:0,y:0,width:1000,height:650),styleMask:[.titled,.resizable],backing:.buffered,defer:false)
+        win.isReleasedWhenClosed=false
+        grid.view.frame=CGRect(x:0,y:0,width:1000,height:650)
+        win.contentViewController=grid
+        win.setContentSize(NSSize(width:1000,height:650))
+        grid.view.frame=CGRect(x:0,y:0,width:1000,height:650)
+        defer { grid.setTabActive(false);win.contentViewController=nil;win.close() }
+        let outer=try XCTUnwrap(grid.view.subviews.compactMap{$0 as? NSSplitView}.first)
+        let top=try XCTUnwrap(outer.arrangedSubviews.first as? NSSplitView)
+        let bottom=try XCTUnwrap(outer.arrangedSubviews.last as? NSSplitView)
+        func settle() { for _ in 0..<4 { grid.view.layoutSubtreeIfNeeded() } }
+        for pane in grid.panes {
+            pane.setBrowsingMode(.list,persist:false)
+            let table=try XCTUnwrap(pane.view.subviews.compactMap { ($0 as? NSScrollView)?.documentView as? NSOutlineView }.first)
+            let deadline=Date().addingTimeInterval(3)
+            while table.numberOfRows == 0 && Date() < deadline { RunLoop.main.run(until:Date().addingTimeInterval(0.02)) }
+            XCTAssertEqual(table.numberOfRows,1)
+            if table.numberOfRows > 0 { table.selectRowIndexes(IndexSet(integer:0),byExtendingSelection:false) }
+            XCTAssertEqual(pane.selectedFileItems().count,1)
+        }
+        for layout in [WorkspaceLayout.two,.three,.four] {
+            grid.setLayout(layout);settle()
+            RunLoop.main.run(until:Date().addingTimeInterval(0.45));settle()
+            for split in [top,outer,bottom] where !split.isHiddenOrHasHiddenAncestor && split.arrangedSubviews.filter({!$0.isHidden}).count == 2 {
+                split.setPosition((split.isVertical ? split.bounds.width : split.bounds.height)*0.43,ofDividerAt:0)
+                settle()
+                let first=split.arrangedSubviews[0].frame
+                let second=split.arrangedSubviews[1].frame
+                let start=split.isVertical ? min(first.maxX,second.maxX) : min(first.maxY,second.maxY)
+                let end=split.isVertical ? max(first.minX,second.minX) : max(first.minY,second.minY)
+                XCTAssertEqual(end-start,10,accuracy:0.5)
+                let center=(start+end)/2
+                print("WORKSPACE_DIVIDER layout=\(layout) vertical=\(split.isVertical) gutter=\(end-start) split=\(split.frame) root=\(grid.view.frame) nativeThickness=\(split.dividerThickness) first=\(first) second=\(second)")
+                func hit(_ along:CGFloat)->NSView? {
+                    let point=split.isVertical ? NSPoint(x:along,y:split.bounds.midY) : NSPoint(x:split.bounds.width*0.25,y:along)
+                    return grid.view.hitTest(split.convert(point,to:grid.view.superview))
+                }
+                for delta:CGFloat in [-4,-2,0,2,4] { XCTAssertTrue(hit(center+delta) === split,"native divider owns full gutter: \(String(describing:hit(center+delta)))") }
+                for outside in [start-3,end+3] {
+                    let target=hit(outside)
+                    XCTAssertNotNil(target)
+                    XCTAssertFalse(target is NSSplitView,"outside gutter remains a file pane")
+                    XCTAssertTrue(grid.visiblePanes.contains { pane in target === pane.view || target?.isDescendant(of:pane.view) == true || target === pane.view.superview })
+                }
+                // Send a complete mouse-down/drag/up to the actual native
+                // divider through its hit-test result; no global CGEvents.
+                let point=split.isVertical ? NSPoint(x:center+3,y:split.bounds.midY) : NSPoint(x:split.bounds.width*0.25,y:center+3)
+                let shifted=split.isVertical ? NSPoint(x:point.x+42,y:point.y) : NSPoint(x:point.x,y:point.y+42)
+                let time=ProcessInfo.processInfo.systemUptime
+                func event(_ type:NSEvent.EventType,_ position:NSPoint,_ offset:TimeInterval) throws -> NSEvent {
+                    try XCTUnwrap(NSEvent.mouseEvent(with:type,location:split.convert(position,to:nil),
+                        modifierFlags:[],timestamp:time+offset,windowNumber:win.windowNumber,context:nil,
+                        eventNumber:42,clickCount:1,pressure:type == .leftMouseUp ? 0 : 1))
+                }
+                let selections=grid.panes.map { $0.selectedFileItems().map(\.url) }
+                let target=try XCTUnwrap(hit(center+3))
+                NSApp.postEvent(try event(.leftMouseUp,shifted,0.02),atStart:true)
+                NSApp.postEvent(try event(.leftMouseDragged,shifted,0.01),atStart:true)
+                target.mouseDown(with:try event(.leftMouseDown,point,0))
+                settle()
+                let moved=split.isVertical ? split.arrangedSubviews[0].frame.width : split.arrangedSubviews[0].frame.height
+                let prior=split.isVertical ? first.width : first.height
+                print("WORKSPACE_DIVIDER_DRAG before=\(prior) after=\(moved)")
+                XCTAssertGreaterThan(abs(moved-prior),20,"actual pointer drag adjusts split")
+                XCTAssertEqual(grid.panes.map { $0.selectedFileItems().map(\.url) },selections)
+                for (idx,path) in paths.enumerated() {
+                    XCTAssertTrue(FileManager.default.fileExists(atPath:path+"/file-\(idx).txt"))
+                }
+            }
+            XCTAssertEqual(grid.currentPanePaths,paths)
+        }
+        grid.setLayout(.one);settle()
+        RunLoop.main.run(until:Date().addingTimeInterval(0.45))
+        XCTAssertEqual(grid.visiblePanes.count,1)
+    }
+
+    @MainActor
     func testGridAndListShareSelectionIncludingAnExplicitDeselect() throws {
         _ = NSApplication.shared
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)

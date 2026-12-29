@@ -93,6 +93,110 @@ final class SpatialDockPinnedClickTests: XCTestCase {
         reverse[1] = []; XCTAssertNil(plan(), "A forward/reverse contradiction cannot authorize native activation")
     }
 
+    func testExactFocusConfirmsStableIDAcrossAXReferencesAndRejectsSibling() {
+        func match(_ pid: pid_t, _ id: CGWindowID?, _ equal: Bool) -> Bool {
+            SpatialDockPinnedMotionPolicy.matchesFocusedWindow(expectedPID:42,expectedID:77,
+                observedPID:pid,observedID:id,sameReference:equal)
+        }
+        XCTAssertTrue(match(42,77,false), "Fresh AX reference to the same CG ID must confirm")
+        XCTAssertTrue(match(42,nil,true), "Positive identical AX reference is still admissible if CG ID is temporarily withheld")
+        XCTAssertFalse(match(42,78,true), "A conflicting native ID must veto even equal handles")
+        XCTAssertFalse(match(42,nil,false))
+        XCTAssertFalse(match(43,77,true))
+        XCTAssertFalse(match(42,0,true))
+    }
+
+    func testExactFocusMessagingTimeoutSharesOneFiniteBudget() throws {
+        let budget = SpatialDockPinnedMotionPolicy.exactFocusBudget
+        XCTAssertLessThan(budget, 0.8)
+        XCTAssertEqual(try XCTUnwrap(SpatialDockPinnedMotionPolicy.axTimeout(remaining:budget)),0.10,accuracy:0.00001)
+        XCTAssertEqual(try XCTUnwrap(SpatialDockPinnedMotionPolicy.axTimeout(remaining:0.025)),0.025,accuracy:0.00001)
+        for remaining in [0,-1,TimeInterval.nan,TimeInterval.infinity] {
+            XCTAssertNil(SpatialDockPinnedMotionPolicy.axTimeout(remaining:remaining))
+        }
+    }
+
+    func testFocusedLocalShortcutRequiresExactStandardWindowAndAcceptedSpace() {
+        let desktop = SpatialDockDesktopScope(display:1,currentID:10,currentType:0,ordinaryCount:2,
+                                              ordinaryIDs:[10,11],allSpaceIDs:[10,11,90],fullscreenIDs:[90])
+        let screen = SpatialDockDisplay(id:1,bounds:CGRect(x:0,y:0,width:1728,height:1117))
+        let frame = CGRect(x:10,y:10,width:500,height:300)
+        let inventory = SpatialDockOrdinaryInventory(desktops:[desktop],orders:[10:[7,8],11:[9]],
+            records:[7:.init(id:7,pid:42,bounds:frame),8:.init(id:8,pid:43,bounds:frame),9:.init(id:9,pid:42,bounds:frame)],
+            displays:[screen])
+        func target(id:CGWindowID?=7,pid:pid_t=42,standard:Bool=true,fullscreen:Bool=false,
+                    display:CGDirectDisplayID=1,reverse:Set<UInt64>?=[10]) -> SpatialDockWindow? {
+            SpatialDockPinnedMotionPolicy.preferredLocalTarget(inventory:inventory,pid:42,
+                observedPID:pid,id:id,standard:standard,fullscreen:fullscreen,display:display,space:10,reverseSpaces:reverse)
+        }
+        XCTAssertEqual(target()?.id,7)
+        XCTAssertNil(target(id:nil)); XCTAssertNil(target(id:0)); XCTAssertNil(target(id:8)); XCTAssertNil(target(pid:43))
+        XCTAssertNil(target(id:9,reverse:[11]), "Do not turn a remote focused sibling into a local action")
+        XCTAssertNil(target(id:9,reverse:[10]), "Contradictory forward/reverse is not local proof")
+        XCTAssertNil(target(standard:false)); XCTAssertNil(target(fullscreen:true))
+        XCTAssertNil(target(display:2)); XCTAssertNil(target(reverse:nil)); XCTAssertNil(target(reverse:[10,90]))
+    }
+
+    func testOwnPanelIdentityDoesNotBlockConfirmedWindowlessOpen() {
+        var reverse: [CGWindowID:Set<UInt64>] = [3:[]]
+        func allows(records:Set<CGWindowID>=[1,2,3],forward:Set<CGWindowID>=[1],
+                    retired:Set<CGWindowID>=[2],auxiliary:Set<CGWindowID>=[1],
+                    hidden:Bool=false,missing:Bool=false) -> Bool {
+            SpatialDockOwnWindowInventoryPolicy.permitsCreation(records:records,forward:forward,
+                retiredDocuments:retired,auxiliary:auxiliary,appHidden:hidden,missingLiveDocumentID:missing,
+                reverseSpaces:{reverse[$0]})
+        }
+        XCTAssertTrue(allows(), "Panel is positively identified; retired standard and detached native records aren't live documents")
+        XCTAssertFalse(allows(auxiliary:[]), "Unknown attached CG surface cannot prove absence")
+        XCTAssertFalse(allows(hidden:true), "A hidden retired-looking standard window remains uncertain")
+        XCTAssertFalse(allows(missing:true), "Do not open if a live AppKit document lacks a stable ID")
+        reverse[3] = [10]; XCTAssertFalse(allows())
+        reverse.removeValue(forKey:3); XCTAssertFalse(allows(), "Unknown reverse membership is not detached")
+        reverse[3] = []; XCTAssertFalse(allows(forward:[1,3]), "Contradictory forward record vetoes")
+    }
+
+    @MainActor
+    func testLiveOwnedPanelDoesNotBlockWindowlessClick() throws {
+        guard ProcessInfo.processInfo.environment["FINDERX_PIN_OWN_PANEL_LIVE"] == "1" else {
+            throw XCTSkip("Opt-in nonactivating owned native panel; never activates a real user app")
+        }
+        let app = NSApplication.shared
+        guard app.windows.allSatisfy({ $0 is NSPanel || !$0.styleMask.contains(.titled) || !$0.isVisible }) else {
+            throw XCTSkip("Fixture must start with no visible owned document windows")
+        }
+        let screen = try XCTUnwrap(NSScreen.main)
+        let display = try XCTUnwrap(SpatialDockController.displayID(screen))
+        let displays = NSScreen.screens.compactMap { SpatialDockController.displayGeometry($0) }
+        let desktop = try XCTUnwrap(SpatialDockSpaceScope.topology(displays:displays)?.first(where:{$0.display==display&&$0.isOrdinary}))
+        let visible = screen.visibleFrame
+        let rect = CGRect(x:visible.midX-180,y:visible.midY-110,width:360,height:220)
+        let panel = NSPanel(contentRect:rect,styleMask:[.titled,.nonactivatingPanel],backing:.buffered,defer:false)
+        panel.title = "Finder X owned nonactivating panel fixture"; panel.level = .normal
+        panel.isReleasedWhenClosed = false
+        panel.orderFrontRegardless()
+        defer { panel.orderOut(nil); panel.close() }
+        func wait(_ seconds:TimeInterval, until:()->Bool) -> Bool {
+            let deadline = Date().addingTimeInterval(seconds)
+            repeat { if until() { return true }; RunLoop.main.run(until:Date().addingTimeInterval(0.03)) } while Date()<deadline
+            return until()
+        }
+        let id = try XCTUnwrap(SpatialDockPolicy.windowID(for:panel.windowNumber))
+        guard wait(2,until:{ SpatialDockSpaceScope.ordinaryInventory(displays:displays,pid:getpid())?.records[id] != nil }) else {
+            throw XCTSkip("The compositor did not publish a layer-zero panel; fixture inconclusive")
+        }
+        let identity = try XCTUnwrap(SpatialDockProcessIdentity.read(NSRunningApplication.current))
+        let index=SpatialDockWindowIndex(), token=index.beginInteraction()
+        var count=0
+        var result:SpatialDockPinnedHereResult?
+        index.openRunningPinnedAppHere(pid:getpid(),display:display,displays:displays,expectedIdentity:identity,
+            token:token,expectedSpace:desktop.currentID,openOwnWindow:{ count+=1; return false }) { result=$0 }
+        XCTAssertTrue(wait(5,until:{result != nil}))
+        XCTAssertEqual(count,1,"A known own panel alone must not prevent the confirmed ordinary windowless route")
+        XCTAssertEqual(result,.contextChanged,"Fixture declines actual creation; no window is opened")
+        XCTAssertEqual(SpatialDockSpaceScope.topology(displays:displays)?.first(where:{$0.display==display})?.currentID,desktop.currentID)
+        print("PIN_OWN_PANEL confirmedEntry=true realWindowCreated=false")
+    }
+
     @MainActor
     func testLiveReadOnlyLocalActivationProofForObservedApps() throws {
         guard ProcessInfo.processInfo.environment["FINDERX_PIN_LOCAL_READ_ONLY"] == "1" else {

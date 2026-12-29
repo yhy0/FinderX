@@ -3511,6 +3511,9 @@ final class FilePaneViewController: NSViewController,
 
             cell.textField?.textColor = .secondaryLabelColor
             cell.textField?.font = AppSettings.shared.listFont(sizeDelta: -1, monospacedDigits: true)
+            // A recycled table cell must never carry a prior row's tooltip.
+            cell.toolTip = nil
+            cell.textField?.toolTip = nil
             switch colType {
             case .dateModified:
                 cell.textField?.stringValue = FileItem.formattedDate(fileItem.modificationDate)
@@ -3570,7 +3573,11 @@ final class FilePaneViewController: NSViewController,
                     cell.textField?.stringValue = FileItem.formattedSize(fileItem.fileSize)
                 }
             case .kind:
-                cell.textField?.stringValue = fileItem.kindDescription
+                let kind = fileItem.kindDescription
+                cell.textField?.stringValue = kind
+                // Kind names are localized by the OS and can exceed the
+                // available column width even at ordinary text scaling.
+                cell.toolTip = kind
             case .name:
                 break
             }

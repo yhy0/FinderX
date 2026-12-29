@@ -67,8 +67,8 @@ extension FileOperations {
     @discardableResult
     static func runArchive(
         _ request: ArchiveRequest,
-        onActivity: @escaping (ArchiveActivity) -> Void,
-        completion: @escaping (Result<[URL], Error>) -> Void
+        onActivity: @escaping @MainActor (ArchiveActivity) -> Void,
+        completion: @escaping @MainActor (Result<[URL], Error>) -> Void
     ) -> Progress {
         let progress = Progress()
         progress.isCancellable = true
@@ -91,7 +91,7 @@ extension FileOperations {
     }
 
     private static func buildArchives(
-        _ request: ArchiveRequest, progress: Progress, onActivity: @escaping (ArchiveActivity) -> Void
+        _ request: ArchiveRequest, progress: Progress, onActivity: @escaping @MainActor (ArchiveActivity) -> Void
     ) throws -> [URL] {
         let sources = try request.sources.map { source in
             let path = source.standardizedFileURL
@@ -272,7 +272,7 @@ extension FileOperations {
 
     private static func runArchiver(
         _ process: Process, log: URL, progress: Progress, output: URL? = nil,
-        onBytesWritten: @escaping (Int64) -> Void = { _ in }
+        onBytesWritten: @escaping @MainActor (Int64) -> Void = { _ in }
     ) throws {
         try Data().write(to: log)
         let logOutput = try FileHandle(forWritingTo: log)

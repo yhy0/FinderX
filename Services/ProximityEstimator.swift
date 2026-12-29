@@ -24,6 +24,7 @@ final class ProximityEstimator {
         var weakLast: TimeInterval?
         var weakCount = 0
         var weakReturnGap: PresenceRadioGapEvidence?
+        var consecutiveWeakBuckets = 0
 
         mutating func clearWeak() { weakSince = nil; weakLast = nil; weakCount = 0 }
         mutating func clearNear() { nearSince = nil; nearLast = nil; nearCount = 0 }
@@ -95,7 +96,7 @@ final class ProximityEstimator {
             track.recoveringNear = track.state == .near || (track.recoveringNear && track.everNear)
             track.state = .unknown
             track.samples.removeAll(); track.ema = nil; track.median = nil; track.lastFilter = nil
-            track.clearWeak(); track.clearNear()
+            track.clearWeak(); track.clearNear(); track.consecutiveWeakBuckets = 0
         } else if let gap = track.weakReturnGap {
             // No new weak sample may renew an expired witness. Any mid/strong
             // receipt revokes the entire witness, even before bucket filtering.
@@ -123,6 +124,7 @@ final class ProximityEstimator {
         // A fresh strong/deadband recovery is a veto against stale weak evidence
         // even if it arrives inside a coalesced advertisement burst.
         if raw > away {
+            track.consecutiveWeakBuckets = 0
             track.clearWeak()
             if track.state == .away {
                 track.state = .unknown
@@ -139,6 +141,7 @@ final class ProximityEstimator {
             return
         }
 
+        if raw <= away { track.consecutiveWeakBuckets = min(5, track.consecutiveWeakBuckets + 1) }
         track.samples.removeAll { timestamp - $0.time > 8 }
         track.samples.append(Sample(time: timestamp, value: raw))
         if track.samples.count > 5 { track.samples.removeFirst() }
@@ -187,7 +190,15 @@ final class ProximityEstimator {
             let track = tracks[device.id] ?? DeviceTrack()
             let windows = lossWindows(track, config: config)
             let age = track.lastSample.map { max(0, now - $0) }
-            let timedOut = age.map { $0 >= windows.soft } ?? false
+            // A previously nearby peer whose last independent buckets were
+            // all weak is no longer positively present after a bounded gap.
+            // Keep the normal hard-loss deadline; this is uncertainty, not away.
+            let weakGapCandidate = track.everNear && track.consecutiveWeakBuckets >= 2 && track.samples.count >= 2 &&
+                track.raw.map { $0 <= config.effectiveAwayThresholdDBm } == true &&
+                track.samples.allSatisfy { $0.value <= Double(config.effectiveAwayThresholdDBm) }
+            let weakGap = config.matchMode == .allTrustedNear && trustedDevices.count == 2 &&
+                weakGapCandidate && age.map { $0 >= PresenceWeakGapDepartureGate.minimumGap } == true
+            let timedOut = weakGap || (age.map { $0 >= windows.soft } ?? false)
             var state = track.state
             let evidence: PresenceSignalEvidence
             if let age, age >= windows.hard {
@@ -234,7 +245,10 @@ final class ProximityEstimator {
                 weakSamples: track.weakCount, weakDwellSeconds: track.weakSince.flatMap { start in track.weakLast.map { max(0, $0 - start) } } ?? 0,
                 validPacketCount: track.validPacketCount, windowBucketCount: windowValues.count,
                 windowMinRSSI: windowValues.min(), windowMaxRSSI: windowValues.max(), trendDBPerSecond: trend,
-                radioGapEvidence: radioGap))
+                radioGapEvidence: radioGap, weakGapCandidate: weakGapCandidate,
+                strongNearPacket: track.state == .near &&
+                    track.raw.map { $0 >= config.nearThresholdDBm } == true &&
+                    track.ema.map { $0 >= Double(config.nearThresholdDBm) } == true))
         }
         return (config.matchMode.aggregate(results), results)
     }
@@ -389,13 +403,99 @@ private struct PresenceCorroboratedDepartureGate {
     }
 }
 
+/// Strict two-device mode only: two independent weak buckets followed by
+/// sustained silence, while the other trusted peer keeps producing new
+/// receipts and the scanner is healthy. No unrelated third device is required.
+/// Unlike a long bare radio gap, this includes measured attenuation.
+private struct PresenceWeakGapDepartureGate {
+    static let minimumGap: TimeInterval = 30
+    private static let observationGap: TimeInterval = 4
+    private static let priorNearLimit: TimeInterval = 60
+    private static let peerFreshness: TimeInterval = 15
+
+    private struct Witness {
+        let id: UUID
+        let packetCount: Int
+        let lastPacket: TimeInterval
+        var began: TimeInterval?
+    }
+    private var ids: Set<UUID> = []
+    private var strongReceipts: [UUID: TimeInterval] = [:]
+    private var witness: Witness?
+    private var lastObservation: TimeInterval?
+
+    mutating func cancel() { self = Self() }
+
+    mutating func observe(_ telemetry: [PresenceTrustedDeviceTelemetry], now: TimeInterval,
+                          idle: TimeInterval?, protection: TimeInterval)
+        -> PresenceCorroboratedDepartureGate.Decision? {
+        let currentIDs = Set(telemetry.map { $0.device.id })
+        guard telemetry.count == 2, currentIDs.count == 2, now.isFinite,
+              let idle, idle.isFinite, idle >= 0 else {
+            cancel(); return nil
+        }
+        if currentIDs != ids || lastObservation.map({ now < $0 || now - $0 > Self.observationGap }) == true {
+            cancel()
+            ids = currentIDs
+        }
+        lastObservation = now
+        func age(_ item: PresenceTrustedDeviceTelemetry) -> TimeInterval? {
+            guard let age = item.ageSeconds, age.isFinite, age >= 0 else { return nil }
+            return age
+        }
+        func strong(_ item: PresenceTrustedDeviceTelemetry) -> Bool {
+            item.state == .near && item.evidence == .near && item.strongNearPacket &&
+                age(item).map { $0 <= Self.peerFreshness } == true
+        }
+        // Re-arm only on positive near readings for BOTH peers. A stale
+        // hysteretic label, weak reappearance or manual activity is not enough.
+        if telemetry.allSatisfy(strong) {
+            witness = nil
+            for item in telemetry { strongReceipts[item.device.id] = now - (age(item) ?? 0) }
+            return nil
+        }
+        guard strongReceipts.count == 2,
+              let weak = telemetry.first(where: { $0.weakGapCandidate }),
+              let peer = telemetry.first(where: { $0.device.id != weak.device.id }),
+              !peer.weakGapCandidate, strong(peer),
+              let weakAge = age(weak), let peerAge = age(peer) else {
+            if witness != nil { cancel() }
+            return nil
+        }
+        let packet = now - weakAge
+        if let previous = witness {
+            guard previous.id == weak.device.id, previous.packetCount == weak.validPacketCount,
+                  abs(previous.lastPacket - packet) < 0.01 else { cancel(); return nil }
+        } else {
+            guard weakAge <= Self.observationGap,
+                  let prior = strongReceipts[weak.device.id], packet >= prior,
+                  packet - prior <= Self.priorNearLimit else { return nil }
+            witness = .init(id: weak.device.id, packetCount: weak.validPacketCount, lastPacket: packet)
+        }
+        // An input event after the last weak packet vetoes this entire episode;
+        // a later reading pause cannot simply restart it.
+        guard now - idle <= packet + 0.5 else { cancel(); return nil }
+        guard weakAge >= Self.minimumGap,
+              weak.evidence == .signalGap || weak.evidence == .lossConfirmed else { return nil }
+        if witness?.began == nil { witness?.began = now }
+        guard let began = witness?.began else { return nil }
+        let delay = TimeInterval(PresenceDepartureProtection.normalized(protection))
+        let elapsed = max(0, now - began)
+        return .init(timing: .init(evidence: .singleWeakGap, episodeAge: weakAge,
+                                   confirmedAge: elapsed, requiredDelay: delay, requiredIdle: delay),
+                     eligible: elapsed >= delay && idle >= delay &&
+                        now - peerAge > began)
+    }
+}
+
 /// An independent action gate. No BLE label alone is sufficient to lock the Mac.
 /// A canceled/attempted departure cannot re-lock after manual unlock until a
 /// new confirmed near episode. Gate decisions use aggregate HID idle seconds only.
 struct PresenceAutoLockGate {
     enum EvidenceKind: String, Equatable {
-        case measured, mixed, loss, corroboratedLoss, dualSignalGap
+        case measured, mixed, loss, corroboratedLoss, dualSignalGap, singleWeakGap
         var isDualCorroboration: Bool { self == .corroboratedLoss || self == .dualSignalGap }
+        var isAcceleratedRadioEvidence: Bool { isDualCorroboration || self == .singleWeakGap }
     }
     struct Timing: Equatable {
         let evidence: EvidenceKind
@@ -419,10 +519,11 @@ struct PresenceAutoLockGate {
     private var nearSinceVeto: Set<UUID> = []
     private var lastMode: PresenceDeviceMatchMode?
     private var corroboration = PresenceCorroboratedDepartureGate()
+    private var weakGap = PresenceWeakGapDepartureGate()
     private(set) var timing: Timing?
 
     mutating func reset() { self = Self() }
-    mutating func markAttempted() { attempted = true }
+    mutating func markAttempted() { attempted = true; weakGap.cancel() }
     private mutating func clearEpisode() { awaySince = nil; evidenceSince = nil; lastEvidence = nil; evidenceDeviceIDs.removeAll() }
 
     mutating func evaluate(state: PresenceState, telemetry: [PresenceTrustedDeviceTelemetry],
@@ -440,6 +541,11 @@ struct PresenceAutoLockGate {
         // estimator. A mismatched aggregate cannot authorize a system lock.
         let aggregate = matchMode.aggregate(telemetry)
         let nearIDs = Set(telemetry.filter { $0.state == .near && $0.evidence == .near }.map { $0.device.id })
+        let singleGap: PresenceCorroboratedDepartureGate.Decision?
+        if matchMode == .allTrustedNear && !screenLocked && !attempted && !activityVetoed && state == aggregate {
+            singleGap = weakGap.observe(telemetry, now: now, idle: hidIdle,
+                                        protection: protectionSeconds)
+        } else { weakGap.cancel(); singleGap = nil }
         if state == .near && aggregate == .near {
             armed = true; attempted = false; activityVetoed = false; nearSinceVeto.removeAll(); clearEpisode()
             if matchMode == .allTrustedNear && !screenLocked && telemetry.count == 2 {
@@ -456,6 +562,10 @@ struct PresenceAutoLockGate {
         guard !attempted else { return .alreadyAttempted }
         let confirmed = telemetry.filter(\.confirmedAway)
         let measured = confirmed.filter { $0.evidence == .weakConfirmed }
+        if state == aggregate, state != .near, measured.isEmpty, let singleGap {
+            timing = singleGap.timing
+            return singleGap.eligible ? .eligible : .confirming
+        }
         if activityVetoed {
             // In strict mode a previously nearby second device may genuinely
             // depart later while the original canceled device stays distant.
@@ -521,7 +631,7 @@ struct PresenceAutoLockGate {
         case .measured: delay = protection; requiredIdle = protection
         case .mixed: delay = max(Self.mixedDelaySeconds, protection); requiredIdle = Self.mixedIdleSeconds
         case .loss: delay = max(Self.lostDelaySeconds, protection); requiredIdle = Self.lostIdleSeconds
-        case .corroboratedLoss, .dualSignalGap: delay = protection; requiredIdle = protection // handled independently above
+        case .corroboratedLoss, .dualSignalGap, .singleWeakGap: delay = protection; requiredIdle = protection // handled independently above
         }
         timing = Timing(evidence: evidence, episodeAge: max(0, now - (awaySince ?? now)),
                         confirmedAge: max(0, now - (evidenceSince ?? now)), requiredDelay: delay, requiredIdle: requiredIdle)
@@ -596,12 +706,12 @@ enum PresencePolicyEngine {
                 clearManualGuard = true
             }
         }
-        // An explicit independent joint gate may authorize while BLE state
+        // An explicit independent accelerated gate may authorize while BLE state
         // remains unknown. The wake/manual-guard transition above remains
         // unchanged and an unknown state alone can never authorize a lock.
-        let jointAuthorization = input.currentState == .unknown &&
-            input.autoLockEvidence?.isDualCorroboration == true
-        if (input.currentState == .away || jointAuthorization) && input.autoLockAuthorized &&
+        let corroboratedAuthorization = input.currentState == .unknown &&
+            input.config.matchMode == .allTrustedNear && input.autoLockEvidence?.isAcceleratedRadioEvidence == true
+        if (input.currentState == .away || corroboratedAuthorization) && input.autoLockAuthorized &&
             input.config.lockOnAwayEnabled && !input.isScreenLocked {
             actions.append(.lockScreen(pauseMedia: input.config.pauseMediaOnAway))
         }

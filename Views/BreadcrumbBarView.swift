@@ -1,23 +1,6 @@
 import AppKit
 import Foundation
 
-/// Retain native button tracking/keyboard/VoiceOver actions while exposing
-/// the click count of a real pointer action. A second mouse-down cancels
-/// the pending single action before native tracking waits for mouse-up.
-private final class BreadcrumbPointerButton: NSButton {
-    private(set) var pointerClickCount: Int?
-    private(set) var pointerDownTimestamp: TimeInterval?
-    var onDoubleMouseDown: (() -> Void)?
-
-    override func mouseDown(with event: NSEvent) {
-        pointerClickCount = event.clickCount
-        pointerDownTimestamp = event.timestamp
-        if event.clickCount >= 2 { onDoubleMouseDown?() }
-        defer { pointerClickCount = nil; pointerDownTimestamp = nil }
-        super.mouseDown(with: event)
-    }
-}
-
 final class BreadcrumbBarView: NSView, NSTextFieldDelegate {
     var onNavigate: ((URL) -> Void)?
     var onActivatePane: (() -> Void)?
@@ -26,18 +9,24 @@ final class BreadcrumbBarView: NSView, NSTextFieldDelegate {
     private var virtualTitle: String?
     private var isActivePane: Bool = false
 
-    private let emptySpaceButton = BreadcrumbPointerButton()
-    private let stackView = NSStackView()
+    private let emptySpaceButton = NSButton()
+    private let componentStrip = NSView()
+    private var components: [NSView] = []
     private let pathInputField = NSTextField()
     private var isEditingPath = false
-    private var editingStartedAt: Date = .distantPast
+    private var editingGeneration: UInt64 = 0
+    private var editorHasFocus = false
     private var outsideClickMonitor: Any?
-    private var lastComponentCapacity = 1
-    private var lastLeadingDisclosure = false
+    private struct LayoutPlan: Equatable {
+        let capacity: Int
+        let leadingDisclosure: Bool
+        let trailingDisclosure: Bool
+    }
+    private var lastPlan: LayoutPlan?
     private var widthHint: CGFloat?
-    private var pendingNavigation: DispatchWorkItem?
-    private var navigationGeneration: UInt64 = 0
     private static let targetSide: CGFloat = 24
+    private static let blankWidth: CGFloat = 28
+    private static let componentSpacing: CGFloat = 3
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -50,7 +39,6 @@ final class BreadcrumbBarView: NSView, NSTextFieldDelegate {
     }
 
     deinit {
-        pendingNavigation?.cancel()
         removeOutsideClickMonitor()
     }
 
@@ -76,11 +64,8 @@ final class BreadcrumbBarView: NSView, NSTextFieldDelegate {
         emptySpaceButton.setAccessibilityLabel(L("编辑路径", "Edit Path"))
         emptySpaceButton.translatesAutoresizingMaskIntoConstraints = false
 
-        stackView.orientation = .horizontal
-        stackView.alignment = .centerY
-        stackView.spacing = 1
-        stackView.setHuggingPriority(.required, for: .horizontal)
-        stackView.translatesAutoresizingMaskIntoConstraints = false
+        componentStrip.wantsLayer = true
+        componentStrip.layer?.masksToBounds = true
 
         pathInputField.isHidden = true
         pathInputField.isEditable = true
@@ -100,7 +85,7 @@ final class BreadcrumbBarView: NSView, NSTextFieldDelegate {
         pathInputField.translatesAutoresizingMaskIntoConstraints = false
 
         addSubview(emptySpaceButton)
-        addSubview(stackView)
+        addSubview(componentStrip)
         addSubview(pathInputField)
 
         NSLayoutConstraint.activate([
@@ -110,12 +95,6 @@ final class BreadcrumbBarView: NSView, NSTextFieldDelegate {
             emptySpaceButton.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -2),
 
             heightAnchor.constraint(greaterThanOrEqualToConstant: 26),
-
-            stackView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
-            stackView.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -4),
-            stackView.topAnchor.constraint(greaterThanOrEqualTo: topAnchor, constant: 1),
-            stackView.bottomAnchor.constraint(lessThanOrEqualTo: bottomAnchor, constant: -1),
-            stackView.centerYAnchor.constraint(equalTo: centerYAnchor),
 
             pathInputField.leadingAnchor.constraint(equalTo: leadingAnchor),
             pathInputField.trailingAnchor.constraint(equalTo: trailingAnchor),
@@ -128,10 +107,10 @@ final class BreadcrumbBarView: NSView, NSTextFieldDelegate {
     func setActive(_ active: Bool) {
         guard isActivePane != active else { return }
         isActivePane = active
+        // Selection only changes the surrounding pane appearance. Keep the
+        // actual buttons mounted so an inactive pane can open its folder menu
+        // on that very first click (the menu anchor must remain in the window).
         updateActiveAppearance()
-        if !isEditingPath {
-            rebuildBreadcrumbs()
-        }
     }
 
     func refreshLocalization() {
@@ -149,18 +128,12 @@ final class BreadcrumbBarView: NSView, NSTextFieldDelegate {
         emptySpaceButton.layer?.borderColor = NSColor.clear.cgColor
     }
 
-    override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        if window == nil { cancelPendingNavigation() }
-    }
-
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
         updateActiveAppearance()
     }
 
     func update(url: URL) {
-        cancelPendingNavigation()
         virtualTitle = nil
         currentURL = url.standardizedFileURL
         exitEditMode()
@@ -168,39 +141,37 @@ final class BreadcrumbBarView: NSView, NSTextFieldDelegate {
     }
 
     func updateVirtual(title: String) {
-        cancelPendingNavigation()
         virtualTitle = title
         exitEditMode()
         rebuildBreadcrumbs()
     }
 
     @objc private func emptySpaceClicked() {
-        // Blank space has no competing navigation action. Edit immediately;
-        // only concrete path components need single/double-click arbitration.
+        // Blank space has no competing navigation action.
         beginEditingPath()
     }
 
-    private func cancelPendingNavigation() {
-        navigationGeneration &+= 1
-        pendingNavigation?.cancel()
-        pendingNavigation = nil
-    }
-
     func beginEditingPath() {
-        cancelPendingNavigation()
+        guard !isEditingPath else { return }
         isEditingPath = true
-        editingStartedAt = Date()
+        editingGeneration &+= 1
+        let generation = editingGeneration
+        editorHasFocus = false
         onActivatePane?()
         emptySpaceButton.isHidden = true
-        stackView.isHidden = true
+        componentStrip.isHidden = true
         pathInputField.isHidden = false
         pathInputField.stringValue = currentURL.path
         layoutSubtreeIfNeeded()
         installOutsideClickMonitor()
 
         DispatchQueue.main.async { [weak self] in
-            guard let self = self, self.isEditingPath else { return }
-            self.window?.makeFirstResponder(self.pathInputField)
+            guard let self = self, self.isEditingPath, self.editingGeneration == generation else { return }
+            // selectText is NSTextField's native entry into its shared
+            // field editor; makeFirstResponder alone may focus the control
+            // without starting text editing.
+            self.pathInputField.selectText(nil)
+            self.editorHasFocus = self.pathInputField.currentEditor() != nil
         }
     }
 
@@ -208,21 +179,22 @@ final class BreadcrumbBarView: NSView, NSTextFieldDelegate {
         removeOutsideClickMonitor()
         guard isEditingPath || !pathInputField.isHidden else { return }
         isEditingPath = false
+        editingGeneration &+= 1
+        editorHasFocus = false
         if let editor = pathInputField.currentEditor(), window?.firstResponder === editor {
             window?.makeFirstResponder(nil)
         }
         pathInputField.isHidden = true
         emptySpaceButton.isHidden = false
-        stackView.isHidden = false
+        componentStrip.isHidden = false
+        if lastPlan != layoutPlan(for: effectiveWidth) { rebuildBreadcrumbs() }
+        else { layoutComponents() }
     }
 
     private func installOutsideClickMonitor() {
         removeOutsideClickMonitor()
         outsideClickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
             guard let self = self, self.isEditingPath else { return event }
-            if Date().timeIntervalSince(self.editingStartedAt) < 0.12 {
-                return event
-            }
             // If click happens in another window or outside pathInputField bounds, immediately restore breadcrumbs!
             if event.window !== self.window {
                 self.exitEditMode()
@@ -243,14 +215,19 @@ final class BreadcrumbBarView: NSView, NSTextFieldDelegate {
         }
     }
 
-    /// Each component and its adjacent disclosure action has a genuine
-    /// 24pt hit region. At narrow pane widths reduce ancestors, not target
-    /// sizes; the leading disclosure still reaches sibling folders and
-    /// Cmd-L still exposes the complete path.
-    private func componentCapacity(for width: CGFloat) -> Int {
-        guard width > 0 else { return 1 }
-        // n components + up to n+1 disclosures, 1pt gaps and 4pt margins.
-        return max(1, min(4, Int(max(0, width - 32) / 50)))
+    /// Always leave a genuine trailing edit target. At compact widths,
+    /// remove ancestors/disclosures before shrinking native click targets.
+    private func layoutPlan(for width: CGFloat) -> LayoutPlan {
+        let available = max(0, width - 4 - Self.blankWidth)
+        let step = Self.targetSide + Self.componentSpacing
+        guard available >= Self.targetSide else {
+            return LayoutPlan(capacity: 0, leadingDisclosure: false, trailingDisclosure: false)
+        }
+        let trailing = available >= 2 * step - Self.componentSpacing
+        let leading = available >= 3 * step - Self.componentSpacing
+        let reserved = (leading ? step : 0) + (trailing ? step : 0)
+        let capacity = max(1, min(4, Int((available + Self.componentSpacing - reserved + step) / (2 * step))))
+        return LayoutPlan(capacity: capacity, leadingDisclosure: leading, trailingDisclosure: trailing)
     }
 
     /// A shared toolbar can supply its conservative available space before
@@ -270,64 +247,108 @@ final class BreadcrumbBarView: NSView, NSTextFieldDelegate {
         let local = convert(point, from: superview)
         guard bounds.contains(local), !isHiddenOrHasHiddenAncestor else { return nil }
         if !isEditingPath {
-            // AppKit's stack view can temporarily have a stale/undersized
-            // hit-test frame while displaying its arranged children (initial
-            // pane layout and resize). Prefer the exact displayed native
-            // control rects over the full-width transparent editing surface.
-            for case let button as NSButton in stackView.arrangedSubviews.reversed()
+            // Blank space is independent of how many components are displayed.
+            // Reserve it even during a resize before the next layout pass.
+            if local.x >= bounds.maxX - Self.blankWidth { return emptySpaceButton }
+            for case let button as NSButton in components.reversed()
                 where !button.isHiddenOrHasHiddenAncestor && button.isEnabled {
                 if button.convert(button.bounds, to: self).contains(local) {
                     return button
                 }
             }
+            // Any point that isn't a folder or disclosure edits the path.
+            return emptySpaceButton
         }
         return super.hitTest(point)
     }
 
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        // The bar can be resized by its enclosing live split without a
+        // separate local layout invalidation. Re-evaluate only at breakpoints.
+        if componentStrip.superview === self, !isEditingPath {
+            if lastPlan != layoutPlan(for: effectiveWidth) { rebuildBreadcrumbs() }
+            else { layoutComponents() }
+        }
+    }
+
     override func layout() {
         super.layout()
-        let capacity = componentCapacity(for: effectiveWidth)
-        if (capacity != lastComponentCapacity || (effectiveWidth >= 82) != lastLeadingDisclosure), !isEditingPath {
-            rebuildBreadcrumbs()
+        guard !isEditingPath else { return }
+        if lastPlan != layoutPlan(for: effectiveWidth) { rebuildBreadcrumbs() }
+        else { layoutComponents() }
+    }
+
+    private func appendComponent(_ view: NSView) {
+        components.append(view)
+        componentStrip.addSubview(view)
+    }
+
+    /// Lay out native buttons within the pane's actual width, without
+    /// letting a long path's intrinsic width propagate to its parent window.
+    private func layoutComponents() {
+        let width = max(0, min(bounds.width, effectiveWidth) - 4 - Self.blankWidth)
+        componentStrip.frame = NSRect(x: 4, y: 0, width: width, height: bounds.height)
+        guard !components.isEmpty else { return }
+        if components.count == 1, let label = components.first as? NSTextField {
+            label.frame = NSRect(x: 0, y: (bounds.height - label.intrinsicContentSize.height)/2,
+                                 width: width, height: label.intrinsicContentSize.height)
+            return
+        }
+        let spacing = Self.componentSpacing * CGFloat(components.count - 1)
+        var widths = Array(repeating: Self.targetSide, count: components.count)
+        var surplus = max(0, width - spacing - CGFloat(components.count)*Self.targetSide)
+        // Prefer the current folder, then the closest visible ancestors.
+        for index in components.indices.reversed() {
+            guard let button = components[index] as? NSButton, button.title != "▸" else { continue }
+            let extra = min(surplus, max(0, button.intrinsicContentSize.width - Self.targetSide))
+            widths[index] += extra
+            surplus -= extra
+        }
+        var x: CGFloat = 0
+        for (index, component) in components.enumerated() {
+            component.frame = NSRect(x: x, y: (bounds.height-Self.targetSide)/2,
+                                     width: widths[index], height: Self.targetSide)
+            x += widths[index] + Self.componentSpacing
         }
     }
 
     private func rebuildBreadcrumbs() {
-        stackView.arrangedSubviews.forEach {
-            stackView.removeArrangedSubview($0)
-            $0.removeFromSuperview()
-        }
+        components.forEach { $0.removeFromSuperview() }
+        components.removeAll(keepingCapacity: true)
 
         let primaryColor: NSColor = .labelColor
         let secondaryColor: NSColor = .secondaryLabelColor
         let chevronColor: NSColor = .secondaryLabelColor
 
+        let plan = layoutPlan(for: effectiveWidth)
+        lastPlan = plan
+        emptySpaceButton.toolTip = L("单击此处输入或修改路径 (⌘L)", "Click here to edit path (⌘L)") + "\n" + currentURL.path
         if let vTitle = virtualTitle {
             let label = NSTextField(labelWithString: vTitle)
             label.font = .systemFont(ofSize: 12, weight: .semibold)
             label.textColor = primaryColor
-            stackView.addArrangedSubview(label)
+            label.lineBreakMode = .byTruncatingMiddle
+            appendComponent(label)
+            layoutComponents()
             return
         }
 
-        lastComponentCapacity = componentCapacity(for: effectiveWidth)
-        lastLeadingDisclosure = effectiveWidth >= 82
-        let components = Array(displayComponents(for: currentURL).suffix(lastComponentCapacity))
+        let components = Array(displayComponents(for: currentURL).suffix(plan.capacity))
 
-        if lastLeadingDisclosure, let firstParent = components.first?.url.deletingLastPathComponent(),
+        if plan.leadingDisclosure, let firstParent = components.first?.url.deletingLastPathComponent(),
            firstParent.standardizedFileURL != components.first?.url.standardizedFileURL {
-            stackView.addArrangedSubview(makeChevronButton(for: firstParent, color: chevronColor))
+            appendComponent(makeChevronButton(for: firstParent, color: chevronColor))
         }
 
         for (idx, item) in components.enumerated() {
             if idx > 0 {
                 let prevURL = components[idx - 1].url
-                stackView.addArrangedSubview(makeChevronButton(for: prevURL, color: chevronColor))
+                appendComponent(makeChevronButton(for: prevURL, color: chevronColor))
             }
 
             let isLast = (idx == components.count - 1)
-            let button = BreadcrumbPointerButton(title: item.title, target: self, action: #selector(breadcrumbClicked(_:)))
-            button.onDoubleMouseDown = { [weak self] in self?.cancelPendingNavigation() }
+            let button = NSButton(title: item.title, target: self, action: #selector(breadcrumbClicked(_:)))
             button.isBordered = false
             button.bezelStyle = .inline
             button.font = .systemFont(ofSize: 12, weight: isLast ? .medium : .regular)
@@ -335,21 +356,20 @@ final class BreadcrumbBarView: NSView, NSTextFieldDelegate {
             button.toolTip = item.url.path
             button.setAccessibilityLabel(item.title)
             button.representedObject = item.url
-            button.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            button.cell?.lineBreakMode = .byTruncatingMiddle
 
             if idx == 0 || isLast {
                 let icon = FileIconCache.shared.icon(forPath: item.url.path, pointSize: 14)
                 button.image = icon
                 button.imagePosition = .imageLeading
             }
-            stackView.addArrangedSubview(button)
-            let targetWidth = button.widthAnchor.constraint(greaterThanOrEqualToConstant: Self.targetSide)
-            targetWidth.priority = NSLayoutConstraint.Priority(999)
-            targetWidth.isActive = true
-            button.heightAnchor.constraint(equalToConstant: Self.targetSide).isActive = true
+            appendComponent(button)
         }
 
-        stackView.addArrangedSubview(makeChevronButton(for: currentURL, color: chevronColor))
+        if plan.trailingDisclosure {
+            appendComponent(makeChevronButton(for: currentURL, color: chevronColor))
+        }
+        layoutComponents()
     }
 
     private func makeChevronButton(for directoryURL: URL, color: NSColor) -> NSButton {
@@ -361,16 +381,10 @@ final class BreadcrumbBarView: NSView, NSTextFieldDelegate {
         btn.representedObject = directoryURL
         btn.toolTip = L("浏览子文件夹", "Browse subfolders") + " · " + directoryURL.path
         btn.setAccessibilityLabel(L("浏览 \(directoryURL.lastPathComponent) 的子文件夹", "Browse subfolders of \(directoryURL.lastPathComponent)"))
-        let targetWidth = btn.widthAnchor.constraint(equalToConstant: Self.targetSide)
-        targetWidth.priority = NSLayoutConstraint.Priority(999)
-        targetWidth.isActive = true
-        btn.heightAnchor.constraint(equalToConstant: Self.targetSide).isActive = true
-        btn.setContentCompressionResistancePriority(.required, for: .horizontal)
         return btn
     }
 
     @objc private func chevronClicked(_ sender: NSButton) {
-        cancelPendingNavigation()
         onActivatePane?()
         guard let dirURL = sender.representedObject as? URL else { return }
         let fm = FileManager.default
@@ -469,43 +483,23 @@ final class BreadcrumbBarView: NSView, NSTextFieldDelegate {
 
     @objc private func breadcrumbClicked(_ sender: NSButton) {
         guard let url = sender.representedObject as? URL else { return }
-        let pointer = sender as? BreadcrumbPointerButton
-        let count = pointer?.pointerClickCount
-        let pointerDown = pointer?.pointerDownTimestamp
-        cancelPendingNavigation()
-        if let count, count >= 2 {
-            // Keep the original full path. The first click of this gesture
-            // has not mutated navigation/history.
+        // Clicking an ancestor navigates on the first mouse-up, with no
+        // double-click timer or speculative history changes. The current
+        // folder has nowhere to navigate; it is another edit target.
+        if virtualTitle == nil && url.standardizedFileURL == currentURL {
             beginEditingPath()
-            return
-        }
-        let generation = navigationGeneration
-        let originalURL = currentURL
-        onActivatePane?()
-        guard count == 1 else {
+        } else {
+            onActivatePane?()
             onNavigate?(url)
-            return
         }
-        // Exclusive single/double-click gestures require the OS double-click
-        // interval. Don't navigate and then roll back on a double-click.
-        let action = DispatchWorkItem { [weak self] in
-            guard let self, self.navigationGeneration == generation,
-                  self.currentURL == originalURL, self.virtualTitle == nil,
-                  !self.isEditingPath, !self.isHiddenOrHasHiddenAncestor else { return }
-            self.pendingNavigation = nil
-            self.onNavigate?(url)
-        }
-        pendingNavigation = action
-        let elapsed = pointerDown.map { max(0, ProcessInfo.processInfo.systemUptime - $0) } ?? 0
-        let remaining = max(0, NSEvent.doubleClickInterval - elapsed)
-        DispatchQueue.main.asyncAfter(deadline: .now() + remaining, execute: action)
     }
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
         if commandSelector == #selector(NSResponder.insertNewline(_:)) {
-            let raw = pathInputField.stringValue
+            let raw = textView.string
                 .trimmingCharacters(in: .whitespacesAndNewlines)
                 .trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+            guard !raw.isEmpty else { NSSound.beep(); return true }
             let expanded = (raw as NSString).expandingTildeInPath
             let target = URL(fileURLWithPath: expanded)
             var isDir: ObjCBool = false
@@ -528,11 +522,15 @@ final class BreadcrumbBarView: NSView, NSTextFieldDelegate {
     }
 
     func controlTextDidEndEditing(_ obj: Notification) {
-        guard isEditingPath else { return }
-        if Date().timeIntervalSince(editingStartedAt) < 0.25 {
-            return
+        guard isEditingPath, editorHasFocus else { return }
+        let generation = editingGeneration
+        // AppKit can send an end notification while handing off the shared
+        // field editor. Decide after that handoff, not using a time threshold.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.isEditingPath, self.editingGeneration == generation else { return }
+            if let editor = self.pathInputField.currentEditor(), self.window?.firstResponder === editor { return }
+            self.exitEditMode()
         }
-        exitEditMode()
     }
 }
 

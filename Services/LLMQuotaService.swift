@@ -1,5 +1,6 @@
 import Foundation
 import SQLite3
+import Darwin
 
 // MARK: - Provider Adapter Protocol
 
@@ -754,19 +755,82 @@ private struct CursorQuotaAdapter: LLMQuotaAdapter {
 
 // MARK: - 4. Antigravity Adapter (Local Language Server gRPC-Web / Connect RPC)
 
-private final class LocalhostInsecureTLSDelegate: NSObject, URLSessionDelegate, @unchecked Sendable {
+/// A credential-bearing request is tied to one verified loopback endpoint.
+/// Never carry its custom CSRF header through a redirect, even to localhost.
+final class AntigravityCredentialSessionDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private let port: Int
+
+    init(port: Int) { self.port = port }
+
     func urlSession(
         _ session: URLSession,
         didReceive challenge: URLAuthenticationChallenge,
         completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
     ) {
-        let host = challenge.protectionSpace.host
-        if (host == "127.0.0.1" || host == "localhost"),
-           let trust = challenge.protectionSpace.serverTrust {
+        let space = challenge.protectionSpace
+        if space.host == "127.0.0.1", space.port == port,
+           let trust = space.serverTrust {
             completionHandler(.useCredential, URLCredential(trust: trust))
         } else {
             completionHandler(.performDefaultHandling, nil)
         }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+
+    static func configuration() -> URLSessionConfiguration {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 3.0
+        config.timeoutIntervalForResource = 4.0
+        config.connectionProxyDictionary = ["HTTPEnable": 0, "HTTPSEnable": 0, "SOCKSEnable": 0]
+        return config
+    }
+}
+
+enum AntigravityEndpointPolicy {
+    /// The actual executable path (not ps arguments) must be inside the
+    /// Antigravity bundle's language server directory. A same-UID process
+    /// start identity is rechecked before credentials leave the process.
+    static func matchesExecutable(_ executable: URL, bundleIdentifier: (URL) -> String?) -> Bool {
+        let path = executable.standardizedFileURL
+        guard path.lastPathComponent.hasPrefix("language_server") else { return false }
+        let bin = path.deletingLastPathComponent()
+        let resources = bin.deletingLastPathComponent()
+        let contents = resources.deletingLastPathComponent()
+        let app = contents.deletingLastPathComponent()
+        return bin.lastPathComponent == "bin" && resources.lastPathComponent == "Resources"
+            && contents.lastPathComponent == "Contents" && app.pathExtension.lowercased() == "app"
+            && bundleIdentifier(app) == "com.google.antigravity"
+    }
+
+    /// lsof -Fpn produces explicit process and socket name fields. Accept
+    /// only IPv4 loopback/wildcard listeners attributed to exactly this PID.
+    /// A port claimed in command-line arguments is not ownership evidence.
+    static func ownedIPv4Ports(_ fields: String, pid: Int32, preferred: Int?) -> [Int] {
+        var process: Int32?
+        var ports: [Int] = []
+        for line in fields.split(separator: "\n") {
+            if line.first == "p" {
+                process = Int32(line.dropFirst())
+            } else if line.first == "n", process == pid {
+                let endpoint = line.dropFirst().split(separator: ":", omittingEmptySubsequences: false)
+                guard endpoint.count == 2,
+                      ["127.0.0.1", "0.0.0.0", "*"].contains(String(endpoint[0])),
+                      let port = Int(endpoint[1]), (1...65535).contains(port),
+                      !ports.contains(port) else { continue }
+                ports.append(port)
+            }
+        }
+        if let preferred, let index = ports.firstIndex(of: preferred) {
+            ports.remove(at: index)
+            ports.insert(preferred, at: 0)
+        }
+        return ports
     }
 }
 
@@ -775,6 +839,8 @@ private struct AntigravityQuotaAdapter: LLMQuotaAdapter {
 
     private struct ProcessInfoMatch {
         let pid: Int32
+        let identity: ProcessStartIdentity
+        let executable: URL
         let csrfToken: String
         let extensionPort: Int?
     }
@@ -789,9 +855,9 @@ private struct AntigravityQuotaAdapter: LLMQuotaAdapter {
         let now = Date()
 
         if let proc = discoverAntigravityProcess() {
-            let candidatePorts = discoverListeningPorts(pid: proc.pid, fallbackPort: proc.extensionPort)
+            let candidatePorts = discoverListeningPorts(process: proc)
             for port in candidatePorts {
-                if let snap = await queryLocalServer(port: port, csrfToken: proc.csrfToken, now: now) {
+                if let snap = await queryLocalServer(port: port, process: proc, now: now) {
                     return snap
                 }
             }
@@ -843,28 +909,39 @@ private struct AntigravityQuotaAdapter: LLMQuotaAdapter {
         )
     }
 
+    private func executableURL(pid: Int32) -> URL? {
+        var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+        guard proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0 else { return nil }
+        return URL(fileURLWithPath: String(cString: buffer)).standardizedFileURL.resolvingSymlinksInPath()
+    }
+
+    private func stillOwnsProcess(_ process: ProcessInfoMatch) -> Bool {
+        process.identity.uid == getuid() && process.identity.matches(pid: process.pid)
+            && executableURL(pid: process.pid) == process.executable
+    }
+
     private func discoverAntigravityProcess() -> ProcessInfoMatch? {
-        guard let output = runCommand("/bin/ps", arguments: ["-ax", "-o", "pid=,command="]) else {
-            return nil
-        }
+        // Do not read every process's arguments (which may contain secrets).
+        guard let output = runCommand("/bin/ps", arguments: ["-ax", "-o", "pid=,comm="]) else { return nil }
         for rawLine in output.split(separator: "\n") {
             let line = rawLine.trimmingCharacters(in: .whitespaces)
-            let lower = line.lowercased()
-            guard lower.contains("language_server"),
-                  lower.contains("antigravity") else { continue }
-
+            guard line.lowercased().contains("language_server") else { continue }
             let parts = line.split(maxSplits: 1, whereSeparator: { $0 == " " || $0 == "\t" })
-            guard parts.count == 2, let pid = Int32(parts[0]) else { continue }
-            let cmd = String(parts[1])
-            guard let token = extractFlag("--csrf_token", from: cmd), !token.isEmpty else { continue }
+            guard parts.count == 2, let pid = Int32(parts[0]),
+                  let identity = ProcessStartIdentity.read(pid: pid), identity.uid == getuid(),
+                  let executable = executableURL(pid: pid),
+                  AntigravityEndpointPolicy.matchesExecutable(executable, bundleIdentifier: { Bundle(url: $0)?.bundleIdentifier }),
+                  let cmd = runCommand("/bin/ps", arguments: ["-p", "\(pid)", "-o", "command="]),
+                  identity.matches(pid: pid), executableURL(pid: pid) == executable,
+                  let token = extractFlag("--csrf_token", from: cmd), !token.isEmpty else { continue }
             let extPort = extractFlag("--extension_server_port", from: cmd).flatMap(Int.init)
-            return ProcessInfoMatch(pid: pid, csrfToken: token, extensionPort: extPort)
+            return ProcessInfoMatch(pid: pid, identity: identity, executable: executable, csrfToken: token, extensionPort: extPort)
         }
         return nil
     }
 
     private func extractFlag(_ flag: String, from command: String) -> String? {
-        let tokens = command.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
+        let tokens = command.split(whereSeparator: \.isWhitespace).map(String.init)
         for (idx, tok) in tokens.enumerated() {
             if tok == flag, idx + 1 < tokens.count {
                 return tokens[idx + 1]
@@ -876,30 +953,16 @@ private struct AntigravityQuotaAdapter: LLMQuotaAdapter {
         return nil
     }
 
-    private func discoverListeningPorts(pid: Int32, fallbackPort: Int?) -> [Int] {
-        var ports: [Int] = []
-        if let output = runCommand("/usr/sbin/lsof", arguments: ["-nP", "-iTCP", "-sTCP:LISTEN", "-a", "-p", "\(pid)"]) {
-            for line in output.split(separator: "\n") {
-                guard let range = line.range(of: ":(\\d+)\\s*\\(LISTEN\\)", options: .regularExpression) else { continue }
-                let match = String(line[range])
-                let digits = match.dropFirst().prefix(while: { $0.isNumber })
-                if let port = Int(digits), !ports.contains(port) {
-                    ports.append(port)
-                }
-            }
-        }
-        if let fallbackPort, !ports.contains(fallbackPort) {
-            ports.append(fallbackPort)
-        }
-        return ports
+    private func discoverListeningPorts(process: ProcessInfoMatch) -> [Int] {
+        guard stillOwnsProcess(process),
+              let output = runCommand("/usr/sbin/lsof", arguments: ["-nP", "-i4TCP", "-sTCP:LISTEN", "-a", "-p", "\(process.pid)", "-Fpn"]),
+              stillOwnsProcess(process) else { return [] }
+        return AntigravityEndpointPolicy.ownedIPv4Ports(output, pid: process.pid, preferred: process.extensionPort)
     }
 
-    private func queryLocalServer(port: Int, csrfToken: String, now: Date) async -> LLMProviderQuotaSnapshot? {
-        let delegate = LocalhostInsecureTLSDelegate()
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 3.0
-        config.timeoutIntervalForResource = 4.0
-        let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+    private func queryLocalServer(port: Int, process: ProcessInfoMatch, now: Date) async -> LLMProviderQuotaSnapshot? {
+        let delegate = AntigravityCredentialSessionDelegate(port: port)
+        let session = URLSession(configuration: AntigravityCredentialSessionDelegate.configuration(), delegate: delegate, delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
 
         let bodyObj: [String: Any] = [
@@ -912,6 +975,9 @@ private struct AntigravityQuotaAdapter: LLMQuotaAdapter {
         guard let bodyData = try? JSONSerialization.data(withJSONObject: bodyObj) else { return nil }
 
         for scheme in ["https", "http"] {
+            // Revalidate the process identity and listener ownership after
+            // any previous await/failed connection before trying another.
+            guard discoverListeningPorts(process: process).contains(port) else { return nil }
             guard let url = URL(string: "\(scheme)://127.0.0.1:\(port)/exa.language_server_pb.LanguageServerService/GetUserStatus") else {
                 continue
             }
@@ -920,10 +986,11 @@ private struct AntigravityQuotaAdapter: LLMQuotaAdapter {
             req.httpBody = bodyData
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.setValue("1", forHTTPHeaderField: "Connect-Protocol-Version")
-            req.setValue(csrfToken, forHTTPHeaderField: "X-Codeium-Csrf-Token")
+            req.setValue(process.csrfToken, forHTTPHeaderField: "X-Codeium-Csrf-Token")
 
             guard let (data, resp) = try? await session.data(for: req),
-                  let http = resp as? HTTPURLResponse,
+                  let http = resp as? HTTPURLResponse, http.url == url,
+                  stillOwnsProcess(process),
                   (200..<300).contains(http.statusCode),
                   let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let userStatus = root["userStatus"] as? [String: Any] else {

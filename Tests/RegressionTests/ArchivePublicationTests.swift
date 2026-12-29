@@ -30,6 +30,36 @@ final class ArchivePublicationTests: XCTestCase {
         XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: destination.path).isEmpty)
     }
 
+    @MainActor
+    func testArchiveActivityAndCompletionRespectUIActorContract() throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let input = root.appendingPathComponent("input.txt")
+        let output = root.appendingPathComponent("out", isDirectory: true)
+        try FileManager.default.createDirectory(at: output, withIntermediateDirectories: false)
+        try Data(repeating: 65, count: 64 * 1024).write(to: input)
+        let request = ArchiveRequest(action: .compress, sources: [input], directory: output,
+            settings: ArchiveSettings(format: .zip, level: .balanced, flags: ArchiveFlags([])),
+            archiveName: "result")
+        let activity = expectation(description: "Archive activity")
+        activity.assertForOverFulfill = false
+        let done = expectation(description: "Archive completion")
+        FileOperations.runArchive(request, onActivity: { _ in
+            XCTAssertTrue(Thread.isMainThread)
+            activity.fulfill()
+        }, completion: { result in
+            XCTAssertTrue(Thread.isMainThread)
+            switch result {
+            case .success(let urls):
+                XCTAssertEqual(urls.map(\.lastPathComponent), ["result.zip"])
+            case .failure(let error): XCTFail(error.localizedDescription)
+            }
+            done.fulfill()
+        })
+        wait(for: [activity, done], timeout: 10)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: output.appendingPathComponent("result.zip").path))
+    }
+
     func testPublishFailureReportsCompletedOutput() throws {
         let root = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }

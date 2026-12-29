@@ -555,13 +555,49 @@ enum FileOperations {
         pb.setString(text, forType: .string)
     }
 
-    static func openInTerminal(directory: URL) {
-        let configuredPath = AppSettings.shared.terminalAppPath
+    /// Terminal also handles executable documents. Only a verified directory
+    /// may enter this route, including requests received via public URL schemes.
+    static func validatedTerminalDirectory(_ url: URL) -> URL? {
+        guard url.isFileURL, url.host == nil || url.host == "" || url.host == "localhost" else { return nil }
+        let directory = url.standardizedFileURL.resolvingSymlinksInPath()
+        guard let values = try? directory.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey]),
+              values.isDirectory == true, values.isPackage != true,
+              directory.pathExtension.lowercased() != "app",
+              !NSWorkspace.shared.isFilePackage(atPath: directory.path) else { return nil }
+        return directory
+    }
+
+    static func validatedDirectory(fromExternalPath path: String) -> URL? {
+        guard path.hasPrefix("/"), !path.utf8.contains(0) else { return nil }
+        return validatedTerminalDirectory(URL(fileURLWithPath: path))
+    }
+
+    static func terminalDirectory(fromExternalURL url: URL) -> URL? {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              components.scheme?.lowercased() == "finderx",
+              components.host?.lowercased() == "terminal",
+              components.user == nil, components.password == nil, components.port == nil,
+              components.path.isEmpty, components.fragment == nil else { return nil }
+        let targets = (components.queryItems ?? []).filter { $0.name == "path" }
+        guard targets.count == 1, let path = targets[0].value else { return nil }
+        return validatedDirectory(fromExternalPath: path)
+    }
+
+    @discardableResult
+    static func openInTerminal(directory: URL, configuredApplicationPath: String? = nil,
+                               opener: ((URL, URL) -> Void)? = nil) -> Bool {
+        guard let directory = validatedTerminalDirectory(directory) else { return false }
+        let configuredPath = configuredApplicationPath ?? AppSettings.shared.terminalAppPath
         let fallbackPath = "/System/Applications/Utilities/Terminal.app"
         let appPath = FileManager.default.fileExists(atPath: configuredPath) ? configuredPath : fallbackPath
         let appURL = URL(fileURLWithPath: appPath)
-        let config = NSWorkspace.OpenConfiguration()
-        NSWorkspace.shared.open([directory], withApplicationAt: appURL, configuration: config, completionHandler: nil)
+        if let opener {
+            opener(directory, appURL)
+        } else {
+            let config = NSWorkspace.OpenConfiguration()
+            NSWorkspace.shared.open([directory], withApplicationAt: appURL, configuration: config, completionHandler: nil)
+        }
+        return true
     }
 
     static func openInEditor(urls: [URL]) {

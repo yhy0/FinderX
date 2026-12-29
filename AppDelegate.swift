@@ -776,8 +776,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
               let action = components.host?.lowercased() else { return }
         let queryItems = components.queryItems ?? []
-        let paths = queryItems.filter { $0.name == "path" }.compactMap(\.value).filter { !$0.isEmpty }
-        let fileURLs = paths.map { URL(fileURLWithPath: $0).standardizedFileURL }
+        let paths = queryItems.filter { $0.name == "path" }.compactMap(\.value)
+        // Public Launch Services URLs are not authenticated FinderSync messages.
+        // Do not resolve relative paths against Finder X's working directory.
+        let fileURLs = paths.filter { $0.hasPrefix("/") && !$0.utf8.contains(0) }
+            .map { URL(fileURLWithPath: $0).standardizedFileURL }
 
         switch action {
         case "island-progress":
@@ -798,14 +801,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             showMainWorkspace()
             mainWorkspace().tabHostVC.showSpaceTab(for: dirURL)
         case "terminal":
-            guard let dirURL = fileURLs.first else { return }
+            guard let dirURL = FileOperations.terminalDirectory(fromExternalURL: url) else { return }
             FileOperations.openInTerminal(directory: dirURL)
         case "editor":
             if !fileURLs.isEmpty {
                 FileOperations.openInEditor(urls: fileURLs)
             }
         case "newfile":
-            guard let dirPath = queryItems.first(where: { $0.name == "dir" })?.value, !dirPath.isEmpty else { return }
+            guard let dirPath = queryItems.first(where: { $0.name == "dir" })?.value,
+                  let dirURL = FileOperations.validatedDirectory(fromExternalPath: dirPath) else { return }
             let key = queryItems.first(where: { $0.name == "template" })?.value?.lowercased() ?? "txt"
             let template: NewFileTemplate
             switch key {
@@ -814,7 +818,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             case "sh": template = .shellScript
             default: template = .plainText
             }
-            let dirURL = URL(fileURLWithPath: dirPath).standardizedFileURL
             DispatchQueue.main.async {
                 NSApp.activate(ignoringOtherApps: true)
                 _ = FileActions.promptToCreateItem(template: template, in: dirURL)

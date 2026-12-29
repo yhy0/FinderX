@@ -498,13 +498,101 @@ final class PresenceTests: XCTestCase {
         }
     }
 
+    private enum WeakGapScenario: CaseIterable {
+        case departure, quietRoom, strongSilence, oneWeakBucket, burst, recovery, input,
+             inputDuringGuard, midReturnInBurst, weakRefreshDuringGuard,
+             scannerFailed, peerMissing, peerWeak, schedulerStall,
+             noPriorNear, anyMode, singleDevice, afterManualLock, peerIDChanged, missingIdle
+    }
+
+    private func replayWeakGap(_ scenario: WeakGapScenario, protection: Double = 5, returnAt: Int = 69) -> [Int] {
+        let estimator = ProximityEstimator(), phone = makeDevice(name: "Phone"), watch = makeDevice(name: "Watch")
+        let replacement = makeDevice(name: "Replacement")
+        let config = PresenceConfig(
+            matchMode: scenario == .anyMode ? .anyTrustedNear : .allTrustedNear,
+            departureProtectionSeconds: protection)
+        var gate = PresenceAutoLockGate()
+        var locks: [Int] = []
+        let origin = 200.0
+        func sample(_ device: PresenceTrustedDevice, _ raw: Int, _ t: Double) {
+            estimator.ingest(deviceID: device.id, rawRSSI: raw, timestamp: origin + t, config: config)
+        }
+        // Learn sparse normal Watch advertisements; no inferred individual
+        // packets from the source log. Two independent weak buckets follow.
+        if scenario != .noPriorNear {
+            for t in [-100.0, -99, -97, -89, -81, -73, -56, -36, -16, -1] { sample(watch, -60, t) }
+        }
+        for t in [-4.0, -2, 0] { sample(phone, -55, t) }
+        for t in 0...75 {
+            if t.isMultiple(of: 3) && !(scenario == .peerMissing && t >= 30) && !(scenario == .peerWeak && t >= 36) {
+                sample(phone, scenario == .peerWeak && t >= 30 ? -80 : -55, Double(t))
+            }
+            if t == 24 && scenario != .strongSilence { sample(watch, -75, 24) }
+            if t == 25 && scenario != .strongSilence && scenario != .oneWeakBucket {
+                sample(watch, -76, scenario == .burst ? 24.1 : 25)
+            }
+            if (scenario == .recovery && t == 58) || t == returnAt { sample(watch, -60, Double(t)) }
+            if scenario == .midReturnInBurst && t == 58 {
+                sample(watch, -60, 57.9)
+                sample(watch, -76, 58)
+            }
+            if scenario == .weakRefreshDuringGuard && t == 58 { sample(watch, -76, 58) }
+            if scenario == .schedulerStall && (35...45).contains(t) { continue }
+            let devices = scenario == .singleDevice ? [watch] :
+                scenario == .peerIDChanged && t >= 57 ? [replacement, watch] : [phone, watch]
+            let now = origin + Double(t)
+            let result = estimator.evaluate(trustedDevices: devices, now: now, config: config)
+            let idle: Double? = scenario == .missingIdle && t == 57 ? nil :
+                scenario == .input && t >= 38 ? Double(t - 38) :
+                scenario == .inputDuringGuard && t >= 58 ? Double(t - 58) : Double(t)
+            let ambient: Double? = scenario == .quietRoom ? nil : now
+            let status = gate.evaluate(state: result.overall, telemetry: result.telemetry,
+                now: now, hidIdle: idle, scanHealthy: !(scenario == .scannerFailed && t == 50),
+                screenLocked: scenario == .afterManualLock && (45...57).contains(t), enabled: true,
+                protectionSeconds: protection, matchMode: config.matchMode, otherAdvertisementTime: ambient)
+            if status == .eligible {
+                XCTAssertEqual(gate.timing?.evidence, .singleWeakGap)
+                let policy = PresencePolicyEngine.evaluate(.init(previousState: .near, currentState: result.overall,
+                    isScreenLocked: false, isDisplayAsleep: false, isSystemAsleep: false,
+                    isManualLockGuarded: true, lastWakeTimestamp: nil, now: now, config: config,
+                    autoLockAuthorized: true, autoLockEvidence: gate.timing?.evidence))
+                XCTAssertEqual(policy.actions, [.lockScreen(pauseMedia: false)])
+                XCTAssertFalse(policy.clearManualLockGuard)
+                XCTAssertEqual(gate.evaluate(state: result.overall, telemetry: result.telemetry,
+                    now: now, hidIdle: idle, scanHealthy: true, screenLocked: false, enabled: true,
+                    protectionSeconds: protection, matchMode: config.matchMode, otherAdvertisementTime: ambient), .eligible)
+                locks.append(t); gate.markAttempted()
+            }
+        }
+        return locks
+    }
+
+    func testWeakGapSingleDeviceDepartureUsesSelectedGuard() {
+        for delay in [5.0, 10.0, 15.0] {
+            XCTAssertEqual(replayWeakGap(.departure, protection: delay, returnAt: 75), [55 + Int(delay)])
+        }
+        XCTAssertEqual(replayWeakGap(.quietRoom), [60], "The live trusted peer is sufficient scan corroboration; no third BLE device is required")
+        // Returns before the longer selected guard finishes.
+        XCTAssertTrue(replayWeakGap(.departure, protection: 15).isEmpty)
+    }
+
+    func testWeakGapRejectsFalseLockScenarios() {
+        for scenario in WeakGapScenario.allCases where scenario != .departure && scenario != .quietRoom {
+            for protection in [5.0, 10, 15] {
+                XCTAssertTrue(replayWeakGap(scenario, protection: protection).isEmpty,
+                              "False lock: \(scenario), protection \(protection)")
+            }
+        }
+    }
+
     func testPolicyRequiresExplicitCorroborationToAuthorizeUnknownState() {
         func decision(state: PresenceState, authorized: Bool, evidence: PresenceAutoLockGate.EvidenceKind?,
-                      asleep: Bool = false, locked: Bool = false) -> PresencePolicyDecision {
+                      asleep: Bool = false, locked: Bool = false,
+                      mode: PresenceDeviceMatchMode = .allTrustedNear) -> PresencePolicyDecision {
             PresencePolicyEngine.evaluate(.init(previousState: .near, currentState: state,
                 isScreenLocked: locked, isDisplayAsleep: false, isSystemAsleep: asleep,
                 isManualLockGuarded: true, lastWakeTimestamp: nil, now: 100,
-                config: .init(matchMode: .allTrustedNear), autoLockAuthorized: authorized,
+                config: .init(matchMode: mode), autoLockAuthorized: authorized,
                 autoLockEvidence: evidence))
         }
         XCTAssertTrue(decision(state: .unknown, authorized: true, evidence: nil).actions.isEmpty)
@@ -516,6 +604,12 @@ final class PresenceTests: XCTestCase {
         XCTAssertTrue(decision(state: .near, authorized: true, evidence: .dualSignalGap).actions.isEmpty)
         XCTAssertTrue(decision(state: .unknown, authorized: true, evidence: .dualSignalGap, asleep: true).actions.isEmpty)
         XCTAssertTrue(decision(state: .unknown, authorized: true, evidence: .dualSignalGap, locked: true).actions.isEmpty)
+        XCTAssertEqual(decision(state: .unknown, authorized: true, evidence: .singleWeakGap).actions, [.lockScreen(pauseMedia: false)])
+        XCTAssertTrue(decision(state: .unknown, authorized: false, evidence: .singleWeakGap).actions.isEmpty)
+        XCTAssertTrue(decision(state: .near, authorized: true, evidence: .singleWeakGap).actions.isEmpty)
+        XCTAssertTrue(decision(state: .unknown, authorized: true, evidence: .singleWeakGap, asleep: true).actions.isEmpty)
+        XCTAssertTrue(decision(state: .unknown, authorized: true, evidence: .singleWeakGap, locked: true).actions.isEmpty)
+        XCTAssertTrue(decision(state: .unknown, authorized: true, evidence: .singleWeakGap, mode: .anyTrustedNear).actions.isEmpty)
     }
 
     func testOneWeakReadAndAdvertisementBurstCannotConfirmDepartureByTimer() {

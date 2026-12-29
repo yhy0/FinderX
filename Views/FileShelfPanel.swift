@@ -1052,7 +1052,7 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
         guard performanceShared === fixture else { return }
         ShelfCaptureOverlayController.shared.finishPerformanceFixture()
         fixture.isArmedDropTarget=false;fixture.armedGeneration &+= 1
-        fixture.isHidingAnimated=false;fixture.cancelInactivityTimer();fixture.cancelHoverExpandTimer();fixture.cancelShelfMorph()
+        fixture.cancelPendingHide();fixture.performanceHideCompletion=nil;fixture.cancelInactivityTimer();fixture.cancelHoverExpandTimer();fixture.cancelShelfMorph()
         fixture.stopCountdownDisplayClock()
         fixture.globalTriggerMonitor.stop()
         fixture.panel?.delegate=nil;fixture.panel?.orderOut(nil);fixture.panel?.close()
@@ -1150,6 +1150,12 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
         return rows.compactMap{self.tableView(self.tableView,pasteboardWriterForRow:$0)}
     }
 
+    private var performanceHideCompletion: (() -> Void)?
+    func captureHideCompletionForTesting() -> (() -> Void)? {
+        guard performanceFixture else { return nil }
+        return performanceHideCompletion
+    }
+
     func performanceCollapse() { if performanceFixture {collapseToCountdownPill(animated:true)} }
     func performanceExpand() { if performanceFixture {expandFromCountdownPill(animated:true)} }
     #else
@@ -1173,6 +1179,7 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
     private var lastDropVisualUpdate: CFTimeInterval = 0
     private var isPointerInsidePanel = false
     private var isHidingAnimated = false
+    private var hideGeneration: UInt64 = 0
     private var isCollapsedToPill = false
     private var isMorphingCollapse = false
     private var lastKnownItemCount: Int = FileShelfService.shared.items.count
@@ -1451,7 +1458,7 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
     private func armDropTarget(near point: NSPoint, on screen: NSScreen, fromLeftEdge: Bool? = nil) {
         ensurePanel()
         guard let p = panel else { return }
-        isHidingAnimated = false
+        cancelPendingHide()
         cancelShelfMorph()
         if isCollapsedToPill { restoreExpandedStateImmediately() }
         expandedFrame = p.frame
@@ -1495,7 +1502,7 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
         let wasArmed = isArmedDropTarget
         let wasVisible = isVisible
         let interruptedHide = isHidingAnimated && isMorphingCollapse && shelfMorphToken == nil
-        isHidingAnimated = false
+        cancelPendingHide()
         ensurePanel()
         if interruptedHide { restoreExpandedStateImmediately() }
         applyLocalizedLabels()
@@ -1528,7 +1535,7 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
     func show(nearLeftEdge: Bool, cursorY: CGFloat, on screen: NSScreen) {
         let wasVisible = isVisible
         let interruptedHide = isHidingAnimated && isMorphingCollapse && shelfMorphToken == nil
-        isHidingAnimated = false
+        cancelPendingHide()
         ensurePanel()
         if interruptedHide { restoreExpandedStateImmediately() }
         guard let p = panel else { return }
@@ -1575,18 +1582,28 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
         show()
     }
 
+    private func cancelPendingHide() {
+        hideGeneration &+= 1
+        if isHidingAnimated {
+            isHidingAnimated = false
+            glassBackdrop.layer?.removeAnimation(forKey: "finderx.shelf.shrink")
+        }
+    }
+
     func hide() {
         isArmedDropTarget = false
         cancelInactivityTimer()
         stopCountdownDisplayClock()
         guard let p = panel, p.isVisible, !isHidingAnimated else { return }
+        hideGeneration &+= 1
+        let generation = hideGeneration
         isPointerInsidePanel = false
         let interruptedMorph = isMorphingCollapse
         cancelShelfMorph()
         tableView.deselectAll(nil)
 
-        let finishHide: () -> Void = { [weak self] in
-            guard let self else { return }
+        let finishHide: () -> Void = { [weak self, weak p] in
+            guard let self, let p, self.panel === p, self.hideGeneration == generation else { return }
             self.isHidingAnimated = false
             p.orderOut(nil)
             self.cancelThumbnailRequests()
@@ -1610,6 +1627,9 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
             }
         }
 
+        #if DEBUG
+        if performanceFixture { performanceHideCompletion = finishHide }
+        #endif
         if FinderMotion.shouldReduceMotion {
             finishHide()
             return
@@ -1635,7 +1655,7 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
             p.animator().alphaValue = 0
         }, completionHandler: { [weak self] in
             Task { @MainActor [weak self] in
-                guard let self, self.isHidingAnimated else { return }
+                guard let self, self.isHidingAnimated, self.hideGeneration == generation else { return }
                 finishHide()
             }
         })
@@ -3161,13 +3181,15 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
         let operation = BlockOperation()
         operation.addExecutionBlock { [weak self, weak operation] in
             guard let operation, !operation.isCancelled else { return }
-            let cg: CGImage? = autoreleasepool {
-                // Verify identity before/after decode so a same-path replacement
-                // never enters the old key. Never use path only as a stable key.
-                if let identity, ShelfPreviewIdentity.read(path) != identity { return nil }
-                let decoded = ShelfThumbnailRaster.decode(url: URL(fileURLWithPath: path))
-                if let identity, ShelfPreviewIdentity.read(path) != identity { return nil }
-                return decoded
+            let cg: CGImage? = DebugLog.withWorkScope("ShelfThumbnail") {
+                autoreleasepool {
+                    // Verify identity before/after decode so a same-path replacement
+                    // never enters the old key. Never use path only as a stable key.
+                    if let identity, ShelfPreviewIdentity.read(path) != identity { return nil }
+                    let decoded = ShelfThumbnailRaster.decode(url: URL(fileURLWithPath: path))
+                    if let identity, ShelfPreviewIdentity.read(path) != identity { return nil }
+                    return decoded
+                }
             }
             guard !operation.isCancelled else { return }
             DispatchQueue.main.async { [weak self] in

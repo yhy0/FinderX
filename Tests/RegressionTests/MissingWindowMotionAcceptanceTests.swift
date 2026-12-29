@@ -184,6 +184,77 @@ final class MissingWindowMotionAcceptanceTests: XCTestCase {
     }
 
     @MainActor
+    func testSpatialMultiWindowCardsExposeAllTitlesAndExactSelection() throws {
+        _ = NSApplication.shared
+        let screen = try XCTUnwrap(NSScreen.main ?? NSScreen.screens.first)
+        let hover = DockHoverWindowListService(pointerLocation: { .zero }, installEventMonitors: false)
+        defer { hover.stop() }
+        let target = anchor(on: screen)
+        let preferred = try XCTUnwrap(DockHoverLayout.cardMetrics(rowCount: 3, available: CGSize(width: 800, height: 600)))
+        XCTAssertEqual(preferred.columns, 3)
+        XCTAssertFalse(preferred.needsScroll)
+        let dense = try XCTUnwrap(DockHoverLayout.cardMetrics(rowCount: 22, available: CGSize(width: 370, height: 300)))
+        XCTAssertEqual(dense.columns, 2)
+        XCTAssertTrue(dense.needsScroll)
+        XCTAssertLessThanOrEqual(dense.width, 370)
+        XCTAssertLessThanOrEqual(dense.height, 300)
+        XCTAssertNil(DockHoverLayout.cardMetrics(rowCount: 1, available: CGSize(width: 800, height: 600)))
+        var selected: [String] = []
+        let panel = try XCTUnwrap(hover.renderCancellationFixture(anchor: target, screen: screen, count: 20,
+            spatialCards: true, onChooseTitle: { selected.append($0) }))
+        XCTAssertFalse(panel.canBecomeKey)
+        XCTAssertTrue(screen.visibleFrame.contains(panel.frame))
+        XCTAssertFalse(panel.frame.intersects(target))
+        let content = try XCTUnwrap(panel.contentView)
+        content.layoutSubtreeIfNeeded()
+        func descendants(_ root: NSView) -> [NSView] { [root] + root.subviews.flatMap(descendants) }
+        let rows = descendants(content).compactMap { $0 as? NSButton }
+        XCTAssertEqual(rows.count, 20, "No hidden More entry or truncated list")
+        for (index, row) in rows.enumerated() {
+            let accessible = try XCTUnwrap(NSAccessibility.unignoredDescendant(of: row) as? NSAccessibilityProtocol)
+            XCTAssertEqual(accessible.accessibilityRole(), .button)
+            XCTAssertTrue((accessible.accessibilityLabel() ?? "").contains("Fixture window \(index)"))
+            XCTAssertGreaterThanOrEqual(row.frame.width, 136)
+            XCTAssertEqual(row.frame.height, 96)
+            XCTAssertTrue(row.hitTest(CGPoint(x: row.frame.midX, y: row.frame.midY)) === row)
+        }
+        let scroll = try XCTUnwrap(descendants(content).compactMap { $0 as? NSScrollView }.first)
+        XCTAssertTrue(scroll.hasVerticalScroller)
+        let grid = try XCTUnwrap(scroll.documentView)
+        XCTAssertGreaterThan(grid.bounds.height, scroll.contentView.bounds.height)
+        let last = try XCTUnwrap(rows.last)
+        scroll.contentView.scroll(to: CGPoint(x: 0, y: last.frame.maxY - scroll.contentView.bounds.height))
+        scroll.reflectScrolledClipView(scroll.contentView)
+        XCTAssertTrue(scroll.contentView.bounds.intersects(last.frame))
+        last.performClick(nil)
+        XCTAssertEqual(selected, ["Fixture window 19"])
+        hover.cancelForSpaceChangeFixture()
+        XCTAssertFalse(panel.isVisible)
+    }
+
+    @MainActor
+    func testSpatialMultiWindowCardAppearanceFixture() throws {
+        _ = NSApplication.shared
+        let screen = try XCTUnwrap(NSScreen.main ?? NSScreen.screens.first)
+        let hover = DockHoverWindowListService(pointerLocation: { .zero }, installEventMonitors: false)
+        defer { hover.stop() }
+        let panel = try XCTUnwrap(hover.renderCancellationFixture(anchor: anchor(on: screen), screen: screen, count: 3, spatialCards: true))
+        let root = try XCTUnwrap(panel.contentView)
+        for (name, appearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
+            panel.appearance = NSAppearance(named: appearance)
+            root.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.24))
+            let rep = try XCTUnwrap(root.bitmapImageRepForCachingDisplay(in: root.bounds))
+            root.cacheDisplay(in: root.bounds, to: rep)
+            if let directory = ProcessInfo.processInfo.environment["FINDERX_WINDOW_CARD_FIXTURE_OUTPUT"] {
+                try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+                    .write(to: URL(fileURLWithPath: directory).appendingPathComponent("window-cards-\(name).png"))
+            }
+            XCTAssertGreaterThan(root.bounds.width, 400)
+        }
+    }
+
+    @MainActor
     func testCancellingMusicHoverPressAndScrubNeverSendsTransport() throws {
         _ = NSApplication.shared
         let pill = SpatialDockMediaPill(frame: .zero)

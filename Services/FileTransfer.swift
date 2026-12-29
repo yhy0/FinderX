@@ -126,6 +126,44 @@ private struct FileVersion: Equatable {
     }
 }
 
+/// The destructive choice is scoped to the object presented in the conflict
+/// dialog, not just its path. A rename changes ctime, so the detached check
+/// still compares identity and content-relevant version fields.
+private struct ReplacementTarget {
+    let identity: FileIdentity
+    let version: FileVersion
+
+    init(_ info: stat) {
+        identity = FileIdentity(info)
+        version = FileVersion(info)
+    }
+
+    func validate(at url: URL) throws {
+        guard let status = try? fileStatus(at: url),
+              FileIdentity(status) == identity, FileVersion(status) == version else {
+            throw Self.changedError(at: url)
+        }
+    }
+
+    func validateDetached(_ status: stat, originalURL: URL) throws {
+        let actual = FileVersion(status)
+        guard FileIdentity(status) == identity,
+              actual.size == version.size,
+              actual.modified.tv_sec == version.modified.tv_sec,
+              actual.modified.tv_nsec == version.modified.tv_nsec else {
+            throw Self.changedError(at: originalURL)
+        }
+    }
+
+    static func changedError(at url: URL) -> CocoaError {
+        CocoaError(.fileWriteUnknown, userInfo: [
+            NSURLErrorKey: url,
+            NSLocalizedDescriptionKey: L("覆盖目标“\(url.lastPathComponent)”已变化，未使用之前的覆盖授权。请重新确认。",
+                                          "The replacement target “\(url.lastPathComponent)” changed. Previous confirmation was not reused. Confirm again.")
+        ])
+    }
+}
+
 private final class CopyProgress {
     let control: FileOperationCancellation
     let report: (String, Int64, Int64?) -> Void
@@ -227,8 +265,11 @@ enum FileTransfer {
 
                 while true {
                     try control.checkCancellation()
-                    var replaceExisting = false
-                    if (try? FileIdentity(destination)) != nil {
+                    var replacement: ReplacementTarget?
+                    if let existing = try? fileStatus(at: destination) {
+                        // Capture before waiting on the user's confirmation.
+                        // A competing writer must not inherit an earlier Replace.
+                        let target = ReplacementTarget(existing)
                         let choice = disposition ?? resolveConflict(FileConflict(source: source, destination: originalDestination))
                         switch choice {
                         case .cancel:
@@ -241,14 +282,15 @@ enum FileTransfer {
                             destination = availableName(for: originalDestination)
                             continue
                         case .replace:
-                            disposition = choice
-                            if (try? FileIdentity(destination)) == identity {
+                            try control.checkCancellation()
+                            try target.validate(at: destination)
+                            if target.identity == identity {
                                 report.skipped.append(source)
                             } else {
-                                replaceExisting = true
+                                replacement = target
                             }
                         }
-                        if !replaceExisting { break }
+                        if replacement == nil { break }
                     }
 
                     do {
@@ -265,8 +307,8 @@ enum FileTransfer {
                                 }
                             }
                             try control.checkCancellation()
-                            if replaceExisting {
-                                try publishReplacing(at: destination, in: directory, warning: { report.cleanupWarnings.append($0) }) {
+                            if let replacement {
+                                try publishReplacing(at: destination, expected: replacement, in: directory, control: control, warning: { report.cleanupWarnings.append($0) }) {
                                     try renameExclusive(output, to: destination)
                                 }
                             } else {
@@ -275,8 +317,8 @@ enum FileTransfer {
                         } else {
                             affectedDirectories.insert(parent.standardizedFileURL)
                             let change: FileChange
-                            if replaceExisting {
-                                change = try publishReplacing(at: destination, in: directory, warning: { report.cleanupWarnings.append($0) }) {
+                            if let replacement {
+                                change = try publishReplacing(at: destination, expected: replacement, in: directory, control: control, warning: { report.cleanupWarnings.append($0) }) {
                                     try move(source, identity: identity, to: destination, control: control,
                                              warning: { report.cleanupWarnings.append($0) }) { name, bytes, total in
                                         progress(FileTransferProgress(processed: index, currentFile: name, bytes: bytes, totalBytes: total))
@@ -369,21 +411,38 @@ enum FileTransfer {
     /// the replacement. If publication fails, the original destination is restored atomically.
     private static func publishReplacing<T>(
         at destination: URL,
+        expected: ReplacementTarget,
         in directory: URL,
+        control: FileOperationCancellation,
         warning: (String) -> Void,
         publish: () throws -> T
     ) throws -> T {
         let holding = try makeFileStagingDirectory(in: directory)
         let backup = holding.appendingPathComponent(destination.lastPathComponent)
         do {
+            try control.checkCancellation()
+            try expected.validate(at: destination)
             try renameExclusive(destination, to: backup)
         } catch {
             try? fm.removeItem(at: holding)
             throw error
         }
         do {
+            // The target may have changed between lstat and rename. Never
+            // trash an unconfirmed entry, even if it occupied the same path.
+            let detached = try fileStatus(at: backup)
+            try expected.validateDetached(detached, originalURL: destination)
+            let detachedVersion = FileVersion(detached)
+            try control.checkCancellation()
             let result = try publish()
             do {
+                let current = try fileStatus(at: backup)
+                // An open writer may still edit the detached inode while a
+                // cross-volume move runs. Preserve it for review if changed.
+                guard FileIdentity(current) == expected.identity,
+                      FileVersion(current) == detachedVersion else {
+                    throw ReplacementTarget.changedError(at: destination)
+                }
                 try fm.removeItem(at: holding)
             } catch {
                 warning(recoveryError(at: holding, cause: error).localizedDescription)

@@ -84,6 +84,11 @@ struct SpatialDockOrdinaryInventory {
     let records: [CGWindowID:SpatialDockWindow]
     let displays: [SpatialDockDisplay]
     var stageManagerEnabled: Bool = false
+    // From the same complete native snapshot as records, including tiny and
+    // malformed-geometry layer-zero surfaces. Preliminary process-move
+    // proof may reuse this set; actual mutation requires an independent
+    // fresh ownership read, not this cached inventory.
+    var ownedLayerZeroIDs: Set<CGWindowID>? = nil
 
     /// Stage Manager preserves a native window ID and its workspace order
     /// but can report the tiny strip thumbnail's Quartz bounds rather than
@@ -430,6 +435,9 @@ enum SpatialDockSpaceScope {
         // For app-only absence proof include all process-owned surfaces,
         // even those too small or too high-layer to be actionable windows.
         var rawOwners:[CGWindowID:pid_t]=[:]
+        // Only explicit-click ordinaryInventory requests this additional
+        // projection; periodic rail snapshots don't construct these sets.
+        var layerZeroOwners:[pid_t:Set<CGWindowID>]? = nil
         var timing: MetadataTiming?
     }
 
@@ -439,7 +447,8 @@ enum SpatialDockSpaceScope {
     /// of thousands of non-regular WindowServer surfaces before PID filtering.
     /// Never substitute an on-screen-only inventory: hidden and parked
     /// windows and unlisted-app absence proof require complete metadata.
-    static func windowMetadata(regularPIDs:Set<pid_t>, measureTiming:Bool=false) -> WindowMetadata? {
+    static func windowMetadata(regularPIDs:Set<pid_t>, measureTiming:Bool=false,
+                               collectLayerZeroOwnership:Bool=false) -> WindowMetadata? {
         let before = measureTiming ? ProcessInfo.processInfo.systemUptime : 0
         let cpuBefore = measureTiming ? clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) : 0
         guard let raw=CGWindowListCopyWindowInfo([.optionAll,.excludeDesktopElements],kCGNullWindowID) else{return nil}
@@ -448,7 +457,8 @@ enum SpatialDockSpaceScope {
         let fetchCPU = cpuAfter>=cpuBefore ? Double(cpuAfter-cpuBefore)/1e9 : 0
         let rows = raw as NSArray
         let bridged = measureTiming ? ProcessInfo.processInfo.systemUptime : 0
-        guard var result = projectQuartzMetadata(rows:rows, regularPIDs:regularPIDs) else{return nil}
+        guard var result = projectQuartzMetadata(rows:rows, regularPIDs:regularPIDs,
+                                                  collectLayerZeroOwnership:collectLayerZeroOwnership) else{return nil}
         if measureTiming {
             result.timing = MetadataTiming(fetch:fetched-before,bridge:bridged-fetched,
                 projection:ProcessInfo.processInfo.systemUptime-bridged,rows:rows.count,
@@ -461,18 +471,21 @@ enum SpatialDockSpaceScope {
     /// unexpected non-dictionary array element invalidates the inventory
     /// just as the former whole-array cast did. Offscreen records never
     /// become actionable visible windows.
-    static func projectQuartzMetadata(rows:NSArray,regularPIDs:Set<pid_t>) -> WindowMetadata? {
+    static func projectQuartzMetadata(rows:NSArray,regularPIDs:Set<pid_t>,
+                                      collectLayerZeroOwnership:Bool=false) -> WindowMetadata? {
         let ownerKey=kCGWindowOwnerPID as String,numberKey=kCGWindowNumber as String,
             layerKey=kCGWindowLayer as String,boundsKey=kCGWindowBounds as String,
             onscreenKey=kCGWindowIsOnscreen as String,alphaKey=kCGWindowAlpha as String
         var result=WindowMetadata()
+        if collectLayerZeroOwnership { result.layerZeroOwners=[:] }
         for index in 0..<rows.count {
             guard let row=rows.object(at:index) as? NSDictionary else{return nil}
             guard let pid=row[ownerKey] as? pid_t,regularPIDs.contains(pid),
                   let id=row[numberKey] as? CGWindowID, id != 0 else{continue}
             result.rawOwners[id] = pid
-            guard row[layerKey] as? Int==0,
-                  let dict=row[boundsKey] as? NSDictionary,
+            guard row[layerKey] as? Int==0 else{continue}
+            if collectLayerZeroOwnership { result.layerZeroOwners?[pid,default:[]].insert(id) }
+            guard let dict=row[boundsKey] as? NSDictionary,
                   let bounds=CGRect(dictionaryRepresentation:dict as CFDictionary),
                   bounds.width>=64,bounds.height>=48 else{continue}
             guard result.records[id]==nil else{continue}
@@ -1027,13 +1040,15 @@ enum SpatialDockSpaceScope {
             guard let order = workspaceWindowOrder(spaceID:id) else { return nil }
             orders[id] = order
         }
-        guard let metadata = windowMetadata(regularPIDs:[pid]), topology(displays:displays) == desktops else { return nil }
+        guard let metadata = windowMetadata(regularPIDs:[pid],collectLayerZeroOwnership:true),
+              topology(displays:displays) == desktops else { return nil }
         // Read the system preference only for this explicit-click inventory;
         // no preference writes, polling or Stage Manager toggling.
         let stageManagerEnabled = (CFPreferencesCopyAppValue("GloballyEnabled" as CFString,
                                      "com.apple.WindowManager" as CFString) as? NSNumber)?.boolValue == true
         return SpatialDockOrdinaryInventory(desktops:desktops,orders:orders,records:metadata.records,displays:displays,
-                                            stageManagerEnabled:stageManagerEnabled)
+                                            stageManagerEnabled:stageManagerEnabled,
+                                            ownedLayerZeroIDs:metadata.layerZeroOwners.map{$0[pid] ?? []})
     }
 
     /// An explicit dynamic app icon may reopen only if all real workspace

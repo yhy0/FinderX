@@ -122,7 +122,7 @@ final class SpatialDockWorkAreaTests:XCTestCase {
             }
             return SpatialDockSnapshot(windows:values,blockedDisplays:[],activeSpaceIDs:[id:scope.currentID],authoritativeSpace:true)
         }
-        work.update(snapshot:snapshot(),screens:[screen],nativeSuppressed:true,dockFrames:[id:resting],foregroundPID:getpid())
+        work.update(snapshot:snapshot(),screenFrames:[(screen,base)],displays:displays,nativeSuppressed:true,dockFrames:[id:resting],foregroundPID:getpid())
         XCTAssertTrue(work.shouldRetreat(displayID:id))
         let deadline=Date().addingTimeInterval(1.0)
         while !changed && Date()<deadline {RunLoop.main.run(until:Date().addingTimeInterval(0.01))}
@@ -139,7 +139,7 @@ final class SpatialDockWorkAreaTests:XCTestCase {
             XCTAssertTrue(window.makeFirstResponder(field))
         }
         XCTAssertEqual(windows[0].frame.maxX,windows[1].frame.minX,accuracy:2)
-        work.update(snapshot:snapshot(),screens:[screen],nativeSuppressed:true,dockFrames:[id:resting],foregroundPID:getpid())
+        work.update(snapshot:snapshot(),screenFrames:[(screen,base)],displays:displays,nativeSuppressed:true,dockFrames:[id:resting],foregroundPID:getpid())
         XCTAssertFalse(work.shouldRetreat(displayID:id))
         print("SPATIAL_WORKAREA_FIXTURE finalFrames=\(windows.map(\.frame)) usable=\(geo.usableFrame) retreat=\(work.shouldRetreat(displayID:id))")
     }

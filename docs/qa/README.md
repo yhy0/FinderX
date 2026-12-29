@@ -35,7 +35,7 @@ swift test --enable-code-coverage
 - 原生交互窗口与实机系统集成：按屏幕、权限、指定应用、设备及隔离 fixture 条件执行。
 - 美术设计导出：设计迭代产出，不计作功能验收。
 
-CI 与 Release 都保留标准日志和跳过分类报告；14 个安全用例在第二阶段通过精确测试过滤器开启，任何 skip 或没执行均失败，并归档截图/日志。可在本地完成标准 test build 后执行：
+CI 与 Release 都保留标准日志和跳过分类报告；14 个安全用例在第二阶段通过精确测试过滤器开启，任何 skip 或没执行均失败，并归档截图/日志。 此外，原生 helper 授权 gate 使用无特权临时签名进程验证实际父进程、UID、签名及授权文件权限，不链接或调用 SMC，不能等同真实设备授权/恢复验收。可在本地完成标准 test build 后执行：
 
 ```sh
 bash docs/qa/run_required_fixtures.sh "$(mktemp -d)" --enable-code-coverage

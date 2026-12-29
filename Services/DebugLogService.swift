@@ -75,8 +75,29 @@ enum DebugLog {
         DebugSelfTelemetry.shared.recordPetWorldFrame(ms: ms, actors: actors)
     }
 
+    /// Optional fixed-schema marker at a synchronous worker's entry point.
+    /// It records the caller's actual queue/thread and category, never its
+    /// arguments, filenames, contents or other user data. No stack sampling.
+    static func recordWorkBreadcrumb(_ category: String) {
+        guard AppSettings.shared.debugLoggingEnabled else { return }
+        DebugRuntimeBreadcrumbs.shared.recordCurrent(category: category)
+    }
+
+    /// Trace only synchronous work, so a token never claims a different
+    /// worker after an async suspension. The caller's operation is unchanged
+    /// when debug logging is off; no timers or profiling subprocesses.
+    static func withWorkScope<T>(_ category: String, _ work: () throws -> T) rethrows -> T {
+        guard AppSettings.shared.debugLoggingEnabled,
+              let token = DebugRuntimeBreadcrumbs.shared.beginCurrent(category: category) else {
+            return try work()
+        }
+        defer { DebugRuntimeBreadcrumbs.shared.end(token) }
+        return try work()
+    }
+
     private static func write(level: String, category: String, message: String) {
         guard AppSettings.shared.debugLoggingEnabled else { return }
+        DebugRuntimeBreadcrumbs.shared.recordCurrent(category: category)
 
         switch level {
         case "ERROR":
@@ -184,6 +205,222 @@ struct MainThreadWatchdogSuppressionState {
     }
 }
 
+/// Only known source-level labels can reach diagnostic context output. Do
+/// not log arbitrary dispatch queue labels or categories (they can contain
+/// document names, paths, or request identifiers). Read the current queue
+/// from the public Dispatch API on the actual caller, not someone else's
+/// Mach thread or private dispatch_qaddr.
+enum DebugRuntimeBreadcrumbPolicy {
+    private static let categories: Set<String> = [
+        "AgentHub", "AppUninstaller", "AudioBeat", "BatteryGuard", "Clipboard",
+        "DiskHealth", "FanControl", "FileDialog", "FileTransfer", "FinderRightClick",
+        "HUD", "HeavyScan", "HotKey", "InputSource", "InputStats", "JunkClean",
+        "JunkHistory", "JunkScan", "Lifecycle", "Memory", "PetAvoid", "PetWorld",
+        "Presence", "Process", "Quota", "Render", "RevealRouting", "SMC", "Settings",
+        "SpaceScan", "SpatialDock", "FolderSize", "ShelfThumbnail", "FileThumbnail"
+    ]
+    private static let queueLabels: Set<String> = [
+        "com.apple.main-thread",
+        "FinderX.cached-space-report", "FinderX.sidebar.snapshot",
+        "com.FinderX.app-uninstaller", "com.FinderX.directory-name-search",
+        "com.FinderX.directory-space", "com.FinderX.file-transfer",
+        "com.FinderX.junk-cleanup", "com.FinderX.rename-preview",
+        "com.FinderX.system-maintenance", "com.finderx.filedialog.axprobe",
+        "com.local.FinderX.GlobalInputStats.persistence", "com.local.FinderX.GlobalInputStats.secureInput",
+        "com.local.FinderX.PetCanvasRender", "com.local.FinderX.StorybookPetThumbnail",
+        "com.local.FinderX.audioBeatTap", "com.local.FinderX.clipboard.db",
+        "com.local.FinderX.clipboard.ocr", "com.local.FinderX.clipboard.read",
+        "com.local.FinderX.code-highlighter", "com.local.FinderX.dock.trash",
+        "com.local.FinderX.dock.workArea", "com.local.FinderX.dockClick.ax",
+        "com.local.FinderX.dockHover.ax", "com.local.FinderX.linkedResize.ax",
+        "com.local.FinderX.mediaAudioWake", "com.local.FinderX.mediaRemoteAdapter",
+        "com.local.FinderX.pasteboard.payload", "com.local.FinderX.presence.ble",
+        "com.local.FinderX.shelfScreenshotWatcher", "com.local.FinderX.spatialDock.attention",
+        "com.local.FinderX.spatialDock.calendar", "com.local.FinderX.spatialDock.contextMenu",
+        "com.local.FinderX.spatialDock.identity", "com.local.FinderX.spatialDock.media",
+        "com.local.FinderX.spatialDock.nativeTileReader", "com.local.FinderX.spatialDock.preview",
+        "com.local.FinderX.spatialDock.qqMusic", "com.local.FinderX.spatialDock.transition",
+        "com.local.FinderX.spatialDock.unified", "com.local.FinderX.spatialDock.windows",
+        "com.local.FinderX.sysmon.sample", "com.local.FinderX.windowManagement.ax",
+        "com.local.finderx.batteryguard", "com.local.finderx.fancontrol",
+        "com.quadfinder.dirwatcher", "com.quadfinder.foldersize.events",
+        "com.quadfinder.foldersize", "FinderX.ShelfThumbnailDecode",
+        "FinderX.VolumeCapacity", "FinderX.OutlineChildren"
+    ]
+    // Foundation OperationQueue appends a fixed QoS annotation to its GCD
+    // label. Match only the exact known queue name and exact known suffix;
+    // arbitrary user-supplied names still cannot enter the breadcrumb.
+    private static let operationQueueSuffixes = [
+        " (QOS: UNSPECIFIED)", " (QOS: BACKGROUND)", " (QOS: UTILITY)",
+        " (QOS: DEFAULT)", " (QOS: USER_INITIATED)", " (QOS: USER_INTERACTIVE)"
+    ]
+
+    static func label(category: String, queue: String) -> String? {
+        guard categories.contains(category) else { return nil }
+        if queueLabels.contains(queue) { return "\(category)@\(queue)" }
+        for suffix in operationQueueSuffixes where queue.hasSuffix(suffix) {
+            let name = String(queue.dropLast(suffix.count))
+            if queueLabels.contains(name) { return "\(category)@\(name)" }
+        }
+        return category
+    }
+
+    static func currentQueueLabel() -> String {
+        // Dispatch's documented DISPATCH_CURRENT_QUEUE_LABEL is NULL.
+        String(cString: __dispatch_queue_get_label(nil))
+    }
+}
+
+struct DebugRuntimeBreadcrumbHistory {
+    struct Entry {
+        let threadID: UInt64
+        let uptime: TimeInterval
+        let label: String
+        // Point observations have end == uptime; scoped work can overlap a
+        // diagnostic interval even when it began before the first CPU sample.
+        let end: TimeInterval
+    }
+
+    private(set) var entries: [Entry] = []
+    let capacity: Int
+
+    init(capacity: Int = 256) { self.capacity = max(1, min(512, capacity)) }
+
+    mutating func record(threadID: UInt64, uptime: TimeInterval, category: String, queue: String) {
+        guard threadID != 0, uptime.isFinite,
+              let label = DebugRuntimeBreadcrumbPolicy.label(category: category, queue: queue) else { return }
+        append(Entry(threadID: threadID, uptime: uptime, label: label, end: uptime))
+    }
+
+    fileprivate mutating func append(_ entry: Entry) {
+        // Bounded even if a subsystem floods the logger. Insertion order can
+        // differ from time order across concurrently scheduled workers.
+        guard entry.uptime.isFinite, entry.end.isFinite, entry.end >= entry.uptime else { return }
+        if entries.count >= capacity { entries.removeFirst(entries.count - capacity + 1) }
+        entries.append(entry)
+    }
+
+    func labels(threadID: UInt64, from start: TimeInterval, through end: TimeInterval,
+                active: [Entry] = []) -> [String] {
+        guard start.isFinite, end.isFinite, end >= start else { return [] }
+        var seen: Set<String> = []
+        return Array((entries + active).lazy.filter { $0.threadID == threadID && $0.end >= start && $0.uptime <= end }
+            .sorted { a, b in
+                if a.label.hasPrefix("work:") != b.label.hasPrefix("work:") { return a.label.hasPrefix("work:") }
+                return min(a.end, end) > min(b.end, end)
+            }
+            .compactMap { seen.insert($0.label).inserted ? $0.label : nil }
+            .prefix(3))
+    }
+}
+
+final class DebugRuntimeBreadcrumbs: @unchecked Sendable {
+    static let shared = DebugRuntimeBreadcrumbs()
+    private let lock = NSLock()
+    private var history = DebugRuntimeBreadcrumbHistory()
+    private var scopeID: UInt64 = 0
+    private struct OpenScope {
+        let threadID: UInt64
+        let startedAt: TimeInterval
+        let label: String
+    }
+    private var activeScopes: [UInt64: OpenScope] = [:]
+    private static let maxActiveScopes = 128
+
+    func recordCurrent(category: String) {
+        // Runtime diagnostics themselves are deliberately excluded, as are
+        // unknown categories. No stack, user arguments, or arbitrary names.
+        guard DebugRuntimeBreadcrumbPolicy.label(category: category, queue: "") != nil else { return }
+        var id: UInt64 = 0
+        guard pthread_threadid_np(nil, &id) == 0 else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let queue = DebugRuntimeBreadcrumbPolicy.currentQueueLabel()
+        lock.lock()
+        history.record(threadID: id, uptime: now, category: category, queue: queue)
+        lock.unlock()
+    }
+
+    func beginCurrent(category: String) -> UInt64? {
+        guard let label = DebugRuntimeBreadcrumbPolicy.label(category: category,
+                  queue: DebugRuntimeBreadcrumbPolicy.currentQueueLabel()) else { return nil }
+        var id: UInt64 = 0
+        guard pthread_threadid_np(nil, &id) == 0, id != 0 else { return nil }
+        let startedAt = ProcessInfo.processInfo.systemUptime
+        lock.lock()
+        defer { lock.unlock() }
+        guard activeScopes.count < Self.maxActiveScopes else { return nil }
+        scopeID &+= 1
+        activeScopes[scopeID] = OpenScope(threadID: id, startedAt: startedAt, label: "work:" + label)
+        return scopeID
+    }
+
+    func end(_ token: UInt64) {
+        var id: UInt64 = 0
+        let onKnownThread = pthread_threadid_np(nil, &id) == 0
+        let now = ProcessInfo.processInfo.systemUptime
+        lock.lock()
+        defer { lock.unlock() }
+        guard let span = activeScopes.removeValue(forKey: token),
+              onKnownThread, id == span.threadID else { return }
+        history.append(.init(threadID: span.threadID, uptime: span.startedAt, label: span.label, end: now))
+    }
+
+    func labels(threadID: UInt64, from start: TimeInterval, through end: TimeInterval) -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        let now = ProcessInfo.processInfo.systemUptime
+        let active = activeScopes.values.map {
+            DebugRuntimeBreadcrumbHistory.Entry(threadID: $0.threadID, uptime: $0.startedAt, label: $0.label, end: now)
+        }
+        return history.labels(threadID: threadID, from: start, through: end, active: active)
+    }
+
+    func reset() {
+        lock.lock()
+        history = DebugRuntimeBreadcrumbHistory()
+        activeScopes.removeAll()
+        // Keep the monotonically increasing token seed so an old in-flight
+        // completion cannot terminate a new post-reset scope.
+        lock.unlock()
+    }
+}
+
+/// Capture the actual main-queue delivery timestamp, not just the time the
+/// watchdog wakes again after its semaphore is signalled. A delayed watchdog
+/// worker must never impersonate a longer main-thread stall.
+final class DebugMainThreadProbeStamp: @unchecked Sendable {
+    private let lock = NSLock()
+    private var deliveredAt: TimeInterval?
+
+    func deliver(at uptime: TimeInterval) {
+        lock.lock()
+        if deliveredAt == nil, uptime.isFinite { deliveredAt = uptime }
+        lock.unlock()
+    }
+
+    var deliveryUptime: TimeInterval? {
+        lock.lock()
+        defer { lock.unlock() }
+        return deliveredAt
+    }
+
+    func timing(enqueuedAt: TimeInterval, observerAt: TimeInterval) -> (stallMs: Int, observerDelayMs: Int, recovered: Bool)? {
+        lock.lock()
+        let delivered = deliveredAt
+        lock.unlock()
+        guard enqueuedAt.isFinite, observerAt.isFinite, observerAt >= enqueuedAt else { return nil }
+        // A delivery racing just after observerAt was still blocked at that
+        // observation; do not discard an otherwise valid timeout report.
+        let observedDelivery = delivered.flatMap { $0 <= observerAt ? $0 : nil }
+        let end = observedDelivery ?? observerAt
+        let elapsed = (end - enqueuedAt) * 1000
+        let observerDelay = observedDelivery == nil ? 0 : (observerAt - end) * 1000
+        guard elapsed.isFinite, observerDelay.isFinite, elapsed >= 0,
+              elapsed < Double(Int.max), observerDelay >= 0, observerDelay < Double(Int.max) else { return nil }
+        return (Int(elapsed), Int(observerDelay), observedDelivery != nil)
+    }
+}
+
 /// Capture thread CPU deltas only when the existing process CPU accounting
 /// shows a hot interval. At most one two-sample episode per minute; unlike
 /// wall-clock render spans, per-thread CPU counters represent execution.
@@ -235,6 +472,42 @@ struct DebugHotThreadCounter: Equatable {
         }.prefix(limit))
     }
 
+    static func readOwnThread(id: UInt64) -> Self? {
+        guard id != 0 else { return nil }
+        var thread = proc_threadinfo()
+        let stride = Int32(MemoryLayout<proc_threadinfo>.stride)
+        // PIDTHREADID64INFO explicitly accepts the system-wide thread ID.
+        guard proc_pidinfo(getpid(), PROC_PIDTHREADID64INFO, id, &thread, stride) == stride else { return nil }
+        let name = withUnsafeBytes(of: &thread.pth_name) { bytes in
+            String(decoding: bytes.prefix(while: { $0 != 0 }).prefix(48), as: UTF8.self)
+                .map { $0.isNewline || $0.isWhitespace ? "_" : $0 }
+        }
+        return Self(id: id, name: String(name), cpuNanoseconds: thread.pth_user_time &+ thread.pth_system_time)
+    }
+
+    struct TimedSample {
+        let uptime: TimeInterval
+        let counter: DebugHotThreadCounter
+    }
+
+    /// Main CPU observation covers only the sampled part of the stall after
+    /// its 100ms threshold. Reject sampling gaps or post-delivery work.
+    static func stallCPU(before: TimedSample?, after: TimedSample?,
+                         actualDeliveryAt: TimeInterval?) -> (percent: Double, observedMs: Int)? {
+        guard let before, let after, before.uptime.isFinite, after.uptime.isFinite,
+              before.counter.id == after.counter.id,
+              after.counter.cpuNanoseconds >= before.counter.cpuNanoseconds else { return nil }
+        let seconds = after.uptime - before.uptime
+        guard seconds >= 0.05, seconds <= 11 else { return nil }
+        if let delivered = actualDeliveryAt {
+            guard delivered.isFinite, delivered > before.uptime,
+                  max(0, after.uptime - delivered) <= min(0.05, seconds * 0.1) else { return nil }
+        }
+        let percent = Double(after.counter.cpuNanoseconds - before.counter.cpuNanoseconds) / (seconds * 1_000_000_000) * 100
+        guard percent.isFinite else { return nil }
+        return (percent, Int(seconds * 1000))
+    }
+
     /// No stack unwinding, thread suspension, external profiling subprocess,
     /// or dereference of private dispatch-queue state. Each port and the
     /// returned Mach array are released, including threads outside the cap.
@@ -258,17 +531,7 @@ struct DebugHotThreadCounter: Equatable {
                 }
             }
             guard result == KERN_SUCCESS, identity.thread_id != 0 else { continue }
-            var thread = proc_threadinfo()
-            let stride = Int32(MemoryLayout<proc_threadinfo>.stride)
-            // PROC_PIDLISTTHREADS returns kernel handle addresses, not this
-            // thread identifier. PIDTHREADID64INFO explicitly accepts the ID.
-            guard proc_pidinfo(getpid(), PROC_PIDTHREADID64INFO, identity.thread_id, &thread, stride) == stride else { continue }
-            let name = withUnsafeBytes(of: &thread.pth_name) { bytes in
-                String(decoding: bytes.prefix(while: { $0 != 0 }).prefix(48), as: UTF8.self)
-                    .map { $0.isNewline || $0.isWhitespace ? "_" : $0 }
-            }
-            values.append(Self(id: identity.thread_id, name: String(name),
-                               cpuNanoseconds: thread.pth_user_time &+ thread.pth_system_time))
+            if let thread = readOwnThread(id: identity.thread_id) { values.append(thread) }
         }
         return values
     }
@@ -419,6 +682,7 @@ private final class DebugSelfTelemetry: @unchecked Sendable {
         hb?.cancel()
         wd?.cancel()
         hot?.cancel()
+        DebugRuntimeBreadcrumbs.shared.reset()
         removeWatchdogEnvironmentObservers()
     }
 
@@ -638,8 +902,15 @@ private final class DebugSelfTelemetry: @unchecked Sendable {
             let name = value.id == mainID ? "main" : (value.name.isEmpty ? "unnamed" : value.name)
             return String(format: "%llu:%@=%.1f%%", value.id, name, value.oneCorePercent)
         }.joined(separator: ",")
-        DebugLog.info("SelfPerf", String(format: "hotCPUTrace interval=%.2fs process=%.1f%% observedThreads=%d->%d top=[%@] (CPU deltas, not stack attribution)",
-                                       seconds, cpuPercent ?? 0, baseline.threads.count, threads.count, top))
+        // Breadcrumbs are real caller-local labels in the measured window.
+        // They are not proof that all CPU cycles were spent in that task; a
+        // shared GCD worker can run multiple queues between the samples.
+        let contexts = hottest.compactMap { value -> String? in
+            let labels = DebugRuntimeBreadcrumbs.shared.labels(threadID: value.id, from: baseline.time, through: collectedAt)
+            return labels.isEmpty ? nil : "\(value.id):\(labels.joined(separator: "|"))"
+        }.joined(separator: ",")
+        DebugLog.info("SelfPerf", String(format: "hotCPUTrace interval=%.2fs process=%.1f%% observedThreads=%d->%d top=[%@] activityHints=[%@] (CPU deltas, not stack attribution)",
+                                       seconds, cpuPercent ?? 0, baseline.threads.count, threads.count, top, contexts))
     }
 
     private func emitSelfPerfHeartbeat() {
@@ -732,25 +1003,44 @@ private final class DebugSelfTelemetry: @unchecked Sendable {
         lock.lock()
         let suppressedBefore = suppression.shouldSuppress(at: probeStartUptime)
         let probeRevision = suppression.intervalRevision
+        let mainID = mainThreadID
         lock.unlock()
         if suppressedBefore { return }
 
         let sem = DispatchSemaphore(value: 0)
-        let start = CFAbsoluteTimeGetCurrent()
+        let stamp = DebugMainThreadProbeStamp()
+        let start = ProcessInfo.processInfo.systemUptime
         DispatchQueue.main.async {
+            stamp.deliver(at: ProcessInfo.processInfo.systemUptime)
             sem.signal()
         }
 
         if sem.wait(timeout: .now() + .milliseconds(100)) == .timedOut {
             // Snapshot the active Dock call while the main actor is still
             // delayed, not just after it resumes. Never suspend a thread.
-            let dockAtTimeout = SpatialDockMainStageTracker.shared.activeStage(at: ProcessInfo.processInfo.systemUptime)
-            // Wait up to 10s for main thread to recover so we capture actual stall duration without hanging on exit.
-            let recovered = sem.wait(timeout: .now() + .seconds(10)) == .success
-            let stallMs = Int((CFAbsoluteTimeGetCurrent() - start) * 1000.0)
-            guard AppSettings.shared.debugLoggingEnabled else { return }
-
+            let timedOutAt = ProcessInfo.processInfo.systemUptime
+            let dockAtTimeout = SpatialDockMainStageTracker.shared.activeStage(at: timedOutAt)
+            // Two cheap targeted counter reads only after the existing
+            // watchdog timeout; no new timer, all-thread profiling or stacks.
+            let cpuBefore = DebugHotThreadCounter.readOwnThread(id: mainID).map {
+                DebugHotThreadCounter.TimedSample(uptime: ProcessInfo.processInfo.systemUptime, counter: $0)
+            }
+            _ = sem.wait(timeout: .now() + .seconds(10))
             let now = ProcessInfo.processInfo.systemUptime
+            guard AppSettings.shared.debugLoggingEnabled,
+                  let timing = stamp.timing(enqueuedAt: start, observerAt: now),
+                  timing.stallMs >= 100 else { return }
+            let recovered = timing.recovered
+            let stallMs = timing.stallMs
+            // Use the true delivery timestamp (rounded only for log output).
+            let deliveredAt = recovered ? stamp.deliveryUptime : nil
+            let cpuAfter = DebugHotThreadCounter.readOwnThread(id: mainID).map {
+                DebugHotThreadCounter.TimedSample(uptime: ProcessInfo.processInfo.systemUptime, counter: $0)
+            }
+            // The ping may have been delivered just after a reported
+            // deadline but before the second CPU sample. Exclude substantial
+            // post-delivery execution in that race as well.
+            let mainCPU = DebugHotThreadCounter.stallCPU(before: cpuBefore, after: cpuAfter, actualDeliveryAt: stamp.deliveryUptime)
             var shouldLog = false
             lock.lock()
             if suppression.shouldReportProbe(startRevision:probeRevision,at:now), now - lastStallLogUptime >= 5.0 {
@@ -765,11 +1055,21 @@ private final class DebugSelfTelemetry: @unchecked Sendable {
                 if !recovered {
                     details.append("still blocked >10s")
                 }
+                if timing.observerDelayMs >= 10 {
+                    details.append("observerDelayMs=\(timing.observerDelayMs)")
+                }
+                if let mainCPU {
+                    details.append(String(format: "mainCPUObserved=%.1f%%/%dms", mainCPU.percent, mainCPU.observedMs))
+                }
+                let mainHints = DebugRuntimeBreadcrumbs.shared.labels(threadID: mainID, from: start, through: deliveredAt ?? now)
+                if !mainHints.isEmpty { details.append("mainActivityHints=\(mainHints.joined(separator: "|"))") }
                 if !activeScans.isEmpty {
                     details.append("scans=\(activeScans.joined(separator: ","))")
                 }
-                if let dockAtTimeout { details.append("dockAtTimeout=\(dockAtTimeout.descriptor)") }
-                let overlaps = SpatialDockMainStageTracker.shared.overlapping(since: probeStartUptime, until: now)
+                if let dockAtTimeout, deliveredAt.map({ timedOutAt < $0 }) ?? true {
+                    details.append("dockAtTimeout=\(dockAtTimeout.descriptor)")
+                }
+                let overlaps = SpatialDockMainStageTracker.shared.overlapping(since: start, until: deliveredAt ?? now)
                 if !overlaps.isEmpty {
                     details.append("dockOverlaps=\(overlaps.map(\.descriptor).joined(separator: ","))")
                 }

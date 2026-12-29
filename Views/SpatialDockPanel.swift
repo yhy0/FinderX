@@ -476,6 +476,7 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
     private var hoverNameWork:DispatchWorkItem?
     private var hoveredNameID:SpatialDockRailID?
     var hoverStatusResolver:((SpatialDockRailItem)->SpatialDockHoverStatus?)?
+    var hoverPIDResolver:((SpatialDockRailItem)->pid_t?)?
     var magnificationChanged: (() -> Void)?
     var selectItem: ((SpatialDockRailItem, NSPoint, Bool) -> Void)?
     var pinDrop: ((SpatialDockPin, SpatialDockRailID?) -> Void)?
@@ -549,7 +550,11 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
     }
     private func updateActivityViews() {
         let requested=Set(activities.map(\.kind))
-        if !requested.contains(.music) {mediaPill?.releaseResources();mediaPill=nil}
+        if !requested.contains(.music) {
+            if down?.0 == .music { down = nil }
+            mediaPill?.releaseResources()
+            mediaPill = nil
+        }
         for kind in Array(activityPills.keys) where !requested.contains(kind) {
             activityPills.removeValue(forKey:kind)?.releaseResources()
         }
@@ -561,11 +566,7 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
                     view.onOpen={[weak self] in self?.performActivityOpen(.music) ?? false}
                     iconHost.addSubview(view);mediaPill=view
                 }
-                // Inactive music snapshots can describe a detected running
-                // source, not a known song. Keep controls disabled and open
-                // the detected source on click instead of inventing playback.
-                let idleSource = !state.active ? SpatialMediaSource.allCases.first { $0.title == state.title } : nil
-                mediaPill?.apply(media, expanded: expandedActivity == .music, pinned: showsPinnedTrack, idleSource: idleSource)
+                mediaPill?.apply(media, expanded: expandedActivity == .music, pinned: showsPinnedTrack)
             } else {
                 let view:SpatialDockActivityPill
                 if let existing=activityPills[state.kind]{view=existing}
@@ -657,9 +658,7 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
         guard lastRailAvailableWidth == availableWidth else { return false }
         let limit = SpatialDockActivityPolicy.capacity(width: availableWidth)
         guard showsPinnedTrack == (musicPinned && limit > 1) else { return false }
-        let source = requestedActivities ?? media.map { [.playing($0)] } ?? []
-        var seen = Set<SpatialDockActivityKind>()
-        let next = Array(source.filter { seen.insert($0.kind).inserted }.prefix(limit))
+        let next = SpatialDockActivityPolicy.railSnapshots(requestedActivities, media: media, limit: limit)
         guard next.map(\.kind) == activities.map(\.kind) else { return false }
         let nextMedia = next.contains(where: { $0.kind == .music }) ? media : nil
         guard compactPlayerOffset == nil || nextMedia != nil else { return false }
@@ -690,9 +689,7 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
         // panels retain app hit areas instead of clipping controls.
         let widthLimit = SpatialDockActivityPolicy.capacity(width: availableWidth)
         showsPinnedTrack = musicPinned && widthLimit > 1
-        let source=requestedActivities ?? media.map{[SpatialDockActivitySnapshot.playing($0)]} ?? []
-        var seen=Set<SpatialDockActivityKind>()
-        activities=Array(source.filter{seen.insert($0.kind).inserted}.prefix(widthLimit))
+        activities=SpatialDockActivityPolicy.railSnapshots(requestedActivities, media: media, limit: widthLimit)
         self.media=activities.contains(where:{$0.kind == .music}) ? media:nil
         if compactPlayerOffset != nil, self.media == nil {
             compactPlayerOffset = nil
@@ -1170,11 +1167,12 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
             DockHoverWindowListService.shared.endSpatialHover(owner:self)
             hideHoverName();return
         }
-        if entry.group == nil || entry.isFullscreen {DockHoverWindowListService.shared.endSpatialHover(owner:self)}
-        // The ordinary hover chooser intentionally cannot see off-Space
-        // windows. Fullscreen targets and global launchers get name bubbles.
-        if !entry.isFullscreen, !entry.isUnifiedApplication, let screen=window.screen,let displayID=SpatialDockController.displayID(screen),
-           DockHoverWindowListService.shared.offerSpatialHover(owner:self,entry:entry,displayID:displayID,anchor:{[weak self] in
+        // The hover chooser is app-wide. A click chooses the exact window;
+        // dragging remains limited to a positively scoped local window.
+        if let screen=window.screen,let displayID=SpatialDockController.displayID(screen),
+           DockHoverWindowListService.shared.offerSpatialHover(owner:self,entry:entry,displayID:displayID,
+               runningPID:{[weak self] in entry.runningElsewhere ? self?.hoverPIDResolver?(entry) : nil},
+               fullscreenReveal:fullscreenLayout,anchor:{[weak self] in
                guard let self,let tile=self.tiles[id],let window=self.window,window.isVisible,!window.ignoresMouseEvents else{return nil}
                return window.convertToScreen(self.convert(self.viewportRect(tile.visibleFrame),to:nil))
            },fallbackName:{[weak self] in self?.updateHoverName(for:id)}) {
@@ -1916,9 +1914,19 @@ final class SpatialDockPanel {
         // visibleFrame synchronously consults WindowServer. Take one measurement
         // for this render, so activity selection and placement see the same Space.
         let visible = availableFrame ?? ((nativeDockSuppressed || isFullscreenReveal) ? screen.frame : screen.visibleFrame)
-        guard (!items.isEmpty || media != nil || activities?.isEmpty==false), visible.width > 160 else {
+        let railWidth = visible.width - Self.shadowPadding * 2
+        let hasRenderableActivities = !SpatialDockActivityPolicy.railSnapshots(activities, media: media,
+            limit: SpatialDockActivityPolicy.capacity(width: railWidth)).isEmpty
+        guard (!items.isEmpty || hasRenderableActivities), visible.width > 160 else {
             trace?.advance("railVisibility")
-            bar.stopEdgeScroll();bar.hideHoverName();panel.orderOut(nil);return
+            bar.stopEdgeScroll();bar.hideHoverName()
+            // Clear stale controls even when the last activity was the only
+            // content in this panel. It may later be shown again.
+            if items.isEmpty {
+                _ = bar.renderRail([], media: nil, availableWidth: max(0, railWidth), activities: [],
+                                   musicPinned: musicPinned, icon: icon)
+            }
+            panel.orderOut(nil);return
         }
         let sameAvailableFrame = lastRenderAvailableFrame == visible
         lastRenderAvailableFrame = visible
@@ -2030,6 +2038,16 @@ final class SpatialDockPanel {
                 self.syncInputPolicy()
             }
         })
+    }
+
+    // Parked panels are never eligible for input, even if their exit
+    // animation is still visible. Reuse clears old transition work before
+    // the new destination's rail is presented.
+    func parkForReuse(animated: Bool) {
+        membershipMotionWork?.cancel(); membershipMotionWork = nil; membershipMotionActive = false
+        nativeDockMotionGeneration &+= 1; nativeDockMotionActive = false
+        scopeInteractionRequested = false
+        hideForEdgeRetreat(animated: animated)
     }
 
     func hideForEdgeRetreat(animated: Bool, completion: (() -> Void)? = nil) {

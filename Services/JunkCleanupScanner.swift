@@ -144,7 +144,7 @@ enum JunkCleanupStrategy: Equatable, Hashable, Sendable {
     case trashURL
     case emptyDirectoryContents
     case trashOldFiles(olderThanDays: Int)
-    case trashFileList(urls: [URL])
+    case trashFileList(members: [JunkFileListMember])
     case runCLICleanup(tool: JunkCLICleanupTool)
     case ollamaManifest(manifestURL: URL, modelsRootURL: URL)
     case huggingFaceRepo(repoURL: URL, hubRootURL: URL)
@@ -163,6 +163,75 @@ struct JunkFileIdentity: Hashable, Sendable {
         self.ino = ino
         self.isDirectory = isDirectory
         self.isSymlink = isSymlink
+    }
+}
+
+/// A path alone is not a deletion authorization. Preserve the observed file
+/// version (including birth time to disambiguate reused inode numbers) and
+/// the selection-time eligibility policy. No user data is read.
+struct JunkFileListMember: Hashable, Sendable {
+    enum Rule: Hashable, Sendable {
+        case mailUntouched(cutoff: Int, root: String)
+        case wallpaperStale(cutoff: Int, root: String)
+    }
+
+    let url: URL
+    let rule: Rule
+    let resolvedRoot: String
+    let parentIdentity: JunkFileIdentity
+    let device: Int64
+    let inode: UInt64
+    let birthSeconds: Int
+    let birthNanoseconds: Int
+    let modifiedSeconds: Int
+    let modifiedNanoseconds: Int
+    let changedSeconds: Int
+    let changedNanoseconds: Int
+    let size: Int64
+    let allocatedBytes: Int64
+
+    init?(url: URL, stat st: stat, rule: Rule) {
+        guard st.st_mode & S_IFMT == S_IFREG else { return nil }
+        var parent = stat()
+        guard lstat(url.deletingLastPathComponent().path, &parent) == 0, parent.st_mode & S_IFMT == S_IFDIR else { return nil }
+        self.url = url.standardizedFileURL
+        self.rule = rule
+        parentIdentity = .init(dev: Int64(parent.st_dev), ino: UInt64(parent.st_ino), isDirectory: true)
+        switch rule {
+        case .mailUntouched(_, let root), .wallpaperStale(_, let root):
+            resolvedRoot = URL(fileURLWithPath: root).resolvingSymlinksInPath().path
+        }
+        device = Int64(st.st_dev)
+        inode = UInt64(st.st_ino)
+        birthSeconds = st.st_birthtimespec.tv_sec
+        birthNanoseconds = st.st_birthtimespec.tv_nsec
+        modifiedSeconds = st.st_mtimespec.tv_sec
+        modifiedNanoseconds = st.st_mtimespec.tv_nsec
+        changedSeconds = st.st_ctimespec.tv_sec
+        changedNanoseconds = st.st_ctimespec.tv_nsec
+        size = st.st_size
+        allocatedBytes = Int64(st.st_blocks) * 512
+    }
+
+    var root: String {
+        switch rule {
+        case .mailUntouched(_, let root), .wallpaperStale(_, let root): return root
+        }
+    }
+
+    /// Verify the explicit member, not only the containing directory.
+    func matchesCurrentVersion() -> Bool {
+        var st = stat()
+        guard JunkScopedCleanupRules.physical(url.path, inside: root, directory: false),
+              lstat(url.path, &st) == 0,
+              let current = Self(url: url, stat: st, rule: rule),
+              current == self else { return false }
+        switch rule {
+        case .mailUntouched(let cutoff, _):
+            return modifiedSeconds < cutoff && birthSeconds > 0 && abs(modifiedSeconds - birthSeconds) <= 2
+        case .wallpaperStale(let cutoff, _):
+            return modifiedSeconds < cutoff
+        }
     }
 }
 
@@ -1103,8 +1172,8 @@ enum JunkCleanupScanner {
                                 url: URL(fileURLWithPath: stdPath), bytes: 0, fileCount: 0, safety: .review,
                                 defaultSelected: false, emptiesContentsDirectly: false, modified: nil, isPreviewOnly: true))
                         }
-                    } else if case .trashFileList(let urls) = spec.cleanupStrategyOverride {
-                        let measured = measureFileList(urls: urls, control: control)
+                    } else if case .trashFileList(let members) = spec.cleanupStrategyOverride {
+                        let measured = measureFileList(members: members, control: control)
                         bytes = measured.bytes
                         files = measured.files
                     } else if isDir {
@@ -1198,6 +1267,42 @@ enum JunkCleanupScanner {
             isDirectory: modeType == S_IFDIR,
             isSymlink: modeType == S_IFLNK
         )
+    }
+
+    /// Batch execution must not reuse the owners captured at scan or at the
+    /// beginning of a long cleanup. Each guarded item obtains fresh bounded
+    /// process evidence immediately before its own validation.
+    nonisolated static func validateWithCurrentOwners(
+        item: JunkItem,
+        control: FileOperationCancellation,
+        home: String = FileManager.default.homeDirectoryForCurrentUser.path,
+        owners: () -> (RunningAppSnapshot, [String])?
+    ) -> JunkPreCleanValidationResult {
+        guard !control.isCancelled else { return .skipped(reason: L("已取消", "Cancelled")) }
+        let empty = RunningAppSnapshot(bundleIDs: [], lowerNames: [], displayNameByToken: [:])
+        guard !item.runningGuardTokens.isEmpty || item.isScopedCacheLeaf else {
+            return validateBeforeCleanup(item: item, runningApps: empty, activeProcessCommands: [], control: control, home: home)
+        }
+        guard let (running, commands) = owners(), !commands.isEmpty, !control.isCancelled else {
+            return .skipped(reason: L("无法确认应用或进程是否空闲，已跳过", "Could not verify idle application/process state; skipped"))
+        }
+        return validateBeforeCleanup(item: item, runningApps: running, activeProcessCommands: commands,
+            control: control, home: home, freshOwners: { owners() ?? (empty, []) })
+    }
+
+    nonisolated static func captureCurrentOwners(control: FileOperationCancellation) -> (RunningAppSnapshot, [String])? {
+        guard !control.isCancelled else { return nil }
+        // Bounded by the established process runner; an error, truncated
+        // output, timeout or cancellation is unknown, never proof of idle.
+        let result = JunkCLICommandRunner.run("/bin/ps", ["-ww", "-axo", "command="], [:], 3, control)
+        guard result.succeeded, !control.isCancelled else { return nil }
+        let commands = result.output.components(separatedBy: .newlines).compactMap { line -> String? in
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed.lowercased()
+        }
+        let running = RunningAppSnapshot.capture()
+        guard !commands.isEmpty, !running.bundleIDs.isEmpty || !running.lowerNames.isEmpty else { return nil }
+        return (running, commands)
     }
 
     nonisolated static func validateBeforeCleanup(
@@ -1372,31 +1477,74 @@ enum JunkCleanupScanner {
         return PartialTrashResult(deletedCount: deletedCount, failedCount: failedCount, freedBytes: freedBytes)
     }
 
-    /// Moves an explicit list of verified regular files to Trash (used for stale wallpaper render BMPs).
+    struct FileListTrashResult {
+        let deletedCount: Int
+        let failedCount: Int
+        let skipped: [URL]
+        let remaining: [JunkFileListMember]
+        let freedBytes: Int64
+    }
+
+    /// Verify each member at the action boundary, preserving partial outcomes
+    /// and the exact surviving manifest for retry. The parent-age rule is
+    /// checked before our first mutation of each Mail attachment folder;
+    /// subsequently accept only the post-mutation version we observed.
     nonisolated static func cleanFileList(
-        _ urls: [URL],
-        fm: FileManager,
-        control: FileOperationCancellation
-    ) -> PartialTrashResult {
-        var deletedCount = 0
-        var failedCount = 0
-        var freedBytes: Int64 = 0
-        for url in urls {
-            if control.isCancelled { break }
-            let path = url.standardizedFileURL.path
-            guard !isProtectedPath(path) else { continue }
-            var st = stat()
-            guard lstat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { continue }
-            let fileBytes = Int64(st.st_blocks) * 512
-            do {
-                try fm.trashItem(at: url, resultingItemURL: nil)
-                deletedCount += 1
-                freedBytes += fileBytes
-            } catch {
-                failedCount += 1
+        _ members: [JunkFileListMember],
+        control: FileOperationCancellation,
+        trash: (URL) throws -> Void
+    ) -> FileListTrashResult {
+        struct ParentVersion: Equatable {
+            let device: dev_t
+            let inode: ino_t
+            let seconds: Int
+            let nanos: Int
+            init?(_ url: URL) {
+                var st = stat()
+                guard lstat(url.path, &st) == 0, st.st_mode & S_IFMT == S_IFDIR else { return nil }
+                device = st.st_dev; inode = st.st_ino
+                seconds = st.st_mtimespec.tv_sec; nanos = st.st_mtimespec.tv_nsec
             }
         }
-        return PartialTrashResult(deletedCount: deletedCount, failedCount: failedCount, freedBytes: freedBytes)
+        var parents: [URL: ParentVersion] = [:]
+        var deletedCount = 0
+        var failedCount = 0
+        var skipped: [URL] = []
+        var remaining: [JunkFileListMember] = []
+        var freedBytes: Int64 = 0
+        for member in members {
+            if control.isCancelled { remaining.append(member); continue }
+            let path = member.url.path
+            let parent = member.url.deletingLastPathComponent()
+            var mailSubfolder = false
+            if case .mailUntouched(let cutoff, let root) = member.rule, parent.path != root {
+                mailSubfolder = true
+                guard let current = ParentVersion(parent),
+                      (parents[parent].map { $0 == current } ?? (current.seconds < cutoff)) else {
+                    skipped.append(member.url); remaining.append(member); continue
+                }
+                parents[parent] = current
+            }
+            guard !isProtectedPath(path), !isCloudSyncPath(path), member.matchesCurrentVersion(), !control.isCancelled else {
+                skipped.append(member.url); remaining.append(member); continue
+            }
+            do {
+                try trash(member.url)
+                deletedCount += 1
+                freedBytes += member.allocatedBytes
+                if mailSubfolder {
+                    let after = ParentVersion(parent)
+                    if let previous = parents[parent], let after,
+                       previous.device == after.device, previous.inode == after.inode {
+                        parents[parent] = after
+                    }
+                }
+            } catch {
+                failedCount += 1
+                remaining.append(member)
+            }
+        }
+        return .init(deletedCount: deletedCount, failedCount: failedCount, skipped: skipped, remaining: remaining, freedBytes: freedBytes)
     }
 
     /// Resolves a CLI binary across standard macOS & user-local installation prefixes without relying on interactive shell PATH.
@@ -1499,13 +1647,13 @@ enum JunkCleanupScanner {
     }
 
     /// Collects untouched Mail Downloads attachment copies strictly older than `olderThanDays` from both sandbox and legacy paths.
-    private static func collectUntouchedOldMailDownloadURLs(home: String, olderThanDays: Int) -> [URL] {
+    static func collectUntouchedOldMailDownloadMembers(home: String, olderThanDays: Int) -> [JunkFileListMember] {
         let roots = [
             "\(home)/Library/Containers/com.apple.mail/Data/Library/Mail Downloads",
             "\(home)/Library/Mail Downloads"
         ]
         let cutoffSec = Int(Date().timeIntervalSince1970) - max(1, olderThanDays) * 86400
-        var results: [URL] = []
+        var results: [JunkFileListMember] = []
         var seen = Set<String>()
 
         for root in roots {
@@ -1536,8 +1684,11 @@ enum JunkCleanupScanner {
                         if isSub && dirMtime >= cutoffSec { continue }
                         let birthSec = st.st_birthtimespec.tv_sec
                         guard birthSec > 0, abs(st.st_mtimespec.tv_sec - birthSec) <= 2 else { continue }
-                        if seen.insert(fullPath).inserted {
-                            results.append(URL(fileURLWithPath: fullPath))
+                        if seen.insert(fullPath).inserted,
+                           let member = JunkFileListMember(url: URL(fileURLWithPath: fullPath), stat: st,
+                               rule: .mailUntouched(cutoff: cutoffSec, root: root)),
+                           member.matchesCurrentVersion() {
+                            results.append(member)
                         }
                     }
                 }
@@ -1589,14 +1740,12 @@ enum JunkCleanupScanner {
         return (totalBytes, totalFiles)
     }
 
-    private static func measureFileList(urls: [URL], control: FileOperationCancellation) -> (bytes: Int64, files: Int) {
+    private static func measureFileList(members: [JunkFileListMember], control: FileOperationCancellation) -> (bytes: Int64, files: Int) {
         var totalBytes: Int64 = 0
         var totalFiles = 0
-        for url in urls {
+        for member in members {
             if control.isCancelled { break }
-            var st = stat()
-            guard lstat(url.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { continue }
-            totalBytes += Int64(st.st_blocks) * 512
+            totalBytes += member.allocatedBytes
             totalFiles += 1
         }
         return (totalBytes, totalFiles)
@@ -2637,7 +2786,7 @@ enum JunkCleanupScanner {
         }
 
         // User Essentials: Mail Downloads (>30d untouched attachment copies from sandbox & legacy paths) & Recent Items list
-        let untouchedMailDownloads = collectUntouchedOldMailDownloadURLs(home: home, olderThanDays: 30)
+        let untouchedMailDownloads = collectUntouchedOldMailDownloadMembers(home: home, olderThanDays: 30)
         if !untouchedMailDownloads.isEmpty {
             let sandboxMailDir = "\(home)/Library/Containers/com.apple.mail/Data/Library/Mail Downloads"
             let legacyMailDir = "\(home)/Library/Mail Downloads"
@@ -2652,7 +2801,7 @@ enum JunkCleanupScanner {
                 emptiesContentsDirectly: false,
                 minimumBytes: 1 * 1024 * 1024,
                 runningGuardTokens: ["com.apple.mail", "mail"],
-                cleanupStrategyOverride: .trashFileList(urls: untouchedMailDownloads),
+                cleanupStrategyOverride: .trashFileList(members: untouchedMailDownloads),
                 idOverride: "user::mail-downloads-old"
             ))
         }
@@ -2804,7 +2953,7 @@ enum JunkCleanupScanner {
         }
 
         // Stale macOS wallpaper agent rendered BMP caches (> 7d, preserving newest digest per display size + newest overall)
-        let staleWallpaperBMPs = collectStaleWallpaperRenderURLs(home: home)
+        let staleWallpaperBMPs = collectStaleWallpaperRenderMembers(home: home)
         if !staleWallpaperBMPs.isEmpty {
             let wallpaperCacheDir = "\(home)/Library/Containers/com.apple.wallpaper.agent/Data/Library/Caches/com.apple.wallpaper.caches"
             appendSpec(CandidateSpec(
@@ -2817,7 +2966,7 @@ enum JunkCleanupScanner {
                 emptiesContentsDirectly: false,
                 minimumBytes: 1 * 1024 * 1024,
                 runningGuardTokens: [],
-                cleanupStrategyOverride: .trashFileList(urls: staleWallpaperBMPs)
+                cleanupStrategyOverride: .trashFileList(members: staleWallpaperBMPs)
             ))
         }
 
@@ -3049,7 +3198,7 @@ enum JunkCleanupScanner {
 
     /// Collects stale macOS wallpaper agent rendered BMP files (> 7 days old), preserving the newest digest
     /// per `<width>x<height>` display resolution and the newest overall digest (Mole `_clean_wallpaper_renders` parity).
-    private static func collectStaleWallpaperRenderURLs(home: String) -> [URL] {
+    private static func collectStaleWallpaperRenderMembers(home: String) -> [JunkFileListMember] {
         let baseDir = "\(home)/Library/Containers/com.apple.wallpaper.agent/Data/Library/Caches/com.apple.wallpaper.caches"
         var baseSt = stat()
         guard lstat(baseDir, &baseSt) == 0, (baseSt.st_mode & S_IFMT) == S_IFDIR else { return [] }
@@ -3111,7 +3260,13 @@ enum JunkCleanupScanner {
         return allBMPs
             .filter { !keepDigests.contains($0.digest) && $0.mtimeSec < cutoffSec }
             .sorted { $0.mtimeSec < $1.mtimeSec }
-            .map(\.url)
+            .compactMap { bmp -> JunkFileListMember? in
+                var st = stat()
+                guard lstat(bmp.url.path, &st) == 0, st.st_mtimespec.tv_sec == bmp.mtimeSec,
+                      let member = JunkFileListMember(url: bmp.url, stat: st, rule: .wallpaperStale(cutoff: cutoffSec, root: baseDir)),
+                      member.matchesCurrentVersion() else { return nil }
+                return member
+            }
     }
 
     // MARK: - Mole Purge Project Artifact Discovery

@@ -1184,6 +1184,12 @@ final class SpotlightSearchPanel: NSPanel,
     private var selectionLost = false
     private var programmaticFrameUpdateDepth: Int = 0
     private var presentationGeneration = 0
+    // Lifetime is independent from compact/expanded animation generations.
+    private var presentationLifetime: UInt64 = 0
+    private var windowCommandGeneration: UInt64 = 0
+    private var pendingWindowCommand: Task<Void, Never>?
+    private var capturedWindowCommandTarget: WindowManagementService.CapturedCommandTarget?
+    private var isCapturingWindowCommandTarget = false
     private var queryGeneration = 0
 
     private var metadataQuery: NSMetadataQuery?
@@ -1224,7 +1230,6 @@ final class SpotlightSearchPanel: NSPanel,
     private var preferredAppsGridColumn: Int?
     private var forwardingTextEditingKey = false
     private var unreadableFolders = 0
-    private var previousFrontmostApp: NSRunningApplication?
     private var transientStatusMessage: String?
 
     // Rendered view references for selection updates without full rebuild
@@ -1448,6 +1453,33 @@ final class SpotlightSearchPanel: NSPanel,
         controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: searchInput))
     }
 
+    private var windowCommandDeliveryFixture: ((WindowSnapAction, WindowManagementService.CapturedCommandTarget) -> Void)?
+    func captureNativeWindowTargetForAcceptanceTesting(_ window: NSWindow?,
+        delivery: @escaping (WindowSnapAction, WindowManagementService.CapturedCommandTarget) -> Void) {
+        beginPresentationLifetime()
+        windowCommandDeliveryFixture = delivery
+        let lifetime = presentationLifetime
+        WindowManagementService.shared.captureCommandTarget(app: nil, nativeWindow: window) { [weak self] target in
+            guard let self, self.presentationLifetime == lifetime else { return }
+            self.capturedWindowCommandTarget = target
+        }
+    }
+
+    func submitWindowCommandForAcceptanceTesting(_ action: WindowSnapAction) {
+        precondition(windowCommandDeliveryFixture != nil)
+        submitWindowCommand(action)
+    }
+
+    func captureLifecycleCallbacksForAcceptanceTesting() -> (debounce: () -> Void, outside: () -> Void) {
+        let generation = queryGeneration
+        let lifetime = presentationLifetime
+        let point = NSPoint(x: frame.maxX + 200, y: frame.maxY + 200)
+        return ({ [weak self] in self?.applyDebouncedSearch(query: generation, lifetime: lifetime) },
+                { [weak self] in self?.applyOutsideClick(point: point, lifetime: lifetime) })
+    }
+
+    func beginNewLifetimeForAcceptanceTesting() { beginPresentationLifetime() }
+
     var acceptanceSearchGeneration: Int { queryGeneration }
     var acceptanceSearchURLs: [URL] { displayItems.compactMap { $0.fileItem?.url } }
     var acceptanceResultIDs: [String] { displayItems.map(\.stableID) }
@@ -1530,13 +1562,6 @@ final class SpotlightSearchPanel: NSPanel,
             orderOut(nil)
             return
         }
-        let front = NSWorkspace.shared.frontmostApplication
-        if let front, front.processIdentifier != getpid() {
-            previousFrontmostApp = front
-        } else if previousFrontmostApp?.isTerminated == true {
-            previousFrontmostApp = nil
-        }
-
         var resolvedScopes = scopes ?? []
         if resolvedScopes.isEmpty {
             resolvedScopes.append(SearchScopeOption(
@@ -1570,11 +1595,21 @@ final class SpotlightSearchPanel: NSPanel,
         defaultScopeIndex: Int = 0,
         centerOnMouseScreen: Bool = false
     ) {
-        if parentWindow != nil {
-            let front = NSWorkspace.shared.frontmostApplication
-            if let front, front.processIdentifier != getpid() {
-                previousFrontmostApp = front
-            }
+        beginPresentationLifetime()
+        #if DEBUG
+        windowCommandDeliveryFixture = nil
+        #endif
+        let lifetime = presentationLifetime
+        let front = NSWorkspace.shared.frontmostApplication
+        // A local presentation is tied to its explicit parent. A global
+        // presentation from Finder X uses only the current non-panel key
+        // window, not a former external application or a later frontmost one.
+        let nativeTarget = parentWindow ?? (front?.processIdentifier == getpid() ? NSApp.keyWindow : nil)
+        isCapturingWindowCommandTarget = true
+        WindowManagementService.shared.captureCommandTarget(app: nativeTarget == nil ? front : nil, nativeWindow: nativeTarget) { [weak self] target in
+            guard let self, self.presentationLifetime == lifetime else { return }
+            self.capturedWindowCommandTarget = target
+            self.isCapturingWindowCommandTarget = false
         }
 
         setDiskMode(false)
@@ -1689,30 +1724,50 @@ final class SpotlightSearchPanel: NSPanel,
         return true
     }
 
+    private func beginPresentationLifetime() {
+        presentationLifetime &+= 1
+        windowCommandGeneration &+= 1
+        pendingWindowCommand?.cancel()
+        pendingWindowCommand = nil
+        capturedWindowCommandTarget = nil
+        isCapturingWindowCommandTarget = false
+        stopQuery()
+    }
+
     private func monitorOutsideClicks() {
+        let lifetime = presentationLifetime
         let mask: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
         if outsideClickMonitor == nil {
             outsideClickMonitor = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] event in
-                guard let self else { return event }
-                if self.shouldDismissForOutsideClick(at: NSEvent.mouseLocation, eventWindow: event.window) {
+                guard let self, self.presentationLifetime == lifetime else { return event }
+                let point = event.window?.convertPoint(toScreen: event.locationInWindow) ?? NSEvent.mouseLocation
+                if self.shouldDismissForOutsideClick(at: point, eventWindow: event.window) {
                     self.orderOut(nil)
                 }
                 return event
             }
         }
         if globalOutsideClickMonitor == nil {
-            globalOutsideClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] _ in
-                Task { @MainActor in
-                    guard let self else { return }
-                    if self.shouldDismissForOutsideClick(at: NSEvent.mouseLocation, eventWindow: nil) {
-                        self.orderOut(nil)
-                    }
+            globalOutsideClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] event in
+                // A global event has screen coordinates because it has no
+                // associated window. Never re-read the later mouse position.
+                let point = event.locationInWindow
+                Task { @MainActor [weak self] in
+                    self?.applyOutsideClick(point: point, lifetime: lifetime)
                 }
             }
         }
     }
 
+    private func applyOutsideClick(point: NSPoint, lifetime: UInt64) {
+        guard isVisible, presentationLifetime == lifetime else { return }
+        if shouldDismissForOutsideClick(at: point, eventWindow: nil) { orderOut(nil) }
+    }
+
     private func endPresentation() {
+        presentationLifetime &+= 1
+        capturedWindowCommandTarget = nil
+        isCapturingWindowCommandTarget = false
         stopQuery()
         systemFetchTask?.cancel()
         systemFetchTask = nil
@@ -2507,11 +2562,21 @@ final class SpotlightSearchPanel: NSPanel,
         rebuildDisplayItems()
         if currentMode == .apps { scrollSelectedResultIntoView() }
         debounceTimer?.invalidate()
+        let generation = queryGeneration
+        let lifetime = presentationLifetime
         debounceTimer = Timer.scheduledTimer(withTimeInterval: 0.16, repeats: false) { [weak self] _ in
-            Task { @MainActor in
-                self?.runSearch()
+            // Timer is scheduled on the main run loop. Execute synchronously
+            // on that actor instead of queuing an untracked, stale Task.
+            MainActor.assumeIsolated {
+                self?.applyDebouncedSearch(query: generation, lifetime: lifetime)
             }
         }
+    }
+
+    private func applyDebouncedSearch(query: Int, lifetime: UInt64) {
+        guard isVisible, presentationLifetime == lifetime, queryGeneration == query else { return }
+        debounceTimer = nil
+        runSearch()
     }
 
     private enum ResultDirection { case left,right,up,down }
@@ -2742,6 +2807,7 @@ final class SpotlightSearchPanel: NSPanel,
     }
 
     private func runSearch(resetLimit: Bool = true) {
+        guard isVisible else { return }
         stopQuery()
         if resetLimit {
             visibleLimit = pageSize
@@ -3413,20 +3479,38 @@ final class SpotlightSearchPanel: NSPanel,
                             action: { PortManagerService.terminateProcess(pid: proc.pid, expectedIdentity: identity, force: forceKill) })
 
         case .windowAction(let action):
-            let target = previousFrontmostApp
-            orderOut(nil)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                if let target, action != .sideBySideWithFinderX {
-                    target.activate(options: [])
-                }
-                Task { @MainActor in
-                    _ = await WindowManagementService.shared.perform(action, targetApp: target)
-                }
-            }
+            submitWindowCommand(action)
 
         case .file(let item):
             orderOut(nil)
             onNavigateToURL?(item.url, item.isNavigableFolder)
+        }
+    }
+
+    private func submitWindowCommand(_ action: WindowSnapAction) {
+        guard let target = capturedWindowCommandTarget else {
+            flashStatus(isCapturingWindowCommandTarget
+                ? L("正在确认当前窗口，请稍候", "Checking the current window. Please wait.")
+                : L("无法安全确认本次窗口", "Cannot safely identify this window."))
+            return
+        }
+        windowCommandGeneration &+= 1
+        let generation = windowCommandGeneration
+        pendingWindowCommand?.cancel()
+        // Freeze the validated target before hiding. A new presentation
+        // invalidates this token; no delayed activation or nil fallback.
+        orderOut(nil)
+        pendingWindowCommand = Task { @MainActor [weak self] in
+            guard let self, !Task.isCancelled, self.windowCommandGeneration == generation else { return }
+            #if DEBUG
+            if let delivery = self.windowCommandDeliveryFixture {
+                delivery(action, target)
+                if self.windowCommandGeneration == generation { self.pendingWindowCommand = nil }
+                return
+            }
+            #endif
+            _ = await WindowManagementService.shared.performCapturedCommand(action, target: target)
+            if self.windowCommandGeneration == generation { self.pendingWindowCommand = nil }
         }
     }
 
